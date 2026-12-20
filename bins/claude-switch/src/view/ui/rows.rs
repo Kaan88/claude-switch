@@ -1225,7 +1225,12 @@ impl Rows<'_> {
             }
             ItemKind::Notice { kind: kind @ (NoticeKind::Compaction | NoticeKind::ApiError), text } => {
                 let (title, tone) = if *kind == NoticeKind::Compaction {
-                    ("Context compacted", Tone::Muted)
+                    let title = if text == claude_switch_core::compact::THIN_SUMMARY {
+                        "Context compacted · Thin summary"
+                    } else {
+                        "Context compacted"
+                    };
+                    (title, Tone::Muted)
                 } else {
                     ("API error", Tone::Warning)
                 };

@@ -60,6 +60,7 @@ pub struct UndoBoundary {
 
 impl Drop for Inner {
     fn drop(&mut self) {
+        self.events.parts.close();
         // What ended in the background and nobody saved the telling of goes into the
         // conversation, as the next message would have brought it: a session opened on the file
         // then knows the model reads it, and what the work wrote is not lost.
@@ -219,7 +220,9 @@ fn within<T: Send + 'static>(wait: std::time::Duration, work: impl FnOnce() -> T
 
 /// The first prompt's text, cut to a few thousand characters: all a title needs.
 fn first_prompt(conversation: &Conversation) -> Option<String> {
-    let first = conversation.messages().iter().find(|m| m.role == rmcp::model::Role::User)?;
+    let first = conversation.messages().iter().find(|m| {
+        m.role == rmcp::model::Role::User && m.is_user_visible() && !m.is_tool_response() && !crate::news::is_news(m)
+    })?;
     let text: String = first
         .content
         .iter()
@@ -254,7 +257,22 @@ pub struct Session {
     inner: Arc<Inner>,
 }
 
+/// A permission pause resumes the same submission. Only an automatic
+/// handover keeps its verified request provider through the turn.
+#[derive(Clone)]
+struct Turn {
+    budget: Arc<Budget>,
+    verified: Option<Arc<crate::compaction::Capture>>,
+}
+
+struct BoundHandover {
+    id: String,
+    summary: crate::compaction::Written,
+    current: Box<dyn Fn(&Config) -> bool + Send + Sync>,
+}
+
 struct Inner {
+    handover: Mutex<Option<BoundHandover>>,
     id: String,
     config: Config,
     /// The key in use and the client made for it (`keys`).
@@ -269,6 +287,7 @@ struct Inner {
     store: Store,
     tools: Arc<Tools>,
     events: Events,
+    turn: Mutex<Turn>,
     state: Arc<Mutex<State>>,
     file: Option<Arc<History>>,
     undo: Arc<crate::undo::Undo>,
@@ -398,7 +417,7 @@ pub enum Answer {
 
 /// What the model reads for a call the user turned down with words of their own.
 pub fn declined_with(reason: &str) -> String {
-    format!("The user declined to run this tool, and said: {}", reason.trim())
+    format!("The user declined to run this tool, and said: {}", reason)
 }
 
 /// A session's events in the order they happened. What the running turn streams comes through
@@ -444,6 +463,8 @@ struct Events {
     wake: Wake,
     /// Messages the running turn took between two steps and has not saved yet.
     steering: Arc<Mutex<VecDeque<event::Unsent>>>,
+    usage: Arc<std::sync::atomic::AtomicU64>,
+    parts: Arc<crate::compaction::Progress>,
     /// Model calls of the running turn whose usage came as zeros, since the last real count.
     uncounted: Arc<std::sync::atomic::AtomicU32>,
 }
@@ -477,6 +498,63 @@ impl Events {
     }
 }
 
+/// One account per submitted turn. A permission pause creates a new
+/// machine but uses this same account. A new prompt gets a new account.
+pub(crate) struct Budget {
+    events: Events,
+    calls: std::sync::atomic::AtomicU32,
+    denied: AtomicBool,
+    pub(crate) background_deferred: AtomicBool,
+    pub(crate) weak: std::sync::atomic::AtomicU32,
+}
+
+impl std::fmt::Debug for Budget {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("turn budget")
+    }
+}
+
+impl Budget {
+    fn new(events: Events) -> Self {
+        Self {
+            events,
+            calls: Default::default(),
+            denied: Default::default(),
+            background_deferred: Default::default(),
+            weak: Default::default(),
+        }
+    }
+
+    pub(crate) fn check(&self, limit: u32) -> anyhow::Result<()> {
+        if self.calls.load(Ordering::Acquire) >= limit {
+            self.denied.store(true, Ordering::Release);
+            anyhow::bail!("The turn reached its limit of model calls.");
+        }
+        Ok(())
+    }
+
+    /// Defer optional outside work near the end of the turn.
+    pub(crate) fn background_call(&self, limit: u32) -> Result<(), String> {
+        if self.calls.load(Ordering::Acquire) >= limit.saturating_sub(1) {
+            self.background_deferred.store(true, Ordering::Release);
+            return Err("No spare calls for a background summary.".into());
+        }
+        Ok(())
+    }
+
+    pub(crate) fn calling(&self, limit: u32) -> anyhow::Result<()> {
+        if self.calls.try_update(Ordering::AcqRel, Ordering::Acquire, |n| (n < limit).then(|| n + 1)).is_err() {
+            return self.check(limit);
+        }
+        self.events.push([Event::Calling]);
+        Ok(())
+    }
+
+    pub(crate) fn usage(&self, usage: &ProviderUsage) {
+        self.events.push([Event::OtherUsage(Usage::from_provider(usage, 1))]);
+    }
+}
+
 impl Observer for Events {
     fn usage(&self, usage: &ProviderUsage) {
         use std::sync::atomic::Ordering::Relaxed;
@@ -490,8 +568,12 @@ impl Observer for Events {
             self.uncounted.fetch_add(1, Relaxed);
             return;
         }
-        let calls = 1 + self.uncounted.swap(0, Relaxed);
-        self.push([Event::Usage(Usage::from_provider(usage, calls))]);
+        let usage = Usage::from_provider(usage, 1 + self.uncounted.swap(0, Relaxed));
+        // What the running compaction measures its point against: the context after the newest of
+        // these calls (their average when the gateway summed them).
+        let used = usage.context(self.usage.load(Ordering::Relaxed));
+        self.usage.store(used, Ordering::Relaxed);
+        self.push([Event::Usage(usage)]);
     }
 
     fn steered(&self, message: &Message) {
@@ -745,14 +827,25 @@ impl Session {
             Some(file) => file.shared(),
             None => Arc::new(Mutex::new(crate::redact::Redactor::new(&config.api_key))),
         };
-        let events = Events { queue: Arc::default(), wake, steering: Arc::default(), uncounted: Arc::default() };
+        let events = Events {
+            queue: Arc::default(),
+            wake,
+            steering: Arc::default(),
+            uncounted: Arc::default(),
+            usage: Arc::default(),
+            parts: Arc::default(),
+        };
         let mut history = history;
         let mut records = file.as_ref().map(|h| std::mem::take(&mut *h.work.lock().unwrap())).unwrap_or_default();
         let known = records.len();
         if config.wake && file.as_ref().is_none_or(|f| f.writer_status().is_ok()) {
             crate::news::legacy(&mut history, &mut records);
         }
-        let store = Store::new(id.clone(), history, Arc::new(events.clone()), file.clone());
+        let policy = config.compaction.clone();
+        let window = config.context_window;
+        let store = Store::new(id.clone(), history, Arc::new(events.clone()), file.clone(), move || {
+            crate::compaction::running_point(policy.as_ref().map(|p| p.point()).unwrap_or_default(), window)
+        });
         let temp_undo = file.is_none();
         let undo_dir = match &file {
             Some(f) => crate::undo::Undo::dir_for(f.path()),
@@ -786,7 +879,7 @@ impl Session {
             })
         });
         config.shared_mcp = mcp.clone();
-        let mut tools = Tools::all(Arc::new(cx), config.shell_env_remove.clone());
+        let mut tools = Tools::all(Arc::new(cx), config.shell_env_remove.clone()).with_history(used.clone());
         if let Some(m) = &mcp {
             tools = tools.with_mcp(m.clone());
         }
@@ -842,12 +935,18 @@ impl Session {
         let inner = Arc::new(Inner {
             id,
             config,
-            keys: Mutex::new(crate::session::keys::Keys { now: None, client }),
+            keys: Mutex::new(crate::session::keys::Keys {
+                now: None,
+                capture: client.clone().map(|client| Arc::new(crate::compaction::Capture::new(client, used.clone()))),
+                client,
+            }),
+            handover: Mutex::default(),
             key_changed: OnceLock::new(),
             key_loader,
             used,
             store,
             tools,
+            turn: Mutex::new(Turn { budget: Arc::new(Budget::new(events.clone())), verified: None }),
             events,
             state,
             file,
@@ -960,18 +1059,6 @@ impl Session {
             return Err("Stop the turn before undoing.".into());
         }
         let prompts = self.prompts_from(message_id).ok_or("That message is not in the conversation.")?;
-        // The model reads a compacted conversation from its summary on: undoing to before it would
-        // take the summary away and leave the model nothing before the cut.
-        let conversation = self.inner.store.snapshot();
-        let messages = conversation.messages();
-        let at = messages.iter().position(|m| m.id.as_deref() == Some(message_id));
-        if let Some(at) = at
-            && messages[at..].iter().any(|m| m.is_compaction_summary())
-        {
-            return Err("The conversation was compacted after that message, so it cannot be undone to there. \
-                        Undo to a message after the summary."
-                .into());
-        }
         self.inner.undo.stage(message_id, &prompts, files)
     }
 
@@ -1037,7 +1124,7 @@ impl Session {
     #[cfg(feature = "fake")]
     pub fn fake_worker_read(&self, job: &str) {
         let input = serde_json::json!({"job":job});
-        let mut scan = crate::news::scan(&self.conversation());
+        let mut scan = self.inner.store.delivery().get().unwrap().clone();
         let text = self.inner.tools.context().shells.answer_of("w", &input, "read", &mut scan).unwrap();
         let mut msg =
             Message::user().with_tool_response("read", Ok(CallToolResult::success(vec![ContentBlock::text(text)])));
@@ -1055,6 +1142,25 @@ impl Session {
     /// summary's writing started: a conversation that moved on since is not compacted, since the
     /// summary would miss what came after.
     pub fn compact(&self, summary: &str, basis: u64) -> Result<(), String> {
+        self.compact_written(&summary.into(), basis)
+    }
+
+    /// Only an eager destination can rule out delivery before the submission worker runs.
+    pub fn can_arm_summary(&self, summary: &crate::compaction::Written) -> bool {
+        self.inner.key_loader.is_some() || summary.permits(&self.inner.config)
+    }
+
+    pub fn bind_handover(
+        &self,
+        id: String,
+        summary: &crate::compaction::Written,
+        current: impl Fn(&Config) -> bool + Send + Sync + 'static,
+    ) {
+        *self.inner.handover.lock().unwrap() =
+            Some(BoundHandover { id, summary: summary.clone(), current: Box::new(current) });
+    }
+
+    pub fn compact_written(&self, summary: &crate::compaction::Written, basis: u64) -> Result<(), String> {
         let (state, _) = self.action_state().map_err(|e| e.to_string())?;
         if state.running || !state.asking.is_empty() {
             return Err("The conversation was not compacted: a turn was running.".into());
@@ -1068,23 +1174,35 @@ impl Session {
         if self.inner.undo.staged().is_some() {
             return Err("The conversation was not compacted: an undo waits for Redo or the next message.".into());
         }
-        if summary.trim().is_empty() {
+        if summary.text.trim().is_empty() {
             return Err("The conversation was not compacted: the summary was empty.".into());
         }
         let conversation = self.inner.store.snapshot();
         let shells = &self.inner.tools.context().shells;
-        let _gate = shells.sealed.lock().unwrap();
-        let mut compacted = crate::compaction::compacted(conversation.messages(), summary);
-        if self.inner.config.wake
-            && self.inner.notice_key_ready()
-            && let Some(news) = shells.news(&crate::news::scan(&compacted), false, Delivery::Automatic)
-        {
-            compacted.push(news);
-        }
-        self.inner.store.replace(compacted).map_err(|e| format!("Could not save the compaction: {e}"))?;
-        // A notice the summary hides that the model never answered is told again (`news::scan`).
+        // One note is appended to the original history, never a second copy of earlier turns
+        // (`compaction::marker`). What ended in the background and the summary hides from the
+        // model is told again after it, under the gate no ending can arrive between.
+        let gate = shells.sealed.lock().unwrap();
+        let note = crate::compaction::marker(&conversation, summary, &self.inner.config);
+        self.inner.events.usage.store(0, Ordering::Relaxed);
+        let saved = self
+            .inner
+            .store
+            .append(note)
+            // A notice the summary hides that the model never answered is told again after it,
+            // under the same gate (`news::scan`).
+            .and_then(|()| self.inner.save_news().map_err(anyhow::Error::msg));
+        drop(gate);
         self.inner.wake_soon();
-        Ok(())
+        saved.map_err(|e| format!("Could not save the compaction: {e}"))
+    }
+
+    /// The conversation as this session has it, for a summary written from it.
+    pub fn summary_snapshot(&self) -> Result<crate::compaction::Snapshot, String> {
+        let (config, capture) = self.inner.summary_client()?;
+        let inner = self.inner.clone();
+        Ok(crate::compaction::Snapshot::new(&config, self.conversation(), Some(capture), self.redactor())
+            .track(Arc::new(move || inner.summary_client())))
     }
 
     /// The history owned by this session, for checking the basis of a summary.
@@ -1420,8 +1538,12 @@ impl Session {
             _ => None,
         };
         if let (Ok(()), Some(result)) = (&saved, result)
-            && let Some(result) = self.result_message(id, result)
+            && let Some(mut result) = self.result_message(id, result)
         {
+            // Record provenance separately from untrusted tool text.
+            if matches!(answer, Answer::Reply(_) | Answer::RejectWith(_)) {
+                result.metadata.set_operation_note("native", "answer", serde_json::Value::Bool(true));
+            }
             let mut out = Vec::new();
             event::from_message(&result, &mut out);
             saved = self.inner.store.append(result);
@@ -1595,16 +1717,23 @@ impl Session {
     /// session's rule for pictures.
     pub fn side_question(&self, question: String) -> crate::SideRequest {
         let inner = self.inner.clone();
+        let reading = self.inner.clone();
         let store = self.inner.store.clone();
         let boundary = self.inner.undo.staged_message_id();
         crate::SideRequest::new(
             question,
             move || {
-                let config = inner.own_config()?;
-                let model = inner.client()?.model.clone();
+                let (config, capture) = inner.summary_client()?;
+                let model = capture.client.model.clone();
                 Ok((config, model, inner.redactor()))
             },
-            move || store.snapshot_before(boundary.as_deref()),
+            move || {
+                // What the model reads of the conversation: after a compaction its summary and
+                // the recent messages it keeps (`compaction::projected`), as the turn's request.
+                let history = store.snapshot_before(boundary.as_deref());
+                let point = reading.store.point();
+                crate::compaction::projected(&history, point, &reading.redactor()).unwrap_or(history)
+            },
         )
     }
 
@@ -1637,6 +1766,12 @@ impl Session {
     /// Keeps every key `other` keeps out of this session too (a subagent's: its parent's keys).
     pub(crate) fn keep_out(&self, other: &crate::redact::Redactor) {
         self.inner.used.lock().unwrap().also(other);
+    }
+
+    /// Every key this session used: what a summary reads of the conversation hides them all,
+    /// whichever writer reads it.
+    pub fn redactor(&self) -> crate::redact::Redactor {
+        self.inner.redactor()
     }
 
     /// The conversation as the window shows it.
@@ -1693,11 +1828,25 @@ impl Inner {
         };
         if let Some(at) = conversation.messages().iter().position(|m| m.id.as_deref() == Some(&staged.message_id)) {
             let kept = Conversation::new_unvalidated(conversation.messages()[..at].iter().cloned());
-            self.store.replace(kept).map_err(|e| format!("Could not save the undo: {e}"))?;
+            self.events.usage.store(0, Ordering::Relaxed);
+            self.store.cut(&staged.message_id, kept).map_err(|e| format!("Could not save the undo: {e}"))?;
+            if let Some(children) = &self.subagents {
+                children.truncate(at, conversation.messages());
+            }
         }
         // What the undone turns told of background work went with them: it is told again with the
         // next message, and work only they knew of is not told of (`Shells::pending`).
         self.undo.commit(&prompts)
+    }
+
+    /// The handover can carry a Settings change from the previous session, or the
+    /// worker may already have consumed the refresh flag before a stale read.
+    /// Discard the whole selection before returning the id, even if Stop won.
+    fn refuse_handover(&self, end: End, submission: Submission) {
+        if self.key_loader.is_some() {
+            *self.keys.lock().unwrap() = keys::Keys::default();
+        }
+        self.finish(end, Some(submission.unsent()));
     }
 
     /// Saves a message that starts a turn and tells of it; ends the turn when it cannot be saved.
@@ -1705,7 +1854,16 @@ impl Inner {
     async fn enter(&self, submission: Option<Submission>) -> bool {
         // Both a submission and a wake enter on a worker. Register the
         // current key before either can materialize a pending notice.
-        let load_failed = self.key_loader.is_some() && self.config.wake && self.client().is_err();
+        let binding = self.handover.lock().unwrap().take_if(|b| submission.as_ref().is_some_and(|s| s.id == b.id));
+        let mut destination = None;
+        if binding.is_some() {
+            destination = self.own_config().ok();
+            if destination.is_none() {
+                tokio::time::sleep(GATHER).await;
+                destination = self.own_config().ok();
+            }
+        }
+        let load_failed = binding.is_none() && self.key_loader.is_some() && self.config.wake && self.client().is_err();
         if submission.is_none() && load_failed {
             // One more gather interval for a transient credential-store failure.
             // Stop, undo and handover still take precedence over an automatic wake.
@@ -1720,6 +1878,7 @@ impl Inner {
             }
         }
         let Some(submission) = submission else {
+            self.turn.lock().unwrap().verified = None;
             // A turn that only tells of background work that ended: saved alone, as it is.
             return match self.save_news() {
                 Ok(()) if self.store.delivery().get().unwrap().last_notice => true,
@@ -1738,6 +1897,41 @@ impl Inner {
         // told of before the words of the user, in one write.
         let delivery = if submission.own { Delivery::User } else { Delivery::Automatic };
         let notice = self.take_news(false, delivery);
+        // Check after any wait and immediately before the checkpoint becomes
+        // a submission. A refusal returns the same id for explicit review.
+        let mut verified = None;
+        if let Some(binding) = binding {
+            if self.state.lock().unwrap().cancel.as_ref().is_some_and(|c| c.is_cancelled()) {
+                self.refuse_handover(End::Stopped, submission);
+                return false;
+            }
+            let prepared = destination
+                .ok_or("Handover held. Could not read the saved key after two attempts. Check Settings and send again.")
+                .and_then(|config| {
+                    let changed = "Handover held because the destination changed. Review it before sending.";
+                    if !binding.summary.permits(&config) {
+                        return Err(changed);
+                    }
+                    let capture = self.handover_capture(&config)?;
+                    if !(binding.current)(&config)
+                        || self.state.lock().unwrap().closed
+                        || self.current_handover(&capture).is_err()
+                    {
+                        return Err(changed);
+                    }
+                    Ok(capture)
+                });
+            match prepared {
+                Ok(capture) => verified = Some(capture),
+                Err(reason) => {
+                    self.refuse_handover(
+                        End::Failed { kind: event::Failure::Other, message: reason.into() },
+                        submission,
+                    );
+                    return false;
+                }
+            }
+        }
         let saved = self.store.submit(notice, submission.message(submission.prompt.text.clone()));
         // After the user's words: the file still starts with the prompt, and an undo to it takes
         // its note away with it. The prompt is in, so a note that cannot be saved is left out.
@@ -1747,6 +1941,10 @@ impl Inner {
         }
         match saved {
             Ok(()) => {
+                // The count of model calls starts over with a message that is the user's or a
+                // handover's, never with a notice that woke the session, which returned above
+                // (`budget`).
+                *self.turn.lock().unwrap() = Turn { budget: Arc::new(Budget::new(self.events.clone())), verified };
                 self.events.uncounted.store(0, Ordering::Relaxed);
                 if let Some(routing) = &self.config.chatgpt_turn {
                     routing.clear();
@@ -1851,18 +2049,18 @@ impl Inner {
 
     async fn run(self: Arc<Self>, mut cancel: CancellationToken) {
         loop {
-            let end = self.turn(cancel.clone()).await;
-            if end.is_none() {
+            let Some(end) = self.turn(cancel.clone()).await else {
                 // Calls wait for an answer: the turn is paused, not over (`turn` set the state).
                 return;
-            }
-            let end = end.unwrap();
+            };
             if let Some(routing) = &self.config.chatgpt_turn {
                 routing.clear();
             }
             let next = {
                 let mut state = self.state.lock().unwrap();
                 state.answered = false;
+                // Stop can arrive after the machine returns but before Idle.
+                let end = if cancel.is_cancelled() && !self.store.has_unsaved_results() { End::Stopped } else { end };
                 // After Stop, an error or a limit only the user starts the next turn.
                 state.quiet |= end != End::Done;
                 // Messages the turn took and could not save: they come back, and the ones behind
@@ -1920,25 +2118,59 @@ impl Inner {
     /// One user turn: the machine runs until the model stops, the turn is stopped, or calls wait
     /// for an answer (`None`: the asks are out as events).
     async fn turn(self: &Arc<Self>, cancel: CancellationToken) -> Option<End> {
-        let client = match self.client() {
-            Ok(client) => client,
-            Err(message) => return Some(End::Failed { kind: event::Failure::Other, message }),
+        let Turn { budget, verified } = self.turn.lock().unwrap().clone();
+        let limit = self.config.max_turns;
+        let capture = match &verified {
+            Some(capture) => capture.clone(),
+            None => match self.capture() {
+                Ok(capture) => capture,
+                Err(message) => return Some(End::Failed { kind: event::Failure::Other, message }),
+            },
         };
-        let request_provider: Arc<dyn oi_kit_providers::base::Provider> = if self.key_loader.is_some() {
-            Arc::new(reload::Reloading { session: self.clone(), original: client.provider.clone() })
-        } else {
-            client.provider.clone()
-        };
+        let client = &capture.client;
+        let request_provider: Arc<dyn oi_kit_providers::base::Provider> =
+            if verified.is_none() && self.key_loader.is_some() {
+                Arc::new(reload::Reloading { session: self.clone(), original: capture.clone() })
+            } else {
+                capture.clone()
+            };
         let runner: InferenceRunner<'static, Loaded, crate::store::Effect> =
             InferenceRunner::new(request_provider, client.model.clone()).with_request_preparer(Arc::new(
                 crate::machine::Preparer {
                     system: self.config.system_prompt.clone(),
+                    capture: capture.clone(),
+                    used: self.used.clone(),
                     calling: {
-                        let events = self.events.clone();
-                        Box::new(move || events.push([Event::Calling]))
+                        let budget = budget.clone();
+                        Box::new(move || budget.calling(limit))
                     },
                 },
             ));
+        let inference = match (&self.config.compaction, &self.file) {
+            (Some(policy), Some(file)) => Step::Inference(Arc::new(crate::compaction::Running {
+                runner,
+                verified: verified.clone(),
+                current: {
+                    let inner = self.clone();
+                    let pinned = verified.clone();
+                    Arc::new(move || match &pinned {
+                        Some(capture) => inner.current_handover(capture),
+                        None => inner.summary_client(),
+                    })
+                },
+                file: file.path().to_owned(),
+                config: self.config.clone(),
+                policy: policy.clone(),
+                budget: budget.clone(),
+                used: self.used.clone(),
+                check_point: Default::default(),
+                usage: self.events.usage.clone(),
+                progress: self.events.parts.clone(),
+                cancel: cancel.clone(),
+                retried: AtomicBool::new(false),
+            })),
+            _ => Step::Inference(Arc::new(runner)),
+        };
         let tools: ToolOperation<Loaded> = ToolOperation::new().with_provider(self.tools.clone());
         let approval = ToolApprovalOperation::new(Arc::new(crate::approval::Policy {
             rules: self.config.rules.clone(),
@@ -1959,7 +2191,9 @@ impl Inner {
         let steering = self.events.steering.clone();
         let take: crate::steer::Take = Arc::new(move || {
             let state = &mut *state.lock().unwrap();
-            let prompts: Vec<_> = state.queue.drain(..).collect();
+            // A queued handover must pass through enter's destination check.
+            let count = state.queue.iter().take_while(|p| p.own).count();
+            let prompts: Vec<_> = state.queue.drain(..count).collect();
             steering
                 .lock()
                 .unwrap()
@@ -1968,7 +2202,7 @@ impl Inner {
         });
         let this = self.clone();
         let news: crate::steer::News = Arc::new(move || {
-            if this.key_loader.is_some() && !this.notice_key_ready() {
+            if verified.is_none() && this.key_loader.is_some() && !this.notice_key_ready() {
                 let _ = this.client();
             }
             let mut state = this.state.lock().unwrap();
@@ -1988,6 +2222,9 @@ impl Inner {
             Step::Operation(Arc::new(approval)),
             Step::Operation(Arc::new(tools)),
             Step::Operation(Arc::new(UnhandledToolCallsOperation::new())),
+            // The turn's budget of model answers since the user's last message, a notice of
+            // background work not counted as one (`budget`); the running compaction keeps its own
+            // count of every call, a rejected request and a summary included.
             Step::Operation(Arc::new(crate::budget::Budget {
                 max_turns: self.config.max_turns,
                 wake_turns: self.config.wake_turns,
@@ -1998,7 +2235,7 @@ impl Inner {
                 news,
                 wrapped: self.config.provider.is_none(),
             })),
-            Step::Inference(Arc::new(runner)),
+            inference,
         ];
         let machine = StateMachine::new(steps, cancel.clone());
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
@@ -2025,9 +2262,13 @@ impl Inner {
         let result = crate::retry::telling(retried, machine.run(&self.store, &self.id, &emit)).await;
         drop(emit);
         drop(machine);
+        self.events.parts.finish(&cancel).await;
         let _ = forward.await;
         if cancel.is_cancelled() && !self.store.has_unsaved_results() {
             return Some(End::Stopped);
+        }
+        if budget.denied.load(Ordering::Acquire) {
+            return Some(End::TurnLimit);
         }
         match result {
             Ok(loaded) => {
@@ -2059,6 +2300,14 @@ mod ledger;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn title_skips_a_worker_notice_before_the_first_prompt() {
+        let mut notice = Message::user().with_text("worker output");
+        notice.metadata.set_operation_note("background", "ids", serde_json::json!(["worker"]));
+        let c = Conversation::new_unvalidated([notice, Message::user().with_text("instruction")]);
+        assert_eq!(first_prompt(&c).as_deref(), Some("instruction"));
+    }
     use crate::fake::{self, Call, FakeModel, Reply, Tokens};
     use crate::{Format, Secret};
     use std::time::{Duration, Instant};

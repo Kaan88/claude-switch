@@ -19,7 +19,7 @@ use mdshared_ui::termview::Scheme;
 use mdshared_ui::theme::Palette;
 
 use crate::dialogs::{Dialog, Pending};
-use crate::opencode_chat::types::{Attach, DraftText};
+use crate::opencode_chat::types::{Attach, DraftText, Unsent};
 use crate::state::{AppState, Msg};
 use crate::tabs::NewTab;
 use crate::term::Term;
@@ -150,6 +150,13 @@ pub trait ChatPane {
             || self.unsent_count() > 0
     }
     fn arm_handover(&mut self) {}
+    fn arm_native_handover(&mut self, _record: Unsent) {}
+    #[cfg(test)]
+    fn send_held_now(&self, _id: String) {
+        unreachable!()
+    }
+    fn hold_native_messages(&mut self, _messages: Vec<Unsent>) {}
+    fn hold_handover(&mut self, _text: Option<String>, _reason: &str) {}
     fn handover_armed(&self) -> bool {
         false
     }

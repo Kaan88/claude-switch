@@ -1029,6 +1029,9 @@ fn stop_ends_the_turn_and_a_queued_message_is_held() {
     let (gate, open_gate) = mpsc::channel::<()>();
     let model = FakeModel::start(vec![Reply::Gate(open_gate, Box::new(answer("late")))]);
     let mut pane = open(&model, &dir);
+    let meter = pane.port.inner.lock().unwrap().meter.clone();
+    meter.tokens.store(250_000, std::sync::atomic::Ordering::Relaxed);
+    meter.compact.store(true, std::sync::atomic::Ordering::Relaxed);
     pane.send(1, "msg-1", "Take your time");
     pane.drain();
     assert_eq!(pane.status.run, RunState::Running);
@@ -1040,6 +1043,8 @@ fn stop_ends_the_turn_and_a_queued_message_is_held() {
     // Stopping until the session says the turn ended, which can be at once.
     assert!(matches!(pane.status.run, RunState::Stopping | RunState::Idle), "{:?}", pane.status.run);
     pane.until("stopped", |p| p.status.run == RunState::Idle);
+    assert_eq!(meter.tokens.load(std::sync::atomic::Ordering::Relaxed), 0);
+    assert!(!meter.compact.load(std::sync::atomic::Ordering::Relaxed));
     let held = pane.status.outgoing.iter().find(|o| o.id == "msg-2").map(|o| o.state.clone());
     assert_eq!(held, Some(SendState::Held), "{:?}", pane.status.outgoing);
     assert!(pane.port.send(Command::TakeBack { operation: 3, id: "msg-2".into() }));
@@ -1116,7 +1121,7 @@ fn stop_and_send_now_keeps_unsent_work_when_undo_stages_at_idle() {
 }
 
 #[test]
-fn stop_and_send_now_sends_the_queued_prompt_and_leaves_a_recovered_draft() {
+fn stop_and_send_now_sends_the_queued_prompt_and_leaves_a_private_handover_and_draft() {
     use crate::opencode_chat::types::Unsent;
 
     let dir = tempfile_dir("stop-send-draft");
@@ -1124,7 +1129,7 @@ fn stop_and_send_now_sends_the_queued_prompt_and_leaves_a_recovered_draft() {
     let model = FakeModel::start(vec![Reply::Gate(open_gate, Box::new(answer("Wait"))), answer("Next.")]);
     let mut pane = open(&model, &dir);
     let draft = Unsent::draft("Never sent".into());
-    let held = Unsent::new("recovered", "For review");
+    let held = Unsent::handover("Private handover for review");
     assert!(pane.port.send(Command::Adopt { operation: 1, unsent: vec![draft.clone(), held.clone()] }));
     pane.send(2, "running", "Running prompt");
     pane.until("running call", |_| model.model_requests().len() == 1);
@@ -1145,7 +1150,9 @@ fn stop_and_send_now_sends_the_queued_prompt_and_leaves_a_recovered_draft() {
         ]
     );
     let request = model.model_requests()[1].json()["messages"].to_string();
-    assert!(request.contains("Queued prompt") && !request.contains("Never sent") && !request.contains("For review"));
+    assert!(
+        request.contains("Queued prompt") && !request.contains("Never sent") && !request.contains("Private handover")
+    );
     assert!(pane.port.send(Command::TakeBack { operation: 4, id: held.id }));
     pane.drain();
     pane.put_back.clear();
@@ -2018,7 +2025,7 @@ fn an_automatic_compaction_lands_as_one_muted_line_and_one_of_a_moved_on_convers
     let version = || meter.session().unwrap().version();
     let tokens = || meter.tokens.load(std::sync::atomic::Ordering::Relaxed);
     let hand = |summary: &str, basis: u64, quiet: bool| {
-        *meter.compacted.lock().unwrap() = Some((quiet, Ok((summary.to_owned(), basis))));
+        *meter.compacted.lock().unwrap() = Some((quiet, Ok((summary.into(), basis))));
     };
     pane.drain();
     pane.send(1, "m1", "First question");
@@ -2149,4 +2156,159 @@ fn choosing_the_same_model_can_reconnect_a_tab_after_its_endpoint_changes() {
     meter.endpoint_changed.store(true, std::sync::atomic::Ordering::Relaxed);
     assert!(pane.port.send(Command::Model(current.clone())));
     assert_eq!(meter.switch.lock().unwrap().as_ref(), Some(&current));
+}
+
+#[test]
+fn a_summary_in_flight_is_discarded_when_undo_is_staged() {
+    let dir = tempfile_dir("staged-summary");
+    let model = FakeModel::start(vec![answer("done")]);
+    let mut pane = open(&model, &dir);
+    pane.send(1, "msg-1", "work");
+    pane.until("answered", |p| p.status.run == RunState::Idle && p.items.len() >= 2);
+    let meter = pane.port.inner.lock().unwrap().meter.clone();
+    let basis = meter.session().unwrap().version();
+    let message_id = pane
+        .items
+        .values()
+        .find_map(|i| match &i.kind {
+            ItemKind::Prompt { uuid, .. } => uuid.clone(),
+            _ => None,
+        })
+        .unwrap();
+    assert!(pane.port.send(Command::RevertStage { message_id, files: false }));
+    pane.until("staged", |p| p.status.revert.is_some());
+    *meter.compacted.lock().unwrap() = Some((true, Ok(("late".into(), basis))));
+    pane.drain();
+    assert!(matches!(meter.compaction_outcome.lock().unwrap().take(), Some(CompactionOutcome::Discarded)));
+    assert!(pane.status.revert.is_some());
+}
+
+#[test]
+fn outside_writer_usage_enters_totals_without_filling_context() {
+    use crate::compact_runner::WriterUsage;
+    let model = FakeModel::start(vec![]);
+    let mut pane = open(&model, &tempfile_dir("writer-count"));
+    let meter = pane.port.inner.lock().unwrap().meter.clone();
+    let add = |u| meter.writer.lock().unwrap().add(u);
+    add(WriterUsage::claude(
+        r#"{"usage":{"input_tokens":12,"output_tokens":3,"cache_read_input_tokens":5},"total_cost_usd":0.03}"#,
+    ));
+    add(WriterUsage::opencode(r#"{"type":"step_finish","part":{"tokens":{"input":4,"output":6},"cost":0.02}}"#));
+    pane.drain();
+    let ctx = &pane.status.panels.context;
+    assert_eq!(ctx.writer.tokens, 30);
+    assert_eq!(ctx.total_cost_nanos, 50_000_000);
+    assert!(ctx.tokens.is_none());
+    add(WriterUsage::claude("{}"));
+    pane.drain();
+    assert!(pane.status.panels.context.writer.label().contains("not counted"));
+    assert_eq!(WriterUsage::opencode("").label(), "not counted");
+}
+
+#[test]
+fn stop_in_the_pane_cancels_a_background_summary_and_does_not_restart() {
+    use claude_switch_agent::compaction::Policy;
+    use claude_switch_core::compact::HardPoint;
+    let dir = tempfile_dir("stop-background");
+    let (release, gate) = mpsc::channel();
+    let model = FakeModel::start(vec![
+        fake::anthropic_turn(
+            &[&"a".repeat(52000)],
+            &[Call("scan", "Glob", json!({"pattern":"*.none"}))],
+            Tokens { input: 140_000, ..Default::default() },
+        ),
+        Reply::Gate(gate, Box::new(answer("late"))),
+    ]);
+    let (tx, woke) = mpsc::channel();
+    let wake: Wake = Arc::new(move || {
+        let _ = tx.send(());
+    });
+    let (started, ready) = mpsc::channel();
+    let (stopped, done) = mpsc::channel();
+    let mut c = Config::new(Format::Anthropic, &model.url, Secret::new("k"), "sonnet");
+    c.context_window = Some(272_000);
+    c.cwd = dir.clone();
+    c.compaction = Some(
+        Policy::new(
+            HardPoint::Claude,
+            Arc::new(move |_, _, cancelled| {
+                started.send(()).unwrap();
+                let until = Instant::now() + Duration::from_secs(15);
+                while !cancelled() {
+                    assert!(Instant::now() < until);
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                stopped.send(()).unwrap();
+                Err("Stopped.".into())
+            }),
+        )
+        .in_background(),
+    );
+    let s = Session::open_file("s", c, &dir.join("s.jsonl"), wake.clone()).unwrap();
+    let meter = Arc::new(Meter::default());
+    let port = NativePort::new(
+        s,
+        ModelRef { provider: "Claude".into(), id: "sonnet".into(), variant: None },
+        Some(272_000),
+        meter.clone(),
+        wake,
+    );
+    let mut pane = Pane { port, woke, items: BTreeMap::new(), status: Status::default(), put_back: vec![], resets: 0 };
+    pane.drain();
+    pane.send(1, "p", "work");
+    ready.recv_timeout(Duration::from_secs(15)).unwrap();
+    pane.until("streaming", |p| p.status.run == RunState::Running && model.model_requests().len() == 2);
+    assert!(meter.tokens.load(std::sync::atomic::Ordering::Relaxed) > 0);
+    assert!(pane.port.send(Command::Stop));
+    done.recv_timeout(Duration::from_secs(10)).unwrap();
+    pane.until("stopped", |p| p.status.run == RunState::Idle);
+    assert_eq!(meter.tokens.load(std::sync::atomic::Ordering::Relaxed), 0);
+    assert!(ready.try_recv().is_err());
+    assert_eq!(model.model_requests().len(), 2);
+    drop(release);
+}
+
+#[test]
+fn failed_handover_client_build_holds_the_original_submission_without_taking_it() {
+    let dir = tempfile_dir("handover-build");
+    let (tx, woke) = mpsc::channel();
+    let wake: Wake = Arc::new(move || {
+        let _ = tx.send(());
+    });
+    let mut config = Config::for_provider(
+        claude_switch_agent::providers::Choice { id: "fixture-missing-provider".into(), values: vec![] },
+        Secret::default(),
+        "sonnet",
+    );
+    config.cwd = dir.clone();
+    config.claude_home = None;
+    let reads = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let count = reads.clone();
+    let session = Session::open_tab(
+        "s".into(),
+        config,
+        Some(&dir.join("s.jsonl")),
+        wake.clone(),
+        Some(Arc::new(move || {
+            count.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            Ok(Secret::new("fixture-handover-key"))
+        })),
+    )
+    .unwrap();
+    let record = crate::opencode_chat::types::Unsent::handover("checkpoint");
+    session.bind_handover(record.id.clone(), &"checkpoint".into(), |_| true);
+    let model = ModelRef { provider: "Fixture".into(), id: "sonnet".into(), variant: None };
+    let port = NativePort::new(session, model, Some(32_000), Default::default(), wake);
+    let mut pane =
+        Pane { port, woke, items: BTreeMap::new(), status: Status::default(), put_back: Vec::new(), resets: 0 };
+    pane.drain();
+    assert!(pane.port.send(Command::Handover { operation: 1, id: record.id.clone(), text: record.text.clone() }));
+    pane.until("held after client failure", |p| {
+        p.status.outgoing.iter().any(|o| o.id == record.id && o.state == SendState::Held)
+    });
+    assert_eq!(reads.load(std::sync::atomic::Ordering::Relaxed), 1);
+    assert!(pane.status.notice.as_deref().is_some_and(|s| s.contains("model client")));
+    let inner = pane.port.inner.lock().unwrap();
+    assert!(!inner.session.has_submission(&record.id));
+    assert!(inner.session.conversation().messages().is_empty());
 }

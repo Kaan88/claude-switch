@@ -8,6 +8,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 #[derive(Default)]
 struct DeliveryCache {
+    recent: usize,
     version: u64,
     current: Arc<OnceLock<Scan>>,
     leaving: OnceLock<Arc<Scan>>,
@@ -59,6 +60,7 @@ impl InferenceEffect for Effect {
 
 /// The session as one pass of the machine sees it.
 pub struct Loaded {
+    pub(crate) point: Option<u64>,
     current: Arc<OnceLock<Scan>>,
     reads: std::sync::OnceLock<Mutex<crate::news::Scan>>,
     id: String,
@@ -66,10 +68,28 @@ pub struct Loaded {
 }
 
 impl Loaded {
+    pub(crate) fn projected(&self, redact: &crate::redact::Redactor) -> Option<Self> {
+        Some(Self {
+            point: self.point,
+            current: self.current.clone(),
+            reads: Default::default(),
+            id: self.id.clone(),
+            conversation: crate::compaction::projected(&self.conversation, self.point, redact)?,
+        })
+    }
+
     /// Calls in the same step share their ranges until the response message is assembled.
     pub(crate) fn reads(&self) -> std::sync::MutexGuard<'_, crate::news::Scan> {
         self.reads
-            .get_or_init(|| Mutex::new(self.current.get_or_init(|| crate::news::scan(&self.conversation)).clone()))
+            .get_or_init(|| {
+                Mutex::new(
+                    self.current
+                        .get_or_init(|| {
+                            crate::news::scan_kept(&self.conversation, crate::compaction::recent_tokens(self.point))
+                        })
+                        .clone(),
+                )
+            })
             .lock()
             .unwrap()
     }
@@ -103,6 +123,8 @@ pub struct Store {
     /// Counts the changes to `conversation`.
     version: Arc<std::sync::atomic::AtomicU64>,
     users: Arc<std::sync::atomic::AtomicU64>,
+    /// Resolve once per machine step, before taking any conversation lock.
+    point: Arc<dyn Fn() -> Option<u64> + Send + Sync>,
 }
 
 impl Store {
@@ -111,10 +133,12 @@ impl Store {
         conversation: Conversation,
         observer: Arc<dyn Observer>,
         history: Option<Arc<History>>,
+        point: impl Fn() -> Option<u64> + Send + Sync + 'static,
     ) -> Self {
         Store {
             delivery: Arc::default(),
             id: id.into(),
+            point: Arc::new(point),
             conversation: Arc::new(Mutex::new(conversation)),
             observer,
             users: Arc::new(std::sync::atomic::AtomicU64::new(
@@ -157,10 +181,24 @@ impl Store {
         cache
     }
 
+    pub(crate) fn point(&self) -> Option<u64> {
+        (self.point)()
+    }
+
+    fn current(&self, recent: usize) -> Arc<OnceLock<Scan>> {
+        let mut cache = self.cache();
+        if cache.recent != recent {
+            cache.recent = recent;
+            cache.current = Arc::default();
+        }
+        cache.current.clone()
+    }
+
     pub(crate) fn delivery(&self) -> Arc<OnceLock<Scan>> {
+        let recent = crate::compaction::recent_tokens(self.point());
         let conversation = self.conversation.lock().unwrap();
-        let current = self.cache().current.clone();
-        current.get_or_init(|| crate::news::scan(&conversation));
+        let current = self.current(recent);
+        current.get_or_init(|| crate::news::scan_kept(&conversation, recent));
         current
     }
 
@@ -228,15 +266,13 @@ impl Store {
     }
 
     /// Puts `conversation` in place of the stored one (an undo made final), saved as a change.
-    pub fn replace(&self, conversation: Conversation) -> Result<()> {
+    pub fn cut(&self, before: &str, conversation: Conversation) -> Result<()> {
         let mut unsaved = self.pending.lock().unwrap();
         self.save_results(&mut unsaved)?;
-        let effect = ConversationEffect::ReplaceConversation(conversation);
         if let Some(h) = &self.history {
-            h.change(&effect)?;
+            h.cut(before)?;
         }
-        let mut current = self.conversation.lock().unwrap();
-        apply(&mut current, &effect);
+        *self.conversation.lock().unwrap() = conversation;
         self.changed();
         Ok(())
     }
@@ -327,9 +363,11 @@ impl SessionLoader<Loaded> for Store {
     async fn load(&self, session_id: &str) -> Result<Loaded> {
         anyhow::ensure!(session_id == self.id, "unknown session {session_id}");
         self.flush_results()?;
+        let point = self.point();
         let c = self.conversation.lock().unwrap();
         Ok(Loaded {
-            current: self.cache().current.clone(),
+            point,
+            current: self.current(crate::compaction::recent_tokens(point)),
             reads: Default::default(),
             id: self.id.clone(),
             conversation: c.clone(),

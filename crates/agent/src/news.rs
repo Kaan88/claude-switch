@@ -183,7 +183,7 @@ pub(crate) fn message(ended: &[Arc<Background>], steered: bool, scan: &Scan) -> 
         let summary = summary(b);
         let from = scan.offset(b.id());
         let (output, note, to) = result(b, from);
-        ranges.push(Read { id: b.id().to_owned(), from, to, end: true });
+        ranges.push(Read { request: None, id: b.id().to_owned(), from, to, end: true });
         let status = if matches!(b.ending(), Some(Ending::Exit(0))) { "completed" } else { "failed" };
         text.push_str(&format!(
             "<task-notification>\n<task-id>{}</task-id>\n<status>{status}</status>\n<summary>{summary}</summary>\n",
@@ -243,10 +243,23 @@ pub(crate) fn steered(message: &Message) -> bool {
 /// produces these notes. Output supplied by a command or server cannot set them.
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
 struct Read {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    request: Option<String>,
     id: String,
     from: usize,
     to: usize,
     end: bool,
+}
+
+/// A middle cut has no contiguous stored range: UTF-8 replacement, filtering and
+/// masking can all change the byte count. Leave the page available for another
+/// read. Older notes cannot distinguish parallel results, so replay those too.
+pub(crate) fn shortened(message: &mut Message, clipped: &[String]) {
+    let Some(mut reads) = message.metadata.operation_note(NOTE, "reads").and_then(Value::as_array).cloned() else {
+        return;
+    };
+    reads.retain(|r| r["request"].as_str().is_some_and(|id| !clipped.iter().any(|cut| cut == id)));
+    message.metadata.set_operation_note(NOTE, "reads", Value::Array(reads));
 }
 
 /// Request IDs and even assistant message IDs can repeat after an undo.
@@ -288,7 +301,7 @@ impl Scan {
     }
 
     pub fn read(&mut self, request: &str, id: &str, to: usize, end: bool) {
-        let r = Read { id: id.into(), from: self.offset(id), to, end };
+        let r = Read { request: Some(request.to_owned()), id: id.into(), from: self.offset(id), to, end };
         self.apply(&r);
         self.batch.entry(request.into()).or_default().push(r);
     }
@@ -307,31 +320,52 @@ impl Scan {
     }
 }
 
+#[cfg(test)]
 pub(crate) fn scan(c: &Conversation) -> Scan {
-    delivery(c, true)
+    scan_kept(c, crate::compaction::recent_tokens(None))
+}
+
+/// [`scan`] for a session whose summaries keep the `recent` tokens of messages before them that
+/// the model goes on reading (`compaction::retained`): what it reads there counts as told.
+pub(crate) fn scan_kept(c: &Conversation, recent: usize) -> Scan {
+    delivery(c, true, recent)
 }
 
 /// A different session will not send the visible messages again.
 pub(crate) fn answered(c: &Conversation) -> Scan {
-    delivery(c, false)
+    delivery(c, false, 0)
 }
 
-fn delivery(c: &Conversation, mut visible: bool) -> Scan {
-    let mut scan =
-        Scan { last_notice: c.last().is_some_and(|m| !crate::history::inherited(m) && is_news(m)), ..Scan::default() };
+fn delivery(c: &Conversation, mut visible: bool, recent: usize) -> Scan {
+    let messages = c.messages();
+    let mut scan = Scan {
+        last_notice: messages.last().is_some_and(|m| !crate::history::inherited(m) && is_news(m)),
+        ..Scan::default()
+    };
     let mut answered = false;
     let mut evidence = Vec::new();
-    for m in c.messages().iter().rev().filter(|m| !crate::history::inherited(m)) {
+    // Before the newest summary the model reads what the summary keeps of the messages there
+    // (`compaction::projected`); the rest is hidden until told again.
+    let same_session = visible;
+    let kept = std::cell::OnceCell::<HashMap<usize, Message>>::new();
+    for (i, m) in messages.iter().enumerate().rev().filter(|(_, m)| !crate::history::inherited(m)) {
         for content in &m.content {
             if let MessageContent::ToolRequest(r) = content {
                 scan.calls.insert(r.id.clone());
                 scan.launches.extend(launch(m));
             }
         }
+        // A previous answer saw the original. An unanswered read across a
+        // checkpoint counts only as it appears in the next captured request.
         if answered || (visible && m.is_agent_visible()) {
             evidence.push(m);
+        } else if let Some(projected) = kept.get().and_then(|tail| tail.get(&i)) {
+            evidence.push(projected);
         }
         if m.is_compaction_summary() {
+            if same_session {
+                kept.get_or_init(|| crate::compaction::retained(messages, i, recent).into_iter().collect());
+            }
             visible = false;
             answered = false;
         } else if m.role == Role::Assistant && m.is_user_visible() && m.error_kind().is_none() && !m.content.is_empty()
@@ -376,7 +410,7 @@ pub(crate) fn legacy(c: &mut Conversation, records: &mut Vec<crate::tools::shell
                     let (status, output) = text.split_once('\n').unwrap_or((&text, ""));
                     let from = r.output.len();
                     r.output.push_str(output);
-                    ranges.push(Read { id: id.clone(), from, to: r.output.len(), end: true });
+                    ranges.push(Read { request: None, id: id.clone(), from, to: r.output.len(), end: true });
                     r.end = Some((legacy_end(status), m.created * 1000));
                 }
             }
@@ -573,6 +607,51 @@ mod tests {
 
     fn notice(id: &str) -> Message {
         message(&[Background::test_ended(id, "work", false, Ending::Exit(0))], false, &Scan::default())
+    }
+
+    #[test]
+    fn shortened_unanswered_pages_keep_the_previous_stored_offset_and_parallel_reads() {
+        let mut c = Conversation::empty();
+        let mut reads = Scan::default();
+        c.push(request("first", "BashOutput", json!({"bash_id":"long"})));
+        reads.read("first", "long", 731, false);
+        let mut first = response("first", "masked");
+        reads.annotate(&mut first);
+        c.push(first);
+        let mut calls = request("page", "BashOutput", json!({"bash_id":"long"}));
+        calls.content.extend(request("other", "BashOutput", json!({"bash_id":"short"})).content);
+        c.push(calls);
+        reads.read("page", "long", 28731, true);
+        reads.read("other", "short", 57, true);
+        let mut page = response("page", &"x".repeat(28000));
+        page.content.extend(response("other", "complete").content);
+        reads.annotate(&mut page);
+        c.push(page);
+        assert_eq!(scan(&c).offset("long"), 28731);
+        let config = crate::Config::new(crate::Format::Anthropic, "", Default::default(), "test");
+        c.push(crate::compaction::marker(&c, &"checkpoint".into(), &config));
+        let projected = crate::compaction::projected(&c, None, &Default::default()).unwrap();
+        for delivery in [scan(&c), scan(&projected)] {
+            assert_eq!(delivery.offset("long"), 731);
+            assert!(!delivery.told.contains("long"));
+            assert_eq!(delivery.offset("short"), 57);
+            assert!(delivery.told.contains("short"));
+        }
+        // Undo restores the original receipt, not a modified archive.
+        assert_eq!(scan(&Conversation::new_unvalidated(c.messages()[..4].iter().cloned())).offset("long"), 28731);
+    }
+
+    #[test]
+    fn retained_but_unanswered_news_still_moves_to_a_handover() {
+        let mut c = Conversation::empty();
+        started(&mut c, "a", "x", "bash_1");
+        c.push(request("r", "BashOutput", json!({"bash_id":"bash_1"})));
+        c.push(response("r", "Status: finished, exit code 0\n\nread"));
+        legacy(&mut c, &mut Vec::new());
+        let config = crate::Config::new(crate::Format::Anthropic, "", Default::default(), "test");
+        c.push(crate::compaction::marker(&c, &"checkpoint".into(), &config));
+        assert!(scan(&c).told.contains("bash_1"));
+        assert!(!answered(&c).told.contains("bash_1"));
     }
 
     #[test]

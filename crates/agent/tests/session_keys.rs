@@ -265,3 +265,144 @@ fn a_side_question_a_title_and_a_subagent_carry_the_key_in_use() {
         "the child's file keeps its parent's old key out too"
     );
 }
+
+#[test]
+fn a_mid_turn_summary_uses_the_replacement_and_hides_both_keys() {
+    let dir = Dir::new("summary");
+    let file = dir.0.join("s.jsonl");
+    let (release, gate) = mpsc::channel();
+    let step = fake::anthropic_turn(
+        &[A1],
+        &[Call("read", "Read", json!({"file_path":"missing.txt"}))],
+        Tokens { input: 17_000, ..Default::default() },
+    );
+    let model = FakeModel::start(vec![
+        fake::Reply::Gate(gate, Box::new(step)),
+        said(&json!({"findings":format!("result {A1} {B1}")}).to_string()),
+        said("Done."),
+    ]);
+    let mut c = config(&model.url, &dir.0);
+    c.context_window = Some(32_000);
+    c.compaction = Some(claude_switch_agent::compaction::Policy::local(Default::default()));
+    let current = Arc::new(Mutex::new(A1));
+    let (load, _) = loader(current.clone());
+    let (wake, told) = woke();
+    let s = Session::open_tab("s".into(), c, Some(&file), wake, Some(load)).unwrap();
+    s.send("Read the file");
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while model.model_requests().is_empty() {
+        assert!(Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    replace(&s, &current, B1);
+    release.send(()).unwrap();
+    assert!(matches!(until_idle(&s, &told).last(), Some(Event::Idle(End::Done))));
+    assert!(keys_sent(&model) == [Some(A1.into()), Some(B1.into()), Some(B1.into())]);
+    for r in &model.model_requests()[1..] {
+        let body = r.json().to_string();
+        assert!(!body.contains(A1) && !body.contains(B1));
+    }
+    assert!(texts(&dir.0).iter().all(|t| !t.contains(A1) && !t.contains(B1)));
+}
+
+#[test]
+fn multipart_summary_restarts_before_sending_more_evidence_after_key_replacement() {
+    let dir = Dir::new("multipart");
+    std::fs::create_dir_all(&dir.0).unwrap();
+    let file = dir.0.join("s.jsonl");
+    let (release, gate) = mpsc::channel();
+    // About 21 KB including Read's line numbers, enough for exactly two excerpts.
+    let contents = format!("begin-marker\n{}end-marker\n", "ordinary text\n".repeat(1000));
+    std::fs::write(dir.0.join("file.txt"), contents).unwrap();
+    let step = fake::anthropic_turn(
+        &[A1],
+        &[Call("read", "Read", json!({"file_path":"file.txt"}))],
+        Tokens { input: 17_000, ..Default::default() },
+    );
+    let model = FakeModel::start(vec![
+        step,
+        fake::error(
+            true,
+            400,
+            "invalid_request_error",
+            "prompt is too long: the conversation is longer than the model's context window",
+        ),
+        fake::Reply::Gate(gate, Box::new(said(r#"{"goal":"discarded part"}"#))),
+        said(r#"{"goal":"new first part"}"#),
+        said(&json!({"findings":format!("result {A1} {B1}")}).to_string()),
+        said("Done."),
+    ]);
+    let mut c = config(&model.url, &dir.0);
+    c.context_window = Some(32_000);
+    c.compaction = Some(claude_switch_agent::compaction::Policy::local(Default::default()));
+    let current = Arc::new(Mutex::new(A1));
+    let (load, _) = loader(current.clone());
+    let (wake, told) = woke();
+    let s = Session::open_tab("s".into(), c, Some(&file), wake, Some(load)).unwrap();
+    s.send("Read the file");
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while model.model_requests().len() < 3 {
+        assert!(Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    replace(&s, &current, B1);
+    release.send(()).unwrap();
+    let events = until_idle(&s, &told);
+    assert_eq!(model.model_requests().len(), 6);
+    assert!(matches!(events.last(), Some(Event::Idle(End::Done))));
+    assert!(
+        keys_sent(&model)
+            == [Some(A1.into()), Some(A1.into()), Some(A1.into()), Some(B1.into()), Some(B1.into()), Some(B1.into())]
+    );
+    for i in [2, 3] {
+        assert!(model.model_requests()[i].json()["messages"].to_string().contains("begin-marker"));
+    }
+    assert!(model.model_requests()[4].json()["messages"].to_string().contains("end-marker"));
+    assert!(!model.model_requests()[5].json().to_string().contains("discarded part"));
+    for r in &model.model_requests()[1..] {
+        let body = r.json().to_string();
+        assert!(!body.contains(A1) && !body.contains(B1));
+    }
+    assert!(texts(&dir.0).iter().all(|t| !t.contains(A1) && !t.contains(B1)));
+}
+
+#[test]
+fn a_key_replaced_at_taken_applies_only_to_the_next_turn() {
+    let dir = Dir::new("taken");
+    let model = FakeModel::start(vec![said("Continued."), said("Next.")]);
+    let current = Arc::new(Mutex::new(A1));
+    let (load, reads) = loader(current.clone());
+    let (wake, told) = woke();
+    let verified = Arc::new(AtomicBool::new(false));
+    let changed = Arc::new(AtomicBool::new(false));
+    // The first wake after the destination check publishes Taken, synchronously
+    // on the submission worker, before the machine starts preparing its request.
+    let on_taken = {
+        let verified = verified.clone();
+        let changed = changed.clone();
+        Arc::new(move || {
+            if verified.swap(false, Ordering::AcqRel) {
+                *current.lock().unwrap() = B1;
+                changed.store(true, Ordering::Release);
+            }
+            wake();
+        })
+    };
+    let mut c = config(&model.url, &dir.0);
+    c.compaction = Some(claude_switch_agent::compaction::Policy::local(Default::default()));
+    let s = Session::open_tab("s".into(), c, Some(&dir.0.join("s.jsonl")), on_taken, Some(load)).unwrap();
+    s.share_key_change_flag(changed);
+    s.bind_handover("handover".into(), &"checkpoint".into(), move |config| {
+        assert!(config.api_key.expose() == A1);
+        verified.store(true, Ordering::Release);
+        true
+    });
+    assert!(s.send_handover_with_id("handover".into(), "checkpoint"));
+    assert!(matches!(until_idle(&s, &told).last(), Some(Event::Idle(End::Done))));
+    assert_eq!(reads.load(Ordering::SeqCst), 1);
+    assert!(keys_sent(&model) == [Some(A1.into())]);
+    s.send("Next turn");
+    assert!(matches!(until_idle(&s, &told).last(), Some(Event::Idle(End::Done))));
+    assert_eq!(reads.load(Ordering::SeqCst), 2);
+    assert!(keys_sent(&model) == [Some(A1.into()), Some(B1.into())]);
+}

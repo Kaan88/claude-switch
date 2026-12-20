@@ -848,6 +848,19 @@ pub(crate) fn restore_native_rows(st: &mut AppState, text: &str) {
 }
 
 #[cfg(test)]
+pub(crate) fn native_resume_snapshot(tabs: &Tabs) -> impl FnOnce(&mut AppState) + use<> {
+    let mut files = pictures::Files::new();
+    let text = encode_with(rows(tabs, false), &mut files);
+    move |st| {
+        for entry in decode_with(&text, &files) {
+            if let Some(native) = entry.native.clone() {
+                st.restore_native(entry, native);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
 fn decode(text: &str) -> VecDeque<Entry> {
     decode_with(text, &pictures::Files::new())
 }

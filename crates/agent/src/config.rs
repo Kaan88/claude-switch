@@ -99,9 +99,14 @@ impl fmt::Debug for RequestGuard {
 /// characters a token (docs/NATIVE-AGENT-PLAN.md, "The owner's gateway").
 pub const MIN_MAX_TOKENS: i32 = 32_000;
 
-/// The default number of model answers since the user's last message before a turn stops and asks.
-pub const DEFAULT_MAX_TURNS: u32 = 200;
-/// The default number of model answers a turn that background work started may make on its own.
+pub(crate) fn effective_window(window: Option<u64>) -> u64 {
+    window.unwrap_or(64_000)
+}
+
+/// The default number of model calls a turn may make before it stops and asks, a rejected request
+/// and a summary counted.
+pub const DEFAULT_MAX_TURNS: u32 = 1_000;
+/// The default number of model calls a turn that only background work started may make on its own.
 pub const DEFAULT_WAKE_TURNS: u32 = 40;
 
 #[derive(Debug, Clone)]
@@ -121,6 +126,10 @@ pub struct Config {
     pub model: String,
     /// The model's context window in tokens, from the catalogue or Settings (D8).
     pub context_window: Option<u64>,
+    /// In-session summaries between model calls, for file-backed sessions.
+    pub compaction: Option<crate::compaction::Policy>,
+    /// Set only on the private copy used by a running summary.
+    pub(crate) summary: Option<(std::sync::Arc<crate::session::Budget>, tokio_util::sync::CancellationToken)>,
     pub effort: Effort,
     /// Model answers since the last message the user wrote before a turn stops and asks
     /// (`budget`); a notice of background work does not start the count over. `0`: no limit.
@@ -205,6 +214,8 @@ impl Config {
             api_key,
             model: model.into(),
             context_window: None,
+            compaction: None,
+            summary: None,
             endpoint_name: None,
             effort: Effort::High,
             max_turns: DEFAULT_MAX_TURNS,

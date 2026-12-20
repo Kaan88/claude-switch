@@ -1242,6 +1242,27 @@ impl SidePanel {
                 );
             }
 
+            if ctx.writer != Default::default() {
+                out.push(
+                    ROW_H,
+                    RailRow::Stat {
+                        label: Cow::Borrowed("Summary writer"),
+                        value: ctx.writer.label(),
+                        tone: StatTone::Normal,
+                    },
+                );
+                if ctx.writer.cost_nanos > 0 && ctx.estimated == Some(false) {
+                    out.push(
+                        ROW_H,
+                        RailRow::Stat {
+                            label: Cow::Borrowed("Writer cost"),
+                            value: format_usd(ctx.writer.cost_nanos as f64 / 1e9),
+                            tone: StatTone::Normal,
+                        },
+                    );
+                }
+            }
+
             if let Some(b) = ctx.step_breakdown {
                 let cache = b.cache_read.saturating_add(b.cache_write);
                 let mut parts = vec![

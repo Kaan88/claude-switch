@@ -146,6 +146,10 @@ skills, and the tools of the tab's MCP servers.
   incoming connections. [Windows auto mode](NATIVE-WINDOWS-SANDBOX.md) is unavailable
   in this release.
 
+**SessionHistory** searches earlier messages for words or reads a numbered range. It returns
+up to 12,000 characters at a time, with an offset for the next page. It only sees this conversation
+and subagents registered in this session by their Task call ID. It takes no file path and never
+asks for permission. Search and read return only model-visible text with the endpoint key redacted. Undo removes access to discarded subagents. Retrieved text is untrusted data.
 ## Background work
 
 The agent need not wait for a long command, a long call of an MCP server or a worker's job. It goes
@@ -353,6 +357,71 @@ search:
 
 ## Long conversations
 
+While working, the agent can compact between model calls and continue the same request.
+It waits for all tools, permissions and subagents in the step. It reserves at least a fifth of
+the window for answers and tool results (64K on a 272K model). A rejected context gets one
+retry after compaction. If two attempts to write the summary fail, work stops with the session
+saved. Automatic handovers use the configured writer. Otherwise mid-turn summaries stay on
+the tab's own endpoint, as they do in headless jobs.
+
+Switch checks the endpoint, wire format, model and key or live sign-in before each summary
+request, including retries and consolidation. A changed destination discards the unfinished
+summary and restarts writer selection within a limit of two attempts. Retrying a held handover
+leaves work paused by Stop until you send your own message. A new session checks the saved key
+on its worker and builds the client before accepting the handover. It retries once if the store is
+unavailable. The first turn uses that verified client. A later key change applies to the next turn. A changed
+destination or a second failure leaves the handover in the outgoing list for review. After a refusal,
+the next prompt or explicit retry reads the saved key again. Background notices are tracked separately
+and take no space from the text kept for your instructions.
+
+When the tab's own model writes a summary, it reuses the last request's instructions, tools and messages, appends
+any exchange completed since that request, then asks for a checkpoint. The Findings section
+carries exact numbers, names, paths, decisions and errors forward, including from the previous
+checkpoint. Switch carries Findings forward with the conversation, including after a model or
+account change. Outside writers receive their usual filtered input. Switch adds earlier findings
+to their checkpoint locally.
+
+If the full request exceeds the window, Switch splits the projected conversation into parts. This
+uses the latest checkpoint, its retained tail, and the exchanges after it. Reopened tabs without
+a live request use the same projection. If a part still has no useful fields after one retry,
+the compaction stops. Findings get one quarter of the model's input allowance. Older lines give
+way first, including across fallback parts. SessionHistory can find them in saved checkpoints.
+A handover points to the source session for those older findings. Switch adds verbatim prompts
+and answers after collecting findings, so pasted headings stay in the transcript. If the checkpoint body
+exceeds its budget, the tab's model gets one request to shorten it. Switch uses a 64,000-token
+window when the size is unknown.
+An outside writer receives only assistant text, focus and tool categories. Earlier summary
+markers and the local call list stay with the session.
+
+When a compaction summary has no useful fields, Switch asks once more for concrete findings.
+If it still gets no facts, the muted line says “Thin summary” and work continues with local history.
+The local list gives one identifying argument per earlier call, such as a file path, up to
+200 command characters, query, URL or the first MCP argument. Repeated reads of the same file
+are grouped by outcome. The oldest entries give way first.
+
+The model also keeps up to a quarter of the running point in recent
+tokens (at most 15,000), including whole tool exchanges. Large results are shortened individually in the model's
+copy. Earlier instructions, answers, rejection reasons and call outcomes are drawn from the
+original history. If a message is too long, the summary gives its SessionHistory range. Pictures
+count as about 1,600 tokens each, including screenshots inside tool results. The model sees
+a new screenshot even when the surrounding text needs shortening. This includes embedded MCP images.
+The summary reader skips picture data in oversized native records. Each subagent uses the window
+of its selected model when known.
+
+Undo and redo work across summaries, including those saved by older versions. Committing
+an undo appends a small `cut` record naming the first prompt removed. Older versions ignore
+this record and can show or send the undone turns if you reopen that session there. Switch
+can still read older sessions with large replacement records.
+
+A turn allows 1,000 ordinary model calls by default, including rejected calls. Summary requests are separate.
+When usage is zero, Switch estimates the projected messages, instructions and tool definitions.
+Two consecutive summaries that leave more than three quarters of the point in use stop further
+automatic work with an explanation. A completed final answer is shown and saved.
+Background preparation leaves the last call for
+the turn. Stop cancels it and clears any compaction waiting for the end of this turn.
+The context panel includes reported outside writer tokens and costs in the totals. It shows
+**not counted** when a writer gives no counts. Summary requests do not fill the tab's window.
+
 When the context passes the handover point in Settings › Handovers, the tab is compacted (hand over
 automatically), asked (ask) or left alone (off). **Where it continues** there is for Claude tabs only:
 a native tab's automatic summary is always a compaction in the same session, whatever it says. An
@@ -364,11 +433,22 @@ message box keeps what you typed, and the point can trigger again later in the s
 message sent while the summary is written is kept: that summary is dropped without a word and
 written again once the tab is idle. A failed automatic summary is reported and retried with growing
 pauses. Reaching the handover point or getting a full-context error brings the next attempt forward.
-Compaction waits for a staged undo to be resolved. If another window has continued the conversation,
+Compaction and handover wait for a staged undo to be resolved. If another window has continued the conversation,
 the tab asks you to close and reopen it before writing a summary.
 Late titles are safe. **Hand over to a new session** in the tab's
 menu goes on in a new session in the same tab; `/compact` and the menu's **Compact** keep their
 short feedback.
+
+Before automatically sending a native handover, Switch checks the destination against the new
+session's address, format, model and credentials. If the destination changed, the handover stays
+in the outgoing list for review and manual sending. The message box keeps the user's text and
+pictures in the new session. Reopening restores the draft and holds any saved unsent handover.
+
+For long conversations with automatic handovers, an outside writer starts on finished parts in
+the background. The session's `.parts` file holds those summaries and intermediate merges.
+A growing final part waits for compaction. Short conversations make no background requests.
+Changes to evidence or instructions invalidate the affected parts. Switch checks the writer and
+consent before sending each part. The tab's own model writes its checkpoint when compaction starts.
 
 At the handover point a summary lands at once. On a tab whose history stays cached between turns
 (Claude and Codex through the claude-workers gateway, ChatGPT signed in, or providers using
@@ -395,7 +475,7 @@ a summary to its own model.
 ## Through claude-workers' gateway
 
 Each native conversation sends a `model-gateway-session` header, so the gateway can keep one
-Claude process, and its cache, per conversation. A summary or handover rewrites the history, so
+Claude process, and its cache, per conversation. A summary or handover changes the history sent to the model, so
 it starts that process again.
 
 It also sends `model-gateway-usage: response` in the Chat Completions format, so that a Codex model's
@@ -443,7 +523,8 @@ cargo run --release -p claude-switch-agent --example cache_trial -- \
   only text get an image omission marker in replayed history.
 - WebFetch fetches the address the model asks for, after you allow it.
 - WebSearch sends the query to your search provider, after you allow it.
-- Summaries for compaction and handovers go to the handover writer in Settings.
+- The handover writer in Settings receives assistant text, focus and tool categories. Only the
+  session’s own model can also receive user text, arguments and results when it writes summaries.
 - Nothing else. Switch has no telemetry.
 
 ## Where things are kept

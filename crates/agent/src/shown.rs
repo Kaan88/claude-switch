@@ -86,7 +86,8 @@ pub fn shown(conversation: &Conversation) -> Vec<Shown> {
         if !message.is_user_visible() {
             continue;
         }
-        if let Some(endings) = crate::news::shown(message) {
+        if crate::news::is_news(message) {
+            let endings = crate::news::shown(message).unwrap_or_default();
             out.extend(endings.into_iter().enumerate().map(|(block, text)| Shown {
                 message: i,
                 block,

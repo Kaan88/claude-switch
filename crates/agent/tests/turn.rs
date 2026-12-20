@@ -79,7 +79,7 @@ fn an_anthropic_turn_streams_text_and_reports_cache_use() {
     assert_eq!(body["model"], "sonnet[1m]");
     assert_eq!(body["stream"], true);
     assert_eq!(body["output_config"]["effort"], "high", "{body}");
-    assert!(body["max_tokens"].as_i64().unwrap() >= 32000, "{body}");
+    assert_eq!(body["max_tokens"], 64_000 / 3);
     let system = body["system"].to_string();
     assert!(system.contains("You are a test."), "{system}");
 

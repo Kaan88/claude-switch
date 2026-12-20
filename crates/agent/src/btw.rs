@@ -175,7 +175,10 @@ fn fit_context(messages: &mut Vec<Message>, budget: usize) -> Result<Option<&'st
 /// A message of the user's that starts a turn. The app's note of the date and the branch follows
 /// a message and belongs to its turn, as a tool result does.
 fn turn_start(message: &Message) -> bool {
-    message.role == Role::User && message.get_tool_response_ids().is_empty() && !crate::prompt::is_note(message)
+    message.role == Role::User
+        && !crate::news::is_news(message)
+        && message.get_tool_response_ids().is_empty()
+        && !crate::prompt::is_note(message)
 }
 
 fn shorten_tool_results(message: &mut Message, cap: usize) -> bool {
@@ -270,13 +273,19 @@ mod tests {
     fn side_question_reads_the_conversation_on_its_worker() {
         let model = FakeModel::start(vec![anthropic_turn(&["OK"], &[], Tokens::default())]);
         let config = Config::new(Format::Anthropic, &model.url, Secret::new(""), "sonnet");
-        let history = Conversation::new_unvalidated([Message::user().with_text("before-compaction")]);
+        // An early answer far beyond the recent messages a summary keeps, and the prompt before it.
+        let history = Conversation::new_unvalidated([
+            Message::assistant().with_text("early-answer ".repeat(8000)),
+            Message::user().with_text("before-compaction"),
+        ]);
         let session = Session::open("side-worker", config, history, Arc::new(|| {})).unwrap();
         let work = session.side_question("Question".into());
         session.compact("worker-snapshot", session.version()).unwrap();
         std::thread::spawn(move || work.run()).join().unwrap().unwrap();
         let wire = model.model_requests()[0].json()["messages"].to_string();
-        assert!(wire.contains("worker-snapshot") && !wire.contains("before-compaction"));
+        // What the model reads after the summary: the summary and the recent messages it keeps.
+        assert!(wire.contains("worker-snapshot") && wire.contains("before-compaction"), "{wire}");
+        assert!(!wire.contains("early-answer"), "{wire}");
     }
 
     #[test]

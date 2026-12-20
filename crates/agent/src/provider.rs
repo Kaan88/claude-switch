@@ -279,7 +279,7 @@ fn build_with(config: &Config, session: Option<&str>) -> anyhow::Result<Client> 
             let mut info = ModelInfo::new(&config.model);
             info.context_limit = config.context_window.map(|w| w as usize);
             info.request_params = Some(HashMap::from([("output_config".to_string(), json!({ "effort": effort }))]));
-            model = model.with_max_tokens(Some(MIN_MAX_TOKENS));
+            model = model.with_max_tokens(Some(if session.is_some() { answer_limit(config) } else { MIN_MAX_TOKENS }));
             Arc::new(Identified::new(
                 Arc::new(
                     AnthropicProviderBuilder::new(guarded(config, client)?)
@@ -363,6 +363,15 @@ pub(crate) fn asking(
 
 fn guarded(config: &Config, client: ApiClient) -> anyhow::Result<ApiClient> {
     asking(config, client, None)
+}
+
+/// Leave at least another sixth of a small window for tool output
+/// when the mid-turn point is at half the window. The window is the one
+/// Settings gives the model, else oi-kit's catalogue's, else the 64,000
+/// of a window not known.
+pub(crate) fn answer_limit(config: &Config) -> i32 {
+    let window = config.context_window.or_else(|| crate::probe::catalogue_window(config));
+    (crate::config::effective_window(window) / 3).clamp(1, MIN_MAX_TOKENS as u64) as i32
 }
 
 struct OpenAiStream {

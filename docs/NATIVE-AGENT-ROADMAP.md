@@ -96,7 +96,7 @@ Nothing is released or tagged; that is the owner's call after the Fable review.
 | | Native submission recovery with one ID from checkpoint to history | built, with queued prompts recovered for review and recorded prompts skipped |
 | | Global instructions and skills of Switch's own, with notices about long files (E13) | built, in review; automatic loads share the session's checks, startup has a bounded global read, model picks wait through startup, retry and restored approvals, and rebuilds preserve the prompt |
 | | Removing the OpenCode chat backend | owner's word (E7) |
-| | Summarising in the background | parked |
+| | Summarising in the background | built for native tabs and headless jobs |
 
 **The freeze is lifted for native tabs** (owner, 2026-12-20, night): "do all items related to native tabs now", and "if
 native tabs finish before 9 am, make a release and start on other items". There is no separate test build. The release
@@ -107,7 +107,7 @@ only if every protection test passes in the VM and the outside review is clean, 
 |---|---|
 | `native/headless-binary` (#165), `native/cold-wait-per-endpoint` (#166), `native/wake-on-finish` (#168), `native/all-providers`, `native/global-instructions`, `native/prompt-cache`, `fix/transcript-record-types`, `native/windows-sandbox-mxc` (#167) | under way before the night. The prompt cache's trial (`cache_trial`) is bounded after its review: at most nine requests including retries, with a 600,000 input-token budget based on reported usage and estimates. It stops when input usage is missing and runs no tool. Headless resumes distinguish saved endpoint names. Forks track their own job receipts. Commands mask keys before buffering and paging and check each requested range against current keys before delivery |
 | `native/chatgpt-signin-check` | The owner measured 99.9% cache reads at 14,000 tokens with the Codex-style request additions. The native Session check is ready for the next live run |
-| `native/long-turns` | **Compaction in the middle of a long turn, which then goes on by itself** (today only between turns: a turn that fills the model's window fails and waits for the user; GPT-6.3 Astra has 272K); about 15,000 recent tokens kept word for word; a read-only tool to search and reread the session's own earlier history; summaries of finished parts written in the background |
+| `native/long-turns` | Mid-turn compaction and a single retry on context overflow built for native tabs and headless jobs. The model keeps up to a quarter of the point (15,000 recent tokens at most) in whole exchanges. The verified session model summarizes in one request with the existing prompt prefix and carries exact findings forward. Overflow splits long evidence without cutting the middle and drops the oldest findings first. Each summary request rechecks the destination. Worker notices stay out of prompt recall. Retried handovers respect Stop. Automatic delivery keeps the verified client for the handover turn and drops it on refusal. A successful key write invalidates the affected tabs. Handovers keep pasted headings separate and identify the source archive. Empty summaries get one clearer request and a local fallback. SessionHistory searches and rereads this session. Outside writers cache finished parts and their merges in the background. Undo crosses old and new summaries, tool screenshots and older rejection reasons survive, outside writers report usage and each subagent uses its own known window. The turn stops after two ineffective summaries or 1,000 ordinary model calls by default |
 | `native/pane-tools` | `@` file picker, `/btw`, comments on diff lines, fork from an earlier prompt, a tab in a new worktree, running entries at the top of the side panel |
 | `native/tool-upgrades` | Full text of cut command output in a file, no pagers, editors or password prompts, Read for pictures and PDFs, MCP reconnect, "once, this session, always" after an auto mode block, what the Fable review left |
 | `native/goals` | Goals with a separate reviewer, continuing a subagent (also in the background; blocking stays the default), going on after a usage limit |
@@ -482,8 +482,7 @@ can use. Items inside a milestone are in order.
   allowed. A per-tab **auto mode** on top runs commands without asking, but only inside the
   sandbox, as other harnesses do. Outside auto mode, asking and the saved rules work as now, and
   E3's "no allow-all for commands" still holds there.
-- Parked, not estimated into M6: **summarising in the background** (the Magic Context research's
-  suggestion 1; about 5 days, and it serves Claude tabs too).
+- Native agents reuse finished handover parts. Claude tabs still write their handovers on demand.
 
 ## 5. The retirement point
 

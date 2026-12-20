@@ -14,7 +14,13 @@ use claude_switch_core::config::Endpoint;
 /// address.
 pub(crate) fn loader(roots: &Roots, endpoint: &Endpoint) -> KeyLoader {
     let (roots, saved_for) = (roots.clone(), endpoint.clone());
+    #[cfg(test)]
+    let probe = NEXT_LOADER.take();
     Arc::new(move || {
+        #[cfg(test)]
+        if let Some(check) = &probe {
+            check()?;
+        }
         claude_switch_agent::keys::for_endpoint(&roots, &saved_for).map_err(|why| {
             // Settings is read only when the key did not fit: whether the endpoint is still there
             // as this tab opened it.
@@ -23,6 +29,14 @@ pub(crate) fn loader(roots: &Roots, endpoint: &Endpoint) -> KeyLoader {
             if still_there { why } else { crate::native_chat::ENDPOINT_CHANGED.to_owned() }
         })
     })
+}
+
+#[cfg(test)]
+type ReadProbe = Box<dyn Fn() -> Result<(), String> + Send + Sync>;
+
+#[cfg(test)]
+thread_local! {
+    static NEXT_LOADER: std::cell::Cell<Option<ReadProbe>> = const { std::cell::Cell::new(None) };
 }
 
 #[cfg(test)]

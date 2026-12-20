@@ -2820,6 +2820,7 @@ fn side_panel_toggles_opens_diff_and_magic_popup_and_respects_lost_press() {
         viewing: None,
         child_error: false,
         context: ContextUsage {
+            writer: Default::default(),
             tokens: Some(48_000),
             limit: Some(200_000),
             percent: Some(24),

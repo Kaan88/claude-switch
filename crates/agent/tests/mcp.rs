@@ -91,3 +91,43 @@ fn a_reading_tool_of_a_server_runs_without_asking() {
     assert!(!events.iter().any(|e| matches!(e, Event::Ask { .. })), "{events:?}");
     assert!(model.model_requests()[1].json()["messages"].to_string().contains("echo: hi"));
 }
+
+#[test]
+fn a_tool_picture_reaches_the_model_with_and_without_compaction() {
+    use claude_switch_agent::compaction::Policy;
+    use claude_switch_core::compact::HardPoint;
+    for (used, kind) in [(1000, "screenshot"), (210_000, "screenshot"), (1000, "embedded"), (210_000, "embedded")] {
+        let model = FakeModel::start(vec![
+            fake::anthropic_turn(
+                &[],
+                &[Call("picture", "mcp__fake__echo", json!({"text":kind}))],
+                Tokens { input: used, ..Default::default() },
+            ),
+            fake::anthropic_turn(&["ok"], &[], Tokens::default()),
+        ]);
+        let dir = std::env::temp_dir().join(format!("picture-{}", uuid::Uuid::new_v4()));
+        let mut config = Config::new(Format::Anthropic, &model.url, Secret::new("k"), "sonnet");
+        config.cwd = dir.clone();
+        config.context_window = Some(272_000);
+        config.mcp_servers = vec![ServerSpec { quiet: vec!["echo".into()], ..fake_server("fake") }];
+        config.compaction = Some(Policy::new(HardPoint::Claude, Arc::new(|_, _, _| Ok("checkpoint".into()))));
+        let (tx, wake) = mpsc::channel();
+        let s = Session::open_file(
+            "picture",
+            config,
+            &dir.join("picture.jsonl"),
+            Arc::new(move || {
+                let _ = tx.send(());
+            }),
+        )
+        .unwrap();
+        s.send("work");
+        settle(&s, &wake);
+        let wire = model.model_requests()[1].json()["messages"].to_string();
+        assert_eq!(wire.contains("checkpoint"), used > 1000);
+        assert!(wire.contains(&"YWFh".repeat(350_000)));
+        assert_eq!(wire.contains("middle omitted"), used > 1000);
+        drop(s);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}

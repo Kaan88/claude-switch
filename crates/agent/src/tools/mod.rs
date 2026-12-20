@@ -25,6 +25,7 @@ mod grep;
 mod loads;
 pub mod question;
 mod read;
+pub(crate) mod recall;
 pub mod search;
 pub mod shells;
 mod todo;
@@ -265,6 +266,8 @@ pub struct Tools {
     /// The skills the Skill tool loads; none: no Skill tool.
     skills: Vec<crate::skills::SkillFile>,
     subagents: Option<Arc<crate::subagents::Subagents>>,
+    /// Every key the session used, shared with it: what SessionHistory returns hides them.
+    history_redactor: Arc<Mutex<crate::redact::Redactor>>,
     handlers: Vec<Arc<dyn Handler>>,
     /// Whether Bash is offered, and the variables its commands run without.
     shell: Option<Vec<String>>,
@@ -294,6 +297,7 @@ impl Tools {
             shell,
             definitions,
             subagents: None,
+            history_redactor: Default::default(),
             mcp: None,
             only: None,
             without: Vec::new(),
@@ -325,6 +329,13 @@ impl Tools {
             ],
             Some(env_remove),
         )
+    }
+
+    pub(crate) fn with_history(mut self, used: Arc<Mutex<crate::redact::Redactor>>) -> Self {
+        self.history_redactor = used;
+        let Value::Object(schema) = recall::schema() else { unreachable!() };
+        self.definitions.push(Tool::new(recall::NAME, recall::DESCRIPTION, Arc::new(schema)));
+        self
     }
 
     /// Keeps only the tools named in `names` (an agent file's list).
@@ -427,6 +438,21 @@ impl ToolProvider<Loaded> for Tools {
         call: CallToolRequestParams,
         _emit: &Emitter,
     ) -> std::result::Result<CallToolResult, ErrorData> {
+        if call.name == recall::NAME && self.definitions.iter().any(|t| t.name == recall::NAME) {
+            use oi_kit_agent::machine::MachineSession as _;
+            let input = call.arguments.unwrap_or_default();
+            let child = input.get("task").and_then(Value::as_str).and_then(|id| self.subagents.as_ref()?.history(id));
+            let source = if input.contains_key("task") { child.as_ref() } else { session.conversation() };
+            return Ok(
+                match source
+                    .ok_or_else(|| "No such Task in this session.".to_owned())
+                    .and_then(|c| recall::read(c, &input, &self.history_redactor.lock().unwrap()))
+                {
+                    Ok(text) => CallToolResult::success(vec![ContentBlock::text(text)]),
+                    Err(text) => CallToolResult::error(vec![ContentBlock::text(text)]),
+                },
+            );
+        }
         if call.name == bash::NAME
             && let Some(env_remove) = &self.shell
         {

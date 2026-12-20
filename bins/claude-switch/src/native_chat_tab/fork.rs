@@ -35,7 +35,16 @@ impl AppState {
             else {
                 return;
             };
-            match self.native_pane_with_session(&folder, &native, Some(draft), Vec::new(), false, None, Some(session)) {
+            match self.native_pane_with_session(
+                &folder,
+                &native,
+                Some(draft),
+                Vec::new(),
+                false,
+                None,
+                None,
+                Some(session),
+            ) {
                 Ok((mut pane, live)) => {
                     pane.draft_notice(NOTICE);
                     let id = self.show_native_tab(folder, pane, native);

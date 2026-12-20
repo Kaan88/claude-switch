@@ -73,26 +73,6 @@ fn spells(job: &str, label: Option<&str>) -> bool {
     cut.trim_end_matches('-') == spelt
 }
 
-/// Valid job ids written anywhere in `text`, each once, at most `max`.
-fn bare_jobs(text: &str, max: usize) -> Vec<String> {
-    let mut found: Vec<String> = Vec::new();
-    for (at, _) in text.match_indices("job_") {
-        if text[..at].chars().next_back().is_some_and(|c| c.is_ascii_alphanumeric() || c == '_') {
-            continue;
-        }
-        let rest = &text[at..];
-        let end = rest.find(|c: char| !(c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_' || c == '-'));
-        let id = rest[..end.unwrap_or(rest.len())].trim_end_matches('-');
-        if bridge::job_id(&format!("{id}.json")).is_some() && !found.iter().any(|j| j == id) {
-            found.push(id.to_owned());
-            if found.len() == max {
-                break;
-            }
-        }
-    }
-    found
-}
-
 /// The jobs a script's own `result` calls waited on (`job`, or `jobs`).
 fn waited_jobs(tool: &ToolPart) -> Vec<String> {
     let mut found: Vec<String> = Vec::new();
@@ -156,7 +136,7 @@ pub(crate) fn from_tool(tool: &ToolPart) -> Vec<WorkerRun> {
         // never more than it made run calls.
         let mut ids = waited_jobs(tool);
         if ids.is_empty() {
-            ids = bare_jobs(&tool.output, calls.len());
+            ids = bridge::bare_jobs(&tool.output, calls.len());
         }
         found.extend(ids.into_iter().take(calls.len()).map(|id| (id, None, None)));
     }

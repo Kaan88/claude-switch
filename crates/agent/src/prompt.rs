@@ -123,10 +123,13 @@ pub(crate) fn is_note(message: &Message) -> bool {
 /// same. Read from the conversation itself, so it holds after reopening, undo and compaction.
 pub(crate) fn fresh_note(conversation: &Conversation, folder: &Path) -> Option<Message> {
     let now = note(folder);
+    // A note before the newest summary is not read after it (`compaction::projected` keeps the
+    // recent messages the user sees), so there it is told again.
     let told = conversation
         .messages()
         .iter()
         .rev()
+        .take_while(|m| !m.is_compaction_summary())
         .filter(|m| m.is_agent_visible() && !m.is_user_visible())
         .map(|m| m.as_concat_text())
         .find(|t| t.starts_with(NOTE));
