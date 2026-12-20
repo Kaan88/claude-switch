@@ -112,6 +112,8 @@ pub struct Config {
     pub provider: Option<crate::providers::Choice>,
     /// The gateway's address, with or without `/v1` (both are accepted).
     pub base_url: String,
+    /// Local endpoint label, used only as part of the opaque reasoning identity.
+    pub endpoint_name: Option<String>,
     pub api_key: Secret,
     /// The model id as the gateway lists it (`sonnet[1m]`, `gpt-6.2-sol`, ...).
     pub model: String,
@@ -130,6 +132,8 @@ pub struct Config {
     /// Folders Read, Grep and Glob never read, and auto mode asks before a command names: Switch's
     /// settings folder, which holds the keys on Linux.
     pub private_folders: Vec<PathBuf>,
+    /// An exact allowlist for Read in a fixture session. None uses the normal file rules.
+    pub read_files: Option<Vec<PathBuf>>,
     /// What runs without asking; the window adds to them while the session runs.
     pub rules: crate::rules::SharedRules,
     /// Other models of the same endpoint the Task tool may run a subagent on (E10).
@@ -160,6 +164,10 @@ pub struct Config {
     /// A ChatGPT sign-in: requests carry its access token, refreshed as needed, in place of
     /// `api_key` (roadmap M4 A9).
     pub signed: Option<std::sync::Arc<crate::chatgpt::Signed>>,
+    /// In-memory Responses routing for the open turn, created by Session.
+    pub(crate) chatgpt_turn: Option<std::sync::Arc<crate::provider::TurnRouting>>,
+    /// Responses endpoints that rejected replayed reasoning in this open session.
+    pub(crate) refused_reasoning: Option<std::sync::Arc<crate::provider::RefusedReasoning>>,
     /// The search provider WebSearch uses; none: no WebSearch (M5 L9).
     pub search: Option<crate::tools::SearchProvider>,
     /// Tests: a provider's requests go to this address instead of its own.
@@ -176,12 +184,14 @@ impl Config {
             api_key,
             model: model.into(),
             context_window: None,
+            endpoint_name: None,
             effort: Effort::High,
             max_turns: DEFAULT_MAX_TURNS,
             cwd: std::env::current_dir().unwrap_or_default(),
             system_prompt: String::new(),
             shell_env_remove: Vec::new(),
             private_folders: Vec::new(),
+            read_files: None,
             rules: crate::rules::Rules::default().shared(),
             subagent_models: Vec::new(),
             subagent_windows: Default::default(),
@@ -195,6 +205,8 @@ impl Config {
             mcp_servers: Vec::new(),
             shared_mcp: None,
             signed: None,
+            chatgpt_turn: None,
+            refused_reasoning: None,
             search: None,
             #[cfg(any(test, feature = "fake"))]
             reroute: None,

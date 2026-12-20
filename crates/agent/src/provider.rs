@@ -1,6 +1,7 @@
 //! The model client for a [`Config`]: one of oi-kit's two providers against the gateway's address,
 //! or a provider of oi-kit's list ([`crate::providers`]).
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
@@ -16,13 +17,41 @@ use serde_json::json;
 use async_trait::async_trait;
 use futures::StreamExt as _;
 use oi_kit_provider_types::base::MessageStream;
-use oi_kit_provider_types::conversation::message::Message;
+use oi_kit_provider_types::conversation::message::{Message, MessageContent};
 use oi_kit_provider_types::errors::ProviderError;
 use rmcp::model::Tool;
 
 use crate::config::{Config, Format, MIN_MAX_TOKENS};
 
 mod signed_responses;
+pub(crate) use signed_responses::{RefusedReasoning, TurnRouting};
+
+fn responses_identity(config: &Config, root: &str) -> String {
+    use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
+    let input = match &config.signed {
+        Some(signed) => {
+            let account = URL_SAFE_NO_PAD.encode(signed.registration.as_ref());
+            serde_json::to_vec(&(root, &config.endpoint_name, "chatgpt", account))
+        }
+        None => serde_json::to_vec(&(root, "key")),
+    }
+    .expect("strings serialize");
+    format!("responses-{}", URL_SAFE_NO_PAD.encode(ring::digest::digest(&ring::digest::SHA256, &input).as_ref()))
+}
+
+/// The agent runner also filters by provider name. Enforce the same boundary for direct callers.
+fn responses_history<'a>(messages: &'a [Message], name: &str) -> Cow<'a, [Message]> {
+    let foreign = |m: &Message| m.metadata.inference.as_ref().is_none_or(|i| i.provider != name);
+    let reasoning = |c: &MessageContent| matches!(c, MessageContent::Thinking(_) | MessageContent::RedactedThinking(_));
+    if !messages.iter().any(|m| foreign(m) && m.content.iter().any(reasoning)) {
+        return Cow::Borrowed(messages);
+    }
+    let mut filtered = messages.to_vec();
+    for message in filtered.iter_mut().filter(|m| foreign(m)) {
+        message.content.retain(|c| !reasoning(c));
+    }
+    Cow::Owned(filtered)
+}
 
 /// A structured rejection of the prompt form sent to Responses.
 pub fn refused_prompt_form(payload: &serde_json::Value, used_instructions: bool) -> bool {
@@ -35,6 +64,7 @@ pub fn refused_prompt_form(payload: &serde_json::Value, used_instructions: bool)
     }
     match param {
         Some("instructions") => code == Some("missing_required_parameter"),
+        Some("input[0].role" | "input.0.role") if code.is_none() => true,
         Some("input[0].role" | "input.0.role" | "input[0]" | "input.0") => {
             matches!(code, Some("unsupported_value" | "invalid_value"))
                 && (matches!(param, Some("input[0].role" | "input.0.role")) || message.contains("developer"))
@@ -99,7 +129,7 @@ pub fn build(config: &Config) -> anyhow::Result<Client> {
 /// The client of conversation `session`: every request names it to the gateway, which keeps the
 /// conversation's process (and its cache) while the history it is sent stays the same.
 pub fn build_for_session(config: &Config, session: &str) -> anyhow::Result<Client> {
-    build_with(config, Some(&session_value(session)))
+    build_with(config, Some(session))
 }
 
 fn build_with(config: &Config, session: Option<&str>) -> anyhow::Result<Client> {
@@ -123,7 +153,8 @@ fn build_with(config: &Config, session: Option<&str>) -> anyhow::Result<Client> 
             let mut client = ApiClient::with_timeout_and_tls(format!("{root}/v1"), auth, READ_TIMEOUT, None)?
                 .with_same_origin_redirects()?;
             if let Some(s) = session {
-                client = client.with_header(SESSION_HEADER, s)?.with_header(USAGE_HEADER, "response")?;
+                client =
+                    client.with_header(SESSION_HEADER, &session_value(s))?.with_header(USAGE_HEADER, "response")?;
             }
             // A path of its own, not oi-kit's default: with the default, model names like gpt-6
             // are sent to the Responses API, and the gateway's Chat Completions route is wanted (D10).
@@ -132,7 +163,7 @@ fn build_with(config: &Config, session: Option<&str>) -> anyhow::Result<Client> 
                 .base_path("chat/completions")
                 .name("gateway-openai")
                 .build();
-            Arc::new(OpenAiStream { inner: Arc::new(inner), responses: false })
+            Arc::new(OpenAiStream { inner: Arc::new(inner) })
         }
         Format::Responses => {
             let auth = match &config.signed {
@@ -146,20 +177,19 @@ fn build_with(config: &Config, session: Option<&str>) -> anyhow::Result<Client> 
                 ("reasoning_effort".to_string(), json!(effort)),
                 ("store".to_string(), json!(false)),
             ]));
-            let inner = OpenAiProviderBuilder::new(guarded(config, client)?)
-                .base_path("responses")
-                .name("chatgpt-responses")
-                .build();
-            let instructions = OpenAiStream { inner: Arc::new(inner), responses: true };
-            match &config.signed {
-                Some(signed) => {
-                    let auth = AuthMethod::Custom(Box::new(crate::chatgpt::Auth(signed.clone())));
-                    let client = ApiClient::with_timeout_and_tls(format!("{root}/v1"), auth, READ_TIMEOUT, None)?
-                        .with_same_origin_redirects()?;
-                    Arc::new(signed_responses::SignedResponses::new(guarded(config, client)?, instructions, signed)?)
-                }
-                None => Arc::new(instructions),
-            }
+            let identity = responses_identity(config, &root);
+            let inner =
+                OpenAiProviderBuilder::new(guarded(config, client)?).base_path("responses").name(identity).build();
+            // A model the catalogue does not know takes pictures here too, as with a sign-in
+            // (#175): the rule above is the session's for every format.
+            let turn = session.and(config.chatgpt_turn.clone()).unwrap_or_default();
+            Arc::new(signed_responses::Responses::new(
+                format!("{root}/v1/responses"),
+                Arc::new(inner),
+                config,
+                session,
+                turn,
+            )?)
         }
         Format::Anthropic => {
             let auth = if key.is_empty() {
@@ -171,7 +201,7 @@ fn build_with(config: &Config, session: Option<&str>) -> anyhow::Result<Client> 
                 .with_same_origin_redirects()?
                 .with_header("anthropic-version", ANTHROPIC_API_VERSION)?;
             if let Some(s) = session {
-                client = client.with_header(SESSION_HEADER, s)?;
+                client = client.with_header(SESSION_HEADER, &session_value(s))?;
             }
             // The effort goes as a declared request parameter: oi-kit sends its own only for models
             // its catalogue knows to reason, and the gateway's ids (`sonnet[1m]`) are often not there.
@@ -244,7 +274,6 @@ fn guarded(config: &Config, client: ApiClient) -> anyhow::Result<ApiClient> {
 
 struct OpenAiStream {
     inner: Arc<dyn Provider>,
-    responses: bool,
 }
 
 #[async_trait]
@@ -260,17 +289,6 @@ impl Provider for OpenAiStream {
         messages: &[Message],
         tools: &[Tool],
     ) -> Result<MessageStream, ProviderError> {
-        if self.responses {
-            // ChatGPT sign-in takes the system prompt as instructions.
-            let config = if system.is_empty() {
-                model_config.clone()
-            } else {
-                model_config
-                    .clone()
-                    .with_merged_request_params(HashMap::from([("instructions".to_string(), json!(system))]))
-            };
-            return self.inner.stream(&config, "", messages, tools).await;
-        }
         let mut id = None;
         let stream = self.inner.stream(model_config, system, messages, tools).await?;
         // Give a Chat Completions response one id before oi-kit emits or stores its pieces.
@@ -322,5 +340,32 @@ mod tests {
         assert_eq!(root("http://gw:8080/v1"), "http://gw:8080");
         assert_eq!(root("http://gw:8080/"), "http://gw:8080");
         assert_eq!(root("https://gw.example/api"), "https://gw.example/api");
+    }
+
+    #[test]
+    fn old_responses_reasoning_is_left_out_and_visible_text_is_kept() {
+        use super::{Config, Format, Message, MessageContent, responses_history, responses_identity};
+        use crate::Secret;
+        use oi_kit_provider_types::conversation::message::InferenceMetadata;
+        let mut config =
+            Config::new(Format::Responses, "https://fixture.example/v1", Secret::new("fixture-key"), "gpt-6");
+        config.endpoint_name = Some("first".into());
+        let name = responses_identity(&config, "https://fixture.example");
+        config.endpoint_name = Some("second".into());
+        assert_eq!(responses_identity(&config, "https://fixture.example"), name);
+        let old = Message::assistant()
+            .with_text("Visible fixture.")
+            .with_content(MessageContent::thinking("Fixture summary.", "fixture-encrypted"))
+            .with_inference(InferenceMetadata {
+                provider: "chatgpt-responses".into(),
+                requested_model: "gpt-6".into(),
+                resolved_model: None,
+                provider_session_id: None,
+            });
+        let messages = [old];
+        let kept = responses_history(&messages, &name);
+        assert_eq!(kept[0].as_concat_text(), "Visible fixture.");
+        assert_eq!(kept[0].content.len(), 1);
+        assert_eq!(messages[0].content.len(), 2);
     }
 }

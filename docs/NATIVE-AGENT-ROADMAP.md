@@ -68,8 +68,8 @@ Nothing is released or tagged; that is the owner's call after the Fable review.
 | A5 | Workers bridge cards | needs the PC |
 | A6 | Browser: OpenCode Browse as an MCP server, Chrome and Firefox (added 2026-12-19) | needs the PC |
 | A7 | ChatGPT sign-in: OpenAI's docs say it is open to local and open-source apps | merged |
-| A8 | Responses wire format | signed-in requests put the system prompt first for caching, with a session fallback |
-| A9 | "Sign in with ChatGPT": OAuth in the browser, tokens in the credential store, refresh | owner verified the first live example on 2026-12-20. The longer comparison has interrupt cleanup and a shared inference budget |
+| A8 | Responses wire format | signed-in requests use typed developer input and stable cache routing. Responses sessions keep endpoint-scoped reasoning and can retry without it after an explicit refusal |
+| A9 | "Sign in with ChatGPT": OAuth in the browser, tokens in the credential store, refresh | owner measured 99.9% cache reads with the Codex-style additions. The native Session test covers tool steps, later turns and reopening |
 
 ### M5. Long sessions, in and out: merged, one needs the PC
 
@@ -105,7 +105,7 @@ only if every protection test passes in the VM and the outside review is clean, 
 | Branch | Items |
 |---|---|
 | `native/headless-binary` (#165), `native/cold-wait-per-endpoint` (#166), `native/wake-on-finish` (#168), `native/all-providers`, `native/global-instructions`, `native/prompt-cache`, `fix/transcript-record-types`, `native/windows-sandbox-mxc` (#167) | under way before the night. The prompt cache's trial (`cache_trial`) is bounded after its review: at most nine requests including retries, with a 600,000 input-token budget based on reported usage and estimates. It stops when input usage is missing and runs no tool |
-| `native/chatgpt-signin-check` | ChatGPT's instructions as a leading developer message. At 2,600 tokens neither form was cached (2026-12-20); the longer test needs the owner's Allow |
+| `native/chatgpt-signin-check` | The owner measured 99.9% cache reads at 14,000 tokens with the Codex-style request additions. The native Session check is ready for the next live run |
 | `native/long-turns` | **Compaction in the middle of a long turn, which then goes on by itself** (today only between turns: a turn that fills the model's window fails and waits for the user; GPT-6.3 Astra has 272K); about 15,000 recent tokens kept word for word; a read-only tool to search and reread the session's own earlier history; summaries of finished parts written in the background |
 | `native/pane-tools` | `@` file picker, `/btw`, comments on diff lines, fork from an earlier prompt, a tab in a new worktree, running entries at the top of the side panel |
 | `native/tool-upgrades` | Full text of cut command output in a file, no pagers, editors or password prompts, Read for pictures and PDFs, MCP reconnect, "once, this session, always" after an auto mode block, what the Fable review left |

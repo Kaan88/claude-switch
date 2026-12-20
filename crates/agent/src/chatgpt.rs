@@ -18,8 +18,8 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use serde_json::{Value, json};
 
 mod budget;
-pub use budget::InputBudget;
 pub(crate) use budget::Reservation;
+pub use budget::{InputBudget, UsageSample};
 
 /// OpenAI's sign-in server; its endpoints are read from its discovery document.
 pub const ISSUER: &str = "https://auth.openai.com";
@@ -452,11 +452,13 @@ pub fn revoke_with_timeout(revoke_url: &str, grant: &Grant, timeout: Duration) -
 /// ends (one refresh at a time), each new grant handed to `save`.
 pub struct Signed {
     grant: tokio::sync::Mutex<Grant>,
+    pub(crate) registration: ring::digest::Digest,
     token_url: String,
     save: Box<dyn Fn(&Grant) + Send + Sync>,
     /// Signed out: no more tokens, refreshes or saves.
     ended: std::sync::atomic::AtomicBool,
     pub(crate) budget: Option<Arc<InputBudget>>,
+    pub(crate) plain_responses: std::sync::Mutex<std::collections::HashSet<String>>,
 }
 
 const SIGNED_OUT: &str = "Signed out of ChatGPT. Sign in again in Settings › Native agent.";
@@ -478,12 +480,19 @@ impl Signed {
         save: impl Fn(&Grant) + Send + Sync + 'static,
         budget: Option<Arc<InputBudget>>,
     ) -> Arc<Signed> {
+        // Dynamic registration is bound to the user and workspace and kept across refreshes.
+        let registration = ring::digest::digest(
+            &ring::digest::SHA256,
+            serde_json::to_vec(&(&token_url, &grant.client_id)).expect("strings serialize").as_slice(),
+        );
         Arc::new(Signed {
+            registration,
             grant: tokio::sync::Mutex::new(grant),
             token_url,
             save: Box::new(save),
             ended: std::sync::atomic::AtomicBool::new(false),
             budget,
+            plain_responses: Default::default(),
         })
     }
 

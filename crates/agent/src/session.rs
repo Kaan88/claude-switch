@@ -430,7 +430,12 @@ impl Session {
     /// Changes models while retaining the writer. A failed rebuild leaves the old session usable.
     /// `key_loader` reads the key of the endpoint chosen: the new session's key, client and
     /// redaction all come from it, so nothing of the endpoint before remains.
-    pub fn reopen_file(&self, config: Config, wake: Wake, key_loader: Option<KeyLoader>) -> anyhow::Result<Session> {
+    pub fn reopen_file(
+        &self,
+        mut config: Config,
+        wake: Wake,
+        key_loader: Option<KeyLoader>,
+    ) -> anyhow::Result<Session> {
         let (state, _) = self.action_state()?;
         anyhow::ensure!(!state.running && state.asking.is_empty(), "Wait for the turn to finish.");
         anyhow::ensure!(crate::redact::Redactor::can_hide(&config.api_key), crate::redact::RESERVED_KEY);
@@ -438,6 +443,7 @@ impl Session {
         let file = self.inner.file.as_ref().ok_or_else(|| anyhow::anyhow!("The session has no history file."))?;
         let cwd = config.cwd.clone();
         let model = config.model.clone();
+        config.refused_reasoning.clone_from(&self.inner.config.refused_reasoning);
         file.replace_writer(&model, &cwd, crate::redact::Redactor::new(&config.api_key), |history, conversation| {
             Self::with_store(
                 self.inner.id.clone(),
@@ -532,6 +538,8 @@ impl Session {
         if config.system_prompt.is_empty() {
             config.system_prompt = crate::prompt::system(&crate::prompt::Environment::here(&config.cwd));
         }
+        config.chatgpt_turn = config.signed.as_ref().map(|_| Arc::default());
+        config.refused_reasoning.get_or_insert_with(Arc::default);
         let client = if defer_client { None } else { Some(Arc::new(provider::build_for_session(&config, &id)?)) };
         // What the session keeps out: the file's own when there is one, so that it and the session
         // add to the same.
@@ -556,10 +564,11 @@ impl Session {
             let conversation = store.snapshot();
             undo.forget_staged_unless(|id| conversation.messages().iter().any(|m| m.id.as_deref() == Some(id)));
         }
-        let cx = Context::new(config.cwd.clone())
+        let mut cx = Context::new(config.cwd.clone())
             .with_undo(undo.clone())
             .with_rules(config.rules.clone())
             .with_private(&config.private_folders);
+        cx.read_files.clone_from(&config.read_files);
         // MCP servers: a subagent shares its parent's; a session with none has none.
         let own_mcp = config.shared_mcp.is_none() && !config.mcp_servers.is_empty();
         let mcp = config.shared_mcp.clone().or_else(|| {
@@ -1261,6 +1270,9 @@ impl Inner {
         match saved {
             Ok(()) => {
                 self.events.uncounted.store(0, Ordering::Relaxed);
+                if let Some(routing) = &self.config.chatgpt_turn {
+                    routing.clear();
+                }
                 self.events.push([Event::Taken(submission.id)]);
                 true
             }
@@ -1294,6 +1306,9 @@ impl Inner {
             if end.is_none() {
                 // Calls wait for an answer: the turn is paused, not over (`turn` set the state).
                 return;
+            }
+            if let Some(routing) = &self.config.chatgpt_turn {
+                routing.clear();
             }
             let next = {
                 let mut state = self.state.lock().unwrap();

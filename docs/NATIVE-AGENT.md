@@ -51,12 +51,16 @@ OpenAI's own sign-in in your browser, with no key (see `NATIVE-CHATGPT-SIGNIN.md
 are kept in the credential store and renewed on their own. **Sign out** also ends the sign-in at
 OpenAI.
 
-Signed-in requests send the same system prompt first on every model call, so eligible models
-can reuse it from cache. If the endpoint identifies a refusal of that form, the session switches to top-level
-`instructions`.
+Signed-in requests send a stable cache ID and place the system prompt first. The endpoint's
+routing token stays in memory for one turn. If the endpoint refuses the routing additions,
+Switch retries without them. A refusal of the developer role triggers a retry with `instructions`.
 
-The manual sign-in check can compare prompt cache reads across three input sizes. Its first live
-run verified sign-in, tools, a second turn, refresh and revocation. See `NATIVE-CHATGPT-SIGNIN.md`.
+API-key Responses sessions use the endpoint address and sign-in method to identify saved
+reasoning. If the endpoint rejects that reasoning after a key change, Switch retries once and
+sends the rest of the conversation without the encrypted reasoning for that session.
+
+The manual sign-in check reports cached tokens over tool steps, a later turn and a reopened
+session with an approximately 14,000-token prompt. See `NATIVE-CHATGPT-SIGNIN.md`.
 
 ## Providers
 

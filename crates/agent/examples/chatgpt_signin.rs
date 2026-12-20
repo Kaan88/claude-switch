@@ -1,14 +1,14 @@
 //! Checks "Sign in with ChatGPT" against the real OpenAI service (roadmap M4 A9), with the crate's own
-//! functions: sign in, the plan's scope, two turns of a native session, what OpenAI caches of a system
-//! text sent in two ways, a token refresh, and the sign-in's end. The user presses Allow in the browser.
+//! functions: sign in, the plan's scope, native session turns, what OpenAI caches of a system
+//! prompt across a restart, a token refresh, and the sign-in's end. The user presses Allow in the browser.
 //!
 //! `cargo run -p claude-switch-agent --example chatgpt_signin -- [options]`
 //!
 //! Options: `--model <id>`, `--cache-only` (only the sign-in, the cache comparison and the sign-out),
-//! `--max-input <tokens>` (the shared inference input budget, 310000), `--pause <seconds>` (before each
+//! `--max-input <tokens>` (the shared inference input budget, 150000), `--pause <seconds>` (before each
 //! of its requests, 5), `--port <n>`, `--localhost`, `--no-browser`.
 //!
-//! The tokens stay in memory: nothing is saved, and no token, code, verifier or email is printed.
+//! The tokens stay in memory: the temporary session is removed, and the report omits authorization data.
 //! The sign-in is always revoked at the end, also after a failed step. Exit code 0: every step ok.
 //! (`--issuer` and `--api` point it at a stand-in server, for a test of this program.)
 
@@ -18,9 +18,8 @@ use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
 use claude_switch_agent::chatgpt::{self, Grant, InputBudget, Return, Signed};
-use claude_switch_agent::{Answer, Config, End, Event, Format, Secret, Session, Usage, probe, prompt, runtime};
+use claude_switch_agent::{Answer, Config, Effort, End, Event, Format, Secret, Session, Usage, probe, prompt, runtime};
 use oi_kit_provider_types::conversation::Conversation;
-use serde_json::{Value, json};
 
 #[path = "chatgpt_signin/control.rs"]
 mod control;
@@ -30,14 +29,10 @@ const SIGN_IN_LIMIT: Duration = Duration::from_secs(600);
 const TURN_LIMIT: Duration = Duration::from_secs(300);
 /// Used when the model list cannot be read: the model in OpenAI's own examples.
 const FALLBACK_MODEL: &str = "gpt-6.2-sol";
-/// Requests of each way to send the system text, at each size.
-const CACHE_REQUESTS: usize = 3;
 /// Measured on 2026-12-20: 150 lines were about 2600 tokens.
 const TOKENS_IN_TEN_LINES: u64 = 173;
-/// What the whole comparison is planned to use is just under this.
-const MAX_INPUT: u64 = 310_000;
-const REQUEST_OVERHEAD: u64 = 100;
-const TURN_STATE: &str = "x-codex-turn-state";
+const SAMPLE_TOKENS: u64 = 13_500;
+const MAX_INPUT: u64 = 150_000;
 
 type Open = Box<dyn Fn(&str) -> Result<(), String>>;
 
@@ -117,7 +112,7 @@ fn system_prompt(folder: &Path) -> String {
     if let Some(at) = text.find("\n\n# Project instructions") {
         text.truncate(at);
     }
-    text
+    text.replace(folder.to_string_lossy().as_ref(), ".")
 }
 
 #[derive(Default)]
@@ -233,13 +228,16 @@ fn turns(config: &Config, report: &mut Report<'_>, cancelled: &impl Fn() -> bool
         config.cwd = folder.path.clone();
         // The tools' texts are the app's; the user's own agents and skills stay out of it.
         config.claude_home = None;
+        config.tools_only = Some(vec!["Read".into()]);
+        config.child = true;
+        config.read_files = Some(vec![folder.path.join("note.txt")]);
         config.max_turns = 8;
         let (tx, rx) = mpsc::channel();
         let tx = Mutex::new(tx);
         let wake = Arc::new(move || {
             let _ = tx.lock().unwrap().send(());
         });
-        let session = Session::open("chatgpt-signin-check", config, Conversation::empty(), wake)
+        let session = Session::open(check_session_id(), config, Conversation::empty(), wake)
             .map_err(|_| "the session did not open".to_owned())?;
         Ok((folder, session, rx))
     });
@@ -282,282 +280,89 @@ fn turns(config: &Config, report: &mut Report<'_>, cancelled: &impl Fn() -> bool
     report.step(SECOND, second);
 }
 
-/// Why a direct request gave no counts.
-enum NoCounts {
-    /// OpenAI turned this form of request down: an answer to the question.
-    Refused(String),
-    /// Anything else (the network, the plan's limit, the server).
-    Other(String),
-}
-
-/// One request's token counts.
-struct Counts {
-    input: Option<u64>,
-    cached: Option<u64>,
-    output: Option<u64>,
-    /// The routing token Codex sends back with a turn's later requests, when one came.
-    turn_state: Option<String>,
-}
-
-/// One streamed request with the signed-in token. Remote text stays out of the report.
-async fn direct(api: &str, signed: &Arc<Signed>, body: &Value, headers: &[(&str, String)]) -> Result<Counts, NoCounts> {
-    let other = |_| NoCounts::Other("the model endpoint could not be reached".into());
-    let token = signed.access().await.map_err(|_| NoCounts::Other("no access token was available".into()))?;
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(120))
-        .redirect(reqwest::redirect::Policy::none())
-        .retry(reqwest::retry::never())
-        .build()
-        .map_err(other)?;
-    let mut request = client.post(format!("{}/responses", api.trim_end_matches('/'))).bearer_auth(token).json(body);
-    for (name, value) in headers {
-        request = request.header(*name, value);
-    }
-    let response = request.send().await.map_err(other)?;
-    let status = response.status();
-    let turn_state = response.headers().get(TURN_STATE).and_then(|v| v.to_str().ok()).map(str::to_owned);
-    if !status.is_success() {
-        let what = format!("HTTP {}", status.as_u16());
-        let refused = matches!(status.as_u16(), 400 | 422)
-            && response.json::<Value>().await.ok().is_some_and(|error| {
-                claude_switch_agent::provider::refused_prompt_form(&error, body.get("instructions").is_some())
-            });
-        return Err(if refused { NoCounts::Refused(what) } else { NoCounts::Other(what) });
-    }
-    let text = response.text().await.map_err(other)?;
-    let events = text.lines().filter_map(|l| serde_json::from_str::<Value>(l.strip_prefix("data:")?.trim()).ok());
-    for e in events {
-        match e["type"].as_str() {
-            Some("response.completed") => {
-                let u = &e["response"]["usage"];
-                return Ok(Counts {
-                    input: u["input_tokens"].as_u64(),
-                    cached: u["input_tokens_details"]["cached_tokens"].as_u64(),
-                    output: u["output_tokens"].as_u64(),
-                    turn_state,
-                });
-            }
-            Some("response.failed" | "error") => return Err(NoCounts::Other("the model call failed".into())),
-            _ => {}
-        }
-    }
-    Err(NoCounts::Other("the answer ended early".into()))
-}
-
-/// How the long system text is sent.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Way {
-    /// As `instructions`, as provider.rs does.
-    Instructions,
-    /// As a developer message at the start of `input`.
-    Developer,
-    /// The developer message with what else the open-source Codex client sends that could matter to
-    /// a cache: its session headers, its routing token sent back, `include` and typed content.
-    /// Nothing that would name Codex as the caller.
-    LikeCodex,
-}
-
-impl Way {
-    fn name(self) -> &'static str {
-        match self {
-            Way::Instructions => "instructions",
-            Way::Developer => "developer message",
-            Way::LikeCodex => "developer message, as Codex sends it",
-        }
-    }
-}
-
-/// What the comparison sends, in order: the system text's size in tokens and the way. Which way goes
-/// first changes from size to size.
-const PLAN: [(u64, Way); 7] = [
-    (2_600, Way::Instructions),
-    (2_600, Way::Developer),
-    (14_000, Way::Developer),
-    (14_000, Way::Instructions),
-    (14_000, Way::LikeCodex),
-    (26_000, Way::Instructions),
-    (26_000, Way::Developer),
-];
-
-/// Harmless filler of about `tokens` tokens. Every line has numbers of at most three digits, so
-/// that the lines stay the same length.
-fn filler(tokens: u64) -> String {
-    let mut text = format!("Reference sheet {}.\n", chatgpt::new_host_id());
-    for n in 1..=tokens * 10 / TOKENS_IN_TEN_LINES {
+/// Add measured filler to the app prompt and Read definition, for about 14,000 tokens in all.
+fn sample() -> String {
+    let mut text = format!("\n\nReference sheet {}.\n", chatgpt::new_host_id());
+    for n in 1..=SAMPLE_TOKENS * 10 / TOKENS_IN_TEN_LINES {
         let (entry, shelf, boxes) = (n % 1000, n * 7 % 1000, n * 3 % 1000);
         text.push_str(&format!("Entry {entry}: shelf {shelf} holds {boxes} plain boxes and one empty tray.\n"));
     }
-    text.push_str("Answer every question with the single word OK.");
     text
 }
 
-/// The requests of one way at one size: a short conversation that grows, as a turn's steps do, under
-/// one `prompt_cache_key` and a text of its own, so that nothing is shared with another way.
-fn cache_run(
+const FIXTURES: [&str; 3] = ["note.txt", "shelf.txt", "tray.txt"];
+
+fn check_session_id() -> String {
+    uuid::Uuid::new_v4().to_string()
+}
+
+fn cache_turns(
     config: &Config,
-    signed: &Arc<Signed>,
-    (size, way): (u64, Way),
-    pause: Duration,
-    budget: &Arc<InputBudget>,
+    budget: &InputBudget,
     report: &mut Report<'_>,
     cancelled: &impl Fn() -> bool,
-) -> Vec<Option<f64>> {
-    let (system, key) = (filler(size), chatgpt::new_host_id());
-    let message = |role: &str, text: &str| match way {
-        Way::LikeCodex => {
-            let content = if role == "assistant" {
-                json!({"type": "output_text", "text": text, "annotations": []})
-            } else {
-                json!({"type": "input_text", "text": text})
-            };
-            json!({"type": "message", "role": role, "content": [content]})
-        }
-        _ => json!({"role": role, "content": text}),
-    };
-    let mut input = Vec::new();
-    if way != Way::Instructions {
-        input.push(message("developer", &system));
+) -> Result<(), String> {
+    let folder = Folder::new()?;
+    let files = FIXTURES.map(|name| folder.path.join(name));
+    for (file, text) in files[1..].iter().zip(["The shelf is blue.\n", "The tray is round.\n"]) {
+        std::fs::write(file, text).map_err(|_| "a fixture file could not be written".to_owned())?;
     }
-    let mut headers = Vec::new();
-    if way == Way::LikeCodex {
-        headers.extend(["session-id", "thread-id", "x-client-request-id"].map(|h| (h, key.clone())));
-    }
-    let mut shares = Vec::new();
-    for n in 1..=CACHE_REQUESTS {
-        if budget.remaining() < size + REQUEST_OVERHEAD {
-            report.line("skipped the rest of this case because of the input budget");
-            break;
-        }
-        control::pause(pause, cancelled);
-        if cancelled() {
-            break;
-        }
-        input.push(message("user", &format!("Question {n}: ready?")));
-        let mut body = json!({"model": config.model, "store": false, "stream": true, "input": input,
-                              "prompt_cache_key": key, "reasoning": {"effort": "low"}});
-        match way {
-            Way::Instructions => body["instructions"] = json!(system),
-            Way::Developer => {}
-            Way::LikeCodex => {
-                body["include"] = json!(["reasoning.encrypted_content"]);
-                body["tool_choice"] = json!("auto");
-            }
-        }
-        let step = format!("cache, {size} tokens, {}, request {n}", way.name());
-        let Some(mut reservation) = budget.reserve(size + REQUEST_OVERHEAD) else { break };
-        let result = runtime::get().block_on(async {
-            tokio::select! {
-                biased;
-                () = control::wait(cancelled) => Err(NoCounts::Other("interrupted".into())),
-                result = direct(&config.base_url, signed, &body, &headers) => result,
-            }
-        });
-        match result {
-            Ok(c) => {
-                if let Some(input) = c.input {
-                    reservation.report(input);
-                }
-                let share = c
-                    .cached
-                    .zip(c.input)
-                    .filter(|(cached, input)| *input > 0 && cached <= input)
-                    .map(|(cached, input)| 100.0 * cached as f64 / input as f64);
-                shares.push(share);
-                let count = |n: Option<u64>| n.map_or_else(|| "missing".into(), |n| n.to_string());
-                let mut note = format!(
-                    "input {}, cached {} ({}), output {}",
-                    count(c.input),
-                    count(c.cached),
-                    show_share(share),
-                    count(c.output)
-                );
-                if way == Way::LikeCodex && !headers.iter().any(|(h, _)| *h == TURN_STATE) {
-                    note.push_str(if c.turn_state.is_some() { ", a routing token came" } else { ", no routing token" });
-                    headers.extend(c.turn_state.map(|t| (TURN_STATE, t)));
-                }
-                report.step(&step, Ok(((), note)));
-            }
-            Err(NoCounts::Refused(why)) => {
-                report.line(&format!("result  {step}: refused ({why})"));
-                break;
-            }
-            Err(NoCounts::Other(why)) => {
-                report.step::<()>(&step, Err(why));
-                break;
-            }
-        }
-        input.push(message("assistant", "OK"));
-    }
-    shares
-}
-
-fn show_share(share: Option<f64>) -> String {
-    share.map_or_else(|| "missing".into(), |value| format!("{value:.1}%"))
-}
-
-type Case = (u64, Way, Vec<Option<f64>>);
-
-/// What OpenAI caches of a long system text, by size and by the way it is sent.
-fn cache_comparison(
-    config: &Config,
-    signed: &Arc<Signed>,
-    options: &Options,
-    budget: &Arc<InputBudget>,
-    report: &mut Report<'_>,
-    cancelled: &impl Fn() -> bool,
-) -> Vec<String> {
-    let mut results = Vec::new();
-    for (size, way) in PLAN {
-        if cancelled() {
-            break;
-        }
-        if (size + REQUEST_OVERHEAD) * CACHE_REQUESTS as u64 > budget.remaining() {
-            report.line(&format!("skipped cache, {size} tokens, {}: input budget", way.name()));
-            continue;
-        }
-        let failed = report.failed;
-        let shares = cache_run(config, signed, (size, way), options.pause, budget, report, cancelled);
-        results.push((size, way, shares));
-        if failed != report.failed {
-            break;
-        }
-    }
-    verdict(&results)
-}
-
-fn verdict(results: &[Case]) -> Vec<String> {
-    let mut lines = Vec::new();
-    for (size, way, shares) in results {
-        let shares = (0..CACHE_REQUESTS)
-            .map(|n| shares.get(n).map_or_else(|| "unavailable".into(), |s| show_share(*s)))
-            .collect::<Vec<_>>()
-            .join(", ");
-        lines.push(format!("{size} tokens, {}: {shares}", way.name()));
-    }
-    let find = |size, way| results.iter().find(|(s, w, _)| *s == size && *w == way).map(|(_, _, shares)| shares);
-    let mut paired = Vec::new();
-    for (size, _) in PLAN.iter().filter(|(_, way)| *way == Way::Developer) {
-        let (Some(instructions), Some(developer)) = (find(*size, Way::Instructions), find(*size, Way::Developer))
-        else {
-            continue;
-        };
-        if instructions.len() == CACHE_REQUESTS && developer.len() == CACHE_REQUESTS {
-            let shares: Option<Vec<_>> = (1..CACHE_REQUESTS).map(|i| Some((instructions[i]?, developer[i]?))).collect();
-            if let Some(shares) = shares {
-                paired.extend(shares);
-            }
-        }
-    }
-    lines.push(if paired.is_empty() {
-        "NO CONCLUSION: no size had complete comparable cache shares".into()
-    } else if paired.iter().all(|&(i, d)| i == 0.0 && d == 0.0) {
-        "CONCLUSION: neither form read cached input in the complete comparisons".into()
-    } else if paired.iter().all(|&(i, d)| (i - d).abs() <= 5.0) {
-        "CONCLUSION: the two forms cached about as well as each other in the complete comparisons".into()
-    } else {
-        "CONCLUSION: cache shares differed in the complete comparisons. See the shares above.".into()
+    let mut config = config.clone();
+    config.system_prompt = system_prompt(&folder.path) + &sample();
+    config.effort = Effort::Low;
+    config.cwd = folder.path.clone();
+    config.claude_home = None;
+    config.tools_only = Some(vec!["Read".into()]);
+    config.child = true;
+    config.read_files = Some(files.into());
+    config.max_turns = 8;
+    let id = check_session_id();
+    let path = folder.path.join("check.jsonl");
+    let (tx, rx) = mpsc::channel();
+    let tx = Mutex::new(tx);
+    let wake = Arc::new(move || {
+        let _ = tx.lock().unwrap().send(());
     });
-    lines
+    let open = || {
+        Session::open_file(&id, config.clone(), &path, wake.clone())
+            .map_err(|_| "the temporary native session could not be opened".to_owned())
+    };
+    let mut session = open()?;
+    let prompts = [
+        "Read note.txt, then shelf.txt, then tray.txt. Make one Read call at a time, waiting for its result before the next. Then say what the three files contain.",
+        "Recall the three files from our conversation. Answer briefly without making another tool call.",
+        "Give a one-line recap of the three files from this conversation, without using tools.",
+    ];
+    for (index, prompt) in prompts.into_iter().enumerate() {
+        if index == 2 {
+            drop(session);
+            session = open()?;
+        }
+        let mut calls = 0;
+        let turn = turn(&session, &rx, prompt, cancelled);
+        while let Some(usage) = budget.take_usage() {
+            calls += 1;
+            let display = |count: Option<u64>| count.map_or_else(|| "missing".into(), |n| n.to_string());
+            report.line(&format!(
+                "turn {}, model call {calls}: input {}, cached {}",
+                index + 1,
+                display(usage.input),
+                display(usage.cached)
+            ));
+        }
+        if budget.missing_usage() {
+            return Err("the model did not report input tokens. The cache check stopped.".into());
+        }
+        let turn = turn?;
+        if index == 0 && (calls < 4 || turn.tools.iter().filter(|(name, failed)| name == "Read" && !failed).count() < 3)
+        {
+            return Err("the first turn did not read three files in separate model steps".into());
+        }
+        if index > 0 && !turn.tools.is_empty() {
+            return Err("a follow-up turn unexpectedly used a tool".into());
+        }
+    }
+    Ok(())
 }
 /// Step e: a forced refresh, then a short request with the new token.
 fn renew(
@@ -691,7 +496,11 @@ pub fn run_until(options: &Options, out: &mut dyn Write, cancelled: impl Fn() ->
 
     let newest = Arc::new(Mutex::new(grant.clone()));
     let keep = newest.clone();
-    let budget = Arc::new(InputBudget::new(options.max_input));
+    let budget = Arc::new(InputBudget::new(options.max_input).with_pause(if options.cache_only {
+        options.pause
+    } else {
+        Duration::ZERO
+    }));
     let signed = Signed::with_budget(
         grant.clone(),
         endpoints.token.clone(),
@@ -708,7 +517,7 @@ pub fn run_until(options: &Options, out: &mut dyn Write, cancelled: impl Fn() ->
             Err("the ChatGPT plan scope was missing".to_owned())
         };
         if report.step("plan scope", plan).is_none() {
-            return Vec::new();
+            return;
         }
         let mut config = Config::new(Format::Responses, options.api.clone(), Secret::new(""), "");
         config.signed = Some(signed.clone());
@@ -717,14 +526,19 @@ pub fn run_until(options: &Options, out: &mut dyn Write, cancelled: impl Fn() ->
         } else {
             choose_model(&mut config, options.model.as_deref(), &mut report, &cancelled);
         }
-        if !options.cache_only && !cancelled() {
+        if cancelled() {
+            return;
+        }
+        if options.cache_only && budget.remaining() > 0 {
+            let result = cache_turns(&config, &budget, &mut report, &cancelled)
+                .map(|()| ((), "three turns completed, including the reopened session".into()));
+            report.step("native cache check", result);
+        } else if !options.cache_only {
             turns(&config, &mut report, &cancelled);
+            if !cancelled() && budget.remaining() > 0 && !budget.missing_usage() {
+                renew(&config, &signed, &newest, &mut report, &cancelled);
+            }
         }
-        let conclusion = cache_comparison(&config, &signed, options, &budget, &mut report, &cancelled);
-        if !options.cache_only && !cancelled() && budget.remaining() > 0 {
-            renew(&config, &signed, &newest, &mut report, &cancelled);
-        }
-        conclusion
     }));
     let grant = runtime::get().block_on(signed.end_with_grant());
     end(&endpoints, &revoke_url, &grant, &mut report, &cancelled);
@@ -742,9 +556,6 @@ pub fn run_until(options: &Options, out: &mut dyn Write, cancelled: impl Fn() ->
     }
     let failed = report.failed;
     report.line(&if failed == 0 { "All steps ok.".to_owned() } else { format!("{failed} step(s) failed.") });
-    for line in steps.unwrap_or_default() {
-        report.line(&format!("result  {line}"));
-    }
     failed
 }
 
@@ -846,13 +657,6 @@ fn cache_flags_are_read_from_the_command_line() {
 
 #[cfg(test)]
 #[test]
-fn comparisons_keep_missing_counts_and_distinguish_a_single_hit() {
-    let results = vec![
-        (2600, Way::Instructions, vec![Some(0.0), Some(80.0), Some(0.0)]),
-        (2600, Way::Developer, vec![Some(0.0), Some(80.0), Some(80.0)]),
-        (14000, Way::Developer, vec![Some(0.0), None, Some(80.0)]),
-    ];
-    let lines = verdict(&results);
-    assert!(lines.iter().any(|line| line.contains("0.0%, missing, 80.0%")));
-    assert!(lines.last().unwrap().contains("cache shares differed"));
+fn check_sessions_get_fresh_ids() {
+    assert_ne!(check_session_id(), check_session_id());
 }
