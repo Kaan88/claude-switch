@@ -1866,7 +1866,9 @@ impl AppState {
         let native = self.native_goal(id);
         let paused = native.is_some() && !self.native_goal_active(id);
         let exists = goal.is_some() || native.is_some_and(|t| !t.is_empty());
+        let exhausted = paused && self.native_goal_exhausted(id);
         let toggle = match goal.map(|goal| &goal.status) {
+            _ if exhausted => "Resume goal with fresh budget",
             _ if self.native_goal_active(id) => "Pause goal",
             Some(Status::Active | Status::Waiting(_)) => "Pause goal",
             Some(Status::Paused(Paused::Blocked(_))) => "Resume goal (no longer blocked)",
@@ -1875,7 +1877,17 @@ impl AppState {
         };
         vec![
             Item::new(EDIT, if exists { "Edit goal…" } else { "Set goal…" }),
-            Item::new(if paused { crate::native_chat::goal::RESUME } else { TOGGLE }, toggle).enabled(exists),
+            Item::new(
+                if exhausted {
+                    crate::native_chat::goal::FRESH
+                } else if paused {
+                    crate::native_chat::goal::RESUME
+                } else {
+                    TOGGLE
+                },
+                toggle,
+            )
+            .enabled(exists),
             Item::new(if paused { crate::native_chat::goal::END_PAUSED } else { CLEAR }, "Clear goal").enabled(exists),
         ]
     }

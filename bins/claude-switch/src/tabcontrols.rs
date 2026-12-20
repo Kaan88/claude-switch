@@ -291,7 +291,7 @@ impl AppState {
                 let anchor = self.rect_of(Target::Tab(id)).unwrap_or(Rect::new(self.mouse.0, self.mouse.1, 0.0, 0.0));
                 self.tab_handover_point_menu(id, anchor);
             }
-            GOAL..GOAL_END => self.goal_chosen(id, item - GOAL),
+            GOAL..=GOAL_END => self.goal_chosen(id, item - GOAL),
             COPY_PROTOCOL => {
                 if self.copy_protocol_log(id) {
                     self.toast("Protocol log copied (types, ids and sizes; no content).".into(), now);

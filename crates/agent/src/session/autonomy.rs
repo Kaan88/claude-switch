@@ -97,6 +97,24 @@ impl Inner {
 }
 
 impl Session {
+    /// An explicit goal action may lift Stop. Only the separately labelled
+    /// fresh-budget action can replenish an exhausted allowance.
+    pub fn request_goal(&self, fresh: bool) -> bool {
+        let mut state = self.inner.state.lock().unwrap();
+        if state.closed || self.inner.config.child {
+            return false;
+        }
+        if fresh {
+            if state.running || !self.inner.calls.exhausted() {
+                return false;
+            }
+            self.inner.calls.reset();
+        }
+        state.stopped = false;
+        self.inner.calls.stopped.store(false, Ordering::Release);
+        true
+    }
+
     pub fn automatic(&self) -> Result<(), &'static str> {
         let state = self.inner.state.lock().unwrap();
         self.inner.admission(&state)

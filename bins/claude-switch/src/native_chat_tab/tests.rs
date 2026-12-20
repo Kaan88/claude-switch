@@ -277,7 +277,7 @@ fn native_history_is_saved_before_summarizing_reopening_or_closing() {
     };
     assert!(!result_saved());
 
-    st.start_native_compaction(id);
+    st.start_native_compaction(id, None, Instant::now());
     assert!(!st.native_lives[&id].writing());
     st.start_native_handover(id);
     assert!(!st.native_lives[&id].writing());
@@ -292,7 +292,7 @@ fn native_history_is_saved_before_summarizing_reopening_or_closing() {
     assert_eq!(model.model_requests().len(), 1);
 
     session.fail_history_on(None);
-    st.start_native_compaction(id);
+    st.start_native_compaction(id, None, Instant::now());
     let (_, basis) = st.native_lives[&id].compaction.as_ref().unwrap();
     assert_eq!(*basis, session.version());
     assert!(result_saved());
@@ -839,8 +839,8 @@ fn native_goal_menu_edit_pause_restore_clear() {
     assert!(!st.native_goal_active(id));
     st.set_goal(Instant::now(), id, "edited goal");
     let native = st.tabs.get(id).unwrap().native.clone().unwrap();
-    let (_, meter, _) = st.native_pane(&dir, &native, None, false).unwrap();
-    let g = meter.goal.lock().unwrap();
+    let (_, live) = st.native_pane(&dir, &native, None, false).unwrap();
+    let g = live.meter.goal.lock().unwrap();
     assert!(!g.as_ref().unwrap().active);
     assert_eq!(g.as_ref().unwrap().text, "edited goal");
     st.clear_goal(id);
@@ -1287,4 +1287,38 @@ fn stop_blocks_automatic_summaries_and_interrupted_handovers() {
         assert_eq!(session.version(), version);
         assert_eq!(st.tabs.get(id).unwrap().native.as_ref().unwrap().session, saved.session);
     }
+}
+
+#[test]
+fn native_goal_setting_and_resuming_lift_stop() {
+    use crate::native_chat::goal::{FRESH, RESUME};
+    let model = FakeModel::start(
+        (0..4)
+            .map(|_| {
+                fake::anthropic_turn(&[r#"{"verdict":"met","reason":"done","changed":true}"#], &[], Tokens::default())
+            })
+            .collect(),
+    );
+    let mut st = AppState::new(Source::Demo, None, Default::default());
+    st.config.native_agent.endpoints = vec![endpoint(&model.url)];
+    let id = st.open_native_agent_tab(&folder("goal-stop"), None, None).unwrap();
+    let s = live_session(&st, id);
+    s.stop();
+    st.set_native_goal(id, "work");
+    wait(&mut st, "first goal", |s| !s.native_goal_active(id));
+    assert_eq!(model.model_requests().len(), 2);
+    s.stop();
+    st.native_goal_action(id, RESUME);
+    wait(&mut st, "resumed", |s| !s.native_goal_active(id));
+    assert_eq!(model.model_requests().len(), 4);
+    for _ in 4..claude_switch_agent::config::DEFAULT_MAX_TURNS {
+        drop(s.begin_review().unwrap().unwrap());
+    }
+    s.stop();
+    st.set_native_goal(id, "more");
+    wait(&mut st, "budget", |s| s.native_goal_exhausted(id));
+    st.native_goal_action(id, RESUME);
+    assert!(!st.native_goal_active(id));
+    st.native_goal_action(id, FRESH);
+    assert!(st.native_goal_active(id) && s.automatic().is_ok());
 }

@@ -1,6 +1,6 @@
 //! Claude's tab menu and goal dialog, with the native tab's tool-free reviewer.
 use super::{AppState, config_for};
-use crate::native_chat::goal::{END_ACTIVE, END_PAUSED, Goal, PAUSE, RESUME};
+use crate::native_chat::goal::{END_ACTIVE, END_PAUSED, FRESH, Goal, PAUSE, RESUME};
 
 impl AppState {
     pub(crate) fn native_goal(&self, id: u64) -> Option<String> {
@@ -15,6 +15,14 @@ impl AppState {
     }
 
     pub(crate) fn set_native_goal(&mut self, id: u64, text: &str) {
+        self.start_native_goal(id, text, false);
+    }
+
+    pub(crate) fn native_goal_exhausted(&self, id: u64) -> bool {
+        self.native_lives.get(&id).is_some_and(|l| l.meter.goal.lock().unwrap().as_ref().is_some_and(Goal::exhausted))
+    }
+
+    fn start_native_goal(&mut self, id: u64, text: &str, fresh: bool) {
         let Some(native) = self.tabs.get(id).and_then(|t| t.native.clone()) else { return };
         let Some(live) = self.native_lives.get(&id) else { return };
         let changed = if let Some(text) = claude_switch_core::goal::clean(text) {
@@ -39,6 +47,9 @@ impl AppState {
                     return;
                 }
             };
+            if !live.meter.session().is_some_and(|s| s.request_goal(fresh)) {
+                return;
+            }
             live.meter.limit.lock().unwrap().clear();
             *live.meter.goal.lock().unwrap() = Some(Goal::start(&text, self.config.chat.goal_nudges, reviewer));
             self.marks.set_native_goal(&native.session, &text)
@@ -62,7 +73,9 @@ impl AppState {
                 self.set_native_goal(id, "");
                 return;
             }
-            (PAUSE, true) | (RESUME, false) => {}
+            (PAUSE, true) => {}
+            (RESUME, false) if !goal.exhausted() => {}
+            (FRESH, false) if goal.exhausted() => {}
             _ => return,
         }
         if goal.active {
@@ -72,7 +85,7 @@ impl AppState {
         } else {
             let text = goal.text.clone();
             drop(guard);
-            self.set_native_goal(id, &text);
+            self.start_native_goal(id, &text, action == FRESH);
         }
     }
 }
