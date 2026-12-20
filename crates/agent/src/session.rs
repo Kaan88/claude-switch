@@ -4,7 +4,7 @@
 use crate::tools::shells::Delivery;
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
+use std::sync::{Arc, Mutex, MutexGuard};
 
 use oi_kit_agent::events::AgentEvent;
 use oi_kit_agent::exit_on_error::ExitOnErrorOperation;
@@ -274,9 +274,6 @@ struct Inner {
     config: Config,
     /// The key in use and the client made for it (`keys`).
     keys: Mutex<crate::session::keys::Keys>,
-    /// Set by the window after the endpoint's saved key was replaced. A session opened on a
-    /// worker is given the flag the window keeps for its tab ([`Session::share_key_change_flag`]).
-    key_changed: OnceLock<Arc<AtomicBool>>,
     key_loader: Option<KeyLoader>,
     /// Every key used, kept out of the file and of what is shown. With a history file it is the
     /// file's own.
@@ -838,6 +835,7 @@ impl Session {
             Some(file) => file.shared(),
             None => Arc::new(Mutex::new(crate::redact::Redactor::new(&config.api_key))),
         };
+        calls.credentials.join(&used);
         let events = Events {
             calls: calls.clone(),
             queue: Arc::default(),
@@ -969,8 +967,8 @@ impl Session {
         let inner = Arc::new(Inner {
             id,
             config,
-            keys: Mutex::new(crate::session::keys::Keys { now: None, client }),
-            key_changed: OnceLock::new(),
+            keys: Mutex::new(crate::session::keys::Keys { client, ..Default::default() }),
+
             key_loader,
             used,
             store,
@@ -1885,18 +1883,18 @@ impl Session {
     /// Protect the key already available to Settings without reading the credential store.
     pub fn protect_key(&self, key: &crate::Secret) {
         self.inner.tools.context().command_output.remember_key(key);
-        self.inner.used.lock().unwrap().add(key);
+        self.inner.calls.credentials.protect(key);
     }
 
     /// Set this after replacing the tab's saved key to rebuild its client on the next request.
     pub fn key_change_flag(&self) -> Arc<AtomicBool> {
-        self.inner.key_changed.get_or_init(Default::default).clone()
+        self.inner.calls.credentials.changed.get_or_init(Default::default).clone()
     }
 
     /// A session opened on a worker takes the flag the window already keeps for its tab, so a key
     /// replaced meanwhile is read again before the first request. Before any request was made.
     pub fn share_key_change_flag(&self, flag: Arc<AtomicBool>) {
-        let _ = self.inner.key_changed.set(flag);
+        let _ = self.inner.calls.credentials.changed.set(flag);
     }
 
     /// The conversation as stored.
@@ -1975,7 +1973,7 @@ impl Session {
 
     pub(crate) fn prepare_child(&self) -> Result<(), String> {
         if self.inner.key_loader.is_some() {
-            self.key_change_flag().store(true, Ordering::Release);
+            *self.inner.keys.lock().unwrap()=Default::default();
         }
         self.inner.own_config().map(|_| ())
     }
@@ -2188,8 +2186,7 @@ impl Inner {
     /// ledger keeps undelivered results until the worker knows the key.
     fn notice_key_ready(&self) -> bool {
         self.key_loader.is_none()
-            || (self.keys.try_lock().is_ok_and(|keys| keys.now.is_some())
-                && !self.key_changed.get().is_some_and(|changed| changed.load(Ordering::Acquire)))
+            || self.keys.try_lock().is_ok_and(|keys|keys.now.is_some() && self.calls.credentials.current(&keys))
     }
 
     /// The message about what ended in the background and the conversation does not tell of yet.
@@ -2963,6 +2960,23 @@ mod tab_tests {
         assert_eq!(pieces[0].text, "[key removed] [key removed]");
         assert_eq!(notice.as_deref(), Some(pieces[0].text.as_str()));
         assert!(session.inner.unsaved.lock().unwrap().notice().unwrap().ends_with("fixture-later"));
+    }
+
+    #[test]
+    fn child_client_observes_a_change_even_when_parent_consumes_the_flag() {
+        let mut config=Config::new(crate::Format::OpenAi,"http://localhost",crate::Secret::default(),"model");
+        config.claude_home=None;
+        let load:KeyLoader=Arc::new(||Ok(crate::Secret::new("original-fixture")));
+        let parent=Session::open_tab("parent".into(),config,None,Arc::new(||{}),Some(load.clone())).unwrap();
+        let mut child_config=parent.reviewer();
+        child_config.child=true;
+        let child=Session::open_tab("child".into(),child_config,None,Arc::new(||{}),Some(load)).unwrap();
+        let first=child.inner.client().unwrap();
+        parent.protect_key(&crate::Secret::new("replacement-fixture"));
+        parent.key_change_flag().store(true,Ordering::Release);
+        parent.inner.client().unwrap();
+        assert_eq!(child.mask_text("replacement-fixture"),"[key removed]");
+        assert!(!Arc::ptr_eq(&first,&child.inner.client().unwrap()));
     }
 
     #[test]

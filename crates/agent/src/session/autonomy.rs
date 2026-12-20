@@ -23,6 +23,7 @@ fn total(counts: [u32; 4]) -> u32 {
 }
 
 pub(crate) struct Calls {
+    pub(super) credentials: super::keys::Family,
     used: Mutex<[u32; 4]>,
     limit: u32,
     history: Option<Weak<History>>,
@@ -40,6 +41,7 @@ impl std::fmt::Debug for Calls {
 impl Calls {
     pub(crate) fn new(limit: u32, file: Option<&Arc<History>>, previous: Option<&Calls>) -> Arc<Self> {
         Arc::new(Self {
+            credentials: Default::default(),
             used: Mutex::new(file.map_or([0; 4], |f| *f.calls.lock().unwrap())),
             limit,
             history: file.map(Arc::downgrade),

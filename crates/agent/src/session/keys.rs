@@ -3,7 +3,36 @@
 //! not at all: a key is taken through here and nowhere else, and each one taken is kept out
 //! before the first request can carry it. A key used before stays out after it is replaced.
 
-use std::sync::Arc;
+use std::sync::{Arc,Mutex,Weak,OnceLock,atomic::{AtomicBool,AtomicU64,Ordering}};
+
+/// Shared by a tab and all its Task sessions, including paused runs.
+#[derive(Default)]
+pub(super) struct Family {
+    pub(super) changed: OnceLock<Arc<AtomicBool>>,
+    epoch: AtomicU64,
+    members: Mutex<Vec<Weak<Mutex<Redactor>>>>,
+}
+
+impl Family {
+    pub(super) fn join(&self, used:&Arc<Mutex<Redactor>>) {
+        let mut members=self.members.lock().unwrap();
+        for member in members.iter().filter_map(Weak::upgrade) {
+            let earlier=member.lock().unwrap().clone();
+            used.lock().unwrap().also(&earlier);
+        }
+        members.push(Arc::downgrade(used));
+    }
+
+    pub(super) fn protect(&self,key:&Secret) {
+        self.members.lock().unwrap().retain(|member| {
+            if let Some(used)=member.upgrade() { used.lock().unwrap().add(key); true } else {false}
+        });
+    }
+
+    pub(super) fn current(&self, keys:&Keys)->bool {
+        !self.changed.get().is_some_and(|f|f.load(Ordering::Acquire)) && keys.epoch==self.epoch.load(Ordering::Acquire)
+    }
+}
 
 use super::Inner;
 use crate::config::{Config, Secret};
@@ -12,6 +41,7 @@ use crate::redact::Redactor;
 
 #[derive(Default)]
 pub(super) struct Keys {
+    pub(super) epoch:u64,
     /// The key in use, once taken.
     pub(super) now: Option<Secret>,
     /// The client made for the key in use.
@@ -53,8 +83,13 @@ impl Inner {
 
     /// A replaced key is taken as new: nothing made for the old one is used again.
     fn settled(&self, keys: &mut Keys) {
-        if self.key_changed.get_or_init(Default::default).swap(false, std::sync::atomic::Ordering::AcqRel) {
-            *keys = Keys::default();
+        let family=&self.calls.credentials;
+        if family.changed.get_or_init(Default::default).swap(false, Ordering::AcqRel) {
+            family.epoch.fetch_add(1,Ordering::AcqRel);
+        }
+        let epoch=family.epoch.load(Ordering::Acquire);
+        if keys.epoch!=epoch {
+            *keys = Keys{epoch,..Default::default()};
         }
     }
 
@@ -71,7 +106,7 @@ impl Inner {
             Some(load) => load()?,
             None => self.config.api_key.clone(),
         };
-        self.used.lock().unwrap().add(&key);
+        self.calls.credentials.protect(&key);
         self.tools.context().command_output.remember_key(&key);
         keys.now = Some(key.clone());
         Ok(key)
