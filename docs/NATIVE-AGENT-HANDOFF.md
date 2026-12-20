@@ -146,7 +146,7 @@ Four Fable reviewers read the critical parts at `9b85ecdf`. What they found, and
 **Fable follow-ups on `native/tool-upgrades`:**
 
 - Subagents' Write and Edit calls share their parent turn's undo record.
-- A session file is locked to a single writer. A model change transfers the lock.
+- The session writer holds the session file lock on its writing handle. A model change transfers that handle.
 - ChatGPT reports remote sign-out failures and bounds the callback request line. New endpoint
   names reject `/` and `#`, duplicate MCP prefixes are refused, Write keeps the BOM and CRLF,
   and undo removes unreferenced blobs. Reopening keeps the original date and branch in the prompt.

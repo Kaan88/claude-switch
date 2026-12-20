@@ -36,9 +36,8 @@ pub struct History {
 }
 
 struct State {
-    file: File,
+    writer: Option<Arc<File>>,
     parent: Option<String>,
-    lease: Option<Arc<File>>,
 }
 
 struct LoadedHistory {
@@ -56,10 +55,9 @@ impl History {
         if let Some(dir) = path.parent() {
             std::fs::create_dir_all(dir)?;
         }
-        let mut file = OpenOptions::new().read(true).append(true).create(true).open(path)?;
-        let lease = OpenOptions::new().read(true).write(true).open(path)?;
-        lock_writer(&lease)?;
-        Self::open_locked(path, session_id, cwd, model, &mut file, Arc::new(lease))
+        let writer = OpenOptions::new().read(true).append(true).create(true).open(path)?;
+        lock_writer(&writer)?;
+        Self::open_locked(path, session_id, cwd, model, Arc::new(writer))
     }
 
     fn open_locked(
@@ -67,9 +65,9 @@ impl History {
         session_id: &str,
         cwd: &Path,
         model: &str,
-        file: &mut File,
-        lease: Arc<File>,
+        writer: Arc<File>,
     ) -> io::Result<(History, Conversation)> {
+        let mut file = writer.as_ref();
         let LoadedHistory { conversation, parent, torn, title, environment } = read(file)?;
         if torn {
             file.write_all(b"\n")?;
@@ -79,7 +77,7 @@ impl History {
             session_id: session_id.into(),
             cwd: cwd.to_string_lossy().into_owned(),
             model: model.into(),
-            state: Mutex::new(State { file: file.try_clone()?, parent, lease: Some(lease) }),
+            state: Mutex::new(State { writer: Some(writer), parent }),
             title: Mutex::new(title),
             environment,
             redactor: Default::default(),
@@ -96,16 +94,15 @@ impl History {
         replace: impl FnOnce(History, Conversation) -> anyhow::Result<T>,
     ) -> anyhow::Result<T> {
         let mut old = self.state.lock().unwrap();
-        let lease = old.lease.clone().ok_or_else(|| io::Error::other("This session's writer closed."))?;
-        let mut file = OpenOptions::new().read(true).append(true).open(&self.path)?;
-        let (history, conversation) = Self::open_locked(&self.path, &self.session_id, cwd, model, &mut file, lease)?;
+        let writer = old.writer.clone().ok_or_else(|| io::Error::other("This session's writer closed."))?;
+        let (history, conversation) = Self::open_locked(&self.path, &self.session_id, cwd, model, writer)?;
         let new = replace(history, conversation)?;
-        old.lease = None;
+        old.writer = None;
         Ok(new)
     }
 
     pub(crate) fn close_writer(&self) {
-        self.state.lock().unwrap().lease = None;
+        self.state.lock().unwrap().writer = None;
     }
 
     pub(crate) fn remember_environment(&self, env: &mut crate::prompt::Environment) -> io::Result<()> {
@@ -131,9 +128,7 @@ impl History {
     }
 
     fn write(&self, state: &mut State, mut record: Value) -> io::Result<()> {
-        if state.lease.is_none() {
-            return Err(io::Error::other("This session's writer closed."));
-        }
+        let mut file = state.writer.as_deref().ok_or_else(|| io::Error::other("This session's writer closed."))?;
         #[cfg(test)]
         if self.broken.lock().unwrap().as_ref().is_some_and(|b| record.to_string().contains(b)) {
             return Err(io::Error::other("the disk is full"));
@@ -142,8 +137,8 @@ impl History {
         let mut line = serde_json::to_vec(&record).map_err(io::Error::other)?;
         line.push(b'\n');
         // One write per record: a crash can cut only the last line.
-        state.file.write_all(&line)?;
-        state.file.flush()
+        file.write_all(&line)?;
+        file.flush()
     }
 
     /// The session's title: a rename's (`custom-title`) before the model's (`ai-title`).
@@ -265,13 +260,20 @@ fn lock_writer(file: &File) -> io::Result<()> {
 
 #[cfg(windows)]
 fn lock_writer(file: &File) -> io::Result<()> {
+    // Lock a byte far beyond EOF so transcript readers can still read normal records.
+    lock_writer_at(file, 1 << 62)
+}
+
+#[cfg(windows)]
+fn lock_writer_at(file: &File, offset: u64) -> io::Result<()> {
     use std::os::windows::io::AsRawHandle as _;
     use windows_sys::Win32::Foundation::ERROR_LOCK_VIOLATION;
     use windows_sys::Win32::Storage::FileSystem::{LOCKFILE_EXCLUSIVE_LOCK, LOCKFILE_FAIL_IMMEDIATELY, LockFileEx};
     use windows_sys::Win32::System::IO::{OVERLAPPED, OVERLAPPED_0, OVERLAPPED_0_0};
-    // Lock one byte far beyond EOF, so transcript readers can still read the file.
     let mut at = OVERLAPPED {
-        Anonymous: OVERLAPPED_0 { Anonymous: OVERLAPPED_0_0 { Offset: 0, OffsetHigh: 0x4000_0000 } },
+        Anonymous: OVERLAPPED_0 {
+            Anonymous: OVERLAPPED_0_0 { Offset: offset as u32, OffsetHigh: (offset >> 32) as u32 },
+        },
         ..OVERLAPPED::default()
     };
     // SAFETY: the file handle is live, synchronous, and owns the lock until it closes.
@@ -456,9 +458,9 @@ fn parse(record: &Value) -> Option<Line> {
 
 /// Reads every whole record. Returns the conversation, the last record's uuid, and whether the
 /// file ends in a line cut short.
-fn read(file: &mut File) -> io::Result<LoadedHistory> {
+fn read(mut file: &File) -> io::Result<LoadedHistory> {
     file.seek(SeekFrom::Start(0))?;
-    let mut reader = BufReader::new(&mut *file);
+    let mut reader = BufReader::new(file);
     let mut conversation = Conversation::empty();
     let mut parent = None;
     let mut torn = false;
@@ -502,4 +504,25 @@ fn read(file: &mut File) -> io::Result<LoadedHistory> {
     let mut rest = Vec::new();
     reader.read_to_end(&mut rest)?;
     Ok(LoadedHistory { conversation, parent, torn, title: custom.or(ai), environment })
+}
+
+#[cfg(all(test, windows))]
+mod writer_tests {
+    use super::*;
+
+    #[test]
+    fn appends_use_the_handle_owning_the_byte_range_lock() {
+        let name = format!("cs-history-lock-{}.jsonl", uuid::Uuid::new_v4());
+        let path = std::env::temp_dir().join(name);
+        let (history, _) = History::open(&path, "s", Path::new("."), "model").unwrap();
+        {
+            let state = history.state.lock().unwrap();
+            lock_writer_at(state.writer.as_deref().unwrap(), 0).unwrap();
+        }
+        history.set_title("works while the byte is locked").unwrap();
+        assert_eq!(history.title().as_deref(), Some("works while the byte is locked"));
+        history.close_writer();
+        assert!(std::fs::read_to_string(&path).unwrap().contains("works while the byte is locked"));
+        std::fs::remove_file(path).unwrap();
+    }
 }
