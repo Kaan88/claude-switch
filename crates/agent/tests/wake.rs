@@ -533,7 +533,7 @@ fn news_nobody_told_before_the_session_ended_is_saved_and_not_lost() {
         assert!(t.wakes() == 0);
         if settle {
             // What the window does before it starts the session again on another model.
-            assert!(t.s.settle(), "no turn runs: it could");
+            t.s.settle().unwrap();
             assert_eq!(t.background().len(), 1, "saved as the next message would have brought it");
         }
         drop(t);

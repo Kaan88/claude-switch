@@ -25,7 +25,7 @@ use crate::event::{self, End, Event, Usage};
 use crate::history::History;
 use crate::provider::{self, Client};
 use crate::store::{Loaded, Observer, Store};
-use crate::tools::shells::Background;
+
 use crate::tools::{Context, Tools};
 
 pub type Wake = Arc<dyn Fn() + Send + Sync>;
@@ -36,6 +36,7 @@ impl Drop for Inner {
         // conversation, as the next message would have brought it: a session opened on the file
         // then knows the model reads it, and what the work wrote is not lost.
         if self.config.wake
+            && !*self.tools.context().shells.sealed.lock().unwrap()
             && let Ok(state) = self.state.try_lock()
             && !state.running
             && state.asking.is_empty()
@@ -370,6 +371,12 @@ impl Session {
         }
         let client = provider::build_for_session(&config, &id)?;
         let events = Events { queue: Arc::default(), wake, steering: Arc::default() };
+        let mut history = history;
+        let mut records = file.as_ref().map(|h| std::mem::take(&mut *h.work.lock().unwrap())).unwrap_or_default();
+        let known = records.len();
+        if config.wake {
+            crate::news::legacy(&mut history, &mut records);
+        }
         let store = Store::new(id.clone(), history, Arc::new(events.clone()), file.clone());
         let temp_undo = file.is_none();
         let undo_dir = match &file {
@@ -422,9 +429,7 @@ impl Session {
         tools = tools.without(&config.tools_without);
         let tools = Arc::new(tools);
         if config.wake {
-            // Work an earlier run left: the model is told with the next message, and no ID is used twice.
-            let scan = crate::news::scan(&store.snapshot());
-            tools.context().shells.restore(scan.open, scan.last);
+            tools.context().shells.restore(store.clone(), records, known);
         }
         if let Some(s) = &subagents {
             let events = events.clone();
@@ -600,7 +605,14 @@ impl Session {
             return Err("The conversation was not compacted: the summary was empty.".into());
         }
         let conversation = self.inner.store.snapshot();
-        let compacted = crate::compaction::compacted(conversation.messages(), summary);
+        let shells = &self.inner.tools.context().shells;
+        let _gate = shells.sealed.lock().unwrap();
+        let mut compacted = crate::compaction::compacted(conversation.messages(), summary);
+        if self.inner.config.wake
+            && let Some(news) = shells.news(&compacted, false)
+        {
+            compacted.push(news);
+        }
         self.inner.store.replace(compacted).map_err(|e| format!("Could not save the compaction: {e}"))?;
         // A notice the summary hides that the model never answered is told again (`news::scan`).
         self.inner.wake_soon();
@@ -632,19 +644,46 @@ impl Session {
         Session { inner: self.inner.clone() }
     }
 
-    /// Saves what is told of background work that ended, as the next message would before it:
-    /// the model reads it with that message, and a session opened on the file in the meantime
-    /// knows it is told. For a window that starts the session again on another model, or writes
-    /// a summary of it. Nothing while a turn runs or a call waits for an answer; says whether it
-    /// could.
-    pub fn settle(&self) -> bool {
-        match self.inner.at_rest() {
-            Some(_) => {
-                let _ = self.inner.save_news();
-                true
-            }
-            None => false,
+    /// Save through the same queue as tool results. Keep the old session live
+    /// when the write fails so a later attempt can retry.
+    pub fn settle(&self) -> Result<u64, String> {
+        let _state = self.inner.at_rest().ok_or("Wait for the turn to finish.")?;
+        let _gate = self.inner.tools.context().shells.sealed.lock().unwrap();
+        self.flush_results()?;
+        self.inner.save_news()?;
+        Ok(self.version())
+    }
+
+    /// No wake or publication can slip between the final save and opening
+    /// the file again. On failure the old session retains ownership.
+    pub fn switch_model<T>(&self, open: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
+        let mut state = self.inner.at_rest().ok_or("Wait for the turn to finish.")?;
+        let shells = &self.inner.tools.context().shells;
+        let mut sealed = shells.sealed.lock().unwrap();
+        self.flush_results()?;
+        self.inner.save_news()?;
+        let next = open()?;
+        *sealed = true;
+        state.closed = true;
+        Ok(next)
+    }
+
+    /// Apply a completed summary. The new session gets a separate, durable
+    /// notice before its first prompt, with its own copy of the output.
+    pub fn handover_to(&self, basis: u64, next: &Session) -> Result<(), String> {
+        let mut state = self.inner.at_rest().ok_or("Wait for the turn to finish.")?;
+        if self.version() != basis || self.inner.undo.staged().is_some() {
+            return Err("The conversation changed while the summary was written.".into());
         }
+        let shells = &self.inner.tools.context().shells;
+        let mut sealed = shells.sealed.lock().unwrap();
+        self.flush_results()?;
+        self.inner.save_news()?;
+        shells.transfer(&self.inner.store.snapshot(), &next.inner.tools.context().shells);
+        next.settle()?;
+        *sealed = true;
+        state.closed = true;
+        Ok(())
     }
 
     /// The session's MCP servers and where each stands.
@@ -939,7 +978,7 @@ impl Inner {
             self.store.replace(kept).map_err(|e| format!("Could not save the undo: {e}"))?;
         }
         // What the undone turns told of background work went with them: it is told again with the
-        // next message, and work only they knew of is not told of (`Shells::untold`).
+        // next message, and work only they knew of is not told of (`Shells::pending`).
         self.undo.commit(&prompts)
     }
 
@@ -951,18 +990,19 @@ impl Inner {
     }
 
     /// Background work that ended and the conversation does not tell the model of.
-    fn untold(&self) -> Vec<Arc<Background>> {
-        self.tools.context().shells.untold(&self.store.snapshot())
+    fn has_news(&self) -> bool {
+        let scan = crate::news::scan(&self.store.snapshot());
+        !self.tools.context().shells.pending(&scan, false).is_empty()
     }
 
     /// Whether background work that ended may go to the model now without the user.
     fn may_wake(&self, state: &State) -> bool {
-        self.config.wake && !state.quiet && !state.closed && !self.untold().is_empty()
+        self.config.wake && !state.quiet && !state.closed && self.has_news()
     }
 
     /// Starts a turn shortly, if background work ended and nothing stands in the way then.
     fn wake_soon(self: &Arc<Self>) {
-        if !self.config.wake || self.untold().is_empty() {
+        if !self.config.wake || !self.has_news() {
             return;
         }
         let this = Arc::downgrade(self);
@@ -991,8 +1031,7 @@ impl Inner {
         if !self.config.wake {
             return None;
         }
-        let ended = self.untold();
-        (!ended.is_empty()).then(|| crate::news::message(&ended, steered))
+        self.tools.context().shells.news(&self.store.snapshot(), steered)
     }
 
     /// Saves that message, as the next one of the user would have it saved before it: the model
@@ -1147,7 +1186,7 @@ impl Inner {
             if std::mem::take(&mut state.answered) {
                 return None;
             }
-            // What it tells of is told once the message is in the conversation (`Shells::untold`);
+            // What it tells of is told once the message is in the conversation (`Shells::pending`);
             // stopped before that, it is told again.
             this.take_news(true)
         });
@@ -1215,6 +1254,9 @@ impl Inner {
         }
     }
 }
+
+#[cfg(test)]
+mod ledger;
 
 #[cfg(test)]
 mod tests {

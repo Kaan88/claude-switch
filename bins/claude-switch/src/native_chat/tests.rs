@@ -1180,9 +1180,9 @@ fn the_meter_settles_untold_news_for_the_next_session_on_the_file() {
     std::fs::write(dir.join("a"), "").unwrap();
     pane.until("the command ended", |p| p.status.panels.shells[0].state == ChildState::Finished);
     // What the window does before it starts the session again on another model.
-    let settled = meter.settle.call().expect("no turn runs: it could settle");
+    let settled = meter.session().unwrap().settle().expect("no turn runs: it could settle");
     pane.drain();
-    assert_eq!(meter.settle.call(), Some(settled), "settled once: nothing is left to save");
+    assert_eq!(meter.session().unwrap().settle(), Ok(settled), "settled once: nothing is left to save");
     assert_eq!(
         meter.version.load(std::sync::atomic::Ordering::Relaxed),
         settled,

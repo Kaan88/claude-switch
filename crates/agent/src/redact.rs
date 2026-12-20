@@ -181,6 +181,37 @@ impl Redactor {
         Cow::Owned(text.replace(self.key.expose(), GONE))
     }
 
+    /// Copy a byte stream, retaining enough lookahead to redact keys that
+    /// straddle a chunk boundary. Preserve byte offsets for range reads.
+    pub(crate) fn copy(&self, source: &mut impl std::io::Read, dest: &mut impl std::io::Write) -> std::io::Result<()> {
+        let key = self.key.expose().as_bytes();
+        if key.is_empty() {
+            std::io::copy(source, dest)?;
+            return Ok(());
+        }
+        let mut buf = vec![0; 64 * 1024 + key.len()];
+        let mut left = 0;
+        loop {
+            let n = source.read(&mut buf[left..])?;
+            let size = left + n;
+            let mut pos = 0;
+            while pos + key.len() <= size {
+                if buf[pos..].starts_with(key) {
+                    buf[pos..pos + key.len()].fill(b'*');
+                    pos += key.len();
+                } else {
+                    pos += 1;
+                }
+            }
+            if n == 0 {
+                return dest.write_all(&buf[..size]);
+            }
+            dest.write_all(&buf[..pos])?;
+            buf.copy_within(pos..size, 0);
+            left = size - pos;
+        }
+    }
+
     /// A Debug-formatted error may contain the escaped spelling of the key.
     pub(crate) fn debug_text(&self, text: &str) -> String {
         let text = self.text(text);
@@ -217,6 +248,16 @@ impl Redactor {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn redaction_across_archive_chunks_preserves_ranges() {
+        let r = Redactor::new(&Secret::new("redact-me"));
+        let source = format!("{}redact-meend", "x".repeat(65540));
+        let mut out = Vec::new();
+        r.copy(&mut source.as_bytes(), &mut out).unwrap();
+        assert_eq!(out.len(), source.len());
+        assert!(out.ends_with(b"*********end"));
+    }
 
     #[test]
     fn the_key_goes_and_the_shape_stays() {

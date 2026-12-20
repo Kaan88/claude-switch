@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Native tabs keep background results through model changes, undo, compaction and handover. Long reports stay readable after reopening, and a failed save leaves the current session open.
+
 - Native tabs save any waiting tool results before compaction, handover, model changes, or closing.
 - The native agent keeps completed tool results in the conversation if a save fails, and retries the save before accepting more work.
 

@@ -20,7 +20,10 @@ use serde_json::{Value, json};
 /// Our own record type: hidden messages and changes to earlier messages.
 pub const OWN_TYPE: &str = "native-agent";
 
+use crate::tools::shells::Record;
+
 pub struct History {
+    pub(crate) work: Mutex<Vec<Record>>,
     path: PathBuf,
     session_id: String,
     cwd: String,
@@ -49,11 +52,13 @@ impl History {
             std::fs::create_dir_all(dir)?;
         }
         let mut file = OpenOptions::new().read(true).append(true).create(true).open(path)?;
-        let (conversation, parent, torn, title) = read(&mut file)?;
+        let mut work = Vec::new();
+        let (conversation, parent, torn, title) = read(&mut file, &mut work, path)?;
         if torn {
             file.write_all(b"\n")?;
         }
         let history = History {
+            work: Mutex::new(work),
             path: path.to_path_buf(),
             session_id: session_id.into(),
             cwd: cwd.to_string_lossy().into_owned(),
@@ -71,6 +76,16 @@ impl History {
     pub fn without_key(mut self, key: &crate::Secret) -> History {
         self.redactor = crate::redact::Redactor::new(key);
         self
+    }
+
+    pub(crate) fn work(&self, item: &Record) -> io::Result<()> {
+        if let (Some(archive), Some(name)) = (&item.archive, &item.file) {
+            archive.save(&self.path, name, &self.redactor)?;
+        }
+        self.write(
+            &mut self.state.lock().unwrap(),
+            json!({"type": OWN_TYPE, "op":"work", "sessionId": self.session_id, "item": item}),
+        )
     }
 
     fn write(&self, state: &mut State, mut record: Value) -> io::Result<()> {
@@ -373,7 +388,11 @@ fn parse(record: &Value) -> Option<Line> {
 
 /// Reads every whole record. Returns the conversation, the last record's uuid, and whether the
 /// file ends in a line cut short.
-fn read(file: &mut File) -> io::Result<(Conversation, Option<String>, bool, Option<String>)> {
+fn read(
+    file: &mut File,
+    work: &mut Vec<Record>,
+    path: &Path,
+) -> io::Result<(Conversation, Option<String>, bool, Option<String>)> {
     file.seek(SeekFrom::Start(0))?;
     let mut reader = BufReader::new(&mut *file);
     let mut conversation = Conversation::empty();
@@ -387,7 +406,7 @@ fn read(file: &mut File) -> io::Result<(Conversation, Option<String>, bool, Opti
             break;
         }
         let complete = line.last() == Some(&b'\n');
-        let Ok(record) = serde_json::from_slice::<Value>(&line) else {
+        let Ok(mut record) = serde_json::from_slice::<Value>(&line) else {
             if !complete {
                 torn = true;
             }
@@ -404,6 +423,14 @@ fn read(file: &mut File) -> io::Result<(Conversation, Option<String>, bool, Opti
             (Some("custom-title"), Some(t), _) => custom = Some(t.to_owned()),
             (Some("ai-title"), _, Some(t)) => ai = Some(t.to_owned()),
             _ => {}
+        }
+        if record["type"] == OWN_TYPE && record["op"] == "work" {
+            let mut item: Record = serde_json::from_value(record["item"].take()).map_err(io::Error::other)?;
+            if let Some(name) = &item.file {
+                item.archive = crate::tools::shells::archive::Archive::open(path, name).ok();
+            }
+            work.push(item);
+            continue;
         }
         match parse(&record) {
             Some(Line::Message(m)) => conversation.push(m),

@@ -40,6 +40,7 @@ where
                 m.role == Role::User
                     && !m.is_tool_response()
                     && m.is_user_visible()
+                    && !crate::news::steered(m)
                     && (notices || !crate::news::is_news(m))
             })
         };
@@ -53,8 +54,11 @@ where
         // A wake starts after a turn that ended with an answer of the model's own (nothing starts
         // by itself after a stopped or failed one); notices that come into the wake do not start
         // its count over, as the user's message would.
-        let since_wake = woke
-            .then(|| (since_user + 1..start).rev().find(|&i| ends_turn(&messages[i..i + 1])).map_or(start, |i| i + 1));
+        let since_wake = if woke {
+            (since_user + 1..start).rev().find(|&i| ends_turn(&messages[i..i + 1])).map(|i| i + 1)
+        } else {
+            None
+        };
         let over = assistant_turn_count(&messages[since_user..]) >= self.max_turns
             || since_wake
                 .is_some_and(|at| assistant_turn_count(&messages[at..]) >= self.wake_turns.min(self.max_turns));
@@ -112,8 +116,11 @@ mod tests {
         let mut m = vec![Message::user().with_text("build"), call("a"), result("a"), call("b"), result("b"), notice()];
         assert!(stops(2, 40, &m), "two answers since the user wrote");
         assert!(!stops(3, 40, &m));
+        assert!(!stops(6, 1, &m), "a notice inside a user turn is not a wake");
+        m.last_mut().unwrap().metadata.set_operation_note("background", "steered", serde_json::json!(true));
         m.push(call("c"));
         m.push(result("c"));
+        assert!(!stops(6, 1, &m), "a step after a steered notice keeps the user budget");
         assert!(stops(3, 40, &m), "a third answer since the user wrote");
         m.push(Message::user().with_text("and now?"));
         m.push(call("d"));

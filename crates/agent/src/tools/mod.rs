@@ -402,7 +402,7 @@ impl ToolProvider<Loaded> for Tools {
             && let Some(env_remove) = &self.shell
         {
             let input = call.arguments.unwrap_or_default();
-            return Ok(match bash::run(&self.cx, request_id, &input, env_remove).await {
+            return Ok(match bash::run_in_step(&self.cx, request_id, &input, env_remove, Some(session)).await {
                 Ok(text) => CallToolResult::success(vec![ContentBlock::text(text)]),
                 Err(text) => CallToolResult::error(vec![ContentBlock::text(text)]),
             });
@@ -411,7 +411,7 @@ impl ToolProvider<Loaded> for Tools {
             && let Some(mcp) = &self.mcp
         {
             let shells = self.cx.wake.then_some(&self.cx.shells);
-            return Ok(mcp.call(&call.name, call.arguments, request_id, shells).await);
+            return Ok(mcp.call(&call.name, call.arguments, request_id, shells, session).await);
         }
         if call.name == crate::skills::NAME && !self.skills.is_empty() {
             let input = call.arguments.unwrap_or_default();
@@ -450,9 +450,22 @@ impl ToolProvider<Loaded> for Tools {
         {
             return Ok(CallToolResult::error(vec![ContentBlock::text(why)]));
         }
-        let output = tokio::task::spawn_blocking(move || handler.call(&cx, &input))
-            .await
-            .unwrap_or_else(|e| Err(format!("The tool failed: {e}")));
+        let output = if call.name == "BashOutput" {
+            shells::BashOutput::read(&cx, &input, request_id, &mut session.reads())
+        } else {
+            let killed = if call.name == "KillShell" { string(&input, "shell_id").map(str::to_owned) } else { None };
+            let output = tokio::task::spawn_blocking(move || handler.call(&cx, &input))
+                .await
+                .unwrap_or_else(|e| Err(format!("The tool failed: {e}")));
+            if let Some(id) = killed
+                && output.is_ok()
+            {
+                let mut reads = session.reads();
+                let to = reads.offset(&id);
+                reads.read(request_id, &id, to, true);
+            }
+            output
+        };
         Ok(match output {
             Ok(text) => CallToolResult::success(vec![ContentBlock::text(text)]),
             Err(text) => CallToolResult::error(vec![ContentBlock::text(text)]),
