@@ -15,6 +15,12 @@ name = "fake-mcp"
 path = "src/bin/fake_mcp.rs"
 required-features = ["fake"]
 
+# Read only: compares the owner's OpenCode sessions with and without Magic Context. Its tests run
+# with the workspace's.
+[[example]]
+name = "opencode_usage"
+test = true
+
 [dependencies]
 # oi-kit is an alpha: pinned exactly so that `cargo update` cannot move it (docs/NATIVE-AGENT-PLAN.md, D1).
 # No default features: its default turns on reqwest's rustls with aws-lc-rs, and Switch uses ring.
@@ -74,3 +80,5 @@ serde = { version = "1", features = ["derive"] }
 claude-switch-agent = { path = ".", features = ["fake"] }
 # The history file must read back through the transcript reader and the handover (N2).
 claude-switch-core = { path = "../core" }
+# Magic Context's store, read only, by the opencode_usage example. Bundled: nothing to install.
+rusqlite = { version = "0.44", features = ["bundled"] }
