@@ -1084,6 +1084,62 @@ fn growing_answer_keeps_scroll_position_and_selection() {
 }
 
 #[test]
+fn a_compactions_muted_line_keeps_the_scroll_place_the_messages_above_and_the_draft() {
+    let port = FakePort::new();
+    port.push_status(ready_status());
+    let mut items = Vec::new();
+    for i in 0..16u64 {
+        items.push((ItemId { offset: i * 10 + 1, block: 0 }, prompt_item(&format!("Prompt turn {i} with details."))));
+        items.push((
+            ItemId { offset: i * 10 + 2, block: 0 },
+            assistant_item(&format!(
+                "Answer {i}: a multi-line explanation of module_{i}.\n\n- Step A for turn {i}\n- Step B for turn {i}"
+            )),
+        ));
+    }
+    port.push(Update::Items { message_ids: Default::default(), reset: true, upsert: items, remove: Vec::new() });
+    let mut pane =
+        OpenCodePane::new(Box::new(port.clone()), PathBuf::from("/repo"), String::from("Unsent text in the box"));
+    let now = Instant::now();
+    draw_frame(&mut pane, &dark_pal(), 900.0, 620.0, 1.0, now);
+    // Scrolled up away from the bottom, with unsent text in the message box.
+    pane.wheel(450.0, 200.0, 0.0, 500.0, now);
+    draw_frame(&mut pane, &dark_pal(), 900.0, 620.0, 1.0, now);
+    let offset_before = pane.ui.offset();
+    assert!(offset_before > 0.0);
+    let before = pane.model.items.clone();
+    assert_eq!(pane.draft(), "Unsent text in the box");
+    // What the port sends when an automatic compaction lands: the one muted line, and the
+    // context count gone with it.
+    let line = Item {
+        timestamp: None,
+        kind: ItemKind::Notice { kind: NoticeKind::Compaction, text: "The summary so far.".into() },
+    };
+    port.push(Update::Items {
+        message_ids: Default::default(),
+        reset: false,
+        upsert: vec![(ItemId { offset: 900, block: 0 }, line)],
+        remove: Vec::new(),
+    });
+    let mut status = ready_status();
+    status.panels.context.tokens = None;
+    status.panels.context.percent = None;
+    port.push_status(status);
+    pane.drain();
+    draw_frame(&mut pane, &dark_pal(), 900.0, 620.0, 1.0, now);
+    assert!(
+        (pane.ui.offset() - offset_before).abs() < 1.0,
+        "the scroll place moved from {offset_before} to {}",
+        pane.ui.offset()
+    );
+    assert_eq!(pane.draft(), "Unsent text in the box");
+    for (id, item) in &before {
+        assert_eq!(pane.model.items.get(id), Some(item), "the messages above stay");
+    }
+    assert_eq!(pane.model.items.len(), before.len() + 1, "and the one muted line");
+}
+
+#[test]
 fn long_conversation_scroll_copy_links_expand_and_find_work() {
     let port = FakePort::new();
     port.push_status(ready_status());
