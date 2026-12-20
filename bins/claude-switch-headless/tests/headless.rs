@@ -221,6 +221,16 @@ fn auto_mode_without_a_sandbox_does_not_start() {
     assert!(model.requests().is_empty(), "nothing ran without the sandbox");
 }
 
+#[cfg(windows)]
+#[test]
+fn the_mxc_helper_flag_reaches_the_locked_windows_launcher() {
+    let place = Place::new("mxc-entry");
+    let output = place.bare(&["--native-mxc"]).output().unwrap();
+    assert_eq!(output.status.code(), Some(125));
+    assert!(output.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("Auto mode is not available on Windows yet"));
+}
+
 #[test]
 fn a_message_in_the_middle_of_a_turn_steers_it() {
     let place = Place::new("steer");
