@@ -40,18 +40,36 @@ pub(super) fn remove_finished(path: &Path) -> io::Result<bool> {
     Ok(true)
 }
 
+pub(super) fn logs(root: &Path) -> io::Result<Vec<PathBuf>> {
+    let mut dirs = vec![root.to_path_buf()];
+    let mut files = Vec::new();
+    while let Some(dir) = dirs.pop() {
+        for entry in fs::read_dir(dir)? {
+            let entry = entry?;
+            let name = entry.file_name();
+            let kind = entry.file_type()?;
+            if kind.is_file() && name.to_str().is_some_and(name_is_capture) {
+                files.push(entry.path());
+            } else if kind.is_dir()
+                && name.to_str().and_then(|s| s.strip_prefix("session-"))
+                    .is_some_and(|s| uuid::Uuid::parse_str(s).is_ok())
+            {
+                dirs.push(entry.path());
+            }
+        }
+    }
+    Ok(files)
+}
+
 pub(super) fn reserve(root: &Path, growth: u64, free: u64, limit: u64, floor: u64) -> io::Result<()> {
     if free.saturating_sub(growth) < floor {
         return Err(io::Error::other("less than 5 GB of free disk space"));
     }
 
     let mut files = Vec::<(_, PathBuf, u64)>::new();
-    for entry in fs::read_dir(root)? {
-        let entry = entry?;
-        if entry.file_name().to_str().is_some_and(name_is_capture) && entry.file_type()?.is_file() {
-            let meta = entry.metadata()?;
-            files.push((meta.modified()?, entry.path(), meta.len()));
-        }
+    for path in logs(root)? {
+        let meta = fs::metadata(&path)?;
+        files.push((meta.modified()?, path, meta.len()));
     }
     let mut used = files.iter().map(|(_, _, len)| len).sum::<u64>();
     if used.saturating_add(growth) <= limit {

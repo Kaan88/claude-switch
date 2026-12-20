@@ -408,6 +408,9 @@ impl Subagents {
         }
         config.subagent_models = Vec::new();
         config.child = true;
+        if let Some(scope) = &mut config.capture_scope {
+            scope.push(uuid::Uuid::parse_str(&child.id).unwrap_or_else(|_| uuid::Uuid::new_v4()));
+        }
         config.wake = false;
         config.parent_undo = child.anchor.as_ref().map(|anchor| (self.undo.clone(), anchor.clone()));
         let woke = Arc::new(tokio::sync::Notify::new());

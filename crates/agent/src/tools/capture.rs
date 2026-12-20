@@ -18,6 +18,7 @@ const RETENTION: Duration = Duration::from_secs(7 * 24 * 3600);
 pub(super) struct Capture {
     file: File,
     path: PathBuf,
+    root: PathBuf,
     size: u64,
     read: u64,
     dropped: u64,
@@ -44,23 +45,23 @@ impl Capture {
                 }
             });
         });
-        Self::create(&dir, budget::COMMAND)
+        let session = cx.capture_space.output_dir(&dir)?;
+        Self::in_dir(&dir, &session, budget::COMMAND)
     }
 
-    fn create(dir: &Path, max_bytes: u64) -> io::Result<Self> {
-        let _quota = budget::lock(dir)?;
+    fn in_dir(root: &Path, dir: &Path, max_bytes: u64) -> io::Result<Self> {
+        let _quota = budget::lock(root)?;
         let path = dir.join(format!("bash-{}.log", uuid::Uuid::new_v4()));
         let lease = budget::lease(&path)?;
         let file = private_file(&path)?;
-        Ok(Self { file, path, size: 0, read: 0, dropped: 0, unsaved: 0, max_bytes, lease: Some(lease), failure: None })
+        Ok(Self { file, path, root: root.to_path_buf(), size: 0, read: 0, dropped: 0, unsaved: 0, max_bytes, lease: Some(lease), failure: None })
     }
 
     pub fn push(&mut self, bytes: &[u8]) {
         if self.failure.is_none() {
-            let dir = self.path.parent().expect("capture has a directory").to_path_buf();
-            let result = budget::lock(&dir).and_then(|_quota| {
+            let result = budget::lock(&self.root).and_then(|_quota| {
                 let growth = (bytes.len() as u64).min(self.max_bytes.saturating_sub(self.size));
-                budget::reserve(&dir, growth, budget::free_space(&dir)?, budget::FOLDER, budget::FREE)?;
+                budget::reserve(&self.root, growth, budget::free_space(&self.root)?, budget::FOLDER, budget::FREE)?;
                 self.save(bytes)
             });
             if let Err(error) = result {
@@ -116,7 +117,7 @@ impl Capture {
 
     pub fn finish(&mut self) {
         let _ = self.file.set_modified(SystemTime::now());
-        if let Ok(_quota) = budget::lock(self.path.parent().expect("capture has a directory")) {
+        if let Ok(_quota) = budget::lock(&self.root) {
             drop(self.lease.take());
             let _ = fs::remove_file(self.path.with_extension("active"));
         } else {
@@ -259,13 +260,26 @@ fn continuation(b: u8) -> bool {
     b & 0xc0 == 0x80
 }
 
+pub(super) fn root() -> PathBuf {
+    #[cfg(unix)]
+    {
+        // SAFETY: geteuid has no arguments and reads the current process identity.
+        let uid = unsafe { libc::geteuid() };
+        std::env::temp_dir().join(format!("claude-switch-output-{uid}"))
+    }
+    #[cfg(windows)]
+    {
+        std::env::temp_dir().join("claude-switch-output")
+    }
+}
+
 fn directory() -> io::Result<PathBuf> {
     #[cfg(unix)]
     let dir = {
         use std::os::unix::fs::{DirBuilderExt as _, MetadataExt as _};
         // SAFETY: geteuid has no arguments and reads the current process identity.
         let uid = unsafe { libc::geteuid() };
-        let dir = std::env::temp_dir().join(format!("claude-switch-output-{uid}"));
+        let dir = root();
         match fs::DirBuilder::new().mode(0o700).create(&dir) {
             Ok(()) => {}
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
@@ -279,7 +293,7 @@ fn directory() -> io::Result<PathBuf> {
     };
     #[cfg(windows)]
     let dir = {
-        let dir = std::env::temp_dir().join("claude-switch-output");
+        let dir = root();
         fs::create_dir_all(&dir)?;
         dir
     };
@@ -287,18 +301,15 @@ fn directory() -> io::Result<PathBuf> {
 }
 
 fn sweep(dir: &Path) {
-    let Ok(entries) = fs::read_dir(dir) else { return };
+    let Ok(entries) = budget::logs(dir) else { return };
     let now = SystemTime::now();
-    for entry in entries.flatten() {
-        let name = entry.file_name();
-        let owned = name.to_str().is_some_and(budget::name_is_capture);
-        if owned
-            && entry.metadata().is_ok_and(|m| {
+    for path in entries {
+        if fs::metadata(&path)            .is_ok_and(|m| {
                 m.is_file()
                     && m.modified().ok().and_then(|t| now.duration_since(t).ok()).is_some_and(|age| age >= RETENTION)
             })
         {
-            let _ = fs::remove_file(entry.path());
+            let _ = fs::remove_file(path);
         }
     }
 }
@@ -384,7 +395,7 @@ mod tests {
     #[test]
     fn capture_limit_keeps_first_and_latest_output_and_tracks_unread_bytes() {
         let dir = TestFolder::new();
-        let mut capture = Capture::create(dir.path(), 20).unwrap();
+        let mut capture = Capture::in_dir(dir.path(), dir.path(), 20).unwrap();
         capture.save(b"0123456789abcdefghij").unwrap();
         assert_eq!(capture.preview(true, true, None), "0123456789abcdefghij");
 
@@ -413,7 +424,7 @@ mod tests {
             .unwrap()
             .set_modified(SystemTime::now() - Duration::from_secs(60))
             .unwrap();
-        let mut running = Capture::create(dir.path(), 20).unwrap();
+        let mut running = Capture::in_dir(dir.path(), dir.path(), 20).unwrap();
         running.save(b"active").unwrap();
         File::options()
             .write(true)
@@ -432,6 +443,46 @@ mod tests {
         let error = budget::reserve(dir.path(), 9, 100, 14, 5).unwrap_err();
         assert!(error.to_string().contains("folder"));
         assert!(running.path.exists());
+    }
+
+    #[test]
+    fn ancestor_tools_can_see_child_logs_but_not_unrelated_logs() {
+        use crate::tools::{Context, Glob, Grep, Handler, Read};
+        use serde_json::json;
+        let cwd = TestFolder::new();
+        let parent_id = uuid::Uuid::new_v4();
+        let parent = Context::new(cwd.path().into()).with_capture_scope(&[parent_id]);
+        let child = Context::new(cwd.path().into()).with_capture_scope(&[parent_id, uuid::Uuid::new_v4()]);
+        let stranger = Context::new(cwd.path().into());
+        let mut parent_log = Capture::new(&parent).unwrap();
+        let mut child_log = Capture::new(&child).unwrap();
+        let mut other_log = Capture::new(&stranger).unwrap();
+        for log in [&mut parent_log, &mut child_log, &mut other_log] {
+            log.save(b"an output fixture\n").unwrap();
+        }
+
+        let read = json!({"file_path": child_log.path});
+        assert!(Read.call(&parent, read.as_object().unwrap()).unwrap().contains("an output fixture"));
+        assert!(Read.call(&stranger, read.as_object().unwrap()).is_err());
+        let read_parent = json!({"file_path": parent_log.path});
+        assert!(Read.call(&child, read_parent.as_object().unwrap()).is_err());
+        let glob = json!({"path": child_log.root, "pattern": "**/bash-*.log"});
+        let found = Glob.call(&parent, glob.as_object().unwrap()).unwrap();
+        assert!(found.contains(&super::super::shown(&child_log.path)));
+        assert!(!found.contains(&super::super::shown(&other_log.path)));
+        let grep = json!({"path": child_log.root, "pattern": "an output fixture"});
+        let found = Grep.call(&parent, grep.as_object().unwrap()).unwrap();
+        assert!(found.contains(&super::super::shown(&child_log.path)));
+        assert!(!found.contains(&super::super::shown(&other_log.path)));
+        let grep_private = json!({"path": other_log.path, "pattern": "an output fixture"});
+        assert!(Grep.call(&parent, grep_private.as_object().unwrap()).is_err());
+
+        for mut log in [parent_log, child_log, other_log] {
+            log.finish();
+            let path = log.path.clone();
+            drop(log);
+            fs::remove_file(path).unwrap();
+        }
     }
 
     #[test]

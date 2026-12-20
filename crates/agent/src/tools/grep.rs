@@ -45,6 +45,9 @@ impl Handler for Grep {
     fn call(&self, cx: &Context, input: &serde_json::Map<String, Value>) -> Output {
         let pattern = string(input, "pattern").ok_or("pattern is required.")?;
         let root = cx.resolve(string(input, "path").unwrap_or("."));
+        if !super::glob::visible_root(cx, &root) {
+            return Err("This command output belongs to another session.".into());
+        }
         if !root.exists() {
             return Err(format!("{} does not exist.", shown(&root)));
         }

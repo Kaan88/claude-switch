@@ -37,6 +37,9 @@ impl Handler for Glob {
     fn call(&self, cx: &Context, input: &serde_json::Map<String, Value>) -> Output {
         let pattern = string(input, "pattern").ok_or("pattern is required.")?;
         let root = cx.resolve(string(input, "path").unwrap_or("."));
+        if !visible_root(cx, &root) {
+            return Err("This command output belongs to another session.".into());
+        }
         if !root.is_dir() {
             return Err(format!("{} is not a folder.", shown(&root)));
         }
@@ -80,17 +83,22 @@ pub fn walker(root: &std::path::Path) -> ignore::WalkBuilder {
     w
 }
 
-/// [`walker`], leaving out Switch's own settings folder ([`Context::is_private`]).
+pub(super) fn visible_root(cx: &Context, root: &std::path::Path) -> bool {
+    let real = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+    cx.capture_space.resolved().allows(&real, true)
+}
+
+/// Walk the files visible to this session, including its own command output.
 pub fn walker_for(cx: &Context, root: &std::path::Path) -> ignore::WalkBuilder {
     let mut w = walker(root);
-    if !cx.private.is_empty() {
-        let canon_root = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
-        let (root, private) = (root.to_path_buf(), cx.private.clone());
-        w.filter_entry(move |e| {
-            let real =
-                e.path().strip_prefix(&root).map(|rel| canon_root.join(rel)).unwrap_or_else(|_| e.path().to_path_buf());
-            e.file_name() != ".git" && !private.iter().any(|p| real.starts_with(p) || e.path().starts_with(p))
-        });
-    }
+    let canon_root = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+    let (root, private, capture_space) = (root.to_path_buf(), cx.private.clone(), cx.capture_space.resolved());
+    w.filter_entry(move |e| {
+        let real =
+            e.path().strip_prefix(&root).map(|rel| canon_root.join(rel)).unwrap_or_else(|_| e.path().to_path_buf());
+        e.file_name() != ".git"
+            && !private.iter().any(|p| real.starts_with(p) || e.path().starts_with(p))
+            && capture_space.allows(&real, true)
+    });
     w
 }

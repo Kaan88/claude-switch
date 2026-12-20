@@ -51,6 +51,10 @@ impl Handler for Read {
                 shown(&path)
             ));
         }
+        let real = std::fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
+        if !cx.capture_space.resolved().allows(&real, false) {
+            return Err("This command output belongs to another session.".into());
+        }
         let meta = std::fs::metadata(&path).map_err(|e| match e.kind() {
             std::io::ErrorKind::NotFound => format!("File does not exist: {}", shown(&path)),
             _ => format!("Cannot read {}: {e}", shown(&path)),

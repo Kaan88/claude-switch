@@ -314,11 +314,12 @@ impl Session {
     }
 
     /// Reopen the idle tab on another model, transferring its exclusive history writer.
-    pub fn reopen_file(&self, config: Config, wake: Wake) -> anyhow::Result<Session> {
+    pub fn reopen_file(&self, mut config: Config, wake: Wake) -> anyhow::Result<Session> {
         let mut state = self.inner.state.lock().unwrap();
         anyhow::ensure!(!state.running && state.asking.is_empty() && !state.closed, "The session is still busy.");
         let _edit = self.inner.undo.edits.lock().unwrap();
         let file = self.inner.file.as_ref().ok_or_else(|| anyhow::anyhow!("The session has no history file."))?;
+        config.capture_scope = self.inner.config.capture_scope.clone();
         let id = self.inner.id.clone();
         let cwd = config.cwd.clone();
         let model = config.model.clone();
@@ -370,7 +371,11 @@ impl Session {
             let conversation = store.snapshot();
             undo.forget_staged_unless(|id| conversation.messages().iter().any(|m| m.id.as_deref() == Some(id)));
         }
+        let scope = config.capture_scope.get_or_insert_with(|| vec![
+            uuid::Uuid::parse_str(&id).unwrap_or_else(|_| uuid::Uuid::new_v4())
+        ]);
         let mut cx = Context::new(config.cwd.clone())
+            .with_capture_scope(scope)
             .with_read_images(config.read_images())
             .with_undo(undo.clone())
             .require_bash_approval()

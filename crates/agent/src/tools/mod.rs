@@ -19,6 +19,7 @@ use crate::store::Loaded;
 pub mod bash;
 mod capture;
 mod capture_budget;
+mod capture_space;
 mod edit;
 pub mod fetch;
 mod glob;
@@ -61,6 +62,7 @@ pub struct Context {
     folder_calls: Arc<Mutex<std::collections::HashSet<String>>>,
     /// Folders the tools never read: Switch's settings folder, which holds the keys on Linux.
     pub private: Vec<PathBuf>,
+    capture_space: capture_space::CaptureSpace,
     /// The model hears of the end of background work, so long calls move there (`Config::wake`).
     pub wake: bool,
     read_images: bool,
@@ -92,6 +94,7 @@ impl Context {
             bash_approvals: None,
             folder_calls: Arc::default(),
             private: Vec::new(),
+            capture_space: capture_space::CaptureSpace::new(&[uuid::Uuid::new_v4()]),
             wake: false,
             read_images: false,
         }
@@ -99,6 +102,11 @@ impl Context {
 
     pub fn with_wake(mut self, wake: bool) -> Context {
         self.wake = wake;
+        self
+    }
+
+    pub(crate) fn with_capture_scope(mut self, scope: &[uuid::Uuid]) -> Context {
+        self.capture_space = capture_space::CaptureSpace::new(scope);
         self
     }
 

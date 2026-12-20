@@ -149,7 +149,17 @@ fn bash_shows_both_ends_and_read_opens_the_private_full_output() {
     let body = std::fs::read_to_string(path).unwrap();
     assert_eq!(body.lines().count(), 20_000);
     assert_eq!(body.lines().nth(7999), Some("line 8000"));
-    let read = Read.call(&cx, &input(json!({"file_path": path, "offset": 8000, "limit": 1}))).unwrap();
+    let read_input = json!({"file_path": path, "offset": 8000, "limit": 1});
+    let denied = Read.call(&cx, &input(read_input.clone())).unwrap_err();
+    assert!(denied.contains("another session"));
+    model.push(fake::anthropic_turn(&[], &[Call("own-log", "Read", read_input)], Tokens::default()));
+    model.push(fake::anthropic_turn(&["done"], &[], Tokens::default()));
+    session.send("Read the output");
+    let events = settle(&session, &wake);
+    let read = events.iter().find_map(|e| match e {
+        Event::ToolResult { output, is_error: false, .. } => Some(output),
+        _ => None,
+    }).expect("the owning session can read its output");
     assert!(read.contains("8000\tline 8000"));
     #[cfg(unix)]
     {
