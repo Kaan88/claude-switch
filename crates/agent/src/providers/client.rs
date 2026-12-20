@@ -44,6 +44,42 @@ use crate::provider::{Client, READ_TIMEOUT};
 /// would say 4096, which cuts a long file short).
 const UNKNOWN_MAX_TOKENS: i32 = 8_192;
 
+/// Read the model inventory without turning a fallback into a reported window.
+pub(super) async fn inventory(config: &Config, preset: &Preset) -> Result<serde_json::Value> {
+    let choice = config.provider.as_ref().ok_or_else(|| anyhow!("No provider selected"))?;
+    let address = preset.address(&choice.values).map_err(|why| anyhow!(why))?;
+    let url = url::Url::parse(&address)?;
+    let path = match preset.family {
+        Family::OpenRouter => "api/v1/models".to_owned(),
+        _ => {
+            let chat = preset
+                .definition
+                .as_ref()
+                .and_then(|d| d.base_path.clone())
+                .unwrap_or_else(|| openai::derive_base_path(url.path()));
+            chat.trim_start_matches('/')
+                .strip_suffix("chat/completions")
+                .map_or_else(|| "v1/models".to_owned(), |prefix| format!("{prefix}models"))
+        }
+    };
+    let key = config.api_key.expose();
+    let auth = if key.is_empty() { AuthMethod::NoAuth } else { AuthMethod::BearerToken(key.to_owned()) };
+    let mut client = ApiClient::with_timeout_and_tls(
+        url[..url::Position::BeforePath].to_owned(),
+        auth,
+        std::time::Duration::from_secs(6),
+        None,
+    )?
+    .with_same_origin_redirects()?;
+    for (name, value) in &preset.headers {
+        client = client.with_header(name, value)?;
+    }
+    if let Some(reroute) = rerouted(config) {
+        client = client.with_request_builder(reroute);
+    }
+    Ok(client.request(&path).response_get().await?.error_for_status()?.json().await?)
+}
+
 /// The client of `choice` for `config`'s model; `session` is the conversation's id, for the
 /// providers that take one.
 pub(crate) fn build(config: &Config, choice: &Choice, session: Option<&str>) -> Result<Client> {
@@ -55,8 +91,11 @@ pub(crate) fn build(config: &Config, choice: &Choice, session: Option<&str>) -> 
     }
     let inner = connect(config, preset, choice, &address, session)?;
     let model = model(config, preset);
-    let provider = Outside { inner, key: config.api_key.clone() };
-    Ok(Client { provider: Arc::new(provider), model })
+    Ok(Client { provider: redacted(inner, config.api_key.clone(), true), model })
+}
+
+pub(crate) fn redacted(inner: Arc<dyn Provider>, key: Secret, mark_images: bool) -> Arc<dyn Provider> {
+    Arc::new(Outside { inner, key, mark_images })
 }
 
 fn model(config: &Config, preset: &Preset) -> ModelConfig {
@@ -291,6 +330,7 @@ fn rerouted(_: &Config) -> Option<RequestBuilderDecorator> {
 struct Outside {
     inner: Arc<dyn Provider>,
     key: Secret,
+    mark_images: bool,
 }
 
 const NO_PICTURE: &str = "[image omitted: this provider takes no pictures]";
@@ -314,11 +354,8 @@ fn without_pictures(messages: &[Message]) -> Vec<Message> {
 }
 
 fn clean(key: &Secret, mut error: ProviderError) -> ProviderError {
-    if let Some(text) = error.details_mut()
-        && key.expose().len() >= 4
-        && text.contains(key.expose())
-    {
-        *text = text.replace(key.expose(), "<key>");
+    if let Some(text) = error.details_mut() {
+        *text = crate::probe::redact(key.expose(), text);
     }
     error
 }
@@ -337,7 +374,7 @@ impl Provider for Outside {
         tools: &[Tool],
     ) -> Result<MessageStream, ProviderError> {
         let told;
-        let messages = if model_config.supports_vision == Some(false) {
+        let messages = if self.mark_images && model_config.supports_vision == Some(false) {
             told = without_pictures(messages);
             &told
         } else {

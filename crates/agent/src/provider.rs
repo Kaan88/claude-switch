@@ -80,7 +80,8 @@ fn build_with(config: &Config, session: Option<&str>) -> anyhow::Result<Client> 
     let provider: Arc<dyn Provider> = match config.format {
         Format::OpenAi => {
             let auth = if key.is_empty() { AuthMethod::NoAuth } else { AuthMethod::BearerToken(key) };
-            let mut client = ApiClient::with_timeout_and_tls(format!("{root}/v1"), auth, READ_TIMEOUT, None)?;
+            let mut client = ApiClient::with_timeout_and_tls(format!("{root}/v1"), auth, READ_TIMEOUT, None)?
+                .with_same_origin_redirects()?;
             if let Some(s) = session {
                 client = client.with_header(SESSION_HEADER, s)?;
             }
@@ -95,7 +96,8 @@ fn build_with(config: &Config, session: Option<&str>) -> anyhow::Result<Client> 
                 None if key.is_empty() => AuthMethod::NoAuth,
                 None => AuthMethod::BearerToken(key),
             };
-            let client = ApiClient::with_timeout_and_tls(format!("{root}/v1"), auth, READ_TIMEOUT, None)?;
+            let client = ApiClient::with_timeout_and_tls(format!("{root}/v1"), auth, READ_TIMEOUT, None)?
+                .with_same_origin_redirects()?;
             model = model.with_merged_request_params(HashMap::from([
                 ("reasoning_effort".to_string(), json!(effort)),
                 ("store".to_string(), json!(false)),
@@ -110,6 +112,7 @@ fn build_with(config: &Config, session: Option<&str>) -> anyhow::Result<Client> 
                 AuthMethod::ApiKey { header_name: "x-api-key".into(), key }
             };
             let mut client = ApiClient::with_timeout_and_tls(root, auth, READ_TIMEOUT, None)?
+                .with_same_origin_redirects()?
                 .with_header("anthropic-version", ANTHROPIC_API_VERSION)?;
             if let Some(s) = session {
                 client = client.with_header(SESSION_HEADER, s)?;
@@ -125,7 +128,7 @@ fn build_with(config: &Config, session: Option<&str>) -> anyhow::Result<Client> 
             )
         }
     };
-    Ok(Client { provider, model })
+    Ok(Client { provider: crate::providers::redacted(provider, config.api_key.clone(), false), model })
 }
 
 /// The Responses API through oi-kit with the system prompt as `instructions`: ChatGPT sign-in

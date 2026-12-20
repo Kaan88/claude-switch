@@ -485,6 +485,49 @@ fn own_servers_say_their_models_and_windows() {
 }
 
 #[test]
+fn named_models_get_the_detail_budget_before_other_models() {
+    let server = FakeModel::start(vec![]);
+    let entry = |id: String| json!({"id": id, "context_length": 128_000, "supported_parameters": ["tools"]});
+    let data: Vec<_> =
+        (0..70).map(|i| entry(format!("a/model-{i:02}"))).chain([entry("z/selected".to_owned())]).collect();
+    server.set_models(200, json!({"data": data}));
+    let models = probe::models_named(&config(&server, "openrouter", &[], ""), &["z/selected".into()]).unwrap();
+    assert_eq!(models[0].id, "z/selected");
+    assert_eq!(models[0].window, Some(128_000));
+    assert!(models[0].live_window);
+    assert!(!models[64].live_window);
+}
+
+#[test]
+fn the_local_servers_exact_128000_context_is_known() {
+    let server = FakeModel::start(vec![]);
+    server.set_models(200, json!({"data": [{"id": "local-model", "meta": {"n_ctx": 128000}}]}));
+    let models = probe::models(&config(&server, "lmstudio", &[], "")).unwrap();
+    assert_eq!(models[0].window, Some(128_000));
+    assert!(models[0].live_window);
+}
+
+#[test]
+fn short_keys_replace_the_whole_error_detail() {
+    let server = FakeModel::start(vec![]);
+    server.set_models(401, json!({"error": {"message": "opaque fixture"}}));
+    let mut c = config(&server, "mistral", &[], "");
+    c.api_key = Secret::new("abc");
+    let error = probe::models(&c).unwrap_err();
+    assert_eq!(error, "The endpoint returned an error.");
+}
+
+#[test]
+fn a_custom_endpoint_cannot_redirect_a_key_to_another_origin() {
+    let other = FakeModel::start(vec![]);
+    let destination = format!("{}/v1/chat/completions", other.url);
+    let server = FakeModel::start(vec![Reply::status_with(307, &[("location", &destination)], json!({}))]);
+    let c = Config::new(Format::OpenAi, &server.url, Secret::new(KEY), "fixture");
+    assert!(probe::test(&c).is_err());
+    assert!(other.requests().is_empty());
+}
+
+#[test]
 fn listed_deployments_use_the_underlying_models_window() {
     let server = FakeModel::start(vec![]);
     server.set_page(

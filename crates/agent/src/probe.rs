@@ -16,6 +16,8 @@ use crate::config::{Config, Format};
 pub struct Listed {
     pub id: String,
     pub window: Option<u64>,
+    /// The endpoint confirmed the value for this model.
+    pub live_window: bool,
     /// The effort levels it lists as supported (the Models API's `capabilities.effort`), in the
     /// order low to max.
     pub efforts: Vec<String>,
@@ -23,10 +25,14 @@ pub struct Listed {
 
 /// The models the endpoint lists at `/v1/models`, in its order. `config.model` is not used.
 pub fn models(config: &Config) -> Result<Vec<Listed>, String> {
+    models_named(config, &[])
+}
+
+pub fn models_named(config: &Config, named: &[String]) -> Result<Vec<Listed>, String> {
     if let Some(choice) = &config.provider {
         let client = crate::provider::build(config).map_err(|e| clean(config, &e.to_string()))?;
         let preset = crate::providers::find(&choice.id).ok_or("The provider is not known.")?;
-        let listed = crate::runtime::get().block_on(crate::providers::list(&client, preset));
+        let listed = crate::runtime::get().block_on(crate::providers::list(&client, preset, config, named));
         return listed.map_err(|e| clean(config, &e.to_string()));
     }
     crate::runtime::install_crypto();
@@ -38,6 +44,7 @@ pub fn models(config: &Config) -> Result<Vec<Listed>, String> {
     };
     let key = signed.as_deref().unwrap_or(config.api_key.expose());
     let client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
         .timeout(Duration::from_secs(30))
         .build()
         .map_err(|e| clean(config, &e.to_string()))?;
@@ -80,7 +87,7 @@ pub fn models(config: &Config) -> Result<Vec<Listed>, String> {
             .filter(|level| m["capabilities"]["effort"][**level]["supported"] == true)
             .map(|level| (*level).to_owned())
             .collect();
-        out.push(Listed { id: id.to_owned(), window, efforts });
+        out.push(Listed { id: id.to_owned(), window, live_window: given.is_some(), efforts });
     }
     Ok(out)
 }
@@ -124,9 +131,16 @@ pub fn complete(config: &Config, system: &str, prompt: &str) -> Result<String, S
 
 /// An error's text without the key, in case a server echoed it.
 fn clean(config: &Config, text: &str) -> String {
-    let key = config.api_key.expose();
-    let text = if key.len() >= 4 { text.replace(key, "<key>") } else { text.to_owned() };
+    let text = redact(config.api_key.expose(), text);
     text.chars().take(300).collect()
+}
+
+pub(crate) fn redact(key: &str, text: &str) -> String {
+    match key.len() {
+        0 => text.to_owned(),
+        1..=3 => "The endpoint returned an error.".to_owned(),
+        _ => text.replace(key, "<key>"),
+    }
 }
 
 #[cfg(test)]

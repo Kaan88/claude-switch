@@ -13,6 +13,7 @@
 //! provider's own ways, such as `max_tokens` in place of `max_completion_tokens`.
 
 mod client;
+pub(crate) use client::redacted;
 mod models;
 
 use std::collections::HashMap;
@@ -413,7 +414,7 @@ fn snowflake_host(account: &str) -> String {
 pub fn listed(id: &str, model: &str) -> crate::probe::Listed {
     match find(id) {
         Some(preset) => models::listed(preset, model.to_owned()),
-        None => crate::probe::Listed { id: model.to_owned(), window: None, efforts: Vec::new() },
+        None => crate::probe::Listed { id: model.to_owned(), window: None, live_window: false, efforts: Vec::new() },
     }
 }
 

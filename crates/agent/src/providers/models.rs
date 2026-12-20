@@ -5,10 +5,11 @@ use oi_kit_provider_types::base::ModelInfo;
 use oi_kit_provider_types::canonical::{CanonicalModel, Modality, maybe_get_canonical_model};
 use oi_kit_provider_types::errors::ProviderError;
 use oi_kit_provider_types::formats::openai::supports_xai_reasoning_effort;
-use oi_kit_provider_types::model::{DEFAULT_CONTEXT_LIMIT, ModelConfig};
+use oi_kit_provider_types::model::ModelConfig;
 use oi_kit_providers::openrouter::OPENROUTER_KNOWN_MODELS;
 
 use super::{Family, Key, Preset, find};
+use crate::Config;
 use crate::probe::Listed;
 use crate::provider::Client;
 
@@ -96,12 +97,17 @@ pub(crate) fn listed(preset: &Preset, id: String) -> Listed {
     // Ollama runs a model with a window of its own choosing, not the model's largest: left for
     // the user to set (it is then asked for).
     let window = if preset.family == Family::Ollama { None } else { window(preset, &id) };
-    Listed { window, efforts: efforts(preset, &id), id }
+    Listed { window, live_window: false, efforts: efforts(preset, &id), id }
 }
 
 /// The provider's models, newest first where dates are known: its own list (text models that can
 /// call tools, as oi-kit picks them), else the definition's.
-pub(crate) async fn list(client: &Client, preset: &Preset) -> Result<Vec<Listed>, ProviderError> {
+pub(crate) async fn list(
+    client: &Client,
+    preset: &Preset,
+    config: &Config,
+    named: &[String],
+) -> Result<Vec<Listed>, ProviderError> {
     let names = match client.provider.fetch_recommended_models(false).await {
         // oi-kit falls back to the definition's list on a 404 only; some servers answer an
         // unknown path with another refusal.
@@ -123,29 +129,56 @@ pub(crate) async fn list(client: &Client, preset: &Preset) -> Result<Vec<Listed>
         let date = |id: &str| known(&preset.id, id).and_then(|m| m.release_date).unwrap_or_default();
         out.sort_by_cached_key(|l| (place(&l.id), std::cmp::Reverse(date(&l.id)), l.id.clone()));
     }
+    let mut first = Vec::new();
+    for name in named.iter().take(ASKED) {
+        if first.iter().any(|l: &Listed| l.id == *name) {
+            continue;
+        }
+        first.push(match out.iter().position(|l| l.id == *name) {
+            Some(i) => out.remove(i),
+            None => listed(preset, name.clone()),
+        });
+    }
+    first.append(&mut out);
+    let mut out = first;
     if matches!(preset.family, Family::Azure | Family::Databricks) {
         // An alias may have a different window from a catalogue model with the same name.
         let info = out.iter().take(ASKED).map(|l| client.provider.fetch_model_info(&l.id));
         let info = futures::future::join_all(info).await;
         for (listed, info) in out.iter_mut().zip(info) {
-            if let Ok(info) = info {
-                listed.window = info.context_limit.map(|w| w as u64);
+            if let Ok(info) = info
+                && let Some(window) = info.context_limit
+                && info.resolved_model.as_deref().is_some_and(|model| model != listed.id)
+            {
+                listed.window = Some(window as u64);
+                listed.live_window = true;
             }
         }
     }
     // A server of one's own says what window it runs a model with, which goes before the model's
     // largest. OpenRouter prefers a live exact variant over a catalogue entry for the base model.
     let own_server = preset.family == Family::OpenAi && preset.key != Key::Needed;
-    if preset.family == Family::OpenRouter || own_server {
-        let asked: Vec<(usize, String)> = out.iter().take(ASKED).enumerate().map(|(i, l)| (i, l.id.clone())).collect();
-        let limits = asked.iter().map(|(_, id)| client.provider.get_context_limit(id, None));
-        let limits = futures::future::join_all(limits).await;
-        for ((i, _), limit) in asked.iter().zip(limits) {
-            // oi-kit's number for "nobody knows" is left out, so that Settings does not show it
-            // as the model's own.
-            let model = &mut out[*i];
-            model.window =
-                (limit != DEFAULT_CONTEXT_LIMIT || (!own_server && model.window.is_some())).then_some(limit as u64);
+    if (preset.family == Family::OpenRouter || own_server)
+        && let Ok(body) = super::client::inventory(config, preset).await
+        && let Some(models) = body["data"].as_array()
+    {
+        for model in out.iter_mut().take(ASKED) {
+            let entry = models.iter().find(|entry| entry["id"].as_str() == Some(&model.id));
+            let live = if own_server {
+                // The sole loaded model may be listed by its file path in llama.cpp.
+                entry
+                    .or_else(|| match models.as_slice() {
+                        [only] => Some(only),
+                        _ => None,
+                    })
+                    .and_then(|entry| entry["meta"]["n_ctx"].as_u64())
+            } else {
+                entry.and_then(|entry| entry["context_length"].as_u64())
+            };
+            if let Some(live) = live.filter(|w| *w > 0) {
+                model.window = Some(live);
+                model.live_window = true;
+            }
         }
     }
     Ok(out)
