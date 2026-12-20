@@ -317,8 +317,7 @@ pub(crate) fn answered(c: &Conversation) -> Scan {
 }
 
 fn delivery(c: &Conversation, mut visible: bool) -> Scan {
-    let mut scan = Scan::default();
-    scan.last_notice = c.last().is_some_and(is_news);
+    let mut scan = Scan { last_notice: c.last().is_some_and(is_news), ..Scan::default() };
     let mut answered = false;
     let mut evidence = Vec::new();
     for m in c.messages().iter().rev() {

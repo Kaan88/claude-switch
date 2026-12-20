@@ -19,6 +19,7 @@ enum EventKind {
     Model,
     FailedModel,
     PendingStart,
+    ReusedIds,
     Stop,
     Compact,
     Handover,
@@ -70,6 +71,7 @@ fn each_ending_in_the_provider_request_once() {
         Model,
         FailedModel,
         PendingStart,
+        ReusedIds,
         Stop,
         Compact,
         Handover,
@@ -99,8 +101,11 @@ fn each_ending_in_the_provider_request_once() {
                 };
                 let mut s = open("source", "sonnet");
                 let store = s.inner.store.clone();
-                store.append(Message::user().with_text("start")).unwrap();
-                store.append(request("launch", if job { "mcp__w__run" } else { "Bash" }, json!({}))).unwrap();
+                let first = Message::user().with_text("start").with_generated_id_if_missing();
+                let first_id = first.id.clone().unwrap();
+                store.append(first).unwrap();
+                let launch = request("launch", if job { "mcp__w__run" } else { "Bash" }, json!({}));
+                store.append(launch.clone()).unwrap();
                 let ledger = s.inner.tools.context().shells.clone();
                 if event == PendingStart {
                     *s.inner.file.as_ref().unwrap().broken.lock().unwrap() = Some("work".into());
@@ -144,6 +149,24 @@ fn each_ending_in_the_provider_request_once() {
                 let mut expected = 1;
                 let mut lost = false;
                 match event {
+                    ReusedIds => {
+                        // Undo the launch itself. The next turn reuses both provider IDs.
+                        s.stage_undo(&first_id, false).unwrap();
+                        s.commit_undo().unwrap();
+                        store.append(Message::user().with_text("again").with_generated_id_if_missing()).unwrap();
+                        store.append(launch).unwrap();
+                        let newer = ledger.fixture(job);
+                        store.append(response("launch", newer.id())).unwrap();
+                        newer.collect(b"REPLACEMENT_END");
+                        newer.finish(Ending::Exit(0), &Arc::downgrade(&ledger));
+                        if moment == Running {
+                            finish(&ledger, &b);
+                        }
+                        assert!(!Arc::ptr_eq(&cached, &store.delivery()));
+                        drop(s);
+                        s = open("source", "sonnet");
+                        expected = 0;
+                    }
                     PendingStart => {
                         if moment == Running {
                             finish(&ledger, &b);
@@ -334,6 +357,9 @@ fn each_ending_in_the_provider_request_once() {
                 let body = requests[before].json()["messages"].to_string();
                 assert_eq!(body.matches("ended when the session was closed").count(), usize::from(lost), "{case}");
                 assert_eq!(body.matches("REPORT_END").count(), if lost { 0 } else { expected }, "{case}");
+                if event == ReusedIds {
+                    assert_eq!(body.matches("REPLACEMENT_END").count(), 1, "{case}");
+                }
                 if moment == Running && event == Handover {
                     assert!(body.contains("BashOutput gives the rest"), "{case}");
                 }
