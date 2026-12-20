@@ -56,6 +56,9 @@ Each was built and tested on a Linux cloud machine with stand-ins; this PC is th
    `cargo run -p claude-switch-agent --example convert_opencode` (dry run: it lists what it would
    write), then the same with `-- --write`. A second run skips what is already written. Set
    `OPENCODE_SERVER_PASSWORD` if the server asks for one.
+   Magic Context's cost, the same way: `cargo run -p claude-switch-agent --example opencode_usage`
+   compares sessions with and without it (calls, input, cache writes and reads, output, its own
+   runs from its `context.db`), read only; `-- --since YYYY-MM-DD` narrows it.
 6. **Auto mode (M6):** on Linux and macOS, the tab menu's "Auto mode: run commands in a sandbox
    without asking", and "Let auto mode use the network". On Linux it needs kernel 6.2 or later.
    Not built for Windows yet; Codex's `windows-sandbox-rs` needs a one-time elevated setup, and
