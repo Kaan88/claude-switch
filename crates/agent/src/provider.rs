@@ -20,9 +20,10 @@ use rmcp::model::Tool;
 
 use crate::config::{Config, Format, MIN_MAX_TOKENS};
 
-/// The gateway keeps one Claude process per conversation that sends this, so the history stays
-/// cached from one user turn to the next (claude-workers #53). Claude models only; the gateway
-/// ignores it for others.
+/// The gateway keeps one process per conversation that sends this, so the history stays cached
+/// from one user turn to the next: a Claude Code one (claude-workers #53), and a Codex one since
+/// claude-workers #57, which resumes the conversation sent with it for 30 minutes. The gateway
+/// ignores it for other models.
 pub const SESSION_HEADER: &str = "model-gateway-session";
 
 /// A session id as the gateway takes it: 1 to 128 of letters, digits, `.`, `_` and `-`.

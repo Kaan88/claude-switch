@@ -111,6 +111,7 @@ pub(crate) fn read(path: &Path, cancelled: impl Fn() -> bool, mut visit: impl Fn
     let mut native_is_latest = false;
     // Calls to the task tools: their results (task subjects included) stay local, failed or not.
     let mut plan_calls = std::collections::HashSet::<String>::new();
+    let mut offset = 0;
     loop {
         if cancelled() {
             return Err(io::Error::new(io::ErrorKind::Interrupted, "Handover cancelled"));
@@ -123,13 +124,17 @@ pub(crate) fn read(path: &Path, cancelled: impl Fn() -> bool, mut visit: impl Fn
         if oversized {
             return Err(io::Error::new(io::ErrorKind::InvalidData, "A transcript record exceeds 48 MiB"));
         }
+        let start = offset;
+        offset += count;
         if line.windows(14).any(|w| w == b"\"native-agent\"")
             && let Ok(value) = serde_json::from_slice::<Value>(&line)
             && value["type"] == "native-agent"
             && value["op"] == "replace"
         {
-            replaced(&value, &mut visit);
-            native_is_latest = false;
+            if native_record_at(&value, start) {
+                replaced(&value, &mut visit);
+                native_is_latest = false;
+            }
             continue;
         }
         if let Some((kind, value)) = message_line(&line)

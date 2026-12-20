@@ -1203,6 +1203,12 @@ impl AppState {
 
     /// Drains all OpenCode chat tabs without needing a window handle. Returns `(shown_changed, strip_changed)`.
     pub(crate) fn drain_opencode_chats(&mut self, now: Instant) -> (bool, bool) {
+        let changed = self.drain_opencode_chat_updates(now);
+        self.check_native_points(now);
+        changed
+    }
+
+    pub(crate) fn drain_opencode_chat_updates(&mut self, now: Instant) -> (bool, bool) {
         let active = self.tabs.active;
         let mut shown_changed = false;
         let mut strip_changed = false;
@@ -1238,7 +1244,6 @@ impl AppState {
             self.apply_opencode_actions(tab_id, now, actions);
             shown_changed = true;
         }
-        self.check_native_points(now);
         if save {
             self.autosave_soon(now);
         }

@@ -40,10 +40,10 @@ pub use chat::{
 pub use coordination::{sync_workers, usage_enabled, usage_permit, usage_permit_until};
 pub use idle_tabs::{IdleTabs, SLEEP_CHOICES};
 pub use native_agent::{
-    AllowedMcp, BROWSE_READING, COLD_CHOICES, COLD_MINUTES, EFFORTS as NATIVE_EFFORTS, Endpoint,
-    Format as NativeFormat, McpServer as NativeMcpServer, Model as NativeModel, NativeAgent, Rule as NativeRule,
-    RuleKind as NativeRuleKind, SearchKind, SearchProvider, browse_plain, browse_server, chatgpt_secret, find_browse,
-    is_browse, native_history, opencode_mcp, project_mcp, search_secret, valid_env,
+    AllowedMcp, BROWSE_READING, COLD_CHOICES, EFFORTS as NATIVE_EFFORTS, Endpoint, Format as NativeFormat,
+    McpServer as NativeMcpServer, Model as NativeModel, NativeAgent, Rule as NativeRule, RuleKind as NativeRuleKind,
+    SearchKind, SearchProvider, browse_plain, browse_server, chatgpt_secret, find_browse, is_browse, native_history,
+    opencode_mcp, project_mcp, search_secret, valid_env,
 };
 pub use notifications::{
     Attention, Notifications, WarningWindow, WarningWindows, claim_warning, load_warning_windows,
@@ -396,7 +396,7 @@ pub fn save_changes(roots: &Roots, baseline: &Config, edited: &Config) -> Result
     let path = roots.config_file();
     let _lock = lock_beside(&path)?;
     let mut disk = read_settings(&path)?;
-    pin_helpers(&mut disk);
+    pin_migrated(&mut disk);
     let current = config_value(&parse(roots, disk.clone(), false));
     let before = config_value(baseline);
     let after = config_value(edited);
@@ -452,6 +452,13 @@ pub fn carry_edits(roots: &Roots, file: &Config, sent: &Config, now: &Config) ->
     parse(roots, merged, false)
 }
 
+/// What an older file only implied is written into it the first time it is written under the
+/// lock, so that each migration runs once: the `helpers` record and the endpoints' cold waits.
+fn pin_migrated(file: &mut Value) {
+    pin_helpers(file);
+    pin_cold_waits(file);
+}
+
 /// Writes the `helpers` record migrated from an older file into it the first time the file is
 /// written, so the migration runs once: later changes (a consent forgotten, a model from another
 /// provider, the file existing at all) never change the user's answers.
@@ -467,6 +474,29 @@ fn pin_helpers(file: &mut Value) {
     } else {
         *file = json!({"helpers": helpers});
     }
+}
+
+/// Writes the endpoints' cold waits migrated from an older file into it the first time the file is
+/// written: the single `coldMinutes` that stood for every endpoint (`nativeAgent.coldMinutes`) is
+/// given to each endpoint without a saved wait of its own and removed, and nothing else changes.
+/// Reading the file gives the same settings before and after; the file just stops carrying a key
+/// no Switch writes.
+fn pin_cold_waits(file: &mut Value) {
+    let Some(agent) = file.get_mut("nativeAgent").and_then(Value::as_object_mut) else { return };
+    if !agent.contains_key("coldMinutes") {
+        return;
+    }
+    let old = native_agent::read_cold_minutes(&agent["coldMinutes"]);
+    if let Some(old) = old
+        && let Some(endpoints) = agent.get_mut("endpoints").and_then(Value::as_array_mut)
+    {
+        for e in endpoints.iter_mut().filter(|e| e.is_object()) {
+            if native_agent::read_cold_minutes(&e["coldMinutes"]).is_none() {
+                e["coldMinutes"] = json!(old);
+            }
+        }
+    }
+    agent.remove("coldMinutes");
 }
 
 fn apply_visual_delta(raw: &mut Value, old: &Value, new: &Value) {
@@ -495,7 +525,7 @@ pub fn set_usage(roots: &Roots, enabled: bool) -> Result<(), Refusal> {
     let path = roots.config_file();
     let _lock = lock_beside(&path)?;
     let mut current = read_settings(&path)?;
-    pin_helpers(&mut current);
+    pin_migrated(&mut current);
     current["showUsage"] = json!(enabled);
     write_json(&path, &current)
 }
@@ -509,7 +539,7 @@ pub fn update_compact(
     let _lock = lock_beside(&path)?;
     crate::util::regular_target(&path)?;
     let mut current = read_settings(&path)?;
-    pin_helpers(&mut current);
+    pin_migrated(&mut current);
     let mut compact = crate::compact::Preferences::read(&current["compact"]);
     update(&mut compact)?;
     current["compact"] = compact.json();
@@ -775,6 +805,87 @@ mod tests {
         c.workers = WorkersUse::Other;
         save(&roots, &c).unwrap();
         assert_eq!(load(&roots).workers, WorkersUse::Other);
+    }
+
+    #[test]
+    fn the_native_agents_old_single_cold_wait_is_taken_over_by_its_endpoints() {
+        let t = TempDir::new("cfg-native-cold");
+        let roots = t.roots();
+        let file = roots.config_file();
+        put(
+            &file,
+            r#"{"nativeAgent":{"coldMinutes":55,"endpoints":[
+                {"name":"Claude","baseUrl":"http://gw","format":"anthropic"},
+                {"name":"GPT","baseUrl":"http://gw","format":"openai","coldMinutes":40}]}}"#,
+        );
+        let c = load(&roots);
+        let own: Vec<_> = c.native_agent.endpoints.iter().map(|e| e.cold_minutes).collect();
+        assert_eq!(own, [Some(55), Some(40)], "taken over; an endpoint's own wins");
+        save(&roots, &c).unwrap();
+        let raw = read_json(&file).unwrap();
+        assert!(raw["nativeAgent"]["coldMinutes"].is_null(), "not written again");
+        assert_eq!(raw["nativeAgent"]["endpoints"][0]["coldMinutes"], 55, "each endpoint's is");
+        assert_eq!(load(&roots).native_agent, c.native_agent);
+        // A window that saves another setting migrates the file as it finds it: the single value
+        // is taken over in the file itself (see the test after this one).
+        put(&file, r#"{"nativeAgent":{"coldMinutes":55,"endpoints":[{"name":"Claude","baseUrl":"http://gw"}]}}"#);
+        let before = load(&roots);
+        let mut edited = before.clone();
+        edited.show_hidden = true;
+        let saved = save_changes(&roots, &before, &edited).unwrap();
+        assert_eq!(saved.native_agent.endpoints[0].cold_minutes, Some(55));
+    }
+
+    #[test]
+    fn the_old_single_cold_wait_leaves_the_file_on_the_first_write_under_the_lock() {
+        let t = TempDir::new("cfg-native-cold-write");
+        let roots = t.roots();
+        let file = roots.config_file();
+        let old = r#"{"futureTop":1,"showHidden":true,"nativeAgent":{"coldMinutes":55,"future":true,
+            "endpoints":[{"name":"Claude","baseUrl":"http://gw","format":"anthropic","future":1},
+                         {"name":"GPT","baseUrl":"http://gw","coldMinutes":40}]}}"#;
+        fn changes(roots: &Roots) {
+            let before = load(roots);
+            save_changes(roots, &before, &before).unwrap();
+        }
+        fn usage(roots: &Roots) {
+            set_usage(roots, true).unwrap();
+        }
+        fn compact(roots: &Roots) {
+            update_compact(roots, |_| Ok(())).unwrap();
+        }
+        let migrated = |write: fn(&Roots)| {
+            put(&file, old);
+            write(&roots);
+            let raw = read_json(&file).unwrap();
+            assert!(raw["nativeAgent"]["coldMinutes"].is_null(), "the single value is gone");
+            let waits: Vec<_> =
+                raw["nativeAgent"]["endpoints"].as_array().unwrap().iter().map(|e| e["coldMinutes"].clone()).collect();
+            assert_eq!(waits, [json!(55), json!(40)], "taken over; an endpoint's own stays");
+            assert_eq!(
+                load(&roots).native_agent.endpoints.iter().map(|e| e.cold_minutes).collect::<Vec<_>>(),
+                [Some(55), Some(40)]
+            );
+            // Everything else is as it was.
+            assert_eq!(raw["futureTop"], 1);
+            assert_eq!(raw["showHidden"], true);
+            assert_eq!(raw["nativeAgent"]["future"], true);
+            assert_eq!(raw["nativeAgent"]["endpoints"][0]["future"], 1);
+            assert_eq!(raw["nativeAgent"]["endpoints"][0]["baseUrl"], "http://gw");
+            // Nothing left to take over: a second write leaves the group as it is.
+            write(&roots);
+            assert_eq!(read_json(&file).unwrap(), raw, "it runs once");
+        };
+        for write in [changes as fn(&Roots), usage, compact] {
+            migrated(write);
+        }
+        // Out of range: nothing to take over, and the key goes all the same.
+        put(&file, r#"{"nativeAgent":{"coldMinutes":300,"endpoints":[{"name":"Claude","baseUrl":"http://gw"}]}}"#);
+        usage(&roots);
+        let raw = read_json(&file).unwrap();
+        assert!(raw["nativeAgent"]["coldMinutes"].is_null());
+        assert!(raw["nativeAgent"]["endpoints"][0].get("coldMinutes").is_none());
+        assert_eq!(load(&roots).native_agent.endpoints[0].cold_minutes, None);
     }
 
     #[test]
