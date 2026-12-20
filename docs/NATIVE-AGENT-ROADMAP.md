@@ -90,7 +90,7 @@ Nothing is released or tagged; that is the owner's call after the Fable review.
 | | Item | State |
 |---|---|---|
 | | Sandbox for commands with a per-tab auto mode (E11, owner said start 2026-12-19): Linux (Landlock and seccomp) and macOS (sandbox-exec) | merged |
-| | The sandbox on Windows; auto mode is not offered there yet | not started |
+| | [Windows sandbox](NATIVE-WINDOWS-SANDBOX.md) with Microsoft MXC ProcessContainer | off pending approval |
 | | Headless binary on `crates/agent`, for claude-workers as an engine | not started |
 | | Removing the OpenCode chat backend | owner's word (E7) |
 | | Summarising in the background | parked |
@@ -467,8 +467,8 @@ can use. Items inside a milestone are in order.
 - **Removing the OpenCode chat backend** (`B/opencode_chat`, about 34,000 lines), only on the
   owner's word once native tabs work as well as OpenCode or better (E7; 3 days). The pane stays;
   it is the native tab's.
-- **Sandboxing with an auto mode** (owner, E11; 8 to 12 days): commands run in a sandbox (Codex's
-  `windows-sandbox-rs` on Windows, which needs a one-time elevated setup; Landlock and seccomp
+- **Sandboxing with an auto mode** (owner, E11; 8 to 12 days): commands run in a sandbox (Microsoft
+  MXC ProcessContainer on Windows, with no setup; Landlock and seccomp
   on Linux; Seatbelt on macOS). The tab's folder is writable, and the network is off unless
   allowed. A per-tab **auto mode** on top runs commands without asking, but only inside the
   sandbox, as other harnesses do. Outside auto mode, asking and the saved rules work as now, and
