@@ -2,6 +2,7 @@
 //! session before every step and never caches it (oi-kit's `SessionLoader` / `EffectHandler`).
 //! N1 keeps it in memory; N2 appends every change to a JSONL file as well.
 
+use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
 
 use anyhow::Result;
@@ -70,6 +71,8 @@ pub struct Store {
     conversation: Arc<Mutex<Conversation>>,
     observer: Arc<dyn Observer>,
     history: Option<Arc<History>>,
+    /// Tool results already in the live conversation, in the order they still need to be saved.
+    unsaved_results: Arc<Mutex<VecDeque<Message>>>,
     /// Counts the changes to `conversation`.
     version: Arc<std::sync::atomic::AtomicU64>,
 }
@@ -86,6 +89,7 @@ impl Store {
             conversation: Arc::new(Mutex::new(conversation)),
             observer,
             history,
+            unsaved_results: Arc::default(),
             version: Arc::new(std::sync::atomic::AtomicU64::new(0)),
         }
     }
@@ -103,16 +107,19 @@ impl Store {
     }
 
     pub fn append(&self, message: Message) -> Result<()> {
+        let mut unsaved = self.unsaved_results.lock().unwrap();
+        self.save_results(&mut unsaved)?;
         if let Some(h) = &self.history {
             h.message(&message, None)?;
         }
-        self.conversation.lock().unwrap().push(message);
-        self.changed();
+        self.remember(message);
         Ok(())
     }
 
     /// Puts `conversation` in place of the stored one (an undo made final), saved as a change.
     pub fn replace(&self, conversation: Conversation) -> Result<()> {
+        let mut unsaved = self.unsaved_results.lock().unwrap();
+        self.save_results(&mut unsaved)?;
         let effect = ConversationEffect::ReplaceConversation(conversation);
         if let Some(h) = &self.history {
             h.change(&effect)?;
@@ -122,19 +129,51 @@ impl Store {
         Ok(())
     }
 
-    /// Writes the messages of one step, each whole, the usage on the assistant message it is for.
-    fn write(&self, batch: &mut Vec<(Message, Option<ProviderUsage>)>) -> Result<()> {
-        for (m, usage) in batch.iter() {
-            if let Some(h) = &self.history {
-                h.message(m, usage.as_ref())?;
-            }
-            self.conversation.lock().unwrap().push(m.clone());
-            self.changed();
-            if m.metadata.steer {
-                self.observer.steered(m);
+    pub fn has_unsaved_results(&self) -> bool {
+        !self.unsaved_results.lock().unwrap().is_empty()
+    }
+
+    fn save_results(&self, unsaved: &mut VecDeque<Message>) -> Result<()> {
+        if let Some(h) = &self.history {
+            while let Some(message) = unsaved.front() {
+                h.message(message, None).map_err(|e| anyhow::anyhow!("Could not save a tool result: {e}"))?;
+                unsaved.pop_front();
             }
         }
-        batch.clear();
+        Ok(())
+    }
+
+    fn remember(&self, message: Message) {
+        self.conversation.lock().unwrap().push(message);
+        self.changed();
+    }
+
+    /// Writes the messages of one step, each whole, the usage on the assistant message it is for.
+    fn write(&self, batch: &mut Vec<(Message, Option<ProviderUsage>)>, unsaved: &mut VecDeque<Message>) -> Result<()> {
+        let mut messages = batch.drain(..);
+        while let Some((m, usage)) = messages.next() {
+            if let Some(h) = &self.history
+                && let Err(error) = h.message(&m, usage.as_ref())
+            {
+                // The tool has already run. Keep its result visible and block further work until
+                // it can be saved. Unacknowledged steering never enters the live conversation.
+                for (message, _) in std::iter::once((m, usage)).chain(messages) {
+                    if message.is_tool_response() {
+                        self.remember(message.clone());
+                        unsaved.push_back(message);
+                    }
+                }
+                if !unsaved.is_empty() {
+                    anyhow::bail!("Could not save a tool result: {error}");
+                }
+                return Err(error.into());
+            }
+            let steered = m.metadata.steer.then(|| m.clone());
+            self.remember(m);
+            if let Some(message) = steered {
+                self.observer.steered(&message);
+            }
+        }
         Ok(())
     }
 }
@@ -143,6 +182,7 @@ impl Store {
 impl SessionLoader<Loaded> for Store {
     async fn load(&self, session_id: &str) -> Result<Loaded> {
         anyhow::ensure!(session_id == self.id, "unknown session {session_id}");
+        self.save_results(&mut self.unsaved_results.lock().unwrap())?;
         Ok(Loaded { id: self.id.clone(), conversation: self.snapshot() })
     }
 }
@@ -152,6 +192,7 @@ impl EffectHandler<Loaded, Effect> for Store {
     async fn apply_effects(&self, _session: &Loaded, effects: &mut [Effect], _emit: &Emitter) -> Result<()> {
         // A step's streamed pieces come as many appends of one message: written as one record.
         let mut batch: Vec<(Message, Option<ProviderUsage>)> = Vec::new();
+        let mut unsaved = self.unsaved_results.lock().unwrap();
         let mut usage: Option<ProviderUsage> = None;
         for effect in effects.iter_mut() {
             match effect {
@@ -171,7 +212,7 @@ impl EffectHandler<Loaded, Effect> for Store {
                     }
                 },
                 Effect::Conversation(effect) => {
-                    self.write(&mut batch)?;
+                    self.write(&mut batch, &mut unsaved)?;
                     if let Some(h) = &self.history {
                         h.change(effect)?;
                     }
@@ -180,7 +221,7 @@ impl EffectHandler<Loaded, Effect> for Store {
                 }
             }
         }
-        self.write(&mut batch)
+        self.write(&mut batch, &mut unsaved)
     }
 }
 

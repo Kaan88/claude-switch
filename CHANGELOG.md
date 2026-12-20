@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- The native agent keeps completed tool results in the conversation if a save fails, and retries the save before accepting more work.
+
 - The headless native agent keeps prompt acknowledgements and turn results in order when a save fails or a job is stopped. It reports unsupported pictures before sending a request and keeps the final result after its background shell status.
 
 ## 0.1.29 (2026-12-18)
