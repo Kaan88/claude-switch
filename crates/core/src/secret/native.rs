@@ -62,10 +62,14 @@ pub fn save_at(roots: &Roots, name: &str, origin: Option<&str>, key: &str) -> io
     if pending(&path)?.contains(name) {
         return Err(io::Error::other("The key is waiting to be removed."));
     }
-    match origin {
-        Some(origin) => super::save(roots, name, &record(origin, key)),
-        None => super::save(roots, name, key),
-    }
+    let bound = origin.map(|origin| record(origin, key));
+    let value = bound.as_deref().unwrap_or(key);
+    super::save(roots, name, value)?;
+    // Settings announces the replacement as soon as this worker returns.
+    // A newly opened tab must already be able to read the same record.
+    #[cfg(windows)]
+    super::imp::confirm_save(|| super::read(roots, name), value, std::time::Duration::from_millis(300))?;
+    Ok(())
 }
 
 fn journal(roots: &Roots) -> PathBuf {

@@ -105,6 +105,12 @@ pub async fn models_async(config: &Config) -> Result<Vec<Listed>, String> {
 
 /// Whether the model takes pictures, by the provider's data or oi-kit's catalogue
 /// ([`Config::catalogue`] names where to look); `None` when neither knows the model.
+/// The window a request of the session's model has when Settings names none: oi-kit's
+/// catalogue's ([`crate::probe::models`] reads the same).
+pub(crate) fn catalogue_window(config: &Config) -> Option<u64> {
+    model_info_for_provider_model(config.catalogue(), &config.model).context_limit.map(|w| w as u64).filter(|w| *w > 0)
+}
+
 pub fn takes_pictures(catalogue: &str, model: &str) -> Option<bool> {
     crate::providers::takes_pictures(catalogue, model)
 }
@@ -144,14 +150,43 @@ pub(crate) fn complete_metered(
     prompt: &str,
     clean_error: impl Fn(&str) -> String,
 ) -> Result<(String, crate::Usage), String> {
+    request(config, system, prompt, false, clean_error)
+}
+
+/// Only native summaries opt in to the shorter answer budget.
+pub fn summarize(config: &Config, system: &str, prompt: &str) -> Result<String, String> {
+    request(config, system, prompt, true, |e| clean(config, e)).map(|(text, _)| text)
+}
+
+fn request(
+    config: &Config,
+    system: &str,
+    prompt: &str,
+    summary: bool,
+    clean_error: impl Fn(&str) -> String,
+) -> Result<(String, crate::Usage), String> {
     let client = crate::provider::build(config).map_err(|e| clean_error(&e.to_string()))?;
     crate::runtime::get().block_on(async {
         let ask = Message::user().with_text(prompt);
-        let (reply, usage) = client
-            .provider
-            .complete(&client.model, system, &[ask], &[])
-            .await
-            .map_err(|e| clean_error(&e.to_string()))?;
+        let model = if summary && config.format == crate::Format::Anthropic {
+            client.model.with_max_tokens(Some(crate::provider::answer_limit(config).min(4096)))
+        } else {
+            client.model
+        };
+        let messages = [ask];
+        let complete = client.provider.complete(&model, system, &messages, &[]);
+        let (reply, usage) = if let Some((_, cancel)) = &config.summary {
+            tokio::select! {
+                _=cancel.cancelled()=>return Err("Stopped.".into()),
+                result=complete=>result,
+            }
+        } else {
+            complete.await
+        }
+        .map_err(|e| clean_error(&e.to_string()))?;
+        if let Some((budget, _)) = &config.summary {
+            budget.usage(&usage);
+        }
         Ok((reply.as_concat_text(), crate::Usage::from_provider(&usage, 1)))
     })
 }

@@ -63,6 +63,11 @@ impl Calls {
         }
     }
 
+    /// Leave one call for the next inference when preparing background summaries.
+    pub(super) fn spare(&self) -> bool {
+        self.limit == 0 || total(*self.used.lock().unwrap()) < self.limit.saturating_sub(1)
+    }
+
     pub(crate) fn exhausted(&self) -> bool {
         self.limit != 0 && total(*self.used.lock().unwrap()) >= self.limit
     }

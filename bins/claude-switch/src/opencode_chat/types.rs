@@ -408,6 +408,12 @@ impl Unsent {
         Self { id: id.into(), text: text.into(), cancelling: false }
     }
 
+    pub(crate) fn handover(text: impl Into<PromptText>) -> Self {
+        let mut record = Self::new(super::new_message_id(), text);
+        record.text.handover = true;
+        record
+    }
+
     pub(crate) fn draft(text: PromptText) -> Self {
         Self::new(format!("draft_{}", super::new_session_id()), text)
     }

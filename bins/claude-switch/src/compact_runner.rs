@@ -115,6 +115,18 @@ pub fn make(
     focus: &str,
     cancelled: impl Fn() -> bool,
 ) -> Result<String, String> {
+    make_metered(roots, program, model, data, focus, cancelled, |_| {})
+}
+
+pub fn make_metered(
+    roots: &claude_switch_core::Roots,
+    program: &Path,
+    model: &str,
+    data: &compact::Handover,
+    focus: &str,
+    cancelled: impl Fn() -> bool,
+    report: impl Fn(WriterUsage),
+) -> Result<String, String> {
     let provider = compact::provider(model).ok_or("Choose a valid OpenCode provider/model.")?;
     make_consented(roots, provider, data, focus, compact::PART_CHARS, |request| {
         let scratch = Scratch::new()?;
@@ -136,8 +148,9 @@ pub fn make(
             request,
             TIMEOUT,
             &cancelled,
-        )?;
-        answer_text(&events)
+        );
+        report(WriterUsage::opencode(events.as_deref().unwrap_or_default()));
+        answer_text(&events?)
     })
 }
 
@@ -184,12 +197,25 @@ pub fn make_with_claude(
     focus: &str,
     cancelled: impl Fn() -> bool,
 ) -> Result<String, String> {
+    make_with_claude_metered(program, accounts, data, focus, cancelled, |_| {})
+}
+
+pub fn make_with_claude_metered(
+    program: &Path,
+    accounts: &[claude_switch_core::Account],
+    data: &compact::Handover,
+    focus: &str,
+    cancelled: impl Fn() -> bool,
+    report: impl Fn(WriterUsage),
+) -> Result<String, String> {
     with_each_account(accounts, &cancelled, |account| {
         data.make(focus, compact::PART_CHARS, |request| {
             let prompt = format!("{}{request}", claude_switch_core::helpers::CLAUDE_SUMMARIZER);
             let headless = crate::cc_update::own::headless(program)?;
-            claude_switch_core::naming::ask_claude(headless.program(), account, &prompt, &cancelled)
-                .map_err(|e| format!("Claude did not write the summary on {}: {e}", account.name))
+            claude_switch_core::naming::ask_claude_observed(headless.program(), account, &prompt, &cancelled, |json| {
+                report(WriterUsage::claude(json))
+            })
+            .map_err(|e| format!("Claude did not write the summary on {}: {e}", account.name))
         })
     })
 }
@@ -295,6 +321,74 @@ fn answer_text(events: &str) -> Result<String, String> {
         }
     }
     Ok(result)
+}
+
+/// Cumulative outside-writer counts. These never occupy the chat window.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct WriterUsage {
+    pub tokens: u64,
+    pub cost_nanos: u64,
+    pub missing: bool,
+}
+
+impl WriterUsage {
+    pub fn add(&mut self, other: Self) {
+        self.tokens = self.tokens.saturating_add(other.tokens);
+        self.cost_nanos = self.cost_nanos.saturating_add(other.cost_nanos);
+        self.missing |= other.missing;
+    }
+    fn counts(values: &[&serde_json::Value], cost: &serde_json::Value) -> Self {
+        let mut tokens = 0u64;
+        let mut missing = true;
+        for n in values.iter().filter_map(|v| v.as_u64()) {
+            tokens = tokens.saturating_add(n);
+            missing = false;
+        }
+        Self { tokens, cost_nanos: (cost.as_f64().unwrap_or_default() * 1e9).round() as u64, missing }
+    }
+    pub(crate) fn claude(envelope: &str) -> Self {
+        let value: serde_json::Value = serde_json::from_str(envelope).unwrap_or_default();
+        let u = &value["usage"];
+        Self::counts(
+            &[
+                &u["input_tokens"],
+                &u["output_tokens"],
+                &u["cache_read_input_tokens"],
+                &u["cache_creation_input_tokens"],
+            ],
+            &value["total_cost_usd"],
+        )
+    }
+    pub(crate) fn opencode(events: &str) -> Self {
+        let mut total = Self::default();
+        let mut seen = false;
+        for event in events.lines().filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok()) {
+            if event["type"] != "step_finish" {
+                continue;
+            }
+            seen = true;
+            let p = &event["part"];
+            let t = &p["tokens"];
+            let counts = if t["total"].is_u64() {
+                Self::counts(&[&t["total"]], &p["cost"])
+            } else {
+                Self::counts(
+                    &[&t["input"], &t["output"], &t["reasoning"], &t["cache"]["read"], &t["cache"]["write"]],
+                    &p["cost"],
+                )
+            };
+            total.add(counts);
+        }
+        total.missing |= !seen;
+        total
+    }
+    pub fn label(self) -> String {
+        match (self.tokens, self.missing) {
+            (0, true) => "not counted".into(),
+            (n, true) => format!("{n} · some not counted"),
+            (n, false) => format!("{n} tokens"),
+        }
+    }
 }
 
 #[cfg(test)]

@@ -321,7 +321,8 @@ fn the_model_reads_a_file_and_answers() {
             "TodoWrite",
             "AskUserQuestion",
             "BashOutput",
-            "KillShell"
+            "KillShell",
+            "SessionHistory"
         ]
     );
     let second = reqs[1].json()["messages"].to_string();

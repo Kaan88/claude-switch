@@ -44,8 +44,9 @@ mod live;
 
 pub type Wake = Arc<dyn Fn() + Send + Sync>;
 /// A written summary with the conversation's version it covers, or why there is none.
-pub type Summarized = Result<(String, u64), String>;
-const CONTEXT_FULL: &str = "The conversation no longer fits the model. Hand it over to a new tab.";
+pub type Summarized = Result<(claude_switch_agent::compaction::Written, u64), String>;
+const CONTEXT_FULL: &str =
+    "The conversation still does not fit after compaction and one retry. Hand it over to a new tab.";
 /// What the tab says of a turn's text that is on screen and in no file: the advice first, the error after it.
 const NOT_SAVED: &str = "Not saved: what the model wrote is still on screen; copy it if you need it.";
 #[derive(Debug)]
@@ -74,6 +75,7 @@ pub struct Meter {
     pub(crate) goal: Mutex<Option<goal::Goal>>,
     /// Carry a finished turn's deferred title through a model switch.
     pub(crate) title_waits: std::sync::atomic::AtomicBool,
+    pub writer: Mutex<crate::compact_runner::WriterUsage>,
     pub endpoint_changed: std::sync::atomic::AtomicBool,
     pub history_changed: std::sync::atomic::AtomicBool,
     /// Tokens in the context at the newest model call.
@@ -1194,27 +1196,31 @@ impl Inner {
                 self.status_changed = true;
             }
             Event::Calling | Event::Retry(_) | Event::Declined { .. } => {}
-            Event::Usage(u) => {
-                let tokens = u.context(self.meter.tokens.load(std::sync::atomic::Ordering::Relaxed));
-                self.meter.tokens.store(tokens, std::sync::atomic::Ordering::Relaxed);
+            Event::Usage(u) | Event::OtherUsage(u) => {
                 let context = &mut self.status.panels.context;
-                context.tokens = Some(tokens);
-                context.limit = self.context_window;
-                context.percent =
-                    self.context_window.filter(|w| *w > 0).map(|w| ((100 * tokens) as f64 / w as f64).round() as u32);
-                // As OpenCode counts a step: input without the cached part, which is apart. The
-                // panel names the cache only when there is something in it, so a count that was not
-                // reported never shows as zero. Of one call, as the context above is: a turn's
-                // counts are shared out over its calls, not shown whole beside a one-call figure.
-                let one = u.per_call();
-                context.step_breakdown = Some(crate::opencode_chat::panels::TokenBreakdown {
-                    input: one.uncached(),
-                    output: one.output,
-                    reasoning: 0,
-                    cache_read: one.cache_read.unwrap_or(0),
-                    cache_write: one.cache_write.unwrap_or(0),
-                });
-                context.step_model = self.status.model.clone();
+                if matches!(e, Event::Usage(_)) {
+                    let tokens = u.context(self.meter.tokens.load(std::sync::atomic::Ordering::Relaxed));
+                    self.meter.tokens.store(tokens, std::sync::atomic::Ordering::Relaxed);
+                    context.tokens = Some(tokens);
+                    context.limit = self.context_window;
+                    context.percent = self
+                        .context_window
+                        .filter(|w| *w > 0)
+                        .map(|w| ((100 * tokens) as f64 / w as f64).round() as u32);
+                    // As OpenCode counts a step: input without the cached part, which is apart. The
+                    // panel names the cache only when there is something in it, so a count that was not
+                    // reported never shows as zero. Of one call, as the context above is: a turn's
+                    // counts are shared out over its calls, not shown whole beside a one-call figure.
+                    let one = u.per_call();
+                    context.step_breakdown = Some(crate::opencode_chat::panels::TokenBreakdown {
+                        input: one.uncached(),
+                        output: one.output,
+                        reasoning: 0,
+                        cache_read: one.cache_read.unwrap_or(0),
+                        cache_write: one.cache_write.unwrap_or(0),
+                    });
+                    context.step_model = self.status.model.clone();
+                }
                 // An estimate from the catalogue's prices; once one call is priced, the sum is.
                 let model = self.status.model.as_ref().map(|m| m.id.as_str()).unwrap_or_default();
                 match claude_switch_agent::probe::estimate_cost(self.session.catalogue(), model, &u) {
@@ -1264,8 +1270,12 @@ impl Inner {
                 if let Some((message_id, files)) = self.pending_undo.take() {
                     self.stage_undo(message_id, files);
                 }
-                let full = matches!(end, End::Failed { kind: Failure::ContextFull, .. });
-                self.meter.full.store(full, std::sync::atomic::Ordering::Relaxed);
+                // Only a completed turn may schedule more work on idle.
+                if !matches!(end, End::Done) {
+                    self.meter.compact.store(false, std::sync::atomic::Ordering::Relaxed);
+                    self.meter.tokens.store(0, std::sync::atomic::Ordering::Relaxed);
+                }
+                self.meter.full.store(false, std::sync::atomic::Ordering::Relaxed);
                 self.status.asks.clear();
                 self.forms.clear();
                 self.children();
@@ -1368,7 +1378,7 @@ impl Inner {
                 {
                     return CompactionOutcome::Discarded;
                 }
-                self.session.compact(&summary, basis)
+                self.session.compact_written(&summary, basis)
             }
             Err(why) => Err(why),
         };
@@ -1485,6 +1495,14 @@ impl Inner {
             self.turn_event(e, loss);
         }
         self.refresh_bash_asks();
+        let writer = std::mem::take(&mut *self.meter.writer.lock().unwrap());
+        if writer != Default::default() {
+            let ctx = &mut self.status.panels.context;
+            ctx.writer.add(writer);
+            ctx.total_cost_nanos = ctx.total_cost_nanos.saturating_add(writer.cost_nanos);
+            ctx.root_cost_nanos = ctx.root_cost_nanos.saturating_add(writer.cost_nanos);
+            self.status_changed = true;
+        }
         // Another action may have refreshed a reader after taking over the file.
         let read_only = self.session.writer_status().is_err();
         if self.was_read_only && !read_only {

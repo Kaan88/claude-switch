@@ -81,9 +81,141 @@ fn auto_handover_preferences_round_trip_and_reject_out_of_range_values() {
 use crate::{App, Roots, config, sessions, util::testing::TempDir};
 use std::fs;
 
+#[test]
+fn native_replacement_resets_tasks_and_never_exports_local_appendices() {
+    let t = TempDir::new("replacement");
+    let (session, _) = fixture(
+        &t,
+        &[
+            message("user", json!("before")),
+            message(
+                "assistant",
+                json!([tool("TodoWrite", "old", json!({"todos":[{"status":"completed","content":"obsolete"}]}))]),
+            ),
+            json!({"type":"native-agent","op":"replace","conversation":[
+                {"role":"user","metadata":{"agentVisible":true,"compactionSummary":true},"content":[{"type":"text","text":"private appendix"}]},
+                {"role":"assistant","metadata":{"userVisible":true},"content":[{"type":"text","text":"retained"}]}
+            ]}),
+            message("user", json!("after reset")),
+            message("assistant", json!([tool("Bash", "b", json!({"command":"private command"}))])),
+            message(
+                "user",
+                json!([{"type":"tool_result","tool_use_id":"b","is_error":true,"content":"private diagnostics"}]),
+            ),
+        ],
+    );
+    for in_place in [true, false] {
+        let mut sent = false;
+        let rendered = Handover::read(session.clone(), "native".into())
+            .unwrap()
+            .native(in_place)
+            .make("", PART_CHARS, |input| {
+                sent = true;
+                assert!(input.contains("retained") && input.contains("Tool Shell"));
+                assert!(!input.contains("private") && !input.contains("after reset"));
+                Ok(r#"{"goal":"finish the work"}"#.into())
+            })
+            .unwrap();
+        assert!(sent && !rendered.contains("obsolete"));
+        assert_eq!(rendered.contains("after reset"), !in_place);
+        assert_eq!(rendered.contains("retained"), !in_place);
+    }
+}
+
+#[test]
+fn native_writer_masks_before_part_boundaries() {
+    let t = TempDir::new("masked-parts");
+    let (session, _) = fixture(&t, &[message("user", json!("work")), message("assistant", json!("abcd-hidden-field"))]);
+    let data = Handover::read(session, "native".into())
+        .unwrap()
+        .native(true)
+        .with_parts(false, |s| s.replace("hidden-field", "[removed]"));
+    let mut sent = String::new();
+    data.visit_parts(8, |part, _| {
+        sent.push_str(part);
+        Ok::<_, ()>(())
+    })
+    .unwrap();
+    assert!(sent.contains("[removed]") && !sent.contains("hidden-field"));
+}
+
+#[test]
+fn a_failed_final_merge_can_be_retried_without_rewriting_good_parts() {
+    let t = TempDir::new("retry-parts");
+    let (session, _) = fixture(&t, &[message("user", json!("prompt")), message("assistant", json!("a".repeat(52000)))]);
+    let read =
+        || Handover::read(session.clone(), "native".into()).unwrap().native(true).with_parts(false, str::to_owned);
+    let mut calls = 0;
+    for valid in [false, true] {
+        let result = read().make("", PART_CHARS, |input| {
+            calls += 1;
+            Ok(if !valid && input.contains("partial summaries in chronological order") {
+                r#"{"goal":"unknown"}"#
+            } else {
+                r#"{"goal":"finish work"}"#
+            }
+            .into())
+        });
+        assert_eq!(result.unwrap() != THIN_SUMMARY, valid);
+    }
+    assert_eq!(calls, 5);
+}
+
 fn message(kind: &str, content: Value) -> Value {
     json!({"type":kind,"timestamp":"2026-11-26T09:00:00Z","cwd":"C:/Fixture",
         "gitBranch":"feature", "message":{"role":kind,"content":content}})
+}
+
+#[test]
+fn finished_parts_and_their_merges_cost_no_more_than_one_handover() {
+    let t = TempDir::new("finished-parts");
+    let (session, _) =
+        fixture(&t, &[message("user", json!("request")), message("assistant", json!("a".repeat(151_000)))]);
+    let read = || Handover::read(session.clone(), "fixture".into()).unwrap();
+    let answer = r#"{"goal":"finish the work"}"#;
+    let mut once = Vec::new();
+    let expected = read()
+        .make("", PART_CHARS, |input| {
+            once.push(input.to_owned());
+            Ok(answer.into())
+        })
+        .unwrap();
+    let mut actual = Vec::new();
+    let mut write = |input: &str| {
+        actual.push(input.to_owned());
+        Ok(answer.to_owned())
+    };
+    let data = read().with_parts(true, str::to_owned);
+    assert!(data.has_finished_part());
+    assert!(data.make("", PART_CHARS, &mut write).unwrap().is_empty());
+    assert!(session.file.with_extension("parts").exists());
+    read().with_parts(true, str::to_owned).make("", PART_CHARS, |_| panic!("paid twice")).unwrap();
+    let got = read().with_parts(false, str::to_owned).make("", PART_CHARS, &mut write).unwrap();
+    assert_eq!(got, expected);
+    assert!(once == actual);
+    assert_eq!(once.len(), 7);
+    let (changed, _) =
+        fixture(&t, &[message("user", json!("request")), message("assistant", json!("b".repeat(151_000)))]);
+    let mut calls = 0;
+    Handover::read(changed, "fixture".into())
+        .unwrap()
+        .with_parts(true, str::to_owned)
+        .make("", PART_CHARS, |_| {
+            calls += 1;
+            Ok(answer.into())
+        })
+        .unwrap();
+    assert!(calls > 0);
+}
+
+#[test]
+fn no_background_calls_or_sidecar_for_a_short_transcript() {
+    let t = TempDir::new("short-parts");
+    let (session, _) = fixture(&t, &[message("user", json!("request")), message("assistant", json!("a little work"))]);
+    let data = Handover::read(session.clone(), "fixture".into()).unwrap().with_parts(true, str::to_owned);
+    assert!(!data.has_finished_part());
+    data.make("", PART_CHARS, |_| panic!("short transcript")).unwrap();
+    assert!(!session.file.with_extension("parts").exists());
 }
 
 #[test]
@@ -1060,6 +1192,82 @@ fn a_failed_calls_error_text_reaches_the_summarizer_and_gets_its_own_section() {
     assert!(out.contains("## Errors and fixes\n\n> `EXACT_PANIC` at src/cache.rs:42; still open"), "{out}");
 }
 
+#[test]
+fn oversized_native_replacement_keeps_tools_on_the_retained_branch() {
+    use std::io::Write;
+    let t = TempDir::new("big-undo");
+    let (session, _) = fixture(&t, &[message("user", json!("before"))]);
+    let call = |id: &str, name: &str, args: Value| json!({"type":"toolRequest","id":id,"toolCall":{"status":"success","value":{"name":name,"arguments":args}}});
+    let record = json!({"type":"native-agent","op":"replace","conversation":[
+        {"role":"assistant","metadata":{"userVisible":true},"content":[
+            call("plan","TodoWrite",json!({"todos":[{"status":"completed","content":"retained task"}]})),
+            call("sh","Bash",json!({"command":"retained shell"}))]},
+        {"role":"user","id":"gone","metadata":{"userVisible":true},"content":[{"type":"text","text":"removed prompt"}]},
+        {"role":"assistant","metadata":{"userVisible":true},"content":[call("old","Bash",json!({"command":"removed shell"}))]}
+    ]});
+    {
+        let mut out = std::fs::OpenOptions::new().append(true).open(&session.file).unwrap();
+        // Exercise the old sorted-key form with the type after the array.
+        write!(out, "\n{{\"conversation\":{}", record["conversation"]).unwrap();
+        let padding = vec![b' '; 1024 * 1024];
+        for _ in 0..49 {
+            out.write_all(&padding).unwrap();
+        }
+        writeln!(out, ",\"op\":\"replace\",\"type\":\"native-agent\"}}").unwrap();
+        writeln!(out, "{}", json!({"type":"native-agent","op":"cut","before":"gone"})).unwrap();
+        writeln!(out, "{}", message("user", json!("new request"))).unwrap();
+    }
+    let text = Handover::read(session, "native".into())
+        .unwrap()
+        .native(false)
+        .make("", PART_CHARS, |input| {
+            assert!(input.contains("Tool Shell") && !input.contains("retained shell"));
+            Ok(r#"{"goal":"finish the work"}"#.into())
+        })
+        .unwrap();
+    assert!(text.contains("retained shell") && text.contains("retained task"));
+    assert!(text.contains("new request") && !text.contains("removed"));
+}
+
+#[test]
+fn oversized_native_tool_pictures_do_not_block_later_summaries() {
+    use std::io::Write;
+    let t = TempDir::new("large-tool-pictures");
+    let (session, _) = fixture(&t, &[message("user", json!("initial request"))]);
+    {
+        let mut out = fs::OpenOptions::new().append(true).open(&session.file).unwrap();
+        writeln!(out).unwrap();
+        let mut record = message("user", json!([]));
+        record["native"] = json!({"content":[{"type":"toolResponse","id":"shot","toolResult":{"status":"success","value":{"content":"PAYLOAD"}}}]});
+        record["native"]["metadata"] = json!({"data":"quoted \"value\"","blob":"escaped \\ and \"quote\"" });
+        let encoded = record.to_string();
+        let (prefix, suffix) = encoded.split_once("\"PAYLOAD\"").unwrap();
+        write!(out, "{prefix}[").unwrap();
+        let chunk = vec![b'A'; 1024 * 1024];
+        for i in 0..3 {
+            if i > 0 {
+                write!(out, ",").unwrap();
+            }
+            write!(out, "{{\"type\":\"image\",\"mimeType\":\"image/png\",\"data\":\"").unwrap();
+            for _ in 0..17 {
+                out.write_all(&chunk).unwrap();
+            }
+            write!(out, "\"}}").unwrap();
+        }
+        writeln!(out, "]{suffix}").unwrap();
+        writeln!(out, "{}", message("assistant", json!("later work"))).unwrap();
+    }
+    let text = Handover::read(session, "native".into())
+        .unwrap()
+        .native(false)
+        .make("", PART_CHARS, |input| {
+            assert!(input.contains("later work") && !input.contains("AAAAAAAA"));
+            Ok(r#"{"goal":"continue later work"}"#.into())
+        })
+        .unwrap();
+    assert!(text.contains("initial request") && text.contains("later work"));
+}
+
 /// The native agent's notice that background work ended reaches a handover's summary when no
 /// model answer followed it: the model never read it, and a new session is the only way. One it
 /// answered after does not, and a compaction's summary carries none: the session tells of it
@@ -1124,13 +1332,16 @@ fn an_unanswered_notice_of_background_work_reaches_a_handover_summary() {
          "content": [{"type": "text", "text": "SUMMARY_TEXT"}]}
     ]}));
     let body = read(&records, true);
-    assert!(body.contains("BACKGROUND_RESULT_ONE") && body.contains("SUMMARY_TEXT"), "{body}");
+    // A private checkpoint may contain local evidence. Only the unanswered notice goes out.
+    assert!(body.contains("BACKGROUND_RESULT_ONE") && !body.contains("SUMMARY_TEXT"));
     let mut repeated = records.clone();
     repeated.last_mut().unwrap()["conversation"].as_array_mut().unwrap().push(json!({
         "role":"user", "metadata":{"agentVisible":true,"userVisible":true,"operations":{"background":{"ids":["bash_1"]}}},
         "content":[{"type":"text","text":"BACKGROUND_RESULT_ONE"}]
     }));
     assert_eq!(read(&repeated, true).matches("BACKGROUND_RESULT_ONE").count(), 1);
+    assert!(!read(&repeated, false).contains("BACKGROUND_RESULT_ONE"));
+    repeated.last_mut().unwrap()["conversation"][1]["metadata"]["agentVisible"] = json!(false);
     assert!(!read(&repeated, false).contains("BACKGROUND_RESULT_ONE"));
     // A notice the model answered after was read: nothing to carry.
     let mut records = base.to_vec();

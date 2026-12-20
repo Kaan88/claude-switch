@@ -473,7 +473,10 @@ fn start_call(
             },
         };
         match result {
-            Ok(result) => result,
+            Ok(mut result) => {
+                embedded_pictures(&mut result);
+                result
+            }
             Err(e) => {
                 if ended(&e) {
                     client.dead.store(true, Ordering::Release);
@@ -486,6 +489,22 @@ fn start_call(
         }
     };
     (Box::pin(answer), cancel)
+}
+
+/// An embedded picture of an answer (`Resource`) is an `Image` block from here on: the two carry
+/// the same vision input, and the tools keep an image with its result through compaction and
+/// recall ([`crate::compaction::picture`]).
+fn embedded_pictures(result: &mut CallToolResult) {
+    for block in &mut result.content {
+        if let ContentBlock::Resource(resource) = &*block
+            && let Some((data, mime)) = crate::compaction::picture(block)
+        {
+            let mut image = rmcp::model::ImageContent::new(data, mime);
+            image.annotations = resource.annotations.clone();
+            image.meta = resource.meta.clone();
+            *block = ContentBlock::Image(image);
+        }
+    }
 }
 
 async fn transport(

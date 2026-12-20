@@ -336,7 +336,7 @@ fn streamed_pieces_update_as_a_whole_rebuild_would_over_a_random_sequence() {
                 let inner = port.inner.lock().unwrap();
                 let basis = inner.session.version();
                 *inner.meter.compacted.lock().unwrap() =
-                    Some((false, Ok((format!("Summary {summaries}: {}", rng.words()), basis))));
+                    Some((false, Ok((format!("Summary {summaries}: {}", rng.words()).into(), basis))));
             }
             _ => {}
         }

@@ -956,12 +956,18 @@ impl History {
             record
         });
         let record = self.record(message, usage, &uuid, first.as_deref().or(state.parent.as_deref()));
-        self.write_prefixed(&mut state, prefix, record, false)?;
+        self.write_prefixed(&mut state, prefix, record, message.is_compaction_summary())?;
         state.parent = Some(uuid);
         if let Some(id) = submission_id(message) {
             state.submissions.insert(id.to_owned());
         }
         Ok(())
+    }
+
+    /// An undo names the first discarded prompt, whose local id is unique.
+    pub(crate) fn cut(&self, id: &str) -> io::Result<()> {
+        let record = json!({"type":OWN_TYPE,"timestamp":now(),"sessionId":self.session_id,"op":"cut","before":id});
+        self.write(&mut self.state.lock().unwrap(), record, true)
     }
 
     /// A change to messages already written (notes, patches, visibility, a replaced history).
@@ -1030,7 +1036,7 @@ impl History {
             "sessionId": self.session_id, "cwd": self.cwd, "isSidechain": false, "userType": "external",
             "version": "claude-switch-native", "message": body, "native": native,
         });
-        if crate::news::shown(message).is_some() {
+        if crate::news::is_news(message) {
             // As Claude Code marks one: Switch's readers do not take it for the user's words.
             record["origin"] = json!({"kind": "task-notification"});
         }
@@ -1162,6 +1168,7 @@ fn from_claude_block(block: &Value) -> Option<MessageContent> {
 
 /// The message a record holds, or the change it makes.
 enum Line {
+    Cut(String),
     Message(Message),
     Change(ConversationEffect),
     ForkPrefix,
@@ -1175,6 +1182,9 @@ fn parse(record: &Value) -> Option<Line> {
         }
         let s = |k: &str| record[k].as_str().map(str::to_string);
         let change = match record["op"].as_str()? {
+            // The headless writer records the folder before announcing the session.
+            "start" if s("sessionId").is_some() && s("cwd").is_some() => return Some(Line::Other),
+            "cut" => return Some(Line::Cut(s("before")?)),
             FORK_PREFIX => return Some(Line::ForkPrefix),
             "replace" => {
                 ConversationEffect::ReplaceConversation(serde_json::from_value(record["conversation"].clone()).ok()?)
@@ -1368,9 +1378,35 @@ fn read(
                             .any(|field| usage[field].as_i64().is_some_and(|n| n > 0)),
                 );
             }
-            Some(Line::Change(effect)) => {
-                if let ConversationEffect::ReplaceConversation(c) = &effect {
-                    counted = c
+            // An undo made final: the message it names and what follows are gone for good.
+            Some(Line::Cut(id)) => {
+                if let Some(at) = conversation.messages().iter().position(|m| m.id.as_ref() == Some(&id)) {
+                    conversation = Conversation::new_unvalidated(conversation.messages()[..at].iter().cloned());
+                    counted.truncate(at);
+                }
+            }
+            Some(Line::Change(mut effect)) => {
+                if let ConversationEffect::ReplaceConversation(replacement) = &mut effect {
+                    // Old compaction hid the whole prefix. Recover its original
+                    // visibility before projection, recall or an undo can see it.
+                    // Deliberately private records and block audiences stay private.
+                    let old = conversation.messages();
+                    let legacy = |messages: &[Message]| {
+                        messages.windows(2).rposition(|pair| {
+                            pair[0].is_compaction_summary() && crate::compaction::legacy_continuation(&pair[1])
+                        })
+                    };
+                    if let Some(end) = legacy(replacement.messages()).or_else(|| legacy(old)) {
+                        for (i, m) in replacement.messages_mut().iter_mut().take(end).enumerate() {
+                            if m.is_user_visible()
+                                && !m.is_agent_visible()
+                                && old.get(i).is_none_or(|prior| prior.id == m.id && prior.is_agent_visible())
+                            {
+                                m.metadata.agent_visible = true;
+                            }
+                        }
+                    }
+                    counted = replacement
                         .messages()
                         .iter()
                         .map(|m| {

@@ -393,7 +393,7 @@ impl<'a> Job<'a> {
                     json!({"message": {"role": "user", "content": [block]}, "parent_tool_use_id": null}),
                 );
             }
-            Event::Usage(u) => {
+            Event::Usage(u) | Event::OtherUsage(u) => {
                 let turn = self.turn();
                 turn.usage = turn.usage.plus(u);
                 if let Some(usd) = claude_switch_agent::probe::estimate_cost(&self.catalogue, &self.args.model, &u) {

@@ -390,7 +390,7 @@ fn notices_are_compact_rows_that_expand_and_thoughts_are_steps_that_do_not_split
         tool("Bash", ToolState::Ok, None),
         tool("Grep", ToolState::Ok, None),
         notice(NoticeKind::StopHook, "Stop hook feedback:\nRun the tests first."),
-        notice(NoticeKind::Compaction, "summary"),
+        notice(NoticeKind::Compaction, claude_switch_core::compact::THIN_SUMMARY),
     ]
     .into_iter()
     .enumerate()
@@ -429,6 +429,7 @@ fn notices_are_compact_rows_that_expand_and_thoughts_are_steps_that_do_not_split
     );
     assert_eq!(hook.h, CHAT_TOOL_H);
     assert_eq!(closed[3].style, Style::Card, "a compaction keeps its card");
+    assert!(closed[3].title.contains("Thin summary"));
     let open = project([id(1)].into(), [id(1), id(7)].into());
     let thought = open.iter().find(|r| r.id == Id::Tool(id(1))).unwrap();
     assert_eq!((thought.title.as_str(), thought.kind, thought.step), ("Thought", Kind::Thought, Some((true, false))));

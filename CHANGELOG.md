@@ -2,7 +2,15 @@
 
 ## Unreleased
 
-- Background notices leave unread output available after archive gaps. Automatic wakes retry a missing key once.
+- Automatic native handovers build and keep the verified client for the first turn and wait for review if the destination changed or the key remains unavailable. After a refusal, the next prompt or retry reads the saved key again.
+
+- Native summaries keep newer findings when space runs out. Handovers keep pasted headings intact and point to the earlier session for archived findings.
+
+- Native summaries recheck the destination before each request and keep worker notices out of your instructions. Sending a held handover keeps stopped background work paused.
+- Native compaction gives the session’s own model file paths, arguments and findings even when it worked silently. Outside writers keep their existing consent limits. If a second request still returns no useful facts, a muted line marks the thin summary and the work continues.
+- Native tabs and headless jobs can compact during a long request and carry on without another prompt. The model keeps recent messages and tool results and can look up earlier work with SessionHistory. The tab's own model normally writes one summary using the existing request prefix and carries exact findings forward. Long tool results are split if needed so their middles survive. Outside writers can prepare summaries in the background. Undo works across summaries. The default limit is 1,000 ordinary calls, including rejected requests. Two summaries in a row that leave more than three quarters of the compaction point in use stop the turn and show what takes space.
+- Native sessions keep earlier instructions, rejection reasons and tool screenshots across compaction, including embedded MCP images. Undo no longer copies the conversation. Older Switch versions may show undone turns if you reopen the session there. The context panel includes reported summary writer usage.
+- Background notices leave unread output available after archive gaps and shortened reads. Automatic wakes retry a missing key once.
 - Changing a connection or key protects pending output and notices without rebuilding command archives.
 - Command output hides keys even across page and file boundaries. A possible key prefix waits for more output or the end of the command.
 - A fork announces its own commands even when their IDs appeared in the original conversation.

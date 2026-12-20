@@ -288,6 +288,13 @@ impl Subagents {
         self.children.lock().unwrap().iter().find(|c| c.id == id).cloned()
     }
 
+    /// Take a snapshot directly. Dropping a temporary Session handle
+    /// could cancel a running child.
+    pub(crate) fn history(&self, call: &str) -> Option<Conversation> {
+        let child = self.children.lock().unwrap().iter().rfind(|c| c.call == call).cloned()?;
+        Some(child.session.get()?.conversation())
+    }
+
     /// A child's session, to read or answer.
     pub fn session(&self, id: &str) -> Option<Arc<Session>> {
         self.find(id).and_then(|c| c.session.get().cloned())
