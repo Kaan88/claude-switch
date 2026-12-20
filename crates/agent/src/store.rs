@@ -89,6 +89,7 @@ pub struct Store {
     pending: Arc<Mutex<VecDeque<Pending>>>,
     /// Counts the changes to `conversation`.
     version: Arc<std::sync::atomic::AtomicU64>,
+    users: Arc<std::sync::atomic::AtomicU64>,
 }
 
 impl Store {
@@ -102,6 +103,7 @@ impl Store {
             id: id.into(),
             conversation: Arc::new(Mutex::new(conversation)),
             observer,
+            users: Arc::new(std::sync::atomic::AtomicU64::new(history.as_ref().map_or(0, |h| h.users))),
             history,
             pending: Arc::default(),
             version: Arc::new(std::sync::atomic::AtomicU64::new(0)),
@@ -135,10 +137,17 @@ impl Store {
     }
 
     pub fn append(&self, message: Message) -> Result<()> {
+        self.submit(None, message)
+    }
+
+    pub(crate) fn submit(&self, notice: Option<Message>, message: Message) -> Result<()> {
         let mut unsaved = self.pending.lock().unwrap();
         self.save_results(&mut unsaved)?;
         if let Some(h) = &self.history {
-            h.message(&message, None)?;
+            h.prefixed(notice.as_ref(), &message, None)?;
+        }
+        if let Some(m) = notice {
+            self.remember(m);
         }
         self.remember(message);
         Ok(())
@@ -193,7 +202,14 @@ impl Store {
         Ok(())
     }
 
+    pub(crate) fn users(&self) -> u64 {
+        self.users.load(std::sync::atomic::Ordering::Acquire)
+    }
+
     fn remember(&self, message: Message) {
+        if crate::news::own(&message) {
+            self.users.fetch_add(1, std::sync::atomic::Ordering::Release);
+        }
         self.conversation.lock().unwrap().push(message);
         self.changed();
     }

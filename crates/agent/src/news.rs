@@ -229,6 +229,11 @@ pub(crate) fn is_news(message: &Message) -> bool {
     message.metadata.operation_note(NOTE, "ids").is_some()
 }
 
+/// Only saved submissions written by the user lift Stop for existing work.
+pub(crate) fn own(message: &Message) -> bool {
+    message.metadata.operation_note(NOTE, "own").and_then(Value::as_bool) == Some(true)
+}
+
 /// Only an idle wake starts a new notice budget.
 pub(crate) fn steered(message: &Message) -> bool {
     message.metadata.operation_note(NOTE, "steered").and_then(Value::as_bool) == Some(true)
@@ -442,6 +447,7 @@ pub(crate) fn legacy(c: &mut Conversation, records: &mut Vec<crate::tools::shell
                         id: id.into(),
                         call: r.id.clone(),
                         launch: launch.clone(),
+                        resume_at: 0,
                         title,
                         start: m.created * 1000,
                         wait,

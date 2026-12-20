@@ -17,6 +17,9 @@ enum Moment {
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum EventKind {
     Model,
+    FailedModel,
+    PendingStart,
+    Stop,
     Compact,
     Handover,
     Undo,
@@ -63,9 +66,24 @@ fn finish(ledger: &Arc<Shells>, b: &Background) {
 fn each_ending_in_the_provider_request_once() {
     use EventKind::*;
     use Moment::*;
-    let events = [Model, Compact, Handover, Undo, Redo, Reopen, Failure, Save, Read, Cancel, Kill];
+    let events = [
+        Model,
+        FailedModel,
+        PendingStart,
+        Stop,
+        Compact,
+        Handover,
+        Undo,
+        Redo,
+        Reopen,
+        Failure,
+        Save,
+        Read,
+        Cancel,
+        Kill,
+    ];
     let model = FakeModel::start(
-        (0..events.len() * 6).map(|_| fake::anthropic_turn(&["ok"], &[], Tokens::default())).collect(),
+        (0..events.len() * 6 + 6).map(|_| fake::anthropic_turn(&["ok"], &[], Tokens::default())).collect(),
     );
     let dir = std::env::temp_dir().join(format!("cs-ledger-{}", uuid::Uuid::new_v4()));
     for job in [false, true] {
@@ -84,7 +102,20 @@ fn each_ending_in_the_provider_request_once() {
                 store.append(Message::user().with_text("start")).unwrap();
                 store.append(request("launch", if job { "mcp__w__run" } else { "Bash" }, json!({}))).unwrap();
                 let ledger = s.inner.tools.context().shells.clone();
+                if event == PendingStart {
+                    *s.inner.file.as_ref().unwrap().broken.lock().unwrap() = Some("work".into());
+                }
                 let b = ledger.fixture(job);
+                if event == PendingStart {
+                    // The other tool in the step still blocks. Neither the start record
+                    // nor the tool answer has reached the file when the waiter fires.
+                    if moment != Running {
+                        finish(&ledger, &b);
+                    }
+                    assert_eq!(s.inner.has_news(), moment != Running, "{case}");
+                    assert!(store.has_unsaved_results(), "{case}");
+                    *s.inner.file.as_ref().unwrap().broken.lock().unwrap() = None;
+                }
                 let start = if job {
                     format!("started job_1 on w. {}{}.", crate::tools::shells::MOVED, b.id())
                 } else {
@@ -101,7 +132,7 @@ fn each_ending_in_the_provider_request_once() {
                 if event == Save && moment == Finished {
                     broken(Some("REPORT_END"));
                 }
-                if moment != Running {
+                if moment != Running && event != PendingStart {
                     finish(&ledger, &b);
                 }
                 if moment == Told {
@@ -111,6 +142,68 @@ fn each_ending_in_the_provider_request_once() {
                 let mut expected = 1;
                 let mut lost = false;
                 match event {
+                    PendingStart => {
+                        if moment == Running {
+                            finish(&ledger, &b);
+                        }
+                        drop(s);
+                        s = open("source", "sonnet");
+                    }
+                    FailedModel => {
+                        assert!(s.switch_model::<()>(|| Err("open failed".into())).is_err());
+                        assert_eq!(s.inner.has_news(), moment == Finished, "{case}");
+                        if moment == Finished && job {
+                            s.compact("summary", s.version()).unwrap();
+                        }
+                    }
+                    Stop => {
+                        s.stop();
+                        if moment == Running && !job {
+                            finish(&ledger, &b);
+                            // Failing the user append must not release the paused result.
+                            broken(Some("user_retry"));
+                            assert!(!s.inner.enter(Some(Submission {
+                                id: "user_retry".into(),
+                                prompt: "retry".repeat(4096).into(),
+                                own: true,
+                            })));
+                            broken(None);
+                            s.settle().unwrap();
+                            drop(s);
+                            s = open("source", "sonnet");
+                            assert!(!s.inner.has_news(), "{case}");
+                        }
+                        // A new automatic round can run and report its own work.
+                        let live = &s.inner.store;
+                        live.append(request("launch", "Bash", json!({}))).unwrap();
+                        let shells = &s.inner.tools.context().shells;
+                        let recent = shells.fixture(false);
+                        live.append(response("launch", recent.id())).unwrap();
+                        recent.collect(b"NEW_END");
+                        recent.finish(Ending::Exit(0), &Arc::downgrade(shells));
+                        let before = model.model_requests().len();
+                        let cancel = s.inner.state.lock().unwrap().start();
+                        assert!(s.inner.enter(Some(Submission {
+                            id: "goal".into(),
+                            prompt: "automatic".into(),
+                            own: false,
+                        })));
+                        if moment == Running && job {
+                            // Finish while the automatic round is underway. Even a
+                            // check for steered news between tool steps must skip it.
+                            finish(&ledger, &b);
+                            assert!(s.inner.take_news(true, Delivery::Automatic).is_none(), "{case}");
+                            let mut scan = crate::news::scan(&live.snapshot());
+                            let answer = shells
+                                .answer_of("w", &json!({"job":"job_1","wait_seconds":0}), "lookup", &mut scan)
+                                .unwrap();
+                            assert!(!answer.contains("REPORT_END") && !scan.told.contains(b.id()), "{case}");
+                        }
+                        crate::runtime::get().block_on(s.inner.clone().run(cancel));
+                        let body = model.model_requests()[before].json()["messages"].to_string();
+                        assert_eq!(body.matches("NEW_END").count(), 1, "{case}");
+                        assert_eq!(body.matches("REPORT_END").count(), usize::from(moment != Running), "{case}");
+                    }
                     Model | Reopen => {
                         lost = moment == Running;
                         if event == Model {
@@ -265,8 +358,10 @@ fn child_runs_keep_their_own_ids_when_a_tool_call_is_reused() {
         let start = |id: &str| {
             store.append(request("task", "Task", json!({"run_in_background":true}))).unwrap();
             let work = ledger.fixture_child(id.into());
-            store.append(response("task", id)).unwrap();
             finish(ledger, &work);
+            // A blocking sibling is still holding up both tool responses.
+            assert!(s.inner.has_news());
+            store.append(response("task", id)).unwrap();
         };
         let prompt = Message::user().with_text("first").with_generated_id_if_missing();
         let cut = prompt.id.clone().unwrap();
