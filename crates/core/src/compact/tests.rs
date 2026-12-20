@@ -81,6 +81,69 @@ fn auto_handover_preferences_round_trip_and_reject_out_of_range_values() {
 use crate::{App, Roots, config, sessions, util::testing::TempDir};
 use std::fs;
 
+#[test]
+fn native_replacement_resets_tasks_and_never_exports_local_appendices() {
+    let t = TempDir::new("replacement");
+    let (session, _) = fixture(
+        &t,
+        &[
+            message("user", json!("before")),
+            message(
+                "assistant",
+                json!([tool("TodoWrite", "old", json!({"todos":[{"status":"completed","content":"obsolete"}]}))]),
+            ),
+            json!({"type":"native-agent","op":"replace","conversation":[
+                {"role":"user","metadata":{"agentVisible":true,"compactionSummary":true},"content":[{"type":"text","text":"private appendix"}]},
+                {"role":"assistant","metadata":{"userVisible":true},"content":[{"type":"text","text":"retained"}]}
+            ]}),
+            message("user", json!("after reset")),
+            message("assistant", json!([tool("Bash", "b", json!({"command":"private command"}))])),
+            message(
+                "user",
+                json!([{"type":"tool_result","tool_use_id":"b","is_error":true,"content":"private diagnostics"}]),
+            ),
+        ],
+    );
+    for in_place in [true, false] {
+        let mut sent = false;
+        let rendered = Handover::read(session.clone(), "native".into())
+            .unwrap()
+            .native(in_place)
+            .make("", PART_CHARS, |input| {
+                sent = true;
+                assert!(input.contains("retained") && input.contains("Tool Shell"));
+                assert!(!input.contains("private") && !input.contains("after reset"));
+                Ok(r#"{"goal":"finish the work"}"#.into())
+            })
+            .unwrap();
+        assert!(sent && !rendered.contains("obsolete"));
+        assert_eq!(rendered.contains("after reset"), !in_place);
+        assert_eq!(rendered.contains("retained"), !in_place);
+    }
+}
+
+#[test]
+fn a_failed_final_merge_can_be_retried_without_rewriting_good_parts() {
+    let t = TempDir::new("retry-parts");
+    let (session, _) = fixture(&t, &[message("user", json!("prompt")), message("assistant", json!("a".repeat(52000)))]);
+    let read =
+        || Handover::read(session.clone(), "native".into()).unwrap().native(true).with_parts(false, str::to_owned);
+    let mut calls = 0;
+    for valid in [false, true] {
+        let result = read().make("", PART_CHARS, |input| {
+            calls += 1;
+            Ok(if !valid && input.contains("partial summaries in chronological order") {
+                r#"{"goal":"unknown"}"#
+            } else {
+                r#"{"goal":"finish work"}"#
+            }
+            .into())
+        });
+        assert_eq!(result.is_ok(), valid);
+    }
+    assert_eq!(calls, 4);
+}
+
 fn message(kind: &str, content: Value) -> Value {
     json!({"type":kind,"timestamp":"2026-11-26T09:00:00Z","cwd":"C:/Fixture",
         "gitBranch":"feature", "message":{"role":kind,"content":content}})

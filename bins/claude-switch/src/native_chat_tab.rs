@@ -736,7 +736,7 @@ impl AppState {
     /// handover writer in Settings, as Claude tabs' handovers: the chosen OpenCode model, then
     /// Claude (Haiku) on the current account. When neither writes it (no Claude account in Switch,
     /// no Claude Code), the tab's own model does; its endpoint already has the conversation.
-    fn native_summary_job(&self, id: u64) -> Result<Job<Result<String, String>>, String> {
+    fn native_summary_job(&self, id: u64, in_place: bool) -> Result<Job<Result<String, String>>, String> {
         let tab = self.tabs.get(id).ok_or("The tab was closed.")?;
         let native = tab.native.clone().ok_or("Not a native tab.")?;
         let folder = tab.folder.clone().ok_or("The tab has no folder.")?;
@@ -754,7 +754,7 @@ impl AppState {
                     .map_err(|e| format!("The conversation's file could not be read: {e}"))?;
             let redact =
                 own.as_ref().ok().map(|c| claude_switch_agent::redact::Redactor::new(&c.api_key)).unwrap_or_default();
-            let data = data.with_parts(false, move |s| redact.text(s).into_owned());
+            let data = data.native(in_place).with_parts(false, move |s| redact.text(s).into_owned());
             writer.write(&data, own.as_ref().map_err(String::as_str), &|| cancel.cancelled())
         })
         .map_err(|e| e.to_string())
@@ -771,7 +771,7 @@ impl AppState {
             return;
         }
         let basis = self.native_lives.get(&id).map_or(0, |l| l.meter.version.load(Ordering::Relaxed));
-        match self.native_summary_job(id) {
+        match self.native_summary_job(id, false) {
             Ok(job) => {
                 self.native_lives.entry(id).or_default().handover = Some((job, basis));
                 self.toast("Writing the handover…".into(), Instant::now());
@@ -795,7 +795,7 @@ impl AppState {
             self.toast("The demo compacts nothing.".into(), Instant::now());
             return;
         }
-        match self.native_summary_job(id) {
+        match self.native_summary_job(id, true) {
             Ok(job) => {
                 let live = self.native_lives.entry(id).or_default();
                 live.compaction = Some((job, basis));

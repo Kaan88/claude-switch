@@ -61,13 +61,18 @@ impl<'a> Cache<'a> {
         // End alone can alias an edit, an undo branch or a change of focus.
         // Include the exact evidence and instructions in the identity.
         let digest = ring::digest::digest(&ring::digest::SHA256, input.as_bytes());
-        let key = format!("{end}-{depth}-{digest:?}");
+        let key = format!("v2-{end}-{depth}-{digest:?}");
         if let Some(fields) = self.saved.get(&key) {
             return Ok(fields.clone());
         }
         let mut fields = summarize_step(name, input, submit)?;
         for field in &mut fields {
             *field = (options.clean)(field)
+        }
+        // Unknown fields are legal intermediate answers, but cannot
+        // satisfy a final merge. Leave them retryable.
+        if !fields.iter().any(|field| says_something(field)) {
+            return Ok(fields);
         }
         self.saved.insert(key, fields.clone());
         let bytes = serde_json::to_vec(&self.saved).expect("summary strings serialize");

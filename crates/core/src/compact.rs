@@ -88,12 +88,13 @@ struct Turn {
 enum Work {
     Answer(String),
     Tool(String),
+    Failure(String),
 }
 
 impl Work {
     fn text(&self) -> &str {
         match self {
-            Self::Answer(text) | Self::Tool(text) => text,
+            Self::Answer(text) | Self::Tool(text) | Self::Failure(text) => text,
         }
     }
 }
@@ -102,7 +103,7 @@ impl Turn {
     fn answers(&self) -> impl DoubleEndedIterator<Item = &str> + Clone {
         self.work.iter().filter_map(|work| match work {
             Work::Answer(text) => Some(text.as_str()),
-            Work::Tool(_) => None,
+            Work::Tool(_) | Work::Failure(_) => None,
         })
     }
 }
@@ -110,6 +111,7 @@ impl Turn {
 pub struct Handover {
     session: Session,
     parts: Option<parts::Options>,
+    summary_only: bool,
     name: String,
     turns: Vec<Turn>,
     tasks: Vec<Task>,
@@ -194,7 +196,7 @@ impl Handover {
                     let kind = tools.get(&id).copied().unwrap_or("Other");
                     let text = without_reminders(&text);
                     if !text.is_empty() {
-                        turn.work.push(Work::Tool(format!("Tool {kind} failed:\n{text}")));
+                        turn.work.push(Work::Failure(format!("Tool {kind} failed:\n{text}")));
                     }
                 }
             }
@@ -202,7 +204,30 @@ impl Handover {
         let mut files: Vec<_> = files.into_iter().collect();
         files.sort_by_key(|(_, (last, _))| *last);
         let files = files.into_iter().map(|(path, (_, count))| (path, count)).collect();
-        Ok(Self { session, name, turns, tasks, files, commands, calls, basis, goal: None, parts: None })
+        Ok(Self {
+            session,
+            name,
+            turns,
+            tasks,
+            files,
+            commands,
+            calls,
+            basis,
+            goal: None,
+            parts: None,
+            summary_only: false,
+        })
+    }
+
+    /// Native consent covers assistant text, focus and fixed tool categories.
+    /// Keep local facts in the transcript. Only a transfer to another session
+    /// needs the verbatim appendix in the rendered document.
+    pub fn native(mut self, in_place: bool) -> Self {
+        for turn in &mut self.turns {
+            turn.work.retain(|w| !matches!(w, Work::Failure(_)));
+        }
+        self.summary_only = in_place;
+        self
     }
 
     /// With the goal Claude Switch keeps for the session, if any: the handover then says so, and
@@ -358,6 +383,9 @@ impl Handover {
                 let _ = writeln!(out, "> {line}");
             }
             out.push('\n');
+        }
+        if self.summary_only {
+            return out;
         }
         if let Some(goal) = &self.goal {
             out.push_str(&crate::goal::handover_section(goal));

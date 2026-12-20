@@ -33,12 +33,12 @@ fn unwrap_steer(text: &str) -> &str {
 }
 
 /// A native agent `replace` record: the conversation as it now is, read as prompts and answers
-/// the model reads. An earlier summary is kept as work, not as the user's words.
+/// the user saw. A rendered summary contains local-only material and is never evidence.
 fn replaced(value: &Value, visit: &mut impl FnMut(Entry)) {
     visit(Entry::Reset);
     for m in value["conversation"].as_array().into_iter().flatten() {
         let meta = &m["metadata"];
-        if meta["agentVisible"] != true {
+        if meta["userVisible"] != true || meta["compactionSummary"] == true {
             continue;
         }
         let text = blocks(&m["content"])
@@ -49,9 +49,6 @@ fn replaced(value: &Value, visit: &mut impl FnMut(Entry)) {
             continue;
         }
         match m["role"].as_str() {
-            Some("user") if meta["compactionSummary"] == true => {
-                visit(Entry::Assistant(format!("Summary of the conversation before this point:\n{text}")))
-            }
             Some("user") if meta["userVisible"] == true => {
                 let own = crate::prompt_clean::user_blocks(std::iter::once(unwrap_steer(&text))).collect::<Vec<_>>();
                 let own = own.join("\n");
@@ -128,6 +125,10 @@ pub(crate) fn read(path: &Path, cancelled: impl Fn() -> bool, mut visit: impl Fn
             && value["type"] == "native-agent"
             && value["op"] == "replace"
         {
+            line.clear();
+            tasks.clear();
+            native = native_tasks::Tasks::default();
+            plan_calls.clear();
             replaced(&value, &mut visit);
             native_is_latest = false;
             continue;

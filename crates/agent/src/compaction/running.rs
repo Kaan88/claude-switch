@@ -140,7 +140,7 @@ impl Running {
                 && !stopped()
             {
                 let redact = crate::redact::Redactor::new(&config.api_key);
-                let data = data.with_parts(true, move |s| redact.text(s).into_owned());
+                let data = data.native(true).with_parts(true, move |s| redact.text(s).into_owned());
                 if policy.write(&data, Ok(&config), &stopped).is_err() && !stopped() {
                     // Never turn a failing background writer into a retry loop.
                     // Foreground compaction still has its normal retry.
@@ -166,7 +166,7 @@ impl Running {
                     return None;
                 }
                 let redact = crate::redact::Redactor::new(&config.api_key);
-                let data = data.with_parts(false, move |s| redact.text(s).into_owned());
+                let data = data.native(true).with_parts(false, move |s| redact.text(s).into_owned());
                 policy.write(&data, Ok(&config), &stopped).ok()
             })
             .await;
