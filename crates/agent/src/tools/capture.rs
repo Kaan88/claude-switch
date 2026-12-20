@@ -24,6 +24,8 @@ pub(super) struct Capture {
     read: u64,
     dropped: u64,
     unsaved: Unsaved,
+    observed: Unsaved,
+    incomplete: bool,
     max_bytes: u64,
     lease: Option<File>,
     failure: Option<io::Error>,
@@ -33,6 +35,37 @@ pub(super) struct Capture {
 pub(crate) struct SavedCapture {
     name: String,
     dropped: u64,
+}
+
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
+pub(crate) struct CommandPreview {
+    from: usize,
+    to: usize,
+    pub(crate) text: String,
+    incomplete: bool,
+}
+
+impl CommandPreview {
+    pub(super) fn end(&self) -> usize {
+        self.to
+    }
+    pub(super) fn unavailable(from: usize) -> Self {
+        Self { from, to: from, text: String::new(), incomplete: true }
+    }
+
+    pub(super) fn show(&self, from: usize, filter: Option<&regex::Regex>, note: &str) -> (String, usize) {
+        let mut text = if from < self.to { self.text.clone() } else { String::new() };
+        if let Some(filter) = filter {
+            text = text.lines().filter(|line| filter.is_match(line)).collect::<Vec<_>>().join("\n");
+        }
+        if self.incomplete || from < self.from || from < self.to {
+            if from > self.from && from < self.to {
+                text.push_str("\n[The saved preview may include some output already read.]");
+            }
+            text.push_str(&format!("\n[{note}]"));
+        }
+        (text, from.max(self.to))
+    }
 }
 
 /// A bounded preview for bytes written after saving stopped.
@@ -75,7 +108,11 @@ impl Capture {
         Self::with_locations(cx, &root(), fallback_root)
     }
 
-    fn with_locations(cx: &super::Context, primary: &Path, fallback: impl FnOnce() -> io::Result<PathBuf>) -> Self {
+    pub(super) fn with_locations(
+        cx: &super::Context,
+        primary: &Path,
+        fallback: impl FnOnce() -> io::Result<PathBuf>,
+    ) -> Self {
         let open = |path: &Path| {
             let dir = prepare(path)?;
             if cx.is_private(&dir) {
@@ -93,6 +130,8 @@ impl Capture {
             read: 0,
             dropped: 0,
             unsaved: Unsaved::default(),
+            observed: Unsaved::default(),
+            incomplete: false,
             max_bytes: budget::COMMAND,
             lease: None,
             failure: Some(error),
@@ -120,13 +159,25 @@ impl Capture {
             read: 0,
             dropped: 0,
             unsaved: Unsaved::default(),
+            observed: Unsaved::default(),
+            incomplete: false,
             max_bytes,
             lease: Some(lease),
             failure: None,
         })
     }
 
+    #[cfg(test)]
+    pub(super) fn fixture(root: &Path) -> (Self, PathBuf) {
+        let capture = Self::in_dir(root, root, budget::COMMAND).unwrap();
+        let path = capture.path.clone();
+        (capture, path)
+    }
+
     pub fn push(&mut self, bytes: &[u8]) {
+        if !self.path.as_os_str().is_empty() {
+            self.observed.push(bytes);
+        }
         if self.failure.is_none() {
             let before = self.total();
             let growth = (bytes.len() as u64).min(self.max_bytes.saturating_sub(self.size));
@@ -193,6 +244,10 @@ impl Capture {
         }
     }
 
+    pub(super) fn mark_incomplete(&mut self) {
+        self.incomplete = true;
+    }
+
     pub fn released_summary(&mut self) {
         if self.file.is_some() || self.lease.is_none() {
             return;
@@ -240,6 +295,8 @@ impl Capture {
             read: 0,
             dropped: saved.dropped,
             unsaved: Unsaved::default(),
+            observed: Unsaved::default(),
+            incomplete: false,
             max_bytes: budget::COMMAND,
             lease: None,
             failure: None,
@@ -260,20 +317,24 @@ impl Capture {
         text
     }
 
+    #[cfg(test)]
     pub fn preview_at(&mut self, logical_start: usize, filter: Option<&regex::Regex>) -> String {
-        let logical_start = (logical_start as u64).min(self.total() as u64);
-        let disk_end = self.size + self.dropped;
-        let head = self.max_bytes / 2;
-        let start = if logical_start >= disk_end {
-            self.size + self.unsaved.retained_offset(logical_start - disk_end)
-        } else if logical_start <= head {
-            logical_start
-        } else {
-            logical_start.saturating_sub(self.dropped).max(head)
+        let Some(text) = self.try_preview_at(logical_start, filter) else {
+            return self
+                .memory_preview(logical_start)
+                .show(
+                    logical_start,
+                    filter,
+                    "The saved command log is unavailable. Only the in-memory preview is shown.",
+                )
+                .0;
         };
-        let omitted = self.dropped.min((head + self.dropped).saturating_sub(logical_start));
-        let result = self.preview_from(start, filter);
-        let mut text = result.unwrap_or_else(|e| format!("[Command output could not be read: {e}]"));
+        text
+    }
+
+    pub(super) fn try_preview_at(&mut self, logical_start: usize, filter: Option<&regex::Regex>) -> Option<String> {
+        let (start, omitted) = self.retained_start(logical_start);
+        let mut text = self.preview_from(start, filter, &self.path.clone()).ok()?;
         if omitted != 0 {
             let path = super::shown(&self.path);
             text.push_str(&format!(
@@ -291,7 +352,55 @@ impl Capture {
             }
             text.push(']');
         }
-        text
+        if self.incomplete {
+            text.push_str("\n[The command output stream could not be read to its end.]");
+        }
+        Some(text)
+    }
+
+    pub(super) fn ledger_preview(&mut self, from: usize) -> CommandPreview {
+        let (start, omitted) = self.retained_start(from);
+        match self.preview_from(start, None, Path::new("")) {
+            Ok(text) => CommandPreview {
+                from,
+                to: self.total(),
+                text,
+                incomplete: self.incomplete || omitted > 0 || self.unsaved.len() < self.unsaved.total,
+            },
+            Err(_) => self.memory_preview(from),
+        }
+    }
+
+    fn memory_preview(&self, from: usize) -> CommandPreview {
+        let to = self.total();
+        let mut bytes = Vec::new();
+        let memory = if self.path.as_os_str().is_empty() { &self.unsaved } else { &self.observed };
+        if memory.total as usize == to {
+            let at = memory.retained_offset(from.min(to) as u64);
+            memory.append_to(&mut bytes, at as usize, (memory.len() - at) as usize);
+        }
+        let text = if bytes.len() <= BYTES && line_count(&bytes) <= LINES {
+            String::from_utf8_lossy(&bytes).into_owned()
+        } else {
+            let tail = tail_bytes(bytes.len() as u64);
+            retain_ends(&bytes, &bytes[bytes.len() - tail..], bytes.len() as u64, Path::new(""), false)
+        };
+        CommandPreview { from, to, text, incomplete: true }
+    }
+
+    fn retained_start(&self, logical_start: usize) -> (u64, u64) {
+        let logical_start = (logical_start as u64).min(self.total() as u64);
+        let disk_end = self.size + self.dropped;
+        let head = self.max_bytes / 2;
+        let start = if logical_start >= disk_end {
+            self.size + self.unsaved.retained_offset(logical_start - disk_end)
+        } else if logical_start <= head {
+            logical_start
+        } else {
+            logical_start.saturating_sub(self.dropped).max(head)
+        };
+        let omitted = self.dropped.min((head + self.dropped).saturating_sub(logical_start));
+        (start, omitted)
     }
 
     fn bytes(&mut self, start: u64, len: usize) -> io::Result<Vec<u8>> {
@@ -315,7 +424,7 @@ impl Capture {
         Ok(bytes)
     }
 
-    fn preview_from(&mut self, start: u64, filter: Option<&regex::Regex>) -> io::Result<String> {
+    fn preview_from(&mut self, start: u64, filter: Option<&regex::Regex>, path: &Path) -> io::Result<String> {
         let end = self.size + self.unsaved.len();
         let size = end - start;
         if let Some(filter) = filter {
@@ -334,12 +443,12 @@ impl Capture {
                     bytes,
                     &bytes[bytes.len() - tail_bytes(bytes.len() as u64)..],
                     bytes.len() as u64,
-                    &self.path,
+                    path,
                     self.dropped == 0 && self.failure.is_none(),
                 )
             };
-            if keep < size && !self.path.as_os_str().is_empty() {
-                let path = super::shown(&self.path);
+            if keep < size && !path.as_os_str().is_empty() {
+                let path = super::shown(path);
                 let saved =
                     if self.dropped == 0 && self.failure.is_none() { "Full command" } else { "Retained command" };
                 text.push_str(&format!("\n[Filter searched the latest 1 MiB. {saved} output saved to {path}]"));
@@ -356,7 +465,7 @@ impl Capture {
         // Each end gets half of both budgets. Extra bytes let us find UTF-8 boundaries.
         let tail_len = tail_bytes(size);
         let tail = self.bytes(end - tail_len as u64, tail_len)?;
-        Ok(retain_ends(&head, &tail, size, &self.path, self.dropped == 0 && self.failure.is_none()))
+        Ok(retain_ends(&head, &tail, size, path, self.dropped == 0 && self.failure.is_none()))
     }
 }
 

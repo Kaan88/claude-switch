@@ -361,7 +361,11 @@ fn each_ending_in_the_provider_request_once() {
                 let requests = model.model_requests();
                 assert_eq!(requests.len(), before + 1, "{case}");
                 let body = requests[before].json()["messages"].to_string();
-                assert_eq!(body.matches("ended when the session was closed").count(), usize::from(lost), "{case}");
+                assert_eq!(
+                    body.matches("was interrupted or its ending could not be recovered").count(),
+                    usize::from(lost),
+                    "{case}"
+                );
                 assert_eq!(body.matches("REPORT_END").count(), if lost { 0 } else { expected }, "{case}");
                 if event == ReusedIds {
                     assert_eq!(body.matches("REPLACEMENT_END").count(), 1, "{case}");
@@ -447,6 +451,51 @@ fn a_reader_refreshes_the_ledger_only_after_taking_the_writer() {
     assert!(reader.try_take_writer().unwrap());
     reader.compact("summary", reader.version()).unwrap();
     assert_eq!(reader.conversation().last().unwrap().as_concat_text().matches("REPORT_END").count(), 1);
+}
+
+#[test]
+fn command_previews_survive_eviction_memory_only_capture_and_close() {
+    let model = FakeModel::start(vec![]);
+    for (memory_only, finish_before_close) in [(false, true), (true, true), (false, false)] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("s.jsonl");
+        let key = "sample-fixture-key-with-no-privileges";
+        let mut config = Config::new(Format::Anthropic, &model.url, Secret::new(key), "test");
+        config.cwd = dir.path().to_owned();
+        config.claude_home = None;
+        config.system_prompt = "fixture".into();
+        let wake: Wake = Arc::new(|| ());
+        let open = || Session::open_file("s", config.clone(), &path, wake.clone()).unwrap();
+        let owner = open();
+        owner.inner.store.append(request("launch", "Bash", json!({}))).unwrap();
+        let cx = owner.inner.tools.context();
+        let (work, log) = Shells::fixture_command(cx, dir.path(), memory_only);
+        owner.inner.store.append(response("launch", work.id())).unwrap();
+        work.collect(b"already-read\n");
+        read(&owner, false, &work, "read");
+        work.collect(b"unread-head\n");
+        work.collect(key.as_bytes());
+        work.collect(&vec![b'x'; 80 * 1024]);
+        work.collect(b"\nunread-tail");
+        owner.stop();
+        if finish_before_close {
+            work.finish(Ending::Exit(0), &Arc::downgrade(&cx.shells));
+        }
+        let reader = open();
+        assert!(reader.writer_status().is_err());
+        drop(owner);
+        drop(work);
+        if !memory_only {
+            std::fs::remove_file(log).unwrap();
+        }
+        assert!(reader.try_take_writer().unwrap());
+        let report = reader.inner.take_news(false, Delivery::User).unwrap().as_concat_text();
+        assert!(report.contains("full command log is unavailable"), "{report}");
+        assert!(report.contains("unread-head") && report.contains("unread-tail"), "{report}");
+        assert!(!report.contains(key) && !report.contains("already-read"));
+        assert!(!report.contains("wrote nothing"));
+        assert!(!std::fs::read_to_string(&path).unwrap().contains(key));
+    }
 }
 
 #[test]

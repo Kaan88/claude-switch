@@ -128,7 +128,7 @@ fn summary(b: &Background) -> String {
     let title = inside(&short(&b.title(), 200));
     let after = b.lasted().map(duration).unwrap_or_default();
     match b.ending() {
-        Some(Ending::Lost) => format!("{what} \"{title}\" ended when the session was closed."),
+        Some(Ending::Lost) => format!("{what} \"{title}\" was interrupted or its ending could not be recovered."),
         Some(Ending::Exit(0)) if b.is_call() || b.is_agent() => {
             format!("{what} \"{title}\" was answered after {after}.")
         }
@@ -155,11 +155,21 @@ fn result(b: &Background, read: usize) -> (String, String, usize) {
             "It no longer runs, and its exit code and output are lost. Look at what it left behind, or start it \
              again if you still need it."
         };
+        if !b.is_agent()
+            && !b.is_call()
+            && let Some((text, to)) = b.command_preview(read)
+        {
+            return (
+                text,
+                "Its exit code is unavailable. It may have written more after the last saved preview.".into(),
+                to,
+            );
+        }
         return (String::new(), note.to_owned(), read);
     }
     if let Some((text, to)) = b.command_preview(read) {
         let text = text.trim();
-        let note = if !text.is_empty() {
+        let note = if !text.is_empty() || to > read {
             ""
         } else if matches!(b.ending(), Some(Ending::Exit(code)) if code != 0) {
             crate::tools::bash::NO_INPUT
@@ -177,7 +187,7 @@ fn result(b: &Background, read: usize) -> (String, String, usize) {
     }
     let preview = text.len() > max || (lost == 0 && b.total().saturating_sub(read) > max);
     if !preview {
-        if text.is_empty() {
+        if text.is_empty() && lost == 0 && b.total() <= read {
             note.push_str("It wrote nothing that you have not read.");
         }
         return (text.to_owned(), note, b.total());
@@ -507,6 +517,7 @@ pub(crate) fn legacy(c: &mut Conversation, records: &mut Vec<crate::tools::shell
                         at: 0,
                         output: String::new(),
                         capture: None,
+                        preview: None,
                         file: None,
                         archive: None,
                     });
@@ -522,7 +533,7 @@ pub(crate) fn legacy(c: &mut Conversation, records: &mut Vec<crate::tools::shell
 }
 
 fn legacy_end(status: &str) -> Ending {
-    if status.contains("session was closed") {
+    if status.contains("session was closed") || status.contains("ending could not be recovered") {
         return Ending::Lost;
     }
     if status.contains("ended with KillShell") {

@@ -413,12 +413,12 @@ fn a_session_reopened_after_its_command_died_is_told_and_waits_for_nothing() {
     t.s.send("well?");
     t.turns(1);
     let news = news(&model, 3);
-    assert!(news.contains("work b1\" ended when the session was closed"), "{news}");
+    assert!(news.contains("work b1\" was interrupted or its ending could not be recovered"), "{news}");
     assert!(!news.contains("work b2\" ended when"), "its end was told before: {news}");
     // Told once, and the new command has an ID of its own.
     t.s.send("again");
     t.turns(2);
-    assert_eq!(sent(&model, 5).matches("ended when the session was closed").count(), 1);
+    assert_eq!(sent(&model, 5).matches("was interrupted or its ending could not be recovered").count(), 1);
     assert_eq!(t.s.shells().last().unwrap().id, "bash_3");
 }
 
@@ -543,7 +543,10 @@ fn a_job_running_when_the_session_closed_can_be_found_again() {
     t.s.send("well?");
     t.turns(1);
     let news = news(&model, 2);
-    assert!(news.contains("cliworkers result job_1-build\" ended when the session was closed"), "{news}");
+    assert!(
+        news.contains("cliworkers result job_1-build\" was interrupted or its ending could not be recovered"),
+        "{news}"
+    );
     assert!(news.contains("keeps its answer under its job ID"), "{news}");
     assert!(sent(&model, 3).contains("All tests pass."));
 }
@@ -617,7 +620,7 @@ fn news_nobody_told_before_the_session_ended_is_saved_and_not_lost() {
         t.turns(1);
         let last = sent(&model, 3);
         assert_eq!(last.matches("<result>\\nbuilt it\\n</result>").count(), 1, "{settle}: {last}");
-        assert!(!last.contains("ended when the session was closed"), "{settle}: {last}");
+        assert!(!last.contains("was interrupted or its ending could not be recovered"), "{settle}: {last}");
     }
 }
 
@@ -826,7 +829,7 @@ fn a_job_the_model_cancelled_is_not_lost_in_a_reopened_session() {
     t.turns(1);
     let news = news(&model, 4);
     assert!(!news.contains("job_1-build"), "{news}");
-    assert!(news.contains("job_2-review\" ended when the session was closed"), "{news}");
+    assert!(news.contains("job_2-review\" was interrupted or its ending could not be recovered"), "{news}");
 }
 
 /// A bridge `run` that takes longer than a call may hold the turn still gets its job waited for:

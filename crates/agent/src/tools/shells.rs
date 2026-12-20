@@ -23,7 +23,7 @@ use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
 
 use super::bash::{self, tree};
-use super::capture::{Capture, SavedCapture};
+use super::capture::{Capture, CommandPreview, SavedCapture};
 use super::{Context, Handler, Output, string};
 
 /// How much of the output of listed work is kept: the newest part.
@@ -107,6 +107,7 @@ pub(crate) struct Background {
     waiting: Mutex<Option<(String, Value)>>,
     out: Mutex<Buffer>,
     capture: Option<Mutex<Capture>>,
+    saved_preview: Option<CommandPreview>,
     killed: AtomicBool,
     expired: AtomicBool,
     end: Mutex<Option<(Ending, i64)>>,
@@ -242,6 +243,8 @@ pub(crate) struct Record {
     pub output: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub capture: Option<SavedCapture>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preview: Option<CommandPreview>,
     pub file: Option<String>,
     #[serde(skip)]
     pub archive: Option<Archive>,
@@ -293,6 +296,7 @@ impl Background {
             waiting: Mutex::new(None),
             out: Mutex::default(),
             capture: capture.map(Mutex::new),
+            saved_preview: None,
             killed: AtomicBool::new(false),
             expired: AtomicBool::new(false),
             end: Mutex::default(),
@@ -393,8 +397,15 @@ impl Background {
         }
     }
 
-    fn record(&self) -> Record {
+    fn record(&self, from: usize, checkpoint: bool) -> Record {
         let end = self.end.lock().unwrap().clone();
+        let (capture, command_preview) = if let Some(capture) = &self.capture {
+            let mut capture = capture.lock().unwrap();
+            let snapshot = end.is_some() || checkpoint;
+            (snapshot.then(|| capture.saved()).flatten(), snapshot.then(|| capture.ledger_preview(from)))
+        } else {
+            (None, self.saved_preview.clone())
+        };
         let mut out = self.out.lock().unwrap();
         // Small answers fit in the end record. Larger ones leave a preview
         // and a reference to the full byte stream.
@@ -424,6 +435,8 @@ impl Background {
             start: self.started_ms,
             wait: self.waits_for().filter(|(_, tool, _)| tool == "result"),
             at: out.at,
+            capture,
+            preview: command_preview,
             file: out.archive.as_ref().filter(|_| end.is_some()).map(|_| uuid::Uuid::new_v4().to_string()),
             archive: out.archive.clone(),
             output: if end.is_some() { preview(&out.tail) } else { String::new() },
@@ -496,10 +509,27 @@ impl Background {
     }
 
     pub(crate) fn command_preview(&self, read: usize) -> Option<(String, usize)> {
-        let mut capture = self.capture.as_ref()?.lock().unwrap();
-        let text = capture.preview_at(read, None);
-        capture.released_summary();
-        Some((text, capture.total()))
+        self.read_command(read, None)
+    }
+
+    fn read_command(&self, read: usize, filter: Option<&regex::Regex>) -> Option<(String, usize)> {
+        const NOTE: &str = "The full command log is unavailable here. Showing the retained preview.";
+        if let Some(capture) = &self.capture {
+            let mut capture = capture.lock().unwrap();
+            let complete_log = self.saved_preview.as_ref().is_none_or(|p| p.end() <= capture.total());
+            let here = self.destination.lock().unwrap().is_none();
+            if complete_log
+                && here
+                && let Some(text) = capture.try_preview_at(read, filter)
+            {
+                capture.released_summary();
+                return Some((text, capture.total()));
+            }
+            let preview = self.saved_preview.clone().unwrap_or_else(|| capture.ledger_preview(read));
+            capture.released_summary();
+            return Some(preview.show(read, filter, NOTE));
+        }
+        self.saved_preview.as_ref().map(|preview| preview.show(read, filter, NOTE))
     }
 
     /// All the output that is kept.
@@ -542,11 +572,16 @@ pub(crate) fn spawn(
         let shell = shell.clone();
         std::thread::spawn(move || {
             let mut buf = [0u8; 8192];
-            while let Ok(n) = reader.read(&mut buf) {
-                if n == 0 {
-                    break;
+            loop {
+                match reader.read(&mut buf) {
+                    Ok(0) => break,
+                    Ok(n) => shell.collect(&buf[..n]),
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(_) => {
+                        shell.capture.as_ref().unwrap().lock().unwrap().mark_incomplete();
+                        break;
+                    }
                 }
-                shell.collect(&buf[..n]);
             }
         })
     };
@@ -590,7 +625,7 @@ impl Shells {
             .collect()
     }
 
-    fn find(&self, id: &str) -> Option<Arc<Background>> {
+    pub(crate) fn find(&self, id: &str) -> Option<Arc<Background>> {
         self.list.lock().unwrap().iter().find(|b| b.id() == id).cloned()
     }
 
@@ -620,12 +655,36 @@ impl Shells {
         b
     }
 
+    #[cfg(test)]
+    pub(crate) fn fixture_command(
+        cx: &Context,
+        root: &std::path::Path,
+        memory_only: bool,
+    ) -> (Arc<Background>, std::path::PathBuf) {
+        let (capture, path) = if memory_only {
+            let blocked = root.join("blocked-cache");
+            std::fs::write(&blocked, []).unwrap();
+            (Capture::with_locations(cx, &blocked, || Ok(blocked.clone())), std::path::PathBuf::new())
+        } else {
+            Capture::fixture(root)
+        };
+        let b =
+            Arc::new(Background::new("work".into(), "launch", Work::Gone { call: false, wait: None }, Some(capture)));
+        cx.shells.add(&b, None);
+        (b, path)
+    }
+
     fn save(&self, item: &Background) {
+        self.save_work(item, false);
+    }
+
+    fn save_work(&self, item: &Background, checkpoint: bool) {
         if let Some(store) = self.store.get() {
-            let mut record = item.record();
+            let mut record = item.record(store.answered().offset(item.id()), checkpoint);
             if item.destination.lock().unwrap().is_some() {
                 record.call.clear();
                 record.launch = None;
+                record.capture = None;
             }
             store.record(record);
         }
@@ -642,12 +701,27 @@ impl Shells {
     /// A new automatic round may start new work. Only an actual, saved
     /// submission releases the executions in this snapshot.
     pub(crate) fn pause_running(&self) {
-        let _gate = self.sealed.lock().unwrap();
+        let gate = self.sealed.lock().unwrap();
+        if *gate {
+            return;
+        }
         let resume_at = self.users() + 1;
         let running: Vec<_> = self.list.lock().unwrap().iter().filter(|b| b.ending().is_none()).cloned().collect();
         for b in running {
-            if b.resume_at.swap(resume_at, Ordering::AcqRel) != resume_at {
-                self.save(&b);
+            if b.resume_at.swap(resume_at, Ordering::AcqRel) != resume_at || b.capture.is_some() {
+                self.save_work(&b, true);
+            }
+        }
+    }
+
+    /// The caller holds the publication gate through the final flush or writer release.
+    pub(crate) fn checkpoint_commands(&self) {
+        let Some(store) = self.store.get() else { return };
+        let scan = store.answered();
+        let work = self.list.lock().unwrap().clone();
+        for item in work {
+            if item.capture.is_some() && !scan.told.contains(item.id()) {
+                self.save_work(&item, true);
             }
         }
     }
@@ -709,12 +783,17 @@ impl Shells {
     }
 
     fn install(&self, cx: &Context, r: Record, transfer: bool) {
+        let had_log = r.capture.is_some();
         let capture = r.capture.and_then(|saved| Capture::restore(cx, saved));
         let mut b =
             Background::new(r.title, &r.call, Work::Gone { call: r.id.starts_with("call_"), wait: r.wait }, capture);
         b.started_ms = r.start;
         *b.resume_at.get_mut() = r.resume_at;
         let _ = b.id.set(r.id);
+        b.saved_preview = r.preview.or_else(|| {
+            (had_log || (b.id().starts_with("bash_") && r.output.is_empty() && r.at == 0 && r.file.is_none()))
+                .then(|| CommandPreview::unavailable(0))
+        });
         if let Some(launch) = r.launch {
             let _ = b.launch.set(launch);
         }
@@ -737,9 +816,10 @@ impl Shells {
         let mut running = Vec::new();
         target.next.fetch_max(self.next.load(Ordering::Relaxed), Ordering::Relaxed);
         for b in self.pending(scan, Delivery::Handover) {
-            let mut record = b.record();
+            let mut record = b.record(scan.offset(b.id()), true);
             record.call.clear();
             record.launch = None;
+            record.capture = None;
             record.resume_at = if self.paused(&b) { target.users() + 1 } else { 0 };
             if record.end.is_none() {
                 if let Some(store) = target.store.get() {
@@ -747,9 +827,6 @@ impl Shells {
                 }
                 running.push(b);
             } else {
-                if record.capture.take().is_some() {
-                    record.output = b.output();
-                }
                 target.install(cx, record, true);
             }
         }
@@ -969,7 +1046,7 @@ impl Shells {
         }
         b.killed.store(true, Ordering::SeqCst);
         if let Some(store) = self.store.get() {
-            let mut record = b.record();
+            let mut record = b.record(store.answered().offset(b.id()), false);
             record.end = Some((Ending::Killed, now_ms()));
             store.record(record);
         }
@@ -1015,7 +1092,7 @@ fn status_line(shell: &Background, ending: Option<Ending>) -> String {
         Some(Ending::Killed) => "Status: ended with KillShell".into(),
         Some(Ending::Failed(e)) => format!("Status: could not be waited for: {e}"),
         Some(Ending::Expired) => "Status: ended, it ran longer than background work may".into(),
-        Some(Ending::Lost) => "Status: ended when the session was closed; its output is lost".into(),
+        Some(Ending::Lost) => "Status: the ending could not be recovered".into(),
     }
 }
 
@@ -1063,11 +1140,8 @@ impl BashOutput {
         let ended = ending.is_some();
         let mut answer = status_line(&shell, ending);
         let from = scan.offset(id);
-        let (text, lost, more, to) = if let Some(capture) = &shell.capture {
-            let mut capture = capture.lock().unwrap();
-            let text = capture.preview_at(from, filter.as_ref());
-            capture.released_summary();
-            (text, 0, 0, capture.total())
+        let (text, lost, more, to) = if let Some((text, to)) = shell.read_command(from, filter.as_ref()) {
+            (text, 0, 0, to)
         } else {
             let out = shell.out.lock().unwrap();
             let (text, lost, more) = out.next_part(from, PART);
@@ -1086,7 +1160,9 @@ impl BashOutput {
         }
         answer.push_str("\n\n");
         let text = if text.trim().is_empty() {
-            if shell.capture.is_some() && matches!(shell.ending(), Some(Ending::Exit(code)) if code != 0) {
+            if to > from && filter.is_none() {
+                "(new output contained only whitespace)"
+            } else if shell.capture.is_some() && matches!(shell.ending(), Some(Ending::Exit(code)) if code != 0) {
                 bash::NO_INPUT
             } else {
                 "(no new output)"

@@ -36,13 +36,18 @@ impl Drop for Inner {
         // What ended in the background and nobody saved the telling of goes into the
         // conversation, as the next message would have brought it: a session opened on the file
         // then knows the model reads it, and what the work wrote is not lost.
-        if self.config.wake
-            && !*self.tools.context().shells.sealed.lock().unwrap()
-            && let Ok(state) = self.state.try_lock()
-            && !state.running
-            && state.asking.is_empty()
-        {
-            let _ = self.save_news();
+        if self.config.wake {
+            let shells = &self.tools.context().shells;
+            let sealed = shells.sealed.lock().unwrap();
+            if !*sealed && self.file.as_ref().is_some_and(|file| file.writer_status().is_ok()) {
+                shells.checkpoint_commands();
+                if let Ok(state) = self.state.try_lock()
+                    && !state.running
+                    && state.asking.is_empty()
+                {
+                    let _ = self.save_news();
+                }
+            }
         }
         if let Some(s) = &self.subagents {
             s.stop_all();
@@ -476,6 +481,7 @@ impl Session {
         anyhow::ensure!(!state.running && state.asking.is_empty() && !state.closed, "The session is still busy.");
         let shells = &self.inner.tools.context().shells;
         let mut sealed = shells.sealed.lock().unwrap();
+        shells.checkpoint_commands();
         self.inner.store.flush_results()?;
         self.inner.save_news().map_err(anyhow::Error::msg)?;
         let _edit = self.inner.undo.edits.lock().unwrap();
@@ -1249,8 +1255,11 @@ impl Drop for Session {
             // An idle turn may still be waking the window. It has finished writing, so a
             // reopen can claim ownership now even if that task still holds the last Inner.
             let mut sealed = self.inner.tools.context().shells.sealed.lock().unwrap();
-            if !*sealed && self.inner.config.wake && state.asking.is_empty() && file.writer_status().is_ok() {
-                let _ = self.inner.save_news();
+            if !*sealed && self.inner.config.wake && file.writer_status().is_ok() {
+                self.inner.tools.context().shells.checkpoint_commands();
+                if state.asking.is_empty() {
+                    let _ = self.inner.save_news();
+                }
             }
             *sealed = true;
             file.close_writer();

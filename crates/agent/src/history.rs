@@ -462,6 +462,9 @@ impl History {
         if let Value::String(output) = &mut record["item"]["output"] {
             self.redactor.output(output);
         }
+        if let Some(Value::String(output)) = record.pointer_mut("/item/preview/text") {
+            self.redactor.output(output);
+        }
         self.write(&mut state, record, false)
     }
 
