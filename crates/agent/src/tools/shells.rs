@@ -8,7 +8,7 @@
 //! (`news::scan`) wherever it matters, so it cannot disagree with what the model has.
 
 pub(crate) mod archive;
-use archive::Archive;
+use archive::{Archive, PREVIEW};
 use std::io::Read as _;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock, Weak};
@@ -126,6 +126,20 @@ struct Buffer {
     total: usize,
 }
 
+/// Keep byte offsets stable for binary output. Each malformed input byte
+/// consumes exactly one byte in the saved text too.
+fn preview(bytes: &[u8]) -> String {
+    let mut bytes = bytes.to_vec();
+    let mut pos = 0;
+    while let Err(error) = std::str::from_utf8(&bytes[pos..]) {
+        pos += error.valid_up_to();
+        let n = error.error_len().unwrap_or(bytes.len() - pos);
+        bytes[pos..pos + n].fill(b'?');
+        pos += n;
+    }
+    String::from_utf8(bytes).unwrap()
+}
+
 impl Buffer {
     fn push(&mut self, bytes: &[u8]) {
         let first = (HEAD - self.head.len()).min(bytes.len());
@@ -175,11 +189,9 @@ impl Buffer {
 
     /// What was not read yet, and how many bytes of it were not kept.
     fn unread(&self, read: usize) -> (String, usize) {
-        let (from, lost) = self.start(read);
-        (
-            String::from_utf8_lossy(&self.tail[from - self.at..]).into_owned(),
-            if self.archive.is_some() { 0 } else { lost },
-        )
+        let (from, _) = self.start(read);
+        let kept = self.archive.as_ref().map_or(0, Archive::kept);
+        (String::from_utf8_lossy(&self.tail[from - self.at..]).into_owned(), from.saturating_sub(read.max(kept)))
     }
 
     /// The next `max` bytes of what was not read, ending at a character's end; they count as
@@ -376,15 +388,22 @@ impl Background {
         let mut out = self.out.lock().unwrap();
         // Small answers fit in the end record. Larger ones leave a preview
         // and a reference to the full byte stream.
-        const PREVIEW: usize = 32 * 1024;
         if end.is_some() && out.total > PREVIEW && out.at == 0 && out.archive.is_none() {
             out.archive = Archive::new(&out.tail).ok();
         }
-        let mut skip = if out.archive.is_some() { out.tail.len().saturating_sub(PREVIEW) } else { 0 };
+        let mut skip = out.tail.len().saturating_sub(PREVIEW);
         // The persisted preview must start on a character boundary. Replacing
         // half a character on reopen would change every later byte offset.
-        while skip > 0 && skip < out.tail.len() && (out.tail[skip] & 0xC0) == 0x80 {
+        while skip > 0
+            && skip < out.tail.len()
+            && skip < out.tail.len().saturating_sub(PREVIEW) + 3
+            && (out.tail[skip] & 0xC0) == 0x80
+        {
             skip += 1;
+        }
+        if end.is_some() && skip > 0 {
+            out.tail.drain(..skip);
+            out.at += skip;
         }
         Record {
             id: self.id().into(),
@@ -394,10 +413,10 @@ impl Background {
             title: self.title(),
             start: self.started_ms,
             wait: self.waits_for().filter(|(_, tool, _)| tool == "result"),
-            at: out.at + skip,
+            at: out.at,
             file: out.archive.as_ref().filter(|_| end.is_some()).map(|_| uuid::Uuid::new_v4().to_string()),
             archive: out.archive.clone(),
-            output: if end.is_some() { String::from_utf8_lossy(&out.tail[skip..]).into_owned() } else { String::new() },
+            output: if end.is_some() { preview(&out.tail) } else { String::new() },
             end,
         }
     }
@@ -697,6 +716,7 @@ impl Shells {
             let mut record = b.record();
             record.call.clear();
             record.launch = None;
+            record.archive = record.archive.as_ref().map(Archive::for_transfer);
             record.resume_at = if self.paused(&b) { target.users() + 1 } else { 0 };
             if record.end.is_none() {
                 if let Some(store) = target.store.get() {

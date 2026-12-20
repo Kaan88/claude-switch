@@ -461,6 +461,46 @@ fn child_runs_keep_their_own_ids_when_a_tool_call_is_reused() {
 }
 
 #[test]
+fn a_missing_archive_keeps_the_preview_and_binary_offsets_after_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("s.jsonl");
+    let open = || {
+        let mut config = Config::new(Format::Anthropic, "http://127.0.0.1:1", Secret::new("k"), "test");
+        config.cwd = dir.path().into();
+        config.claude_home = None;
+        Session::open_file("s", config, &path, Arc::new(|| ())).unwrap()
+    };
+    {
+        let s = open();
+        std::fs::create_dir_all(path.with_extension("undo")).unwrap();
+        std::fs::write(path.with_extension("undo").join("work"), "blocked").unwrap();
+        let store = &s.inner.store;
+        store.append(request("launch", "Bash", json!({}))).unwrap();
+        let shells = &s.inner.tools.context().shells;
+        let work = shells.fixture(false);
+        store.append(response("launch", work.id())).unwrap();
+        work.collect(&vec![b'x'; 40_000]);
+        work.collect(&[0xff, 0xfe]);
+        finish(shells, &work);
+        s.settle().unwrap();
+        assert!(!store.has_unsaved_results());
+        store.append(Message::assistant().with_text("seen")).unwrap();
+    }
+    let s = open();
+    assert!(s.conversation().messages().iter().any(|m| m.as_concat_text().contains("were not kept")));
+    let mut scan = crate::news::scan(&s.conversation());
+    let args = json!({"bash_id":"bash_1"});
+    let mut parts = String::new();
+    for _ in 0..3 {
+        parts.push_str(
+            &BashOutput::read(s.inner.tools.context(), args.as_object().unwrap(), "page", &mut scan).unwrap(),
+        );
+    }
+    assert_eq!(scan.offset("bash_1"), 40_012);
+    assert_eq!(parts.matches("REPORT_END").count(), 1);
+}
+
+#[test]
 fn a_long_result_can_be_paged_after_handover_and_restart() {
     let dir = std::env::temp_dir().join(format!("cs-pages-{}", uuid::Uuid::new_v4()));
     let open = |id: &str| {

@@ -321,6 +321,9 @@ impl History {
         writer: Writer,
     ) -> io::Result<(History, Conversation)> {
         let active = matches!(writer, Writer::Active(_));
+        if active {
+            crate::tools::shells::archive::prune(path);
+        }
         let mut file = if active {
             // Older writers can still append without the lock. The OS must choose EOF at write time.
             OpenOptions::new().read(true).append(true).create(true).open(path)?
@@ -406,10 +409,12 @@ impl History {
     pub(crate) fn work(&self, item: &Record) -> io::Result<()> {
         let mut state = self.state.lock().unwrap();
         state.writer.check()?;
-        if let (Some(archive), Some(name)) = (&item.archive, &item.file) {
-            archive.save(&self.path, name, &self.redactor)?;
-        }
         let mut record = json!({"type": OWN_TYPE, "op":"work", "sessionId": self.session_id, "item": item});
+        if let (Some(archive), Some(name)) = (&item.archive, &item.file)
+            && !archive.save(&self.path, name, &self.redactor)
+        {
+            record["item"]["file"] = Value::Null;
+        }
         if let Value::String(output) = &mut record["item"]["output"] {
             self.redactor.output(output);
         }
