@@ -290,7 +290,7 @@ fn a_conflict_from_the_gateway_ends_the_turn_with_its_words() {
     ]);
     let (tx, rx) = mpsc::channel();
     let tx = std::sync::Mutex::new(tx);
-    let mut config = Config::new(Format::OpenAi, format!("{}/v1", model.url), Secret::new("k"), "gpt-6");
+    let mut config = Config::new(Format::OpenAi, format!("{}/v1", model.url), Secret::new("fixture-key"), "gpt-6");
     config.cwd = t.0.clone();
     let wake = Arc::new(move || {
         let _ = tx.lock().unwrap().send(());
