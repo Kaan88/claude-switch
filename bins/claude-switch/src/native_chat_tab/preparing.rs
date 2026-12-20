@@ -59,27 +59,32 @@ impl Port for Preparing {
 
     fn drain(&self) -> Vec<Update> {
         let mut state = self.state.lock().unwrap();
+        let mut out = Vec::new();
         if let State::Opening(job, again) = &mut *state {
             if std::mem::take(again) {
-                return vec![Update::Status(Box::new(Status { link: LinkState::Connecting, ..Status::default() }))];
+                out.push(Update::Status(Box::new(Status { link: LinkState::Connecting, ..Status::default() })));
             }
-            let Some(result) = job.finished() else { return Vec::new() };
-            match result.unwrap_or_else(|| Err("The startup job stopped early.".into())) {
-                Ok(port) => *state = State::Ready(Box::new(port)),
-                // What went wrong, for the pane to say with a Try again of its own.
-                Err(why) => {
-                    *state = State::Failed;
-                    return vec![Update::Status(Box::new(Status {
-                        link: LinkState::Unsupported { version: "native".into(), why },
-                        ..Status::default()
-                    }))];
+            // Taken in this drain when the worker has ended already: its wake came before this
+            // drain, and nothing else would ask for another.
+            if let Some(result) = job.finished() {
+                match result.unwrap_or_else(|| Err("The startup job stopped early.".into())) {
+                    Ok(port) => *state = State::Ready(Box::new(port)),
+                    // What went wrong, for the pane to say with a Try again of its own.
+                    Err(why) => {
+                        *state = State::Failed;
+                        out.push(Update::Status(Box::new(Status {
+                            link: LinkState::Unsupported { version: "native".into(), why },
+                            ..Status::default()
+                        })));
+                        return out;
+                    }
                 }
             }
         }
-        match &*state {
-            State::Ready(port) => port.drain(),
-            _ => Vec::new(),
+        if let State::Ready(port) = &*state {
+            out.extend(port.drain());
         }
+        out
     }
 }
 
@@ -140,9 +145,43 @@ mod tests {
         assert!(matches!(updates.as_slice(), [Update::Status(status)] if status.notice.is_none()));
     }
 
-    /// The opening failed: the pane is told why, and Try again opens the session once more.
+    /// The opening failed: the pane is told why, and Try again opens the session once more. While
+    /// it opens again nothing more is said.
     #[test]
     fn try_again_opens_the_session_once_more() {
+        let tries = Arc::new(Mutex::new(0));
+        let (release, hold) = std::sync::mpsc::channel();
+        let hold = Mutex::new(hold);
+        let (port, woken) = started({
+            let tries = tries.clone();
+            move || {
+                let mut tries = tries.lock().unwrap();
+                *tries += 1;
+                if *tries == 1 {
+                    return Err("The endpoint is gone.".into());
+                }
+                // The second opening waits, as a slow one does, until the test lets it end.
+                let _ = hold.lock().unwrap().recv();
+                Ok(opened())
+            }
+        });
+        woken.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
+        assert_eq!(why(&port.drain()), "The endpoint is gone.");
+        assert!(!port.send(Command::Stop), "nothing else goes through a failed opening");
+        assert!(port.send(Command::RetryHistory), "Try again");
+        assert!(matches!(port.drain().as_slice(), [Update::Status(status)] if status.link == LinkState::Connecting));
+        assert!(port.drain().is_empty(), "nothing more is said while it opens");
+        release.send(()).unwrap();
+        woken.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
+        port.drain();
+        assert!(matches!(&*port.state.lock().unwrap(), State::Ready(_)));
+        assert_eq!(*tries.lock().unwrap(), 2);
+    }
+
+    /// Try again, and the worker ends before the pane's next drain: its wake is spent by then, so
+    /// that drain takes the session itself. The tab is not left at Connecting.
+    #[test]
+    fn a_session_that_opened_before_the_next_drain_is_taken_in_it() {
         let tries = Arc::new(Mutex::new(0));
         let (port, woken) = started({
             let tries = tries.clone();
@@ -157,13 +196,22 @@ mod tests {
         });
         woken.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
         assert_eq!(why(&port.drain()), "The endpoint is gone.");
-        assert!(!port.send(Command::Stop), "nothing else goes through a failed opening");
         assert!(port.send(Command::RetryHistory), "Try again");
-        assert!(matches!(port.drain().as_slice(), [Update::Status(status)] if status.link == LinkState::Connecting));
-        assert!(port.drain().is_empty(), "nothing more is said while it opens");
+        // The worker ends here, and its wake is the only one that would come.
         woken.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
-        port.drain();
+        let updates = port.drain();
+        let links: Vec<LinkState> = updates
+            .iter()
+            .filter_map(|u| match u {
+                Update::Status(status) => Some(status.link.clone()),
+                _ => None,
+            })
+            .collect();
+        assert!(
+            matches!(links.as_slice(), [LinkState::Connecting, LinkState::Ready { .. }]),
+            "Connecting, then the session, in one drain: {updates:?}"
+        );
         assert!(matches!(&*port.state.lock().unwrap(), State::Ready(_)));
-        assert_eq!(*tries.lock().unwrap(), 2);
+        assert!(port.drain().is_empty(), "nothing is left for a wake that would not come");
     }
 }
