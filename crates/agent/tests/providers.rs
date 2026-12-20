@@ -271,6 +271,20 @@ fn azure_by_kind_of_endpoint_and_model() {
 }
 
 #[test]
+fn azure_sends_the_literal_deployment_name() {
+    let server = FakeModel::start(responses_replies());
+    server.set_page(
+        "/api/projects/p/deployments",
+        json!({"value": [{"type": "ModelDeployment", "name": "gpt-5-high", "modelName": "gpt-5",
+            "modelPublisher": "OpenAI"}]}),
+    );
+    let host = [("HOST", "https://res.services.ai.azure.com/api/projects/p")];
+    let r = turn("azure-literal", &server, config(&server, "azure_foundry", &host, "gpt-5-high"), Some((50, 4)));
+    assert_eq!(r[0].json()["model"], "gpt-5-high");
+    assert!(asked(&r[0]).ends_with("/openai/v1/responses"));
+}
+
+#[test]
 fn databricks_and_its_gateway() {
     let server = FakeModel::start(openai_replies());
     let host = [("HOST", "https://dbc.cloud.databricks.com/")];

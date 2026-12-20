@@ -59,6 +59,10 @@ pub(crate) fn build(config: &Config, choice: &Choice, session: Option<&str>) -> 
 
 fn model(config: &Config, preset: &Preset) -> ModelConfig {
     let mut model = ModelConfig::new(&config.model).with_context_limit(config.context_window.map(|w| w as usize));
+    if preset.family == Family::Azure {
+        // Azure uses deployment names verbatim, even when they end in an effort level.
+        model.model_name.clone_from(&config.model);
+    }
     for name in preset.catalogues() {
         model = model.with_canonical_limits(name);
     }
