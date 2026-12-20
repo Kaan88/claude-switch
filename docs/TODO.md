@@ -54,6 +54,9 @@ Updated 2026-12-14. Read `DESIGN.md` first.
 
 ## Open
 
+- **Native tabs: everything that is left, for the next release** (owner, 2026-12-20: "do all items related to native tabs
+  now"). The list by branch is in `docs/NATIVE-AGENT-ROADMAP.md`, M6. First of them: a long turn that fills the model's
+  window fails, and nothing goes on by itself (`native_chat_tab.rs` `check_native_points` compacts only an idle tab).
 - **Agent files and commands of a project are read without the check instructions and skills get** (found while fixing the
   review of #170, 2026-12-20). `agents::load` and `commands::load` open `.claude/agents/*.md` and `.claude/commands/*.md`
   of the project as they are named. A folder that is a link (a junction on Windows, a symbolic link elsewhere) to
