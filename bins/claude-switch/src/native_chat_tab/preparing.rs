@@ -4,8 +4,8 @@ use std::sync::{Arc, Mutex};
 
 use mdshared_app::job::Job;
 
-use crate::native_chat::{NativePort, Wake};
-use crate::opencode_chat::types::{Command, LinkState, Port, Status, Update};
+use crate::native_chat::{Meter, NativePort, Wake};
+use crate::opencode_chat::types::{Command, LinkState, ModelInfo, ModelRef, Port, Status, Update};
 
 /// Opens the session; kept for Try again after the opening failed.
 type Open = Arc<dyn Fn() -> Result<NativePort, String> + Send + Sync>;
@@ -13,11 +13,14 @@ type Open = Arc<dyn Fn() -> Result<NativePort, String> + Send + Sync>;
 pub(super) struct Preparing {
     wake: Wake,
     open: Open,
+    meter: Arc<Meter>,
+    model: ModelRef,
+    models: Vec<ModelInfo>,
     state: Mutex<State>,
 }
 
 enum State {
-    /// `true` until the pane has been told that the session opens again after a failed opening.
+    /// `true` until this opening's Connecting status has been sent.
     Opening(Job<Result<NativePort, String>>, bool),
     Ready(Box<NativePort>),
     /// The opening failed. Try again opens it once more; until then the pane says what went wrong.
@@ -27,32 +30,46 @@ enum State {
 impl Preparing {
     pub(super) fn start(
         wake: Wake,
+        meter: Arc<Meter>,
+        model: ModelRef,
+        models: Vec<ModelInfo>,
         open: impl Fn() -> Result<NativePort, String> + Send + Sync + 'static,
     ) -> std::io::Result<Preparing> {
         let open: Open = Arc::new(open);
         let job = Self::job(wake.clone(), open.clone())?;
-        Ok(Preparing { wake, open, state: Mutex::new(State::Opening(job, false)) })
+        Ok(Preparing { wake, open, meter, model, models, state: Mutex::new(State::Opening(job, true)) })
     }
 
     fn job(wake: Wake, open: Open) -> std::io::Result<Job<Result<NativePort, String>>> {
         Job::start(move || wake(), move |_, _| open())
+    }
+
+    fn status(&self, link: LinkState) -> Update {
+        Update::Status(Box::new(Status {
+            link,
+            model: Some(self.model.clone()),
+            models: self.models.clone(),
+            ..Status::default()
+        }))
     }
 }
 
 impl Port for Preparing {
     fn send(&self, command: Command) -> bool {
         let mut state = self.state.lock().unwrap();
-        match &*state {
-            State::Ready(port) => port.send(command),
-            State::Failed if matches!(command, Command::RetryHistory) => {
-                match Self::job(self.wake.clone(), self.open.clone()) {
-                    Ok(job) => {
-                        *state = State::Opening(job, true);
-                        true
-                    }
-                    Err(_) => false,
-                }
+        match (&*state, command) {
+            (State::Ready(port), command) => port.send(command),
+            (_, Command::Model(model)) => {
+                *self.meter.switch.lock().unwrap() = Some(model);
+                true
             }
+            (State::Failed, Command::RetryHistory) => match Self::job(self.wake.clone(), self.open.clone()) {
+                Ok(job) => {
+                    *state = State::Opening(job, true);
+                    true
+                }
+                Err(_) => false,
+            },
             _ => false,
         }
     }
@@ -62,7 +79,7 @@ impl Port for Preparing {
         let mut out = Vec::new();
         if let State::Opening(job, again) = &mut *state {
             if std::mem::take(again) {
-                out.push(Update::Status(Box::new(Status { link: LinkState::Connecting, ..Status::default() })));
+                out.push(self.status(LinkState::Connecting));
             }
             // Taken in this drain when the worker has ended already: its wake came before this
             // drain, and nothing else would ask for another.
@@ -72,11 +89,7 @@ impl Port for Preparing {
                     // What went wrong, for the pane to say with a Try again of its own.
                     Err(why) => {
                         *state = State::Failed;
-                        out.push(Update::Status(Box::new(Status {
-                            link: LinkState::Unsupported { version: "native".into(), why },
-                            ..Status::default()
-                        })));
-                        return out;
+                        return vec![self.status(LinkState::Unsupported { version: "native".into(), why })];
                     }
                 }
             }
@@ -91,8 +104,6 @@ impl Port for Preparing {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::native_chat::Meter;
-    use crate::opencode_chat::types::ModelRef;
     use claude_switch_agent::{Config, Format, Secret, Session};
 
     fn started(
@@ -103,6 +114,9 @@ mod tests {
             Arc::new(move || {
                 let _ = wake.send(());
             }),
+            Arc::new(Meter::default()),
+            ModelRef { provider: "Claude".into(), id: "sonnet".into(), variant: None },
+            Vec::new(),
             open,
         )
         .unwrap();
@@ -137,6 +151,7 @@ mod tests {
             let _ = wait.lock().unwrap().recv();
             Err("fixture".into())
         });
+        assert!(matches!(port.drain().as_slice(), [Update::Status(status)] if status.link == LinkState::Connecting));
         assert!(port.drain().is_empty());
         release.send(()).unwrap();
         woken.recv_timeout(std::time::Duration::from_secs(5)).unwrap();

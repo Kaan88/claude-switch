@@ -55,6 +55,8 @@ skills, and the tools of the tab's MCP servers.
 ## In the tab
 
 - `/model` and the model picker move the tab to another model or effort once its turn is over.
+  A model picked while the tab opens is applied when the session is ready, including after
+  **Try again**.
 - `/sessions` lists the folder's native sessions. They also show in the Sessions list and Ctrl+K.
 - `/undo` and `/redo` put back the files Write and Edit changed, from copies kept per turn.
   Changes made by Bash commands are not undone, and the tab says so.

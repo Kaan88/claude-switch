@@ -459,6 +459,127 @@ fn always_is_kept_for_the_folder_and_reaches_its_other_tabs() {
 }
 
 #[test]
+fn a_model_chosen_during_opening_is_used_when_ready() {
+    choose_while_opening(false);
+}
+
+#[test]
+fn a_model_chosen_during_opening_survives_try_again() {
+    choose_while_opening(true);
+}
+
+fn choose_while_opening(fail_first: bool) {
+    use crate::opencode_chat::types::{Command, LinkState, Update};
+    use std::sync::{Mutex, mpsc};
+
+    struct SharedPort(Arc<preparing::Preparing>);
+    impl Port for SharedPort {
+        fn send(&self, command: Command) -> bool {
+            self.0.send(command)
+        }
+
+        fn drain(&self) -> Vec<Update> {
+            self.0.drain()
+        }
+    }
+
+    let fake = FakeModel::start(vec![fake::anthropic_turn(&["Done."], &[], Tokens::default())]);
+    let scratch = crate::testing::Scratch::created("cs-native-pending-model");
+    let roots = claude_switch_core::Roots { home: scratch.join("home"), appdata: scratch.join("appdata") };
+    let dir = scratch.join("work");
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut st = AppState::new(Source::Demo, None, Default::default());
+    st.source = Source::Real(roots.clone());
+    let mut endpoint = endpoint(&fake.url);
+    endpoint.models.push(NativeModel { id: "opus".into(), context_window: None, efforts: Vec::new() });
+    st.config.native_agent.endpoints = vec![endpoint.clone()];
+    let native = NativeTab {
+        session: "ses_pending_model".into(),
+        endpoint: endpoint.name.clone(),
+        model: "sonnet".into(),
+        effort: None,
+        edits: false,
+        auto: false,
+        network: false,
+    };
+    let model = ModelRef { provider: native.endpoint.clone(), id: native.model.clone(), variant: None };
+    let pick = ModelRef { id: "opus".into(), ..model.clone() };
+    let meter = Arc::new(crate::native_chat::Meter::default());
+    let (release, hold) = mpsc::channel();
+    let hold = Mutex::new(hold);
+    let (wake, woken) = mpsc::channel();
+    let wake: crate::native_chat::Wake = Arc::new(move || {
+        let _ = wake.send(());
+    });
+    let port = Arc::new(
+        preparing::Preparing::start(wake.clone(), meter.clone(), model.clone(), st.native_models(), {
+            let meter = meter.clone();
+            let session_id = native.session.clone();
+            let mut config = agent_config(&endpoint, String::new(), &model.id);
+            config.cwd = dir.clone();
+            let file = claude_switch_core::config::native_history(&roots, &dir, &session_id);
+            move || {
+                let attempt = hold.lock().unwrap().recv().map_err(|_| "Fixture closed.".to_owned())?;
+                if fail_first && attempt == 1 {
+                    return Err("Fixture could not open history.".into());
+                }
+                let session =
+                    claude_switch_agent::Session::open_file(session_id.clone(), config.clone(), &file, wake.clone())
+                        .map_err(|e| e.to_string())?;
+                Ok(crate::native_chat::NativePort::new(session, model.clone(), None, meter.clone(), wake.clone()))
+            }
+        })
+        .unwrap(),
+    );
+    let mut pane = crate::view::opencode::OpenCodePane::new(Box::new(SharedPort(port.clone())), dir.clone(), "".into());
+    pane.set_native();
+    let id = st.show_native_tab(dir, Box::new(pane), native);
+    st.native_lives.insert(id, Live { meter: meter.clone(), endpoint: Some(endpoint), ..Live::default() });
+    let now = Instant::now();
+    st.drain_opencode_chats(now);
+    assert!(matches!(
+        st.tabs.get(id).unwrap().opencode_chat.as_ref().unwrap().attention_status().unwrap().link,
+        LinkState::Connecting
+    ));
+    assert!(!st.native_ready(id));
+    assert!(!meter.idle.load(Ordering::Relaxed));
+    assert!(port.send(Command::Model(pick.clone())));
+    // Also cover the case in which the meter says idle before there is a session to move.
+    meter.idle.store(true, Ordering::Relaxed);
+    st.check_native_points(now);
+    assert_eq!(meter.switch.lock().unwrap().as_ref(), Some(&pick));
+    assert!(st.info.is_none());
+
+    release.send(1).unwrap();
+    woken.recv_timeout(Duration::from_secs(5)).unwrap();
+    if fail_first {
+        st.drain_opencode_chats(now);
+        let status = st.tabs.get(id).unwrap().opencode_chat.as_ref().unwrap().attention_status().unwrap();
+        assert!(matches!(status.link, LinkState::Unsupported { .. }));
+        assert_eq!(meter.switch.lock().unwrap().as_ref(), Some(&pick));
+        assert!(st.info.is_none());
+        assert!(port.send(Command::RetryHistory));
+        release.send(2).unwrap();
+        woken.recv_timeout(Duration::from_secs(5)).unwrap();
+    }
+    st.drain_opencode_chats(now);
+    st.drain_opencode_chats(now);
+    assert!(meter.switch.lock().unwrap().is_none());
+    assert!(st.info.is_none());
+    let status = st.tabs.get(id).unwrap().opencode_chat.as_ref().unwrap().attention_status().unwrap();
+    assert_eq!(status.model.as_ref(), Some(&pick));
+    let current = &st.native_lives[&id].meter;
+    *current.switch.lock().unwrap() = Some(ModelRef { id: "removed model".into(), ..pick });
+    st.check_native_points(now);
+    assert_eq!(st.info.take().unwrap().title(), "The model was not changed");
+    st.check_native_points(now);
+    assert!(st.info.is_none());
+    st.native_session(id).unwrap().send("Test the selected model");
+    wait(&mut st, "model request", |_| !fake.model_requests().is_empty());
+    assert_eq!(fake.model_requests()[0].json()["model"], "opus");
+}
+
+#[test]
 fn the_picker_moves_the_tab_to_another_model_and_effort_once_idle() {
     use crate::opencode_chat::types::ModelRef;
     let model = FakeModel::start(Vec::new());
@@ -966,6 +1087,10 @@ fn a_tab_moved_to_another_endpoint_keeps_its_tokens_and_idle_time_and_waits_that
     let dir = st.tabs.get(a).unwrap().folder.clone().unwrap();
     let b = st.open_native_agent_tab(&dir, None, None).unwrap();
     let c = st.open_native_agent_tab(&dir, None, None).unwrap();
+    // Set the meter only after the first drain has made each session idle.
+    wait(&mut st, "native tabs ready", |st| {
+        [b, c].iter().all(|id| st.native_ready(*id) && st.native_lives[id].meter.idle.load(Ordering::Relaxed))
+    });
     let minutes = |m: u64| std::time::Duration::from_secs(m * 60);
     let since = Instant::now() - minutes(20);
     // Three tabs idle for twenty minutes, past half the point, on the first endpoint (55 minutes).
@@ -986,9 +1111,10 @@ fn a_tab_moved_to_another_endpoint_keeps_its_tokens_and_idle_time_and_waits_that
     pick(&mut st, a, "Claude short");
     pick(&mut st, b, "Claude long");
     pick(&mut st, c, "Claude small");
-    wait(&mut st, "switched", |st| {
-        [a, b, c].iter().all(|id| st.tabs.get(*id).unwrap().native.as_ref().unwrap().endpoint != "Claude")
-    });
+    st.check_native_points(since + minutes(20));
+    for (id, endpoint) in [(a, "Claude short"), (b, "Claude long"), (c, "Claude small")] {
+        assert_eq!(st.tabs.get(id).unwrap().native.as_ref().unwrap().endpoint, endpoint);
+    }
     for id in [a, b, c] {
         st.tabs.get_mut(id).unwrap().opencode_chat.as_mut().unwrap().drain(Instant::now());
     }
@@ -1184,7 +1310,8 @@ fn an_open_native_tab_does_not_start_compaction_while_undo_is_staged() {
         session.stage_undo(&prompt, false).unwrap();
     }
     let id = st.open_native_agent_tab(&dir, Some(saved), None).unwrap();
-    st.drain_opencode_chats(Instant::now());
+    // The session opens in the background; the staged undo is the open session's.
+    wait(&mut st, "native tab ready", |st| st.native_lives[&id].meter.idle.load(Ordering::Relaxed));
     st.config.compact.auto = AutoHandover::Automatic;
     st.native_lives[&id].meter.full.store(true, Ordering::Relaxed);
     st.check_native_points(Instant::now());

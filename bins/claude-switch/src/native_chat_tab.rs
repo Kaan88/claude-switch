@@ -61,6 +61,11 @@ struct Retry {
 }
 
 impl Live {
+    fn can_reopen(&self) -> bool {
+        self.meter.idle.load(Ordering::Relaxed)
+            && self.meter.session().is_some_and(|session| !session.is_running() && !session.is_asking())
+    }
+
     fn writing(&self) -> bool {
         self.handover.is_some() || self.compaction.is_some()
     }
@@ -270,7 +275,7 @@ impl AppState {
     fn switch_native_models(&mut self) {
         let mut due = Vec::new();
         for (id, live) in &self.native_lives {
-            if !live.meter.idle.load(Ordering::Relaxed) {
+            if !live.can_reopen() {
                 continue;
             }
             if let Some(m) = live.meter.switch.lock().unwrap().take() {
@@ -307,12 +312,15 @@ impl AppState {
         if let Some(old) = self.native_lives.get(&id) {
             live.meter.tokens.store(old.meter.tokens.load(Ordering::Relaxed), Ordering::Relaxed);
             *live.meter.idle_since.lock().unwrap() = *old.meter.idle_since.lock().unwrap();
+            *live.meter.allow_mcp.lock().unwrap() = std::mem::take(&mut *old.meter.allow_mcp.lock().unwrap());
+            live.meter.compact.store(old.meter.compact.load(Ordering::Relaxed), Ordering::Relaxed);
         }
         let tab = self.tabs.get_mut(id).ok_or("The tab was closed.")?;
         tab.opencode_chat = Some(pane);
         tab.native = Some(native);
         self.native_lives.insert(id, live);
         self.autosave_soon(Instant::now());
+        self.opencode_chat_wake()();
         Ok(())
     }
 
@@ -353,7 +361,7 @@ impl AppState {
     fn allow_native_mcp(&mut self) {
         let mut due = Vec::new();
         for (id, live) in &self.native_lives {
-            if !live.meter.idle.load(Ordering::Relaxed) {
+            if !live.can_reopen() {
                 continue;
             }
             let names = std::mem::take(&mut *live.meter.allow_mcp.lock().unwrap());
@@ -676,6 +684,8 @@ impl AppState {
         let meter = Arc::new(crate::native_chat::Meter::default());
         let port_meter = meter.clone();
         let models = self.native_models();
+        let opening_model = model.clone();
+        let opening_models = models.clone();
         let sessions = self.native_lister(folder);
         let waiting: Vec<_> = waiting.into_iter().map(|s| (s.name.clone(), s.shown(), s.fingerprint())).collect();
         // Callable more than once: Try again opens the session once more after a failed opening.
@@ -699,7 +709,10 @@ impl AppState {
             .with_mcp_waiting(waiting.clone()))
         };
         let port: Box<dyn Port> = if background {
-            Box::new(preparing::Preparing::start(wake.clone(), open).map_err(|e| e.to_string())?)
+            let port = preparing::Preparing::start(wake.clone(), meter.clone(), opening_model, opening_models, open)
+                .map_err(|e| e.to_string())?;
+            wake();
+            Box::new(port)
         } else {
             Box::new(open()?)
         };
@@ -1028,7 +1041,7 @@ impl AppState {
             if live.meter.endpoint_changed.swap(endpoint.is_none(), Ordering::Relaxed) != endpoint.is_none() {
                 self.opencode_chat_wake()();
             }
-            if live.writing() || !live.meter.idle.load(Ordering::Relaxed) {
+            if live.writing() || !live.meter.idle.load(Ordering::Relaxed) || live.meter.session().is_none() {
                 continue;
             }
             if live.meter.history_changed.load(Ordering::Relaxed) {
