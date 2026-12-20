@@ -1980,8 +1980,8 @@ mod tests {
             r.tab().handover_offer.as_mut().unwrap().job.seen.original =
                 Some(crate::auto_handover::Stamp::skill_tail(basis));
             let mut log = std::fs::OpenOptions::new().append(true).open(&file).unwrap();
-            let tail: &[u8] = b"{\"type\":\"assistant\",\"message\":{\"content\":[{\"type\":\"tool_use\",\"name\":\"Bash\"}]}}\n{\"type\":\"user\",\"message\":{\"content\":[{\"type\":\"tool_result\",\"content\":\"ok\"}]}}\n{\"type\":\"assistant\",\"message\":{\"content\":[{\"type\":\"text\",\"text\":\"Handed over.\"}]}}\n";
-            std::io::Write::write_all(&mut log, tail).unwrap();
+            let tail = crate::auto_handover::skill_tail_fixture(OLD);
+            std::io::Write::write_all(&mut log, tail.as_bytes()).unwrap();
             if user_turn {
                 std::io::Write::write_all(&mut log, b"{\"type\":\"user\",\"message\":{\"content\":\"more\"}}\n")
                     .unwrap();
