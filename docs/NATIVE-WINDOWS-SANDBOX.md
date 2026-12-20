@@ -18,6 +18,8 @@ The requirements and test results below describe the experimental backend.
   inbound connections from another machine and the system proxy with networking off and on.
 - Set and verify memory and process-count limits for the whole job.
 - Document and test what Stop in the window does to foreground and background commands.
+- Verify it in the real app: the launcher, background commands, subagents, the variables a
+  command receives, and project files that a program outside the sandbox later runs.
 - Deny reads of private folders, including Switch settings and sessions, SSH files and
   browser profiles. Verify those denials on the user's machine.
 - Require all protection tests to pass in the VM, a clean independent review and owner

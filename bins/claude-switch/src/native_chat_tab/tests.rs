@@ -21,7 +21,7 @@ fn auto_menu_explains_permissions_before_opt_in() {
         for warning in [
             "read almost all your files",
             "browser profiles, SSH files, Switch settings and sessions",
-            "write only in the project and a temporary folder",
+            "write in the project and shared temporary folders",
             "send what they read and accept connections",
         ] {
             assert!(text.contains(warning));

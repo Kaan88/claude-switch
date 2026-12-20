@@ -1010,7 +1010,7 @@ fn auto_menu(availability: Result<(), String>, auto: bool, network: bool) -> Vec
         Item::new(NATIVE_AUTO, "Auto mode runs sandboxed commands without asking").checked(auto).sep(),
         Item::new(100_035, "Commands can read almost all your files, including").enabled(false),
         Item::new(100_036, "browser profiles, SSH files, Switch settings and sessions.").enabled(false),
-        Item::new(100_037, "They can write only in the project and a temporary folder.").enabled(false),
+        Item::new(100_037, "They can write in the project and shared temporary folders.").enabled(false),
         Item::new(NATIVE_NETWORK, "Allow network access").checked(network).enabled(auto).sep(),
         Item::new(100_038, "Commands can then send what they read and accept connections.").enabled(false),
     ]
