@@ -351,7 +351,11 @@ mod tests {
         rows(st)
             .into_iter()
             .find_map(|r| match r {
-                Row::Header(label) if label.starts_with("In use") || label.starts_with("Not found") => Some(label),
+                Row::Header(label)
+                    if ["In use", "Not found", "Could not read"].iter().any(|prefix| label.starts_with(prefix)) =>
+                {
+                    Some(label)
+                }
                 _ => None,
             })
             .unwrap()
