@@ -53,7 +53,8 @@ skills, and the tools of the tab's MCP servers.
   session's own command logs and its subagents' logs.
 - **Undo** keeps a file if it was changed outside the tools between edits in the same turn.
 - **Pictures and PDFs.** Read sends PNG, JPEG, GIF or WebP files up to 5 MiB to models with
-  confirmed picture support. It extracts text from PDFs up to 16 MiB. Use `pages` with a page
+  confirmed picture support. It extracts text from PDFs up to 16 MiB in a separate process
+  with a 384 MiB memory limit and an eight-second deadline. Use `pages` with a page
   number or range such as `3-8`, up to 20 pages at a time.
 
 ## Background work

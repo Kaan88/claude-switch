@@ -26,7 +26,7 @@ mod glob;
 mod grep;
 pub mod question;
 mod read;
-mod read_media;
+pub(crate) mod read_media;
 pub mod search;
 pub mod shells;
 mod todo;
@@ -66,6 +66,8 @@ pub struct Context {
     /// The model hears of the end of background work, so long calls move there (`Config::wake`).
     pub wake: bool,
     read_images: bool,
+    #[cfg(feature = "fake")]
+    pdf_test_worker: Option<&'static str>,
 }
 
 /// A file as it was when read: its size and modification time.
@@ -97,6 +99,8 @@ impl Context {
             capture_space: capture_space::CaptureSpace::new(&[uuid::Uuid::new_v4()]),
             wake: false,
             read_images: false,
+            #[cfg(feature = "fake")]
+            pdf_test_worker: None,
         }
     }
 
@@ -107,6 +111,12 @@ impl Context {
 
     pub(crate) fn with_capture_scope(mut self, scope: &[uuid::Uuid]) -> Context {
         self.capture_space = capture_space::CaptureSpace::new(scope);
+        self
+    }
+
+    #[cfg(feature = "fake")]
+    pub fn with_pdf_test_worker(mut self, worker: &'static str) -> Context {
+        self.pdf_test_worker = Some(worker);
         self
     }
 

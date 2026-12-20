@@ -119,6 +119,9 @@ use crate::source::Source;
 use crate::state::AppState;
 
 fn main() {
+    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new(claude_switch_agent::pdf_worker::ARG)) {
+        std::process::exit(claude_switch_agent::pdf_worker::entry());
+    }
     // Before any thread starts: the folders a login shell would have put on the PATH (Finder
     // and desktop-menu launches get a short one), so `claude` from the native installer is found.
     #[cfg(not(windows))]

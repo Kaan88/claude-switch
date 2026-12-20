@@ -10,8 +10,8 @@ use serde_json::Value;
 use super::shown;
 
 const IMAGE_LIMIT: u64 = 5 * 1024 * 1024;
-const PDF_LIMIT: u64 = 16 * 1024 * 1024;
-const PDF_PAGE_LIMIT: u32 = 20;
+pub(crate) const PDF_LIMIT: u64 = 16 * 1024 * 1024;
+pub(crate) const PDF_PAGE_LIMIT: u32 = 20;
 const PDF_STREAM_LIMIT: usize = 4 * 1024 * 1024;
 
 pub(super) fn image_mime(bytes: &[u8]) -> Option<&'static str> {
@@ -45,7 +45,13 @@ pub(super) fn image(
     ])
 }
 
-pub(super) fn pdf(reader: impl Read, len: u64, path: &Path, pages: Option<&Value>) -> Result<String, String> {
+pub(super) fn pdf(
+    reader: impl Read,
+    len: u64,
+    path: &Path,
+    pages: Option<&Value>,
+    cx: &super::Context,
+) -> Result<String, String> {
     let bytes = bounded(reader, len, PDF_LIMIT, path)?;
     let (first, last) = if let Some(pages) = pages {
         let pages = pages.as_str().ok_or("Use a PDF page number or range, such as 3 or 3-8.")?;
@@ -58,13 +64,26 @@ pub(super) fn pdf(reader: impl Read, len: u64, path: &Path, pages: Option<&Value
     if last - first >= PDF_PAGE_LIMIT {
         return Err(format!("Read at most {PDF_PAGE_LIMIT} PDF pages per call."));
     }
-    let doc = lopdf::Document::load_mem(&bytes).map_err(|_| format!("Cannot open PDF {}.", shown(path)))?;
+    #[cfg(not(feature = "fake"))]
+    let _ = cx;
+    crate::pdf_worker::read(
+        bytes,
+        first,
+        last,
+        #[cfg(feature = "fake")]
+        cx.pdf_test_worker,
+    )
+    .map_err(|error| format!("{}: {error}", shown(path)))
+}
+
+pub(crate) fn extract(bytes: &[u8], first: u32, last: u32) -> Result<String, String> {
+    let doc = lopdf::Document::load_mem(bytes).map_err(|_| "Cannot open the PDF.")?;
     if doc.is_encrypted() {
-        return Err(format!("PDF {} is password-protected.", shown(path)));
+        return Err("This PDF is password-protected.".into());
     }
     let total = doc.page_iter().count() as u32;
     if first > total {
-        return Err(format!("PDF {} has {total} pages. Page {first} is past the end.", shown(path)));
+        return Err(format!("The PDF has {total} pages. Page {first} is past the end."));
     }
     let mut out = String::new();
     let mut shown_last = first;

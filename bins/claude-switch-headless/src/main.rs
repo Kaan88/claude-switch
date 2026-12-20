@@ -14,6 +14,9 @@ use claude_switch_headless::output::Out;
 use claude_switch_headless::{Stop, exit, input, setup};
 
 fn main() {
+    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new(claude_switch_agent::pdf_worker::ARG)) {
+        std::process::exit(claude_switch_agent::pdf_worker::entry());
+    }
     let parent = Parent::capture();
     let given: Result<Vec<String>, _> = std::env::args_os().skip(1).map(|a| a.into_string()).collect();
     let parsed = given.map_err(|_| "An argument is not valid text.".to_owned()).and_then(args::parse);

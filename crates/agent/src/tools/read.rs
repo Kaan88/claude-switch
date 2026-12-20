@@ -72,7 +72,7 @@ impl Handler for Read {
             return super::read_media::image(reader, meta.len(), &path, mime, cx.read_images);
         }
         if prefix.starts_with(b"%PDF-") {
-            return super::read_media::pdf(reader, meta.len(), &path, input.get("pages"))
+            return super::read_media::pdf(reader, meta.len(), &path, input.get("pages"), cx)
                 .map(|text| vec![ContentBlock::text(text)]);
         }
         if prefix.contains(&0) {

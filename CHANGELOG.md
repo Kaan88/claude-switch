@@ -17,6 +17,7 @@
 
 - Native Bash runs commands without interactive input, with pagers, editors and Git credential prompts disabled in foreground and background work.
 
+- Native Read limits the memory and time available to the PDF reader.
 - Native undo keeps files with intervening changes between tool edits in the same turn.
 - Native Bash keeps session-private output logs for seven days, with per-command and folder size limits and a free-space cutoff. Long results show both ends and a path you can open with Read.
 

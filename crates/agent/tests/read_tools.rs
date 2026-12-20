@@ -208,6 +208,12 @@ fn read_sends_picture_content_only_when_the_model_supports_it() {
 }
 
 #[test]
+#[ignore = "invoked as a subprocess by the PDF test"]
+fn pdf_fixture_worker() {
+    std::process::exit(claude_switch_agent::pdf_worker::entry());
+}
+
+#[test]
 fn read_extracts_only_the_requested_pdf_pages() {
     use lopdf::{Document, Object, Stream, dictionary};
     let t = Tree::new("pdf");
@@ -232,7 +238,7 @@ fn read_extracts_only_the_requested_pdf_pages() {
     let catalog = doc.add_object(dictionary! { "Type" => "Catalog", "Pages" => parent });
     doc.trailer.set("Root", catalog);
     doc.save(t.0.join("two.pdf")).unwrap();
-    let cx = t.cx();
+    let cx = t.cx().with_pdf_test_worker("pdf_fixture_worker");
     let out = Read.call(&cx, &input(json!({"file_path": "two.pdf", "pages": "2"}))).unwrap();
     assert!(out.contains("Page 2 of 2") && out.contains("Second page text") && !out.contains("First page text"));
     let over = Read.call(&cx, &input(json!({"file_path": "two.pdf", "pages": "1-21"}))).unwrap_err();
