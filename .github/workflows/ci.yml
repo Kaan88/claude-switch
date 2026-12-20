@@ -5,8 +5,18 @@ name: CI
     branches:
       - main
   pull_request:
-  # Started by hand on a branch, every job runs, the macOS one too (it skips pull requests).
+  # Started by hand on a branch, every job runs, the macOS one too (it skips pull requests); with
+  # `before` and `after` given, the memory harness measures both.
   workflow_dispatch:
+    inputs:
+      before:
+        description: The memory harness measures this commit first (the baseline); none without it
+        required: false
+        type: string
+      after:
+        description: And this commit second; the commit the run starts from when left empty
+        required: false
+        type: string
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
@@ -171,3 +181,84 @@ jobs:
           export HOME="$RUNNER_TEMP/home"
           mkdir -p "$HOME"
           cargo test --workspace --locked -- --test-threads=3
+
+  memory:
+    # The memory harness of a native tab (docs/OPENCODE-BORROW.md, "Measuring"), in the release
+    # profile at two commits on one machine, so that its before and after are taken alike. Only in
+    # a run started by hand with `before` given: nothing is checked, the two tables go to the
+    # run's summary and its artifacts, and a person reads them. It opens no window.
+    if: github.event_name == 'workflow_dispatch' && inputs.before != ''
+    name: Memory harness, ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    env:
+      CARGO_BUILD_JOBS: '4'
+      BEFORE: ${{ inputs.before }}
+      AFTER: ${{ inputs.after || github.sha }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # Both commits are measured: the whole history is here.
+          fetch-depth: 0
+      - name: Install the system libraries
+        if: runner.os == 'Linux'
+        # As the Linux job's: the libraries the window's crate links, and the fonts its layout
+        # tests measure text with.
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends pkg-config libfontconfig1-dev libfreetype-dev \
+            libwayland-dev libxkbcommon-dev libx11-dev libx11-xcb-dev libxcursor-dev libxrandr-dev libxi-dev \
+            fonts-inter fonts-noto-core fonts-noto-cjk fonts-noto-color-emoji
+      - name: Set up Rust stable
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - name: Run the harness at both commits
+        shell: bash
+        # A disposable home, as the tests have, so that no test can reach a real profile. The
+        # build's lines are left out of the tables.
+        run: |
+          export RUSTUP_HOME="${RUSTUP_HOME:-$HOME/.rustup}" CARGO_HOME="${CARGO_HOME:-$HOME/.cargo}"
+          # The runner's temporary folder, in the shell's own spelling of a path.
+          tmp="$RUNNER_TEMP"
+          command -v cygpath >/dev/null && tmp="$(cygpath -u "$RUNNER_TEMP")"
+          export HOME="$tmp/home" XDG_CONFIG_HOME="$tmp/home/.config"
+          mkdir -p "$XDG_CONFIG_HOME" "$tmp/harness"
+          for name in BEFORE AFTER; do
+            rev="${!name}"
+            git checkout --detach -q "$rev" || exit 1
+            echo "== ${name}: asked for $rev, here $(git rev-parse --short HEAD): $(git log --format='%s' -1)"
+            echo "$(uname -s), $(rustc --version)"
+            code=0
+            cargo test --release --locked -p claude-switch --bin claude-switch -- \
+              --ignored --nocapture memory_harness > "$tmp/harness/$name.raw" 2>&1 || code=$?
+            grep -v "^   Compiling\|^    Finished\|^  Downloaded\|^   Downloading\|^    Updating\|^    Blocking" \
+              "$tmp/harness/$name.raw" > "$tmp/harness/$name.txt" || true
+            cat "$tmp/harness/$name.txt"
+            if [ "$code" -ne 0 ]; then echo "the harness failed at $rev with $code"; exit "$code"; fi
+          done
+      - name: The tables in the summary
+        shell: bash
+        run: |
+          {
+            echo "### Memory harness: ${GITHUB_REF_NAME}, before ${BEFORE} and after ${AFTER}"
+            echo
+            echo '```'
+            cat "$RUNNER_TEMP/harness/BEFORE.txt"
+            echo '```'
+            echo
+            echo '```'
+            cat "$RUNNER_TEMP/harness/AFTER.txt"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: memory-harness-${{ matrix.os }}
+          path: ${{ runner.temp }}/harness/*.txt
+          if-no-files-found: warn
