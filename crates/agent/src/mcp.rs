@@ -259,7 +259,7 @@ async fn connect(
     }
     // Started here, not by oi-kit, so that one owner holds the process from its start to its end
     // also when it fails to answer or dies early.
-    let (process, pipes) = Tree::spawn(command).map_err(|e| e.to_string())?;
+    let (process, pipes) = Tree::spawn(command, false).map_err(|e| e.to_string())?;
     let (Some(stdin), Some(stdout), Some(stderr)) = (pipes.stdin, pipes.stdout, pipes.stderr) else {
         return Err("its pipes could not be opened".into());
     };

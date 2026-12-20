@@ -45,6 +45,12 @@ skills, and the tools of the tab's MCP servers.
   Native agent lists the saved rules, each with Remove. The tab's menu also has
   **Allow edits in this folder without asking**, for Write and Edit only.
 - **Background commands** show in the Shells panel.
+- **Auto mode** runs commands in a sandbox on supported Linux and macOS systems.
+  Commands can read almost all your files, including browser profiles, SSH files and
+  Switch's own settings and sessions. They can write in the project and in the system's
+  shared temporary folders (such as `/tmp`). If you allow network access, commands can send what they read and accept
+  incoming connections. [Windows auto mode](NATIVE-WINDOWS-SANDBOX.md) is unavailable
+  in this release.
 
 ## In the tab
 
@@ -128,17 +134,44 @@ search:
 
 ## Long conversations
 
-When the context passes the handover point in Settings › Handovers, the tab offers or starts a
-handover or a compaction, as those settings say. **Compact** keeps the same session: the summary
-is written by the handover writer in Settings (your OpenCode model, then Claude on your account,
-or the tab's own model when neither can), and the model goes on from it. The earlier conversation
-stays on screen and in its file. **Hand over** goes on in a new session in the same tab.
+When the context passes the handover point in Settings › Handovers, the tab is compacted (hand over
+automatically), asked (ask) or left alone (off). **Where it continues** there is for Claude tabs only:
+a native tab's automatic summary is always a compaction in the same session, whatever it says. An
+automatic compaction is quiet: no toast and no sentence in the chat, only the muted **Context
+compacted** line with the summary folded away. The summary is written by the handover writer in
+Settings (your OpenCode model, then Claude on your account, or the tab's own model when neither
+can), and the model goes on from it. The earlier conversation stays on screen and in its file, the
+message box keeps what you typed, and the point can trigger again later in the same session. A
+message sent while the summary is written is kept: that summary is dropped without a word and
+written again once the tab is idle. A failed automatic summary is reported and retried with growing
+pauses. Reaching the handover point or getting a full-context error brings the next attempt forward.
+Compaction waits for a staged undo to be resolved. If another window has continued the conversation,
+the tab asks you to close and reopen it before writing a summary.
+Late titles are safe. **Hand over to a new session** in the tab's
+menu goes on in a new session in the same tab; `/compact` and the menu's **Compact** keep their
+short feedback.
 
 At the handover point a summary lands at once. On a tab whose history stays cached between turns
-(Claude through a gateway that keeps the session, or ChatGPT signed in), an automatic summary may
-land earlier, from half the point, but only after the tab has been idle for **Wait for a cold
-cache** in Settings › Native agent (30 minutes by default). By then the cache has gone cold
-anyway, so the summary costs nothing extra. Set the wait to your gateway's idle time.
+(Claude and Codex through the claude-workers gateway, or ChatGPT signed in), an automatic summary
+may land earlier, from half the point, but only once the tab has been idle for its endpoint's
+**Wait for a cold cache** (Settings › Native agent, under each endpoint beside its key). The wait
+is each endpoint's own: a tab uses the wait of the endpoint it is on now, and one moved to another
+endpoint by the model picker takes its token count and idle time along and waits that endpoint's
+wait. Left on **Default**, it follows the endpoint's format: 55 minutes for Anthropic, 28 for
+OpenAI-compatible and 30 for OpenAI Responses. These are estimates set just before the gateway
+gives an idle conversation up (claude-workers 0.8.1: 59 minutes for Claude, 30 for Codex), so its
+cache has usually gone by then; a summary can still cost a fresh write of the cache. Set the wait
+to your gateway's idle time when yours differs. A change in Settings takes effect at once: a tab
+that has already waited longer than the new wait is compacted right away. An edited model context
+window takes effect after a short pause in typing. A Responses endpoint
+with an API key (not ChatGPT) is not kept between turns and never lands early, so it has no wait
+row. A single wait saved by an earlier Switch (`coldMinutes` under `nativeAgent`) is taken over by
+every endpoint without a value of its own; the first save moves it into the endpoints in the file
+and removes it.
+
+If the endpoint is removed or its address or format changes, choose a model again in the tab or
+restore the endpoint in Settings. Until then, the tab cannot use the endpoint's cold wait or send
+a summary to its own model.
 
 ## Through claude-workers' gateway
 

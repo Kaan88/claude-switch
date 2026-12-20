@@ -74,7 +74,7 @@ Nothing is released or tagged; that is the owner's call after the Fable review.
 
 | | Item | State |
 |---|---|---|
-| L1 | Compaction on Switch's own handover writer and the Settings handover model (E2); the Settings point is the cap; an early summary from half the point only once the cache is cold; "Wait for a cold cache" in Settings | merged |
+| L1 | Compaction on Switch's own handover writer and the Settings handover model (E2); the Settings point is the cap; an early summary from half the point once the tab has waited its endpoint's cold wait; "Wait for a cold cache" in Settings, per endpoint | #166 covers stale history in both readers, endpoint changes and retries |
 | | "Errors and fixes" field in the handover summary, shared with Claude tabs (E2) | merged |
 | L2 | Handover into a native tab | merged |
 | L3 | A native endpoint as summary writer and search model | merged |
@@ -90,7 +90,7 @@ Nothing is released or tagged; that is the owner's call after the Fable review.
 | | Item | State |
 |---|---|---|
 | | Sandbox for commands with a per-tab auto mode (E11, owner said start 2026-12-19): Linux (Landlock and seccomp) and macOS (sandbox-exec) | merged |
-| | The sandbox on Windows; auto mode is not offered there yet | not started |
+| | [Windows sandbox](NATIVE-WINDOWS-SANDBOX.md) with Microsoft MXC ProcessContainer | off pending approval |
 | | Headless binary on `crates/agent`, for claude-workers as an engine: `claude-switch-headless` ([NATIVE-AGENT-HEADLESS.md](NATIVE-AGENT-HEADLESS.md)). The bridge's side is separate work | built, with tests for recovering tool results before continuing |
 | | Global instructions and skills of Switch's own, with notices about long files (E13) | built, in review; automatic loads share the session's checks, startup has a bounded global read, and rebuilds preserve the prompt |
 | | Removing the OpenCode chat backend | owner's word (E7) |
@@ -447,15 +447,17 @@ can use. Items inside a milestone are in order.
 | L9 | Web search: providers in Settings, SearXNG first (E8) | 2 |
 
 - **Ends at the retirement point** (section 5).
-- L1 is built (owner, E2): `/compact` and "Compact this conversation" in the tab's menu, and the
-  automatic point when Settings › Handovers continues in the same session. The summary is the
+- L1 is built (owner, E2): `/compact` and "Compact this conversation" in the tab's menu, and
+  the automatic point of Settings › Handovers, always a compaction in the same session. The summary is the
   handover writer's from Settings (OpenCode's model, then Claude), with the tab's own model only
   when neither can write it. At the point in Settings it lands at once. On a tab whose history is
-  cached between turns (Claude through the gateway, ChatGPT signed in), an automatic one may land
-  earlier, from half the point, but only once the tab has been idle for the wait in Settings ›
-  Native agent (30 minutes by default, to match the gateway's idle limit; the cache is cold
-  anyway by then). An offer is said at once. claude-workers #55 asks the gateway to keep session
-  conversations for the agent's own cache life.
+  cached between turns (Claude and Codex through the gateway, ChatGPT signed in), an automatic one may land
+  earlier, from half the point, but only once the tab has been idle for the wait of its endpoint in
+  Settings › Native agent. That wait is each endpoint's own (`docs/NATIVE-AGENT.md`): unset, 55 minutes
+  for Anthropic, 28 for OpenAI-compatible and 30 for OpenAI Responses, estimates set just before the
+  gateway gives an idle conversation up. An offer is said at once. claude-workers #55 (closed by #56)
+  has the gateway keep session conversations for the agent's cache life, 59 minutes; #54's Codex part
+  (#57) does the same for Codex for 30.
 - L8 repeats N9 with subagents and MCP servers running, since those are what grow.
 
 ### M6. After retirement, optional (10 to 13 days, not in the total)
@@ -466,8 +468,8 @@ can use. Items inside a milestone are in order.
 - **Removing the OpenCode chat backend** (`B/opencode_chat`, about 34,000 lines), only on the
   owner's word once native tabs work as well as OpenCode or better (E7; 3 days). The pane stays;
   it is the native tab's.
-- **Sandboxing with an auto mode** (owner, E11; 8 to 12 days): commands run in a sandbox (Codex's
-  `windows-sandbox-rs` on Windows, which needs a one-time elevated setup; Landlock and seccomp
+- **Sandboxing with an auto mode** (owner, E11; 8 to 12 days): commands run in a sandbox (Microsoft
+  MXC ProcessContainer on Windows, with no setup; Landlock and seccomp
   on Linux; Seatbelt on macOS). The tab's folder is writable, and the network is off unless
   allowed. A per-tab **auto mode** on top runs commands without asking, but only inside the
   sandbox, as other harnesses do. Outside auto mode, asking and the saved rules work as now, and

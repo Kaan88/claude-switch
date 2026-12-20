@@ -95,7 +95,7 @@ pub async fn run(
     let writer2 = writer.try_clone().map_err(|e| format!("Cannot start the shell: {e}"))?;
     cmd.stdout(writer).stderr(writer2);
     // Takes the command, and with it the pipe's write ends: only the child holds them now.
-    let (tree, _) = tree::Tree::spawn(cmd).map_err(|e| format!("Cannot start the shell: {e}"))?;
+    let (tree, _) = tree::Tree::spawn(cmd, sandbox.is_some()).map_err(|e| format!("Cannot start the shell: {e}"))?;
     let guard = Arc::new(tree);
     // Ends the tree when this future is dropped (the turn was stopped), though the waiter holds it too.
     let _end_on_drop = EndOnDrop(guard.clone());
@@ -246,7 +246,9 @@ pub(crate) mod tree {
     }
 
     impl Tree {
-        pub fn spawn(mut cmd: Command) -> std::io::Result<(Tree, super::Pipes)> {
+        /// Starts `cmd` and what it starts in a process group of their own. The sandbox is MXC's
+        /// on Windows only; here nothing is to be done for it.
+        pub fn spawn(mut cmd: Command, _sandboxed: bool) -> std::io::Result<(Tree, super::Pipes)> {
             cmd.process_group(0);
             // Dropped, and so taken off the list, when the start fails.
             let registration = Registration::new(&mut cmd);
@@ -328,7 +330,7 @@ pub(crate) mod tree {
         fn sh(script: &str) -> Tree {
             let mut c = Command::new("sh");
             c.args(["-c", script]);
-            Tree::spawn(c).unwrap().0
+            Tree::spawn(c, false).unwrap().0
         }
 
         /// The number of a group is signalled only while its leader is held: once waited for, a
@@ -386,11 +388,26 @@ pub(crate) mod tree {
     }
 
     impl Tree {
-        pub fn spawn(cmd: Command) -> io::Result<(Tree, super::Pipes)> {
+        /// Starts `cmd` in the Job Object. A sandboxed command is MXC's launcher, which waits for one
+        /// byte on its stdin before it starts its workload: the byte is written once the launcher is
+        /// in the job, and the launcher does not run before it is.
+        pub fn spawn(cmd: Command, sandboxed: bool) -> io::Result<(Tree, super::Pipes)> {
             let job = new_job()?;
             let mut child = spawn_assigned(cmd, job.as_raw_handle())?;
+            let released = if sandboxed { crate::sandbox::windows::release_launcher(&mut child) } else { Ok(()) };
+            if let Err(error) = released {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(io::Error::other(format!("Cannot release the MXC launcher: {error}")));
+            }
             let pipes = super::Pipes::of(&mut child);
             Ok((Tree { job, child: Mutex::new(Some(child)) }, pipes))
+        }
+
+        /// The started process's id, while this tree holds it.
+        #[cfg(test)]
+        pub fn id(&self) -> Option<u32> {
+            self.child.lock().unwrap().as_ref().map(Child::id)
         }
 
         pub fn wait(&self) -> std::io::Result<i32> {
