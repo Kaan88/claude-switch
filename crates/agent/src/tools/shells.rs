@@ -136,13 +136,11 @@ impl Buffer {
 
     /// All the output that is kept, as the answer of a foreground command shows it.
     fn whole(&self) -> String {
-        let gap = self.at.saturating_sub(self.head.len());
-        if gap == 0 {
-            let mut all = Vec::with_capacity(self.head.len() + self.tail.len());
-            all.extend_from_slice(&self.head);
-            all.extend_from_slice(&self.tail[self.head.len().saturating_sub(self.at)..]);
-            return String::from_utf8_lossy(&all).into_owned();
+        if self.at == 0 {
+            // Nothing was cut: the tail is all of it (the head is a copy of its start).
+            return String::from_utf8_lossy(&self.tail).into_owned();
         }
+        let gap = self.at.saturating_sub(self.head.len());
         format!(
             "{}\n\n[... {gap} bytes written in the middle were not kept ...]\n\n{}",
             String::from_utf8_lossy(&self.head),
@@ -797,6 +795,17 @@ impl Handler for KillShell {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A command's output is given once: what was not cut is the tail alone.
+    #[test]
+    fn short_output_is_answered_once() {
+        let mut out = Buffer::default();
+        out.push(b"hel");
+        out.push(b"lo\n");
+        assert_eq!(out.whole(), "hello\n");
+        assert_eq!(out.unread().0, "hello\n");
+        assert_eq!(out.read, 0, "reading the whole is not reading");
+    }
 
     /// A command that writes without end costs no more memory than one that writes little, and
     /// its answer still shows how it began and how it ended.
