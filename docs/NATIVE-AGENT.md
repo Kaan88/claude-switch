@@ -133,7 +133,10 @@ Settings (your OpenCode model, then Claude on your account, or the tab's own mod
 can), and the model goes on from it. The earlier conversation stays on screen and in its file, the
 message box keeps what you typed, and the point can trigger again later in the same session. A
 message sent while the summary is written is kept: that summary is dropped without a word and
-written again once the tab is idle. A failure is said. **Hand over to a new session** in the tab's
+written again once the tab is idle. A failed automatic summary is reported and retried with growing
+pauses. Reaching the handover point or getting a full-context error brings the next attempt forward.
+Compaction waits for a staged undo to be resolved. If another window has changed the conversation
+file, reopen the session before compacting. **Hand over to a new session** in the tab's
 menu goes on in a new session in the same tab; `/compact` and the menu's **Compact** keep their
 short feedback.
 
@@ -153,6 +156,10 @@ with an API key (not ChatGPT) is not kept between turns and never lands early, s
 row. A single wait saved by an earlier Switch (`coldMinutes` under `nativeAgent`) is taken over by
 every gateway endpoint without a value of its own; the first save moves it into the endpoints in the file
 and removes it.
+
+If the endpoint is removed or its address or format changes, choose a model again in the tab or
+restore the endpoint in Settings. Until then, the tab cannot use the endpoint's cold wait or send
+a summary to its own model.
 
 ## Through claude-workers' gateway
 

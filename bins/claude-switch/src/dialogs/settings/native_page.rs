@@ -34,12 +34,10 @@ pub(super) const NEW_URL: u32 = 12002;
 pub(super) const ADD: u32 = 12003;
 /// "Sign in with ChatGPT": a new endpoint on the user's ChatGPT plan (roadmap M4 A9).
 pub(super) const ADD_CHATGPT: u32 = 12004;
-/// Each endpoint's rows: `FIRST + STRIDE * index + part`.
-const FIRST: u32 = 12100;
+/// Each endpoint's rows: `FIRST + STRIDE * slot + part`, with a slot kept for its name.
+const FIRST: u32 = 0x4000_0000;
 const STRIDE: u32 = 100;
-/// The endpoints with rows; more can only come from a file two versions of Switch wrote.
 const SHOWN_ENDPOINTS: usize = 16;
-const LAST: u32 = FIRST + STRIDE * SHOWN_ENDPOINTS as u32;
 const FORMAT: u32 = 1;
 const URL: u32 = 2;
 const KEY: u32 = 3;
@@ -106,6 +104,8 @@ const SIGN_IN_LIMIT: std::time::Duration = std::time::Duration::from_secs(300);
 /// The page's state that is not a setting.
 #[derive(Default)]
 pub(crate) struct Read {
+    endpoint_slots: HashMap<String, usize>,
+    next_endpoint_slot: usize,
     /// Typed keys not saved yet, by their name in the credential store ([`Endpoint::secret`]).
     /// Never shown back, never written anywhere else.
     pub(super) typed_keys: HashMap<String, String>,
@@ -147,7 +147,8 @@ impl std::fmt::Debug for Read {
 }
 
 pub(super) fn owns(id: u32) -> bool {
-    (NEW_NAME..LAST).contains(&id)
+    (NEW_NAME..=ADD_CHATGPT).contains(&id)
+        || id >= FIRST
         || (RULE..RULE + SHOWN_RULES as u32).contains(&id)
         || (MCP_FIRST..=BROWSER).contains(&id)
         || (ALLOWED..ALLOWED + SHOWN_ALLOWED as u32).contains(&id)
@@ -156,7 +157,7 @@ pub(super) fn owns(id: u32) -> bool {
 
 /// The endpoint and the part of it an id stands for.
 fn part(id: u32) -> Option<(usize, u32)> {
-    (FIRST..LAST).contains(&id).then(|| (((id - FIRST) / STRIDE) as usize, (id - FIRST) % STRIDE))
+    (id >= FIRST).then(|| (((id - FIRST) / STRIDE) as usize, (id - FIRST) % STRIDE))
 }
 
 pub(super) fn id(index: usize, part: u32) -> u32 {
@@ -191,7 +192,7 @@ pub(super) fn store_name() -> &'static str {
 
 pub(super) fn rows(st: &AppState) -> Vec<Row> {
     let mut rows = Vec::new();
-    for (i, e) in st.config.native_agent.endpoints.iter().enumerate().take(SHOWN_ENDPOINTS) {
+const SHOWN_ENDPOINTS: usize = 16;
         if e.chatgpt {
             rows.extend(chatgpt_rows(st, i, e));
             continue;
@@ -830,6 +831,7 @@ fn rule_rows(st: &AppState) -> Vec<Row> {
 
 /// Reads which endpoints have a saved key (the page is opening).
 pub(super) fn load(st: &mut AppState) {
+    sync_endpoint_rows(st);
     key_jobs::load(st);
 }
 
@@ -878,11 +880,18 @@ pub(super) fn apply(st: &mut AppState, id: u32, value: Option<Value>) {
             st.sync_native_rules();
         }
         (id, value) => {
-            let Some((i, part)) = part(id) else { return };
-            if i >= st.config.native_agent.endpoints.len() {
+            let Some((slot, part)) = part(id) else { return };
+            let Some(i) = st
+                .config
+                .native_agent
+                .endpoints
+                .iter()
+                .position(|e| st.native_page.endpoint_slots.get(&e.name) == Some(&slot))
+            else {
                 return;
-            }
+            };
             if !endpoint_change(st, i, part, value) {
+                st.native_endpoints_changed(&endpoints);
                 return;
             }
         }
@@ -1167,12 +1176,44 @@ pub(super) fn type_key_for_pictures(st: &mut AppState, endpoint: &str, key: &str
 }
 
 fn refresh(st: &mut AppState) {
+    sync_endpoint_rows(st);
     if matches!(&st.dialog, Some(Dialog::Settings(settings)) if settings.category() == NATIVE_AGENT) {
         let rows = rows(st);
         if let Some(Dialog::Settings(settings)) = &mut st.dialog {
             settings.form.set_rows(rows);
         }
     }
+}
+
+fn sync_endpoint_rows(st: &mut AppState) {
+    let endpoints = &st.config.native_agent.endpoints;
+    let page = &mut st.native_page;
+    page.endpoint_slots.retain(|name, _| endpoints.iter().any(|e| e.name == *name));
+    for e in endpoints {
+        if !page.endpoint_slots.contains_key(&e.name) {
+            page.endpoint_slots.insert(e.name.clone(), page.next_endpoint_slot);
+            page.next_endpoint_slot += 1;
+        }
+    }
+}
+
+pub(super) fn refresh_after_save(st: &mut AppState, before: &[Endpoint]) {
+    if st.config.native_agent.endpoints == before {
+        return;
+    }
+    for old in before {
+        let same_gateway = st.config.native_agent.endpoints.iter().any(|e| {
+            e.name == old.name && e.base_url == old.base_url && e.format == old.format && e.chatgpt == old.chatgpt
+        });
+        if !same_gateway {
+            st.native_page.endpoint_slots.remove(&old.name);
+            st.native_page.typed_keys.remove(&old.name);
+        }
+    }
+    if matches!(&st.dialog, Some(Dialog::Settings(settings)) if settings.category() == NATIVE_AGENT) {
+        load(st);
+    }
+    refresh(st);
 }
 
 #[cfg(test)]
@@ -1300,7 +1341,9 @@ mod tests {
         let dir = scratch.join("work");
         std::fs::create_dir_all(&dir).unwrap();
         std::mem::forget(scratch);
-        (AppState::new(Source::Real(roots), None, Default::default()), dir)
+        let mut st = AppState::new(Source::Real(roots), None, Default::default());
+        sync_endpoint_rows(&mut st);
+        (st, dir)
     }
 
     #[test]
@@ -1338,6 +1381,38 @@ mod tests {
     }
 
     #[test]
+    fn a_save_rebuilds_the_open_endpoint_rows_and_keeps_actions_bound_to_their_endpoint() {
+        let model = claude_switch_agent::fake::FakeModel::start(Vec::new());
+        let (mut st, _) = real_state("endpoint-rows", &model);
+        let crate::source::Source::Real(roots) = st.source.clone() else { unreachable!() };
+        // Use fixture names so opening the page cannot look up an existing account's key.
+        let mut original = claude_switch_core::config::load(&roots);
+        original.native_agent.endpoints[0].name = "Row test first endpoint".into();
+        let mut second = original.native_agent.endpoints[0].clone();
+        second.name = "Row test second endpoint".into();
+        original.native_agent.endpoints.push(second);
+        claude_switch_core::config::save(&roots, &original).unwrap();
+        st = AppState::new(crate::source::Source::Real(roots.clone()), None, Default::default());
+        st.dialog = Some(super::super::settings_page(&mut st, Some(NATIVE_AGENT)));
+        let first = id(0, COLD);
+        let second = id(1, COLD);
+
+        // Another window removed the first endpoint and changed the second's wait.
+        original.native_agent.endpoints.remove(0);
+        original.native_agent.endpoints[0].cold_minutes = Some(15);
+        claude_switch_core::config::save(&roots, &original).unwrap();
+        st.config.show_hidden = !st.config.show_hidden;
+        st.save_config();
+        let Some(Dialog::Settings(settings)) = &st.dialog else { panic!("settings stayed open") };
+        assert_eq!(settings.form.value(first), None, "the removed endpoint's row is gone");
+        assert_eq!(settings.form.value(second), Some(Value::Choice(2)), "the new wait is on the existing row");
+        apply(&mut st, first, Some(Value::Choice(1)));
+        assert_eq!(st.config.native_agent.endpoints[0].cold_minutes, Some(15), "an old row cannot change its neighbor");
+        apply(&mut st, second, Some(Value::Choice(1)));
+        assert_eq!(st.config.native_agent.endpoints[0].cold_minutes, Some(5), "the moved row still works");
+    }
+
+    #[test]
     fn mcp_servers_are_added_switched_and_removed_and_allowed_ones_removed() {
         let mut st = demo();
         let add = |st: &mut AppState, name: &str, command: &str| {
@@ -1360,7 +1435,7 @@ mod tests {
         assert!(st.config.native_agent.mcp.is_empty());
         assert!(owns(mcp_id(SHOWN_MCP - 1, MCP_REMOVE)) && owns(IMPORT_MCP) && owns(ALLOWED));
         // No overlap with the endpoints' rows.
-        assert!(id(15, REMOVE) < MCP_FIRST && RULE + SHOWN_RULES as u32 <= MCP_FIRST);
+        assert!(part(mcp_id(0, MCP_ON)).is_none() && part(ALLOWED).is_none());
 
         st.config.native_agent.mcp_allowed.push(claude_switch_core::config::AllowedMcp {
             folder: "/p".into(),

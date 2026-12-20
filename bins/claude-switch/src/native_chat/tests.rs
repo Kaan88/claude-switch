@@ -1144,3 +1144,76 @@ fn an_automatic_compaction_lands_as_one_muted_line_and_one_of_a_moved_on_convers
     pane.drain();
     assert_eq!(pane.status.notice.as_deref(), Some("The conversation was not compacted: the writer failed."));
 }
+
+#[test]
+fn a_successful_automatic_compaction_clears_the_context_full_warning() {
+    let dir = tempfile_dir("compacted-full-warning");
+    let model = FakeModel::start(Vec::new());
+    let mut pane = open(&model, &dir);
+    {
+        let mut inner = pane.port.inner.lock().unwrap();
+        inner.event(Event::Idle(End::Failed { kind: Failure::ContextFull, message: String::new() }));
+    }
+    pane.drain();
+    assert_eq!(pane.status.notice.as_deref(), Some(CONTEXT_FULL));
+    {
+        let inner = pane.port.inner.lock().unwrap();
+        let basis = inner.session.version();
+        *inner.meter.compacted.lock().unwrap() = Some((true, Ok(("Summary".into(), basis))));
+    }
+    pane.drain();
+    assert!(pane.status.notice.is_none());
+}
+
+#[test]
+fn parent_compaction_keeps_the_open_subagent_transcript() {
+    let dir = tempfile_dir("compact-viewing-child");
+    let model = FakeModel::start(vec![
+        fake::anthropic_turn(
+            &[],
+            &[Call("task", "Task", json!({"description": "Child task", "prompt": "Child prompt", "model": "haiku"}))],
+            Tokens::default(),
+        ),
+        answer("Child answer."),
+        answer("Parent answer."),
+    ]);
+    let mut pane = open(&model, &dir);
+    pane.send(1, "m1", "Parent prompt");
+    pane.until("parent answered", |p| {
+        p.status.run == RunState::Idle
+            && p.items
+                .values()
+                .any(|i| matches!(&i.kind, ItemKind::Assistant { markdown, .. } if markdown == "Parent answer."))
+    });
+    let child = pane.status.panels.children[0].id.clone();
+    assert!(pane.port.send(Command::ViewChild(Some(child.clone()))));
+    pane.drain();
+    let before = pane.items.clone();
+    assert!(before.values().any(|i| matches!(&i.kind, ItemKind::Prompt { text, .. } if text == "Child prompt")));
+    {
+        let inner = pane.port.inner.lock().unwrap();
+        *inner.meter.compacted.lock().unwrap() = Some((true, Ok(("Parent summary".into(), inner.session.version()))));
+    }
+    pane.drain();
+    assert_eq!(pane.status.panels.viewing.as_deref(), Some(child.as_str()));
+    assert_eq!(pane.items, before);
+    assert!(pane.port.send(Command::ViewChild(None)));
+    pane.drain();
+    assert!(pane.items.values().any(|i| {
+        matches!(&i.kind, ItemKind::Notice { kind: claude_switch_core::transcript::NoticeKind::Compaction, text } if text == "Parent summary")
+    }));
+}
+
+#[test]
+fn choosing_the_same_model_can_reconnect_a_tab_after_its_endpoint_changes() {
+    let dir = tempfile_dir("reconnect-model");
+    let model = FakeModel::start(Vec::new());
+    let pane = open(&model, &dir);
+    let current = pane.status.model.unwrap();
+    let meter = pane.port.inner.lock().unwrap().meter.clone();
+    assert!(pane.port.send(Command::Model(current.clone())));
+    assert!(meter.switch.lock().unwrap().is_none());
+    meter.endpoint_changed.store(true, std::sync::atomic::Ordering::Relaxed);
+    assert!(pane.port.send(Command::Model(current.clone())));
+    assert_eq!(meter.switch.lock().unwrap().as_ref(), Some(&current));
+}

@@ -59,11 +59,6 @@ Updated 2026-12-14. Read `DESIGN.md` first.
   not touch `nativeAgent` brings another window's endpoint change into its result; an endpoint edited here meanwhile is carried by
   putting this window's whole `nativeAgent` on top, which brings back a removed endpoint or undoes that change, and the follow-up
   save writes it. The carried group needs the field-by-field merge `save_changes` already does.
-- **Settings › Native agent keeps its rows after a save changes the endpoints** (found 2026-12-20 in the review of #166; older than
-  it). `bins/claude-switch/src/dialogs/settings/native_page.rs`, `part` and `endpoint_change`: a save that ends while the page is
-  open can bring in another window's endpoints (`config_applied`), but the page's rows are not rebuilt, and a row's id is a place
-  in the endpoint list; a choice made on the old rows goes to whatever endpoint is at that place now, or to none. The page needs a
-  rebuild when an applied save changes the endpoints.
 
 - **Native tabs: everything that is left, for the next release** (owner, 2026-12-20: "do all items related to native tabs
   now"). The list by branch is in `docs/NATIVE-AGENT-ROADMAP.md`, M6. First of them: a long turn that fills the model's
@@ -675,6 +670,9 @@ Memory, CPU, sessions, first checks:
 - claude-workers items (2026-12-14): closing lost jobs and cancelling a queued job are done there; the concurrency limit, a shared MCP bridge, same-account jobs as subagents (on hold for anthropics/claude-code#97074) and `codexCommand`'s labels are tracked in claude-workers' own `docs/TODO.md` (4b8a170). A queued job can be cancelled by writing `<WORKERS_STATE_DIR>/<job id>.cancel`.
 
 ## Completed follow-ups
+
+- **Settings › Native agent refreshes its endpoints after a save** (#166). The open page rebuilds
+  when a save brings in another window's endpoint changes, and its controls follow each endpoint.
 
 - **Native agent N9: the memory sampler** (2026-12-19, `tools/agent-mem.ps1`). The steps for the owner's PC are in
   the plan, section 7; the numbers are still to be taken.
