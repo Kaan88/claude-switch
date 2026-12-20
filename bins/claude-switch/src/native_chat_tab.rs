@@ -269,6 +269,11 @@ impl AppState {
         let tab = self.tabs.get(id).ok_or("The tab was closed.")?;
         let (old, folder) = (tab.native.clone().ok_or("Not a native tab.")?, tab.folder.clone().ok_or("No folder.")?);
         let draft = tab.opencode_chat.as_ref().and_then(|p| p.draft());
+        // What ended in the background and was not told of yet goes into the conversation first:
+        // the new session is opened on the file, and would know nothing of it.
+        if let Some(live) = self.native_lives.get(&id) {
+            let _ = live.meter.settle.call();
+        }
         let native =
             NativeTab { endpoint: endpoint.name.clone(), model: m.id.clone(), effort: m.variant.clone(), ..old };
         let (pane, meter, rules) = self.native_pane(&folder, &native, draft, false)?;
@@ -665,7 +670,9 @@ impl AppState {
     /// handover writer in Settings, as Claude tabs' handovers: the chosen OpenCode model, then
     /// Claude (Haiku) on the current account. When neither writes it (no Claude account in Switch,
     /// no Claude Code), the tab's own model does; its endpoint already has the conversation.
-    fn native_summary_job(&self, id: u64) -> Result<Job<Result<String, String>>, String> {
+    /// With `notices`, the summary carries the ends of background work the model never read: a
+    /// handover needs that, a compaction tells of them again itself.
+    fn native_summary_job(&self, id: u64, notices: bool) -> Result<Job<Result<String, String>>, String> {
         use claude_switch_core::helpers::Writer;
         let tab = self.tabs.get(id).ok_or("The tab was closed.")?;
         let native = tab.native.clone().ok_or("Not a native tab.")?;
@@ -698,9 +705,13 @@ impl AppState {
         Job::start(self.wake_fn(), move |cancel, _| {
             let session = claude_switch_core::sessions::read_transcript(&file)
                 .ok_or("The conversation's file could not be read.")?;
-            let data =
-                claude_switch_core::compact::Handover::read_cancel(session, "native".into(), || cancel.cancelled())
-                    .map_err(|e| format!("The conversation's file could not be read: {e}"))?;
+            let cancelled = || cancel.cancelled();
+            let read = if notices {
+                claude_switch_core::compact::Handover::read_cancel(session, "native".into(), cancelled)
+            } else {
+                claude_switch_core::compact::Handover::read_for_compaction(session, "native".into(), cancelled)
+            };
+            let data = read.map_err(|e| format!("The conversation's file could not be read: {e}"))?;
             let focus = data.chosen_focus(&prefs).1;
             let mut failed = Vec::new();
             let opencode =
@@ -750,8 +761,17 @@ impl AppState {
             self.toast("The demo writes no handover.".into(), Instant::now());
             return;
         }
-        let basis = self.native_lives.get(&id).map_or(0, |l| l.meter.version.load(Ordering::Relaxed));
-        match self.native_summary_job(id) {
+        // What ended in the background and was not told of yet goes into the conversation first,
+        // so the summary is written from a file that holds it.
+        let basis = self.native_lives.get(&id).map_or(0, |live| {
+            let settled = live.meter.settle.call();
+            let version = settled.unwrap_or_else(|| live.meter.version.load(Ordering::Relaxed));
+            if let Some(v) = settled {
+                live.meter.version.store(v, Ordering::Relaxed);
+            }
+            version
+        });
+        match self.native_summary_job(id, true) {
             Ok(job) => {
                 self.native_lives.entry(id).or_default().handover = Some((job, basis));
                 self.toast("Writing the handover…".into(), Instant::now());
@@ -773,7 +793,7 @@ impl AppState {
             self.toast("The demo compacts nothing.".into(), Instant::now());
             return;
         }
-        match self.native_summary_job(id) {
+        match self.native_summary_job(id, false) {
             Ok(job) => self.native_lives.entry(id).or_default().compaction = Some((job, basis)),
             Err(why) => self.error("The conversation was not compacted", why),
         }

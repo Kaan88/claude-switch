@@ -69,6 +69,27 @@ pub struct Meter {
     /// A summary the window wrote and the version it was written from, or why none was. The
     /// pane compacts the session with it at its next drain.
     pub compacted: Mutex<Option<Result<(String, u64), String>>>,
+    /// Saves the news of background work that ended, as the next message would
+    /// (`claude_switch_agent::Session::settle`): before the session is started again on another
+    /// model, and before a summary is written of it. Set by the port; gives the session's version
+    /// once it settled, when no turn runs.
+    pub settle: Settle,
+}
+
+/// What `Meter::settle` does; nothing until the port set it.
+#[derive(Default)]
+pub struct Settle(pub Option<Arc<dyn Fn() -> Option<u64> + Send + Sync>>);
+
+impl std::fmt::Debug for Settle {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Settle")
+    }
+}
+
+impl Settle {
+    pub fn call(&self) -> Option<u64> {
+        self.0.as_ref().map(|settle| settle())
+    }
 }
 
 /// The saved sessions a tab's `/sessions` picker offers, newest first. Run off the window thread.
@@ -255,6 +276,9 @@ impl NativePort {
         status.revert = session.staged().map(|s| revert_info(&s, session.cwd(), 0));
         status.client_commands = Some(CLIENT_COMMANDS);
         status.panels.context.limit = context_window;
+        // The window settles the session's news before it starts the session again or writes a summary.
+        let handle = session.handle();
+        meter.settle.0 = Some(Arc::new(move || handle.settle().then_some(handle.version())));
         let mut inner = Inner {
             session,
             status,
