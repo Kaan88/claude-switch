@@ -1009,7 +1009,7 @@ fn a_native_pane_draws_empty_and_with_an_ask() {
         let config = Config::new(Format::Anthropic, &exhausted.url, Secret::default(), "sonnet");
         *meter.limit.lock().unwrap() =
             limit::Limit::open(&config, &limit_tab(), &port.inner.lock().unwrap().session, true);
-        port.send(Command::Send { operation: 1, id: "msg-1".into(), text: "Check the changes".into() });
+        assert!(port.send(Command::Send { operation: 1, id: "msg-1".into(), text: "Check the changes".into() }));
         let mut pane = OpenCodePane::with_attach(Box::new(port), attach.clone(), Default::default());
         pane.set_native();
         let deadline = Instant::now() + Duration::from_secs(20);
@@ -1205,7 +1205,7 @@ fn native_goal_waits_for_permission_and_stop_pauses_it() {
     start_goal(&p, &reviewer, 3);
     p.until("ask", |p| !p.status.asks.is_empty());
     assert!(p.status.native_goal.as_ref().unwrap().title.contains("waiting"));
-    p.port.send(Command::Stop);
+    assert!(p.port.send(Command::Stop));
     p.until("stopped", |p| p.status.run == RunState::Idle);
     assert!(!p.status.native_goal.unwrap().active);
     assert!(reviewer.model_requests().is_empty());

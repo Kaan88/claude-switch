@@ -57,7 +57,7 @@ fn reset_field(line: &str) -> Option<String> {
     {
         return None;
     }
-    let payload = line.split_once("Payload: ")?.1.split_once(". Returning error:")?.0;
+    let (payload, error) = line.split_once("Payload: ")?.1.rsplit_once(". Returning error:")?;
     for name in ["resets_at", "reset_at", "resetAt", "resetsAt", "reset_time"] {
         let Some((_, value)) = payload.split_once(&format!("{name:?}: ")) else { continue };
         let raw = value.strip_prefix("Number(").or_else(|| value.strip_prefix("String(\""))?;
@@ -66,7 +66,38 @@ fn reset_field(line: &str) -> Option<String> {
             return Some(stamp.into());
         }
     }
-    None
+    // For a 402 even the provider's message is replaced by a generic
+    // top-up notice. Keep just an explicit time from the original detail.
+    let detail = error.split_once("CreditsExhausted { details: \"")?.1.split_once('"')?.0;
+    let lower = detail.to_ascii_lowercase();
+    if let Some((_, tail)) = lower.rsplit_once('|') {
+        let stamp = tail.trim();
+        if matches!(stamp.len(), 10 | 13) && stamp.bytes().all(|c| c.is_ascii_digit()) {
+            return Some(stamp.to_owned());
+        }
+    }
+    let (_, tail) = lower.split_once("reset")?;
+    let tail = tail.strip_prefix("s ").unwrap_or(tail).trim_start_matches([' ', ':']);
+    let tail = tail.strip_prefix("at ").unwrap_or(tail);
+    let mut words = tail.split_whitespace();
+    let time = words.next()?.trim_end_matches(['.', ',']);
+    let clock = time.strip_suffix("am").or_else(|| time.strip_suffix("pm")).unwrap_or(time);
+    if clock.len() > 40
+        || !clock.starts_with(|c: char| c.is_ascii_digit())
+        || !clock.bytes().all(|c| c.is_ascii_digit() || b"-+:tz.".contains(&c))
+    {
+        return None;
+    }
+    let mut stamp = time.to_ascii_uppercase();
+    for word in words.take(2) {
+        let word = word.trim_end_matches(['.', ',']);
+        if !matches!(word, "am" | "pm" | "utc") {
+            break;
+        }
+        stamp.push(' ');
+        stamp.push_str(word);
+    }
+    Some(stamp)
 }
 
 struct Listener;

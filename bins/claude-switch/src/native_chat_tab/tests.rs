@@ -648,7 +648,15 @@ fn native_limit_is_saved_only_in_the_tab_that_chose_it_and_cancel_clears_it() {
     let first = st.open_native_agent_tab(&dir, None, None).unwrap();
     let second = st.open_native_agent_tab(&dir, None, None).unwrap();
     st.set_goal(Instant::now(), first, "Check the project");
+    assert!(st.native_goal_active(first));
     wait(&mut st, "limit", |st| !st.native_goal_active(first));
+    assert!(st.native_lives[&first].meter.limit.lock().unwrap().waiting());
+    st.config.compact.auto_point = HardPoint::Tokens(160_000);
+    st.config.compact.auto = AutoHandover::Automatic;
+    st.config.compact.set_continue_in(ContinueIn::SameSession);
+    st.native_lives[&first].meter.tokens.store(170_000, Ordering::Relaxed);
+    st.check_native_points(Instant::now());
+    assert!(!st.native_lives[&first].writing() && !st.native_lives[&first].offered);
     let saved = |st: &AppState| {
         crate::resume_tabs::native_rows(&crate::resume_tabs::saved_text(&st.tabs))
             .into_iter()

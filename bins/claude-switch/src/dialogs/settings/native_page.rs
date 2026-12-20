@@ -70,7 +70,7 @@ const ALLOWED: u32 = 15100;
 pub(super) const BROWSER: u32 = 15095;
 /// How long a tab waits for its cache to go cold before an early compaction (M5 L1).
 pub(super) const COLD_WAIT: u32 = 15096;
-const GOAL_REVIEWER: u32 = 15097;
+pub(super) const GOAL_REVIEWER: u32 = 15097;
 const SHOWN_ALLOWED: usize = 300;
 
 /// A search provider's rows (M5 L9): `SEARCH_FIRST + place * SEARCH_STRIDE + part`.

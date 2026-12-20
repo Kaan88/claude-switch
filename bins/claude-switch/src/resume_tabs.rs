@@ -965,7 +965,9 @@ fn encode_with(rows: impl IntoIterator<Item = Entry>, files: &mut pictures::File
                         "endpoint": native.endpoint,
                         "model": native.model,
                     });
-                    if let Some(s)=&native.scheduled {obj["continueAt"]=json!(s);}
+                    if let Some(s) = &native.scheduled {
+                        obj["continueAt"] = json!(s);
+                    }
                     if native.edits {
                         obj["edits"] = json!(true);
                     }

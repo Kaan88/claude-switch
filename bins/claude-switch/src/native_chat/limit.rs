@@ -117,6 +117,10 @@ impl Limit {
         Some(Scheduled { at, proof: digest.finish().as_ref().try_into().ok()? })
     }
 
+    pub fn waiting(&self) -> bool {
+        self.stop.is_some()
+    }
+
     pub fn clear(&mut self) {
         *self = Self { account: self.account, ..Self::default() };
     }

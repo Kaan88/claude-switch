@@ -920,7 +920,8 @@ impl AppState {
                 compact.push(*id);
                 continue;
             }
-            if live.offered {
+            // An automatic summary would replace the failed turn before its retry.
+            if live.offered || live.meter.limit.lock().unwrap().waiting() {
                 continue;
             }
             let Some(native) = self.tabs.get(*id).and_then(|t| t.native.as_ref()) else { continue };

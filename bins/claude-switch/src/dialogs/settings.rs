@@ -1300,6 +1300,7 @@ mod tests {
             ],
             // Settings › Native agent with no endpoint yet: the form that adds one.
             &[
+                native_page::GOAL_REVIEWER,
                 native_page::NEW_NAME,
                 native_page::NEW_FORMAT,
                 native_page::NEW_URL,
