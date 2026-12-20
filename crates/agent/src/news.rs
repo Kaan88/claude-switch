@@ -320,6 +320,7 @@ impl Scan {
     }
 }
 
+#[cfg(test)]
 pub(crate) fn scan(c: &Conversation) -> Scan {
     scan_kept(c, crate::compaction::recent_tokens(None))
 }

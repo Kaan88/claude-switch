@@ -14,7 +14,6 @@ use crate::store::Loaded;
 pub(crate) struct Preparer {
     pub system: String,
     pub capture: std::sync::Arc<crate::compaction::Capture>,
-    pub point: Option<u64>,
     /// Every key the session used, kept out of the recent messages and of what the summary lists
     /// of the earlier ones (`session::keys`). Shared with the session: a key taken while the turn
     /// runs is hidden from the next request on.
@@ -31,7 +30,7 @@ impl InferenceRequestPreparer<Loaded> for Preparer {
         if let Some(conversation) = session.conversation() {
             self.capture.begin(conversation);
         }
-        Ok(session.projected(self.point, &self.used.lock().unwrap()))
+        Ok(session.projected(&self.used.lock().unwrap()))
     }
 
     async fn prepare(

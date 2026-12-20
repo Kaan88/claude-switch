@@ -833,11 +833,11 @@ impl Session {
         if config.wake && file.as_ref().is_none_or(|f| f.writer_status().is_ok()) {
             crate::news::legacy(&mut history, &mut records);
         }
-        let recent = crate::compaction::recent_tokens(crate::compaction::running_point(
-            Default::default(),
-            config.context_window,
-        ));
-        let store = Store::new(id.clone(), history, Arc::new(events.clone()), file.clone(), recent);
+        let policy = config.compaction.clone();
+        let window = config.context_window;
+        let store = Store::new(id.clone(), history, Arc::new(events.clone()), file.clone(), move || {
+            crate::compaction::running_point(policy.as_ref().map(|p| p.point()).unwrap_or_default(), window)
+        });
         let temp_undo = file.is_none();
         let undo_dir = match &file {
             Some(f) => crate::undo::Undo::dir_for(f.path()),
@@ -1116,7 +1116,7 @@ impl Session {
     #[cfg(feature = "fake")]
     pub fn fake_worker_read(&self, job: &str) {
         let input = serde_json::json!({"job":job});
-        let mut scan = crate::news::scan(&self.conversation());
+        let mut scan = self.inner.store.delivery().get().unwrap().clone();
         let text = self.inner.tools.context().shells.answer_of("w", &input, "read", &mut scan).unwrap();
         let mut msg =
             Message::user().with_tool_response("read", Ok(CallToolResult::success(vec![ContentBlock::text(text)])));
@@ -1723,7 +1723,7 @@ impl Session {
                 // What the model reads of the conversation: after a compaction its summary and
                 // the recent messages it keeps (`compaction::projected`), as the turn's request.
                 let history = store.snapshot_before(boundary.as_deref());
-                let point = crate::compaction::running_point(Default::default(), reading.config.context_window);
+                let point = reading.store.point();
                 crate::compaction::projected(&history, point, &reading.redactor()).unwrap_or(history)
             },
         )
@@ -2118,7 +2118,6 @@ impl Inner {
                     system: self.config.system_prompt.clone(),
                     capture: capture.clone(),
                     used: self.used.clone(),
-                    point: crate::compaction::running_point(Default::default(), self.config.context_window),
                     calling: {
                         let budget = budget.clone();
                         Box::new(move || budget.calling(limit))

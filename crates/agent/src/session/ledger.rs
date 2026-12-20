@@ -788,3 +788,39 @@ fn takeover_counts_stored_bytes_before_utf8_replacement_and_display_cuts() {
     shells.take_over(&long, Duration::ZERO, Duration::from_secs(60), Some(&step));
     assert_eq!(step.reads().offset(long.id()), 0);
 }
+
+#[test]
+fn a_quarter_point_on_32k_keeps_projection_and_receipts_in_step() {
+    use claude_switch_core::compact::{HardPoint, Preferences};
+    use oi_kit_agent::machine::{MachineSession, SessionLoader};
+    let dir = tempfile::tempdir().unwrap();
+    let mut config = Config::new(Format::Anthropic, "http://127.0.0.1:1", Secret::default(), "test");
+    config.cwd = dir.path().into();
+    config.claude_home = None;
+    config.context_window = Some(32_000);
+    let percent = Arc::new(AtomicBool::new(true));
+    let live = percent.clone();
+    config.compaction = Some(crate::compaction::Policy::live(move || {
+        crate::compaction::Policy::local(Preferences {
+            auto_point: HardPoint::Percent(if live.load(Ordering::Relaxed) { 25 } else { 50 }),
+            ..Default::default()
+        })
+    }));
+    let s = Session::open("s", config, Default::default(), Arc::new(|| ())).unwrap();
+    let store = &s.inner.store;
+    store.append(request("page", "BashOutput", json!({"bash_id":"long"}))).unwrap();
+    let mut reads = crate::news::Scan::default();
+    reads.read("page", "long", 9000, true);
+    let mut result = response("page", &"x".repeat(9000));
+    reads.annotate(&mut result);
+    store.append(result).unwrap();
+    s.compact("checkpoint", s.version()).unwrap();
+    for (quarter, expected) in [(true, 0), (false, 9000), (true, 0)] {
+        percent.store(quarter, Ordering::Relaxed);
+        let step = crate::runtime::get().block_on(store.load("s")).unwrap();
+        let projected = step.projected(&Default::default()).unwrap();
+        assert_eq!(crate::news::scan(projected.conversation().unwrap()).offset("long"), expected);
+        assert_eq!(step.reads().offset("long"), expected);
+        assert_eq!(store.delivery().get().unwrap().offset("long"), expected);
+    }
+}

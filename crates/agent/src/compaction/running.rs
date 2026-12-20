@@ -348,8 +348,7 @@ impl Inference<Loaded, Effect> for Running {
         let messages = c.messages();
         let start = messages.iter().rposition(|m| m.is_compaction_summary()).unwrap_or(0);
         let visible = &messages[start..];
-        let window = self.config.context_window;
-        let point = running_point(self.policy.point(), window);
+        let point = s.point;
         let projected = super::projected(c, point, &self.redactor());
         let request = projected.as_ref().unwrap_or(c);
         let fixed = fixed_tokens(&self.config.system_prompt, &input.tools);
