@@ -269,6 +269,7 @@ pub(crate) fn take_claude_code_jobs(st: &mut AppState) -> bool {
         | mcp::take_job(st)
         | crate::pieces::take_job(st)
         | native_page::take_job(st)
+        | native_instructions::take_job(st)
 }
 
 /// Settings, after the one-time question about OpenCode or claude-workers when either was

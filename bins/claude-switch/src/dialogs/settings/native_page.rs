@@ -130,6 +130,8 @@ pub(crate) struct Read {
     new_search_url: String,
     /// The other global instructions file as typed, until it is used.
     pub(super) instructions_file: Option<String>,
+    /// The global instructions part's files: what a job last found and the job running.
+    pub(super) files: native_instructions::Files,
     /// The running read or test: the endpoint's name and its job.
     job: Option<(String, Job<Done>)>,
 }
@@ -813,11 +815,13 @@ fn rule_rows(st: &AppState) -> Vec<Row> {
     rows
 }
 
-/// Reads which endpoints have a saved key (the page is opening).
+/// Reads which endpoints have a saved key (the page is opening), and looks at the instructions
+/// part's files in the background.
 pub(super) fn load(st: &mut AppState) {
     st.native_page.saved.clear();
     st.native_page.signed_in.clear();
     st.native_page.instructions_file = None;
+    native_instructions::load(st);
     if let crate::source::Source::Real(roots) = &st.source {
         for e in &st.config.native_agent.endpoints {
             if e.chatgpt {

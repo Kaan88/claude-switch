@@ -1,12 +1,18 @@
 //! Settings › Native agent › Global instructions and Skills: which file holds the user's rules for
-//! every project, with Switch's own file to make or open, and Switch's skills folder.
+//! every project, with Switch's own file to make or open, and Switch's skills folder. The files
+//! are looked at, made and opened off the window thread ([`Files`]), as the other pages' are: a
+//! path on a slow or offline share would otherwise hold every rebuild of the page. What a job
+//! last found stays on show meanwhile.
+use std::collections::HashMap;
+use std::io;
 use std::path::{Path, PathBuf};
 
-use super::{AppState, Row};
+use super::{AppState, Dialog, Row};
 use claude_switch_agent::instructions::{self, Global};
 use claude_switch_core::config::{
     NativeInstructions, UseInstructions, create_instructions, create_skills_folder, native_folder,
 };
+use mdshared_app::job::Job;
 use mdshared_ui::settings::Value;
 
 pub(super) const SOURCE: u32 = 15900;
@@ -42,8 +48,128 @@ fn folders(st: &AppState) -> Option<(PathBuf, PathBuf)> {
     }
 }
 
-fn size(path: &Path) -> Option<String> {
-    std::fs::metadata(path).ok().filter(|m| m.is_file()).map(|m| instructions::kib(m.len()))
+/// The part's files as a job found them, for one choice of source.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Found {
+    /// The "In use" line.
+    in_use: String,
+    /// Switch's own file is there, and whether Claude's is.
+    own: bool,
+    claude: bool,
+    /// The choice's file is there and is a file.
+    there: bool,
+}
+
+/// What the job did.
+enum Done {
+    /// Looked at the files for a choice of source.
+    Looked(Global, Found),
+    /// Made Switch's own file, or did not; then the files for the choice as they are.
+    Made(Global, Found, Result<(), String>),
+    /// Looked for the typed file, to take it as the other global file.
+    Took(Global, Found),
+    /// Opened Switch's file or its skills folder; `title` names what, when it failed.
+    Opened { title: &'static str, result: Result<(), String> },
+}
+
+/// The part's file work off the window thread, and what it last found.
+#[derive(Default)]
+pub(crate) struct Files {
+    /// By the choice of source, so that switching back shows the last known state at once.
+    found: HashMap<Global, Found>,
+    /// The running look, copy, create, take or open.
+    job: Option<Job<Done>>,
+    /// Look again when the job ends: the page opened or the choice changed meanwhile.
+    again: bool,
+}
+
+/// The part's files for `choice`, wherever they are: off the window thread.
+fn look(choice: &Global, own: Option<&Path>, home: Option<&Path>) -> Found {
+    let (in_use, there) = match choice.file(own, home) {
+        Some(path) => match std::fs::metadata(&path) {
+            Ok(meta) if meta.is_file() => {
+                (format!("In use, {}: {}", instructions::kib(meta.len()), path.display()), true)
+            }
+            Ok(_) => (format!("Not found: {}", path.display()), false),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => (format!("Not found: {}", path.display()), false),
+            // A share that does not answer, say: not the same as a file that is not there.
+            Err(_) => (format!("Could not check: {}", path.display()), false),
+        },
+        None => ("In use: none".to_owned(), false),
+    };
+    Found {
+        in_use,
+        own: own.is_some_and(|d| d.join(instructions::OWN_FILE).is_file()),
+        claude: home.is_some_and(|h| instructions::claude_file(h).is_file()),
+        there,
+    }
+}
+
+/// Looks at the part's files for the choice in Settings, off the window thread ([`take_job`]
+/// shows what it found). With a job running, the look waits for it.
+pub(super) fn load(st: &mut AppState) {
+    let Some((own, home)) = folders(st) else { return };
+    let choice = global(&st.config.native_instructions);
+    if st.native_page.files.job.is_some() {
+        st.native_page.files.again = true;
+        return;
+    }
+    let job =
+        Job::start(st.wake_fn(), move |_, _| Done::Looked(choice.clone(), look(&choice, Some(&own), Some(&home))));
+    match job {
+        Ok(job) => st.native_page.files.job = Some(job),
+        Err(e) => st.error("The files were not checked", e.to_string()),
+    }
+}
+
+/// Shows what the job did, once it ended. True when there was something.
+pub(crate) fn take_job(st: &mut AppState) -> bool {
+    if !st.native_page.files.job.as_ref().is_some_and(|job| !job.running()) {
+        return false;
+    }
+    let Some(job) = st.native_page.files.job.take() else { return false };
+    let Some(done) = job.take() else {
+        st.error("Global instructions", "The check stopped before it ended.".into());
+        refresh(st);
+        return true;
+    };
+    match done {
+        Done::Looked(choice, found) => {
+            st.native_page.files.found.insert(choice, found);
+        }
+        Done::Made(choice, found, made) => {
+            st.native_page.files.found.insert(choice, found);
+            if let Err(e) = made {
+                st.error("The file was not made", e);
+            }
+        }
+        Done::Took(choice, found) => {
+            // Taken only when the job found the file; the path as typed, quotes aside.
+            let path = match &choice {
+                Global::File(path) if found.there => Some(path.to_string_lossy().into_owned()),
+                _ => None,
+            };
+            match path {
+                Some(path) => {
+                    st.config.native_instructions.file = path;
+                    st.native_page.instructions_file = None;
+                    super::native_page::save(st);
+                    st.native_page.files.found.insert(choice, found);
+                }
+                None => st.error("The file is not used", "Type the full path of an existing file.".into()),
+            }
+        }
+        Done::Opened { title, result } => {
+            if let Err(e) = result {
+                st.error(title, e);
+            }
+        }
+    }
+    if std::mem::take(&mut st.native_page.files.again) {
+        load(st);
+    }
+    refresh(st);
+    true
 }
 
 pub(super) fn rows(st: &AppState) -> Vec<Row> {
@@ -53,15 +179,17 @@ pub(super) fn rows(st: &AppState) -> Vec<Row> {
         UseInstructions::File => 1,
         UseInstructions::None => 2,
     };
-    let folders = folders(st);
-    let (own, home) = (folders.as_ref().map(|f| f.0.as_path()), folders.as_ref().map(|f| f.1.as_path()));
-    let in_use = match global(chosen).file(own, home) {
-        Some(path) => match size(&path) {
-            Some(size) => format!("In use, {size}: {}", path.display()),
-            None => format!("Not found: {}", path.display()),
-        },
-        None => "In use: none".to_owned(),
+    let choice = global(chosen);
+    // What a job last found for this choice (nothing is looked at here). The demo has no files.
+    let found = match &st.source {
+        crate::source::Source::Real(_) => st.native_page.files.found.get(&choice).cloned(),
+        crate::source::Source::Demo => {
+            Some(Found { in_use: "In use: none".to_owned(), own: false, claude: false, there: false })
+        }
     };
+    let known = found.is_some();
+    let (in_use, own, claude) =
+        found.map_or_else(|| ("In use: checking…".to_owned(), false, false), |f| (f.in_use, f.own, f.claude));
     let mut rows = vec![
         Row::header("Global instructions"),
         Row::choice(SOURCE, "Your rules for every project", &SOURCES, source).help("A project's own rules win."),
@@ -72,12 +200,11 @@ pub(super) fn rows(st: &AppState) -> Vec<Row> {
         rows.push(Row::text(FILE, "File", typed).placeholder("none").help("Its full path."));
         rows.push(Row::action(USE_FILE, "The file above", "Use"));
     }
-    if chosen.source == UseInstructions::Own {
-        let file = own.map(|d| d.join(instructions::OWN_FILE));
-        if file.as_deref().is_some_and(Path::is_file) {
+    if chosen.source == UseInstructions::Own && known {
+        if own {
             rows.push(Row::action(OPEN, "Switch's own file", "Open"));
         } else {
-            if home.is_some_and(|h| instructions::claude_file(h).is_file()) {
+            if claude {
                 rows.push(Row::action(COPY, "Switch's own file, from Claude's", "Copy"));
             }
             rows.push(Row::action(CREATE, "Switch's own file, empty", "Create"));
@@ -91,7 +218,7 @@ pub(super) fn rows(st: &AppState) -> Vec<Row> {
     rows
 }
 
-/// A change or a press. False when the page needs no rebuild (typing).
+/// A change or a press. False when the page needs no rebuild (typing, and what a job shows later).
 pub(super) fn apply(st: &mut AppState, id: u32, value: Option<Value>) -> bool {
     match (id, value) {
         (SOURCE, Some(Value::Choice(c))) => {
@@ -101,57 +228,113 @@ pub(super) fn apply(st: &mut AppState, id: u32, value: Option<Value>) -> bool {
                 _ => UseInstructions::Own,
             };
             super::native_page::save(st);
+            load(st);
         }
         (FILE, Some(Value::Text(t))) => {
             st.native_page.instructions_file = Some(t);
             return false;
         }
-        (USE_FILE, None) => use_file(st),
+        (USE_FILE, None) => return use_file(st),
         (COPY | CREATE | OPEN | SKILLS, None) => {
-            let Some((own, home)) = folders(st) else {
-                st.toast("The demo has no files of its own.".into(), std::time::Instant::now());
-                return false;
-            };
-            let file = own.join(instructions::OWN_FILE);
-            match id {
-                COPY | CREATE => {
-                    let claude = instructions::claude_file(&home);
-                    if let Err(e) = create_instructions(&file, (id == COPY).then_some(claude.as_path())) {
-                        st.error("The file was not made", e.to_string());
-                    }
-                }
-                OPEN => {
-                    if let Err(e) = crate::shell_open::open_file("Could not open the file", &file, &["md"], None) {
-                        st.error("Could not open the file", format!("{e}\n{}", file.display()));
-                    }
-                }
-                _ => {
-                    let folder = own.join(instructions::OWN_SKILLS);
-                    // Made as the settings folder is, readable by the owner alone on Unix.
-                    let made = create_skills_folder(&folder).map_err(|e| std::io::Error::other(e.to_string()));
-                    let opened = made.and_then(|()| crate::run::open_folder(&folder));
-                    if let Err(e) = opened {
-                        st.error("Could not open the folder", format!("{e}\n{}", folder.display()));
-                    }
-                }
-            }
+            act(st, id);
+            return false;
         }
         _ => return false,
     }
     true
 }
 
-fn use_file(st: &mut AppState) {
-    let Some(typed) = st.native_page.instructions_file.clone() else { return };
+fn use_file(st: &mut AppState) -> bool {
+    let Some(typed) = st.native_page.instructions_file.clone() else { return false };
     // Windows' "Copy as path" puts quotes around it.
     let path = typed.trim().trim_matches('"').to_owned();
-    if !Path::new(&path).is_absolute() || !Path::new(&path).is_file() {
+    if !Path::new(&path).is_absolute() {
         st.error("The file is not used", "Type the full path of an existing file.".into());
+        return false;
+    }
+    let Some((own, home)) = folders(st) else {
+        st.toast("The demo has no files of its own.".into(), std::time::Instant::now());
+        return false;
+    };
+    if st.native_page.files.job.is_some() {
+        st.toast("Wait for the check that is running.".into(), std::time::Instant::now());
+        return false;
+    }
+    // Whether the file is there is looked at off the window thread; `take_job` takes it then.
+    let choice = Global::File(path.into());
+    let job = Job::start(st.wake_fn(), move |_, _| Done::Took(choice.clone(), look(&choice, Some(&own), Some(&home))));
+    match job {
+        Ok(job) => st.native_page.files.job = Some(job),
+        Err(e) => st.error("The file is not used", e.to_string()),
+    }
+    false
+}
+
+/// Makes or opens Switch's own file, or makes and opens its skills folder, off the window thread.
+fn act(st: &mut AppState, id: u32) {
+    let Some((own, home)) = folders(st) else {
+        st.toast("The demo has no files of its own.".into(), std::time::Instant::now());
+        return;
+    };
+    if st.native_page.files.job.is_some() {
+        st.toast("Wait for the check that is running.".into(), std::time::Instant::now());
         return;
     }
-    st.config.native_instructions.file = path;
-    st.native_page.instructions_file = None;
-    super::native_page::save(st);
+    let file = own.join(instructions::OWN_FILE);
+    let choice = global(&st.config.native_instructions);
+    let work: Box<dyn FnOnce() -> Done + Send> = match id {
+        COPY | CREATE => {
+            let from = (id == COPY).then(|| instructions::claude_file(&home));
+            Box::new(move || {
+                let made = create_instructions(&file, from.as_deref()).map_err(|e| e.to_string());
+                let found = look(&choice, Some(&own), Some(&home));
+                Done::Made(choice, found, made)
+            })
+        }
+        OPEN => {
+            let title = "Could not open the file";
+            Box::new(move || Done::Opened {
+                title,
+                result: crate::shell_open::open_file(title, &file, &["md"], None)
+                    .map(|_| ())
+                    .map_err(|e| format!("{e}\n{}", file.display())),
+            })
+        }
+        _ => {
+            let folder = own.join(instructions::OWN_SKILLS);
+            let title = "Could not open the folder";
+            Box::new(move || Done::Opened {
+                title,
+                result: create_skills_folder(&folder)
+                    .map_err(|e| e.to_string())
+                    .and_then(|()| crate::run::open_folder(&folder).map_err(|e| format!("{e}\n{}", folder.display()))),
+            })
+        }
+    };
+    match Job::start(st.wake_fn(), move |_, _| work()) {
+        Ok(job) => st.native_page.files.job = Some(job),
+        Err(e) => st.error("The files were not reached", e.to_string()),
+    }
+}
+
+fn refresh(st: &mut AppState) {
+    let rows = super::native_page::rows(st);
+    if let Some(Dialog::Settings(settings)) = &mut st.dialog
+        && settings.category() == super::native_page::NATIVE_AGENT
+    {
+        settings.form.set_rows(rows);
+    }
+}
+
+/// Waits for the part's jobs and shows their results.
+#[cfg(test)]
+pub(super) fn wait(st: &mut AppState) {
+    while st.native_page.files.job.is_some() {
+        while st.native_page.files.job.as_ref().is_some_and(|job| job.running()) {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        take_job(st);
+    }
 }
 
 #[cfg(test)]
@@ -173,47 +356,140 @@ mod tests {
             .unwrap()
     }
 
-    #[test]
-    fn switchs_file_is_made_from_claudes_and_each_choice_says_what_is_used() {
-        let scratch = crate::testing::Scratch::created("cs-native-instructions");
+    /// A real source over a scratch folder, as the page has it.
+    /// A real source over a scratch folder, as the page has it. The scratch is given back: it
+    /// is removed when it is dropped.
+    fn real(name: &str) -> (AppState, claude_switch_core::Roots, crate::testing::Scratch) {
+        let scratch = crate::testing::Scratch::created(name);
         let roots = claude_switch_core::Roots { home: scratch.join("home"), appdata: scratch.join("appdata") };
         std::fs::create_dir_all(roots.config_file().parent().unwrap()).unwrap();
         let mut st = AppState::new(Source::Demo, None, Default::default());
         st.source = Source::Real(roots.clone());
+        (st, roots, scratch)
+    }
+
+    #[test]
+    fn switchs_file_is_made_from_claudes_and_each_choice_says_what_is_used() {
+        let (mut st, roots, _scratch) = real("cs-native-instructions");
+        // The page opens: nothing is looked at on the window thread, so it says so until the job
+        // has looked.
+        load(&mut st);
+        assert_eq!(in_use(&st), "In use: checking…");
+        assert_eq!(ids(&st), [SOURCE, SKILLS]);
+        wait(&mut st);
         assert_eq!(in_use(&st), "In use: none", "no ~/.claude at all");
         assert_eq!(ids(&st), [SOURCE, CREATE, SKILLS]);
 
         let claude = roots.home.join(".claude").join("CLAUDE.md");
         std::fs::create_dir_all(claude.parent().unwrap()).unwrap();
         std::fs::write(&claude, "My rules.").unwrap();
+        load(&mut st);
+        wait(&mut st);
         assert_eq!(in_use(&st), format!("In use, 1 KiB: {}", claude.display()));
         assert_eq!(ids(&st), [SOURCE, COPY, CREATE, SKILLS]);
-        assert!(apply(&mut st, COPY, None));
         let own = native_folder(&roots).join("AGENTS.md");
+        assert!(!apply(&mut st, COPY, None), "made by the job, not here");
+        assert!(!own.exists());
+        wait(&mut st);
         assert_eq!(std::fs::read_to_string(&own).unwrap(), "My rules.");
         assert_eq!(in_use(&st), format!("In use, 1 KiB: {}", own.display()));
         assert_eq!(ids(&st), [SOURCE, OPEN, SKILLS]);
 
         // Another file: until one is taken, what was used before stays in use.
         apply(&mut st, SOURCE, Some(Value::Choice(1)));
+        wait(&mut st);
         assert_eq!(ids(&st), [SOURCE, FILE, USE_FILE, SKILLS]);
         assert_eq!(in_use(&st), format!("In use, 1 KiB: {}", own.display()));
         assert!(!apply(&mut st, FILE, Some(Value::Text("missing.md".into()))));
-        apply(&mut st, USE_FILE, None);
+        assert!(!apply(&mut st, USE_FILE, None));
+        assert!(
+            st.info.take().is_some() && st.config.native_instructions.file.is_empty(),
+            "a relative path is refused at once"
+        );
+        let missing = roots.home.join("missing.md");
+        apply(&mut st, FILE, Some(Value::Text(missing.display().to_string())));
+        assert!(!apply(&mut st, USE_FILE, None), "looked at by the job");
+        assert!(st.info.is_none(), "nothing is said before the job has looked");
+        wait(&mut st);
         assert!(st.info.take().is_some() && st.config.native_instructions.file.is_empty());
-        let other = scratch.join("other.md");
+        let other = roots.home.join("other.md");
         std::fs::write(&other, "Other.").unwrap();
         apply(&mut st, FILE, Some(Value::Text(format!(" \"{}\" ", other.display()))));
-        apply(&mut st, USE_FILE, None);
+        assert!(!apply(&mut st, USE_FILE, None));
+        assert!(st.config.native_instructions.file.is_empty(), "taken when the job has looked");
+        wait(&mut st);
+        assert!(st.info.is_none());
         assert_eq!(global(&st.config.native_instructions), Global::File(other.clone()));
         assert_eq!(in_use(&st), format!("In use, 1 KiB: {}", other.display()));
         std::fs::remove_file(&other).unwrap();
+        load(&mut st);
+        wait(&mut st);
         assert_eq!(in_use(&st), format!("Not found: {}", other.display()));
 
         apply(&mut st, SOURCE, Some(Value::Choice(2)));
+        wait(&mut st);
         assert_eq!((in_use(&st).as_str(), ids(&st)), ("In use: none", vec![SOURCE, SKILLS]));
         assert_eq!(global(&st.config.native_instructions), Global::None);
     }
+
+    /// The files are looked at by a job: the page keeps the last known state until the job ends,
+    /// the open page is rebuilt then, and what a press does is reported then too.
+    #[test]
+    fn the_page_shows_the_last_known_state_while_a_job_looks() {
+        let (mut st, roots, _scratch) = real("cs-native-instructions-known");
+        let own = native_folder(&roots).join("AGENTS.md");
+        std::fs::write(&own, "Mine.").unwrap();
+        st.dialog = Some(super::super::settings(&mut st, Some(super::super::native_page::NATIVE_AGENT)));
+        let shown = |st: &AppState| match &st.dialog {
+            Some(Dialog::Settings(settings)) => settings.form.rows().iter().filter_map(Row::id).collect::<Vec<u32>>(),
+            _ => panic!("no Settings"),
+        };
+        assert!(!shown(&st).contains(&OPEN), "nothing is known until the job has looked");
+        wait(&mut st);
+        assert_eq!(in_use(&st), format!("In use, 1 KiB: {}", own.display()));
+        assert!(shown(&st).contains(&OPEN), "the open page shows what the job found");
+        // The file is gone and the page looks again: the last known state stays until the job ends.
+        std::fs::remove_file(&own).unwrap();
+        load(&mut st);
+        assert_eq!(in_use(&st), format!("In use, 1 KiB: {}", own.display()));
+        wait(&mut st);
+        assert_eq!(in_use(&st), "In use: none");
+        assert_eq!(ids(&st), [SOURCE, CREATE, SKILLS]);
+        assert!(shown(&st).contains(&CREATE) && !shown(&st).contains(&OPEN));
+        // Opening a file that is not there is said when its job ends, with the place.
+        assert!(!apply(&mut st, OPEN, None));
+        assert!(st.info.is_none());
+        wait(&mut st);
+        let said = st.info.take().unwrap();
+        assert_eq!(said.title(), "Could not open the file");
+        assert!(said.message().contains(&own.display().to_string()), "{}", said.message());
+        // A press while a job runs waits for it, and is not done behind its back.
+        load(&mut st);
+        assert!(!apply(&mut st, CREATE, None));
+        assert!(st.toasts.current().any(|(_, t)| t.starts_with("Wait for the check")), "said at once");
+        wait(&mut st);
+        assert!(!own.exists());
+        // With the job gone, the press makes the file, readable by the owner alone as its folder.
+        assert!(!apply(&mut st, CREATE, None));
+        wait(&mut st);
+        assert!(own.is_file());
+        assert_eq!(ids(&st), [SOURCE, OPEN, SKILLS]);
+    }
+
+    /// A folder named as the file in Settings is not found: it is no file to read.
+    #[test]
+    fn a_folder_named_as_the_file_is_not_found() {
+        let (mut st, roots, _scratch) = real("cs-native-instructions-odd");
+        let folder = roots.home.join("rules");
+        std::fs::create_dir_all(&folder).unwrap();
+        st.config.native_instructions =
+            NativeInstructions { source: UseInstructions::File, file: folder.to_string_lossy().into_owned() };
+        load(&mut st);
+        wait(&mut st);
+        assert_eq!(in_use(&st), format!("Not found: {}", folder.display()));
+        assert_eq!(ids(&st), [SOURCE, FILE, USE_FILE, SKILLS]);
+    }
+
     /// The part in each of its states at the narrowest and a wide window: every label and help line
     /// fits beside its control. With `CS_SETTINGS_SHOTS` set, the pictures are saved there.
     #[test]
@@ -222,9 +498,7 @@ mod tests {
         use mdshared_ui::anim::Animator;
         use mdshared_ui::gfx::{Face, Gfx, Painter, Rect};
         let shots = std::env::var_os("CS_SETTINGS_SHOTS").map(PathBuf::from);
-        let scratch = crate::testing::Scratch::created("cs-native-instructions-shots");
-        let roots = claude_switch_core::Roots { home: scratch.join("home"), appdata: scratch.join("appdata") };
-        std::fs::create_dir_all(roots.config_file().parent().unwrap()).unwrap();
+        let (_, roots, _scratch) = real("cs-native-instructions-shots");
         let claude = instructions::claude_file(&roots.home);
         std::fs::create_dir_all(claude.parent().unwrap()).unwrap();
         std::fs::write(&claude, "x".repeat(4000)).unwrap();
@@ -242,6 +516,8 @@ mod tests {
                     "none" => st.config.native_instructions.source = UseInstructions::None,
                     _ => {}
                 }
+                load(&mut st);
+                wait(&mut st);
                 for (w, h) in [(760.0, 480.0), (1280.0, 800.0)] {
                     let win = Rect::new(0.0, 0.0, w, h);
                     let mut bmp = Bitmap::new(w as u32, h as u32);

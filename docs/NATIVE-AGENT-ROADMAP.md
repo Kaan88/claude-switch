@@ -92,7 +92,7 @@ Nothing is released or tagged; that is the owner's call after the Fable review.
 | | Sandbox for commands with a per-tab auto mode (E11, owner said start 2026-12-19): Linux (Landlock and seccomp) and macOS (sandbox-exec) | merged |
 | | The sandbox on Windows; auto mode is not offered there yet | not started |
 | | Headless binary on `crates/agent`, for claude-workers as an engine | not started |
-| | Global instructions and skills of Switch's own, with notices about long files (E13) | built, in review |
+| | Global instructions and skills of Switch's own, with notices about long files (E13) | built, in review; its findings fixed 2026-12-20 (a project's links, the long-path form, Open elsewhere than Windows, file work off the window thread, a cut inside a character) |
 | | Removing the OpenCode chat backend | owner's word (E7) |
 | | Summarising in the background | parked |
 
