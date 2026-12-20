@@ -23,7 +23,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::config::Config;
 use crate::event::{self, End, Event, Usage};
-use crate::history::History;
+use crate::history::{History, LockedWriter};
 use crate::provider::{self, Client};
 use crate::store::{Loaded, Observer, Store};
 use crate::tools::{Context, Tools};
@@ -37,6 +37,9 @@ impl Drop for Inner {
         }
         if self.temp_undo {
             let _ = std::fs::remove_dir_all(crate::undo::Undo::dir(&self.undo));
+        }
+        if let Some(file) = &self.file {
+            file.close_writer();
         }
     }
 }
@@ -294,21 +297,50 @@ impl Session {
     ) -> anyhow::Result<Session> {
         anyhow::ensure!(crate::redact::Redactor::can_hide(&config.api_key), crate::redact::RESERVED_KEY);
         let id = id.into();
-        let (history, mut conversation) = History::open(file, &id, &config.cwd, &config.model)?;
+        let (history, conversation) = History::open(file, &id, &config.cwd, &config.model)?;
+        Self::with_history(id, config, history, conversation, wake)
+    }
+
+    /// Uses the ownership already acquired by a caller that also prepares the session file.
+    pub fn open_file_with_writer(
+        id: impl Into<String>,
+        config: Config,
+        file: &std::path::Path,
+        writer: LockedWriter,
+        wake: Wake,
+    ) -> anyhow::Result<Session> {
+        anyhow::ensure!(crate::redact::Redactor::can_hide(&config.api_key), crate::redact::RESERVED_KEY);
+        let id = id.into();
+        let (history, conversation) = History::with_writer(file, &id, &config.cwd, &config.model, writer)?;
+        Self::with_history(id, config, history, conversation, wake)
+    }
+
+    fn with_history(
+        id: String,
+        config: Config,
+        history: History,
+        mut conversation: Conversation,
+        wake: Wake,
+    ) -> anyhow::Result<Session> {
         let history = history.without_key(&config.api_key);
+        if history.writer_status().is_ok() {
+            Self::recover_results(&history, &mut conversation)?;
+        }
+        Self::with_store(id, config, conversation, Some(Arc::new(history)), wake)
+    }
+
+    fn recover_results(history: &History, conversation: &mut Conversation) -> anyhow::Result<()> {
         // After a restart a missing result cannot tell us whether the tool ran. Preserve the
         // call with an explicit result, as oi-kit's machine does on interruption (Apache-2.0).
-        if let Ok(turn) = oi_kit_agent::operation::messages_since_kickoff(&conversation) {
-            let asking = crate::approval::pending(&conversation);
+        if let Ok(turn) = oi_kit_agent::operation::messages_since_kickoff(conversation) {
+            let asking = crate::approval::pending(conversation);
             let mut unknown = Message::user().with_generated_id_if_missing();
             for request in oi_kit_agent::tool_call_state::pending_tool_requests(turn)
                 .filter(|request| !asking.iter().any(|ask| ask.id == request.id))
             {
                 unknown.add_tool_response_with_metadata(
                     request.id.clone(),
-                    Ok(CallToolResult::error(vec![ContentBlock::text(
-                        "This tool call's outcome is unknown. Its result was not saved. Check what happened before trying it again.",
-                    )])),
+                    Ok(CallToolResult::error(vec![ContentBlock::text(crate::history::UNKNOWN_OUTCOME)])),
                     request.metadata.as_ref(),
                 );
             }
@@ -317,7 +349,58 @@ impl Session {
                 conversation.push(unknown);
             }
         }
-        Self::with_store(id, config, conversation, Some(Arc::new(history)), wake)
+        Ok(())
+    }
+
+    /// Changes models while retaining the writer. A failed rebuild leaves the old session usable.
+    pub fn reopen_file(&self, config: Config, wake: Wake) -> anyhow::Result<Session> {
+        let mut state = self.inner.state.lock().unwrap();
+        if self.take_writer(&mut state)? && !state.asking.is_empty() {
+            self.show_recovered_asks();
+        }
+        anyhow::ensure!(!state.running && state.asking.is_empty(), "Wait for the turn to finish.");
+        anyhow::ensure!(crate::redact::Redactor::can_hide(&config.api_key), crate::redact::RESERVED_KEY);
+        self.inner.store.flush_results()?;
+        let file = self.inner.file.as_ref().ok_or_else(|| anyhow::anyhow!("The session has no history file."))?;
+        let cwd = config.cwd.clone();
+        let model = config.model.clone();
+        file.replace_writer(&model, &cwd, |history, conversation| {
+            Self::with_store(self.inner.id.clone(), config, conversation, Some(Arc::new(history)), wake)
+        })
+    }
+
+    /// The reason this open session is read-only, if any.
+    pub fn writer_status(&self) -> Result<(), String> {
+        self.inner.file.as_ref().map_or(Ok(()), |file| file.writer_status().map_err(|e| e.to_string()))
+    }
+
+    /// An already open reader may continue as soon as the prior writer closes.
+    pub fn try_take_writer(&self) -> Result<bool, String> {
+        self.take_writer(&mut self.inner.state.lock().unwrap()).map_err(|e| e.to_string())
+    }
+
+    fn take_writer(&self, state: &mut State) -> anyhow::Result<bool> {
+        let Some(file) = &self.inner.file else { return Ok(false) };
+        let Some(conversation) = file.take_writer(&self.inner.config.api_key, Self::recover_results)? else {
+            return Ok(false);
+        };
+        self.inner.undo.reload();
+        self.inner.undo.forget_staged_unless(|id| conversation.messages().iter().any(|m| m.id.as_deref() == Some(id)));
+        let asks = crate::approval::pending(&conversation);
+        state.asking = asks.iter().map(|a| a.id.clone()).collect();
+        self.inner.store.reload(conversation);
+        self.inner.titling.store(file.title().is_some(), Ordering::SeqCst);
+        Ok(true)
+    }
+
+    fn show_recovered_asks(&self) {
+        if self.inner.config.unattended.is_none() {
+            self.inner.events.push(crate::approval::pending(&self.conversation()).into_iter().map(|a| Event::Ask {
+                id: a.id,
+                name: a.name,
+                input: a.input,
+            }));
+        }
     }
 
     fn with_store(
@@ -344,7 +427,8 @@ impl Session {
             )),
         };
         let undo = Arc::new(crate::undo::Undo::open(undo_dir));
-        {
+        let writable = file.as_ref().is_none_or(|f| f.writer_status().is_ok());
+        if writable {
             let conversation = store.snapshot();
             undo.forget_staged_unless(|id| conversation.messages().iter().any(|m| m.id.as_deref() == Some(id)));
         }
@@ -399,7 +483,7 @@ impl Session {
         }
         // Calls that asked before the session was closed ask again: the conversation reopens
         // paused at them.
-        let asks = crate::approval::pending(&store.snapshot());
+        let asks = if writable { crate::approval::pending(&store.snapshot()) } else { Vec::new() };
         let state = State { asking: asks.iter().map(|a| a.id.clone()).collect(), ..State::default() };
         // Where nobody answers they stay unrun: the next message closes them.
         if config.unattended.is_none() {
@@ -483,6 +567,7 @@ impl Session {
     /// Undoes to prompt `message_id`: it and what follows are to be hidden, and with `files` the
     /// files Write and Edit changed since go back. Not while a turn runs.
     pub fn stage_undo(&self, message_id: &str, files: bool) -> Result<crate::undo::Staged, String> {
+        self.try_take_writer()?;
         if self.is_running() || self.is_asking() {
             return Err("Stop the turn before undoing.".into());
         }
@@ -504,11 +589,13 @@ impl Session {
 
     /// Redo: the staged undo is taken back. The files changed since it are listed, left as they are.
     pub fn redo(&self, restore_files: bool) -> Result<Vec<std::path::PathBuf>, String> {
+        self.try_take_writer()?;
         self.inner.undo.redo(restore_files)
     }
 
     /// Makes the staged undo final before a new prompt: the undone messages leave the conversation.
     pub fn commit_undo(&self) -> Result<(), String> {
+        self.try_take_writer()?;
         if self.is_running() || self.is_asking() {
             return Err("Stop the turn before undoing.".into());
         }
@@ -522,7 +609,10 @@ impl Session {
 
     /// The version a reader of this idle session's file can use, once its results are saved.
     pub fn prepare_history_read(&self) -> Result<u64, String> {
-        let state = self.inner.state.lock().unwrap();
+        let mut state = self.inner.state.lock().unwrap();
+        if self.take_writer(&mut state).map_err(|e| e.to_string())? && !state.asking.is_empty() {
+            self.show_recovered_asks();
+        }
         if state.running || !state.asking.is_empty() {
             return Err("Wait for the turn to finish.".into());
         }
@@ -541,6 +631,7 @@ impl Session {
     /// summary would miss what came after.
     pub fn compact(&self, summary: &str, basis: u64) -> Result<(), String> {
         let state = self.inner.state.lock().unwrap();
+        self.writer_status()?;
         if state.running || !state.asking.is_empty() {
             return Err("The conversation was not compacted: a turn was running.".into());
         }
@@ -633,22 +724,26 @@ impl Session {
     /// one that has a title, or one with no prompt yet. A failed request leaves it untitled.
     pub fn name_itself(&self) {
         let Some(file) = self.inner.file.clone() else { return };
+        if file.writer_status().is_err() {
+            return;
+        }
         let Some(prompt) = first_prompt(&self.inner.store.snapshot()) else { return };
         if self.inner.titling.swap(true, Ordering::SeqCst) {
             return;
         }
-        let inner = self.inner.clone();
+        let config = self.inner.config.clone();
+        let events = self.inner.events.clone();
         crate::runtime::get().spawn(async move {
             // Its own client, outside the conversation's: under the session's name, this one-off
             // history would end the gateway's kept process and its cache.
-            let Ok(client) = provider::build(&inner.config) else { return };
+            let Ok(client) = provider::build(&config) else { return };
             let ask = Message::user().with_text(prompt);
             let Ok((reply, _)) = client.provider.complete(&client.model, TITLER, &[ask], &[]).await else {
                 return;
             };
             let Some(title) = clean_title(&reply.as_concat_text()) else { return };
             if file.set_title(&title).is_ok() {
-                inner.events.push([Event::Title(title)]);
+                events.push([Event::Title(title)]);
             }
         });
     }
@@ -659,6 +754,15 @@ impl Session {
         let id = format!("msg_{}", uuid::Uuid::new_v4());
         let submission = Submission { id: id.clone(), prompt: prompt.into() };
         let mut state = self.inner.state.lock().unwrap();
+        if let Err(error) = self.take_writer(&mut state) {
+            self.inner.events.queue(Event::Unsent(vec![submission.unsent()]));
+            self.inner
+                .events
+                .queue(Event::Idle(End::Failed { kind: event::Failure::Other, message: error.to_string() }));
+            drop(state);
+            self.inner.events.wake();
+            return id;
+        }
         if state.running {
             state.queue.push_back(submission);
             return id;
@@ -1186,6 +1290,14 @@ mod tests {
                 if id == "command" && text.contains("completed-tool")
         )));
         std::fs::copy(&path, &copied).unwrap();
+        let torn = std::fs::read(&path).unwrap();
+        assert!(!torn.ends_with(b"\n"));
+        let reader = Session::open_file("s", config.clone(), &path, wake.clone()).unwrap();
+        assert!(reader.writer_status().unwrap_err().contains(&format!("process {}", std::process::id())));
+        assert!(reader.conversation().messages().iter().all(|m| !m.is_tool_response()));
+        reader.send("Must wait.");
+        assert_eq!(told(&reader, 1), ["unsent Must wait.", "idle failed"]);
+        assert_eq!(std::fs::read(&path).unwrap(), torn, "opening a reader must not repair or append");
 
         s.send("Still blocked.");
         assert_eq!(told(&s, 1), ["unsent Still blocked.", "idle failed"]);
@@ -1206,18 +1318,59 @@ mod tests {
             assert!(result < prompt);
         };
         *file.broken.lock().unwrap() = None;
-        s.send("Continue.");
-        assert_eq!(told(&s, 1), ["taken", "idle"]);
-        check_request(model.model_requests()[1].json(), "completed-tool", "Continue.");
+        s.flush_results().unwrap();
         let (_, disk) = History::open(&path, "s", &dir, "sonnet").unwrap();
         assert_eq!(disk, s.conversation());
+        drop(s);
+        reader.send("Continue.");
+        assert_eq!(told(&reader, 1), ["taken", "idle"]);
+        let continued = model.model_requests()[1].json();
+        check_request(continued.clone(), "completed-tool", "Continue.");
+        assert!(!continued.to_string().contains("outcome is unknown"));
 
         let restarted = Session::open_file("s", config, &copied, wake).unwrap();
         restarted.send("Resume.");
         assert_eq!(told(&restarted, 1), ["taken", "idle"]);
         check_request(model.model_requests()[2].json(), "outcome is unknown", "Resume.");
         assert_eq!(std::fs::read_to_string(dir.join("ran.txt")).unwrap().lines().count(), 1);
-        drop((s, restarted));
+        drop((reader, restarted));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn model_replacement_keeps_the_writer_and_invalidates_the_old_session() {
+        let dir = std::env::temp_dir().join(format!("cs-agent-model-writer-{}", uuid::Uuid::new_v4()));
+        let path = dir.join("session.jsonl");
+        let model = FakeModel::start(vec![
+            fake::anthropic_turn(&["First answer."], &[], Tokens::default()),
+            fake::anthropic_turn(&["Second answer."], &[], Tokens::default()),
+        ]);
+        let mut config = Config::new(Format::Anthropic, &model.url, Secret::new("k"), "first");
+        config.cwd = dir.clone();
+        config.claude_home = None;
+        let wake: Wake = Arc::new(|| ());
+        let old = Session::open_file("s", config.clone(), &path, wake.clone()).unwrap();
+        old.send("First prompt.");
+        assert_eq!(told(&old, 1), ["taken", "idle"]);
+        let reader = Session::open_file("s", config.clone(), &path, wake.clone()).unwrap();
+
+        let mut invalid = config.clone();
+        invalid.api_key = Secret::new("provider");
+        assert!(old.reopen_file(invalid, wake.clone()).is_err());
+        assert!(old.writer_status().is_ok() && reader.try_take_writer().is_err());
+        config.model = "second".into();
+        let new = old.reopen_file(config, wake).unwrap();
+        assert_eq!(new.conversation(), old.conversation());
+        assert!(old.try_take_writer().is_err());
+        drop(old);
+        assert!(reader.try_take_writer().is_err());
+        new.send("Second prompt.");
+        assert_eq!(told(&new, 1), ["taken", "idle"]);
+        assert_eq!(model.model_requests()[1].json()["model"], "second");
+        drop(new);
+        assert!(reader.try_take_writer().unwrap());
+        assert!(reader.conversation().last().unwrap().as_concat_text().contains("Second answer."));
+        drop(reader);
         std::fs::remove_dir_all(dir).unwrap();
     }
 }

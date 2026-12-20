@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- A native session has one writer across windows and headless jobs. A second tab can read it and continue when the first closes.
 - Native tabs save any waiting tool results before compaction, handover, model changes, or closing.
 - The native agent keeps completed tool results in the conversation if a save fails, and retries the save before accepting more work.
 

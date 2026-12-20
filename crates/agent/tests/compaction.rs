@@ -104,20 +104,18 @@ fn a_running_turn_or_an_empty_summary_is_not_compacted() {
 
 #[test]
 fn a_compaction_refuses_the_history_another_window_extended() {
+    use std::io::Write as _;
     let dir = Dir::new("compact-two-windows");
     let file = dir.0.join("sess-1.jsonl");
-    let model = FakeModel::start(vec![
-        fake::anthropic_turn(&["first answer"], &[], Tokens::default()),
-        fake::anthropic_turn(&["second answer"], &[], Tokens::default()),
-    ]);
+    let model = FakeModel::start(vec![fake::anthropic_turn(&["first answer"], &[], Tokens::default())]);
     let (a, wake) = session(&model, &file);
     a.send("first prompt");
     idle(&a, &wake);
     let basis = a.version();
-    {
-        let (b, wake) = session(&model, &file);
-        b.send("second prompt");
-        idle(&b, &wake);
+    // An older program does not yet honor the writer lock.
+    let mut foreign = std::fs::OpenOptions::new().append(true).open(&file).unwrap();
+    for (role, text) in [("user", "second prompt"), ("assistant", "second answer")] {
+        writeln!(foreign, "{}", serde_json::json!({"type": role, "message": {"role": role, "content": text}})).unwrap();
     }
     let before = std::fs::read(&file).unwrap();
     assert!(a.compact("first summary", basis).unwrap_err().contains("session file changed"));
@@ -139,11 +137,10 @@ fn a_late_title_and_note_do_not_stale_a_reopened_session() {
     let (old, wake) = session(&model, &file);
     old.send("Question");
     idle(&old, &wake);
+    drop(old);
     let (reopened, _) = session(&model, &file);
-    let (older_history, _) =
-        claude_switch_agent::history::History::open(&file, "sess-1", Path::new("/w"), "sonnet").unwrap();
-    older_history.set_title("Title from the old pane").unwrap();
     let mut writer = std::fs::OpenOptions::new().append(true).open(&file).unwrap();
+    writeln!(writer, "{}", serde_json::json!({"type": "ai-title", "aiTitle": "Title from an older program"})).unwrap();
     writeln!(writer, "{}", serde_json::json!({
         "type": "native-agent", "op": "note", "message_id": "fixture", "operation": "test", "key": "status", "value": true
     })).unwrap();
