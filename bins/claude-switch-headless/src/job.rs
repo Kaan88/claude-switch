@@ -1,7 +1,7 @@
 //! One job: the session's events turned into Claude Code's, prompts from stdin into turns or into
 //! the running one, every ask declined, and an end that leaves nothing running.
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, SyncSender};
@@ -107,8 +107,8 @@ pub struct Job<'a> {
     args: &'a Args,
     inbox: &'a Inbox,
     format: Format,
-    /// The messages sent and not yet in the conversation, oldest first.
-    sent: VecDeque<Sent>,
+    /// The messages sent and not yet in the conversation, by submission id.
+    sent: HashMap<String, Sent>,
     turn: Option<Turn>,
     /// A message's text and reasoning, gathered until it is whole.
     text: String,
@@ -119,7 +119,7 @@ pub struct Job<'a> {
     /// Background commands whose end the model has read, or been told.
     told: HashSet<String>,
     /// BashOutput calls under way, and the command each reads.
-    reading: HashMap<String, String>,
+    reading: HashMap<String, (String, bool)>,
     running_shells: Vec<String>,
     /// Since when the job waits for background commands only.
     waiting: Option<Instant>,
@@ -170,7 +170,7 @@ impl<'a> Job<'a> {
             args,
             inbox,
             format,
-            sent: VecDeque::new(),
+            sent: HashMap::new(),
             turn: None,
             text: String::new(),
             thought: String::new(),
@@ -214,12 +214,13 @@ impl<'a> Job<'a> {
                 Ok(Msg::Wake) | Err(RecvTimeoutError::Timeout) => {}
                 Ok(Msg::Line(line)) if line.trim().is_empty() => self.inbox.line_done(),
                 Ok(Msg::Line(line)) => match input::message(&line) {
-                    Ok(m) => {
+                    Ok(m) if m.prompt.pictures.is_empty() || self.session.supports_images() => {
                         // What happened before the message came is told first.
                         self.events();
                         self.prompted = true;
                         self.send(m.prompt, Sent { uuid: m.uuid, line: true });
                     }
+                    Ok(_) => return self.stop(Stop::input("The selected model does not support pictures.")),
                     Err(why) => return self.stop(Stop::input(why)),
                 },
                 Ok(Msg::BadInput(why)) => return self.stop(Stop::input(why)),
@@ -289,8 +290,7 @@ impl<'a> Job<'a> {
 
     fn send(&mut self, prompt: claude_switch_agent::Prompt, sent: Sent) {
         self.waiting = None;
-        self.sent.push_back(sent);
-        self.session.send(prompt);
+        self.sent.insert(self.session.send(prompt), sent);
     }
 
     fn event_out(&self, kind: &str, mut event: Value) {
@@ -324,10 +324,9 @@ impl<'a> Job<'a> {
 
     fn event(&mut self, event: Event) {
         match event {
-            Event::Taken(n) => {
+            Event::Taken(id) => {
                 self.flush();
-                for _ in 0..n {
-                    let Some(sent) = self.sent.pop_front() else { break };
+                if let Some(sent) = self.sent.remove(&id) {
                     self.dealt_with(&sent);
                     self.turn().uuids.extend(sent.uuid);
                 }
@@ -355,11 +354,14 @@ impl<'a> Job<'a> {
             }
             Event::ToolResult { id, output, is_error } => {
                 self.flush();
-                if let Some(shell) = self.reading.remove(&id)
-                    && output.starts_with("Status: ")
-                    && !output.starts_with("Status: running")
+                if let Some((shell, kill)) = self.reading.remove(&id)
+                    && !is_error
+                    && (kill || (output.starts_with("Status: ") && !output.starts_with("Status: running")))
                 {
                     self.told.insert(shell);
+                    if kill {
+                        self.shells();
+                    }
                 }
                 let block = json!({"type": "tool_result", "tool_use_id": id, "content": output, "is_error": is_error});
                 self.event_out(
@@ -379,10 +381,11 @@ impl<'a> Job<'a> {
             }
             Event::Shells => self.shells(),
             Event::Mcp => self.mcp(),
-            Event::Unsent(texts) => {
-                // The newest ones: what went in before them is taken already.
-                for sent in self.sent.split_off(self.sent.len().saturating_sub(texts.len())) {
-                    self.dealt_with(&sent);
+            Event::Unsent(prompts) => {
+                for prompt in prompts {
+                    if let Some(sent) = self.sent.remove(&prompt.id) {
+                        self.dealt_with(&sent);
+                    }
                 }
             }
             Event::Calling => self.turn().calls += 1,
@@ -446,9 +449,9 @@ impl<'a> Job<'a> {
     /// The model reads a background command's end itself when it asks for its output, or ends it.
     fn note_shell_read(&mut self, call: &str, name: &str, input: &Value) {
         if let (true, Some(shell)) = (name == "BashOutput", input["bash_id"].as_str()) {
-            self.reading.insert(call.to_owned(), shell.to_owned());
+            self.reading.insert(call.to_owned(), (shell.to_owned(), false));
         } else if let (true, Some(shell)) = (name == "KillShell", input["shell_id"].as_str()) {
-            self.told.insert(shell.to_owned());
+            self.reading.insert(call.to_owned(), (shell.to_owned(), true));
         }
     }
 
@@ -526,13 +529,12 @@ impl<'a> Job<'a> {
         self.session.stop();
         self.session.end_shells();
         let until = Instant::now() + WIND_UP;
+        let mut completed = false;
         loop {
             let running = self.session.is_running();
             for event in self.session.drain() {
-                // The result below stands for the stopped turn's.
-                if !matches!(event, Event::Idle(_)) {
-                    self.event(event);
-                }
+                completed |= matches!(event, Event::Idle(ref end) if *end != End::Stopped);
+                self.stopping_event(event);
             }
             let left = until.saturating_duration_since(Instant::now());
             if !running || left.is_zero() {
@@ -541,6 +543,9 @@ impl<'a> Job<'a> {
             let _ = self.inbox.next(Some(Instant::now() + left.min(Duration::from_millis(50))));
         }
         self.flush();
+        if stop.kind == "cancelled" && completed && self.at_rest() && self.running_shells.is_empty() {
+            return stop.code;
+        }
         if !self.running_shells.is_empty() {
             self.running_shells.clear();
             self.event_out("system", json!({"subtype": "background_tasks_changed", "tasks": []}));
@@ -549,6 +554,13 @@ impl<'a> Job<'a> {
         let subtype = (stop.kind == "time_limit").then_some("error_timeout");
         self.result(Some(stop), subtype);
         code
+    }
+
+    fn stopping_event(&mut self, event: Event) {
+        // Keep the boundaries of completed turns. The result below stands for the stopped turn's.
+        if !matches!(event, Event::Idle(End::Stopped)) {
+            self.event(event);
+        }
     }
 }
 
@@ -560,4 +572,98 @@ fn failed(kind: Failure, message: String) -> Stop {
         Failure::Other => ("provider", exit::FAILED, "The model call failed."),
     };
     Stop::new(kind, code, if message.trim().is_empty() { fallback.to_owned() } else { message })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use claude_switch_agent::{Config, Secret, event::Unsent};
+
+    fn with_job(test: impl FnOnce(Job<'_>, &dyn Fn() -> Vec<Value>)) {
+        with_job_at("http://127.0.0.1:1", test);
+    }
+
+    fn with_job_at(base_url: &str, test: impl FnOnce(Job<'_>, &dyn Fn() -> Vec<Value>)) {
+        let (_mail, inbox) = inbox();
+        let (out, read) = Out::capture();
+        let crate::args::Parsed::Run(args) = crate::args::parse(
+            ["--model", "test", "--base-url", base_url, "--api-format", "anthropic"].into_iter().map(str::to_owned),
+        )
+        .unwrap() else {
+            panic!("expected run arguments");
+        };
+        let mut config = Config::new(Format::Anthropic, base_url, Secret::default(), "test");
+        config.claude_home = None;
+        let dir = std::env::temp_dir().join(format!("cs-headless-job-{}", uuid::Uuid::new_v4()));
+        config.cwd = dir.clone();
+        let session = Session::open_file("test", config, &dir.join("test.jsonl"), Arc::new(|| ())).unwrap();
+        test(Job::new(session, &out, &args, &inbox), &read);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    fn pending(job: &mut Job<'_>, id: &str, uuid: &str) {
+        job.sent.insert(id.into(), Sent { uuid: Some(uuid.into()), line: false });
+    }
+
+    #[test]
+    fn a_returned_submission_does_not_acknowledge_the_next_uuid() {
+        with_job(|mut job, _| {
+            pending(&mut job, "first", "u1");
+            pending(&mut job, "second", "u2");
+            job.event(Event::Unsent(vec![Unsent { id: "first".into(), text: "test".into() }]));
+            job.event(Event::Idle(End::Failed { kind: Failure::Other, message: String::new() }));
+            job.event(Event::Taken("second".into()));
+            assert_eq!(job.turn().uuids, ["u2"]);
+            assert!(job.sent.is_empty());
+        });
+    }
+
+    #[test]
+    fn stopping_keeps_completed_turn_results_separate() {
+        with_job(|mut job, read| {
+            pending(&mut job, "first", "u1");
+            pending(&mut job, "second", "u2");
+            job.stopping_event(Event::Taken("first".into()));
+            job.stopping_event(Event::Idle(End::Done));
+            job.stopping_event(Event::Taken("second".into()));
+            job.stopping_event(Event::Idle(End::Stopped));
+            job.stop(Stop::new("time_limit", exit::LIMIT, "time limit"));
+            let results: Vec<_> = read().into_iter().filter(|event| event["type"] == "result").collect();
+            assert_eq!(results.len(), 2);
+            assert_eq!(results[0]["subtype"], "success");
+            assert_eq!(results[0]["user_message_uuids"], json!(["u1"]));
+            assert_eq!(results[1]["subtype"], "error_timeout");
+            assert_eq!(results[1]["user_message_uuids"], json!(["u2"]));
+        });
+    }
+
+    #[test]
+    fn cancellation_after_a_queued_completion_emits_one_result() {
+        use claude_switch_agent::fake::{self, FakeModel};
+
+        let model = FakeModel::start(vec![fake::anthropic_turn(&["Done."], &[], Default::default())]);
+        with_job_at(&model.url, |mut job, read| {
+            job.send("go".into(), Sent { uuid: Some("u1".into()), line: false });
+            let until = Instant::now() + Duration::from_secs(20);
+            while job.session.is_running() {
+                assert!(Instant::now() < until);
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            let code = job.stop(Stop::new("cancelled", exit::CANCELLED, "cancelled"));
+            assert_eq!(code, exit::CANCELLED);
+            let results: Vec<_> = read().into_iter().filter(|event| event["type"] == "result").collect();
+            assert_eq!(results.len(), 1);
+            assert_eq!(results[0]["subtype"], "success");
+            assert_eq!(results[0]["user_message_uuids"], json!(["u1"]));
+        });
+    }
+
+    #[test]
+    fn a_failed_kill_does_not_mark_a_shell_as_reported() {
+        with_job(|mut job, _| {
+            job.note_shell_read("kill", "KillShell", &json!({"shell_id": "bash_1"}));
+            job.event(Event::ToolResult { id: "kill".into(), output: "failed".into(), is_error: true });
+            assert!(!job.told.contains("bash_1"));
+        });
+    }
 }

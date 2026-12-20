@@ -67,7 +67,7 @@ fn a_declined_call_never_pauses_its_turn() {
     let order: Vec<&str> = events
         .iter()
         .filter_map(|e| match e {
-            Event::Taken(1) => Some("taken"),
+            Event::Taken(_) => Some("taken"),
             Event::Declined { id, .. } if id == "t1" => Some("declined"),
             Event::ToolResult { output, is_error: true, .. } if output == "Bash is not for this job" => Some("result"),
             Event::Ask { .. } => Some("ask"),

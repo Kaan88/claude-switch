@@ -13,7 +13,8 @@ use serde_json::Value;
 use crate::Secret;
 
 /// Keys shorter than this are not looked for: taking them out would cut ordinary words.
-const SHORTEST: usize = 8;
+pub const SHORTEST: usize = 8;
+pub const RESERVED_KEY: &str = "This key is a word that the records use, so it could not be kept out of them.";
 const GONE: &str = "[key removed]";
 
 /// The words of eight letters or more that give a record its shape, in the session file and in the
@@ -179,6 +180,15 @@ impl Redactor {
             return Cow::Borrowed(text);
         }
         Cow::Owned(text.replace(self.key.expose(), GONE))
+    }
+
+    /// A Debug-formatted error may contain the escaped spelling of the key.
+    pub(crate) fn debug_text(&self, text: &str) -> String {
+        let text = self.text(text);
+        let key = self.key.expose();
+        let escaped = format!("{key:?}");
+        let escaped = &escaped[1..escaped.len() - 1];
+        if escaped == key { text.into_owned() } else { text.replace(escaped, GONE) }
     }
 
     pub fn json(&self, value: &mut Value) {

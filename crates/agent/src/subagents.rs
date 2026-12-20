@@ -111,6 +111,7 @@ pub struct ChildInfo {
 struct Child {
     id: String,
     call: String,
+    message: (Option<String>, usize),
     kind: String,
     title: String,
     model: String,
@@ -277,17 +278,26 @@ impl Subagents {
         anchor: Option<String>,
         cancel: &CancellationToken,
     ) -> Result<String, String> {
-        if let Some(c) = conversation {
-            for (id, input) in task_calls(c) {
-                self.start(&id, &input, anchor.clone(), cancel);
-            }
+        let messages = conversation
+            .and_then(|c| oi_kit_agent::operation::messages_since_kickoff(c).ok())
+            .ok_or("The subagent could not be started.")?;
+        let (index, last) = messages
+            .iter()
+            .enumerate()
+            .rfind(|(_, m)| m.role == rmcp::model::Role::Assistant)
+            .ok_or("The subagent could not be started.")?;
+        // Providers may reuse message ids as well as call ids. Use the kickoff's local id and
+        // the requesting message's position within that turn.
+        let message = (messages[0].id.clone(), index);
+        for (id, input) in task_calls(last) {
+            self.start(&message, &id, &input, anchor.clone(), cancel);
         }
         let child = self
             .children
             .lock()
             .unwrap()
             .iter()
-            .find(|c| c.call == call_id)
+            .find(|c| c.message == message && c.call == call_id)
             .cloned()
             .ok_or("The subagent could not be started.")?;
         loop {
@@ -301,13 +311,14 @@ impl Subagents {
 
     fn start(
         self: &Arc<Self>,
+        message: &(Option<String>, usize),
         call: &str,
         input: &serde_json::Map<String, Value>,
         anchor: Option<String>,
         cancel: &CancellationToken,
     ) {
         let mut children = self.children.lock().unwrap();
-        if cancel.is_cancelled() || children.iter().any(|c| c.call == call) {
+        if cancel.is_cancelled() || children.iter().any(|c| &c.message == message && c.call == call) {
             return;
         }
         let text = |k: &str| input.get(k).and_then(Value::as_str).map(str::trim).unwrap_or_default().to_owned();
@@ -327,6 +338,7 @@ impl Subagents {
         let child = Arc::new(Child {
             id: format!("{}-agent-{}", self.parent, uuid::Uuid::new_v4().simple()),
             call: call.to_owned(),
+            message: message.clone(),
             kind,
             title: text("description"),
             model,
@@ -504,10 +516,9 @@ fn last_answer(session: &Session) -> String {
 }
 
 /// The Task calls of the newest assistant message: their ids and inputs.
-fn task_calls(conversation: &Conversation) -> Vec<(String, serde_json::Map<String, Value>)> {
-    let Some(last) = conversation.messages().iter().rev().find(|m| m.role == rmcp::model::Role::Assistant) else {
-        return Vec::new();
-    };
+fn task_calls(
+    last: &oi_kit_provider_types::conversation::message::Message,
+) -> Vec<(String, serde_json::Map<String, Value>)> {
     last.content
         .iter()
         .filter_map(|c| match c {

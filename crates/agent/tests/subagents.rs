@@ -90,6 +90,45 @@ fn a_task_runs_a_child_on_the_model_it_names_and_answers_with_its_last_message()
 }
 
 #[test]
+fn a_reused_task_call_id_starts_a_new_child() {
+    let task = || {
+        fake::anthropic_turn(
+            &[],
+            &[Call("reused-task", "Task", json!({"description": "Look", "prompt": "Find the answer"}))],
+            Tokens::default(),
+        )
+    };
+    let model = FakeModel::start(vec![
+        task(),
+        fake::anthropic_turn(&["First child answer"], &[], Tokens::default()),
+        fake::anthropic_turn(&["First turn done"], &[], Tokens::default()),
+        task(),
+        fake::anthropic_turn(&["Second child answer"], &[], Tokens::default()),
+        fake::anthropic_turn(&["Second turn done"], &[], Tokens::default()),
+    ]);
+    let (s, wake) = open(&model, "reused-task");
+    s.send("first");
+    until(&s, &wake, "first idle", idle);
+    s.send("second");
+    let events = until(&s, &wake, "second idle", idle);
+    assert_eq!(s.children().len(), 2);
+    assert!(events.iter().any(|event| matches!(
+        event,
+        Event::ToolResult { id, output, .. } if id == "reused-task" && output == "Second child answer"
+    )));
+    use claude_switch_agent::shown::ShownKind;
+    let results: Vec<_> = s
+        .shown()
+        .into_iter()
+        .filter_map(|shown| match shown.kind {
+            ShownKind::Tool { id, result: Some((text, false)), .. } if id == "reused-task" => Some(text),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(results, ["First child answer", "Second child answer"]);
+}
+
+#[test]
 fn the_task_calls_of_one_step_run_at_once_up_to_the_limit() {
     let (open_gate, gate) = mpsc::channel();
     let model = FakeModel::start(vec![

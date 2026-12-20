@@ -24,7 +24,7 @@ impl Scope {
         Ok(Self { command, cwd, sandbox })
     }
 
-    pub fn sandbox(self, cwd: &Path, input: &Value) -> Result<Option<Sandbox>, String> {
+    pub fn execution(self, cwd: &Path, input: &Value) -> Result<(PathBuf, Option<Sandbox>), String> {
         if input["command"].as_str() != Some(&self.command) || cwd.canonicalize().ok().as_ref() != Some(&self.cwd) {
             return Err("The command or working folder changed after approval.".into());
         }
@@ -32,7 +32,7 @@ impl Scope {
             crate::sandbox::available()
                 .map_err(|why| format!("This command was approved for the sandbox only: {why}"))?;
         }
-        Ok(self.sandbox)
+        Ok((self.cwd, self.sandbox))
     }
 }
 

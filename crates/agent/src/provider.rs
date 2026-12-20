@@ -13,6 +13,7 @@ use oi_kit_providers::openai::OpenAiProviderBuilder;
 use serde_json::json;
 
 use async_trait::async_trait;
+use futures::StreamExt as _;
 use oi_kit_provider_types::base::MessageStream;
 use oi_kit_provider_types::conversation::message::Message;
 use oi_kit_provider_types::errors::ProviderError;
@@ -78,7 +79,8 @@ fn build_with(config: &Config, session: Option<&str>) -> anyhow::Result<Client> 
             // A path of its own, not oi-kit's default: with the default, model names like gpt-6
             // are sent to the Responses API, and the gateway's Chat Completions route is wanted (D10).
             model = model.with_merged_request_params(HashMap::from([("reasoning_effort".to_string(), json!(effort))]));
-            Arc::new(OpenAiProviderBuilder::new(client).base_path("chat/completions").name("gateway-openai").build())
+            let inner = OpenAiProviderBuilder::new(client).base_path("chat/completions").name("gateway-openai").build();
+            Arc::new(OpenAiStream { inner: Arc::new(inner), responses: false })
         }
         Format::Responses => {
             let auth = match &config.signed {
@@ -91,7 +93,8 @@ fn build_with(config: &Config, session: Option<&str>) -> anyhow::Result<Client> 
                 ("reasoning_effort".to_string(), json!(effort)),
                 ("store".to_string(), json!(false)),
             ]));
-            Arc::new(OpenAiProviderBuilder::new(client).base_path("responses").name("chatgpt-responses").build())
+            let inner = OpenAiProviderBuilder::new(client).base_path("responses").name("chatgpt-responses").build();
+            Arc::new(OpenAiStream { inner: Arc::new(inner), responses: true })
         }
         Format::Anthropic => {
             let auth = if key.is_empty() {
@@ -117,7 +120,6 @@ fn build_with(config: &Config, session: Option<&str>) -> anyhow::Result<Client> 
     };
     let provider = Arc::new(RequestView {
         inner: provider,
-        instructions: config.format == Format::Responses,
         text_only: crate::probe::takes_pictures(config.format, &config.model) == Some(false),
     });
     Ok(Client { provider, model })
@@ -126,7 +128,6 @@ fn build_with(config: &Config, session: Option<&str>) -> anyhow::Result<Client> 
 /// Project request-only details while keeping the conversation and its pictures intact.
 struct RequestView {
     inner: Arc<dyn Provider>,
-    instructions: bool,
     text_only: bool,
 }
 
@@ -150,8 +151,41 @@ impl Provider for RequestView {
         } else {
             messages
         };
-        if self.instructions {
-            // ChatGPT sign-in accepts the system prompt as instructions.
+        self.inner.stream(model_config, system, messages, tools).await
+    }
+
+    async fn get_context_limit(&self, model: &str, override_limit: Option<usize>) -> usize {
+        self.inner.get_context_limit(model, override_limit).await
+    }
+
+    fn retry_config(&self) -> oi_kit_provider_types::retry::RetryConfig {
+        self.inner.retry_config()
+    }
+
+    async fn fetch_supported_models(&self) -> Result<Vec<String>, ProviderError> {
+        self.inner.fetch_supported_models().await
+    }
+}
+
+struct OpenAiStream {
+    inner: Arc<dyn Provider>,
+    responses: bool,
+}
+
+#[async_trait]
+impl Provider for OpenAiStream {
+    fn get_name(&self) -> &str {
+        self.inner.get_name()
+    }
+
+    async fn stream(
+        &self,
+        model_config: &ModelConfig,
+        system: &str,
+        messages: &[Message],
+        tools: &[Tool],
+    ) -> Result<MessageStream, ProviderError> {
+        if self.responses {
             let config = if system.is_empty() {
                 model_config.clone()
             } else {
@@ -159,10 +193,26 @@ impl Provider for RequestView {
                     .clone()
                     .with_merged_request_params(HashMap::from([("instructions".to_string(), json!(system))]))
             };
-            self.inner.stream(&config, "", messages, tools).await
-        } else {
-            self.inner.stream(model_config, system, messages, tools).await
+            return self.inner.stream(&config, "", messages, tools).await;
         }
+        let mut id = None;
+        let stream = self.inner.stream(model_config, system, messages, tools).await?;
+        // Give a Chat Completions response one id before oi-kit emits or stores its pieces.
+        Ok(Box::pin(stream.map(move |result| {
+            result.map(|(mut message, usage)| {
+                if let Some(m) = &mut message
+                    && m.role == rmcp::model::Role::Assistant
+                {
+                    let id = id.get_or_insert_with(|| {
+                        m.id.take()
+                            .filter(|id| !id.is_empty())
+                            .unwrap_or_else(|| format!("msg_{}", uuid::Uuid::new_v4()))
+                    });
+                    m.id = Some(id.clone());
+                }
+                (message, usage)
+            })
+        })))
     }
 
     async fn get_context_limit(&self, model: &str, override_limit: Option<usize>) -> usize {

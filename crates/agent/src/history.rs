@@ -38,6 +38,8 @@ pub struct History {
 struct State {
     writer: Option<Arc<File>>,
     parent: Option<String>,
+    /// Where to remove a partially written record before trying another append.
+    partial_at: Option<u64>,
 }
 
 struct LoadedHistory {
@@ -55,7 +57,11 @@ impl History {
         if let Some(dir) = path.parent() {
             std::fs::create_dir_all(dir)?;
         }
-        let writer = OpenOptions::new().read(true).append(true).create(true).open(path)?;
+        let mut options = OpenOptions::new();
+        options.read(true).write(true).create(true).truncate(false);
+        #[cfg(not(windows))]
+        options.append(true);
+        let writer = options.open(path)?;
         lock_writer(&writer)?;
         Self::open_locked(path, session_id, cwd, model, Arc::new(writer))
     }
@@ -70,6 +76,7 @@ impl History {
         let mut file = writer.as_ref();
         let LoadedHistory { conversation, parent, torn, title, environment } = read(file)?;
         if torn {
+            file.seek(SeekFrom::End(0))?;
             file.write_all(b"\n")?;
         }
         let history = History {
@@ -77,7 +84,7 @@ impl History {
             session_id: session_id.into(),
             cwd: cwd.to_string_lossy().into_owned(),
             model: model.into(),
-            state: Mutex::new(State { writer: Some(writer), parent }),
+            state: Mutex::new(State { writer: Some(writer), parent, partial_at: None }),
             title: Mutex::new(title),
             environment,
             redactor: Default::default(),
@@ -129,16 +136,27 @@ impl History {
 
     fn write(&self, state: &mut State, mut record: Value) -> io::Result<()> {
         let mut file = state.writer.as_deref().ok_or_else(|| io::Error::other("This session's writer closed."))?;
-        #[cfg(test)]
-        if self.broken.lock().unwrap().as_ref().is_some_and(|b| record.to_string().contains(b)) {
-            return Err(io::Error::other("the disk is full"));
+        if let Some(at) = state.partial_at {
+            file.set_len(at)?;
+            state.partial_at = None;
         }
+        #[cfg(test)]
+        let broken = self.broken.lock().unwrap().as_ref().is_some_and(|b| record.to_string().contains(b));
         self.redactor.json(&mut record);
         let mut line = serde_json::to_vec(&record).map_err(io::Error::other)?;
         line.push(b'\n');
-        // One write per record: a crash can cut only the last line.
-        file.write_all(&line)?;
-        file.flush()
+        let start = file.seek(SeekFrom::End(0))?;
+        #[cfg(test)]
+        if broken {
+            state.partial_at = Some(start);
+            file.write_all(&line[..line.len() / 2])?;
+            return Err(io::Error::other("the disk is full"));
+        }
+        let result = file.write_all(&line).and_then(|()| file.flush());
+        if result.is_err() {
+            state.partial_at = Some(start);
+        }
+        result
     }
 
     /// The session's title: a rename's (`custom-title`) before the model's (`ai-title`).

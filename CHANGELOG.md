@@ -22,6 +22,10 @@
 - Native undo keeps files with intervening changes between tool edits in the same turn.
 - Native Bash keeps session-private output logs for seven days after each command finishes, with per-command and folder size limits and a free-space cutoff. Long results show both ends and a path you can open with Read.
 
+- The native agent keeps completed tool results in the conversation if a save fails, and retries the save before accepting more work.
+
+- The headless native agent keeps prompt acknowledgements and turn results in order when a save fails or a job is stopped. It reports unsupported pictures before sending a request and keeps the final result after its background shell status.
+
 ## 0.1.29 (2026-12-18)
 
 - With Claude Workers in CLI mode, the Claude Code update check now also checks the Workers bridge copy OpenCode runs (`bridge\opencode-v1\workers-bridge.exe`, registered as `cliworkers` in OpenCode's config): it must carry the reader checked with the new version, as the Claude bridges must, or the update waits and the notice names it. Not registered, or Print JSON mode, is not checked.

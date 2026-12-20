@@ -148,14 +148,14 @@ impl Context {
         self
     }
 
-    pub fn sandbox_for(
+    pub(crate) fn bash_execution(
         &self,
         request_id: &str,
         input: &JsonObject,
-    ) -> std::result::Result<Option<crate::sandbox::Sandbox>, String> {
-        let Some(approvals) = &self.bash_approvals else { return Ok(None) };
+    ) -> std::result::Result<(PathBuf, Option<crate::sandbox::Sandbox>), String> {
+        let Some(approvals) = &self.bash_approvals else { return Ok((self.cwd.clone(), None)) };
         let scope = approvals.lock().unwrap().ready.remove(request_id).ok_or("This command needs a fresh approval.")?;
-        scope.sandbox(&self.cwd, &Value::Object(input.clone()))
+        scope.execution(&self.cwd, &Value::Object(input.clone()))
     }
 
     pub(crate) fn folder_calls(&self) -> Arc<Mutex<std::collections::HashSet<String>>> {

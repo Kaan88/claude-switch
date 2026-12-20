@@ -5,8 +5,9 @@
 //! known, not guessed, and the model hears of its end (`crate::news`). It all ends with its session.
 
 use std::io::Read as _;
+use std::process::Command;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock, Weak};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, Weak};
 use std::time::Duration;
 
 use rmcp::model::JsonObject;
@@ -79,6 +80,7 @@ pub(crate) struct Background {
     told: AtomicBool,
     end: Mutex<Option<(Ending, i64)>>,
     ended: tokio::sync::Notify,
+    settled: Condvar,
 }
 
 /// The output of one piece of work. Everything that keeps or reads output goes through it.
@@ -157,6 +159,7 @@ impl Background {
             told: AtomicBool::new(false),
             end: Mutex::default(),
             ended: tokio::sync::Notify::new(),
+            settled: Condvar::new(),
         }
     }
 
@@ -230,6 +233,7 @@ impl Background {
         }
         *self.end.lock().unwrap() = Some((ending, now_ms()));
         self.ended.notify_waiters();
+        self.settled.notify_all();
         if self.id.get().is_some()
             && let Some(shells) = shells.upgrade()
         {
@@ -255,10 +259,8 @@ pub(crate) fn spawn(
     call: &str,
     command: &str,
     description: Option<&str>,
-    env_remove: &[String],
-    sandbox: Option<&crate::sandbox::Sandbox>,
+    mut cmd: Command,
 ) -> Result<Arc<Background>, String> {
-    let mut cmd = bash::prepared(cx, command, env_remove, sandbox)?;
     let capture = Capture::new(cx).map_err(|e| format!("Cannot save command output: {e}"))?;
     let (mut reader, writer) = std::io::pipe().map_err(|e| format!("Cannot start the shell: {e}"))?;
     let writer2 = writer.try_clone().map_err(|e| format!("Cannot start the shell: {e}"))?;
@@ -390,10 +392,9 @@ impl Shells {
         call: &str,
         command: &str,
         description: Option<&str>,
-        env_remove: &[String],
-        sandbox: Option<&crate::sandbox::Sandbox>,
+        cmd: Command,
     ) -> Output {
-        let shell = spawn(cx, call, command, description, env_remove, sandbox)?;
+        let shell = spawn(cx, call, command, description, cmd)?;
         let id = self.add(&shell, None);
         let hear = if cx.wake { format!(" {WILL_HEAR}") } else { String::new() };
         Ok(format!("{STARTED}{id}. Read its output with BashOutput and end it with KillShell.{hear}"))
@@ -588,6 +589,10 @@ impl Handler for KillShell {
             return Ok(format!("{id} had already ended. {}", status_line(&shell)));
         }
         shell.kill();
+        if !shell.is_call() {
+            // The shell waiter publishes its ending after the process and output are finished.
+            drop(shell.settled.wait_while(shell.end.lock().unwrap(), |end| end.is_none()).unwrap());
+        }
         Ok(format!("Ended {id}."))
     }
 }
