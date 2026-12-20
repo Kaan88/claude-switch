@@ -376,16 +376,24 @@ pub(super) fn change(st: &mut AppState, i: usize, part: u32, value: &Option<Valu
 }
 
 fn model(l: Listed, old: &[NativeModel]) -> NativeModel {
-    let set = old.iter().find(|m| m.id == l.id).and_then(|m| m.context_window);
-    NativeModel { context_window: set.or(l.window), id: l.id, efforts: l.efforts }
+    let set = old.iter().find(|m| m.id == l.id && m.manual_window).and_then(|m| m.context_window);
+    NativeModel { context_window: set.or(l.window), manual_window: set.is_some(), id: l.id, efforts: l.efforts }
 }
 
 /// An endpoint's models after a read: the ones the user named first, then the provider's. Windows
 /// typed before are kept; the provider's or the catalogue's fill the rest.
-pub(super) fn merged(e: &Endpoint, listed: Vec<Listed>) -> Vec<NativeModel> {
-    let named = e.provider.iter().flat_map(|p| p.typed.iter().map(|m| providers::listed(&p.id, m)));
+pub(super) fn merged(e: &Endpoint, mut listed: Vec<Listed>) -> Vec<NativeModel> {
     let mut out: Vec<NativeModel> = Vec::new();
-    for l in named.chain(listed) {
+    if let Some(p) = &e.provider {
+        for name in &p.typed {
+            let item = match listed.iter().position(|l| l.id == *name) {
+                Some(i) => listed.remove(i),
+                None => providers::listed(&p.id, name),
+            };
+            out.push(model(item, &e.models));
+        }
+    }
+    for l in listed {
         if out.len() < MODELS && !out.iter().any(|m| m.id == l.id) {
             out.push(model(l, &e.models));
         }
@@ -404,7 +412,7 @@ fn use_typed(e: &mut Endpoint, text: &str) {
         }
     }
     let before = std::mem::replace(&mut p.typed, named);
-    let rest = e.models.iter().filter(|m| !before.contains(&m.id));
+    let rest = e.models.iter().filter(|m| !before.contains(&m.id) || p.typed.contains(&m.id));
     let rest = rest.map(|m| Listed { id: m.id.clone(), window: m.context_window, efforts: m.efforts.clone() });
     e.models = merged(e, rest.collect());
 }
@@ -531,6 +539,27 @@ mod tests {
         assert_eq!(names(&e.models), ["other", "Phi-4"]);
         let many = (0..100).map(|n| live(&format!("m{n}"))).collect();
         assert_eq!(merged(e, many).len(), MODELS);
+    }
+
+    #[test]
+    fn rereading_a_named_model_replaces_its_discovered_window_but_keeps_an_override() {
+        let mut st = demo();
+        text(&mut st, PICK, "Azure AI Foundry");
+        text(&mut st, NEW_FIELD, "https://r.services.ai.azure.com");
+        text(&mut st, NEW_DEPLOYMENTS, "production-chat");
+        apply(&mut st, ADD, None);
+        let live =
+            |window| vec![Listed { id: "production-chat".into(), window: Some(window), efforts: vec!["low".into()] }];
+        let e = &mut st.config.native_agent.endpoints[0];
+        e.models = merged(e, live(131_072));
+        assert_eq!(e.models[0].context_window, Some(131_072));
+        assert_eq!(e.models[0].efforts, ["low"]);
+        e.models = merged(e, live(8_192));
+        assert_eq!(e.models[0].context_window, Some(8_192));
+        e.models[0].context_window = Some(4_096);
+        e.models[0].manual_window = true;
+        e.models = merged(e, live(16_384));
+        assert_eq!(e.models[0].context_window, Some(4_096));
     }
 
     #[test]

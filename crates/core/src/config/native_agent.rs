@@ -77,8 +77,9 @@ impl Format {
 pub struct Model {
     /// The id as the gateway lists it.
     pub id: String,
-    /// Set by the user; empty means the catalogue's number, when it knows the model (D8).
+    /// The context window as read from the provider, catalogue, or entered by the user.
     pub context_window: Option<u64>,
+    pub manual_window: bool,
     /// The effort levels the endpoint lists for it (`low` ... `max`), in its order; empty: the
     /// model picker offers none.
     pub efforts: Vec<String>,
@@ -418,13 +419,22 @@ pub(super) fn read_models(v: &Value) -> Vec<Model> {
             .flatten()
             .filter_map(|e| e.as_str().filter(|e| EFFORTS.contains(e)).map(str::to_owned))
             .collect();
-        models.push(Model { id: id.to_owned(), context_window, efforts });
+        // Older settings did not distinguish the two sources. Keep any existing cap.
+        let manual_window = context_window.is_some() && m["manualWindow"].as_bool().unwrap_or(true);
+        models.push(Model { id: id.to_owned(), context_window, manual_window, efforts });
     }
     models
 }
 
 pub(super) fn models_json(models: &[Model]) -> Value {
-    models.iter().map(|m| json!({"id": m.id, "contextWindow": m.context_window, "efforts": m.efforts})).collect()
+    models
+        .iter()
+        .map(|m| {
+            json!({
+                "id": m.id, "contextWindow": m.context_window, "manualWindow": m.manual_window, "efforts": m.efforts
+            })
+        })
+        .collect()
 }
 
 impl NativeAgent {
@@ -685,6 +695,18 @@ mod tests {
     }
 
     #[test]
+    fn context_window_source_survives_saving_and_keeps_legacy_caps() {
+        let models = read_models(&json!([
+            {"id": "read", "contextWindow": 8192, "manualWindow": false},
+            {"id": "typed", "contextWindow": 4096, "manualWindow": true},
+            {"id": "legacy", "contextWindow": 8000}
+        ]));
+        assert!(!models[0].manual_window);
+        assert!(models[1].manual_window && models[2].manual_window);
+        assert_eq!(read_models(&models_json(&models)), models);
+    }
+
+    #[test]
     fn endpoints_round_trip_and_damaged_entries_are_dropped() {
         let saved = NativeAgent {
             endpoints: vec![
@@ -697,6 +719,7 @@ mod tests {
                     models: vec![Model {
                         id: "sonnet[1m]".into(),
                         context_window: Some(1_000_000),
+                        manual_window: true,
                         efforts: vec!["low".into(), "max".into()],
                     }],
                     cold_minutes: Some(55),
@@ -708,7 +731,12 @@ mod tests {
                     base_url: "http://gw:8080/v1".into(),
                     key_env: Some("GATEWAY_KEY".into()),
                     chatgpt: false,
-                    models: vec![Model { id: "gpt-6.2-sol".into(), context_window: None, efforts: Vec::new() }],
+                    models: vec![Model {
+                        id: "gpt-6.2-sol".into(),
+                        context_window: None,
+                        manual_window: false,
+                        efforts: Vec::new(),
+                    }],
                     cold_minutes: None,
                     provider: None,
                 },
@@ -745,7 +773,10 @@ mod tests {
         assert_eq!(read.endpoints.len(), 1);
         assert_eq!(read.endpoints[0].key_env, None);
         assert_eq!(read.endpoints[0].cold_minutes, None, "outside 1 to 240 is unset");
-        assert_eq!(read.endpoints[0].models, vec![Model { id: "m".into(), context_window: None, efforts: Vec::new() }]);
+        assert_eq!(
+            read.endpoints[0].models,
+            vec![Model { id: "m".into(), context_window: None, manual_window: false, efforts: Vec::new() }]
+        );
     }
 
     #[test]

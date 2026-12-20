@@ -115,7 +115,12 @@ mod tests {
             name: name.into(),
             format: Format::Provider,
             base_url: "https://api.groq.com/openai/v1/chat/completions".into(),
-            models: vec![NativeModel { id: "m".into(), context_window: Some(8_000), efforts: vec!["low".into()] }],
+            models: vec![NativeModel {
+                id: "m".into(),
+                context_window: Some(8_000),
+                manual_window: true,
+                efforts: vec!["low".into()],
+            }],
             provider: Some(Provider {
                 id: "groq".into(),
                 values: vec![("X_HOST".into(), "http://h".into())],

@@ -569,7 +569,12 @@ fn in_native_agent_opens_a_native_tab_with_the_handover_and_keeps_the_original()
         base_url: "http://gw".into(),
         key_env: None,
         chatgpt: false,
-        models: vec![NativeModel { id: "sonnet".into(), context_window: None, efforts: Vec::new() }],
+        models: vec![NativeModel {
+            id: "sonnet".into(),
+            context_window: None,
+            manual_window: false,
+            efforts: Vec::new(),
+        }],
         cold_minutes: None,
         provider: None,
     });
@@ -594,7 +599,12 @@ fn a_native_endpoint_writes_the_handover_after_its_own_consent() {
         base_url: "http://gw".into(),
         key_env: None,
         chatgpt: false,
-        models: vec![NativeModel { id: "sonnet[1m]".into(), context_window: None, efforts: Vec::new() }],
+        models: vec![NativeModel {
+            id: "sonnet[1m]".into(),
+            context_window: None,
+            manual_window: false,
+            efforts: Vec::new(),
+        }],
         cold_minutes: None,
         provider: None,
     });

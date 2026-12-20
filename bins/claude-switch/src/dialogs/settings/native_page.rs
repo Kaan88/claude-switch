@@ -971,6 +971,7 @@ fn endpoint_change(st: &mut AppState, i: usize, part: u32, value: Option<Value>)
                     _ if t.is_empty() => m.context_window = None,
                     _ => return false,
                 }
+                m.manual_window = m.context_window.is_some();
                 save(st);
             }
             return false;
@@ -1433,8 +1434,12 @@ mod tests {
     fn context_windows_take_numbers_and_empty() {
         let mut st = demo();
         add_one(&mut st, "Claude", "http://gw", 1);
-        st.config.native_agent.endpoints[0].models =
-            vec![NativeModel { id: "sonnet[1m]".into(), context_window: None, efforts: Vec::new() }];
+        st.config.native_agent.endpoints[0].models = vec![NativeModel {
+            id: "sonnet[1m]".into(),
+            context_window: None,
+            manual_window: false,
+            efforts: Vec::new(),
+        }];
         apply(&mut st, id(0, MODEL), Some(Value::Text("1,000,000".into())));
         assert_eq!(st.config.native_agent.endpoints[0].models[0].context_window, Some(1_000_000));
         apply(&mut st, id(0, MODEL), Some(Value::Text("12".into())));
@@ -1451,7 +1456,8 @@ mod tests {
         let mut st = demo();
         add_one(&mut st, "Claude", &model.url, 1);
         st.config.native_agent.endpoints[0].models =
-            vec![NativeModel { id: "sonnet[1m]".into(), context_window: Some(900_000), efforts: Vec::new() }];
+            vec![NativeModel { id: "sonnet[1m]".into(), ..NativeModel::default() }];
+        apply(&mut st, id(0, MODEL), Some(Value::Text("900000".into())));
         let wait = |st: &mut AppState| {
             let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
             while !take_job(st) {
@@ -1464,7 +1470,12 @@ mod tests {
         let e = &st.config.native_agent.endpoints[0];
         assert_eq!(
             e.models,
-            vec![NativeModel { id: "sonnet[1m]".into(), context_window: Some(900_000), efforts: Vec::new() }],
+            vec![NativeModel {
+                id: "sonnet[1m]".into(),
+                context_window: Some(900_000),
+                manual_window: true,
+                efforts: Vec::new()
+            }],
             "typed wins"
         );
         assert_eq!(st.native_page.model_notes["Claude"], "Read 1 model");

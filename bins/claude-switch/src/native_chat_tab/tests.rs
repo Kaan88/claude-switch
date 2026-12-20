@@ -14,7 +14,12 @@ fn endpoint(url: &str) -> Endpoint {
         base_url: url.into(),
         key_env: None,
         chatgpt: false,
-        models: vec![NativeModel { id: "sonnet".into(), context_window: Some(200_000), efforts: Vec::new() }],
+        models: vec![NativeModel {
+            id: "sonnet".into(),
+            context_window: Some(200_000),
+            manual_window: true,
+            efforts: Vec::new(),
+        }],
         cold_minutes: None,
         provider: None,
     }
@@ -369,6 +374,7 @@ fn the_picker_moves_the_tab_to_another_model_and_effort_once_idle() {
     st.config.native_agent.endpoints[0].models.push(NativeModel {
         id: "opus".into(),
         context_window: None,
+        manual_window: false,
         efforts: vec!["high".into(), "max".into()],
     });
     let session = st.tabs.get(id).unwrap().native.clone().unwrap().session;

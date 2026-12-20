@@ -1375,8 +1375,12 @@ mod tests {
         let mut gfx = Gfx::new();
         for dark in [true, false] {
             let mut st = AppState::new(Source::Demo, Some(dark), Default::default());
-            let model =
-                |id: &str, w: Option<u64>| NativeModel { id: id.into(), context_window: w, efforts: Vec::new() };
+            let model = |id: &str, w: Option<u64>| NativeModel {
+                id: id.into(),
+                context_window: w,
+                manual_window: false,
+                efforts: Vec::new(),
+            };
             st.config.native_agent.endpoints = vec![
                 Endpoint {
                     name: "Claude".into(),
@@ -1476,6 +1480,7 @@ mod tests {
                     models: vec![NativeModel {
                         id: "glm-5".into(),
                         context_window: Some(200_000),
+                        manual_window: true,
                         efforts: Vec::new(),
                     }],
                     provider: Some(Provider { id: id.into(), ..Provider::default() }),
