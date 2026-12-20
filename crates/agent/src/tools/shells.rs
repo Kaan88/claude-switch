@@ -122,7 +122,7 @@ impl Shells {
             id: id.clone(),
             title,
             started_ms: now_ms(),
-            tree: Arc::new(tree::Tree::new(child)?),
+            tree: Arc::new(tree::Tree::new(child, sandbox.is_some())?),
             out: Mutex::new(Buffer::default()),
             killed: AtomicBool::new(false),
             end: Mutex::new(None),
