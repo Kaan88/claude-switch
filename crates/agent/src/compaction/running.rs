@@ -252,8 +252,10 @@ impl Running {
             Snapshot::new(&config, conversation.clone(), Some(capture), self.redactor()).track(self.current.clone());
         let task = tokio::task::spawn_blocking(move || {
             let stopped = || cancel.is_cancelled() || progress.closed.load(Ordering::Acquire);
-            if !stopped()
-                && let Some(session) = claude_switch_core::sessions::read_transcript(&file)
+            // Dispatch appends a native-budget record beside this background read.
+            // A snapshot that straddles the append is rejected. Read it once more.
+            let snapshot = || (!stopped()).then(|| claude_switch_core::sessions::read_transcript(&file)).flatten();
+            if let Some(session) = snapshot().or_else(snapshot)
                 && let Ok(data) = Handover::read_for_compaction(session, "native".into(), stopped)
                 && !stopped()
             {
@@ -353,16 +355,19 @@ impl Inference<Loaded, Effect> for Running {
         let request = projected.as_ref().unwrap_or(c);
         let fixed = fixed_tokens(&self.config.system_prompt, &input.tools);
         let estimate = || fixed + request.messages().iter().map(message_tokens).sum::<u64>();
+        // Steered notices and fresh environment notes can follow tool results.
+        // Include their size without letting them hide the compaction boundary.
+        let steered = |m: &Message| m.metadata.steer || crate::news::steered(m) || crate::prompt::is_note(m);
         // Usage includes the previous output but not the results just appended.
         let used = self.usage.load(Ordering::Relaxed);
         let size = if used == 0 {
             estimate()
         } else {
-            let extra = visible.iter().rev().take_while(|m| m.is_tool_response() || m.metadata.steer);
+            let extra = visible.iter().rev().take_while(|m| m.is_tool_response() || steered(m));
             used.saturating_add(extra.map(message_tokens).sum())
         };
         if !self.retried.load(Ordering::Relaxed) {
-            if visible.iter().rev().find(|m| !m.metadata.steer).is_some_and(Message::is_tool_response)
+            if visible.iter().rev().find(|m| !steered(m)).is_some_and(Message::is_tool_response)
                 && let Some(limit) = point
                 && size >= limit
             {
@@ -418,7 +423,7 @@ impl Inference<Loaded, Effect> for Running {
                             .messages()
                             .iter()
                             .rev()
-                            .take_while(|m| m.is_tool_response() || m.metadata.steer)
+                            .take_while(|m| m.is_tool_response() || steered(m))
                             .filter(|m| m.is_tool_response())
                             .map(message_tokens)
                             .sum();

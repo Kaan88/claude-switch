@@ -1399,7 +1399,7 @@ fn two_undrained_idle_events_keep_the_first_missing_ids_and_boundary() {
     s.inner.store.append(Message::user().with_text("first").with_generated_id_if_missing()).unwrap();
     let anchor = s.last_stored_id().unwrap();
     s.inner.events.queue.lock().unwrap().ids.push("lost".into());
-    s.inner.queue_turn_end(End::Stopped);
+    s.inner.queue_turn_end(End::Stopped, true);
     s.inner.store.append(Message::user().with_text("later").with_generated_id_if_missing()).unwrap();
     s.inner.finish(End::Stopped, None);
     let ends: Vec<_> = s.drain_turns().into_iter().filter(|(e, _)| matches!(e, Event::Idle(_))).collect();

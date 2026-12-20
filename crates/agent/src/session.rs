@@ -2459,9 +2459,11 @@ impl Inner {
         self.events.wake();
     }
 
-    fn queue_turn_end(&self, end: End) {
+    fn queue_turn_end(&self, end: End, stopped: bool) {
         let ids = std::mem::take(&mut self.events.queue.lock().unwrap().ids);
         let missing = self.store.missing(&ids);
+        // A late Stop must not hide a failure to save streamed text or tool results.
+        let end = if stopped && missing.is_empty() && !self.store.has_unsaved_results() { End::Stopped } else { end };
         self.streamed_saved.store(missing.is_empty(), Ordering::Release);
         let loss =
             (!missing.is_empty()).then(|| TurnLoss { ids: missing, anchor: self.store.last_id().unwrap_or_default() });
@@ -2491,9 +2493,9 @@ impl Inner {
                 let mut state = self.state.lock().unwrap();
                 state.answered = false;
                 // Stop can arrive after the machine returns but before Idle.
-                let end = if cancel.is_cancelled() && !self.store.has_unsaved_results() { End::Stopped } else { end };
+                let stopped = cancel.is_cancelled();
                 // After Stop, an error or a limit only the user starts the next turn.
-                state.quiet |= end != End::Done;
+                state.quiet |= stopped || end != End::Done;
                 // Messages the turn took and could not save: they come back, and the ones behind
                 // them too, so that none overtakes another.
                 let mut unsent: Vec<_> = self.events.steering.lock().unwrap().drain(..).collect();
@@ -2520,7 +2522,7 @@ impl Inner {
                 // Queued with the state already settled and still held: whoever wakes on Idle sees
                 // the session no longer running (when nothing was queued), and a message sent now
                 // starts its turn after this Idle, not before it. The wake comes once it is let go.
-                self.queue_turn_end(end);
+                self.queue_turn_end(end, stopped);
                 if matches!(next, Some(Next::News)) {
                     self.events.queue(Event::Woke);
                 }

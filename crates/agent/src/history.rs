@@ -376,6 +376,10 @@ impl State {
                 let mut skipped = vec![0; (advanced.len - from) as usize];
                 self.file.read_exact(&mut skipped)?;
                 self.digest.update(&skipped);
+                // An external append can share our last write's timestamp on Windows.
+                // Recheck the whole file even when the clock did not advance.
+                self.modified = None;
+                self.verification = None;
             }
         }
         // The time before our write. The one after it is ours only when this was the time our
