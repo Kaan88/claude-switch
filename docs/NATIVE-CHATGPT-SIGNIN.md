@@ -35,7 +35,8 @@ that uses the plan; on Pro it does not apply. The user sees and manages each app
 - **Sign out:** revoke the refresh token (`token`, `token_type_hint=refresh_token`, `client_id`).
 - **Requests:** `POST https://api.openai.com/v1/responses` with `Authorization: Bearer <access token>`,
   `store: false`, `stream: true`, the whole context in `input` every time, and the system prompt
-  as `instructions` or a developer message (a `system` message item is refused).
+  as the first `developer` message. If a model refuses that role, Switch retries with
+  `instructions` and keeps using that form for the session. The prompt goes on the wire only.
 - **Models:** `GET https://api.openai.com/v1/models` answers `{"models": [{"slug", "display_name",
   "visibility"}]}` with this token, not the usual `data`; only `visibility: "list"` is to be shown.
 - **Storage:** access, refresh and ID tokens stay in the system's credential store (plan decision
@@ -86,6 +87,11 @@ developer message at the start of `input`. The smallest prefix it caches is 1,02
 `prompt_cache_key` is not needed from GPT-5.6 on. The developer message's 0 at 2,600 tokens does not
 fit that.
 
+OpenCode PR #64542 applies the leading developer form to all models on its OpenAI Responses routes,
+including API-key and ChatGPT sign-in, Azure and Cloudflare's OpenAI route. Its OpenAI-compatible
+routes and `/responses/compact` retain `instructions`. Switch applies the change only to its
+ChatGPT sign-in endpoint.
+
 **What the open-source Codex client does differently** (its source at `07dbaa63`): it sends the system
 text as a developer message in `input`, not as `instructions`; `prompt_cache_key` is the session's id
 (Switch sends none); the headers `session-id`, `thread-id` and `x-client-request-id`; it sends back the
@@ -103,3 +109,4 @@ uses it.
   inference" and "Preview limitations" hold the details above)
 - https://developers.openai.com/siwc/llms-full.txt
 - https://developers.openai.com/api/docs/guides/prompt-caching
+- https://github.com/anomalyco/opencode/pull/64542

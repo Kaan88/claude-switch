@@ -20,6 +20,8 @@ use rmcp::model::Tool;
 
 use crate::config::{Config, Format, MIN_MAX_TOKENS};
 
+mod signed_responses;
+
 /// The gateway keeps one Claude process per conversation that sends this, so the history stays
 /// cached from one user turn to the next (claude-workers #53). Claude models only; the gateway
 /// ignores it for others.
@@ -92,7 +94,15 @@ fn build_with(config: &Config, session: Option<&str>) -> anyhow::Result<Client> 
                 ("store".to_string(), json!(false)),
             ]));
             let inner = OpenAiProviderBuilder::new(client).base_path("responses").name("chatgpt-responses").build();
-            Arc::new(Instructions { inner: Arc::new(inner) })
+            let instructions = Instructions { inner: Arc::new(inner) };
+            match &config.signed {
+                Some(signed) => {
+                    let auth = AuthMethod::Custom(Box::new(crate::chatgpt::Auth(signed.clone())));
+                    let client = ApiClient::with_timeout_and_tls(format!("{root}/v1"), auth, READ_TIMEOUT, None)?;
+                    Arc::new(signed_responses::SignedResponses::new(client, instructions))
+                }
+                None => Arc::new(instructions),
+            }
         }
         Format::Anthropic => {
             let auth = if key.is_empty() {

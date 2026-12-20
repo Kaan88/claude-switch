@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- ChatGPT sign-in sends the native agent's system prompt in a form eligible for caching, with a fallback for models that refuse it.
 - The native agent's ChatGPT sign-in check compares prompt caching at three sizes and reports the result after sign-out.
 
 ## 0.1.29 (2026-12-18)

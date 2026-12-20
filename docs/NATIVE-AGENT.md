@@ -26,6 +26,10 @@ OpenAI's own sign-in in your browser, with no key (see `NATIVE-CHATGPT-SIGNIN.md
 are kept in the credential store and renewed on their own. **Sign out** also ends the sign-in at
 OpenAI.
 
+Signed-in requests send the same system prompt first on every model call, so eligible models
+can reuse it from cache. If a model refuses that form, the session switches to top-level
+`instructions`.
+
 The manual sign-in check can compare prompt cache reads across three input sizes. Its first live
 run verified sign-in, tools, a second turn, refresh and revocation. See `NATIVE-CHATGPT-SIGNIN.md`.
 

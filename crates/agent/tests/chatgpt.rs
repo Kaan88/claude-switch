@@ -12,7 +12,7 @@ use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use claude_switch_agent::chatgpt::{self, Endpoints, Grant, Signed};
 use claude_switch_agent::fake::{self, FakeModel, Reply, Tokens};
-use claude_switch_agent::{Config, Event, Format, Secret, Session};
+use claude_switch_agent::{Config, End, Event, Format, Secret, Session};
 use oi_kit_provider_types::conversation::Conversation;
 use serde_json::json;
 
@@ -109,26 +109,104 @@ fn a_token_that_ends_soon_is_refreshed_once_and_a_responses_session_sends_it() {
     let sent = String::from_utf8(server.model_requests()[0].body.clone()).unwrap();
     assert!(sent.contains("grant_type=refresh_token") && sent.contains("refresh_token=rt-1"), "{sent}");
 
-    let model = FakeModel::start(vec![fake::responses_turn(&["Hi."], &[], Tokens::default())]);
+    let model = FakeModel::start(vec![
+        fake::responses_turn(&["Hi."], &[], Tokens::default()),
+        fake::responses_turn(&["Bye."], &[], Tokens::default()),
+    ]);
+    let system = "A stable prompt.\r\nTabs\tand Unicode K.";
+    let (session, rx) = signed_session(&model, signed, system);
+    send_turn(&session, &rx, "Hello");
+    send_turn(&session, &rx, "Goodbye");
+
+    let requests = model.model_requests();
+    assert_eq!(requests.len(), 2);
+    for request in &requests {
+        assert_eq!(request.header("authorization"), Some("Bearer at-2"));
+        let body = request.json();
+        assert!(body.get("instructions").is_none());
+        assert_eq!(
+            body["input"][0],
+            json!({
+                "type": "message", "role": "developer", "content": [{"type": "input_text", "text": system}]
+            })
+        );
+    }
+    let first = requests[0].json();
+    let second = requests[1].json();
+    assert_eq!(first["input"][1], second["input"][1]);
+    assert_eq!(second["input"][2]["content"][0]["text"], "Hi.");
+    assert_eq!(second["input"][3]["content"][0]["text"], "Goodbye");
+    assert_eq!(session.conversation().messages().len(), 4);
+    assert!(!session.conversation().messages().iter().any(|m| m.as_concat_text().contains(system)));
+}
+
+fn signed_session(model: &FakeModel, signed: Arc<Signed>, system: &str) -> (Session, mpsc::Receiver<()>) {
     let (tx, rx) = mpsc::channel();
     let tx = Mutex::new(tx);
     let wake = Arc::new(move || {
         let _ = tx.lock().unwrap().send(());
     });
     let mut config = Config::new(Format::Responses, format!("{}/v1", model.url), Secret::new(""), "gpt-6");
-    config.system_prompt = "Test.".into();
+    config.system_prompt = system.into();
     config.claude_home = None;
     config.signed = Some(signed);
-    let s = Session::open("s", config, Conversation::empty(), wake).unwrap();
-    s.send("Hello");
+    (Session::open("s", config, Conversation::empty(), wake).unwrap(), rx)
+}
+
+fn send_turn(session: &Session, rx: &mpsc::Receiver<()>, text: &str) {
+    session.send(text);
     let deadline = Instant::now() + Duration::from_secs(20);
     let mut events = Vec::new();
     while !events.iter().any(|e| matches!(e, Event::Idle(_))) {
         assert!(Instant::now() < deadline, "{events:?}");
         let _ = rx.recv_timeout(Duration::from_millis(50));
-        events.extend(s.drain());
+        events.extend(session.drain());
     }
-    assert_eq!(model.model_requests()[0].header("authorization"), Some("Bearer at-2"));
+    assert!(events.iter().any(|e| matches!(e, Event::Idle(End::Done))), "{events:?}");
+}
+
+#[test]
+fn a_developer_role_rejection_falls_back_once_for_this_session() {
+    let reply = || fake::responses_turn(&["OK"], &[], Tokens::default());
+    let model = FakeModel::start(vec![
+        fake::error(false, 400, "invalid_request_error", "The developer role is not supported by this model."),
+        reply(),
+        reply(),
+        reply(),
+    ]);
+    let signed = Signed::new(
+        Grant {
+            client_id: "app_1".into(),
+            access: "at-1".into(),
+            refresh: "rt-1".into(),
+            id_token: None,
+            expires_at: i64::MAX,
+            scope: PLAN.into(),
+            email: None,
+        },
+        format!("{}/oauth/token", model.url),
+        |_| {},
+    );
+    let system = "The same prompt in both forms.\n";
+    let (session, rx) = signed_session(&model, signed.clone(), system);
+    send_turn(&session, &rx, "First");
+    send_turn(&session, &rx, "Second");
+    let (another, rx) = signed_session(&model, signed, system);
+    send_turn(&another, &rx, "Fresh session");
+
+    let requests: Vec<_> = model.model_requests().iter().map(|r| r.json()).collect();
+    assert_eq!(requests.len(), 4);
+    for i in [0, 3] {
+        assert_eq!(requests[i]["input"][0]["role"], "developer");
+        assert_eq!(requests[i]["input"][0]["content"][0]["text"], system);
+        assert!(requests[i].get("instructions").is_none());
+    }
+    for i in [1, 2] {
+        assert_eq!(requests[i]["instructions"], system);
+        assert_eq!(requests[i]["input"][0]["role"], "user");
+    }
+    assert_eq!(requests[0]["input"][1], requests[1]["input"][0]);
+    assert_eq!(requests[2]["input"][2]["content"][0]["text"], "Second");
 }
 
 #[test]
