@@ -115,6 +115,11 @@ impl Store {
         Conversation::new_unvalidated(messages[..end].iter().cloned())
     }
 
+    pub(crate) fn reload(&self, conversation: Conversation) {
+        *self.conversation.lock().unwrap() = conversation;
+        self.changed();
+    }
+
     pub fn append(&self, message: Message) -> Result<()> {
         let mut unsaved = self.unsaved_results.lock().unwrap();
         self.save_results(&mut unsaved)?;

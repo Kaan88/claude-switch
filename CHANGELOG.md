@@ -10,6 +10,7 @@
 - Use `/btw` in a native tab to ask a side question while the main conversation runs. The reply opens in a temporary card.
 - Type `@` in a native tab’s message box to find files and folders in its working folder. The picker skips ignored paths.
 - The Agents and Shells panels in native and OpenCode chats show running entries first, newest first. Worker jobs and subagents share one list, and new entries above the visible cards keep the reader’s place.
+- A native session has one writer across windows and headless jobs. A second tab can read it and continue when the first closes.
 - Native tabs save any waiting tool results before compaction, handover, model changes, or closing.
 - The native agent keeps completed tool results in the conversation if a save fails, and retries the save before accepting more work.
 
@@ -21,6 +22,12 @@
 - An MCP server's instructions are no longer lost when the first of its tools is held back by a subagent's tool list or the headless binary's exclusions. A tool schema's keys are sent in one order whatever order the server lists them, so the provider's cache holds after the session is reopened.
 - The date and the git branch are told to the model again when they change during a running turn and a message goes in mid-turn, not only with the next message.
 - The cache trial (`cache_trial`) budgets 600,000 input tokens across at most nine requests, retries included, and stops if the endpoint omits input usage. It offers read-only tools and refuses every tool call before it runs.
+
+- Switch keeps originals when a handover's first message has no finished answer, when work continues after a skill handover, or when an account copy no longer proves the current original.
+
+- A rewind or a new attachment with conversation content makes an earlier handover summary stale and keeps the original session. Switch also keeps the original when it sees an attachment type it does not recognize.
+
+- Sessions written by newer Claude Code versions (2.1.340 and later) are handled as before again: their new bookkeeping records no longer make a finished handover summary count as out of date, keep a handed-over original from being cleaned up, hide a session from **Clean up duplicates…** or leave an account copy unverified. A tool call that began and never finished still counts as a change.
 
 - Native compaction asks you to reopen a session that continued in another window before it writes
   a summary. Late titles can still arrive, and a typed context window takes effect after a short pause.

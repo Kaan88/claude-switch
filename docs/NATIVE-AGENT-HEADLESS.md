@@ -198,8 +198,10 @@ Each session is a file of its own, `<id>.jsonl`, in the history format of the wi
 | Linux | `$XDG_STATE_HOME` or `~/.local/state`, then `claude-switch-headless/sessions` |
 
 They do not show in Claude Switch's Sessions list. `--resume` works in the folder the session was
-started in (its first line says which), and one process at a time has a session (`<id>.lock`, held until the process ends). A tool
-call cut off by a kill is not run again. Nothing is deleted by itself.
+started in (its first line says which). The job exits with a session error if the same file is
+open for writing in another job or window. The operating system holds the lock on `<id>.lock`
+and releases it on close or crash. Filesystems without locking support use the history file
+checks. A tool call cut off by a kill is not run again. Nothing is deleted by itself.
 
 ## Differences from Claude Code's stream-json
 

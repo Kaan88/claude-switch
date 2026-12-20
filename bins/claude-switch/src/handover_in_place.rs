@@ -1085,6 +1085,7 @@ impl AppState {
                 .or_else(|| self.by_id.get(from).map(|&i| self.sessions[i].file.as_path()))?;
             let skill_tail = job.seen.original.is_some_and(|s| s.allows_skill_tail());
             claude_switch_core::handed_over::Coverage::capture(from_file, job.basis, new, skill_tail)
+                .map(|c| c.for_prompt(&job.prompt))
         });
         self.marks.set_handed_over_to(from, new);
         match &coverage {

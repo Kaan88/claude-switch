@@ -14,6 +14,12 @@ turn stops and the result stays visible. A new turn, compaction, handover, model
 retries the save first. If saving still fails, the tab stays open and explains why. After reopening
 a session with a missing result, the model is told that the tool's outcome is unknown.
 
+One window or headless job can write a native session at a time. Another window can read the
+saved conversation. It shows who has the session when that information is available. Send
+again after the first window closes to continue in the second. The operating system releases
+the lock if the writer crashes. On filesystems without locking support, Switch still checks
+for outside changes before replacing history and leaves partial lines in place.
+
 ## Endpoints
 
 Settings › Native agent lists the endpoints. Each one has:
