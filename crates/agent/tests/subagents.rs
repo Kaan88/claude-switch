@@ -183,6 +183,29 @@ fn a_childs_ask_reaches_the_parent_and_its_answer_goes_back() {
 }
 
 #[test]
+fn dropping_a_view_does_not_stop_a_running_child() {
+    let (release, gate) = mpsc::channel();
+    let model = FakeModel::start(vec![
+        fake::anthropic_turn(
+            &[],
+            &[Call("task", "Task", json!({"prompt": "Wait for the fixture"}))],
+            Tokens::default(),
+        ),
+        Reply::Gate(gate, Box::new(fake::anthropic_turn(&["Child finished."], &[], Tokens::default()))),
+        fake::anthropic_turn(&["Parent finished."], &[], Tokens::default()),
+    ]);
+    let (s, wake) = open(&model, "running-view");
+    s.send("Run a child");
+    until(&s, &wake, "running", |_, _| model.model_requests().len() == 2);
+    let view = s.child(&s.children()[0].id).unwrap();
+    assert!(view.is_running());
+    drop(view);
+    release.send(()).unwrap();
+    until(&s, &wake, "idle", idle);
+    assert_eq!(s.children()[0].state, ChildState::Done);
+}
+
+#[test]
 fn undo_and_redo_include_a_childs_edits_in_the_parent_turn() {
     let model = FakeModel::start(vec![
         fake::anthropic_turn(

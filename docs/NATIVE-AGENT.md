@@ -72,6 +72,8 @@ Nothing starts by itself after **Stop**, after a failed turn (an error, a used-u
 model calls), while a question or permission waits for you, while an undo is staged, or in a tab just
 opened. The news then comes with your next message, or once the question is answered or the undo
 redone. Work the agent ended, or whose end it has read, is not told of.
+Permission prompts and turn endings are published after the session changes state. An answer or
+new prompt can act on that state as soon as the pane receives the event.
 
 Such a turn may do no more than any other: the same rules and questions apply. Output is passed on as
 data, marked as not coming from you.

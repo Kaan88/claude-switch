@@ -444,6 +444,9 @@ fn a_message_sent_the_moment_the_asks_arrive_starts_the_next_turn() {
     let events = settle(&s, &wake);
     assert!(matches!(events.last(), Some(Event::Idle(End::Done))), "{events:?}");
     assert!(!s.is_running() && !s.is_asking());
+    let requests = model.model_requests();
+    assert_eq!(requests.len(), 2);
+    assert!(requests[1].json()["messages"].to_string().contains("actually, do something else"));
 }
 
 #[test]

@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Native permission prompts and end-of-turn notifications now reflect the settled session state. Viewing a running subagent no longer stops it.
+
 - Native Undo and Redo include subagents’ file edits. A session file has one writer, and switching models transfers that writer to the new session.
 - Native Write preserves UTF-8 BOMs and CRLF, and ChatGPT sign-out reports a failed remote revocation.
 

@@ -121,7 +121,7 @@ struct Child {
     refused: Option<String>,
     started_ms: i64,
     anchor: Option<String>,
-    session: OnceLock<Session>,
+    session: OnceLock<Arc<Session>>,
     run: Mutex<Run>,
     stop: AtomicBool,
     finished: tokio::sync::Notify,
@@ -237,8 +237,8 @@ impl Subagents {
     }
 
     /// A child's session, to read or answer.
-    pub fn session(&self, id: &str) -> Option<Session> {
-        self.find(id).and_then(|c| c.session.get().map(Session::handle))
+    pub fn session(&self, id: &str) -> Option<Arc<Session>> {
+        self.find(id).and_then(|c| c.session.get().cloned())
     }
 
     /// The user's answer to child `child`'s call `call`.
@@ -412,7 +412,7 @@ impl Subagents {
             None => Session::open(child.id.clone(), config, Conversation::empty(), wake),
         }
         .map_err(|e| format!("The subagent could not be started: {e}"))?;
-        let _ = child.session.set(session);
+        let _ = child.session.set(Arc::new(session));
         let session = child.session.get().unwrap();
         child.run.lock().unwrap().state = ChildState::Running;
         self.changed();
@@ -451,9 +451,9 @@ impl Subagents {
             if changed {
                 self.changed();
             }
-            if let Some(end) = end
-                && !session.is_running()
-            {
+            // The child has one prompt and cannot wake from background work. Its Idle event
+            // completes that prompt, including when a separate pane is reading the session.
+            if let Some(end) = end {
                 return match end {
                     End::Done => Ok(last_answer(session)),
                     End::Stopped => Err("The subagent was stopped.".into()),

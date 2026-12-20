@@ -250,9 +250,13 @@ impl Events {
     /// Queues `event` without waking the window: for a caller that holds the session's state and
     /// wakes once it has let go ([`Self::wake`]).
     fn queue(&self, event: Event) {
+        self.queue_all([event]);
+    }
+
+    fn queue_all(&self, events: impl IntoIterator<Item = Event>) {
         let mut q = self.queue.lock().unwrap();
         q.catch_up();
-        q.events.push(event);
+        q.events.extend(events);
     }
 
     fn wake(&self) {
@@ -581,11 +585,6 @@ impl Session {
         names
     }
 
-    /// Another handle on this session.
-    pub(crate) fn handle(&self) -> Session {
-        Session { inner: self.inner.clone() }
-    }
-
     /// The session's MCP servers and where each stands.
     pub fn mcp(&self) -> Vec<crate::mcp::ServerInfo> {
         self.inner.config.shared_mcp.as_ref().map(|m| m.list()).unwrap_or_default()
@@ -597,7 +596,7 @@ impl Session {
     }
 
     /// A subagent's session, to show its conversation.
-    pub fn child(&self, id: &str) -> Option<Session> {
+    pub fn child(&self, id: &str) -> Option<Arc<Session>> {
         self.inner.subagents.as_ref()?.session(id)
     }
 
@@ -859,6 +858,9 @@ impl Drop for Session {
         if let Some(cancel) = &state.cancel {
             cancel.cancel();
         }
+        if !state.running {
+            self.close_history();
+        }
     }
 }
 
@@ -991,6 +993,9 @@ impl Inner {
                 return;
             }
             let end = end.unwrap();
+            if end == End::Stopped && !crate::approval::pending(&self.store.snapshot()).is_empty() {
+                self.close_asks().await;
+            }
             let next = {
                 let mut state = self.state.lock().unwrap();
                 state.answered = false;
@@ -1139,15 +1144,22 @@ impl Inner {
                 let conversation = loaded.conversation()?;
                 let asks = crate::approval::pending(conversation);
                 if !asks.is_empty() {
-                    // Paused before the window hears of it, so an answer or a message sent the
-                    // moment the asks arrive finds the session waiting, not running.
-                    {
-                        let mut state = self.state.lock().unwrap();
-                        state.asking = asks.iter().map(|a| a.id.clone()).collect();
-                        state.running = false;
-                        state.cancel = None;
+                    let mut state = self.state.lock().unwrap();
+                    if cancel.is_cancelled() {
+                        return Some(End::Stopped);
                     }
-                    self.events.push(asks.into_iter().map(|a| Event::Ask { id: a.id, name: a.name, input: a.input }));
+                    state.asking = asks.iter().map(|a| a.id.clone()).collect();
+                    state.running = false;
+                    state.cancel = None;
+                    // A sender observing the pause and a reader draining the asks see the same
+                    // transition. A new turn cannot overtake the complete batch of asks.
+                    self.events.queue_all(asks.into_iter().map(|a| Event::Ask {
+                        id: a.id,
+                        name: a.name,
+                        input: a.input,
+                    }));
+                    drop(state);
+                    self.events.wake();
                     return None;
                 }
                 Some(event::end_of(conversation.last()))
