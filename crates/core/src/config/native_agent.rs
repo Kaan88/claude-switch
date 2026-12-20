@@ -16,6 +16,12 @@
 //! Rules (roadmap M2 P1) say what runs without asking: a command prefix or a path glob, for one
 //! folder or (`folder: null`) for every folder.
 //!
+//! Each endpoint has its own cold wait (`coldMinutes`, roadmap M5 L1): how long a native tab on it
+//! waits after its last turn before an early compaction may land. Unset, it follows the format.
+//! One value for every endpoint was saved before as `coldMinutes` here, over the endpoints: on
+//! reading it is taken over by each endpoint without a value of its own, and the first write
+//! through the lock gives it to them in the file and removes it (`config::pin_cold_waits`).
+//!
 //! MCP servers (roadmap M4 A3, decision E5): Switch's own list (`mcp`), filled once from
 //! OpenCode's config (`mcpImported` says it was), plus a project's `.mcp.json`, whose servers run
 //! only once the user allows each for that folder (`mcpAllowed`, with a fingerprint of the
@@ -47,6 +53,19 @@ impl Format {
             Format::Responses => "responses",
         }
     }
+
+    /// How long a tab on this format waits for its cache to go cold by default (roadmap M5 L1), in
+    /// minutes. An estimate set just before the gateway gives an idle conversation up
+    /// (claude-workers 0.8.1: 59 minutes for Claude, 30 for Codex), so that its cache has usually
+    /// gone by then; it is not a promise that a summary then costs nothing extra. The Responses
+    /// format does not go through the gateway and keeps the wait it always had.
+    pub fn cold_minutes(self) -> u32 {
+        match self {
+            Format::Anthropic => 55,
+            Format::OpenAi => 28,
+            Format::Responses => 30,
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Default)]
@@ -72,6 +91,29 @@ pub struct Endpoint {
     /// [`chatgpt_secret`], in place of a key, and the format is Responses.
     pub chatgpt: bool,
     pub models: Vec<Model>,
+    /// How long a tab on this endpoint waits after its last turn before an early compaction may
+    /// land, in minutes (roadmap M5 L1): see [`Format::cold_minutes`]. `None`: the format's default.
+    pub cold_minutes: Option<u32>,
+}
+
+impl Endpoint {
+    /// The endpoint's cold wait in minutes: its own, else its format's default.
+    pub fn cold_wait_minutes(&self) -> u32 {
+        self.cold_minutes.unwrap_or_else(|| self.format.cold_minutes())
+    }
+
+    /// How long a tab on this endpoint waits for its cache to go cold.
+    pub fn cold_wait(&self) -> std::time::Duration {
+        std::time::Duration::from_secs(u64::from(self.cold_wait_minutes()) * 60)
+    }
+
+    /// Whether the conversation's history stays cached from one turn to the next on this endpoint,
+    /// so that an early compaction waits for its cold wait: Claude and Codex through the gateway
+    /// (claude-workers #53 and #57 resume a conversation sent with `model-gateway-session`), and
+    /// ChatGPT signed in. A Responses endpoint with a key is not kept between turns.
+    pub fn caches_between_turns(&self) -> bool {
+        self.chatgpt || matches!(self.format, Format::Anthropic | Format::OpenAi)
+    }
 }
 
 /// The kind of a search provider.
@@ -238,16 +280,17 @@ pub struct NativeAgent {
     pub search: Vec<SearchProvider>,
     /// The provider WebSearch uses, by name; `None` (or a name no longer listed): the first.
     pub search_default: Option<String>,
-    /// How long a native tab waits after its last turn before an early compaction may land, in
-    /// minutes (roadmap M5 L1): the gateway's idle limit, after which the cache is cold anyway.
-    /// `None`: [`COLD_MINUTES`].
-    pub cold_minutes: Option<u32>,
 }
 
-/// The gateway's idle limit by default (claude-workers' `--followup-timeout 1800`).
-pub const COLD_MINUTES: u32 = 30;
-/// The choices Settings offer for [`NativeAgent::cold_minutes`].
-pub const COLD_CHOICES: [u32; 6] = [5, 15, 30, 45, 55, 60];
+/// The choices Settings offer for an endpoint's [`Endpoint::cold_minutes`].
+pub const COLD_CHOICES: [u32; 7] = [5, 15, 28, 30, 45, 55, 60];
+/// What a saved cold wait may be, in minutes; anything else is read as unset.
+const COLD_RANGE: std::ops::RangeInclusive<u32> = 1..=240;
+
+/// A saved cold wait: whole minutes from 1 to 240, else none.
+pub(super) fn read_cold_minutes(v: &Value) -> Option<u32> {
+    v.as_u64().and_then(|m| u32::try_from(m).ok()).filter(|m| COLD_RANGE.contains(m))
+}
 
 const MAX_SERVERS: usize = 64;
 const MAX_SEARCH: usize = 16;
@@ -365,6 +408,9 @@ const MAX_WINDOW: u64 = 10_000_000;
 impl NativeAgent {
     pub(super) fn read(v: &Value) -> Self {
         let mut endpoints: Vec<Endpoint> = Vec::new();
+        // The cold wait was one value for every endpoint before it was each endpoint's own: saved
+        // here, it is taken over by every endpoint without a value of its own.
+        let old_cold = read_cold_minutes(&v["coldMinutes"]);
         for e in v["endpoints"].as_array().into_iter().flatten().take(MAX_ENDPOINTS) {
             let name = e["name"].as_str().map(str::trim).unwrap_or_default();
             let base_url = e["baseUrl"].as_str().map(str::trim).unwrap_or_default();
@@ -394,6 +440,7 @@ impl NativeAgent {
             }
             let chatgpt = e["chatgpt"] == true;
             let format = if chatgpt { Format::Responses } else { format };
+            let cold_minutes = read_cold_minutes(&e["coldMinutes"]).or(old_cold);
             endpoints.push(Endpoint {
                 name: name.to_owned(),
                 format,
@@ -401,6 +448,7 @@ impl NativeAgent {
                 key_env,
                 chatgpt,
                 models,
+                cold_minutes,
             });
         }
         let mut rules: Vec<Rule> = Vec::new();
@@ -469,7 +517,6 @@ impl NativeAgent {
         }
         let search_default =
             v["searchDefault"].as_str().map(str::to_owned).filter(|d| search.iter().any(|p| &p.name == d));
-        let cold_minutes = v["coldMinutes"].as_u64().filter(|m| (1..=240).contains(m)).map(|m| m as u32);
         NativeAgent {
             endpoints,
             rules,
@@ -483,7 +530,6 @@ impl NativeAgent {
                 .as_str()
                 .zip(v["goalReviewer"][1].as_str())
                 .map(|(e, m)| (e.into(), m.into())),
-            cold_minutes,
         }
     }
 
@@ -491,11 +537,6 @@ impl NativeAgent {
     pub fn search_provider(&self) -> Option<&SearchProvider> {
         let named = self.search_default.as_deref().and_then(|d| self.search.iter().find(|p| p.name == d));
         named.or(self.search.first())
-    }
-
-    /// How long a tab waits for its cache to go cold.
-    pub fn cold_wait(&self) -> std::time::Duration {
-        std::time::Duration::from_secs(u64::from(self.cold_minutes.unwrap_or(COLD_MINUTES)) * 60)
     }
 
     /// The servers a native tab in `folder` starts: Switch's enabled ones, then the project's
@@ -556,6 +597,7 @@ impl NativeAgent {
                     "baseUrl": e.base_url,
                     "keyEnv": e.key_env,
                     "chatgpt": e.chatgpt,
+                    "coldMinutes": e.cold_minutes,
                     "models": e.models.iter().map(|m| json!({"id": m.id, "contextWindow": m.context_window, "efforts": m.efforts})).collect::<Vec<_>>(),
                 })
             })
@@ -593,7 +635,7 @@ impl NativeAgent {
         json!({
             "endpoints": endpoints, "rules": rules, "mcp": mcp,
             "mcpImported": self.mcp_imported, "mcpAllowed": allowed, "chatgptHostId": self.chatgpt_host_id,
-            "search": search, "searchDefault": self.search_default, "coldMinutes": self.cold_minutes, "goalReviewer": self.goal_reviewer,
+            "search": search, "searchDefault": self.search_default, "goalReviewer": self.goal_reviewer,
         })
     }
 }
@@ -652,6 +694,7 @@ mod tests {
                         context_window: Some(1_000_000),
                         efforts: vec!["low".into(), "max".into()],
                     }],
+                    cold_minutes: Some(55),
                 },
                 Endpoint {
                     name: "GPT".into(),
@@ -660,6 +703,7 @@ mod tests {
                     key_env: Some("GATEWAY_KEY".into()),
                     chatgpt: false,
                     models: vec![Model { id: "gpt-6.2-sol".into(), context_window: None, efforts: Vec::new() }],
+                    cold_minutes: None,
                 },
                 Endpoint {
                     name: "ChatGPT".into(),
@@ -668,28 +712,72 @@ mod tests {
                     key_env: None,
                     chatgpt: true,
                     models: Vec::new(),
+                    cold_minutes: Some(12),
                 },
             ],
             rules: Vec::new(),
             chatgpt_host_id: Some("urn:uuid:11111111-2222-3333-4444-555555555555".into()),
             goal_reviewer: Some(("work".into(), "review".into())),
-            cold_minutes: Some(55),
             ..NativeAgent::default()
         };
-        assert_eq!(saved.cold_wait(), std::time::Duration::from_secs(55 * 60));
-        assert_eq!(NativeAgent::default().cold_wait(), std::time::Duration::from_secs(30 * 60));
+        assert_eq!(saved.endpoints[0].cold_wait(), std::time::Duration::from_secs(55 * 60));
+        assert_eq!(
+            saved.endpoints[1].cold_wait(),
+            std::time::Duration::from_secs(28 * 60),
+            "no value of its own: the format's"
+        );
         assert_eq!(NativeAgent::read(&saved.json()), saved);
         assert!(!saved.json().to_string().contains("access"), "no token in the settings");
         assert_eq!(NativeAgent::read(&Value::Null), NativeAgent::default());
         let odd = json!({"endpoints": [
             {"name": "", "baseUrl": "x"},
-            {"name": "A", "baseUrl": "http://a", "keyEnv": "not a name; rm -rf", "models": [{"id": "m", "contextWindow": 5}, {"id": "m"}]},
+            {"name": "A", "baseUrl": "http://a", "keyEnv": "not a name; rm -rf", "coldMinutes": 0, "models": [{"id": "m", "contextWindow": 5}, {"id": "m"}]},
             {"name": "A", "baseUrl": "http://dup"}
         ]});
         let read = NativeAgent::read(&odd);
         assert_eq!(read.endpoints.len(), 1);
         assert_eq!(read.endpoints[0].key_env, None);
+        assert_eq!(read.endpoints[0].cold_minutes, None, "outside 1 to 240 is unset");
         assert_eq!(read.endpoints[0].models, vec![Model { id: "m".into(), context_window: None, efforts: Vec::new() }]);
+    }
+
+    #[test]
+    fn each_format_has_its_own_cold_wait_and_the_old_single_one_is_taken_over() {
+        for (format, minutes) in [(Format::Anthropic, 55), (Format::OpenAi, 28), (Format::Responses, 30)] {
+            let e = Endpoint { format, cold_minutes: None, ..Endpoint::default() };
+            assert_eq!(e.cold_wait_minutes(), minutes);
+            assert_eq!(e.cold_wait(), std::time::Duration::from_secs(u64::from(minutes) * 60));
+            assert!(COLD_CHOICES.contains(&minutes) && minutes <= 240);
+        }
+        // What keeps a conversation's cache between turns, so that an early compaction waits for it.
+        for (format, chatgpt, caches) in [
+            (Format::Anthropic, false, true),
+            (Format::OpenAi, false, true),
+            (Format::Responses, false, false),
+            (Format::Responses, true, true),
+        ] {
+            let e = Endpoint { format, chatgpt, ..Endpoint::default() };
+            assert_eq!(e.caches_between_turns(), caches);
+        }
+        // Before it was each endpoint's own, one value stood for all of them.
+        let old = json!({"coldMinutes": 55, "endpoints": [
+            {"name": "Claude", "baseUrl": "http://gw", "format": "anthropic"},
+            {"name": "GPT", "baseUrl": "http://gw", "format": "openai", "coldMinutes": 40},
+            {"name": "ChatGPT", "baseUrl": "http://x", "format": "responses", "coldMinutes": 300}
+        ]});
+        let read = NativeAgent::read(&old);
+        let own: Vec<Option<u32>> = read.endpoints.iter().map(|e| e.cold_minutes).collect();
+        assert_eq!(own, [Some(55), Some(40), Some(55)], "the endpoint's own wins; an invalid one is none");
+        let written = read.json();
+        assert!(written["coldMinutes"].is_null(), "the single value is not written again");
+        assert_eq!(written["endpoints"][0]["coldMinutes"], 55, "each endpoint's is");
+        assert_eq!(NativeAgent::read(&written), read);
+        // Out of range, or not a whole number: ignored, like an endpoint without a value.
+        for odd in [json!(0), json!(241), json!(-5), json!("30"), json!(30.5)] {
+            let read =
+                NativeAgent::read(&json!({"coldMinutes": odd, "endpoints": [{"name": "A", "baseUrl": "http://a"}]}));
+            assert_eq!(read.endpoints[0].cold_minutes, None, "{odd}");
+        }
     }
 
     #[test]

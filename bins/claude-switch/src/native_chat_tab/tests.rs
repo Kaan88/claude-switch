@@ -5,7 +5,7 @@ use claude_switch_core::config::{Endpoint, NativeFormat, NativeModel};
 
 use super::*;
 use crate::source::Source;
-use claude_switch_core::compact::{AutoHandover, HardPoint};
+use claude_switch_core::compact::{AutoHandover, ContinueIn, HardPoint};
 
 #[test]
 fn auto_menu_explains_permissions_before_opt_in() {
@@ -38,6 +38,7 @@ fn endpoint(url: &str) -> Endpoint {
         key_env: None,
         chatgpt: false,
         models: vec![NativeModel { id: "sonnet".into(), context_window: Some(200_000), efforts: Vec::new() }],
+        cold_minutes: None,
     }
 }
 
@@ -164,10 +165,10 @@ fn the_handover_point_reads_tokens_percent_and_claudes() {
 
 /// A native tab on a real settings folder, and its history file.
 fn tab_with_history(name: &str, model: &FakeModel) -> (AppState, u64, PathBuf) {
-    tab_with_history_on(name, endpoint(&model.url))
+    tab_with_endpoint(name, endpoint(&model.url))
 }
 
-fn tab_with_history_on(name: &str, endpoint: Endpoint) -> (AppState, u64, PathBuf) {
+fn tab_with_endpoint(name: &str, endpoint: Endpoint) -> (AppState, u64, PathBuf) {
     let scratch = crate::testing::Scratch::created(&format!("cs-native-handover-{name}"));
     let roots = claude_switch_core::Roots { home: scratch.join("home"), appdata: scratch.join("appdata") };
     std::fs::create_dir_all(roots.config_file().parent().unwrap()).unwrap();
@@ -253,7 +254,7 @@ fn native_history_is_saved_before_summarizing_reopening_or_closing() {
         fake::anthropic_turn(&[r#"{"goal":"review the failed command"}"#], &[], Tokens::default()),
     ]);
     let provider = crate::opencode_chat::new_session_id();
-    let (mut st, id, path) = tab_with_history_on("flush", Endpoint { name: provider.clone(), ..endpoint(&model.url) });
+    let (mut st, id, path) = tab_with_endpoint("flush", Endpoint { name: provider.clone(), ..endpoint(&model.url) });
     let session = st.native_session(id).unwrap();
     session.send("Run the command.");
     wait(&mut st, "the permission request", |_| session.is_asking());
@@ -335,7 +336,11 @@ fn past_the_point_the_handover_is_offered_or_started_by_the_setting() {
     assert!(st.native_lives[&id].handover.is_none());
     st.native_lives[&id].meter.full.store(true, Ordering::Relaxed);
     st.check_native_points(Instant::now());
-    assert!(st.native_lives[&id].handover.is_some(), "automatic: started (a full conversation does not wait)");
+    assert!(
+        st.native_lives[&id].compaction.is_some(),
+        "automatic: compacted in place, a full conversation does not wait"
+    );
+    assert!(st.native_lives[&id].handover.is_none(), "never a new session by itself");
 }
 
 #[test]
@@ -610,8 +615,10 @@ fn a_compaction_goes_on_in_the_same_session_from_the_summary() {
     st.native_lives[&id].meter.tokens.store(150_000, Ordering::Relaxed);
     st.ask_native_compaction(id);
     assert!(st.native_lives[&id].compaction.is_some(), "the summary is being written");
+    assert!(st.toasts.find(|t| t.contains("Compacting")).is_some(), "asked for: said shortly");
     wait(&mut st, "compacted", |st| st.native_lives[&id].meter.tokens.load(Ordering::Relaxed) == 0);
     assert_eq!(st.tabs.get(id).unwrap().native.as_ref().unwrap().session, saved.session, "the same session");
+    assert_eq!(notice(&st, id).as_deref(), Some(crate::native_chat::COMPACTED), "asked for: said in a line");
     let summary = model.model_requests()[1].json().to_string();
     assert!(summary.contains("Summarize only.") && summary.contains("the parser is fixed"), "{summary}");
     // Reopened from its file, the session goes on from the summary.
@@ -623,6 +630,145 @@ fn a_compaction_goes_on_in_the_same_session_from_the_summary() {
         shown.iter().any(|x| matches!(&x.kind, claude_switch_agent::shown::ShownKind::Compacted(t) if t.contains("finish the parser"))),
         "{shown:?}"
     );
+}
+
+/// What the tab's pane says in the chat at its newest status.
+fn notice(st: &AppState, id: u64) -> Option<String> {
+    let pane = st.tabs.get(id).unwrap().opencode_chat.as_ref().unwrap();
+    pane.attention_status().and_then(|s| s.notice.clone())
+}
+
+/// A native tab whose conversation holds one prompt and its answer, written to its file by a
+/// session of its own (the first reply of the model's script), and which is open on it again.
+fn tab_with_a_turn(name: &str, model: &FakeModel, prompt: &str) -> (AppState, u64, PathBuf, NativeTab, PathBuf) {
+    let (mut st, id, file) = tab_with_history(name, model);
+    let saved = st.tabs.get(id).unwrap().native.clone().unwrap();
+    let dir = st.tabs.get(id).unwrap().folder.clone().unwrap();
+    st.close_tab_now(id);
+    {
+        let mut config = agent_config(&endpoint(&model.url), String::new(), "sonnet");
+        config.cwd = dir.clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let tx = std::sync::Mutex::new(tx);
+        let wake: claude_switch_agent::Wake = std::sync::Arc::new(move || {
+            let _ = tx.lock().unwrap().send(());
+        });
+        let s = claude_switch_agent::Session::open_file(saved.session.clone(), config, &file, wake).unwrap();
+        s.send(prompt);
+        let deadline = Instant::now() + std::time::Duration::from_secs(20);
+        while !s.drain().iter().any(|e| matches!(e, claude_switch_agent::Event::Idle(_))) {
+            assert!(Instant::now() < deadline);
+            let _ = rx.recv_timeout(std::time::Duration::from_millis(50));
+        }
+    }
+    let id = st.open_native_agent_tab(&dir, Some(saved.clone()), None).unwrap();
+    wait(&mut st, "the tab idle", |st| st.native_lives[&id].meter.idle.load(Ordering::Relaxed));
+    (st, id, file, saved, dir)
+}
+
+fn prompts_and_answers(shown: &[claude_switch_agent::shown::Shown]) -> (Vec<String>, Vec<String>) {
+    use claude_switch_agent::shown::ShownKind;
+    let texts = |want_answer: bool| {
+        shown
+            .iter()
+            .filter_map(|s| match &s.kind {
+                ShownKind::Answer(t) if want_answer => Some(t.clone()),
+                ShownKind::Prompt(t) if !want_answer => Some(t.clone()),
+                _ => None,
+            })
+            .collect()
+    };
+    (texts(false), texts(true))
+}
+
+#[test]
+fn an_automatic_compaction_stays_in_the_session_whatever_where_it_continues_says_and_comes_again() {
+    use claude_switch_agent::shown::ShownKind;
+    for continue_in in [ContinueIn::FreshSession, ContinueIn::NewTab] {
+        let model = FakeModel::start(vec![
+            fake::anthropic_turn(&["Done: the parser is fixed."], &[], Tokens::default()),
+            fake::anthropic_turn(&[r#"{"goal":"finish the parser","errors":"none"}"#], &[], Tokens::default()),
+            fake::anthropic_turn(&[r#"{"goal":"ship the parser","errors":"none"}"#], &[], Tokens::default()),
+        ]);
+        let (mut st, id, _file, saved, _dir) =
+            tab_with_a_turn(&format!("auto-{continue_in:?}"), &model, "Fix the parser please");
+        st.config.compact.auto_point = HardPoint::Tokens(160_000);
+        st.config.compact.auto = AutoHandover::Automatic;
+        st.config.compact.set_continue_in(continue_in);
+        // Past the point: compacted in the same session, whatever "Where it continues" says, and
+        // quietly: no toast, nothing in the chat but the muted line.
+        st.native_lives[&id].meter.tokens.store(170_000, Ordering::Relaxed);
+        st.check_native_points(Instant::now());
+        assert!(st.native_lives[&id].compaction.is_some(), "{continue_in:?}: the summary is being written");
+        assert!(st.native_lives[&id].handover.is_none(), "{continue_in:?}: not a handover to a new session");
+        assert!(st.toasts.find(|t| t.contains("Compacting")).is_none(), "{continue_in:?}: no toast");
+        wait(&mut st, "compacted", |st| st.native_lives[&id].meter.tokens.load(Ordering::Relaxed) == 0);
+        let native = st.tabs.get(id).unwrap().native.clone().unwrap();
+        assert_eq!(native.session, saved.session, "{continue_in:?}: the same session");
+        assert!(!st.native_lives[&id].offered, "{continue_in:?}: so the point can trigger again");
+        assert!(notice(&st, id).is_none(), "{continue_in:?}: nothing said in the chat");
+        let shown = live_session(&st, id).shown();
+        let summaries: Vec<String> = shown
+            .iter()
+            .filter_map(|s| match &s.kind {
+                ShownKind::Compacted(t) => Some(t.clone()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(summaries.len(), 1, "{continue_in:?}: one muted line");
+        assert!(summaries[0].contains("finish the parser"), "{summaries:?}");
+        assert_eq!(
+            prompts_and_answers(&shown),
+            (vec!["Fix the parser please".to_owned()], vec!["Done: the parser is fixed.".to_owned()])
+        );
+        // The conversation grows past the point again: a second one, in the same session still.
+        let live = st.native_lives.get(&id).unwrap();
+        live.meter.idle.store(true, Ordering::Relaxed);
+        *live.meter.idle_since.lock().unwrap() = Some(Instant::now());
+        live.meter.tokens.store(170_000, Ordering::Relaxed);
+        st.check_native_points(Instant::now());
+        assert!(st.native_lives[&id].compaction.is_some(), "{continue_in:?}: a second summary is written");
+        wait(&mut st, "compacted again", |st| st.native_lives[&id].meter.tokens.load(Ordering::Relaxed) == 0);
+        assert_eq!(st.tabs.get(id).unwrap().native.as_ref().unwrap().session, saved.session);
+        let shown = live_session(&st, id).shown();
+        let summaries: Vec<String> = shown
+            .iter()
+            .filter_map(|s| match &s.kind {
+                ShownKind::Compacted(t) => Some(t.clone()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(summaries.len(), 2, "{continue_in:?}: two muted lines");
+        assert!(summaries[1].contains("ship the parser"), "{summaries:?}");
+        assert_eq!(
+            prompts_and_answers(&shown),
+            (vec!["Fix the parser please".to_owned()], vec!["Done: the parser is fixed.".to_owned()]),
+            "{continue_in:?}: the messages above are all still there"
+        );
+    }
+}
+
+#[test]
+fn the_early_compaction_runs_whatever_where_it_continues_says() {
+    let model = FakeModel::start(Vec::new());
+    let (mut st, id, _) = tab_with_history("early-anywhere", &model);
+    st.config.compact.auto_point = HardPoint::Tokens(160_000);
+    st.config.compact.auto = AutoHandover::Automatic;
+    let minutes = |m: u64| std::time::Duration::from_secs(m * 60);
+    for continue_in in [ContinueIn::FreshSession, ContinueIn::NewTab, ContinueIn::SameSession] {
+        st.config.compact.set_continue_in(continue_in);
+        let live = st.native_lives.get(&id).unwrap();
+        live.meter.idle.store(true, Ordering::Relaxed);
+        *live.meter.idle_since.lock().unwrap() = Some(Instant::now() - minutes(55));
+        live.meter.tokens.store(90_000, Ordering::Relaxed);
+        st.check_native_points(Instant::now());
+        assert!(st.native_lives[&id].compaction.is_some(), "{continue_in:?}: past half the point and cold");
+        assert!(st.toasts.find(|t| t.contains("Compacting")).is_none(), "{continue_in:?}: quiet");
+        // Put back, for the next setting.
+        let live = st.native_lives.get_mut(&id).unwrap();
+        live.compaction = None;
+        live.offered = false;
+    }
 }
 
 #[test]
@@ -638,9 +784,9 @@ fn an_automatic_compaction_lands_early_only_once_the_cache_is_cold_and_at_the_po
         live.meter.tokens.store(tokens, Ordering::Relaxed);
     };
     let now = Instant::now();
-    // Past half the point: early, once the cache has gone cold (the wait from Settings).
+    // Past half the point: early, once the cache has gone cold (the endpoint's own wait).
     let (mut st, id, _) = tab_with_history("cold", &model);
-    st.config.native_agent.cold_minutes = Some(55);
+    st.config.native_agent.endpoints[0].cold_minutes = Some(55);
     let cold = std::time::Duration::from_secs(55 * 60);
     set(&mut st, id, 90_000, now);
     st.check_native_points(now);
@@ -659,9 +805,9 @@ fn an_automatic_compaction_lands_early_only_once_the_cache_is_cold_and_at_the_po
     set(&mut st, id, 170_000, now);
     st.check_native_points(now);
     assert!(st.native_lives[&id].compaction.is_some(), "at the point");
-    // An endpoint that caches nothing between turns (GPT through the gateway) never lands early.
-    let (mut st, id, _) = tab_with_history("gpt", &model);
-    st.config.native_agent.endpoints[0].format = NativeFormat::OpenAi;
+    // A Responses endpoint with a key is not kept between turns: it never lands early.
+    let (mut st, id, _) =
+        tab_with_endpoint("responses-key", Endpoint { format: NativeFormat::Responses, ..endpoint(&model.url) });
     set(&mut st, id, 90_000, now);
     st.check_native_points(now + cold);
     assert!(!st.native_lives[&id].writing() && st.native_cold_deadline().is_none());
@@ -802,4 +948,316 @@ fn native_goal_switch_precedes_the_next_round() {
     assert!(model.model_requests().is_empty());
     wait(&mut st, "review", |st| !st.native_goal_active(id) && model.model_requests().len() == 3);
     assert!(model.model_requests().iter().all(|r| r.json()["model"] == "opus"));
+}
+
+#[test]
+fn a_chat_completions_tab_lands_early_once_its_gateway_lets_the_conversation_go() {
+    let model = FakeModel::start(Vec::new());
+    let set = |st: &mut AppState, id: u64, since: Instant| {
+        st.config.compact.auto_point = HardPoint::Tokens(160_000);
+        st.config.compact.auto = AutoHandover::Automatic;
+        st.config.compact.set_continue_in(ContinueIn::SameSession);
+        let live = st.native_lives.get(&id).unwrap();
+        live.meter.idle.store(true, Ordering::Relaxed);
+        *live.meter.idle_since.lock().unwrap() = Some(since);
+        live.meter.tokens.store(90_000, Ordering::Relaxed);
+    };
+    let minutes = |m: u64| std::time::Duration::from_secs(m * 60);
+    let now = Instant::now();
+    // No wait of its own: the format's, 28 minutes, just under the 30 the gateway keeps a Codex
+    // conversation (claude-workers #57).
+    let gpt = Endpoint { format: NativeFormat::OpenAi, ..endpoint(&model.url) };
+    let (mut st, id, _) = tab_with_endpoint("gpt", gpt.clone());
+    set(&mut st, id, now);
+    st.check_native_points(now);
+    assert_eq!(st.native_cold_deadline(), Some(now + minutes(28)));
+    st.check_native_points(now + minutes(28) - std::time::Duration::from_secs(1));
+    assert!(!st.native_lives[&id].writing(), "just before 28 minutes: not yet");
+    st.check_native_points(now + minutes(28));
+    assert!(st.native_lives[&id].compaction.is_some(), "at 28 minutes: compacted");
+    assert_eq!(st.native_cold_deadline(), None);
+    // A wait of the endpoint's own is waited instead of the format's.
+    let (mut st, id, _) = tab_with_endpoint("gpt-own", Endpoint { cold_minutes: Some(5), ..gpt });
+    set(&mut st, id, now);
+    st.check_native_points(now);
+    assert_eq!(st.native_cold_deadline(), Some(now + minutes(5)));
+    st.check_native_points(now + minutes(5));
+    assert!(st.native_lives[&id].compaction.is_some());
+}
+
+#[test]
+fn a_tab_moved_to_another_endpoint_keeps_its_tokens_and_idle_time_and_waits_that_endpoints_wait() {
+    use crate::opencode_chat::types::ModelRef;
+    let model = FakeModel::start(Vec::new());
+    let (mut st, a, _) = tab_with_history("cold-switch", &model);
+    // Three more endpoints: one keeps conversations for less long, one for longer, and one whose
+    // model has a smaller window.
+    let mut short = endpoint(&model.url);
+    short.name = "Claude short".into();
+    short.cold_minutes = Some(15);
+    let mut long = endpoint(&model.url);
+    long.name = "Claude long".into();
+    long.cold_minutes = Some(90);
+    let mut small = endpoint(&model.url);
+    small.name = "Claude small".into();
+    small.models[0].context_window = Some(94_000);
+    st.config.native_agent.endpoints.push(short);
+    st.config.native_agent.endpoints.push(long);
+    st.config.native_agent.endpoints.push(small);
+    st.config.compact.auto_point = HardPoint::Tokens(160_000);
+    st.config.compact.auto = AutoHandover::Automatic;
+    st.config.compact.set_continue_in(ContinueIn::SameSession);
+    let dir = st.tabs.get(a).unwrap().folder.clone().unwrap();
+    let b = st.open_native_agent_tab(&dir, None, None).unwrap();
+    let c = st.open_native_agent_tab(&dir, None, None).unwrap();
+    let minutes = |m: u64| std::time::Duration::from_secs(m * 60);
+    let since = Instant::now() - minutes(20);
+    // Three tabs idle for twenty minutes, past half the point, on the first endpoint (55 minutes).
+    for id in [a, b, c] {
+        let live = st.native_lives.get(&id).unwrap();
+        live.meter.idle.store(true, Ordering::Relaxed);
+        *live.meter.idle_since.lock().unwrap() = Some(since);
+        live.meter.tokens.store(90_000, Ordering::Relaxed);
+    }
+    st.check_native_points(since + minutes(20));
+    assert_eq!(st.native_cold_deadline(), Some(since + minutes(55)));
+    // The picker moves each to another endpoint. Nothing is set again afterwards: each tab's token
+    // count and idle time come along, and it is judged by the new endpoint's window and wait.
+    let pick = |st: &mut AppState, id: u64, provider: &str| {
+        *st.native_lives[&id].meter.switch.lock().unwrap() =
+            Some(ModelRef { provider: provider.into(), id: "sonnet".into(), variant: None });
+    };
+    pick(&mut st, a, "Claude short");
+    pick(&mut st, b, "Claude long");
+    pick(&mut st, c, "Claude small");
+    wait(&mut st, "switched", |st| {
+        [a, b, c].iter().all(|id| st.tabs.get(*id).unwrap().native.as_ref().unwrap().endpoint != "Claude")
+    });
+    for id in [a, b, c] {
+        st.tabs.get_mut(id).unwrap().opencode_chat.as_mut().unwrap().drain(Instant::now());
+    }
+    let now = since + minutes(20);
+    st.check_native_points(now);
+    assert!(st.native_lives[&a].compaction.is_some(), "twenty minutes idle is past the short wait: at once");
+    assert!(!st.native_lives[&b].writing(), "the long wait: not yet");
+    assert_eq!(st.native_lives[&b].meter.tokens.load(Ordering::Relaxed), 90_000, "the token count came along");
+    assert_eq!(*st.native_lives[&b].meter.idle_since.lock().unwrap(), Some(since), "and the idle time");
+    assert_eq!(st.native_cold_deadline(), Some(since + minutes(90)));
+    assert!(st.native_lives[&c].compaction.is_some(), "past the small window's point: at once");
+}
+
+/// A native tab on a real settings folder whose file holds its endpoint (waiting 55 minutes) and
+/// compacts in place, automatically, from 160K tokens. The roots, for another window's writes.
+fn tab_with_saved_config(name: &str, model: &FakeModel) -> (AppState, u64, claude_switch_core::Roots) {
+    let scratch = crate::testing::Scratch::created(&format!("cs-native-handover-{name}"));
+    let roots = claude_switch_core::Roots { home: scratch.join("home"), appdata: scratch.join("appdata") };
+    std::fs::create_dir_all(roots.config_file().parent().unwrap()).unwrap();
+    let dir = scratch.join("work");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::mem::forget(scratch);
+    let mut e = endpoint(&model.url);
+    e.cold_minutes = Some(55);
+    let mut file = claude_switch_core::config::load(&roots);
+    file.native_agent.endpoints = vec![e];
+    claude_switch_core::config::save(&roots, &file).unwrap();
+    claude_switch_core::config::update_compact(&roots, |p| {
+        p.auto_point = HardPoint::Tokens(160_000);
+        p.auto = AutoHandover::Automatic;
+        p.set_continue_in(ContinueIn::SameSession);
+        Ok(())
+    })
+    .unwrap();
+    let mut st = AppState::new(Source::Real(roots.clone()), None, Default::default());
+    let id = st.open_native_agent_tab(&dir, None, None).unwrap();
+    (st, id, roots)
+}
+
+#[test]
+fn another_windows_shorter_wait_reaches_the_open_tab_through_the_next_save() {
+    let model = FakeModel::start(Vec::new());
+    let (mut st, id, roots) = tab_with_saved_config("cold-other-window", &model);
+    let minutes = |m: u64| std::time::Duration::from_secs(m * 60);
+    let since = Instant::now() - minutes(20);
+    // Idle for twenty minutes on a 55-minute wait: not yet.
+    let live = st.native_lives.get(&id).unwrap();
+    live.meter.idle.store(true, Ordering::Relaxed);
+    *live.meter.idle_since.lock().unwrap() = Some(since);
+    live.meter.tokens.store(90_000, Ordering::Relaxed);
+    st.check_native_points(since + minutes(20));
+    assert_eq!(st.native_cold_deadline(), Some(since + minutes(55)));
+    // Another window: the wait is 15 minutes now, and it shows hidden files.
+    let mut other = claude_switch_core::config::load(&roots);
+    other.native_agent.endpoints[0].cold_minutes = Some(15);
+    other.show_hidden = true;
+    claude_switch_core::config::save(&roots, &other).unwrap();
+    // This window saves something else: the save brings the other's change in, and the tab is
+    // judged again at once, not at the wake its old deadline asked for.
+    st.config.show_archived = !st.config.show_archived;
+    st.save_config();
+    assert_eq!(st.config.native_agent.endpoints[0].cold_minutes, Some(15), "brought in by the save");
+    assert!(st.config.show_hidden, "and the rest of that window's change");
+    assert!(st.native_lives[&id].compaction.is_some(), "twenty minutes idle is past fifteen: compacted at once");
+    assert_eq!(st.native_cold_deadline(), None);
+}
+
+#[test]
+fn an_open_tab_does_not_use_a_replacement_endpoints_wait_or_model() {
+    let model = FakeModel::start(vec![fake::anthropic_turn(&["Answer."], &[], Tokens::default())]);
+    let replacement = FakeModel::start(Vec::new());
+    let (mut st, id, _, _, dir) = tab_with_a_turn("endpoint-replaced", &model, "A question");
+    let original = st.config.native_agent.endpoints[0].clone();
+    st.config.compact.auto_point = HardPoint::Tokens(160_000);
+    st.config.compact.auto = AutoHandover::Automatic;
+    let now = Instant::now();
+    let live = &st.native_lives[&id];
+    live.meter.tokens.store(90_000, Ordering::Relaxed);
+    *live.meter.idle_since.lock().unwrap() = Some(now - std::time::Duration::from_secs(600));
+
+    let mut changed = original.clone();
+    changed.cold_minutes = Some(5);
+    changed.format = NativeFormat::OpenAi;
+    st.config.native_agent.endpoints = vec![changed.clone()];
+    st.check_native_points(now);
+    assert!(!st.native_lives[&id].writing(), "a changed format cannot set the wait");
+    assert_eq!(st.native_cold_deadline(), None);
+
+    changed.format = original.format;
+    changed.base_url.clone_from(&replacement.url);
+    st.config.native_agent.endpoints = vec![changed];
+    st.drain_opencode_chats(now);
+    st.drain_opencode_chats(now);
+    assert_eq!(notice(&st, id).as_deref(), Some(crate::native_chat::ENDPOINT_CHANGED));
+    assert!(!st.native_lives[&id].writing(), "a changed address cannot set the wait");
+
+    st.ask_native_compaction(id);
+    wait(&mut st, "the tab's own model was refused", |st| !st.native_lives[&id].writing());
+    assert!(notice(&st, id).unwrap().contains(crate::native_chat::ENDPOINT_CHANGED));
+    assert!(replacement.requests().is_empty());
+
+    // Allowing a project server restarts the pane, but is not a choice to move gateways.
+    std::fs::write(dir.join(".mcp.json"), r#"{"mcpServers":{"fixture":{"command":"nonexistent-switch-test-server"}}}"#)
+        .unwrap();
+    let server = claude_switch_core::config::project_mcp(&dir).pop().unwrap();
+    st.native_lives[&id].meter.allow_mcp.lock().unwrap().push((server.name.clone(), server.fingerprint()));
+    st.check_native_points(now);
+    assert!(st.bound_endpoint(&st.native_lives[&id]).is_err(), "an automatic reopen cannot rebind the tab");
+
+    st.config.native_agent.endpoints.clear();
+    st.check_native_points(now);
+    assert!(st.bound_endpoint(&st.native_lives[&id]).is_err());
+}
+
+#[test]
+fn a_discarded_automatic_summary_is_retried_on_the_completion_wake() {
+    let model = FakeModel::start(vec![fake::anthropic_turn(&["Answer."], &[], Tokens::default())]);
+    let (mut st, id, _, _, _) = tab_with_a_turn("stale-summary-wake", &model, "A question");
+    st.config.compact.auto_point = HardPoint::Tokens(160_000);
+    st.config.compact.auto = AutoHandover::Automatic;
+    let live = st.native_lives.get_mut(&id).unwrap();
+    live.meter.tokens.store(170_000, Ordering::Relaxed);
+    live.compaction = Some((Job::start(|| {}, |_, _| Ok("Outdated summary".into())).unwrap(), u64::MAX));
+    live.compaction_point = Some(CompactionPoint::Hard);
+    finish_summary_job(&mut st, id);
+    assert!(st.native_lives[&id].compaction.is_some(), "the completion wake alone starts the retry");
+    assert!(notice(&st, id).is_none());
+}
+
+fn finish_summary_job(st: &mut AppState, id: u64) {
+    let job = &st.native_lives[&id].compaction.as_ref().unwrap().0;
+    let deadline = Instant::now() + std::time::Duration::from_secs(20);
+    while job.running() {
+        assert!(Instant::now() < deadline);
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert!(st.take_native_handovers());
+}
+
+#[test]
+fn automatic_writer_failures_back_off_until_the_context_reaches_the_next_point() {
+    for full in [false, true] {
+        let refused = || fake::error(true, 400, "invalid_request_error", "fixture writer failure");
+        let model = FakeModel::start(vec![
+            fake::anthropic_turn(&["Answer."], &[], Tokens::default()),
+            refused(),
+            refused(),
+            refused(),
+        ]);
+        let (mut st, id, _, _, _) = tab_with_a_turn(&format!("writer-retry-{full}"), &model, "A question");
+        st.config.compact.auto_point = HardPoint::Tokens(160_000);
+        st.config.compact.auto = AutoHandover::Automatic;
+        let now = Instant::now();
+        let meter = st.native_lives[&id].meter.clone();
+        *meter.idle_since.lock().unwrap() = Some(now - Duration::from_secs(3600));
+        meter.tokens.store(90_000, Ordering::Relaxed);
+        st.check_native_points(now);
+        finish_summary_job(&mut st, id);
+        let first = st.native_cold_deadline().expect("first retry wakes the window");
+        assert_eq!(st.native_lives[&id].retry.as_ref().unwrap().pause, Duration::from_secs(15));
+        st.check_native_points(first - Duration::from_millis(1));
+        assert!(!st.native_lives[&id].writing());
+        st.check_native_points(first);
+        assert!(st.native_lives[&id].writing(), "the retry starts at its deadline");
+        finish_summary_job(&mut st, id);
+        let retry = st.native_lives[&id].retry.as_ref().expect("second retry");
+        assert_eq!(retry.pause, Duration::from_secs(30));
+        let before_retry = retry.at - Duration::from_secs(1);
+        if full {
+            meter.full.store(true, Ordering::Relaxed);
+        } else {
+            meter.tokens.store(160_000, Ordering::Relaxed);
+        }
+        st.check_native_points(before_retry);
+        assert!(st.native_lives[&id].writing(), "the next point bypasses the early retry delay");
+        finish_summary_job(&mut st, id);
+        assert!(!st.native_lives[&id].writing(), "a failing writer cannot spin at the hard point");
+    }
+}
+
+#[test]
+fn an_open_native_tab_does_not_start_compaction_while_undo_is_staged() {
+    let model = FakeModel::start(vec![fake::anthropic_turn(&["Answer."], &[], Tokens::default())]);
+    let (mut st, id, file, saved, dir) = tab_with_a_turn("staged-undo", &model, "A question");
+    st.close_tab_now(id);
+    {
+        let mut config = agent_config(&endpoint(&model.url), String::new(), "sonnet");
+        config.cwd.clone_from(&dir);
+        let session =
+            claude_switch_agent::Session::open_file(saved.session.clone(), config, &file, Arc::new(|| {})).unwrap();
+        let prompt = session.shown().into_iter().find_map(|s| s.message_id).unwrap();
+        session.stage_undo(&prompt, false).unwrap();
+    }
+    let id = st.open_native_agent_tab(&dir, Some(saved), None).unwrap();
+    st.drain_opencode_chats(Instant::now());
+    st.config.compact.auto = AutoHandover::Automatic;
+    st.native_lives[&id].meter.full.store(true, Ordering::Relaxed);
+    st.check_native_points(Instant::now());
+    assert!(!st.native_lives[&id].writing());
+    assert_eq!(st.native_cold_deadline(), None);
+    st.ask_native_compaction(id);
+    assert!(!st.native_lives[&id].writing());
+}
+
+#[test]
+fn a_foreign_exchange_blocks_the_writer_until_the_tab_is_reopened() {
+    use std::io::Write as _;
+    let model = FakeModel::start(vec![fake::anthropic_turn(&["Answer."], &[], Tokens::default())]);
+    let (mut st, id, file, _, _) = tab_with_a_turn("foreign-before-summary", &model, "A question");
+    let mut writer = std::fs::OpenOptions::new().append(true).open(file).unwrap();
+    writeln!(
+        writer,
+        "{}",
+        serde_json::json!({"type": "user", "message": {"role": "user", "content": "Another question"}})
+    )
+    .unwrap();
+    st.config.compact.auto = AutoHandover::Automatic;
+    st.native_lives[&id].meter.full.store(true, Ordering::Relaxed);
+    let now = Instant::now();
+    st.check_native_points(now);
+    assert!(!st.native_writing(id));
+    st.drain_opencode_chats(now);
+    assert!(notice(&st, id).unwrap().contains("Close and reopen this tab"));
+    st.check_native_points(now + Duration::from_secs(301));
+    assert!(!st.native_writing(id));
+    assert_eq!(st.native_cold_deadline(), None);
+    assert_eq!(model.model_requests().len(), 1);
 }
