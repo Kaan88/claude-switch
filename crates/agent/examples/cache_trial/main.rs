@@ -4,8 +4,10 @@
 //! `cargo run -p claude-switch-agent --example cache_trial -- --base-url URL --model ID --key-env NAME`
 //!
 //! Each trial is a new session with other text, of at most three requests, one to a turn, and a
-//! run makes at most three trials and sends at most 600,000 input tokens: the provider's client is
-//! refused a request beyond that, its own tries of a failed one included. It starts no MCP server,
+//! run makes at most three trials. Its 600,000 input-token budget combines reported input and
+//! reservations for attempts without a count. The first estimate uses one token per two measured
+//! bytes and later estimates use the last measured token rate plus 15%. A response without input
+//! usage ends the run. The provider's client checks the budget on retries too. It starts no MCP server,
 //! offers Read, Grep and Glob as a tab does but runs no tool at all (a call is refused before
 //! anything happens, and the trial ends), and works in a temporary folder of its own. The key is
 //! taken from the variable named, and never printed.

@@ -5,23 +5,25 @@
 #[path = "../examples/cache_trial/trial.rs"]
 mod trial;
 
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use claude_switch_agent::fake::{self, Call, FakeModel, Reply, Tokens};
 use serde_json::{Value, json};
-use trial::{MAX_INPUT, MAX_REQUESTS, MAX_TRIALS, Options, WANTED, run, summary};
+use trial::{MAX_INPUT, MAX_REQUESTS, MAX_TRIALS, Options, run, summary};
 
 const KEY: &str = "sk-trial-key-123456";
 
 fn options(model: &FakeModel, more: &[&str]) -> Options {
-    let mut args = vec!["--base-url", &model.url, "--model", "neon", "--key-env", "TRIAL_KEY", "--seed", "7"];
+    static SEED: AtomicU64 = AtomicU64::new(7);
+    let seed = SEED.fetch_add(1, Ordering::Relaxed).to_string();
+    let mut args = vec!["--base-url", &model.url, "--model", "neon", "--key-env", "TRIAL_KEY", "--seed", &seed];
     args.extend(more);
     let variable = |name: &str| (name == "TRIAL_KEY").then(|| KEY.to_owned());
     Options::parse(args.into_iter().map(str::to_owned), variable).unwrap()
 }
 
-/// A trial's three answers as an endpoint gives them that counts each by itself; the first came
-/// without a count, as some do.
+/// A trial's three answers as an endpoint gives them that counts each by itself.
 fn trial_script() -> Vec<Reply> {
     let late = |r: Reply| match r {
         Reply::Sse(mut pieces) => {
@@ -33,7 +35,7 @@ fn trial_script() -> Vec<Reply> {
     };
     let each = Tokens { input: 61_200, output: 9, cache_read: 58_000, cache_write: 0 };
     vec![
-        late(fake::openai_turn(&["About a harbour."], &[], None)),
+        late(fake::openai_turn(&["About a harbour."], &[], Some(each))),
         late(fake::openai_turn(&["About a ledger."], &[], Some(each))),
         late(fake::openai_turn(&["About an orchard."], &[], Some(Tokens { input: 61_400, ..each }))),
     ]
@@ -54,9 +56,9 @@ fn three_trials_of_three_requests_are_counted_and_timed() {
         let names: Vec<&str> =
             body["tools"].as_array().unwrap().iter().map(|t| t["function"]["name"].as_str().unwrap()).collect();
         assert_eq!(names, ["Read", "Grep", "Glob"], "offered as a tab's are");
-        // Four characters a token at the most generous: long enough for the size it is about.
-        let text = body["messages"].to_string().len() as u64;
-        assert!(text / 4 > WANTED, "{text} characters");
+        let text = body["messages"].to_string();
+        assert!(text.len() > 300_000 && text.len() < 340_000, "{} bytes", text.len());
+        assert!(!text.contains("pub fn"), "tool results contain prose");
         assert!(!body.to_string().contains("Project instructions"), "no file of a folder above is sent");
         let history = |r: &fake::Recorded| -> Vec<Value> { r.json()["messages"].as_array().unwrap().clone() };
         if i % MAX_REQUESTS > 0 {
@@ -69,7 +71,6 @@ fn three_trials_of_three_requests_are_counted_and_timed() {
         }
     }
     let out = lines.join("\n");
-    assert!(out.contains("trial 1 request 1 (a turn's start): tokens not reported"), "{out}");
     assert!(
         out.contains("trial 1 request 2 (the next turn): input 61200: cached 58000 (94.8%), uncached 3200; output 9"),
         "{out}"
@@ -81,8 +82,9 @@ fn three_trials_of_three_requests_are_counted_and_timed() {
     assert!(rows.iter().all(|r| r.total >= Duration::from_millis(60)), "{rows:?}");
     let end = summary(&rows);
     assert!(end.contains("request 2 (3): first token ") && end.contains("all requests (9)"), "{end}");
-    assert!(end.contains("cached tokens reported: 348000 of 367800 input (94.6%)"), "{end}");
-    assert!(end.contains("3 of 9 requests came without a count"), "{end}");
+    let input: u64 = rows.iter().map(|r| r.usage.unwrap().input).sum();
+    assert_eq!(input, 551_400);
+    assert!(end.contains("cached tokens reported: 522000 of 551400 input (94.7%)"), "{end}");
     assert!(!out.contains(KEY) && !end.contains(KEY));
     assert!(!trial::root(&o).exists(), "its folder is gone");
 }
@@ -115,7 +117,7 @@ fn a_tool_call_ends_the_trial_and_nothing_of_the_call_is_sent() {
 /// refused at the client, and nothing goes out for it.
 #[test]
 fn a_tried_again_request_is_one_more_and_the_fourth_is_refused() {
-    let says = || fake::openai_turn(&["No."], &[], None);
+    let says = || fake::openai_turn(&["No."], &[], Some(Tokens { input: 2_000, ..Tokens::default() }));
     let model = FakeModel::start(vec![says(), says(), fake::error(false, 500, "server", "busy"), says()]);
     let (rows, failed) = run(&options(&model, &["--trials", "1", "--tokens", "2000"]), &mut |_| ());
     let why = failed.unwrap();
@@ -126,26 +128,29 @@ fn a_tried_again_request_is_one_more_and_the_fourth_is_refused() {
 /// The input a run sends is limited too: the request that would pass the limit is refused.
 #[test]
 fn the_request_that_would_pass_the_input_limit_is_refused() {
-    let big = Tokens { input: 220_000, output: 1, ..Tokens::default() };
+    let big = Tokens { input: 195_000, output: 1, ..Tokens::default() };
     let says = || fake::openai_turn(&["No."], &[], Some(big));
     let model = FakeModel::start((0..4).map(|_| says()).collect());
     let (rows, failed) = run(&options(&model, &["--trials", "1", "--tokens", "2000"]), &mut |_| ());
     let why = failed.unwrap();
     assert!(why.contains(&format!("would pass {MAX_INPUT}")), "{why}");
-    assert_eq!((rows.len(), model.model_requests().len()), (2, 2), "the third would have made 660000: {why}");
+    assert_eq!((rows.len(), model.model_requests().len()), (2, 2), "the 15% margin blocks the third: {why}");
 }
 
-/// A model that only answers makes a trial's three requests and no more; a refused request ends
-/// the run without another try and without the key.
 #[test]
-fn a_trial_makes_no_more_requests_than_it_has_turns() {
-    let model = FakeModel::start((0..6).map(|_| fake::openai_turn(&["No."], &[], None)).collect());
-    let o = options(&model, &["--trials", "1", "--tokens", "2000"]);
-    let (rows, failed) = run(&o, &mut |_| ());
-    assert_eq!((rows.len(), model.model_requests().len(), failed), (3, 3, None));
-    assert!(summary(&rows).contains("cached tokens: never reported"));
-    assert!(!trial::root(&o).exists(), "its folder is gone");
+fn no_input_count_stops_the_run_after_the_answer() {
+    for usage in [None, Some(Tokens { output: 1, ..Tokens::default() })] {
+        let model = FakeModel::start(vec![fake::openai_turn(&["No."], &[], usage)]);
+        let o = options(&model, &["--tokens", "2000"]);
+        let (rows, failed) = run(&o, &mut |_| ());
+        assert_eq!((rows.len(), model.model_requests().len()), (1, 1));
+        assert_eq!(failed.as_deref(), Some("the endpoint reported no input tokens for the last request"));
+        assert!(!trial::root(&o).exists(), "its folder is gone");
+    }
+}
 
+#[test]
+fn a_refused_request_stops_without_exposing_the_key() {
     let model = FakeModel::start(vec![fake::error(false, 401, "auth", &format!("bad key {KEY}"))]);
     let (rows, failed) = run(&options(&model, &["--tokens", "2000"]), &mut |_| ());
     let why = failed.unwrap();
@@ -170,4 +175,16 @@ fn the_command_line_names_the_variable_not_the_key_and_no_more_trials_than_a_run
     for n in ["0", "4", "10"] {
         assert_eq!(trials(n), Err(format!("--trials {n}: 1 to {MAX_TRIALS}.")));
     }
+    let invalid = parse(&["--base-url", "http://x", "--model", "m", "--tokens", "66000"]);
+    assert!(invalid.unwrap_err().contains("plan of 594000"));
+}
+
+#[test]
+fn an_uncounted_first_attempt_keeps_its_two_bytes_per_token_reservation() {
+    let model = FakeModel::start(vec![fake::error(false, 500, "server", "busy")]);
+    let o = options(&model, &["--trials", "1", "--tokens", "190000"]);
+    let (rows, failed) = run(&o, &mut |_| ());
+    assert!(rows.is_empty());
+    assert_eq!(model.model_requests().len(), 1);
+    assert!(failed.unwrap().contains("would pass 600000"));
 }

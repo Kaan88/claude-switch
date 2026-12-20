@@ -12,7 +12,7 @@
 - A native session reopened while a call waits for approval still shares a turn's summed token count over its calls, so it does not look too large and offer a handover too early.
 - An MCP server's instructions are no longer lost when the first of its tools is held back by a subagent's tool list or the headless binary's exclusions. A tool schema's keys are sent in one order whatever order the server lists them, so the provider's cache holds after the session is reopened.
 - The date and the git branch are told to the model again when they change during a running turn and a message goes in mid-turn, not only with the next message.
-- The cache trial (`cache_trial`) sends at most 9 requests and 600,000 input tokens in all, oi-kit's own retries included, and runs no tool: it offers them, and a call is refused before anything happens.
+- The cache trial (`cache_trial`) budgets 600,000 input tokens across at most nine requests, retries included, and stops if the endpoint omits input usage. It offers read-only tools and refuses every tool call before it runs.
 
 ## 0.1.29 (2026-12-18)
 

@@ -16,14 +16,15 @@ use serde_json::{Value, json};
 pub const MAX_REQUESTS: usize = 3;
 /// The most trials of a run, of [`MAX_REQUESTS`] each: a run sends at most nine requests.
 pub const MAX_TRIALS: usize = 3;
-/// The most input tokens a run sends, every request counted whole. What the endpoint counted where
-/// it gave a count; where it gave none, the request's text at [`CHARS_PER_TOKEN`] a token.
+/// The budget for reported input and estimated input of requests without a count.
 pub const MAX_INPUT: u64 = 600_000;
 /// The size the trials are about: below it a warning says the run measured something else.
-pub const WANTED: u64 = 61_000;
-/// About as many characters as a token of plain text has. The listings have fewer, so the
-/// conversation comes out longer than asked rather than shorter.
-const CHARS_PER_TOKEN: usize = 4;
+pub const WANTED: u64 = 60_000;
+const FIRST_BYTES_PER_TOKEN: u64 = 2;
+const PROSE_BYTES_PER_TOKEN: usize = 5;
+// Allow for tools and other fields outside the measured message content and prompt.
+const REQUEST_OVERHEAD_BYTES: usize = 8_192;
+const MARGIN_PERCENT: u64 = 15;
 /// The longest wait for one turn.
 const LIMIT: Duration = Duration::from_secs(900);
 
@@ -34,9 +35,7 @@ pub struct Options {
     pub model: String,
     pub effort: Effort,
     pub trials: usize,
-    /// About how many tokens of conversation each trial starts with. Nine requests of the default
-    /// stay under [`MAX_INPUT`] with room for the text's tokenizing denser than four characters a
-    /// token.
+    /// The planned number of input tokens per request.
     pub tokens: usize,
     pub seed: u64,
 }
@@ -58,7 +57,7 @@ impl Options {
             model: String::new(),
             effort: Effort::Low,
             trials: MAX_TRIALS,
-            tokens: 60_000,
+            tokens: WANTED as usize,
             seed,
         };
         let mut args = args;
@@ -89,7 +88,13 @@ impl Options {
                     }
                     o.trials = n as usize;
                 }
-                "--tokens" => o.tokens = number()?.clamp(1_000, 500_000) as usize,
+                "--tokens" => {
+                    let n = number()?;
+                    if !(1_000..=MAX_INPUT).contains(&n) {
+                        return Err(format!("--tokens must be between 1000 and {MAX_INPUT}."));
+                    }
+                    o.tokens = n as usize;
+                }
                 "--seed" => o.seed = number()?,
                 _ => return Err(format!("{flag} is not a flag of this tool.")),
             }
@@ -97,7 +102,20 @@ impl Options {
         if o.base_url.is_empty() || o.model.is_empty() {
             return Err("--base-url and --model are required.".into());
         }
+        o.check_plan()?;
         Ok(o)
+    }
+
+    fn check_plan(&self) -> Result<(), String> {
+        let tokens = self.tokens as u64;
+        let plan = tokens * (self.trials * MAX_REQUESTS) as u64;
+        // A reported count replaces its estimate, so only the next request needs the margin.
+        if plan + (tokens * MARGIN_PERCENT).div_ceil(100) > MAX_INPUT {
+            return Err(format!(
+                "--tokens plan of {plan} input tokens plus the next request's margin would pass {MAX_INPUT}."
+            ));
+        }
+        Ok(())
     }
 }
 
@@ -147,6 +165,11 @@ fn seconds(d: Duration) -> String {
 /// Runs the trials, telling `say` each request as it ends. Stops at the first failure.
 pub fn run(o: &Options, say: &mut dyn FnMut(&str)) -> (Vec<Row>, Option<String>) {
     let mut rows = Vec::new();
+    if let Err(why) = o.check_plan() {
+        return (rows, Some(why));
+    }
+    say("Input budget: 600000 tokens, using reported input and estimates for requests without usage.");
+    say("First request: one token per two measured bytes. Later requests: last measured rate plus 15%.");
     say(&format!("{:?} format, model {}, {} trials, seed {}", o.format, o.model, o.trials, o.seed));
     let root = root(o);
     let spent = Arc::new(Mutex::new(Spent::default()));
@@ -167,7 +190,7 @@ pub fn root(o: &Options) -> PathBuf {
     std::env::temp_dir().join(format!("cs-cache-trial-{}-{}", std::process::id(), o.seed))
 }
 
-/// The characters a request carries of `conversation`: the content of each message, as the wire
+/// The bytes a request carries of `conversation`: the content of each message, as the wire
 /// has it, without the ids and notes Switch keeps to itself.
 fn carried(conversation: &Conversation) -> usize {
     conversation.messages().iter().map(|m| serde_json::to_string(&m.content).map_or(0, |c| c.len())).sum()
@@ -180,12 +203,12 @@ struct Spent {
     /// The requests of the trial running, and of the whole run.
     trial: usize,
     all: usize,
-    /// What the endpoint counted: the input of the calls its counts cover, and how many calls.
-    counted: u64,
-    calls: usize,
-    /// One request's input as far as known: the largest the endpoint counted for one call, or
-    /// what a request carries at [`CHARS_PER_TOKEN`] a token.
-    reserve: u64,
+    /// Reported input plus reservations for attempts without reported input.
+    input: u64,
+    bytes: u64,
+    /// The measured bytes and reported tokens of the last counted request.
+    measured: Option<(u64, u64)>,
+    latest_reservation: Option<u64>,
     /// Why the last request was refused.
     refused: Option<String>,
 }
@@ -200,11 +223,18 @@ impl Spent {
         } else {
             None
         };
-        let sent = self.counted + self.all.saturating_sub(self.calls) as u64 * self.reserve;
-        let too_much = (sent + self.reserve > MAX_INPUT).then(|| {
+        let reserve = self.measured.map_or_else(
+            || self.bytes.div_ceil(FIRST_BYTES_PER_TOKEN),
+            |(bytes, tokens)| {
+                (u128::from(self.bytes) * u128::from(tokens) * u128::from(100 + MARGIN_PERCENT))
+                    .div_ceil(u128::from(bytes) * 100)
+                    .min(u128::from(u64::MAX)) as u64
+            },
+        );
+        let too_much = (self.input.saturating_add(reserve) > MAX_INPUT).then(|| {
             format!(
-                "about {sent} input tokens were sent, and one more \
-                request would pass {MAX_INPUT}"
+                "{} input tokens accounted for, and the next request's estimate of {reserve} would pass {MAX_INPUT}",
+                self.input,
             )
         });
         match too_many.or(too_much) {
@@ -215,21 +245,22 @@ impl Spent {
             None => {
                 self.trial += 1;
                 self.all += 1;
+                self.input += reserve;
+                self.latest_reservation = Some(reserve);
                 Ok(())
             }
         }
     }
 
-    /// A request ended with the endpoint's counts, which cover `u.calls` model calls.
+    /// Replace the last attempt's reservation. Earlier retries have unknown usage, so their
+    /// reservations stay charged to the budget.
     fn counted(&mut self, u: &Usage) {
-        self.counted += u.input;
-        self.calls += u.calls as usize;
-        self.reserve = self.reserve.max(u.input / u64::from(u.calls.max(1)));
-    }
-
-    /// Before a turn: what its first request carries, in case the endpoint counts nothing.
-    fn reserve(&mut self, carried: usize) {
-        self.reserve = self.reserve.max(carried as u64 / CHARS_PER_TOKEN as u64);
+        if u.input > 0
+            && let Some(reserved) = self.latest_reservation.take()
+        {
+            self.input = (self.input - reserved).saturating_add(u.input);
+            self.measured = Some((self.bytes, u.input));
+        }
     }
 }
 
@@ -244,7 +275,7 @@ fn one(
     std::fs::create_dir_all(folder).map_err(|e| format!("{}: {e}", folder.display()))?;
     spent.lock().unwrap().trial = 0;
     let mut words = Words::new(o.seed.wrapping_mul(1_000_003).wrapping_add(trial as u64));
-    let mut conversation = history(&mut words, o.tokens * CHARS_PER_TOKEN);
+    let mut conversation = history(&mut words, o.tokens * PROSE_BYTES_PER_TOKEN);
     let id = format!("cache-trial-{}-{trial}", o.seed);
     let questions = [
         ("a turn's start", "Without using a tool, say in one sentence what the first note above is about."),
@@ -255,7 +286,8 @@ fn one(
         // Opened again for each turn, as a tab is when it is closed and opened, and one request
         // each: the provider's client refuses what goes beyond, tries again included.
         let config = config(o, folder, spent);
-        spent.lock().unwrap().reserve(carried(&conversation) + config.system_prompt.len() + question.len());
+        spent.lock().unwrap().bytes =
+            (carried(&conversation) + config.system_prompt.len() + question.len() + REQUEST_OVERHEAD_BYTES) as u64;
         let (tx, wake) = mpsc::channel();
         let tx = Mutex::new(tx);
         let told = Arc::new(move || {
@@ -268,12 +300,18 @@ fn one(
             let row = Row { trial, request: request + 1, what, usage, first, total };
             say(&row.line());
             if let Some(u) = row.usage.filter(|u| u.calls <= 1 && u.input < WANTED) {
-                say(&format!("  note: {} tokens is less than the {WANTED} wanted; raise --tokens", u.input));
+                say(&format!("  note: {} tokens is less than the {WANTED} wanted", u.input));
             }
             rows.push(row);
         });
         conversation = session.conversation();
         result?;
+        if rows.last().and_then(|row| row.usage).is_none_or(|usage| usage.input == 0) {
+            return Err("the endpoint reported no input tokens for the last request".into());
+        }
+        if spent.lock().unwrap().input > MAX_INPUT {
+            return Err(format!("reported input and outstanding estimates passed the {MAX_INPUT} token budget"));
+        }
     }
     Ok(())
 }
@@ -337,7 +375,9 @@ fn turn(session: &Session, wake: &mpsc::Receiver<()>, spent: &Arc<Mutex<Spent>>,
                     session.stop();
                     return Err("a request failed, and was not tried again".into());
                 }
-                Event::Idle(End::Failed { message, .. }) => return Err(message.clone()),
+                Event::Idle(End::Failed { message, .. }) => {
+                    return Err(spent.lock().unwrap().refused.clone().unwrap_or_else(|| message.clone()));
+                }
                 // The answer is whole: with its usage, or, when that was not given, with what follows.
                 Event::Usage(_) | Event::ToolResult { .. } | Event::Idle(_) => {
                     if let Some(s) = started.take() {
@@ -496,23 +536,6 @@ fn paragraph(w: &mut Words, sentences: usize) -> String {
     (0..sentences).map(|_| sentence(w)).collect::<Vec<_>>().join(" ")
 }
 
-/// A source file as Read shows one: numbered lines of code and comments.
-fn listing(w: &mut Words, lines: usize) -> String {
-    let mut out = String::new();
-    for n in 1..=lines {
-        let (a, b, k) = (w.pick(NOUNS), w.pick(NOUNS), w.below(5_000));
-        let line = match w.below(5) {
-            0 => format!("// {}", sentence(w)),
-            1 => format!("pub fn {a}_{b}(limit: usize) -> Result<Vec<Entry>, Error> {{"),
-            2 => format!("    let {a} = self.{b}.entries(limit.min({k}))?;"),
-            3 => format!("    if {a}.len() > {k} {{ return Err(Error::TooLong(\"{b}\")); }}"),
-            _ => format!("    log::debug!(\"{a}: {{}} of {k} entries from the {b}\", count);"),
-        };
-        out.push_str(&format!("{n:>6}\t{line}\n"));
-    }
-    out
-}
-
 /// Turns of a user's note, two tool calls with their results and an answer, up to about `chars`.
 fn history(w: &mut Words, chars: usize) -> Conversation {
     let mut messages = Vec::new();
@@ -522,7 +545,7 @@ fn history(w: &mut Words, chars: usize) -> Conversation {
         turn += 1;
         let file = format!("src/{}_{}.rs", w.pick(NOUNS), w.below(90));
         let note = format!("Note {turn}. {}", paragraph(w, 6));
-        let (read, found) = (listing(w, 60), listing(w, 15));
+        let (read, found) = (paragraph(w, 60), paragraph(w, 15));
         let plan = paragraph(w, 2);
         let answer = paragraph(w, 8);
         size += note.len() + read.len() + found.len() + plan.len() + answer.len();

@@ -5,13 +5,13 @@
 #[path = "../examples/cache_trial/trial.rs"]
 mod trial;
 
-use claude_switch_agent::fake::{self, FakeModel};
+use claude_switch_agent::fake::{self, FakeModel, Tokens};
 use trial::Options;
 
 #[test]
 fn a_request_that_would_be_tried_again_ends_the_trial() {
     assert!(claude_switch_agent::retry::listen(), "nothing else listens in this process");
-    let says = || fake::openai_turn(&["No."], &[], None);
+    let says = || fake::openai_turn(&["No."], &[], Some(Tokens { input: 2_000, ..Tokens::default() }));
     let model = FakeModel::start(vec![says(), fake::error(false, 500, "server", "busy"), says(), says()]);
     let o = Options::parse(
         ["--base-url", model.url.as_str(), "--model", "neon", "--trials", "1", "--tokens", "2000"]

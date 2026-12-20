@@ -118,12 +118,17 @@ prompt. They follow your message in a note that only the model reads, again only
 A compaction, an undo, another model, changed instruction files, skills, agents or MCP servers start
 a new cache. Whether something is cached, from what size and for how long is the provider's decision.
 
-`crates/agent/examples/cache_trial` measures it over an invented conversation of more than 61,000
-tokens: three new sessions of three requests each, one to a turn. It offers the read-only tools as
+`crates/agent/examples/cache_trial` measures it over an invented conversation of about 60,000
+tokens per request: three new sessions of three requests each, one to a turn. It offers the read-only tools as
 a tab does but runs none (a call is refused before anything happens, and the trial ends with it),
-and sends at most nine requests and 600,000 input tokens in all, oi-kit's own retries included: a
-request beyond that is refused at the client and nothing goes out for it. The key is read from the
-variable you name.
+and allows at most nine requests, including retries. The 600,000 input-token budget uses reported
+input plus estimates for attempts without a count. The first estimate uses one token per two measured
+bytes. Later estimates use the last answer's input tokens per byte plus 15%. The byte count includes
+the conversation and system prompt, with an allowance for tools and request fields. The default plan
+is 540,000 tokens, with a 9,000-token margin for the next request at the planned size. The client
+checks the budget before each attempt. The endpoint supplies the actual token count after answering,
+so an underestimate can exceed the budget. An answer without an input count stops the run. The key
+is read from the variable you name.
 
 ```sh
 cargo run --release -p claude-switch-agent --example cache_trial -- \
