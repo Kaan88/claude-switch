@@ -1247,3 +1247,66 @@ fn outside_writer_usage_enters_totals_without_filling_context() {
     assert!(pane.status.panels.context.writer.label().contains("not counted"));
     assert_eq!(WriterUsage::opencode("").label(), "not counted");
 }
+
+#[test]
+fn stop_in_the_pane_cancels_a_background_summary_and_does_not_restart() {
+    use claude_switch_agent::compaction::Policy;
+    use claude_switch_core::compact::HardPoint;
+    let dir = tempfile_dir("stop-background");
+    let (release, gate) = mpsc::channel();
+    let model = FakeModel::start(vec![
+        fake::anthropic_turn(
+            &[&"a".repeat(52000)],
+            &[Call("scan", "Glob", json!({"pattern":"*.none"}))],
+            Tokens { input: 140_000, ..Default::default() },
+        ),
+        Reply::Gate(gate, Box::new(answer("late"))),
+    ]);
+    let (tx, woke) = mpsc::channel();
+    let wake: Wake = Arc::new(move || {
+        let _ = tx.send(());
+    });
+    let (started, ready) = mpsc::channel();
+    let (stopped, done) = mpsc::channel();
+    let mut c = Config::new(Format::Anthropic, &model.url, Secret::new("k"), "sonnet");
+    c.context_window = Some(272_000);
+    c.cwd = dir.clone();
+    c.compaction = Some(
+        Policy::new(
+            HardPoint::Claude,
+            Arc::new(move |_, _, cancelled| {
+                started.send(()).unwrap();
+                let until = Instant::now() + Duration::from_secs(15);
+                while !cancelled() {
+                    assert!(Instant::now() < until);
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                stopped.send(()).unwrap();
+                Err("Stopped.".into())
+            }),
+        )
+        .in_background(),
+    );
+    let s = Session::open_file("s", c, &dir.join("s.jsonl"), wake.clone()).unwrap();
+    let meter = Arc::new(Meter::default());
+    let port = NativePort::new(
+        s,
+        ModelRef { provider: "Claude".into(), id: "sonnet".into(), variant: None },
+        Some(272_000),
+        meter.clone(),
+        wake,
+    );
+    let mut pane = Pane { port, woke, items: BTreeMap::new(), status: Status::default(), put_back: vec![], resets: 0 };
+    pane.drain();
+    pane.send(1, "p", "work");
+    ready.recv_timeout(Duration::from_secs(15)).unwrap();
+    pane.until("streaming", |p| p.status.run == RunState::Running && model.model_requests().len() == 2);
+    assert!(meter.tokens.load(std::sync::atomic::Ordering::Relaxed) > 0);
+    assert!(pane.port.send(Command::Stop));
+    done.recv_timeout(Duration::from_secs(10)).unwrap();
+    pane.until("stopped", |p| p.status.run == RunState::Idle);
+    assert_eq!(meter.tokens.load(std::sync::atomic::Ordering::Relaxed), 0);
+    assert!(ready.try_recv().is_err());
+    assert_eq!(model.model_requests().len(), 2);
+    drop(release);
+}

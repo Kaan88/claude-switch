@@ -425,15 +425,21 @@ fn one_request_through_many_compactions_stop_and_undo() {
     std::fs::write(dir.0.join("large"), "abcdefghijklmnop\n".repeat(1600)).unwrap();
     let (release, gate) = mpsc::channel();
     let (finish, last) = mpsc::channel();
-    let high = |calls: &[Call<'_>]| fake::anthropic_turn(&[], calls, Tokens { input: 210_000, ..Default::default() });
+    let high = |calls: &[Call<'_>]| {
+        fake::anthropic_turn(&["milestone reached"], calls, Tokens { input: 210_000, ..Default::default() })
+    };
     let mut batch: Vec<_> = ["r1", "r2", "r3", "r4", "r5", "r6"]
         .into_iter()
         .map(|id| Call(id, "Read", json!({"file_path":"large"})))
         .collect();
-    batch.push(Call("background", "Bash", json!({"command":"echo ready","run_in_background":true})));
+    batch.push(Call("background", "Bash", json!({"command":"echo ready >> executed.txt","run_in_background":true})));
     let mut replies = vec![
         fake::Reply::Gate(gate, Box::new(high(&batch))),
-        step(1, 1000),
+        fake::anthropic_turn(
+            &[],
+            &[Call("made", "Write", json!({"file_path":"created.txt","content":"created"}))],
+            Tokens { input: 1000, ..Default::default() },
+        ),
         high(&[Call("refused", "Write", json!({"file_path":"never","content":"x"}))]),
         step(2, 1000),
         high(&[Call(
@@ -458,7 +464,20 @@ fn one_request_through_many_compactions_stop_and_undo() {
     let model = FakeModel::start(replies);
     let policy = Policy::new(
         HardPoint::Tokens(400_000),
-        Arc::new(|data, _, _| data.make("", 60_000, |_| Ok(r#"{"goal":"checkpoint"}"#.into()))),
+        Arc::new(|data, _, _| {
+            data.make("", 60_000, |input| {
+                let payload: serde_json::Value =
+                    serde_json::from_str(input.split_once("\nDATA:\n").unwrap().1).unwrap();
+                let evidence = payload["evidence"].as_str().unwrap();
+                assert!(!evidence.contains("executed.txt") && !evidence.contains("new direction"));
+                let goal = if evidence.contains("milestone reached") || evidence.contains("remember milestone") {
+                    "remember milestone"
+                } else {
+                    "other work"
+                };
+                Ok(json!({"goal":goal}).to_string())
+            })
+        }),
     );
     let (s, rx) = long(&model, &dir, policy);
     let prompt = format!("{}important ending", "p".repeat(5000));
@@ -476,6 +495,7 @@ fn one_request_through_many_compactions_stop_and_undo() {
     release.send(()).unwrap();
     for (call, answer) in [
         ("background", Answer::Once),
+        ("made", Answer::Once),
         ("refused", Answer::RejectWith("keep that file".into())),
         ("question", Answer::Reply("second choice".into())),
     ] {
@@ -496,10 +516,18 @@ fn one_request_through_many_compactions_stop_and_undo() {
     assert!(matches!(events.last(), Some(Event::Idle(End::Stopped))));
     let requests = model.model_requests();
     let shells = s.shells();
+    assert_eq!(shells.len(), 1);
+    while s.shells()[0].ended.is_none() {
+        assert!(Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let runs = std::fs::read(dir.0.join("executed.txt")).unwrap();
+    assert_eq!(runs.iter().filter(|&&b| b == b'\n').count(), 1);
+    assert!(!dir.0.join("never").exists());
     let shell = &shells[0].id;
     for (i, index) in [1, 3, 5, 8, 10, 12, 14, 16, 18].into_iter().enumerate() {
         let wire = requests[index].json()["messages"].to_string();
-        for value in ["checkpoint", "new direction", &prompt, shell, "SessionHistory"] {
+        for value in ["remember milestone", "new direction", &prompt, shell, "SessionHistory"] {
             assert!(wire.contains(value), "missing context at compaction {i}");
         }
         if i == 0 {
@@ -527,11 +555,16 @@ fn one_request_through_many_compactions_stop_and_undo() {
     assert_eq!(markers.len(), 9);
     assert!(markers.iter().all(|m| m.as_concat_text().len() < 1000));
     assert!(std::fs::metadata(dir.0.join("long.jsonl")).unwrap().len() < 2_500_000);
-    s.stage_undo(&id, false).unwrap();
-    s.redo(false).unwrap();
+    let created = dir.0.join("created.txt");
+    assert!(created.exists());
+    s.stage_undo(&id, true).unwrap();
+    assert!(!created.exists());
+    s.redo(true).unwrap();
+    assert!(created.exists());
     assert_eq!(s.shown().iter().filter(|x| matches!(x.kind, ShownKind::Compacted(_))).count(), 9);
-    s.stage_undo(&id, false).unwrap();
+    s.stage_undo(&id, true).unwrap();
     s.commit_undo().unwrap();
+    assert!(!created.exists());
     assert!(s.shown().is_empty());
     model.push(fake::anthropic_turn(
         &[],

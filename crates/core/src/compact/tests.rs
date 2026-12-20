@@ -1190,7 +1190,7 @@ fn oversized_native_replacement_keeps_tools_on_the_retained_branch() {
     ]});
     {
         let mut out = std::fs::OpenOptions::new().append(true).open(&session.file).unwrap();
-        write!(out, "{record}").unwrap();
+        write!(out, "\n{record}").unwrap();
         let padding = vec![b' '; 1024 * 1024];
         for _ in 0..49 {
             out.write_all(&padding).unwrap();
