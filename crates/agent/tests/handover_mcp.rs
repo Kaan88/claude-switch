@@ -1,0 +1,168 @@
+//! A handover shares the old session's MCP servers only while their connections are alive.
+
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, mpsc};
+use std::time::{Duration, Instant};
+
+use claude_switch_agent::fake::{self, Call, FakeModel, Reply, Tokens};
+use claude_switch_agent::mcp::ServerSpec;
+use claude_switch_agent::{Answer, Config, Event, Format, Secret, Session};
+use serde_json::json;
+
+fn folder(name: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("cs-agent-handover-mcp-{}-{name}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    // Makes the stand-in hold a lock in its folder for as long as it runs.
+    std::fs::write(dir.join("track"), "").unwrap();
+    dir
+}
+
+/// The bridge's stand-in, with the tools of these tests; they answer without asking.
+fn server(dir: &Path) -> ServerSpec {
+    ServerSpec {
+        name: "cliworkers".into(),
+        command: env!("CARGO_BIN_EXE_fake-mcp").into(),
+        env: vec![
+            ("FAKE_JOBS".into(), dir.display().to_string()),
+            ("FAKE_DIE".into(), dir.join("die").display().to_string()),
+        ],
+        quiet: ["slow", "pid"].map(String::from).into(),
+        patience: Some(Duration::from_millis(300)),
+        jobs: false,
+        ..ServerSpec::default()
+    }
+}
+
+/// The session kept in `dir/file`, with `spec` as its one server.
+fn open(model: &FakeModel, dir: &Path, file: &str, spec: ServerSpec) -> Tab {
+    let (tx, rx) = mpsc::channel();
+    let tx = std::sync::Mutex::new(tx);
+    let wake = Arc::new(move || {
+        let _ = tx.lock().unwrap().send(());
+    });
+    let mut config = Config::new(Format::Anthropic, &model.url, Secret::new("k"), "sonnet");
+    config.cwd = dir.to_path_buf();
+    config.claude_home = None;
+    config.mcp_servers = vec![spec];
+    let s = Session::open_file(file, config, &dir.join(format!("{file}.jsonl")), wake).unwrap();
+    Tab { s, woke: rx, idles: 0 }
+}
+
+struct Tab {
+    s: Session,
+    woke: mpsc::Receiver<()>,
+    idles: usize,
+}
+
+impl Tab {
+    fn pump(&mut self) {
+        for e in self.s.drain() {
+            if let Event::Ask { id, .. } = &e {
+                self.s.answer(id, Answer::Once);
+            }
+            if matches!(e, Event::Idle(_)) {
+                self.idles += 1;
+            }
+        }
+    }
+
+    fn until(&mut self, what: &str, done: impl Fn(&Tab) -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(40);
+        loop {
+            self.pump();
+            if done(self) {
+                return;
+            }
+            assert!(Instant::now() < deadline, "{what}");
+            let _ = self.woke.recv_timeout(Duration::from_millis(20));
+        }
+    }
+
+    /// Waits for the end of turn number `n`.
+    fn turns(&mut self, n: usize) {
+        self.until(&format!("turn {n}"), |t| t.idles >= n && !t.s.is_running());
+        assert_eq!(self.idles, n, "a turn started that nobody asked for");
+    }
+}
+
+fn turn(calls: &[Call]) -> Reply {
+    fake::anthropic_turn(&[], calls, Tokens::default())
+}
+
+fn say(text: &str) -> Reply {
+    fake::anthropic_turn(&[text], &[], Tokens::default())
+}
+
+fn pid<'a>(id: &'a str) -> Call<'a> {
+    Call(id, "mcp__cliworkers__pid", json!({}))
+}
+
+fn sent(model: &FakeModel, n: usize) -> String {
+    model.model_requests()[n].json()["messages"].to_string()
+}
+
+/// What the `pid` call answered in request `n`: which server of its folder answered.
+fn answering_server(model: &FakeModel, n: usize) -> String {
+    let body = sent(model, n);
+    let at = body.rfind("server ").unwrap_or_else(|| panic!("no server in request {n}: {body}"));
+    body[at + "server ".len()..].chars().take_while(char::is_ascii_digit).collect()
+}
+
+/// How many of the stand-ins that ran in `dir` still run.
+fn alive(dir: &Path) -> usize {
+    std::fs::read_dir(dir)
+        .unwrap()
+        .flatten()
+        .filter(|f| f.file_name().to_string_lossy().starts_with("alive-"))
+        .filter(|f| std::fs::OpenOptions::new().read(true).write(true).open(f.path()).unwrap().try_lock().is_err())
+        .count()
+}
+
+fn wait_alive(dir: &Path, running: usize) {
+    let deadline = Instant::now() + Duration::from_secs(40);
+    while alive(dir) != running {
+        assert!(Instant::now() < deadline, "{} servers run, not {running}", alive(dir));
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// A server that crashed while the session was idle is not handed over as a connection: the next
+/// session starts its own, and a live one is still shared.
+#[test]
+fn a_handover_starts_a_crashed_server_anew_and_shares_a_live_one() {
+    let dir = folder("crashed");
+    let model = FakeModel::start(vec![
+        turn(&[pid("p1")]),
+        say("It runs."),
+        turn(&[pid("p2")]),
+        say("Started anew."),
+        turn(&[pid("p3")]),
+        say("The same."),
+    ]);
+    let mut a = open(&model, &dir, "a", server(&dir));
+    a.s.send("who are you");
+    a.turns(1);
+    let first = answering_server(&model, 1);
+    wait_alive(&dir, 1);
+    // It crashes while nothing is asked of it, so no call can have noticed.
+    std::fs::write(dir.join("die"), "").unwrap();
+    wait_alive(&dir, 0);
+    std::fs::remove_file(dir.join("die")).unwrap();
+    let mut b = open(&model, &dir, "b", server(&dir));
+    a.s.handover_to(a.s.version(), &b.s).unwrap();
+    drop(a);
+    b.s.send("and you");
+    b.turns(1);
+    let second = answering_server(&model, 3);
+    assert_ne!(first, second, "the dead connection was handed over");
+    wait_alive(&dir, 1);
+    let mut c = open(&model, &dir, "c", server(&dir));
+    b.s.handover_to(b.s.version(), &c.s).unwrap();
+    drop(b);
+    c.s.send("still you");
+    c.turns(1);
+    assert_eq!(answering_server(&model, 5), second, "a live connection is shared");
+    drop(c);
+    wait_alive(&dir, 0);
+}

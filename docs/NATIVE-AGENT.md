@@ -136,8 +136,11 @@ When a handover is ready, a separate notice brings the new session the results t
 - The message has Claude Code's `<task-notification>` shape and `origin`, which Switch's transcript
   readers know. In a running turn it is wrapped in `<system-reminder>`, as a steered message is.
 - Each call shares ownership of its server process. A handover reuses a running server when
-  its configuration, working folder and environment exclusions match. Otherwise the old server
-  stays alive for its outstanding calls and the new session starts its own.
+  its configuration, working folder and environment exclusions match and its connection is
+  alive: one whose process ended, or whose transport is over, is started anew, so a crashed
+  server is not handed over again and again. Otherwise the old server
+  stays alive for its outstanding calls and the new session starts its own. A connection that
+  ends with a transport error is dead.
 - A bridge `run` that takes longer than a call may hold the turn moves to the background like any
   call, and waits for its job once its answer names one. The model's own `result` call for a job the
   background waited for is answered from that wait, so the end is not told twice.

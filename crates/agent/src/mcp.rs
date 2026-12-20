@@ -8,7 +8,7 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::process::Stdio;
-use std::sync::atomic::AtomicU64;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -74,6 +74,20 @@ struct Connection {
     session: String,
     client: McpClient,
     _process: Tree,
+    /// Its transport ended, or it took no cancellation in time: nothing more can be asked of it.
+    dead: AtomicBool,
+}
+
+impl Connection {
+    /// Its process still runs and its transport did not end: a handover may share it.
+    fn alive(&self) -> bool {
+        !self.dead.load(Ordering::Acquire) && self._process.running()
+    }
+}
+
+/// Whether a failed call says its connection is over, so nothing more goes over it.
+fn ended(error: &rmcp::ServiceError) -> bool {
+    matches!(error, rmcp::ServiceError::TransportClosed | rmcp::ServiceError::TransportSend(_))
 }
 
 #[derive(Clone)]
@@ -155,14 +169,16 @@ impl Mcp {
             .collect()
     }
 
-    /// Before the first request, inherit only identical, live connections.
+    /// Before the first request, inherit only identical, live connections: one whose process
+    /// ended or whose transport is over would come back dead at every later handover.
     pub(crate) fn inherit(&self, source: &Self) {
         if self.cwd != source.cwd || self.env_remove != source.env_remove || self.started.initialized() {
             return;
         }
         let old = source.servers.lock().unwrap().clone();
         for server in self.servers.lock().unwrap().iter_mut() {
-            if let Some(ready) = old.iter().find(|s| s.spec == server.spec && s.client.is_some()) {
+            let live = |s: &&Server| s.spec == server.spec && s.client.as_ref().is_some_and(|c| c.alive());
+            if let Some(ready) = old.iter().find(live) {
                 *server = ready.clone();
             }
         }
@@ -372,7 +388,12 @@ fn start_call(
     let answer = async move {
         match client.client.call_tool(&cx, &tool, arguments, token).await {
             Ok(result) => result,
-            Err(e) => CallToolResult::error(vec![ContentBlock::text(format!("The MCP server failed: {e}"))]),
+            Err(e) => {
+                if ended(&e) {
+                    client.dead.store(true, Ordering::Release);
+                }
+                CallToolResult::error(vec![ContentBlock::text(format!("The MCP server failed: {e}"))])
+            }
         }
     };
     (Box::pin(answer), cancel)
@@ -453,7 +474,11 @@ async fn connect(
         .and_then(|i| i.instructions.clone())
         .map(|t| t.trim().chars().take(MAX_INSTRUCTIONS).collect::<String>())
         .filter(|t| !t.is_empty());
-    Ok((Arc::new(Connection { session: session.to_owned(), client, _process: process }), tools, instructions))
+    Ok((
+        Arc::new(Connection { session: session.to_owned(), client, _process: process, dead: AtomicBool::new(false) }),
+        tools,
+        instructions,
+    ))
 }
 
 /// Reads a server's stderr to its end, so that it never waits for a reader, and gives the last of it.
