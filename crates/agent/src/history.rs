@@ -21,7 +21,7 @@ use serde_json::{Value, json};
 pub const OWN_TYPE: &str = "native-agent";
 
 pub struct History {
-    pub(crate) calls: u32,
+    pub(crate) calls: [u32; 4],
     pub(crate) stopped: std::collections::HashSet<String>,
     path: PathBuf,
     session_id: String,
@@ -182,7 +182,7 @@ impl History {
         let end = FileEnd::read(&mut file)?;
         let mut digest = ring::digest::Context::new(&ring::digest::SHA256);
         let mut stopped = Default::default();
-        let mut calls = 0;
+        let mut calls = [0; 4];
         let (conversation, parent, torn, title) = read(&mut file, &mut digest, &mut stopped, &mut calls)?;
         if torn {
             file.write_all(b"\n")?;
@@ -257,9 +257,9 @@ impl History {
         result
     }
 
-    pub(crate) fn save_calls(&self, n: u32) -> io::Result<()> {
+    pub(crate) fn save_calls(&self, counts: [u32; 4]) -> io::Result<()> {
         let mut state = self.state.lock().unwrap();
-        let record = json!({"type":"native-budget","calls":n,"parentUuid":state.parent});
+        let record = json!({"type":"native-budget","calls":counts.into_iter().map(u64::from).sum::<u64>(),"counts":counts,"parentUuid":state.parent});
         self.write(&mut state, record)
     }
 
@@ -568,7 +568,7 @@ fn read(
     file: &mut File,
     digest: &mut ring::digest::Context,
     stopped: &mut std::collections::HashSet<String>,
-    calls: &mut u32,
+    calls: &mut [u32; 4],
 ) -> io::Result<(Conversation, Option<String>, bool, Option<String>)> {
     file.seek(SeekFrom::Start(0))?;
     let mut reader = BufReader::new(&mut *file);
@@ -603,7 +603,8 @@ fn read(
         if record["type"] == "native-budget"
             && let Some(n) = record["calls"].as_u64()
         {
-            *calls = n.min(u32::MAX as u64) as u32;
+            *calls =
+                serde_json::from_value(record["counts"].clone()).unwrap_or([n.min(u32::MAX as u64) as u32, 0, 0, 0]);
         }
         if record["type"] == "native-stopped" {
             stopped

@@ -142,7 +142,7 @@ impl Goal {
     }
 
     pub fn exhausted(&self) -> bool {
-        !self.active && self.note == "Model call limit reached"
+        !self.active && self.note.starts_with("Model call limit reached")
     }
 
     fn line(&self, asking: bool) -> Line {
@@ -163,7 +163,11 @@ impl Goal {
             Ok(Some(permit)) => permit,
             Ok(None) => return,
             Err(why) => {
-                self.pause(why);
+                if why == "Model call limit reached" {
+                    self.pause(&session.budget_notice());
+                } else {
+                    self.pause(why);
+                }
                 return;
             }
         };
@@ -243,7 +247,11 @@ impl Goal {
         if self.next.is_some()
             && let Err(why) = session.automatic()
         {
-            self.pause(why);
+            if why == "Model call limit reached" {
+                self.pause(&session.budget_notice());
+            } else {
+                self.pause(why);
+            }
             return false;
         }
         if let Some(next) = &self.next

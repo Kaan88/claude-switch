@@ -898,7 +898,7 @@ impl Inner {
             Event::Idle(end) => {
                 if let Some(goal) = self.meter.goal.lock().unwrap().as_mut() {
                     if end == End::TurnLimit && goal.active {
-                        goal.pause("Model call limit reached")
+                        goal.pause(&self.session.budget_notice())
                     } else {
                         goal.ended(end == End::Done);
                     }
@@ -918,7 +918,7 @@ impl Inner {
                     End::Done => self.session.name_itself(),
                     End::Stopped => {}
                     End::TurnLimit => {
-                        self.notice("The turn stopped at its limit of model calls. Send a message to go on.")
+                        self.notice(&format!("{}. Send a message to go on.", self.session.budget_notice()))
                     }
                     End::Failed { kind, message } => {
                         let text = match kind {

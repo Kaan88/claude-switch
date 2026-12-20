@@ -565,7 +565,9 @@ impl Subagents {
                     End::Done => Ok(last_answer(session)),
                     End::Stopped => Err("The subagent was stopped.".into()),
                     End::TurnLimit => Err(format!(
-                        "The subagent stopped at its limit of model calls. What it had: {}",
+                        "{} {}. What it had: {}",
+                        crate::session::RESERVED,
+                        session.budget_notice(),
                         last_answer(session)
                     )),
                     End::Failed { message, .. } => Err(format!("The subagent failed: {message}")),

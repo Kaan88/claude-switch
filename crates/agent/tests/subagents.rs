@@ -475,10 +475,11 @@ fn child_and_parent_draw_from_one_budget() {
             &[Call("t", "Task", json!({"description":"check","prompt":"check"}))],
             Tokens::default(),
         ),
+        fake::anthropic_turn(&[], &[Call("read", "Read", json!({"file_path":"missing.txt"}))], Tokens::default()),
         fake::anthropic_turn(&["ok"], &[], Tokens::default()),
     ]);
     let mut config = Config::new(Format::Anthropic, &model.url, Secret::default(), "sonnet");
-    config.max_turns = 2;
+    config.max_turns = 22;
     let (tx, rx) = mpsc::channel();
     let s = Session::open(
         "limited",
@@ -491,8 +492,14 @@ fn child_and_parent_draw_from_one_budget() {
     .unwrap();
     s.send("start");
     let events = until(&s, &rx, "limited", idle);
-    assert!(events.iter().any(|e| matches!(e, Event::Idle(claude_switch_agent::End::TurnLimit))));
-    assert_eq!(model.model_requests().len(), 2);
+    assert!(events.iter().any(|e| matches!(e, Event::Idle(claude_switch_agent::End::Done))));
+    assert_eq!(model.model_requests().len(), 3);
+    assert!(model.model_requests()[2].json()["messages"].to_string().contains("reserved for the parent"));
+    assert!(s.budget_notice().contains("tab 2, subagents 1"));
+    for _ in 0..19 {
+        drop(s.begin_review().unwrap().unwrap());
+    }
+    assert!(s.automatic().is_err());
 }
 
 #[test]

@@ -6,8 +6,24 @@ use std::sync::Weak;
 const LIMIT: &str = "Model call limit reached";
 const STALE: &str = "Session changed. Reopen the tab.";
 
+const PARENT_RESERVE: u32 = 20;
+pub(crate) const RESERVED: &str = "Subagent call limit reached. The last 20 calls are reserved for the parent.";
+
+// Order is persisted in native-budget records.
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) enum Caller {
+    Parent,
+    Child,
+    Review,
+    Title,
+}
+
+fn total(counts: [u32; 4]) -> u32 {
+    counts.into_iter().fold(0, u32::saturating_add)
+}
+
 pub(crate) struct Calls {
-    used: Mutex<u32>,
+    used: Mutex<[u32; 4]>,
     limit: u32,
     history: Option<Weak<History>>,
     reviewing: Arc<AtomicBool>,
@@ -24,7 +40,7 @@ impl std::fmt::Debug for Calls {
 impl Calls {
     pub(crate) fn new(limit: u32, file: Option<&Arc<History>>, previous: Option<&Calls>) -> Arc<Self> {
         Arc::new(Self {
-            used: Mutex::new(file.map_or(0, |f| f.calls)),
+            used: Mutex::new(file.map_or([0; 4], |f| f.calls)),
             limit,
             history: file.map(Arc::downgrade),
             review_cost: previous.map(|p| p.review_cost.clone()).unwrap_or_default(),
@@ -34,14 +50,15 @@ impl Calls {
     }
 
     pub(super) fn reset(&self) {
-        *self.used.lock().unwrap() = 0;
+        let mut counts = self.used.lock().unwrap();
+        *counts = [0; 4];
         if let Some(history) = self.history.as_ref().and_then(Weak::upgrade) {
-            let _ = history.save_calls(0);
+            let _ = history.save_calls(*counts);
         }
     }
 
     pub(crate) fn exhausted(&self) -> bool {
-        self.limit != 0 && *self.used.lock().unwrap() >= self.limit
+        self.limit != 0 && total(*self.used.lock().unwrap()) >= self.limit
     }
 
     pub(crate) fn allowed(&self) -> Result<(), &'static str> {
@@ -61,13 +78,16 @@ impl Calls {
 
     // Same dispatch boundary as #174's Budget::calling. All clients share this
     // reservation, even when several children reach the provider together.
-    pub(crate) fn calling(&self) -> Result<(), &'static str> {
+    pub(crate) fn calling(&self, who: Caller) -> Result<(), &'static str> {
         self.allowed()?;
         let mut used = self.used.lock().unwrap();
-        if self.limit != 0 && *used >= self.limit {
+        if self.limit != 0 && total(*used) >= self.limit {
             return Err(LIMIT);
         }
-        *used = used.saturating_add(1);
+        if who == Caller::Child && self.limit != 0 && total(*used) >= self.limit.saturating_sub(PARENT_RESERVE) {
+            return Err(RESERVED);
+        }
+        used[who as usize] = used[who as usize].saturating_add(1);
         if let Some(history) = &self.history {
             history.upgrade().ok_or(STALE)?.save_calls(*used).map_err(|_| "Could not save the call count")?;
         }
@@ -144,12 +164,17 @@ impl Session {
             return Ok(None);
         }
         let guard = Review(calls.clone());
-        calls.calling()?;
+        calls.calling(Caller::Review)?;
         Ok(Some(guard))
     }
 
     pub fn take_review_cost_nanos(&self) -> u64 {
         std::mem::take(&mut *self.inner.calls.review_cost.lock().unwrap())
+    }
+
+    pub fn budget_notice(&self) -> String {
+        let [parent, children, reviews, titles] = *self.inner.calls.used.lock().unwrap();
+        format!("Model call limit reached · tab {parent}, subagents {children}, reviews {reviews}, titles {titles}")
     }
 
     pub fn reviewer(&self) -> crate::Config {

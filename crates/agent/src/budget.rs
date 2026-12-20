@@ -80,7 +80,7 @@ mod tests {
         runtime.block_on(async {
             let calls = crate::session::Calls::new(max, None, None);
             for _ in 0..used {
-                calls.calling().unwrap();
+                calls.calling(crate::session::Caller::Parent).unwrap();
             }
             let budget = Budget { calls, wake_turns: wake };
             let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();

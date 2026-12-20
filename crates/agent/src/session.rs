@@ -29,8 +29,8 @@ use crate::tools::shells::Background;
 use crate::tools::{Context, Tools};
 
 mod autonomy;
-pub(crate) use autonomy::Calls;
 pub use autonomy::Review;
+pub(crate) use autonomy::{Caller, Calls, RESERVED};
 pub type Wake = Arc<dyn Fn() + Send + Sync>;
 
 impl Drop for Inner {
@@ -757,7 +757,7 @@ impl Session {
         if self.inner.titling.swap(true, Ordering::SeqCst) {
             return;
         }
-        if self.inner.calls.calling().is_err() {
+        if self.inner.calls.calling(Caller::Title).is_err() {
             return;
         }
         let weak = Arc::downgrade(&self.inner);
@@ -1259,9 +1259,10 @@ impl Inner {
                         let events = self.events.clone();
                         let calls = self.calls.clone();
                         let denied = denied.clone();
+                        let who = if self.config.child { Caller::Child } else { Caller::Parent };
                         Box::new(move || {
-                            if let Err(why) = calls.calling() {
-                                denied.store(calls.exhausted(), Ordering::Release);
+                            if let Err(why) = calls.calling(who) {
+                                denied.store(why == RESERVED || calls.exhausted(), Ordering::Release);
                                 anyhow::bail!(why);
                             }
                             crate::retry::new_call();
