@@ -45,7 +45,13 @@ const TITLER: &str = "You name chat sessions. Reply with a title for the convers
 user's message below: at most eight words, in the language of the message, no quotes, no full stop, \
 nothing else.";
 
-fn instruction_context(config: &Config, global: Option<&std::path::Path>) -> Context {
+/// Makes the context of a session's tools. With `resolved` the user's folders are looked up where
+/// they are, each as the system resolves it too; otherwise they are taken as the configuration
+/// names them, and nothing is touched.
+fn instruction_context(config: &Config, global: Option<&std::path::Path>, resolved: bool) -> Context {
+    if !resolved {
+        return Context::new(config.cwd.clone()).with_folders(&crate::tools::Folders::given(config, global));
+    }
     let cx =
         Context::new(config.cwd.clone()).with_private(&config.private_folders).with_own(config.own_folder.as_deref());
     if let Some(places) = &config.load_places {
@@ -61,6 +67,8 @@ fn instruction_context(config: &Config, global: Option<&std::path::Path>) -> Con
     cx.with_places(&places)
 }
 
+type ContextOf = Arc<dyn Fn(&Config, Option<&std::path::Path>, bool) -> Context + Send + Sync>;
+
 /// How long a session waits for the global file, and then for the project's own files. A slow or
 /// offline place costs its own part only, and is said on its own.
 const GLOBAL_WAIT: std::time::Duration = std::time::Duration::from_secs(3);
@@ -71,13 +79,9 @@ fn prepare_instructions(config: &Config) -> (Context, crate::instructions::Loade
         config,
         GLOBAL_WAIT,
         PROJECT_WAIT,
-        |config, path| crate::instructions::read_global(&instruction_context(config, Some(path)), path),
-        |config, read| {
-            let global = config.global.file(config.own_folder.as_deref(), config.claude_home.as_deref());
-            let cx = instruction_context(config, global.as_deref());
-            let loaded = crate::instructions::load_project(&cx, &config.cwd, read.as_ref());
-            (cx, loaded)
-        },
+        Arc::new(instruction_context),
+        |_, cx, path| crate::instructions::read_global(cx, path),
+        |config, cx, read| crate::instructions::load_project(cx, &config.cwd, read.as_ref()),
     )
 }
 
@@ -85,40 +89,66 @@ fn prepare_instructions(config: &Config) -> (Context, crate::instructions::Loade
 /// global file, then the project's own files, which are compared with it. A part that does not
 /// end in time is abandoned: what it brings later is dropped, nothing of it is sent, and a notice
 /// says so. The other part is kept whatever the first one did.
+///
+/// Which file is the global one, and the user's folders, are looked up once, in the first part and
+/// on its time: a path that does not answer there is not touched again in this opening. The second
+/// part, and a session left without either, go on with what was resolved.
 fn prepare_with(
     config: &Config,
     global_wait: std::time::Duration,
     project_wait: std::time::Duration,
-    read_global: impl FnOnce(&Config, &std::path::Path) -> crate::instructions::GlobalRead + Send + 'static,
-    load_project: impl FnOnce(&Config, Option<crate::instructions::GlobalRead>) -> (Context, crate::instructions::Loaded)
+    context: ContextOf,
+    read_global: impl FnOnce(&Config, &Context, &std::path::Path) -> crate::instructions::GlobalRead + Send + 'static,
+    load_project: impl FnOnce(&Config, &Context, Option<crate::instructions::GlobalRead>) -> crate::instructions::Loaded
     + Send
     + 'static,
 ) -> (Context, crate::instructions::Loaded) {
     use crate::instructions::{Loaded, Note, NoteKind};
 
     if !config.system_prompt.is_empty() || !config.load_instructions {
-        return (instruction_context(config, None), Loaded::default());
+        return (instruction_context(config, None, true), Loaded::default());
     }
-    let global = config.global.file(config.own_folder.as_deref(), config.claude_home.as_deref());
+    let (chosen, context, worker) = (config.clone(), context.clone(), context);
+    let global = within(global_wait, move || {
+        let file = chosen.global.file(chosen.own_folder.as_deref(), chosen.claude_home.as_deref());
+        let cx = worker(&chosen, file.as_deref(), true);
+        let read = file.as_deref().map(|path| read_global(&chosen, &cx, path));
+        (cx.folders(), read)
+    });
     let mut loaded = Loaded::default();
-    let mut read = None;
-    if let Some(path) = &global {
-        let (chosen, file) = (config.clone(), path.clone());
-        match within(global_wait, move || read_global(&chosen, &file)) {
-            Some(found) => read = Some(found),
-            None => loaded.notes.push(Note { path: path.clone(), size: 0, kind: NoteKind::TimedOut }),
+    let (folders, read): (Option<crate::tools::Folders>, Option<crate::instructions::GlobalRead>) = match global {
+        Some((folders, read)) => {
+            if let Some(read) = &read {
+                loaded.global = read.text.clone();
+                loaded.notes.extend(read.notes.iter().cloned());
+                loaded.long.extend(read.long.iter().cloned());
+            }
+            (Some(folders), read)
         }
-    }
-    if let Some(read) = &read {
-        loaded.global = read.text.clone();
-        loaded.notes.extend(read.notes.iter().cloned());
-        loaded.long.extend(read.long.iter().cloned());
-    }
+        None => {
+            // Which file it is, is not known: said of the one the setting names.
+            let named = config.global.named(config.own_folder.as_deref(), config.claude_home.as_deref());
+            if let Some(path) = named {
+                loaded.notes.push(Note { path, size: 0, kind: NoteKind::TimedOut });
+            }
+            (None, None)
+        }
+    };
     let chosen = config.clone();
-    let (cx, project) = match within(project_wait, move || load_project(&chosen, read)) {
+    // With what the first part resolved; with nothing of it, the folders as the configuration
+    // names them. Either way nothing is looked up again.
+    let context_of = |config: &Config| match &folders {
+        Some(folders) => Context::new(config.cwd.clone()).with_folders(folders),
+        None => context(config, None, false),
+    };
+    let started = context_of(config);
+    let (cx, project) = match within(project_wait, move || {
+        let loaded = load_project(&chosen, &started, read);
+        (started, loaded)
+    }) {
         Some(found) => found,
         None => (
-            instruction_context(config, global.as_deref()),
+            context_of(config),
             Loaded {
                 notes: vec![Note { path: config.cwd.clone(), size: 0, kind: NoteKind::ProjectTimedOut }],
                 ..Default::default()
@@ -1382,15 +1412,23 @@ mod instruction_startup_tests {
     }
 
     /// The project's files as a session reads them, for the tests that stall another part.
-    fn project(config: &Config, read: Option<instructions::GlobalRead>) -> (Context, instructions::Loaded) {
-        let global = config.global.file(config.own_folder.as_deref(), config.claude_home.as_deref());
-        let cx = instruction_context(config, global.as_deref());
-        let loaded = instructions::load_project(&cx, &config.cwd, read.as_ref());
-        (cx, loaded)
+    fn project(config: &Config, cx: &Context, read: Option<instructions::GlobalRead>) -> instructions::Loaded {
+        instructions::load_project(cx, &config.cwd, read.as_ref())
     }
 
-    fn read_global(config: &Config, path: &std::path::Path) -> instructions::GlobalRead {
-        instructions::read_global(&instruction_context(config, Some(path)), path)
+    fn read_global(_: &Config, cx: &Context, path: &std::path::Path) -> instructions::GlobalRead {
+        instructions::read_global(cx, path)
+    }
+
+    /// The session's context, counting how often the user's folders are looked up.
+    fn counting(lookups: &Arc<std::sync::atomic::AtomicUsize>) -> ContextOf {
+        let lookups = lookups.clone();
+        Arc::new(move |config, global, resolved| {
+            if resolved {
+                lookups.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }
+            instruction_context(config, global, resolved)
+        })
     }
 
     #[test]
@@ -1405,7 +1443,8 @@ mod instruction_startup_tests {
             &config,
             std::time::Duration::ZERO,
             std::time::Duration::from_secs(3),
-            move |_, _| {
+            Arc::new(instruction_context),
+            move |_, _, _| {
                 let _ = blocked.recv();
                 Default::default()
             },
@@ -1417,28 +1456,72 @@ mod instruction_startup_tests {
         std::fs::remove_dir_all(work).unwrap();
     }
 
+    /// The user's folders and the global file are looked up once. A path that does not answer in
+    /// the global part's time is not touched again: the project's files are read on their own time,
+    /// with what was resolved (here nothing), and so is a session left without them.
+    #[test]
+    fn a_global_path_that_does_not_answer_is_not_asked_again_and_the_project_is_kept() {
+        use std::sync::atomic::Ordering;
+        let work = std::env::temp_dir().join(format!("cs-preparing-unanswered-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&work).unwrap();
+        std::fs::write(work.join("AGENTS.md"), "Project fixture.").unwrap();
+        let global = work.join("global.md");
+        std::fs::write(&global, "Global fixture.").unwrap();
+        let config = tab_config(&work, Global::File(global.clone()));
+        let lookups = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let (release, blocked) = std::sync::mpsc::channel();
+        let (cx, loaded) = prepare_with(
+            &config,
+            std::time::Duration::ZERO,
+            std::time::Duration::from_secs(3),
+            counting(&lookups),
+            move |_, _, _| {
+                let _ = blocked.recv();
+                Default::default()
+            },
+            project,
+        );
+        release.send(()).unwrap();
+        assert_eq!(lookups.load(Ordering::SeqCst), 1, "looked up once: what did not answer is not asked again");
+        assert!(cx.cwd == work, "the session has a context");
+        assert_eq!(loaded.notes, [Note { path: global, size: 0, kind: NoteKind::TimedOut }]);
+        assert!(loaded.global.is_empty());
+        assert!(loaded.project.contains("Project fixture."), "the project's instructions are kept");
+        std::fs::remove_dir_all(work).unwrap();
+    }
+
     /// The limit on the global file does not cover the walk through the project's folders: a slow
-    /// project keeps the instructions that were read, and is said of on its own.
+    /// project keeps the instructions that were read, and is said of on its own. The session it
+    /// leaves keeps the folders as they were looked up, without looking them up again.
     #[test]
     fn a_slow_project_keeps_the_global_instructions_and_is_said_on_its_own() {
+        use std::sync::atomic::Ordering;
         let work = std::env::temp_dir().join(format!("cs-preparing-project-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&work).unwrap();
         let global = work.join("global.md");
         std::fs::write(&global, "Global fixture.").unwrap();
-        let config = tab_config(&work, Global::File(global));
+        let config = tab_config(&work, Global::File(global.clone()));
+        let lookups = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let (release, blocked) = std::sync::mpsc::channel();
         let (cx, loaded) = prepare_with(
             &config,
             std::time::Duration::from_secs(3),
             std::time::Duration::ZERO,
+            counting(&lookups),
             read_global,
-            move |_, _| {
+            move |_, _, _| {
                 let _ = blocked.recv();
                 unreachable!("abandoned")
             },
         );
         release.send(()).unwrap();
+        assert_eq!(
+            lookups.load(Ordering::SeqCst),
+            1,
+            "the session left without the project's files looks nothing up again"
+        );
         assert!(cx.cwd == work);
+        assert!(cx.open_load(&global, Some(&work)).unwrap().is_some(), "the folders as they were looked up");
         assert!(loaded.global.contains("Global fixture."), "{}", loaded.global);
         assert!(loaded.project.is_empty());
         assert_eq!(loaded.notes, [Note { path: work.clone(), size: 0, kind: NoteKind::ProjectTimedOut }]);
@@ -1463,8 +1546,9 @@ mod instruction_startup_tests {
             &config,
             std::time::Duration::from_secs(3),
             std::time::Duration::ZERO,
+            Arc::new(instruction_context),
             read_global,
-            move |_, _| {
+            move |_, _, _| {
                 let _ = blocked.recv();
                 unreachable!("abandoned")
             },
@@ -1508,4 +1592,5 @@ mod instruction_startup_tests {
         drop(s);
         std::fs::remove_dir_all(dir).unwrap();
     }
+
 }

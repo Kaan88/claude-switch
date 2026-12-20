@@ -33,7 +33,7 @@ pub use edit::Edit;
 pub use fetch::WebFetch;
 pub use glob::Glob;
 pub use grep::Grep;
-pub use loads::{Open, Text};
+pub use loads::{Folders, Open, Text};
 pub use read::Read;
 pub use search::{SearchKind, SearchProvider, WebSearch};
 pub use todo::TodoWrite;

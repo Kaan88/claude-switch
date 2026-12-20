@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- A path that does not answer in time is not asked again while a native tab opens: the project's instructions are still read, on their own time, when the place of the global file is slow or offline. It could cost them their time too, and the tab could wait for good.
+- **Try again** in a native tab takes the session at once when it opened before the pane looked. The tab could stay at Connecting until something else woke it.
 - Instruction notices and `/mcp` results in a native tab stay where they came in the conversation: new messages come after them. They stayed below the newest message for ever.
 - A native tab whose session could not be opened says what went wrong, with Try again. It showed the words for an unsupported OpenCode version and a button to open a terminal.
 - Headless jobs say on stderr what was cut or left out of their instructions. The events on stdout are as before.

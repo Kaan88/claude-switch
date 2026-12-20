@@ -26,6 +26,40 @@ pub struct Text {
     pub more: bool,
 }
 
+/// The user's folders a context knows: those it never reads ([`Context::with_private`]), what it
+/// may read of them ([`Context::with_own`]) and where a project's file may lead to
+/// ([`Context::with_places`]), each as given and as the system resolves it. Another context takes
+/// them as they are ([`Context::with_folders`]): nothing is looked up a second time.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Folders {
+    private: Vec<PathBuf>,
+    readable: Vec<PathBuf>,
+    places: Vec<PathBuf>,
+}
+
+impl Folders {
+    /// As the configuration names them, looked up nowhere: for an opening whose lookup did not
+    /// answer in time, since what did not answer is not asked again.
+    pub(crate) fn given(config: &crate::Config, global: Option<&Path>) -> Folders {
+        use crate::instructions::{OWN_FILE, OWN_SKILLS};
+        let places = match &config.load_places {
+            Some(places) => places.clone(),
+            None => config
+                .own_folder
+                .iter()
+                .cloned()
+                .chain(config.claude_home.iter().map(|h| h.join(".claude")))
+                .chain(global.map(Path::to_path_buf))
+                .collect(),
+        };
+        Folders {
+            private: config.private_folders.clone(),
+            readable: config.own_folder.iter().flat_map(|d| [d.join(OWN_FILE), d.join(OWN_SKILLS)]).collect(),
+            places,
+        }
+    }
+}
+
 impl Context {
     /// Where a file of the project may lead to although it is outside the project: the global
     /// places the user chose, each as given and as the system resolves it.
@@ -36,6 +70,20 @@ impl Context {
                 self.places.push(real);
             }
         }
+        self
+    }
+
+    /// The folders this context knows ([`Context::with_private`], [`Context::with_own`],
+    /// [`Context::with_places`]), to give them to another context as they are.
+    pub fn folders(&self) -> Folders {
+        Folders { private: self.private.clone(), readable: self.readable.clone(), places: self.places.clone() }
+    }
+
+    /// The folders another context looked up, as they are: nothing is looked up again.
+    pub fn with_folders(mut self, folders: &Folders) -> Context {
+        self.private.extend(folders.private.iter().cloned());
+        self.readable.extend(folders.readable.iter().cloned());
+        self.places.extend(folders.places.iter().cloned());
         self
     }
 

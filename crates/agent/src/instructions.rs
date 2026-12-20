@@ -47,6 +47,16 @@ impl Global {
             }
         }
     }
+
+    /// The file it names, looked up nowhere: for a notice when [`Global::file`] did not answer in
+    /// time, since what did not answer is not asked again.
+    pub fn named(&self, own: Option<&Path>, home: Option<&Path>) -> Option<PathBuf> {
+        match self {
+            Global::None => None,
+            Global::File(path) => Some(path.clone()),
+            Global::Own => Some(own.map(|d| d.join(OWN_FILE)).or_else(|| home.map(claude_file)).unwrap_or_default()),
+        }
+    }
 }
 
 /// An entry that exists but cannot be reached (including a broken link) is unreadable.
