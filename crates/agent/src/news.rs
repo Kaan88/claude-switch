@@ -317,10 +317,11 @@ pub(crate) fn answered(c: &Conversation) -> Scan {
 }
 
 fn delivery(c: &Conversation, mut visible: bool) -> Scan {
-    let mut scan = Scan { last_notice: c.last().is_some_and(is_news), ..Scan::default() };
+    let mut scan =
+        Scan { last_notice: c.last().is_some_and(|m| !crate::history::inherited(m) && is_news(m)), ..Scan::default() };
     let mut answered = false;
     let mut evidence = Vec::new();
-    for m in c.messages().iter().rev() {
+    for m in c.messages().iter().rev().filter(|m| !crate::history::inherited(m)) {
         for content in &m.content {
             if let MessageContent::ToolRequest(r) = content {
                 scan.calls.insert(r.id.clone());

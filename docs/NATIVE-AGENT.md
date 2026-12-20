@@ -265,7 +265,7 @@ When a handover is ready, a separate notice brings the new session the results t
 - Right-click a sent prompt and choose **Fork from this prompt**. A new tab starts with the
   conversation before that prompt and puts the prompt in its message box. This also works across
   compaction. The new tab uses the same working folder and leaves project files as they are.
-  The fork starts with its permission switches off and has its own live jobs.
+  The fork starts with its permission switches off and has its own live jobs. Earlier notices belong to the source and do not count as reads in the fork.
 - In the Files panel, open a diff and click a line. Shift-click extends the range. **Add comment**
   appends a quote with the file, line range, and comment to the draft. Repeat to collect more comments.
   If the diff changes while you write, select the lines again before adding the comment.

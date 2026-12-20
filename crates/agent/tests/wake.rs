@@ -1055,3 +1055,44 @@ fn a_foreground_command_that_wrote_a_lot_keeps_its_start_and_end() {
     let end = answer.rfind("THE END").unwrap_or_else(|| panic!("no end: {answer}"));
     assert!(at("line 0\\") < at("characters cut") && at("characters cut") < end, "{answer}");
 }
+
+#[test]
+fn a_forks_first_command_has_its_own_notice_and_offset() {
+    let model = FakeModel::start(vec![
+        turn(&[start("original", &after("a", "original result", 0))]),
+        say("Running."),
+        say("Seen."),
+        say("Later."),
+        turn(&[start("fresh", &after("b", "fresh result", 0))]),
+        say("Running."),
+        say("Seen."),
+        say("Again."),
+    ]);
+    let dir = folder("fork-receipts");
+    let mut source = open(&model, &dir);
+    source.s.send("start");
+    source.turns(1);
+    source.go("a");
+    source.turns(2);
+    assert!(news(&model, 2).contains("original result"));
+    let later = source.s.send("later");
+    source.turns(3);
+    claude_switch_agent::history::History::fork_before(&dir.join("s.jsonl"), &dir.join("fork.jsonl"), "fork", &later)
+        .unwrap();
+    let mut fork = keyed(&model, &dir, "fork", "k");
+    fork.s.send("start again");
+    fork.turns(1);
+    fork.go("b");
+    fork.turns(2);
+    let told = news(&model, 6);
+    assert!(told.contains("source session"));
+    assert_eq!(told.matches("<task-id>bash_1</task-id>").count(), 2);
+    assert_eq!(told.matches("fresh result").count(), 1);
+    drop(fork);
+    let mut reopened = keyed(&model, &dir, "fork", "k");
+    reopened.s.send("again");
+    reopened.turns(1);
+    assert_eq!(news(&model, 7).matches("fresh result").count(), 1);
+    assert_eq!(reopened.wakes(), 0);
+    let _ = std::fs::remove_dir_all(&dir);
+}

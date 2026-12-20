@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- A fork announces its own commands even when their IDs appeared in the original conversation.
 - Headless jobs keep reasoning separate for saved endpoints sharing an address.
 - An undo confirmed with a message that has a picture is made final with that message once the model's capability is known, instead of leaving the message held.
 - A fork takes over the conversation as it was, not the background work: it is not told that the original tab's work was lost, and that work goes on in the original tab.
