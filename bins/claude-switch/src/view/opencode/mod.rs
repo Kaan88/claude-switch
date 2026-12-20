@@ -429,11 +429,9 @@ impl OpenCodePane {
             | self.model.collect()
             | self.side_question.collect();
         self.side_question.apply_usage(&mut self.status.panels.context);
-        if self.workers.collect(Instant::now()) {
-            if self.workers.fill(&mut self.status.panels.workers) {
-                self.panel.observe_order(&self.status.panels);
-                changed = true;
-            }
+        if self.workers.collect(Instant::now()) && self.workers.fill(&mut self.status.panels.workers) {
+            self.panel.observe_order(&self.status.panels);
+            changed = true;
         }
         let updates = self.port.drain();
         if updates.is_empty() {
