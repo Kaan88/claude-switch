@@ -38,23 +38,52 @@ fn a_plain_answer() {
     assert!(system.contains("# This job") && system.contains("you may not run commands"), "{system}");
 }
 
+/// The picture input of the tests: a text and a one-byte PNG.
+fn picture_line() -> String {
+    json!({"type": "user", "message": {"role": "user", "content": [
+        {"type": "text", "text": "Read this"},
+        {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "AA=="}}
+    ]}})
+    .to_string()
+}
+
 #[test]
 fn pictures_are_refused_before_calling_a_text_only_model() {
     let place = Place::new("pictures");
     let model = FakeModel::start(vec![says("Unexpected call.")]);
-    let mut job = place.start(&model, &[]);
-    job.write(
-        &json!({"type": "user", "message": {"role": "user", "content": [
-            {"type": "text", "text": "Read this"},
-            {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "AA=="}}
-        ]}})
-        .to_string(),
-    );
+    // A model the catalogue knows to take text only, as a tab's pictures rule reads it.
+    let args = [
+        "--model",
+        "text-embedding-3-small",
+        "--api-format",
+        "openai",
+        "--base-url",
+        &model.url,
+        "--api-key-env",
+        KEY_VARIABLE,
+    ];
+    let mut job = Job::start(place.bare(&args));
+    job.write(&picture_line());
     job.close();
     let end = job.end();
     assert_eq!(end.code, Some(2));
     assert_eq!(end.last()["result"], "The selected model does not support pictures.");
     assert!(model.model_requests().is_empty());
+}
+
+/// A model of the user's own endpoint that the catalogue does not know gets the picture, as a
+/// tab sends it: only one known to take text alone is refused.
+#[test]
+fn an_unknown_model_of_ones_own_endpoint_gets_the_picture() {
+    let place = Place::new("picture-unknown");
+    let model = FakeModel::start(vec![says("A dot.")]);
+    let mut job = place.start(&model, &[]);
+    job.write(&picture_line());
+    job.close();
+    let end = job.end();
+    assert_eq!((end.code, end.last()["result"].as_str()), (Some(0), Some("A dot.")), "{}", end.stderr);
+    let sent = model.model_requests()[0].json()["messages"].to_string();
+    assert!(sent.contains("AA==") && !sent.contains("omitted"), "{sent}");
 }
 
 #[test]
