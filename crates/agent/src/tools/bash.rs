@@ -160,11 +160,6 @@ pub(crate) fn shell(command: &str) -> Command {
              if ($null -ne $LASTEXITCODE -and $LASTEXITCODE -ne 0) {{ exit $LASTEXITCODE }}"
         );
         c.args(["-NoLogo", "-NoProfile", "-NonInteractive", "-Command", &script]);
-        {
-            use std::os::windows::process::CommandExt as _;
-            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-            c.creation_flags(CREATE_NO_WINDOW);
-        }
         c
     }
     #[cfg(not(windows))]
@@ -353,56 +348,37 @@ pub(crate) mod tree {
 
 #[cfg(windows)]
 pub(crate) mod tree {
-    use std::os::windows::io::AsRawHandle as _;
+    use std::io;
+    use std::os::windows::io::{AsRawHandle as _, FromRawHandle as _, OwnedHandle};
+    use std::os::windows::process::CommandExt as _;
     use std::process::{Child, Command};
     use std::sync::Mutex;
 
-    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
+    use windows_sys::Win32::Foundation::{HANDLE, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, TH32CS_SNAPTHREAD, THREADENTRY32, Thread32First, Thread32Next,
+    };
     use windows_sys::Win32::System::JobObjects::{
         AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
         JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation, SetInformationJobObject,
         TerminateJobObject,
     };
+    use windows_sys::Win32::System::Threading::{
+        CREATE_NO_WINDOW, CREATE_SUSPENDED, OpenThread, ResumeThread, THREAD_SUSPEND_RESUME,
+    };
 
     /// The shell and everything it starts run in one Job Object, ended together.
     pub struct Tree {
-        job: HANDLE,
+        job: OwnedHandle,
         child: Mutex<Option<Child>>,
     }
 
-    // SAFETY: the job handle is only used through the Job Object calls, which take any thread.
-    unsafe impl Send for Tree {}
-    unsafe impl Sync for Tree {}
-
     impl Tree {
-        pub fn spawn(mut cmd: Command) -> std::io::Result<(Tree, super::Pipes)> {
-            let mut child = cmd.spawn()?;
+        pub fn spawn(cmd: Command) -> io::Result<(Tree, super::Pipes)> {
+            let job = new_job()?;
+            let mut child = spawn_assigned(cmd, job.as_raw_handle())?;
             let pipes = super::Pipes::of(&mut child);
-            Ok((Tree::new(child)?, pipes))
-        }
-
-        fn new(child: Child) -> std::io::Result<Tree> {
-            // SAFETY: plain Win32 calls on a handle this function owns; checked for failure.
-            unsafe {
-                let job = CreateJobObjectW(std::ptr::null(), std::ptr::null());
-                if job.is_null() {
-                    let mut child = child;
-                    let _ = child.kill();
-                    return Err(std::io::Error::other("no Job Object"));
-                }
-                let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = std::mem::zeroed();
-                info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
-                SetInformationJobObject(
-                    job,
-                    JobObjectExtendedLimitInformation,
-                    &info as *const _ as *const _,
-                    std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
-                );
-                // A process the shell starts before this call would be outside the job; PowerShell
-                // starts none that early.
-                AssignProcessToJobObject(job, child.as_raw_handle() as HANDLE);
-                Ok(Tree { job, child: Mutex::new(Some(child)) })
-            }
+            Ok((Tree { job, child: Mutex::new(Some(child)) }, pipes))
         }
 
         pub fn wait(&self) -> std::io::Result<i32> {
@@ -420,7 +396,7 @@ pub(crate) mod tree {
 
         pub fn end(&self) {
             // SAFETY: the job handle is valid until drop.
-            unsafe { TerminateJobObject(self.job, 1) };
+            unsafe { TerminateJobObject(self.job.as_raw_handle(), 1) };
             if let Some(mut child) = self.child.lock().unwrap().take() {
                 let _ = child.kill();
                 let _ = child.wait();
@@ -428,11 +404,86 @@ pub(crate) mod tree {
         }
     }
 
+    fn new_job() -> io::Result<OwnedHandle> {
+        // SAFETY: the job is owned here and the information buffer has the required size and type.
+        unsafe {
+            let job = CreateJobObjectW(std::ptr::null(), std::ptr::null());
+            if job.is_null() {
+                return Err(io::Error::last_os_error());
+            }
+            let job = OwnedHandle::from_raw_handle(job);
+            let mut info = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+            info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+            if SetInformationJobObject(
+                job.as_raw_handle(),
+                JobObjectExtendedLimitInformation,
+                std::ptr::from_ref(&info).cast(),
+                std::mem::size_of_val(&info) as u32,
+            ) == 0
+            {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(job)
+        }
+    }
+
+    fn spawn_assigned(mut cmd: Command, job: HANDLE) -> io::Result<Child> {
+        let mut child = cmd.creation_flags(CREATE_NO_WINDOW | CREATE_SUSPENDED).spawn()?;
+        // SAFETY: the caller owns the job handle and the child owns the live process handle.
+        let assigned = unsafe { AssignProcessToJobObject(job, child.as_raw_handle()) };
+        let started = if assigned == 0 { Err(io::Error::last_os_error()) } else { resume(&child) };
+        if let Err(error) = started {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(error);
+        }
+        Ok(child)
+    }
+
+    fn resume(child: &Child) -> io::Result<()> {
+        // std's stable API at our minimum Rust version only gives us the process handle.
+        // The suspended child has one thread. Find it while the process id still belongs to it.
+        // SAFETY: checked handles are owned here and the thread entry is initialized for ToolHelp.
+        unsafe {
+            let snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
+            if snapshot == INVALID_HANDLE_VALUE {
+                return Err(io::Error::last_os_error());
+            }
+            let snapshot = OwnedHandle::from_raw_handle(snapshot);
+            let mut entry = THREADENTRY32 { dwSize: std::mem::size_of::<THREADENTRY32>() as u32, ..Default::default() };
+            let mut found = Thread32First(snapshot.as_raw_handle(), &mut entry);
+            while found != 0 && entry.th32OwnerProcessID != child.id() {
+                entry.dwSize = std::mem::size_of::<THREADENTRY32>() as u32;
+                found = Thread32Next(snapshot.as_raw_handle(), &mut entry);
+            }
+            if found == 0 {
+                return Err(io::Error::last_os_error());
+            }
+            let thread = OpenThread(THREAD_SUSPEND_RESUME, 0, entry.th32ThreadID);
+            if thread.is_null() {
+                return Err(io::Error::last_os_error());
+            }
+            let thread = OwnedHandle::from_raw_handle(thread);
+            match ResumeThread(thread.as_raw_handle()) {
+                1 => Ok(()),
+                u32::MAX => Err(io::Error::last_os_error()),
+                _ => Err(io::Error::other("Unexpected child thread suspend count")),
+            }
+        }
+    }
+
     impl Drop for Tree {
         fn drop(&mut self) {
             self.end();
-            // SAFETY: closed once, here.
-            unsafe { CloseHandle(self.job) };
         }
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn a_process_cannot_start_if_job_assignment_fails() {
+        let mut cmd = Command::new("cmd.exe");
+        cmd.args(["/D", "/C", "exit 0"]);
+        let error = spawn_assigned(cmd, std::ptr::null_mut()).unwrap_err();
+        assert_eq!(error.raw_os_error(), Some(windows_sys::Win32::Foundation::ERROR_INVALID_HANDLE as i32));
     }
 }

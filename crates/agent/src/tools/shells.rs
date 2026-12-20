@@ -9,7 +9,7 @@
 
 use std::io::Read as _;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock, Weak};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, Weak};
 use std::time::Duration;
 
 use oi_kit_provider_types::conversation::Conversation;
@@ -89,6 +89,8 @@ pub(crate) struct Background {
     expired: AtomicBool,
     end: Mutex<Option<(Ending, i64)>>,
     ended: tokio::sync::Notify,
+    /// Tells a synchronous waiter (`wait_ended`) that `end` is set.
+    published: Condvar,
 }
 
 /// The output of one piece of work: its first bytes and its newest ([`KEEP`] at most), so a
@@ -229,6 +231,7 @@ impl Background {
             expired: AtomicBool::new(false),
             end: Mutex::default(),
             ended: tokio::sync::Notify::new(),
+            published: Condvar::new(),
         }
     }
 
@@ -306,11 +309,24 @@ impl Background {
         };
         *self.end.lock().unwrap() = Some((ending, now_ms()));
         self.ended.notify_waiters();
+        self.published.notify_all();
         if self.id.get().is_some()
             && let Some(shells) = shells.upgrade()
         {
             shells.notify();
         }
+    }
+
+    /// Waits, without an async runtime, until the ending is published: the waiter does that once
+    /// the process and its output are finished, so a caller that ends the work and at once reads
+    /// its state does not find it running still. Gives up after half a minute.
+    pub(crate) fn wait_ended(&self) {
+        let end = self.end.lock().unwrap();
+        let (end, _) = self
+            .published
+            .wait_timeout_while(end, Duration::from_secs(30), |end| end.is_none())
+            .unwrap_or_else(|e| e.into_inner());
+        drop(end);
     }
 
     /// Waits for its end.
@@ -759,6 +775,8 @@ impl Handler for KillShell {
             return Ok(format!("{id} had already ended. {}", status_line(&shell)));
         }
         shell.kill();
+        // The waiter publishes the ending once the process and its output are finished.
+        shell.wait_ended();
         Ok(format!("Ended {id}."))
     }
 }
