@@ -51,6 +51,12 @@ skills, and the tools of the tab's MCP servers.
   the permissions of files you own outside the project. Landlock still blocks writes to their
   contents.
 - Git keeps its configured SSH command. Native Bash adds BatchMode to recognized OpenSSH commands inherited through GIT_SSH_COMMAND.
+- **Auto mode** runs commands in a sandbox on supported Linux and macOS systems.
+  Commands can read almost all your files, including browser profiles, SSH files and
+  Switch's own settings and sessions. They can write in the project and in the system's
+  shared temporary folders (such as `/tmp`). If you allow network access, commands can send what they read and accept
+  incoming connections. [Windows auto mode](NATIVE-WINDOWS-SANDBOX.md) is unavailable
+  in this release.
 - **Background commands** show in the Shells panel (see "Background work").
 - **Commands run unattended.** Input is closed, PowerShell is noninteractive, and common pager,
   editor, Git and SSH credential prompts are disabled. Pass required input as arguments or through

@@ -421,13 +421,14 @@ pub(crate) fn spawn(
     command: &str,
     description: Option<&str>,
     mut cmd: Command,
+    sandboxed: bool,
 ) -> Result<Arc<Background>, String> {
     let capture = Capture::new(cx).map_err(|e| format!("Cannot save command output: {e}"))?;
     let (mut reader, writer) = std::io::pipe().map_err(|e| format!("Cannot start the shell: {e}"))?;
     let writer2 = writer.try_clone().map_err(|e| format!("Cannot start the shell: {e}"))?;
     cmd.stdout(writer).stderr(writer2);
     // Takes the command, and with it the pipe's write ends: only the child holds them now.
-    let (tree, _) = tree::Tree::spawn(cmd).map_err(|e| format!("Cannot start the shell: {e}"))?;
+    let (tree, _) = tree::Tree::spawn(cmd, sandboxed).map_err(|e| format!("Cannot start the shell: {e}"))?;
     let title = description.map(str::trim).filter(|d| !d.is_empty()).unwrap_or(command).to_owned();
     let shell = Arc::new(Background::new(title, call, Work::Command(tree), Some(capture)));
     let collect = {
@@ -557,8 +558,9 @@ impl Shells {
         command: &str,
         description: Option<&str>,
         cmd: Command,
+        sandboxed: bool,
     ) -> Output {
-        let shell = spawn(cx, call, command, description, cmd)?;
+        let shell = spawn(cx, call, command, description, cmd, sandboxed)?;
         let id = self.add(&shell, None);
         let hear = if cx.wake { format!(" {WILL_HEAR}") } else { String::new() };
         Ok(format!("{STARTED}{id}. Read its output with BashOutput and end it with KillShell.{hear}"))

@@ -92,14 +92,15 @@ pub async fn run(
 ) -> Output {
     let command = string(input, "command").ok_or("command is required.")?.to_string();
     let (cwd, sandbox) = cx.bash_execution(request_id, input)?;
+    let sandboxed = sandbox.is_some();
     let prepared = prepared(&cwd, &command, env_remove, sandbox.as_ref())?;
     let about = string(input, "description");
     if super::flag(input, "run_in_background") == Some(true) {
-        return cx.shells.start(cx, request_id, &command, about, prepared);
+        return cx.shells.start(cx, request_id, &command, about, prepared, sandboxed);
     }
     let timeout =
         Duration::from_millis(number(input, "timeout").unwrap_or(DEFAULT_TIMEOUT_MS).clamp(1_000, MAX_TIMEOUT_MS));
-    let shell = super::shells::spawn(cx, request_id, &command, about, prepared)?;
+    let shell = super::shells::spawn(cx, request_id, &command, about, prepared, sandboxed)?;
     // Ends the command when this future is dropped (the turn was stopped).
     let mut end_on_drop = EndOnDrop(Some(shell.clone()));
     let in_time = tokio::time::timeout(timeout, shell.wait()).await.is_ok();
@@ -261,7 +262,7 @@ pub(crate) mod tree {
     }
 
     impl Tree {
-        pub fn spawn(mut cmd: Command) -> std::io::Result<(Tree, super::Pipes)> {
+        pub fn spawn(mut cmd: Command, _sandboxed: bool) -> std::io::Result<(Tree, super::Pipes)> {
             // SAFETY: setsid is async-signal-safe. It also creates the process group used below
             // for cleanup, without giving the child a controlling terminal to prompt on.
             unsafe {
@@ -351,7 +352,7 @@ pub(crate) mod tree {
         fn sh(script: &str) -> Tree {
             let mut c = Command::new("sh");
             c.args(["-c", script]);
-            Tree::spawn(c).unwrap().0
+            Tree::spawn(c, false).unwrap().0
         }
 
         /// The number of a group is signalled only while its leader is held: once waited for, a
@@ -409,11 +410,34 @@ pub(crate) mod tree {
     }
 
     impl Tree {
-        pub fn spawn(cmd: Command) -> io::Result<(Tree, super::Pipes)> {
+        pub fn spawn(cmd: Command, sandboxed: bool) -> io::Result<(Tree, super::Pipes)> {
             let job = new_job()?;
             let mut child = spawn_assigned(cmd, job.as_raw_handle())?;
+            start_workload(&mut child, sandboxed)?;
             let pipes = super::Pipes::of(&mut child);
             Ok((Tree { job, child: Mutex::new(Some(child)) }, pipes))
+        }
+
+        /// The MXC fixtures start the held launcher themselves and inspect it by PID.
+        #[cfg(test)]
+        pub fn new(mut child: Child, sandboxed: bool) -> io::Result<Tree> {
+            let job = new_job().and_then(|job| {
+                // SAFETY: the job and child handles stay live across the assignment.
+                if unsafe { AssignProcessToJobObject(job.as_raw_handle(), child.as_raw_handle()) } == 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                Ok(job)
+            });
+            let job = match job {
+                Ok(job) => job,
+                Err(error) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(error);
+                }
+            };
+            start_workload(&mut child, sandboxed)?;
+            Ok(Tree { job, child: Mutex::new(Some(child)) })
         }
 
         pub fn wait(&self) -> std::io::Result<i32> {
@@ -441,6 +465,16 @@ pub(crate) mod tree {
                 let _ = child.wait();
             }
         }
+    }
+
+    // MXC waits for the parent to secure the outer job before starting its workload.
+    fn start_workload(child: &mut Child, sandboxed: bool) -> io::Result<()> {
+        if sandboxed && let Err(error) = crate::sandbox::windows::release_launcher(child) {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(error);
+        }
+        Ok(())
     }
 
     fn new_job() -> io::Result<OwnedHandle> {

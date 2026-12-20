@@ -528,3 +528,21 @@ pub fn cap(mut text: String, max: usize) -> String {
 pub fn shown(path: &Path) -> String {
     path.display().to_string()
 }
+
+#[cfg(all(test, windows))]
+mod sandbox_tests {
+    use super::*;
+
+    #[test]
+    fn windows_auto_does_not_fall_back_if_unavailable() {
+        if crate::sandbox::available().is_err() {
+            let mut rules = crate::rules::Rules::default();
+            rules.auto = true;
+            let cx = Context::new(std::env::temp_dir()).require_bash_approval();
+            let input = serde_json::json!({"command": "echo test"});
+            let scope = crate::bash_approval::Scope::new(&cx.cwd, &rules, &input).unwrap();
+            cx.bash_approvals.as_ref().unwrap().lock().unwrap().ready.insert("unavailable".into(), scope);
+            assert!(cx.bash_execution("unavailable", input.as_object().unwrap()).is_err());
+        }
+    }
+}

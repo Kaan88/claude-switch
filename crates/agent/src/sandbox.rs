@@ -1,13 +1,13 @@
 //! The sandbox Bash runs in when a tab is in auto mode (roadmap M6, decision E11): the tab's folder
 //! and the temporary folders are writable, everything else is read-only, and the network is off
-//! unless the tab allows it. Reading is not limited.
+//! unless the tab allows it. The Windows policy also protects project metadata.
 //!
 //! - **Linux:** Landlock for files (ABI 3, kernel 6.2 or later, so truncating is covered too) and
 //!   a seccomp filter that allows only Unix sockets, both set in the child before it runs the shell.
 //!   Where Landlock has scoping (ABI 6, kernel 6.12), abstract Unix sockets and signals to
 //!   processes outside the sandbox are refused too. Nothing to install.
 //! - **macOS:** `/usr/bin/sandbox-exec` with a profile written here.
-//! - **Windows:** not built yet; auto mode is not offered.
+//! - **Windows:** Microsoft MXC ProcessContainer only. Off pending owner approval.
 //!
 //! Known limits: a Unix socket file stays reachable, so a program that talks to a local daemon
 //! through one (Docker's, systemd's user bus) is not stopped by the sandbox itself; the commands
@@ -29,7 +29,12 @@ pub struct Sandbox {
 impl Sandbox {
     /// The tab's folder and the temporary folders writable.
     pub fn for_folder(cwd: &Path, network: bool) -> Sandbox {
-        let mut writable = vec![cwd.to_path_buf(), std::env::temp_dir()];
+        let mut writable = vec![cwd.to_path_buf()];
+        // MXC creates one private temporary folder in the launcher. Never
+        // substitute the user's temp folder when the project cannot be resolved.
+        if !cfg!(windows) {
+            writable.push(std::env::temp_dir());
+        }
         if cfg!(unix) {
             writable.push(PathBuf::from("/tmp"));
             writable.push(PathBuf::from("/var/tmp"));
@@ -316,7 +321,12 @@ mod imp {
     }
 }
 
-#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+#[cfg(windows)]
+pub mod windows;
+#[cfg(windows)]
+use windows as imp;
+
+#[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
 mod imp {
     use std::process::Command;
 

@@ -23,6 +23,10 @@ $allowed = 'MIT', 'MIT-0', 'Apache-2.0', 'BSD-2-Clause', 'BSD-3-Clause', 'ISC', 
 # Exceptions a licence may carry (`Apache-2.0 WITH LLVM-exception`): each only widens it.
 $allowedExceptions = @('LLVM-exception')
 function Assert-License([string] $expression, [string] $label) {
+    # MXC enables ureq's certificate data on Windows. CDLA-Permissive-2.0 §2.1
+    # requires the agreement alongside the data. Include this crate's LICENSE
+    # below and keep the exception specific to the reviewed release.
+    if ($label -ceq 'webpki-root-certs 1.0.12' -and $expression -ceq 'CDLA-Permissive-2.0') { return }
     $tokens = [regex]::Matches($expression, '[A-Za-z0-9.-]+|[()/]|\S').Value
     $operand = $true
     $exception = $false
@@ -82,6 +86,12 @@ $reviewedGit = @(
 # repository. A new version fails again until it is checked. All are macOS only (winit, trash).
 $objc2 = @('notice-assets/objc2-mit.txt', 'notice-assets/objc2-license.md')
 $reviewedTexts = @{
+    # MXC 1.3.0 omits the root LICENSE.md (microsoft/mxc 6ed7dd96129b1acce9abcf612a353e5ef93cf20c).
+    'mxc-sdk 1.3.0' = @('notice-assets/mxc-mit.txt')
+    # Root licences from the repositories at the revisions in .cargo_vcs_info.json.
+    # google/flatbuffers 7e163021, microsoft/tracelogging bdd914bd.
+    'flatbuffers 25.12.19' = @('notice-assets/flatbuffers-apache-2.0.txt')
+    'tracelogging 1.2.4' = @('notice-assets/tracelogging-mit.txt')
     'dispatch 0.2.0' = @('notice-assets/dispatch-mit.txt')
     # The native agent (crates/agent): oi-kit and the crates it brings that ship no licence file.
     # Texts copied from each repository's LICENSE (2026-12-19): Goose d7dcf76, ACP rust-sdk dd927ca,
@@ -111,7 +121,7 @@ $reviewedLicence['alloc-stdlib 0.2.4'] = 'BSD-3-Clause'
 foreach ($label in @(
     'oi-kit-agent 0.1.0-alpha.16', 'oi-kit-context-management 0.1.0-alpha.16', 'oi-kit-provider-types 0.1.0-alpha.16',
     'oi-kit-providers 0.1.0-alpha.16', 'goose-acp-types 0.1.0-alpha.16', 'agent-client-protocol 2.2.0',
-    'agent-client-protocol-schema 1.9.1'
+    'agent-client-protocol-schema 1.9.1', 'flatbuffers 25.12.19'
 )) { $reviewedLicence[$label] = 'Apache-2.0' }
 foreach ($label in @(
     'block2 0.5.1', 'block2 0.6.2', 'dispatch2 0.3.1', 'objc-sys 0.3.5', 'objc2 0.5.3', 'objc2 0.6.5',
@@ -295,6 +305,9 @@ foreach ($asset in $assetList.notices) {
 $codex = 'https://github.com/openai/codex/blob/8aedba0c4f5e0f52abb8e49388d9cc8b1f84ec1e'
 $lines.Add('')
 $lines.Add('OpenAI Codex command checks, copied into the native agent [Apache-2.0]')
+if ($Target -like '*-windows-*') {
+    $lines.Add('OpenAI Codex mxc-sandbox, adapted for native Windows commands [Apache-2.0]')
+}
 Add-Notice "$codex/LICENSE" (Join-Path $PSScriptRoot 'notice-assets/codex-apache-2.0.txt')
 Add-Notice "$codex/NOTICE" (Join-Path $PSScriptRoot 'notice-assets/codex-notice.txt')
 

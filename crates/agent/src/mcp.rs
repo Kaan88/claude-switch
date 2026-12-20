@@ -514,7 +514,8 @@ async fn connect(spec: &ServerSpec, cwd: &std::path::Path, env_remove: &[String]
     }
     // Started here, not by oi-kit, so that one owner holds the process from its start to its end
     // also when it fails to answer or dies early.
-    let (process, pipes) = Tree::spawn(command).map_err(|e| if cwd.is_dir() { e.to_string() } else { cwd_error() })?;
+    let (process, pipes) =
+        Tree::spawn(command, false).map_err(|e| if cwd.is_dir() { e.to_string() } else { cwd_error() })?;
     let (Some(stdin), Some(stdout), Some(stderr)) = (pipes.stdin, pipes.stdout, pipes.stderr) else {
         return Err("its pipes could not be opened".into());
     };
