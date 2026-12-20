@@ -31,12 +31,12 @@ pub(super) struct Cache<'a> {
 }
 
 impl<'a> Cache<'a> {
-    pub fn open(data: &'a Handover) -> Result<Self, String> {
+    pub fn open(data: &'a Handover, private: Option<&[String]>) -> Result<Self, String> {
         let Some(options) = &data.parts else { return Ok(Self::default()) };
-        if !data.has_finished_part() {
+        if !private.map_or_else(|| data.has_finished_part(), |parts| parts.len() > 1) {
             return Ok(Self::default());
         }
-        let path = data.session.file.with_extension("parts");
+        let path = data.session.file.with_extension(if private.is_some() { "own.parts" } else { "parts" });
         let wait = if options.background { Duration::ZERO } else { Duration::from_secs(180) };
         // Lock before reading, across the writer calls. A foreground job
         // reuses everything a concurrent background job has just finished.

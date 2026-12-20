@@ -796,11 +796,11 @@ impl AppState {
                     })?
                     .clone();
                 config.effort = claude_switch_agent::Effort::Medium;
-                data.make(&focus, claude_switch_agent::compaction::Policy::local_part_chars(&config), |input| {
+                data.make_for(&config, &focus, |config, input| {
                     if stopped() {
                         return Err("Stopped.".into());
                     }
-                    claude_switch_agent::probe::summarize(&config, SUMMARIZER, input)
+                    claude_switch_agent::probe::summarize(config, SUMMARIZER, input)
                 })
                 .map_err(|e| {
                     failed.push(format!("the tab's model failed ({e})"));
@@ -839,6 +839,7 @@ impl AppState {
             return Ok(None);
         }
         let writer = Self::native_writer(roots, automatic, live.meter.clone());
+        let owner = self.native_session(id).ok_or("The tab was closed.")?;
         let own = self.bound_endpoint(live).and_then(|e| config_for(&self.source, e, &native.model, None)).map(
             |mut config| {
                 config.effort = claude_switch_agent::Effort::Medium;
@@ -854,7 +855,7 @@ impl AppState {
             let redact =
                 own.as_ref().ok().map(|c| claude_switch_agent::redact::Redactor::new(&c.api_key)).unwrap_or_default();
             let data = data.native(in_place).with_parts(false, move |s| redact.text(s).into_owned());
-            writer.write(data, own.as_ref().map_err(String::as_str), &|| cancel.cancelled())
+            writer.write(data, owner.summary_snapshot(), own.as_ref().map_err(String::as_str), &|| cancel.cancelled())
         })
         .map_err(|e| e.to_string())?;
         Ok(Some((job, basis)))

@@ -1,7 +1,9 @@
 //! A compaction is a marker in the original history. Only the provider
 //! sees the recent messages after that marker, with large results shortened.
 
+mod evidence;
 mod running;
+pub use evidence::{Evidence, Snapshot};
 use oi_kit_provider_types::conversation::Conversation;
 use oi_kit_provider_types::conversation::message::{Message, MessageContent, MessageMetadata};
 pub use running::{Policy, running_point, threshold};

@@ -15,10 +15,11 @@ use oi_kit_provider_types::conversation::Conversation;
 use oi_kit_provider_types::conversation::message::{Message, MessageErrorKind};
 use tokio_util::sync::CancellationToken;
 
+use super::{Evidence, Snapshot};
 use crate::Config;
 use crate::store::{Effect, Loaded};
 
-type Write = dyn Fn(&Handover, Result<&Config, &str>, &dyn Fn() -> bool) -> Result<String, String> + Send + Sync;
+type Write = dyn Fn(&Evidence, Result<&Config, &str>, &dyn Fn() -> bool) -> Result<String, String> + Send + Sync;
 
 #[derive(Clone)]
 pub struct Policy {
@@ -73,6 +74,7 @@ impl Policy {
     pub fn write(
         &self,
         data: Handover,
+        source: Snapshot,
         own: Result<&Config, &str>,
         stopped: &dyn Fn() -> bool,
     ) -> Result<String, String> {
@@ -82,7 +84,7 @@ impl Policy {
         } else {
             data
         };
-        (policy.write)(&data, own, stopped)
+        (policy.write)(&Evidence { public: data, source }, own, stopped)
     }
 
     /// Reserve space for instructions, JSON framing and the writer's
@@ -98,7 +100,7 @@ impl Policy {
             Arc::new(move |data, config, stopped| {
                 let config = config?;
                 let focus = data.chosen_focus(&prefs).1;
-                data.make(&focus, Self::local_part_chars(config), |input| {
+                data.make_for(config, &focus, |config, input| {
                     if stopped() {
                         return Err("Stopped.".into());
                     }
@@ -183,7 +185,7 @@ impl Running {
 
     // Check only after substantial growth. Reading, filtering, consent,
     // writing and locking all happen off the inference thread.
-    fn prepare_parts(&self, used: u64) {
+    fn prepare_parts(&self, used: u64, conversation: &Conversation) {
         if used < 32_000
             || self.budget.background_deferred.load(Ordering::Acquire)
             || self.progress.writing.load(Ordering::Acquire)
@@ -202,16 +204,16 @@ impl Running {
         let (file, policy, config, cancel, progress) =
             (self.file.clone(), self.policy.clone(), self.writer_config(), self.cancel.clone(), self.progress.clone());
         let budget = self.budget.clone();
+        let source = Snapshot::new(&self.config, conversation.clone());
         let task = tokio::task::spawn_blocking(move || {
             let stopped = || cancel.is_cancelled() || progress.closed.load(Ordering::Acquire);
             if !stopped()
                 && let Some(session) = claude_switch_core::sessions::read_transcript(&file)
                 && let Ok(data) = Handover::read_cancel(session, "native".into(), stopped)
-                && data.has_finished_part()
                 && !stopped()
             {
                 let data = Self::evidence(data, &config, true);
-                if policy.prepares_parts() && policy.write(data, Ok(&config), &stopped).is_err() && !stopped() {
+                if policy.prepares_parts() && policy.write(data, source, Ok(&config), &stopped).is_err() && !stopped() {
                     // Never turn a failing background writer into a retry loop.
                     // Foreground compaction still has its normal retry.
                     // A reserved foreground call defers this part only
@@ -233,6 +235,7 @@ impl Running {
             }
             let (file, policy, config, cancel) =
                 (self.file.clone(), self.policy.clone(), self.writer_config(), self.cancel.clone());
+            let source = Snapshot::new(&self.config, conversation.clone());
             let result = tokio::task::spawn_blocking(move || {
                 let stopped = || cancel.is_cancelled();
                 let session = claude_switch_core::sessions::read_transcript(&file)?;
@@ -241,7 +244,7 @@ impl Running {
                     return None;
                 }
                 let data = Self::evidence(data, &config, false);
-                policy.write(data, Ok(&config), &stopped).ok()
+                policy.write(data, source, Ok(&config), &stopped).ok()
             })
             .await;
             if let Ok(Some(summary)) = result
@@ -317,7 +320,7 @@ impl Inference<Loaded, Effect> for Running {
             {
                 return self.summarize(c, limit).await;
             }
-            self.prepare_parts(size);
+            self.prepare_parts(size, c);
         }
         // Only the first response following an already ineffective summary
         // needs to be held until its usage arrives. It may contain tool calls.

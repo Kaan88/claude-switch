@@ -719,6 +719,11 @@ impl Session {
         self.inner.store.append(note).map_err(|e| format!("Could not save the compaction: {e}"))
     }
 
+    /// Bind an idle handover to this session's live endpoint and original messages.
+    pub fn summary_snapshot(&self) -> crate::compaction::Snapshot {
+        crate::compaction::Snapshot::new(&self.inner.config, self.conversation())
+    }
+
     /// The history owned by this session, for checking the basis of a summary.
     pub fn history_file(&self) -> Option<Arc<History>> {
         self.inner.file.clone()

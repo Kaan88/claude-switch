@@ -925,3 +925,80 @@ fn a_background_writer_cannot_take_the_final_call_or_fail_its_answer() {
     release.send(()).unwrap();
     assert!(matches!(idle(&s, &rx).last(), Some(Event::Idle(End::Done))));
 }
+
+#[test]
+fn silent_work_is_evidence_only_for_the_original_destination() {
+    let dir = Dir::new("silent");
+    std::fs::write(dir.0.join("original.txt"), "finding-in-file").unwrap();
+    let read = |id, file, used| {
+        fake::anthropic_turn(
+            &[],
+            &[fake::Call(id, "Read", serde_json::json!({"file_path":file}))],
+            Tokens { input: used, ..Default::default() },
+        )
+    };
+    let model = FakeModel::start(vec![
+        read("first", "original.txt", 1000),
+        fake::anthropic_turn(
+            &[],
+            &[fake::Call("shell", "Bash", serde_json::json!({"command":"echo private-command"}))],
+            Tokens { input: 1000, ..Default::default() },
+        ),
+        read("second", "missing.txt", 17_000),
+        step(3, 1000),
+        step(4, 17_000),
+        step(5, 1000),
+        step(6, 17_000),
+        fake::anthropic_turn(&["done"], &[], Tokens::default()),
+    ]);
+    let (tx, rx) = mpsc::channel();
+    let mut config = Config::new(Format::Anthropic, &model.url, Secret::new("k"), "sonnet");
+    config.context_window = Some(32_000);
+    config.cwd = dir.0.clone();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let n = calls.clone();
+    config.unattended = Some(claude_switch_agent::config::Unattended(Arc::new(|_, _| "declined".into())));
+    config.compaction = Some(Policy::new(
+        HardPoint::Claude,
+        Arc::new(move |data, own, _| {
+            let mut writer = own.unwrap().clone();
+            let i = n.fetch_add(1, Ordering::Relaxed);
+            match i {
+                1 => writer.api_key = Secret::new("different"),
+                2 => writer.base_url.push_str("/other"),
+                _ => {}
+            }
+            data.make_for(&writer, "", |_, input| {
+                assert!(input.len() <= 16_000);
+                let body: serde_json::Value = serde_json::from_str(input.split_once("\nDATA:\n").unwrap().1).unwrap();
+                let evidence = body["evidence"].as_str().unwrap();
+                for private in [
+                    "private-rule",
+                    "original.txt",
+                    "finding-in-file",
+                    "missing.txt",
+                    "File does not exist",
+                    "private-command",
+                ] {
+                    assert_eq!(evidence.contains(private), i == 0);
+                }
+                assert!(!evidence.contains("previous-private-marker"));
+                let marker = if i == 0 { "previous-private-marker" } else { "" };
+                Ok(serde_json::json!({"stands":format!("{marker} {evidence}")}).to_string())
+            })
+        }),
+    ));
+    let s = Session::open_file(
+        "silent",
+        config,
+        &dir.0.join("silent.jsonl"),
+        Arc::new(move || {
+            let _ = tx.send(());
+        }),
+    )
+    .unwrap();
+    s.send("private-rule");
+    assert!(matches!(idle(&s, &rx).last(), Some(Event::Idle(End::Done))));
+    assert_eq!(calls.load(Ordering::Relaxed), 3);
+    assert!(model.model_requests()[3].json()["messages"].to_string().contains("previous-private-marker"));
+}
