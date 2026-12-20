@@ -144,7 +144,8 @@ pub(crate) async fn list(client: &Client, preset: &Preset) -> Result<Vec<Listed>
             // oi-kit's number for "nobody knows" is left out, so that Settings does not show it
             // as the model's own.
             let model = &mut out[*i];
-            model.window = (limit != DEFAULT_CONTEXT_LIMIT || model.window.is_some()).then_some(limit as u64);
+            model.window =
+                (limit != DEFAULT_CONTEXT_LIMIT || (!own_server && model.window.is_some())).then_some(limit as u64);
         }
     }
     Ok(out)

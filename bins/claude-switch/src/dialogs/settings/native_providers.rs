@@ -386,6 +386,12 @@ pub(super) fn merged(e: &Endpoint, mut listed: Vec<Listed>) -> Vec<NativeModel> 
     let mut out: Vec<NativeModel> = Vec::new();
     if let Some(p) = &e.provider {
         for name in &p.typed {
+            if out.len() == MODELS {
+                break;
+            }
+            if out.iter().any(|m| m.id == *name) {
+                continue;
+            }
             let item = match listed.iter().position(|l| l.id == *name) {
                 Some(i) => listed.remove(i),
                 None => providers::listed(&p.id, name),
@@ -540,6 +546,11 @@ mod tests {
         assert_eq!(names(&e.models), ["other", "Phi-4"]);
         let many = (0..100).map(|n| live(&format!("m{n}"))).collect();
         assert_eq!(merged(e, many).len(), MODELS);
+        let mut stored = e.clone();
+        stored.provider.as_mut().unwrap().typed = (0..100).flat_map(|n| [format!("m{n}"), format!("m{n}")]).collect();
+        let models = merged(&stored, Vec::new());
+        assert_eq!(models.len(), MODELS);
+        assert_eq!(models.last().unwrap().id, format!("m{}", MODELS - 1));
     }
 
     #[test]
