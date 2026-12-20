@@ -61,6 +61,8 @@ pub struct Context {
     folder_calls: Arc<Mutex<std::collections::HashSet<String>>>,
     /// Folders the tools never read: Switch's settings folder, which holds the keys on Linux.
     pub private: Vec<PathBuf>,
+    /// The model hears of the end of background work, so long calls move there (`Config::wake`).
+    pub wake: bool,
 }
 
 /// A file as it was when read: its size and modification time.
@@ -89,7 +91,13 @@ impl Context {
             sandboxed_calls: Arc::default(),
             folder_calls: Arc::default(),
             private: Vec::new(),
+            wake: false,
         }
+    }
+
+    pub fn with_wake(mut self, wake: bool) -> Context {
+        self.wake = wake;
+        self
     }
 
     /// Folders the tools never read, as given and as the system resolves them.
@@ -241,8 +249,9 @@ impl Tools {
             })
             .collect();
         if shell.is_some() {
-            let Value::Object(schema) = bash::schema() else { unreachable!() };
-            definitions.insert(3.min(definitions.len()), Tool::new(bash::NAME, bash::description(), Arc::new(schema)));
+            let Value::Object(schema) = bash::schema(cx.wake) else { unreachable!() };
+            definitions
+                .insert(3.min(definitions.len()), Tool::new(bash::NAME, bash::description(cx.wake), Arc::new(schema)));
         }
         Tools {
             cx,
@@ -395,7 +404,8 @@ impl ToolProvider<Loaded> for Tools {
         if call.name.starts_with(crate::mcp::PREFIX)
             && let Some(mcp) = &self.mcp
         {
-            return Ok(mcp.call(&call.name, call.arguments, request_id).await);
+            let shells = self.cx.wake.then_some(&self.cx.shells);
+            return Ok(mcp.call(&call.name, call.arguments, request_id, shells).await);
         }
         if call.name == crate::skills::NAME && !self.skills.is_empty() {
             let input = call.arguments.unwrap_or_default();

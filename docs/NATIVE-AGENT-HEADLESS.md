@@ -151,7 +151,9 @@ last line is always a result, also for a wrong command line, whenever the progra
 
 **Background commands:** a turn may end while a command it started still runs. The job then stays
 open, also when stdin has closed. When the command ends the model is told and goes on, which gives
-another result. A command that still runs after `--background-wait` is ended.
+another result. A command that still runs after `--background-wait` is ended. The
+window's waking (`docs/NATIVE-AGENT.md`, "Background work") is off here: a command that reaches its
+time limit is ended, and an MCP call is given up after 10 minutes.
 
 ## Exit codes
 

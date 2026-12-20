@@ -34,6 +34,9 @@ pub enum ShownKind {
     Error(String),
     /// The conversation was compacted here (roadmap M5 L1): the summary the model goes on from.
     Compacted(String),
+    /// Background work ended and the model was told: how it ended in the first line, then its
+    /// output. It may have started the turn that follows.
+    Background(String),
 }
 
 /// The shown pieces of `conversation`, in order. Tool results are put on their calls.
@@ -72,6 +75,17 @@ pub fn shown(conversation: &Conversation) -> Vec<Shown> {
             continue;
         }
         if !message.is_user_visible() {
+            continue;
+        }
+        if let Some(endings) = crate::news::shown(message) {
+            out.extend(endings.into_iter().enumerate().map(|(block, text)| Shown {
+                message: i,
+                block,
+                message_id: message.id.clone(),
+                created: message.created,
+                kind: ShownKind::Background(text),
+                pictures: Vec::new(),
+            }));
             continue;
         }
         // A user's message is one prompt: its text and its pictures together.

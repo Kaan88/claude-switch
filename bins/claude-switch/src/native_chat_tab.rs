@@ -243,7 +243,8 @@ impl AppState {
     fn switch_native_models(&mut self) {
         let mut due = Vec::new();
         for (id, live) in &self.native_lives {
-            if !live.meter.idle.load(Ordering::Relaxed) {
+            // A worker's job would end with the session.
+            if !live.meter.idle.load(Ordering::Relaxed) || live.meter.jobs.load(Ordering::Relaxed) {
                 continue;
             }
             if let Some(m) = live.meter.switch.lock().unwrap().take() {
@@ -305,7 +306,8 @@ impl AppState {
     fn allow_native_mcp(&mut self) {
         let mut due = Vec::new();
         for (id, live) in &self.native_lives {
-            if !live.meter.idle.load(Ordering::Relaxed) {
+            // A worker's job would end with the session.
+            if !live.meter.idle.load(Ordering::Relaxed) || live.meter.jobs.load(Ordering::Relaxed) {
                 continue;
             }
             let names = std::mem::take(&mut *live.meter.allow_mcp.lock().unwrap());
@@ -577,13 +579,19 @@ impl AppState {
                 } else {
                     Vec::new()
                 };
-                claude_switch_agent::mcp::ServerSpec {
+                let mut spec = claude_switch_agent::mcp::ServerSpec {
                     name: s.name,
                     command: s.command,
                     args: s.args,
                     env: s.env,
                     quiet,
+                    patience: None,
+                    jobs: false,
+                };
+                if crate::cc_update::is_bridge(&spec.name, &spec.command) {
+                    wait_in_background(&mut spec);
                 }
+                spec
             })
             .collect();
         config.search = search_provider(&self.source, &self.config.native_agent);
@@ -933,6 +941,9 @@ impl AppState {
             let in_place = prefs.continue_in() == ContinueIn::SameSession;
             match prefs.auto {
                 AutoHandover::Automatic if in_place => compact.push(*id),
+                // A new session would end what runs in the background: the handover waits for it,
+                // while the model still takes the conversation.
+                AutoHandover::Automatic if !full && live.meter.background.load(Ordering::Relaxed) => {}
                 AutoHandover::Automatic => start.push(*id),
                 AutoHandover::Ask => offer.push(*id),
                 // Off: still said once when the model refuses the conversation as too long.
@@ -987,6 +998,19 @@ impl AppState {
         self.see_shown();
         id
     }
+}
+
+/// The session waits for the workers bridge's jobs in the background and tells the agent when one
+/// ends. The bridge's `result` gives up after 50 seconds unless told otherwise; here it waits as
+/// long as a job may take.
+fn wait_in_background(bridge: &mut claude_switch_agent::mcp::ServerSpec) {
+    const WAIT: &str = "WORKERS_WAIT_SECONDS";
+    const AT_LEAST: f64 = 6.0 * 3600.0;
+    if !bridge.env.iter().any(|(k, v)| k == WAIT && v.trim().parse::<f64>().is_ok_and(|s| s >= AT_LEAST)) {
+        bridge.env.retain(|(k, _)| k != WAIT);
+        bridge.env.push((WAIT.into(), AT_LEAST.to_string()));
+    }
+    bridge.jobs = true;
 }
 
 /// "Hand over to a new session" in a native tab's menu.

@@ -38,7 +38,53 @@ skills, and the tools of the tab's MCP servers.
   A command that the safety checks call dangerous, or can't read, always asks. Settings ›
   Native agent lists the saved rules, each with Remove. The tab's menu also has
   **Allow edits in this folder without asking**, for Write and Edit only.
-- **Background commands** show in the Shells panel.
+- **Background commands** show in the Shells panel (see "Background work").
+
+## Background work
+
+The agent need not wait for a long command, a long call of an MCP server or a worker's job. It goes
+on, or ends its turn, and is told when the work ends.
+
+- **Commands:** started in the background, or moved there when they reach their time limit (2
+  minutes unless the call says otherwise, 10 at most). A moved command is ended after 4 hours; one
+  started in the background may be a server and has no limit.
+- **MCP calls** move there after 2 minutes, and are ended after 12 hours.
+- **Workers' jobs:** for each job that `run` starts, the tab waits in the background. The agent can
+  list, message and cancel jobs meanwhile.
+
+While a turn runs, the news goes in after the current step. When the tab is idle, it starts a turn,
+and a small "Task notification" line in the chat says why. Endings close together make one message.
+Text in the message box is not touched. You are notified at the end of that turn as of any other.
+
+Nothing starts by itself after **Stop**, after a failed turn (an error, a used-up limit, the limit of
+model calls), while a question or permission waits for you, while an undo is staged, or in a tab just
+opened. The news then comes with your next message, or once the question is answered or the undo
+redone. Work the agent ended, or whose end it has read, is not told of.
+
+Such a turn may do no more than any other: the same rules and questions apply. Output is passed on as
+data, marked as not coming from you.
+
+Closing the tab or the app ends all of it, the workers' jobs too, since the tab runs their bridge.
+When the conversation is opened again, the agent is told with your next message what ended that way. A
+job's answer is kept under its ID (3 days by default), and the agent can ask for it again. A model
+pick waits for background calls, and an automatic handover to a new session waits for all background
+work while the conversation still fits.
+
+### How it works
+
+- `tools/shells.rs` keeps all background work in one list: what runs, its output, how it ended, and
+  whether the model knows. `news.rs` makes the message from what ended and was not told. Nothing of
+  it is in the queue of the user's messages, so Stop cannot give it back as unsent text.
+- `session.rs` decides when: `Steer` between two steps, the end of a turn, or `wake_soon` at rest.
+  After an answer in the user's words the news waits one step, so it never stands beside the answer.
+- The message has Claude Code's `<task-notification>` shape and `origin`, which Switch's transcript
+  readers know. In a running turn it is wrapped in `<system-reminder>`, as a steered message is.
+- When a session opens, its conversation is read for work whose end is not in it.
+- Subagents are not woken (`Config::wake` is off): their Task call is over once they answer. A
+  command of theirs ends at its time limit, as before.
+- The rules and much of the wording follow OpenCode (MIT): `packages/core/src/tool/plugin/shell.ts`,
+  `shell/result.ts` and PR #63699, read at `c3a0e3dea16b`. Its issue #55981 (a report beside the
+  answer to a question confused the model) is why answers come first.
 
 ## In the tab
 

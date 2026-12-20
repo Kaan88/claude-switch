@@ -16,6 +16,7 @@ pub mod fake;
 pub mod history;
 mod machine;
 pub mod mcp;
+mod news;
 pub mod orphans;
 pub mod probe;
 pub mod prompt;

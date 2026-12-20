@@ -240,6 +240,13 @@ fn past_the_point_the_handover_is_offered_or_started_by_the_setting() {
     assert!(st.info.is_some());
     st.native_lives.get_mut(&id).unwrap().offered = false;
     st.config.compact.auto = AutoHandover::Automatic;
+    // Work in the background would end with the session: the handover waits, until it cannot.
+    st.native_lives[&id].meter.full.store(false, Ordering::Relaxed);
+    st.native_lives[&id].meter.tokens.store(150_000, Ordering::Relaxed);
+    st.native_lives[&id].meter.background.store(true, Ordering::Relaxed);
+    st.check_native_points(Instant::now());
+    assert!(st.native_lives[&id].handover.is_none());
+    st.native_lives[&id].meter.full.store(true, Ordering::Relaxed);
     st.check_native_points(Instant::now());
     assert!(st.native_lives[&id].handover.is_some(), "automatic: started (a full conversation does not wait)");
 }
@@ -376,6 +383,12 @@ fn the_picker_moves_the_tab_to_another_model_and_effort_once_idle() {
     // What the port does on a pick: the window moves the tab once its turn is over.
     let pick = ModelRef { provider: "Claude".into(), id: "opus".into(), variant: Some("max".into()) };
     *st.native_lives[&id].meter.switch.lock().unwrap() = Some(pick.clone());
+    // Not while a worker's job runs in the background: it would end with the session.
+    st.native_lives[&id].meter.idle.store(true, Ordering::Relaxed);
+    st.native_lives[&id].meter.jobs.store(true, Ordering::Relaxed);
+    st.check_native_points(Instant::now());
+    assert_eq!(st.tabs.get(id).unwrap().native.as_ref().unwrap().model, "sonnet");
+    st.native_lives[&id].meter.jobs.store(false, Ordering::Relaxed);
     wait(&mut st, "switched", |st| st.tabs.get(id).unwrap().native.as_ref().unwrap().model == "opus");
     let native = st.tabs.get(id).unwrap().native.clone().unwrap();
     assert_eq!((native.effort.as_deref(), native.session.as_str()), (Some("max"), session.as_str()), "same session");
@@ -582,4 +595,16 @@ fn an_automatic_compaction_lands_early_only_once_the_cache_is_cold_and_at_the_po
     set(&mut st, id, 90_000, now);
     st.check_native_points(now + cold);
     assert!(!st.native_lives[&id].writing() && st.native_cold_deadline().is_none());
+}
+
+#[test]
+fn the_workers_bridge_waits_as_long_as_a_job_may_take() {
+    let wait = |value: Option<&str>| {
+        let env = value.map(|v| ("WORKERS_WAIT_SECONDS".to_owned(), v.to_owned())).into_iter().collect();
+        let mut spec = claude_switch_agent::mcp::ServerSpec { env, ..Default::default() };
+        wait_in_background(&mut spec);
+        assert!(spec.jobs && spec.env.len() == 1);
+        spec.env[0].1.clone()
+    };
+    assert_eq!((wait(None), wait(Some("50")), wait(Some("90000"))), ("21600".into(), "21600".into(), "90000".into()));
 }

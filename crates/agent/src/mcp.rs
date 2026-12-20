@@ -21,11 +21,16 @@ use tokio::sync::OnceCell;
 use tokio_util::sync::CancellationToken;
 
 use crate::tools::bash::tree::Tree;
+use crate::tools::shells::{CALL_MOVED_LIMIT, MOVED, Shells, WILL_HEAR};
 
 /// The prefix of every MCP tool's name.
 pub const PREFIX: &str = "mcp__";
 const START_LIMIT: Duration = Duration::from_secs(30);
 const CALL_LIMIT: Duration = Duration::from_secs(600);
+/// How long a call may hold the turn before it moves to the background.
+const PATIENCE: Duration = Duration::from_secs(120);
+/// The bridge's tool that waits for a job.
+const RESULT: &str = "result";
 /// The most of a server's own instructions passed to the model.
 const MAX_INSTRUCTIONS: usize = 4000;
 
@@ -38,6 +43,11 @@ pub struct ServerSpec {
     pub env: Vec<(String, String)>,
     /// Its tools that only read: they run without asking (Browse's reading tools).
     pub quiet: Vec<String>,
+    /// How long a call may hold the turn before it moves to the background; `None`: [`PATIENCE`].
+    pub patience: Option<Duration>,
+    /// It is claude-workers' bridge: `run` starts a job and answers at once, and `result` waits
+    /// for one. The session waits for each job by itself and tells the model when it ends.
+    pub jobs: bool,
 }
 
 /// Where a server stands, for the MCP panel.
@@ -204,30 +214,93 @@ impl Mcp {
         specs.iter().flat_map(|s| s.quiet.iter().map(move |t| format!("{PREFIX}{}__{t}", clean(&s.name)))).collect()
     }
 
-    /// Calls `name` (a session name) with `arguments`.
-    pub(crate) async fn call(&self, name: &str, arguments: Option<JsonObject>, call_id: &str) -> CallToolResult {
+    /// Calls `name` (a session name) with `arguments`. With `shells`, a call that takes long moves
+    /// to the background there, and its answer comes later.
+    pub(crate) async fn call(
+        &self,
+        name: &str,
+        arguments: Option<JsonObject>,
+        call_id: &str,
+        shells: Option<&Arc<Shells>>,
+    ) -> CallToolResult {
         let found = {
             let servers = self.servers.lock().unwrap();
             servers.iter().find_map(|s| {
                 let rest = name.strip_prefix(PREFIX)?.strip_prefix(&clean(&s.spec.name))?.strip_prefix("__")?;
                 let tool = s.tools.iter().find(|t| t.name == rest)?;
-                Some((s.client.clone()?, tool.name.to_string()))
+                let jobs = s.spec.jobs && s.tools.iter().any(|t| t.name == RESULT);
+                Some((s.client.clone()?, tool.name.to_string(), s.spec.name.clone(), s.spec.patience, jobs))
             })
         };
-        let Some((client, tool)) = found else {
+        let Some((client, tool, server, patience, jobs)) = found else {
             return CallToolResult::error(vec![ContentBlock::text(format!("No MCP tool named {name}."))]);
         };
-        let cx = McpCallContext::new(self.session.clone(), Some(self.cwd.clone()), Some(call_id.to_owned()));
-        let cancel = CancellationToken::new();
-        let _end = cancel.clone().drop_guard();
-        match tokio::time::timeout(CALL_LIMIT, client.call_tool(&cx, &tool, arguments, cancel)).await {
-            Ok(Ok(result)) => result,
-            Ok(Err(e)) => CallToolResult::error(vec![ContentBlock::text(format!("The MCP server failed: {e}"))]),
-            Err(_) => CallToolResult::error(vec![ContentBlock::text(format!(
+        let input = serde_json::Value::Object(arguments.clone().unwrap_or_default());
+        if let Some(id) = shells.and_then(|s| s.same_call(&server, &tool, &input)) {
+            return CallToolResult::success(vec![ContentBlock::text(format!(
+                "Not made again: the background already waits for this ({id}). {WILL_HEAR}"
+            ))]);
+        }
+        let (mut answer, cancel) = self.start_call(client.clone(), tool.clone(), arguments, call_id);
+        let end = cancel.clone().drop_guard();
+        let limit = if shells.is_some() { patience.unwrap_or(PATIENCE) } else { CALL_LIMIT };
+        match (tokio::time::timeout(limit, &mut answer).await, shells) {
+            (Ok(result), None) => result,
+            (Ok(result), Some(_)) if result.is_error == Some(true) => result,
+            (Ok(mut result), Some(shells)) => {
+                if let ("cancel", Some(job)) = (tool.as_str(), input["job"].as_str()) {
+                    shells.cancelled(&server, job);
+                }
+                if jobs
+                    && tool == "run"
+                    && let Some(job) = crate::news::started_job(&crate::news::answer_text(&result).0)
+                {
+                    let wait = serde_json::json!({"job": job});
+                    let (answer, cancel) =
+                        self.start_call(client, RESULT.into(), wait.as_object().cloned(), &format!("{call_id}-wait"));
+                    let answer = async move { crate::news::answer_text(&answer.await) };
+                    let id = shells.add_call(call_id, (server, RESULT.into(), wait), cancel, answer);
+                    result.content.push(ContentBlock::text(format!(
+                        "In this session you need not wait for the job with `result`: that {MOVED}{id}. {WILL_HEAR}"
+                    )));
+                }
+                result
+            }
+            (Err(_), Some(shells)) => {
+                // The call goes on: from here on only the background work can cancel it.
+                end.disarm();
+                let answer = async move { crate::news::answer_text(&answer.await) };
+                let id = shells.add_call(call_id, (server, tool, input), cancel, answer);
+                CallToolResult::success(vec![ContentBlock::text(format!(
+                    "The server has not answered yet, and the call {MOVED}{id}. It goes on there: do not make it \
+                     again. {WILL_HEAR} KillShell ends the call."
+                ))])
+            }
+            (Err(_), None) => CallToolResult::error(vec![ContentBlock::text(format!(
                 "The MCP server did not answer in {} seconds.",
                 CALL_LIMIT.as_secs()
             ))]),
         }
+    }
+
+    /// A call under way, and what cancels it.
+    fn start_call(
+        &self,
+        client: Arc<McpClient>,
+        tool: String,
+        arguments: Option<JsonObject>,
+        call_id: &str,
+    ) -> (futures::future::BoxFuture<'static, CallToolResult>, CancellationToken) {
+        let cx = McpCallContext::new(self.session.clone(), Some(self.cwd.clone()), Some(call_id.to_owned()));
+        let cancel = CancellationToken::new();
+        let token = cancel.clone();
+        let answer = async move {
+            match client.call_tool(&cx, &tool, arguments, token).await {
+                Ok(result) => result,
+                Err(e) => CallToolResult::error(vec![ContentBlock::text(format!("The MCP server failed: {e}"))]),
+            }
+        };
+        (Box::pin(answer), cancel)
     }
 }
 
@@ -275,7 +348,8 @@ async fn connect(
     };
     let pipes = pipes().map_err(|e| e.to_string())?;
     let ctx = ConnectContext {
-        timeout: CALL_LIMIT,
+        // Beyond every limit of ours: a call in the background may go on that long.
+        timeout: CALL_MOVED_LIMIT + CALL_LIMIT,
         client_name: "claude-switch".into(),
         client_version: env!("CARGO_PKG_VERSION").into(),
         capabilities: GooseMcpClientCapabilities::default(),

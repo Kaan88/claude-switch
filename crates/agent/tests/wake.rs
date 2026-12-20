@@ -1,0 +1,497 @@
+//! Waking the agent when background work ends: a command, a long call of an MCP server and the
+//! jobs of claude-workers' bridge, while a turn runs, while the session is idle, and when nothing
+//! may start by itself.
+
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, mpsc};
+use std::time::{Duration, Instant};
+
+use claude_switch_agent::fake::{self, Call, FakeModel, Reply, Tokens};
+use claude_switch_agent::mcp::ServerSpec;
+use claude_switch_agent::shown::ShownKind;
+use claude_switch_agent::tools::shells::Ending;
+use claude_switch_agent::{Answer, Config, End, Event, Format, Secret, Session};
+use serde_json::{Value, json};
+
+/// Longer than endings are gathered: what did not start a turn by then does not.
+const CALM: Duration = Duration::from_millis(1500);
+
+struct Tab {
+    s: Session,
+    woke: mpsc::Receiver<()>,
+    events: Vec<Event>,
+    dir: PathBuf,
+    /// Asks of these tools are left waiting.
+    hold: &'static str,
+}
+
+fn folder(name: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("cs-agent-wake-{}-{name}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+fn open(model: &FakeModel, dir: &Path) -> Tab {
+    open_with(model, dir, |_| {})
+}
+
+/// The session in `dir`, kept in a file there.
+fn open_with(model: &FakeModel, dir: &Path, change: impl FnOnce(&mut Config)) -> Tab {
+    let (tx, rx) = mpsc::channel();
+    let tx = std::sync::Mutex::new(tx);
+    let wake = Arc::new(move || {
+        let _ = tx.lock().unwrap().send(());
+    });
+    let mut config = Config::new(Format::Anthropic, &model.url, Secret::new("k"), "sonnet");
+    config.cwd = dir.to_path_buf();
+    config.claude_home = None;
+    change(&mut config);
+    let s = Session::open_file("s", config, &dir.join("s.jsonl"), wake).unwrap();
+    Tab { s, woke: rx, events: Vec::new(), dir: dir.to_path_buf(), hold: "AskUserQuestion" }
+}
+
+impl Tab {
+    /// Takes the new events, allowing what asks.
+    fn pump(&mut self) {
+        for e in self.s.drain() {
+            if let Event::Ask { id, name, .. } = &e
+                && name != self.hold
+            {
+                self.s.answer(id, Answer::Once);
+            }
+            self.events.push(e);
+        }
+    }
+
+    fn until(&mut self, what: &str, done: impl Fn(&Tab) -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            self.pump();
+            if done(self) {
+                return;
+            }
+            assert!(Instant::now() < deadline, "{what}: {:?}", self.events);
+            let _ = self.woke.recv_timeout(Duration::from_millis(50));
+        }
+    }
+
+    fn idles(&self) -> usize {
+        self.events.iter().filter(|e| matches!(e, Event::Idle(_))).count()
+    }
+
+    fn wakes(&self) -> usize {
+        self.events.iter().filter(|e| matches!(e, Event::Woke)).count()
+    }
+
+    /// Waits for the end of turn number `n`, with nothing running after it.
+    fn turns(&mut self, n: usize) {
+        self.until(&format!("turn {n}"), |t| t.idles() >= n && !t.s.is_running());
+        assert_eq!(self.idles(), n, "{:?}", self.events);
+    }
+
+    fn ended(&mut self, n: usize) {
+        self.until("endings", |t| t.s.shells().iter().filter(|s| s.ended.is_some()).count() >= n);
+    }
+
+    fn calm(&mut self) {
+        let until = Instant::now() + CALM;
+        while Instant::now() < until {
+            self.pump();
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    fn go(&self, name: &str) {
+        std::fs::write(self.dir.join(name), "go").unwrap();
+    }
+
+    fn background(&self) -> Vec<String> {
+        let background = |k| if let ShownKind::Background(t) = k { Some(t) } else { None };
+        self.s.shown().into_iter().filter_map(|s| background(s.kind)).collect()
+    }
+}
+
+/// Says `text` once the file `name` is there, and ends with `code`.
+fn after(name: &str, text: &str, code: i32) -> String {
+    if cfg!(windows) {
+        format!("while (!(Test-Path '{name}')) {{ Start-Sleep -Milliseconds 50 }}; Write-Output '{text}'; exit {code}")
+    } else {
+        format!("while [ ! -e '{name}' ]; do sleep 0.05; done; echo '{text}'; exit {code}")
+    }
+}
+
+fn start<'a>(id: &'a str, command: &str) -> Call<'a> {
+    Call(id, "Bash", json!({"command": command, "run_in_background": true, "description": format!("work {id}")}))
+}
+
+fn turn(calls: &[Call]) -> Reply {
+    fake::anthropic_turn(&[], calls, Tokens::default())
+}
+
+fn say(text: &str) -> Reply {
+    fake::anthropic_turn(&[text], &[], Tokens::default())
+}
+
+/// The messages of request `n` (from 0), as text.
+fn sent(model: &FakeModel, n: usize) -> String {
+    model.model_requests()[n].json()["messages"].to_string()
+}
+
+/// What request `n` tells of background work: only those messages, since the commands themselves
+/// hold the words they will write.
+fn news(model: &FakeModel, n: usize) -> String {
+    let body = model.model_requests()[n].json();
+    let texts = body["messages"].as_array().unwrap().iter().flat_map(|m| m["content"].as_array().unwrap());
+    texts.filter_map(|c| c["text"].as_str()).filter(|t| t.contains("<task-notification>")).collect()
+}
+
+#[test]
+fn the_end_of_a_command_starts_a_turn_in_an_idle_session() {
+    let model =
+        FakeModel::start(vec![turn(&[start("b1", &after("a", "built it", 3))]), say("It runs."), say("It failed.")]);
+    let mut t = open(&model, &folder("idle"));
+    t.s.send("build");
+    t.turns(1);
+    assert!(sent(&model, 1).contains("You will be told when it ends"), "{}", sent(&model, 1));
+    t.go("a");
+    t.turns(2);
+    assert_eq!((t.wakes(), model.model_requests().len()), (1, 3));
+    let news = news(&model, 2);
+    for part in ["<task-id>bash_1</task-id>", "work b1", "exit code 3", "built it", "not a message from the user"] {
+        assert!(news.contains(part), "{part}: {news}");
+    }
+    let shown = t.background();
+    assert!(shown.len() == 1 && shown[0].contains("exit code 3") && shown[0].contains("\nbuilt it"), "{shown:?}");
+    let prompts = t.s.shown().iter().filter(|s| matches!(s.kind, ShownKind::Prompt(_))).count();
+    assert_eq!(prompts, 1, "no message in the user's name");
+    // Switch's readers take it for what it is.
+    let file = std::fs::read_to_string(t.dir.join("s.jsonl")).unwrap();
+    let records: Vec<Value> = file.lines().map(|l| serde_json::from_str(l).unwrap()).collect();
+    assert_eq!(records.iter().filter(|r| r["origin"]["kind"] == "task-notification").count(), 1);
+}
+
+#[test]
+fn a_running_turn_hears_of_it_after_the_current_tool() {
+    let model = FakeModel::start(vec![
+        turn(&[start("b1", &after("a", "built it", 0))]),
+        turn(&[Call("f1", "Bash", json!({"command": after("b", "looked", 0)}))]),
+        say("Both done."),
+    ]);
+    let mut t = open(&model, &folder("running"));
+    t.s.send("build and look");
+    t.until("the second command", |_| model.model_requests().len() == 2);
+    t.go("a");
+    t.ended(1);
+    t.go("b");
+    t.turns(1);
+    t.calm();
+    assert_eq!((t.idles(), t.wakes(), model.model_requests().len()), (1, 0, 3), "{:?}", t.events);
+    let news = news(&model, 2);
+    assert!(news.starts_with("<system-reminder>\n<task-notification>") && news.contains("built it"), "{news}");
+    let last = sent(&model, 2);
+    assert!(last.find("looked\\r\\n").or(last.find("looked\\n")).unwrap() < last.find("<task-notification>").unwrap());
+}
+
+#[test]
+fn several_endings_at_once_make_one_message() {
+    let calls = [start("b1", &after("a", "one", 0)), start("b2", &after("a", "two", 0))];
+    let model = FakeModel::start(vec![turn(&calls), say("Both run."), say("Both done.")]);
+    let mut t = open(&model, &folder("several"));
+    t.s.send("build");
+    t.turns(1);
+    t.go("a");
+    t.turns(2);
+    t.calm();
+    assert_eq!((t.wakes(), model.model_requests().len()), (1, 3));
+    let news = news(&model, 2);
+    assert!(news.contains("<task-id>bash_1<") && news.contains("<task-id>bash_2<"), "{news}");
+    assert_eq!(t.background().len(), 2);
+}
+
+#[test]
+fn a_command_at_its_time_limit_moves_to_the_background_and_its_end_is_told() {
+    let call = Call("f1", "Bash", json!({"command": after("a", "late", 0), "timeout": 1000}));
+    let model = FakeModel::start(vec![turn(&[call]), say("It goes on."), say("Now it is done.")]);
+    let mut t = open(&model, &folder("limit"));
+    t.s.send("build");
+    t.turns(1);
+    let moved = sent(&model, 1);
+    assert!(
+        moved.contains("was moved to the background with ID: bash_1") && moved.contains("(no output yet)"),
+        "{moved}"
+    );
+    assert_eq!(t.s.shells()[0].ended, None, "it was not ended");
+    t.go("a");
+    t.turns(2);
+    assert!(news(&model, 2).contains("late"));
+    assert_eq!(t.s.shells()[0].ended.as_ref().unwrap().0, Ending::Exit(0));
+}
+
+#[test]
+fn what_the_model_ended_or_read_itself_starts_nothing() {
+    let (gate, gated) = mpsc::channel();
+    let own = turn(&[
+        Call("k1", "KillShell", json!({"shell_id": "bash_1"})),
+        Call("o1", "BashOutput", json!({"bash_id": "bash_2"})),
+    ]);
+    let model = FakeModel::start(vec![
+        turn(&[start("b1", &after("never", "x", 0)), start("b2", &after("a", "two", 0))]),
+        Reply::Gate(gated, Box::new(own)),
+        say("Done."),
+    ]);
+    let mut t = open(&model, &folder("own"));
+    t.s.send("build");
+    t.until("the second call", |_| model.model_requests().len() == 2);
+    t.go("a");
+    t.ended(1);
+    gate.send(()).unwrap();
+    t.turns(1);
+    t.ended(2);
+    t.calm();
+    assert_eq!((t.wakes(), model.model_requests().len()), (0, 3));
+    let last = sent(&model, 2);
+    assert!(last.contains("finished, exit code 0") && !last.contains("<task-notification>"), "{last}");
+}
+
+#[test]
+fn after_stop_the_news_waits_for_the_next_message() {
+    let (gate, gated) = mpsc::channel();
+    let model = FakeModel::start(vec![
+        turn(&[start("b1", &after("a", "built it", 0))]),
+        Reply::Gate(gated, Box::new(say("never read"))),
+        say("I see."),
+    ]);
+    let mut t = open(&model, &folder("stop"));
+    t.s.send("build");
+    t.until("the second call", |_| model.model_requests().len() == 2);
+    t.s.stop();
+    t.turns(1);
+    t.go("a");
+    t.ended(1);
+    t.calm();
+    let _ = gate.send(());
+    assert_eq!((t.wakes(), model.model_requests().len()), (0, 2));
+    assert!(!t.events.iter().any(|e| matches!(e, Event::Unsent(_))), "nothing of it comes back as the user's text");
+    t.s.send("and now?");
+    t.turns(2);
+    assert!(news(&model, 2).contains("built it"));
+    let last = sent(&model, 2);
+    assert!(last.find("<task-notification>").unwrap() < last.find("and now?").unwrap(), "{last}");
+}
+
+#[test]
+fn a_waiting_question_is_answered_before_the_news_comes() {
+    let question = json!({"questions": [{"question": "Which?", "header": "Pick", "multiSelect": false,
+        "options": [{"label": "A", "description": "a"}, {"label": "B", "description": "b"}]}]});
+    let model = FakeModel::start(vec![
+        turn(&[start("b1", &after("a", "built it", 0))]),
+        turn(&[Call("q1", "AskUserQuestion", question)]),
+        say("A it is."),
+        say("And built."),
+    ]);
+    let mut t = open(&model, &folder("question"));
+    t.s.send("build");
+    t.until("the question", |t| t.s.is_asking() && model.model_requests().len() == 2);
+    t.go("a");
+    t.ended(1);
+    t.calm();
+    assert!(t.s.is_asking() && t.wakes() == 0 && model.model_requests().len() == 2);
+    t.s.answer("q1", Answer::Reply("A".into()));
+    t.turns(2);
+    assert!(!sent(&model, 2).contains("<task-notification>"), "not beside the user's answer");
+    assert!(news(&model, 3).contains("built it") && t.wakes() == 1);
+}
+
+#[test]
+fn after_a_failed_call_no_turn_starts_by_itself() {
+    for status in [401, 402] {
+        let model = FakeModel::start(vec![
+            turn(&[start("b1", &after("a", "built it", 0)), start("b2", &after("b", "and this", 0))]),
+            say("They run."),
+            fake::error(true, status, "some_error", "no more"),
+            say("Back."),
+        ]);
+        let mut t = open(&model, &folder(&format!("error-{status}")));
+        t.s.send("build");
+        t.turns(1);
+        // The turn that the first ending starts fails; the second ending starts none.
+        t.go("a");
+        t.turns(2);
+        assert!(matches!(t.events.last(), Some(Event::Idle(End::Failed { .. }))), "{:?}", t.events);
+        t.go("b");
+        t.ended(2);
+        t.calm();
+        assert_eq!((t.wakes(), model.model_requests().len()), (1, 3), "{status}");
+        t.s.send("go on");
+        t.turns(3);
+        let news = news(&model, 3);
+        assert!(news.contains("built it") && news.contains("and this"), "{news}");
+    }
+}
+
+#[test]
+fn a_staged_undo_is_not_made_final_by_news() {
+    let model = FakeModel::start(vec![
+        turn(&[start("b1", &after("a", "built it", 0))]),
+        say("It runs."),
+        say("Hello."),
+        say("It is built."),
+    ]);
+    let mut t = open(&model, &folder("undo"));
+    t.s.send("build");
+    t.turns(1);
+    t.s.send("hi");
+    t.turns(2);
+    let shown = t.s.shown();
+    let hi = shown.iter().rfind(|s| matches!(&s.kind, ShownKind::Prompt(p) if p == "hi")).unwrap();
+    t.s.stage_undo(hi.message_id.as_ref().unwrap(), false).unwrap();
+    t.go("a");
+    t.ended(1);
+    t.calm();
+    assert!(t.wakes() == 0 && t.s.staged().is_some());
+    t.s.redo(false).unwrap();
+    t.turns(3);
+    assert!(news(&model, 3).contains("built it") && sent(&model, 3).contains("\"hi\""));
+}
+
+#[test]
+fn a_session_reopened_after_its_command_died_is_told_and_waits_for_nothing() {
+    let dir = folder("reopened");
+    let model = FakeModel::start(vec![
+        turn(&[start("b1", &after("never", "x", 0)), start("b2", &after("a", "built it", 0))]),
+        say("They run."),
+        say("It is built."),
+        say("Then I look myself."),
+        turn(&[start("b3", &after("b", "again", 0))]),
+        say("It runs."),
+    ]);
+    let mut t = open(&model, &dir);
+    t.s.send("build");
+    t.turns(1);
+    t.go("a");
+    t.turns(2);
+    drop(t);
+    let mut t = open(&model, &dir);
+    t.calm();
+    assert_eq!((t.wakes(), model.model_requests().len()), (0, 3), "opening a session starts nothing");
+    t.s.send("well?");
+    t.turns(1);
+    let news = news(&model, 3);
+    assert!(news.contains("work b1\" ended when the session was closed"), "{news}");
+    assert!(!news.contains("work b2\" ended when"), "its end was told before: {news}");
+    // Told once, and the new command has an ID of its own.
+    t.s.send("again");
+    t.turns(2);
+    assert_eq!(sent(&model, 5).matches("ended when the session was closed").count(), 1);
+    assert_eq!(t.s.shells().last().unwrap().id, "bash_3");
+}
+
+/// The bridge as the window sets it up, with its jobs in `dir`.
+fn bridge(dir: &Path) -> ServerSpec {
+    ServerSpec {
+        name: "cliworkers".into(),
+        command: env!("CARGO_BIN_EXE_fake-mcp").into(),
+        env: vec![("FAKE_JOBS".into(), dir.display().to_string())],
+        quiet: ["run", "result", "cancel", "list", "slow"].map(String::from).into(),
+        patience: Some(Duration::from_millis(300)),
+        jobs: true,
+        ..ServerSpec::default()
+    }
+}
+
+fn job<'a>(id: &'a str, label: &str) -> Call<'a> {
+    Call(id, "mcp__cliworkers__run", json!({"label": label, "prompt": "Do it."}))
+}
+
+#[test]
+fn workers_jobs_outlast_the_turn_and_each_answer_comes_back() {
+    let dir = folder("jobs");
+    let model = FakeModel::start(vec![
+        turn(&[job("r1", "build"), job("r2", "review"), job("r3", "spare")]),
+        say("Three jobs run."),
+        // While they run the user talks, and the agent lists, waits for two itself and cancels one.
+        turn(&[
+            Call("l1", "mcp__cliworkers__list", json!({})),
+            Call("w1", "mcp__cliworkers__result", json!({"jobs": ["job_1-build", "job_2-review"]})),
+            Call("c1", "mcp__cliworkers__cancel", json!({"job": "job_3-spare"})),
+        ]),
+        say("Two are left."),
+        say("The build is done."),
+        say("The review too."),
+    ]);
+    let mut t = open_with(&model, &dir, |c| c.mcp_servers = vec![bridge(&dir)]);
+    t.s.send("start them");
+    t.turns(1);
+    let started = sent(&model, 1);
+    assert!(started.contains("started job_1-build") && started.contains("with ID: call_1. You will be told"));
+    // Well past the time a call may hold the turn.
+    t.calm();
+    assert_eq!((t.idles(), t.wakes()), (1, 0));
+    t.s.send("how is it going?");
+    t.turns(2);
+    let looked = sent(&model, 3);
+    assert!(looked.contains("3 jobs run") && looked.contains("already waits for this (call_1, call_2)"), "{looked}");
+    t.calm();
+    assert_eq!(t.wakes(), 0, "the agent cancelled the third itself");
+    std::fs::write(dir.join("job_1-build.done"), "All tests pass.").unwrap();
+    t.turns(3);
+    assert!(news(&model, 4).contains("All tests pass.") && !news(&model, 4).contains("Two findings."));
+    std::fs::write(dir.join("job_2-review.done"), "Two findings.").unwrap();
+    t.turns(4);
+    assert!(news(&model, 5).contains("Two findings."));
+    assert_eq!(t.wakes(), 2);
+}
+
+#[test]
+fn a_job_running_when_the_session_closed_can_be_found_again() {
+    let dir = folder("jobs-reopened");
+    let model = FakeModel::start(vec![
+        turn(&[job("r1", "build")]),
+        say("It runs."),
+        turn(&[Call("w1", "mcp__cliworkers__result", json!({"job": "job_1-build"}))]),
+        say("There it is."),
+    ]);
+    let mut t = open_with(&model, &dir, |c| c.mcp_servers = vec![bridge(&dir)]);
+    t.s.send("start it");
+    t.turns(1);
+    drop(t);
+    std::fs::write(dir.join("job_1-build.done"), "All tests pass.").unwrap();
+    let mut t = open_with(&model, &dir, |c| c.mcp_servers = vec![bridge(&dir)]);
+    t.s.send("well?");
+    t.turns(1);
+    let news = news(&model, 2);
+    assert!(news.contains("cliworkers result job_1-build\" ended when the session was closed"), "{news}");
+    assert!(news.contains("keeps its answer under its job ID"), "{news}");
+    assert!(sent(&model, 3).contains("All tests pass."));
+}
+
+#[test]
+fn a_long_call_of_any_server_moves_to_the_background_and_is_made_once() {
+    let dir = folder("slow");
+    let slow = |id| Call(id, "mcp__cliworkers__slow", json!({"file": "a"}));
+    let model =
+        FakeModel::start(vec![turn(&[slow("s1")]), turn(&[slow("s2")]), say("Later then."), say("There it is.")]);
+    let mut t = open_with(&model, &dir, |c| c.mcp_servers = vec![ServerSpec { jobs: false, ..bridge(&dir) }]);
+    t.s.send("call it");
+    t.turns(1);
+    assert!(sent(&model, 1).contains("the call was moved to the background with ID: call_1"));
+    assert!(sent(&model, 2).contains("already waits for this (call_1)"));
+    assert_eq!(t.s.shells().len(), 1);
+    t.go("a");
+    t.turns(2);
+    assert!(sent(&model, 3).contains("slow answer"), "{}", sent(&model, 3));
+}
+
+#[test]
+fn a_session_that_is_not_woken_ends_a_command_at_its_limit_as_before() {
+    let call = Call("f1", "Bash", json!({"command": after("a", "late", 0), "timeout": 1000}));
+    let model = FakeModel::start(vec![turn(&[call]), say("Too slow.")]);
+    let mut t = open_with(&model, &folder("off"), |c| c.wake = false);
+    t.s.send("build");
+    t.turns(1);
+    assert!(sent(&model, 1).contains("did not finish in 1 seconds and was ended"));
+    assert!(t.s.shells().is_empty());
+    let tools = model.model_requests()[0].json()["tools"].to_string();
+    assert!(!tools.contains("moves to the background"), "{tools}");
+}
