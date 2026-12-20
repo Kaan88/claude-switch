@@ -868,7 +868,7 @@ pub(super) fn apply(st: &mut AppState, id: u32, value: Option<Value>) {
         (ADD, None) if native_providers::adding(st) => native_providers::add(st),
         (ADD, None) => add(st),
         (ADD_CHATGPT, None) => add_chatgpt(st),
-        (id, value) if (native_providers::PICK..FIRST).contains(&id) => {
+        (id, value) if (native_providers::PICK..native_providers::ADD_ROWS_END).contains(&id) => {
             if !native_providers::new_change(st, id, value) {
                 return;
             }

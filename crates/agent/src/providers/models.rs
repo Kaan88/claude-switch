@@ -170,7 +170,7 @@ pub(crate) async fn list(
             let live = if own_server {
                 // The sole loaded model may be listed by its file path in llama.cpp.
                 entry
-                    .or_else(|| match models.as_slice() {
+                    .or(match models.as_slice() {
                         [only] => Some(only),
                         _ => None,
                     })
