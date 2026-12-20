@@ -38,7 +38,9 @@ skills, and the tools of the tab's MCP servers.
   A command that the safety checks call dangerous, or can't read, always asks. Settings ›
   Native agent lists the saved rules, each with Remove. The tab's menu also has
   **Allow edits in this folder without asking**, for Write and Edit only.
-- **Background commands** show in the Shells panel.
+- **Background commands** show in the Shells panel. Agents combines subagents and worker jobs.
+  Both panels put active entries first and sort by recency. New entries above the visible cards
+  keep the reader's place.
 
 ## In the tab
 

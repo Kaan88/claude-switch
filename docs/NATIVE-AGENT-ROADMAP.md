@@ -160,6 +160,7 @@ and issues of OpenCode 2.6.5 (CLI and desktop), not by running it. "Missing" is 
 | 7 | `@` file picker in the message box | Only in Claude tabs | [docs](https://opencode.ai/docs/cli/tui) |
 | 8 | Fork from an earlier prompt | Undo only | [2.6.0](https://github.com/anomalyco/opencode/releases/tag/v2.6.0) |
 | 9 | Start a tab in a new worktree | Worktrees are recognised and cleaned up, not created | [docs](https://opencode.ai/docs/tools) |
+| | Show running entries at the top of the side panel | Agents combines subagents and workers, and Agents and Shells show active entries first in both native and OpenCode chats | Owner, 2026-12-20 |
 
 From Claude Code (2026-12-20), also only candidates: after an auto mode block, ask "once, this session, always" instead of
 only refusing; let one step of code run several tool calls (its Code Mode), which pays off for bulk MCP work only.

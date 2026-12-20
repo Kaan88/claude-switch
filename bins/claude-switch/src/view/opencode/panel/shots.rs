@@ -407,13 +407,17 @@ fn render_pane(pane: &mut OpenCodePane, dark: bool) -> Bitmap {
 }
 
 fn render_at(pane: &mut OpenCodePane, dark: bool, height: f32, scale: f32) -> Bitmap {
+    render_size(pane, dark, W, height, scale)
+}
+
+fn render_size(pane: &mut OpenCodePane, dark: bool, width: f32, height: f32, scale: f32) -> Bitmap {
     let pal = if dark { &DARK } else { &LIGHT };
     let mut gfx = Gfx::new();
-    let mut bmp = Bitmap::new((W * scale) as u32, (height * scale) as u32);
+    let mut bmp = Bitmap::new((width * scale) as u32, (height * scale) as u32);
     let now = Instant::now();
     {
         let mut p = Painter::new(&mut bmp, &mut gfx, scale);
-        pane.draw(&mut p, pal, Rect::new(0.0, 0.0, W, height), now, false, true);
+        pane.draw(&mut p, pal, Rect::new(0.0, 0.0, width, height), now, false, true);
     }
     bmp
 }
@@ -910,6 +914,7 @@ fn opencode_compact_shots() {
         ]
         .into_iter()
         .map(|(script, title, state)| Shell {
+            id: title.into(),
             script,
             title: title.into(),
             started: Some(now - 20000),
@@ -969,6 +974,90 @@ fn opencode_compact_shots() {
                 }
             }
             bmp.write_png(&dir.join(format!("{kind}-{}.png", (scale * 100.) as u32))).unwrap();
+        }
+    }
+}
+
+/// A panel with ended subagents, a running worker job among them in time, and shells.
+fn mixed_panel(side: Side) -> OpenCodePane {
+    use crate::opencode_chat::panels::{Child, ChildState, Shell};
+    let mut pane = worker_pane();
+    pane.status.panels.magic_sidebar = MagicContextSidebarState::Hidden;
+    pane.panel.side = Some(side);
+    let at = 1_797_373_800_000;
+    pane.status.panels.children = Arc::new(
+        (0..6)
+            .map(|i| Child {
+                id: format!("child_{i}"),
+                name: "explore".into(),
+                title: format!("Review workspace package {}", i + 1),
+                state: if i == 2 { ChildState::Running } else { ChildState::Finished },
+                started: at + i * 60_000,
+                ended: (i != 2).then_some(at + i * 60_000 + 30_000),
+                ..Default::default()
+            })
+            .collect(),
+    );
+    pane.status.panels.shells = (0..8)
+        .map(|i| Shell {
+            id: format!("shell_{i}"),
+            state: if i == 5 { ChildState::Running } else { ChildState::Finished },
+            script: false,
+            title: format!("cargo test -p package-{i}"),
+            started: Some(at + i * 60_000),
+            ended: (i != 5).then_some(at + i * 60_000 + 9_000),
+        })
+        .collect();
+    pane
+}
+
+#[test]
+fn the_reader_keeps_their_card_when_a_subagent_starts_above_it() {
+    use crate::opencode_chat::panels::{Child, ChildState};
+    let mut pane = mixed_panel(Side::Agents);
+    render_at(&mut pane, true, 1400., 1.);
+    let first = pane.panel.cards.viewport;
+    // At the top, what starts is shown there.
+    let start = |pane: &mut OpenCodePane, id: &str, started: i64| {
+        Arc::make_mut(&mut pane.status.panels.children).push(Child {
+            id: id.into(),
+            name: "explore".into(),
+            state: ChildState::Running,
+            started,
+            ..Default::default()
+        });
+    };
+    start(&mut pane, "top", 1_897_373_800_000);
+    render_at(&mut pane, true, 1400., 1.);
+    assert_eq!(hit_y(&pane, PanelHit::Child("top".into())), first.y);
+
+    // Scrolled down, the cards on screen stay where they are.
+    pane.panel.wheel(first.cx(), first.cy(), -(2.5 * super::CHILD_H));
+    render_at(&mut pane, true, 1400., 1.);
+    let cards = |pane: &OpenCodePane| -> Vec<(Rect, PanelHit)> {
+        let card = |h: &PanelHit| matches!(h, PanelHit::Child(_) | PanelHit::Worker(_));
+        pane.panel.hits.iter().filter(|(_, h)| card(h)).cloned().collect()
+    };
+    let before = cards(&pane);
+    assert!(before.len() > 1);
+    start(&mut pane, "above", 1_997_373_800_000);
+    render_at(&mut pane, true, 1400., 1.);
+    assert_eq!(cards(&pane), before);
+}
+
+#[test]
+#[ignore = "writes offscreen frames of the Agents and Shells lists"]
+fn opencode_panel_order_shots() {
+    let dir = output_dir();
+    std::fs::create_dir_all(&dir).unwrap();
+    for (theme, dark) in [("dark", true), ("light", false)] {
+        for (name, side) in [("agents", Side::Agents), ("shells", Side::Shells)] {
+            for (size, width) in [("wide", W), ("narrow", 760.)] {
+                let mut pane = mixed_panel(side);
+                let path = dir.join(format!("panel-order-{name}-{theme}-{size}.png"));
+                render_size(&mut pane, dark, width, 850., 1.).write_png(&path).unwrap();
+                assert!(pane.panel.cards.viewport.h > 0.);
+            }
         }
     }
 }

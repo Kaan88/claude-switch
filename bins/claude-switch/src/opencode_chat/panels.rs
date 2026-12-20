@@ -1039,6 +1039,7 @@ impl WorkerRun {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Shell {
+    pub id: String,
     pub state: ChildState,
     pub ended: Option<i64>,
     pub script: bool,

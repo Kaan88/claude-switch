@@ -1194,7 +1194,7 @@ impl Inner {
                     Some((Ending::Killed, at)) => (ChildState::Stopped, Some(at)),
                     Some((_, at)) => (ChildState::Failed, Some(at)),
                 };
-                Shell { state, ended, script: false, title: s.title, started: Some(s.started_ms) }
+                Shell { id: s.id, state, ended, script: false, title: s.title, started: Some(s.started_ms) }
             })
             .collect();
         if shells != self.status.panels.shells {

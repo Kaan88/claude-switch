@@ -541,7 +541,14 @@ fn tab_activity_keeps_the_ball_lit_while_a_shell_or_script_runs_on() {
     use crate::opencode_chat_tab::ChatPane;
     let port = FakePort::new();
     let mut pane = OpenCodePane::new(Box::new(port.clone()), PathBuf::from("/repo"), String::new());
-    let shell = |state| Shell { state, ended: None, script: false, title: "npm run dev".into(), started: Some(1) };
+    let shell = |state| Shell {
+        id: "shell".into(),
+        state,
+        ended: None,
+        script: false,
+        title: "npm run dev".into(),
+        started: Some(1),
+    };
     for (state, expected) in [(ChildState::Running, true), (ChildState::Finished, false), (ChildState::Unknown, false)]
     {
         let mut status = Status { run: RunState::Idle, ..ready_status() };

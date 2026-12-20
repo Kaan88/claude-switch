@@ -4,6 +4,7 @@
 
 mod diff_view;
 mod magic_popup;
+mod order;
 #[cfg(test)]
 mod shots;
 
@@ -146,6 +147,9 @@ pub(super) struct SidePanel {
     expanded_todos: BTreeSet<usize>,
     details: RailScroll,
     cards: RailScroll,
+    order: order::Order,
+    /// The agent or shell cards as last drawn, to keep the reader's place when one starts above.
+    placed: order::Placed,
     /// Height before the cards when the whole body shares the cards scrollbar.
     shared_prefix: Option<f32>,
     rail_rect: Rect,
@@ -634,10 +638,14 @@ impl SidePanel {
         }
         let now_ms = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis() as i64);
         let details = self.build_details(p, panels, width, now_ms);
-        let cards = self.build_cards(p, panels, width);
+        let cards = self.build_cards(p, panels, width, now_ms);
         let body = Rect::new(side_area.x + 8., start, width, bottom - start);
         let rects = wrapped_rects(Rect::new(body.x, 0., width, body.h), p.px(), &tabs);
         let strip_h = DIVIDER_H + rects.last().unwrap().bottom() + 6.;
+        // Something that started or ended above moves the cards, not the reader.
+        let placed = std::mem::replace(&mut self.placed, cards.placed());
+        let local = self.cards.offset - self.shared_prefix.unwrap_or(0.);
+        self.cards.offset += placed.shift(&self.placed, local, self.cards.viewport.h);
         self.layout_regions(body, details.height, strip_h, cards.height);
 
         let (details_clip, details_y, divider_y) = if self.shared_prefix.is_some() {
@@ -1036,34 +1044,20 @@ impl SidePanel {
             }
         })
     }
-    fn build_cards(&self, p: &mut Painter, panels: &PanelSnapshot, width: f32) -> RailRows {
+    fn build_cards(&mut self, p: &mut Painter, panels: &PanelSnapshot, width: f32, now_ms: i64) -> RailRows {
         let mut out = RailRows::default();
         let text_w = (width - 12.0).max(40.0);
         let warn_w = (width - 28.0).max(40.0);
 
         let side = self.selected(panels);
         if side == Side::Agents {
-            let mut order = (0..panels.children.len()).collect::<Vec<_>>();
-            order.sort_by_key(|&i| {
-                let c = &panels.children[i];
-                (!c.state.active(), std::cmp::Reverse(c.started))
-            });
-            for i in order {
-                out.push_card(CHILD_H, RailRow::Child(i));
-            }
-            // Worker jobs after the subagents: running ones first, newest first.
-            let mut order = (0..panels.workers.len()).collect::<Vec<_>>();
-            order.sort_by_key(|&i| {
-                let w = &panels.workers[i];
-                (!w.live(), std::cmp::Reverse(w.started_ms()))
-            });
-            for i in order {
-                out.push_card(CHILD_H, RailRow::Worker(i));
+            for entry in self.order.agents(panels, now_ms) {
+                out.push_entry(CHILD_H, entry);
             }
         }
         if side == Side::Shells {
-            for i in 0..panels.shells.len() {
-                out.push_card(agent_card::HEAD + agent_card::BOTTOM + 21., RailRow::Shell(i));
+            for entry in self.order.shells(panels, now_ms) {
+                out.push_entry(agent_card::HEAD + agent_card::BOTTOM + 21., entry);
             }
         }
         if side == Side::Tasks && !panels.todos.is_empty() {
@@ -1456,14 +1450,22 @@ impl SidePanel {
 struct RailRows {
     items: Vec<(f32, f32, RailRow)>,
     height: f32,
+    /// The agent and shell cards, each with its top and height.
+    cards: Vec<(order::Entry, f32, f32)>,
 }
 
 impl RailRows {
-    fn push_card(&mut self, h: f32, row: RailRow) {
+    fn push_entry(&mut self, h: f32, entry: order::Entry) {
         if !self.items.is_empty() {
             self.height += agent_card::GAP;
         }
+        let (y, row) = (self.height, entry.row());
+        self.cards.push((entry, y, h));
         self.push(h, row);
+    }
+
+    fn placed(&self) -> order::Placed {
+        order::Placed::new(self.cards.iter().cloned())
     }
 
     fn push(&mut self, h: f32, row: RailRow) {

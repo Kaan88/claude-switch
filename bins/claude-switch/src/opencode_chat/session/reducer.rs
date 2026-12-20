@@ -367,6 +367,7 @@ impl Conversation {
                     }
                 }
                 None if job.state.active() => result.push(Shell {
+                    id: format!("job:{}:{}", job.script, job.id),
                     script: job.script,
                     title: if job.title.is_empty() {
                         if job.script { "Code Mode script" } else { "Shell" }.to_owned()
@@ -415,7 +416,7 @@ impl Conversation {
                     _ => State::Failed,
                 };
                 let started = tool.ran_ms.or(tool.created_ms).or(msg.created_ms);
-                let mut push = |raw: &str, input: Option<&Value>, state: State, outer: bool| {
+                let mut push = |raw: &str, input: Option<&Value>, state: State, inner: Option<usize>| {
                     if result.len() >= 512 {
                         return;
                     }
@@ -432,23 +433,27 @@ impl Conversation {
                         .and_then(|s| s.lines().map(str::trim).find(|s| !s.is_empty()))
                         .unwrap_or(if script { "Code Mode script" } else { "Shell" });
                     result.push(Shell {
+                        id: match inner {
+                            Some(i) => format!("part:{}:{i}", tool.id),
+                            None => format!("part:{}", tool.id),
+                        },
                         script,
                         title: short_chars(title, 140),
                         started,
                         state,
                         ended: tool.completed_ms,
                     });
-                    calls.push((tool.id.clone(), outer));
+                    calls.push((tool.id.clone(), inner.is_none()));
                 };
-                push(&tool.raw_name, tool.input.as_ref(), state, true);
-                for inner in &tool.inner_calls {
+                push(&tool.raw_name, tool.input.as_ref(), state, None);
+                for (i, inner) in tool.inner_calls.iter().enumerate() {
                     let inner_state = match inner.status.as_str() {
                         "completed" => State::Finished,
                         "error" => State::Failed,
                         "interrupted" => State::Stopped,
                         _ => state,
                     };
-                    push(&inner.tool, inner.input.as_ref(), inner_state, false);
+                    push(&inner.tool, inner.input.as_ref(), inner_state, Some(i));
                 }
             }
         }
