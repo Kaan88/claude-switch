@@ -91,7 +91,7 @@ fn merge_native_work(kept: &mut Entry, other: &mut Entry) {
                 continue;
             }
             let prefix = if named { &copy } else { "draft_copy_" };
-            message.id = format!("{prefix}{}", uuid::Uuid::new_v4().simple());
+            message.id = format!("{prefix}{}", crate::opencode_chat::new_session_id());
             message.cancelling = false;
         }
         work.unsent.push(message);
@@ -103,7 +103,7 @@ fn merge_native_work(kept: &mut Entry, other: &mut Entry) {
         && !work.unsent.iter().any(|u| u.id.starts_with("draft_") && u.text == draft.prompt)
     {
         work.unsent.push(crate::opencode_chat::types::Unsent::new(
-            format!("draft_{}", uuid::Uuid::new_v4().simple()),
+            format!("draft_{}", crate::opencode_chat::new_session_id()),
             draft.prompt,
         ));
     }

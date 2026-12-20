@@ -738,7 +738,7 @@ impl AppState {
     /// handover writer in Settings, as Claude tabs' handovers: the chosen OpenCode model, then
     /// Claude (Haiku) on the current account. When neither writes it (no Claude account in Switch,
     /// no Claude Code), the tab's own model does; its endpoint already has the conversation.
-    fn native_summary_job(&self, id: u64, in_place: bool) -> Result<Option<SummaryJob>, String> {
+    fn native_summary_job(&self, id: u64) -> Result<Option<SummaryJob>, String> {
         use claude_switch_core::helpers::Writer;
         let tab = self.tabs.get(id).ok_or("The tab was closed.")?;
         let native = tab.native.clone().ok_or("Not a native tab.")?;
@@ -831,7 +831,7 @@ impl AppState {
             self.toast("The demo writes no handover.".into(), Instant::now());
             return;
         }
-        match self.native_summary_job(id, false) {
+        match self.native_summary_job(id) {
             Ok(None) => {}
             Ok(Some(summary)) => {
                 self.native_lives.entry(id).or_default().handover = Some(summary);
@@ -854,7 +854,7 @@ impl AppState {
             self.toast("The demo compacts nothing.".into(), Instant::now());
             return;
         }
-        match self.native_summary_job(id, true) {
+        match self.native_summary_job(id) {
             Ok(None) => {}
             Ok(Some(summary)) => {
                 let live = self.native_lives.entry(id).or_default();
@@ -988,7 +988,7 @@ impl AppState {
         let mut unsent = tab.opencode_chat.as_ref().map(|pane| pane.attach().unsent).unwrap_or_default();
         if let Some(draft) = tab.opencode_chat.as_ref().and_then(|pane| pane.draft()) {
             unsent.push(crate::opencode_chat::types::Unsent::new(
-                format!("draft_{}", uuid::Uuid::new_v4().simple()),
+                format!("draft_{}", crate::opencode_chat::new_session_id()),
                 draft.prompt,
             ));
         }
