@@ -175,6 +175,7 @@ fn open(model: &FakeModel, cwd: &Path, max_turns: u32) -> (Session, mpsc::Receiv
     let tx = std::sync::Mutex::new(tx);
     let mut config = Config::new(Format::Anthropic, &model.url, Secret::new("k"), "sonnet");
     config.cwd = cwd.to_path_buf();
+    config.claude_home = None;
     config.max_turns = max_turns;
     let wake = Arc::new(move || {
         let _ = tx.lock().unwrap().send(());
@@ -292,6 +293,7 @@ fn a_conflict_from_the_gateway_ends_the_turn_with_its_words() {
     let tx = std::sync::Mutex::new(tx);
     let mut config = Config::new(Format::OpenAi, format!("{}/v1", model.url), Secret::new("k"), "gpt-6");
     config.cwd = t.0.clone();
+    config.claude_home = None;
     let wake = Arc::new(move || {
         let _ = tx.lock().unwrap().send(());
     });
@@ -335,6 +337,7 @@ fn the_system_prompt_is_the_same_on_every_request_of_a_session() {
     let tx = std::sync::Mutex::new(tx);
     let mut config = Config::new(Format::Anthropic, &model.url, Secret::new("k"), "sonnet");
     config.cwd = t.0.clone();
+    config.claude_home = None;
     let s = Session::open(
         "s",
         config,
@@ -400,13 +403,15 @@ fn switchs_own_instructions_and_skills_are_readable_and_nothing_else_in_its_fold
         std::os::unix::fs::symlink(&key, settings.join("skills/link.json")).unwrap();
         assert!(read("settings/skills/link.json").is_err());
     }
-    let _ = key;
-    for path in [".", "settings"] {
+    let grep = |path: &str| {
         let args = json!({"pattern": "own ", "path": path, "output_mode": "content"});
-        let found = Grep.call(&cx, &input(args)).unwrap();
-        assert!(found.contains("own rules") && found.contains("own notes"), "{found}");
-        assert!(!found.contains("secret"), "{found}");
-    }
+        Grep.call(&cx, &input(args)).unwrap_or_else(|e| e)
+    };
+    let found = grep("settings");
+    assert!(found.contains("own rules") && found.contains("own notes") && !found.contains("secret"), "{found}");
+    assert!(!grep(".").contains("settings"), "a search from above does not go in");
+    let found = grep(&key.to_string_lossy());
+    assert!(!found.contains("secret"), "{found}");
 }
 
 #[test]

@@ -71,6 +71,7 @@ pub fn create_instructions(file: &Path, from: Option<&Path>) -> Result<(), Refus
             std::fs::read(from).map_err(|e| crate::util::io_refusal("read", from, &e))?
         }
     };
+    crate::util::ensure_parent(file)?;
     crate::util::write_new_atomic(file, &bytes)
 }
 
