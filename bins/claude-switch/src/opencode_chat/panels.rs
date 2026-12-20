@@ -57,6 +57,7 @@ impl TokenBreakdown {
 /// Context occupancy and cumulative spend for a session (survey §1).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ContextUsage {
+    pub writer: crate::compact_runner::WriterUsage,
     /// Latest eligible assistant step's total tokens (after last completed compaction, before revert).
     pub tokens: Option<u64>,
     /// Context window limit of the model used by that step (or current model when unmeasured).

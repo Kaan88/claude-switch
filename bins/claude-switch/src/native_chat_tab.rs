@@ -640,11 +640,12 @@ impl AppState {
         config.search = search_provider(&self.source, &self.config.native_agent);
         let rules = config.rules.clone();
         let wake = self.opencode_chat_wake();
+        let meter = Arc::new(crate::native_chat::Meter::default());
         let session_wake: claude_switch_agent::Wake = wake.clone();
         let session = match &self.source {
             crate::source::Source::Real(roots) => {
                 let file = claude_switch_core::config::native_history(roots, folder, &native.session);
-                config.compaction = Some(Self::native_writer(roots, true));
+                config.compaction = Some(Self::native_writer(roots, true, meter.clone()));
                 claude_switch_agent::Session::open_file(native.session.clone(), config.clone(), &file, session_wake)
             }
             crate::source::Source::Demo => claude_switch_agent::Session::open(
@@ -657,7 +658,6 @@ impl AppState {
         .map_err(|e| e.to_string())?;
         let model =
             ModelRef { provider: endpoint.name.clone(), id: native.model.clone(), variant: native.effort.clone() };
-        let meter = Arc::new(crate::native_chat::Meter::default());
         let port =
             crate::native_chat::NativePort::new(session, model, config.context_window, meter.clone(), wake.clone())
                 .with_models(self.native_models())
@@ -705,12 +705,20 @@ impl AppState {
         ]
     }
 
-    fn native_writer(roots: &claude_switch_core::Roots, automatic: bool) -> claude_switch_agent::compaction::Policy {
+    fn native_writer(
+        roots: &claude_switch_core::Roots,
+        automatic: bool,
+        meter: Arc<crate::native_chat::Meter>,
+    ) -> claude_switch_agent::compaction::Policy {
         let roots = roots.clone();
-        claude_switch_agent::compaction::Policy::live(move || Self::resolve_writer(&roots, automatic))
+        claude_switch_agent::compaction::Policy::live(move || Self::resolve_writer(&roots, automatic, meter.clone()))
     }
 
-    fn resolve_writer(roots: &claude_switch_core::Roots, automatic: bool) -> claude_switch_agent::compaction::Policy {
+    fn resolve_writer(
+        roots: &claude_switch_core::Roots,
+        automatic: bool,
+        meter: Arc<crate::native_chat::Meter>,
+    ) -> claude_switch_agent::compaction::Policy {
         use claude_switch_core::helpers::Writer;
         let roots = roots.clone();
         let (settings, damaged) = claude_switch_core::config::load_checked(&roots);
@@ -735,12 +743,13 @@ impl AppState {
         claude_switch_agent::compaction::Policy::new(
             prefs.auto_point,
             Arc::new(move |data, own, stopped| {
+                let report = |usage| meter.writer.lock().unwrap().add(usage);
                 let focus = data.chosen_focus(&prefs).1;
                 let mut failed = Vec::new();
                 let opencode =
                     opencode_model.as_deref().and_then(|model| Some((crate::compact_runner::opencode().ok()?, model)));
                 if let Some((program, model)) = opencode {
-                    match crate::compact_runner::make(&roots, &program, model, data, &focus, stopped) {
+                    match crate::compact_runner::make_metered(&roots, &program, model, data, &focus, stopped, report) {
                         Ok(text) => return Ok(text),
                         Err(e) if stopped() => return Err(e),
                         Err(e) => failed.push(format!("OpenCode failed ({e})")),
@@ -748,7 +757,9 @@ impl AppState {
                 }
                 if !owners.is_empty() {
                     let written = crate::compact_runner::claude().and_then(|program| {
-                        crate::compact_runner::make_with_claude(&program, &owners, data, &focus, stopped)
+                        crate::compact_runner::make_with_claude_metered(
+                            &program, &owners, data, &focus, stopped, report,
+                        )
                     });
                     match written {
                         Ok(text) => return Ok(text),
@@ -803,8 +814,8 @@ impl AppState {
             return Err("The demo writes no summary.".into());
         };
         let file = claude_switch_core::config::native_history(roots, &folder, &native.session);
-        let writer = Self::native_writer(roots, automatic);
         let live = self.native_lives.get(&id).ok_or("The native tab was closed.")?;
+        let writer = Self::native_writer(roots, automatic, live.meter.clone());
         let own = self.bound_endpoint(live).and_then(|e| config_for(&self.source, e, &native.model, None)).map(
             |mut config| {
                 config.effort = claude_switch_agent::Effort::Medium;

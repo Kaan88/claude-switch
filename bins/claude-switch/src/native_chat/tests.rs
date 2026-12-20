@@ -1225,3 +1225,25 @@ fn a_summary_in_flight_is_discarded_when_undo_is_staged() {
     assert!(matches!(meter.compaction_outcome.lock().unwrap().take(), Some(CompactionOutcome::Discarded)));
     assert!(pane.status.revert.is_some());
 }
+
+#[test]
+fn outside_writer_usage_enters_totals_without_filling_context() {
+    use crate::compact_runner::WriterUsage;
+    let model = FakeModel::start(vec![]);
+    let mut pane = open(&model, &tempfile_dir("writer-count"));
+    let meter = pane.port.inner.lock().unwrap().meter.clone();
+    let add = |u| meter.writer.lock().unwrap().add(u);
+    add(WriterUsage::claude(
+        r#"{"usage":{"input_tokens":12,"output_tokens":3,"cache_read_input_tokens":5},"total_cost_usd":0.03}"#,
+    ));
+    add(WriterUsage::opencode(r#"{"type":"step_finish","part":{"tokens":{"input":4,"output":6},"cost":0.02}}"#));
+    pane.drain();
+    let ctx = &pane.status.panels.context;
+    assert_eq!(ctx.writer.tokens, 30);
+    assert_eq!(ctx.total_cost_nanos, 50_000_000);
+    assert!(ctx.tokens.is_none());
+    add(WriterUsage::claude("{}"));
+    pane.drain();
+    assert!(pane.status.panels.context.writer.label().contains("not counted"));
+    assert_eq!(WriterUsage::opencode("").label(), "not counted");
+}

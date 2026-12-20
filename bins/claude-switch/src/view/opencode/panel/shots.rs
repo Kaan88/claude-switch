@@ -239,6 +239,7 @@ fn sample_panels(magic_unavailable: bool) -> PanelSnapshot {
         viewing: None,
         child_error: false,
         context: ContextUsage {
+            writer: Default::default(),
             tokens: Some(42_300),
             limit: Some(128_000),
             percent: Some(33),

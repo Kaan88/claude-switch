@@ -51,6 +51,7 @@ pub const ENDPOINT_CHANGED: &str =
 /// ended, for the handover point (N8).
 #[derive(Default, Debug)]
 pub struct Meter {
+    pub writer: Mutex<crate::compact_runner::WriterUsage>,
     pub endpoint_changed: std::sync::atomic::AtomicBool,
     /// Tokens in the context at the newest model call.
     pub tokens: std::sync::atomic::AtomicU64,
@@ -934,6 +935,14 @@ impl Inner {
     fn drain(&mut self) -> Vec<Update> {
         for e in self.session.drain() {
             self.event(e);
+        }
+        let writer = std::mem::take(&mut *self.meter.writer.lock().unwrap());
+        if writer != Default::default() {
+            let ctx = &mut self.status.panels.context;
+            ctx.writer.add(writer);
+            ctx.total_cost_nanos = ctx.total_cost_nanos.saturating_add(writer.cost_nanos);
+            ctx.root_cost_nanos = ctx.root_cost_nanos.saturating_add(writer.cost_nanos);
+            self.status_changed = true;
         }
         // An undo waits for the turn's end, which may come with no event left to say so.
         if self.pending_undo.is_some() && !self.session.is_running() && !self.session.is_asking() {

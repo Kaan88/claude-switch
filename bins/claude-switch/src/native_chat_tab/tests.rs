@@ -894,7 +894,7 @@ fn another_windows_shorter_wait_reaches_the_open_tab_through_the_next_save() {
 fn an_open_tabs_writer_obeys_changed_settings() {
     let model = FakeModel::start(vec![]);
     let (_st, _id, roots) = tab_with_saved_config("live-writer", &model);
-    let writer = AppState::native_writer(&roots, true);
+    let writer = AppState::native_writer(&roots, true, Default::default());
     assert!(writer.prepares_parts());
     assert_eq!(writer.point(), HardPoint::Tokens(160_000));
     claude_switch_core::config::update_compact(&roots, |prefs| {
