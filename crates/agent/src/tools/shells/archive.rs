@@ -172,4 +172,45 @@ mod tests {
         prune(&history);
         assert!(!path.exists());
     }
+
+    #[test]
+    fn a_notice_after_an_archive_gap_leaves_every_available_byte_for_bash_output() {
+        use super::super::{BashOutput, Context, Ending};
+        use crate::news::{self, Scan};
+        use oi_kit_provider_types::conversation::Conversation;
+
+        for capped in [false, true] {
+            let cx = Context::new(std::env::temp_dir());
+            let b = cx.shells.fixture(false);
+            // Exercise the archive limit with a small cap. The other case
+            // has the same retained tail but no archive at all.
+            let prefix = if capped { "first" } else { "" };
+            {
+                let mut out = b.out.lock().unwrap();
+                out.at = 100;
+                out.total = out.at;
+                out.push(b"tail starts here");
+                out.push(&[b'.'; 5000]);
+                if capped {
+                    let file = Archive::new(&[]).unwrap();
+                    file.append_up_to(b"first and more", prefix.len()).unwrap();
+                    out.archive = Some(file);
+                }
+            }
+            b.finish(Ending::Exit(0), &Arc::downgrade(&cx.shells));
+            let mut history = Conversation::empty();
+            history.push(news::message(std::slice::from_ref(&b), false, &Scan::default()));
+            let mut scan = news::scan(&history);
+            assert_eq!(scan.offset(b.id()), 0);
+            assert!(scan.told.contains(b.id()));
+            let args = serde_json::json!({"bash_id": b.id()});
+            let mut next = || BashOutput::read(&cx, args.as_object().unwrap(), "page", &mut scan).unwrap();
+            if capped {
+                assert!(next().contains(prefix));
+            }
+            assert!(next().contains("tail starts here"));
+            assert!(next().contains("(no new output)"));
+            assert_eq!(scan.offset(b.id()), b.total());
+        }
+    }
 }

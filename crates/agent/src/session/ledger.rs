@@ -204,11 +204,11 @@ fn each_ending_in_the_provider_request_once() {
                             finish(&ledger, &b);
                             // Failing the user append must not release the paused result.
                             broken(Some("user_retry"));
-                            assert!(!s.inner.enter(Some(Submission {
+                            assert!(!crate::runtime::get().block_on(s.inner.enter(Some(Submission {
                                 id: "user_retry".into(),
                                 prompt: "retry".repeat(4096).into(),
                                 own: true,
-                            })));
+                            }))));
                             broken(None);
                             s.settle().unwrap();
                             drop(s);
@@ -225,11 +225,11 @@ fn each_ending_in_the_provider_request_once() {
                         recent.finish(Ending::Exit(0), &Arc::downgrade(shells));
                         let before = model.model_requests().len();
                         let cancel = s.inner.state.lock().unwrap().start();
-                        assert!(s.inner.enter(Some(Submission {
+                        assert!(crate::runtime::get().block_on(s.inner.enter(Some(Submission {
                             id: "goal".into(),
                             prompt: "automatic".into(),
                             own: false,
-                        })));
+                        }))));
                         if moment == Running && job {
                             // Finish while the automatic round is underway. Even a
                             // check for steered news between tool steps must skip it.
@@ -722,4 +722,69 @@ fn handover_reads_only_a_preview_and_links_the_original_archive() {
     let args = json!({"bash_id":b.id()});
     let page = BashOutput::read(target.inner.tools.context(), args.as_object().unwrap(), "page", &mut scan).unwrap();
     assert!(page.contains("before ************* after"));
+}
+
+#[test]
+fn a_wake_retries_a_missing_key_once_and_never_runs_without_the_notice() {
+    use std::sync::atomic::AtomicUsize;
+    for transient in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        let model = FakeModel::start(vec![fake::anthropic_turn(&["done"], &[], Tokens::default())]);
+        let mut config = Config::new(Format::Anthropic, &model.url, Secret::default(), "sonnet");
+        config.cwd = dir.path().into();
+        config.claude_home = None;
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let count = attempts.clone();
+        let load = move || {
+            if count.fetch_add(1, Ordering::SeqCst) == 0 || !transient {
+                Err("Unavailable".to_owned())
+            } else {
+                Ok(Secret::new("fixture-key"))
+            }
+        };
+        let s = Session::open_tab("s".into(), config, None, Arc::new(|| ()), Some(Arc::new(load))).unwrap();
+        let b = pending_command(&s);
+        s.inner.state.lock().unwrap().quiet = false;
+        finish(&s.inner.tools.context().shells, &b);
+        let deadline = Instant::now() + Duration::from_secs(15);
+        while attempts.load(Ordering::SeqCst) == 0 || s.is_running() {
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        std::thread::sleep(GATHER + Duration::from_millis(100));
+        assert_eq!(attempts.load(Ordering::SeqCst), 2);
+        let requests = model.model_requests();
+        assert_eq!(requests.len(), usize::from(transient));
+        assert_eq!(s.inner.has_news(), !transient);
+        if transient {
+            assert_eq!(requests[0].json()["messages"].to_string().matches("REPORT_END").count(), 1);
+        } else {
+            assert!(s.drain().iter().any(|e| matches!(e, Event::Idle(End::Failed { .. }))));
+        }
+    }
+}
+
+#[test]
+fn takeover_counts_stored_bytes_before_utf8_replacement_and_display_cuts() {
+    use oi_kit_agent::machine::SessionLoader;
+    let dir = tempfile::tempdir().unwrap();
+    let mut config = Config::new(Format::Anthropic, "http://127.0.0.1:1", Secret::default(), "test");
+    config.cwd = dir.path().into();
+    config.claude_home = None;
+    let s = Session::open("s", config, Default::default(), Arc::new(|| ())).unwrap();
+    let shells = &s.inner.tools.context().shells;
+    let step = crate::runtime::get().block_on(s.inner.store.load("s")).unwrap();
+    let b = shells.unlisted_fixture(false);
+    b.collect(b"\xffnewly");
+    s.protect_key(&Secret::new("newly-known"));
+    shells.take_over(&b, Duration::ZERO, Duration::from_secs(60), Some(&step));
+    assert_eq!(step.reads().offset(b.id()), 1);
+    b.collect(b"-other");
+    let args = json!({"bash_id":b.id()});
+    let page = BashOutput::read(s.inner.tools.context(), args.as_object().unwrap(), "page", &mut step.reads()).unwrap();
+    assert!(page.ends_with("newly-other"));
+    let long = shells.unlisted_fixture(false);
+    long.collect(&vec![0xff; 12_000]);
+    shells.take_over(&long, Duration::ZERO, Duration::from_secs(60), Some(&step));
+    assert_eq!(step.reads().offset(long.id()), 0);
 }

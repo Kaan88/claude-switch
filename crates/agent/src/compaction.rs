@@ -125,11 +125,13 @@ pub(crate) fn weight(m: &Message) -> usize {
 
 fn shorten(m: &mut Message, limit: usize, index: usize, redact: &Redactor) {
     use claude_switch_core::compact::excerpt;
+    let mut clipped = Vec::new();
     for block in &mut m.content {
         if let MessageContent::ToolResponse(response) = block
             && let Ok(result) = &mut response.tool_result
             && result_weight(result) > limit
         {
+            clipped.push(response.id.clone());
             let text = result
                 .content
                 .iter()
@@ -159,6 +161,9 @@ fn shorten(m: &mut Message, limit: usize, index: usize, redact: &Redactor) {
             }
             result.structured_content = None;
         }
+    }
+    if !clipped.is_empty() {
+        crate::news::shortened(m, &clipped);
     }
 }
 
@@ -359,11 +364,9 @@ pub(crate) fn recent_tokens(point: Option<u64>) -> usize {
     point.map_or(15_000, |n| (n / 4).min(15_000) as usize)
 }
 
-/// The messages before the summary at `at` that the model keeps reading after it: where they
-/// are in the conversation. [`projected`] sends the same; the ledger (`news::scan_kept`) reads
-/// the places to know what the model was told of.
-pub(crate) fn retained(messages: &[Message], at: usize, tokens: usize) -> Vec<usize> {
-    kept_before(messages, at, tokens, &Redactor::default()).messages.into_iter().map(|(at, _)| at).collect()
+/// Use the projected messages themselves so receipts describe only complete pages.
+pub(crate) fn retained(messages: &[Message], at: usize, tokens: usize) -> Vec<(usize, Message)> {
+    kept_before(messages, at, tokens, &Redactor::default()).messages
 }
 
 /// What [`retained`] keeps, with what else the projection needs of the same summary.
