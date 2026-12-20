@@ -1211,3 +1211,41 @@ fn oversized_native_replacement_keeps_tools_on_the_retained_branch() {
     assert!(text.contains("retained shell") && text.contains("retained task"));
     assert!(text.contains("new request") && !text.contains("removed"));
 }
+
+#[test]
+fn oversized_native_tool_pictures_do_not_block_later_summaries() {
+    use std::io::Write;
+    let t = TempDir::new("large-tool-pictures");
+    let (session, _) = fixture(&t, &[message("user", json!("initial request"))]);
+    {
+        let mut out = fs::OpenOptions::new().append(true).open(&session.file).unwrap();
+        writeln!(out).unwrap();
+        let mut record = message("user", json!([]));
+        record["native"] = json!({"content":[{"type":"toolResponse","id":"shot","toolResult":{"status":"success","value":{"content":"PAYLOAD"}}}]});
+        let encoded = record.to_string();
+        let (prefix, suffix) = encoded.split_once("\"PAYLOAD\"").unwrap();
+        write!(out, "{prefix}[").unwrap();
+        let chunk = vec![b'A'; 1024 * 1024];
+        for i in 0..3 {
+            if i > 0 {
+                write!(out, ",").unwrap();
+            }
+            write!(out, "{{\"type\":\"image\",\"mimeType\":\"image/png\",\"data\":\"").unwrap();
+            for _ in 0..17 {
+                out.write_all(&chunk).unwrap();
+            }
+            write!(out, "\"}}").unwrap();
+        }
+        writeln!(out, "]{suffix}").unwrap();
+        writeln!(out, "{}", message("assistant", json!("later work"))).unwrap();
+    }
+    let text = Handover::read(session, "native".into())
+        .unwrap()
+        .native(false)
+        .make("", PART_CHARS, |input| {
+            assert!(input.contains("later work") && !input.contains("AAAAAAAA"));
+            Ok(r#"{"goal":"continue later work"}"#.into())
+        })
+        .unwrap();
+    assert!(text.contains("initial request") && text.contains("later work"));
+}

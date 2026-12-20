@@ -149,6 +149,29 @@ fn failure_excerpt(text: &str) -> Option<String> {
     Some(format!("[...]{}", joined.chars().skip(skip).collect::<String>()))
 }
 
+/// Native JSONL is compact JSON. Skip base64 strings while rereading an
+/// oversized message, keeping the normal memory bound for everything else.
+/// Escaped quotes inside text cannot start a field. Validate the envelope
+/// before accepting the reduced record.
+fn without_pictures(source: impl Read, line: &mut Vec<u8>) -> io::Result<bool> {
+    use std::io::BufRead;
+    let mut input = BufReader::new(source);
+    let mut skipped = false;
+    while line.len() <= MAX_LINE {
+        let room = MAX_LINE + 1 - line.len();
+        if (&mut input).take(room as u64).read_until(b'"', line)? == 0 {
+            return Ok(skipped);
+        }
+        if line.ends_with(br#""data":""#) || line.ends_with(br#""blob":""#) {
+            // The payload has no escapes in the native serializer.
+            input.skip_until(b'"')?;
+            line.push(b'"');
+            skipped = true;
+        }
+    }
+    Ok(false)
+}
+
 pub(crate) fn read(path: &Path, cancelled: impl Fn() -> bool, mut visit: impl FnMut(Entry)) -> io::Result<Vec<Task>> {
     if path.parent().and_then(Path::file_name).is_some_and(|n| n == "subagents") {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, "Expected a main transcript"));
@@ -194,14 +217,25 @@ pub(crate) fn read(path: &Path, cancelled: impl Fn() -> bool, mut visit: impl Fn
                 use std::io::{Seek, SeekFrom};
                 let mut source = File::open(path)?;
                 source.seek(SeekFrom::Start(start))?;
-                let mut source = source.take(count);
-                (&mut source).take(4096).read_to_end(&mut line)?;
-                // With sorted JSON keys the large conversation comes before
-                // the type. Check the parsed envelope below in either case.
-                if !line.windows(14).any(|w| w == b"\"native-agent\"" || w == b"\"conversation\"") {
-                    return Err(io::Error::new(io::ErrorKind::InvalidData, "A transcript record exceeds 48 MiB"));
+                if without_pictures((&mut source).take(count), &mut line)? {
+                    let native = serde_json::from_slice::<Value>(&line)
+                        .ok()
+                        .is_some_and(|v| v["native"].is_object() || v["type"] == "native-agent");
+                    if !native {
+                        return Err(io::Error::new(io::ErrorKind::InvalidData, "A transcript record exceeds 48 MiB"));
+                    }
+                    oversized = false;
+                } else {
+                    line.clear();
+                    source.seek(SeekFrom::Start(start))?;
+                    let mut source = source.take(count);
+                    (&mut source).take(4096).read_to_end(&mut line)?;
+                    // Sorted keys can put the conversation before the type.
+                    if !line.windows(14).any(|w| w == b"\"native-agent\"" || w == b"\"conversation\"") {
+                        return Err(io::Error::new(io::ErrorKind::InvalidData, "A transcript record exceeds 48 MiB"));
+                    }
+                    source.read_to_end(&mut line)?;
                 }
-                source.read_to_end(&mut line)?;
             }
             if (oversized || line.windows(14).any(|w| w == b"\"native-agent\""))
                 && let Ok(value) = serde_json::from_slice::<Value>(&line)

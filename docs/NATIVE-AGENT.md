@@ -105,7 +105,9 @@ tokens, including whole tool exchanges. Large results are shortened individually
 copy. Earlier instructions, answers, rejection reasons and call outcomes are drawn from the
 original history. If a message is too long, the summary gives its SessionHistory range. Pictures
 count as about 1,600 tokens each, including screenshots inside tool results. The model sees
-a new screenshot even when the surrounding text needs shortening. Each subagent uses the
+a new screenshot even when the surrounding text needs shortening. This includes embedded MCP images.
+The summary reader skips picture data in oversized native records. A background summary that
+had to leave the last call for the turn can try again on the next request. Each subagent uses the
 window of its selected model when known.
 
 Undo and redo work across summaries, including those saved by older versions. Committing
