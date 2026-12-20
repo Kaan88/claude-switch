@@ -82,6 +82,7 @@ pub(crate) fn clean_title(answer: &str) -> Option<String> {
 }
 
 pub struct Session {
+    owner: bool,
     inner: Arc<Inner>,
 }
 
@@ -567,6 +568,7 @@ impl Session {
         let state = Arc::new(Mutex::new(state));
         let titling = AtomicBool::new(file.as_ref().is_some_and(|f| f.title().is_some()));
         Ok(Session {
+            owner: true,
             inner: Arc::new(Inner {
                 id,
                 config,
@@ -744,7 +746,7 @@ impl Session {
 
     /// Another handle on this session.
     pub(crate) fn handle(&self) -> Session {
-        Session { inner: self.inner.clone() }
+        Session { owner: false, inner: self.inner.clone() }
     }
 
     /// The session's MCP servers and where each stands.
@@ -1026,8 +1028,17 @@ impl Session {
 
 impl Drop for Session {
     fn drop(&mut self) {
-        if let Some(cancel) = &self.inner.state.lock().unwrap().cancel {
+        let state = self.inner.state.lock().unwrap();
+        if let Some(cancel) = &state.cancel {
             cancel.cancel();
+        }
+        if self.owner
+            && !state.running
+            && let Some(file) = &self.inner.file
+        {
+            // An idle turn may still be waking the window. It has finished writing, so a
+            // reopen can claim ownership now even if that task still holds the last Inner.
+            file.close_writer();
         }
     }
 }
@@ -1426,9 +1437,12 @@ mod tests {
         );
         let (_, disk) = History::open(&path, "s", &dir, "sonnet").unwrap();
         assert_eq!(disk, s.conversation());
+        // The turn's last wake can still hold the inner session when its window closes.
+        let finishing = s.inner.clone();
         drop(s);
         reader.send("Continue.");
         assert_eq!(told(&reader, 1), ["taken", "idle"]);
+        drop(finishing);
         let continued = model.model_requests()[1].json();
         check_request(continued.clone(), "completed-tool", "Continue.");
         assert!(!continued.to_string().contains("outcome is unknown"));
@@ -1458,6 +1472,8 @@ mod tests {
         old.send("First prompt.");
         assert_eq!(told(&old, 1), ["taken", "idle"]);
         let reader = Session::open_file("s", config.clone(), &path, wake.clone()).unwrap();
+        drop(old.handle());
+        assert!(reader.try_take_writer().is_err());
 
         let mut invalid = config.clone();
         invalid.api_key = Secret::new("provider");
