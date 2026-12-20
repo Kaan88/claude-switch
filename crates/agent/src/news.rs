@@ -248,6 +248,7 @@ pub(crate) struct Scan {
     pub told: HashSet<String>,
     /// The tool calls in the conversation, by id.
     pub calls: HashSet<String>,
+    pub agents: HashSet<String>,
     /// Work started in it whose end is not told: what a session reopened on it lists as lost.
     pub open: Vec<Lost>,
     /// The number of the newest ID in it, so none is given twice.
@@ -352,8 +353,16 @@ pub(crate) fn scan(conversation: &Conversation) -> Scan {
                         _ => None,
                     };
                     let Some(id) = after.and_then(|t| t.split('.').next()) else { continue };
-                    let Some(n) = id.split_once('_').and_then(|(_, n)| n.parse::<u64>().ok()) else { continue };
-                    scan.last = scan.last.max(n);
+                    if name == "Task" {
+                        let Some(suffix) = id.strip_prefix("agent_") else { continue };
+                        if suffix.parse::<u64>().is_err() && uuid::Uuid::parse_str(suffix).is_err() {
+                            continue;
+                        }
+                        scan.agents.insert(id.to_owned());
+                    } else {
+                        let Some(n) = id.split_once('_').and_then(|(_, n)| n.parse::<u64>().ok()) else { continue };
+                        scan.last = scan.last.max(n);
+                    }
                     let started = started_job(&text);
                     let title = match mcp {
                         // The wait for a job that `run` started.
@@ -446,6 +455,23 @@ mod tests {
     fn started(c: &mut Conversation, call: &str, command: &str, id: &str) {
         c.push(request(call, "Bash", json!({"command": command, "run_in_background": true})));
         c.push(response(call, &format!("{STARTED}{id}. Read it.")));
+    }
+
+    #[test]
+    fn reusing_a_provider_id_does_not_restore_an_undone_child_result() {
+        let shells = Arc::new(crate::tools::shells::Shells::default());
+        let old = shells.agent("first".into());
+        let new = shells.agent("second".into());
+        let start = |id: &str| {
+            let mut c = Conversation::empty();
+            c.push(request("same", "Task", json!({"run_in_background":true})));
+            c.push(response("same", &format!("{}{id}.", crate::subagents::STARTED)));
+            c
+        };
+        shells.answered(&old, &Ok("finished".into()), false);
+        assert_eq!(shells.untold(&start(old.id())).len(), 1);
+        assert!(shells.untold(&start(new.id())).is_empty());
+        assert!(scan(&start("agent_1")).agents.contains("agent_1"));
     }
 
     fn notice(id: &str) -> Message {

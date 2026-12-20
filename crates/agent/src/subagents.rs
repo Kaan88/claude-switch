@@ -415,7 +415,7 @@ impl Subagents {
                 .map(|c| c.id.clone())
                 .unwrap_or_else(|| format!("{}-agent-{}", self.parent, uuid::Uuid::new_v4().simple())),
             background: (self.config.wake && input.get("run_in_background").and_then(Value::as_bool) == Some(true))
-                .then(|| self.shells.agent(call, text("description"))),
+                .then(|| self.shells.agent(text("description"))),
             call: call.to_owned(),
             kind,
             title: text("description"),

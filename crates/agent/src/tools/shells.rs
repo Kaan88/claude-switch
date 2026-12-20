@@ -485,7 +485,8 @@ impl Shells {
         let scan = crate::news::scan(conversation);
         let mut untold = Vec::new();
         for b in self.list.lock().unwrap().iter() {
-            if !scan.calls.contains(b.call()) {
+            let present = if b.is_agent() { scan.agents.contains(b.id()) } else { scan.calls.contains(b.call()) };
+            if !present {
                 if b.ending().is_some() {
                     b.read_all();
                 }
@@ -511,13 +512,7 @@ impl Shells {
 
     /// Lists `shell`, giving it its ID.
     fn add(self: &Arc<Self>, shell: &Arc<Background>, limit: Option<Duration>) -> String {
-        let kind = if matches!(shell.work, Work::Agent) {
-            "agent"
-        } else if shell.is_call() {
-            "call"
-        } else {
-            "bash"
-        };
+        let kind = if shell.is_call() { "call" } else { "bash" };
         let id = format!("{kind}_{}", self.next.fetch_add(1, Ordering::Relaxed) + 1);
         let _ = shell.id.set(id.clone());
         self.list.lock().unwrap().push(shell.clone());
@@ -538,9 +533,13 @@ impl Shells {
         id
     }
 
-    pub(crate) fn agent(self: &Arc<Self>, call: &str, title: String) -> Arc<Background> {
-        let work = Arc::new(Background::new(title, call, Work::Agent));
-        self.add(&work, None);
+    pub(crate) fn agent(self: &Arc<Self>, title: String) -> Arc<Background> {
+        // Each execution, including a resume, has its own durable work ID.
+        let id = format!("agent_{}", uuid::Uuid::new_v4().simple());
+        let work = Arc::new(Background::new(title, &id, Work::Agent));
+        let _ = work.id.set(id);
+        self.list.lock().unwrap().push(work.clone());
+        self.notify();
         work
     }
 
