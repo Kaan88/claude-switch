@@ -45,6 +45,12 @@ skills, and the tools of the tab's MCP servers.
   Native agent lists the saved rules, each with Remove. The tab's menu also has
   **Allow edits in this folder without asking**, for Write and Edit only.
 - **Background commands** show in the Shells panel.
+- **Auto mode** runs commands in a sandbox on supported Linux and macOS systems.
+  Commands can read almost all your files, including browser profiles, SSH files and
+  Switch's own settings and sessions. They can write in the project and in the system's
+  shared temporary folders (such as `/tmp`). If you allow network access, commands can send what they read and accept
+  incoming connections. [Windows auto mode](NATIVE-WINDOWS-SANDBOX.md) is unavailable
+  in this release.
 
 **SessionHistory** searches earlier messages for words or reads a numbered range. It returns
 up to 12,000 characters at a time, with an offset for the next page. It only sees this conversation
