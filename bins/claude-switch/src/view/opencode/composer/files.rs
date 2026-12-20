@@ -1,8 +1,8 @@
 //! Native @ completion. The picker inserts a reference and leaves file reads to the agent.
 
-use std::borrow::Cow;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use mdshared_app::job::Job;
 use mdshared_ui::gfx::{Painter, Rect};
@@ -12,16 +12,25 @@ use mdshared_ui::theme::Palette;
 use crate::view::Wake;
 #[cfg(windows)]
 use crate::view::chat::popups::is_link;
-use crate::view::chat::popups::{HEADER, Kind, Plan, ROW, at_token, rank_paths};
+use crate::view::chat::popups::{HEADER, Kind, Plan, ROW, at_token, rank_files_cancel};
 
-type Index = Vec<(String, String)>;
+const MAX_VISITS: usize = 100_000;
+const MAX_PATH_BYTES: usize = 16 * 1024 * 1024;
+
+#[derive(Default)]
+struct Index {
+    paths: Vec<String>,
+    limited: bool,
+}
 
 #[derive(Default)]
 pub(super) struct FilePicker {
     pub root: Option<PathBuf>,
     pub private: Vec<PathBuf>,
     job: Option<Job<Index>>,
-    index: Index,
+    index: Option<Arc<Index>>,
+    ranking: Option<Job<Vec<String>>>,
+    wake: Option<Wake>,
     query: Option<String>,
     matches: Vec<String>,
     pub selected: usize,
@@ -49,6 +58,13 @@ impl FilePicker {
     }
 
     pub fn close(&mut self) {
+        if let Some(job) = self.job.take() {
+            job.cancel();
+        }
+        if let Some(job) = self.ranking.take() {
+            job.cancel();
+        }
+        self.index = None;
         self.query = None;
         self.matches.clear();
         self.bounds = Rect::default();
@@ -63,57 +79,54 @@ impl FilePicker {
             return;
         };
         let Some(root) = &self.root else { return };
-        if !self.is_open() && self.job.is_none() {
+        self.wake = wake;
+        if !self.is_open() {
             let root = root.clone();
             let private = self.private.clone();
-            self.job = Job::start(
-                move || {
-                    if let Some(wake) = &wake {
-                        wake();
-                    }
-                },
-                move |cancel, _| {
-                    list(&root, &private, || cancel.cancelled())
-                        .into_iter()
-                        .map(|path| {
-                            let lower = path.to_lowercase();
-                            (path, lower)
-                        })
-                        .collect()
-                },
-            )
+            self.job = Job::start(notify(self.wake.clone()), move |cancel, _| {
+                list(&root, &private, MAX_VISITS, MAX_PATH_BYTES, || cancel.cancelled())
+            })
             .ok();
         }
         let caret = editor.caret().0;
         let query = &editor.text()[token.start + 1..caret];
         if self.query.as_deref() != Some(query) {
             self.query = Some(query.to_owned());
-            self.update_matches();
+            self.rank();
         }
+    }
+
+    pub fn loading(&self) -> bool {
+        self.job.is_some() || self.ranking.is_some()
     }
 
     pub fn collect(&mut self) -> bool {
-        let Some(job) = &self.job else { return false };
-        if job.running() {
-            return false;
+        if self.job.as_ref().is_some_and(|j| !j.running()) {
+            self.index = self.job.take().and_then(|j| j.take()).map(Arc::new);
+            self.rank();
+            return true;
         }
-        if let Some(index) = job.take() {
-            self.index = index;
+        if self.ranking.as_ref().is_some_and(|j| !j.running()) {
+            self.matches = self.ranking.take().and_then(|j| j.take()).unwrap_or_default();
+            return true;
         }
-        self.job = None;
-        self.update_matches();
-        self.is_open()
+        false
     }
 
-    fn update_matches(&mut self) {
+    fn rank(&mut self) {
+        if let Some(job) = self.ranking.take() {
+            job.cancel();
+        }
         self.selected = 0;
         self.pressed = None;
         self.hover = None;
         self.hits.clear();
-        self.matches = self.query.as_ref().map_or_else(Vec::new, |q| {
-            let paths = self.index.iter().map(|(path, lower)| (path.as_str(), Cow::Borrowed(lower.as_str())));
-            rank_paths(paths, q).into_iter().map(str::to_owned).collect()
-        });
+        self.matches.clear();
+        let (Some(query), Some(index)) = (self.query.clone(), self.index.clone()) else { return };
+        self.ranking = Job::start(notify(self.wake.clone()), move |cancel, _| {
+            rank_files_cancel(&index.paths, &query, || cancel.cancelled()).into_iter().map(str::to_owned).collect()
+        })
+        .ok();
     }
 
     pub fn path(&self, row: usize) -> Option<&str> {
@@ -150,8 +163,10 @@ impl FilePicker {
             first: self.selected.saturating_sub(visible - 1),
             visible,
         };
-        let (heading, empty) = if self.job.is_some() {
-            ("Files · reading the session folder…", "")
+        let (heading, empty) = if self.loading() {
+            ("Files · looking for matches…", "")
+        } else if self.index.as_ref().is_some_and(|i| i.limited) {
+            ("Files · scan limit reached", "No match among the paths scanned.")
         } else {
             ("Files · ↑↓ choose · Tab or Enter inserts", "No matching file or folder.")
         };
@@ -161,19 +176,30 @@ impl FilePicker {
 
 impl Drop for FilePicker {
     fn drop(&mut self) {
-        if let Some(job) = &self.job {
-            job.cancel();
+        self.close();
+    }
+}
+
+fn notify(wake: Option<Wake>) -> impl Fn() + Send + Sync + 'static {
+    move || {
+        if let Some(wake) = &wake {
+            wake();
         }
     }
 }
 
-fn list(root: &Path, private: &[PathBuf], cancelled: impl Fn() -> bool) -> Vec<String> {
+fn list(root: &Path, private: &[PathBuf], visits: usize, max_bytes: usize, cancelled: impl Fn() -> bool) -> Index {
     let cx = claude_switch_agent::tools::Context::new(root.to_path_buf()).with_private(private);
-    claude_switch_agent::tools::walker_for(&cx, root)
-        .build()
-        .take_while(|_| !cancelled())
-        .filter_map(Result::ok)
-        .filter_map(|entry| {
+    let mut index = Index::default();
+    let mut bytes = 0;
+    let entries = claude_switch_agent::tools::walker_for(&cx, root).build().take_while(|_| !cancelled()).enumerate();
+    for (visit, entry) in entries {
+        if visit == visits {
+            index.limited = true;
+            break;
+        }
+        let Ok(entry) = entry else { continue };
+        let relative = (|| {
             let path = entry.path();
             let relative = path.strip_prefix(root).ok()?.to_str()?;
             if relative.is_empty() || relative.chars().any(char::is_control) {
@@ -192,13 +218,49 @@ fn list(root: &Path, private: &[PathBuf], cancelled: impl Fn() -> bool) -> Vec<S
                 displayed.push('/');
             }
             Some(displayed)
-        })
-        .collect()
+        })();
+        if let Some(path) = relative {
+            bytes += path.len();
+            if bytes > max_bytes {
+                index.limited = true;
+                break;
+            }
+            index.paths.push(path);
+        }
+    }
+    index
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn native_at_completion_retires_results_when_the_query_or_popup_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut picker = FilePicker::default();
+        picker.root = Some(dir.path().to_owned());
+        picker.query = Some("old".into());
+        picker.matches = vec!["old-file".into()];
+        picker.index = Some(Arc::new(Index { paths: vec!["old-file".into()], limited: false }));
+        let mut editor = TextArea::with_text("@new");
+        editor.set_caret(4);
+        picker.sync(&editor, None);
+        assert!(picker.path(0).is_none() && picker.loading());
+        picker.close();
+        assert!(!picker.loading() && picker.index.is_none());
+        assert!(!picker.collect());
+    }
+
+    #[test]
+    fn native_at_completion_bounds_the_scan_by_visits_and_path_bytes() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("one"), "").unwrap();
+        let by_visits = list(dir.path(), &[], 1, 1024, || false);
+        let by_bytes = list(dir.path(), &[], 10, 1, || false);
+        assert!(by_visits.limited && by_visits.paths.is_empty());
+        assert!(by_bytes.limited && by_bytes.paths.is_empty());
+    }
 
     #[test]
     fn the_file_index_honors_nested_ignores_and_read_privacy() {
@@ -216,7 +278,7 @@ mod tests {
         ] {
             std::fs::write(root.join(path), bytes).unwrap();
         }
-        let paths = list(root, &[root.join("private")], || false);
+        let paths = list(root, &[root.join("private")], MAX_VISITS, MAX_PATH_BYTES, || false).paths;
         assert!(paths.iter().any(|p| p == "src/"));
         assert!(paths.iter().any(|p| p == "src/main.rs"));
         assert!(!paths.iter().any(|p| p.starts_with("cache") || p.starts_with("private") || p.ends_with(".tmp")));

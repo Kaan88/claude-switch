@@ -5,7 +5,6 @@
 //! - The CLI's grey suggestion for the next prompt, read conservatively from the prompt row's
 //!   faint text, becomes a chip; choosing it fills the composer and never sends Tab to the CLI.
 
-use std::borrow::Cow;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
@@ -66,17 +65,21 @@ pub(in crate::view) fn mention(path: &str) -> String {
 
 /// The entries matching `query`, best first: a name that starts with it, then a path that
 /// contains it, shorter paths first within each. Case does not matter.
-pub(in crate::view) fn rank_files<'a>(list: &'a [String], query: &str) -> Vec<&'a str> {
-    rank_paths(list.iter().map(|path| (path.as_str(), Cow::Owned(path.to_lowercase()))), query)
+pub(super) fn rank_files<'a>(list: &'a [String], query: &str) -> Vec<&'a str> {
+    rank_files_cancel(list, query, || false)
 }
 
-pub(in crate::view) fn rank_paths<'a>(
-    paths: impl Iterator<Item = (&'a str, Cow<'a, str>)>,
+pub(in crate::view) fn rank_files_cancel<'a>(
+    paths: &'a [String],
     query: &str,
+    cancelled: impl Fn() -> bool,
 ) -> Vec<&'a str> {
     let q = query.trim_start_matches(['"', '/']).to_lowercase();
     let mut found: Vec<(u8, usize, &str)> = paths
-        .filter_map(|(path, lower)| {
+        .iter()
+        .take_while(|_| !cancelled())
+        .filter_map(|path| {
+            let lower = path.to_lowercase();
             let name = lower.trim_end_matches('/').rsplit('/').next().unwrap_or(&lower);
             let rank = if q.is_empty() || name.starts_with(&q) {
                 0
@@ -85,7 +88,7 @@ pub(in crate::view) fn rank_paths<'a>(
             } else {
                 return None;
             };
-            Some((rank, path.len(), path))
+            Some((rank, path.len(), path.as_str()))
         })
         .collect();
     if found.len() > MAX_ROWS {

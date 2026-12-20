@@ -355,6 +355,16 @@ impl Composer {
         self.files.collect()
     }
 
+    #[cfg(test)]
+    pub(super) fn files_loading(&self) -> bool {
+        self.files.loading()
+    }
+
+    #[cfg(test)]
+    pub(super) fn file_popup_bounds(&self) -> Rect {
+        self.files.bounds
+    }
+
     fn choose_file(&mut self, row: usize) -> ComposerAction {
         let token = files::FilePicker::token(&self.editor);
         let insertion = self.files.path(row).map(crate::view::chat::popups::mention);
@@ -638,7 +648,7 @@ impl Composer {
 
     /// Draws open popups (model/agent picker, slash menu, or editor context menu) above everything else.
     pub fn draw_overlays(&mut self, p: &mut Painter, pal: &Palette, window: Rect, status: &Status) {
-        if self.files.is_open() {
+        if self.files.is_open() && !self.editor.menu_open() {
             self.files.draw(p, pal, self.layout.box_frame, window);
         }
         if self.slash.is_open() {
@@ -993,7 +1003,7 @@ impl Composer {
         if let Some(c) = self.slash.cursor(x, y) {
             return Some(c);
         }
-        if self.files.bounds.contains(x, y) {
+        if !self.editor.menu_open() && self.files.bounds.contains(x, y) {
             return Some(if self.files.hit(x, y).is_some() { Cursor::Hand } else { Cursor::Default });
         }
         if self.editor.menu_open() {
@@ -1033,12 +1043,12 @@ impl Composer {
     }
 
     pub fn pointer_move(&mut self, x: f32, y: f32, now: Instant) -> ComposerAction {
-        let file = self.files.hit(x, y);
+        let file = (!self.editor.menu_open()).then(|| self.files.hit(x, y)).flatten();
         if self.files.hover != file {
             self.files.hover = file;
             return ComposerAction::Redraw;
         }
-        if self.files.bounds.contains(x, y) {
+        if !self.editor.menu_open() && self.files.bounds.contains(x, y) {
             return ComposerAction::Taken;
         }
         if let Some(picker) = &mut self.picker {
@@ -1104,7 +1114,7 @@ impl Composer {
             return ComposerAction::Taken;
         }
         let (x, y) = at;
-        if self.files.is_open() {
+        if self.files.is_open() && !self.editor.menu_open() {
             if self.files.bounds.contains(x, y) {
                 if button == Button::Left {
                     self.files.pressed = self.files.hit(x, y);
@@ -1248,7 +1258,9 @@ impl Composer {
         status: &Status,
         outgoing_count: usize,
     ) -> ComposerAction {
-        if let Some(row) = self.files.pressed.take() {
+        if let Some(row) = self.files.pressed.take()
+            && !self.editor.menu_open()
+        {
             if button == Button::Left && self.files.hit(x, y) == Some(row) {
                 return self.choose_file(row);
             }
@@ -1340,7 +1352,7 @@ impl Composer {
     }
 
     pub fn wheel(&mut self, x: f32, y: f32, dx: f32, dy: f32, status: &Status) -> ComposerAction {
-        if self.files.bounds.contains(x, y) {
+        if !self.editor.menu_open() && self.files.bounds.contains(x, y) {
             if dy != 0. {
                 self.files.step(dy < 0.);
             }
@@ -1405,6 +1417,7 @@ impl Composer {
                             self.files.step(*name == KeyName::Down);
                             return ComposerAction::Redraw;
                         }
+                        KeyName::Enter if self.files.loading() => return ComposerAction::Taken,
                         KeyName::Tab | KeyName::Enter if self.files.path(self.files.selected).is_some() => {
                             return if repeat { ComposerAction::Taken } else { self.choose_file(self.files.selected) };
                         }
@@ -1594,6 +1607,9 @@ impl Composer {
     }
 
     fn map_editor_outcome(&mut self, outcome: Outcome) -> ComposerAction {
+        if self.editor.menu_open() {
+            self.files.close();
+        }
         match outcome {
             Outcome::AppMenu(MENU_COPY) => {
                 if self.editor.has_selection() {
