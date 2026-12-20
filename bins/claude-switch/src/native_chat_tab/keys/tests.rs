@@ -698,3 +698,52 @@ fn check_handover(case: &str, send_now: bool) {
         assert!(requests[2..].iter().all(|r| r.header("x-api-key") == Some(KA2)), "stale credential after refusal");
     }
 }
+
+#[test]
+fn saved_replacement_survives_verification_error() {
+    saved_replacement(false);
+}
+
+#[test]
+fn saved_replacement_survives_stale_verification() {
+    saved_replacement(true);
+}
+
+fn saved_replacement(stale: bool) {
+    let reply = || fake::anthropic_turn(&["Done."], &[], Tokens::default());
+    let mut f = fixture_with(&format!("save-{stale}"), vec![reply(), reply(), reply()], vec![], &|_, _| {});
+    let id = f.id;
+    f.say(id, "First");
+    f.turn_ends(id);
+    wait(&mut f, "first turn and title", |f| f.asked() == 2);
+    assert!(f.a.model_requests().iter().all(|r| r.header("x-api-key") == Some(KA)));
+    let changed = f.st.native_session(id).unwrap().key_change_flag();
+    assert!(!changed.load(std::sync::atomic::Ordering::Acquire));
+    f.keys.during_unreliable_reads("Keys fixture A", stale, || {
+        crate::dialogs::NativeRead::save_test_key(&mut f.st, &f.a_name, KA2);
+    });
+    assert!(
+        f.st.info.is_none() && f.st.toasts.current().any(|(_, t)| t == "The key is saved."),
+        "Settings did not report a successful save"
+    );
+    assert!(changed.load(std::sync::atomic::Ordering::Acquire));
+    f.say(id, "Next");
+    f.turn_ends(id);
+    assert_eq!(f.asked(), 3);
+    assert!(f.a.model_requests()[2].header("x-api-key") == Some(KA2));
+}
+
+#[test]
+fn saved_replacement_for_search_is_unbound_and_leaves_the_endpoint_alone() {
+    let mut f = fixture("search-save", ".", ".");
+    let short = "Search fixture";
+    let name = f.keys.endpoint(short);
+    f.keys.save(short, KA).unwrap();
+    let changed = f.st.native_session(f.id).unwrap().key_change_flag();
+    f.keys.during_unreliable_reads(short, true, || {
+        crate::dialogs::NativeRead::save_test_key(&mut f.st, &name, KA2);
+    });
+    assert!(secret::read_unbound(&f.roots, &name).unwrap().as_deref() == Some(KA2));
+    assert!(f.st.info.is_none() && f.st.toasts.current().any(|(_, t)| t == "The key is saved."));
+    assert!(!changed.load(std::sync::atomic::Ordering::Acquire));
+}

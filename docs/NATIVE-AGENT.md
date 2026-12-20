@@ -88,7 +88,6 @@ goes before you type it. Some entries carry headers oi-kit's makers agreed with 
 - **Remove** beside the saved key deletes it from the credential store. If the app closes before
   deletion finishes, the next start retries it. Removing an endpoint also removes its saved key.
   A tab that already opened with a removed key can keep using its current client until it closes.
-  On Windows, Switch checks that Credential Manager returns the new key before reporting a successful save.
   Saving a replacement key refreshes that endpoint's open tabs before their next request.
   If the first key save is interrupted, the provider stays in Settings and asks for the key again
   if the credential store did not receive it.
