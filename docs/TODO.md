@@ -194,13 +194,12 @@ Updated 2026-12-14. Read `DESIGN.md` first.
   `WORKERS_STATE_DIR`; the update check reads the native list's bridge like OpenCode's). Left out of A5: state folders
   set by a project's `.mcp.json` server allowed with `/mcp allow`. A7 (checked: OpenAI's docs open plan usage to
   open-source apps that run locally, no waitlist; details in docs/NATIVE-CHATGPT-SIGNIN.md). A8 (an endpoint's format can be "OpenAI Responses":
-  `/v1/responses`, the system prompt as `instructions`, `store` off, streamed, the effort as `reasoning`; checked
-  against the test server only). A9 (Settings › Native agent has "Sign in with ChatGPT":
+  `/v1/responses`, `store` off, streamed, the effort as `reasoning`). A9 (Settings › Native agent has "Sign in with ChatGPT":
   it adds a ChatGPT endpoint in the Responses format, opens OpenAI's sign-in in the browser, registers Switch on the
   first sign-in, and keeps the tokens in the credential store in pieces, since Windows keeps at most 2560 bytes in one
   credential; the access token is refreshed two minutes before it ends, one refresh at a time; Sign out ends it at
-  OpenAI too; "Open" shows ChatGPT's usage page). Checked against a test sign-in server only: the first real sign-in
-  needs his PC, and the loopback path `/auth/callback` is a guess OpenAI's docs did not name. Not done: the ID token's
+  OpenAI too; "Open" shows ChatGPT's usage page). The owner's live example on 2026-12-20 confirmed the loopback
+  callback, the model list, two turns, refresh and revocation. The ID token's
   signature is not checked (only its nonce; the token came straight from OpenAI over TLS). M4 is built.
 - **Native agent M5, long sessions, in and out, retirement** (roadmap M5). Done: L1 (compaction, as E2 chose:
   `/compact` and "Compact this conversation" in the tab's menu, and the automatic point of Settings › Handovers, always
@@ -671,6 +670,9 @@ Memory, CPU, sessions, first checks:
 
 ## Completed follow-ups
 
+- **Native agent A8 and A9: ChatGPT sign-in check** (2026-12-20). The owner's first live example verified the
+  grant lifecycle and accepted both system prompt forms. Signed-in requests now use a leading developer
+  message with a session fallback. The longer cache comparison is covered by the stand-in tests.
 - **Settings › Native agent refreshes its endpoints after a save** (#166). The open page rebuilds
   when a save brings in another window's endpoint changes, and its controls follow each endpoint.
 

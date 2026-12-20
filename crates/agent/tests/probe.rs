@@ -50,6 +50,18 @@ fn a_model_the_catalogue_knows_gets_its_window() {
 }
 
 #[test]
+fn a_chatgpt_sign_ins_list_is_read() {
+    let model = FakeModel::start(vec![]);
+    model.set_models(
+        200,
+        json!({"models": [{"slug": "internal", "visibility": "hide"},
+                          {"slug": "gpt-6.2-sol", "display_name": "GPT-6.2 Sol", "visibility": "list"}]}),
+    );
+    let models = probe::models(&config(Format::Responses, &model.url)).unwrap();
+    assert_eq!(models.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(), ["gpt-6.2-sol"]);
+}
+
+#[test]
 fn a_window_the_endpoint_gives_wins() {
     let model = FakeModel::start(vec![]);
     model.set_models(200, json!({"data": [{"id": "sonnet[1m]", "context_window": 1_000_000}, {"id": "gpt-6", "context_length": 400_000}]}));

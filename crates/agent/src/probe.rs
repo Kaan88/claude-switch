@@ -23,11 +23,15 @@ pub struct Listed {
 
 /// The models the endpoint lists at `/v1/models`, in its order. `config.model` is not used.
 pub fn models(config: &Config) -> Result<Vec<Listed>, String> {
+    crate::runtime::get().block_on(models_async(config))
+}
+
+pub async fn models_async(config: &Config) -> Result<Vec<Listed>, String> {
     crate::runtime::install_crypto();
     let url = format!("{}/v1/models", crate::provider::root(&config.base_url));
     // A ChatGPT sign-in's token, refreshed first when it ends soon.
     let signed = match &config.signed {
-        Some(s) => Some(crate::runtime::get().block_on(s.access()).map_err(|e| clean(config, &e))?),
+        Some(s) => Some(s.access().await.map_err(|e| clean(config, &e))?),
         None => None,
     };
     let key = signed.as_deref().unwrap_or(config.api_key.expose());
@@ -46,14 +50,16 @@ pub fn models(config: &Config) -> Result<Vec<Listed>, String> {
         Format::OpenAi | Format::Responses if !key.is_empty() => request = request.bearer_auth(key),
         Format::OpenAi | Format::Responses => {}
     }
-    let body = crate::runtime::get().block_on(async {
+    let body = async {
         let response = request.send().await.map_err(|e| clean(config, &e.to_string()))?;
         let status = response.status();
         let text = response.text().await.map_err(|e| clean(config, &e.to_string()))?;
         if status.is_success() { Ok(text) } else { Err(clean(config, &format!("{status}: {}", text.trim()))) }
-    })?;
+    }
+    .await?;
     let value: Value = serde_json::from_str(&body).map_err(|_| "The endpoint's model list is not JSON.".to_owned())?;
-    let Some(data) = value["data"].as_array() else {
+    // With a ChatGPT sign-in OpenAI answers `models`, each with a `slug`, not `data` with an `id`.
+    let Some(data) = value["data"].as_array().or_else(|| value["models"].as_array()) else {
         return Err("The endpoint's answer has no model list (`data`).".to_owned());
     };
     let catalogue = match config.format {
@@ -62,7 +68,12 @@ pub fn models(config: &Config) -> Result<Vec<Listed>, String> {
     };
     let mut out: Vec<Listed> = Vec::new();
     for m in data {
-        let Some(id) = m["id"].as_str().map(str::trim).filter(|s| !s.is_empty()) else { continue };
+        if m["visibility"].as_str().is_some_and(|v| v != "list") {
+            continue;
+        }
+        let Some(id) = m["id"].as_str().or(m["slug"].as_str()).map(str::trim).filter(|s| !s.is_empty()) else {
+            continue;
+        };
         if out.iter().any(|x| x.id == id) {
             continue;
         }
@@ -98,17 +109,19 @@ pub fn takes_pictures(format: Format, model: &str) -> Option<bool> {
 
 /// One short request to `config.model`; its answer's first words on success.
 pub fn test(config: &Config) -> Result<String, String> {
+    crate::runtime::get().block_on(test_async(config))
+}
+
+pub async fn test_async(config: &Config) -> Result<String, String> {
     let client = crate::provider::build(config).map_err(|e| clean(config, &e.to_string()))?;
-    crate::runtime::get().block_on(async {
-        let ask = Message::user().with_text("Reply with the single word OK.");
-        let (reply, _) = client
-            .provider
-            .complete(&client.model, "You are a connection test.", &[ask], &[])
-            .await
-            .map_err(|e| clean(config, &e.to_string()))?;
-        let text: String = reply.as_concat_text().split_whitespace().take(8).collect::<Vec<_>>().join(" ");
-        Ok(if text.is_empty() { "answered".to_owned() } else { text })
-    })
+    let ask = Message::user().with_text("Reply with the single word OK.");
+    let (reply, _) = client
+        .provider
+        .complete(&client.model, "You are a connection test.", &[ask], &[])
+        .await
+        .map_err(|e| clean(config, &e.to_string()))?;
+    let text: String = reply.as_concat_text().split_whitespace().take(8).collect::<Vec<_>>().join(" ");
+    Ok(if text.is_empty() { "answered".to_owned() } else { text })
 }
 
 /// One request with no tools: `system` and `prompt` in, the answer's text out. For the
