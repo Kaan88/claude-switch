@@ -1,7 +1,7 @@
 //! Cross the session boundaries with a deterministic waiter. The last
 //! assertion is on the provider request, independent of the delivery scan.
 use super::*;
-use crate::fake::{self, FakeModel, Tokens};
+use crate::fake::{self, Call, FakeModel, Reply, Tokens};
 use crate::tools::shells::{Background, BashOutput, Ending, Shells};
 use crate::{Format, Secret};
 use oi_kit_provider_types::conversation::message::MessageErrorKind;
@@ -575,4 +575,128 @@ fn a_long_result_can_be_paged_after_handover_and_restart() {
         assert!(all.starts_with(&text) && all.ends_with("REPORT_END"));
     }
     std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// Waits until no turn of `s` runs.
+fn rested(s: &Session, what: &str) {
+    let until = Instant::now() + Duration::from_secs(15);
+    while s.is_running() {
+        assert!(Instant::now() < until, "{what}");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// Waits until the model saw its `n`th request.
+fn requested(model: &FakeModel, n: usize, what: &str) {
+    let until = Instant::now() + Duration::from_secs(15);
+    while model.model_requests().len() < n {
+        assert!(Instant::now() < until, "{what}");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+fn body(model: &FakeModel, at: usize) -> String {
+    model.model_requests()[at].json()["messages"].to_string()
+}
+
+fn settings(model: &FakeModel, folder: &std::path::Path) -> Config {
+    let mut config = Config::new(Format::Anthropic, &model.url, Secret::new("k"), "sonnet");
+    config.cwd = folder.to_owned();
+    config.claude_home = None;
+    config
+}
+
+fn opened(name: &str, config: &Config) -> Session {
+    let file = config.cwd.join(format!("{name}.jsonl"));
+    Session::open_file(name, config.clone(), &file, Arc::new(|| ())).unwrap()
+}
+
+fn ok(_: usize) -> Reply {
+    fake::anthropic_turn(&["ok"], &[], Tokens::default())
+}
+
+/// A goal the user sets or resumes after Stop goes on with work of its own. What ran when Stop
+/// came waits for a message of the user's own, also inside the goal's rounds: it is not told when
+/// a round starts, not steered into one and not saved by a settle. The user's next message tells
+/// it once.
+#[test]
+fn a_goal_after_stop_leaves_the_work_stop_holds_for_the_user() {
+    for during_the_round in [false, true] {
+        let case = if during_the_round { "ended inside the round" } else { "ended before the round" };
+        let mut replies: Vec<Reply> = (0..8).map(ok).collect();
+        let (tx, rx) = std::sync::mpsc::channel();
+        if during_the_round {
+            replies[1] = Reply::Gate(
+                rx,
+                Box::new(fake::anthropic_turn(&[], &[Call("t", "Glob", json!({"pattern": "*"}))], Tokens::default())),
+            );
+        }
+        let model = FakeModel::start(replies);
+        let dir = std::env::temp_dir().join(format!("cs-ledger-goal-{}", uuid::Uuid::new_v4()));
+        let s = opened("source", &settings(&model, &dir));
+        {
+            let store = s.inner.store.clone();
+            let ledger = s.inner.tools.context().shells.clone();
+            let launch = |call: &str, b: &Background| {
+                store.append(request(call, "Bash", json!({"command":"work","run_in_background":true}))).unwrap();
+                store.append(response(call, &format!("{}{}.", crate::tools::shells::STARTED, b.id()))).unwrap();
+            };
+            s.send("start");
+            rested(&s, case);
+            assert_eq!(model.model_requests().len(), 1, "{case}");
+            let older = ledger.fixture(false);
+            launch("launch", &older);
+            // Stop while the older command runs, then a goal again.
+            s.stop();
+            assert!(!s.send_if_idle("automatic"), "{case}: Stop holds automatic work");
+            if !during_the_round {
+                finish(&ledger, &older);
+            }
+            assert!(s.request_goal(false), "{case}");
+            assert!(s.send_if_idle("Work toward the goal"), "{case}");
+            if during_the_round {
+                requested(&model, 2, case);
+                finish(&ledger, &older);
+                tx.send(()).unwrap();
+            }
+            rested(&s, case);
+            let told = model.model_requests().len();
+            for at in 1..told {
+                assert!(!body(&model, at).contains("REPORT_END"), "{case}: request {at}");
+            }
+            // Work the goal started goes on as before: its end wakes the tab.
+            let fresh = ledger.fixture(false);
+            launch("second", &fresh);
+            fresh.collect(b"FRESH_END");
+            fresh.finish(Ending::Exit(0), &Arc::downgrade(&ledger));
+            requested(&model, told + 1, &format!("{case}: the new work wakes the tab"));
+            rested(&s, case);
+            let woken = body(&model, told);
+            assert_eq!(woken.matches("FRESH_END").count(), 1, "{case}");
+            assert!(!woken.contains("REPORT_END"), "{case}");
+            // A later round does not bring it in either, and nothing else starts for it.
+            assert!(s.send_if_idle("Continue toward the goal"), "{case}");
+            rested(&s, case);
+            let before = model.model_requests().len();
+            assert!(!body(&model, before - 1).contains("REPORT_END"), "{case}");
+            std::thread::sleep(Duration::from_millis(800));
+            assert_eq!(model.model_requests().len(), before, "{case}: no turn for the held work");
+            s.settle().unwrap();
+            assert!(
+                !s.conversation().messages().iter().any(|m| m.as_concat_text().contains("REPORT_END")),
+                "{case}: a settle saves nothing of it"
+            );
+            // A message of the user's own releases it, once.
+            s.send("continue");
+            rested(&s, case);
+            let request = body(&model, before);
+            assert_eq!(request.matches("REPORT_END").count(), 1, "{case}: {request}");
+            assert!(request.contains(&format!("<task-id>{}</task-id>", older.id())), "{case}");
+            std::thread::sleep(Duration::from_millis(800));
+            assert_eq!(model.model_requests().len(), before + 1, "{case}");
+            assert!(!s.inner.has_news(), "{case}");
+        }
+        drop(s);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 }
