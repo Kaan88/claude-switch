@@ -874,6 +874,10 @@ pub trait Port: Send {
     fn send(&self, command: Command) -> bool;
     /// The updates since the last call, oldest first. The window is woken when there are some.
     fn drain(&self) -> Vec<Update>;
+
+    fn ask_side_question(&self, _question: String) -> Option<mdshared_app::job::Job<Result<String, String>>> {
+        None
+    }
 }
 
 // ---- a chat's state and the connection ------------------------------------------------------

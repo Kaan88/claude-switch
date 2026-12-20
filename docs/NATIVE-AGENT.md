@@ -56,6 +56,8 @@ skills, and the tools of the tab's MCP servers.
 - Custom commands come from Claude Code's folders, `~/.claude/commands` and the project's
   `.claude/commands`; agents from `.claude/agents`; skills from `.claude/skills`. `$ARGUMENTS` and
   `$1` to `$9` work. Claude Code's `!` commands stay plain text.
+- `/btw QUESTION` opens a temporary answer card. It can run during a turn and has no tools.
+  It uses a snapshot of the conversation and sends a separate request without its gateway session ID.
 - Type `@` in the message box to find a file or folder in the tab’s working folder. Tab or Enter
   inserts its relative path. The picker respects ignore rules, and file reads use the usual Read tool.
 

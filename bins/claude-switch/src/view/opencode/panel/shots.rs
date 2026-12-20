@@ -1109,3 +1109,23 @@ fn native_file_picker_shots() {
         }
     }
 }
+
+#[test]
+#[ignore = "writes offscreen side question screenshots"]
+fn native_btw_shots() {
+    let dir = output_dir();
+    std::fs::create_dir_all(&dir).unwrap();
+    for (theme, dark) in [("dark", true), ("light", false)] {
+        for (size, width) in [("wide", W), ("narrow", 520.)] {
+            let mut pane = sample_pane(false);
+            pane.drain();
+            pane.set_native();
+            pane.set_panel_open(false);
+            pane.side_question.open = true;
+            pane.side_question.answer = Some(Ok("The test runner starts a fresh process for each integration suite. You can pass the name of a single test to run it by itself.".into()));
+            let path = dir.join(format!("native-btw-{theme}-{size}.png"));
+            render_size(&mut pane, dark, width, 750., 1.).write_png(&path).unwrap();
+            assert!(pane.side_question.rect.h > 0.);
+        }
+    }
+}

@@ -8,6 +8,7 @@ mod actions_shots;
 mod actions_tests;
 mod activity;
 mod asks;
+mod btw;
 mod composer;
 mod panel;
 mod revert;
@@ -259,6 +260,7 @@ pub struct OpenCodePane {
     outgoing_pressed: Option<OutgoingHit>,
     conv_menu: Option<Menu<u32>>,
     find_input: FieldInput,
+    side_question: btw::SideQuestion,
     find_hits: Vec<(Rect, FindControl)>,
     find_hover: Option<FindControl>,
     find_pressed: Option<FindControl>,
@@ -357,6 +359,7 @@ impl OpenCodePane {
             outgoing_pressed: None,
             conv_menu: None,
             find_input: FieldInput::new().labels(EditLabels::ENGLISH).undo_rows(true),
+            side_question: btw::SideQuestion::default(),
             find_hits: Vec::new(),
             find_hover: None,
             find_pressed: None,
@@ -412,7 +415,10 @@ impl OpenCodePane {
             let batch = std::mem::take(&mut self.unadopted_unsent);
             self.unadopted_unsent = self.submit_adoptions(batch);
         }
-        let mut changed = self.composer.collect_pictures() | self.composer.collect_files() | self.model.collect();
+        let mut changed = self.composer.collect_pictures()
+            | self.composer.collect_files()
+            | self.model.collect()
+            | self.side_question.collect();
         if self.workers.collect(Instant::now()) {
             changed |= self.workers.fill(&mut self.status.panels.workers);
         }
@@ -901,6 +907,7 @@ impl OpenCodePane {
     pub fn lost_press(&mut self) -> bool {
         let mut changed = self.outgoing_pressed.take().is_some() || self.find_pressed.take().is_some();
         changed |= self.composer.cancel();
+        changed |= self.side_question.cancel();
         changed |= self.find_input.cancel();
         changed |= self.revert.cancel_press();
         self.ui.pointer_lost();
@@ -1222,6 +1229,7 @@ impl OpenCodePane {
             self.find_input.draw_menu(p, pal, area);
         }
         if self.model.agent.is_none() {
+            self.side_question.draw(p, pal, composer_box, area);
             self.composer.draw_overlays(p, pal, area, &self.status);
         }
         self.panel.draw_overlays(p, pal, area, &self.status.panels, diff, now, motion);
@@ -1869,6 +1877,23 @@ impl OpenCodePane {
         if self.model.agent.is_some() {
             return None;
         }
+        if self.native
+            && let ComposerAction::RunSlash { name, text, .. } = &action
+            && name.eq_ignore_ascii_case(crate::native_chat::BTW)
+        {
+            if text.is_empty() {
+                self.composer.set_notice("Type /btw followed by your question.");
+            } else if self.side_question.job.is_some() {
+                self.side_question.open = true;
+                self.composer.set_notice("A side question is already running.");
+            } else if let Some(job) = self.port.ask_side_question(text.clone()) {
+                self.composer.clear_draft();
+                self.side_question.start(job);
+            } else {
+                self.composer.set_notice("Could not start the side question.");
+            }
+            return Some(PaneEvent::Redraw);
+        }
         if self.status.session_sync_pending
             && matches!(
                 action,
@@ -2245,6 +2270,9 @@ impl OpenCodePane {
     }
 
     pub fn cursor(&self, x: f32, y: f32) -> Cursor {
+        if self.side_question.rect.contains(x, y) && !self.popup_open() {
+            return Cursor::Default;
+        }
         if self.ui.overlay_open() {
             return self.ui.pointer_cursor(x, y).unwrap_or(Cursor::Default);
         }
@@ -2404,6 +2432,12 @@ impl OpenCodePane {
     ) -> Option<PaneEvent> {
         self.outgoing_focus = None;
         self.mouse = (x, y);
+        if self.side_question.rect.contains(x, y) && !self.popup_open() {
+            if button == Button::Left {
+                self.side_question.press(x, y);
+            }
+            return Some(PaneEvent::Redraw);
+        }
         if self.ui.overlay_open() {
             if button == Button::Left {
                 self.ui.press(x, y, clicks, mods, &mut self.model);
@@ -2599,6 +2633,11 @@ impl OpenCodePane {
 
     fn pointer_release_inner(&mut self, x: f32, y: f32, button: Button, mods: Mods, now: Instant) -> Option<PaneEvent> {
         self.mouse = (x, y);
+        if button == Button::Left
+            && let Some(event) = self.side_question.release(x, y)
+        {
+            return Some(event);
+        }
         if self.ui.overlay_open() {
             if button == Button::Left {
                 self.ui.release(x, y, mods, &mut self.model);
@@ -2678,6 +2717,10 @@ impl OpenCodePane {
 
     fn wheel_input(&mut self, x: f32, y: f32, dx: f32, dy: f32, now: Instant, precise: bool) -> Option<PaneEvent> {
         self.tip.hide();
+        if self.side_question.rect.contains(x, y) && !self.popup_open() {
+            self.side_question.scroll(dy);
+            return Some(PaneEvent::Redraw);
+        }
         if self.ui.overlay_open() {
             return Some(PaneEvent::Redraw);
         }
@@ -2750,6 +2793,10 @@ impl OpenCodePane {
         repeat: bool,
         now: Instant,
     ) -> Option<PaneEvent> {
+        if self.side_question.open && name == Some(&KeyName::Escape) && !self.popup_open() {
+            self.side_question.dismiss();
+            return Some(PaneEvent::Redraw);
+        }
         if self.ui.overlay_open() {
             if let Some(name) = name {
                 self.ui.key(name, mods);

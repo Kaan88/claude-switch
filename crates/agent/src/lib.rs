@@ -3,6 +3,7 @@
 //! rmcp type crosses this crate's public face except through `Session::conversation`.
 
 pub mod agents;
+mod btw;
 mod approval;
 pub mod chatgpt;
 pub mod command_safety;

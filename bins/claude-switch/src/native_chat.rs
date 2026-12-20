@@ -83,6 +83,7 @@ pub const MCP: &str = "mcp";
 
 /// The built-in slash commands a native tab answers.
 pub const CLIENT_COMMANDS: &[&str] = &["model", "redo", "sessions", "undo"];
+pub const BTW: &str = "btw";
 
 /// What a native tab says when asked for something only OpenCode does.
 pub const NOT_HERE: &str = "The native agent does not do that yet.";
@@ -292,6 +293,12 @@ impl Port for NativePort {
 
     fn drain(&self) -> Vec<Update> {
         self.inner.lock().unwrap().drain()
+    }
+
+    fn ask_side_question(&self, question: String) -> Option<mdshared_app::job::Job<Result<String, String>>> {
+        let work = self.inner.lock().unwrap().session.side_question(question);
+        let wake = self.wake.clone();
+        mdshared_app::job::Job::start(move || wake(), move |_, _| work()).ok()
     }
 }
 
@@ -1069,6 +1076,7 @@ impl Inner {
     fn load_commands(&mut self) {
         self.custom = claude_switch_agent::commands::load(self.session.cwd(), self.home.as_deref());
         let mut infos = vec![
+            CommandInfo { name: BTW.into(), description: "Ask a side question".into() },
             CommandInfo {
                 name: MCP.into(),
                 description: if self.mcp_waiting.is_empty() {
@@ -1088,7 +1096,7 @@ impl Inner {
         infos.extend(
             self.custom
                 .iter()
-                .filter(|c| c.name != SUBAGENTS && c.name != MCP)
+                .filter(|c| c.name != SUBAGENTS && c.name != MCP && !c.name.eq_ignore_ascii_case(BTW))
                 .map(|c| CommandInfo { name: c.name.clone(), description: c.description.clone() }),
         );
         if infos != self.status.commands {

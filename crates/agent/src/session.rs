@@ -751,6 +751,13 @@ impl Session {
         self.inner.store.snapshot()
     }
 
+    /// Captures the context for independent, tool-free work that can run on a worker thread.
+    pub fn side_question(&self, question: String) -> impl FnOnce() -> Result<String, String> + Send + use<> {
+        let config = self.inner.config.clone();
+        let history = self.conversation();
+        move || crate::btw::answer(&config, &history, &question)
+    }
+
     /// The conversation as the window shows it.
     pub fn shown(&self) -> Vec<crate::shown::Shown> {
         crate::shown::shown(&self.inner.store.snapshot())
