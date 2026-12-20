@@ -192,6 +192,45 @@ fn approval_keeps_the_sandbox_and_network_from_the_prompt() {
 }
 
 #[test]
+fn tightening_a_waiting_approval_updates_the_card_and_the_run() {
+    for auto_at_ask in [false, true] {
+        let work = outside(&format!("tighten-{auto_at_ask}"));
+        let other = outside(&format!("tighten-other-{auto_at_ask}")).join("marker");
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let cmd = format!(
+            "echo inside > marker; echo outside > '{}'; (exec 3<>/dev/tcp/127.0.0.1/{port}) && echo connected > network",
+            other.display()
+        );
+        let model = FakeModel::start(vec![
+            fake::anthropic_turn(&[], &[Call("cmd", "Bash", json!({"command": cmd}))], Tokens::default()),
+            fake::anthropic_turn(&["done"], &[], Tokens::default()),
+        ]);
+        let (s, wake) = open(&model, &work);
+        {
+            let mut rules = s.rules().write().unwrap();
+            rules.auto = auto_at_ask;
+            rules.auto_network = true;
+            rules.private.push(other.to_string_lossy().into_owned());
+        }
+        s.send("Start");
+        assert!(settle(&s, &wake).iter().any(|e| matches!(e, Event::Ask { .. })));
+        assert!(s.bash_approval_label("cmd").unwrap().contains("with network access."));
+        {
+            let mut rules = s.rules().write().unwrap();
+            rules.auto = true;
+            rules.auto_network = false;
+        }
+        assert_eq!(s.bash_approval_label("cmd"), Some("Runs in the sandbox with network access off."));
+        s.answer("cmd", claude_switch_agent::Answer::Once);
+        settle(&s, &wake);
+        assert!(work.join("marker").exists());
+        assert!(!other.exists());
+        assert!(!work.join("network").exists());
+    }
+}
+
+#[test]
 fn auto_mode_asks_for_a_doubtful_outside_flag_and_for_programs_that_leave_the_sandbox() {
     use claude_switch_agent::command_safety::Shell;
     use claude_switch_agent::rules::Rules;

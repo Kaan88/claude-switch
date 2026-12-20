@@ -677,6 +677,7 @@ impl Session {
     /// Undoes to prompt `message_id`: it and what follows are to be hidden, and with `files` the
     /// files Write and Edit changed since go back. Not while a turn runs.
     pub fn stage_undo(&self, message_id: &str, files: bool) -> Result<crate::undo::Staged, String> {
+        self.try_take_writer()?;
         let _at_rest = self.inner.at_rest().ok_or("Stop the turn before undoing.")?;
         let prompts = self.prompts_from(message_id).ok_or("That message is not in the conversation.")?;
         // The model reads a compacted conversation from its summary on: undoing to before it would
@@ -696,6 +697,7 @@ impl Session {
 
     /// Redo: the staged undo is taken back. The files changed since it are listed, left as they are.
     pub fn redo(&self, restore_files: bool) -> Result<Vec<std::path::PathBuf>, String> {
+        self.try_take_writer()?;
         let left = self.inner.undo.redo(restore_files);
         // News waited while the undo was staged.
         self.inner.wake_soon();
@@ -704,6 +706,7 @@ impl Session {
 
     /// Makes the staged undo final before a new prompt: the undone messages leave the conversation.
     pub fn commit_undo(&self) -> Result<(), String> {
+        self.try_take_writer()?;
         let _at_rest = self.inner.at_rest().ok_or("Stop the turn before undoing.")?;
         self.inner.commit_staged()
     }
@@ -737,6 +740,7 @@ impl Session {
     /// summary would miss what came after.
     pub fn compact(&self, summary: &str, basis: u64) -> Result<(), String> {
         let _at_rest = self.inner.at_rest().ok_or("The conversation was not compacted: a turn was running.")?;
+        self.writer_status()?;
         if self.inner.store.has_unsaved_results() {
             return Err("Save the tool result before writing a summary.".into());
         }
