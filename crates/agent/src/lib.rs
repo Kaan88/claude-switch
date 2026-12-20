@@ -13,6 +13,8 @@ pub mod diff;
 pub mod event;
 #[cfg(any(test, feature = "fake"))]
 pub mod fake;
+#[cfg(feature = "fake")]
+pub mod fixture;
 pub mod history;
 mod machine;
 pub mod mcp;
