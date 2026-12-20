@@ -694,8 +694,6 @@ fn tab_with_a_turn(name: &str, model: &FakeModel, prompt: &str) -> (AppState, u6
             let _ = rx.recv_timeout(std::time::Duration::from_millis(50));
         }
     }
-    // Idle can arrive before the worker drops its session. Reopen as the writer.
-    wait(&mut st, "the previous writer closed", |_| claude_switch_agent::history::LockedWriter::acquire(&file).is_ok());
     let id = st.open_native_agent_tab(&dir, Some(saved.clone()), None).unwrap();
     wait(&mut st, "the tab idle", |st| st.native_lives[&id].meter.idle.load(Ordering::Relaxed));
     (st, id, file, saved, dir)
