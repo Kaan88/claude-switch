@@ -1190,30 +1190,24 @@ impl OpenCodePane {
             }
         }
 
-        // 5. Permission / form ask cards drawn after the composer so an open edit menu lies on top.
-        self.ui.motion.card().draw(p, asks_rect, |p| {
-            self.asks.draw(
-                p,
-                asks_rect,
-                pal,
-                focused
-                    && !self.usage_open
-                    && !self.ui.motion.card_entering()
-                    && !self.revert.is_open()
-                    && !self.popup_open(),
-            );
-        });
-        if revert_rect.h > 0.0 {
-            self.revert.draw(p, revert_rect, pal, now);
-        }
-
-        // 5b. Right-hand session side panel (or collapsed toggle chip when closed).
         let composer_box = Rect::new(
             composer_layout.box_frame.x,
             composer_top + composer_layout.box_frame.y,
             composer_layout.box_frame.w,
             composer_layout.box_frame.h,
         );
+        self.side_question.layout(p, composer_box, area);
+        let asks_covered = self.asks_covered();
+        self.release_covered_ask();
+        // 5. Permission / form ask cards drawn after the composer so an open edit menu lies on top.
+        self.ui.motion.card().draw(p, asks_rect, |p| {
+            self.asks.draw(p, asks_rect, pal, focused && !asks_covered);
+        });
+        if revert_rect.h > 0.0 {
+            self.revert.draw(p, revert_rect, pal, now);
+        }
+
+        // 5b. Right-hand session side panel (or collapsed toggle chip when closed).
         self.panel.draw_rail(
             p,
             pal,
@@ -1237,7 +1231,7 @@ impl OpenCodePane {
             self.find_input.draw_menu(p, pal, area);
         }
         if self.model.agent.is_none() {
-            self.side_question.draw(p, pal, composer_box, area);
+            self.side_question.draw(p, pal);
             self.composer.draw_overlays(p, pal, area, &self.status);
         }
         self.panel.draw_overlays(p, pal, area, &self.status.panels, diff, now, motion);
@@ -1807,12 +1801,40 @@ impl OpenCodePane {
     }
 
     fn popup_open(&self) -> bool {
+        self.popup_above_asks() || self.asks.menu_open()
+    }
+
+    fn popup_above_asks(&self) -> bool {
         self.conv_menu.is_some()
             || self.find_input.menu_open()
             || self.composer.popup_open()
-            || self.asks.menu_open()
             || self.ui.overlay_open()
             || self.panel.overlay_open()
+    }
+
+    /// Permission review, focus and dispatch share the same visibility gate.
+    fn asks_covered(&self) -> bool {
+        let ask = self.layout.asks;
+        let side = self.side_question.rect;
+        self.popup_above_asks()
+            || self.usage_open
+            || self.revert.is_open()
+            || self.ui.motion.card_entering()
+            || (side.w > 0.
+                && side.h > 0.
+                && ask.w > 0.
+                && ask.h > 0.
+                && side.x < ask.right()
+                && ask.x < side.right()
+                && side.y < ask.bottom()
+                && ask.y < side.bottom())
+    }
+
+    fn release_covered_ask(&mut self) {
+        if self.asks_covered() {
+            self.asks.lost();
+            self.asks.clear_focus();
+        }
     }
 
     fn find_focused(&self) -> bool {
@@ -2072,6 +2094,10 @@ impl OpenCodePane {
     fn handle_ask_event(&mut self, event: Option<AskEvent>) -> Option<PaneEvent> {
         match event? {
             AskEvent::Command(cmd) => {
+                if self.asks_covered() {
+                    self.asks.send_failed();
+                    return Some(PaneEvent::Redraw);
+                }
                 if !self.port.send(cmd) {
                     self.asks.send_failed();
                 }
@@ -2365,6 +2391,7 @@ impl OpenCodePane {
     }
 
     fn pointer_move_inner(&mut self, x: f32, y: f32, now: Instant) -> Option<PaneEvent> {
+        self.release_covered_ask();
         self.mouse = (x, y);
         if self.side_question.rect.contains(x, y) && !self.popup_open() {
             return None;
@@ -2419,7 +2446,8 @@ impl OpenCodePane {
             }
         }
 
-        if self.layout.asks.h > 0.0
+        if !self.asks_covered()
+            && self.layout.asks.h > 0.0
             && let Some(ev) = self.asks.pointer_move(x, y, now)
         {
             let handled = self.handle_ask_event(Some(ev));
@@ -2471,6 +2499,7 @@ impl OpenCodePane {
         mods: Mods,
         now: Instant,
     ) -> Option<PaneEvent> {
+        self.release_covered_ask();
         self.outgoing_focus = None;
         self.mouse = (x, y);
         if self.side_question.rect.contains(x, y) && !self.popup_open() {
@@ -2602,7 +2631,7 @@ impl OpenCodePane {
 
         // 6. Ask cards. Use the last painted position, even if the next
         // frame is late and the card's own safety delay has elapsed.
-        if self.ui.motion.card_entering() && self.layout.asks.contains(x, y) {
+        if self.asks_covered() && self.layout.asks.contains(x, y) {
             return Some(PaneEvent::Redraw);
         }
         if self.layout.asks.h > 0.0 && self.layout.asks.contains(x, y) {
@@ -2679,6 +2708,7 @@ impl OpenCodePane {
     }
 
     fn pointer_release_inner(&mut self, x: f32, y: f32, button: Button, mods: Mods, now: Instant) -> Option<PaneEvent> {
+        self.release_covered_ask();
         self.mouse = (x, y);
         if button == Button::Left
             && let Some(event) = self.side_question.release(x, y)
@@ -2733,7 +2763,8 @@ impl OpenCodePane {
             return self.handle_composer_action(comp, now);
         }
 
-        if self.layout.asks.h > 0.0
+        if !self.asks_covered()
+            && self.layout.asks.h > 0.0
             && let Some(ev) = self.asks.pointer_release(x, y, button, now)
         {
             return self.handle_ask_event(Some(ev));
@@ -2763,6 +2794,7 @@ impl OpenCodePane {
     }
 
     fn wheel_input(&mut self, x: f32, y: f32, dx: f32, dy: f32, now: Instant, precise: bool) -> Option<PaneEvent> {
+        self.release_covered_ask();
         self.tip.hide();
         if self.side_question.rect.contains(x, y) && !self.popup_open() {
             self.side_question.scroll(dy);
@@ -2789,7 +2821,7 @@ impl OpenCodePane {
         if comp.taken() {
             return self.handle_composer_action(comp, now);
         }
-        if self.layout.asks.h > 0.0 && self.layout.asks.contains(x, y) {
+        if !self.asks_covered() && self.layout.asks.h > 0.0 && self.layout.asks.contains(x, y) {
             let ev = self.asks.wheel(x, y, dy);
             return self.handle_ask_event(ev);
         }
@@ -2840,6 +2872,7 @@ impl OpenCodePane {
         repeat: bool,
         now: Instant,
     ) -> Option<PaneEvent> {
+        self.release_covered_ask();
         if self.side_question.open && name == Some(&KeyName::Escape) && !self.popup_open() {
             self.side_question.dismiss();
             return Some(PaneEvent::Redraw);
@@ -2934,7 +2967,7 @@ impl OpenCodePane {
                 let index = self.outgoing_hits.iter().position(|(_, h)| *h == hit)?;
                 let next = index.wrapping_add_signed(if mods.shift { -1 } else { 1 });
                 self.outgoing_focus = self.outgoing_hits.get(next).map(|(_, h)| h.clone());
-                if self.outgoing_focus.is_none() && !mods.shift {
+                if self.outgoing_focus.is_none() && !mods.shift && !self.asks_covered() {
                     self.asks.enter_focus(true);
                 }
             } else if name == Some(&KeyName::Escape) {
@@ -2970,7 +3003,8 @@ impl OpenCodePane {
             return Some(PaneEvent::Redraw);
         }
         // Tab/Shift+Tab (or Up in an empty box) moves keyboard focus from the message box to the card.
-        if !self.asks.is_empty()
+        if !self.asks_covered()
+            && !self.asks.is_empty()
             && let Some(name) = name
         {
             if *name == KeyName::Tab && !mods.ctrl && !mods.alt && self.asks.enter_focus(!mods.shift) {
@@ -3052,6 +3086,7 @@ impl OpenCodePane {
     }
 
     fn menu_key_inner(&mut self, now: Instant) -> Option<PaneEvent> {
+        self.release_covered_ask();
         if self.outgoing_focus.is_some() {
             return None;
         }

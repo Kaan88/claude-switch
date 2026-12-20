@@ -1310,6 +1310,50 @@ fn ime_preedit_blocks_enter_send_until_commit() {
 }
 
 #[test]
+fn a_covering_overlay_disarms_permission_keys_and_clicks() {
+    use super::asks::Hit;
+    for native in [false, true] {
+        let port = FakePort::new();
+        let mut st = ready_status();
+        st.asks = vec![Ask::Permission(PermissionAsk {
+            key: crate::opencode_chat::types::AskKey { session: "ses_01".into(), id: "covered".into(), revision: 1 },
+            subagent: None,
+            action: "edit".into(),
+            resources: vec!["src/main.rs".into()],
+            save: Vec::new(),
+            message: None,
+            incomplete: false,
+        })];
+        port.push_status(st);
+        let mut pane = OpenCodePane::new(Box::new(port.clone()), PathBuf::from("/repo"), String::new());
+        if native {
+            pane.set_native();
+        }
+        let now = Instant::now();
+        let ready = now + Duration::from_secs(1);
+        draw_frame(&mut pane, &dark_pal(), 900., 760., 1., now);
+        queue_key(&mut pane, KeyName::Tab, ready);
+        assert!(pane.asks.has_focus());
+        let button = pane.asks.painted.hits.iter().find(|(_, hit)| *hit == Hit::AllowOnce).unwrap().0;
+        pane.pointer_press(button.cx(), button.cy(), Button::Left, 1, Mods::default(), ready);
+        pane.side_question.open = true;
+        pane.side_question.answer = Some(Ok("An offscreen fixture line.\n".repeat(24)));
+        draw_frame(&mut pane, &dark_pal(), 900., 760., 1., ready);
+        assert!(pane.asks_covered());
+        pane.pointer_release(button.cx(), button.cy(), Button::Left, Mods::default(), ready);
+        queue_key(&mut pane, KeyName::Tab, ready);
+        assert!(!pane.asks.has_focus());
+        queue_key(&mut pane, KeyName::Enter, ready);
+        assert!(port.take_commands().is_empty());
+        pane.side_question.dismiss();
+        pane.usage_open = true;
+        queue_key(&mut pane, KeyName::Tab, ready);
+        click(&mut pane, button, ready);
+        assert!(port.take_commands().is_empty());
+    }
+}
+
+#[test]
 fn asks_keyboard_isolation_and_real_card_routing() {
     let port = FakePort::new();
     let mut st = ready_status();

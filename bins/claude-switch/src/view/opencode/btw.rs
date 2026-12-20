@@ -80,26 +80,38 @@ impl SideQuestion {
         self.offset = (self.offset - dy).clamp(0., self.limit);
     }
 
-    pub fn draw(&mut self, p: &mut Painter, pal: &Palette, anchor: Rect, area: Rect) {
+    fn text(&self) -> &str {
+        match &self.answer {
+            Some(Ok(answer) | Err(answer)) => answer,
+            None => "Waiting for an answer…",
+        }
+    }
+
+    pub fn layout(&mut self, p: &mut Painter, anchor: Rect, area: Rect) {
         self.rect = Rect::default();
         if !self.open || anchor.w < 150. || anchor.y - area.y < 100. {
             return;
         }
-        let (text, ink) = match &self.answer {
-            Some(Ok(answer)) => (answer.as_str(), pal.text),
-            Some(Err(error)) => (error.as_str(), pal.warn),
-            None => ("Waiting for an answer…", pal.muted),
-        };
         let width = (anchor.w - 24.).min(600.);
-        let text_w = width - 9.;
-        let height = p.paragraph_height_wrapped(Face::Ui, 13., text_w, text, Wrap::Anywhere);
+        let height = p.paragraph_height_wrapped(Face::Ui, 13., width - 9., self.text(), Wrap::Anywhere);
         let shown = height.min((anchor.y - area.y - 68.).min(280.));
         self.limit = (height - shown).max(0.);
         self.offset = self.offset.clamp(0., self.limit);
         let mut card = Flyout::new(anchor, (width, 31. + shown)).padding(12.).side(Side::Above);
         self.rect = card.place_in(area);
+    }
+
+    pub fn draw(&mut self, p: &mut Painter, pal: &Palette) {
+        if self.rect.h <= 0. {
+            return;
+        }
+        let ink = match &self.answer {
+            Some(Ok(_)) => pal.text,
+            Some(Err(_)) => pal.warn,
+            None => pal.muted,
+        };
         draw_card(p, pal, self.rect);
-        let body = card.content_rect();
+        let body = self.rect.inset(12.);
         self.close = Rect::new(body.right() - 42., body.y, 42., 23.);
         self.copy = if self.answer.as_ref().is_some_and(Result::is_ok) {
             Rect::new(self.close.x - 46., body.y, 42., 23.)
@@ -121,13 +133,25 @@ impl SideQuestion {
                 p.text(Face::Ui, 11.5, r.x + 6., r.cy(), label, pal.text, r.w - 10.);
             }
         }
-        let view = Rect::new(body.x, body.y + 31., width, shown);
+        let view = Rect::new(body.x, body.y + 31., body.w, body.h - 31.);
         let clip = p.clip(view);
-        p.paragraph_wrapped(Face::Ui, 13., view.x, view.y - self.offset, text_w, text, ink, Wrap::Anywhere);
+        let height = p.paragraph_wrapped(
+            Face::Ui,
+            13.,
+            view.x,
+            view.y - self.offset,
+            body.w - 9.,
+            self.text(),
+            ink,
+            Wrap::Anywhere,
+        );
         p.restore(clip);
-        if let Some((_, thumb)) =
-            mdshared_ui::scroll::scrollbar(Rect::new(view.right() - 5., view.y, 5., view.h), height, shown, self.offset)
-        {
+        if let Some((_, thumb)) = mdshared_ui::scroll::scrollbar(
+            Rect::new(view.right() - 5., view.y, 5., view.h),
+            height,
+            view.h,
+            self.offset,
+        ) {
             p.rbox(thumb, 2., pal.faint);
         }
     }
