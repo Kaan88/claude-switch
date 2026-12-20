@@ -1079,3 +1079,148 @@ fn an_empty_summary_gets_one_clearer_request_and_the_turn_continues() {
             .any(|m| matches!(&m.kind,ShownKind::Compacted(t) if t == claude_switch_core::compact::THIN_SUMMARY))
     );
 }
+
+/// The background part went to the tab's own model. The final summary goes to a writer that
+/// changed in between: it gets the outside evidence only, and never the private part's findings.
+#[test]
+fn a_final_summary_after_a_changed_writer_gets_no_private_background_part() {
+    use std::sync::Mutex;
+    for changed in ["model", "key", "address", "format", "none"] {
+        let dir = Dir::new(&format!("changed-{changed}"));
+        let (release, gate) = mpsc::channel();
+        let model = FakeModel::start(vec![
+            fake::anthropic_turn(
+                &[&"a".repeat(72_000)],
+                &[fake::Call("scan", "Glob", serde_json::json!({"pattern":"*.none"}))],
+                Tokens { input: 45_000, ..Default::default() },
+            ),
+            fake::Reply::Gate(gate, Box::new(step(2, 210_000))),
+            fake::anthropic_turn(&["done"], &[], Tokens::default()),
+        ]);
+        // The background part is call 0; the final summary is call 1.
+        let calls = Arc::new(AtomicUsize::new(0));
+        let seen = Arc::new(Mutex::new(Vec::<(usize, String)>::new()));
+        let (n, log) = (calls.clone(), seen.clone());
+        let policy = Policy::new(
+            HardPoint::Claude,
+            Arc::new(move |data, own, _| {
+                let call = n.fetch_add(1, Ordering::Relaxed);
+                let mut writer = own.unwrap().clone();
+                match (call, changed) {
+                    (1, "model") => writer.model.push_str("-other"),
+                    (1, "key") => writer.api_key = Secret::new("another-fixture-key"),
+                    (1, "address") => writer.base_url.push_str("/other"),
+                    (1, "format") => writer.format = Format::OpenAi,
+                    _ => {}
+                }
+                data.make_for(&writer, "", |_, input| {
+                    let outside = input.contains("You see the assistant's text");
+                    log.lock().unwrap().push((call, input.to_owned()));
+                    Ok(if outside { r#"{"goal":"public-progress"}"# } else { r#"{"goal":"private-finding"}"# }.into())
+                })
+            }),
+        )
+        .in_background();
+        let (s, wake) = long(&model, &dir, policy);
+        s.send("private-instruction");
+        let until = Instant::now() + Duration::from_secs(15);
+        while !seen.lock().unwrap().iter().any(|(_, input)| input.contains("private-instruction")) {
+            assert!(Instant::now() < until, "{changed}: the background part was not asked for");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        release.send(()).unwrap();
+        assert!(matches!(idle(&s, &wake).last(), Some(Event::Idle(End::Done))), "{changed}");
+        let log = seen.lock().unwrap();
+        let of = |call: usize| log.iter().filter(move |(c, _)| *c == call).map(|(_, input)| input.as_str());
+        assert!(
+            of(0).any(|input| input.contains("Use the user's words")),
+            "{changed}: the tab's own model wrote the background part"
+        );
+        let summary =
+            |word: &str| s.shown().iter().any(|m| matches!(&m.kind, ShownKind::Compacted(t) if t.contains(word)));
+        if changed == "none" {
+            // The tab's own current model may have all of it.
+            assert!(of(1).any(|input| input.contains("*.none") && input.contains("Use the user's words")));
+            assert_eq!(
+                log.iter().filter(|(_, input)| input.contains("private-instruction")).count(),
+                1,
+                "{changed}: the sealed prefix is reused, not asked again"
+            );
+            assert!(summary("private-finding"), "{changed}");
+        } else {
+            let written: Vec<_> = of(1).collect();
+            assert!(!written.is_empty(), "{changed}: the summary was still written");
+            for input in written {
+                assert!(input.contains("You see the assistant's text"), "{changed}: {input}");
+                for private in ["private-instruction", "*.none", "private-finding"] {
+                    assert!(!input.contains(private), "{changed}: {private} reached a changed writer");
+                }
+            }
+            assert!(summary("public-progress"), "{changed}");
+        }
+    }
+}
+
+#[test]
+fn the_key_stays_out_of_every_summary_request_and_the_saved_session() {
+    let dir = Dir::new("key");
+    let key = "sk-fixture-key-4701";
+    std::fs::write(dir.0.join("settings.json"), format!("{{\"api_key\":\"{key}\"}}")).unwrap();
+    let model = FakeModel::start(vec![
+        fake::anthropic_turn(
+            &[],
+            &[fake::Call("read", "Read", serde_json::json!({"file_path":"settings.json"}))],
+            Tokens { input: 1000, ..Default::default() },
+        ),
+        fake::anthropic_turn(
+            &[&format!("the gateway wants {key}")],
+            &[fake::Call("send", "Bash", serde_json::json!({"command": format!("echo {key}")}))],
+            Tokens { input: 17_000, ..Default::default() },
+        ),
+        step(3, 1000),
+        fake::anthropic_turn(&["done"], &[], Tokens::default()),
+    ]);
+    let (tx, rx) = mpsc::channel();
+    let mut config = Config::new(Format::Anthropic, &model.url, Secret::new(key), "sonnet");
+    config.context_window = Some(32_000);
+    config.cwd = dir.0.clone();
+    config.unattended = Some(claude_switch_agent::config::Unattended(Arc::new(|_, _| "declined".into())));
+    let asked = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let log = asked.clone();
+    config.compaction = Some(Policy::new(
+        HardPoint::Claude,
+        Arc::new(move |data, own, _| {
+            data.make_for(own.unwrap(), "", |_, input| {
+                log.lock().unwrap().push(input.to_owned());
+                Ok(r#"{"goal":"carry on"}"#.into())
+            })
+        }),
+    ));
+    let s = Session::open_file(
+        "key",
+        config,
+        &dir.0.join("key.jsonl"),
+        Arc::new(move || {
+            let _ = tx.send(());
+        }),
+    )
+    .unwrap();
+    s.send("keep the key to yourself");
+    assert!(matches!(idle(&s, &rx).last(), Some(Event::Idle(End::Done))));
+    let asked = asked.lock().unwrap();
+    assert!(!asked.is_empty(), "the conversation was compacted");
+    for input in asked.iter() {
+        assert!(
+            input.contains("Use the user's words")
+                && input.contains("keep the key to yourself")
+                && input.contains("echo [key removed]"),
+            "{input}"
+        );
+        assert!(!input.contains(key), "the key reached the summary writer");
+    }
+    let saved = std::fs::read_to_string(dir.0.join("key.jsonl")).unwrap();
+    assert!(saved.contains("[key removed]") && !saved.contains(key));
+    let note =
+        s.conversation().messages().iter().find(|m| m.is_compaction_summary()).map(|m| m.as_concat_text()).unwrap();
+    assert!(note.contains("carry on") && !note.contains(key), "{note}");
+}

@@ -202,4 +202,67 @@ mod tests {
         assert!(text.matches('x').count() < 1200);
         assert!(text.matches('y').count() > 5500 && text.matches('z').count() > 3500);
     }
+
+    #[test]
+    fn private_evidence_needs_the_same_address_format_model_key_and_live_sign_in() {
+        use crate::chatgpt::{Grant, Signed};
+        let owner =
+            Config::new(crate::Format::Anthropic, "http://gateway", crate::Secret::new("sk-first-key"), "sonnet");
+        assert!(Snapshot::new(&owner, Conversation::empty()).matches(&owner.clone()));
+        for other in [
+            Config::new(crate::Format::Anthropic, "http://gateway", crate::Secret::new("sk-first-key"), "opus"),
+            Config::new(crate::Format::OpenAi, "http://gateway", crate::Secret::new("sk-first-key"), "sonnet"),
+            Config::new(crate::Format::Anthropic, "http://gateway/v1", crate::Secret::new("sk-first-key"), "sonnet"),
+            Config::new(crate::Format::Anthropic, "http://gateway", crate::Secret::new("sk-second-key"), "sonnet"),
+        ] {
+            assert!(!Snapshot::new(&owner, Conversation::empty()).matches(&other));
+        }
+        // A sign-in is the same one only while the very same live sign-in is meant.
+        let grant = || Grant {
+            client_id: String::new(),
+            access: String::new(),
+            refresh: String::new(),
+            id_token: None,
+            expires_at: 0,
+            scope: String::new(),
+            email: None,
+        };
+        let mut signed = owner.clone();
+        signed.signed = Some(Signed::new(grant(), String::new(), |_| {}));
+        let snapshot = Snapshot::new(&signed, Conversation::empty());
+        assert!(!snapshot.matches(&owner), "a sign-in against a key");
+        let live = signed.signed.clone().unwrap();
+        signed.signed = Some(live.clone());
+        assert!(snapshot.matches(&signed));
+        signed.signed = Some(Signed::new(grant(), String::new(), |_| {}));
+        assert!(!snapshot.matches(&signed), "another sign-in of the same account");
+        live.end();
+        signed.signed = Some(live);
+        assert!(!snapshot.matches(&signed), "a sign-in that ended");
+    }
+
+    #[test]
+    fn private_parts_never_carry_the_sessions_key() {
+        use rmcp::model::CallToolRequestParams;
+        let key = "sk-fixture-key-4701";
+        let config = Config::new(crate::Format::Anthropic, "http://gateway", crate::Secret::new(key), "sonnet");
+        let mut call = CallToolRequestParams::new("Bash");
+        call.arguments = Some(serde_json::json!({"command": format!("echo {key}")}).as_object().unwrap().clone());
+        let source = Snapshot::new(
+            &config,
+            Conversation::new_unvalidated([
+                Message::user().with_text(format!("the key is {key}")),
+                Message::assistant().with_tool_request("send", Ok(call)),
+                Message::user().with_tool_response(
+                    "send",
+                    Ok(CallToolResult::error(vec![ContentBlock::text(format!("declined for {key}"))])),
+                ),
+                Message::assistant().with_text(format!("it said {key}")),
+            ]),
+        );
+        let text = parts(&source, 16_000).join("");
+        assert!(text.contains("the key is [key removed]"), "{text}");
+        assert!(text.contains("echo [key removed]") && text.contains("declined for [key removed]"), "{text}");
+        assert!(!text.contains(key) && text.contains("it said [key removed]"), "{text}");
+    }
 }
