@@ -95,7 +95,7 @@ pub async fn run(
     let writer2 = writer.try_clone().map_err(|e| format!("Cannot start the shell: {e}"))?;
     cmd.stdout(writer).stderr(writer2);
     // Takes the command, and with it the pipe's write ends: only the child holds them now.
-    let (tree, _) = tree::Tree::spawn(cmd).map_err(|e| format!("Cannot start the shell: {e}"))?;
+    let (tree, _) = tree::Tree::spawn(cmd, sandbox.is_some()).map_err(|e| format!("Cannot start the shell: {e}"))?;
     let guard = Arc::new(tree);
     // Ends the tree when this future is dropped (the turn was stopped), though the waiter holds it too.
     let _end_on_drop = EndOnDrop(guard.clone());
@@ -246,7 +246,7 @@ pub(crate) mod tree {
     }
 
     impl Tree {
-        pub fn spawn(mut cmd: Command) -> std::io::Result<(Tree, super::Pipes)> {
+        pub fn spawn(mut cmd: Command, _sandboxed: bool) -> std::io::Result<(Tree, super::Pipes)> {
             cmd.process_group(0);
             // Dropped, and so taken off the list, when the start fails.
             let registration = Registration::new(&mut cmd);
@@ -328,7 +328,7 @@ pub(crate) mod tree {
         fn sh(script: &str) -> Tree {
             let mut c = Command::new("sh");
             c.args(["-c", script]);
-            Tree::spawn(c).unwrap().0
+            Tree::spawn(c, false).unwrap().0
         }
 
         /// The number of a group is signalled only while its leader is held: once waited for, a
@@ -386,9 +386,21 @@ pub(crate) mod tree {
     }
 
     impl Tree {
-        pub fn spawn(cmd: Command) -> io::Result<(Tree, super::Pipes)> {
+        #[cfg(test)]
+        pub fn id(&self) -> u32 {
+            self.child.lock().unwrap().as_ref().unwrap().id()
+        }
+
+        pub fn spawn(cmd: Command, sandboxed: bool) -> io::Result<(Tree, super::Pipes)> {
             let job = new_job()?;
             let mut child = spawn_assigned(cmd, job.as_raw_handle())?;
+            // MXC also waits for confirmation on stdin. Only acknowledge
+            // after assigning its launcher to our kill-on-close job.
+            if sandboxed && let Err(error) = crate::sandbox::windows::release_launcher(&mut child) {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(error);
+            }
             let pipes = super::Pipes::of(&mut child);
             Ok((Tree { job, child: Mutex::new(Some(child)) }, pipes))
         }
