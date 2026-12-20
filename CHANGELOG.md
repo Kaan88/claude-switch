@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Native tabs save any waiting tool results before compaction, handover, model changes, or closing.
+
 - Bash approvals keep their sandbox and network restrictions if auto mode changes before the command runs.
 
 - Native permission prompts and end-of-turn notifications now reflect the settled session state. Viewing a running subagent no longer stops it.

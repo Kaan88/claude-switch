@@ -368,6 +368,7 @@ impl Session {
     pub fn reopen_file(&self, mut config: Config, wake: Wake) -> anyhow::Result<Session> {
         let mut state = self.inner.state.lock().unwrap();
         anyhow::ensure!(!state.running && state.asking.is_empty() && !state.closed, "The session is still busy.");
+        self.inner.store.flush_results()?;
         let _edit = self.inner.undo.edits.lock().unwrap();
         let file = self.inner.file.as_ref().ok_or_else(|| anyhow::anyhow!("The session has no history file."))?;
         config.capture_scope = self.inner.config.capture_scope.clone();
@@ -612,12 +613,35 @@ impl Session {
         self.inner.commit_staged()
     }
 
+    /// Save completed tool results still held in memory.
+    pub fn flush_results(&self) -> Result<(), String> {
+        self.inner.store.flush_results().map_err(|e| e.to_string())
+    }
+
+    /// The version a reader of this idle session's file can use, once its results are saved.
+    pub fn prepare_history_read(&self) -> Result<u64, String> {
+        let state = self.inner.state.lock().unwrap();
+        if state.running || !state.asking.is_empty() {
+            return Err("Wait for the turn to finish.".into());
+        }
+        self.flush_results()?;
+        Ok(self.version())
+    }
+
+    #[cfg(feature = "fake")]
+    pub fn fail_history_on(&self, text: Option<&str>) {
+        *self.inner.file.as_ref().unwrap().broken.lock().unwrap() = text.map(str::to_owned);
+    }
+
     /// Goes on from `summary` (roadmap M5 L1): the model reads it in place of the conversation so
     /// far, which stays in the history and on screen. `basis` is [`Self::version`] when the
     /// summary's writing started: a conversation that moved on since is not compacted, since the
     /// summary would miss what came after.
     pub fn compact(&self, summary: &str, basis: u64) -> Result<(), String> {
         let _at_rest = self.inner.at_rest().ok_or("The conversation was not compacted: a turn was running.")?;
+        if self.inner.store.has_unsaved_results() {
+            return Err("Save the tool result before writing a summary.".into());
+        }
         if self.inner.store.version() != basis {
             return Err("The conversation was not compacted: it moved on while the summary was written.".into());
         }
@@ -667,10 +691,7 @@ impl Session {
     /// could.
     pub fn settle(&self) -> bool {
         match self.inner.at_rest() {
-            Some(_) => {
-                let _ = self.inner.save_news();
-                true
-            }
+            Some(_state) => self.inner.save_news().is_ok(),
             None => false,
         }
     }

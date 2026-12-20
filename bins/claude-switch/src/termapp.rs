@@ -441,6 +441,10 @@ impl AppState {
 
     /// Closes a tab; dropping its terminal ends the program.
     pub fn close_tab_now(&mut self, id: u64) {
+        if let Err(why) = self.flush_native_history(id) {
+            self.error("The tab was not closed", why);
+            return;
+        }
         // A handover that ends with its tab was not opened, and the window goes on: its file is no
         // longer one for the next start to offer (the closing question named it).
         self.in_place_failed(id, crate::handover_in_place::TAB_CLOSED);

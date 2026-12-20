@@ -9,7 +9,7 @@
 //! are answered with a notice and their text put back, never dropped.
 
 use std::collections::BTreeMap;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use claude_switch_agent::shown::{Shown, ShownKind};
@@ -62,9 +62,8 @@ pub struct Meter {
     pub allow_mcp: Mutex<Vec<(String, String)>>,
     /// `/compact` was asked (M5 L1): the window writes the summary once the tab is idle.
     pub compact: std::sync::atomic::AtomicBool,
-    /// The session's version (`Session::version`): a summary applies only to the conversation
-    /// it was written from.
-    pub version: std::sync::atomic::AtomicU64,
+    /// Access to the session for history reads and close, while the pane owns it.
+    session: Mutex<Weak<Session>>,
     /// Since when the tab is idle, for the cold-cache rule; `None` while a turn runs.
     pub idle_since: Mutex<Option<std::time::Instant>>,
     /// A summary the window wrote and the version it was written from, or why none was. The
@@ -91,6 +90,12 @@ impl std::fmt::Debug for Settle {
 impl Settle {
     pub fn call(&self) -> Option<u64> {
         self.0.lock().unwrap().as_ref().and_then(|settle| settle())
+    }
+}
+
+impl Meter {
+    pub(crate) fn session(&self) -> Option<Arc<Session>> {
+        self.session.lock().unwrap().upgrade()
     }
 }
 
@@ -965,7 +970,6 @@ impl Inner {
         self.activity();
         let idle = self.status.run == RunState::Idle && self.status.asks.is_empty();
         self.meter.idle.store(idle, std::sync::atomic::Ordering::Relaxed);
-        self.meter.version.store(self.session.version(), std::sync::atomic::Ordering::Relaxed);
         let mut since = self.meter.idle_since.lock().unwrap();
         if !idle {
             *since = None;

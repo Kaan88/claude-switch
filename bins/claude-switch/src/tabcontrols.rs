@@ -565,6 +565,12 @@ impl AppState {
         if self.tabs.get(keep).is_none() {
             return;
         }
+        for tab in self.tabs.list.iter().filter(|t| t.id != keep) {
+            if let Err(why) = self.flush_native_history(tab.id) {
+                self.error("The other tabs were not closed", why);
+                return;
+            }
+        }
         self.show_tab(keep);
         self.tabs.list.retain(|tab| tab.id == keep);
         self.rebuild_view();
