@@ -97,11 +97,21 @@ the tab's own endpoint, as they do in headless jobs. The model also keeps roughl
 tokens, including whole tool exchanges. Large results are shortened individually in the model's
 copy. Earlier instructions, answers, rejection reasons and call outcomes are drawn from the
 original history. If a message is too long, the summary gives its SessionHistory range. Pictures
-count as about 1,600 tokens each. Undo and redo still work across a summary.
+count as about 1,600 tokens each, including screenshots inside tool results. The model sees
+a new screenshot even when the surrounding text needs shortening. Each subagent uses the
+window of its selected model when known.
+
+Undo and redo work across summaries, including those saved by older versions. Committing
+an undo appends a small `cut` record naming the first prompt removed. Older versions ignore
+this record and can show or send the undone turns if you reopen that session there. Switch
+can still read older sessions with large replacement records.
 
 A turn has a default limit of 1,000 model calls, including summary requests and rejected calls.
 Two consecutive summaries that each free less than a quarter of the window stop the turn with
-an explanation. Stop also clears any compaction waiting for the end of this turn.
+an explanation before another tool can run. Background preparation leaves the last call for
+the turn. Stop cancels it and clears any compaction waiting for the end of this turn.
+The context panel includes reported outside writer tokens and costs in the totals. It shows
+**not counted** when a writer gives no counts. Summary requests do not fill the tab's window.
 
 When the context passes the handover point in Settings › Handovers, the tab is compacted (hand over
 automatically), asked (ask) or left alone (off). **Where it continues** there is for Claude tabs only:
