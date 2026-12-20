@@ -67,6 +67,11 @@ Updated 2026-12-14. Read `DESIGN.md` first.
   - At the hard limit, hand over with the last finished summary plus the newest turns rather than letting the chat grow.
   - The summary repeats every rollover note of the last turns (126 KB of 180 KB here): keep only the newest note.
 
+- **Claude tabs' handovers: recent messages word for word, summaries in the background** (owner, 2026-12-20: "yes"). Right after
+  the native tabs release, together with the entry above. The shared parts come with #174: keep the newest part of the chat, tool
+  results included, as it was (growing with the model's window), and write the summary ahead of time, so that a handover is quick
+  and a retry does not start over.
+
 - **A save that ends can undo another window's endpoint change** (found 2026-12-20 in the review of #166; older than it).
   `crates/core/src/config.rs`, `carry_edits`, from `config_applied` in `bins/claude-switch/src/state/recovery.rs`: a save that did
   not touch `nativeAgent` brings another window's endpoint change into its result; an endpoint edited here meanwhile is carried by
