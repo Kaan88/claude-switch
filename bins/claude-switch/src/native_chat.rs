@@ -33,6 +33,8 @@ use claude_switch_agent::undo::{FileChange, Staged};
 use serde_json::Value;
 use std::path::{Path, PathBuf};
 
+mod live;
+
 pub type Wake = Arc<dyn Fn() + Send + Sync>;
 
 /// What the tab reads of its chat without the pane: the context in use and how the last turn
@@ -134,6 +136,8 @@ struct Inner {
     items: BTreeMap<ItemId, Item>,
     /// The conversation's version the items were built from; `None` before the first build.
     built: Option<u64>,
+    /// What the last full build found, for the streamed pieces meanwhile (`live`).
+    kept: live::Kept,
     /// Pieces streamed but not yet in the stored conversation: message id, text, reasoning.
     live: Vec<(String, String, bool)>,
     /// Sent messages not in the conversation yet, oldest first, with their text.
@@ -254,6 +258,7 @@ impl NativePort {
             status_changed: true,
             items: BTreeMap::new(),
             built: None,
+            kept: live::Kept::default(),
             live: Vec::new(),
             waiting: VecDeque::new(),
             forms: BTreeMap::new(),
@@ -1159,6 +1164,7 @@ impl Inner {
         let message_ids = Arc::new(message_ids);
         if first {
             self.items = items.clone();
+            self.kept.away();
             return Some(Update::Items {
                 message_ids,
                 reset: true,
@@ -1172,6 +1178,7 @@ impl Inner {
             .map(|(id, i)| (*id, i.clone()))
             .collect();
         let remove: Vec<ItemId> = self.items.keys().filter(|id| !items.contains_key(id)).copied().collect();
+        self.kept.away();
         self.items = items;
         (!upsert.is_empty() || !remove.is_empty()).then_some(Update::Items {
             message_ids,
@@ -1208,6 +1215,13 @@ impl Inner {
         if self.built == Some(version) && self.live.is_empty() {
             return None;
         }
+        // A call that waits for the user's answer is still running, not failed.
+        let running = self.session.is_running() || self.session.is_asking();
+        // The conversation as at the last full build, and only new streamed text: the stored
+        // items stay as they are (live).
+        if self.kept.same(self.built, version, running, self.facing()) {
+            return live::update(self);
+        }
         let first = self.built.is_none();
         self.built = Some(version);
         let shown = self.session.shown();
@@ -1236,8 +1250,6 @@ impl Inner {
             self.status.has_earlier = has_earlier;
             self.status_changed = true;
         }
-        // A call that waits for the user's answer is still running, not failed.
-        let running = self.session.is_running() || self.session.is_asking();
         let mut items = BTreeMap::new();
         let mut message_ids = BTreeMap::new();
         let mut known = std::collections::HashSet::new();
@@ -1278,6 +1290,7 @@ impl Inner {
             }
             items.insert(id, item);
         }
+        let stored = message_ids.clone();
         // The task list is the newest TodoWrite call's (its input, as Claude Code's).
         let todos = shown.iter().rev().find_map(|s| match &s.kind {
             ShownKind::Tool { name, input, .. } if name == "TodoWrite" => Some(todo_items(input)),
@@ -1315,6 +1328,8 @@ impl Inner {
             self.status_changed = true;
         }
         let message_ids = Arc::new(message_ids);
+        let beside = self.beside();
+        self.kept.full(known, next, running, beside, (stored, Arc::clone(&message_ids)), &self.live);
         if first {
             self.items = items.clone();
             return Some(Update::Items {
@@ -1488,6 +1503,6 @@ fn item(s: &Shown, running: bool) -> Item {
 }
 
 #[cfg(test)]
-mod tests;
-#[cfg(test)]
 mod mem;
+#[cfg(test)]
+mod tests;
