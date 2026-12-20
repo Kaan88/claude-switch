@@ -72,6 +72,8 @@ type ModelLookup = mdshared_app::job::Job<Vec<ModelInfo>>;
 pub struct Meter {
     pub(crate) limit: Mutex<limit::Limit>,
     pub(crate) goal: Mutex<Option<goal::Goal>>,
+    /// Carry a finished turn's deferred title through a model switch.
+    pub(crate) title_waits: std::sync::atomic::AtomicBool,
     pub endpoint_changed: std::sync::atomic::AtomicBool,
     pub history_changed: std::sync::atomic::AtomicBool,
     /// Tokens in the context at the newest model call.
@@ -252,9 +254,6 @@ struct Inner {
     child_built: Option<(String, u64)>,
     /// An undo asked for while a turn ran: staged once the turn is over.
     pending_undo: Option<(String, bool)>,
-    /// A finished turn would have asked for the title while a goal might still want the last model
-    /// calls: it is asked for once no goal does.
-    title_waits: bool,
     /// How many pages of prompts are drawn, from the newest (Earlier adds one).
     pages: usize,
     /// Prompts in a page: `PAGE_PROMPTS`, fewer in tests.
@@ -404,7 +403,6 @@ impl NativePort {
             meter,
             pages: 1,
             pending_undo: None,
-            title_waits: false,
             mcp_waiting: Vec::new(),
             viewing: None,
             child_built: None,
@@ -1126,6 +1124,7 @@ impl Inner {
     }
 
     fn stop(&mut self) {
+        self.meter.title_waits.store(false, std::sync::atomic::Ordering::Release);
         self.meter.limit.lock().unwrap().clear();
         if let Some(goal) = self.meter.goal.lock().unwrap().as_mut() {
             goal.pause("Paused");
@@ -1250,14 +1249,12 @@ impl Inner {
                             thought: *thought,
                         })
                         .collect()
-                } else { Vec::new() };
+                } else {
+                    Vec::new()
+                };
                 let reason = match end {
                     End::Done => {
-                        if self.goal_may_call() {
-                            self.title_waits = true;
-                        } else {
-                            self.session.name_itself();
-                        }
+                        self.meter.title_waits.store(true, std::sync::atomic::Ordering::Release);
                         None
                     }
                     End::Stopped => None,
@@ -1466,8 +1463,10 @@ impl Inner {
         self.advance_goal(
             !switching && idle && self.status.run == RunState::Idle && self.status.native_limit.is_none(),
         );
-        if self.title_waits && !self.goal_may_call() {
-            self.title_waits = false;
+        if !switching
+            && !self.goal_may_call()
+            && self.meter.title_waits.swap(false, std::sync::atomic::Ordering::AcqRel)
+        {
             self.session.name_itself();
         }
         let idle = idle

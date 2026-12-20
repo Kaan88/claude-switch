@@ -1037,3 +1037,14 @@ fn incremental_stream_cleanup_leaves_transcript_notices() {
     inner.build_live();
     assert!(inner.items.contains_key(&id));
 }
+
+#[test]
+fn stop_cancels_a_deferred_title() {
+    let (dir, _folder) = scratch("stop-title");
+    let model = FakeModel::start(vec![]);
+    let (port, _) = open(&model, &dir, None);
+    let mut inner = port.inner.lock().unwrap();
+    inner.event(Event::Idle(End::Done));
+    inner.stop();
+    assert!(!inner.meter.title_waits.load(std::sync::atomic::Ordering::Acquire));
+}

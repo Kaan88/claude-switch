@@ -1467,13 +1467,16 @@ impl Session {
             return;
         }
         let Some(prompt) = first_prompt(&self.inner.store.snapshot()) else { return };
-        if self.inner.titling.swap(true, Ordering::SeqCst) {
+        let state=self.inner.state.lock().unwrap();
+        if self.inner.admission(&state).is_err() || self.inner.titling.swap(true, Ordering::SeqCst) {
             return;
         }
         // The title takes a model call of the tab's budget too.
         if self.inner.calls.calling(Caller::Title).is_err() {
+            self.inner.titling.store(false,Ordering::Release);
             return;
         }
+        drop(state);
         let inner = self.inner.clone();
         let titling = self.inner.titling.clone();
         let weak = Arc::downgrade(&inner);

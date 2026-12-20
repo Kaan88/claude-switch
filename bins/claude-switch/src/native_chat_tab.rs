@@ -429,6 +429,7 @@ impl AppState {
         // waited for the cache to go cold keeps waiting, by the new endpoint's window and wait,
         // instead of being forgotten until the next turn.
         if let Some(old) = self.native_lives.get(&id) {
+            live.meter.title_waits.store(old.meter.title_waits.swap(false, Ordering::AcqRel), Ordering::Release);
             live.meter.tokens.store(old.meter.tokens.load(Ordering::Relaxed), Ordering::Relaxed);
             *live.meter.idle_since.lock().unwrap() = *old.meter.idle_since.lock().unwrap();
             *live.meter.allow_mcp.lock().unwrap() = std::mem::take(&mut *old.meter.allow_mcp.lock().unwrap());
