@@ -129,6 +129,7 @@ struct State {
     /// Background work that ends starts no turn until the user does something: after Stop, after a
     /// failed turn and in a session just opened. The news waits for the next message.
     quiet: bool,
+    handing_over: bool,
     /// The session was closed.
     closed: bool,
     /// The turn goes on from words of the user (a question's answer, a reason for a no): news waits
@@ -686,6 +687,36 @@ impl Session {
         Ok(self.version())
     }
 
+    /// A deterministic worker wait for the offscreen handover tests.
+    #[cfg(feature = "fake")]
+    pub fn fake_worker(&self, job: &str) -> impl FnOnce() + use<> {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let report = format!("REPORT_{job}");
+        self.inner.tools.context().shells.add_call(
+            "",
+            ("w".into(), "result".into(), serde_json::json!({"job":job})),
+            CancellationToken::new(),
+            move |_| async move {
+                let _ = rx.await;
+                (report, false)
+            },
+        );
+        move || {
+            tx.send(()).unwrap();
+        }
+    }
+
+    #[cfg(feature = "fake")]
+    pub fn fake_worker_read(&self, job: &str) {
+        let input = serde_json::json!({"job":job});
+        let mut scan = crate::news::scan(&self.conversation());
+        let text = self.inner.tools.context().shells.answer_of("w", &input, "read", &mut scan).unwrap();
+        let mut msg =
+            Message::user().with_tool_response("read", Ok(CallToolResult::success(vec![ContentBlock::text(text)])));
+        scan.annotate(&mut msg);
+        self.inner.store.append(msg).unwrap();
+    }
+
     #[cfg(feature = "fake")]
     pub fn fail_history_on(&self, text: Option<&str>) {
         *self.inner.file.as_ref().unwrap().broken.lock().unwrap() = text.map(str::to_owned);
@@ -793,6 +824,14 @@ impl Session {
         Ok(next)
     }
 
+    /// Keep completions for the destination while the pane writes the summary.
+    pub fn handing_over(&self, writing: bool) {
+        self.inner.state.lock().unwrap().handing_over = writing;
+        if !writing {
+            self.inner.wake_soon();
+        }
+    }
+
     /// Apply a completed summary. The new session gets a separate, durable
     /// notice before its first prompt, with its own copy of the output.
     pub fn handover_to(&self, basis: u64, next: &Session) -> Result<(), String> {
@@ -806,8 +845,10 @@ impl Session {
         let mut sealed = shells.sealed.lock().unwrap();
         self.flush_results()?;
         self.inner.save_news()?;
-        shells.transfer(&self.inner.store.snapshot(), &next.inner.tools.context().shells);
+        let target = &next.inner.tools.context().shells;
+        let running = shells.transfer(&self.inner.store.snapshot(), target);
         next.settle()?;
+        shells.adopt_running(target, running);
         *sealed = true;
         state.closed = true;
         Ok(())
@@ -882,8 +923,16 @@ impl Session {
     /// Sends a message. While a turn runs it waits and goes when the turn ends. While calls wait
     /// for an answer, they are left unrun and the message starts the next turn. Returns its id.
     pub fn send(&self, prompt: impl Into<Prompt>) -> String {
+        self.submit(prompt.into(), true)
+    }
+
+    pub fn send_handover(&self, prompt: Prompt) -> String {
+        self.submit(prompt, false)
+    }
+
+    fn submit(&self, prompt: Prompt, own: bool) -> String {
         let id = format!("msg_{}", uuid::Uuid::new_v4());
-        let submission = Submission { own: true, id: id.clone(), prompt: prompt.into() };
+        let submission = Submission { own, id: id.clone(), prompt };
         let mut state = self.inner.state.lock().unwrap();
         if let Err(error) = self.take_writer(&mut state) {
             self.inner.events.queue(Event::Unsent(vec![submission.unsent()]));
@@ -1153,7 +1202,7 @@ impl Inner {
 
     /// Whether background work that ended may go to the model now without the user.
     fn may_wake(&self, state: &State) -> bool {
-        self.config.wake && !state.quiet && !state.closed && self.has_news()
+        self.config.wake && !state.quiet && !state.handing_over && !state.closed && self.has_news()
     }
 
     /// Starts a turn shortly, if background work ended and nothing stands in the way then.

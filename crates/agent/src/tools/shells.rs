@@ -95,6 +95,7 @@ pub(crate) struct Background {
     /// The tool call that started it.
     call: String,
     launch: OnceLock<String>,
+    destination: Mutex<Option<Weak<Shells>>>,
     /// Number of saved user submissions required to lift Stop for this run.
     resume_at: AtomicU64,
     started_ms: i64,
@@ -268,6 +269,7 @@ impl Background {
             title: Mutex::new(title),
             call: call.to_owned(),
             launch: OnceLock::new(),
+            destination: Mutex::default(),
             resume_at: AtomicU64::new(0),
             started_ms: now_ms(),
             work,
@@ -326,8 +328,16 @@ impl Background {
     /// Names what a call waits for, once that is known, and names the work by it.
     pub(crate) fn set_waiting(&self, shells: &Weak<Shells>, tool: &str, input: Value) {
         let Work::Call { server, .. } = &self.work else { return };
-        let Some(shells) = shells.upgrade() else { return };
-        let sealed = shells.sealed.lock().unwrap();
+        let previous = shells.upgrade();
+        let gate = previous.as_ref().map(|s| s.sealed.lock().unwrap());
+        let next = self.destination.lock().unwrap().clone();
+        if let Some(next) = next
+            && !next.ptr_eq(shells)
+        {
+            drop(gate);
+            return self.set_waiting(&next, tool, input);
+        }
+        let (Some(shells), Some(sealed)) = (previous.as_ref(), gate) else { return };
         if *sealed {
             return;
         }
@@ -395,6 +405,13 @@ impl Background {
     pub(crate) fn finish(&self, ending: Ending, shells: &Weak<Shells>) {
         let owner = shells.upgrade();
         let gate = owner.as_ref().map(|s| s.sealed.lock().unwrap());
+        let next = self.destination.lock().unwrap().clone();
+        if let Some(next) = next
+            && !next.ptr_eq(shells)
+        {
+            drop(gate);
+            return self.finish(ending, &next);
+        }
         let mut end = self.end.lock().unwrap();
         if end.is_some() {
             return;
@@ -566,7 +583,12 @@ impl Shells {
 
     fn save(&self, item: &Background) {
         if let Some(store) = self.store.get() {
-            store.record(item.record());
+            let mut record = item.record();
+            if item.destination.lock().unwrap().is_some() {
+                record.call.clear();
+                record.launch = None;
+            }
+            store.record(record);
         }
     }
 
@@ -598,6 +620,7 @@ impl Shells {
             .iter()
             .filter(|b| {
                 (b.call().is_empty()
+                    || b.destination.lock().unwrap().is_some()
                     || b.launch.get().map_or_else(|| scan.calls.contains(b.call()), |id| scan.launches.contains(id)))
                     && (delivery != Delivery::Automatic || !self.paused(b))
                     && !scan.told.contains(b.id())
@@ -668,7 +691,8 @@ impl Shells {
 
     /// Imported entries have no local launch call. Their output is still
     /// available to BashOutput in the new session, including after restart.
-    pub(crate) fn transfer(&self, conversation: &Conversation, target: &Self) {
+    pub(crate) fn transfer(&self, conversation: &Conversation, target: &Self) -> Vec<Arc<Background>> {
+        let mut running = Vec::new();
         let scan = crate::news::answered(conversation);
         target.next.fetch_max(self.next.load(Ordering::Relaxed), Ordering::Relaxed);
         for b in self.pending(&scan, Delivery::Handover) {
@@ -676,7 +700,29 @@ impl Shells {
             record.call.clear();
             record.launch = None;
             record.resume_at = if self.paused(&b) { target.users() + 1 } else { 0 };
-            target.install(record, true);
+            if record.end.is_none() {
+                if let Some(store) = target.store.get() {
+                    store.record(record);
+                }
+                running.push(b);
+            } else {
+                target.install(record, true);
+            }
+        }
+        running
+    }
+
+    /// The source gate is still held. Redirect existing waiters only after the
+    /// destination saved every record, so a failed handover leaves them intact.
+    pub(crate) fn adopt_running(&self, target: &Arc<Self>, running: Vec<Arc<Background>>) {
+        let mut source = self.list.lock().unwrap();
+        let mut dest = target.list.lock().unwrap();
+        for b in running {
+            let resume = if self.paused(&b) { target.users() + 1 } else { 0 };
+            b.resume_at.store(resume, Ordering::Release);
+            *b.destination.lock().unwrap() = Some(Arc::downgrade(target));
+            source.retain(|old| !Arc::ptr_eq(old, &b));
+            dest.push(b);
         }
     }
 

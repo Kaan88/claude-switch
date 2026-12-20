@@ -830,6 +830,9 @@ impl AppState {
         match self.native_summary_job(id, false) {
             Ok(None) => {}
             Ok(Some(summary)) => {
+                if let Some(s) = self.native_session(id) {
+                    s.handing_over(true);
+                }
                 self.native_lives.entry(id).or_default().handover = Some(summary);
                 self.toast("Writing the handover…".into(), Instant::now());
             }
@@ -946,12 +949,16 @@ impl AppState {
             .collect();
         for id in &done {
             let Some((job, basis)) = self.native_lives.get_mut(id).and_then(|l| l.handover.take()) else { continue };
+            let source = self.native_session(*id);
             // The conversation must be as it was when the summary was started, and at rest: a
             // message sent meanwhile would be in neither the summary nor the new session.
             let still_current = self
                 .native_session(*id)
                 .is_some_and(|session| !session.is_running() && !session.is_asking() && session.version() == basis);
             if !still_current {
+                if let Some(s) = source {
+                    s.handing_over(false);
+                }
                 if let Some(live) = self.native_lives.get_mut(id) {
                     live.offered = false;
                 }
@@ -969,6 +976,9 @@ impl AppState {
                 }
                 Some(Err(why)) => self.error("The handover was not written", why),
                 None => self.error("The handover was not written", "It stopped before it ended.".into()),
+            }
+            if let Some(s) = source {
+                s.handing_over(false);
             }
         }
         !done.is_empty()

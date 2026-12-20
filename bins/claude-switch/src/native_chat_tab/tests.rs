@@ -235,6 +235,81 @@ fn a_handover_continues_in_a_new_session_in_the_same_tab() {
     assert!(first.contains("finish the parser") && first.contains("Fix the parser please"), "{first}");
 }
 
+#[test]
+fn handover_delivers_the_summary_and_each_worker_result_through_the_pane() {
+    for (when, stopped) in
+        [("before", false), ("read", false), ("during", false), ("after", false), ("during", true), ("after", true)]
+    {
+        let (send, gate) = std::sync::mpsc::channel();
+        let say = |text: &str| fake::anthropic_turn(&[text], &[], Tokens::default());
+        let model = FakeModel::start(vec![
+            say("Original work."),
+            fake::Reply::Gate(gate, Box::new(say(r#"{"goal":"SUMMARY_READY"}"#))),
+            say("Continuing."),
+            say("Thanks."),
+            say("OK."),
+            say("Done."),
+        ]);
+        let (mut st, id, _) = tab_with_history(&format!("pane-{when}-{stopped}"), &model);
+        let old = st.native_session(id).unwrap();
+        old.send("start");
+        let until = Instant::now() + Duration::from_secs(20);
+        while old.is_running() {
+            assert!(Instant::now() < until);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        old.drain();
+        let mut finish: Option<Box<dyn FnOnce()>> = Some(Box::new(old.fake_worker("first")));
+        let mut second: Option<Box<dyn FnOnce()>> = Some(Box::new(old.fake_worker("second")));
+        if stopped {
+            old.stop();
+        }
+        let complete = |st: &mut AppState, s: &claude_switch_agent::Session, f: &mut Option<_>, g: &mut Option<_>| {
+            let a: Box<dyn FnOnce()> = f.take().unwrap();
+            let b: Box<dyn FnOnce()> = g.take().unwrap();
+            a();
+            b();
+            wait(st, "both completions", |_| s.shells().iter().filter(|s| s.ended.is_some()).count() == 2);
+        };
+        if matches!(when, "before" | "read") {
+            complete(&mut st, &old, &mut finish, &mut second);
+            if when == "read" {
+                old.fake_worker_read("first");
+            }
+        }
+        st.start_native_handover(id);
+        wait(&mut st, "summarizer", |_| model.model_requests().len() >= 2);
+        if when == "during" {
+            complete(&mut st, &old, &mut finish, &mut second);
+        }
+        send.send(()).unwrap();
+        wait(&mut st, "summary at provider", |_| model.model_requests().len() >= 3);
+        let first = model.model_requests()[2].json()["messages"].to_string();
+        assert!(first.contains("SUMMARY_READY"), "{when} {stopped}");
+        let next = st.native_session(id).unwrap();
+        assert_ne!(old.id(), next.id());
+        drop(old);
+        let expected = usize::from(!stopped && when != "after");
+        for tag in ["REPORT_first", "REPORT_second"] {
+            assert_eq!(first.matches(tag).count(), expected, "{when} {stopped}");
+        }
+        if when == "after" {
+            complete(&mut st, &next, &mut finish, &mut second);
+        }
+        if stopped {
+            next.send("resume");
+        }
+        if stopped || when == "after" {
+            wait(&mut st, "released results", |_| {
+                model.model_requests().iter().skip(3).any(|r| {
+                    let messages = r.json()["messages"].to_string();
+                    messages.matches("REPORT_first").count() == 1 && messages.matches("REPORT_second").count() == 1
+                })
+            });
+        }
+    }
+}
+
 fn tab_with_unsaved_result() -> (AppState, u64, PathBuf, FakeModel, String) {
     let command = if cfg!(windows) {
         "Write-Output ('result-awaiting-' + 'save'); exit 1"

@@ -353,6 +353,9 @@ impl Inner {
     }
 
     fn send_text(&mut self, id: String, text: PromptText) {
+        self.submit_text(id, text, false);
+    }
+    fn submit_text(&mut self, id: String, text: PromptText, handover: bool) {
         let was_read_only = self.session.writer_status().is_err();
         match self.session.try_take_writer() {
             Ok(_) if was_read_only => {
@@ -371,7 +374,8 @@ impl Inner {
         let idle = !self.session.is_running();
         let pictures =
             text.pictures.iter().filter_map(|p| Some((p.media_type.clone(), STANDARD.encode(p.bytes()?)))).collect();
-        let submission = self.session.send(claude_switch_agent::Prompt { text: text.full.clone(), pictures });
+        let prompt = claude_switch_agent::Prompt { text: text.full.clone(), pictures };
+        let submission = if handover { self.session.send_handover(prompt) } else { self.session.send(prompt) };
         let state = if idle { SendState::Sending } else { SendState::Queued };
         self.set_outgoing(&id, text.clone(), state);
         self.waiting.insert(submission, (id, text));
@@ -542,13 +546,14 @@ impl Inner {
     }
 
     fn command(&mut self, command: Command) {
+        let handover = matches!(&command, Command::Handover { .. });
         match command {
             Command::Send { operation, id, text } | Command::Handover { operation, id, text } => {
                 self.ack(operation);
                 if self.status.outgoing.iter().any(|o| o.id == id) {
                     return;
                 }
-                self.send_text(id, text);
+                self.submit_text(id, text, handover);
             }
             Command::Resend { operation, id } => {
                 self.ack(operation);
@@ -1401,7 +1406,11 @@ impl Inner {
             };
             items.insert(id, Item { timestamp: None, kind });
         }
-        let session = (!items.is_empty() || !self.status.outgoing.is_empty()).then(|| self.session.id().to_owned());
+        // Transferred notices can precede the armed handover's first prompt.
+        let session = (shown.iter().any(|s| !matches!(s.kind, ShownKind::Background(_)))
+            || !self.live.is_empty()
+            || !self.status.outgoing.is_empty())
+        .then(|| self.session.id().to_owned());
         if session != self.status.session {
             self.status.session = session;
             self.status_changed = true;
