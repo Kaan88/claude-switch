@@ -107,7 +107,8 @@ answers are counted one by one. Where the gateway still gives zeros for an answe
 the sum at the turn's end (Antigravity models), the tab shows the average of the turn's calls as the
 context, or the last known size if that is more (never after an undo, which takes its turns out of
 the conversation); its token breakdown is of one call too. A session reopened while a call waits for
-an answer still averages that way.
+an answer still averages that way, including calls before a steering message and calls saved with
+all-zero usage by older versions.
 
 ## Prompt caching
 

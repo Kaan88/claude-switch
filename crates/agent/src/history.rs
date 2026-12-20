@@ -466,8 +466,16 @@ fn read(file: &mut File) -> io::Result<ReadBack> {
 /// turn that waits for an answer when the session is closed needs this to read that sum.
 fn uncounted_in_turn(conversation: &Conversation, counted: &[bool]) -> u32 {
     let messages = conversation.messages();
-    let Ok(turn) = oi_kit_agent::operation::messages_since_kickoff(conversation) else { return 0 };
-    let start = messages.len() - turn.len();
+    // As in oi-kit's kickoff lookup, prefer the user's message over an agent-only prompt,
+    // but steering already belongs to the active turn.
+    let kickoff = |m: &Message| m.role == Role::User && !m.is_tool_response() && !m.metadata.steer;
+    let Some(start) = messages
+        .iter()
+        .rposition(|m| kickoff(m) && m.is_user_visible())
+        .or_else(|| messages.iter().rposition(|m| kickoff(m) && m.is_agent_visible()))
+    else {
+        return 0;
+    };
     let mut n = 0;
     for (i, m) in messages.iter().enumerate().skip(start) {
         if m.role == Role::Assistant && m.is_agent_visible() {
@@ -481,7 +489,7 @@ fn uncounted_in_turn(conversation: &Conversation, counted: &[bool]) -> u32 {
 mod usage_tests {
     use super::*;
 
-    pub(super) fn reopen(messages: &[Message], usage: &[Value]) -> u32 {
+    fn reopen(messages: &[Message], usage: &[Value]) -> u32 {
         let dir = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
         let path = dir.join("history.jsonl");
         let (history, _) = History::open(&path, "session", &dir, "model").unwrap();
@@ -511,5 +519,18 @@ mod usage_tests {
         };
         assert_eq!(reopen(&messages, &usage(0)), 1);
         assert_eq!(reopen(&messages, &usage(10)), 0);
+    }
+
+    #[test]
+    fn reopening_counts_from_the_turn_start_before_steering() {
+        let messages = [
+            Message::user().with_text("Previous turn."),
+            Message::assistant().with_text("Finished."),
+            Message::user().with_text("Start."),
+            Message::assistant().with_text("Working."),
+            Message::user().with_text("Continue.").with_steer(),
+            Message::assistant().with_text("Still working."),
+        ];
+        assert_eq!(reopen(&messages, &[]), 2);
     }
 }
