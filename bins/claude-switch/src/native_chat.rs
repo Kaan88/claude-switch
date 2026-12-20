@@ -33,6 +33,10 @@ use claude_switch_agent::undo::{FileChange, Staged};
 use serde_json::Value;
 use std::path::{Path, PathBuf};
 
+mod notices;
+
+use notices::Notice;
+
 pub type Wake = Arc<dyn Fn() + Send + Sync>;
 
 /// What the tab reads of its chat without the pane: the context in use and how the last turn
@@ -136,8 +140,8 @@ struct Inner {
     session: Arc<Session>,
     status: Status,
     status_changed: bool,
-    instruction_notices: Vec<String>,
-    mcp_notices: Vec<String>,
+    instruction_notices: Vec<Notice>,
+    mcp_notices: Vec<Notice>,
     notices_changed: bool,
     items: BTreeMap<ItemId, Item>,
     /// The conversation's version the items were built from; `None` before the first build.
@@ -893,7 +897,8 @@ impl Inner {
 
     fn drain(&mut self) -> Vec<Update> {
         if self.built.is_none() && self.instruction_notices.is_empty() {
-            self.instruction_notices = self.session.take_instruction_notes().iter().map(|n| n.text()).collect();
+            self.instruction_notices =
+                self.session.take_instruction_notes().iter().map(|n| Notice::new(n.text())).collect();
         }
         for e in self.session.drain() {
             self.event(e);
@@ -1082,7 +1087,7 @@ impl Inner {
         if lines.is_empty() {
             lines.push("No MCP servers. Add them in Settings › Native agent, or in this folder's .mcp.json.".into());
         }
-        self.mcp_notices = lines;
+        self.mcp_notices = lines.into_iter().map(Notice::new).collect();
         self.notices_changed = true;
     }
 
@@ -1271,7 +1276,7 @@ impl Inner {
             if s.message < cutoff || undone.is_some_and(|at| s.message >= at) {
                 continue;
             }
-            let id = ItemId { offset: s.message as u64, block: s.block };
+            let id = ItemId { offset: s.message as u64 + 1, block: s.block };
             message_ids.insert(id.offset, s.message_id.clone().unwrap_or_else(|| format!("native-{}", s.message)));
             let mut item = item(s, running);
             if !s.pictures.is_empty()
@@ -1309,7 +1314,7 @@ impl Inner {
         // Streamed pieces of messages the stored conversation does not have yet.
         self.live.retain(|(m, _, _)| !known.contains(m));
         for (k, (message, text, thought)) in self.live.iter().enumerate() {
-            let id = ItemId { offset: next as u64, block: k };
+            let id = ItemId { offset: next as u64 + 1, block: k };
             message_ids.insert(id.offset, message.clone());
             let kind = if *thought {
                 ItemKind::Notice { kind: NoticeKind::Thought, text: text.clone() }
@@ -1319,11 +1324,20 @@ impl Inner {
             items.insert(id, Item { timestamp: None, kind });
         }
         let session = (!items.is_empty() || !self.status.outgoing.is_empty()).then(|| self.session.id().to_owned());
-        // Lists stay in the scrollable transcript, so they never crowd out the composer.
-        for (block, text) in self.instruction_notices.iter().chain(&self.mcp_notices).enumerate() {
+        // Lists stay in the scrollable transcript, so they never crowd out the composer. A notice
+        // keeps the place where it came: after the messages there were then (the first message sits
+        // at 1, so one that came before any is at 0), and the messages after it come after it.
+        let count = self.instruction_notices.len() + self.mcp_notices.len();
+        for (k, notice) in self.instruction_notices.iter_mut().chain(&mut self.mcp_notices).enumerate() {
+            let at = *notice.at.get_or_insert(next as u64);
+            // Hidden with the message it follows: one before the first message is not, unless
+            // even that is hidden.
+            if (at <= cutoff as u64 && (at > 0 || cutoff > 0)) || undone.is_some_and(|from| at > from as u64) {
+                continue;
+            }
             items.insert(
-                ItemId { offset: u64::MAX, block },
-                Item { timestamp: None, kind: ItemKind::Notice { kind: NoticeKind::Info, text: text.clone() } },
+                ItemId { offset: at, block: usize::MAX - (count - 1 - k) },
+                Item { timestamp: None, kind: ItemKind::Notice { kind: NoticeKind::Info, text: notice.text.clone() } },
             );
         }
         self.notices_changed = false;

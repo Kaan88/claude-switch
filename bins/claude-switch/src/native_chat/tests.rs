@@ -1076,3 +1076,82 @@ fn all_instruction_notices_are_available_in_the_transcript() {
     assert!(matches!(&notices[4].1.kind, ItemKind::Notice { kind: NoticeKind::Info, text }
         if text.contains("is not sent") && text.contains(&outer.join("AGENTS.md").display().to_string())));
 }
+
+/// Notices keep their place in the conversation: one that came before the first message stays
+/// above it, and `/mcp`'s answer stays between the two turns it was typed in.
+#[test]
+fn notices_keep_their_place_and_new_messages_come_after_them() {
+    let dir = tempfile_dir("notice-place");
+    std::fs::write(dir.join("AGENTS.md"), "x".repeat(70 * 1024)).unwrap();
+    let model = FakeModel::start(vec![answer("First."), answer("Second.")]);
+    let (tx, rx) = mpsc::channel();
+    let tx = Mutex::new(tx);
+    let wake: Wake = Arc::new(move || {
+        let _ = tx.lock().unwrap().send(());
+    });
+    let mut config = Config::new(Format::Anthropic, format!("{}/v1", model.url), Secret::new("k"), "sonnet");
+    config.cwd = dir;
+    config.claude_home = None;
+    let session = Session::open("native-1", config, Default::default(), wake.clone()).unwrap();
+    let model_ref = ModelRef { provider: "Claude".into(), id: "sonnet".into(), variant: None };
+    let mut pane = Pane {
+        port: NativePort::new(session, model_ref, Some(200_000), Default::default(), wake),
+        woke: rx,
+        items: BTreeMap::new(),
+        status: Status::default(),
+        put_back: Vec::new(),
+        resets: 0,
+    };
+    let lines = |pane: &Pane| -> Vec<String> {
+        pane.items
+            .values()
+            .map(|i| match &i.kind {
+                ItemKind::Notice { text, .. } => format!("notice: {}", &text[..20]),
+                ItemKind::Prompt { text, .. } => format!("prompt: {text}"),
+                ItemKind::Assistant { markdown, .. } => format!("answer: {markdown}"),
+                other => format!("{other:?}"),
+            })
+            .collect()
+    };
+    pane.drain();
+    assert_eq!(lines(&pane), ["notice: AGENTS.md is 70 KiB:"], "said before anything else");
+    let first = *pane.items.keys().next().unwrap();
+    pane.send(1, "msg-1", "One");
+    pane.until("answered", |p| p.status.run == RunState::Idle && p.items.len() >= 3);
+    let prompt = |pane: &Pane, text: &str| {
+        pane.items
+            .iter()
+            .find(|(_, i)| matches!(&i.kind, ItemKind::Prompt { text: t, .. } if t == text))
+            .map(|(id, _)| *id)
+            .unwrap()
+    };
+    assert!(first < prompt(&pane, "One"), "the notice stays above the first prompt");
+    assert!(pane.port.send(Command::Slash {
+        operation: 2,
+        id: "msg-2".into(),
+        name: MCP.into(),
+        text: String::new(),
+        raw: "/mcp".into(),
+    }));
+    pane.until("mcp answered", |p| p.items.len() >= 4);
+    let mcp = pane
+        .items
+        .iter()
+        .find(|(_, i)| matches!(&i.kind, ItemKind::Notice { text, .. } if text.starts_with("No MCP servers")))
+        .map(|(id, _)| *id)
+        .unwrap();
+    assert!(mcp > prompt(&pane, "One") && mcp.offset == 2, "after the first turn's two messages");
+    pane.send(3, "msg-3", "Two");
+    pane.until("answered twice", |p| p.status.run == RunState::Idle && p.items.len() >= 6);
+    assert_eq!(
+        lines(&pane),
+        [
+            "notice: AGENTS.md is 70 KiB:",
+            "prompt: One",
+            "answer: First.",
+            "notice: No MCP servers. Add ",
+            "prompt: Two",
+            "answer: Second.",
+        ]
+    );
+}

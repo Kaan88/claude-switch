@@ -87,7 +87,8 @@ A project's file is read where it really is. One that is a link to a file outsid
 to a private file such as a key file in Switch's settings folder, is not sent, and the tab says so.
 The files chosen in Settings may be links; one that leads to a private file is not read either.
 The session uses these checks for agent files and custom commands too, including command refreshes.
-Instruction notices and the full `/mcp` list appear in the scrollable chat.
+Instruction notices and the full `/mcp` list appear in the scrollable chat, where they came in the
+conversation: new messages come after them.
 
 ## Skills
 

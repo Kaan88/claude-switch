@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Instruction notices and `/mcp` results in a native tab stay where they came in the conversation: new messages come after them. They stayed below the newest message for ever.
 - A native tab whose session could not be opened says what went wrong, with Try again. It showed the words for an unsupported OpenCode version and a button to open a terminal.
 - Headless jobs say on stderr what was cut or left out of their instructions. The events on stdout are as before.
 - Native tabs read the global instructions and the project's instructions each within three seconds. A slow project folder no longer takes the global ones down: a part that takes too long is left out on its own and said so. A file that was left out, then sent, then left out again is said again.
