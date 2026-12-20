@@ -1,0 +1,97 @@
+name: Memory harness
+
+# Started by hand only: the memory harness of a native tab (docs/OPENCODE-BORROW.md,
+# "Measuring"), run in the release profile at two commits on one machine, so its before and
+# after are taken alike. It opens no window. The tables go to the run's summary and to its
+# artifacts; nothing is checked, the numbers are read by a person.
+'on':
+  workflow_dispatch:
+    inputs:
+      before:
+        description: The commit measured first (the baseline)
+        required: true
+        type: string
+      after:
+        description: The commit measured second; the commit this run starts from when left empty
+        required: false
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  harness:
+    name: Memory harness, ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    env:
+      CARGO_BUILD_JOBS: '4'
+      BEFORE: ${{ inputs.before }}
+      AFTER: ${{ inputs.after || github.sha }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # Both commits are measured: the whole history is here.
+          fetch-depth: 0
+      - name: Install the system libraries
+        if: runner.os == 'Linux'
+        # As the CI workflow's Linux job: the libraries the window's crate links, and the fonts
+        # the layout tests measure text with.
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends pkg-config libfontconfig1-dev libfreetype-dev \
+            libwayland-dev libxkbcommon-dev libx11-dev libx11-xcb-dev libxcursor-dev libxrandr-dev libxi-dev \
+            fonts-inter fonts-noto-core fonts-noto-cjk fonts-noto-color-emoji
+      - name: Set up Rust stable
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - name: Run the harness at both commits
+        shell: bash
+        # A disposable home, as the CI workflow's tests have, so that no test can reach a real
+        # profile. The build's lines are left out of the tables.
+        run: |
+          export RUSTUP_HOME="${RUSTUP_HOME:-$HOME/.rustup}" CARGO_HOME="${CARGO_HOME:-$HOME/.cargo}"
+          # The runner's temporary folder, in the shell's own spelling of a path.
+          tmp="$RUNNER_TEMP"
+          command -v cygpath >/dev/null && tmp="$(cygpath -u "$RUNNER_TEMP")"
+          export HOME="$tmp/home" XDG_CONFIG_HOME="$tmp/home/.config"
+          mkdir -p "$XDG_CONFIG_HOME" "$tmp/harness"
+          for name in BEFORE AFTER; do
+            rev="${!name}"
+            git checkout --detach -q "$rev" || exit 1
+            echo "== ${name}: $rev, here $(git rev-parse --short HEAD): $(git log --format='%s' -1)"
+            echo "$(uname -s), $(rustc --version)"
+            code=0
+            cargo test --release --locked -p claude-switch --bin claude-switch -- \
+              --ignored --nocapture memory_harness > "$tmp/harness/$name.raw" 2>&1 || code=$?
+            grep -v "^   Compiling\|^    Finished\|^  Downloaded\|^   Downloading\|^    Updating\|^    Blocking" \
+              "$tmp/harness/$name.raw" > "$tmp/harness/$name.txt" || true
+            cat "$tmp/harness/$name.txt"
+            if [ "$code" -ne 0 ]; then echo "the harness failed at $rev with $code"; exit "$code"; fi
+          done
+      - name: The tables in the summary
+        shell: bash
+        run: |
+          {
+            echo "### Memory harness: ${GITHUB_REF_NAME}, before ${BEFORE} and after ${AFTER}"
+            echo
+            echo '```'
+            cat "$RUNNER_TEMP/harness/BEFORE.txt"
+            echo '```'
+            echo
+            echo '```'
+            cat "$RUNNER_TEMP/harness/AFTER.txt"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: memory-harness-${{ matrix.os }}
+          path: ${{ runner.temp }}/harness/*.txt
+          if-no-files-found: warn
