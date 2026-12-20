@@ -2239,8 +2239,10 @@ impl OpenCodePane {
                 }
             }
             OutgoingHit::DiscardDraft(id) => {
-                if self.status.outgoing.iter().any(|o| o.id == id && o.state == SendState::Draft) {
-                    self.port.send(Command::DiscardDraft { id });
+                if self.status.outgoing.iter().any(|o| o.id == id && o.state == SendState::Draft)
+                    && !self.port.send(Command::DiscardDraft { id })
+                {
+                    self.composer.set_notice("Could not discard the draft. Try again.");
                 }
             }
         }

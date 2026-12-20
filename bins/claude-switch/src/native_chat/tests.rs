@@ -826,24 +826,24 @@ fn native_send_routes_keep_a_staged_undo_until_the_user_confirms() {
             _ => None,
         })
         .unwrap();
-    pane.port.send(Command::RevertStage { message_id: boundary, files: false });
+    assert!(pane.port.send(Command::RevertStage { message_id: boundary, files: false }));
     pane.until("staged undo", |p| p.status.revert.is_some());
     let expected = pane.status.revert.clone().unwrap();
     let saved = crate::opencode_chat::types::Unsent::new("restored", "Restored prompt");
-    pane.port.send(Command::Adopt { operation: 2, unsent: vec![saved.clone()] });
+    assert!(pane.port.send(Command::Adopt { operation: 2, unsent: vec![saved.clone()] }));
     for command in [
         Command::Send { operation: 3, id: "composer".into(), text: "Composer prompt".into() },
         Command::SendNow { id: saved.id.clone() },
         Command::Resend { operation: 4, id: saved.id.clone() },
     ] {
-        pane.port.send(command);
+        assert!(pane.port.send(command));
         pane.drain();
         assert_eq!(pane.status.revert.as_ref(), Some(&expected));
         assert_eq!(model.model_requests().len(), 1);
         assert_eq!(pane.status.outgoing[0].state, SendState::Held);
     }
     assert!(pane.put_back.iter().any(|text| text == "Composer prompt"));
-    pane.port.send(Command::SendCommitRevert { operation: 5, id: saved.id, text: saved.text, expected });
+    assert!(pane.port.send(Command::SendCommitRevert { operation: 5, id: saved.id, text: saved.text, expected }));
     pane.until("confirmed turn", |p| p.status.run == RunState::Idle && p.status.outgoing.is_empty());
     assert!(pane.status.revert.is_none());
     let request = model.model_requests()[1].json()["messages"].to_string();
@@ -870,8 +870,8 @@ fn stop_and_send_now_keeps_unsent_work_when_undo_stages_at_idle() {
     pane.until("second call", |_| model.model_requests().len() == 2);
     pane.send(3, "queued", "Queued prompt");
     // Both requests reach the port before it processes Idle.
-    pane.port.send(Command::SendNow { id: "queued".into() });
-    pane.port.send(Command::RevertStage { message_id: boundary, files: false });
+    assert!(pane.port.send(Command::SendNow { id: "queued".into() }));
+    assert!(pane.port.send(Command::RevertStage { message_id: boundary, files: false }));
     pane.until("staged and stopped", |p| p.status.run == RunState::Idle && p.status.revert.is_some());
     assert_eq!(pane.status.outgoing[0].state, SendState::Held);
     assert_eq!(model.model_requests().len(), 2);
@@ -886,14 +886,14 @@ fn stop_and_send_now_sends_the_queued_prompt_and_leaves_a_recovered_draft() {
     let model = FakeModel::start(vec![Reply::Gate(open_gate, Box::new(answer("Wait"))), answer("Next.")]);
     let mut pane = open(&model, &dir);
     let draft = Unsent::draft("Never sent".into());
-    pane.port.send(Command::Adopt { operation: 1, unsent: vec![draft.clone()] });
+    assert!(pane.port.send(Command::Adopt { operation: 1, unsent: vec![draft.clone()] }));
     pane.send(2, "running", "Running prompt");
     pane.until("running call", |_| model.model_requests().len() == 1);
     pane.send(3, "queued", "Queued prompt");
-    pane.port.send(Command::SendNow { id: draft.id.clone() });
+    assert!(pane.port.send(Command::SendNow { id: draft.id.clone() }));
     pane.drain();
     assert_eq!(pane.status.run, RunState::Running);
-    pane.port.send(Command::SendNow { id: "queued".into() });
+    assert!(pane.port.send(Command::SendNow { id: "queued".into() }));
     pane.until("queued prompt went in", |p| {
         p.status.run == RunState::Idle
             && p.items.values().any(|i| matches!(&i.kind, ItemKind::Prompt { text, .. } if text == "Queued prompt"))
@@ -904,12 +904,12 @@ fn stop_and_send_now_sends_the_queued_prompt_and_leaves_a_recovered_draft() {
     );
     let request = model.model_requests()[1].json()["messages"].to_string();
     assert!(request.contains("Queued prompt") && !request.contains("Never sent"));
-    pane.port.send(Command::TakeBack { operation: 4, id: draft.id.clone() });
+    assert!(pane.port.send(Command::TakeBack { operation: 4, id: draft.id.clone() }));
     pane.drain();
     assert!(pane.status.outgoing.is_empty());
     assert_eq!(pane.put_back, ["Never sent"]);
-    pane.port.send(Command::Adopt { operation: 5, unsent: vec![draft.clone()] });
-    pane.port.send(Command::DiscardDraft { id: draft.id });
+    assert!(pane.port.send(Command::Adopt { operation: 5, unsent: vec![draft.clone()] }));
+    assert!(pane.port.send(Command::DiscardDraft { id: draft.id }));
     pane.drain();
     assert!(pane.status.outgoing.is_empty());
     assert_eq!(pane.put_back, ["Never sent"]);
