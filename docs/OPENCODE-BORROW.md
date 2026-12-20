@@ -62,7 +62,7 @@ saving for very long sessions and the riskiest: late, with its own review.
 | # | Item | Gain | Size, risk | Where | Collides with |
 |---|---|---|---|---|---|
 | A | **Done, 2026-12-20** (`native_chat/live.rs`; measured, "Numbers, below"). While an answer streams, update only the streamed items when the stored conversation's version is the same (the ids and the next place are remembered from the last full build) | C: no copy of the whole conversation per piece on the window's thread | small; low to medium, the hand-over from streamed to stored must stay exact | `B/native_chat.rs` 1204-1338 | goals, all-providers, long-turns, pane-tools edit the file elsewhere: textual merge only |
-| C | **Built, 2026-12-20** (`B/opencode_chat_tab/once.rs`, `A/join.rs`), kept if the harness shows the gain. Join wakes: one pending `Msg::OpenCode` at a time (a flag cleared at the drain; the toolkit's `Proxy::send` is winit's `send_event`, which joins nothing), and the text pieces of one message joined in the queue | C: drains from one per piece per tab to one under load | small; low to medium, a lost wake stalls a tab: needs a test | `A/session.rs` 174-203, `B/opencode_chat_tab.rs` 789-798 | wake-on-finish, tool-upgrades, goals (`session.rs`, `event.rs`) |
+| C | **Tried and out again, 2026-12-20** (built, measured on the Linux VM, reverted: after A a stream costs the pane's frames, and halving the window's messages changed neither its busy time nor a drain's cost; "Numbers", below). Join wakes: one pending `Msg::OpenCode` at a time (a flag cleared at the drain; the toolkit's `Proxy::send` is winit's `send_event`, which joins nothing), and the text pieces of one message joined in the queue | C: drains from one per piece per tab to one under load | small; low to medium, a lost wake stalls a tab: needs a test | `A/session.rs` 174-203, `B/opencode_chat_tab.rs` 789-798 | wake-on-finish, tool-upgrades, goals (`session.rs`, `event.rs`) |
 | B | `Store::read(\|c\| ...)`: `shown()` and the id lookups under the lock, no snapshot | C: one full copy less per build, per Write or Edit, per answered ask | small; low | `A/store.rs`, `A/session.rs` 340, 376, 604, 714, `A/tools/mod.rs` 397 | the same three rewrite `session.rs` and `tools/mod.rs`: on top of them |
 | H | `turn_diff` on a worker; `Status` without the patches inside it (`Arc` for the diff, models and sessions) | C: no file reads or diffs on the window's thread; a status clone from MBs to bytes | small to medium; low | `B/native_chat.rs` 914, 1099-1135; `B/opencode_chat/types.rs` 654; `panels.rs` | pane-tools, goals |
 | E | Wait for a shell's end without polling (`WaitForSingleObject` on the process handle, a blocking `wait` on Unix); a ring buffer for its output | C: 50 wake-ups a second per running shell to 0; no megabyte moves | small to medium; medium, ending the tree while another thread waits | `A/tools/bash.rs` 245-258, 326-339; `shells.rs` 140-146 | as D |
@@ -171,9 +171,8 @@ size and shape, with made-up text.
   workflow of its own cannot be started from a branch: GitHub knows only the files on `main`.
 
 It opens no window. It is the window's thread: a tab's pane over the scripted gateway's session, drawn offscreen; each
-wake is one `Msg::OpenCode`, which drains (from item C, one message at a time: a wake that comes while one waits
-sends none, and a run's notes count the wakes joined), and a frame follows once no message waits, as the loop
-paints when its queue is empty. Five cases: idle; 10 tabs of 150 calls; one long session (about 1.3 MB of text in 450 calls, compacted twice:
+wake is one `Msg::OpenCode`, which drains, and a frame follows once no message waits, as the loop paints when its queue
+is empty. Five cases: idle; 10 tabs of 150 calls; one long session (about 1.3 MB of text in 450 calls, compacted twice:
 opened, then the streamed answer into it and the same into a new tab, so the cost of one piece can be compared); a
 command printing 200 MB in the foreground and in the background; 10 prompts of a 1 MB PNG, then the streamed answer.
 It prints private bytes (`PrivateUsage` on Windows, `RssAnon` on Linux), and per drain that gave updates the port's time
@@ -253,12 +252,25 @@ runner and is 1.0 s, and on the Windows runner 3.4 s and 1.1 s, drawing 4 frames
 of a long session's answer is drawn at 69 ms instead of 139 on Linux, at 40 instead of 44 on Windows. The long
 session's stream keeps the thread as busy as before, in frames of 25 ms: the pane's frame is the limit now. Two cells
 are not alike within a run's noise and are not A's as the code reads: the Windows runner's first frame of the first
-tab (286 ms, then 14 ms) and the Linux runner's pictures' prompts (34 MB, then 58 MB); neither is measured well yet.
+runner (286 ms, then 14 ms) and the Linux runner's pictures' prompts (34 MB, then 58 MB); neither is measured well yet.
+
+What C says, and why it is out again: on the Linux VM, in the release profile, the head without C and the head with
+it (one wake at a time, the pieces of one message joined), one run each. In the long session's stream the window
+handled 404 messages before and 197 after, and drained nothing in 200 of the first against 1 of the second; its
+thread was busy 3,282 of 3,291 ms before and 3,374 of 3,384 after, drawing 203 and 196 frames, and a drain with
+updates cost 4 allocations and 43.7 KB before, 42.5 after. In a new tab 402 messages became 204, and the thread 3,253 of
+3,293 ms became 3,312 of 3,351. With the pictures 403 stayed 403 (the frames are 1.3 ms there, so no message ever
+waited), and the thread 661 ms became 713. The first text of the long session's answer was drawn at 126 ms before
+and 48 after: one sample each, between the 40 and 183 of the other runs. So after A the messages were half and
+nothing else moved: a stream's cost is the pane's frames. The gain C was calculated for is under load, several
+tabs streaming while every message drains every tab, and the harness has no such case; it would need one before C
+is tried again.
 
 ## Not verified
 
-- Every saving above but A's until the harness measures it: calculated or guessed. C's gain on the runners is the next
-  run.
+- Every saving above but A's until the harness measures it: calculated or guessed.
+- Whether C pays with several tabs streaming at once: the harness has one streaming tab, and there C changed no time
+  and no cost after A.
 - `B/view/chat/stream.rs`, the Markdown parser's cost per streamed piece, and `MemoryCache`'s definition.
 - The uncommitted work in the worktrees beyond their committed diffs against `main`; the collisions above are judged
   from those. Whether the all-providers work in progress already patches oi-kit for the catalogue.

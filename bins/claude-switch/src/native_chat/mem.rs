@@ -30,7 +30,7 @@ use mdshared_ui::theme::DARK;
 
 use super::*;
 use crate::opencode_chat::types::{Attach, Port};
-use crate::opencode_chat_tab::{ChatPane, Once};
+use crate::opencode_chat_tab::ChatPane;
 use crate::view::opencode::OpenCodePane;
 
 mod cases;
@@ -219,12 +219,8 @@ struct Tab {
     pane: OpenCodePane,
     port: Arc<NativePort>,
     woke: mpsc::Receiver<()>,
-    /// The messages the window was sent so far, and the wakes there were: fewer messages,
-    /// when one already waited (`once`).
+    /// Calls of the wake so far: the messages the window was sent.
     wakes: Arc<AtomicUsize>,
-    calls: Arc<AtomicUsize>,
-    /// `Msg::OpenCode` one at a time, as the window has it.
-    once: Once,
     /// Every drain of the port so far.
     spent: Arc<Mutex<Vec<Spent>>>,
     bitmap: Bitmap,
@@ -236,16 +232,12 @@ impl Tab {
     /// tab. Gives the tab and what opening cost this thread up to the pane's first drain.
     fn open(folder: &Path, file: Option<&Path>, id: &str, model: &FakeModel) -> (Tab, Spent) {
         let (tx, woke) = mpsc::channel();
-        let (wakes, calls) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
-        let once = Once::default();
+        let wakes = Arc::new(AtomicUsize::new(0));
         let wake: Wake = {
-            let (wakes, calls, once) = (wakes.clone(), calls.clone(), once.clone());
+            let wakes = wakes.clone();
             Arc::new(move || {
-                calls.fetch_add(1, Ordering::Relaxed);
-                once.post(|| {
-                    wakes.fetch_add(1, Ordering::Relaxed);
-                    tx.send(()).is_ok()
-                });
+                wakes.fetch_add(1, Ordering::Relaxed);
+                let _ = tx.send(());
             })
         };
         let mut config = Config::new(Format::Anthropic, format!("{}/v1", model.url), Secret::new("k"), "sonnet");
@@ -277,8 +269,7 @@ impl Tab {
         pane.set_native();
         let (allocs_end, bytes_end) = allocated();
         let cost = Spent { ms: ms(start.elapsed()), allocs: allocs_end - allocs, bytes: bytes_end - bytes, updates: 0 };
-        let tab =
-            Tab { pane, port, woke, wakes, calls, once, spent, bitmap: Bitmap::new(SIZE.0, SIZE.1), gfx: Gfx::new() };
+        let tab = Tab { pane, port, woke, wakes, spent, bitmap: Bitmap::new(SIZE.0, SIZE.1), gfx: Gfx::new() };
         (tab, cost)
     }
 
@@ -343,8 +334,6 @@ struct Run {
     /// Calls of the wake after what was waited for came, in the moment the loop went on: what a
     /// tab at rest does.
     late_wakes: u64,
-    /// Wakes that sent no message, one already waiting.
-    joined: u64,
     /// The port's drains that gave updates.
     port: Vec<Spent>,
     frame_ms: Vec<f64>,
@@ -378,9 +367,7 @@ fn pump(tab: &mut Tab, what: &str, limit: Duration, mut done: impl FnMut(&Tab) -
     while tab.woke.try_recv().is_ok() {
         stale = true;
     }
-    tab.once.take();
     let wakes_before = tab.wakes.load(Ordering::Relaxed) as u64;
-    let calls_before = tab.calls.load(Ordering::Relaxed) as u64;
     // Wakes since the loop began, and of those the messages handled.
     let (mut handled, mut redraw, mut text_seen, mut ran) = (0u64, false, false, false);
     let mut drained = tab.spent.lock().unwrap().len();
@@ -414,7 +401,6 @@ fn pump(tab: &mut Tab, what: &str, limit: Duration, mut done: impl FnMut(&Tab) -
             true
         } else if tab.woke.recv_timeout(Duration::from_millis(2)).is_ok() {
             handled += 1;
-            tab.once.take();
             true
         } else {
             false
@@ -455,7 +441,6 @@ fn pump(tab: &mut Tab, what: &str, limit: Duration, mut done: impl FnMut(&Tab) -
     }
     let wakes = tab.wakes.load(Ordering::Relaxed) as u64;
     run.wakes = wakes.saturating_sub(wakes_before);
-    run.joined = (tab.calls.load(Ordering::Relaxed) as u64).saturating_sub(calls_before).saturating_sub(run.wakes);
     run.late_wakes = if done_at.is_some() { wakes.saturating_sub(wakes_done) } else { 0 };
     run.wall_ms = ms(start.elapsed());
     run.after = settled();
@@ -532,9 +517,6 @@ impl Run {
         if self.late_wakes > 0 {
             times.push_str(&format!(", {} wakes after", self.late_wakes));
         }
-        if self.joined > 0 {
-            times.push_str(&format!(", {} wakes joined", self.joined));
-        }
         let port_ms: Vec<f64> = self.port.iter().map(|s| s.ms).collect();
         let allocs: Vec<u64> = self.port.iter().map(|s| s.allocs).collect();
         Row {
@@ -569,11 +551,11 @@ fn table(rows: &[Row]) {
             "Native tab memory harness. Private MB before, at peak and after | drains that gave updates, then empty ",
             "ones (one drain is one Msg::OpenCode) | frames | wakes | per drain with updates: the port's ms median and ",
             "max, this thread's allocations median and max, its KB median | ms on this thread in all (drains and frames) ",
-            "| wall, frame, first text, turn ended, wakes joined; notes"
+            "| wall, frame, first text, turn ended; notes"
         )
     );
     println!(
-        "{:<44} {:>6} {:>6} {:>6} | {:>5} {:>5} | {:>5} | {:>5} | {:>6} {:>6} | {:>6} {:>7} | {:>6} | {:>7} | wall, frame, first text, turn ended, wakes joined; notes",
+        "{:<44} {:>6} {:>6} {:>6} | {:>5} {:>5} | {:>5} | {:>5} | {:>6} {:>6} | {:>6} {:>7} | {:>6} | {:>7} | wall, frame, first text, turn ended; notes",
         "case", "MB", "peak", "after", "upd", "empty", "frames", "wakes", "ms", "max", "allocs", "max", "KB", "ms all"
     );
     for r in rows {
