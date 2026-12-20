@@ -9,7 +9,7 @@ use std::collections::HashMap;
 
 use super::native_page::{
     ADD, ADD_CHATGPT, FORMATS, NEW_FORMAT, NEW_NAME, NEW_URL, end_rows, id, key_rows, model_rows, name_problem,
-    open_page, remove_key, save, save_key, start, store_name,
+    open_page, save, start, store_name,
 };
 use super::{AppState, Row};
 use crate::native_chat_tab::address_of;
@@ -284,14 +284,14 @@ pub(super) fn add(st: &mut AppState) {
     let i = st.config.native_agent.add_endpoint(endpoint);
     save(st);
     let has_key = !new.key.trim().is_empty();
+    let read = (has_key || preset.key != Key::Needed).then(|| st.config.native_agent.endpoints[i].clone());
     if has_key {
         st.native_page.typed_keys.insert(secret.clone(), new.key);
-        save_key(st, &secret);
+        super::native_page::credentials::save(st, &secret, read);
     } else if preset.key != Key::None {
         // A key left under this name by an endpoint that is gone was for another address.
-        remove_key(st, &secret);
-    }
-    if (has_key || preset.key != Key::Needed) && matches!(st.source, crate::source::Source::Real(_)) {
+        super::native_page::credentials::remove(st, &secret, read);
+    } else if !st.source.is_demo() {
         start(st, i, true);
     }
 }

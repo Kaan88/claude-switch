@@ -20,6 +20,8 @@ use claude_switch_core::config::{
     COLD_CHOICES, Endpoint, NativeFormat, NativeMcpServer, NativeRuleKind, SearchKind, SearchProvider, valid_env,
 };
 use mdshared_app::job::Job;
+
+pub(super) mod credentials;
 use mdshared_ui::settings::Value;
 
 pub(crate) const NATIVE_AGENT: &str = "Native agent";
@@ -135,6 +137,7 @@ pub(crate) struct Read {
     new_search_url: String,
     /// The running read or test: the endpoint's name and its job.
     pub(super) job: Option<(String, Job<Done>)>,
+    credentials: credentials::Queue,
 }
 
 impl std::fmt::Debug for Read {
@@ -824,26 +827,7 @@ fn rule_rows(st: &AppState) -> Vec<Row> {
 
 /// Reads which endpoints have a saved key (the page is opening).
 pub(super) fn load(st: &mut AppState) {
-    st.native_page.saved.clear();
-    st.native_page.signed_in.clear();
-    if let crate::source::Source::Real(roots) = &st.source {
-        for e in &st.config.native_agent.endpoints {
-            if e.chatgpt {
-                if let Ok(Some(stored)) = crate::chatgpt_login::read(roots, &e.name) {
-                    st.native_page.signed_in.insert(e.name.clone(), stored.grant.email.clone());
-                }
-                continue;
-            }
-            let secret = e.secret();
-            let saved = matches!(claude_switch_core::secret::read(roots, &secret), Ok(Some(_)));
-            st.native_page.saved.insert(secret, saved);
-        }
-        for p in st.config.native_agent.search.iter().filter(|p| p.kind != SearchKind::SearXng) {
-            let secret = claude_switch_core::config::search_secret(&p.name);
-            let saved = matches!(claude_switch_core::secret::read(roots, &secret), Ok(Some(_)));
-            st.native_page.saved.insert(secret, saved);
-        }
-    }
+    credentials::load(st);
 }
 
 /// A change or a press on the page.
@@ -1038,35 +1022,11 @@ fn add(st: &mut AppState) {
 }
 
 pub(super) fn save_key(st: &mut AppState, name: &str) {
-    let key = st.native_page.typed_keys.get(name).map(|k| k.trim().to_owned()).unwrap_or_default();
-    if key.is_empty() {
-        st.error("No key was saved", "Type the key into the API key field first.".to_owned());
-        return;
-    }
-    let crate::source::Source::Real(roots) = &st.source else {
-        st.toast("The demo saves no keys.".into(), std::time::Instant::now());
-        return;
-    };
-    match claude_switch_core::secret::save(roots, name, &key) {
-        Ok(()) => {
-            st.native_page.typed_keys.remove(name);
-            st.native_page.saved.insert(name.to_owned(), true);
-            let shown = name.strip_prefix("search/").or(name.strip_prefix("provider/")).unwrap_or(name);
-            st.toast(format!("The key for {shown} is saved."), std::time::Instant::now());
-        }
-        // The error is the store's; it never holds the key.
-        Err(e) => st.error("The key was not saved", e.to_string()),
-    }
+    credentials::save(st, name, None);
 }
 
 pub(super) fn remove_key(st: &mut AppState, name: &str) {
-    let crate::source::Source::Real(roots) = &st.source else { return };
-    match claude_switch_core::secret::remove(roots, name) {
-        Ok(()) => {
-            st.native_page.saved.insert(name.to_owned(), false);
-        }
-        Err(e) => st.error("The key was not removed", e.to_string()),
-    }
+    credentials::remove(st, name, None);
 }
 
 /// Reads the models (`models`) or tests the endpoint on a worker thread.
@@ -1076,6 +1036,10 @@ pub(super) fn start(st: &mut AppState, i: usize, models: bool) {
         return;
     }
     let e = st.config.native_agent.endpoints[i].clone();
+    if st.native_page.credentials.changing(&e.secret()) {
+        st.toast("Wait for the key change to finish.".into(), std::time::Instant::now());
+        return;
+    }
     let model = match e.models.first() {
         Some(m) => m.id.clone(),
         None if models => String::new(),
@@ -1113,6 +1077,10 @@ pub(super) fn start(st: &mut AppState, i: usize, models: bool) {
 
 /// Shows what a read or test found. True when one ended.
 pub(crate) fn take_job(st: &mut AppState) -> bool {
+    credentials::take(st) | take_endpoint_job(st)
+}
+
+fn take_endpoint_job(st: &mut AppState) -> bool {
     if !st.native_page.job.as_ref().is_some_and(|(_, job)| !job.running()) {
         return false;
     }
@@ -1421,12 +1389,21 @@ mod tests {
         add_one(&mut st, "GPT", "http://gw:8080", 0);
         apply(&mut st, id(0, KEY), Some(Value::Text(" sk-secret-typed-456 ".into())));
         apply(&mut st, id(0, SAVE_KEY), None);
+        let wait = |st: &mut AppState| {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            while !credentials::take(st) {
+                assert!(std::time::Instant::now() < deadline, "the key job did not finish");
+                std::thread::yield_now();
+            }
+        };
+        wait(&mut st);
         assert_eq!(claude_switch_core::secret::read(&roots, "GPT").unwrap().as_deref(), Some("sk-secret-typed-456"));
         assert_eq!(st.native_page.saved.get("GPT"), Some(&true));
         assert!(st.native_page.typed_keys.is_empty(), "the typed key is dropped once saved");
         let file = std::fs::read_to_string(roots.config_file()).unwrap();
         assert!(file.contains("\"nativeAgent\"") && !file.contains("sk-secret"), "{file}");
         apply(&mut st, id(0, REMOVE_KEY), None);
+        wait(&mut st);
         assert_eq!(claude_switch_core::secret::read(&roots, "GPT").unwrap(), None);
     }
 
