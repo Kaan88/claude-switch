@@ -830,7 +830,15 @@ impl AppState {
     pub(crate) fn ask_native_compaction(&mut self, id: u64) {
         let Some(live) = self.native_lives.get(&id) else { return };
         live.meter.compact.store(true, Ordering::Relaxed);
-        if !live.meter.idle.load(Ordering::Relaxed) {
+        if self
+            .tabs
+            .get(id)
+            .and_then(|t| t.opencode_chat.as_ref())
+            .and_then(|p| p.attention_status())
+            .is_some_and(|s| s.revert.is_some())
+        {
+            self.toast("Compaction waits for Redo or the next message.".into(), Instant::now());
+        } else if !live.meter.idle.load(Ordering::Relaxed) {
             self.toast("The conversation is compacted once the turn ends.".into(), Instant::now());
         }
         self.check_native_points(Instant::now());
@@ -954,6 +962,10 @@ impl AppState {
             if live.writing() || !live.meter.idle.load(Ordering::Relaxed) {
                 continue;
             }
+            let Some(tab) = self.tabs.get(*id) else { continue };
+            if tab.opencode_chat.as_ref().and_then(|p| p.attention_status()).is_some_and(|s| s.revert.is_some()) {
+                continue;
+            }
             // `/compact` or the menu: at once, cold or not, since the user asked.
             if live.meter.compact.load(Ordering::Relaxed) {
                 compact.push((*id, None));
@@ -962,7 +974,7 @@ impl AppState {
             if live.offered && prefs.auto != AutoHandover::Automatic {
                 continue;
             }
-            let Some(native) = self.tabs.get(*id).and_then(|t| t.native.as_ref()) else { continue };
+            let Some(native) = &tab.native else { continue };
             // The wait of the endpoint the tab is on now: moved to another, it waits that one's.
             let cold = endpoint.as_ref().map(Endpoint::cold_wait).unwrap_or_default();
             let window = endpoint

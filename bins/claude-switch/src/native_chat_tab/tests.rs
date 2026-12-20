@@ -992,3 +992,27 @@ fn automatic_writer_failures_back_off_until_the_context_reaches_the_next_point()
         assert!(!st.native_lives[&id].writing(), "a failing writer cannot spin at the hard point");
     }
 }
+
+#[test]
+fn an_open_native_tab_does_not_start_compaction_while_undo_is_staged() {
+    let model = FakeModel::start(vec![fake::anthropic_turn(&["Answer."], &[], Tokens::default())]);
+    let (mut st, id, file, saved, dir) = tab_with_a_turn("staged-undo", &model, "A question");
+    st.close_tab_now(id);
+    {
+        let mut config = agent_config(&endpoint(&model.url), String::new(), "sonnet");
+        config.cwd.clone_from(&dir);
+        let session =
+            claude_switch_agent::Session::open_file(saved.session.clone(), config, &file, Arc::new(|| {})).unwrap();
+        let prompt = session.shown().into_iter().find_map(|s| s.message_id).unwrap();
+        session.stage_undo(&prompt, false).unwrap();
+    }
+    let id = st.open_native_agent_tab(&dir, Some(saved), None).unwrap();
+    st.drain_opencode_chats(Instant::now());
+    st.config.compact.auto = AutoHandover::Automatic;
+    st.native_lives[&id].meter.full.store(true, Ordering::Relaxed);
+    st.check_native_points(Instant::now());
+    assert!(!st.native_lives[&id].writing());
+    assert_eq!(st.native_cold_deadline(), None);
+    st.ask_native_compaction(id);
+    assert!(!st.native_lives[&id].writing());
+}

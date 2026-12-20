@@ -659,7 +659,11 @@ impl Inner {
             Command::Compact { operation, .. } => {
                 self.ack(operation);
                 self.meter.compact.store(true, std::sync::atomic::Ordering::Relaxed);
-                self.notice(COMPACTING);
+                self.notice(if self.status.revert.is_some() {
+                    "Compaction waits for Redo or the next message."
+                } else {
+                    COMPACTING
+                });
             }
             Command::SendCommitRevert { operation, id, text, expected } => {
                 self.ack(operation);
@@ -870,7 +874,12 @@ impl Inner {
     fn compacted(&mut self, result: Summarized, quiet: bool) -> CompactionOutcome {
         let applied = match result {
             Ok((summary, basis)) => {
-                if quiet && (self.session.is_running() || self.session.is_asking() || self.session.version() != basis) {
+                if quiet
+                    && (self.session.is_running()
+                        || self.session.is_asking()
+                        || self.session.version() != basis
+                        || self.status.revert.is_some())
+                {
                     return CompactionOutcome::Discarded;
                 }
                 self.session.compact(&summary, basis)
