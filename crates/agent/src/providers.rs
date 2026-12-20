@@ -359,7 +359,8 @@ impl Preset {
             }
             // `http://localhost:1234/v1` is how many servers give their address, and the
             // definition adds its own `/v1`.
-            if out[at + hole.len()..].starts_with("/v1/") {
+            let tail = &out[at + hole.len()..];
+            if tail == "/v1" || tail.starts_with("/v1/") {
                 value = value.strip_suffix("/v1").unwrap_or(&value).to_owned();
             }
             out.replace_range(at..at + hole.len(), &value);

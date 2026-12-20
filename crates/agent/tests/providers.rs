@@ -677,6 +677,14 @@ fn every_definition_of_oi_kit_is_in_the_list_once() {
 }
 
 #[test]
+fn routstr_adds_only_one_version_segment() {
+    let server = FakeModel::start(openai_replies());
+    let host = [("ROUTSTR_HOST", "https://routstr.example/v1/")];
+    let r = turn("routstr", &server, config(&server, "routstr", &host, "gateway-only-name"), Some((50, 4)));
+    assert_eq!(asked(&r[0]), "https://routstr.example/v1/chat/completions");
+}
+
+#[test]
 fn an_address_holds_nothing_odd() {
     let at = |id: &str, field: &str, value: &str| {
         providers::find(id).unwrap().address(&[(field.to_owned(), value.to_owned())])
