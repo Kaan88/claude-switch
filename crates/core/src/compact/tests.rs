@@ -1222,6 +1222,7 @@ fn oversized_native_tool_pictures_do_not_block_later_summaries() {
         writeln!(out).unwrap();
         let mut record = message("user", json!([]));
         record["native"] = json!({"content":[{"type":"toolResponse","id":"shot","toolResult":{"status":"success","value":{"content":"PAYLOAD"}}}]});
+        record["native"]["metadata"] = json!({"data":"quoted \"value\"","blob":"escaped \\ and \"quote\"" });
         let encoded = record.to_string();
         let (prefix, suffix) = encoded.split_once("\"PAYLOAD\"").unwrap();
         write!(out, "{prefix}[").unwrap();

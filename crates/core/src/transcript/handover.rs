@@ -149,27 +149,95 @@ fn failure_excerpt(text: &str) -> Option<String> {
     Some(format!("[...]{}", joined.chars().skip(skip).collect::<String>()))
 }
 
-/// Native JSONL is compact JSON. Skip base64 strings while rereading an
-/// oversized message, keeping the normal memory bound for everything else.
-/// Escaped quotes inside text cannot start a field. Validate the envelope
-/// before accepting the reduced record.
-fn without_pictures(source: impl Read, line: &mut Vec<u8>) -> io::Result<bool> {
-    use std::io::BufRead;
-    let mut input = BufReader::new(source);
-    let mut skipped = false;
-    while line.len() <= MAX_LINE {
-        let room = MAX_LINE + 1 - line.len();
-        if (&mut input).take(room as u64).read_until(b'"', line)? == 0 {
-            return Ok(skipped);
-        }
-        if line.ends_with(br#""data":""#) || line.ends_with(br#""blob":""#) {
-            // The payload has no escapes in the native serializer.
-            input.skip_until(b'"')?;
-            line.push(b'"');
-            skipped = true;
+/// Record the offsets of payloads only at the content paths native
+/// messages use. Tool arguments and arbitrary metadata are never pictures.
+fn picture_offsets(record: &Value) -> std::collections::HashSet<u64> {
+    fn picture(block: &Value) -> Option<u64> {
+        match block["type"].as_str()? {
+            "image" => block["data"].as_u64().or_else(|| block["source"]["data"].as_u64()),
+            "resource" if block["resource"]["mimeType"].as_str()?.get(..6)?.eq_ignore_ascii_case("image/") => {
+                block["resource"]["blob"].as_u64()
+            }
+            _ => None,
         }
     }
-    Ok(false)
+    let mut offsets = std::collections::HashSet::new();
+    for message in [&record["native"], &record["message"]].into_iter().chain(blocks(&record["conversation"])) {
+        for block in blocks(&message["content"]) {
+            let parts = match block["type"].as_str() {
+                Some("toolResponse") => &block["toolResult"]["value"]["content"],
+                Some("tool_result") => &block["content"],
+                _ => {
+                    offsets.extend(picture(block));
+                    continue;
+                }
+            };
+            offsets.extend(blocks(parts).filter_map(picture));
+        }
+    }
+    offsets
+}
+
+/// Native JSONL uses compact keys. Temporarily index candidate strings by
+/// file position so the type and MIME can follow the payload. Serde reads
+/// the complete string, including escaped quotes, without allocating it.
+fn without_pictures(source: &mut File, count: u64, line: &mut Vec<u8>) -> io::Result<bool> {
+    use std::io::{BufRead, Seek, SeekFrom};
+    let start = source.stream_position()?;
+    let mut input = BufReader::new((&mut *source).take(count));
+    let mut fields = Vec::new();
+    let mut pos = 0;
+    while line.len() <= MAX_LINE {
+        let room = MAX_LINE + 1 - line.len();
+        let n = (&mut input).take(room as u64).read_until(b'"', line)?;
+        if n == 0 {
+            break;
+        }
+        pos += n as u64;
+        if line.ends_with(br#""data":""#) || line.ends_with(br#""blob":""#) {
+            let from = pos - 1;
+            let reader = (&b"\""[..]).chain(&mut input);
+            let mut string = serde_json::Deserializer::from_reader(reader).into_iter::<serde::de::IgnoredAny>();
+            if !matches!(string.next(), Some(Ok(_))) {
+                return Ok(false);
+            }
+            pos = from + string.byte_offset() as u64;
+            line.pop();
+            let at = line.len();
+            line.extend_from_slice(from.to_string().as_bytes());
+            fields.push((at..line.len(), from..pos));
+        }
+    }
+    if line.len() > MAX_LINE || fields.is_empty() {
+        return Ok(false);
+    }
+    let Ok(record) = serde_json::from_slice::<Value>(line) else { return Ok(false) };
+    if !record["native"].is_object() && record["type"] != "native-agent" {
+        return Ok(false);
+    }
+    let pictures = picture_offsets(&record);
+    if pictures.is_empty() {
+        return Ok(false);
+    }
+    let mut output = Vec::new();
+    let mut cursor = 0;
+    for (field, bytes) in fields {
+        output.extend_from_slice(&line[cursor..field.start]);
+        cursor = field.end;
+        if pictures.contains(&bytes.start) {
+            output.extend_from_slice(b"\"\"");
+        } else {
+            let len = bytes.end - bytes.start;
+            if len > MAX_LINE.saturating_sub(output.len()) as u64 {
+                return Ok(false);
+            }
+            source.seek(SeekFrom::Start(start + bytes.start))?;
+            (&mut *source).take(len).read_to_end(&mut output)?;
+        }
+    }
+    output.extend_from_slice(&line[cursor..]);
+    *line = output;
+    Ok(line.len() <= MAX_LINE)
 }
 
 pub(crate) fn read(path: &Path, cancelled: impl Fn() -> bool, mut visit: impl FnMut(Entry)) -> io::Result<Vec<Task>> {
@@ -217,13 +285,7 @@ pub(crate) fn read(path: &Path, cancelled: impl Fn() -> bool, mut visit: impl Fn
                 use std::io::{Seek, SeekFrom};
                 let mut source = File::open(path)?;
                 source.seek(SeekFrom::Start(start))?;
-                if without_pictures((&mut source).take(count), &mut line)? {
-                    let native = serde_json::from_slice::<Value>(&line)
-                        .ok()
-                        .is_some_and(|v| v["native"].is_object() || v["type"] == "native-agent");
-                    if !native {
-                        return Err(io::Error::new(io::ErrorKind::InvalidData, "A transcript record exceeds 48 MiB"));
-                    }
+                if without_pictures(&mut source, count, &mut line)? {
                     oversized = false;
                 } else {
                     line.clear();
@@ -385,4 +447,30 @@ fn delegates(name: &str) -> bool {
     }
     let lower = name.to_ascii_lowercase();
     lower.starts_with("mcp__") && ["worker", "agent", "delegate"].iter().any(|w| lower.contains(w))
+}
+
+#[cfg(test)]
+#[test]
+fn picture_filter_preserves_data_and_blob_in_tool_arguments() {
+    use serde_json::json;
+    let t = crate::util::testing::TempDir::new("picture-filter");
+    let file = t.0.join("record");
+    let args = json!({"data":"quoted \"text\"","blob":"a\\b","nested":{"type":"image","data":"text"}});
+    let record = json!({"native":{"content":[
+        {"type":"toolRequest","toolCall":{"value":{"arguments":args}}},
+        {"type":"image","data":"AAAA"},
+        {"type":"toolResponse","toolResult":{"value":{"content":[
+            {"type":"resource","resource":{"blob":"BBBB","mimeType":"image/png"}},
+            {"type":"resource","resource":{"blob":"CCCC","mimeType":"audio/mp3"}}
+        ]}}}
+    ]}});
+    std::fs::write(&file, record.to_string()).unwrap();
+    let mut source = File::open(file).unwrap();
+    let len = source.metadata().unwrap().len();
+    let mut line = Vec::new();
+    assert!(without_pictures(&mut source, len, &mut line).unwrap());
+    let mut expected = record;
+    expected["native"]["content"][1]["data"] = json!("");
+    expected["native"]["content"][2]["toolResult"]["value"]["content"][0]["resource"]["blob"] = json!("");
+    assert!(serde_json::from_slice::<Value>(&line).unwrap() == expected);
 }
