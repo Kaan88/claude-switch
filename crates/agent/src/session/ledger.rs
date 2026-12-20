@@ -126,7 +126,9 @@ fn each_ending_in_the_provider_request_once() {
                 let prompt = Message::user().with_text("second").with_generated_id_if_missing();
                 let cut = prompt.id.clone().unwrap();
                 store.append(prompt).unwrap();
+                let cached = store.delivery();
                 let basis = s.prepare_history_read().unwrap();
+                assert!(Arc::ptr_eq(&cached, &store.delivery()));
                 let broken =
                     |on: Option<&str>| *s.inner.file.as_ref().unwrap().broken.lock().unwrap() = on.map(str::to_owned);
                 if event == Save && moment == Finished {
@@ -343,6 +345,56 @@ fn each_ending_in_the_provider_request_once() {
 }
 
 #[test]
+fn old_notices_and_answers_keep_their_ranges_on_both_opens() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("old.jsonl");
+    {
+        let (h, _) = History::open(&path, "old", dir.path(), "test").unwrap();
+        let save = |m: Message| h.message(&m, None).unwrap();
+        for (call, id, job) in
+            [("a", "bash_1", ""), ("b", "bash_2", ""), ("c", "call_3", "job_3"), ("d", "call_4", "job_4")]
+        {
+            if job.is_empty() {
+                save(request(call, "Bash", json!({})));
+                save(response(call, &format!("{}{id}.", crate::tools::shells::STARTED)));
+            } else {
+                save(request(call, "mcp__w__run", json!({})));
+                save(response(call, &format!("started {job} on w. {}{id}.", crate::tools::shells::MOVED)));
+            }
+        }
+        let mut notice = Message::user().with_text("notice");
+        notice.metadata.set_operation_note("background", "ids", json!(["bash_1"]));
+        notice.metadata.set_operation_note("background", "shown", json!(["finished\nONE"]));
+        save(notice);
+        save(request("look", "BashOutput", json!({"bash_id":"bash_2"})));
+        save(response("look", "Status: finished, exit code 0\n\nTWO"));
+        save(request("jobs", "mcp__w__result", json!({"jobs":["job_3","job_4"]})));
+        save(response(
+            "jobs",
+            &format!(
+                "{}call_3, call_4.\ncall_3 was answered after 1 s:\nTHREE\ncall_4 was answered after 2 s:\nFOUR\n",
+                crate::news::ALREADY
+            ),
+        ));
+    }
+    for _ in 0..2 {
+        let mut config = Config::new(Format::Anthropic, "http://127.0.0.1:1", Secret::new("k"), "test");
+        config.cwd = dir.path().into();
+        config.claude_home = None;
+        let session = Session::open_file("old", config, &path, Arc::new(|| ())).unwrap();
+        let mut scan = crate::news::scan(&session.conversation());
+        for (id, expected) in [("bash_1", "ONE"), ("bash_2", "TWO"), ("call_3", "THREE"), ("call_4", "FOUR")] {
+            let args = json!({"bash_id":id});
+            let read = |scan: &mut crate::news::Scan| {
+                BashOutput::read(session.inner.tools.context(), args.as_object().unwrap(), "read", scan).unwrap()
+            };
+            assert!(read(&mut scan).contains("(no new output)"), "{id}");
+            assert_eq!(read(&mut Default::default()).split_once("\n\n").unwrap().1, expected);
+        }
+    }
+}
+
+#[test]
 fn a_reader_refreshes_the_ledger_only_after_taking_the_writer() {
     let dir = tempfile::tempdir().unwrap();
     let open = || {
@@ -381,7 +433,9 @@ fn child_runs_keep_their_own_ids_when_a_tool_call_is_reused() {
         let store = &s.inner.store;
         let ledger = &s.inner.tools.context().shells;
         let start = |id: &str| {
-            store.append(request("task", "Task", json!({"run_in_background":true}))).unwrap();
+            let mut msg = request("task", "Task", json!({"run_in_background":true}));
+            msg.id = Some("same-assistant".into());
+            store.append(msg).unwrap();
             let work = ledger.fixture_child(id.into());
             finish(ledger, &work);
             // A blocking sibling is still holding up both tool responses.

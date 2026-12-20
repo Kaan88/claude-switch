@@ -249,8 +249,21 @@ struct Read {
     end: bool,
 }
 
-#[derive(Default)]
+/// Request IDs and even assistant message IDs can repeat after an undo.
+/// Stamp the assembled request once, before persisting or publishing it.
+pub(crate) fn mark_launch(m: &mut Message) {
+    if m.content.iter().any(|c| matches!(c, MessageContent::ToolRequest(_))) {
+        m.metadata.set_operation_note(NOTE, "launch", json!(uuid::Uuid::new_v4().to_string()));
+    }
+}
+
+pub(crate) fn launch(m: &Message) -> Option<String> {
+    m.metadata.operation_note(NOTE, "launch").and_then(Value::as_str).map(str::to_owned).or_else(|| m.id.clone())
+}
+
+#[derive(Default, Clone)]
 pub(crate) struct Scan {
+    pub last_notice: bool,
     pub told: HashSet<String>,
     pub calls: HashSet<String>,
     pub launches: HashSet<String>,
@@ -305,13 +318,14 @@ pub(crate) fn answered(c: &Conversation) -> Scan {
 
 fn delivery(c: &Conversation, mut visible: bool) -> Scan {
     let mut scan = Scan::default();
+    scan.last_notice = c.last().is_some_and(is_news);
     let mut answered = false;
     let mut evidence = Vec::new();
     for m in c.messages().iter().rev() {
         for content in &m.content {
             if let MessageContent::ToolRequest(r) = content {
                 scan.calls.insert(r.id.clone());
-                scan.launches.extend(m.id.clone());
+                scan.launches.extend(launch(m));
             }
         }
         if answered || (visible && m.is_agent_visible()) {
@@ -347,16 +361,21 @@ pub(crate) fn legacy(c: &mut Conversation, records: &mut Vec<crate::tools::shell
     let mut requests = HashMap::new();
     let mut old: Vec<Record> = Vec::new();
     for m in c.messages_mut() {
+        if m.metadata.operation_note(NOTE, "reads").is_some() {
+            continue;
+        }
         if let Some(ids) = note(m, "ids") {
+            let mut ranges = Vec::new();
             for (id, text) in ids.iter().zip(shown(m).unwrap_or_default()) {
                 if let Some(r) = old.iter_mut().find(|r| r.id == *id) {
                     let (status, output) = text.split_once('\n').unwrap_or((&text, ""));
-                    r.output = output.into();
+                    let from = r.output.len();
+                    r.output.push_str(output);
+                    ranges.push(Read { id: id.clone(), from, to: r.output.len(), end: true });
                     r.end = Some((legacy_end(status), m.created * 1000));
                 }
             }
-        }
-        if m.metadata.operation_note(NOTE, "reads").is_some() {
+            m.metadata.set_operation_note(NOTE, "reads", json!(ranges));
             continue;
         }
         let mut reads = Scan::default();
@@ -369,7 +388,7 @@ pub(crate) fn legacy(c: &mut Conversation, records: &mut Vec<crate::tools::shell
                             (
                                 call.name.to_string(),
                                 Value::Object(call.arguments.clone().unwrap_or_default()),
-                                m.id.clone(),
+                                launch(m),
                             ),
                         );
                     }
@@ -386,9 +405,7 @@ pub(crate) fn legacy(c: &mut Conversation, records: &mut Vec<crate::tools::shell
                     let key = |k: &str| input[k].as_str().unwrap_or_default();
                     let mut ends = Vec::new();
                     match name.as_str() {
-                        "BashOutput" if first.starts_with("Status: ") && !first.starts_with("Status: running") => {
-                            ends.push(key("bash_id"))
-                        }
+                        "BashOutput" if first.starts_with("Status: ") => ends.push(key("bash_id")),
                         "KillShell" if first.contains(" had already ended.") || first.starts_with("Ended ") => {
                             ends.push(key("shell_id"))
                         }
@@ -397,15 +414,39 @@ pub(crate) fn legacy(c: &mut Conversation, records: &mut Vec<crate::tools::shell
                         }
                         _ => {}
                     }
-                    for id in ends {
-                        reads.read(&r.id, id, 0, true);
+                    for (index, &id) in ends.iter().enumerate() {
+                        let ended = !first.starts_with("Status: running");
+                        let mut to = 0;
                         if let Some(entry) = old.iter_mut().find(|v| v.id == id) {
-                            let how = if first.starts_with("Ended ") { Ending::Killed } else { legacy_end(first) };
-                            entry.end = Some((how, m.created * 1000));
-                            if let Some((_, output)) = text.split_once('\n') {
+                            let mut status = first;
+                            let output = if name == "BashOutput" {
+                                text.split_once('\n').map_or("", |(_, s)| s.strip_prefix('\n').unwrap_or(s))
+                            } else if first.starts_with(ALREADY) {
+                                // Old multi-job replies have a status header per ID.
+                                let mut section = text.split_once(&format!("\n{id} ")).map_or("", |(_, s)| s);
+                                if let Some(next) = ends.get(index + 1)
+                                    && let Some((part, _)) = section.split_once(&format!("\n{next} "))
+                                {
+                                    section = part;
+                                }
+                                let (header, body) = section.split_once('\n').unwrap_or((section, ""));
+                                status = header;
+                                body.strip_suffix('\n').unwrap_or(body)
+                            } else {
+                                ""
+                            };
+                            if ended {
+                                let how = if first.starts_with("Ended ") { Ending::Killed } else { legacy_end(status) };
+                                entry.end = Some((how, m.created * 1000));
+                            }
+                            let from = entry.output.len();
+                            if !matches!(output, "(no new output)" | "(it wrote nothing)") {
                                 entry.output.push_str(output);
                             }
+                            to = entry.output.len();
+                            reads.offsets.insert(id.into(), from);
                         }
+                        reads.read(&r.id, id, to, ended);
                     }
                     if let Some((server, "cancel")) = mcp {
                         for entry in &mut old {
@@ -428,9 +469,7 @@ pub(crate) fn legacy(c: &mut Conversation, records: &mut Vec<crate::tools::shell
                     };
                     let Some(id) = after.and_then(|s| s.split('.').next()) else { continue };
                     let Some(suffix) = id.strip_prefix(prefix) else { continue };
-                    if known.contains(id)
-                        || (suffix.parse::<u64>().is_err()
-                            && !(prefix == "agent_" && uuid::Uuid::parse_str(suffix).is_ok()))
+                    if suffix.parse::<u64>().is_err() && !(prefix == "agent_" && uuid::Uuid::parse_str(suffix).is_ok())
                     {
                         continue;
                     }
@@ -465,7 +504,7 @@ pub(crate) fn legacy(c: &mut Conversation, records: &mut Vec<crate::tools::shell
             reads.annotate(m);
         }
     }
-    records.extend(old);
+    records.extend(old.into_iter().filter(|r| !known.contains(&r.id)));
 }
 
 fn legacy_end(status: &str) -> Ending {

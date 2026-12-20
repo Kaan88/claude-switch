@@ -749,7 +749,7 @@ impl Session {
         let _gate = shells.sealed.lock().unwrap();
         let mut compacted = crate::compaction::compacted(conversation.messages(), summary);
         if self.inner.config.wake
-            && let Some(news) = shells.news(&compacted, false, Delivery::Automatic)
+            && let Some(news) = shells.news(&crate::news::scan(&compacted), false, Delivery::Automatic)
         {
             compacted.push(news);
         }
@@ -846,7 +846,7 @@ impl Session {
         self.flush_results()?;
         self.inner.save_news()?;
         let target = &next.inner.tools.context().shells;
-        let running = shells.transfer(&self.inner.store.snapshot(), target);
+        let running = shells.transfer(&self.inner.store.answered(), target);
         next.settle()?;
         shells.adopt_running(target, running);
         *sealed = true;
@@ -1193,11 +1193,11 @@ impl Inner {
 
     /// Background work that ended and the conversation does not tell the model of.
     fn has_news(&self) -> bool {
-        let conversation = self.store.snapshot();
+        let current = self.store.delivery();
+        let scan = current.get().unwrap();
         // Compaction can install a notice during the gather delay. The next
         // inference already has it, but still needs to start if allowed.
-        conversation.last().is_some_and(crate::news::is_news)
-            || !self.tools.context().shells.pending(&crate::news::scan(&conversation), Delivery::Automatic).is_empty()
+        scan.last_notice || !self.tools.context().shells.pending(scan, Delivery::Automatic).is_empty()
     }
 
     /// Whether background work that ended may go to the model now without the user.
@@ -1236,7 +1236,7 @@ impl Inner {
         if !self.config.wake {
             return None;
         }
-        self.tools.context().shells.news(&self.store.snapshot(), steered, delivery)
+        self.tools.context().shells.news(self.store.delivery().get().unwrap(), steered, delivery)
     }
 
     /// Saves that message, as the next one of the user would have it saved before it: the model

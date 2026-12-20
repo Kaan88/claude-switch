@@ -422,6 +422,34 @@ fn job<'a>(id: &'a str, label: &str) -> Call<'a> {
 }
 
 #[test]
+fn a_failed_wait_does_not_answer_a_later_result_request() {
+    for wait in [0, 30] {
+        let dir = folder(&format!("retry-wait-{wait}"));
+        std::fs::write(dir.join("fail-first"), "").unwrap();
+        std::fs::write(dir.join("job_1-build.done"), "RETRY_REPORT").unwrap();
+        let (tx, gate) = mpsc::channel();
+        let model = FakeModel::start(vec![
+            turn(&[job("r1", "build")]),
+            Reply::Gate(
+                gate,
+                Box::new(turn(&[Call(
+                    "read",
+                    "mcp__cliworkers__result",
+                    json!({"job":"job_1-build","wait_seconds":wait}),
+                )])),
+            ),
+            say("Done."),
+        ]);
+        let mut t = open_with(&model, &dir, |c| c.mcp_servers = vec![bridge(&dir)]);
+        t.s.send("build");
+        t.ended(1);
+        tx.send(()).unwrap();
+        t.turns(1);
+        assert_eq!(sent(&model, 2).matches("RETRY_REPORT").count(), 1);
+    }
+}
+
+#[test]
 fn zero_wait_while_a_job_runs_does_not_start_another_bridge_call() {
     let dir = folder("jobs-zero");
     let model = FakeModel::start(vec![

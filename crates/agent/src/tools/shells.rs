@@ -15,7 +15,7 @@ use std::sync::{Arc, Condvar, Mutex, OnceLock, Weak};
 use std::time::Duration;
 
 use crate::news::Scan;
-use oi_kit_provider_types::conversation::Conversation;
+
 use rmcp::model::JsonObject;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -637,13 +637,12 @@ impl Shells {
 
     pub(crate) fn news(
         &self,
-        conversation: &Conversation,
+        scan: &Scan,
         steered: bool,
         delivery: Delivery,
     ) -> Option<oi_kit_provider_types::conversation::message::Message> {
-        let scan = crate::news::scan(conversation);
-        let ended = self.pending(&scan, delivery);
-        (!ended.is_empty()).then(|| crate::news::message(&ended, steered, &scan))
+        let ended = self.pending(scan, delivery);
+        (!ended.is_empty()).then(|| crate::news::message(&ended, steered, scan))
     }
 
     pub(crate) fn restore(&self, store: crate::store::Store, records: Vec<Record>, known: usize) {
@@ -691,11 +690,10 @@ impl Shells {
 
     /// Imported entries have no local launch call. Their output is still
     /// available to BashOutput in the new session, including after restart.
-    pub(crate) fn transfer(&self, conversation: &Conversation, target: &Self) -> Vec<Arc<Background>> {
+    pub(crate) fn transfer(&self, scan: &Scan, target: &Self) -> Vec<Arc<Background>> {
         let mut running = Vec::new();
-        let scan = crate::news::answered(conversation);
         target.next.fetch_max(self.next.load(Ordering::Relaxed), Ordering::Relaxed);
-        for b in self.pending(&scan, Delivery::Handover) {
+        for b in self.pending(scan, Delivery::Handover) {
             let mut record = b.record();
             record.call.clear();
             record.launch = None;
@@ -872,7 +870,7 @@ impl Shells {
             let Some(b) = list.iter().rev().find(|b| {
                 b.waits_for()
                     .is_some_and(|(s, t, i)| s == server && t == "result" && crate::news::waits_only_for(&i, job))
-                    && !matches!(b.ending(), Some(Ending::Killed | Ending::Lost))
+                    && (self.paused(b) || matches!(b.ending(), None | Some(Ending::Exit(0))))
             }) else {
                 unknown.push(job);
                 continue;
