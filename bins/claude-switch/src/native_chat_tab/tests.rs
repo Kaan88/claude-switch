@@ -824,6 +824,13 @@ fn a_held_handover_and_picture_draft_stay_separate_after_reopen() {
     let held = pane.attach().unsent;
     assert_eq!(held.len(), 1);
     assert!(held[0].text.full.contains("private fixture checkpoint"));
+    assert!(
+        pane.attention_status()
+            .unwrap()
+            .outgoing
+            .iter()
+            .any(|o| { o.id == held[0].id && o.state == crate::opencode_chat::types::SendState::Held })
+    );
     assert!(st.toasts.find(|t| t.contains("destination changed")).is_some());
     drop(session);
     let restore = crate::resume_tabs::native_resume_snapshot(&st.tabs);
@@ -848,12 +855,21 @@ fn a_staged_undo_blocks_a_handover_at_start_and_at_apply() {
             Box::new(fake::anthropic_turn(&[r#"{"goal":"fixture checkpoint"}"#], &[], Tokens::default())),
         ),
     ]);
-    let (mut st, id, _, saved, _) = tab_with_a_turn("handover-staged-undo", &model, "One question");
+    let (mut st, id, _) = tab_with_history("handover-staged-undo", &model);
+    let saved = st.tabs.get(id).unwrap().native.clone().unwrap();
     let session = st.native_session(id).unwrap();
+    session.send("One question");
+    let until = Instant::now() + Duration::from_secs(20);
+    while session.is_running() {
+        assert!(Instant::now() < until);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    session.drain();
     let prompt = session.shown().into_iter().find_map(|item| item.message_id).unwrap();
     session.stage_undo(&prompt, false).unwrap();
     st.start_native_handover(id);
     assert!(!st.native_lives[&id].writing());
+    assert!(st.toasts.find(|t| t.contains(HANDOVER_UNDO)).is_some());
     assert_eq!(model.model_requests().len(), 1);
     session.redo(false).unwrap();
     st.start_native_handover(id);
@@ -869,6 +885,13 @@ fn a_staged_undo_blocks_a_handover_at_start_and_at_apply() {
     assert!(session.staged().is_some());
     assert!(st.toasts.find(|t| t.contains(HANDOVER_UNDO)).is_some());
     assert_eq!(model.model_requests().len(), 2);
+    // A discarded summary must release the pause on worker wakes.
+    session.redo(false).unwrap();
+    model.push(fake::anthropic_turn(&["Seen."], &[], Tokens::default()));
+    session.fake_worker("after_redo")();
+    wait(&mut st, "worker wake after redo", |_| {
+        model.model_requests().iter().any(|r| r.json()["messages"].to_string().contains("REPORT_after_redo"))
+    });
 }
 
 #[test]

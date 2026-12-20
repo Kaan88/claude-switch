@@ -1258,10 +1258,13 @@ impl AppState {
             .collect();
         for id in &done {
             let Some((job, basis)) = self.native_lives.get_mut(id).and_then(|l| l.handover.take()) else { continue };
+            let source = self.native_session(*id);
             if self.handover_waits_for_undo(*id) {
+                if let Some(s) = source {
+                    s.handing_over(false);
+                }
                 continue;
             }
-            let source = self.native_session(*id);
             // The conversation must be as it was when the summary was started, and at rest: a
             // message sent meanwhile would be in neither the summary nor the new session.
             let still_current = self.native_session(*id).is_some_and(|session| {
