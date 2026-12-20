@@ -1334,6 +1334,7 @@ fn open_covering_side_answer(pane: &mut OpenCodePane) {
     pane.side_question.answer = Some(Ok(claude_switch_agent::SideAnswer {
         text: "An offscreen fixture line.\n".repeat(24),
         context_note: Some("Some turns were omitted to fit the model's context window."),
+        ..Default::default()
     }));
 }
 
@@ -2781,6 +2782,8 @@ fn side_panel_toggles_opens_diff_and_magic_popup_and_respects_lost_press() {
             compacted_waiting: false,
             total_cost_nanos: 120_000_000,
             root_cost_nanos: 120_000_000,
+            side_tokens: 0,
+            side_cost_nanos: None,
             descendant_cost_nanos: 0,
             descendant_count: 0,
             estimated: None,

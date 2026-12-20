@@ -154,7 +154,7 @@ and issues of OpenCode 2.6.5 (CLI and desktop), not by running it. "Missing" is 
 |---|---|---|---|
 | 2 | Goals, with a separate reviewer that says when the goal is met | Only in Claude tabs | [#59437](https://github.com/anomalyco/opencode/pull/59437) |
 | 3 | Continue a subagent with its context; optionally in the background (blocking stays the default) | Task blocks and is one-shot | [#64073](https://github.com/anomalyco/opencode/issues/64073) |
-| 4 | `/btw`: a side question that is not added to the conversation | Native tabs use the effective model context in a tool-free request, disclose any trimming, and cancel the request on tab close | [docs](https://opencode.ai/docs/cli/tui) |
+| 4 | `/btw`: a side question that is not added to the conversation | Native tabs use the effective model context in a tool-free request, disclose trimming and token usage, and cancel the request on tab close | [docs](https://opencode.ai/docs/cli/tui) |
 | 5 | Continue after a usage limit | The tab says the account is out of usage. Needs the reset time from the gateway | [#43126](https://github.com/anomalyco/opencode/issues/43126) |
 | 6 | Comment on lines of a diff | Select lines in the current diff and add comments to the message draft | [#64410](https://github.com/anomalyco/opencode/pull/64410) |
 | 7 | `@` file picker in the message box | Native tabs complete relative paths with ignore rules and a bounded background scan | [docs](https://opencode.ai/docs/cli/tui) |

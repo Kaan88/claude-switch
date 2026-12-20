@@ -152,6 +152,12 @@ pub(super) struct SidePanel {
     order: order::Order,
     /// The agent or shell cards as last drawn, to keep the reader's place when one starts above.
     last_cards: Option<Arc<RailRows>>,
+    agent_revision: u64,
+    shell_revision: u64,
+    agent_count: (usize, usize),
+    shell_count: (usize, usize),
+    agent_timer: bool,
+    shell_timer: bool,
     agent_rows: Option<(u64, Arc<RailRows>)>,
     shell_rows: Option<(u64, Arc<RailRows>)>,
     /// Height before the cards when the whole body shares the cards scrollbar.
@@ -558,7 +564,7 @@ impl SidePanel {
             self.cards.hide();
             // Draw compact Context / Details toggle pill (styled like Claude Chat's context chip).
             if main_area.w >= 600.0 && main_area.h >= 60.0 {
-                let (n, _) = agents_count(panels);
+                let (n, _) = self.agent_count;
                 let label = if n > 0 { format!("Agents · {n}") } else { context_chip_label(&panels.context) };
                 let w = (p.measure(Face::Semibold, 11.5, &label) + 28.0).ceil().clamp(72.0, 180.0);
                 let chip = if composer_frame.w > 0.0 && main_area.right() - composer_frame.right() >= w + 22.0 {
@@ -622,18 +628,11 @@ impl SidePanel {
             (
                 Side::Agents,
                 Segment::new(p, "Agents", {
-                    let (running, total) = agents_count(panels);
+                    let (running, total) = self.agent_count;
                     count(running, total)
                 }),
             ),
-            (
-                Side::Shells,
-                Segment::new(
-                    p,
-                    "Shells",
-                    count(panels.shells.iter().filter(|c| c.state.active()).count(), panels.shells.len()),
-                ),
-            ),
+            (Side::Shells, Segment::new(p, "Shells", count(self.shell_count.0, self.shell_count.1))),
             (Side::Files, Segment::new(p, "Files", files)),
         ];
         let start = head.bottom() + 5.;
@@ -1039,13 +1038,21 @@ impl SidePanel {
         }
     }
 
+    /// Update the order keys and counts when publishers deliver panel data, outside paint.
+    pub fn observe_order(&mut self, panels: &PanelSnapshot) {
+        self.agent_revision = order::Order::agents_revision(panels);
+        self.shell_revision = order::Order::shells_revision(panels);
+        self.agent_count = agents_count(panels);
+        self.shell_count = (panels.shells.iter().filter(|s| s.state.active()).count(), panels.shells.len());
+        self.agent_timer = panels.children.iter().any(|c| c.state.active() && c.started > 0)
+            || panels.workers.iter().any(WorkerRun::live);
+        self.shell_timer = panels.shells.iter().any(|s| s.state.active() && s.started.is_some());
+    }
+
     pub fn timer_visible(&self, panels: &PanelSnapshot) -> bool {
         match self.selected(panels) {
-            Side::Agents => {
-                panels.children.iter().any(|c| c.state.active() && c.started > 0)
-                    || panels.workers.iter().any(WorkerRun::live)
-            }
-            Side::Shells => panels.shells.iter().any(|s| s.state.active() && s.started.is_some()),
+            Side::Agents => self.agent_timer,
+            Side::Shells => self.shell_timer,
             _ => false,
         }
     }
@@ -1054,7 +1061,7 @@ impl SidePanel {
         self.side.unwrap_or_else(|| {
             if !panels.children.is_empty() || !panels.workers.is_empty() {
                 Side::Agents
-            } else if panels.shells.iter().any(|s| s.state.active()) {
+            } else if self.shell_count.0 > 0 {
                 Side::Shells
             } else if !panels.todos.is_empty() {
                 Side::Tasks
@@ -1068,16 +1075,12 @@ impl SidePanel {
     fn ordered_cards(&mut self, panels: &PanelSnapshot, now_ms: i64) -> Option<Arc<RailRows>> {
         type BuildOrder = fn(&mut order::Order, &PanelSnapshot, i64) -> Vec<order::Entry>;
         let (cache, revision, height, empty, order): (_, _, _, _, BuildOrder) = match self.selected(panels) {
-            Side::Agents => (
-                &mut self.agent_rows,
-                order::Order::agents_revision(panels),
-                CHILD_H,
-                "No agents yet.",
-                order::Order::agents,
-            ),
+            Side::Agents => {
+                (&mut self.agent_rows, self.agent_revision, CHILD_H, "No agents yet.", order::Order::agents)
+            }
             Side::Shells => (
                 &mut self.shell_rows,
-                order::Order::shells_revision(panels),
+                self.shell_revision,
                 agent_card::HEAD + agent_card::BOTTOM + 21.,
                 "No shells or scripts yet.",
                 order::Order::shells,
@@ -1220,13 +1223,24 @@ impl SidePanel {
             };
             out.push(ROW_H, RailRow::Stat { label: Cow::Borrowed("Tokens"), value: tok_val, tone: StatTone::Normal });
 
-            let cost_val = match ctx.estimated {
+            let estimate = ctx.side_cost_nanos.map(|_| true).or(ctx.estimated);
+            let cost_val = match estimate {
                 Some(false) => "unknown".to_owned(),
                 Some(true) => format!("~{} (estimate)", format_usd(ctx.total_cost_usd())),
                 None if ctx.descendant_cost_nanos > 0 => format!("{} (+sub)", format_usd(ctx.total_cost_usd())),
                 None => format_usd(ctx.total_cost_usd()),
             };
             out.push(ROW_H, RailRow::Stat { label: Cow::Borrowed("Cost"), value: cost_val, tone: StatTone::Normal });
+            if ctx.side_tokens > 0 {
+                out.push(
+                    ROW_H,
+                    RailRow::Stat {
+                        label: Cow::Borrowed("Side question tokens"),
+                        value: format_compact_tokens(ctx.side_tokens),
+                        tone: StatTone::Muted,
+                    },
+                );
+            }
 
             if let Some(b) = ctx.step_breakdown {
                 let cache = b.cache_read.saturating_add(b.cache_write);

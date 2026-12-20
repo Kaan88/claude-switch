@@ -77,11 +77,13 @@ pub struct ContextUsage {
     /// A native tab's cost is Switch's own estimate from catalogue prices (decision E9):
     /// `Some(true)` priced, `Some(false)` no price known for the model; `None`: OpenCode's figure.
     pub estimated: Option<bool>,
+    pub side_tokens: u64,
+    pub side_cost_nanos: Option<u64>,
 }
 
 impl ContextUsage {
     pub fn total_cost_usd(&self) -> f64 {
-        self.total_cost_nanos as f64 / 1_000_000_000.0
+        self.total_cost_nanos.saturating_add(self.side_cost_nanos.unwrap_or(0)) as f64 / 1_000_000_000.0
     }
 }
 

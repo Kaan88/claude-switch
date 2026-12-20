@@ -428,8 +428,12 @@ impl OpenCodePane {
             | self.composer.collect_files()
             | self.model.collect()
             | self.side_question.collect();
+        self.side_question.apply_usage(&mut self.status.panels.context);
         if self.workers.collect(Instant::now()) {
-            changed |= self.workers.fill(&mut self.status.panels.workers);
+            if self.workers.fill(&mut self.status.panels.workers) {
+                self.panel.observe_order(&self.status.panels);
+                changed = true;
+            }
         }
         let updates = self.port.drain();
         if updates.is_empty() {
@@ -525,8 +529,10 @@ impl OpenCodePane {
                         self.composer.session_results(&st, list);
                     }
                     self.status = *st;
+                    self.side_question.apply_usage(&mut self.status.panels.context);
                     self.workers.want(&self.status.panels.workers, Instant::now());
                     self.workers.fill(&mut self.status.panels.workers);
+                    self.panel.observe_order(&self.status.panels);
                     changed = true;
                 }
                 Update::PutBack { id, text } => {

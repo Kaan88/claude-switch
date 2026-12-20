@@ -20,6 +20,46 @@ pub struct SideQuestion {
     pressed: Option<bool>,
     offset: f32,
     limit: f32,
+    side_tokens: u64,
+    side_cost_nanos: Option<u64>,
+}
+
+#[cfg(test)]
+#[test]
+fn side_usage_is_counted_once_without_replacing_turn_context() {
+    use crate::opencode_chat::panels::ContextUsage;
+    use claude_switch_agent::Usage;
+
+    let mut side = SideQuestion::default();
+    let mut context =
+        ContextUsage { tokens: Some(900), percent: Some(25), total_cost_nanos: 2_000_000, ..Default::default() };
+    for _ in 0..2 {
+        let job = mdshared_app::job::Job::start(
+            || {},
+            |_, _| {
+                Ok(SideAnswer {
+                    text: "Fixture answer".into(),
+                    usage: Usage { input: 300, output: 12, ..Default::default() },
+                    cost_nanos: Some(500_000),
+                    ..Default::default()
+                })
+            },
+        )
+        .unwrap();
+        side.start(SideJob::new(job, Default::default()));
+        side.dismiss();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !side.collect() {
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::yield_now();
+        }
+        assert!(!side.collect());
+        assert!(side.note().unwrap().contains("300 input · 12 output tokens"));
+        side.apply_usage(&mut context);
+    }
+    assert_eq!((context.tokens, context.percent), (Some(900), Some(25)));
+    assert_eq!((context.side_tokens, context.side_cost_nanos), (624, Some(1_000_000)));
+    assert_eq!(context.total_cost_usd(), 0.003);
 }
 
 impl SideQuestion {
@@ -28,15 +68,32 @@ impl SideQuestion {
     }
 
     pub fn start(&mut self, job: SideJob) {
-        *self = Self { job: Some(job), open: true, ..Self::default() };
+        *self = Self {
+            job: Some(job),
+            open: true,
+            side_tokens: self.side_tokens,
+            side_cost_nanos: self.side_cost_nanos,
+            ..Self::default()
+        };
     }
 
     pub fn collect(&mut self) -> bool {
         let Some(result) = self.job.as_ref().and_then(SideJob::finished) else { return false };
         let result = result.unwrap_or_else(|| Err("The side question ended without a reply.".into()));
         self.job = None;
+        if let Ok(answer) = &result {
+            self.side_tokens = self.side_tokens.saturating_add(answer.usage.input).saturating_add(answer.usage.output);
+            if let Some(cost) = answer.cost_nanos {
+                self.side_cost_nanos = Some(self.side_cost_nanos.unwrap_or(0).saturating_add(cost));
+            }
+        }
         self.answer = Some(result);
-        self.open
+        true
+    }
+
+    pub fn apply_usage(&self, context: &mut crate::opencode_chat::panels::ContextUsage) {
+        context.side_tokens = self.side_tokens;
+        context.side_cost_nanos = self.side_cost_nanos;
     }
 
     pub fn dismiss(&mut self) {
@@ -84,8 +141,13 @@ impl SideQuestion {
         }
     }
 
-    fn note(&self) -> Option<&str> {
-        self.answer.as_ref()?.as_ref().ok()?.context_note
+    fn note(&self) -> Option<String> {
+        let answer = self.answer.as_ref()?.as_ref().ok()?;
+        let usage = format!("{} input · {} output tokens", answer.usage.input, answer.usage.output);
+        Some(match answer.context_note {
+            Some(note) => format!("{usage}\n{note}"),
+            None => usage,
+        })
     }
 
     pub fn layout(&mut self, p: &mut Painter, anchor: Rect, area: Rect) {
@@ -97,7 +159,7 @@ impl SideQuestion {
         let height = p.paragraph_height_wrapped(Face::Ui, 13., width - 9., self.text(), Wrap::Anywhere)
             + self
                 .note()
-                .map_or(0., |note| 8. + p.paragraph_height_wrapped(Face::Ui, 12., width - 9., note, Wrap::Anywhere));
+                .map_or(0., |note| 8. + p.paragraph_height_wrapped(Face::Ui, 12., width - 9., &note, Wrap::Anywhere));
         let shown = height.min((anchor.y - area.y - 68.).min(280.));
         self.limit = (height - shown).max(0.);
         self.offset = self.offset.clamp(0., self.limit);
@@ -141,7 +203,7 @@ impl SideQuestion {
         let clip = p.clip(view);
         let top = view.y - self.offset;
         let note_height = self.note().map_or(0., |note| {
-            8. + p.paragraph_wrapped(Face::Ui, 12., view.x, top, body.w - 9., note, pal.muted, Wrap::Anywhere)
+            8. + p.paragraph_wrapped(Face::Ui, 12., view.x, top, body.w - 9., &note, pal.muted, Wrap::Anywhere)
         });
         let height = note_height
             + p.paragraph_wrapped(

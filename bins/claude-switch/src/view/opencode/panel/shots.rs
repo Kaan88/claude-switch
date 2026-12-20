@@ -254,6 +254,8 @@ fn sample_panels(magic_unavailable: bool) -> PanelSnapshot {
             compacted_waiting: false,
             total_cost_nanos: 142_000_000,
             root_cost_nanos: 112_000_000,
+            side_tokens: 0,
+            side_cost_nanos: None,
             descendant_cost_nanos: 30_000_000,
             descendant_count: 2,
             estimated: None,
@@ -412,6 +414,7 @@ fn render_at(pane: &mut OpenCodePane, dark: bool, height: f32, scale: f32) -> Bi
 }
 
 fn render_size(pane: &mut OpenCodePane, dark: bool, width: f32, height: f32, scale: f32) -> Bitmap {
+    pane.panel.observe_order(&pane.status.panels);
     let pal = if dark { &DARK } else { &LIGHT };
     let mut gfx = Gfx::new();
     let mut bmp = Bitmap::new((width * scale) as u32, (height * scale) as u32);
@@ -1161,6 +1164,7 @@ fn native_btw_shots() {
             pane.side_question.answer = Some(Ok(claude_switch_agent::SideAnswer {
                 text: "The test runner starts a fresh process for each integration suite. You can pass the name of a single test to run it by itself.".into(),
                 context_note: Some("Some tool results were shortened to fit the model's context window."),
+                ..Default::default()
             }));
             let path = dir.join(format!("native-btw-{theme}-{size}.png"));
             render_size(&mut pane, dark, width, 750., 1.).write_png(&path).unwrap();
@@ -1172,10 +1176,14 @@ fn native_btw_shots() {
 #[test]
 fn panel_card_layout_is_reused_until_the_order_changes() {
     let mut pane = mixed_panel(Side::Agents);
+    pane.panel.observe_order(&pane.status.panels);
     let first = pane.panel.ordered_cards(&pane.status.panels, 100).unwrap();
     let again = pane.panel.ordered_cards(&pane.status.panels, 200).unwrap();
     assert!(Arc::ptr_eq(&first, &again));
     Arc::make_mut(&mut pane.status.panels.children)[0].started += 50;
+    let before_update = pane.panel.ordered_cards(&pane.status.panels, 250).unwrap();
+    assert!(Arc::ptr_eq(&first, &before_update), "paint must use the published revision");
+    pane.panel.observe_order(&pane.status.panels);
     let changed = pane.panel.ordered_cards(&pane.status.panels, 300).unwrap();
     assert!(!Arc::ptr_eq(&first, &changed));
 }
@@ -1193,6 +1201,7 @@ fn closing_a_pane_cancels_the_side_job_and_replacing_it_preserves_the_answer() {
             Ok(claude_switch_agent::SideAnswer {
                 text: "The answer from the previous model.".into(),
                 context_note: None,
+                ..Default::default()
             })
         },
     )
@@ -1243,7 +1252,13 @@ fn a_side_question_leaves_the_composer_outbox_empty() {
             self.0.lock().unwrap().push(question);
             let job = mdshared_app::job::Job::start(
                 || {},
-                |_, _| Ok(claude_switch_agent::SideAnswer { text: "A side answer.".into(), context_note: None }),
+                |_, _| {
+                    Ok(claude_switch_agent::SideAnswer {
+                        text: "A side answer.".into(),
+                        context_note: None,
+                        ..Default::default()
+                    })
+                },
             )
             .ok()?;
             Some(crate::opencode_chat::types::SideJob::new(job, Default::default()))

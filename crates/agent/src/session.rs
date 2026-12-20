@@ -834,20 +834,17 @@ impl Session {
         self.inner.store.snapshot()
     }
 
-    /// Captures the context for independent, tool-free work that can run on a worker thread.
+    /// Captures the request settings and undo boundary. The worker reads the messages.
     pub fn side_question(&self, question: String) -> crate::SideRequest {
-        let config = self.inner.config.clone();
-        let history = self.active_conversation();
-        crate::SideRequest::new(config, history, question)
+        let store = self.inner.store.clone();
+        let boundary = self.inner.undo.staged_message_id();
+        crate::SideRequest::new(self.inner.config.clone(), self.inner.client.model.clone(), question, move || {
+            store.snapshot_before(boundary.as_deref())
+        })
     }
 
     fn active_conversation(&self) -> Conversation {
-        let staged = self.staged();
-        let history = self.conversation();
-        let Some(staged) = staged else { return history };
-        let messages = history.messages();
-        let end = messages.iter().position(|m| m.id.as_deref() == Some(&staged.message_id)).unwrap_or(0);
-        Conversation::new_unvalidated(messages[..end].iter().cloned())
+        self.inner.store.snapshot_before(self.inner.undo.staged_message_id().as_deref())
     }
 
     /// Fork an in-memory preview session. Saved sessions use the historical journal position.

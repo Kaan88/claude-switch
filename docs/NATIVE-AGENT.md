@@ -81,7 +81,9 @@ skills, and the tools of the tab's MCP servers.
   If the diff changes while you write, select the lines again before adding the comment.
 - `/btw QUESTION` opens a temporary answer card. It can run during a turn and has no tools.
   It uses the current model context, including any compaction summary, and sends a separate
-  request without the conversation's gateway session ID. The card says when earlier turns were
+  request with the tab's model settings and without the conversation's gateway session ID.
+  The card shows its input and output tokens. The tab counts the call toward its cost, and its
+  context meter still follows the main conversation. The card says when earlier turns were
   omitted or tool results shortened to fit. Changing the model keeps the card. Closing the tab
   cancels the request.
 - Type `@` in the message box to find a file or folder in the tab’s working folder. Tab or Enter

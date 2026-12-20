@@ -5,6 +5,7 @@ use std::io::{self, Write};
 
 use oi_kit_provider_types::conversation::message::{Message, MessageContent};
 use oi_kit_provider_types::conversation::{Conversation, fix_conversation, merge_consecutive_messages_for_request};
+use oi_kit_provider_types::model::ModelConfig;
 use rmcp::model::{ContentBlock, Role};
 use tokio_util::sync::CancellationToken;
 
@@ -13,10 +14,12 @@ use crate::Config;
 const INSTRUCTIONS: &str =
     "Answer only the following side question about this conversation. Do not continue its task or call tools.";
 
-#[derive(Debug)]
+#[derive(Debug, Default)]
 pub struct SideAnswer {
     pub text: String,
     pub context_note: Option<&'static str>,
+    pub usage: crate::Usage,
+    pub cost_nanos: Option<u64>,
 }
 
 #[derive(Clone, Default)]
@@ -35,14 +38,20 @@ impl SideCancel {
 
 pub struct SideRequest {
     config: Config,
-    history: Conversation,
+    model: ModelConfig,
+    history: Box<dyn FnOnce() -> Conversation + Send>,
     question: String,
     cancel: SideCancel,
 }
 
 impl SideRequest {
-    pub(crate) fn new(config: Config, history: Conversation, question: String) -> Self {
-        Self { config, history, question, cancel: SideCancel::default() }
+    pub(crate) fn new(
+        config: Config,
+        model: ModelConfig,
+        question: String,
+        history: impl FnOnce() -> Conversation + Send + 'static,
+    ) -> Self {
+        Self { config, model, history: Box::new(history), question, cancel: SideCancel::default() }
     }
 
     pub fn cancellation(&self) -> SideCancel {
@@ -54,41 +63,51 @@ impl SideRequest {
             tokio::select! {
                 biased;
                 _ = self.cancel.0.cancelled() => Err("The side question was canceled.".into()),
-                result = answer(&self.config, &self.history, &self.question) => result,
+                result = async { answer(&self.config, &self.model, &(self.history)(), &self.question).await } => result,
             }
         })
     }
 }
 
-async fn answer(config: &Config, history: &Conversation, question: &str) -> Result<SideAnswer, String> {
+async fn answer(
+    config: &Config,
+    model: &ModelConfig,
+    history: &Conversation,
+    question: &str,
+) -> Result<SideAnswer, String> {
     let failed = || "The model could not answer the side question.".to_owned();
     // No conversation header, provider-session state, tool definitions or Session runner.
     let client = crate::provider::build(config).map_err(|_| failed())?;
     let window = client.provider.get_context_limit(&config.model, config.context_window.map(|w| w as usize)).await;
-    let output = (window / 8).clamp(256, 4096);
-    let model = client.model.with_max_tokens(Some(output as i32)).with_vision_support(true);
+    let output = model.max_output_tokens().max(0) as usize;
     let ask = Message::user().with_text(format!("{INSTRUCTIONS}\n\n{question}"));
-    let mut messages = model_context(history, client.provider.get_name());
+    let mut messages = model_context(history, client.provider.get_name(), model.supports_vision == Some(true));
     let budget = window.saturating_sub(output + text_tokens(&config.system_prompt) + message_tokens(&ask) + 32);
     let context_note = fit_context(&mut messages, budget)?;
     messages.push(ask);
     let (fixed, _) = fix_conversation(Conversation::new_unvalidated(messages));
     let messages = merge_consecutive_messages_for_request(fixed.messages().clone());
-    let (reply, _) =
-        client.provider.complete(&model, &config.system_prompt, &messages, &[]).await.map_err(|_| failed())?;
+    let (reply, usage) =
+        client.provider.complete(model, &config.system_prompt, &messages, &[]).await.map_err(|_| failed())?;
+    let usage = crate::Usage::from_provider(&usage);
+    let cost_nanos =
+        crate::probe::estimate_cost(config.format, &config.model, &usage).map(|usd| (usd * 1e9).round() as u64);
     let text = reply.as_concat_text();
-    if text.trim().is_empty() {
-        return Err("The model returned no text for the side question.".into());
-    }
-    Ok(SideAnswer { text, context_note })
+    let text = if text.trim().is_empty() {
+        "The model returned no text for the side question.".to_owned()
+    } else {
+        crate::redact::Redactor::new(&config.api_key).text(&text).into_owned()
+    };
+    Ok(SideAnswer { text, context_note, usage, cost_nanos })
 }
 
-fn model_context(history: &Conversation, provider: &str) -> Vec<Message> {
+fn model_context(history: &Conversation, provider: &str, pictures: bool) -> Vec<Message> {
     let mut messages = history.agent_visible_messages();
     let results: HashSet<String> = messages.iter().flat_map(|m| m.get_tool_response_ids()).map(str::to_owned).collect();
     for message in &mut messages {
         let foreign = message.metadata.inference.as_ref().is_some_and(|i| i.provider != provider);
         message.content.retain(|part| match part {
+            MessageContent::Image(_) => pictures,
             MessageContent::ToolRequest(call) => results.contains(&call.id),
             MessageContent::Thinking(t) if foreign => t.signature.is_empty(),
             MessageContent::RedactedThinking(_) if foreign => false,
@@ -242,6 +261,36 @@ mod tests {
     use std::time::{Duration, Instant};
 
     #[test]
+    fn side_question_reads_the_conversation_on_its_worker() {
+        let model = FakeModel::start(vec![anthropic_turn(&["OK"], &[], Tokens::default())]);
+        let config = Config::new(Format::Anthropic, &model.url, Secret::new(""), "sonnet");
+        let history = Conversation::new_unvalidated([Message::user().with_text("before-compaction")]);
+        let session = Session::open("side-worker", config, history, Arc::new(|| {})).unwrap();
+        let work = session.side_question("Question".into());
+        session.compact("worker-snapshot", session.version()).unwrap();
+        std::thread::spawn(move || work.run()).join().unwrap().unwrap();
+        let wire = model.model_requests()[0].json()["messages"].to_string();
+        assert!(wire.contains("worker-snapshot") && !wire.contains("before-compaction"));
+    }
+
+    #[test]
+    fn side_questions_use_session_vision_and_report_provider_usage() {
+        let model =
+            FakeModel::start(vec![anthropic_turn(&["OK"], &[], Tokens { input: 437, output: 9, ..Tokens::default() })]);
+        let config = Config::new(Format::Anthropic, &model.url, Secret::new(""), "claude-sonnet-4-5");
+        let history =
+            Conversation::new_unvalidated([Message::user().with_text("Image prompt").with_image("AQID", "image/png")]);
+        let session = Session::open("side-vision", config, history, Arc::new(|| {})).unwrap();
+        let answer = session.side_question("Question".into()).run().unwrap();
+        let requests = model.model_requests();
+        let request = requests[0].json();
+        assert_eq!(request["messages"].to_string().contains("AQID"), session.supports_images());
+        assert_eq!(request["max_tokens"], crate::config::MIN_MAX_TOKENS);
+        assert_eq!((answer.usage.input, answer.usage.output), (437, 9));
+        assert!(answer.cost_nanos.is_some_and(|cost| cost > 0));
+    }
+
+    #[test]
     fn side_question_keeps_only_the_model_context_before_staged_undo() {
         use oi_kit_provider_types::conversation::message::{Message, MessageMetadata};
         let model = FakeModel::start(vec![anthropic_turn(&["OK"], &[], Tokens::default())]);
@@ -272,7 +321,8 @@ mod tests {
             FakeModel::start(vec![Reply::Gate(gate, Box::new(anthropic_turn(&["Too late"], &[], Tokens::default())))]);
         let mut config = Config::new(Format::Anthropic, &model.url, Secret::new(""), "sonnet");
         config.context_window = Some(100_000);
-        let request = SideRequest::new(config, Conversation::default(), "Cancel this".into());
+        let settings = crate::provider::build(&config).unwrap().model;
+        let request = SideRequest::new(config, settings, "Cancel this".into(), Conversation::default);
         let cancel = request.cancellation();
         let (done, completed) = mpsc::channel();
         std::thread::spawn(move || {
@@ -314,7 +364,10 @@ mod tests {
             )),
             Message::assistant().with_text("recent-answer"),
         ]);
-        let request = SideRequest::new(config, Conversation::new_unvalidated(messages), "Side prompt".into());
+        let settings =
+            crate::provider::build(&config).unwrap().model.with_max_tokens(Some(512)).with_vision_support(true);
+        let request =
+            SideRequest::new(config, settings, "Side prompt".into(), move || Conversation::new_unvalidated(messages));
         let reply = request.run().unwrap();
         let note = reply.context_note.unwrap();
         assert!(note.contains("omitted") && note.contains("shortened"), "{note}");
@@ -375,6 +428,10 @@ mod tests {
         let requests = model.model_requests();
         assert_eq!(requests[0].header(crate::provider::SESSION_HEADER), Some("main-session"));
         assert_eq!(requests[1].header(crate::provider::SESSION_HEADER), None);
+        for field in ["model", "max_tokens", "output_config", "system"] {
+            assert_eq!(requests[0].json()[field], requests[1].json()[field], "{field}");
+        }
+        assert_eq!(requests[0].header("anthropic-version"), requests[1].header("anthropic-version"));
         assert!(requests[1].json()["tools"].as_array().is_none_or(Vec::is_empty));
         assert!(requests[1].json()["messages"].to_string().contains("Main prompt"));
         finish.send(()).unwrap();
