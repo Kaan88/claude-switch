@@ -86,9 +86,9 @@ went wrong, with **Try again**.
   folder and of each folder above it, nearest first, 64 KiB in all. They win over the global ones.
 
 A file that is both is sent once. Subagents get the same instructions. The tab says when a file was
-cut, missing, unreadable or left out, and again when a file that fits at one opening is cut or left
-out at a later one. It also says when one is over 16 KiB, once per file and session, and the agent is
-told to suggest shortening it, never to cut it unasked.
+cut, missing, unreadable or left out, and again when a file that was read well at one opening is
+cut, left out, missing or unreadable at a later one. It also says when one is over 16 KiB, once per
+file and session, and the agent is told to suggest shortening it, never to cut it unasked.
 
 A project's file is read where it really is. One that is a link to a file outside the project, or
 to a private file such as a key file in Switch's settings folder, is not sent, and the tab says so.

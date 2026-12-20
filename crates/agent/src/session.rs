@@ -565,8 +565,8 @@ impl Session {
 
     /// What to tell the user about the session's instruction files (cut, left out, long), each
     /// once: those told before in this session, also before it was reopened, are not given again.
-    /// A notice whose state can pass (cut, left out, too slow) is not told for good: once the file
-    /// fits, the next time it does not, that is said again.
+    /// A notice whose state can pass (cut, left out, too slow, not found, not readable) is not told
+    /// for good: once the file is read well, the next time it is not, that is said again.
     pub fn take_instruction_notes(&self) -> Vec<crate::instructions::Note> {
         let mut notes = std::mem::take(&mut *self.inner.notes.lock().unwrap());
         if let Some(file) = &self.inner.file {
@@ -1593,4 +1593,53 @@ mod instruction_startup_tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
+    /// Not found and not readable are said once as long as it stays so, and again once the file
+    /// was read well in between.
+    #[test]
+    fn a_file_missing_again_after_it_was_read_is_said_again() {
+        let dir = std::env::temp_dir().join(format!("cs-told-missing-{}", uuid::Uuid::new_v4()));
+        let work = dir.join("work");
+        std::fs::create_dir_all(&work).unwrap();
+        let file = dir.join("global.md");
+        let config = tab_config(&work, Global::File(file.clone()));
+        let history = dir.join("s.jsonl");
+        let wake: Wake = Arc::new(|| {});
+        let open = || Session::open_file("s", config.clone(), &history, wake.clone()).unwrap();
+        let notes = |s: &Session| s.take_instruction_notes();
+        let said = |kind| Note { path: file.clone(), size: 0, kind };
+
+        // Not there: said once.
+        let s = open();
+        assert_eq!(notes(&s), [said(NoteKind::Missing)]);
+        assert!(notes(&s).is_empty());
+        drop(s);
+        // There again, and read: nothing to say, and what was said of it is forgotten.
+        std::fs::write(&file, "Global rules.").unwrap();
+        let s = open();
+        assert_eq!(notes(&s), []);
+        assert!(s.inner.file.as_ref().unwrap().told_keys().is_empty(), "read well: its notices are cleared");
+        drop(s);
+        // Gone again: said again, as it was the first time.
+        std::fs::remove_file(&file).unwrap();
+        let s = open();
+        assert_eq!(notes(&s), [said(NoteKind::Missing)], "missing again");
+        assert!(notes(&s).is_empty(), "and once only");
+        drop(s);
+        // A folder in its place cannot be read: said, then forgotten once the file reads, then said again.
+        std::fs::create_dir(&file).unwrap();
+        let s = open();
+        assert_eq!(notes(&s), [said(NoteKind::Unreadable)]);
+        drop(s);
+        std::fs::remove_dir(&file).unwrap();
+        std::fs::write(&file, "Global rules.").unwrap();
+        let s = open();
+        assert_eq!(notes(&s), []);
+        drop(s);
+        std::fs::remove_file(&file).unwrap();
+        std::fs::create_dir(&file).unwrap();
+        let s = open();
+        assert_eq!(notes(&s), [said(NoteKind::Unreadable)], "unreadable again");
+        drop(s);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 }

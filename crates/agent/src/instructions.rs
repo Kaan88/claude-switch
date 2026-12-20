@@ -149,7 +149,7 @@ impl Note {
     }
 
     /// Names the notice in the session's file, so that it is shown once: for good, or until its
-    /// state passes for one that can ([`Note::comes_and_goes`]).
+    /// state passes for one that can ([`key_comes_and_goes`]).
     pub fn key(&self) -> String {
         let kind = match self.kind {
             NoteKind::Cut(_) => "cut",
@@ -165,10 +165,13 @@ impl Note {
     }
 }
 
-/// Whether a told key names a notice whose state can pass: a file cut, left out or too slow this
-/// time may fit next time, and when it does not fit again after that, that is told again.
+/// Whether a told key names a notice whose state can pass: a file cut, left out, too slow, not
+/// found or not readable this time may be read well next time, and when it is not again after
+/// that, that is told again.
 pub fn key_comes_and_goes(key: &str) -> bool {
-    ["cut ", "left-out ", "timed-out ", "project-timed-out "].iter().any(|word| key.starts_with(word))
+    ["cut ", "left-out ", "timed-out ", "project-timed-out ", "missing ", "unreadable "]
+        .iter()
+        .any(|word| key.starts_with(word))
 }
 
 /// A size in KiB, rounded up: a file just over a limit never shows as the limit.
