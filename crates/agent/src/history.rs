@@ -170,10 +170,11 @@ impl History {
         if let (Some(archive), Some(name)) = (&item.archive, &item.file) {
             archive.save(&self.path, name, &self.redactor)?;
         }
-        self.write(
-            &mut self.state.lock().unwrap(),
-            json!({"type": OWN_TYPE, "op":"work", "sessionId": self.session_id, "item": item}),
-        )
+        let mut record = json!({"type": OWN_TYPE, "op":"work", "sessionId": self.session_id, "item": item});
+        if let Value::String(output) = &mut record["item"]["output"] {
+            self.redactor.output(output);
+        }
+        self.write(&mut self.state.lock().unwrap(), record)
     }
 
     fn repair_tail(&self, state: &mut State) -> io::Result<()> {

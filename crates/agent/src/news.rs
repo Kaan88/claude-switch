@@ -248,6 +248,7 @@ struct Read {
 pub(crate) struct Scan {
     pub told: HashSet<String>,
     pub calls: HashSet<String>,
+    pub launches: HashSet<String>,
     offsets: HashMap<String, usize>,
     // Only used during a tool step, to assemble a single response for parallel reads.
     batch: HashMap<String, Vec<Read>>,
@@ -305,6 +306,7 @@ fn delivery(c: &Conversation, mut visible: bool) -> Scan {
         for content in &m.content {
             if let MessageContent::ToolRequest(r) = content {
                 scan.calls.insert(r.id.clone());
+                scan.launches.extend(m.id.clone());
             }
         }
         if answered || (visible && m.is_agent_visible()) {
@@ -359,12 +361,16 @@ pub(crate) fn legacy(c: &mut Conversation, records: &mut Vec<crate::tools::shell
                     if let Ok(call) = &r.tool_call {
                         requests.insert(
                             r.id.clone(),
-                            (call.name.to_string(), Value::Object(call.arguments.clone().unwrap_or_default())),
+                            (
+                                call.name.to_string(),
+                                Value::Object(call.arguments.clone().unwrap_or_default()),
+                                m.id.clone(),
+                            ),
                         );
                     }
                 }
                 MessageContent::ToolResponse(r) => {
-                    let Some((name, input)) = requests.get(&r.id) else { continue };
+                    let Some((name, input, launch)) = requests.get(&r.id) else { continue };
                     let Ok(answer) = &r.tool_result else { continue };
                     let (text, failed) = answer_text(answer);
                     if failed {
@@ -408,17 +414,19 @@ pub(crate) fn legacy(c: &mut Conversation, records: &mut Vec<crate::tools::shell
                             }
                         }
                     }
-                    if name != "Bash" && mcp.is_none() {
-                        continue;
-                    }
-                    let Some(id) = text
-                        .strip_prefix(STARTED)
-                        .or_else(|| text.rsplit_once(MOVED).map(|(_, id)| id))
-                        .and_then(|s| s.split('.').next())
-                    else {
-                        continue;
+                    let moved = || text.rsplit_once(MOVED).map(|(_, id)| id);
+                    let (after, prefix) = match name.as_str() {
+                        "Bash" => (text.strip_prefix(STARTED).or_else(moved), "bash_"),
+                        "Task" => (text.strip_prefix("Subagent running in the background with ID: "), "agent_"),
+                        _ if mcp.is_some() => (moved(), "call_"),
+                        _ => continue,
                     };
-                    if known.contains(id) || !id.starts_with(if mcp.is_some() { "call_" } else { "bash_" }) {
+                    let Some(id) = after.and_then(|s| s.split('.').next()) else { continue };
+                    let Some(suffix) = id.strip_prefix(prefix) else { continue };
+                    if known.contains(id)
+                        || (suffix.parse::<u64>().is_err()
+                            && !(prefix == "agent_" && uuid::Uuid::parse_str(suffix).is_ok()))
+                    {
                         continue;
                     }
                     let wait = mcp.map(|(server, tool)| match (tool, started_job(&text)) {
@@ -433,6 +441,7 @@ pub(crate) fn legacy(c: &mut Conversation, records: &mut Vec<crate::tools::shell
                     old.push(Record {
                         id: id.into(),
                         call: r.id.clone(),
+                        launch: launch.clone(),
                         title,
                         start: m.created * 1000,
                         wait,
