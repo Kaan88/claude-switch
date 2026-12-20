@@ -29,6 +29,7 @@ pub(crate) const SUMMARIZER: &str =
 #[derive(Default)]
 pub(crate) struct Live {
     meter: Arc<crate::native_chat::Meter>,
+    history: Option<Arc<claude_switch_agent::history::History>>,
     /// The endpoint actually used to open this pane.
     endpoint: Option<Endpoint>,
     /// The session's rules, rebuilt from Settings and the tab's switch when either changes.
@@ -655,6 +656,7 @@ impl AppState {
         let model =
             ModelRef { provider: endpoint.name.clone(), id: native.model.clone(), variant: native.effort.clone() };
         let meter = Arc::new(crate::native_chat::Meter::default());
+        let history = session.history_file();
         let port =
             crate::native_chat::NativePort::new(session, model, config.context_window, meter.clone(), wake.clone())
                 .with_models(self.native_models())
@@ -673,7 +675,7 @@ impl AppState {
         if self.window_focused {
             pane.focus(Instant::now(), true);
         }
-        Ok((pane, Live { meter, endpoint: Some(endpoint), rules, ..Live::default() }))
+        Ok((pane, Live { meter, history, endpoint: Some(endpoint), rules, ..Live::default() }))
     }
 
     /// The native tab's menu: no terminal, picker or flip, as OpenCode's has.
@@ -811,6 +813,11 @@ impl AppState {
             return;
         }
         live.meter.compact.store(false, Ordering::Relaxed);
+        if live.history.as_ref().is_some_and(|history| history.is_current().ok() == Some(false)) {
+            live.meter.history_changed.store(true, Ordering::Relaxed);
+            self.opencode_chat_wake()();
+            return;
+        }
         let basis = live.meter.version.load(Ordering::Relaxed);
         if self.source.is_demo() {
             self.toast("The demo compacts nothing.".into(), Instant::now());
@@ -821,6 +828,9 @@ impl AppState {
                 let live = self.native_lives.entry(id).or_default();
                 live.compaction = Some((job, basis));
                 live.compaction_point = point;
+                if point.is_none() {
+                    self.toast("Compacting this conversation…".into(), now);
+                }
             }
             Err(why) => {
                 if let Some(point) = point
@@ -837,6 +847,9 @@ impl AppState {
     /// "Compact this conversation" in a native tab's menu: as `/compact`, once the tab is idle.
     pub(crate) fn ask_native_compaction(&mut self, id: u64) {
         let Some(live) = self.native_lives.get(&id) else { return };
+        if live.meter.history_changed.load(Ordering::Relaxed) {
+            return;
+        }
         live.meter.compact.store(true, Ordering::Relaxed);
         if self
             .tabs
@@ -971,6 +984,10 @@ impl AppState {
             if live.writing() || !live.meter.idle.load(Ordering::Relaxed) {
                 continue;
             }
+            if live.meter.history_changed.load(Ordering::Relaxed) {
+                live.meter.compact.store(false, Ordering::Relaxed);
+                continue;
+            }
             let Some(tab) = self.tabs.get(*id) else { continue };
             if tab.opencode_chat.as_ref().and_then(|p| p.attention_status()).is_some_and(|s| s.revert.is_some()) {
                 continue;
@@ -1056,10 +1073,6 @@ impl AppState {
             );
         }
         for (id, point) in compact {
-            if point.is_none() {
-                // `/compact` or the menu: said shortly.
-                self.toast("Compacting this conversation…".into(), now);
-            }
             self.start_native_compaction(id, point, now);
         }
     }

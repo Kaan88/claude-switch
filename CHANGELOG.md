@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Native compaction asks you to reopen a session that continued in another window before it writes
+  a summary. Late titles can still arrive, and a typed context window takes effect after a short pause.
 - Native agent compaction refuses a stale session file, waits for staged undo, and retries failed
   automatic summaries with increasing pauses. A saved summary clears the full-context warning and
   keeps any open subagent transcript in view. Open tabs check the gateway address and format before

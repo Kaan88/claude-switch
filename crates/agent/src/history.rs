@@ -167,6 +167,17 @@ impl History {
         &self.path
     }
 
+    /// Whether a summary can still apply to this instance's conversation.
+    pub fn is_current(&self) -> io::Result<bool> {
+        let state = self.state.lock().unwrap();
+        let Some(end) = &state.end else { return Ok(false) };
+        match File::open(&self.path) {
+            Ok(mut file) => Ok(end.with_metadata(&mut file)?.is_some()),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+            Err(error) => Err(error),
+        }
+    }
+
     /// One whole message, with the usage of the model call that wrote it, if any.
     pub fn message(&self, message: &Message, usage: Option<&ProviderUsage>) -> io::Result<()> {
         let mut state = self.state.lock().unwrap();
