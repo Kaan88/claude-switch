@@ -314,11 +314,31 @@ mod imp {
         mut present: impl FnMut() -> io::Result<bool>,
         timeout: std::time::Duration,
     ) -> io::Result<()> {
+        confirm(|| Ok(!present()?), timeout, "Credential Manager still reports the removed key.")
+    }
+
+    pub(super) fn confirm_save(
+        mut read: impl FnMut() -> io::Result<Option<String>>,
+        expected: &str,
+        timeout: std::time::Duration,
+    ) -> io::Result<()> {
+        confirm(
+            || Ok(read()?.as_deref() == Some(expected)),
+            timeout,
+            "Credential Manager did not confirm the new key. Save it again.",
+        )
+    }
+
+    fn confirm(
+        mut done: impl FnMut() -> io::Result<bool>,
+        timeout: std::time::Duration,
+        message: &str,
+    ) -> io::Result<()> {
         let deadline = std::time::Instant::now() + timeout;
-        while present()? {
+        while !done()? {
             let left = deadline.saturating_duration_since(std::time::Instant::now());
             if left.is_zero() {
-                return Err(io::Error::other("Credential Manager still reports the removed key."));
+                return Err(io::Error::other(message));
             }
             std::thread::sleep(left.min(std::time::Duration::from_millis(15)));
         }
@@ -479,6 +499,22 @@ mod tests {
         std::panic::set_hook(before);
         assert!(kept.is_err());
         assert_eq!(super::read(&roots, &saved.lock().unwrap()).unwrap(), None, "gone after the panic");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn credential_replacement_requires_the_new_value_to_be_visible() {
+        use std::time::Duration;
+
+        let mut reads = [Some("previous"), None, Some("replacement")].into_iter();
+        super::imp::confirm_save(
+            || Ok(reads.next().unwrap().map(str::to_owned)),
+            "replacement",
+            Duration::from_secs(5),
+        )
+        .unwrap();
+        assert!(reads.next().is_none());
+        assert!(super::imp::confirm_save(|| Ok(Some("previous".into())), "replacement", Duration::ZERO).is_err());
     }
 
     #[cfg(windows)]

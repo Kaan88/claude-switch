@@ -483,7 +483,12 @@ fn a_result_arriving_after_a_handover_to_a_replaced_key_is_masked_with_every_key
             old_titles += 1;
             assert!(r.header("x-api-key") == Some(KA));
         } else {
-            assert!(r.header("x-api-key") == Some(KA2), "the new session is on the replaced key");
+            assert!(
+                r.header("x-api-key") == Some(KA2),
+                "unexpected credential for new session (previous key={}, title={})",
+                r.header("x-api-key") == Some(KA),
+                body["system"].to_string().contains("You name chat sessions")
+            );
         }
     }
     assert_eq!(old_titles, 1);
@@ -528,129 +533,168 @@ fn a_result_arriving_after_a_handover_to_a_replaced_key_is_masked_with_every_key
 
 #[test]
 fn automatic_handover_checks_the_saved_key_on_the_submission_worker() {
+    for case in ["same", "replace", "add", "retry", "unavailable", "endpoint", "after-arm"] {
+        check_handover(case, false);
+    }
+}
+
+#[test]
+fn stale_read_after_arming_then_prompt() {
+    check_handover("stale", false);
+}
+
+#[test]
+fn stale_read_after_arming_then_send_now() {
+    check_handover("stale", true);
+}
+
+#[test]
+fn stale_read_after_writing_then_prompt() {
+    check_handover("stale-writing", false);
+}
+
+#[test]
+fn stale_read_after_writing_then_send_now() {
+    check_handover("stale-writing", true);
+}
+
+fn check_handover(case: &str, send_now: bool) {
     use crate::opencode_chat::types::SendState;
-    for case in ["same", "replace", "add", "retry", "unavailable", "endpoint", "after-arm", "stale", "stale-writing"] {
-        let (release, gate) = std::sync::mpsc::channel();
-        let reply = |text: &str| fake::anthropic_turn(&[text], &[], Tokens::default());
-        let mut f = fixture_with(
-            case,
-            vec![
-                reply("Original answer."),
-                fake::Reply::Gate(gate, Box::new(reply(r#"{"goal":"continue-fixture"}"#))),
-                reply("Continued."),
-                reply("Fixture title"),
-            ],
-            vec![],
-            &|_, _| {},
+    let (release, gate) = std::sync::mpsc::channel();
+    let reply = |text: &str| fake::anthropic_turn(&[text], &[], Tokens::default());
+    let mut f = fixture_with(
+        &format!("{case}-{send_now}"),
+        vec![
+            reply("Original answer."),
+            fake::Reply::Gate(gate, Box::new(reply(r#"{"goal":"continue-fixture"}"#))),
+            reply("Continued."),
+            reply("Fixture title"),
+        ],
+        vec![],
+        &|_, _| {},
+    );
+    let id = f.id;
+    if case == "add" {
+        f.keys.queue_remove("Keys fixture A").unwrap();
+        f.keys.remove_queued("Keys fixture A").unwrap();
+    }
+    let source = f.st.native_session(id).unwrap();
+    source.send("Original prompt");
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while source.is_running() {
+        assert!(Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    source.drain();
+    f.st.start_native_handover(id);
+    wait(&mut f, "summary request", |f| f.asked() >= 2);
+    if matches!(case, "replace" | "add") {
+        apply(&mut f, Change::ReplacedKey);
+    }
+    if case == "stale-writing" {
+        f.st.native_key_saved(&f.a_name, &f.origin_a, KA2);
+    }
+    let failures: usize = match case {
+        "retry" => 1,
+        "unavailable" => 2,
+        _ => 0,
+    };
+    let window = std::thread::current().id();
+    let (started, reading) = std::sync::mpsc::channel();
+    let (resume, gate) = std::sync::mpsc::channel();
+    let gate = std::sync::Mutex::new(gate);
+    let attempts = std::sync::atomic::AtomicUsize::new(0);
+    super::NEXT_LOADER.set(Some(Box::new(move || {
+        assert_ne!(window, std::thread::current().id());
+        let n = attempts.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        if n == 0 {
+            started.send(()).unwrap();
+            gate.lock().unwrap().recv().map_err(|_| "Fixture closed".to_owned())?;
+        }
+        if n < failures {
+            return Err("Fixture key unavailable".into());
+        }
+        Ok(())
+    })));
+    release.send(()).unwrap();
+    // Finish writing and arm, but do not dispatch the checkpoint yet.
+    loop {
+        f.st.take_native_handovers();
+        if f.st.native_session(id).unwrap().id() != source.id() {
+            break;
+        }
+        assert!(Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let pane = f.st.tabs.get(id).unwrap().opencode_chat.as_ref().unwrap();
+    let pending = pane.attach().unsent;
+    assert_eq!(pending.len(), 1);
+    assert!(pending[0].text.handover);
+    if case == "after-arm" {
+        apply(&mut f, Change::ReplacedKey);
+    }
+    if case == "stale" {
+        // Settings has announced a replacement, but the next store read
+        // still sees the previous credential.
+        f.st.native_key_saved(&f.a_name, &f.origin_a, KA2);
+    }
+    if case == "endpoint" {
+        f.st.config.native_agent.endpoints[0].base_url = f.b.url.clone();
+        settings::save(&f.roots, &f.st.config).unwrap();
+    }
+    let session = f.st.native_session(id).unwrap();
+    let status =
+        |f: &Fixture| f.st.tabs.get(id).unwrap().opencode_chat.as_ref().unwrap().attention_status().unwrap().clone();
+    wait(&mut f, &format!("{case} worker read"), |_| reading.try_recv().is_ok());
+    wait(&mut f, &format!("{case} checkpoint"), |f| status(f).outgoing.iter().any(|o| o.state == SendState::Sending));
+    assert!(crate::resume_tabs::saved_text(&f.st.tabs).contains(&pending[0].id));
+    resume.send(()).unwrap();
+    wait(&mut f, &format!("{case} delivery decision"), |f| {
+        session.has_submission(&pending[0].id)
+            || (status(f).run == crate::opencode_chat::types::RunState::Idle
+                && status(f).outgoing.iter().any(|o| o.state == SendState::Held))
+    });
+    if matches!(case, "same" | "retry") {
+        wait(&mut f, "automatic handover", |f| f.asked() >= 3 && !session.is_running());
+        f.turn_ends(id);
+        assert!(session.has_submission(&pending[0].id));
+        assert_eq!(
+            f.a.model_requests()[2..]
+                .iter()
+                .filter(|r| {
+                    r.header("x-api-key") == Some(KA)
+                        && !r.json()["system"].to_string().contains("You name chat sessions")
+                        && r.json()["messages"].to_string().contains("continue-fixture")
+                })
+                .count(),
+            1
         );
-        let id = f.id;
-        if case == "add" {
-            f.keys.queue_remove("Keys fixture A").unwrap();
-            f.keys.remove_queued("Keys fixture A").unwrap();
-        }
-        let source = f.st.native_session(id).unwrap();
-        source.send("Original prompt");
-        let deadline = Instant::now() + Duration::from_secs(30);
-        while source.is_running() {
-            assert!(Instant::now() < deadline);
-            std::thread::sleep(Duration::from_millis(5));
-        }
-        source.drain();
-        f.st.start_native_handover(id);
-        wait(&mut f, "summary request", |f| f.asked() >= 2);
-        if matches!(case, "replace" | "add") {
-            apply(&mut f, Change::ReplacedKey);
-        }
-        if case == "stale-writing" {
-            f.st.native_key_saved(&f.a_name, &f.origin_a, KA2);
-        }
-        let failures: usize = match case {
-            "retry" => 1,
-            "unavailable" => 2,
-            _ => 0,
-        };
-        let window = std::thread::current().id();
-        let (started, reading) = std::sync::mpsc::channel();
-        let (resume, gate) = std::sync::mpsc::channel();
-        let gate = std::sync::Mutex::new(gate);
-        let attempts = std::sync::atomic::AtomicUsize::new(0);
-        super::NEXT_LOADER.set(Some(Box::new(move || {
-            assert_ne!(window, std::thread::current().id());
-            let n = attempts.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            if n == 0 {
-                started.send(()).unwrap();
-                gate.lock().unwrap().recv().map_err(|_| "Fixture closed".to_owned())?;
-            }
-            if n < failures {
-                return Err("Fixture key unavailable".into());
-            }
-            Ok(())
-        })));
-        release.send(()).unwrap();
-        // Finish writing and arm, but do not dispatch the checkpoint yet.
-        loop {
-            f.st.take_native_handovers();
-            if f.st.native_session(id).unwrap().id() != source.id() {
-                break;
-            }
-            assert!(Instant::now() < deadline);
-            std::thread::sleep(Duration::from_millis(5));
-        }
-        let pane = f.st.tabs.get(id).unwrap().opencode_chat.as_ref().unwrap();
-        let pending = pane.attach().unsent;
-        assert_eq!(pending.len(), 1);
-        assert!(pending[0].text.handover);
-        if case == "after-arm" {
-            apply(&mut f, Change::ReplacedKey);
-        }
-        if case == "stale" {
-            // Settings has announced a replacement, but the next store read
-            // still sees the previous credential.
-            f.st.native_key_saved(&f.a_name, &f.origin_a, KA2);
-        }
-        if case == "endpoint" {
-            f.st.config.native_agent.endpoints[0].base_url = f.b.url.clone();
-            settings::save(&f.roots, &f.st.config).unwrap();
-        }
-        let session = f.st.native_session(id).unwrap();
-        let status = |f: &Fixture| {
-            f.st.tabs.get(id).unwrap().opencode_chat.as_ref().unwrap().attention_status().unwrap().clone()
-        };
-        wait(&mut f, &format!("{case} worker read"), |_| reading.try_recv().is_ok());
-        wait(&mut f, &format!("{case} checkpoint"), |f| {
-            status(f).outgoing.iter().any(|o| o.state == SendState::Sending)
-        });
-        assert!(crate::resume_tabs::saved_text(&f.st.tabs).contains(&pending[0].id));
-        resume.send(()).unwrap();
-        wait(&mut f, &format!("{case} delivery decision"), |f| {
-            session.has_submission(&pending[0].id)
-                || (status(f).run == crate::opencode_chat::types::RunState::Idle
-                    && status(f).outgoing.iter().any(|o| o.state == SendState::Held))
-        });
-        if matches!(case, "same" | "retry") {
-            wait(&mut f, "automatic handover", |f| f.asked() >= 3 && !session.is_running());
-            f.turn_ends(id);
-            assert!(session.has_submission(&pending[0].id));
-            assert_eq!(
-                f.a.model_requests()[2..]
-                    .iter()
-                    .filter(|r| {
-                        r.header("x-api-key") == Some(KA)
-                            && !r.json()["system"].to_string().contains("You name chat sessions")
-                            && r.json()["messages"].to_string().contains("continue-fixture")
-                    })
-                    .count(),
-                1
-            );
+    } else {
+        assert!(!session.has_submission(&pending[0].id), "{case} was taken");
+        assert_eq!(f.asked(), 2);
+        let notice = status(&f).notice.unwrap_or_default();
+        assert!(
+            notice.contains(if case == "unavailable" { "two attempts" } else { "destination changed" })
+                || (case == "endpoint" && notice == ENDPOINT_CHANGED),
+            "{case}"
+        );
+    }
+
+    if matches!(case, "stale" | "stale-writing") {
+        // The store catches up without a second Settings notification.
+        f.keys.save_at("Keys fixture A", Some(&f.origin_a), KA2).unwrap();
+        if send_now {
+            f.st.tabs.get(id).unwrap().opencode_chat.as_ref().unwrap().send_held_now(pending[0].id.clone());
         } else {
-            assert!(!session.has_submission(&pending[0].id), "{case} was taken");
-            assert_eq!(f.asked(), 2);
-            let notice = status(&f).notice.unwrap_or_default();
-            assert!(
-                notice.contains(if case == "unavailable" { "two attempts" } else { "destination changed" })
-                    || (case == "endpoint" && notice == ENDPOINT_CHANGED),
-                "{case}"
-            );
+            f.say(id, "Fresh prompt");
         }
+        wait(&mut f, "request after refusal", |f| f.asked() >= 3 && !session.is_running());
+        f.turn_ends(id);
+        assert_eq!(session.has_submission(&pending[0].id), send_now);
+        assert!(f.b.model_requests().is_empty());
+        let requests = f.a.model_requests();
+        let expected = if send_now { "continue-fixture" } else { "Fresh prompt" };
+        assert!(requests[2].json()["messages"].to_string().contains(expected));
+        assert!(requests[2..].iter().all(|r| r.header("x-api-key") == Some(KA2)), "stale credential after refusal");
     }
 }

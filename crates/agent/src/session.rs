@@ -1839,6 +1839,16 @@ impl Inner {
         self.undo.commit(&prompts)
     }
 
+    /// The handover can carry a Settings change from the previous session, or the
+    /// worker may already have consumed the refresh flag before a stale read.
+    /// Discard the whole selection before returning the id, even if Stop won.
+    fn refuse_handover(&self, end: End, submission: Submission) {
+        if self.key_loader.is_some() {
+            *self.keys.lock().unwrap() = keys::Keys::default();
+        }
+        self.finish(end, Some(submission.unsent()));
+    }
+
     /// Saves a message that starts a turn and tells of it; ends the turn when it cannot be saved.
     /// `None`: a turn that only tells of background work that ended, saved alone.
     async fn enter(&self, submission: Option<Submission>) -> bool {
@@ -1892,7 +1902,7 @@ impl Inner {
         let mut verified = None;
         if let Some(binding) = binding {
             if self.state.lock().unwrap().cancel.as_ref().is_some_and(|c| c.is_cancelled()) {
-                self.finish(End::Stopped, Some(submission.unsent()));
+                self.refuse_handover(End::Stopped, submission);
                 return false;
             }
             let prepared = destination
@@ -1914,9 +1924,9 @@ impl Inner {
             match prepared {
                 Ok(capture) => verified = Some(capture),
                 Err(reason) => {
-                    self.finish(
+                    self.refuse_handover(
                         End::Failed { kind: event::Failure::Other, message: reason.into() },
-                        Some(submission.unsent()),
+                        submission,
                     );
                     return false;
                 }

@@ -3578,6 +3578,11 @@ impl ChatPane for OpenCodePane {
         self.handover = Some((record, true));
     }
 
+    #[cfg(test)]
+    fn send_held_now(&self, id: String) {
+        assert!(self.port.send(Command::SendNow { id }));
+    }
+
     fn hold_native_messages(&mut self, messages: Vec<Unsent>) {
         let retry = self.submit_adoptions(messages);
         self.unadopted_unsent.extend(retry);

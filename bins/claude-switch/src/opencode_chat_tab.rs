@@ -151,6 +151,10 @@ pub trait ChatPane {
     }
     fn arm_handover(&mut self) {}
     fn arm_native_handover(&mut self, _record: Unsent) {}
+    #[cfg(test)]
+    fn send_held_now(&self, _id: String) {
+        unreachable!()
+    }
     fn hold_native_messages(&mut self, _messages: Vec<Unsent>) {}
     fn hold_handover(&mut self, _text: Option<String>, _reason: &str) {}
     fn handover_armed(&self) -> bool {

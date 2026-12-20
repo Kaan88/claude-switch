@@ -2,7 +2,7 @@
 
 ## Unreleased
 
-- Automatic native handovers build and keep the verified client for the first turn and wait for review if the destination changed or the key remains unavailable.
+- Automatic native handovers build and keep the verified client for the first turn and wait for review if the destination changed or the key remains unavailable. After a refusal, the next prompt or retry reads the saved key again.
 
 - Native summaries keep newer findings when space runs out. Handovers keep pasted headings intact and point to the earlier session for archived findings.
 

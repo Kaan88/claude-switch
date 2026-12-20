@@ -88,6 +88,7 @@ goes before you type it. Some entries carry headers oi-kit's makers agreed with 
 - **Remove** beside the saved key deletes it from the credential store. If the app closes before
   deletion finishes, the next start retries it. Removing an endpoint also removes its saved key.
   A tab that already opened with a removed key can keep using its current client until it closes.
+  On Windows, Switch checks that Credential Manager returns the new key before reporting a successful save.
   Saving a replacement key refreshes that endpoint's open tabs before their next request.
   If the first key save is interrupted, the provider stays in Settings and asks for the key again
   if the credential store did not receive it.
@@ -370,8 +371,9 @@ summary and restarts writer selection within a limit of two attempts. Retrying a
 leaves work paused by Stop until you send your own message. A new session checks the saved key
 on its worker and builds the client before accepting the handover. It retries once if the store is
 unavailable. The first turn uses that verified client. A later key change applies to the next turn. A changed
-destination or a second failure leaves the handover in the outgoing list for review. Background notices are tracked
-separately and take no space from the text kept for your instructions.
+destination or a second failure leaves the handover in the outgoing list for review. After a refusal,
+the next prompt or explicit retry reads the saved key again. Background notices are tracked separately
+and take no space from the text kept for your instructions.
 
 When the tab's own model writes a summary, it reuses the last request's instructions, tools and messages, appends
 any exchange completed since that request, then asks for a checkpoint. The Findings section
