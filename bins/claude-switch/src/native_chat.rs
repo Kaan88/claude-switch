@@ -989,6 +989,20 @@ impl Inner {
         for e in self.session.drain() {
             self.event(e);
         }
+        for ask in &mut self.status.asks {
+            let Ask::Permission(ask) = ask else { continue };
+            let label = if ask.key.session == self.session.id() {
+                self.session.bash_approval_label(&ask.key.id)
+            } else {
+                self.session.child(&ask.key.session).and_then(|s| s.bash_approval_label(&ask.key.id))
+            };
+            if let Some(label) = label
+                && ask.message.as_deref() != Some(label)
+            {
+                ask.message = Some(label.to_owned());
+                self.status_changed = true;
+            }
+        }
         // An undo waits for the turn's end, which may come with no event left to say so.
         if self.pending_undo.is_some() && !self.session.is_running() && !self.session.is_asking() {
             let (message_id, files) = self.pending_undo.take().unwrap();

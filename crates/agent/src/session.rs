@@ -529,6 +529,7 @@ impl Session {
             .require_bash_approval()
             .with_wake(config.wake)
             .with_private(&config.private_folders);
+        cx.bash_rules = Some(config.rules.clone());
         if let Some((parent_undo, anchor)) = &config.parent_undo {
             cx = cx.with_parent_undo(parent_undo.clone(), anchor.clone());
         }
@@ -977,6 +978,7 @@ impl Session {
         if matches!(answer, Answer::Once | Answer::ForSession)
             && let Some(scope) = scope
         {
+            let scope = scope.tighten(&self.inner.config.rules.read().unwrap());
             let mut approvals = self.inner.bash_approvals().lock().unwrap();
             if answer == Answer::ForSession && !approvals.remembered.contains(&scope) {
                 approvals.remembered.push(scope.clone());
@@ -991,6 +993,13 @@ impl Session {
         drop(state);
         let inner = self.inner.clone();
         crate::runtime::get().spawn(async move { inner.run(cancel).await });
+    }
+
+    /// The restrictions a waiting Bash call would have if approved now.
+    pub fn bash_approval_label(&self, id: &str) -> Option<&'static str> {
+        let rules = self.inner.config.rules.read().unwrap();
+        let scope = self.inner.bash_approvals().lock().unwrap().waiting.get(id)?.clone();
+        Some(scope.tighten(&rules).label())
     }
 
     /// The message that carries `result` for the waiting call `id`.

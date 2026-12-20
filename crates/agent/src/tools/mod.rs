@@ -58,6 +58,7 @@ pub struct Context {
     anchor: Mutex<Option<String>>,
     parent_anchor: Option<String>,
     pub(crate) bash_approvals: Option<Arc<Mutex<crate::bash_approval::Approvals>>>,
+    pub(crate) bash_rules: Option<crate::rules::SharedRules>,
     /// Write and Edit calls a rule let run unasked, by call id: checked again just before they
     /// write, since a link made after the decision could lead out of the folder.
     folder_calls: Arc<Mutex<std::collections::HashSet<String>>>,
@@ -95,6 +96,7 @@ impl Context {
             anchor: Mutex::default(),
             parent_anchor: None,
             bash_approvals: None,
+            bash_rules: None,
             folder_calls: Arc::default(),
             private: Vec::new(),
             capture_space: capture_space::CaptureSpace::new(&[uuid::Uuid::new_v4()]),
@@ -155,6 +157,10 @@ impl Context {
     ) -> std::result::Result<(PathBuf, Option<crate::sandbox::Sandbox>), String> {
         let Some(approvals) = &self.bash_approvals else { return Ok((self.cwd.clone(), None)) };
         let scope = approvals.lock().unwrap().ready.remove(request_id).ok_or("This command needs a fresh approval.")?;
+        let scope = match &self.bash_rules {
+            Some(rules) => scope.tighten(&rules.read().unwrap()),
+            None => scope,
+        };
         scope.execution(&self.cwd, &Value::Object(input.clone()))
     }
 

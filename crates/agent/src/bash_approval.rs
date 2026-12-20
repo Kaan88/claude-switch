@@ -14,6 +14,8 @@ pub(crate) struct Scope {
     command: String,
     cwd: PathBuf,
     sandbox: Option<Sandbox>,
+    asked_in_auto: bool,
+    asked_with_network: bool,
 }
 
 impl Scope {
@@ -21,7 +23,23 @@ impl Scope {
         let command = input["command"].as_str().ok_or("command is required.")?.to_owned();
         let cwd = cwd.canonicalize().map_err(|_| "The working folder is unavailable.")?;
         let sandbox = (rules.auto && !bash::outside(input)).then(|| Sandbox::for_folder(&cwd, rules.auto_network));
-        Ok(Self { command, cwd, sandbox })
+        Ok(Self { command, cwd, sandbox, asked_in_auto: rules.auto, asked_with_network: rules.auto_network })
+    }
+
+    pub fn tighten(mut self, rules: &Rules) -> Self {
+        if self.sandbox.is_some() || (rules.auto && !self.asked_in_auto) {
+            self.sandbox = Some(Sandbox::for_folder(&self.cwd, self.asked_with_network && rules.auto_network));
+        }
+        self.asked_with_network &= rules.auto_network;
+        self
+    }
+
+    pub fn label(&self) -> &'static str {
+        match &self.sandbox {
+            Some(s) if s.network => "Runs in the sandbox with network access.",
+            Some(_) => "Runs in the sandbox with network access off.",
+            None => "Runs outside the sandbox with network access.",
+        }
     }
 
     pub fn execution(self, cwd: &Path, input: &Value) -> Result<(PathBuf, Option<Sandbox>), String> {
@@ -33,6 +51,24 @@ impl Scope {
                 .map_err(|why| format!("This command was approved for the sandbox only: {why}"))?;
         }
         Ok((self.cwd, self.sandbox))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_approval_can_tighten_but_never_expand() {
+        let input = serde_json::json!({"command": "echo sample"});
+        let mut wide = Rules::default();
+        wide.auto_network = true;
+        let mut narrow = wide.clone();
+        narrow.auto = true;
+        narrow.auto_network = false;
+        let approved = Scope::new(Path::new("."), &wide, &input).unwrap().tighten(&narrow);
+        assert!(approved.sandbox.as_ref().is_some_and(|s| !s.network));
+        assert!(approved.tighten(&wide).sandbox.is_some_and(|s| !s.network));
     }
 }
 

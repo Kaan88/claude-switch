@@ -428,6 +428,7 @@ impl AppState {
         let Some(native) = self.tabs.get_mut(id).and_then(|t| t.native.as_mut()) else { return };
         native.auto = !native.auto;
         self.sync_native_rules();
+        self.opencode_chat_wake()();
         self.autosave_soon(Instant::now());
     }
 
@@ -436,6 +437,7 @@ impl AppState {
         let Some(native) = self.tabs.get_mut(id).and_then(|t| t.native.as_mut()) else { return };
         native.network = !native.network;
         self.sync_native_rules();
+        self.opencode_chat_wake()();
         self.autosave_soon(Instant::now());
     }
 
