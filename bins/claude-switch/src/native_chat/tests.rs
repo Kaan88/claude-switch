@@ -187,8 +187,9 @@ fn takeover_returns_the_prompt_to_the_box_if_the_transcript_or_staged_undo_chang
         assert!(send(1));
         let updates = port.drain();
         assert!(updates.iter().any(|u| matches!(u, Update::PutBack { text, .. } if text.full == "Go on.")));
+        let change = if stage_undo { "staged undo changed" } else { "conversation changed" };
         assert!(updates.iter().any(|u| matches!(u, Update::Status(status) if status.revert.is_some() == stage_undo
-            && status.notice.as_deref().is_some_and(|text| text.contains("send again")))));
+            && status.notice.as_deref().is_some_and(|text| text.contains(change) && text.contains("send again")))));
         assert_eq!(model.model_requests().len(), before);
         assert!(send(2));
         let deadline = Instant::now() + Duration::from_secs(20);

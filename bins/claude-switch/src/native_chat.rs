@@ -365,15 +365,21 @@ impl Inner {
                 self.status.notice = None;
                 self.status.title = self.session.title();
                 let staged = self.session.staged();
-                let changed = before
-                    .is_some_and(|(conversation, undo)| conversation != self.session.conversation() || undo != staged)
-                    || self.session.is_asking();
+                let (conversation_changed, undo_changed) = before
+                    .map(|(conversation, undo)| (conversation != self.session.conversation(), undo != staged))
+                    .unwrap_or_default();
+                let notice = match (conversation_changed || self.session.is_asking(), undo_changed) {
+                    (true, true) => Some("The conversation and staged undo changed. Review them, then send again."),
+                    (true, false) => Some("The conversation changed. Review it, then send again."),
+                    (false, true) => Some("The staged undo changed. Review it, then send again."),
+                    (false, false) => None,
+                };
                 self.status.revert = staged.map(|s| revert_info(&s, self.session.cwd(), 0));
                 self.status_changed = true;
-                if changed {
+                if let Some(notice) = notice {
                     self.status.outgoing.retain(|outgoing| outgoing.id != id);
                     self.early.push(Update::PutBack { id, text });
-                    self.notice("The conversation or undo changed in another window. Review it, then send again.");
+                    self.notice(notice);
                     return;
                 }
             }
