@@ -1063,7 +1063,7 @@ fn an_automatic_compaction_lands_as_one_muted_line_and_one_of_a_moved_on_convers
     let port = NativePort::new(session, model_ref, Some(200_000), meter.clone(), wake);
     let mut pane =
         Pane { port, woke: rx, items: BTreeMap::new(), status: Status::default(), put_back: Vec::new(), resets: 0 };
-    let version = || meter.version.load(std::sync::atomic::Ordering::Relaxed);
+    let version = || meter.session().unwrap().version();
     let tokens = || meter.tokens.load(std::sync::atomic::Ordering::Relaxed);
     let hand = |summary: &str, basis: u64, quiet: bool| {
         *meter.compacted.lock().unwrap() = Some((quiet, Ok((summary.to_owned(), basis))));
