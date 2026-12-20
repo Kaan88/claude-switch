@@ -17,7 +17,8 @@
 
 - Native Bash runs commands without interactive input, with pagers, editors and Git credential prompts disabled in foreground and background work.
 
-- Native Bash keeps private output logs for seven days, with per-command and folder size limits and a free-space cutoff. Long results show both ends and a path you can open with Read.
+- Native undo keeps files with intervening changes between tool edits in the same turn.
+- Native Bash keeps session-private output logs for seven days, with per-command and folder size limits and a free-space cutoff. Long results show both ends and a path you can open with Read.
 
 ## 0.1.29 (2026-12-18)
 

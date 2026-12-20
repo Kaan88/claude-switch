@@ -994,9 +994,21 @@ impl Inner {
                 self.status.revert = Some(revert_info(&staged, &cwd, 0));
                 self.built = self.built.map(|_| u64::MAX);
                 self.turn_diff();
-                let kept: Vec<PathBuf> =
-                    staged.files.iter().filter(|f| f.change == FileChange::Kept).map(|f| f.path.clone()).collect();
+                let kept: Vec<PathBuf> = staged
+                    .files
+                    .iter()
+                    .filter(|f| f.change == FileChange::Kept && !f.intervening_edit)
+                    .map(|f| f.path.clone())
+                    .collect();
+                let intervening: Vec<PathBuf> =
+                    staged.files.iter().filter(|f| f.intervening_edit).map(|f| f.path.clone()).collect();
                 let mut notice = Vec::new();
+                if !intervening.is_empty() {
+                    notice.push(format!(
+                        "Kept {} because of changes made between tool edits.",
+                        files_named(&intervening, &cwd)
+                    ));
+                }
                 if !kept.is_empty() {
                     notice.push(format!(
                         "{} changed after the turn, or could not be put back, and {} left as {}.",

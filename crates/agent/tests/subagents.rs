@@ -243,6 +243,50 @@ fn undo_and_redo_include_a_childs_edits_in_the_parent_turn() {
 }
 
 #[test]
+fn undo_keeps_a_file_edited_by_hand_between_two_child_writes() {
+    let (allow_second_child, gate) = mpsc::channel();
+    let tool = |id, name, input| fake::anthropic_turn(&[], &[Call(id, name, input)], Tokens::default());
+    let file_name = "manual-between.txt";
+    let model = FakeModel::start(vec![
+        tool("first-task", "Task", json!({"prompt": "Create the file"})),
+        tool("first-write", "Write", json!({"file_path": file_name, "content": "first"})),
+        fake::anthropic_turn(&["First child done."], &[], Tokens::default()),
+        Reply::Gate(gate, Box::new(tool("second-task", "Task", json!({"prompt": "Update the file"})))),
+        tool("read", "Read", json!({"file_path": file_name})),
+        tool("second-write", "Write", json!({"file_path": file_name, "content": "manual with next edit"})),
+        fake::anthropic_turn(&["Second child done."], &[], Tokens::default()),
+        fake::anthropic_turn(&["Parent done."], &[], Tokens::default()),
+    ]);
+    let (s, wake) = open(&model, "undo-intervening");
+    let file = s.cwd().join(file_name);
+    s.send("Run two children in order");
+    until(&s, &wake, "first child asks", |_, s| s.children().first().is_some_and(|c| !c.asks.is_empty()));
+    s.answer_child(&s.children()[0].id, "first-write", Answer::Once);
+    until(&s, &wake, "first child done", |_, s| s.children()[0].state == ChildState::Done);
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "first");
+    std::fs::write(&file, "manual").unwrap();
+    allow_second_child.send(()).unwrap();
+    until(&s, &wake, "second child asks", |_, s| s.children().get(1).is_some_and(|c| !c.asks.is_empty()));
+    s.answer_child(&s.children()[1].id, "second-write", Answer::Once);
+    until(&s, &wake, "idle", idle);
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "manual with next edit");
+
+    let prompt = s
+        .shown()
+        .into_iter()
+        .find_map(|row| match row.kind {
+            claude_switch_agent::shown::ShownKind::Prompt(_) => row.message_id,
+            _ => None,
+        })
+        .unwrap();
+    let staged = s.stage_undo(&prompt, true).unwrap();
+    assert_eq!(staged.files.len(), 1);
+    assert_eq!(staged.files[0].change, claude_switch_agent::undo::FileChange::Kept);
+    assert!(staged.files[0].intervening_edit);
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "manual with next edit");
+}
+
+#[test]
 fn stopping_the_parent_stops_its_children() {
     let (_hold, gate) = mpsc::channel::<()>();
     let model = FakeModel::start(vec![

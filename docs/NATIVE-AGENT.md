@@ -49,7 +49,9 @@ skills, and the tools of the tab's MCP servers.
 - **Long command output** shows the start and end, up to 50 KiB or 2,000 lines. Read can open the user-only
   temporary log for seven days. At 200 MB per command, the log keeps the first and latest output
   and reports dropped bytes. The 2 GB output folder evicts the oldest finished logs first.
-  Saving stops if less than 5 GB of disk space would remain.
+  Saving stops if less than 5 GB of disk space would remain. Read, Grep and Glob can access a
+  session's own command logs and its subagents' logs.
+- **Undo** keeps a file if it was changed outside the tools between edits in the same turn.
 - **Pictures and PDFs.** Read sends PNG, JPEG, GIF or WebP files up to 5 MiB to models with
   confirmed picture support. It extracts text from PDFs up to 16 MiB. Use `pages` with a page
   number or range such as `3-8`, up to 20 pages at a time.

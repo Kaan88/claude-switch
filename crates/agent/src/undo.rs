@@ -56,6 +56,7 @@ struct Entry {
     path: PathBuf,
     before: Option<String>,
     after: Option<Sum>,
+    intervening_edit: bool,
 }
 
 /// What a staged undo did to one file.
@@ -65,6 +66,7 @@ pub struct StagedFile {
     pub change: FileChange,
     pub additions: u32,
     pub deletions: u32,
+    pub intervening_edit: bool,
     /// What the undo replaced, for Redo: a blob, or `None` when there was no file.
     redo: Option<String>,
     /// The file as the undo left it, so Redo can tell whether it was changed since.
@@ -159,12 +161,16 @@ impl Undo {
                 let path = PathBuf::from(path);
                 let after = Sum::from_json(&v["after"]);
                 match state.entries.iter_mut().find(|e| e.anchor == anchor && e.path == path) {
-                    Some(e) => e.after = after,
+                    Some(e) => {
+                        e.after = after;
+                        e.intervening_edit |= v["intervening_edit"].as_bool().unwrap_or(false);
+                    }
                     None => state.entries.push(Entry {
                         anchor: anchor.to_owned(),
                         path,
                         before: v["before"].as_str().map(str::to_owned),
                         after,
+                        intervening_edit: v["intervening_edit"].as_bool().unwrap_or(false),
                     }),
                 }
             }
@@ -187,6 +193,7 @@ impl Undo {
                         deletions: f["deletions"].as_u64().unwrap_or(0) as u32,
                         redo: f["redo"].as_str().map(str::to_owned),
                         left: Sum::from_json(&f["left"]),
+                        intervening_edit: f["intervening_edit"].as_bool().unwrap_or(false),
                     })
                 })
                 .collect();
@@ -250,17 +257,30 @@ impl Undo {
     /// time only.
     pub fn before_change(&self, anchor: &str, path: &Path) -> Result<(), String> {
         let mut state = self.state.lock().unwrap();
-        if state.entries.iter().any(|e| e.anchor == anchor && same_file(&e.path, path)) {
-            return Ok(());
-        }
-        let before = match std::fs::read(path) {
-            Ok(bytes) => Some(self.keep(&mut state, &bytes)?),
+        let bytes = match std::fs::read(path) {
+            Ok(bytes) => Some(bytes),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
             Err(e) => return Err(format!("Undo could not read {} to keep it: {e}", path.display())),
         };
-        let after = Sum::of(path);
+        let after = bytes.as_deref().map(Sum::of_bytes);
+        if let Some(entry) = state.entries.iter_mut().find(|e| e.anchor == anchor && same_file(&e.path, path)) {
+            if !entry.intervening_edit && entry.after != after {
+                self.log(&json!({
+                    "anchor": anchor, "path": entry.path, "after": Sum::to_json(entry.after), "intervening_edit": true,
+                }))?;
+                entry.intervening_edit = true;
+            }
+            return Ok(());
+        }
+        let before = bytes.as_deref().map(|bytes| self.keep(&mut state, bytes)).transpose()?;
         self.log(&json!({"anchor": anchor, "path": path, "before": before, "after": Sum::to_json(after)}))?;
-        state.entries.push(Entry { anchor: anchor.to_owned(), path: path.to_path_buf(), before, after });
+        state.entries.push(Entry {
+            anchor: anchor.to_owned(),
+            path: path.to_path_buf(),
+            before,
+            after,
+            intervening_edit: false,
+        });
         Ok(())
     }
 
@@ -304,21 +324,26 @@ impl Undo {
                     .filter_map(|a| state.entries.iter().find(|e| &e.anchor == a && same_file(&e.path, &path)))
                     .cloned()
                     .collect();
-                let kept = |path: PathBuf| StagedFile {
+                let kept = |path: PathBuf, intervening_edit| StagedFile {
                     path,
                     change: FileChange::Kept,
                     additions: 0,
                     deletions: 0,
                     redo: None,
                     left: None,
+                    intervening_edit,
                 };
+                if touched.iter().any(|e| e.intervening_edit) {
+                    plan.push((kept(path, true), None));
+                    continue;
+                }
                 let (first, last) = (&touched[0], &touched[touched.len() - 1]);
                 let now = match std::fs::read(&path) {
                     Ok(b) => Some(b),
                     Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
                     // Locked or unreadable: not "no file", so left alone.
                     Err(_) => {
-                        plan.push((kept(path), None));
+                        plan.push((kept(path, false), None));
                         continue;
                     }
                 };
@@ -335,14 +360,14 @@ impl Undo {
                     Some(name) => match std::fs::read(self.blob_path(name)) {
                         Ok(b) => Some(b),
                         Err(_) => {
-                            plan.push((kept(path), None));
+                            plan.push((kept(path, false), None));
                             continue;
                         }
                     },
                     None => None,
                 };
                 if now.as_deref().map(Sum::of_bytes) != last.after || !unbroken {
-                    plan.push((kept(path), None));
+                    plan.push((kept(path, false), None));
                     continue;
                 }
                 let redo = match &now {
@@ -358,7 +383,7 @@ impl Undo {
                 };
                 let left = target.as_deref().map(Sum::of_bytes);
                 plan.push((
-                    StagedFile { path, change, additions, deletions, redo, left },
+                    StagedFile { path, change, additions, deletions, redo, left, intervening_edit: false },
                     Some(target.unwrap_or_default()),
                 ));
             }
@@ -411,7 +436,7 @@ impl Undo {
             .map(|f| {
                 json!({
                     "path": f.path, "change": f.change.word(), "additions": f.additions,
-                    "deletions": f.deletions, "redo": f.redo, "left": Sum::to_json(f.left),
+                    "deletions": f.deletions, "redo": f.redo, "left": Sum::to_json(f.left), "intervening_edit": f.intervening_edit,
                 })
             })
             .collect();
