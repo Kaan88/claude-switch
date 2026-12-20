@@ -21,8 +21,13 @@ pub fn check_worktree_name(name: &str) -> Result<(), &'static str> {
     Ok(())
 }
 
+pub struct CreatedWorktree {
+    pub path: PathBuf,
+    pub has_submodules: bool,
+}
+
 /// Start from the source checkout's current commit, with a new branch and an unused folder.
-pub fn add_worktree(source: &Path, name: &str) -> io::Result<PathBuf> {
+pub fn add_worktree(source: &Path, name: &str) -> io::Result<CreatedWorktree> {
     check_worktree_name(name).map_err(io::Error::other)?;
     let main = crate::grouping::project(source).root;
     check_path(&main)?;
@@ -74,5 +79,12 @@ pub fn add_worktree(source: &Path, name: &str) -> io::Result<PathBuf> {
     if !out.status.success() {
         return Err(git_failure(&out));
     }
-    Ok(target)
+    // Git leaves gitlinks in the new index without cloning their repositories.
+    let has_submodules = match git_command().arg("-C").arg(&target).args(["ls-files", "--stage", "-z"]).output() {
+        Ok(index) if index.status.success() => {
+            index.stdout.split(|&byte| byte == 0).any(|row| row.starts_with(b"160000 "))
+        }
+        _ => target.join(".gitmodules").is_file(),
+    };
+    Ok(CreatedWorktree { path: target, has_submodules })
 }

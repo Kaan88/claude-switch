@@ -1,16 +1,20 @@
 //! Start a native tab in a separate Git checkout. The window remains responsive while Git runs.
 
+#[cfg(test)]
 use std::path::PathBuf;
 use std::time::Instant;
 
-use claude_switch_core::housekeeping::{add_worktree, check_worktree_name};
+use claude_switch_core::housekeeping::{CreatedWorktree, add_worktree, check_worktree_name};
 use mdshared_app::job::Job;
 
 use super::NativeTab;
 use crate::dialogs::{Dialog, NameFor, name_dialog};
 use crate::state::AppState;
 
-pub(crate) type Jobs = Vec<Job<Result<(PathBuf, NativeTab), String>>>;
+pub(crate) type Jobs = Vec<Job<Result<(CreatedWorktree, NativeTab), String>>>;
+
+const SUBMODULE_NOTICE: &str =
+    "Submodule contents were not checked out. In this worktree, run `git submodule update --init --recursive`.";
 
 fn name_dialog_for(tab: u64, name: &str) -> Dialog {
     name_dialog("New native tab in a worktree", name, NameFor::NativeWorktree(tab))
@@ -37,7 +41,7 @@ impl AppState {
         };
         if self.source.is_demo() {
             let worktree = folder.join(".claude").join("worktrees").join(name);
-            self.finish_native_worktree(worktree, native);
+            self.finish_native_worktree(CreatedWorktree { path: worktree, has_submodules: false }, native);
             return Ok(());
         }
         let name = name.to_owned();
@@ -68,9 +72,16 @@ impl AppState {
         changed
     }
 
-    fn finish_native_worktree(&mut self, folder: PathBuf, native: NativeTab) {
-        match self.open_native_agent_tab(&folder, Some(native), None) {
-            Ok(_) => self.autosave_soon(Instant::now()),
+    fn finish_native_worktree(&mut self, worktree: CreatedWorktree, native: NativeTab) {
+        match self.open_native_agent_tab(&worktree.path, Some(native), None) {
+            Ok(id) => {
+                if worktree.has_submodules
+                    && let Some(pane) = self.tabs.get_mut(id).and_then(|tab| tab.opencode_chat.as_mut())
+                {
+                    pane.draft_notice(SUBMODULE_NOTICE);
+                }
+                self.autosave_soon(Instant::now());
+            }
             Err(why) => self.error("Worktree created. Could not open a native tab", why),
         }
     }
