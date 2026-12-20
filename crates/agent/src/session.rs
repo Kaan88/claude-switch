@@ -437,10 +437,17 @@ pub fn declined_with(reason: &str) -> String {
 #[derive(Default)]
 struct Stream {
     events: Vec<Event>,
+    losses: std::collections::HashMap<usize, TurnLoss>,
     /// The messages the running turn streamed, by id: at the turn's end the session says whether
     /// the conversation holds them all.
     ids: Vec<String>,
     turn: Option<tokio::sync::mpsc::UnboundedReceiver<AgentEvent>>,
+}
+
+/// Missing messages at one Idle boundary, before the next queued prompt.
+pub struct TurnLoss {
+    pub ids: Vec<String>,
+    pub anchor: String,
 }
 
 impl Stream {
@@ -1850,9 +1857,14 @@ impl Session {
 
     /// The events since the last call.
     pub fn drain(&self) -> Vec<Event> {
+        self.drain_turns().into_iter().map(|p| p.0).collect()
+    }
+
+    pub fn drain_turns(&self) -> Vec<(Event, Option<TurnLoss>)> {
         let mut q = self.inner.events.queue.lock().unwrap();
         q.catch_up();
-        std::mem::take(&mut q.events)
+        let mut losses = std::mem::take(&mut q.losses);
+        std::mem::take(&mut q.events).into_iter().enumerate().map(|(i,e)| (e,losses.remove(&i))).collect()
     }
 
     /// Protect the key already available to Settings without reading the credential store.
@@ -2199,6 +2211,18 @@ impl Inner {
         self.events.wake();
     }
 
+    fn queue_turn_end(&self, end: End) {
+        let ids = std::mem::take(&mut self.events.queue.lock().unwrap().ids);
+        let missing = self.store.missing(&ids);
+        self.streamed_saved.store(missing.is_empty(), Ordering::Release);
+        let loss = (!missing.is_empty()).then(|| TurnLoss { ids: missing, anchor: self.store.last_id().unwrap_or_default() });
+        let mut q = self.events.queue.lock().unwrap();
+        q.catch_up();
+        let index = q.events.len();
+        if let Some(loss) = loss { q.losses.insert(index,loss); }
+        q.events.push(Event::Idle(end));
+    }
+
     async fn run(self: Arc<Self>, mut cancel: CancellationToken) {
         loop {
             let end = self.turn(cancel.clone()).await;
@@ -2245,7 +2269,7 @@ impl Inner {
                 // Queued with the state already settled and still held: whoever wakes on Idle sees
                 // the session no longer running (when nothing was queued), and a message sent now
                 // starts its turn after this Idle, not before it. The wake comes once it is let go.
-                self.events.queue(Event::Idle(end));
+                self.queue_turn_end(end);
                 if matches!(next, Some(Next::News)) {
                     self.events.queue(Event::Woke);
                 }
@@ -2398,11 +2422,7 @@ impl Inner {
         drop(emit);
         drop(machine);
         let _ = forward.await;
-        // The queue's lock is let go before the store's is taken: the store's observer queues
-        // events the other way round.
-        let streamed = std::mem::take(&mut self.events.queue.lock().unwrap().ids);
-        let saved = streamed.is_empty() || self.store.holds_all(&streamed);
-        self.streamed_saved.store(saved, Ordering::Release);
+
         // Stopped only when nothing is left to want: an answer that could not be saved is a
         // failure, Stop or not, and the window is told that it is not in the conversation.
         if cancel.is_cancelled() && result.is_ok() && !self.store.has_unsaved_results() {

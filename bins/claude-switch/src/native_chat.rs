@@ -1138,7 +1138,16 @@ impl Inner {
         }
     }
 
+    #[cfg(test)]
     fn event(&mut self, e: Event) {
+        let loss = (!self.session.streamed_was_saved()).then(|| claude_switch_agent::session::TurnLoss {
+            ids:self.session.unstored(&self.live.iter().map(|l|l.0.clone()).collect::<Vec<_>>()),
+            anchor:self.session.last_stored_id().unwrap_or_default()
+        });
+        self.turn_event(e,loss);
+    }
+
+    fn turn_event(&mut self, e: Event, loss: Option<claude_switch_agent::session::TurnLoss>) {
         match e {
             Event::Text { message, text } => self.stream(message, text, false),
             Event::Reasoning { message, text } => self.stream(message, text, true),
@@ -1230,22 +1239,18 @@ impl Inner {
                 // `unsaved.rs`), and the notice says so. What a turn that saved its text streamed and the
                 // conversation does not hold is nothing to keep, but the items still show it, so the next
                 // drain builds the conversation again.
-                let unsaved = if self.session.streamed_was_saved() {
-                    Vec::new()
-                } else {
-                    let ids: Vec<String> = self.live.iter().map(|(message, _, _)| message.clone()).collect();
-                    let unstored: std::collections::HashSet<String> = self.session.unstored(&ids).into_iter().collect();
-                    self.live
-                        .iter()
+                let unsaved: Vec<_> = if let Some(loss) = loss {
+                    let unstored = loss.ids;
+                    self.live.iter()
                         .filter(|(message, text, _)| unstored.contains(message) && !text.trim().is_empty())
                         .map(|(message, text, thought)| claude_switch_agent::unsaved::Unsaved {
                             id: message.clone(),
-                            anchor: String::new(),
+                            anchor: loss.anchor.clone(),
                             text: text.clone(),
                             thought: *thought,
                         })
                         .collect()
-                };
+                } else { Vec::new() };
                 let reason = match end {
                     End::Done => {
                         if self.goal_may_call() {
@@ -1274,14 +1279,7 @@ impl Inner {
                     self.notice(reason);
                 }
                 if !unsaved.is_empty() {
-                    let anchor = self.session.last_stored_id().unwrap_or_default();
-                    let pieces = unsaved
-                        .into_iter()
-                        .map(|mut piece| {
-                            piece.anchor.clone_from(&anchor);
-                            piece
-                        })
-                        .collect();
+                    let pieces = unsaved;
                     // The advice first: it is what to do; the error says why.
                     let notice = match reason {
                         Some(reason) => format!("{NOT_SAVED} {reason}"),
@@ -1406,8 +1404,8 @@ impl Inner {
             }
         }
         self.finish_picture_wait();
-        for e in self.session.drain() {
-            self.event(e);
+        for (e,loss) in self.session.drain_turns() {
+            self.turn_event(e,loss);
         }
         self.refresh_bash_asks();
         // Another action may have refreshed a reader after taking over the file.
