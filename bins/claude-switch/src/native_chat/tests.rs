@@ -857,7 +857,11 @@ fn subagents_show_in_the_agents_panel_ask_through_the_tab_and_open_on_their_own(
     let model = FakeModel::start(vec![
         fake::anthropic_turn(
             &[],
-            &[Call("t1", "Task", json!({"description": "Say hi", "prompt": "run the greeting", "model": "haiku"}))],
+            &[Call(
+                "t1",
+                "Task",
+                json!({"description": "Say hi fixture-later", "prompt": "run the greeting", "model": "haiku"}),
+            )],
             Tokens::default(),
         ),
         fake::anthropic_turn(&[], &[Call("b1", "Bash", json!({"command": command}))], Tokens::default()),
@@ -880,12 +884,21 @@ fn subagents_show_in_the_agents_panel_ask_through_the_tab_and_open_on_their_own(
     pane.send(2, "msg-1", "Greet");
     pane.until("the subagent asks", |p| !p.status.asks.is_empty());
     let child = pane.status.panels.children[0].clone();
-    assert_eq!((child.name.as_str(), child.title.as_str()), ("general-purpose", "Say hi"));
+    assert_eq!((child.name.as_str(), child.title.as_str()), ("general-purpose", "Say hi fixture-later"));
     assert_eq!(child.model.as_ref().map(|m| m.id.as_str()), Some("haiku"));
     assert_eq!(child.state, ChildState::Running);
     let Ask::Permission(ask) = pane.status.asks[0].clone() else { panic!("a permission ask") };
-    assert_eq!((ask.key.session.as_str(), ask.subagent.as_deref()), (child.id.as_str(), Some("Say hi")));
+    assert_eq!((ask.key.session.as_str(), ask.subagent.as_deref()), (child.id.as_str(), Some("Say hi fixture-later")));
     assert!(ask.save.is_empty(), "no Always on a subagent's card");
+
+    // The very same approval stays pending across a replacement.
+    let session = pane.port.inner.lock().unwrap().session.clone();
+    session.protect_key(&Secret::new("fixture-later"));
+    session.key_change_flag().store(true, std::sync::atomic::Ordering::Release);
+    pane.drain();
+    let Ask::Permission(updated) = &pane.status.asks[0] else { panic!("missing approval") };
+    assert_eq!(updated.key, ask.key);
+    assert_eq!(updated.subagent.as_deref(), Some("Say hi [key removed]"));
 
     // Its own conversation, then back to the tab's.
     assert!(pane.port.send(Command::ViewChild(Some(child.id.clone()))));

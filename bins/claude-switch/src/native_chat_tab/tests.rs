@@ -2384,6 +2384,14 @@ fn a_tab_moved_to_another_endpoint_keeps_its_tokens_and_idle_time_and_waits_that
     pick(&mut st, b, "Claude long");
     pick(&mut st, c, "Claude small");
     st.check_native_points(since + minutes(20));
+    // Finish the asynchronous credential lookups before checking the new
+    // panes. Leave their first drain and compaction decisions below.
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while [a, b, c].iter().any(|id| st.native_lives[id].switch_key.is_some()) {
+        assert!(Instant::now() < deadline, "credential check did not finish");
+        std::thread::sleep(Duration::from_millis(10));
+        st.switch_native_models();
+    }
     for (id, endpoint) in [(a, "Claude short"), (b, "Claude long"), (c, "Claude small")] {
         assert_eq!(st.tabs.get(id).unwrap().native.as_ref().unwrap().endpoint, endpoint);
     }

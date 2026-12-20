@@ -31,6 +31,11 @@ use crate::term::Term;
 /// A summary being written off the window thread, and the session's version it is written from.
 type SummaryJob = (Job<Result<Written, String>>, u64);
 
+struct SwitchKey {
+    endpoint: Endpoint,
+    job: Job<Result<claude_switch_agent::Secret, String>>,
+}
+
 /// The session of a native tab. Reopened on another model (`previous`), the endpoint chosen
 /// decides the key, so its key loader comes along and the key, the client and what keeps the key
 /// out all change together; a demo's fork (`preview`) is given; otherwise it opens for its tab on
@@ -73,6 +78,8 @@ pub(crate) struct Live {
     /// Travels from the writing session to the submission worker. Loading a
     /// client consumes key_changed, but must never clear this refusal.
     handover_changed: Option<Arc<AtomicBool>>,
+    switch_key: Option<SwitchKey>,
+    goal_revision: Option<usize>,
     /// The session's rules, rebuilt from Settings and the tab's switch when either changes.
     rules: claude_switch_agent::rules::SharedRules,
     offered: bool,
@@ -404,6 +411,37 @@ impl AppState {
             return Err(format!("{} has no model {} now.", endpoint.name, m.id));
         }
         let session = self.native_session(id).ok_or("The tab is still getting ready.")?;
+        // Leave the writer and pane in place until the new endpoint passes
+        // validation. Re-enter through the normal idle and checkpoint gates.
+        let wake = self.opencode_chat_wake();
+        let live = self.native_lives.get_mut(&id).ok_or("The tab was closed.")?;
+        let pending = live.switch_key.take().filter(|p| p.endpoint.fits(&endpoint));
+        let mut prepared = None;
+        if !endpoint.chatgpt
+            && endpoint.key_env.is_none()
+            && !live.endpoint.as_ref().is_some_and(|e| e.fits(&endpoint))
+            && let crate::source::Source::Real(roots) = &self.source
+        {
+            check_endpoint_address(&endpoint)?;
+            let check = if let Some(check) = pending {
+                check
+            } else {
+                let load = keys::loader(roots, &endpoint);
+                let job = Job::start(move || wake(), move |_, _| load()).map_err(|e| e.to_string())?;
+                SwitchKey { endpoint: endpoint.clone(), job }
+            };
+            let Some(result) = check.job.finished() else {
+                live.switch_key = Some(check);
+                *live.meter.switch.lock().unwrap() = Some(m);
+                session.switching(true);
+                return Ok(());
+            };
+            let key = result.ok_or("Credential lookup stopped.")??;
+            if !claude_switch_agent::redact::Redactor::can_hide(&key) {
+                return Err(claude_switch_agent::redact::RESERVED_KEY.into());
+            }
+            prepared = Some(key);
+        }
         session.prepare_history_read()?;
         let tab = self.tabs.get(id).ok_or("The tab was closed.")?;
         let (old, folder) = (tab.native.clone().ok_or("Not a native tab.")?, tab.folder.clone().ok_or("No folder.")?);
@@ -416,13 +454,17 @@ impl AppState {
             effort: m.variant.clone(),
             ..old
         };
+        // replace_writer reuses this redactor, including during the new pane's first drain.
+        if let Some(key) = prepared {
+            session.protect_key(&key);
+        }
         let (mut pane, live) = self.native_pane(&folder, &native, draft, unsent, handover, None, Some(&session))?;
         let meter = &live.meter;
         if let Some(live) = self.native_lives.get(&id)
             && let Some(mut goal) = live.meter.goal.lock().unwrap().take()
         {
             let reviewer = if self.config.native_agent.goal_reviewer.is_none() {
-                meter.opening_session().map(|s| s.reviewer())
+                meter.session().map(|s| s.reviewer())
             } else {
                 None
             };
@@ -766,30 +808,44 @@ impl AppState {
     }
 
     pub(crate) fn native_key_saved(&mut self, name: &str, origin: &str, key: &str) {
-        let mut save = false;
-        for live in self.native_lives.values() {
+        for live in self.native_lives.values_mut() {
+            if live.switch_key.as_ref().is_some_and(|p| p.endpoint.secret() == name) {
+                live.switch_key = None;
+            }
             if let (Some(endpoint), Some(changed)) = (&live.endpoint, &live.key_changed)
                 && endpoint.secret() == name
                 && claude_switch_agent::providers::origin(&endpoint.base_url).as_deref() == Some(origin)
             {
-                if let Some(session) = live.meter.protect_key(claude_switch_agent::Secret::new(key))
-                    && let Some(text) = self.marks.goal(session.id())
-                {
-                    let masked = session.mask_text(text);
-                    if masked != text {
-                        save |= self.marks.set_native_goal(session.id(), &masked);
-                    }
-                }
+                live.meter.protect_key(claude_switch_agent::Secret::new(key));
                 if let Some(flag) = &live.handover_changed {
                     flag.store(true, Ordering::Release);
                 }
                 changed.store(true, Ordering::Release);
             }
         }
+        self.mask_native_goals();
+        self.opencode_chat_wake()();
+    }
+
+    /// Reconcile marks on the window thread after publication or a key change.
+    fn mask_native_goals(&mut self) {
+        let mut save = false;
+        for live in self.native_lives.values_mut() {
+            let Some(session) = live.meter.session() else { continue };
+            let revision = session.mask_revision();
+            if live.goal_revision == Some(revision) {
+                continue;
+            }
+            live.goal_revision = Some(revision);
+            if let Some(text) = self.marks.goal(session.id())
+                && let std::borrow::Cow::Owned(masked) = session.masked(text)
+            {
+                save |= self.marks.set_native_goal(session.id(), &masked);
+            }
+        }
         if save && !self.marks_read_only {
             self.save_marks();
         }
-        self.opencode_chat_wake()();
     }
 
     /// The pane of a native chat, on its session's history file, with `draft` in the box and its
@@ -985,30 +1041,7 @@ impl AppState {
             if let Some(old) = old {
                 meter.inherit_notices(&old.meter);
             }
-            // replace_writer shares the existing redactor across model changes.
-            let same_endpoint = old.and_then(|live| live.endpoint.as_ref()).is_some_and(|e| e.fits(&endpoint));
-            if previous.is_some() && saved_key && !same_endpoint {
-                let session = meter.opening_session().unwrap();
-                meter.preparing_key.store(true, Ordering::Release);
-                let ready = meter.clone();
-                let pending = std::sync::Mutex::new(Some(port));
-                Box::new(
-                    preparing::Preparing::start(
-                        wake.clone(),
-                        meter.clone(),
-                        opening_model,
-                        opening_models,
-                        move || {
-                            session.prepare_credentials()?;
-                            ready.preparing_key.store(false, Ordering::Release);
-                            Ok(pending.lock().unwrap().take().unwrap())
-                        },
-                    )
-                    .map_err(|e| e.to_string())?,
-                )
-            } else {
-                Box::new(port)
-            }
+            Box::new(port)
         };
         let key_changed = saved_key.then(|| key_flag.clone());
         let attach =
@@ -1544,6 +1577,7 @@ impl AppState {
         self.native_lives.retain(|id, _| self.tabs.get(*id).is_some_and(|t| t.native.is_some()));
         self.keep_native_always();
         self.switch_native_models();
+        self.mask_native_goals();
         self.check_native_limits(now);
         self.allow_native_mcp();
         let prefs = &self.config.compact;

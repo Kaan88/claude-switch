@@ -842,8 +842,11 @@ impl History {
         let mut record = json!({"type": OWN_TYPE, "op":"work", "sessionId": self.session_id, "item": item});
         // Masked with every key the session has used: the redactor is the one it shares.
         let redactor = self.redactor.lock().unwrap().clone();
-        if let (Some(archive), Some(name)) = (&item.archive, &item.file) {
-            archive.save(&self.path, name)?;
+        if let (Some(archive), Some(name)) = (&item.archive, &item.file)
+            && !archive.save(&self.path, name)?
+        {
+            // Keep 'at' so notices and BashOutput report the missing prefix.
+            record["item"]["file"] = Value::Null;
         }
         if let Value::String(output) = &mut record["item"]["output"] {
             redactor.output(output);

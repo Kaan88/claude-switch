@@ -223,7 +223,9 @@ fn apply(f: &mut Fixture, change: Change) {
         Change::Switch => {
             let to = ModelRef { provider: f.b_name.clone(), id: "sonnet".into(), variant: None };
             f.st.switch_native_model(f.id, to).unwrap();
-            wait(f, "the tab reopened on B", |f| f.ready(f.id));
+            wait(f, "the tab reopened on B", |f| {
+                f.st.tabs.get(f.id).unwrap().native.as_ref().unwrap().endpoint == f.b_name && f.ready(f.id)
+            });
         }
         Change::Rename => {
             f.st.config.native_agent.endpoints[0].name = format!("{}, renamed", f.a_name);
@@ -709,5 +711,47 @@ fn check_handover(case: &str, send_now: bool) {
         let expected = if send_now { "continue-fixture" } else { "Fresh prompt" };
         assert!(requests[2].json()["messages"].to_string().contains(expected));
         assert!(requests[2..].iter().all(|r| r.header("x-api-key") == Some(KA2)), "stale credential after refusal");
+    }
+}
+
+#[test]
+fn failed_switch_keeps_the_original_writer_and_pane() {
+    let mut f = fixture("bad-switch", ".", ".");
+    let old = f.st.native_session(f.id).unwrap();
+    f.keys.save_at("Keys fixture B", Some(&f.origin_a), KB).unwrap();
+    let to = ModelRef { provider: f.b_name.clone(), id: "sonnet".into(), variant: None };
+    *f.st.native_lives[&f.id].meter.switch.lock().unwrap() = Some(to);
+    f.st.switch_native_models();
+    wait(&mut f, "switch refused", |f| f.st.native_lives[&f.id].switch_key.is_none());
+    assert!(std::sync::Arc::ptr_eq(&old, &f.st.native_session(f.id).unwrap()));
+    old.writer_status().unwrap();
+    assert_eq!(f.st.tabs.get(f.id).unwrap().native.as_ref().unwrap().endpoint, f.a_name);
+    f.say(f.id, "Still here");
+    f.turn_ends(f.id);
+    assert!(!f.a.model_requests().is_empty());
+    assert!(f.b.model_requests().is_empty());
+}
+
+#[test]
+fn discovering_a_key_on_reopen_or_switch_rewrites_the_saved_goal() {
+    use claude_switch_core::marks::Marks;
+    for switch in [false, true] {
+        let mut f = fixture(if switch { "goal-switch" } else { "goal-reopen" }, ".", ".");
+        let tab = f.st.tabs.get(f.id).unwrap().native.clone().unwrap();
+        let key = if switch { KB } else { KA2 };
+        f.st.marks.set_native_goal(&tab.session, &format!("Check {key}"));
+        f.st.save_marks();
+        let saved = || Marks::load(&f.roots).unwrap();
+        assert!(saved().goal(&tab.session).unwrap().contains(key));
+        if switch {
+            apply(&mut f, Change::Switch);
+        } else {
+            f.st.close_tab_now(f.id);
+            f.keys.save_at("Keys fixture A", Some(&f.origin_a), KA2).unwrap();
+            f.id = f.st.open_native_agent_tab(&f.dir, Some(tab.clone()), None).unwrap();
+            wait(&mut f, "reopened", |f| f.ready(f.id));
+        }
+        let marks = Marks::load(&f.roots).unwrap();
+        assert_eq!(marks.goal(&tab.session), Some("Check [key removed]"));
     }
 }

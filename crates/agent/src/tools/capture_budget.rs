@@ -22,8 +22,10 @@ pub(super) fn name_is_capture(name: &str) -> bool {
 }
 
 pub(super) fn lease(path: &Path) -> io::Result<File> {
-    let file = OpenOptions::new().read(true).write(true).create_new(true).open(path.with_extension("active"))?;
-    file.lock()?;
+    // Under the quota lock, a leftover sidecar can be reused only if its owner is gone.
+    let file =
+        OpenOptions::new().read(true).write(true).create(true).truncate(false).open(path.with_extension("active"))?;
+    file.try_lock()?;
     Ok(file)
 }
 
@@ -205,6 +207,17 @@ pub(super) fn free_space(dir: &Path) -> io::Result<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reclaim_only_an_unlocked_copy_lease() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("source.log");
+        let _quota = lock(dir.path()).unwrap();
+        let pin = lease(&path).unwrap();
+        assert!(lease(&path).is_err());
+        drop(pin);
+        assert!(lease(&path).is_ok());
+    }
 
     #[test]
     fn linked_archives_cost_one_quota_charge() {

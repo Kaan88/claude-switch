@@ -136,12 +136,13 @@ impl Archive {
         fs::remove_file(backing.path())
     }
 
-    pub(crate) fn save(&self, history: &Path, name: &str) -> io::Result<()> {
+    /// False only when eviction already removed the published source.
+    pub(crate) fn save(&self, history: &Path, name: &str) -> io::Result<bool> {
         let id = uuid::Uuid::parse_str(name).map_err(io::Error::other)?;
         let mut backing = self.0.lock().unwrap();
         if let Ok(published) = Self::open(history, name) {
             *backing = Backing::Published(published.0.lock().unwrap().path().to_owned());
-            return Ok(());
+            return Ok(true);
         }
         let root = match &*backing {
             Backing::Staging(staging) => staging.root.clone(),
@@ -157,6 +158,9 @@ impl Archive {
             Backing::Staging(staging) => publish(staging)?,
             Backing::Published(source) => {
                 let quota = budget::lock(&root)?;
+                if !source.try_exists()? {
+                    return Ok(false);
+                }
                 match fs::hard_link(source, &target) {
                     Ok(()) => {}
                     Err(e) if e.kind() == io::ErrorKind::CrossesDevices => {
@@ -179,6 +183,7 @@ impl Archive {
                             })?;
                             publish(&staging)
                         })();
+                        let _quota = budget::lock(&root)?;
                         drop(pin);
                         let _ = fs::remove_file(source.with_extension("active"));
                         copied?;
@@ -188,7 +193,7 @@ impl Archive {
             }
         }
         *backing = Backing::Published(target);
-        Ok(())
+        Ok(true)
     }
 }
 
