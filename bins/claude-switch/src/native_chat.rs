@@ -1489,3 +1489,5 @@ fn item(s: &Shown, running: bool) -> Item {
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod mem;

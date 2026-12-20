@@ -153,6 +153,40 @@ test would miss most of the above: Linux only, no pane, a 40-line file read 150 
 - One reading on the owner's PC, not a comparison: an `opencode-cli` server at 4.6 GB private, Switch at 475 MB, sessions
   not counted. The server seems to matter far more than the window.
 
+### The harness, for Switch against itself
+
+`bins/claude-switch/src/native_chat/mem.rs` is an ignored test of the window's crate, so the normal test run never
+runs it. Behind it, `crates/agent/src/fixture.rs` (feature `fake`, never packaged) writes saved sessions of a chosen
+size and shape, with made-up text.
+
+- **Windows:** `tools/mem-harness.ps1`, the release profile in a disposable profile, as `test-release-workspace.ps1`
+  has it; through the queue, `windows-ci --wait exec powershell.exe -NoProfile -ExecutionPolicy Bypass -File
+  tools/mem-harness.ps1`.
+- **Linux:** `linux-ci --wait exec bash -c 'cargo test --release --locked -p claude-switch --bin claude-switch -- --
+  --ignored --nocapture memory_harness'`.
+
+It opens no window. It is the window's thread: a tab's pane over the scripted gateway's session, drawn offscreen; each
+wake is one `Msg::OpenCode`, which drains, and a frame follows once no message waits, as the loop paints when its queue
+is empty. Five cases: idle; 10 tabs of 150 calls; one long session (about 1.3 MB of text in 450 calls, compacted twice:
+opened, then the streamed answer into it and the same into a new tab, so the cost of one piece can be compared); a
+command printing 200 MB in the foreground and in the background; 10 prompts of a 1 MB PNG, then the streamed answer.
+It prints private bytes (`PrivateUsage` on Windows, `RssAnon` on Linux), and per drain that gave updates the port's time
+and the thread's allocations and KB, counted by an allocator in that test binary alone. A state (before, after, closed) is
+read after `malloc_trim` on Linux, which gives freed memory back: without it a tab opened into a heap that held a closed
+one seems to cost nothing. Peaks are sampled as they come.
+
+Its numbers are not the app's (no window, toolkit or fonts beyond the one pane, and every allocation is counted, which
+the app's are not): they compare one revision of the port and the pane with another, on one machine, and Linux's are
+not Windows's. OpenCode's bench and targets are the design; the targets below are ours, from the plan's D6.
+
+| Case | Target |
+|---|---|
+| Idle | 0 wake-ups a second from native code |
+| 10 tabs | First tab at most 60 MB over baseline, each further at most 25 MB (D6); open under 50 ms a tab on the window's thread |
+| Long session | Private bytes at most baseline + 60 MB at peak; a drain under 2 ms and not growing with the session's length; file open under 150 ms |
+| Long tool output | Peak growth under 10 MB; back within 5 MB afterwards |
+| Pictures | Peak at most 3 times the pictures' size over the store; no growth per piece; a hidden tab back to at most 2 MB of decoded pixels |
+
 ## Not verified
 
 - Every saving above until the harness measures it: all are calculated or guessed.
