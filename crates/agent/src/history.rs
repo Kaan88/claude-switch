@@ -320,8 +320,6 @@ impl History {
         let broken = self.broken.lock().unwrap().as_ref().is_some_and(|b| record.to_string().contains(b));
         #[cfg(not(any(test, feature = "fake")))]
         let broken = false;
-        #[cfg(not(any(test, feature = "fake")))]
-        let broken = false;
         self.redactor.json(&mut record);
         let mut line = serde_json::to_vec(&record).map_err(io::Error::other)?;
         line.push(b'\n');

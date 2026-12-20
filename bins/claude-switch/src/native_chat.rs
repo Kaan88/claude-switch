@@ -58,8 +58,6 @@ pub struct Meter {
     pub full: std::sync::atomic::AtomicBool,
     /// No turn runs and nothing waits for an answer.
     pub idle: std::sync::atomic::AtomicBool,
-    /// Commands or calls of MCP servers run in the background: they end with the session.
-    pub background: std::sync::atomic::AtomicBool,
     /// Calls of MCP servers do (a worker's job): a model pick waits for them.
     pub jobs: std::sync::atomic::AtomicBool,
     /// What "Always" saved since the window last looked: command prefixes (`true`) or path
@@ -115,7 +113,6 @@ pub const COMPACTING: &str = "Writing a summary to compact this conversation, wi
 /// Said when a model is picked while calls of MCP servers run in the background.
 pub const WAITS_FOR_JOBS: &str =
     "The model changes once the background calls in the Shells panel have ended: they would end with this session.";
-/// Said once the conversation is compacted.
 /// Said once a compaction that was asked for (`/compact` or the menu) has landed. An automatic one
 /// is quiet: the muted line alone.
 pub const COMPACTED: &str =
@@ -1306,9 +1303,8 @@ impl Inner {
     /// The Shells panel: the session's background shells, as they stand.
     fn shells(&mut self) {
         let all = self.session.shells();
-        let running = |calls: bool| all.iter().any(|s| s.ended.is_none() && (s.is_call || !calls));
-        self.meter.background.store(running(false), std::sync::atomic::Ordering::Relaxed);
-        self.meter.jobs.store(running(true), std::sync::atomic::Ordering::Relaxed);
+        let running = all.iter().any(|s| s.ended.is_none() && s.is_call);
+        self.meter.jobs.store(running, std::sync::atomic::Ordering::Relaxed);
         let shells: Vec<Shell> = all
             .into_iter()
             .map(|s| {

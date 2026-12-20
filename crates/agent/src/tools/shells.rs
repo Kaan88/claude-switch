@@ -191,6 +191,10 @@ impl Buffer {
         while n > 0 && n < bytes.len() && (bytes[n] & 0xC0) == 0x80 {
             n -= 1;
         }
+        if n == 0 {
+            // Invalid UTF-8 (for example binary output) must still advance.
+            n = max.min(bytes.len());
+        }
         let text = String::from_utf8_lossy(&bytes[..n]).into_owned();
         let more = self.total - from - n;
         (text, lost, more)
@@ -360,7 +364,12 @@ impl Background {
         if end.is_some() && out.total > PREVIEW && out.at == 0 && out.archive.is_none() {
             out.archive = Archive::new(&out.tail).ok();
         }
-        let skip = if out.archive.is_some() { out.tail.len().saturating_sub(PREVIEW) } else { 0 };
+        let mut skip = if out.archive.is_some() { out.tail.len().saturating_sub(PREVIEW) } else { 0 };
+        // The persisted preview must start on a character boundary. Replacing
+        // half a character on reopen would change every later byte offset.
+        while skip > 0 && skip < out.tail.len() && (out.tail[skip] & 0xC0) == 0x80 {
+            skip += 1;
+        }
         Record {
             id: self.id().into(),
             call: self.call.clone(),

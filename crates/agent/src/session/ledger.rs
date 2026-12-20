@@ -154,6 +154,7 @@ fn each_ending_in_the_provider_request_once() {
                         let basis = if moment == Running { basis } else { s.prepare_history_read().unwrap() };
                         let next = open("next", "sonnet");
                         if moment == Running {
+                            b.collect(&vec![b'x'; 40_000]);
                             finish(&ledger, &b);
                         }
                         s.handover_to(basis, &next).unwrap();
@@ -176,6 +177,9 @@ fn each_ending_in_the_provider_request_once() {
                     }
                     Failure => {
                         s.settle().unwrap();
+                        if moment == Running {
+                            finish(&ledger, &b);
+                        }
                         store
                             .append(Message::assistant().with_error(MessageErrorKind::ContextLengthExceeded, "full"))
                             .unwrap();
@@ -237,6 +241,9 @@ fn each_ending_in_the_provider_request_once() {
                 let body = requests[before].json()["messages"].to_string();
                 assert_eq!(body.matches("ended when the session was closed").count(), usize::from(lost), "{case}");
                 assert_eq!(body.matches("REPORT_END").count(), if lost { 0 } else { expected }, "{case}");
+                if moment == Running && event == Handover {
+                    assert!(body.contains("BashOutput gives the rest"), "{case}");
+                }
                 assert!(!s.inner.has_news(), "{case}");
             }
         }
@@ -259,7 +266,7 @@ fn a_long_result_can_be_paged_after_handover_and_restart() {
         let ledger = &s.inner.tools.context().shells;
         let b = ledger.fixture(false);
         s.inner.store.append(response("launch", b.id())).unwrap();
-        let text = format!("FIRST{}MIDDLE{}LAST", "a".repeat(700_000), "b".repeat(1_400_000));
+        let text = format!("FIRST{}MIDDLE{}-LAST", "a".repeat(700_000), "\u{20ac}".repeat(470_000));
         for chunk in text.as_bytes().chunks(8192) {
             b.collect(chunk);
         }

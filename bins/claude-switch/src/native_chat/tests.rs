@@ -1196,7 +1196,9 @@ fn the_meter_settles_untold_news_for_the_next_session_on_the_file() {
         })
         .collect();
     assert!(lines.len() == 1 && lines[0].contains("built it"), "{lines:?}");
-    assert_eq!(s.shells()[0].ended.as_ref().unwrap().0, claude_switch_agent::tools::shells::Ending::Exit(0));
+    let restored = s.shells();
+    assert_eq!(restored.len(), 1);
+    assert!(matches!(restored[0].ended, Some((claude_switch_agent::tools::shells::Ending::Exit(0), _))));
     s.send("well?");
     let deadline = Instant::now() + Duration::from_secs(20);
     while !s.drain().iter().any(|e| matches!(e, claude_switch_agent::Event::Idle(_))) {

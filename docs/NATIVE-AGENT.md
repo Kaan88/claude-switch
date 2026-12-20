@@ -112,8 +112,8 @@ again. When you close the tab, pick another model or write a handover, the tab s
 Closing the tab or the app ends all of it, the workers' jobs too, since the tab runs their bridge.
 When the conversation is opened again, the agent is told with your next message what ended that way. A
 job's answer is kept under its ID (3 days by default), and the agent can ask for it again. A model
-pick waits for background calls, and an automatic handover to a new session waits for all background
-work while the conversation still fits. When the handover is ready, a separate notice brings the new session the results the model never read.
+pick waits for background calls. Automatic compaction keeps the same session and running work.
+When a handover is ready, a separate notice brings the new session the results the model never read.
 
 ### How it works
 

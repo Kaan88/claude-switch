@@ -24,8 +24,8 @@ use serde_json::{Value, json};
 
 use crate::tools::shells::{Background, Ending, MOVED, STARTED};
 
-/// A handed-over command carries its short preview and the old log's path.
-const COMMAND_OUTPUT: usize = 50 * 1024 + 1024;
+/// For a command imported from another session, the notice shows only the end of its preview.
+const COMMAND_OUTPUT: usize = 4_000;
 /// The most of an MCP call's answer (a worker's report).
 const CALL_OUTPUT: usize = 30_000;
 /// The message's note in its metadata, with what the window shows and the IDs told.
@@ -544,9 +544,10 @@ mod tests {
         assert!(scan(&c).told.contains("bash_1"));
         assert_eq!(work[1].end.as_ref().unwrap().0, Ending::Killed);
         c.push(Message::assistant().with_error(MessageErrorKind::ContextLengthExceeded, "full"));
-        assert!(!answered(&c).told.contains("bash_1"));
+        assert!(answered(&c).told.contains("bash_1"), "the subsequent kill request acknowledged the read");
+        assert!(!answered(&c).told.contains("bash_2"));
         c.push(answer("seen"));
-        assert!(answered(&c).told.contains("bash_1"));
+        assert!(answered(&c).told.contains("bash_2"));
         c.push(notice("bash_3"));
         assert!(scan(&c).told.contains("bash_3"));
     }
