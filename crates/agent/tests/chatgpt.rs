@@ -312,7 +312,7 @@ fn check_until(
     assert!(url::form_urlencoded::parse(&revoked.body).any(|(k, v)| k == "token" && v == newest));
     if !interrupted(&server) {
         let dead = String::from_utf8(sent.last().unwrap().body.clone()).unwrap();
-        assert!(dead.contains("grant_type=refresh_token"), "{dead}");
+        assert!(dead.contains("grant_type=refresh_token"), "the final request did not verify revocation");
     }
     for r in sent.iter().filter(|r| r.path == "/v1/responses") {
         let body = r.json();

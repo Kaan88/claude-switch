@@ -161,6 +161,12 @@ impl SignedResponses {
             }
             let retry_delay = extract_retry_after(&headers, error.as_ref());
             let mut error = map_http_error(status, error, &url, None);
+            if matches!(status.as_u16(), 400 | 422)
+                && let ProviderError::RequestFailed(message) = &error
+                && !is_encrypted_reasoning_error(message)
+            {
+                return Err(ProviderError::InvalidValue(message.clone()));
+            }
             if let ProviderError::RateLimitExceeded { retry_delay: delay, .. } = &mut error {
                 *delay = retry_delay;
             }
@@ -190,7 +196,15 @@ fn refused_routing(payload: &Value) -> bool {
         );
     }
     let message = error["message"].as_str().unwrap_or_default().to_ascii_lowercase();
-    ["unsupported header: ", "unknown header: ", "unrecognized request argument supplied: "].iter().any(|prefix| {
+    [
+        "unsupported header: ",
+        "unknown header: ",
+        "unsupported parameter: ",
+        "unknown parameter: ",
+        "unrecognized request argument supplied: ",
+    ]
+    .iter()
+    .any(|prefix| {
         message
             .strip_prefix(prefix)
             .is_some_and(|name| known(name.trim_end_matches('.').trim_matches(['\'', '"', '`'])))

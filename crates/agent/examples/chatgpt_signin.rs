@@ -111,7 +111,7 @@ fn system_prompt(folder: &Path) -> String {
     if let Some(at) = text.find("\n\n# Project instructions") {
         text.truncate(at);
     }
-    text
+    text.replace(folder.to_string_lossy().as_ref(), ".")
 }
 
 #[derive(Default)]
@@ -147,7 +147,6 @@ fn turn(
     wake: &mpsc::Receiver<()>,
     text: &str,
     cancelled: &impl Fn() -> bool,
-    mut usage: impl FnMut(Usage),
 ) -> Result<Turn, String> {
     let deadline = Instant::now() + TURN_LIMIT;
     let mut turn = Turn::default();
@@ -170,10 +169,7 @@ fn turn(
                     turn.tools.push((name, is_error));
                 }
                 Event::Ask { id, .. } => asks.push(id),
-                Event::Usage(u) => {
-                    usage(u);
-                    turn.usage.push(u);
-                }
+                Event::Usage(u) => turn.usage.push(u),
                 Event::Idle(End::Done) => return Ok(turn),
                 Event::Idle(End::Failed { .. }) => return Err("the model call failed".into()),
                 Event::Idle(End::Stopped) => return Err("the turn was stopped".into()),
@@ -255,7 +251,6 @@ fn turns(config: &Config, report: &mut Report<'_>, cancelled: &impl Fn() -> bool
         &rx,
         "Read the file note.txt in the working folder with the Read tool. Then answer with only the code word it names.",
         cancelled,
-        |_| {},
     )
     .and_then(|t| {
         if !t.tools.iter().any(|(name, failed)| name == "Read" && !failed) {
@@ -272,15 +267,14 @@ fn turns(config: &Config, report: &mut Report<'_>, cancelled: &impl Fn() -> bool
         report.line(&format!("skipped {SECOND}: the first turn failed"));
         return;
     }
-    let second =
-        turn(&session, &rx, "Which code word was it? Answer with only the word, without a tool.", cancelled, |_| {})
-            .and_then(|t| {
-                if t.text.contains(&folder.word) {
-                    Ok(((), format!("the answer is right; {}", t.tokens())))
-                } else {
-                    Err(format!("the model did not remember the word ({})", t.tokens()))
-                }
-            });
+    let second = turn(&session, &rx, "Which code word was it? Answer with only the word, without a tool.", cancelled)
+        .and_then(|t| {
+            if t.text.contains(&folder.word) {
+                Ok(((), format!("the answer is right; {}", t.tokens())))
+            } else {
+                Err(format!("the model did not remember the word ({})", t.tokens()))
+            }
+        });
     report.step(SECOND, second);
 }
 
@@ -339,17 +333,18 @@ fn cache_turns(
             session = open()?;
         }
         let mut calls = 0;
-        let turn = turn(&session, &rx, prompt, cancelled, |_| {
+        let turn = turn(&session, &rx, prompt, cancelled);
+        while let Some(usage) = budget.take_usage() {
             calls += 1;
-            let usage = budget.take_usage();
             let display = |count: Option<u64>| count.map_or_else(|| "missing".into(), |n| n.to_string());
             report.line(&format!(
                 "turn {}, model call {calls}: input {}, cached {}",
                 index + 1,
-                display(usage.as_ref().and_then(|u| u.input)),
-                display(usage.and_then(|u| u.cached))
+                display(usage.input),
+                display(usage.cached)
             ));
-        })?;
+        }
+        let turn = turn?;
         if index == 0 && (calls < 4 || turn.tools.iter().filter(|(name, failed)| name == "Read" && !failed).count() < 3)
         {
             return Err("the first turn did not read three files in separate model steps".into());

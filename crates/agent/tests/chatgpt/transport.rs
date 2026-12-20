@@ -31,7 +31,7 @@ fn reply(reply: Reply, tag: &str, turn: &str, reasoning: bool) -> Reply {
         if reasoning && chunk.contains("response.created") {
             body.push_str(&chunk.replace("\"model\":\"fake\"", "\"model\":\"gpt-6\""));
             body.push_str("data: ");
-            body.push_str(&json!({"type":"response.output_item.done", "output_index":2,
+            body.push_str(&json!({"type":"response.output_item.done", "sequence_number":2, "output_index":0,
                 "item":{"type":"reasoning","id":"rs_fixture","summary":[],"encrypted_content":"opaque-reasoning-fixture"}}).to_string());
             body.push_str("\n\n");
         } else {
