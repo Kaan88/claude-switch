@@ -5,6 +5,7 @@
 - Native tabs read **global instructions**: your rules for every project, from Switch's own `AGENTS.md` in its settings folder, or from `~/.claude/CLAUDE.md` while there is none, so they apply from the start and need no Claude. Settings › Native agent shows which file is in use, makes Switch's own (empty or as a copy of Claude's) or opens it, and takes another file or none. The project's instructions win where they disagree.
 - Native tabs also read skills from Switch's own folder (Settings › Native agent › Skills) and from a project's `.agents/skills`. On equal names a project's comes first, and Switch's own before Claude's.
 - Project instructions in native tabs go up to 64 KiB (it was 32). The tab now says when a file was cut or left out, and once per session when one is over 16 KiB; the agent is asked to keep such files short and to suggest shortening them, never to cut them unasked.
+- Switch's settings folder is shown in Settings, opened from there and given to native tabs as a normal path on Windows. It was shown with Windows' `\\?\` long-path form, which "Open" may fail on and `git` and `cmd` refuse.
 
 ## 0.1.29 (2026-12-18)
 

@@ -52,8 +52,31 @@ impl NativeInstructions {
 }
 
 /// Switch's settings folder: its own `AGENTS.md` for native tabs and their `skills` are in it.
+/// Written as other programs write it, since it is shown, opened and given to the model;
+/// [`crate::Roots::config_file`]'s long-path form is for the app's own file work.
 pub fn native_folder(roots: &Roots) -> PathBuf {
-    roots.config_file().parent().map(Path::to_path_buf).unwrap_or_default()
+    roots.config_file().parent().map(plain).unwrap_or_default()
+}
+
+/// `path` without Windows' `\\?\`, the long-path form `canonicalize` gives: the same place, as it
+/// is typed and as the shell, `git` and a model take it.
+fn plain(path: &Path) -> PathBuf {
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::{OsStrExt as _, OsStringExt as _};
+        // `\\?\`, then `UNC\` after it for `\\server\share`.
+        const LONG: [u16; 4] = [0x5c, 0x5c, 0x3f, 0x5c];
+        const UNC: [u16; 4] = [0x55, 0x4e, 0x43, 0x5c];
+        let units: Vec<u16> = path.as_os_str().encode_wide().collect();
+        if let Some(rest) = units.strip_prefix(&LONG) {
+            let plain = match rest.strip_prefix(&UNC) {
+                Some(share) => [LONG[..2].to_vec(), share.to_vec()].concat(),
+                None => rest.to_vec(),
+            };
+            return PathBuf::from(std::ffi::OsString::from_wide(&plain));
+        }
+    }
+    path.to_path_buf()
 }
 
 /// The most that is copied from another file.
@@ -115,10 +138,14 @@ mod tests {
         let t = TempDir::new("native-own-file");
         let roots = t.roots();
         let file = native_folder(&roots).join("AGENTS.md");
-        assert!(file.parent() == roots.config_file().parent());
         let claude = roots.home.join(".claude").join("CLAUDE.md");
         put(&claude, "My rules.");
         create_instructions(&file, Some(&claude)).unwrap();
+        // The same folder as the settings file's.
+        assert_eq!(
+            std::fs::canonicalize(file.parent().unwrap()).unwrap(),
+            std::fs::canonicalize(roots.config_file().parent().unwrap()).unwrap()
+        );
         assert_eq!(std::fs::read_to_string(&file).unwrap(), "My rules.");
         assert!(create_instructions(&file, None).is_err());
         assert_eq!(std::fs::read_to_string(&file).unwrap(), "My rules.");
@@ -126,5 +153,27 @@ mod tests {
         create_instructions(&file, None).unwrap();
         assert_eq!(std::fs::read_to_string(&file).unwrap(), "");
         assert_eq!(std::fs::read_to_string(&claude).unwrap(), "My rules.");
+    }
+
+    /// The folder is shown in Settings, opened from there and given to the model as a skill's
+    /// base folder: the long-path form the settings file is written through is refused by the
+    /// shell, `git` and the model's tools.
+    #[test]
+    fn the_folder_is_written_as_other_programs_take_it() {
+        let t = TempDir::new("native-folder");
+        let roots = t.roots();
+        put(&roots.config_file(), "{}");
+        let folder = native_folder(&roots);
+        assert!(folder.is_absolute() && folder.is_dir(), "{}", folder.display());
+        assert!(!folder.to_string_lossy().starts_with(r"\\?\"), "{}", folder.display());
+        assert_eq!(
+            std::fs::canonicalize(&folder).unwrap(),
+            std::fs::canonicalize(roots.config_file().parent().unwrap()).unwrap()
+        );
+        if cfg!(windows) {
+            assert_eq!(plain(Path::new(r"\\?\C:\Users\x")), PathBuf::from(r"C:\Users\x"));
+            assert_eq!(plain(Path::new(r"\\?\UNC\server\share\x")), PathBuf::from(r"\\server\share\x"));
+            assert_eq!(plain(Path::new(r"C:\x")), PathBuf::from(r"C:\x"));
+        }
     }
 }
