@@ -109,6 +109,7 @@ pub(crate) fn key_of(source: &crate::source::Source, e: &Endpoint) -> Result<Str
             &claude_switch_agent::providers::origin(&e.base_url).unwrap_or_default(),
         ) {
             Ok(key) => Ok(key.unwrap_or_default()),
+            Err(e) if e.kind() == std::io::ErrorKind::InvalidInput => Err(e.to_string()),
             Err(e) => Err(format!("The saved key could not be read: {e}")),
         },
         crate::source::Source::Demo => Ok(String::new()),
@@ -128,7 +129,9 @@ pub(crate) fn search_provider(
     let key = match (&p.key_env, source) {
         (Some(var), _) => std::env::var(var).ok(),
         (None, crate::source::Source::Real(roots)) => {
-            claude_switch_core::secret::read(roots, &claude_switch_core::config::search_secret(&p.name)).ok().flatten()
+            claude_switch_core::secret::read_unbound(roots, &claude_switch_core::config::search_secret(&p.name))
+                .ok()
+                .flatten()
         }
         (None, crate::source::Source::Demo) => None,
     };
@@ -1062,7 +1065,7 @@ impl AppState {
             // The cold-cache rule (the Magic Context research): on a tab whose history is cached
             // between turns, an automatic summary may land early, from half the point, once the
             // tab has been idle for its endpoint's cold wait. At the point itself it lands at once.
-            let caches = endpoint.as_ref().is_some_and(keeps_cache);
+            let caches = endpoint.is_some_and(keeps_cache);
             let early = !at_point
                 && caches
                 && prefs.auto == AutoHandover::Automatic

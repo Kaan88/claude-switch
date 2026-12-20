@@ -1405,13 +1405,14 @@ mod tests {
             ];
             super::super::native_page::type_key_for_pictures(&mut st, "Claude", "sk-never-drawn");
             let theme = if dark { "dark" } else { "light" };
-            native_page_fits(&mut gfx, &st, &format!("native-agent-{theme}"), 5);
+            native_page_fits(&mut gfx, &mut st, &format!("native-agent-{theme}"), 5);
         }
     }
 
     /// Draws Settings › Native agent at the narrowest and a wide window: every label and help line
     /// fits beside its control. With `CS_SETTINGS_SHOTS` set, each scroll step is saved there.
-    fn native_page_fits(gfx: &mut Gfx, st: &AppState, name: &str, steps: usize) {
+    fn native_page_fits(gfx: &mut Gfx, st: &mut AppState, name: &str, steps: usize) {
+        super::super::native_page::load(st);
         let shots = std::env::var_os("CS_SETTINGS_SHOTS").map(std::path::PathBuf::from);
         let index = pages().iter().position(|(n, _)| *n == super::super::native_page::NATIVE_AGENT).unwrap();
         for (w, h) in [(760.0, 480.0), (1280.0, 800.0)] {
@@ -1465,7 +1466,7 @@ mod tests {
                 let mut st = AppState::new(Source::Demo, Some(dark), Default::default());
                 pick_for_pictures(&mut st, provider);
                 let name = provider.to_lowercase().replace([' ', '/'], "-");
-                native_page_fits(&mut gfx, &st, &format!("provider-{name}-{theme}"), 1);
+                native_page_fits(&mut gfx, &mut st, &format!("provider-{name}-{theme}"), 1);
             }
             let mut st = AppState::new(Source::Demo, Some(dark), Default::default());
             for (name, id, url) in [
@@ -1487,7 +1488,7 @@ mod tests {
                     ..Endpoint::default()
                 });
             }
-            native_page_fits(&mut gfx, &st, &format!("provider-endpoints-{theme}"), 3);
+            native_page_fits(&mut gfx, &mut st, &format!("provider-endpoints-{theme}"), 3);
         }
     }
 }

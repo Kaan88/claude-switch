@@ -2,7 +2,7 @@
 //! whether it takes pictures. The definition's own data goes before oi-kit's catalogue.
 
 use oi_kit_provider_types::base::ModelInfo;
-use oi_kit_provider_types::canonical::{CanonicalModel, Modality, maybe_get_canonical_model};
+use oi_kit_provider_types::canonical::{CanonicalModel, Modality, maybe_get_canonical_model, strip_openrouter_variant};
 use oi_kit_provider_types::errors::ProviderError;
 use oi_kit_provider_types::formats::openai::supports_xai_reasoning_effort;
 use oi_kit_provider_types::model::ModelConfig;
@@ -130,7 +130,10 @@ pub(crate) async fn list(
         out.sort_by_cached_key(|l| (place(&l.id), std::cmp::Reverse(date(&l.id)), l.id.clone()));
     }
     let mut first = Vec::new();
-    for name in named.iter().take(ASKED) {
+    for name in named {
+        if first.len() == ASKED {
+            break;
+        }
         if first.iter().any(|l: &Listed| l.id == *name) {
             continue;
         }
@@ -178,6 +181,12 @@ pub(crate) async fn list(
             if let Some(live) = live.filter(|w| *w > 0) {
                 model.window = Some(live);
                 model.live_window = true;
+            } else if !own_server
+                && model.window.is_none()
+                && let Some(base) = strip_openrouter_variant(&model.id)
+                && let Some(entry) = models.iter().find(|entry| entry["id"].as_str() == Some(base))
+            {
+                model.window = entry["context_length"].as_u64().filter(|w| *w > 0);
             }
         }
     }

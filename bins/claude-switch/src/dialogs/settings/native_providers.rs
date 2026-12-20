@@ -519,7 +519,7 @@ mod tests {
         apply(&mut st, ADD, None);
         let names: Vec<_> = st.config.native_agent.endpoints.iter().map(|e| e.name.as_str()).collect();
         assert_eq!(names, ["Mine", "Groq"]);
-        let row = native_page::rows(&st).into_iter().find(|r| r.id() == Some(id(1, ADDRESS))).unwrap();
+        let row = native_page::rows(&st).into_iter().find(|r| r.id() == Some(id(0, ADDRESS))).unwrap();
         assert!(matches!(row, Row::Text { value, .. } if value == e.base_url), "the host stays in sight");
     }
 
@@ -612,6 +612,7 @@ mod tests {
             provider: Some(Provider { id: "from-the-future".into(), ..Provider::default() }),
             ..Endpoint::default()
         });
+        native_page::load(&mut st);
         assert!(ids(&st).starts_with(&[id(0, ADDRESS), id(0, native_page::REMOVE)]));
         let e = st.config.native_agent.endpoints[0].clone();
         assert!(crate::native_chat_tab::config_for(&st.source, &e, "m", None).unwrap_err().contains("does not know"));

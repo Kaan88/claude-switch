@@ -13,7 +13,7 @@ fn record(origin: &str, key: &str) -> String {
 fn at_origin(value: &str, origin: &str) -> io::Result<String> {
     match value.strip_prefix(PREFIX).and_then(|s| s.split_once(' ')) {
         Some((saved, key)) if saved == origin => Ok(key.to_owned()),
-        _ => Err(io::Error::other("Enter the API key again for this address.")),
+        _ => Err(io::Error::new(io::ErrorKind::InvalidInput, "Enter the API key again for this address.")),
     }
 }
 
@@ -43,6 +43,13 @@ pub fn read_at(roots: &Roots, name: &str, origin: &str) -> io::Result<Option<Str
         return Ok(None);
     }
     super::read(roots, name)?.map(|v| at_origin(&v, origin)).transpose()
+}
+
+pub fn read_unbound(roots: &Roots, name: &str) -> io::Result<Option<String>> {
+    if pending(&journal(roots))?.contains(name) {
+        return Ok(None);
+    }
+    Ok(super::read(roots, name)?.filter(|value| !value.starts_with(PREFIX)))
 }
 
 pub fn save_at(roots: &Roots, name: &str, origin: Option<&str>, key: &str) -> io::Result<()> {

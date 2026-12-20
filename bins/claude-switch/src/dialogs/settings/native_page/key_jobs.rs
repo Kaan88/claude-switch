@@ -210,6 +210,9 @@ pub(crate) fn finish(st: &mut AppState) {
 
 pub(crate) fn startup(st: &mut AppState) {
     let Source::Real(roots) = &st.source else { return };
+    if st.config_damaged {
+        return;
+    }
     let keys = st
         .config
         .native_agent

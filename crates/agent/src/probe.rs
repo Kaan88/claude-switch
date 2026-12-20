@@ -136,7 +136,7 @@ fn clean(config: &Config, text: &str) -> String {
 }
 
 pub(crate) fn redact(key: &str, text: &str) -> String {
-    match key.len() {
+    match key.chars().take(4).count() {
         0 => text.to_owned(),
         1..=3 => "The endpoint returned an error.".to_owned(),
         _ => text.replace(key, "<key>"),
