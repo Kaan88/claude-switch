@@ -313,6 +313,7 @@ fn answered_prompt(file: &Path) -> Option<String> {
     let mut total = 0u64;
     let mut prompt = None;
     let mut answered = false;
+    let mut skipped_clear = false;
     loop {
         line.clear();
         let n = reader.read_until(b'\n', &mut line).ok()?;
@@ -343,15 +344,31 @@ fn answered_prompt(file: &Path) -> Option<String> {
                     continue;
                 }
                 let text = message_text(content)?;
-                if text.trim().is_empty() || crate::prompt_clean::internal_prefix(text.trim_start()) {
-                    continue;
-                }
-                if text.trim_start().starts_with("[Request interrupted by user") || prompt.is_some() {
+                let leading = text.trim_start();
+                if leading.starts_with("<command-name>") {
+                    if prompt.is_none() && !skipped_clear && crate::transcript::local_clear(&text) {
+                        skipped_clear = true;
+                        continue;
+                    }
                     return None;
                 }
-                prompt = Some(prompt_digest(&text));
+                if leading.is_empty() || crate::prompt_clean::internal_prefix(leading) {
+                    continue;
+                }
+                if leading.starts_with("[Request interrupted by user") || prompt.is_some() {
+                    return None;
+                }
+                prompt = Some(prompt_digest(&crate::transcript::unwrap_pastes(
+                    &text,
+                    crate::transcript::PasteEnvelope::User,
+                )));
             }
-            "assistant" if prompt.is_some() && v["isApiErrorMessage"] != true => {
+            "assistant"
+                if prompt.is_some()
+                    && v["isApiErrorMessage"] != true
+                    && v["isCompactSummary"] != true
+                    && v["message"]["stop_reason"].as_str().is_none_or(|reason| reason == "end_turn") =>
+            {
                 answered |= content.as_str().is_some_and(|text| !text.trim().is_empty())
                     || content.as_array().is_some_and(|blocks| {
                         blocks.iter().any(|block| {
@@ -392,7 +409,9 @@ fn successor_started(
     all_ambiguous: &HashSet<String>,
     turns_cache: &mut HashMap<String, Option<String>>,
 ) -> bool {
-    if marks.has_pending_handover_pin(id) {
+    if marks.has_pending_handover_pin(id)
+        || coverage.is_some_and(|c| c.prompt_digest.is_none() || !c.successor.eq_ignore_ascii_case(id))
+    {
         return false;
     }
     let key = id.to_ascii_lowercase();
@@ -401,9 +420,7 @@ fn successor_started(
     }
     let Some(entry) = by_id.get(&key) else { return false };
     let digest = turns_cache.entry(key).or_insert_with(|| answered_prompt(&entry.file));
-    digest.as_ref().is_some_and(|digest| {
-        coverage.is_none_or(|c| c.successor.eq_ignore_ascii_case(id) && c.prompt_digest.as_ref() == Some(digest))
-    })
+    digest.as_ref().is_some_and(|digest| coverage.is_none_or(|c| c.prompt_digest.as_ref() == Some(digest)))
 }
 
 /// Evaluates all handed-over sessions in `entries` and classifies each as ready to recycle or

@@ -1333,11 +1333,7 @@ impl View {
                 if !texts.is_empty() || !pictures.is_empty() {
                     let synthetic = flag(&value, "isMeta");
                     if !synthetic {
-                        if let Some(raw) = content.as_str()
-                            && raw.trim_start().starts_with("<command-name>/clear</command-name>")
-                            && let Some((_, args)) = raw.split_once("<command-args>")
-                            && args.split_once("</command-args>").is_some_and(|(args, _)| args.trim().is_empty())
-                        {
+                        if content.as_str().is_some_and(local_clear) {
                             self.chat.local_clear = Some(self.chat.local_clear.map_or(offset, |old| old.max(offset)));
                         }
                         self.chat.prompt = Some(self.chat.prompt.map_or(offset, |old| old.max(offset)));
@@ -1946,6 +1942,13 @@ pub(crate) fn split_pastes(text: &str, envelope: PasteEnvelope) -> (String, Vec<
 /// Claude Code's record of an Esc: `[Request interrupted by user]`, `… for tool use]`.
 fn interrupted(text: &str) -> bool {
     matches!(text.trim(), "[Request interrupted by user]" | "[Request interrupted by user for tool use]")
+}
+
+pub(crate) fn local_clear(text: &str) -> bool {
+    text.trim_start().starts_with("<command-name>/clear</command-name>")
+        && text
+            .split_once("<command-args>")
+            .is_some_and(|(_, args)| args.split_once("</command-args>").is_some_and(|(args, _)| args.trim().is_empty()))
 }
 
 pub(crate) fn prompt_text(text: &str) -> Option<&str> {

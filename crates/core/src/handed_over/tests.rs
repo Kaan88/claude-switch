@@ -253,6 +253,9 @@ fn a_cleared_successor_must_answer_the_handover_before_cleanup() {
     let clear = json!({"type":"user","timestamp":at,"message":{"content":
         "<command-name>/clear</command-name>\n<command-message>clear</command-message>\n<command-args></command-args>"}});
     let wrong = json!({"type":"user","timestamp":at,"message":{"content":"unrelated prompt"}});
+    let command = json!({"type":"user","message":{"content":"<command-name>/review</command-name>"}});
+    let preamble =
+        json!({"type":"assistant","message":{"content":"I will read the handover.","stop_reason":"tool_use"}});
     let prompt = turn("user", "u2", at);
     let answer = turn("assistant", "a2", at);
     let mut marks = Marks::default();
@@ -260,6 +263,8 @@ fn a_cleared_successor_must_answer_the_handover_before_cleanup() {
     for (lines, ready) in [
         (vec![clear.to_string()], false),
         (vec![clear.to_string(), prompt.clone()], false),
+        (vec![clear.to_string(), prompt.clone(), preamble.to_string()], false),
+        (vec![clear.to_string(), prompt.clone(), command.to_string(), answer.clone()], false),
         (vec![clear.to_string(), wrong.to_string(), answer.clone()], false),
         (vec![clear.to_string(), prompt, answer], true),
     ] {
