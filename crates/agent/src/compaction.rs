@@ -120,7 +120,27 @@ fn shorten(m: &mut Message, limit: usize) {
 
 /// Steering belongs with the preceding exchange. The newest exchange
 /// must survive even if the requests alone exceed the soft budget.
-fn tail(before: &[Message], tokens: usize, verbatim: &str) -> Vec<(usize, Message)> {
+// Only a continuous prefix can be omitted. A correction after a cut
+// prompt must follow that prompt even when it also appears in the summary.
+fn replay_from(before: &[Message], summary: &str) -> usize {
+    if summary.is_empty() {
+        return 0;
+    }
+    let mut remaining = summary;
+    for (i, m) in before.iter().enumerate() {
+        if !visible(m) || m.role != rmcp::model::Role::User {
+            continue;
+        }
+        for part in &m.content {
+            let MessageContent::Text(t) = part else { return i };
+            let Some((_, rest)) = remaining.split_once(crate::steer::unwrap(&t.text)) else { return i };
+            remaining = rest;
+        }
+    }
+    before.len()
+}
+
+fn tail(before: &[Message], tokens: usize, verbatim: &str, replay: usize) -> Vec<(usize, Message)> {
     let mut messages = before.iter().enumerate().rev().filter(|(_, m)| visible(m));
     let batches = std::iter::from_fn(|| {
         let mut batch = Vec::new();
@@ -137,7 +157,7 @@ fn tail(before: &[Message], tokens: usize, verbatim: &str) -> Vec<(usize, Messag
                 }
             }
             let mut copy = m.agent_visible_content();
-            if !verbatim.is_empty() {
+            if !verbatim.is_empty() && (i < replay || m.role == rmcp::model::Role::Assistant) {
                 copy.content.retain(|part| {
                     !matches!(part, MessageContent::Text(t)
                     if verbatim.contains(crate::steer::unwrap(&t.text)))
@@ -175,7 +195,7 @@ fn visible(m: &Message) -> bool {
 
 /// Local-only material is assembled from the current branch at request
 /// time. It never goes through the writer or into a later marker.
-fn local(before: &[Message], cut: usize, budget: usize, recall: bool, verbatim: &str) -> String {
+fn local(before: &[Message], cut: usize, budget: usize, recall: bool, replay: usize) -> String {
     use oi_kit_provider_types::{conversation::message::ActionRequiredData, permission::Permission};
     use std::fmt::Write;
     let declined = crate::session::declined_with("");
@@ -189,6 +209,7 @@ fn local(before: &[Message], cut: usize, budget: usize, recall: bool, verbatim: 
             match b {
                 MessageContent::Text(t)
                     if m.role == rmcp::model::Role::User
+                        && i >= replay
                         && i < cut
                         && b.filter_for_audience(rmcp::model::Role::Assistant).is_some() =>
                 {
@@ -247,9 +268,6 @@ fn local(before: &[Message], cut: usize, budget: usize, recall: bool, verbatim: 
         }
     }
     let mut out = String::new();
-    if !verbatim.is_empty() {
-        words.retain(|(_, text)| !verbatim.contains(text.as_str()));
-    }
     let mut left = budget;
     // Retain short instructions even in the presence of one huge paste.
     let mut sizes: Vec<_> = words.iter().map(|(_, s)| s.len()).collect();
@@ -296,10 +314,11 @@ pub(crate) fn projected(c: &Conversation, window: Option<u64>) -> Option<Convers
     // Keep the archived messages intact for undo and future markers.
     let legacy = messages.get(at + 1).is_some_and(legacy_continuation);
     let verbatim = if legacy { note.as_concat_text() } else { String::new() };
-    let mut kept = tail(before, tokens, &verbatim);
+    let replay = replay_from(before, &verbatim);
+    let mut kept = tail(before, tokens, &verbatim, replay);
     let cut = kept.first().map_or(at, |(i, _)| *i);
     let recall = note.metadata.operation_note("native", "recall") == Some(&serde_json::Value::Bool(true));
-    let mut extra = local(before, cut, tokens * 2, recall, &verbatim);
+    let mut extra = local(before, cut, tokens * 2, recall, replay);
     if recall {
         extra.push_str(&crate::tools::recall::hint(at));
     }
@@ -320,7 +339,8 @@ pub(crate) fn projected(c: &Conversation, window: Option<u64>) -> Option<Convers
             }
         }
     }
-    note = note.with_text(format!("\n{CONTINUATION}\n{extra}"));
+    note =
+        note.with_text(format!("\n{CONTINUATION}\nEarlier messages follow in the order they were written.\n{extra}"));
     let mut out = vec![note];
     out.extend(kept.into_iter().map(|(_, m)| m));
     out.extend_from_slice(&messages[at + 1 + usize::from(legacy)..]);
@@ -342,7 +362,7 @@ mod tests {
         let response =
             Message::user().with_tool_response("call", Ok(CallToolResult::error(vec![ContentBlock::text(text)])));
         for cut in [0, 1] {
-            let note = local(std::slice::from_ref(&response), cut, 30_000, true, "");
+            let note = local(std::slice::from_ref(&response), cut, 30_000, true, 0);
             assert!(note.contains("job_ab_1-check"));
             assert!(!note.contains("User message"));
         }
@@ -388,10 +408,34 @@ mod tests {
         use rmcp::model::{CallToolResult, ContentBlock};
         let text = crate::session::declined_with("use the copy");
         let old = Message::user().with_tool_response("old", Ok(CallToolResult::error(vec![ContentBlock::text(text)])));
-        let ambiguous = local(std::slice::from_ref(&old), 1, 1000, true, "");
+        let ambiguous = local(std::slice::from_ref(&old), 1, 1000, true, 0);
         assert!(ambiguous.contains("use the copy") && !ambiguous.contains("User message"));
         let messages = [confirmation_response_message("old", Permission::DenyOnce), old];
-        let note = local(&messages, 2, 1000, true, "");
+        let note = local(&messages, 2, 1000, true, 0);
         assert!(note.contains("User message 2: The user declined to run this tool, and said: use the copy"));
+    }
+
+    #[test]
+    fn a_correction_follows_the_cut_prompt_even_across_the_recent_boundary() {
+        let long = format!("{}obsolete instruction", "a".repeat(4000));
+        let summary = format!("{}\n[prompt cut at 4000 characters]\nlater correction", &long[..4000]);
+        let mut c = compacted(
+            &[
+                Message::user().with_text(&long),
+                Message::assistant().with_text("b".repeat(6000)),
+                Message::user().with_text("later correction").with_steer(),
+            ],
+            &summary,
+        );
+        for m in &mut c.messages_mut()[..3] {
+            m.metadata.agent_visible = true;
+        }
+        for window in [5000, 272000] {
+            let request = projected(&c, Some(window)).unwrap();
+            let text = request.messages().iter().map(Message::as_concat_text).collect::<Vec<_>>().join("\n");
+            let (_, earlier) = text.split_once("Earlier messages follow in the order they were written.").unwrap();
+            let (_, after) = earlier.split_once("obsolete instruction").unwrap();
+            assert!(after.contains("later correction"));
+        }
     }
 }
