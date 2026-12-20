@@ -571,7 +571,7 @@ impl OpenCodePane {
                         | SendState::CancelUnconfirmed
                         | SendState::Uncertain
                         | SendState::Failed(_)
-                )
+                ) || (self.native && o.state == SendState::Held)
             })
             .map(|o| Unsent { id: o.id.clone(), text: o.text.clone(), cancelling: o.state.is_cancelling() })
             .collect();

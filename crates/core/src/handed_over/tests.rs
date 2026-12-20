@@ -83,6 +83,42 @@ fn set(ids: &[&str]) -> HashSet<String> {
 }
 
 #[test]
+fn separated_torn_records_do_not_hide_a_successor_answer_or_invalidate_coverage() {
+    let f = Fixture::new("ho-separated-torn");
+    let at = "2026-12-14T10:00:00Z";
+    let original = f.write_started(A, "original", at);
+    let successor =
+        f.write_session(B, &[turn("user", "next", at), "{\"type\":".into(), turn("assistant", "answer", at)]);
+    assert_eq!(answered_prompt(&successor.file), Some(prompt_digest("hello")));
+    let covered = std::fs::metadata(&original.file).unwrap().len();
+    let coverage = Coverage::capture(&original.file, covered, B, false).unwrap();
+    use std::io::Write as _;
+    let mut file = std::fs::OpenOptions::new().append(true).open(&original.file).unwrap();
+    file.write_all(b"{\"type\":\n{\"type\":\"ai-title\"}\n").unwrap();
+    assert!(coverage.verify(&original.file).is_ok());
+    file.write_all(turn("user", "another", at).as_bytes()).unwrap();
+    file.write_all(b"\n").unwrap();
+    assert!(matches!(coverage.verify(&original.file), Err(KeepReason::OriginalChanged)));
+}
+
+#[test]
+fn only_a_separator_is_safe_after_a_covered_incomplete_record() {
+    let f = Fixture::new("ho-torn-boundary");
+    let at = "2026-12-14T10:00:00Z";
+    let file = f.proj.join(format!("{A}.jsonl"));
+    let prefix = format!("{}\n{{\"type\":\"us", turn("user", "original", at));
+    put(&file, &prefix);
+    for skill in [false, true] {
+        let coverage = Coverage::capture(&file, prefix.len() as u64, B, skill).unwrap();
+        put(&file, &format!("{prefix}\n"));
+        assert!(coverage.verify(&file).is_ok());
+        put(&file, &format!("{prefix}er\",\"message\":{{\"content\":\"new work\"}}}}\n"));
+        assert!(matches!(coverage.verify(&file), Err(KeepReason::OriginalChanged)));
+        put(&file, &prefix);
+    }
+}
+
+#[test]
 fn successor_ended_recycles_original_and_cleans_marks_and_meaning() {
     let f = Fixture::new("ho-ended");
     let orig = f.write_session(

@@ -297,10 +297,10 @@ impl AppState {
         let session = self.native_session(id).ok_or("The tab was closed.")?;
         let tab = self.tabs.get(id).ok_or("The tab was closed.")?;
         let (old, folder) = (tab.native.clone().ok_or("Not a native tab.")?, tab.folder.clone().ok_or("No folder.")?);
-        let draft = tab.opencode_chat.as_ref().and_then(|p| p.draft());
+        let (draft, unsent) = tab.opencode_chat.as_ref().map(|p| (p.draft(), p.attach().unsent)).unwrap_or_default();
         let native =
             NativeTab { endpoint: endpoint.name.clone(), model: m.id.clone(), effort: m.variant.clone(), ..old };
-        let (pane, live) = self.native_pane(&folder, &native, draft, false, Some(&session))?;
+        let (pane, live) = self.native_pane(&folder, &native, draft, unsent, false, Some(&session))?;
         // The same conversation, reopened on another model or endpoint: what its last turn left in
         // the meter comes along, the token count and since when it is idle. So a summary that
         // waited for the cache to go cold keeps waiting, by the new endpoint's window and wait,
@@ -469,6 +469,16 @@ impl AppState {
         saved: Option<NativeTab>,
         draft: Option<DraftText>,
     ) -> Result<u64, String> {
+        self.open_native_agent_tab_with_unsent(folder, saved, draft, Vec::new())
+    }
+
+    pub(crate) fn open_native_agent_tab_with_unsent(
+        &mut self,
+        folder: &Path,
+        saved: Option<NativeTab>,
+        draft: Option<DraftText>,
+        unsent: Vec<crate::opencode_chat::types::Unsent>,
+    ) -> Result<u64, String> {
         if let Some(saved) = &saved
             && let Some(tab) =
                 self.tabs.list.iter().find(|t| t.native.as_ref().is_some_and(|n| n.session == saved.session))
@@ -496,7 +506,7 @@ impl AppState {
                 }
             }
         };
-        let (pane, live) = self.native_pane(folder, &native, draft, false, None)?;
+        let (pane, live) = self.native_pane(folder, &native, draft, unsent, false, None)?;
         let id = self.show_native_tab(folder.to_path_buf(), pane, native);
         self.native_lives.insert(id, live);
         Ok(id)
@@ -621,6 +631,7 @@ impl AppState {
         folder: &Path,
         native: &NativeTab,
         draft: Option<DraftText>,
+        unsent: Vec<crate::opencode_chat::types::Unsent>,
         handover: bool,
         previous: Option<&claude_switch_agent::Session>,
     ) -> Result<NativeParts, String> {
@@ -683,6 +694,7 @@ impl AppState {
         let history = session.history_file();
         let port =
             crate::native_chat::NativePort::new(session, model, config.context_window, meter.clone(), wake.clone())
+                .with_unsent(unsent)
                 .with_models(self.native_models())
                 .with_sessions(self.native_lister(folder))
                 .with_mcp_waiting(waiting.into_iter().map(|s| (s.name.clone(), s.shown(), s.fingerprint())).collect());
@@ -990,7 +1002,7 @@ impl AppState {
         let tab = self.tabs.get(id).ok_or("The tab was closed.")?;
         let (old, folder) = (tab.native.clone().ok_or("Not a native tab.")?, tab.folder.clone().ok_or("No folder.")?);
         let native = NativeTab { session: crate::opencode_chat::new_session_id(), ..old };
-        let (pane, live) = self.native_pane(&folder, &native, Some(text.into()), true, None)?;
+        let (pane, live) = self.native_pane(&folder, &native, Some(text.into()), Vec::new(), true, None)?;
         let next = live.meter.session().ok_or("The new tab was closed.")?;
         self.native_session(id).ok_or("The tab was closed.")?.handover_to(basis, &next)?;
         let tab = self.tabs.get_mut(id).ok_or("The tab was closed.")?;

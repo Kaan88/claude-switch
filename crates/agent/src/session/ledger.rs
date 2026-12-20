@@ -375,7 +375,7 @@ fn old_notices_and_answers_keep_their_ranges_on_both_opens() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("old.jsonl");
     {
-        let (h, _) = History::open(&path, "old", dir.path(), "test").unwrap();
+        let (h, _) = History::open(&path, "old", dir.path(), "test", Default::default()).unwrap();
         let save = |m: Message| h.message(&m, None).unwrap();
         for (call, id, job) in
             [("a", "bash_1", ""), ("b", "bash_2", ""), ("c", "call_3", "job_3"), ("d", "call_4", "job_4")]
