@@ -56,6 +56,10 @@ While a turn runs, the news goes in after the current step. When the tab is idle
 and a small "Task notification" line in the chat says why. Endings close together make one message.
 Text in the message box is not touched. You are notified at the end of that turn as of any other.
 
+The news is not your message, so it does not start a turn's budget of model calls over: the budget
+counts from the last message you wrote. A turn that only news starts may make 40 model calls of its
+own. You are told when a turn stops at either limit, and nothing starts by itself after that.
+
 Nothing starts by itself after **Stop**, after a failed turn (an error, a used-up limit, the limit of
 model calls), while a question or permission waits for you, while an undo is staged, or in a tab just
 opened. The news then comes with your next message, or once the question is answered or the undo
@@ -64,22 +68,48 @@ redone. Work the agent ended, or whose end it has read, is not told of.
 Such a turn may do no more than any other: the same rules and questions apply. Output is passed on as
 data, marked as not coming from you.
 
+Each end reaches the model once. A telling counts only when it is in what the model reads: what a
+compaction hides before the model answered, what an undo takes out, what could not be saved, is told
+again. When you close the tab, pick another model or write a handover, news that was not told of yet
+is saved first, as your next message would have brought it.
+
 Closing the tab or the app ends all of it, the workers' jobs too, since the tab runs their bridge.
 When the conversation is opened again, the agent is told with your next message what ended that way. A
 job's answer is kept under its ID (3 days by default), and the agent can ask for it again. A model
 pick waits for background calls, and an automatic handover to a new session waits for all background
-work while the conversation still fits.
+work while the conversation still fits. A handover's summary carries the ends of background work the
+model never read.
 
 ### How it works
 
-- `tools/shells.rs` keeps all background work in one list: what runs, its output, how it ended, and
-  whether the model knows. `news.rs` makes the message from what ended and was not told. Nothing of
-  it is in the queue of the user's messages, so Stop cannot give it back as unsent text.
+- `tools/shells.rs` keeps all background work in one list: what runs, its output and how it ended.
+  The output kept is the first 16 KB and the newest MB, so a command that writes without end costs no
+  more memory than one that writes little. Once an undo made final takes the call that started work
+  out of the conversation, its output is let go of.
+  `news.rs` makes the message from what ended and was not told. Nothing of it is in the queue of the
+  user's messages, so Stop cannot give it back as unsent text.
+- Whether the model was told of an end is not kept as a flag: `news::scan` reads it from the
+  conversation wherever it matters. A telling counts when it is in the part of the conversation the
+  model reads, or when a model answer followed it before a compaction. So a notice whose request
+  failed is told again once compaction hides it, a notice an undo took out is told again, and what
+  the model read itself (`BashOutput` that says the command ended, `KillShell` on what ended, the
+  bridge's `result` or `cancel`) counts as told only as the answer says.
 - `session.rs` decides when: `Steer` between two steps, the end of a turn, or `wake_soon` at rest.
   After an answer in the user's words the news waits one step, so it never stands beside the answer.
+  `Session::settle` saves untold news without a turn, as the next message would have brought it:
+  the window calls it before a model pick or a handover summary, and a session does it when it ends.
+- `budget.rs` counts the model calls of a turn from the last message the user wrote (after oi-kit's
+  `max_turns`, Apache-2.0); a notice is not the user's message. `Config::wake_turns` is what a turn
+  that only a notice started may do.
 - The message has Claude Code's `<task-notification>` shape and `origin`, which Switch's transcript
   readers know. In a running turn it is wrapped in `<system-reminder>`, as a steered message is.
-- When a session opens, its conversation is read for work whose end is not in it.
+- When a session opens, its conversation is read (`news::scan`) for work whose end is not told of. A
+  job the model cancelled itself is not lost.
+- A bridge `run` that takes longer than a call may hold the turn moves to the background like any
+  call, and waits for its job once its answer names one. The model's own `result` call for a job the
+  background waited for is answered from that wait, so the end is not told twice.
+- `BashOutput` on work that ended gives the next 28 KB of what was not read, so a long report is read
+  whole; on work that runs it gives all that is new, cut in the middle.
 - Subagents are not woken (`Config::wake` is off): their Task call is over once they answer. A
   command of theirs ends at its time limit, as before.
 - The rules and much of the wording follow OpenCode (MIT): `packages/core/src/tool/plugin/shell.ts`,
