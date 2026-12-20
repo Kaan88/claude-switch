@@ -1,6 +1,7 @@
 //! A temporary answer card for /btw, independent of the chat's message list.
 
 use mdshared_app::job::Job;
+use mdshared_ui::cursor::Cursor;
 use mdshared_ui::flyout::{Flyout, Side, draw_card};
 use mdshared_ui::gfx::{Face, Painter, Rect, Wrap};
 use mdshared_ui::theme::Palette;
@@ -23,17 +24,20 @@ pub(super) struct SideQuestion {
 }
 
 impl SideQuestion {
+    pub fn cursor(&self, x: f32, y: f32) -> Cursor {
+        if self.copy.contains(x, y) || self.close.contains(x, y) { Cursor::Hand } else { Cursor::Default }
+    }
+
     pub fn start(&mut self, job: AnswerJob) {
         *self = Self { job: Some(job), open: true, ..Self::default() };
     }
 
     pub fn collect(&mut self) -> bool {
         let Some(job) = &self.job else { return false };
-        let result = match job.take() {
-            Some(result) => result,
-            None if job.running() => return false,
-            None => Err("The side question ended without a reply.".into()),
-        };
+        if job.running() {
+            return false;
+        }
+        let result = job.take().unwrap_or_else(|| Err("The side question ended without a reply.".into()));
         self.job = None;
         self.answer = Some(result);
         self.open

@@ -1099,7 +1099,8 @@ impl OpenCodePane {
 
         let popup = self.popup_open();
         self.ui.working_covered = self.usage_open || popup || self.revert.is_open();
-        let bg_mouse = if popup { (-1.0, -1.0) } else { self.mouse };
+        let answer_covered = self.side_question.rect.contains(self.mouse.0, self.mouse.1);
+        let bg_mouse = if popup || answer_covered { (-1.0, -1.0) } else { self.mouse };
 
         let card = self.status.asks.first().filter(|_| asks_rect.h > 0.0).map(|a| mdshared_ui::anim::Id::new(a.id()));
         let visible = !self.ui.working_covered && !self.ui.overlay_open() && conv_rect.h > 0.;
@@ -2307,7 +2308,7 @@ impl OpenCodePane {
 
     pub fn cursor(&self, x: f32, y: f32) -> Cursor {
         if self.side_question.rect.contains(x, y) && !self.popup_open() {
-            return Cursor::Default;
+            return self.side_question.cursor(x, y);
         }
         if self.ui.overlay_open() {
             return self.ui.pointer_cursor(x, y).unwrap_or(Cursor::Default);
@@ -2356,7 +2357,8 @@ impl OpenCodePane {
             || self.conv_menu.is_some()
             || self.find_input.menu_open()
             || self.asks.menu_open()
-            || self.composer.popup_open();
+            || self.composer.popup_open()
+            || self.side_question.rect.contains(x, y);
         let over = if covered { None } else { self.tip_under(x, y) };
         let tip = self.tip.hover_at(now, over, (x, y));
         ev.or(tip.then_some(PaneEvent::Redraw))
@@ -2364,6 +2366,9 @@ impl OpenCodePane {
 
     fn pointer_move_inner(&mut self, x: f32, y: f32, now: Instant) -> Option<PaneEvent> {
         self.mouse = (x, y);
+        if self.side_question.rect.contains(x, y) && !self.popup_open() {
+            return None;
+        }
         if self.ui.overlay_open() {
             return self.ui.moved(x, y).then_some(PaneEvent::Redraw);
         }

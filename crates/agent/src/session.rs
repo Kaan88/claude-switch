@@ -767,6 +767,7 @@ impl Session {
         let at = history.messages().iter().position(|m| m.id.as_deref() == Some(prompt))?;
         let prefix = Conversation::new_unvalidated(history.messages().iter().take(at).cloned());
         let mut config = self.inner.config.clone();
+        config.rules = self.inner.config.rules.read().ok()?.clone().shared();
         config.shared_mcp = None;
         Self::open(id, config, prefix, wake).ok()
     }

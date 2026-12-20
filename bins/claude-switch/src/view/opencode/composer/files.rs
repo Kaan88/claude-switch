@@ -1,5 +1,6 @@
 //! Native @ completion. The picker inserts a reference and leaves file reads to the agent.
 
+use std::borrow::Cow;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 
@@ -11,14 +12,16 @@ use mdshared_ui::theme::Palette;
 use crate::view::Wake;
 #[cfg(windows)]
 use crate::view::chat::popups::is_link;
-use crate::view::chat::popups::{HEADER, Kind, Plan, ROW, at_token, rank_files};
+use crate::view::chat::popups::{HEADER, Kind, Plan, ROW, at_token, rank_paths};
+
+type Index = Vec<(String, String)>;
 
 #[derive(Default)]
 pub(super) struct FilePicker {
     pub root: Option<PathBuf>,
     pub private: Vec<PathBuf>,
-    job: Option<Job<Vec<String>>>,
-    index: Vec<String>,
+    job: Option<Job<Index>>,
+    index: Index,
     query: Option<String>,
     matches: Vec<String>,
     pub selected: usize,
@@ -69,7 +72,15 @@ impl FilePicker {
                         wake();
                     }
                 },
-                move |cancel, _| list(&root, &private, || cancel.cancelled()),
+                move |cancel, _| {
+                    list(&root, &private, || cancel.cancelled())
+                        .into_iter()
+                        .map(|path| {
+                            let lower = path.to_lowercase();
+                            (path, lower)
+                        })
+                        .collect()
+                },
             )
             .ok();
         }
@@ -83,10 +94,11 @@ impl FilePicker {
 
     pub fn collect(&mut self) -> bool {
         let Some(job) = &self.job else { return false };
+        if job.running() {
+            return false;
+        }
         if let Some(index) = job.take() {
             self.index = index;
-        } else if job.running() {
-            return false;
         }
         self.job = None;
         self.update_matches();
@@ -98,10 +110,10 @@ impl FilePicker {
         self.pressed = None;
         self.hover = None;
         self.hits.clear();
-        self.matches = self
-            .query
-            .as_ref()
-            .map_or_else(Vec::new, |q| rank_files(&self.index, q).into_iter().map(str::to_owned).collect());
+        self.matches = self.query.as_ref().map_or_else(Vec::new, |q| {
+            let paths = self.index.iter().map(|(path, lower)| (path.as_str(), Cow::Borrowed(lower.as_str())));
+            rank_paths(paths, q).into_iter().map(str::to_owned).collect()
+        });
     }
 
     pub fn path(&self, row: usize) -> Option<&str> {

@@ -1016,6 +1016,13 @@ fn mixed_panel(side: Side) -> OpenCodePane {
 fn the_reader_keeps_their_card_when_a_subagent_starts_above_it() {
     use crate::opencode_chat::panels::{Child, ChildState};
     let mut pane = mixed_panel(Side::Agents);
+    Arc::make_mut(&mut pane.status.panels.children).extend((0..24).map(|i| Child {
+        id: format!("ended_{i}"),
+        name: "explore".into(),
+        state: ChildState::Finished,
+        started: 1_697_373_800_000 + i * 60_000,
+        ..Default::default()
+    }));
     render_at(&mut pane, true, 1400., 1.);
     let first = pane.panel.cards.viewport;
     // At the top, what starts is shown there.
@@ -1054,10 +1061,15 @@ fn opencode_panel_order_shots() {
     for (theme, dark) in [("dark", true), ("light", false)] {
         for (name, side) in [("agents", Side::Agents), ("shells", Side::Shells)] {
             for (size, width) in [("wide", W), ("narrow", 760.)] {
-                let mut pane = mixed_panel(side);
-                let path = dir.join(format!("panel-order-{name}-{theme}-{size}.png"));
-                render_size(&mut pane, dark, width, 850., 1.).write_png(&path).unwrap();
-                assert!(pane.panel.cards.viewport.h > 0.);
+                for mode in ["opencode", "native"] {
+                    let mut pane = mixed_panel(side);
+                    if mode == "native" {
+                        pane.set_native();
+                    }
+                    let path = dir.join(format!("panel-order-{mode}-{name}-{theme}-{size}.png"));
+                    render_size(&mut pane, dark, width, 850., 1.).write_png(&path).unwrap();
+                    assert!(pane.panel.cards.viewport.h > 0.);
+                }
             }
         }
     }
@@ -1130,6 +1142,44 @@ fn native_btw_shots() {
     }
 }
 
+#[test]
+fn a_side_question_leaves_the_composer_outbox_empty() {
+    struct BtwPort(Arc<Mutex<Vec<String>>>);
+    impl Port for BtwPort {
+        fn send(&self, _: Command) -> bool {
+            panic!("a side question went through the normal chat port");
+        }
+
+        fn drain(&self) -> Vec<Update> {
+            Vec::new()
+        }
+
+        fn ask_side_question(&self, question: String) -> Option<mdshared_app::job::Job<Result<String, String>>> {
+            self.0.lock().unwrap().push(question);
+            mdshared_app::job::Job::start(|| {}, |_, _| Ok("A side answer.".into())).ok()
+        }
+    }
+
+    let asked = Arc::new(Mutex::new(Vec::new()));
+    let mut pane = sample_pane(false);
+    pane.drain();
+    pane.port = Box::new(BtwPort(asked.clone()));
+    pane.set_native();
+    pane.status.run = RunState::Running;
+    pane.status.commands.push(crate::opencode_chat::types::CommandInfo {
+        name: "btw".into(),
+        description: "Ask a side question".into(),
+    });
+    render_at(&mut pane, true, 800., 1.);
+    let now = Instant::now();
+    pane.text("/btw How was this tested?", now);
+    pane.key(Some(&KeyName::Enter), Mods::default(), None, false, now);
+    assert_eq!(*asked.lock().unwrap(), ["How was this tested?"]);
+    assert!(pane.draft().is_empty());
+    assert!(pane.side_question.open);
+    assert_eq!(pane.status.run, RunState::Running);
+}
+
 fn selected_diff(wide: f32, dark: bool) -> OpenCodePane {
     let mut pane = sample_pane(false);
     pane.drain();
@@ -1185,16 +1235,12 @@ fn fork_prompt_menu(dark: bool, width: f32) -> OpenCodePane {
     pane.set_native();
     pane.set_panel_open(false);
     let items = pane.model.items.values().cloned().collect::<Vec<_>>();
-    let items = items
-        .into_iter()
-        .enumerate()
-        .map(|(i, mut item)| {
-            if let ItemKind::Prompt { uuid, .. } = &mut item.kind {
-                *uuid = Some("source-prompt".into());
-            }
-            (ItemId { offset: i as u64 + 1, block: 0 }, item)
-        })
-        .collect();
+    let items = items.into_iter().enumerate().map(|(i, mut item)| {
+        if let ItemKind::Prompt { uuid, .. } = &mut item.kind {
+            *uuid = Some("source-prompt".into());
+        }
+        (ItemId { offset: i as u64 + 1, block: 0 }, item)
+    });
     pane.model.set_items(items);
     render_size(&mut pane, dark, width, 750., 1.);
     let (x, y) = pane.ui.prompt_point().unwrap();

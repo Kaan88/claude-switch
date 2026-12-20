@@ -12,7 +12,9 @@ use crate::opencode_chat::types::DraftText;
 use crate::source::Source;
 use crate::state::AppState;
 
-pub(super) struct Fork {
+pub(crate) type Jobs = Vec<Job<Result<Fork, String>>>;
+
+pub(crate) struct Fork {
     folder: PathBuf,
     native: NativeTab,
     draft: DraftText,
@@ -41,9 +43,6 @@ impl AppState {
             }
             return;
         };
-        if self.native_lives.get(&tab).is_none_or(|l| l.fork.is_some()) {
-            return;
-        }
         let source = native_history(roots, &folder, &old.session);
         let target = native_history(roots, &folder, &native.session);
         let prompt = prompt.to_owned();
@@ -55,24 +54,20 @@ impl AppState {
                 Ok(Fork { folder, native, draft })
             },
         ) {
-            Ok(job) => {
-                if let Some(live) = self.native_lives.get_mut(&tab) {
-                    live.fork = Some(job);
-                }
-            }
+            Ok(job) => self.native_forks.push(job),
             Err(e) => self.error("Could not fork the conversation", e.to_string()),
         }
     }
 
     pub(super) fn take_native_forks(&mut self) -> bool {
-        let done: Vec<_> = self
-            .native_lives
-            .values_mut()
-            .filter(|l| l.fork.as_ref().is_some_and(|job| !job.running()))
-            .filter_map(|l| l.fork.take())
-            .collect();
-        let changed = !done.is_empty();
-        for job in done {
+        let jobs = std::mem::take(&mut self.native_forks);
+        let mut changed = false;
+        for job in jobs {
+            if job.running() {
+                self.native_forks.push(job);
+                continue;
+            }
+            changed = true;
             match job.take() {
                 Some(Ok(fork)) => self.finish_native_fork(fork),
                 Some(Err(why)) => self.error("Could not fork the conversation", why),

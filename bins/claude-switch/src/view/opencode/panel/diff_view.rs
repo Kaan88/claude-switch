@@ -86,7 +86,7 @@ impl DiffOverlay {
     }
 
     pub fn cancel(&mut self) -> bool {
-        self.grab.take().is_some() || self.pressed.take().is_some()
+        self.grab.take().is_some() | self.pressed.take().is_some()
     }
 
     pub fn deadline(&self) -> Option<Instant> {

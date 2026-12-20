@@ -1219,9 +1219,9 @@ fn account_action(st: &mut AppState, now: Instant, k: usize, act: u32) {
 
 fn submit_name(st: &mut AppState, now: Instant, field: TextField, hit: Option<FieldHit>, then: NameFor, title: String) {
     let name = field.text().trim().to_string();
-    let result = match &then {
+    let result: Result<(), String> = match &then {
         NameFor::Add if claude_switch_core::accounts::check_name(&name).is_err() => {
-            claude_switch_core::accounts::check_name(&name)
+            claude_switch_core::accounts::check_name(&name).map_err(|e| e.to_string())
         }
         NameFor::Add => {
             // Nothing is linked or synced before the owner has answered.
@@ -1234,7 +1234,7 @@ fn submit_name(st: &mut AppState, now: Instant, field: TextField, hit: Option<Fi
             });
             return;
         }
-        NameFor::Rename(slug) => st.source.rename(&mut st.config, slug, &name),
+        NameFor::Rename(slug) => st.source.rename(&mut st.config, slug, &name).map_err(|e| e.to_string()),
         NameFor::Tab(id) => {
             st.rename_tab(now, *id, &name);
             return;
@@ -1265,7 +1265,7 @@ fn submit_name(st: &mut AppState, now: Instant, field: TextField, hit: Option<Fi
             accounts_changed(st, now);
             st.dialog = Some(accounts(st, now));
         }
-        Err(e) => st.dialog = Some(Dialog::Name { title, field, hit, then, error: Some(e.to_string()) }),
+        Err(e) => st.dialog = Some(Dialog::Name { title, field, hit, then, error: Some(e) }),
     }
 }
 

@@ -5,6 +5,7 @@
 //! - The CLI's grey suggestion for the next prompt, read conservatively from the prompt row's
 //!   faint text, becomes a chip; choosing it fills the composer and never sends Tab to the CLI.
 
+use std::borrow::Cow;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
@@ -66,11 +67,16 @@ pub(in crate::view) fn mention(path: &str) -> String {
 /// The entries matching `query`, best first: a name that starts with it, then a path that
 /// contains it, shorter paths first within each. Case does not matter.
 pub(in crate::view) fn rank_files<'a>(list: &'a [String], query: &str) -> Vec<&'a str> {
+    rank_paths(list.iter().map(|path| (path.as_str(), Cow::Owned(path.to_lowercase()))), query)
+}
+
+pub(in crate::view) fn rank_paths<'a>(
+    paths: impl Iterator<Item = (&'a str, Cow<'a, str>)>,
+    query: &str,
+) -> Vec<&'a str> {
     let q = query.trim_start_matches(['"', '/']).to_lowercase();
-    let mut found: Vec<(u8, usize, &str)> = list
-        .iter()
-        .filter_map(|path| {
-            let lower = path.to_lowercase();
+    let mut found: Vec<(u8, usize, &str)> = paths
+        .filter_map(|(path, lower)| {
             let name = lower.trim_end_matches('/').rsplit('/').next().unwrap_or(&lower);
             let rank = if q.is_empty() || name.starts_with(&q) {
                 0
@@ -79,11 +85,15 @@ pub(in crate::view) fn rank_files<'a>(list: &'a [String], query: &str) -> Vec<&'
             } else {
                 return None;
             };
-            Some((rank, path.len(), path.as_str()))
+            Some((rank, path.len(), path))
         })
         .collect();
-    found.sort();
-    found.into_iter().take(MAX_ROWS).map(|(_, _, p)| p).collect()
+    if found.len() > MAX_ROWS {
+        found.select_nth_unstable(MAX_ROWS);
+        found.truncate(MAX_ROWS);
+    }
+    found.sort_unstable();
+    found.into_iter().map(|(_, _, p)| p).collect()
 }
 
 /// Earlier prompts containing every word of `query`, newest first, each once.

@@ -2,7 +2,7 @@
 //! experimental), opening one in a folder on an endpoint of Settings › Native agent, and the
 //! row it is saved as. The chat is the OpenCode chat pane over [`crate::native_chat::NativePort`].
 
-mod fork;
+pub(crate) mod fork;
 pub(crate) mod worktree;
 
 use std::collections::HashMap;
@@ -40,7 +40,6 @@ pub(crate) struct Live {
     compaction: Option<(Job<Result<String, String>>, u64)>,
     /// Past its point and waiting for its cache to go cold: when it will be.
     cold_at: Option<Instant>,
-    fork: Option<Job<Result<fork::Fork, String>>>,
 }
 
 impl Live {
@@ -602,7 +601,6 @@ impl AppState {
             })
             .collect();
         config.search = search_provider(&self.source, &self.config.native_agent);
-        let rules = config.rules.clone();
         let wake = self.opencode_chat_wake();
         let session_wake: claude_switch_agent::Wake = wake.clone();
         let session = if let Some(session) = preview {
@@ -622,6 +620,7 @@ impl AppState {
             }
         }
         .map_err(|e| e.to_string())?;
+        let rules = session.rules().clone();
         let model =
             ModelRef { provider: endpoint.name.clone(), id: native.model.clone(), variant: native.effort.clone() };
         let meter = Arc::new(crate::native_chat::Meter::default());

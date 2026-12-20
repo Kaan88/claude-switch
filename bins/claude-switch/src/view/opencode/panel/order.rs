@@ -74,8 +74,9 @@ impl Order {
         let mut timed: Vec<(i64, Entry)> = list
             .into_iter()
             .map(|(entry, started, ended)| {
-                if started.is_none() && entry.active {
-                    self.seen.entry(entry.key.clone()).or_insert(now);
+                if started.is_none() {
+                    let fallback = if entry.active { now } else { ended.unwrap_or(0) };
+                    self.seen.entry(entry.key.clone()).or_insert(fallback);
                 }
                 // An ended entry that never had a time goes last.
                 let at = self.seen.get(&entry.key).copied().or(started).or(ended).unwrap_or(0);
