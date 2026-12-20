@@ -130,13 +130,14 @@ fn build_with(config: &Config, session: Option<&str>) -> anyhow::Result<Client> 
 /// `client` with the session's [`Config::request_guard`] asked before every request it sends,
 /// each of oi-kit's own tries of a failed one included: a refused one is never sent.
 fn guarded(config: &Config, client: ApiClient) -> ApiClient {
-    match &config.request_guard {
-        Some(guard) => client.with_request_builder(Arc::new(move |request| {
-            (guard.0)()?;
-            Ok(request)
-        })),
-        None => client,
-    }
+    // Its own copy of the guard: the decorator is kept for the client's life.
+    let Some(guard) = config.request_guard.as_ref().map(|g| g.0.clone()) else {
+        return client;
+    };
+    client.with_request_builder(Arc::new(move |request| {
+        guard()?;
+        Ok(request)
+    }))
 }
 
 struct OpenAiStream {
