@@ -122,6 +122,8 @@ pub struct Config {
     pub rules: crate::rules::SharedRules,
     /// Other models of the same endpoint the Task tool may run a subagent on (E10).
     pub subagent_models: Vec<String>,
+    /// Known context limits of the endpoint's other models.
+    pub subagent_windows: std::collections::HashMap<String, u64>,
     /// A subagent's session: it has no Task tool of its own.
     pub child: bool,
     /// Only these tools, by name (an agent file's `tools`); `None` is all.
@@ -163,6 +165,7 @@ impl Config {
             private_folders: Vec::new(),
             rules: crate::rules::Rules::default().shared(),
             subagent_models: Vec::new(),
+            subagent_windows: Default::default(),
             child: false,
             tools_only: None,
             tools_without: Vec::new(),

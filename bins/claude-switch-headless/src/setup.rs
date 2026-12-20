@@ -34,6 +34,7 @@ pub struct Endpoint {
     pub context_window: Option<u64>,
     /// The endpoint's other models, which the Task tool may name.
     pub models: Vec<String>,
+    pub windows: std::collections::HashMap<String, u64>,
     /// The variable it came from.
     pub variables: Vec<String>,
 }
@@ -58,6 +59,7 @@ pub fn endpoint(args: &Args, roots: Option<&Roots>) -> Result<Endpoint, Stop> {
                 compact: Default::default(),
                 context_window: args.context_window,
                 models: Vec::new(),
+                windows: Default::default(),
                 variables,
             });
         }
@@ -100,6 +102,7 @@ pub fn endpoint(args: &Args, roots: Option<&Roots>) -> Result<Endpoint, Stop> {
         compact: config.compact,
         context_window: args.context_window.or_else(|| listed.and_then(|m| m.context_window)),
         models: e.models.iter().map(|m| m.id.clone()).filter(|m| *m != args.model).collect(),
+        windows: e.models.iter().filter_map(|m| Some((m.id.clone(), m.context_window?))).collect(),
         variables: e.key_env.iter().cloned().collect(),
     })
 }
@@ -156,6 +159,7 @@ pub fn config(
     c.context_window = endpoint.context_window;
     c.compaction = Some(claude_switch_agent::compaction::Policy::local(endpoint.compact.clone()).in_background());
     c.subagent_models = endpoint.models.clone();
+    c.subagent_windows.clone_from(&endpoint.windows);
     if let Some(n) = args.max_turns {
         c.max_turns = n;
     }

@@ -410,6 +410,9 @@ impl Subagents {
 
     async fn run_child(&self, child: &Child) -> Result<String, String> {
         let mut config = self.config.clone();
+        if child.model != config.model {
+            config.context_window = config.subagent_windows.get(&child.model).copied();
+        }
         config.model = child.model.clone();
         config.system_prompt = format!("{}{CHILD_PROMPT}", self.config.system_prompt);
         if let Some(agent) = &child.agent {
@@ -422,6 +425,7 @@ impl Subagents {
             config.effort = effort;
         }
         config.subagent_models = Vec::new();
+        config.subagent_windows.clear();
         config.child = true;
         let woke = Arc::new(tokio::sync::Notify::new());
         let wake: crate::session::Wake = {
