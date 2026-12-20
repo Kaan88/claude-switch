@@ -1298,6 +1298,25 @@ fn questions_show_as_a_form_and_the_answers_go_back_to_the_model() {
 }
 
 #[test]
+fn sending_during_permission_replaces_the_cancelled_card() {
+    let dir = tempfile_dir("replace-card");
+    let model = FakeModel::start(vec![
+        fake::anthropic_turn(&[], &[Call("old", "Bash", json!({"command":"echo old"}))], Tokens::default()),
+        fake::anthropic_turn(&[], &[Call("new", "Bash", json!({"command":"echo new"}))], Tokens::default()),
+        answer("Done."),
+    ]);
+    let mut pane = open(&model, &dir);
+    pane.send(1, "first", "First");
+    pane.until("old card", |p| !p.status.asks.is_empty());
+    pane.send(2, "second", "Second");
+    pane.until("new card", |p| p.status.asks.iter().any(|a| a.key().id == "new"));
+    assert_eq!(pane.status.asks.len(), 1);
+    let key = pane.status.asks[0].key().clone();
+    assert!(pane.port.send(Command::Permission { key, decision: Decision::Reject, message: None }));
+    pane.until("done", |p| p.status.asks.is_empty() && p.status.run == RunState::Idle);
+}
+
+#[test]
 fn always_saves_a_rule_and_the_same_command_then_runs_without_asking() {
     let dir = tempfile_dir("always");
     let model = FakeModel::start(vec![
@@ -1317,7 +1336,7 @@ fn always_saves_a_rule_and_the_same_command_then_runs_without_asking() {
     });
     assert_eq!(pane.status.answers.processed, 1, "the second echo did not ask");
     let meter = pane.port.inner.lock().unwrap().meter.clone();
-    assert_eq!(*meter.always.lock().unwrap(), vec![(true, vec!["echo".to_owned()])]);
+    assert_eq!(*meter.always.lock().unwrap(), vec![(NativeRuleKind::Command, vec!["echo".to_owned()])]);
 }
 
 #[test]

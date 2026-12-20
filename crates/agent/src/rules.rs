@@ -89,6 +89,10 @@ pub struct Rules {
     /// (`mcp__server`); the headless binary's `--allowedTools`. Never commands, Write or Edit,
     /// which have rules of their own.
     pub tools: Vec<String>,
+    pub all_tools: bool,
+    pub shell: bool,
+    pub mcp_servers: Vec<String>,
+    pub mcp_tools: Vec<String>,
 }
 
 /// Programs that run whatever their arguments say: "Always" keeps their whole command, never a
@@ -211,7 +215,23 @@ fn leaves_sandbox(words: &[String]) -> bool {
     })
 }
 
+/// Resolve the wire name against the session's original server names. Decline
+/// collisions after normalization and ambiguous double-underscore boundaries.
+pub fn mcp_call<'a>(name: &'a str, servers: impl Iterator<Item = &'a str>) -> Option<(&'a str, &'a str)> {
+    name.strip_prefix(crate::mcp::PREFIX)?;
+    let mut matches = servers.filter_map(|server| {
+        let tool = name.strip_prefix(&crate::mcp::tool_prefix(server))?.strip_prefix("__")?;
+        Some((server, tool))
+    });
+    let (server, tool) = matches.next()?;
+    (matches.next().is_none() && !tool.is_empty() && !tool.contains('/')).then_some((server, tool))
+}
+
 impl Rules {
+    pub fn allows_mcp(&self, server: &str, tool: &str) -> bool {
+        self.mcp_servers.iter().any(|s| s == server)
+            || self.mcp_tools.iter().any(|p| p.rsplit_once('/') == Some((server, tool)))
+    }
     /// Rules from their saved text: command prefixes and path globs. Ones that do not read are
     /// left out.
     pub fn new(commands: &[String], paths: &[String], folder_edits: bool) -> Rules {
@@ -287,7 +307,8 @@ impl Rules {
                     return true;
                 }
                 let Some(commands) = checked.commands else { return false };
-                commands.iter().all(|words| self.commands.iter().any(|prefix| starts_with(shell, words, prefix)))
+                ((self.shell || self.all_tools) && !leaves && !names_private && !bash::outside(input))
+                    || commands.iter().all(|words| self.commands.iter().any(|prefix| starts_with(shell, words, prefix)))
             }
             "Write" | "Edit" => {
                 let Some(rel) = input["file_path"].as_str().and_then(|p| inside(cwd, p)) else { return false };
@@ -301,7 +322,12 @@ impl Rules {
                 if lower == ".mcp.json" || matches!(top, ".claude" | ".agents") {
                     return false;
                 }
-                self.folder_edits || self.auto || self.paths.iter().any(|(_, m)| m.is_match(&rel))
+                self.all_tools || self.folder_edits || self.auto || self.paths.iter().any(|(_, m)| m.is_match(&rel))
+            }
+            _ if self.all_tools
+                && (name.starts_with(crate::mcp::PREFIX) || matches!(name, "WebFetch" | "WebSearch")) =>
+            {
+                true
             }
             _ => self
                 .tools
@@ -508,6 +534,34 @@ mod tests {
 
     fn bash_call(cmd: &str) -> Value {
         json!({"command": cmd})
+    }
+
+    #[test]
+    fn folder_grants_match_original_mcp_names_and_preserve_guards() {
+        let mut rules =
+            Rules { mcp_tools: vec!["Browse/click".into()], mcp_servers: vec!["workers".into()], ..Default::default() };
+        assert!(rules.allows_mcp("Browse", "click"));
+        assert!(!rules.allows_mcp("Browse", "click__other"));
+        assert!(!rules.allows_mcp("browse", "click"));
+        assert!(rules.allows_mcp("workers", "result"));
+        assert!(!rules.allows_mcp("workers__other", "result"));
+        assert_eq!(mcp_call("mcp__a_b__run", ["a.b"].into_iter()), Some(("a.b", "run")));
+        assert!(mcp_call("mcp__a_b__run", ["a.b", "a_b"].into_iter()).is_none());
+        assert!(mcp_call("mcp__a__b__run", ["a", "a__b"].into_iter()).is_none());
+        let cwd = dir("folder-grants");
+        let call = |r: &Rules, c: &str| r.allows(&cwd, Shell::PowerShell, "Bash", &bash_call(c));
+        let prefixes = Rules::would_save(&cwd, Shell::PowerShell, "Bash", &bash_call("cargo test --lib"));
+        assert_eq!(prefixes, ["cargo test"]);
+        rules.add_command(&prefixes[0]);
+        assert!(call(&rules, "cargo test --workspace"));
+        assert!(!call(&rules, "cargo testing"));
+        rules.shell = true;
+        assert!(call(&rules, "git status"));
+        assert!(!rules.allows(&cwd, Shell::Bash, "WebFetch", &Value::Null));
+        rules.all_tools = true;
+        assert!(rules.allows(&cwd, Shell::Bash, "WebFetch", &Value::Null));
+        assert!(!rules.allows(&cwd, Shell::Bash, "Bash", &bash_call("rm -rf build")));
+        assert!(!rules.allows(&cwd, Shell::Bash, "Edit", &json!({"file_path":".mcp.json"})));
     }
 
     #[test]

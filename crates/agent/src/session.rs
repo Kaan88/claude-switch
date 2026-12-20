@@ -2610,6 +2610,7 @@ impl Inner {
             cwd: self.config.cwd.clone(),
             refuse: self.config.refuse_tools,
             quiet: crate::mcp::Mcp::quiet_names(&self.config.mcp_servers),
+            servers: self.config.mcp_servers.iter().map(|s| s.name.clone()).collect(),
             bash: self.bash_approvals().clone(),
             folder_calls: self.tools.cx.folder_calls(),
             unattended: self.config.unattended.clone(),

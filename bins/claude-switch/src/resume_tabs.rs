@@ -4523,6 +4523,7 @@ mod tests {
             resources: vec![],
             save: vec![],
             message: None,
+            native_scope: None,
             for_session: false,
             incomplete: false,
         }));

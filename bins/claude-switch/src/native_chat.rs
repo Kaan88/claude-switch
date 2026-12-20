@@ -23,14 +23,15 @@ use crate::opencode_chat::panels::{
 };
 use crate::opencode_chat::types::{
     Activity, Ask, AskKey, Choice, Command, CommandInfo, Decision, Field, FieldKind, FormAsk, LinkState, ModelInfo,
-    ModelRef, Outgoing, PermissionAsk, Port, PromptText, RevertBusy, RevertFile, RevertInfo, RunState, SendState,
-    SessionCheck, SessionList, SessionSummary, SessionTarget, Status, Step, StepKind, Unsent, Update,
+    ModelRef, NativeScope, Outgoing, PermissionAsk, Port, PromptText, RevertBusy, RevertFile, RevertInfo, RunState,
+    SendState, SessionCheck, SessionList, SessionSummary, SessionTarget, Status, Step, StepKind, Unsent, Update,
 };
 use claude_switch_agent::commands::CustomCommand;
 use claude_switch_agent::subagents::ChildState as SubState;
 use claude_switch_agent::tools::question::{self, Question};
 use claude_switch_agent::tools::shells::Ending;
 use claude_switch_agent::undo::{FileChange, Staged};
+use claude_switch_core::config::NativeRuleKind;
 use serde_json::Value;
 use std::path::{Path, PathBuf};
 
@@ -88,9 +89,8 @@ pub struct Meter {
     pub opened_for_switch: std::sync::atomic::AtomicBool,
     /// Calls of MCP servers do (a worker's job): a model pick waits for them.
     pub jobs: std::sync::atomic::AtomicBool,
-    /// What "Always" saved since the window last looked: command prefixes (`true`) or path
-    /// globs, already in the session's rules; the window keeps them in Settings.
-    pub always: Mutex<Vec<(bool, Vec<String>)>>,
+    /// Rules added to this session awaiting persistence by the window.
+    pub always: Mutex<Vec<(NativeRuleKind, Vec<String>)>>,
     /// The model and effort the picker chose; the window moves the tab to it once its turn is
     /// over.
     pub switch: Mutex<Option<ModelRef>>,
@@ -586,6 +586,11 @@ impl Inner {
             self.status.revert = None;
             self.undone();
         }
+        // An accepted idle submission cancels the previous unanswered calls in Session::submit_inner.
+        if idle {
+            self.status.asks.clear();
+            self.forms.clear();
+        }
         let state = if idle { SendState::Sending } else { SendState::Queued };
         self.set_outgoing(&id, text, state);
         self.start_turn();
@@ -643,18 +648,39 @@ impl Inner {
 
     /// "Always" for call `id`: what its card offered to save goes into the session's rules now and
     /// to the window, which keeps it in Settings.
-    fn always(&self, ask: PermissionAsk) {
+    fn always(&self, ask: PermissionAsk, wide: bool) {
         if ask.save.is_empty() {
             return;
         }
-        let command = ask.action == "bash";
-        {
-            let mut rules = self.session.rules().write().unwrap();
-            for pattern in &ask.save {
-                if command { rules.add_command(pattern) } else { rules.add_path(pattern) }
+        let mut rules = self.session.rules().write().unwrap();
+        let (kind, patterns) = match ask.native_scope {
+            Some(NativeScope::Mcp { server, .. }) if wide => {
+                rules.mcp_servers.push(server.clone());
+                (NativeRuleKind::McpServer, vec![server])
             }
-        }
-        self.meter.always.lock().unwrap().push((command, ask.save));
+            Some(NativeScope::Mcp { .. }) => {
+                rules.mcp_tools.extend(ask.save.clone());
+                (NativeRuleKind::McpTool, ask.save)
+            }
+            Some(NativeScope::Shell) if wide => {
+                rules.shell = true;
+                (NativeRuleKind::Shell, vec!["*".into()])
+            }
+            _ if ask.action == "bash" => {
+                for p in &ask.save {
+                    rules.add_command(p)
+                }
+                (NativeRuleKind::Command, ask.save)
+            }
+            _ => {
+                for p in &ask.save {
+                    rules.add_path(p)
+                }
+                (NativeRuleKind::Path, ask.save)
+            }
+        };
+        drop(rules);
+        self.meter.always.lock().unwrap().push((kind, patterns));
     }
 
     /// A call that waits for the user, the session's own (`subagent` none) or a subagent's: a
@@ -691,7 +717,7 @@ impl Inner {
             }
             return;
         }
-        let save = if masked || subagent.is_some() {
+        let mut save = if masked || subagent.is_some() {
             // A subagent's card offers no Always: the rule would be the tab's, decided on a
             // call the user may not be reading closely.
             Vec::new()
@@ -702,6 +728,21 @@ impl Inner {
                 &name,
                 &input,
             )
+        };
+        let native_scope = if !masked && subagent.is_none() && name.starts_with(claude_switch_agent::mcp::PREFIX) {
+            claude_switch_agent::rules::mcp_call(&name, self.session.mcp().iter().map(|s| s.name.as_str())).map(
+                |(server, tool)| {
+                    save = vec![format!("{server}/{tool}")];
+                    NativeScope::Mcp { server: server.into(), tool: tool.into() }
+                },
+            )
+        } else if name == claude_switch_agent::tools::bash::NAME
+            && !save.is_empty()
+            && !claude_switch_agent::tools::bash::outside(&input)
+        {
+            Some(NativeScope::Shell)
+        } else {
+            None
         };
         let resources = ["command", "file_path", "path"]
             .iter()
@@ -715,7 +756,8 @@ impl Inner {
         self.status.asks.push(Ask::Permission(PermissionAsk {
             key,
             subagent,
-            action: name.to_lowercase(),
+            native_scope,
+            action: if name.starts_with(claude_switch_agent::mcp::PREFIX) { name } else { name.to_lowercase() },
             resources,
             save,
             for_session,
@@ -907,8 +949,8 @@ impl Inner {
                 let policy = (card.action == "bash").then_some(card.message.as_deref()).flatten();
                 let accepted = if key.session == self.session.id() {
                     self.session.answer_card(&key.id, policy, answer, || {
-                        if decision == Decision::Always {
-                            self.always(card.clone());
+                        if matches!(decision, Decision::Always | Decision::AlwaysWide) {
+                            self.always(card.clone(), decision == Decision::AlwaysWide);
                         }
                     })
                 } else {
@@ -1471,6 +1513,7 @@ impl Inner {
                         if let std::borrow::Cow::Owned(clean) = self.session.masked(resource) {
                             *resource = clean;
                             card.save.clear();
+                            card.native_scope = None;
                             card.for_session = false;
                         }
                     }

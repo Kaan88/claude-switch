@@ -23,6 +23,7 @@ pub struct Policy {
     pub refuse: bool,
     /// MCP tools that only read and run without asking, by session name.
     pub quiet: Vec<String>,
+    pub servers: Vec<String>,
     pub(crate) bash: std::sync::Arc<std::sync::Mutex<crate::bash_approval::Approvals>>,
     /// Where a Write or Edit a rule allowed is noted, so its path is checked again before it writes.
     pub folder_calls: std::sync::Arc<std::sync::Mutex<HashSet<String>>>,
@@ -60,7 +61,9 @@ impl ToolApproval<Loaded> for Policy {
                     let input = serde_json::Value::Object(call.arguments.clone().unwrap_or_default());
                     let shell = crate::command_safety::Shell::here();
                     let rules = self.rules.read().unwrap();
-                    let allowed = rules.allows(&self.cwd, shell, &call.name, &input);
+                    let allowed = rules.allows(&self.cwd, shell, &call.name, &input)
+                        || crate::rules::mcp_call(&call.name, self.servers.iter().map(String::as_str))
+                            .is_some_and(|(s, t)| rules.allows_mcp(s, t));
                     if call.name == bash::NAME {
                         let scope = match crate::bash_approval::Scope::new(&self.cwd, &rules, &input) {
                             Ok(scope) => scope,

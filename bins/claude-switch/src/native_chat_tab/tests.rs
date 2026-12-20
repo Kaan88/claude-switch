@@ -1046,7 +1046,7 @@ fn always_is_kept_for_the_folder_and_reaches_its_other_tabs() {
     };
     assert!(!allows(&st, b, "Bash", &build));
     // What the port does on Always: the rule is in its own session and waits for the window.
-    st.native_lives[&a].meter.always.lock().unwrap().push((true, vec!["cargo build".into()]));
+    st.native_lives[&a].meter.always.lock().unwrap().push((NativeRuleKind::Command, vec!["cargo build".into()]));
     st.check_native_points(Instant::now());
     let rule = NativeRule {
         folder: Some(dir.to_str().unwrap().into()),
@@ -1058,6 +1058,14 @@ fn always_is_kept_for_the_folder_and_reaches_its_other_tabs() {
     let elsewhere = folder("always-elsewhere");
     let c = st.open_native_agent_tab(&elsewhere, None, None).unwrap();
     assert!(!st.native_lives[&c].rules.read().unwrap().allows(&elsewhere, Shell::here(), "Bash", &build));
+
+    let tool = "mcp__browse__click";
+    assert!(!allows(&st, a, tool, &serde_json::Value::Null));
+    st.toggle_native_all_tools(a);
+    assert!(allows(&st, b, tool, &serde_json::Value::Null));
+    assert!(!allows(&st, c, tool, &serde_json::Value::Null));
+    st.toggle_native_all_tools(b);
+    assert!(!allows(&st, a, tool, &serde_json::Value::Null));
 
     // The tab's switch: edits inside the folder, this tab only, kept with its row.
     let edit = serde_json::json!({"file_path": "notes.md"});
