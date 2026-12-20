@@ -57,6 +57,9 @@ Each was built and tested on a Linux cloud machine with stand-ins; this PC is th
    `cargo run -p claude-switch-agent --example convert_opencode` (dry run: it lists what it would
    write), then the same with `-- --write`. A second run skips what is already written. Set
    `OPENCODE_SERVER_PASSWORD` if the server asks for one.
+   Magic Context's cost, the same way: `cargo run -p claude-switch-agent --example opencode_usage`
+   compares sessions with and without it (calls, input, cache writes and reads, output, its own
+   runs from its `context.db`), read only; `-- --since YYYY-MM-DD` narrows it.
 6. **Auto mode (M6):** on Linux and macOS, the tab menu's "Auto mode: run commands in a sandbox
    without asking", and "Let auto mode use the network". On Linux it needs kernel 6.2 or later.
    Not built for Windows yet; Codex's `windows-sandbox-rs` needs a one-time elevated setup, and
@@ -66,13 +69,16 @@ Each was built and tested on a Linux cloud machine with stand-ins; this PC is th
 
 - **Settings › Native agent › each endpoint's Wait for a cold cache:** the wait is each endpoint's
   own now, under the endpoint beside its key, not one value at the bottom of the page. On
-  "Default (N minutes)" it follows the format: 55 for Anthropic, 28 for OpenAI-compatible, 30 for
-  OpenAI Responses. claude-workers #55 is closed (PR #56): 0.8.1 keeps idle Claude conversations
-  59 minutes and Codex ones 30, so the defaults already sit under both and there is nothing to set
-  unless your gateway differs. A single wait saved before was taken over by every endpoint: one
-  that shows 55 or 60 minutes on an OpenAI-compatible endpoint keeps that until you choose Default.
-- **Settings › Handovers:** the handover point (400K for the owner) is also the native compaction
-  cap; "continue in the same session" makes native tabs compact rather than hand over.
+  "Default (N minutes)" it follows the format: 55 for Anthropic, 28 for OpenAI-compatible (Codex),
+  30 for a ChatGPT sign-in. All three are estimates set just before the gateway lets an idle
+  conversation go: claude-workers #55 is closed (PR #56: 59 minutes for Claude) and #54's Codex
+  part is done (PR #57: 30 minutes, so a GPT tab lands early too). There is nothing to set unless
+  your gateway differs. A Responses endpoint with an API key never lands early and has no row. A
+  single wait saved before was taken over by every endpoint and leaves the file at the first save:
+  one that shows 55 or 60 minutes on an OpenAI-compatible endpoint keeps that until you choose
+  Default.
+- **Settings › Handovers:** the handover point (400K for the owner) is also the native compaction cap. "Where it
+  continues" is for Claude tabs only: a native tab always compacts in the same session, quietly, whatever it says.
 - **SearXNG:** its `settings.yml` must list `json` under `search.formats`, or WebSearch is refused
   with 403. Add it under Settings › Native agent › Web search.
 - **Gateway:** run it with the session header honoured (claude-workers #53, merged). After #55, the

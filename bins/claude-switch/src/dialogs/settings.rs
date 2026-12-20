@@ -503,13 +503,14 @@ fn model_options(st: &AppState) -> Vec<String> {
     models
 }
 
-/// The line under **Where it continues**, for each choice. Short enough for the help slot at the
-/// smallest window with Linux's wider UI font (`pages.rs`'s fit test checks all three).
+/// The line under **Where it continues**, for each choice. It is about Claude tabs: a native agent
+/// tab's automatic summary is always a compaction in its own session. Short enough for the help
+/// slot at the smallest window with Linux's wider UI font (`pages.rs`'s fit test checks all three).
 fn continue_help(continue_in: claude_switch_core::compact::ContinueIn) -> &'static str {
     match continue_in {
-        claude_switch_core::compact::ContinueIn::FreshSession => "/clear + handover note; Chrome tabs stay behind.",
-        claude_switch_core::compact::ContinueIn::SameSession => "/compact: keeps Chrome tabs, background jobs.",
-        claude_switch_core::compact::ContinueIn::NewTab => "A new tab, with the handover as its first message.",
+        claude_switch_core::compact::ContinueIn::FreshSession => "Claude tabs: /clear + note; Chrome tabs stay.",
+        claude_switch_core::compact::ContinueIn::SameSession => "Claude tabs: /compact; keeps Chrome tabs, jobs.",
+        claude_switch_core::compact::ContinueIn::NewTab => "Claude tabs: a new tab with the handover.",
     }
 }
 
@@ -1534,10 +1535,14 @@ mod tests {
         let row_of = |st: &AppState, id: u32| current(st).form.rows().iter().find(|r| r.id() == Some(id)).cloned();
         let Some(Row::Choice { options, help, .. }) = row_of(&st, SET_CONTINUE_IN) else { panic!() };
         assert_eq!(options, ["This tab, fresh session", "This tab, same session", "A new tab"]);
-        assert!(help.contains("/clear") && help.contains("Chrome tabs"), "{help}");
+        assert!(help.contains("Claude tabs") && help.contains("/clear") && help.contains("Chrome tabs"), "{help}");
+        // About Claude tabs only: a native agent tab always compacts in its own session.
+        for (choice, _, _) in claude_switch_core::compact::ContinueIn::OPTIONS {
+            assert!(continue_help(choice).starts_with("Claude tabs:"), "{}", continue_help(choice));
+        }
         settings_outcome(&mut st, Outcome::Changed { id: SET_CONTINUE_IN, value: Value::Choice(1) });
         let Some(Row::Choice { help, .. }) = row_of(&st, SET_CONTINUE_IN) else { panic!() };
-        assert!(help.contains("/compact") && help.contains("Chrome tabs, background jobs"), "{help}");
+        assert!(help.contains("/compact") && help.contains("Chrome tabs"), "{help}");
 
         let Some(Row::Choice { options, help, .. }) = row_of(&st, SET_AUTO_PERCENT) else { panic!() };
         assert!(options.iter().any(|o| o == "1M tokens"), "{options:?}");

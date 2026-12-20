@@ -75,7 +75,7 @@ Nothing is released or tagged; that is the owner's call after the Fable review.
 
 | | Item | State |
 |---|---|---|
-| L1 | Compaction on Switch's own handover writer and the Settings handover model (E2); the Settings point is the cap; an early summary from half the point only once the cache is cold; "Wait for a cold cache" in Settings | merged |
+| L1 | Compaction on Switch's own handover writer and the Settings handover model (E2); the Settings point is the cap; an early summary from half the point once the tab has waited its endpoint's cold wait; "Wait for a cold cache" in Settings, per endpoint | merged |
 | | "Errors and fixes" field in the handover summary, shared with Claude tabs (E2) | merged |
 | L2 | Handover into a native tab | merged |
 | L3 | A native endpoint as summary writer and search model | merged |
@@ -96,9 +96,24 @@ Nothing is released or tagged; that is the owner's call after the Fable review.
 | | Removing the OpenCode chat backend | owner's word (E7) |
 | | Summarising in the background | parked |
 
-**No new features until native tabs are stable on Windows** (owner, 2026-12-20). What is already
-under way is finished: the Windows sandbox (on Microsoft's MXC), the headless binary, the cold wait
-per endpoint, and all of oi-kit's model providers. Agreed on the same day for the first usable version:
+**The freeze is lifted for native tabs** (owner, 2026-12-20, night): "do all items related to native tabs now", and "if
+native tabs finish before 9 am, make a release and start on other items". There is no separate test build. The release
+needs **every** item below, OpenCode candidates included; otherwise it waits for the owner. Windows auto mode is in it
+only if every protection test passes in the VM and the outside review is clean, off until switched on in a tab.
+
+| Branch | Items |
+|---|---|
+| `native/headless-binary` (#165), `native/cold-wait-per-endpoint` (#166), `native/wake-on-finish` (#168), `native/all-providers`, `native/global-instructions`, `native/prompt-cache`, `fix/transcript-record-types`, `native/windows-sandbox-mxc` (#167) | under way before the night |
+| `native/chatgpt-signin-check` | ChatGPT's instructions as a leading developer message. At 2,600 tokens neither form was cached (2026-12-20); the longer test needs the owner's Allow |
+| `native/long-turns` | **Compaction in the middle of a long turn, which then goes on by itself** (today only between turns: a turn that fills the model's window fails and waits for the user; GPT-6.3 Astra has 272K); about 15,000 recent tokens kept word for word; a read-only tool to search and reread the session's own earlier history; summaries of finished parts written in the background |
+| `native/pane-tools` | `@` file picker, `/btw`, comments on diff lines, fork from an earlier prompt, a tab in a new worktree, running entries at the top of the side panel |
+| `native/tool-upgrades` | Full text of cut command output in a file, no pagers, editors or password prompts, Read for pictures and PDFs, MCP reconnect, "once, this session, always" after an auto mode block, what the Fable review left |
+| `native/goals` | Goals with a separate reviewer, continuing a subagent (also in the background; blocking stays the default), going on after a usage limit |
+| after the Fable research | the memory round (`OPENCODE-BORROW.md`) |
+
+Not in it: the Settings redesign (with the owner), MXC on Linux and macOS (after Windows is stable).
+
+Agreed on 2026-12-20 for the first usable version:
 
 - **Waking the agent when background work ends** (a command or a worker job). The owner: "crucial,
   must be added in first version."
@@ -107,9 +122,7 @@ per endpoint, and all of oi-kit's model providers. Agreed on the same day for th
 - **The system prompt must be cached** with ChatGPT sign-in: OpenCode found that GPT-6.2 does not cache
   `instructions` ([#64542](https://github.com/anomalyco/opencode/pull/64542)). Measured first, fixed if so.
 
-This makes an **almost feature-complete test build**, which the owner wants first. Optimizations wait for the
-stable version: the memory round, the comparison with OpenCode 2.6's Rust desktop app and the code to
-borrow are in `OPENCODE-BORROW.md`, with a Fable research pass before they start.
+The comparison with OpenCode 2.6's Rust desktop app and the code to borrow are in `OPENCODE-BORROW.md`.
 
 **The test is real work** (owner, 2026-12-20): the development of Switch itself goes on in a native tab of the test
 build. What that needs, to be checked before the move:
@@ -133,10 +146,9 @@ It needs MXC proven on Windows first, without telemetry. To settle then: on Linu
 to be installed, and some distributions restrict the user namespaces it needs; where it cannot run,
 auto mode is not offered and commands ask. The current sandbox stays until then.
 
-### Candidates from OpenCode, for later
+### Candidates from OpenCode
 
-None is agreed; the owner picks once native tabs are stable (number 1, waking the agent, moved to the
-first version; see M6). Read on 2026-12-20 from the docs, releases
+All agreed by the owner on 2026-12-20 and being built (M6 above). Read on 2026-12-20 from the docs, releases
 and issues of OpenCode 2.6.5 (CLI and desktop), not by running it. "Missing" is from reading our code.
 
 | | Candidate | Today in native tabs | Source |
@@ -436,15 +448,17 @@ can use. Items inside a milestone are in order.
 | L9 | Web search: providers in Settings, SearXNG first (E8) | 2 |
 
 - **Ends at the retirement point** (section 5).
-- L1 is built (owner, E2): `/compact` and "Compact this conversation" in the tab's menu, and the
-  automatic point when Settings › Handovers continues in the same session. The summary is the
+- L1 is built (owner, E2): `/compact` and "Compact this conversation" in the tab's menu, and
+  the automatic point of Settings › Handovers, always a compaction in the same session. The summary is the
   handover writer's from Settings (OpenCode's model, then Claude), with the tab's own model only
   when neither can write it. At the point in Settings it lands at once. On a tab whose history is
-  cached between turns (Claude through the gateway, ChatGPT signed in), an automatic one may land
-  earlier, from half the point, but only once the tab has been idle for the wait in Settings ›
-  Native agent (30 minutes by default, to match the gateway's idle limit; the cache is cold
-  anyway by then). An offer is said at once. claude-workers #55 asks the gateway to keep session
-  conversations for the agent's own cache life.
+  cached between turns (Claude and Codex through the gateway, ChatGPT signed in), an automatic one may land
+  earlier, from half the point, but only once the tab has been idle for the wait of its endpoint in
+  Settings › Native agent. That wait is each endpoint's own (`docs/NATIVE-AGENT.md`): unset, 55 minutes
+  for Anthropic, 28 for OpenAI-compatible and 30 for OpenAI Responses, estimates set just before the
+  gateway gives an idle conversation up. An offer is said at once. claude-workers #55 (closed by #56)
+  has the gateway keep session conversations for the agent's cache life, 59 minutes; #54's Codex part
+  (#57) does the same for Codex for 30.
 - L8 repeats N9 with subagents and MCP servers running, since those are what grow.
 
 ### M6. After retirement, optional (10 to 13 days, not in the total)

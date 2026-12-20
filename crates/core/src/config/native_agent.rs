@@ -18,8 +18,9 @@
 //!
 //! Each endpoint has its own cold wait (`coldMinutes`, roadmap M5 L1): how long a native tab on it
 //! waits after its last turn before an early compaction may land. Unset, it follows the format.
-//! One value for every endpoint was saved before as `coldMinutes` here, over the endpoints; it is
-//! taken over by each endpoint without a value of its own and not written again.
+//! One value for every endpoint was saved before as `coldMinutes` here, over the endpoints: on
+//! reading it is taken over by each endpoint without a value of its own, and the first write
+//! through the lock gives it to them in the file and removes it (`config::pin_cold_waits`).
 //!
 //! MCP servers (roadmap M4 A3, decision E5): Switch's own list (`mcp`), filled once from
 //! OpenCode's config (`mcpImported` says it was), plus a project's `.mcp.json`, whose servers run
@@ -60,10 +61,10 @@ impl Format {
     }
 
     /// How long a tab on this format waits for its cache to go cold by default (roadmap M5 L1), in
-    /// minutes: under the gateway's idle limit, after which the cache is cold anyway.
-    /// claude-workers 0.8.1 keeps idle Claude conversations 59 minutes and Codex ones 30; the
-    /// Responses format does not go through the gateway and keeps the wait it always had. A
-    /// provider keeps a cache for minutes (Anthropic 5), so 30 finds it cold.
+    /// minutes. An estimate set just before the gateway gives an idle conversation up
+    /// (claude-workers 0.8.1: 59 minutes for Claude, 30 for Codex), so that its cache has usually
+    /// gone by then; it is not a promise that a summary then costs nothing extra. The Responses
+    /// format does not go through the gateway and keeps the wait it always had.
     pub fn cold_minutes(self) -> u32 {
         match self {
             Format::Anthropic => 55,
@@ -98,8 +99,7 @@ pub struct Endpoint {
     pub chatgpt: bool,
     pub models: Vec<Model>,
     /// How long a tab on this endpoint waits after its last turn before an early compaction may
-    /// land, in minutes (roadmap M5 L1): the gateway's idle limit, after which its cache is cold
-    /// anyway. `None`: the format's default ([`Format::cold_minutes`]).
+    /// land, in minutes (roadmap M5 L1): see [`Format::cold_minutes`]. `None`: the format's default.
     pub cold_minutes: Option<u32>,
     /// On a provider of oi-kit's list instead of an address of the user's own; the format is then
     /// [`Format::Provider`] and `base_url` the address the user was shown.
@@ -115,6 +115,14 @@ impl Endpoint {
     /// How long a tab on this endpoint waits for its cache to go cold.
     pub fn cold_wait(&self) -> std::time::Duration {
         std::time::Duration::from_secs(u64::from(self.cold_wait_minutes()) * 60)
+    }
+
+    /// Whether the conversation's history stays cached from one turn to the next on this endpoint,
+    /// so that an early compaction waits for its cold wait: Claude and Codex through the gateway
+    /// (claude-workers #53 and #57 resume a conversation sent with `model-gateway-session`), and
+    /// ChatGPT signed in. A Responses endpoint with a key is not kept between turns.
+    pub fn caches_between_turns(&self) -> bool {
+        self.chatgpt || matches!(self.format, Format::Anthropic | Format::OpenAi)
     }
 }
 
@@ -786,6 +794,16 @@ mod tests {
             assert_eq!(e.cold_wait_minutes(), minutes);
             assert_eq!(e.cold_wait(), std::time::Duration::from_secs(u64::from(minutes) * 60));
             assert!(COLD_CHOICES.contains(&minutes) && minutes <= 240);
+        }
+        // What keeps a conversation's cache between turns, so that an early compaction waits for it.
+        for (format, chatgpt, caches) in [
+            (Format::Anthropic, false, true),
+            (Format::OpenAi, false, true),
+            (Format::Responses, false, false),
+            (Format::Responses, true, true),
+        ] {
+            let e = Endpoint { format, chatgpt, ..Endpoint::default() };
+            assert_eq!(e.caches_between_turns(), caches);
         }
         // Before it was each endpoint's own, one value stood for all of them.
         let old = json!({"coldMinutes": 55, "endpoints": [

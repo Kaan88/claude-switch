@@ -90,6 +90,7 @@ impl AppState {
 
     fn config_applied(&mut self, sent: &Config, done: Option<ConfigResult>) {
         let showed_history = self.config.show_opencode_sessions;
+        let endpoints = self.config.native_agent.endpoints.clone();
         let done = match done {
             Some(done) => done,
             None => Err(Box::new((
@@ -142,6 +143,8 @@ impl AppState {
                 self.error("The settings were not saved", error.to_string());
             }
         }
+        // A save can bring in another window's endpoints: the native tabs' waits are judged again.
+        self.native_endpoints_changed(&endpoints);
         if showed_history != self.config.show_opencode_sessions {
             self.set_opencode_sessions(self.config.show_opencode_sessions);
         }

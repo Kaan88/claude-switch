@@ -212,7 +212,9 @@ pub(super) fn rows(st: &AppState) -> Vec<Row> {
                 .help("The gateway's address; /v1 is added."),
         );
         rows.extend(key_rows(st, i, e));
-        rows.push(cold_row(i, e));
+        if e.caches_between_turns() {
+            rows.push(cold_row(i, e));
+        }
         rows.extend(model_rows(st, i, e));
         rows.push(end_rows(i));
     }
@@ -301,8 +303,9 @@ fn cold_values(e: &Endpoint) -> Vec<Option<u32>> {
 }
 
 /// How long a native tab on the endpoint waits after its last turn before an early compaction
-/// (M5 L1): the gateway's idle limit, after which its cache is cold anyway. The first choice is
-/// the format's default, with its number of minutes.
+/// (M5 L1): an estimate set just before the gateway gives an idle conversation up, so that its
+/// cache has usually gone by then. The first choice is the format's default, with its number of
+/// minutes.
 pub(super) fn cold_row(i: usize, e: &Endpoint) -> Row {
     let values = cold_values(e);
     let labels: Vec<String> = values
@@ -830,8 +833,11 @@ pub(super) fn load(st: &mut AppState) {
     key_jobs::load(st);
 }
 
-/// A change or a press on the page.
+/// A change or a press on the page. After one that changed the endpoints, the open native tabs'
+/// points are judged again at once: a tab whose wait grew short is compacted now, and the window's
+/// next timer takes the new deadline.
 pub(super) fn apply(st: &mut AppState, id: u32, value: Option<Value>) {
+    let endpoints = st.config.native_agent.endpoints.clone();
     match (id, value) {
         (NEW_NAME, Some(Value::Text(t))) => {
             st.native_page.new_name = t;
@@ -881,6 +887,7 @@ pub(super) fn apply(st: &mut AppState, id: u32, value: Option<Value>) {
             }
         }
     }
+    st.native_endpoints_changed(&endpoints);
     refresh(st);
 }
 
@@ -1085,6 +1092,7 @@ fn take_endpoint_job(st: &mut AppState) -> bool {
         return false;
     }
     let Some((name, job)) = st.native_page.job.take() else { return false };
+    let endpoints = st.config.native_agent.endpoints.clone();
     let mut models = true;
     let note = match job.take() {
         Some(Done::Models(Ok(listed))) => {
@@ -1146,6 +1154,8 @@ fn take_endpoint_job(st: &mut AppState) -> bool {
     } else {
         st.native_page.notes.insert(name, note);
     }
+    // A read that changed the models (their context windows) is judged again too.
+    st.native_endpoints_changed(&endpoints);
     refresh(st);
     true
 }
@@ -1234,11 +1244,15 @@ mod tests {
         assert_eq!(choices(&st, 0).1, five);
         apply(&mut st, id(0, COLD), Some(Value::Choice(0)));
         assert_eq!(st.config.native_agent.endpoints[0].cold_minutes, None);
-        // The default follows the format; a value of the endpoint's own stays where it is.
+        // A Responses endpoint with a key never lands an early compaction, so it has no row; the
+        // wait saved for it stays, and is shown again when the format changes back.
         apply(&mut st, id(0, COLD), Some(Value::Choice(five)));
         apply(&mut st, id(0, FORMAT), Some(Value::Choice(2)));
+        assert!(!rows(&st).iter().any(|r| r.id() == Some(id(0, COLD))), "no row for a Responses endpoint with a key");
+        assert_eq!(st.config.native_agent.endpoints[0].cold_minutes, Some(5), "its saved wait stays");
+        apply(&mut st, id(0, FORMAT), Some(Value::Choice(1)));
         let (options, at) = choices(&st, 0);
-        assert_eq!((options[0].as_str(), at), ("Default (30 minutes)", five));
+        assert_eq!((options[0].as_str(), at), ("Default (55 minutes)", five));
         // A saved value that is not among the choices is shown as itself, and the page leaves it be.
         st.config.native_agent.endpoints[1].cold_minutes = Some(37);
         let before = st.config.native_agent.clone();
@@ -1250,6 +1264,71 @@ mod tests {
         assert_eq!(st.config.native_agent.endpoints[1].cold_minutes, Some(37), "chosen again: as it was");
         apply(&mut st, id(1, COLD), Some(Value::Choice(options.len() + 3)));
         assert_eq!(st.config.native_agent.endpoints[1].cold_minutes, Some(37), "no such choice: nothing");
+    }
+
+    /// A state on a real settings folder whose file holds one Anthropic endpoint on `model` and
+    /// compacts in place, automatically, from 160K tokens; and a folder for its tabs.
+    fn real_state(name: &str, model: &claude_switch_agent::fake::FakeModel) -> (AppState, std::path::PathBuf) {
+        use claude_switch_core::compact::{AutoHandover, ContinueIn, HardPoint};
+        let scratch = crate::testing::Scratch::created(&format!("cs-native-cold-{name}"));
+        let roots = claude_switch_core::Roots { home: scratch.join("home"), appdata: scratch.join("appdata") };
+        std::fs::create_dir_all(roots.config_file().parent().unwrap()).unwrap();
+        let mut file = claude_switch_core::config::load(&roots);
+        file.native_agent.endpoints = vec![Endpoint {
+            name: "Claude".into(),
+            format: NativeFormat::Anthropic,
+            base_url: model.url.clone(),
+            key_env: None,
+            chatgpt: false,
+            models: vec![NativeModel { id: "sonnet".into(), context_window: Some(200_000), efforts: Vec::new() }],
+            cold_minutes: None,
+        }];
+        claude_switch_core::config::save(&roots, &file).unwrap();
+        claude_switch_core::config::update_compact(&roots, |p| {
+            p.auto_point = HardPoint::Tokens(160_000);
+            p.auto = AutoHandover::Automatic;
+            p.set_continue_in(ContinueIn::SameSession);
+            Ok(())
+        })
+        .unwrap();
+        let dir = scratch.join("work");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::mem::forget(scratch);
+        (AppState::new(Source::Real(roots), None, Default::default()), dir)
+    }
+
+    #[test]
+    fn a_wait_changed_on_the_page_is_judged_at_once_for_the_open_native_tabs() {
+        let model = claude_switch_agent::fake::FakeModel::start(Vec::new());
+        let (mut st, dir) = real_state("setting", &model);
+        let a = st.open_native_agent_tab(&dir, None, None).unwrap();
+        let b = st.open_native_agent_tab(&dir, None, None).unwrap();
+        let minutes = |m: u64| std::time::Duration::from_secs(m * 60);
+        // Past half the point: idle for twenty minutes, and for five.
+        let now = std::time::Instant::now();
+        for (id, idle) in [(a, 20), (b, 5)] {
+            let meter = st.native_meter(id).unwrap();
+            meter.idle.store(true, std::sync::atomic::Ordering::Relaxed);
+            *meter.idle_since.lock().unwrap() = Some(now - minutes(idle));
+            meter.tokens.store(90_000, std::sync::atomic::Ordering::Relaxed);
+        }
+        st.check_native_points(now);
+        assert_eq!(st.native_cold_deadline(), Some(now - minutes(20) + minutes(55)), "55 minutes: not yet");
+        // Settings: 55 → 15. Twenty minutes idle is past it: compacted now, not at the wake its
+        // old deadline asked for; the tab idle for five gets an earlier deadline.
+        apply(&mut st, id(0, COLD), Some(Value::Choice(2)));
+        assert_eq!(st.config.native_agent.endpoints[0].cold_minutes, Some(15));
+        assert!(st.native_writing(a), "past the shorter wait: compacted at once");
+        assert!(!st.native_writing(b), "five minutes idle: not yet");
+        assert_eq!(st.native_cold_deadline(), Some(now - minutes(5) + minutes(15)));
+        // 15 → 60: the tab still waiting waits longer.
+        apply(&mut st, id(0, COLD), Some(Value::Choice(7)));
+        assert!(!st.native_writing(b));
+        assert_eq!(st.native_cold_deadline(), Some(now - minutes(5) + minutes(60)), "a later deadline");
+        // 60 → 5: past it as well.
+        apply(&mut st, id(0, COLD), Some(Value::Choice(1)));
+        assert!(st.native_writing(b), "compacted too");
+        assert_eq!(st.native_cold_deadline(), None);
     }
 
     #[test]

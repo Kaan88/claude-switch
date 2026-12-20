@@ -54,6 +54,21 @@ Updated 2026-12-14. Read `DESIGN.md` first.
 
 ## Open
 
+- **A save that ends can undo another window's endpoint change** (found 2026-12-20 in the review of #166; older than it).
+  `crates/core/src/config.rs`, `carry_edits`, from `config_applied` in `bins/claude-switch/src/state/recovery.rs`: a save that did
+  not touch `nativeAgent` brings another window's endpoint change into its result; an endpoint edited here meanwhile is carried by
+  putting this window's whole `nativeAgent` on top, which brings back a removed endpoint or undoes that change, and the follow-up
+  save writes it. The carried group needs the field-by-field merge `save_changes` already does.
+- **Settings › Native agent keeps its rows after a save changes the endpoints** (found 2026-12-20 in the review of #166; older than
+  it). `bins/claude-switch/src/dialogs/settings/native_page.rs`, `part` and `endpoint_change`: a save that ends while the page is
+  open can bring in another window's endpoints (`config_applied`), but the page's rows are not rebuilt, and a row's id is a place
+  in the endpoint list; a choice made on the old rows goes to whatever endpoint is at that place now, or to none. The page needs a
+  rebuild when an applied save changes the endpoints.
+
+- **Native tabs: everything that is left, for the next release** (owner, 2026-12-20: "do all items related to native tabs
+  now"). The list by branch is in `docs/NATIVE-AGENT-ROADMAP.md`, M6. First of them: a long turn that fills the model's
+  window fails, and nothing goes on by itself (`native_chat_tab.rs` `check_native_points` compacts only an idle tab).
+
 - **Opening a session in another account should just work, without the question about copying the chat** (owner,
   2026-12-20: "the new prompt about copying the chat still pops up instead of automatically being handled"). Choosing the
   account is already the yes. Two questions exist; find out which one the owner sees, and end both:
@@ -193,11 +208,11 @@ Updated 2026-12-14. Read `DESIGN.md` first.
   needs his PC, and the loopback path `/auth/callback` is a guess OpenAI's docs did not name. Not done: the ID token's
   signature is not checked (only its nonce; the token came straight from OpenAI over TLS). M4 is built.
 - **Native agent M5, long sessions, in and out, retirement** (roadmap M5). Done: L1 (compaction, as E2 chose:
-  `/compact` and "Compact this conversation" in the tab's menu, and the automatic point when Settings › Handovers
-  continues in the same session; the summary is written by the handover writer in Settings, with the tab's own model only
+  `/compact` and "Compact this conversation" in the tab's menu, and the automatic point of Settings › Handovers, always
+  a compaction in the same session and a quiet one; the summary is written by the handover writer in Settings, with the tab's own model only
   when no other can, and the session goes on from it in the same file; at the Settings point it lands at once, and on a
   tab whose cache lasts between turns an automatic one may land from half the point once the tab has been idle for the
-  wait in Settings › Native agent, 30 minutes by default). L9 (WebSearch, as E8 chose: a list of
+  wait of its endpoint in Settings › Native agent, each endpoint's own: 55, 28 or 30 minutes by format). L9 (WebSearch, as E8 chose: a list of
   search providers in Settings › Native agent, SearXNG, Brave Search, Tavily or Exa, one used at a time, keys in the
   credential store; SearXNG answers only once its `settings.yml` lists `json` under `search.formats`; it asks before
   each search). L7 (docs: `docs/NATIVE-AGENT.md` and the README; OpenCode stays the default and is not
