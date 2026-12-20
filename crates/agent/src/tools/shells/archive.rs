@@ -183,6 +183,7 @@ impl Archive {
                             })?;
                             publish(&staging)
                         })();
+                        let _quota = budget::lock(&root)?;
                         drop(pin);
                         let _ = fs::remove_file(source.with_extension("active"));
                         copied?;
