@@ -1155,7 +1155,9 @@ fn a_startup_model_choice_runs_before_the_handover_is_staged() {
 #[test]
 fn a_model_change_waits_for_a_staged_handover_to_be_saved_and_sent() {
     let _checkpoints = ThreadedCheckpoints::start();
-    let mut tab = held_open(false, true);
+    // One reply for the turn, one for the title the pane asks once the turn ended.
+    let said = |text: &str| fake::anthropic_turn(&[text], &[], Tokens::default());
+    let mut tab = held_open_with(FakeModel::start(vec![said("Done."), said("A title")]), false, true, None);
     tab.finish_opening(1);
     let now = Instant::now();
     tab.st.drain_opencode_chats(now);
@@ -1170,23 +1172,40 @@ fn a_model_change_waits_for_a_staged_handover_to_be_saved_and_sent() {
     wait(&mut tab.st, "switched after sending", |st| {
         st.tabs.get(tab.id).unwrap().native.as_ref().unwrap().model == "opus"
     });
+    // The pane asks the new session's title once its turn ended: by then both requests were
+    // made, the turn's and the title's.
+    wait(&mut tab.st, "the title was asked", |_| tab.fake.model_requests().len() >= 2);
+    let session = tab.st.native_session(tab.id).unwrap();
+    assert_eq!(
+        session.conversation().messages().iter().filter(|m| m.as_concat_text() == HANDOVER_DRAFT).count(),
+        1,
+        "the handover is the new conversation's first message once"
+    );
     assert_one_handover(&tab.fake, "sonnet");
 }
 
+/// The handover's first message went once, as a turn. The request that names the new session
+/// quotes the first message too: one call of its own, with the naming instruction for its system
+/// prompt and no tools. It is not a second sending.
 fn assert_one_handover(fake: &FakeModel, model: &str) {
-    let sent_on: Vec<_> = fake
-        .model_requests()
-        .iter()
-        .map(|request| request.json())
-        .filter(|request| {
-            request["messages"].as_array().into_iter().flatten().any(|message| {
-                message["role"] == "user"
-                    && message["content"].as_array().into_iter().flatten().any(|block| block["text"] == HANDOVER_DRAFT)
-            })
+    let carries = |request: &serde_json::Value| {
+        request["messages"].as_array().into_iter().flatten().any(|message| {
+            message["role"] == "user"
+                && message["content"].as_array().into_iter().flatten().any(|block| block["text"] == HANDOVER_DRAFT)
         })
-        .map(|request| request["model"].clone())
-        .collect();
-    assert_eq!(sent_on, [serde_json::json!(model)]);
+    };
+    let mut turns = Vec::new();
+    for request in fake.model_requests().iter().map(|r| r.json()).filter(|request| carries(request)) {
+        if request.get("tools").is_some() {
+            turns.push(request["model"].clone());
+        } else {
+            assert!(
+                request["system"].to_string().contains("You name chat sessions"),
+                "not a turn, and not the title request either: {request}"
+            );
+        }
+    }
+    assert_eq!(turns, [serde_json::json!(model)], "the handover's first message went once, as a turn");
 }
 
 #[test]
