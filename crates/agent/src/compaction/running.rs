@@ -159,7 +159,7 @@ pub(crate) struct Running {
     pub cancel: CancellationToken,
     pub retried: AtomicBool,
     pub budget: Arc<crate::session::Budget>,
-    pub before: AtomicU64,
+    pub check_point: AtomicU64,
 }
 
 impl Running {
@@ -225,7 +225,7 @@ impl Running {
         *self.progress.pending.lock().unwrap() = Some(task);
     }
 
-    async fn summarize(&self, conversation: &Conversation, before: u64) -> Result<OperationResult<Effect>> {
+    async fn summarize(&self, conversation: &Conversation, point: u64) -> Result<OperationResult<Effect>> {
         for attempt in 0..2 {
             self.budget.check(self.config.max_turns)?;
             if attempt > 0 {
@@ -248,7 +248,7 @@ impl Running {
                 && !summary.trim().is_empty()
             {
                 let note = super::marker(conversation, &summary, &self.config);
-                self.before.store(before, Ordering::Release);
+                self.check_point.store(point, Ordering::Release);
                 self.usage.store(0, Ordering::Relaxed);
                 return applied([Effect::from(note)]);
             }
@@ -312,9 +312,10 @@ impl Inference<Loaded, Effect> for Running {
         };
         if !self.retried.load(Ordering::Relaxed) {
             if visible.iter().rev().find(|m| !m.metadata.steer).is_some_and(Message::is_tool_response)
-                && point.is_some_and(|limit| size >= limit)
+                && let Some(limit) = point
+                && size >= limit
             {
-                return self.summarize(c, size).await;
+                return self.summarize(c, limit).await;
             }
             self.prepare_parts(size);
         }
@@ -322,7 +323,7 @@ impl Inference<Loaded, Effect> for Running {
         // needs to be held until its usage arrives. It may contain tool calls.
         let mut held = None;
         let buffer;
-        let target = if self.before.load(Ordering::Acquire) > 0 && self.budget.weak.load(Ordering::Acquire) > 0 {
+        let target = if self.check_point.load(Ordering::Acquire) > 0 && self.budget.weak.load(Ordering::Acquire) > 0 {
             let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
             held = Some(rx);
             buffer = Emitter::new(tx, self.cancel.clone());
@@ -338,25 +339,30 @@ impl Inference<Loaded, Effect> for Running {
                 Effect::Usage(u) => Some(u.clone()),
                 _ => None,
             });
-            // Compare the first new input with the pre-compaction context.
-            // Counting the new output here would penalize useful work.
-            let before = self.before.swap(0, Ordering::AcqRel);
-            if before > 0
-                && let Some(window) = window
-            {
+            // Measure the first input against the point that triggered this summary.
+            let limit = self.check_point.swap(0, Ordering::AcqRel);
+            if limit > 0 {
                 let after = usage
                     .as_ref()
                     .and_then(|u| u.usage.input_tokens)
                     .filter(|n| *n > 0)
                     .map(|n| n as u64)
                     .unwrap_or_else(estimate);
-                if before.saturating_sub(after) < window.div_ceil(4) {
+                if after > limit - limit.div_ceil(4) {
                     if self.budget.weak.swap(1, Ordering::AcqRel) > 0 {
                         if let Some(u) = usage {
                             self.budget.usage(&u);
                         }
+                        let results: u64 = request
+                            .messages()
+                            .iter()
+                            .rev()
+                            .take_while(|m| m.is_tool_response() || m.metadata.steer)
+                            .filter(|m| m.is_tool_response())
+                            .map(message_tokens)
+                            .sum();
                         bail!(
-                            "Two summaries in a row freed less than a quarter of the context window. Shorten the fixed instructions or choose a larger window."
+                            "Two summaries in a row left more than three quarters of the compaction point in use ({after} of {limit} tokens). Fixed instructions and tools take about {fixed} tokens, newest results about {results}. Shorten the instructions or results, or choose a larger window."
                         );
                     }
                 } else {
@@ -375,7 +381,7 @@ impl Inference<Loaded, Effect> for Running {
                     if let Some(u) = usage {
                         self.budget.usage(&u);
                     }
-                    return self.summarize(c, window.unwrap_or(used)).await;
+                    return self.summarize(c, point.unwrap_or_default()).await;
                 }
                 *m = Message::assistant().with_error(
                     MessageErrorKind::ContextLengthExceeded,

@@ -106,8 +106,8 @@ It waits for all tools, permissions and subagents in the step. It reserves at le
 the window for answers and tool results (64K on a 272K model). A rejected context gets one
 retry after compaction. If two attempts to write the summary fail, work stops with the session
 saved. Automatic handovers use the configured writer. Otherwise mid-turn summaries stay on
-the tab's own endpoint, as they do in headless jobs. The model also keeps roughly 15,000 recent
-tokens, including whole tool exchanges. Large results are shortened individually in the model's
+the tab's own endpoint, as they do in headless jobs. The model also keeps up to a quarter of the running point in recent
+tokens (at most 15,000), including whole tool exchanges. Large results are shortened individually in the model's
 copy. Earlier instructions, answers, rejection reasons and call outcomes are drawn from the
 original history. If a message is too long, the summary gives its SessionHistory range. Pictures
 count as about 1,600 tokens each, including screenshots inside tool results. The model sees
@@ -122,7 +122,8 @@ this record and can show or send the undone turns if you reopen that session the
 can still read older sessions with large replacement records.
 
 A turn has a default limit of 1,000 model calls, including summary requests and rejected calls.
-Two consecutive summaries that each free less than a quarter of the window stop the turn with
+When usage is zero, Switch estimates the projected messages, instructions and tool definitions.
+Two consecutive summaries that leave more than three quarters of the point in use stop the turn with
 an explanation before another tool can run. Background preparation leaves the last call for
 the turn. Stop cancels it and clears any compaction waiting for the end of this turn.
 The context panel includes reported outside writer tokens and costs in the totals. It shows

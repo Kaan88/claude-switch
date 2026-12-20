@@ -1178,7 +1178,7 @@ impl Inner {
                 config: self.config.clone(),
                 policy: policy.clone(),
                 budget: budget.clone(),
-                before: Default::default(),
+                check_point: Default::default(),
                 usage: self.events.usage.clone(),
                 progress: self.events.parts.clone(),
                 cancel: cancel.clone(),

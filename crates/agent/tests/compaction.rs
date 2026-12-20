@@ -577,6 +577,18 @@ fn one_request_through_many_compactions_stop_and_undo() {
 }
 
 #[test]
+fn a_summary_at_three_quarters_resets_the_streak() {
+    let dir = Dir::new("progress");
+    let done = fake::anthropic_turn(&["done"], &[], Tokens { input: 12_000, ..Default::default() });
+    let model = FakeModel::start(vec![step(1, 17_000), step(2, 17_000), done]);
+    let (s, rx) =
+        long(&model, &dir, Policy::new(HardPoint::Tokens(16_000), Arc::new(|_, _, _| Ok("checkpoint".into()))));
+    s.send("work");
+    assert!(matches!(idle(&s, &rx).last(), Some(Event::Idle(End::Done))));
+    assert_eq!(s.shown().iter().filter(|m| matches!(m.kind, ShownKind::Compacted(_))).count(), 2);
+}
+
+#[test]
 fn two_summaries_without_progress_end_the_turn() {
     for final_answer in [false, true] {
         let dir = Dir::new("no-progress");
@@ -603,7 +615,9 @@ fn two_summaries_without_progress_end_the_turn() {
         .unwrap();
         s.send("work");
         let events = idle(&s, &rx);
-        assert!(matches!(events.last(),Some(Event::Idle(End::Failed{message,..})) if message.contains("quarter")));
+        assert!(
+            matches!(events.last(),Some(Event::Idle(End::Failed{message,..})) if message.contains("17000 of 16000") && message.contains("Fixed instructions") && message.contains("newest results"))
+        );
         assert_eq!(model.model_requests().len(), 3);
         assert_eq!(s.shown().iter().filter(|m| matches!(m.kind, ShownKind::Compacted(_))).count(), 2);
         assert_eq!(events.iter().filter(|e| matches!(e, Event::ToolResult { .. })).count(), 2);
