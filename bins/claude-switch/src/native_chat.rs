@@ -363,9 +363,6 @@ impl Inner {
     }
 
     fn send_text(&mut self, id: String, text: PromptText) {
-        self.submit_text(id, text, false);
-    }
-    fn submit_text(&mut self, id: String, text: PromptText, handover: bool) {
         match self.session.prepare_action() {
             Ok(true) => {
                 self.status.notice = None;
@@ -388,7 +385,7 @@ impl Inner {
         let pictures =
             text.pictures.iter().filter_map(|p| Some((p.media_type.clone(), STANDARD.encode(p.bytes()?)))).collect();
         let prompt = claude_switch_agent::Prompt { text: text.full.clone(), pictures };
-        let submission = if handover { self.session.send_handover(prompt) } else { self.session.send(prompt) };
+        let submission = if text.handover { self.session.send_handover(prompt) } else { self.session.send(prompt) };
         let state = if idle { SendState::Sending } else { SendState::Queued };
         self.set_outgoing(&id, text.clone(), state);
         self.waiting.insert(submission, (id, text));
@@ -566,7 +563,9 @@ impl Inner {
                 if self.status.outgoing.iter().any(|o| o.id == id) {
                     return;
                 }
-                self.submit_text(id, text, handover);
+                let mut text = text;
+                text.handover |= handover;
+                self.send_text(id, text);
             }
             Command::Resend { operation, id } => {
                 self.ack(operation);

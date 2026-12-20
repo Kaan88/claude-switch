@@ -2,7 +2,7 @@
 
 ## Unreleased
 
-- Native handovers keep the worker bridge alive for pending jobs.
+- Native handovers keep the worker bridge alive for pending jobs. Retrying a held summary respects Stop.
 
 - Native tabs keep background results through model changes, undo, compaction and handover. Long reports stay readable after reopening. A handover carries pending worker waits and leaves stopped results waiting for your next message.
 - Restoring a native session from two windows keeps both drafts and all held prompts. Native actions ask for confirmation again if taking over reveals changed history or a changed undo.

@@ -135,6 +135,8 @@ pub const MAX_PASTES: usize = 64;
 /// field and remember our card boundaries in optional user metadata (UTF-8 bytes).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct PromptText {
+    /// Native handovers stay generated when a held submission is retried.
+    pub handover: bool,
     pub full: String,
     pub pastes: Vec<Range<usize>>,
     pub pictures: std::sync::Arc<Vec<Picture>>,
