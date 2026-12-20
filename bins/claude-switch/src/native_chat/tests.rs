@@ -949,7 +949,8 @@ fn custom_gateway_names_get_pictures_after_lookup_in_both_formats() {
             });
             let body = server.model_requests()[0].json();
             assert_eq!(body["model"], id);
-            let part = &body["messages"][0]["content"][1];
+            let user = body["messages"].as_array().unwrap().iter().find(|m| m["role"] == "user").unwrap();
+            let part = &user["content"][1];
             let data = STANDARD.encode(&png);
             if format == Format::Anthropic {
                 assert_eq!(part["source"]["data"], data);
