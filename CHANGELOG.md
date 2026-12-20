@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- The native agent keeps completed tool results in the conversation if a save fails, and retries the save before accepting more work.
+
 - The headless native agent keeps prompt acknowledgements and turn results in order when a save fails or a job is stopped. It reports unsupported pictures before sending a request and keeps the final result after its background shell status.
 - A native session opened again on another day or git branch no longer loses the provider's prompt cache: the date and branch moved out of the system prompt into a note after your message, sent again only when they change. MCP tools are sent in order of name, whatever order their servers start in.
 - A native tab's context size no longer drops to zero, or jumps to the whole turn's sum, with gateway models that count tokens only at the end of a turn. Cached tokens that an endpoint does not report are no longer saved as zero.
