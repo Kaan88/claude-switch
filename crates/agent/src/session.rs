@@ -371,9 +371,9 @@ impl Session {
             let conversation = store.snapshot();
             undo.forget_staged_unless(|id| conversation.messages().iter().any(|m| m.id.as_deref() == Some(id)));
         }
-        let scope = config.capture_scope.get_or_insert_with(|| vec![
-            uuid::Uuid::parse_str(&id).unwrap_or_else(|_| uuid::Uuid::new_v4())
-        ]);
+        let scope = config
+            .capture_scope
+            .get_or_insert_with(|| vec![uuid::Uuid::parse_str(&id).unwrap_or_else(|_| uuid::Uuid::new_v4())]);
         let mut cx = Context::new(config.cwd.clone())
             .with_capture_scope(scope)
             .with_read_images(config.read_images())

@@ -54,7 +54,18 @@ impl Capture {
         let path = dir.join(format!("bash-{}.log", uuid::Uuid::new_v4()));
         let lease = budget::lease(&path)?;
         let file = private_file(&path)?;
-        Ok(Self { file, path, root: root.to_path_buf(), size: 0, read: 0, dropped: 0, unsaved: 0, max_bytes, lease: Some(lease), failure: None })
+        Ok(Self {
+            file,
+            path,
+            root: root.to_path_buf(),
+            size: 0,
+            read: 0,
+            dropped: 0,
+            unsaved: 0,
+            max_bytes,
+            lease: Some(lease),
+            failure: None,
+        })
     }
 
     pub fn push(&mut self, bytes: &[u8]) {
@@ -301,15 +312,15 @@ fn directory() -> io::Result<PathBuf> {
 }
 
 fn sweep(dir: &Path) {
+    let Ok(_quota) = budget::lock(dir) else { return };
     let Ok(entries) = budget::logs(dir) else { return };
     let now = SystemTime::now();
     for path in entries {
-        if fs::metadata(&path)            .is_ok_and(|m| {
-                m.is_file()
-                    && m.modified().ok().and_then(|t| now.duration_since(t).ok()).is_some_and(|age| age >= RETENTION)
-            })
-        {
-            let _ = fs::remove_file(path);
+        if fs::metadata(&path).is_ok_and(|m| {
+            m.is_file()
+                && m.modified().ok().and_then(|t| now.duration_since(t).ok()).is_some_and(|age| age >= RETENTION)
+        }) {
+            let _ = budget::remove_finished(&path);
         }
     }
 }
@@ -486,6 +497,21 @@ mod tests {
     }
 
     #[test]
+    fn sweeper_keeps_a_running_capture_past_its_retention_age() {
+        let dir = TestFolder::new();
+        let mut log = Capture::in_dir(dir.path(), dir.path(), 20).unwrap();
+        log.save(b"active").unwrap();
+        let expired = SystemTime::now() - RETENTION - Duration::from_secs(60);
+        log.file.set_modified(expired).unwrap();
+        sweep(dir.path());
+        assert!(log.path.exists());
+        log.finish();
+        File::options().write(true).open(&log.path).unwrap().set_modified(expired).unwrap();
+        sweep(dir.path());
+        assert!(!log.path.exists());
+    }
+
+    #[test]
     fn only_expired_capture_files_are_swept() {
         let dir = std::env::temp_dir().join(format!("cs-sweep-{}", uuid::Uuid::new_v4()));
         fs::create_dir(&dir).unwrap();
@@ -502,6 +528,7 @@ mod tests {
         for path in [recent, unrelated] {
             fs::remove_file(path).unwrap();
         }
+        fs::remove_file(dir.join(".quota")).unwrap();
         fs::remove_dir(dir).unwrap();
     }
 }

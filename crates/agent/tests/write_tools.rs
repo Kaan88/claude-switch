@@ -156,10 +156,13 @@ fn bash_shows_both_ends_and_read_opens_the_private_full_output() {
     model.push(fake::anthropic_turn(&["done"], &[], Tokens::default()));
     session.send("Read the output");
     let events = settle(&session, &wake);
-    let read = events.iter().find_map(|e| match e {
-        Event::ToolResult { output, is_error: false, .. } => Some(output),
-        _ => None,
-    }).expect("the owning session can read its output");
+    let read = events
+        .iter()
+        .find_map(|e| match e {
+            Event::ToolResult { output, is_error: false, .. } => Some(output),
+            _ => None,
+        })
+        .expect("the owning session can read its output");
     assert!(read.contains("8000\tline 8000"));
     #[cfg(unix)]
     {

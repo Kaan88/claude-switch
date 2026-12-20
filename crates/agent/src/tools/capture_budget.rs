@@ -51,7 +51,9 @@ pub(super) fn logs(root: &Path) -> io::Result<Vec<PathBuf>> {
             if kind.is_file() && name.to_str().is_some_and(name_is_capture) {
                 files.push(entry.path());
             } else if kind.is_dir()
-                && name.to_str().and_then(|s| s.strip_prefix("session-"))
+                && name
+                    .to_str()
+                    .and_then(|s| s.strip_prefix("session-"))
                     .is_some_and(|s| uuid::Uuid::parse_str(s).is_ok())
             {
                 dirs.push(entry.path());
