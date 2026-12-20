@@ -713,20 +713,6 @@ impl Session {
     }
 }
 
-#[cfg(test)]
-mod tab_tests {
-    use super::*;
-
-    #[test]
-    fn opening_a_tab_defers_building_the_provider_client() {
-        let mut config = Config::new(crate::Format::OpenAi, "http://localhost", crate::Secret::new(""), "model");
-        config.system_prompt = "Test".into();
-        config.claude_home = None;
-        let session = Session::open_tab("tab".into(), config, None, Arc::new(|| {})).unwrap();
-        assert!(session.inner.client.get().is_none());
-    }
-}
-
 impl Drop for Session {
     fn drop(&mut self) {
         if let Some(cancel) = &self.inner.state.lock().unwrap().cancel {
@@ -892,5 +878,19 @@ impl Inner {
             }
             Err(e) => Some(End::Failed { kind: event::Failure::Other, message: e.to_string() }),
         }
+    }
+}
+
+#[cfg(test)]
+mod tab_tests {
+    use super::*;
+
+    #[test]
+    fn opening_a_tab_defers_building_the_provider_client() {
+        let mut config = Config::new(crate::Format::OpenAi, "http://localhost", crate::Secret::new(""), "model");
+        config.system_prompt = "Test".into();
+        config.claude_home = None;
+        let session = Session::open_tab("tab".into(), config, None, Arc::new(|| {})).unwrap();
+        assert!(session.inner.client.get().is_none());
     }
 }
