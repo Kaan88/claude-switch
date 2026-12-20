@@ -1171,6 +1171,18 @@ impl Session {
         let mut kept = self.inner.unsaved.lock().unwrap();
         let keys = self.inner.redactor();
         let mut pieces = kept.prune(&|id| store.holds(id)).to_vec();
+        // Prune by the original id, but position a hidden message at the
+        // preceding visible block, even after later turns have arrived.
+        if !pieces.is_empty() {
+            let history = store.snapshot();
+            let shown = crate::shown::shown(&history);
+            for piece in &mut pieces {
+                if let Some(at)=history.messages().iter().position(|m|m.id.as_ref()==Some(&piece.anchor))
+                    && let Some(id)=shown.iter().rev().find(|item|item.message<=at).and_then(|item|item.message_id.as_ref()) {
+                    piece.anchor.clone_from(id);
+                }
+            }
+        }
         for piece in &mut pieces {
             piece.text = keys.text(&piece.text).into_owned();
         }
@@ -2902,6 +2914,22 @@ mod tab_tests {
         config.claude_home = None;
         let session = Session::open_tab("tab".into(), config, None, Arc::new(|| {}), None).unwrap();
         assert!(session.inner.keys.lock().unwrap().client.is_none());
+    }
+
+    #[test]
+    fn a_hidden_anchor_stays_at_its_original_visible_boundary() {
+        let mut config=Config::new(crate::Format::OpenAi,"http://localhost",crate::Secret::default(),"model");
+        config.claude_home=None;
+        let mut history=Conversation::empty();
+        for id in ["first","hidden","later"] {
+            let mut m=Message::user().with_text(id);
+            m.id=Some(id.into());
+            m.metadata.user_visible=id!="hidden";
+            history.push(m);
+        }
+        let s=Session::open("anchor",config,history,Arc::new(||{})).unwrap();
+        s.keep_unsaved(vec![crate::unsaved::Unsaved{id:"lost".into(),anchor:"hidden".into(),text:"piece".into(),thought:false}],"notice".into());
+        assert_eq!(s.unsaved().0[0].anchor,"first");
     }
 
     #[test]

@@ -173,8 +173,6 @@ impl Store {
         self.conversation.lock().unwrap().clone()
     }
 
-    /// Whether the conversation holds a message of each of `ids`; nothing asked, nothing missing.
-
     /// The ids among `ids` the conversation does not hold, in their order.
     pub(crate) fn missing(&self, ids: &[String]) -> Vec<String> {
         let conversation = self.conversation.lock().unwrap();
