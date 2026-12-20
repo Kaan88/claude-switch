@@ -160,15 +160,16 @@ fn a_refused_request_stops_without_exposing_the_key() {
 
 #[test]
 fn the_trial_does_not_follow_even_a_same_origin_redirect() {
-    let model = FakeModel::start(vec![
-        Reply::status_with(307, &[("Location", "/redirect-target")], json!({"error": "redirected"})),
-        fake::openai_turn(&["No."], &[], None),
-    ]);
+    let model = FakeModel::start(
+        (0..MAX_REQUESTS)
+            .map(|_| Reply::status_with(307, &[("Location", "/redirect-target")], json!({"error": "redirected"})))
+            .collect(),
+    );
     let (rows, failed) = run(&options(&model, &["--tokens", "2000"]), &mut |_| ());
-    assert!(rows.is_empty() && failed.is_some());
     let requests = model.requests();
     assert!(!requests.is_empty());
-    assert!(requests.iter().all(|r| r.path == "/v1/chat/completions"));
+    assert!(requests.iter().all(|r| r.path == "/v1/chat/completions"), "a redirect target was contacted");
+    assert!(rows.is_empty() && failed.is_some());
 }
 
 #[test]
