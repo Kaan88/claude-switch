@@ -91,7 +91,7 @@ Nothing is released or tagged; that is the owner's call after the Fable review.
 |---|---|---|
 | | Sandbox for commands with a per-tab auto mode (E11, owner said start 2026-12-19): Linux (Landlock and seccomp) and macOS (sandbox-exec) | merged |
 | | The sandbox on Windows; auto mode is not offered there yet | not started |
-| | Headless binary on `crates/agent`, for claude-workers as an engine: `claude-switch-headless` ([NATIVE-AGENT-HEADLESS.md](NATIVE-AGENT-HEADLESS.md)). Not in a release until the owner says so; the bridge's side is separate work | built |
+| | Headless binary on `crates/agent`, for claude-workers as an engine: `claude-switch-headless` ([NATIVE-AGENT-HEADLESS.md](NATIVE-AGENT-HEADLESS.md)). The bridge's side is separate work | built, with regression tests for the PR review |
 | | Removing the OpenCode chat backend | owner's word (E7) |
 | | Summarising in the background | parked |
 
@@ -117,6 +117,9 @@ Agreed on 2026-12-20 for the first usable version:
 - **Waking the agent when background work ends** (a command or a worker job). The owner: "crucial,
   must be added in first version." Built (2026-12-20, `docs/NATIVE-AGENT.md`, "Background
   work"), after OpenCode; not yet tried with the real bridge and a real model. Task can also use these notifications.
+  After a review (2026-12-20): whether the model was told of an end is read from the conversation
+  (`news::scan`), never a flag, so it holds through a model pick, a compaction, a handover, an undo,
+  a restart, an explicit `result` or `BashOutput` call and a cancel.
 - **Global instructions and skills folders of Switch's own**, Claude's as the fallback; 64 KiB of
   project instructions, with a notice when a file is cut or grows long.
 - **The system prompt must be cached** with ChatGPT sign-in: OpenCode found that GPT-6.2 does not cache

@@ -29,7 +29,7 @@ pub fn unwrap(text: &str) -> &str {
 }
 
 /// Takes the messages waiting behind the turn.
-pub(crate) type Take = Arc<dyn Fn() -> Vec<crate::session::Prompt> + Send + Sync>;
+pub(crate) type Take = Arc<dyn Fn() -> Vec<crate::session::Submission> + Send + Sync>;
 
 /// Takes the message about background work that ended, when there is any (`crate::news`).
 pub(crate) type News = Arc<dyn Fn() -> Option<Message> + Send + Sync>;
@@ -59,7 +59,7 @@ where
         // The user's own words last: they are what the model should follow.
         let news = (self.news)().map(|m| E::from(emit.message(m)));
         let texts = (self.take)();
-        let texts = texts.iter().map(|p| E::from(emit.message(p.message(wrap(&p.text)).with_steer())));
+        let texts = texts.iter().map(|p| E::from(emit.message(p.message(wrap(&p.prompt.text)).with_steer())));
         let messages: Vec<E> = news.into_iter().chain(texts).collect();
         if messages.is_empty() { not_applicable() } else { applied(messages) }
     }

@@ -495,3 +495,303 @@ fn a_session_that_is_not_woken_ends_a_command_at_its_limit_as_before() {
     let tools = model.model_requests()[0].json()["tools"].to_string();
     assert!(!tools.contains("moves to the background"), "{tools}");
 }
+
+/// What ended while the session was quiet (after Stop) and nobody told of is saved when the
+/// session ends, as the next message would have brought it: a session opened on the file again
+/// knows the model reads it, with what the work wrote, and does not call the work lost.
+#[test]
+fn news_nobody_told_before_the_session_ended_is_saved_and_not_lost() {
+    for settle in [false, true] {
+        let dir = folder(&format!("settled-{settle}"));
+        let (gate, gated) = mpsc::channel();
+        let model = FakeModel::start(vec![
+            turn(&[start("b1", &after("a", "built it", 0))]),
+            Reply::Gate(gated, Box::new(say("never read"))),
+            say("It is built."),
+        ]);
+        let mut t = open(&model, &dir);
+        t.s.send("build");
+        t.turns(1);
+        // A turn the user stops: nothing starts by itself after it.
+        t.s.send("wait");
+        t.until("the second call", |_| model.model_requests().len() == 2);
+        t.s.stop();
+        t.turns(2);
+        t.go("a");
+        t.ended(1);
+        t.calm();
+        assert!(t.wakes() == 0);
+        if settle {
+            // What the window does before it starts the session again on another model.
+            assert!(t.s.settle(), "no turn runs: it could");
+            assert_eq!(t.background().len(), 1, "saved as the next message would have brought it");
+        }
+        drop(t);
+        let _ = gate.send(());
+        let mut t = open(&model, &dir);
+        assert_eq!(t.background().len(), 1, "{settle}: it is in the conversation the file holds");
+        t.s.send("well?");
+        t.turns(1);
+        let last = sent(&model, 2);
+        assert_eq!(last.matches("built it").count(), 1, "{settle}: {last}");
+        assert!(!last.contains("ended when the session was closed"), "{settle}: {last}");
+    }
+}
+
+/// A notice an undo took out of the conversation is told again with the next message: the work
+/// started before the undone prompt, and the model is left knowing how it ended.
+#[test]
+fn a_notice_an_undo_took_out_is_told_again() {
+    let (gate, gated) = mpsc::channel();
+    let look = Call("f1", "Bash", json!({"command": after("b", "looked", 0)}));
+    let model = FakeModel::start(vec![
+        turn(&[start("b1", &after("a", "built it", 0))]),
+        Reply::Gate(gated, Box::new(turn(&[look]))),
+        say("Seen, built."),
+        say("Hello."),
+    ]);
+    let mut t = open(&model, &folder("undo-again"));
+    t.s.send("build");
+    t.turns(1);
+    t.s.send("hi");
+    t.until("the second call", |_| model.model_requests().len() == 2);
+    t.go("a");
+    t.ended(1);
+    gate.send(()).unwrap();
+    t.go("b");
+    t.turns(2);
+    assert!(news(&model, 2).contains("built it"), "told in the turn that is undone");
+    let shown = t.s.shown();
+    let hi = shown.iter().rfind(|s| matches!(&s.kind, ShownKind::Prompt(p) if p == "hi")).unwrap();
+    t.s.stage_undo(hi.message_id.as_ref().unwrap(), false).unwrap();
+    // The next message makes the undo final: the notice went with the turn.
+    t.s.send("again");
+    t.turns(3);
+    let last = sent(&model, 3);
+    assert!(!last.contains("\"hi\"") && last.contains("\"again\""), "{last}");
+    assert_eq!(
+        news(&model, 3).matches("built it").count(),
+        1,
+        "told once more, with the message that replaced it: {last}"
+    );
+    assert_eq!(t.background().len(), 1, "the first notice went with the undone turn");
+}
+
+/// A notice whose request failed is told again once the conversation is compacted: the old one
+/// is hidden with everything before the summary, and the model never read it.
+#[test]
+fn a_notice_a_failed_request_never_delivered_is_told_again_after_a_compaction() {
+    let model = FakeModel::start(vec![
+        turn(&[start("b1", &after("a", "built it", 0))]),
+        say("It runs."),
+        fake::error(true, 413, "context_length_exceeded", "too long"),
+        say("Now it is built."),
+    ]);
+    let mut t = open(&model, &folder("compacted"));
+    t.s.send("build");
+    t.turns(1);
+    t.go("a");
+    t.turns(2);
+    assert!(
+        matches!(
+            t.events.last(),
+            Some(Event::Idle(End::Failed { kind: claude_switch_agent::Failure::ContextFull, .. }))
+        ),
+        "{:?}",
+        t.events
+    );
+    assert_eq!(t.background().len(), 1, "the notice was saved before the request");
+    t.s.compact("The user asked for a build.", t.s.version()).unwrap();
+    // After a failed turn only the user starts the next one: told with that message.
+    assert!(t.wakes() == 0);
+    t.s.send("go on");
+    t.turns(3);
+    let last = sent(&model, 2);
+    assert_eq!(news(&model, 2).matches("<task-id>bash_1</task-id>").count(), 1, "{last}");
+    assert!(news(&model, 2).contains("built it") && last.contains("The user asked for a build."), "{last}");
+    assert_eq!(t.background().len(), 2, "the first one stays on screen; the model reads the second");
+}
+
+/// `reply` with its first piece `delay` later, so that a command the call before it started has
+/// ended by the time the model's next answer is in: its notice comes between two steps.
+fn slow(delay: Duration, reply: Reply) -> Reply {
+    let Reply::Sse(mut chunks) = reply else { return reply };
+    if let Some(first) = chunks.first_mut() {
+        first.0 = delay;
+    }
+    Reply::Sse(chunks)
+}
+
+/// A command that fails at once.
+fn failing(id: &str) -> Call<'_> {
+    let command = if cfg!(windows) { "Write-Output nope; exit 1" } else { "echo nope; exit 1" };
+    Call(id, "Bash", json!({"command": command, "run_in_background": true, "description": format!("work {id}")}))
+}
+
+#[test]
+fn notices_do_not_start_the_model_call_budget_over() {
+    let ids: Vec<String> = (0..12).map(|i| format!("b{i}")).collect();
+    let replies = ids.iter().map(|id| slow(Duration::from_millis(600), turn(&[failing(id)]))).collect();
+    let model = FakeModel::start(replies);
+    let mut t = open_with(&model, &folder("budget"), |c| c.max_turns = 6);
+    t.s.send("keep trying");
+    t.turns(1);
+    assert!(matches!(t.events.last(), Some(Event::Idle(End::TurnLimit))), "{:?}", t.events);
+    assert_eq!(model.model_requests().len(), 6, "the budget since the user wrote");
+    let last = sent(&model, 5);
+    assert!(last.matches("<task-notification>").count() >= 4, "the notices came between the steps: {last}");
+}
+
+#[test]
+fn a_wake_has_a_budget_of_its_own() {
+    let replies = vec![
+        turn(&[start("b1", &after("a", "built it", 0))]),
+        say("It runs."),
+        slow(Duration::from_millis(600), turn(&[failing("c1")])),
+        slow(Duration::from_millis(600), turn(&[failing("c2")])),
+        slow(Duration::from_millis(600), turn(&[failing("c3")])),
+    ];
+    let model = FakeModel::start(replies);
+    let mut t = open_with(&model, &folder("wake-budget"), |c| c.wake_turns = 3);
+    t.s.send("build");
+    t.turns(1);
+    t.go("a");
+    t.turns(2);
+    assert_eq!(t.wakes(), 1);
+    assert!(matches!(t.events.last(), Some(Event::Idle(End::TurnLimit))), "{:?}", t.events);
+    assert_eq!(model.model_requests().len(), 5, "the wake stopped after three answers of its own");
+    t.calm();
+    assert!(t.wakes() == 1, "nothing starts by itself after the limit");
+}
+
+/// The model's own `result` call for a job the background waited for is answered from that wait,
+/// once: the end is not told again in a notice.
+#[test]
+fn an_explicit_result_for_a_job_the_background_waited_for_is_answered_once() {
+    for wait in [0, 30] {
+        let dir = folder(&format!("explicit-{wait}"));
+        let look = Call("w1", "mcp__cliworkers__result", json!({"job": "job_1-build", "wait_seconds": wait}));
+        let (gate, gated) = mpsc::channel();
+        let model = FakeModel::start(vec![
+            turn(&[job("r1", "build")]),
+            Reply::Gate(gated, Box::new(turn(&[look]))),
+            say("There it is."),
+        ]);
+        let mut t = open_with(&model, &dir, |c| c.mcp_servers = vec![bridge(&dir)]);
+        t.s.send("start it");
+        t.turns(1);
+        t.s.send("well?");
+        t.until("the second call", |_| model.model_requests().len() == 2);
+        std::fs::write(dir.join("job_1-build.done"), "All tests pass.").unwrap();
+        t.ended(1);
+        gate.send(()).unwrap();
+        t.turns(2);
+        let last = sent(&model, 2);
+        assert!(last.contains("The background already waited for this: call_1"), "{wait}: {last}");
+        assert_eq!(last.matches("All tests pass.").count(), 1, "{wait}: {last}");
+        assert!(!last.contains("<task-notification>"), "{wait}: told once: {last}");
+        t.calm();
+        assert_eq!((t.wakes(), model.model_requests().len()), (0, 3), "{wait}");
+    }
+}
+
+/// A job the model cancelled itself does not come back as lost in a session opened again.
+#[test]
+fn a_job_the_model_cancelled_is_not_lost_in_a_reopened_session() {
+    let dir = folder("jobs-cancelled");
+    let model = FakeModel::start(vec![
+        turn(&[job("r1", "build"), job("r2", "review")]),
+        turn(&[Call("c1", "mcp__cliworkers__cancel", json!({"job": "job_1-build"}))]),
+        say("The build is cancelled."),
+        say("The review is lost."),
+    ]);
+    let mut t = open_with(&model, &dir, |c| c.mcp_servers = vec![bridge(&dir)]);
+    t.s.send("start both");
+    t.turns(1);
+    t.s.send("cancel the build");
+    t.turns(2);
+    assert_eq!(t.s.shells()[0].ended.as_ref().unwrap().0, Ending::Killed);
+    drop(t);
+    let mut t = open_with(&model, &dir, |c| c.mcp_servers = vec![bridge(&dir)]);
+    t.s.send("well?");
+    t.turns(1);
+    let news = news(&model, 3);
+    assert!(!news.contains("job_1-build"), "{news}");
+    assert!(news.contains("job_2-review\" ended when the session was closed"), "{news}");
+}
+
+/// A bridge `run` that takes longer than a call may hold the turn still gets its job waited for:
+/// once its answer names the job, the work waits for it and the model is woken by the report.
+#[test]
+fn a_slow_run_gets_its_wait_once_it_names_its_job() {
+    let dir = folder("jobs-slow-run");
+    let gate = dir.join("run-gate");
+    let model =
+        FakeModel::start(vec![turn(&[job("r1", "build")]), say("It runs."), say("All tests pass, so it is done.")]);
+    let mut spec = bridge(&dir);
+    spec.env.push(("FAKE_RUN_GATE".into(), gate.display().to_string()));
+    let mut t = open_with(&model, &dir, |c| c.mcp_servers = vec![spec]);
+    t.s.send("start it");
+    t.turns(1);
+    assert!(sent(&model, 1).contains("was moved to the background with ID: call_1"), "{}", sent(&model, 1));
+    std::fs::write(&gate, "").unwrap();
+    t.until("it waits for the job", |t| t.s.shells()[0].title.contains("job_1-build"));
+    assert_eq!(t.s.shells()[0].ended, None);
+    std::fs::write(dir.join("job_1-build.done"), "All tests pass.").unwrap();
+    t.turns(2);
+    assert_eq!((t.wakes(), model.model_requests().len()), (1, 3));
+    let news = news(&model, 2);
+    assert!(news.contains("cliworkers result job_1-build") && news.contains("All tests pass."), "{news}");
+}
+
+/// A report longer than the notice gives is read whole, part by part: a read marks read only
+/// what it showed.
+#[test]
+fn a_long_report_is_read_whole_in_parts() {
+    let dir = folder("jobs-long");
+    let report: String = (0..4000).map(|i| format!("line {i:04}\n")).collect();
+    fn read(id: &str) -> Call<'_> {
+        Call(id, "BashOutput", json!({"bash_id": "call_1"}))
+    }
+    let model = FakeModel::start(vec![
+        turn(&[job("r1", "build")]),
+        say("It runs."),
+        turn(&[read("o1")]),
+        turn(&[read("o2")]),
+        say("All read."),
+    ]);
+    let mut t = open_with(&model, &dir, |c| c.mcp_servers = vec![bridge(&dir)]);
+    t.s.send("start it");
+    t.turns(1);
+    std::fs::write(dir.join("job_1-build.done"), &report).unwrap();
+    t.turns(2);
+    assert!(news(&model, 2).contains("BashOutput gives the rest, part by part"));
+    let (first, last) = (sent(&model, 3), sent(&model, 4));
+    assert!(first.contains("line 0000") && first.contains("more bytes were not shown"), "{first}");
+    assert!(last.contains("line 3999") && !last.contains("(no new output)"), "{last}");
+    assert_eq!(last.matches("more bytes were not shown").count(), 1, "only the first read had more after it: {last}");
+    // Every line of the report is in what the model read: each once, and the last 3000 once more
+    // in the notice.
+    for needle in ["line 0000", "line 1400", "line 2800", "line 3999"] {
+        assert_eq!(last.matches(needle).count(), 1 + usize::from(needle > "line 1000"), "{needle}: {last}");
+    }
+}
+
+/// A foreground command that wrote a lot is answered with how it began and how it ended.
+#[test]
+fn a_foreground_command_that_wrote_a_lot_keeps_its_start_and_end() {
+    let big = if cfg!(windows) {
+        "1..200000 | ForEach-Object { \"line $_\" }; Write-Output 'THE END'"
+    } else {
+        "seq 1 200000 | sed 's/^/line /'; echo THE END"
+    };
+    let call = Call("f1", "Bash", json!({"command": big, "timeout": 60000}));
+    let model = FakeModel::start(vec![turn(&[call]), say("Read it.")]);
+    let mut t = open(&model, &folder("big"));
+    t.s.send("big");
+    t.turns(1);
+    let answer = sent(&model, 1);
+    let at = |needle: &str| answer.find(needle).unwrap_or_else(|| panic!("{needle}: {answer}"));
+    assert!(at("line 1\\") < at("characters cut") && at("characters cut") < at("THE END"), "{answer}");
+    assert!(!answer.contains("line 100000"), "the middle is not kept: {answer}");
+}

@@ -155,12 +155,17 @@ struct Run {
 type Notify = Arc<dyn Fn() + Send + Sync>;
 type Relay = Arc<dyn Fn(Event) + Send + Sync>;
 
-/// A session's children.
+#[derive(Default)]
+struct Step {
+    message: Option<(Option<String>, usize)>,
+    calls: std::collections::HashMap<String, Started>,
+}
+
 type Started = Result<Arc<Child>, String>;
 
 pub struct Subagents {
     shells: Arc<Shells>,
-    step: Mutex<std::collections::HashMap<String, Started>>,
+    step: Mutex<Step>,
     parent: String,
     config: Config,
     dir: Option<PathBuf>,
@@ -300,19 +305,28 @@ impl Subagents {
         conversation: Option<&Conversation>,
         call_id: &str,
     ) -> Result<String, String> {
+        let messages = conversation
+            .and_then(|c| oi_kit_agent::operation::messages_since_kickoff(c).ok())
+            .ok_or("The subagent could not be started.")?;
+        let (index, last) = messages
+            .iter()
+            .enumerate()
+            .rfind(|(_, m)| m.role == rmcp::model::Role::Assistant)
+            .ok_or("The subagent could not be started.")?;
+        // Providers may reuse message ids as well as call ids. Use the kickoff's local id and
+        // the requesting message's position within that turn.
+        let message = (messages[0].id.clone(), index);
         let child = {
             let mut step = self.step.lock().unwrap();
-            if let Some(c) = conversation {
-                let calls = task_calls(c);
-                if calls.first().is_some_and(|(id, _)| id == call_id) {
-                    step.clear();
-                    for (id, input) in calls {
-                        let result = self.start(&id, &input);
-                        step.insert(id, result);
-                    }
+            if step.message.as_ref() != Some(&message) {
+                step.message = Some(message);
+                step.calls.clear();
+                for (id, input) in task_calls(last) {
+                    let result = self.start(&id, &input);
+                    step.calls.insert(id, result);
                 }
             }
-            step.remove(call_id).ok_or("The subagent could not be started.")??
+            step.calls.get(call_id).cloned().ok_or("The subagent could not be started.")??
         };
         if let Some(work) = &child.background {
             return Ok(format!("{STARTED}{}. Subagent ID: {}. {WILL_HEAR}", work.id(), child.id));
@@ -556,10 +570,9 @@ fn last_answer(session: &Session) -> String {
 }
 
 /// The Task calls of the newest assistant message: their ids and inputs.
-fn task_calls(conversation: &Conversation) -> Vec<(String, serde_json::Map<String, Value>)> {
-    let Some(last) = conversation.messages().iter().rev().find(|m| m.role == rmcp::model::Role::Assistant) else {
-        return Vec::new();
-    };
+fn task_calls(
+    last: &oi_kit_provider_types::conversation::message::Message,
+) -> Vec<(String, serde_json::Map<String, Value>)> {
     last.content
         .iter()
         .filter_map(|c| match c {

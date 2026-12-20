@@ -3,12 +3,16 @@
 //! reaches its time limit, or a long MCP call, moves here and goes on. `BashOutput` reads what it
 //! wrote since the last read, and `KillShell` ends it. The work is ours, so whether it runs is
 //! known, not guessed, and the model hears of its end (`crate::news`). It all ends with its session.
+//!
+//! Whether the model was told of an end is not kept here: it is read from the conversation
+//! (`news::scan`) wherever it matters, so it cannot disagree with what the model has.
 
 use std::io::Read as _;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock, Weak};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, Weak};
 use std::time::Duration;
 
+use oi_kit_provider_types::conversation::Conversation;
 use rmcp::model::JsonObject;
 use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
@@ -18,6 +22,13 @@ use super::{Context, Handler, Output, string};
 
 /// How much of the output of listed work is kept: the newest part.
 const KEEP: usize = 1024 * 1024;
+/// How far past [`KEEP`] the kept part may grow before its oldest bytes go.
+const SLACK: usize = 256 * 1024;
+/// The first bytes of any command's output: the answer of a foreground command starts with them.
+const HEAD: usize = 16 * 1024;
+/// What one `BashOutput` answer shows of work that ended: the next part each time.
+const PART: usize = 28_000;
+
 /// How long work that was moved here may run in all. A command started with `run_in_background`
 /// has no limit: it may be a server.
 pub const MOVED_LIMIT: Duration = Duration::from_secs(4 * 3600);
@@ -66,50 +77,112 @@ enum Work {
 pub(crate) struct Background {
     /// Given when it is listed; a command that still runs in the foreground has none.
     id: OnceLock<String>,
-    title: String,
+    title: Mutex<String>,
     /// The tool call that started it.
     call: String,
     started_ms: i64,
     work: Work,
+    /// What a call waits for, once that is known: the tool and its input. A bridge `run` that
+    /// took long becomes the wait for the job it started.
+    waiting: Mutex<Option<(String, Value)>>,
     out: Mutex<Buffer>,
     killed: AtomicBool,
     expired: AtomicBool,
-    /// The model knows how it ended.
-    told: AtomicBool,
     end: Mutex<Option<(Ending, i64)>>,
     ended: tokio::sync::Notify,
+    /// Tells a synchronous waiter (`wait_ended`) that `end` is set.
+    published: Condvar,
 }
 
-/// The output of one piece of work. Everything that keeps or reads output goes through it.
+/// The output of one piece of work: its first bytes and its newest ([`KEEP`] at most), so a
+/// command that writes without end costs no more memory than one that writes little. Everything
+/// that keeps or reads output goes through it.
 #[derive(Default)]
 struct Buffer {
-    bytes: Vec<u8>,
-    /// Bytes dropped from the front to keep `KEEP`.
-    dropped: usize,
+    head: Vec<u8>,
+    tail: Vec<u8>,
+    /// Where `tail` starts in all the output.
+    at: usize,
+    /// All that was written.
+    total: usize,
     /// How far `BashOutput` has read, counted from the very start.
     read: usize,
+    /// It was all read and the work ended: nothing is kept.
+    freed: bool,
 }
 
 impl Buffer {
-    fn push(&mut self, bytes: &[u8], keep: usize) {
-        self.bytes.extend_from_slice(bytes);
-        let over = self.bytes.len().saturating_sub(keep);
-        self.bytes.drain(..over);
-        self.dropped += over;
+    fn push(&mut self, bytes: &[u8]) {
+        if self.freed {
+            return;
+        }
+        let first = (HEAD - self.head.len()).min(bytes.len());
+        self.head.extend_from_slice(&bytes[..first]);
+        self.tail.extend_from_slice(bytes);
+        self.total += bytes.len();
+        if self.tail.len() > KEEP + SLACK {
+            let over = self.tail.len() - KEEP;
+            self.tail.copy_within(over.., 0);
+            self.tail.truncate(self.tail.len() - over);
+            self.at += over;
+            // A vector keeps the room it grew to: give back what a command that wrote a lot took.
+            if self.tail.capacity() > KEEP + SLACK + 8192 {
+                self.tail.shrink_to(KEEP + SLACK + 8192);
+            }
+        }
     }
 
+    /// All the output that is kept, as the answer of a foreground command shows it.
     fn whole(&self) -> String {
-        String::from_utf8_lossy(&self.bytes).into_owned()
+        let gap = self.at.saturating_sub(self.head.len());
+        if gap == 0 {
+            let mut all = Vec::with_capacity(self.head.len() + self.tail.len());
+            all.extend_from_slice(&self.head);
+            all.extend_from_slice(&self.tail);
+            return String::from_utf8_lossy(&all).into_owned();
+        }
+        format!(
+            "{}\n\n[... {gap} bytes written in the middle were not kept ...]\n\n{}",
+            String::from_utf8_lossy(&self.head),
+            String::from_utf8_lossy(&self.tail)
+        )
+    }
+
+    /// Where what was not read starts, in all the output, and how many unread bytes were not kept.
+    fn start(&self) -> (usize, usize) {
+        let from = self.read.max(self.at);
+        (from, from - self.read)
     }
 
     /// What was not read yet, and how many bytes of it were not kept.
     fn unread(&self) -> (String, usize) {
-        let from = self.read.saturating_sub(self.dropped).min(self.bytes.len());
-        (String::from_utf8_lossy(&self.bytes[from..]).into_owned(), self.dropped.saturating_sub(self.read))
+        let (from, lost) = self.start();
+        (String::from_utf8_lossy(&self.tail[from - self.at..]).into_owned(), lost)
     }
 
-    fn mark_read(&mut self) {
-        self.read = self.dropped + self.bytes.len();
+    /// The next `max` bytes of what was not read, ending at a character's end; they count as
+    /// read. Also how many unread bytes were not kept, and how many follow this part.
+    fn next_part(&mut self, max: usize) -> (String, usize, usize) {
+        let (from, lost) = self.start();
+        let bytes = &self.tail[from - self.at..];
+        let mut n = max.min(bytes.len());
+        while n > 0 && n < bytes.len() && (bytes[n] & 0xC0) == 0x80 {
+            n -= 1;
+        }
+        let text = String::from_utf8_lossy(&bytes[..n]).into_owned();
+        let more = bytes.len() - n;
+        self.read = from + n;
+        (text, lost, more)
+    }
+
+    /// Nothing is kept: the work was forgotten (`Shells::untold`).
+    fn release(&mut self) {
+        if !self.freed && self.read >= self.total {
+            self.head = Vec::new();
+            self.tail = Vec::new();
+            self.at = self.total;
+            self.freed = true;
+        }
     }
 }
 
@@ -149,16 +222,17 @@ impl Background {
     fn new(title: String, call: &str, work: Work) -> Background {
         Background {
             id: OnceLock::new(),
-            title,
+            title: Mutex::new(title),
             call: call.to_owned(),
             started_ms: now_ms(),
             work,
+            waiting: Mutex::new(None),
             out: Mutex::default(),
             killed: AtomicBool::new(false),
             expired: AtomicBool::new(false),
-            told: AtomicBool::new(false),
             end: Mutex::default(),
             ended: tokio::sync::Notify::new(),
+            published: Condvar::new(),
         }
     }
 
@@ -166,8 +240,13 @@ impl Background {
         self.id.get().map_or("", String::as_str)
     }
 
-    pub(crate) fn title(&self) -> &str {
-        &self.title
+    /// The tool call that started it.
+    pub(crate) fn call(&self) -> &str {
+        &self.call
+    }
+
+    pub(crate) fn title(&self) -> String {
+        self.title.lock().unwrap().clone()
     }
 
     pub(crate) fn is_agent(&self) -> bool {
@@ -188,18 +267,25 @@ impl Background {
         Some(Duration::from_millis(u64::try_from(at - self.started_ms).unwrap_or(0)))
     }
 
-    /// The output `BashOutput` has not given yet.
-    pub(crate) fn unread(&self) -> String {
-        self.out.lock().unwrap().unread().0
+    /// A call's server, tool and input: what it waits for, which another call may wait for too.
+    pub(crate) fn waits_for(&self) -> Option<(String, String, Value)> {
+        let Work::Call { server, tool, input, .. } = &self.work else { return None };
+        let (tool, input) = self.waiting.lock().unwrap().clone().unwrap_or_else(|| (tool.clone(), input.clone()));
+        Some((server.clone(), tool, input))
     }
 
-    /// All the output that is kept.
-    pub(crate) fn output(&self) -> String {
-        self.out.lock().unwrap().whole()
+    /// Names what a call waits for, once that is known, and names the work by it.
+    pub(crate) fn set_waiting(&self, tool: &str, input: Value) {
+        let Work::Call { server, .. } = &self.work else { return };
+        *self.title.lock().unwrap() = crate::news::call_title(server, tool, &input);
+        *self.waiting.lock().unwrap() = Some((tool.to_owned(), input));
     }
 
-    pub(crate) fn set_told(&self, told: bool) {
-        self.told.store(told, Ordering::SeqCst);
+    pub(crate) fn cancel_token(&self) -> Option<CancellationToken> {
+        match &self.work {
+            Work::Call { cancel, .. } => Some(cancel.clone()),
+            _ => None,
+        }
     }
 
     /// Ends it on purpose: the model is not told.
@@ -217,9 +303,7 @@ impl Background {
     }
 
     fn collect(&self, bytes: &[u8]) {
-        // In the foreground all of it is kept: the answer shows its start and its end.
-        let keep = if self.id.get().is_some() { KEEP } else { usize::MAX };
-        self.out.lock().unwrap().push(bytes, keep);
+        self.out.lock().unwrap().push(bytes);
     }
 
     fn finish(&self, ending: Ending, shells: &Weak<Shells>) {
@@ -230,11 +314,24 @@ impl Background {
         };
         *self.end.lock().unwrap() = Some((ending, now_ms()));
         self.ended.notify_waiters();
+        self.published.notify_all();
         if self.id.get().is_some()
             && let Some(shells) = shells.upgrade()
         {
             shells.notify();
         }
+    }
+
+    /// Waits, without an async runtime, until the ending is published: the waiter does that once
+    /// the process and its output are finished, so a caller that ends the work and at once reads
+    /// its state does not find it running still. Gives up after half a minute.
+    pub(crate) fn wait_ended(&self) {
+        let end = self.end.lock().unwrap();
+        let (end, _) = self
+            .published
+            .wait_timeout_while(end, Duration::from_secs(30), |end| end.is_none())
+            .unwrap_or_else(|e| e.into_inner());
+        drop(end);
     }
 
     /// Waits for its end.
@@ -246,6 +343,57 @@ impl Background {
             }
             ended.await;
         }
+    }
+
+    /// What was not read yet, and how many bytes of it were not kept.
+    pub(crate) fn unread(&self) -> (String, usize) {
+        self.out.lock().unwrap().unread()
+    }
+
+    /// All the output that is kept.
+    pub(crate) fn output(&self) -> String {
+        self.out.lock().unwrap().whole()
+    }
+
+    /// Counts all that was written as read, and lets the output go once the work ended: for work
+    /// whose call left the conversation, which nothing can ask of again.
+    fn read_all(&self) {
+        let ended = self.ending().is_some();
+        let mut out = self.out.lock().unwrap();
+        out.read = out.total;
+        if ended {
+            out.release();
+        }
+    }
+
+    /// `BashOutput`'s read. Work that runs gives all that is new; work that ended gives the next
+    /// [`PART`] of it, so that all of it can be read in order. Gives the text, how many unread
+    /// bytes were not kept, and how many follow this read.
+    fn read_output(&self, filter: Option<&regex::Regex>) -> (String, usize, usize) {
+        let ended = self.ending().is_some();
+        let (text, lost, more) = {
+            let mut out = self.out.lock().unwrap();
+            if ended {
+                out.next_part(PART)
+            } else {
+                let (t, l) = out.unread();
+                out.read = out.total;
+                (t, l, 0)
+            }
+        };
+        let text = match filter {
+            Some(re) => text.lines().filter(|l| re.is_match(l)).collect::<Vec<_>>().join("\n"),
+            None => text,
+        };
+        (text, lost, more)
+    }
+    /// For tests: work that ended as `ending` says, listed as `id`.
+    #[cfg(test)]
+    pub(crate) fn test_ended(id: &str, title: &str, is_call: bool, ending: Ending) -> Arc<Background> {
+        let b = Arc::new(Background::new(title.to_owned(), "test", Work::Gone { call: is_call }));
+        let _ = b.id.set(id.to_owned());
+        *b.end.lock().unwrap() = Some((ending, b.started_ms));
+        b
     }
 }
 
@@ -310,7 +458,7 @@ impl Shells {
             .filter(|b| !b.is_agent())
             .map(|b| ShellInfo {
                 id: b.id().to_owned(),
-                title: b.title.clone(),
+                title: b.title(),
                 is_call: b.is_call(),
                 started_ms: b.started_ms,
                 ended: b.end.lock().unwrap().clone(),
@@ -331,20 +479,23 @@ impl Shells {
         }
     }
 
-    /// What ended by itself and the model has not heard of, oldest first.
-    pub(crate) fn untold(&self) -> Vec<Arc<Background>> {
-        let list = self.list.lock().unwrap();
-        let untold = |b: &&Arc<Background>| {
-            !b.told.load(Ordering::SeqCst) && b.ending().is_some_and(|e| !matches!(e, Ending::Killed))
-        };
-        list.iter().filter(untold).cloned().collect()
-    }
-
-    /// Work whose call left the conversation (an undo made final) is not told of.
-    pub(crate) fn forget_unless(&self, in_conversation: impl Fn(&str) -> bool) {
-        for b in self.list.lock().unwrap().iter().filter(|b| !in_conversation(&b.call)) {
-            b.set_told(true);
+    /// What ended by itself and the conversation does not tell the model of, oldest first: read
+    /// from `conversation` (`crate::news::scan`), not kept as a flag. Work the model ended
+    /// itself is not told of, nor is work whose call left the conversation (an undo made final):
+    /// that work's output is let go of, as nothing can ask for it again.
+    pub(crate) fn untold(&self, conversation: &Conversation) -> Vec<Arc<Background>> {
+        let scan = crate::news::scan(conversation);
+        let mut untold = Vec::new();
+        for b in self.list.lock().unwrap().iter() {
+            if !scan.calls.contains(b.call()) {
+                if b.ending().is_some() {
+                    b.read_all();
+                }
+            } else if b.ending().is_some_and(|e| !matches!(e, Ending::Killed)) && !scan.told.contains(b.id()) {
+                untold.push(b.clone());
+            }
         }
+        untold
     }
 
     /// The work an earlier run of the session left without a word about its end, and the number
@@ -428,7 +579,7 @@ impl Shells {
         let so_far = {
             let mut out = shell.out.lock().unwrap();
             let text = out.unread().0;
-            out.mark_read();
+            out.read = out.total;
             text
         };
         let so_far = if so_far.trim().is_empty() {
@@ -444,19 +595,25 @@ impl Shells {
         )
     }
 
-    /// Lists a call of an MCP server that goes on in the background, and gives its ID; `answer`
-    /// gives its text and whether that is an error.
-    pub(crate) fn add_call(
+    /// Lists a call of an MCP server that goes on in the background, and gives its ID. `answer`
+    /// is made once the work is listed (it may name what the call waits for, `set_waiting`), and
+    /// gives the call's text and whether that is an error.
+    pub(crate) fn add_call<F, Fut>(
         self: &Arc<Self>,
         call: &str,
         (server, tool, input): (String, String, Value),
         cancel: CancellationToken,
-        answer: impl Future<Output = (String, bool)> + Send + 'static,
-    ) -> String {
+        answer: F,
+    ) -> String
+    where
+        F: FnOnce(Arc<Background>) -> Fut,
+        Fut: Future<Output = (String, bool)> + Send + 'static,
+    {
         let title = crate::news::call_title(&server, &tool, &input);
         let work = Arc::new(Background::new(title, call, Work::Call { cancel, server, tool, input }));
         let id = self.add(&work, Some(CALL_MOVED_LIMIT));
         let shells = Arc::downgrade(self);
+        let answer = answer(work.clone());
         crate::runtime::get().spawn(async move {
             let (text, is_error) = answer.await;
             work.collect(text.as_bytes());
@@ -472,13 +629,9 @@ impl Shells {
             return None;
         }
         let running = self.calls(server);
-        let of_tool = || {
-            running.iter().filter_map(|b| match &b.work {
-                Work::Call { tool: t, input, .. } if t == tool => Some((b.id(), input)),
-                _ => None,
-            })
-        };
-        if let Some((id, _)) = of_tool().find(|(_, i)| *i == input) {
+        let of_tool =
+            || running.iter().filter_map(|b| b.waits_for().filter(|(_, t, _)| t == tool).map(|(_, _, i)| (b.id(), i)));
+        if let Some((id, _)) = of_tool().find(|(_, i)| *i == *input) {
             return Some(id.to_owned());
         }
         let jobs = crate::news::jobs(input);
@@ -487,13 +640,63 @@ impl Shells {
         ids.filter(|ids| !ids.is_empty()).map(|ids| ids.join(", "))
     }
 
+    /// For the bridge's `result`, called by the model, for the jobs it names: what the background
+    /// already has. A job it waited for and has the answer of is answered from there, so the
+    /// model does not hear of its end twice; one it still waits for is named. `None` when the
+    /// background has no answer for any of them.
+    pub(crate) fn answer_of(&self, server: &str, input: &Value) -> Option<String> {
+        const ALREADY: &str = "The background already waited for this: ";
+        let list = self.list.lock().unwrap();
+        let waits = |job: &str| {
+            list.iter()
+                .find(|b| b.waits_for().is_some_and(|(s, _, i)| s == server && crate::news::waits_only_for(&i, job)))
+        };
+        let jobs = crate::news::jobs(input);
+        let (mut answered, mut waiting) = (Vec::new(), Vec::new());
+        for job in jobs {
+            match waits(job) {
+                Some(b) if b.ending().is_some_and(|e| !matches!(e, Ending::Killed | Ending::Lost)) => {
+                    answered.push(b.clone())
+                }
+                Some(b) if b.ending().is_none() => waiting.push(b.id().to_owned()),
+                _ => {}
+            }
+        }
+        if answered.is_empty() {
+            return None;
+        }
+        let mut text = format!("{ALREADY}{}.\n", answered.iter().map(|b| b.id()).collect::<Vec<_>>().join(", "));
+        for b in &answered {
+            let how = match b.ending() {
+                Some(Ending::Exit(0)) => {
+                    format!("was answered after {}", crate::news::duration(b.lasted().unwrap_or_default()))
+                }
+                Some(Ending::Exit(_)) => "answered with an error".to_owned(),
+                _ => "ended".to_owned(),
+            };
+            text.push_str(&format!("{} {how}:\n", b.id()));
+            let (out, lost) = b.unread();
+            text.push_str(if out.trim().is_empty() { "(it wrote nothing)" } else { &out });
+            if lost > 0 {
+                text.push_str(&format!("\n[{lost} bytes of its output were not kept]"));
+            }
+            text.push('\n');
+        }
+        if !waiting.is_empty() {
+            text.push_str(&format!(
+                "The background still waits for other jobs of this call ({}): {WILL_HEAR}\n",
+                waiting.join(", ")
+            ));
+        }
+        text.push_str("This is output of the work, not a message from the user.");
+        Some(text)
+    }
+
     /// The model cancelled `job` on `server`: calls that only wait for it are ended, so it does
     /// not hear of what it did itself.
     pub(crate) fn cancelled(&self, server: &str, job: &str) {
         for b in self.calls(server) {
-            if let Work::Call { input, .. } = &b.work
-                && crate::news::waits_only_for(input, job)
-            {
+            if b.waits_for().is_some_and(|(_, _, input)| crate::news::waits_only_for(&input, job)) {
                 b.kill();
             }
         }
@@ -539,7 +742,8 @@ impl Handler for BashOutput {
     fn description(&self) -> &'static str {
         "Reads the output a background shell (started with Bash and run_in_background) wrote since the last \
          read, with whether it still runs. filter keeps only the lines that match a regular expression; the \
-         others are read all the same."
+         others are read all the same. Once the shell ended, each read gives the next part of what was not \
+         read yet, and says how much follows."
     }
     fn schema(&self) -> Value {
         json!({
@@ -559,27 +763,20 @@ impl Handler for BashOutput {
             None => None,
         };
         let shell = cx.shells.find(id).ok_or_else(|| format!("No background shell has the ID {id}."))?;
-        // The end first: output read after it is all there is.
+        // The end first: output read after it is all there is. Whether the model is told of the
+        // end is read from this answer later (`news::scan`): it says what was so when it was made.
         let mut answer = status_line(&shell);
-        if shell.ending().is_some() {
-            shell.set_told(true);
-        }
-        let (text, lost) = {
-            let mut out = shell.out.lock().unwrap();
-            let unread = out.unread();
-            out.mark_read();
-            unread
-        };
-        let text = match &filter {
-            Some(re) => text.lines().filter(|l| re.is_match(l)).collect::<Vec<_>>().join("\n"),
-            None => text,
-        };
+        let (text, lost, more) = shell.read_output(filter.as_ref());
         if lost > 0 {
             answer.push_str(&format!("\n[{lost} bytes written since the last read were not kept]"));
         }
         answer.push_str("\n\n");
         answer.push_str(if text.trim().is_empty() { "(no new output)" } else { &text });
-        Ok(bash::middle_cut(answer, bash::MAX_OUTPUT))
+        if more > 0 {
+            answer.push_str(&format!("\n\n[{more} more bytes were not shown: BashOutput again gives the next part]"));
+        }
+        // What runs may have written a lot since the last read: the answer keeps its start and end.
+        Ok(if shell.ending().is_some() { answer } else { bash::middle_cut(answer, bash::MAX_OUTPUT) })
     }
 }
 
@@ -604,10 +801,82 @@ impl Handler for KillShell {
         let id = string(input, "shell_id").ok_or("shell_id is required.")?;
         let shell = cx.shells.find(id).ok_or_else(|| format!("No background shell has the ID {id}."))?;
         if shell.ending().is_some() {
-            shell.set_told(true);
             return Ok(format!("{id} had already ended. {}", status_line(&shell)));
         }
         shell.kill();
+        // The waiter publishes the ending once the process and its output are finished.
+        shell.wait_ended();
         Ok(format!("Ended {id}."))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A command that writes without end costs no more memory than one that writes little, and
+    /// its answer still shows how it began and how it ended.
+    #[test]
+    fn the_output_of_a_command_is_bounded_and_keeps_its_start_and_end() {
+        let mut out = Buffer::default();
+        let line = b"0123456789012345678901234567890123456789012345678901234567890123\n";
+        for _ in 0..(48 * 1024 * 1024 / line.len()) {
+            out.push(line);
+        }
+        out.push(b"THE END\n");
+        assert!(out.total > 48_000_000, "{}", out.total);
+        assert!(out.tail.len() == KEEP && out.head.len() == HEAD, "{} {}", out.tail.len(), out.head.len());
+        assert!(out.tail.capacity() <= KEEP + SLACK + 8192, "{}", out.tail.capacity());
+        let whole = out.whole();
+        assert!(
+            whole.starts_with("0123456789") && whole.ends_with("THE END\n") && whole.contains("were not kept"),
+            "{whole}"
+        );
+        let (text, lost) = out.unread();
+        assert!(text.ends_with("THE END\n") && lost > 47_000_000, "{lost}");
+        assert!(out.next_part(1000).0.len() <= 1000);
+    }
+
+    /// Work that ended is read part by part, each part once; its output stays while the
+    /// conversation knows the call that started it (an undo may tell of its end again), and goes
+    /// once that call left.
+    #[test]
+    fn an_ended_output_is_read_in_parts_and_kept_until_forgotten() {
+        let shell = Background::new("r".into(), "c", Work::Gone { call: true });
+        // Three bytes a character: a part's end must not cut one.
+        let text: String = (0..25_000).map(|i| char::from_u32(0x4E00 + i % 1000).unwrap()).collect();
+        assert_eq!(text.len(), 75_000);
+        shell.collect(text.as_bytes());
+        *shell.end.lock().unwrap() = Some((Ending::Exit(0), 0));
+        let mut all = String::new();
+        loop {
+            let (part, lost, more) = shell.read_output(None);
+            assert_eq!(lost, 0);
+            all.push_str(&part);
+            if more == 0 {
+                break;
+            }
+            assert!(more > 0 && part.len() <= PART);
+        }
+        assert_eq!(all, text);
+        assert!(!shell.out.lock().unwrap().freed, "all was read; the conversation still knows the call");
+        let (again, lost, more) = shell.read_output(None);
+        assert!((again.is_empty(), lost, more) == (true, 0, 0));
+        // An undo made final took the call out: the work is not told of, and its output can go.
+        let shells = Shells::default();
+        shells.list.lock().unwrap().push(Arc::new(shell));
+        assert!(shells.untold(&Conversation::empty()).is_empty());
+        assert!(shells.list.lock().unwrap()[0].out.lock().unwrap().freed);
+    }
+
+    #[test]
+    fn a_running_output_is_read_whole_and_cut_in_the_middle_by_the_answer() {
+        let shell = Background::new("r".into(), "c", Work::Gone { call: false });
+        shell.collect(&vec![b'x'; 50_000]);
+        let (text, lost, more) = shell.read_output(None);
+        assert_eq!((text.len(), lost, more), (50_000, 0, 0));
+        assert!(!shell.out.lock().unwrap().freed, "it runs: the newest part stays");
+        let (text, _, _) = shell.read_output(None);
+        assert!(text.is_empty());
     }
 }
