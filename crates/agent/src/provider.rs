@@ -34,6 +34,7 @@ pub fn refused_prompt_form(payload: &serde_json::Value, used_instructions: bool)
     }
     match param {
         Some("instructions") => code == Some("missing_required_parameter"),
+        Some("input[0].role" | "input.0.role") if code.is_none() => true,
         Some("input[0].role" | "input.0.role" | "input[0]" | "input.0") => {
             matches!(code, Some("unsupported_value" | "invalid_value"))
                 && (matches!(param, Some("input[0].role" | "input.0.role")) || message.contains("developer"))
@@ -85,6 +86,15 @@ pub(crate) fn root(base_url: &str) -> String {
 pub struct Client {
     pub provider: Arc<dyn Provider>,
     pub model: ModelConfig,
+    signed_responses: Option<Arc<signed_responses::SignedResponses>>,
+}
+
+impl Client {
+    pub(crate) fn clear_turn_routing(&self) {
+        if let Some(provider) = &self.signed_responses {
+            provider.clear_turn();
+        }
+    }
 }
 
 pub fn build(config: &Config) -> anyhow::Result<Client> {
@@ -94,7 +104,7 @@ pub fn build(config: &Config) -> anyhow::Result<Client> {
 /// The client of conversation `session`: every request names it to the gateway, which keeps the
 /// conversation's process (and its cache) while the history it is sent stays the same.
 pub fn build_for_session(config: &Config, session: &str) -> anyhow::Result<Client> {
-    build_with(config, Some(&session_value(session)))
+    build_with(config, Some(session))
 }
 
 fn build_with(config: &Config, session: Option<&str>) -> anyhow::Result<Client> {
@@ -105,12 +115,13 @@ fn build_with(config: &Config, session: Option<&str>) -> anyhow::Result<Client> 
     let mut model = ModelConfig::new(&config.model)
         .with_context_limit(config.context_window.map(|w| w as usize))
         .with_vision_support(false);
+    let mut signed_responses = None;
     let provider: Arc<dyn Provider> = match config.format {
         Format::OpenAi => {
             let auth = if key.is_empty() { AuthMethod::NoAuth } else { AuthMethod::BearerToken(key) };
             let mut client = ApiClient::with_timeout_and_tls(format!("{root}/v1"), auth, READ_TIMEOUT, None)?;
             if let Some(s) = session {
-                client = client.with_header(SESSION_HEADER, s)?;
+                client = client.with_header(SESSION_HEADER, &session_value(s))?;
             }
             // A path of its own, not oi-kit's default: with the default, model names like gpt-6
             // are sent to the Responses API, and the gateway's Chat Completions route is wanted (D10).
@@ -133,9 +144,17 @@ fn build_with(config: &Config, session: Option<&str>) -> anyhow::Result<Client> 
             let instructions = OpenAiStream { inner: Arc::new(inner), responses: true };
             match &config.signed {
                 Some(signed) => {
-                    let auth = AuthMethod::Custom(Box::new(crate::chatgpt::Auth(signed.clone())));
-                    let client = ApiClient::with_timeout_and_tls(format!("{root}/v1"), auth, READ_TIMEOUT, None)?;
-                    Arc::new(signed_responses::SignedResponses::new(client, instructions, signed)?)
+                    model = model.with_vision_support(
+                        crate::probe::takes_pictures(Format::Responses, &config.model).unwrap_or(true),
+                    );
+                    let provider = Arc::new(signed_responses::SignedResponses::new(
+                        format!("{root}/v1/responses"),
+                        instructions,
+                        signed.clone(),
+                        session,
+                    )?);
+                    signed_responses = Some(provider.clone());
+                    provider
                 }
                 None => Arc::new(instructions),
             }
@@ -149,7 +168,7 @@ fn build_with(config: &Config, session: Option<&str>) -> anyhow::Result<Client> 
             let mut client = ApiClient::with_timeout_and_tls(root, auth, READ_TIMEOUT, None)?
                 .with_header("anthropic-version", ANTHROPIC_API_VERSION)?;
             if let Some(s) = session {
-                client = client.with_header(SESSION_HEADER, s)?;
+                client = client.with_header(SESSION_HEADER, &session_value(s))?;
             }
             // The effort goes as a declared request parameter: oi-kit sends its own only for models
             // its catalogue knows to reason, and the gateway's ids (`sonnet[1m]`) are often not there.
@@ -162,7 +181,7 @@ fn build_with(config: &Config, session: Option<&str>) -> anyhow::Result<Client> 
             )
         }
     };
-    Ok(Client { provider, model })
+    Ok(Client { provider, model, signed_responses })
 }
 
 struct OpenAiStream {

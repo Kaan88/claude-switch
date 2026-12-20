@@ -61,6 +61,7 @@ pub struct Context {
     folder_calls: Arc<Mutex<std::collections::HashSet<String>>>,
     /// Folders the tools never read: Switch's settings folder, which holds the keys on Linux.
     pub private: Vec<PathBuf>,
+    pub(crate) read_files: Option<Vec<PathBuf>>,
 }
 
 /// A file as it was when read: its size and modification time.
@@ -89,6 +90,7 @@ impl Context {
             sandboxed_calls: Arc::default(),
             folder_calls: Arc::default(),
             private: Vec::new(),
+            read_files: None,
         }
     }
 

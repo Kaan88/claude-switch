@@ -444,10 +444,11 @@ impl Session {
             let conversation = store.snapshot();
             undo.forget_staged_unless(|id| conversation.messages().iter().any(|m| m.id.as_deref() == Some(id)));
         }
-        let cx = Context::new(config.cwd.clone())
+        let mut cx = Context::new(config.cwd.clone())
             .with_undo(undo.clone())
             .with_rules(config.rules.clone())
             .with_private(&config.private_folders);
+        cx.read_files.clone_from(&config.read_files);
         // MCP servers: a subagent shares its parent's; a session with none has none.
         let own_mcp = config.shared_mcp.is_none() && !config.mcp_servers.is_empty();
         let mcp = config.shared_mcp.clone().or_else(|| {
@@ -1012,6 +1013,7 @@ impl Inner {
     fn enter(&self, submission: Submission) -> bool {
         match self.store.append(submission.message(submission.prompt.text.clone())) {
             Ok(()) => {
+                self.client.clear_turn_routing();
                 self.events.push([Event::Taken(submission.id)]);
                 true
             }
@@ -1046,6 +1048,7 @@ impl Inner {
                 // Calls wait for an answer: the turn is paused, not over (`turn` set the state).
                 return;
             }
+            self.client.clear_turn_routing();
             let next = {
                 let mut state = self.state.lock().unwrap();
                 // Messages the turn took and could not save: they come back, and the ones behind

@@ -18,8 +18,8 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use serde_json::{Value, json};
 
 mod budget;
-pub use budget::InputBudget;
 pub(crate) use budget::Reservation;
+pub use budget::{InputBudget, UsageSample};
 
 /// OpenAI's sign-in server; its endpoints are read from its discovery document.
 pub const ISSUER: &str = "https://auth.openai.com";
@@ -457,6 +457,7 @@ pub struct Signed {
     /// Signed out: no more tokens, refreshes or saves.
     ended: std::sync::atomic::AtomicBool,
     pub(crate) budget: Option<Arc<InputBudget>>,
+    pub(crate) plain_responses: std::sync::Mutex<std::collections::HashSet<String>>,
 }
 
 const SIGNED_OUT: &str = "Signed out of ChatGPT. Sign in again in Settings › Native agent.";
@@ -484,6 +485,7 @@ impl Signed {
             save: Box::new(save),
             ended: std::sync::atomic::AtomicBool::new(false),
             budget,
+            plain_responses: Default::default(),
         })
     }
 

@@ -114,6 +114,8 @@ pub struct Config {
     /// Folders Read, Grep and Glob never read, and auto mode asks before a command names: Switch's
     /// settings folder, which holds the keys on Linux.
     pub private_folders: Vec<PathBuf>,
+    /// An exact allowlist for Read in a fixture session. None uses the normal file rules.
+    pub read_files: Option<Vec<PathBuf>>,
     /// What runs without asking; the window adds to them while the session runs.
     pub rules: crate::rules::SharedRules,
     /// Other models of the same endpoint the Task tool may run a subagent on (E10).
@@ -155,6 +157,7 @@ impl Config {
             system_prompt: String::new(),
             shell_env_remove: Vec::new(),
             private_folders: Vec::new(),
+            read_files: None,
             rules: crate::rules::Rules::default().shared(),
             subagent_models: Vec::new(),
             child: false,
