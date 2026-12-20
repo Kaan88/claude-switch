@@ -1,6 +1,7 @@
 //! From the command line to a session's settings: the endpoint and its key, what may run, the MCP
 //! servers, and the session's file with its lock.
 
+use std::collections::HashMap;
 use std::fs::File;
 use std::io::{BufRead as _, Read as _};
 use std::path::{Path, PathBuf};
@@ -33,6 +34,8 @@ pub struct Endpoint {
     pub context_window: Option<u64>,
     /// The endpoint's other models, which the Task tool may name.
     pub models: Vec<String>,
+    /// Their context windows as Settings has them.
+    pub windows: HashMap<String, u64>,
     /// The variable it came from.
     pub variables: Vec<String>,
 }
@@ -56,6 +59,7 @@ pub fn endpoint(args: &Args, roots: Option<&Roots>) -> Result<Endpoint, Stop> {
                 key,
                 context_window: args.context_window,
                 models: Vec::new(),
+                windows: HashMap::new(),
                 variables,
             });
         }
@@ -105,6 +109,12 @@ pub fn endpoint(args: &Args, roots: Option<&Roots>) -> Result<Endpoint, Stop> {
         key: Some(key),
         context_window: args.context_window.or_else(|| listed.and_then(|m| m.context_window)),
         models: e.models.iter().map(|m| m.id.clone()).filter(|m| *m != args.model).collect(),
+        windows: e
+            .models
+            .iter()
+            .filter(|m| m.id != args.model)
+            .filter_map(|m| Some((m.id.clone(), m.context_window?)))
+            .collect(),
         variables: e.key_env.iter().cloned().collect(),
     })
 }
@@ -160,6 +170,8 @@ pub fn config(
     c.effort = args.effort;
     c.context_window = endpoint.context_window;
     c.subagent_models = endpoint.models.clone();
+    // A subagent on another model of the endpoint runs in that model's window.
+    c.subagent_windows = endpoint.windows.clone();
     if let Some(n) = args.max_turns {
         c.max_turns = n;
     }
