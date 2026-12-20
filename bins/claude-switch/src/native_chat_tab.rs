@@ -819,7 +819,7 @@ impl AppState {
     /// handover writer in Settings, as Claude tabs' handovers: the chosen OpenCode model, then
     /// Claude (Haiku) on the current account. When neither writes it (no Claude account in Switch,
     /// no Claude Code), the tab's own model does; its endpoint already has the conversation.
-    fn native_summary_job(&self, id: u64, in_place: bool, automatic: bool) -> Result<SummaryJob, String> {
+    fn native_summary_job(&self, id: u64, in_place: bool, automatic: bool) -> Result<Option<SummaryJob>, String> {
         let tab = self.tabs.get(id).ok_or("The tab was closed.")?;
         let native = tab.native.clone().ok_or("Not a native tab.")?;
         let folder = tab.folder.clone().ok_or("The tab has no folder.")?;
@@ -829,6 +829,11 @@ impl AppState {
         let basis = self.native_session(id).ok_or("The tab was closed.")?.prepare_history_read()?;
         let file = claude_switch_core::config::native_history(roots, &folder, &native.session);
         let live = self.native_lives.get(&id).ok_or("The native tab was closed.")?;
+        if in_place && live.history.as_ref().is_some_and(|history| history.is_current().ok() == Some(false)) {
+            live.meter.history_changed.store(true, Ordering::Relaxed);
+            self.opencode_chat_wake()();
+            return Ok(None);
+        }
         let writer = Self::native_writer(roots, automatic, live.meter.clone());
         let own = self.bound_endpoint(live).and_then(|e| config_for(&self.source, e, &native.model, None)).map(
             |mut config| {
@@ -848,7 +853,7 @@ impl AppState {
             writer.write(data, own.as_ref().map_err(String::as_str), &|| cancel.cancelled())
         })
         .map_err(|e| e.to_string())?;
-        Ok((job, basis))
+        Ok(Some((job, basis)))
     }
 
     /// Writes the handover of native tab `id` with the handover writer in Settings, off the window
@@ -862,7 +867,8 @@ impl AppState {
             return;
         }
         match self.native_summary_job(id, false, false) {
-            Ok(summary) => {
+            Ok(None) => {}
+            Ok(Some(summary)) => {
                 self.native_lives.entry(id).or_default().handover = Some(summary);
                 self.toast("Writing the handover…".into(), Instant::now());
             }
@@ -879,17 +885,13 @@ impl AppState {
             return;
         }
         live.meter.compact.store(false, Ordering::Relaxed);
-        if live.history.as_ref().is_some_and(|history| history.is_current().ok() == Some(false)) {
-            live.meter.history_changed.store(true, Ordering::Relaxed);
-            self.opencode_chat_wake()();
-            return;
-        }
         if self.source.is_demo() {
             self.toast("The demo compacts nothing.".into(), Instant::now());
             return;
         }
         match self.native_summary_job(id, true, point.is_some()) {
-            Ok(summary) => {
+            Ok(None) => {}
+            Ok(Some(summary)) => {
                 let live = self.native_lives.entry(id).or_default();
                 live.compaction = Some(summary);
                 live.compaction_point = point;

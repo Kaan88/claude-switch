@@ -294,6 +294,7 @@ fn native_history_is_saved_before_summarizing_reopening_or_closing() {
     assert!(matches!(st.exit_saves(), Err(crate::app::ExitStop::NativeHistory(_))));
     assert_eq!(model.model_requests().len(), 1);
 
+    assert!(!st.native_lives[&id].meter.history_changed.load(Ordering::Relaxed));
     session.fail_history_on(None);
     st.start_native_compaction(id, None, Instant::now());
     let (_, basis) = st.native_lives[&id].compaction.as_ref().unwrap();
