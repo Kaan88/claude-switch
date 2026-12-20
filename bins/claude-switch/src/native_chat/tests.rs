@@ -1394,15 +1394,8 @@ fn the_meter_settles_untold_news_for_the_next_session_on_the_file() {
         assert!(Instant::now() < deadline);
         std::thread::sleep(Duration::from_millis(20));
     }
-    let sent = model.model_requests()[4].json();
-    let last: String = sent["messages"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .flat_map(|m| m["content"].as_array().unwrap())
-        .filter_map(|c| c["text"].as_str())
-        .filter(|s| s.contains("<task-notification>"))
-        .collect();
-    assert_eq!(last.matches("built it").count(), 1, "{last}");
+    let last = model.model_requests()[4].json()["messages"].to_string();
+    // Once, as the notice the window saved: not again from the session that ended.
+    assert_eq!(last.matches("<result>\\nbuilt it\\n</result>").count(), 1, "{last}");
     assert!(!last.contains("ended when the session was closed"), "{last}");
 }

@@ -51,8 +51,14 @@ where
         }
         let woke = crate::news::is_news(&messages[start]);
         let since_user = kickoff(false).unwrap_or(start);
+        // A wake starts after a turn that ended with an answer of the model's own (nothing starts
+        // by itself after a stopped or failed one); notices that come into the wake do not start
+        // its count over, as the user's message would.
+        let since_wake = woke
+            .then(|| (since_user + 1..start).rev().find(|&i| ends_turn(&messages[i..i + 1])).map_or(start, |i| i + 1));
         let over = assistant_turn_count(&messages[since_user..]) >= self.max_turns
-            || (woke && assistant_turn_count(turn) >= self.wake_turns.min(self.max_turns));
+            || since_wake
+                .is_some_and(|at| assistant_turn_count(&messages[at..]) >= self.wake_turns.min(self.max_turns));
         if !over {
             return not_applicable();
         }
@@ -115,7 +121,10 @@ mod tests {
         m.push(Message::assistant().with_text("They run."));
         m.push(notice());
         assert!(!stops(4, 2, &m), "nothing answered yet in the wake");
-        m.extend([call("c"), result("c"), call("d"), result("d")]);
+        m.extend([call("c"), result("c")]);
+        // Another ending comes into the wake: it does not start the wake's count over either.
+        m.push(notice());
+        m.extend([call("d"), result("d")]);
         assert!(stops(4, 2, &m), "the wake's own limit is reached");
         assert!(!stops(6, 5, &m), "not the user's");
         m.extend([call("e"), result("e"), call("f"), result("f")]);

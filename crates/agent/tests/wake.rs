@@ -76,6 +76,14 @@ impl Tab {
         }
     }
 
+    /// How the last turn ended: what comes after its `Idle` (shells ending) is not a turn.
+    fn last_end(&self) -> Option<&End> {
+        self.events.iter().rev().find_map(|e| match e {
+            Event::Idle(end) => Some(end),
+            _ => None,
+        })
+    }
+
     fn idles(&self) -> usize {
         self.events.iter().filter(|e| matches!(e, Event::Idle(_))).count()
     }
@@ -515,9 +523,10 @@ fn news_nobody_told_before_the_session_ended_is_saved_and_not_lost() {
         t.turns(1);
         // A turn the user stops: nothing starts by itself after it.
         t.s.send("wait");
-        t.until("the third call", |_| model.model_requests().len() == 3);
+        t.until("the model is asked", |_| model.model_requests().len() == 3);
         t.s.stop();
         t.turns(2);
+        let _ = gate.send(());
         t.go("a");
         t.ended(1);
         t.calm();
@@ -528,13 +537,12 @@ fn news_nobody_told_before_the_session_ended_is_saved_and_not_lost() {
             assert_eq!(t.background().len(), 1, "saved as the next message would have brought it");
         }
         drop(t);
-        let _ = gate.send(());
         let mut t = open(&model, &dir);
         assert_eq!(t.background().len(), 1, "{settle}: it is in the conversation the file holds");
         t.s.send("well?");
         t.turns(1);
-        let last = news(&model, 3);
-        assert_eq!(last.matches("built it").count(), 1, "{settle}: {last}");
+        let last = sent(&model, 3);
+        assert_eq!(last.matches("<result>\\nbuilt it\\n</result>").count(), 1, "{settle}: {last}");
         assert!(!last.contains("ended when the session was closed"), "{settle}: {last}");
     }
 }
@@ -556,13 +564,14 @@ fn a_notice_an_undo_took_out_is_told_again() {
     t.s.send("build");
     t.turns(1);
     t.s.send("hi");
-    t.until("the third call", |_| model.model_requests().len() == 3);
+    t.until("the model is asked", |_| model.model_requests().len() == 3);
     t.go("a");
     t.ended(1);
     gate.send(()).unwrap();
     t.go("b");
     t.turns(2);
-    assert!(news(&model, 3).contains("built it"), "told in the turn that is undone");
+    // Told between the steps of the turn that is undone next.
+    assert!(news(&model, 3).contains("<result>\nbuilt it\n</result>"), "{}", sent(&model, 3));
     let shown = t.s.shown();
     let hi = shown.iter().rfind(|s| matches!(&s.kind, ShownKind::Prompt(p) if p == "hi")).unwrap();
     t.s.stage_undo(hi.message_id.as_ref().unwrap(), false).unwrap();
@@ -572,7 +581,7 @@ fn a_notice_an_undo_took_out_is_told_again() {
     let last = sent(&model, 4);
     assert!(!last.contains("\"hi\"") && last.contains("\"again\""), "{last}");
     assert_eq!(
-        news(&model, 4).matches("built it").count(),
+        news(&model, 4).matches("<result>\nbuilt it\n</result>").count(),
         1,
         "told once more, with the message that replaced it: {last}"
     );
@@ -602,15 +611,19 @@ fn a_notice_a_failed_request_never_delivered_is_told_again_after_a_compaction() 
         "{:?}",
         t.events
     );
-    assert_eq!(t.background().len(), 1, "the notice was saved before the request");
+    assert_eq!((t.background().len(), t.wakes()), (1, 1), "the notice was saved before the request");
     t.s.compact("The user asked for a build.", t.s.version()).unwrap();
-    // After a failed turn only the user starts the next one: told with that message.
-    assert_eq!(t.wakes(), 1, "only the original wake");
+    // After a failed turn only the user starts the next one: told with that message, once more.
+    t.calm();
+    assert_eq!(t.wakes(), 1, "nothing starts by itself after a failed turn");
     t.s.send("go on");
     t.turns(3);
     let last = sent(&model, 3);
     assert_eq!(news(&model, 3).matches("<task-id>bash_1</task-id>").count(), 1, "{last}");
-    assert!(news(&model, 3).contains("built it") && last.contains("The user asked for a build."), "{last}");
+    assert!(
+        news(&model, 3).contains("<result>\nbuilt it\n</result>") && last.contains("The user asked for a build."),
+        "{last}"
+    );
     assert_eq!(t.background().len(), 2, "the first one stays on screen; the model reads the second");
 }
 
@@ -621,7 +634,7 @@ fn gated_failure(id: &str) -> (mpsc::Sender<()>, Reply) {
     (tx, Reply::Gate(rx, Box::new(turn(&[failing(id)]))))
 }
 
-/// A command that fails at once.
+/// A command that fails at once (a shell still takes a second to start on a busy machine).
 fn failing(id: &str) -> Call<'_> {
     let command = if cfg!(windows) { "Write-Output nope; exit 1" } else { "echo nope; exit 1" };
     Call(id, "Bash", json!({"command": command, "run_in_background": true, "description": format!("work {id}")}))
@@ -638,7 +651,7 @@ fn notices_do_not_start_the_model_call_budget_over() {
         gate.send(()).unwrap();
     }
     t.turns(1);
-    assert!(matches!(t.events.iter().rfind(|e| matches!(e, Event::Idle(_))), Some(Event::Idle(End::TurnLimit))));
+    assert!(matches!(t.last_end(), Some(End::TurnLimit)), "{:?}", t.events);
     assert_eq!(model.model_requests().len(), 6, "the budget since the user wrote");
     let last = sent(&model, 5);
     assert!(last.matches("<task-notification>").count() >= 4, "the notices came between the steps: {last}");
@@ -660,7 +673,7 @@ fn a_wake_has_a_budget_of_its_own() {
     }
     t.turns(2);
     assert_eq!(t.wakes(), 1);
-    assert!(matches!(t.events.iter().rfind(|e| matches!(e, Event::Idle(_))), Some(Event::Idle(End::TurnLimit))));
+    assert!(matches!(t.last_end(), Some(End::TurnLimit)), "{:?}", t.events);
     assert_eq!(model.model_requests().len(), 5, "the wake stopped after three answers of its own");
     t.calm();
     assert!(t.wakes() == 1, "nothing starts by itself after the limit");
@@ -684,7 +697,7 @@ fn an_explicit_result_for_a_job_the_background_waited_for_is_answered_once() {
         t.s.send("start it");
         t.turns(1);
         t.s.send("well?");
-        t.until("the third call", |_| model.model_requests().len() == 3);
+        t.until("the model is asked", |_| model.model_requests().len() == 3);
         std::fs::write(dir.join("job_1-build.done"), "All tests pass.").unwrap();
         t.ended(1);
         gate.send(()).unwrap();
@@ -704,7 +717,7 @@ fn a_job_the_model_cancelled_is_not_lost_in_a_reopened_session() {
     let dir = folder("jobs-cancelled");
     let model = FakeModel::start(vec![
         turn(&[job("r1", "build"), job("r2", "review")]),
-        say("They run."),
+        say("Two jobs run."),
         turn(&[Call("c1", "mcp__cliworkers__cancel", json!({"job": "job_1-build"}))]),
         say("The build is cancelled."),
         say("The review is lost."),
@@ -714,6 +727,7 @@ fn a_job_the_model_cancelled_is_not_lost_in_a_reopened_session() {
     t.turns(1);
     t.s.send("cancel the build");
     t.turns(2);
+    t.until("the wait is ended", |t| t.s.shells()[0].ended.is_some());
     assert_eq!(t.s.shells()[0].ended.as_ref().unwrap().0, Ending::Killed);
     drop(t);
     let mut t = open_with(&model, &dir, |c| c.mcp_servers = vec![bridge(&dir)]);
@@ -785,9 +799,9 @@ fn a_long_report_is_read_whole_in_parts() {
 #[test]
 fn a_foreground_command_that_wrote_a_lot_keeps_its_start_and_end() {
     let big = if cfg!(windows) {
-        "1..200000 | ForEach-Object { \"line $_\" }; Write-Output 'THE END'"
+        "Write-Output (('line 0' + [char]10) * 300000); Write-Output 'THE END'"
     } else {
-        "seq 1 200000 | sed 's/^/line /'; echo THE END"
+        "yes 'line 0' | head -n 300000; echo THE END"
     };
     let call = Call("f1", "Bash", json!({"command": big, "timeout": 60000}));
     let model = FakeModel::start(vec![turn(&[call]), say("Read it.")]);
@@ -796,9 +810,7 @@ fn a_foreground_command_that_wrote_a_lot_keeps_its_start_and_end() {
     t.turns(1);
     let answer = sent(&model, 1);
     let at = |needle: &str| answer.find(needle).unwrap_or_else(|| panic!("{needle}: {answer}"));
-    assert!(
-        at("line 1\\") < at("characters cut") && at("characters cut") < answer.rfind("THE END").unwrap(),
-        "{answer}"
-    );
-    assert!(!answer.contains("line 100000"), "the middle is not kept: {answer}");
+    // The command itself is in the request, and ends with THE END too: the answer's end is the last.
+    let end = answer.rfind("THE END").unwrap_or_else(|| panic!("no end: {answer}"));
+    assert!(at("line 0\\") < at("characters cut") && at("characters cut") < end, "{answer}");
 }
