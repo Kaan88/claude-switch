@@ -1263,6 +1263,10 @@ fn an_automatic_compaction_lands_as_one_muted_line_and_one_of_a_moved_on_convers
     config.cwd = dir.clone();
     config.system_prompt = "Test.".into();
     let file = dir.join("native-1.jsonl");
+    // This fixture supplies two turn replies. A title request must not compete for either.
+    let (history, _) = claude_switch_agent::history::History::open(&file, "native-1", &dir, "sonnet").unwrap();
+    history.set_title("Compaction fixture").unwrap();
+    drop(history);
     let session = Session::open_file("native-1", config, &file, wake.clone()).unwrap();
     let model_ref = ModelRef { provider: "Claude".into(), id: "sonnet".into(), variant: None };
     let meter = Arc::new(Meter::default());
@@ -1282,6 +1286,7 @@ fn an_automatic_compaction_lands_as_one_muted_line_and_one_of_a_moved_on_convers
     // A message is sent and answered while a summary of what came before it is being written.
     pane.send(2, "m2", "Sent while the summary was written");
     pane.until("answered again", |p| p.status.run == RunState::Idle && p.items.len() >= 4);
+    assert_eq!(model.model_requests().len(), 2);
     assert_ne!(version(), then);
     let before = pane.items.clone();
     assert!(tokens() > 0);
