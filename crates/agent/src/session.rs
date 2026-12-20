@@ -163,6 +163,7 @@ pub struct Prompt {
 }
 
 pub(crate) struct Submission {
+    own: bool,
     id: String,
     pub(crate) prompt: Prompt,
 }
@@ -273,6 +274,7 @@ impl Stream {
 /// The queue the window drains, and the call that wakes it.
 #[derive(Clone)]
 struct Events {
+    calls: Arc<Calls>,
     queue: Arc<Mutex<Stream>>,
     wake: Wake,
     /// Messages the running turn took between two steps and has not saved yet.
@@ -322,6 +324,7 @@ impl Observer for Events {
         let Some(at) = steering.iter().position(|s| Some(&s.id) == message.id.as_ref()) else { return };
         let sent = steering.remove(at).unwrap();
         drop(steering);
+        self.calls.reset();
         self.push([Event::Taken(sent.id)]);
     }
 }
@@ -412,7 +415,7 @@ impl Session {
         };
         config.calls = Some(calls.clone());
         let client = provider::build_for_session(&config, &id)?;
-        let events = Events { queue: Arc::default(), wake, steering: Arc::default() };
+        let events = Events { calls: calls.clone(), queue: Arc::default(), wake, steering: Arc::default() };
         let store = Store::new(id.clone(), history, Arc::new(events.clone()), file.clone());
         let temp_undo = file.is_none();
         let undo_dir = match &file {
@@ -789,7 +792,7 @@ impl Session {
 
     fn send_prompt(&self, text: Prompt, idle_only: bool) -> Option<String> {
         let id = format!("msg_{}", uuid::Uuid::new_v4());
-        let submission = Submission { id: id.clone(), prompt: text };
+        let submission = Submission { id: id.clone(), prompt: text, own: !idle_only && !self.inner.config.child };
         let mut state = self.inner.state.lock().unwrap();
         if idle_only && (state.running || !self.inner.may_continue(&state)) {
             return None;
@@ -800,7 +803,7 @@ impl Session {
         if !idle_only {
             state.stopped = false;
             if !self.inner.config.child {
-                self.inner.calls.reset();
+                self.inner.calls.stopped.store(false, Ordering::Release);
             }
         }
         if state.running {
@@ -1145,6 +1148,9 @@ impl Inner {
                 .append(submission.message(submission.prompt.text.clone()))
                 .map_err(|e| format!("Could not save the message: {e}"));
             if saved.is_ok() {
+                if submission.own {
+                    self.calls.reset();
+                }
                 self.events.push([Event::Taken(submission.id.clone())]);
             }
         }
@@ -1300,11 +1306,11 @@ impl Inner {
             Step::Operation(Arc::new(approval)),
             Step::Operation(Arc::new(tools)),
             Step::Operation(Arc::new(UnhandledToolCallsOperation::new())),
+            Step::Operation(Arc::new(crate::steer::Steer { take, news })),
             Step::Operation(Arc::new(crate::budget::Budget {
                 calls: self.calls.clone(),
                 wake_turns: if self.config.max_turns == 0 { u32::MAX } else { self.config.wake_turns },
             })),
-            Step::Operation(Arc::new(crate::steer::Steer { take, news })),
             Step::Inference(Arc::new(runner)),
         ];
         let machine = StateMachine::new(steps, cancel.clone());

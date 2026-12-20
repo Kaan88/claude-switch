@@ -33,7 +33,9 @@ impl Calls {
 
     pub(super) fn reset(&self) {
         *self.used.lock().unwrap() = 0;
-        self.stopped.store(false, Ordering::Release);
+        if let Some(history) = self.history.as_ref().and_then(Weak::upgrade) {
+            let _ = history.save_calls(0);
+        }
     }
 
     pub(crate) fn exhausted(&self) -> bool {
