@@ -16,7 +16,9 @@ Settings › Native agent lists the endpoints. Each one has:
   (GPT models) or OpenAI Responses.
 - **Address:** the endpoint's base URL; `/v1` is added.
 - **API key:** kept in the system's credential store (Credential Manager, the Keychain, or a
-  private file on Linux), never in the settings file. A variable name can stand in for it.
+  private file on Linux). Switch binds the saved key to the scheme, host, and port shown when it
+  is saved. If any of those change, enter the key again. The first start binds existing saved
+  keys to their current addresses. A variable name can stand in for a saved key.
 - **Models:** **Read models** asks the endpoint for its list, with the effort levels each one has.
   A context window can be set per model; empty uses oi-kit's catalogue.
 - **Test** sends one short request.
@@ -45,14 +47,18 @@ The address, the format and the headers come from oi-kit and are shown, so you s
 goes before you type it. Some entries carry headers oi-kit's makers agreed with the provider (such as
 `x-title: goose`); they are shown too.
 
-- **Keys** are API keys and tokens only. A key is kept in the credential store and sent only to the
-  address shown: a redirect to another host is refused, and if a later version of Switch has another
-  host for a provider, its endpoint stops and says so until you add it again. Switch does not read
-  other programs' variables, files or keyrings for it.
+- **Keys** are API keys and tokens only. Provider requests can follow redirects within the same
+  origin. Requests refuse a redirect that changes the scheme, host, or port. Reading the model list
+  on a custom endpoint requires a direct response. If a preset update changes its origin, remove
+  the endpoint and add it again.
+- **Remove** beside the saved key deletes it from the credential store. If the app closes before
+  deletion finishes, the next start retries it. Removing an endpoint also removes its saved key.
+  A tab that already opened with the key can still use its current connection until it closes.
 - **Models** are the provider's own list where it has one (its text models that can use tools, 64 at
   most), else oi-kit's. **Models by name** adds any other, and they stay when the list is read again.
   **Read models** refreshes discovered context windows, including the windows of Azure and Databricks
-  deployment aliases and exact OpenRouter variants. A window you type takes precedence. Clear it
+  deployment aliases and exact OpenRouter variants. Switch checks models added by name first and
+  keeps a previously read window if it gets only a fallback. A window you type takes precedence. Clear it
   and read the models again to use a discovered value. Older saved limits with no source recorded
   are treated as manual limits.
 - **Ollama** runs a model with a window of its own choosing, often a small one. Type a context window

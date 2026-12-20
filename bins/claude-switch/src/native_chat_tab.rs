@@ -103,7 +103,11 @@ pub(crate) fn key_of(source: &crate::source::Source, e: &Endpoint) -> Result<Str
         return std::env::var(var).map_err(|_| format!("{var} is not set."));
     }
     match source {
-        crate::source::Source::Real(roots) => match claude_switch_core::secret::read(roots, &e.secret()) {
+        crate::source::Source::Real(roots) => match claude_switch_core::secret::read_at(
+            roots,
+            &e.secret(),
+            &claude_switch_agent::providers::origin(&e.base_url).unwrap_or_default(),
+        ) {
             Ok(key) => Ok(key.unwrap_or_default()),
             Err(e) => Err(format!("The saved key could not be read: {e}")),
         },
@@ -150,6 +154,17 @@ pub(crate) fn config_for(
     model: &str,
     effort: Option<&str>,
 ) -> Result<claude_switch_agent::Config, String> {
+    check_endpoint_address(e)?;
+    let key = key_of(source, e)?;
+    let mut config = agent_config_at(e, key, model, effort);
+    if e.chatgpt {
+        config.signed = Some(crate::chatgpt_login::signed(source, e)?);
+        config.base_url = claude_switch_agent::chatgpt::API.to_owned();
+    }
+    Ok(config)
+}
+
+fn check_endpoint_address(e: &Endpoint) -> Result<(), String> {
     if let Some(p) = &e.provider {
         let address = address_of(p)?;
         // The key was entered for the address shown then: when the provider's entry in oi-kit has
@@ -163,13 +178,7 @@ pub(crate) fn config_for(
             ));
         }
     }
-    let key = key_of(source, e)?;
-    let mut config = agent_config_at(e, key, model, effort);
-    if e.chatgpt {
-        config.signed = Some(crate::chatgpt_login::signed(source, e)?);
-        config.base_url = claude_switch_agent::chatgpt::API.to_owned();
-    }
-    Ok(config)
+    Ok(())
 }
 
 /// The provider as the agent crate takes it.
@@ -647,7 +656,24 @@ impl AppState {
         handover: bool,
     ) -> Result<NativeParts, String> {
         let endpoint = self.endpoint(&native.endpoint)?;
-        let mut config = config_for(&self.source, &endpoint, &native.model, native.effort.as_deref())?;
+        let (mut config, key_loader): (_, Option<claude_switch_agent::KeyLoader>) = if !endpoint.chatgpt
+            && endpoint.key_env.is_none()
+            && self.native_page.key_is_changing(&endpoint.secret())
+        {
+            check_endpoint_address(&endpoint)?;
+            let source = self.source.clone();
+            let saved_for = endpoint.clone();
+            let load = move || {
+                let key = key_of(&source, &saved_for)?;
+                if key.is_empty() {
+                    return Err("Save the API key in Settings, then try again.".to_owned());
+                }
+                Ok(claude_switch_agent::Secret::new(key))
+            };
+            (agent_config_at(&endpoint, String::new(), &native.model, native.effort.as_deref()), Some(Arc::new(load)))
+        } else {
+            (config_for(&self.source, &endpoint, &native.model, native.effort.as_deref())?, None)
+        };
         config.cwd = folder.to_path_buf();
         config.rules = self.native_rules(folder, native).shared();
         config.shell_env_remove = self.native_env_remove();
@@ -690,6 +716,7 @@ impl AppState {
             config.clone(),
             file.as_deref(),
             session_wake,
+            key_loader,
         )
         .map_err(|e| e.to_string())?;
         let model =

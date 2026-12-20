@@ -11,6 +11,7 @@ impl App for AppState {
     fn start(&mut self, cx: &mut Cx<'_, Msg>) {
         self.proxy = Some(Arc::new(Mutex::new(cx.proxy())));
         self.shell_queue.set_wake(self.wake_fn());
+        crate::dialogs::start_key_jobs(self);
         if let Some(place) = &self.win_file.place {
             winfile::apply(cx.window(), place);
         }
@@ -814,6 +815,7 @@ impl AppState {
 
     fn finish_exit(&mut self, cx: &mut Cx<'_, Msg>) {
         // Saves still under way on the writer thread land first, in their order.
+        crate::dialogs::finish_key_jobs(self);
         self.drain_marks();
         self.drain_config();
         if self.marks_flush_at.is_some() {

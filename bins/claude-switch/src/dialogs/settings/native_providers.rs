@@ -27,6 +27,7 @@ const NEW_ADDRESS: u32 = 12009;
 const NEW_SPEAKS: u32 = 12010;
 const NEW_FIELD: u32 = 12020;
 const NEW_HEADER: u32 = 12030;
+pub(super) const ADD_ROWS_END: u32 = 12040;
 /// Parts of an endpoint's rows, beside `native_page`'s own.
 const PAGE: u32 = 14;
 const SPEAKS: u32 = 15;
@@ -280,19 +281,21 @@ pub(super) fn add(st: &mut AppState) {
         ..Endpoint::default()
     };
     use_typed(&mut endpoint, &new.deployments);
-    let i = st.config.native_agent.add_endpoint(endpoint);
-    let secret = st.config.native_agent.endpoints[i].secret();
-    save(st);
     let has_key = !new.key.trim().is_empty();
-    let read = (has_key || preset.key != Key::Needed).then(|| st.config.native_agent.endpoints[i].clone());
-    if has_key {
+    if !st.source.is_demo() {
+        // Reserve a fresh credential identity before writing either the key or the endpoint.
+        endpoint.provider.as_mut().unwrap().key_name = Some(claude_switch_agent::chatgpt::new_host_id());
+    }
+    if has_key && !st.source.is_demo() {
+        let secret = endpoint.secret();
         st.native_page.typed_keys.insert(secret.clone(), new.key);
-        super::native_page::key_jobs::save(st, &secret, read);
-    } else if preset.key != Key::None {
-        // A key left under this name by an endpoint that is gone was for another address.
-        super::native_page::key_jobs::remove(st, &secret, read);
-    } else if !st.source.is_demo() {
-        start(st, i, true);
+        super::native_page::key_jobs::save(st, &secret, Some(endpoint));
+    } else {
+        let i = st.config.native_agent.add_endpoint(endpoint);
+        save(st);
+        if preset.key != Key::Needed && !st.source.is_demo() {
+            start(st, i, true);
+        }
     }
 }
 
@@ -364,10 +367,18 @@ pub(super) fn change(st: &mut AppState, i: usize, part: u32, value: &Option<Valu
             }
             // What gives no address is not saved: the one before stays.
             if let Ok(address) = address_of(&changed) {
+                if address != e.base_url && st.native_page.origin_binding_failed {
+                    return Some(false);
+                }
+                let origin_changed = providers::origin(&address) != providers::origin(&e.base_url);
                 *p = changed;
                 e.base_url.clone_from(&address);
+                let slot = st.native_page.endpoint_slots[&e.name];
+                if origin_changed {
+                    super::native_page::forget_key_draft(st, i);
+                }
                 save(st);
-                show(st, id(i, ADDRESS), address);
+                show(st, id(slot, ADDRESS), address);
             }
             Some(false)
         }
@@ -376,8 +387,10 @@ pub(super) fn change(st: &mut AppState, i: usize, part: u32, value: &Option<Valu
 }
 
 fn model(l: Listed, old: &[NativeModel]) -> NativeModel {
-    let set = old.iter().find(|m| m.id == l.id && m.manual_window).and_then(|m| m.context_window);
-    NativeModel { context_window: set.or(l.window), manual_window: set.is_some(), id: l.id, efforts: l.efforts }
+    let previous = old.iter().find(|m| m.id == l.id);
+    let manual_window = previous.is_some_and(|m| m.manual_window);
+    let kept = previous.filter(|m| m.manual_window || !l.live_window).and_then(|m| m.context_window);
+    NativeModel { context_window: kept.or(l.window), manual_window, id: l.id, efforts: l.efforts }
 }
 
 /// An endpoint's models after a read: the ones the user named first, then the provider's. Windows
@@ -419,8 +432,9 @@ fn use_typed(e: &mut Endpoint, text: &str) {
     }
     let before = std::mem::replace(&mut p.typed, named);
     let rest = e.models.iter().filter(|m| !before.contains(&m.id) || p.typed.contains(&m.id));
-    let rest =
-        rest.map(|m| Listed { id: m.id.clone(), window: m.context_window, efforts: m.efforts.clone() }).collect();
+    let rest = rest
+        .map(|m| Listed { id: m.id.clone(), window: m.context_window, live_window: false, efforts: m.efforts.clone() })
+        .collect();
     e.models = merged(e, rest);
 }
 
@@ -537,7 +551,7 @@ mod tests {
         let names = |m: &[NativeModel]| m.iter().map(|m| m.id.clone()).collect::<Vec<_>>();
         assert_eq!(names(&e.models), ["mine", "gpt-5"]);
         assert!(e.models[1].context_window.is_some(), "the catalogue knows it");
-        let live = |id: &str| Listed { id: id.into(), window: None, efforts: Vec::new() };
+        let live = |id: &str| Listed { id: id.into(), window: None, live_window: false, efforts: Vec::new() };
         assert_eq!(names(&merged(e, vec![live("Phi-4"), live("mine")])), ["mine", "gpt-5", "Phi-4"]);
         st.config.native_agent.endpoints[0].models = merged(e, vec![live("Phi-4")]);
         text(&mut st, id(0, TYPED), "other");
@@ -560,13 +574,28 @@ mod tests {
         text(&mut st, NEW_FIELD, "https://r.services.ai.azure.com");
         text(&mut st, NEW_DEPLOYMENTS, "production-chat");
         apply(&mut st, ADD, None);
-        let live =
-            |window| vec![Listed { id: "production-chat".into(), window: Some(window), efforts: vec!["low".into()] }];
+        let live = |window| {
+            vec![Listed {
+                id: "production-chat".into(),
+                window: Some(window),
+                live_window: true,
+                efforts: vec!["low".into()],
+            }]
+        };
         let e = &mut st.config.native_agent.endpoints[0];
         e.models = merged(e, live(131_072));
         assert_eq!(e.models[0].context_window, Some(131_072));
         assert_eq!(e.models[0].efforts, ["low"]);
         e.models = merged(e, live(8_192));
+        assert_eq!(e.models[0].context_window, Some(8_192));
+        let mut fallback = live(131_072);
+        fallback[0].live_window = false;
+        e.models = merged(e, fallback);
+        assert_eq!(e.models[0].context_window, Some(8_192));
+        let mut missing = live(131_072);
+        missing[0].live_window = false;
+        missing[0].window = None;
+        e.models = merged(e, missing);
         assert_eq!(e.models[0].context_window, Some(8_192));
         e.models[0].context_window = Some(4_096);
         e.models[0].manual_window = true;

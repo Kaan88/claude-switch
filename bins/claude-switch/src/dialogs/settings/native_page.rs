@@ -104,7 +104,8 @@ const SIGN_IN_LIMIT: std::time::Duration = std::time::Duration::from_secs(300);
 /// The page's state that is not a setting.
 #[derive(Default)]
 pub(crate) struct Read {
-    endpoint_slots: HashMap<String, usize>,
+    pub(super) endpoint_slots: HashMap<String, usize>,
+    pub(super) origin_binding_failed: bool,
     next_endpoint_slot: usize,
     /// Typed keys not saved yet, by their name in the credential store ([`Endpoint::secret`]).
     /// Never shown back, never written anywhere else.
@@ -137,6 +138,7 @@ pub(crate) struct Read {
     new_search_url: String,
     /// The running read or test: the endpoint's name and its job.
     pub(super) job: Option<(String, Job<Done>)>,
+    model_job_endpoint: Option<(Endpoint, usize)>,
     credentials: key_jobs::Queue,
 }
 
@@ -146,8 +148,15 @@ impl std::fmt::Debug for Read {
     }
 }
 
+impl Read {
+    pub(crate) fn key_is_changing(&self, name: &str) -> bool {
+        self.credentials.changing(name)
+    }
+}
+
 pub(super) fn owns(id: u32) -> bool {
     (NEW_NAME..=ADD_CHATGPT).contains(&id)
+        || (native_providers::PICK..native_providers::ADD_ROWS_END).contains(&id)
         || id >= FIRST
         || (RULE..RULE + SHOWN_RULES as u32).contains(&id)
         || (MCP_FIRST..=BROWSER).contains(&id)
@@ -192,7 +201,9 @@ pub(super) fn store_name() -> &'static str {
 
 pub(super) fn rows(st: &AppState) -> Vec<Row> {
     let mut rows = Vec::new();
-const SHOWN_ENDPOINTS: usize = 16;
+    let page = &st.native_page;
+    for e in st.config.native_agent.endpoints.iter().take(SHOWN_ENDPOINTS) {
+        let Some(&i) = page.endpoint_slots.get(&e.name) else { continue };
         if e.chatgpt {
             rows.extend(chatgpt_rows(st, i, e));
             continue;
@@ -418,7 +429,9 @@ fn search_change(st: &mut AppState, id: u32, value: Option<Value>) -> bool {
                     return false;
                 }
                 (S_SAVE_KEY, None) => save_key(st, &secret),
-                (S_REMOVE_KEY, None) => remove_key(st, &secret),
+                (S_REMOVE_KEY, None) => {
+                    remove_key(st, &secret);
+                }
                 (S_KEY_ENV, Some(Value::Text(t))) => {
                     let t = t.trim();
                     let var = (!t.is_empty()).then(|| t.to_owned());
@@ -439,7 +452,9 @@ fn search_change(st: &mut AppState, id: u32, value: Option<Value>) -> bool {
                     save(st);
                 }
                 (S_REMOVE, None) => {
-                    remove_key(st, &secret);
+                    if !remove_key(st, &secret) {
+                        return false;
+                    }
                     let agent = &mut st.config.native_agent;
                     agent.search.remove(i);
                     if agent.search_default.as_deref() == Some(p.name.as_str()) {
@@ -915,8 +930,13 @@ fn endpoint_change(st: &mut AppState, i: usize, part: u32, value: Option<Value>)
         (URL, Some(Value::Text(t))) => {
             // Saved as typed when it is not empty; the page is not rebuilt, so the caret stays.
             let t = t.trim();
-            if !t.is_empty() {
+            if !t.is_empty() && !st.native_page.origin_binding_failed {
+                let origin = claude_switch_agent::providers::origin;
+                let changed = origin(t) != origin(&st.config.native_agent.endpoints[i].base_url);
                 st.config.native_agent.endpoints[i].base_url = t.to_owned();
+                if changed {
+                    forget_key_draft(st, i);
+                }
                 save(st);
             }
             return false;
@@ -941,7 +961,9 @@ fn endpoint_change(st: &mut AppState, i: usize, part: u32, value: Option<Value>)
             save(st);
         }
         (SAVE_KEY, None) => save_key(st, &secret),
-        (REMOVE_KEY, None) => remove_key(st, &secret),
+        (REMOVE_KEY, None) => {
+            remove_key(st, &secret);
+        }
         (SIGN_IN, None) => sign_in(st, i),
         (SIGN_OUT, None) => sign_out(st, &name),
         (USAGE, None) => {
@@ -954,7 +976,9 @@ fn endpoint_change(st: &mut AppState, i: usize, part: u32, value: Option<Value>)
             if st.config.native_agent.endpoints[i].chatgpt {
                 sign_out(st, &name);
             }
-            remove_key(st, &secret);
+            if !remove_key(st, &secret) {
+                return false;
+            }
             st.config.native_agent.endpoints.remove(i);
             st.native_page.notes.remove(&name);
             st.native_page.model_notes.remove(&name);
@@ -979,6 +1003,16 @@ fn endpoint_change(st: &mut AppState, i: usize, part: u32, value: Option<Value>)
         _ => return false,
     }
     true
+}
+
+pub(super) fn forget_key_draft(st: &mut AppState, i: usize) {
+    let e = &st.config.native_agent.endpoints[i];
+    if st.native_page.typed_keys.remove(&e.secret()).is_some()
+        && let Some(&slot) = st.native_page.endpoint_slots.get(&e.name)
+        && let Some(Dialog::Settings(settings)) = &mut st.dialog
+    {
+        settings.form.set_value(id(slot, KEY), Value::Text(String::new()));
+    }
 }
 
 pub(super) fn open_page(st: &mut AppState, url: &str) {
@@ -1041,8 +1075,8 @@ pub(super) fn save_key(st: &mut AppState, name: &str) {
     key_jobs::save(st, name, None);
 }
 
-pub(super) fn remove_key(st: &mut AppState, name: &str) {
-    key_jobs::remove(st, name, None);
+pub(super) fn remove_key(st: &mut AppState, name: &str) -> bool {
+    key_jobs::remove(st, name, None)
 }
 
 /// Reads the models (`models`) or tests the endpoint on a worker thread.
@@ -1064,6 +1098,8 @@ pub(super) fn start(st: &mut AppState, i: usize, models: bool) {
             return;
         }
     };
+    sync_endpoint_rows(st);
+    let snapshot = (e.clone(), st.native_page.endpoint_slots[&e.name]);
     let source = st.source.clone();
     let name = e.name.clone();
     let job = Job::start(st.wake_fn(), move |_, _| {
@@ -1073,7 +1109,8 @@ pub(super) fn start(st: &mut AppState, i: usize, models: bool) {
         };
         config.effort = claude_switch_agent::Effort::Low;
         if models {
-            Done::Models(claude_switch_agent::probe::models(&config))
+            let named = e.provider.as_ref().map_or(&[][..], |p| p.typed.as_slice());
+            Done::Models(claude_switch_agent::probe::models_named(&config, named))
         } else {
             Done::Test(claude_switch_agent::probe::test(&config))
         }
@@ -1086,6 +1123,7 @@ pub(super) fn start(st: &mut AppState, i: usize, models: bool) {
                 st.native_page.notes.remove(&name);
             }
             st.native_page.job = Some((name, job));
+            st.native_page.model_job_endpoint = Some(snapshot);
         }
         Err(e) => st.error("The endpoint was not asked", e.to_string()),
     }
@@ -1097,13 +1135,20 @@ pub(crate) fn take_job(st: &mut AppState) -> bool {
 }
 
 fn take_endpoint_job(st: &mut AppState) -> bool {
-    if !st.native_page.job.as_ref().is_some_and(|(_, job)| !job.running()) {
+    let Some(result) = st.native_page.job.as_ref().and_then(|(_, job)| job.finished()) else {
         return false;
+    };
+    let (name, _) = st.native_page.job.take().unwrap();
+    if let Some((endpoint, slot)) = st.native_page.model_job_endpoint.take()
+        && (!st.config.native_agent.endpoints.contains(&endpoint)
+            || st.native_page.endpoint_slots.get(&name) != Some(&slot))
+    {
+        refresh(st);
+        return true;
     }
-    let Some((name, job)) = st.native_page.job.take() else { return false };
     let endpoints = st.config.native_agent.endpoints.clone();
     let mut models = true;
-    let note = match job.take() {
+    let note = match result {
         Some(Done::Models(Ok(listed))) => {
             if let Some(e) = st.config.native_agent.endpoints.iter_mut().find(|e| e.name == name) {
                 let found = listed.len();
@@ -1178,10 +1223,25 @@ pub(super) fn type_key_for_pictures(st: &mut AppState, endpoint: &str, key: &str
 fn refresh(st: &mut AppState) {
     sync_endpoint_rows(st);
     if matches!(&st.dialog, Some(Dialog::Settings(settings)) if settings.category() == NATIVE_AGENT) {
-        let rows = rows(st);
+        let mut rows = rows(st);
         if let Some(Dialog::Settings(settings)) = &mut st.dialog {
+            if let Some(id) = settings.form.focused_text_id()
+                && part(id).is_some_and(|(_, role)| (MODEL..MODEL + 64).contains(&role))
+                && let Some(Value::Text(typed)) = settings.form.value(id)
+            {
+                keep_window_text(&mut rows, settings.form.rows(), id, typed);
+            }
             settings.form.set_rows(rows);
         }
+    }
+}
+
+fn keep_window_text(rows: &mut [Row], old: &[Row], id: u32, typed: String) {
+    let Some(Row::Text { label: old_label, .. }) = old.iter().find(|r| r.id() == Some(id)) else { return };
+    if let Some(Row::Text { label, value, .. }) = rows.iter_mut().find(|r| r.id() == Some(id))
+        && label == old_label
+    {
+        *value = typed;
     }
 }
 
@@ -1207,7 +1267,7 @@ pub(super) fn refresh_after_save(st: &mut AppState, before: &[Endpoint]) {
         });
         if !same_gateway {
             st.native_page.endpoint_slots.remove(&old.name);
-            st.native_page.typed_keys.remove(&old.name);
+            st.native_page.typed_keys.remove(&old.secret());
         }
     }
     if matches!(&st.dialog, Some(Dialog::Settings(settings)) if settings.category() == NATIVE_AGENT) {
@@ -1224,6 +1284,44 @@ mod tests {
 
     fn demo() -> AppState {
         AppState::new(Source::Demo, None, Default::default())
+    }
+
+    #[test]
+    fn an_old_model_read_is_discarded_after_the_address_changes() {
+        let mut st = demo();
+        add_one(&mut st, "Gateway", "http://old.invalid", 0);
+        let snapshot = st.config.native_agent.endpoints[0].clone();
+        let slot = st.native_page.endpoint_slots[&snapshot.name];
+        st.native_page.model_job_endpoint = Some((snapshot.clone(), slot));
+        let job = Job::start(st.wake_fn(), |_, _| {
+            Done::Models(Ok(vec![claude_switch_agent::probe::Listed {
+                id: "old-model".into(),
+                window: Some(8192),
+                live_window: true,
+                efforts: Vec::new(),
+            }]))
+        })
+        .unwrap();
+        st.native_page.job = Some((snapshot.name, job));
+        st.config.native_agent.endpoints[0].base_url = "http://new.invalid".into();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !take_job(&mut st) {
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::yield_now();
+        }
+        assert!(st.config.native_agent.endpoints[0].models.is_empty());
+    }
+
+    #[test]
+    fn a_refresh_keeps_the_unfinished_window_text_for_the_same_model() {
+        let id = id(0, MODEL);
+        let old = vec![Row::text(id, "model", "128000")];
+        let mut fresh = old.clone();
+        keep_window_text(&mut fresh, &old, id, "8".into());
+        assert!(matches!(&fresh[0], Row::Text { value, .. } if value == "8"));
+        let mut replaced = vec![Row::text(id, "other", "4000")];
+        keep_window_text(&mut replaced, &old, id, "8".into());
+        assert!(matches!(&replaced[0], Row::Text { value, .. } if value == "4000"));
     }
 
     fn add_one(st: &mut AppState, name: &str, url: &str, format: usize) {
@@ -1557,7 +1655,13 @@ mod tests {
             }
         };
         wait(&mut st);
-        assert_eq!(claude_switch_core::secret::read(&roots, "GPT").unwrap().as_deref(), Some("sk-secret-typed-456"));
+        assert_eq!(
+            claude_switch_core::secret::read_at(&roots, "GPT", "http://gw:8080").unwrap().as_deref(),
+            Some("sk-secret-typed-456"),
+        );
+        let old = st.config.native_agent.endpoints[0].clone();
+        let changed = Endpoint { base_url: "http://new.invalid".into(), ..old };
+        assert!(crate::native_chat_tab::key_of(&st.source, &changed).is_err());
         assert_eq!(st.native_page.saved.get("GPT"), Some(&true));
         assert!(st.native_page.typed_keys.is_empty(), "the typed key is dropped once saved");
         let file = std::fs::read_to_string(roots.config_file()).unwrap();

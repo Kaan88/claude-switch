@@ -5,6 +5,9 @@
 
 use std::io;
 
+mod native;
+pub use native::{bind_endpoints, finish_removals, queue_remove, read_at, remove_queued, save_at};
+
 /// The credential store's name for an endpoint's key.
 pub fn target(endpoint: &str) -> String {
     format!("Claude Switch native agent/{endpoint}")
