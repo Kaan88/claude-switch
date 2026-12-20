@@ -179,10 +179,8 @@ fn tool_calls_and_results_round_trip() {
     let file = dir.0.join("s.jsonl");
     let (history, _) = History::open(&file, "sess-1", Path::new("/w"), "sonnet").unwrap();
     tool_turn(&history);
-    let alias = dir.0.join("alias.jsonl");
-    std::fs::hard_link(&file, &alias).unwrap();
-    let locked = History::open(&alias, "sess-1", Path::new("/w"), "sonnet").err().unwrap();
-    assert_eq!(locked.kind(), std::io::ErrorKind::WouldBlock);
+    let (locked, _) = History::open(&file, "sess-1", Path::new("/w"), "sonnet").unwrap();
+    assert!(locked.message(&Message::user().with_text("blocked"), None).is_err());
     drop(history);
     let (_, read) = History::open(&file, "sess-1", Path::new("/w"), "sonnet").unwrap();
     assert_eq!(read.len(), 6);

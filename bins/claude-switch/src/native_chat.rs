@@ -274,6 +274,7 @@ impl NativePort {
             ..Status::default()
         };
         status.title = session.title();
+        status.notice = session.writer_status().err();
         status.revert = session.staged().map(|s| revert_info(&s, session.cwd(), 0));
         status.client_commands = Some(CLIENT_COMMANDS);
         status.panels.context.limit = context_window;
@@ -354,6 +355,21 @@ impl Inner {
     }
 
     fn send_text(&mut self, id: String, text: PromptText) {
+        let was_read_only = self.session.writer_status().is_err();
+        match self.session.try_take_writer() {
+            Ok(_) if was_read_only => {
+                self.status.notice = None;
+                self.status.title = self.session.title();
+                self.status.revert = self.session.staged().map(|s| revert_info(&s, self.session.cwd(), 0));
+                self.status_changed = true;
+            }
+            Ok(_) => {}
+            Err(why) => {
+                self.set_outgoing(&id, text, SendState::Held);
+                self.notice(&why);
+                return;
+            }
+        }
         let idle = !self.session.is_running();
         let pictures =
             text.pictures.iter().filter_map(|p| Some((p.media_type.clone(), STANDARD.encode(p.bytes()?)))).collect();

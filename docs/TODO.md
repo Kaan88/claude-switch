@@ -78,10 +78,8 @@ Updated 2026-12-14. Read `DESIGN.md` first.
 
 - **Claude Code 2.1.332 to 2.1.353 against Switch** (read 2026-12-20: changelog, docs, strings in the installed program, our
   code; nothing was seen in the running app, though 2.1.353 passed the compatibility check). Most urgent first:
-  1. **Unknown transcript record types count as "the conversation changed"** (being fixed, branch
-     `fix/transcript-record-types`): `api-request-route`, `call-started`, `repl-mode`, `file-history-delta` are missing at
-     `auto_handover.rs:385`, `handed_over.rs:104`, `duplicates.rs:70`. Expected: finished summaries judged stale, originals not
-     cleaned up, duplicates skipped, account copies not verified.
+  1. Done (2026-12-20, see "Completed follow-ups"): transcript record types Switch did not know counted as "the
+     conversation changed".
   2. **"Blocked by auto mode: Run anyway?" has no card in Chat** (since 2.1.347; since 2.1.353 only when auto mode gives a
      reason). `question/screens.rs:80` and `screen_permission_prompt` in `attention.rs` know only "Do you want to…" and
      "Would you like to…", so the "needs you" mark may be missing too. Record a block with a reason first. Offer once,
@@ -662,6 +660,14 @@ Memory, CPU, sessions, first checks:
 - **Native agent Fable review follow-ups** (2026-12-20). Subagent edits join parent undo,
   each history has one writer, and Linux package managers can set file modes in auto mode.
   See the handoff for the remaining changes and the known Unix socket gap.
+- **Claude Code's newer transcript records** (2026-12-20, `crates/core/src/records.rs`, item 1 of "Claude Code 2.1.332 to
+  2.1.353 against Switch"). One list instead of four says what each record type is. `api-request-route`, `repl-mode`,
+  `denial-counts` and `history-suppression` are bookkeeping; `call-started` and `file-history-delta` announce a running
+  call, so they are ignored only once the call's own message (for a skill's tail: its result) is there; `continued-in`
+  and any type nobody has classified keep the session. A successor counts as started only by a real turn. The
+  compatibility check fails on an unclassified type, and `recorder records <folder>` looks for them in real sessions.
+  Checked with invented transcripts and by type names over this PC's sessions; not seen in the running app, and no
+  compatibility run was made with it.
 - **Settings › Native agent refreshes its endpoints after a save** (#166). The open page rebuilds
   when a save brings in another window's endpoint changes, and its controls follow each endpoint.
 

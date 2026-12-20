@@ -229,6 +229,8 @@ pub struct Shared {
     /// How long the run took once every script was done.
     pub took: Option<Duration>,
     pub cost: Cost,
+    /// Record types in the run's transcripts that Switch has not classified.
+    pub records: crate::records::Unknown,
     pub out: PathBuf,
     pub report: Option<PathBuf>,
     /// Why nothing (more) can run.
@@ -1032,6 +1034,14 @@ mod markdown {
 
 /// The run's outcome in one line, as plain text.
 fn verdict(shared: &Shared) -> String {
+    let mut s = screens_verdict(shared);
+    if !shared.records.is_empty() {
+        let _ = write!(s, " Switch does not know {} record type(s) in the transcripts.", shared.records.len());
+    }
+    s
+}
+
+fn screens_verdict(shared: &Shared) -> String {
     let (_, fail, skipped) = shared.counts();
     let states: usize = shared.rows.iter().map(|r| r.states.len()).sum();
     let bad: usize = shared.rows.iter().map(|r| r.failed().len()).sum();
@@ -1097,6 +1107,17 @@ fn report(shared: &Shared) -> String {
             }
         }
     }
+    if !shared.records.is_empty() {
+        s.push_str("\n## Transcript record types Switch does not know\n\n");
+        s.push_str(
+            "Until they are classified, a session holding one after its last turn counts as changed: its handover ",
+        );
+        s.push_str("summary is judged stale, and it is not cleaned up.\n\n");
+        for (name, count) in &shared.records {
+            let _ = writeln!(s, "- {} ({count})", code(name));
+        }
+        let _ = writeln!(s, "\n{}", crate::records::WHAT_TO_DO);
+    }
     s.push_str("\n## Scripts\n\n| Script | Result | States | Tries | Time |\n| --- | --- | --- | --- | --- |\n");
     for row in &shared.rows {
         let result = match &row.status {
@@ -1138,6 +1159,7 @@ fn summary(shared: &Shared) -> serde_json::Value {
         "last_checked": shared.last_tested,
         "scripts": { "passed": pass, "failed": fail, "skipped": skipped },
         "fatal": shared.fatal,
+        "unclassified_records": shared.records,
         "requests": shared.cost.requests,
         "estimated_cost_usd": shared.cost.dollars,
         "states": states,
@@ -1149,6 +1171,20 @@ fn summary(shared: &Shared) -> serde_json::Value {
 fn wrap_up(setup: &Setup, run: &Run) {
     let mut shared = lock(&run.shared);
     shared.cost = cost(&setup.project);
+    match crate::records::transcripts(&setup.project).and_then(|files| crate::records::unclassified(&files)) {
+        Ok(records) => shared.records = records,
+        Err(why) => {
+            shared.lines.push(format!("ERROR     {why}"));
+            if let Some(fatal) = &mut shared.fatal {
+                let _ = write!(fatal, "\n{why}");
+            } else {
+                shared.fatal = Some(why);
+            }
+        }
+    }
+    let unknown: Vec<String> =
+        shared.records.iter().map(|(name, n)| format!("UNKNOWN   transcript record type {name:?} ({n})")).collect();
+    shared.lines.extend(unknown);
     shared.took = Some(shared.started.elapsed());
     shared.phase = "Done".to_owned();
     let path = shared.out.join("report.md");
@@ -1235,7 +1271,8 @@ fn worker(setup: &Setup, run: &Run) {
     clean(setup);
 }
 
-/// 0: every state as expected (or nothing to do); 1: something does not match; 2: could not run.
+/// 0: every state as expected (or nothing to do); 1: something does not match, or a transcript
+/// holds a record type Switch does not know; 2: could not run.
 pub fn main(args: &[String]) -> i32 {
     if args.iter().any(|a| a == "--help" || a == "-h") {
         println!("{USAGE}");
@@ -1324,6 +1361,7 @@ pub fn main(args: &[String]) -> i32 {
             started: Instant::now(),
             took: None,
             cost: Cost::default(),
+            records: Default::default(),
             out,
             report: None,
             fatal: None,
@@ -1378,7 +1416,7 @@ pub fn main(args: &[String]) -> i32 {
     }
     match (&shared.fatal, fail) {
         (Some(_), _) => 2,
-        (None, 0) => 0,
+        (None, 0) if shared.records.is_empty() => 0,
         _ => 1,
     }
 }
@@ -2056,6 +2094,7 @@ mod tests {
             started: Instant::now(),
             took: Some(Duration::from_secs(61)),
             cost: Cost::default(),
+            records: [("new`kind @octocat".to_owned(), 2)].into(),
             out: PathBuf::from("C:/runs/a`b"),
             report: None,
             fatal: None,
@@ -2070,6 +2109,8 @@ mod tests {
             "{report}"
         );
         assert!(report.contains("  ```text\n  ended: ``\n  # @someone\n  ```\n"), "{report}");
+        assert!(report.contains("- `` new`kind @octocat `` (2)\n"), "{report}");
+        assert!(report.contains("Switch does not know 1 record type"), "{report}");
         assert!(report.contains("- Account: @\u{200b}team"), "{report}");
         assert!(report.contains("| plain | skipped (@\u{200b}me \\*now\\*) |"), "{report}");
         let words = outside_code(&report);

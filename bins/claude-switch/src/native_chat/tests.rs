@@ -86,6 +86,44 @@ impl Pane {
     }
 }
 
+#[test]
+fn an_open_reader_holds_its_prompt_then_takes_over_without_reopening() {
+    let dir = crate::testing::Scratch::created("native-writer-port");
+    let path = dir.join("session.jsonl");
+    let model = FakeModel::start(vec![fake::anthropic_turn(&["Continued."], &[], Tokens::default())]);
+    let (owner, _) = claude_switch_agent::history::History::open(&path, "s", &dir, "sonnet").unwrap();
+    let mut config = Config::new(Format::Anthropic, &model.url, Secret::new("k"), "sonnet");
+    config.cwd = dir.to_path_buf();
+    config.claude_home = None;
+    let wake: Wake = Arc::new(|| {});
+    let reader = Session::open_file("s", config, &path, wake.clone()).unwrap();
+    let model_ref = ModelRef { provider: "Claude".into(), id: "sonnet".into(), variant: None };
+    let port = NativePort::new(reader, model_ref, None, Default::default(), wake);
+    let status = || {
+        port.drain().into_iter().find_map(|update| match update {
+            Update::Status(status) => Some(status),
+            _ => None,
+        })
+    };
+    assert!(status().unwrap().notice.unwrap().contains("in use"));
+    assert!(port.send(Command::Send { operation: 1, id: "later".into(), text: "Go on".into() }));
+    assert_eq!(status().unwrap().outgoing[0].state, SendState::Held);
+    assert!(model.model_requests().is_empty());
+
+    owner.set_title("Saved while the reader waited").unwrap();
+    drop(owner);
+    assert!(port.send(Command::Resend { operation: 2, id: "later".into() }));
+    let status = status().unwrap();
+    assert!(status.notice.is_none());
+    assert_eq!(status.title.as_deref(), Some("Saved while the reader waited"));
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while port.inner.lock().unwrap().session.is_running() {
+        assert!(Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(model.model_requests().len(), 1);
+}
+
 fn answer(text: &str) -> Reply {
     fake::anthropic_turn(&[text], &[], Tokens { input: 100, output: 5, ..Tokens::default() })
 }

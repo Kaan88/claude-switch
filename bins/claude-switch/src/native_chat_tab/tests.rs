@@ -399,11 +399,12 @@ fn a_question_marks_the_tab_and_its_seen_mark_is_kept_over_a_restart() {
     {
         let s = live_session(&st, id);
         s.send("Build it");
-        let deadline = Instant::now() + std::time::Duration::from_secs(20);
+        let deadline = Instant::now() + Duration::from_secs(20);
         while !(s.is_asking() && !s.is_running()) {
             assert!(Instant::now() < deadline);
-            std::thread::sleep(std::time::Duration::from_millis(20));
+            std::thread::sleep(Duration::from_millis(10));
         }
+        s.drain();
     }
     let saved = st.tabs.get(id).unwrap().native.clone().unwrap();
     let dir = st.tabs.get(id).unwrap().folder.clone().unwrap();

@@ -46,6 +46,7 @@ pub mod pieces;
 #[cfg(unix)]
 pub mod procfs;
 mod prompt_clean;
+pub mod records;
 pub mod rollover;
 pub mod running;
 pub mod secret;

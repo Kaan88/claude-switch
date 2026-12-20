@@ -9,7 +9,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::fs::File;
-use std::io::{BufRead as _, BufReader, Read as _};
+use std::io::{BufRead as _, BufReader, Read as _, Seek as _};
 use std::path::{Path, PathBuf};
 
 use ring::digest::{Context, SHA256};
@@ -93,54 +93,12 @@ pub struct Coverage {
     /// True for skill-initiated handovers (`/switch-compact`), where the skill's own
     /// closing tool-result/assistant tail past `covered_bytes` is allowed.
     pub skill_tail: bool,
+    /// Digest of the exact first prompt the successor must answer.
+    pub prompt_digest: Option<String>,
 }
 
 /// More appended than this since a summary is not read through; it counts as a change.
 const COVER_READ: u64 = 8 * 1024 * 1024;
-/// Maximum conversation records allowed in a skill-initiated handover's own closing tail.
-const SKILL_TAIL: usize = 12;
-
-/// Records Claude Code appends to a transcript that do not change the conversation.
-const BOOKKEEPING: &[&str] = &[
-    "cost-state",
-    "last-prompt",
-    "data-flow-records",
-    "data-flow-incomplete",
-    "atis-latch",
-    "session-owner",
-    "mode",
-    "permission-mode",
-    "tools-used",
-    "custom-title",
-    "ai-title",
-    "agent-name",
-    "summary",
-    "file-history-snapshot",
-    "pr-link",
-    "artifact-comment-monitor",
-    "artifact-autoreact-ledger",
-    "api-request",
-    "api-request-blob",
-    "api-request-shape",
-    "derived-from",
-    "relocated",
-    "frame-link",
-    "bridge-session",
-];
-
-const BOOKKEEPING_SYSTEM: &[&str] =
-    &["stop_hook_summary", "turn_duration", "away_summary", "informational", "local_command"];
-
-/// True when `record` is a bookkeeping entry Claude Code appends without adding conversation.
-pub fn bookkeeping_record(record: &Value) -> bool {
-    let kind = record["type"].as_str().unwrap_or_default();
-    match kind {
-        "system" => record["subtype"].as_str().is_some_and(|s| BOOKKEEPING_SYSTEM.contains(&s)),
-        "attachment" => record["attachment"]["type"].as_str().is_some_and(|s| s != "queued_command"),
-        "queue-operation" => record["operation"].as_str().is_some_and(|op| op != "enqueue"),
-        _ => BOOKKEEPING.contains(&kind),
-    }
-}
 
 fn hex_lower(bytes: &[u8]) -> String {
     const HEX: &[u8; 16] = b"0123456789abcdef";
@@ -168,39 +126,6 @@ fn sha256_prefix(file: &mut File, len: u64) -> Option<String> {
     Some(hex_lower(ctx.finish().as_ref()))
 }
 
-fn verify_tail(bytes: &[u8], skill_tail: bool) -> bool {
-    if !bytes.is_empty() && bytes.last() != Some(&b'\n') {
-        return false;
-    }
-    let mut turns = 0usize;
-    for line in bytes.split(|&b| b == b'\n').filter(|line| !line.iter().all(u8::is_ascii_whitespace)) {
-        let Ok(record) = serde_json::from_slice::<Value>(line) else { return false };
-        if !record.is_object() {
-            return false;
-        }
-        if bookkeeping_record(&record) {
-            continue;
-        }
-        if !skill_tail {
-            return false;
-        }
-        let tool_results_only = || {
-            record["message"]["content"]
-                .as_array()
-                .is_some_and(|items| !items.is_empty() && items.iter().all(|item| item["type"] == "tool_result"))
-        };
-        match record["type"].as_str() {
-            Some("assistant") => turns += 1,
-            Some("user") if tool_results_only() => turns += 1,
-            _ => return false,
-        }
-        if turns > SKILL_TAIL {
-            return false;
-        }
-    }
-    true
-}
-
 impl Coverage {
     /// Captures the covered boundary of `file` up to `covered_bytes` for handover to `successor`.
     pub fn capture(file: &Path, covered_bytes: u64, successor: &str, skill_tail: bool) -> Option<Self> {
@@ -224,7 +149,19 @@ impl Coverage {
         if after.size() < covered_bytes {
             return None;
         }
-        Some(Self { successor: successor.to_ascii_lowercase(), file: canonical, covered_bytes, digest, skill_tail })
+        Some(Self {
+            successor: successor.to_ascii_lowercase(),
+            file: canonical,
+            covered_bytes,
+            digest,
+            skill_tail,
+            prompt_digest: None,
+        })
+    }
+
+    pub fn for_prompt(mut self, prompt: &str) -> Self {
+        self.prompt_digest = Some(prompt_digest(prompt));
+        self
     }
 
     /// Verifies that `file` is the same canonical transcript, its first `covered_bytes` still
@@ -265,7 +202,14 @@ impl Coverage {
         if tail.len() as u64 != tail_len {
             return Err(KeepReason::OriginalUnverifiable);
         }
-        if !verify_tail(&tail, self.skill_tail) {
+        let covered = if self.skill_tail {
+            f.rewind().map_err(|_| KeepReason::OriginalUnverifiable)?;
+            let session = file.file_stem().and_then(|stem| stem.to_str()).ok_or(KeepReason::OriginalUnverifiable)?;
+            crate::records::skill_tail_covered(BufReader::new((&f).take(before.size())), self.covered_bytes, session)
+        } else {
+            crate::records::tail_covered(&tail)
+        };
+        if !covered {
             return Err(KeepReason::OriginalChanged);
         }
         let same_handle = Stamp::of_file(&f) == Some(before);
@@ -336,38 +280,25 @@ pub struct Report {
     pub failed: Vec<Failed>,
 }
 
-/// Non-conversation record types that do not count as new user/assistant turns.
-const NON_CONVERSATION: &[&str] = &[
-    "progress",
-    "summary",
-    "ai-title",
-    "agent-name",
-    "cost-state",
-    "file-history-snapshot",
-    "turn_duration",
-    "custom-title",
-    "last-prompt",
-    "agent-setting",
-    "session-owner",
-    "derived-from",
-];
+fn prompt_digest(text: &str) -> String {
+    hex_lower(&crate::duplicates::value_digest(&Value::String(text.replace("\r\n", "\n"))))
+}
 
-fn is_non_conversation(kind: &str, v: &Value) -> bool {
-    match kind {
-        "system" => matches!(v["subtype"].as_str(), Some("turn_duration" | "bridge_status")),
-        "queue-operation" => matches!(v["operation"].as_str(), Some("remove" | "dequeue" | "popAll")),
-        _ => NON_CONVERSATION.contains(&kind),
+fn message_text(content: &Value) -> Option<String> {
+    if let Some(text) = content.as_str() {
+        return Some(text.to_owned());
     }
+    let blocks = content.as_array()?;
+    blocks
+        .iter()
+        .map(|block| (block["type"] == "text").then(|| block["text"].as_str()).flatten())
+        .collect::<Option<Vec<_>>>()
+        .map(|texts| texts.join("\n"))
 }
 
-#[derive(Clone, Copy, Debug)]
-struct Turns {
-    first_turn_ms: Option<i64>,
-}
-
-/// Reads conversation turn timestamps from a transcript, refusing symlinks, oversized files,
-/// malformed lines, and files modified while being read.
-fn read_turns(file: &Path) -> Option<Turns> {
+/// The first actual prompt, once Claude has answered it. A local-command envelope can appear
+/// before the handover. The first prompt after that must be the one sent with the handover.
+fn answered_prompt(file: &Path) -> Option<String> {
     let meta = std::fs::symlink_metadata(file).ok()?;
     if !meta.is_file() || is_link(&meta) {
         return None;
@@ -380,7 +311,9 @@ fn read_turns(file: &Path) -> Option<Turns> {
     let mut reader = BufReader::new((&f).take(MAX_TRANSCRIPT.saturating_add(1)));
     let mut line = Vec::new();
     let mut total = 0u64;
-    let mut first_turn_ms: Option<i64> = None;
+    let mut prompt = None;
+    let mut answered = false;
+    let mut skipped_clear = false;
     loop {
         line.clear();
         let n = reader.read_until(b'\n', &mut line).ok()?;
@@ -388,7 +321,7 @@ fn read_turns(file: &Path) -> Option<Turns> {
             break;
         }
         total = total.saturating_add(n as u64);
-        if total > MAX_TRANSCRIPT {
+        if total > MAX_TRANSCRIPT || line.last() != Some(&b'\n') {
             return None;
         }
         if line.iter().all(u8::is_ascii_whitespace) {
@@ -398,12 +331,53 @@ fn read_turns(file: &Path) -> Option<Turns> {
         if !v.is_object() {
             return None;
         }
-        let kind = v.get("type").and_then(Value::as_str)?;
-        if is_non_conversation(kind, &v) {
+        if v["isSidechain"] == true || v["isMeta"] == true {
             continue;
         }
-        if let Some(at) = v["timestamp"].as_str().and_then(crate::transcript::timestamp_ms) {
-            first_turn_ms = Some(first_turn_ms.map_or(at, |cur| cur.min(at)));
+        let content = &v["message"]["content"];
+        match v["type"].as_str()? {
+            "last-prompt" if crate::records::kind(&v) == crate::records::Kind::Conversation => return None,
+            "user" if !answered => {
+                if content.as_array().is_some_and(|blocks| {
+                    !blocks.is_empty() && blocks.iter().all(|block| block["type"] == "tool_result")
+                }) {
+                    continue;
+                }
+                let text = message_text(content)?;
+                let leading = text.trim_start();
+                if leading.starts_with("<command-name>") {
+                    if prompt.is_none() && !skipped_clear && crate::transcript::local_clear(&text) {
+                        skipped_clear = true;
+                        continue;
+                    }
+                    return None;
+                }
+                if leading.is_empty() || crate::prompt_clean::internal_prefix(leading) {
+                    continue;
+                }
+                if leading.starts_with("[Request interrupted by user") || prompt.is_some() {
+                    return None;
+                }
+                prompt = Some(prompt_digest(&crate::transcript::unwrap_pastes(
+                    &text,
+                    crate::transcript::PasteEnvelope::User,
+                )));
+            }
+            "assistant"
+                if prompt.is_some()
+                    && v["isApiErrorMessage"] != true
+                    && v["isCompactSummary"] != true
+                    && v["message"]["stop_reason"] == "end_turn" =>
+            {
+                answered |= content.as_str().is_some_and(|text| !text.trim().is_empty())
+                    || content.as_array().is_some_and(|blocks| {
+                        !blocks.iter().any(|block| block["type"] == "tool_use")
+                            && blocks.iter().any(|block| {
+                                block["type"] == "text" && block["text"].as_str().is_some_and(|t| !t.trim().is_empty())
+                            })
+                    });
+            }
+            _ => {}
         }
     }
     let same_handle = Stamp::of_file(&f) == Some(before);
@@ -416,7 +390,7 @@ fn read_turns(file: &Path) -> Option<Turns> {
     if !same_handle || !same_path || total != before.size() {
         return None;
     }
-    Some(Turns { first_turn_ms })
+    prompt.filter(|_| answered)
 }
 
 fn file_in_account_projects(file: &Path, projects_roots: &[PathBuf]) -> bool {
@@ -428,32 +402,26 @@ fn file_in_account_projects(file: &Path, projects_roots: &[PathBuf]) -> bool {
     in_account_projects(&canonical, projects_roots)
 }
 
-fn read_cached(cache: &mut HashMap<String, Option<Turns>>, key: &str, file: &Path) -> Option<Turns> {
-    if let Some(cached) = cache.get(key) {
-        return *cached;
-    }
-    let parsed = read_turns(file);
-    cache.insert(key.to_owned(), parsed);
-    parsed
-}
-
-fn started_first_ms(
+fn successor_started(
     id: &str,
+    coverage: Option<&Coverage>,
     marks: &Marks,
     by_id: &HashMap<String, &Entry>,
     all_ambiguous: &HashSet<String>,
-    turns_cache: &mut HashMap<String, Option<Turns>>,
-) -> Option<i64> {
-    if marks.has_pending_handover_pin(id) {
-        return None;
+    turns_cache: &mut HashMap<String, Option<String>>,
+) -> bool {
+    if marks.has_pending_handover_pin(id)
+        || coverage.is_some_and(|c| c.prompt_digest.is_none() || !c.successor.eq_ignore_ascii_case(id))
+    {
+        return false;
     }
     let key = id.to_ascii_lowercase();
     if all_ambiguous.contains(&key) {
-        return None;
+        return false;
     }
-    let entry = by_id.get(&key)?;
-    let turns = read_cached(turns_cache, &key, &entry.file)?;
-    turns.first_turn_ms
+    let Some(entry) = by_id.get(&key) else { return false };
+    let digest = turns_cache.entry(key).or_insert_with(|| answered_prompt(&entry.file));
+    digest.as_ref().is_some_and(|digest| coverage.is_none_or(|c| c.prompt_digest.as_ref() == Some(digest)))
 }
 
 /// Evaluates all handed-over sessions in `entries` and classifies each as ready to recycle or
@@ -477,7 +445,7 @@ pub fn plan(
     let running: HashSet<String> = running_ids.iter().map(|s| s.to_ascii_lowercase()).collect();
     let open_tabs: HashSet<String> = open_tab_ids.iter().map(|s| s.to_ascii_lowercase()).collect();
     let projects_roots = account_projects_roots(config);
-    let mut turns_cache: HashMap<String, Option<Turns>> = HashMap::new();
+    let mut turns_cache = HashMap::new();
 
     let mut out = Plan::default();
     for entry in entries {
@@ -508,7 +476,8 @@ pub fn plan(
             continue;
         }
 
-        if started_first_ms(successor_id, marks, &by_id, &all_ambiguous, &mut turns_cache).is_none() {
+        let coverage = marks.handed_over_coverage(&entry.id);
+        if !successor_started(successor_id, coverage.as_ref(), marks, &by_id, &all_ambiguous, &mut turns_cache) {
             out.kept.push(keep(KeepReason::SuccessorNeverStarted));
             continue;
         }
@@ -518,7 +487,9 @@ pub fn plan(
         let successor_handed_over = marks.handed_over_to(successor_id).is_some_and(|next_id| {
             !next_id.eq_ignore_ascii_case(&entry.id)
                 && !next_id.eq_ignore_ascii_case(successor_id)
-                && started_first_ms(next_id, marks, &by_id, &all_ambiguous, &mut turns_cache).is_some()
+                && marks.handed_over_coverage(successor_id).is_some_and(|coverage| {
+                    successor_started(next_id, Some(&coverage), marks, &by_id, &all_ambiguous, &mut turns_cache)
+                })
         });
 
         // Condition 1: the successor's tab has ended (not running and not open/sleeping in a tab).
@@ -533,9 +504,7 @@ pub fn plan(
 
         // Require persisted coverage boundary for this exact handover link; keep originals whose
         // coverage cannot be shown.
-        let Some(coverage) =
-            marks.handed_over_coverage(&entry.id).filter(|c| c.successor.eq_ignore_ascii_case(successor_id))
-        else {
+        let Some(coverage) = coverage else {
             out.kept.push(keep(KeepReason::OriginalUnverifiable));
             continue;
         };

@@ -64,10 +64,7 @@ pub(super) fn start(options: Options) -> Result<String, String> {
 /// process removes it when it reads it; an unread one goes with the day-old cleanup).
 fn launched_line(launched: std::io::Result<()>, label: &str) -> Result<String, String> {
     match launched {
-        Ok(()) => Ok(format!(
-            "Claude Switch is making the handover of \u{201c}{label}\u{201d} in the background and will show the \
-             result in its window. Nothing more to do in this chat."
-        )),
+        Ok(()) => Ok(claude_switch_core::records::skill_handover_receipt(label)),
         Err(e) if e.kind() == std::io::ErrorKind::TimedOut => Ok(format!(
             "Windows was slow to start Claude Switch's background handover of \u{201c}{label}\u{201d}; it may have \
              started. If it did, Claude Switch shows the result in its window: check there before retrying. Nothing \
