@@ -1,5 +1,16 @@
 use std::path::{Path, PathBuf};
 
+/// A history can be copied to another account with the same transcript id.
+/// Keep its output keyed by the local file, and give in-memory sessions a fresh scope.
+pub(crate) fn session_scope(history: Option<&Path>) -> Vec<uuid::Uuid> {
+    let id = history.map_or_else(uuid::Uuid::new_v4, |path| {
+        let path = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+        let digest = ring::digest::digest(&ring::digest::SHA256, path.as_os_str().as_encoded_bytes());
+        uuid::Uuid::from_bytes(digest.as_ref()[..16].try_into().expect("SHA-256 digest is 32 bytes"))
+    });
+    vec![id]
+}
+
 /// Each session can see its own logs and those below it in the subagent tree.
 #[derive(Clone)]
 pub(super) struct CaptureSpace {
@@ -41,5 +52,19 @@ impl CaptureSpace {
 
     pub(super) fn allows(&self, path: &Path, traverse: bool) -> bool {
         !path.starts_with(&self.root) || path.starts_with(&self.own) || (traverse && self.own.starts_with(path))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn copied_transcripts_and_in_memory_sessions_have_different_output_scopes() {
+        let account_one = Path::new("account-one/same-id.jsonl");
+        let account_two = Path::new("account-two/same-id.jsonl");
+        assert_ne!(session_scope(Some(account_one)), session_scope(Some(account_two)));
+        assert_eq!(session_scope(Some(account_one)), session_scope(Some(account_one)));
+        assert_ne!(session_scope(None), session_scope(None));
     }
 }

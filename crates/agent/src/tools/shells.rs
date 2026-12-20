@@ -834,7 +834,7 @@ mod tests {
     /// once that call left.
     #[test]
     fn an_ended_output_is_read_in_parts_and_kept_until_forgotten() {
-        let shell = Background::new("r".into(), "c", Work::Gone { call: true });
+        let shell = Background::new("r".into(), "c", Work::Gone { call: true }, None);
         // Three bytes a character: a part's end must not cut one.
         let text: String = (0..25_000).map(|i| char::from_u32(0x4E00 + i % 1000).unwrap()).collect();
         assert_eq!(text.len(), 75_000);
@@ -863,7 +863,7 @@ mod tests {
 
     #[test]
     fn a_running_output_is_read_whole_and_cut_in_the_middle_by_the_answer() {
-        let shell = Background::new("r".into(), "c", Work::Gone { call: false });
+        let shell = Background::new("r".into(), "c", Work::Gone { call: false }, None);
         shell.collect(&vec![b'x'; 50_000]);
         let (text, lost, more) = shell.read_output(None);
         assert_eq!((text.len(), lost, more), (50_000, 0, 0));

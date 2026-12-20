@@ -424,7 +424,7 @@ impl Session {
         }
         let scope = config
             .capture_scope
-            .get_or_insert_with(|| vec![uuid::Uuid::parse_str(&id).unwrap_or_else(|_| uuid::Uuid::new_v4())]);
+            .get_or_insert_with(|| crate::tools::capture_space::session_scope(file.as_deref().map(History::path)));
         let mut cx = Context::new(config.cwd.clone())
             .with_capture_scope(scope)
             .with_read_images(config.read_images())
@@ -1355,9 +1355,11 @@ mod tests {
         s.send("unsavable two");
         open.send(()).unwrap();
         assert_eq!(told(&s, 1), ["taken", "unsent unsavable two", "idle failed"]);
-        let (_, resumed) = History::open(&dir.join("s.jsonl"), "s", &dir, "sonnet").unwrap();
-        assert_eq!(s.conversation().messages(), resumed.messages());
+        let live = s.conversation();
         assert!(!s.is_running());
+        drop(s);
+        let (_, resumed) = History::open(&dir.join("s.jsonl"), "s", &dir, "sonnet").unwrap();
+        assert_eq!(live.messages(), resumed.messages());
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -1434,15 +1436,17 @@ mod tests {
         s.send("Continue.");
         assert_eq!(told(&s, 1), ["taken", "idle"]);
         check_request(model.model_requests()[1].json(), "completed-tool", "Continue.");
+        let live = s.conversation();
+        drop(s);
         let (_, disk) = History::open(&path, "s", &dir, "sonnet").unwrap();
-        assert_eq!(disk, s.conversation());
+        assert_eq!(disk, live);
 
         let restarted = Session::open_file("s", config, &copied, wake).unwrap();
         restarted.send("Resume.");
         assert_eq!(told(&restarted, 1), ["taken", "idle"]);
         check_request(model.model_requests()[2].json(), "outcome is unknown", "Resume.");
         assert_eq!(std::fs::read_to_string(dir.join("ran.txt")).unwrap().lines().count(), 1);
-        drop((s, restarted));
+        drop(restarted);
         std::fs::remove_dir_all(dir).unwrap();
     }
 }

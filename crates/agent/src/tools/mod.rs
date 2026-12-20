@@ -19,7 +19,7 @@ use crate::store::Loaded;
 pub mod bash;
 mod capture;
 mod capture_budget;
-mod capture_space;
+pub(crate) mod capture_space;
 mod edit;
 pub mod fetch;
 mod git_ssh;
