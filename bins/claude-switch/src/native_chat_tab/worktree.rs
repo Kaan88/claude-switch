@@ -114,8 +114,14 @@ fn native_worktree_shots() {
                 base_url: "http://127.0.0.1:9".into(),
                 key_env: None,
                 chatgpt: false,
+                provider: None,
                 cold_minutes: None,
-                models: vec![NativeModel { id: "fixture".into(), context_window: None, efforts: Vec::new() }],
+                models: vec![NativeModel {
+                    id: "fixture".into(),
+                    context_window: None,
+                    manual_window: false,
+                    efforts: Vec::new(),
+                }],
             }];
             let checkout = tempfile::tempdir().unwrap();
             st.finish_native_worktree(

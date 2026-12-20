@@ -554,6 +554,7 @@ fn a_side_question_survives_a_native_tab_model_switch() {
     st.config.native_agent.endpoints[0].models.push(NativeModel {
         id: "opus".into(),
         context_window: Some(200_000),
+        manual_window: false,
         efforts: Vec::new(),
     });
     let pane = st.tabs.get_mut(id).unwrap().opencode_chat.as_mut().unwrap();

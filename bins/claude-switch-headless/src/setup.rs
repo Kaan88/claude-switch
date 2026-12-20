@@ -87,12 +87,20 @@ pub fn endpoint(args: &Args, roots: Option<&Roots>) -> Result<Endpoint, Stop> {
             .unwrap_or_default(),
     };
     let listed = e.models.iter().find(|m| m.id == args.model);
+    let format = match e.format {
+        settings::NativeFormat::OpenAi => Format::OpenAi,
+        settings::NativeFormat::Anthropic => Format::Anthropic,
+        settings::NativeFormat::Responses => Format::Responses,
+        // Its client comes from oi-kit's list and its key from Switch's own Settings page; the
+        // headless binary serves an address of the user's own.
+        settings::NativeFormat::Provider => {
+            return Err(Stop::start(format!(
+                "{name} is a provider of oi-kit's list, which the headless binary does not serve."
+            )));
+        }
+    };
     Ok(Endpoint {
-        format: match e.format {
-            settings::NativeFormat::OpenAi => Format::OpenAi,
-            settings::NativeFormat::Anthropic => Format::Anthropic,
-            settings::NativeFormat::Responses => Format::Responses,
-        },
+        format,
         base_url: e.base_url.clone(),
         key: Some(key),
         context_window: args.context_window.or_else(|| listed.and_then(|m| m.context_window)),

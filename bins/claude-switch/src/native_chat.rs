@@ -8,7 +8,7 @@
 //! Commands the agent does not have (models, agents, slash commands, compaction, undo, sessions)
 //! are answered with a notice and their text put back, never dropped.
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 

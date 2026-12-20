@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 
 use claude_switch_agent::mcp::ServerState;
 use claude_switch_agent::tools::shells::Ending;
-use claude_switch_agent::{End, Event, Failure, Format, Session, Usage, Wake};
+use claude_switch_agent::{End, Event, Failure, Session, Usage, Wake};
 use serde_json::{Value, json};
 
 use crate::args::Args;
@@ -575,7 +575,7 @@ fn failed(kind: Failure, message: String) -> Stop {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use claude_switch_agent::{Config, Secret, event::Unsent};
+    use claude_switch_agent::{Config, Format, Secret, event::Unsent};
 
     fn with_job(test: impl FnOnce(Job<'_>, &dyn Fn() -> Vec<Value>)) {
         with_job_at("http://127.0.0.1:1", test);
