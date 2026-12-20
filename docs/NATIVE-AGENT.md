@@ -71,7 +71,10 @@ skills, and the tools of the tab's MCP servers.
 - `/model` and the model picker move the tab to another model or effort once its turn is over.
 - `/sessions` lists the folder's native sessions. They also show in the Sessions list and Ctrl+K.
 - `/undo` and `/redo` put back the files Write and Edit changed, from copies kept per turn.
-  Changes made by Bash commands are not undone, and the tab says so.
+  The tab asks before a send makes a staged undo final. A headless job reports that the undo
+  needs confirmation and leaves it staged. Changes made by Bash commands are not undone.
+- Recovered drafts fill an empty message box. Extra drafts stay below the conversation with
+  **Put in the message box** and **Discard**. They stay out of the send queue.
 - `/subagents N` sets how many subagents run at once, 4 by default. They use the tab's model,
   unless the call or an agent file names another.
 - `/mcp` lists the tab's MCP servers, and `/mcp allow NAME` lets one of the folder's

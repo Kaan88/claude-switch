@@ -103,6 +103,7 @@ enum OutgoingHit {
     Next,
     Resend(String),
     TakeBack(String),
+    DiscardDraft(String),
     /// "Stop and send now" on a queued message.
     SendNow(String),
 }
@@ -168,7 +169,7 @@ enum ImeSurface {
 enum StagedOpKind {
     Send(Unsent),
     Handover(Unsent),
-    SendCommitRevert { record: Unsent, expected: RevertInfo },
+    SendCommitRevert { record: Unsent, expected: RevertInfo, from_composer: bool },
     Slash { record: Unsent, name: String, text: String },
     Compact { record: Unsent, restore_draft: bool },
     TakeBack(Unsent),
@@ -178,6 +179,7 @@ impl StagedOpKind {
     fn restore_draft(&self) -> bool {
         match self {
             Self::TakeBack(_) => false,
+            Self::SendCommitRevert { from_composer, .. } => *from_composer,
             Self::Compact { restore_draft, .. } => *restore_draft,
             _ => true,
         }
@@ -517,7 +519,9 @@ impl OpenCodePane {
                     self.adopting_unsent.retain(|s| s.record.id != id);
                     self.unadopted_unsent.retain(|u| u.id != id);
                     self.pending_ops.retain(|op| op.unsent().id != id);
-                    self.composer.put_back(&text);
+                    if !self.composer.put_back(&text) && self.native && !text.is_empty() {
+                        self.unadopted_unsent.push(Unsent::draft(text));
+                    }
                     changed = true;
                 }
             }
@@ -571,7 +575,7 @@ impl OpenCodePane {
                         | SendState::CancelUnconfirmed
                         | SendState::Uncertain
                         | SendState::Failed(_)
-                ) || (self.native && o.state == SendState::Held)
+                ) || (self.native && matches!(o.state, SendState::Held | SendState::Draft))
             })
             .map(|o| Unsent { id: o.id.clone(), text: o.text.clone(), cancelling: o.state.is_cancelling() })
             .collect();
@@ -1424,6 +1428,14 @@ impl OpenCodePane {
                         (OutgoingHit::TakeBack(item.id.clone()), "Take back"),
                     ],
                 ),
+                SendState::Draft => (
+                    "Unsent draft".to_owned(),
+                    false,
+                    vec![
+                        (OutgoingHit::TakeBack(item.id.clone()), "Put in the message box"),
+                        (OutgoingHit::DiscardDraft(item.id.clone()), "Discard"),
+                    ],
+                ),
                 SendState::Cancelling => ("Taking back…".to_owned(), false, Vec::new()),
                 SendState::CancelUnconfirmed => (
                     "Could not confirm Take Back.".to_owned(),
@@ -1493,6 +1505,7 @@ impl OpenCodePane {
                 strip_label: match effective_state {
                     SendState::Queued => Some("Queued"),
                     SendState::Held => Some("Not sent"),
+                    SendState::Draft => Some("Unsent draft"),
                     SendState::Uncertain | SendState::CancelUnconfirmed => Some("Not confirmed"),
                     SendState::Failed(_) => Some("Unsent"),
                     _ => None,
@@ -1898,16 +1911,9 @@ impl OpenCodePane {
                 Some(PaneEvent::Redraw)
             }
             ComposerAction::Send(text) => {
-                if let Some(rev) = self.status.revert.clone() {
-                    if self.status.revert_busy.is_some() {
-                        self.composer.set_notice("Wait for the current undo/redo to finish before sending.");
-                        return Some(PaneEvent::Redraw);
-                    }
-                    self.focus_revert();
-                    self.revert.open_commit_send(text, &rev, now);
-                    return Some(PaneEvent::Redraw);
+                if !self.confirm_send(text.clone(), None, now) {
+                    self.stage_prompt(text, false);
                 }
-                self.stage_prompt(text, false);
                 Some(PaneEvent::Redraw)
             }
             ComposerAction::RunSlash { name, text, raw } => {
@@ -2060,6 +2066,17 @@ impl OpenCodePane {
         }
     }
 
+    fn confirm_send(&mut self, text: PromptText, outgoing: Option<String>, now: Instant) -> bool {
+        let Some(rev) = self.status.revert.clone() else { return false };
+        if self.status.revert_busy.is_some() {
+            self.composer.set_notice("Wait for the current undo/redo to finish before sending.");
+        } else {
+            self.focus_revert();
+            self.revert.open_commit_send(text, &rev, outgoing, now);
+        }
+        true
+    }
+
     fn handle_revert_action(&mut self, action: RevertAction) -> Option<PaneEvent> {
         match action {
             RevertAction::Unused => None,
@@ -2070,12 +2087,22 @@ impl OpenCodePane {
                 }
                 Some(PaneEvent::Redraw)
             }
-            RevertAction::CommitAndSend { text, expected } => {
+            RevertAction::CommitAndSend { text, expected, outgoing } => {
                 if self.status.revert.as_ref().is_none_or(|current| !current.same_boundary(&expected)) {
                     self.composer.set_notice(REVERT_CHANGED);
                     return Some(PaneEvent::Redraw);
                 }
-                if self.composer.picture_issue().is_some() || self.composer.prompt() != text {
+                let from_composer = outgoing.is_none();
+                let matches = if let Some(id) = &outgoing {
+                    self.status.outgoing.iter().any(|o| {
+                        o.id == *id
+                            && o.text == text
+                            && matches!(o.state, SendState::Held | SendState::Uncertain | SendState::Failed(_))
+                    })
+                } else {
+                    self.composer.picture_issue().is_none() && self.composer.prompt() == text
+                };
+                if !matches {
                     self.composer.set_notice("The message changed. Send again to confirm the updated draft.");
                     return Some(PaneEvent::Redraw);
                 }
@@ -2087,8 +2114,12 @@ impl OpenCodePane {
                     self.composer.set_notice("Wait for the current undo/redo to finish before sending.");
                     return Some(PaneEvent::Redraw);
                 }
-                let id = crate::opencode_chat::new_message_id();
-                self.stage_send(StagedOpKind::SendCommitRevert { record: Unsent::new(id, text), expected });
+                let id = outgoing.unwrap_or_else(crate::opencode_chat::new_message_id);
+                self.stage_send(StagedOpKind::SendCommitRevert {
+                    record: Unsent::new(id, text),
+                    expected,
+                    from_composer,
+                });
                 Some(PaneEvent::Redraw)
             }
             RevertAction::Redo { expected } => {
@@ -2145,7 +2176,7 @@ impl OpenCodePane {
         }
     }
 
-    fn activate_outgoing(&mut self, hit: OutgoingHit) {
+    fn activate_outgoing(&mut self, hit: OutgoingHit, now: Instant) {
         self.outgoing_delta = 0.0;
         match hit {
             OutgoingHit::Previous => {
@@ -2162,6 +2193,9 @@ impl OpenCodePane {
                         .find(|o| o.id == id && matches!(o.state, SendState::Uncertain | SendState::Failed(_)))
                 {
                     let record = Unsent::new(id.clone(), item.text.clone());
+                    if self.native && self.confirm_send(record.text.clone(), Some(id.clone()), now) {
+                        return;
+                    }
                     let operation = self.operation_token();
                     if self.port.send(Command::Resend { operation, id }) {
                         self.staged_sends.push(Submitted { operation, record });
@@ -2173,8 +2207,14 @@ impl OpenCodePane {
             OutgoingHit::SendNow(id) => {
                 // The status may have moved on since the frame that drew it.
                 let gate = self.send_now_gate();
-                let state = self.status.outgoing.iter().find(|o| o.id == id).map(|o| &o.state);
-                if !state.is_some_and(|state| send_now_button(&gate, &self.status.run, state).0) {
+                let Some(item) = self.status.outgoing.iter().find(|o| o.id == id) else { return };
+                if !send_now_button(&gate, &self.status.run, &item.state).0 {
+                    return;
+                }
+                if self.native
+                    && item.state == SendState::Held
+                    && self.confirm_send(item.text.clone(), Some(id.clone()), now)
+                {
                     return;
                 }
                 if self.port.send(Command::SendNow { id: id.clone() }) {
@@ -2196,6 +2236,11 @@ impl OpenCodePane {
                         self.tag_staged_ops(0);
                         let _ = self.dispatch_staged_ops(0);
                     }
+                }
+            }
+            OutgoingHit::DiscardDraft(id) => {
+                if self.status.outgoing.iter().any(|o| o.id == id && o.state == SendState::Draft) {
+                    self.port.send(Command::DiscardDraft { id });
                 }
             }
         }
@@ -2625,7 +2670,7 @@ impl OpenCodePane {
             && let Some(hit) = self.outgoing_pressed.take()
         {
             if self.hit_outgoing(x, y).as_ref() == Some(&hit) {
-                self.activate_outgoing(hit);
+                self.activate_outgoing(hit, now);
             }
             return Some(PaneEvent::Redraw);
         }
@@ -2839,7 +2884,7 @@ impl OpenCodePane {
             } else if name == Some(&KeyName::Escape) {
                 self.outgoing_focus = None;
             } else if matches!(name, Some(KeyName::Enter | KeyName::Space)) && mods.none() && !repeat {
-                self.activate_outgoing(hit);
+                self.activate_outgoing(hit, now);
             }
             return Some(PaneEvent::Redraw);
         }
@@ -3525,9 +3570,15 @@ impl ChatPane for OpenCodePane {
         OpenCodePane::attach(self)
     }
 
-    fn adopt_native_work(&mut self, draft: Option<DraftText>, unsent: Vec<Unsent>) {
-        if let Some(draft) = draft {
-            self.composer.put_back(&draft.prompt);
+    fn adopt_native_work(&mut self, draft: Option<DraftText>, mut unsent: Vec<Unsent>) {
+        let can_fill = !self.composer.saved_draft().has_content();
+        let draft = draft
+            .filter(DraftText::has_content)
+            .or_else(|| if can_fill { Unsent::take_draft(&mut unsent) } else { None });
+        if let Some(draft) = draft
+            && (!can_fill || !self.composer.put_back(&draft.prompt))
+        {
+            unsent.push(Unsent::draft(draft.prompt));
         }
         self.unadopted_unsent.extend(unsent);
         self.drain();

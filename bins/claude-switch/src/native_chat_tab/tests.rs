@@ -69,7 +69,7 @@ fn held_native_prompts_survive_model_switch_save_and_restore_and_count_as_unsent
 
 #[test]
 fn handover_keeps_the_previous_draft_and_held_prompt() {
-    use crate::opencode_chat::types::Unsent;
+    use crate::opencode_chat::types::{SendState, Unsent};
     let model = FakeModel::start(vec![fake::anthropic_turn(&["Continued."], &[], Tokens::default())]);
     let (mut st, id, _) = tab_with_history("held-handover", &model);
     let tab = st.tabs.get(id).unwrap();
@@ -90,9 +90,48 @@ fn handover_keeps_the_previous_draft_and_held_prompt() {
             && st.tabs.get(id).unwrap().opencode_chat.as_ref().unwrap().attach().unsent.len() == 2
     });
     let pane = st.tabs.get(id).unwrap().opencode_chat.as_ref().unwrap();
+    assert!(
+        pane.attention_status()
+            .unwrap()
+            .outgoing
+            .iter()
+            .any(|o| { o.state == SendState::Draft && o.text.full == "Draft for later" })
+    );
     let mut texts: Vec<_> = pane.attach().unsent.into_iter().map(|u| u.text.full).collect();
     texts.sort();
     assert_eq!(texts, ["Already held", "Draft for later"]);
+}
+
+#[test]
+fn restored_drafts_fill_an_empty_composer_and_keep_the_rest_unsent() {
+    use crate::opencode_chat::types::{SendState, Unsent};
+
+    let model = FakeModel::start(Vec::new());
+    let (mut st, id, _) = tab_with_history("restored-drafts", &model);
+    let tab = st.tabs.get(id).unwrap();
+    let saved = tab.native.clone().unwrap();
+    let folder = tab.folder.clone().unwrap();
+    st.close_tab_now(id);
+    let first = Unsent::draft("First draft".into());
+    let second = Unsent::draft("Second draft".into());
+    let held = Unsent::new("draft_copy_msg_held", "Already sent once");
+    let id =
+        st.open_native_agent_tab_with_unsent(&folder, Some(saved), None, vec![first, second.clone(), held]).unwrap();
+    let check = |st: &AppState, id| {
+        let pane = st.tabs.get(id).unwrap().opencode_chat.as_ref().unwrap();
+        assert_eq!(pane.draft().unwrap().prompt.full, "First draft");
+        assert!(pane.attach().unsent.contains(&second));
+        let status = pane.attention_status().unwrap();
+        assert_eq!(status.outgoing[0].state, SendState::Draft);
+        assert_eq!(status.outgoing[1].state, SendState::Held);
+    };
+    check(&st, id);
+    let saved = crate::resume_tabs::saved_text(&st.tabs);
+    st.close_tab_now(id);
+    crate::resume_tabs::restore_native_rows(&mut st, &saved);
+    let id = st.tabs.list.iter().find(|t| t.native.is_some()).unwrap().id;
+    check(&st, id);
+    assert!(model.model_requests().is_empty());
 }
 
 fn endpoint(url: &str) -> Endpoint {

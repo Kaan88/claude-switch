@@ -50,14 +50,14 @@ pub(super) enum RevertAction {
     Unused,
     Redraw,
     Stage { message_id: String, files: bool },
-    CommitAndSend { text: PromptText, expected: RevertInfo },
+    CommitAndSend { text: PromptText, expected: RevertInfo, outgoing: Option<String> },
     Redo { expected: RevertInfo },
 }
 
 #[derive(Clone, Debug)]
 enum CardKind {
     Undo { message_id: String, prompt: String, running: bool },
-    CommitSend { text: PromptText, prompt_preview: String, expected: RevertInfo },
+    CommitSend { text: PromptText, prompt_preview: String, expected: RevertInfo, outgoing: Option<String> },
     Redo { expected: RevertInfo },
 }
 
@@ -188,10 +188,12 @@ impl RevertCard {
         ));
     }
 
-    pub fn open_commit_send(&mut self, text: PromptText, revert: &RevertInfo, now: Instant) {
+    pub fn open_commit_send(&mut self, text: PromptText, revert: &RevertInfo, outgoing: Option<String>, now: Instant) {
         let prompt_preview = collapse_single_line(&text, 160);
-        self.state =
-            Some(ConfirmState::new(CardKind::CommitSend { text, prompt_preview, expected: revert.clone() }, now));
+        self.state = Some(ConfirmState::new(
+            CardKind::CommitSend { text, prompt_preview, expected: revert.clone(), outgoing },
+            now,
+        ));
     }
 
     pub fn open_redo(&mut self, expected: RevertInfo, now: Instant) {
@@ -597,7 +599,9 @@ impl RevertCard {
         };
         match state.kind {
             CardKind::Undo { message_id, .. } => RevertAction::Stage { message_id, files: idx == 0 },
-            CardKind::CommitSend { text, expected, .. } => RevertAction::CommitAndSend { text, expected },
+            CardKind::CommitSend { text, expected, outgoing, .. } => {
+                RevertAction::CommitAndSend { text, expected, outgoing }
+            }
             CardKind::Redo { expected } => RevertAction::Redo { expected },
         }
     }

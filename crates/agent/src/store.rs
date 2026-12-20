@@ -107,8 +107,11 @@ impl Store {
     }
 
     pub(crate) fn reload(&self, conversation: Conversation) {
-        *self.conversation.lock().unwrap() = conversation;
-        self.changed();
+        let mut current = self.conversation.lock().unwrap();
+        if *current != conversation {
+            *current = conversation;
+            self.changed();
+        }
     }
 
     pub fn append(&self, message: Message) -> Result<()> {

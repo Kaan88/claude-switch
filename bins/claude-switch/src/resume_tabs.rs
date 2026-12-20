@@ -90,9 +90,13 @@ fn merge_native_work(kept: &mut Entry, other: &mut Entry) {
             if named && work.unsent.iter().any(|u| u.id.starts_with(&copy) && u.text == message.text) {
                 continue;
             }
-            let prefix = if named { &copy } else { "draft_copy_" };
-            message.id = format!("{prefix}{}", crate::opencode_chat::new_session_id());
-            message.cancelling = false;
+            if !named && message.is_draft() {
+                message = crate::opencode_chat::types::Unsent::draft(message.text);
+            } else {
+                let prefix = if named { &copy } else { "draft_copy_" };
+                message.id = format!("{prefix}{}", crate::opencode_chat::new_session_id());
+                message.cancelling = false;
+            }
         }
         work.unsent.push(message);
     }
@@ -100,12 +104,9 @@ fn merge_native_work(kept: &mut Entry, other: &mut Entry) {
         work.draft = incoming.draft;
     } else if let Some(draft) = incoming.draft
         && work.draft.as_ref().is_none_or(|kept| kept.prompt != draft.prompt)
-        && !work.unsent.iter().any(|u| u.id.starts_with("draft_") && u.text == draft.prompt)
+        && !work.unsent.iter().any(|u| u.is_draft() && u.text == draft.prompt)
     {
-        work.unsent.push(crate::opencode_chat::types::Unsent::new(
-            format!("draft_{}", crate::opencode_chat::new_session_id()),
-            draft.prompt,
-        ));
+        work.unsent.push(crate::opencode_chat::types::Unsent::draft(draft.prompt));
     }
 }
 

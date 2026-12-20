@@ -617,6 +617,33 @@ mod tests {
     }
 
     #[test]
+    fn input_on_a_resumed_undo_requires_confirmation() {
+        use claude_switch_agent::fake::{self, FakeModel};
+
+        let model = FakeModel::start(vec![fake::anthropic_turn(&["First."], &[], Default::default())]);
+        with_job_at(&model.url, |mut job, read| {
+            let first = job.session.send("First prompt");
+            let until = Instant::now() + Duration::from_secs(20);
+            while job.session.is_running() {
+                assert!(Instant::now() < until);
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            job.session.drain();
+            let staged = job.session.stage_undo(&first, false).unwrap();
+            job.send("Unchecked prompt".into(), Sent { uuid: Some("u2".into()), line: false });
+            for event in job.session.drain() {
+                job.event(event);
+            }
+            let result = read().into_iter().find(|event| event["type"] == "result").unwrap();
+            assert_eq!(result["is_error"], true);
+            assert!(result.to_string().contains("Confirm the staged undo"));
+            assert!(job.sent.is_empty());
+            assert_eq!(job.session.staged(), Some(staged));
+            assert_eq!(model.model_requests().len(), 1);
+        });
+    }
+
+    #[test]
     fn stopping_keeps_completed_turn_results_separate() {
         with_job(|mut job, read| {
             pending(&mut job, "first", "u1");

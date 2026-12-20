@@ -482,6 +482,9 @@ impl AppState {
                 self.tabs.list.iter().find(|t| t.native.as_ref().is_some_and(|n| n.session == saved.session))
         {
             let id = tab.id;
+            if let Some(pane) = self.tabs.get_mut(id).and_then(|tab| tab.opencode_chat.as_mut()) {
+                pane.adopt_native_work(draft, unsent);
+            }
             self.show_tab(id);
             return Ok(id);
         }
@@ -629,7 +632,7 @@ impl AppState {
         folder: &Path,
         native: &NativeTab,
         draft: Option<DraftText>,
-        unsent: Vec<crate::opencode_chat::types::Unsent>,
+        mut unsent: Vec<crate::opencode_chat::types::Unsent>,
         handover: bool,
         previous: Option<&claude_switch_agent::Session>,
     ) -> Result<NativeParts, String> {
@@ -684,6 +687,9 @@ impl AppState {
             ModelRef { provider: endpoint.name.clone(), id: native.model.clone(), variant: native.effort.clone() };
         let meter = Arc::new(crate::native_chat::Meter::default());
         let history = session.history_file();
+        let draft = draft
+            .filter(DraftText::has_content)
+            .or_else(|| crate::opencode_chat::types::Unsent::take_draft(&mut unsent));
         let port =
             crate::native_chat::NativePort::new(session, model, config.context_window, meter.clone(), wake.clone())
                 .with_unsent(unsent)
@@ -987,10 +993,7 @@ impl AppState {
         let native = NativeTab { session: crate::opencode_chat::new_session_id(), ..old };
         let mut unsent = tab.opencode_chat.as_ref().map(|pane| pane.attach().unsent).unwrap_or_default();
         if let Some(draft) = tab.opencode_chat.as_ref().and_then(|pane| pane.draft()) {
-            unsent.push(crate::opencode_chat::types::Unsent::new(
-                format!("draft_{}", crate::opencode_chat::new_session_id()),
-                draft.prompt,
-            ));
+            unsent.push(crate::opencode_chat::types::Unsent::draft(draft.prompt));
         }
         let (pane, live) = self.native_pane(&folder, &native, Some(text.into()), unsent, true, None)?;
         let tab = self.tabs.get_mut(id).ok_or("The tab was closed.")?;

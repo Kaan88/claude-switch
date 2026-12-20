@@ -34,18 +34,27 @@ pub type Wake = Arc<dyn Fn() + Send + Sync>;
 pub enum ActionError {
     Writer(String),
     Changed(&'static str),
+    UndoRequired,
+    Undo(String),
 }
 
 impl std::fmt::Display for ActionError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::Writer(why) => f.write_str(why),
+            Self::Writer(why) | Self::Undo(why) => f.write_str(why),
             Self::Changed(why) => f.write_str(why),
+            Self::UndoRequired => f.write_str("Confirm the staged undo before sending, or choose Redo."),
         }
     }
 }
 
 impl std::error::Error for ActionError {}
+
+/// The staged undo and the conversation revision the user reviewed.
+pub struct UndoBoundary {
+    pub staged: crate::undo::Staged,
+    pub version: u64,
+}
 
 impl Drop for Inner {
     fn drop(&mut self) {
@@ -141,6 +150,10 @@ pub(crate) struct Submission {
 }
 
 impl Submission {
+    fn new(prompt: Prompt) -> Self {
+        Self { id: format!("msg_{}", uuid::Uuid::new_v4()), prompt }
+    }
+
     pub(crate) fn message(&self, text: String) -> Message {
         let mut message = self.prompt.message(text);
         message.id = Some(self.id.clone());
@@ -600,6 +613,10 @@ impl Session {
         self.inner.undo.staged()
     }
 
+    pub fn undo_boundary(&self) -> Option<UndoBoundary> {
+        self.staged().map(|staged| UndoBoundary { staged, version: self.version() })
+    }
+
     /// The prompts from `message_id` on, oldest first: what an undo to it takes back.
     fn prompts_from(&self, message_id: &str) -> Option<Vec<String>> {
         let prompts: Vec<String> = crate::shown::shown(&self.inner.store.snapshot())
@@ -652,23 +669,6 @@ impl Session {
         }
         confirmed(self.staged().as_ref())?;
         self.inner.undo.redo(restore_files)
-    }
-
-    /// Makes the staged undo final before a new prompt: the undone messages leave the conversation.
-    pub fn commit_undo(&self) -> Result<(), String> {
-        self.commit_undo_if(|_| Ok(()))
-    }
-
-    pub fn commit_undo_if(
-        &self,
-        confirmed: impl FnOnce(Option<&crate::undo::Staged>) -> Result<(), String>,
-    ) -> Result<(), String> {
-        let (state, _) = self.action_state().map_err(|e| e.to_string())?;
-        if state.running || !state.asking.is_empty() {
-            return Err("Stop the turn before undoing.".into());
-        }
-        confirmed(self.staged().as_ref())?;
-        self.inner.commit_staged()
     }
 
     /// Save completed tool results still held in memory.
@@ -819,21 +819,43 @@ impl Session {
     /// Sends a message. While a turn runs it waits and goes when the turn ends. While calls wait
     /// for an answer, they are left unrun and the message starts the next turn. Returns its id.
     pub fn send(&self, prompt: impl Into<Prompt>) -> String {
-        let id = format!("msg_{}", uuid::Uuid::new_v4());
-        let submission = Submission { id: id.clone(), prompt: prompt.into() };
-        let mut state = match self.action_state() {
-            Ok((state, _)) => state,
-            Err(error) => {
-                self.inner.events.push([
-                    Event::Unsent(vec![submission.unsent()]),
-                    Event::Idle(End::Failed { kind: event::Failure::Other, message: error.to_string() }),
-                ]);
-                return id;
+        let submission = Submission::new(prompt.into());
+        let id = submission.id.clone();
+        let unsent = event::Unsent { id: id.clone(), text: submission.prompt.text.clone() };
+        if let Err(error) = self.submit(submission, None) {
+            self.inner.events.push([
+                Event::Unsent(vec![unsent]),
+                Event::Idle(End::Failed { kind: event::Failure::Other, message: error.to_string() }),
+            ]);
+        }
+        id
+    }
+
+    /// Submit after the caller has handled the prompt in its own interface. Only the staged
+    /// boundary the user confirmed can be committed, after ownership and reload.
+    pub fn try_send(&self, prompt: impl Into<Prompt>, confirmed: Option<&UndoBoundary>) -> Result<String, ActionError> {
+        let submission = Submission::new(prompt.into());
+        let id = submission.id.clone();
+        self.submit(submission, confirmed)?;
+        Ok(id)
+    }
+
+    fn submit(&self, submission: Submission, confirmed: Option<&UndoBoundary>) -> Result<(), ActionError> {
+        let (mut state, _) = self.action_state()?;
+        match (self.staged().as_ref(), confirmed) {
+            (None, None) => {}
+            (Some(_), None) => return Err(ActionError::UndoRequired),
+            (Some(staged), Some(expected)) if *staged == expected.staged && self.version() == expected.version => {
+                if state.running || !state.asking.is_empty() {
+                    return Err(ActionError::Undo("Stop the turn before undoing.".into()));
+                }
+                self.inner.commit_staged(staged).map_err(ActionError::Undo)?;
             }
-        };
+            (_, Some(_)) => return Err(ActionError::Changed("The staged undo changed. Review it, then send again.")),
+        }
         if state.running {
             state.queue.push_back(submission);
-            return id;
+            return Ok(());
         }
         let unanswered = !std::mem::take(&mut state.asking).is_empty();
         state.running = true;
@@ -845,17 +867,11 @@ impl Session {
             if unanswered {
                 inner.close_asks().await;
             }
-            // A staged undo is made final before the next message, whichever way it is sent, so
-            // the model never reads undone turns over files that were put back.
-            if let Err(e) = inner.commit_staged() {
-                inner.finish(End::Failed { kind: event::Failure::Other, message: e }, Some(submission.unsent()));
-                return;
-            }
             if inner.enter(submission) {
                 inner.run(cancel).await
             }
         });
-        id
+        Ok(())
     }
 
     /// Answers a call that asked. An answer for a call that is not waiting is ignored. When the
@@ -1041,9 +1057,8 @@ impl Drop for Session {
 }
 
 impl Inner {
-    /// Makes the staged undo, if any, final: the undone messages leave the conversation.
-    fn commit_staged(&self) -> Result<(), String> {
-        let Some(staged) = self.undo.staged() else { return Ok(()) };
+    /// Makes the confirmed staged undo final: the undone messages leave the conversation.
+    fn commit_staged(&self, staged: &crate::undo::Staged) -> Result<(), String> {
         let conversation = self.store.snapshot();
         let prompts: Vec<String> = crate::shown::shown(&conversation)
             .into_iter()
@@ -1106,19 +1121,19 @@ impl Inner {
                 // Messages the turn took and could not save: they come back, and the ones behind
                 // them too, so that none overtakes another.
                 let mut unsent: Vec<_> = self.events.steering.lock().unwrap().drain(..).collect();
-                if !unsent.is_empty() || self.store.has_unsaved_results() {
+                if !unsent.is_empty() || cancel.is_cancelled() || self.store.has_unsaved_results() {
                     unsent.extend(state.queue.drain(..).map(Submission::unsent));
                 }
                 if !unsent.is_empty() {
                     self.events.queue(Event::Unsent(unsent));
                 }
                 let next = match state.queue.pop_front() {
-                    Some(text) if !cancel.is_cancelled() => {
+                    Some(text) => {
                         cancel = CancellationToken::new();
                         state.cancel = Some(cancel.clone());
                         Some(text)
                     }
-                    _ => {
+                    None => {
                         state.running = false;
                         state.cancel = None;
                         None
@@ -1526,7 +1541,7 @@ mod tests {
                 let owner = Session::open_file("s", config.clone(), &path, wake.clone()).unwrap();
                 owner.stage_undo("one", false).unwrap();
                 let reader = Session::open_file("s", config.clone(), &path, wake.clone()).unwrap();
-                let confirmed = reader.staged();
+                let confirmed = reader.undo_boundary();
                 let version = reader.version();
                 let before = reader.conversation();
                 if undo_changed {
@@ -1540,7 +1555,11 @@ mod tests {
                 let saved = std::fs::read(&path).unwrap();
                 let validate = |undo: Option<&crate::undo::Staged>| {
                     assert_eq!(undo, actual_undo.as_ref(), "validate against the reloaded undo");
-                    if undo == confirmed.as_ref() { Ok(()) } else { Err("confirm again".into()) }
+                    if undo == confirmed.as_ref().map(|confirmed| &confirmed.staged) {
+                        Ok(())
+                    } else {
+                        Err("confirm again".into())
+                    }
                 };
                 let error = match action {
                     Action::Send => {
@@ -1550,7 +1569,9 @@ mod tests {
                         assert!(!reason);
                         String::new()
                     }
-                    Action::ConfirmUndo => reader.commit_undo_if(validate).unwrap_err(),
+                    Action::ConfirmUndo => {
+                        reader.try_send("Wait for review.", confirmed.as_ref()).unwrap_err().to_string()
+                    }
                     Action::Redo => reader.redo_if(false, validate).unwrap_err(),
                     Action::Compact => reader.compact("A summary.", version).unwrap_err(),
                     Action::Handover => reader.prepare_history_read().unwrap_err(),
@@ -1558,6 +1579,12 @@ mod tests {
                     Action::StageUndo => reader.stage_undo("one", false).unwrap_err(),
                 };
                 assert!(matches!(action, Action::Send) || error.contains("changed"), "{action:?}: {error}");
+                if matches!(action, Action::ConfirmUndo) {
+                    assert!(matches!(
+                        reader.try_send("Still waiting for review.", confirmed.as_ref()),
+                        Err(ActionError::Changed(_))
+                    ));
+                }
                 assert_eq!(reader.staged(), actual_undo, "{action:?}");
                 assert_eq!(reader.conversation() == before, undo_changed, "{action:?}");
                 assert_eq!(std::fs::read(&path).unwrap(), saved, "{action:?}");

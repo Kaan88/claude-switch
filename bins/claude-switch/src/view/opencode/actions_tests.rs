@@ -684,6 +684,41 @@ fn sending_while_revert_staged_asks_before_committing_and_blocks_compact_and_sla
 }
 
 #[test]
+fn native_held_send_now_confirms_the_same_prompt_without_clearing_the_composer() {
+    use crate::opencode_chat::types::{Outgoing, SendState};
+
+    let port = TestPort::default();
+    let mut staged = ready_status_with_commands();
+    let expected = RevertInfo {
+        message_id: "msg_u2".into(),
+        part_id: None,
+        snapshot: None,
+        files: Vec::new(),
+        hidden_messages: 1,
+    };
+    staged.revert = Some(expected.clone());
+    staged.outgoing = vec![Outgoing { id: "restored".into(), text: "Held prompt".into(), state: SendState::Held }];
+    port.push(Update::Status(Box::new(staged)));
+    let mut pane = OpenCodePane::new(Box::new(port.clone()), PathBuf::from("C:/repo"), "Other draft".into());
+    pane.set_native();
+    let now = Instant::now();
+    pane.activate_outgoing(super::OutgoingHit::SendNow("restored".into()), now);
+    assert!(pane.revert_confirm_open());
+    assert!(port.take_commands().is_empty());
+
+    let armed = now + Duration::from_millis(550);
+    pane.key(Some(&KeyName::Down), Mods::default(), None, false, armed);
+    pane.key(Some(&KeyName::Enter), Mods::default(), None, false, armed);
+    pane.tag_staged_ops(1);
+    assert!(pane.dispatch_staged_ops(1));
+    assert_eq!(pane.draft(), "Other draft");
+    assert!(matches!(port.take_commands().as_slice(),
+        [Command::SendCommitRevert { id, text, expected: actual, .. }]
+        if id == "restored" && text.full == "Held prompt" && actual == &expected
+    ));
+}
+
+#[test]
 fn clicking_the_find_field_dismisses_undo_before_typing_a_choice_digit() {
     let port = TestPort::default();
     port.push(Update::Status(Box::new(ready_status_with_commands())));

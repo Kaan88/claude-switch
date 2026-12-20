@@ -23,7 +23,7 @@ use crate::opencode_chat::panels::{
 use crate::opencode_chat::types::{
     Activity, Ask, AskKey, Choice, Command, CommandInfo, Decision, Field, FieldKind, FormAsk, LinkState, ModelInfo,
     ModelRef, Outgoing, PermissionAsk, Port, PromptText, RevertBusy, RevertFile, RevertInfo, RunState, SendState,
-    SessionCheck, SessionList, SessionSummary, SessionTarget, Status, Step, StepKind, Update,
+    SessionCheck, SessionList, SessionSummary, SessionTarget, Status, Step, StepKind, Unsent, Update,
 };
 use claude_switch_agent::commands::CustomCommand;
 use claude_switch_agent::subagents::ChildState as SubState;
@@ -248,7 +248,7 @@ impl NativePort {
         {
             let mut inner = self.inner.lock().unwrap();
             for prompt in unsent {
-                inner.set_outgoing(&prompt.id, prompt.text, SendState::Held);
+                inner.adopt(prompt);
             }
         }
         self
@@ -279,7 +279,7 @@ impl NativePort {
         };
         status.title = session.title();
         status.notice = session.writer_status().err();
-        status.revert = session.staged().map(|s| revert_info(&s, session.cwd(), 0));
+        status.revert = session.staged().map(|s| revert_info(&s, session.cwd(), session.version()));
         status.client_commands = Some(CLIENT_COMMANDS);
         status.panels.context.limit = context_window;
         let mut inner = Inner {
@@ -357,33 +357,51 @@ impl Inner {
         }
     }
 
-    fn send_text(&mut self, id: String, text: PromptText) {
-        match self.session.prepare_action() {
-            Ok(true) => {
-                self.status.notice = None;
-                self.status_changed = true;
-            }
-            Ok(false) => {}
-            Err(claude_switch_agent::session::ActionError::Changed(why)) => {
-                self.status.outgoing.retain(|outgoing| outgoing.id != id);
-                self.early.push(Update::PutBack { id, text });
-                self.notice(why);
-                return;
-            }
-            Err(why) => {
-                self.set_outgoing(&id, text, SendState::Held);
-                self.notice(&why.to_string());
-                return;
-            }
-        }
+    fn send_text(&mut self, id: String, text: PromptText, expected: Option<&RevertInfo>) -> bool {
+        use claude_switch_agent::session::ActionError;
+
+        let outgoing = self.status.outgoing.iter().any(|o| o.id == id);
+        let was_read_only = self.session.writer_status().is_err();
         let idle = !self.session.is_running();
         let pictures =
             text.pictures.iter().filter_map(|p| Some((p.media_type.clone(), STANDARD.encode(p.bytes()?)))).collect();
-        let submission = self.session.send(claude_switch_agent::Prompt { text: text.full.clone(), pictures });
+        let prompt = claude_switch_agent::Prompt { text: text.full.clone(), pictures };
+        let submission = if let Some(expected) = expected {
+            self.session.prepare_action().and_then(|_| {
+                let boundary = self.session.undo_boundary();
+                confirmed_undo(boundary.as_ref().map(|b| &b.staged), expected, &self.session)
+                    .map_err(ActionError::Undo)?;
+                self.session.try_send(prompt, boundary.as_ref())
+            })
+        } else {
+            self.session.try_send(prompt, None)
+        };
+        let submission = match submission {
+            Ok(submission) => submission,
+            Err(why) => {
+                match why {
+                    ActionError::Writer(_) if expected.is_none() => self.set_outgoing(&id, text, SendState::Held),
+                    ActionError::UndoRequired if outgoing => {}
+                    _ => {
+                        self.status.outgoing.retain(|o| o.id != id);
+                        self.early.push(Update::PutBack { id, text });
+                    }
+                }
+                self.notice(&why.to_string());
+                return false;
+            }
+        };
+        if was_read_only {
+            self.status.notice = None;
+        }
+        if expected.is_some() {
+            self.status.revert = None;
+        }
         let state = if idle { SendState::Sending } else { SendState::Queued };
         self.set_outgoing(&id, text.clone(), state);
         self.waiting.insert(submission, (id, text));
         self.start_turn();
+        true
     }
 
     fn set_outgoing(&mut self, id: &str, text: PromptText, state: SendState) {
@@ -556,7 +574,7 @@ impl Inner {
                 if self.status.outgoing.iter().any(|o| o.id == id) {
                     return;
                 }
-                self.send_text(id, text);
+                self.send_text(id, text, None);
             }
             Command::Resend { operation, id } => {
                 self.ack(operation);
@@ -565,7 +583,9 @@ impl Inner {
             Command::SendNow { id } => {
                 if self.status.outgoing.iter().any(|o| o.id == id && o.state == SendState::Held) {
                     self.send_held(&id);
-                } else if self.session.is_running() {
+                } else if self.session.is_running()
+                    && self.status.outgoing.iter().any(|o| o.id == id && o.state == SendState::Queued)
+                {
                     self.send_after_stop = true;
                     self.stop();
                 }
@@ -597,8 +617,12 @@ impl Inner {
             Command::Adopt { operation, unsent } => {
                 self.ack(operation);
                 for u in unsent {
-                    self.set_outgoing(&u.id, u.text, SendState::Held);
+                    self.adopt(u);
                 }
+            }
+            Command::DiscardDraft { id } => {
+                self.status.outgoing.retain(|o| o.id != id || o.state != SendState::Draft);
+                self.status_changed = true;
             }
             Command::Stop => self.stop(),
             Command::Permission { key, decision, message } => {
@@ -691,7 +715,7 @@ impl Inner {
                         let prompt = claude_switch_agent::commands::expand(command, &text);
                         self.ack(operation);
                         if !self.status.outgoing.iter().any(|o| o.id == id) {
-                            self.send_text(id, prompt.into());
+                            self.send_text(id, prompt.into(), None);
                         }
                     }
                     None => self.refuse(operation, &id, raw.into()),
@@ -711,24 +735,18 @@ impl Inner {
             }
             Command::SendCommitRevert { operation, id, text, expected } => {
                 self.ack(operation);
-                match self.session.commit_undo_if(|staged| confirmed_undo(staged, &expected, self.session.cwd())) {
-                    Ok(()) => {
-                        self.status.revert = None;
-                        self.status_changed = true;
-                        self.send_text(id, text);
-                    }
-                    Err(e) => {
-                        self.notice(&e);
-                        self.early.push(Update::PutBack { id, text });
-                    }
+                if let Some(o) = self.status.outgoing.iter().find(|o| o.id == id)
+                    && (!matches!(o.state, SendState::Held | SendState::Uncertain | SendState::Failed(_))
+                        || o.text != text)
+                {
+                    self.notice("The message changed. Review it, then send again.");
+                } else {
+                    self.send_text(id, text, Some(&expected));
                 }
             }
             Command::RevertStage { message_id, files } => self.stage_undo(message_id, files),
             Command::RevertClear { expected, restore_files } => {
-                match self
-                    .session
-                    .redo_if(restore_files, |staged| confirmed_undo(staged, &expected, self.session.cwd()))
-                {
+                match self.session.redo_if(restore_files, |staged| confirmed_undo(staged, &expected, &self.session)) {
                     Ok(left) => {
                         self.status.revert = None;
                         self.built = self.built.map(|_| u64::MAX);
@@ -793,11 +811,27 @@ impl Inner {
         }
     }
 
-    fn send_held(&mut self, id: &str) {
-        let Some(o) = self.status.outgoing.iter().find(|o| o.id == id).cloned() else { return };
+    fn send_held(&mut self, id: &str) -> bool {
+        let Some(o) = self.status.outgoing.iter().find(|o| o.id == id).cloned() else { return false };
         if matches!(o.state, SendState::Held | SendState::Uncertain | SendState::Failed(_)) {
-            self.send_text(o.id, o.text);
+            self.send_text(o.id, o.text, None)
+        } else {
+            false
         }
+    }
+
+    fn adopt(&mut self, mut unsent: Unsent) {
+        if let Some(existing) = self.status.outgoing.iter().find(|o| o.id == unsent.id) {
+            if existing.text == unsent.text {
+                return;
+            }
+            unsent = Unsent::draft(unsent.text);
+        } else if unsent.cancelling && !unsent.is_draft() {
+            // A checkpoint may have caught a Take Back before its text returned to the box.
+            unsent = Unsent::draft(unsent.text);
+        }
+        let state = if unsent.is_draft() { SendState::Draft } else { SendState::Held };
+        self.set_outgoing(&unsent.id, unsent.text, state);
     }
 
     fn stop(&mut self) {
@@ -912,7 +946,9 @@ impl Inner {
                         .map(|o| o.id.clone())
                         .collect();
                     for id in held {
-                        self.send_held(&id);
+                        if !self.send_held(&id) {
+                            break;
+                        }
                     }
                 }
             }
@@ -1069,7 +1105,7 @@ impl Inner {
         match self.session.stage_undo(&message_id, files) {
             Ok(staged) => {
                 let cwd = self.session.cwd().to_path_buf();
-                self.status.revert = Some(revert_info(&staged, &cwd, 0));
+                self.status.revert = Some(revert_info(&staged, &cwd, self.session.version()));
                 self.built = self.built.map(|_| u64::MAX);
                 self.turn_diff();
                 let kept: Vec<PathBuf> =
@@ -1321,7 +1357,7 @@ impl Inner {
         }
         let first = self.built.is_none();
         if self.built != Some(version) {
-            let staged = self.session.staged().map(|staged| revert_info(&staged, self.session.cwd(), 0));
+            let staged = self.session.staged().map(|staged| revert_info(&staged, self.session.cwd(), version));
             let same = match (&self.status.revert, &staged) {
                 (Some(old), Some(new)) => old.same_boundary(new),
                 _ => self.status.revert.is_none() && staged.is_none(),
@@ -1424,8 +1460,9 @@ impl Inner {
             };
             items.insert(id, Item { timestamp: None, kind });
         }
-        let session = (!items.is_empty() || self.status.outgoing.iter().any(|o| o.state != SendState::Held))
-            .then(|| self.session.id().to_owned());
+        let session = (!items.is_empty()
+            || self.status.outgoing.iter().any(|o| !matches!(o.state, SendState::Held | SendState::Draft)))
+        .then(|| self.session.id().to_owned());
         if session != self.status.session {
             self.status.session = session;
             self.status_changed = true;
@@ -1457,19 +1494,19 @@ impl Inner {
 }
 
 /// The pane's view of a staged undo: its prompt and what it did to each file.
-fn confirmed_undo(staged: Option<&Staged>, expected: &RevertInfo, cwd: &Path) -> Result<(), String> {
-    if staged.is_some_and(|staged| revert_info(staged, cwd, 0).same_boundary(expected)) {
+fn confirmed_undo(staged: Option<&Staged>, expected: &RevertInfo, session: &Session) -> Result<(), String> {
+    if staged.is_some_and(|staged| revert_info(staged, session.cwd(), session.version()).same_boundary(expected)) {
         Ok(())
     } else {
         Err(crate::opencode_chat::types::REVERT_CHANGED.into())
     }
 }
 
-fn revert_info(staged: &Staged, cwd: &Path, hidden: usize) -> RevertInfo {
+fn revert_info(staged: &Staged, cwd: &Path, version: u64) -> RevertInfo {
     RevertInfo {
         message_id: staged.message_id.clone(),
         part_id: None,
-        snapshot: None,
+        snapshot: Some(version.to_string()),
         files: staged
             .files
             .iter()
@@ -1480,7 +1517,7 @@ fn revert_info(staged: &Staged, cwd: &Path, hidden: usize) -> RevertInfo {
                 status: f.change.word().to_owned(),
             })
             .collect(),
-        hidden_messages: hidden,
+        hidden_messages: 0,
     }
 }
 
