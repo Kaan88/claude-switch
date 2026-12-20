@@ -4,10 +4,12 @@
 mod evidence;
 mod ledger;
 use crate::redact::Redactor;
+mod request;
 mod running;
 pub use evidence::{Evidence, Snapshot};
 use oi_kit_provider_types::conversation::Conversation;
 use oi_kit_provider_types::conversation::message::{Message, MessageContent, MessageMetadata};
+pub(crate) use request::Capture;
 pub use running::{Policy, running_point, threshold};
 pub(crate) use running::{Progress, Running};
 
@@ -229,8 +231,8 @@ fn visible(m: &Message) -> bool {
     m.is_user_visible() && m.is_agent_visible() && m.error_kind().is_none()
 }
 
-/// Local-only material is assembled from the current branch at request
-/// time. It never goes through the writer or into a later marker.
+/// Assemble session recall material at request time. Only the session's own
+/// model can receive it when summarizing.
 fn local(before: &[Message], cut: usize, budget: usize, recall: bool, replay: usize, redact: &Redactor) -> String {
     use oi_kit_provider_types::{conversation::message::ActionRequiredData, permission::Permission};
     use std::fmt::Write;

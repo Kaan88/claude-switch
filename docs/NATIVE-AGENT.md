@@ -108,14 +108,14 @@ retry after compaction. If two attempts to write the summary fail, work stops wi
 saved. Automatic handovers use the configured writer. Otherwise mid-turn summaries stay on
 the tab's own endpoint, as they do in headless jobs.
 
-The tab's own writer sees the user and assistant text, tool arguments, results and failures.
-Switch compares the resolved address, wire format, model and key or live sign-in with the session
-before using this evidence. Pictures are represented by a label. Large results keep both ends,
-with more space for errors and the newest result in each part. On a 32K model each request
-uses at most 16,000 bytes including the handover instructions, leaving room for the answer.
-An outside writer receives only assistant text, focus and tool categories. Background parts
-use the same rule. Private parts have a separate cache beside the transcript. Neither earlier
-summary markers nor the local call list are sources for an outside writer.
+Switch verifies the address, wire format, model and key or live sign-in before using the tab's
+own model to summarize. It reuses the last request's instructions, tools and messages, appends
+any exchange completed since that request, then asks for a checkpoint. The Findings section
+carries exact numbers, names, paths, decisions and errors forward, including from the previous
+checkpoint. If the full request exceeds the window, Switch splits long evidence across requests
+and keeps their findings together. A reopened tab without a live request also uses excerpts.
+An outside writer receives only assistant text, focus and tool categories. Earlier summary
+markers and the local call list stay with the session.
 
 When a compaction summary has no useful fields, Switch asks once more for concrete findings.
 If it still gets no facts, the muted line says “Thin summary” and work continues with local history.
@@ -129,16 +129,15 @@ copy. Earlier instructions, answers, rejection reasons and call outcomes are dra
 original history. If a message is too long, the summary gives its SessionHistory range. Pictures
 count as about 1,600 tokens each, including screenshots inside tool results. The model sees
 a new screenshot even when the surrounding text needs shortening. This includes embedded MCP images.
-The summary reader skips picture data in oversized native records. A background summary that
-had to leave the last call for the turn can try again on the next request. Each subagent uses the
-window of its selected model when known.
+The summary reader skips picture data in oversized native records. Each subagent uses the window
+of its selected model when known.
 
 Undo and redo work across summaries, including those saved by older versions. Committing
 an undo appends a small `cut` record naming the first prompt removed. Older versions ignore
 this record and can show or send the undone turns if you reopen that session there. Switch
 can still read older sessions with large replacement records.
 
-A turn has a default limit of 1,000 model calls, including summary requests and rejected calls.
+A turn allows 1,000 ordinary model calls by default, including rejected calls. Summary requests are separate.
 When usage is zero, Switch estimates the projected messages, instructions and tool definitions.
 Two consecutive summaries that leave more than three quarters of the point in use stop the turn with
 an explanation before another tool can run. Background preparation leaves the last call for
@@ -163,11 +162,11 @@ Late titles are safe. **Hand over to a new session** in the tab's
 menu goes on in a new session in the same tab; `/compact` and the menu's **Compact** keep their
 short feedback.
 
-For long conversations with automatic handovers, and for headless jobs, the same writer
-starts on finished parts in the background. The session’s `.own.parts` file holds summaries and
-intermediate merges from private evidence. The `.parts` file holds the outside writer’s work. A growing final part waits until compaction. Short
-conversations make no background requests. A change to the evidence or summary instructions
-invalidates the affected parts. The tab checks the current writer and consent before sending each part. The same evidence limits apply as in foreground compaction.
+For long conversations with automatic handovers, an outside writer starts on finished parts in
+the background. The session's `.parts` file holds those summaries and intermediate merges.
+A growing final part waits for compaction. Short conversations make no background requests.
+Changes to evidence or instructions invalidate the affected parts. Switch checks the writer and
+consent before sending each part. The tab's own model writes its checkpoint when compaction starts.
 
 At the handover point a summary lands at once. On a tab whose history stays cached between turns
 (Claude and Codex through the claude-workers gateway, or ChatGPT signed in), an automatic summary

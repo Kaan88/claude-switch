@@ -1,4 +1,4 @@
-//! Local only. Never store these lines on a handover or a summary marker.
+//! Rebuild the call list from local history when preparing a continuation.
 use crate::redact::Redactor;
 use rmcp::model::JsonObject;
 use std::collections::HashMap;

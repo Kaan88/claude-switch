@@ -762,7 +762,8 @@ impl AppState {
                 .cloned()
                 .collect()
         };
-        claude_switch_agent::compaction::Policy::new(
+        let background = opencode_model.is_some() || !owners.is_empty();
+        let policy = claude_switch_agent::compaction::Policy::new(
             prefs.auto_point,
             Arc::new(move |data, own, stopped| {
                 let report = |usage| meter.writer.lock().unwrap().add(usage);
@@ -789,14 +790,11 @@ impl AppState {
                         Err(e) => failed.push(format!("Claude failed ({e})")),
                     }
                 }
-                let mut config = own
-                    .map_err(|e| {
-                        failed.push(format!("the tab's model could not be used ({e})"));
-                        failed.join(", and ")
-                    })?
-                    .clone();
-                config.effort = claude_switch_agent::Effort::Medium;
-                data.make_for(&config, &focus, |config, input| {
+                let config = own.map_err(|e| {
+                    failed.push(format!("the tab's model could not be used ({e})"));
+                    failed.join(", and ")
+                })?;
+                data.make_for(config, &focus, stopped, |config, input| {
                     if stopped() {
                         return Err("Stopped.".into());
                     }
@@ -808,7 +806,6 @@ impl AppState {
                 })
             }),
         )
-        .in_background()
         .while_current(move || {
             let (now, damaged) = claude_switch_core::config::load_checked(&guard);
             !damaged
@@ -816,7 +813,8 @@ impl AppState {
                 && settings.helpers == now.helpers
                 && settings.accounts == now.accounts
                 && settings.current == now.current
-        })
+        });
+        if background { policy.in_background() } else { policy }
     }
 
     /// Starts writing a summary of native tab `id`'s conversation off the window thread, with the
@@ -840,12 +838,7 @@ impl AppState {
         }
         let writer = Self::native_writer(roots, automatic, live.meter.clone());
         let owner = self.native_session(id).ok_or("The tab was closed.")?;
-        let own = self.bound_endpoint(live).and_then(|e| config_for(&self.source, e, &native.model, None)).map(
-            |mut config| {
-                config.effort = claude_switch_agent::Effort::Medium;
-                config
-            },
-        );
+        let own = self.bound_endpoint(live).and_then(|e| config_for(&self.source, e, &native.model, None));
         let job = Job::start(self.wake_fn(), move |cancel, _| {
             let session = claude_switch_core::sessions::read_transcript(&file)
                 .ok_or("The conversation's file could not be read.")?;

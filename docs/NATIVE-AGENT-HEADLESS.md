@@ -140,7 +140,7 @@ people go to stderr.
 - `result`: the answer after the last tool call, or the error's text.
 - `error_kind`, on errors: `auth`, `context_full`, `usage_limit`, `provider`, `turn_limit`,
   `time_limit`, `cancelled`, `input`, `start`, `session`, `stdout_closed` or `internal`.
-- `num_turns` (model calls including summary requests and failed calls), `duration_ms` and `usage` of the turn, in Claude Code's fields.
+- `num_turns` (ordinary model calls including failed calls), `duration_ms` and `usage` of the turn, in Claude Code's fields.
   Usage includes summary tokens and any counts the provider reports on rejected calls. Subagents' tokens are not counted. Use `--disallowedTools SessionHistory` to disable history access.
 - `total_cost_usd` of the job so far, an estimate from the catalogue's prices; `null` when the model
   has none there.

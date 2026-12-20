@@ -3,6 +3,7 @@
 use anyhow::Result;
 use async_trait::async_trait;
 use oi_kit_agent::inference::{InferenceRequestPreparer, PreparedInferenceRequest};
+use oi_kit_agent::machine::MachineSession;
 use oi_kit_agent::operation::InferenceInput;
 use oi_kit_provider_types::conversation::Conversation;
 
@@ -12,6 +13,7 @@ use crate::store::Loaded;
 /// the same text on every call of a session, so the provider can cache it.
 pub(crate) struct Preparer {
     pub system: String,
+    pub capture: std::sync::Arc<crate::compaction::Capture>,
     pub point: Option<u64>,
     pub redact: crate::redact::Redactor,
     /// Told that a model call is about to be made.
@@ -23,6 +25,9 @@ impl InferenceRequestPreparer<Loaded> for Preparer {
     // The plain runner (without automatic compaction) can reopen an
     // already compacted session or receive a manual compaction.
     async fn prepare_session(&self, session: &Loaded) -> Result<Option<Loaded>> {
+        if let Some(conversation) = session.conversation() {
+            self.capture.begin(conversation);
+        }
         Ok(session.projected(self.point, &self.redact))
     }
 

@@ -1250,10 +1250,3 @@ fn oversized_native_tool_pictures_do_not_block_later_summaries() {
         .unwrap();
     assert!(text.contains("initial request") && text.contains("later work"));
 }
-
-#[test]
-fn a_small_private_merge_keeps_both_ends_even_with_escaped_fields() {
-    let fields = |tag: &str| std::array::from_fn(|_| format!("{tag} {} end-{tag}", "\\\"".repeat(740)));
-    let input = merge_request("focus", &[fields("old"), fields("new")], Some(15_744));
-    assert!(input.len() <= 15_744 && input.contains("end-old") && input.contains("end-new"));
-}

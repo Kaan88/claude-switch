@@ -24,7 +24,7 @@ use tokio_util::sync::CancellationToken;
 use crate::config::Config;
 use crate::event::{self, End, Event, Usage};
 use crate::history::{History, LockedWriter};
-use crate::provider::{self, Client};
+use crate::provider;
 use crate::store::{Loaded, Observer, Store};
 use crate::tools::{Context, Tools};
 
@@ -89,7 +89,7 @@ pub struct Session {
 struct Inner {
     id: String,
     config: Config,
-    client: Client,
+    client: Arc<crate::compaction::Capture>,
     store: Store,
     tools: Arc<Tools>,
     events: Events,
@@ -303,18 +303,12 @@ impl Budget {
         Ok(())
     }
 
-    /// Optional work may use spare calls but cannot deny a real request,
-    /// including one racing the background worker for the last slot.
+    /// Defer optional outside work near the end of the turn.
     pub(crate) fn background_call(&self, limit: u32) -> Result<(), String> {
-        if self
-            .calls
-            .try_update(Ordering::AcqRel, Ordering::Acquire, |n| (n < limit.saturating_sub(1)).then(|| n + 1))
-            .is_err()
-        {
+        if self.calls.load(Ordering::Acquire) >= limit.saturating_sub(1) {
             self.background_deferred.store(true, Ordering::Release);
             return Err("No spare calls for a background summary.".into());
         }
-        self.events.push([Event::Calling]);
         Ok(())
     }
 
@@ -484,7 +478,7 @@ impl Session {
         if config.system_prompt.is_empty() {
             config.system_prompt = crate::prompt::system(&crate::prompt::Environment::here(&config.cwd));
         }
-        let client = provider::build_for_session(&config, &id)?;
+        let client = Arc::new(crate::compaction::Capture::new(provider::build_for_session(&config, &id)?));
         let events = Events {
             queue: Arc::default(),
             wake,
@@ -721,7 +715,7 @@ impl Session {
 
     /// Bind an idle handover to this session's live endpoint and original messages.
     pub fn summary_snapshot(&self) -> crate::compaction::Snapshot {
-        crate::compaction::Snapshot::new(&self.inner.config, self.conversation())
+        crate::compaction::Snapshot::new(&self.inner.config, self.conversation(), Some(self.inner.client.clone()))
     }
 
     /// The history owned by this session, for checking the basis of a summary.
@@ -964,7 +958,7 @@ impl Session {
 
     /// Whether the selected model can receive pictures.
     pub fn supports_images(&self) -> bool {
-        self.inner.client.model.supports_vision == Some(true)
+        self.inner.client.client.model.supports_vision == Some(true)
     }
 
     /// The folder its tools run in.
@@ -1166,9 +1160,10 @@ impl Inner {
         let budget = self.budget.lock().unwrap().clone();
         let limit = self.config.max_turns;
         let runner: InferenceRunner<'static, Loaded, crate::store::Effect> =
-            InferenceRunner::new(self.client.provider.clone(), self.client.model.clone()).with_request_preparer(
+            InferenceRunner::new(self.client.clone(), self.client.client.model.clone()).with_request_preparer(
                 Arc::new(crate::machine::Preparer {
                     system: self.config.system_prompt.clone(),
+                    capture: self.client.clone(),
                     redact: crate::redact::Redactor::new(&self.config.api_key),
                     point: crate::compaction::running_point(Default::default(), self.config.context_window),
                     calling: {
@@ -1180,6 +1175,7 @@ impl Inner {
         let inference = match (&self.config.compaction, &self.file) {
             (Some(policy), Some(file)) => Step::Inference(Arc::new(crate::compaction::Running {
                 runner,
+                capture: self.client.clone(),
                 file: file.path().to_owned(),
                 config: self.config.clone(),
                 policy: policy.clone(),

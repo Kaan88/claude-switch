@@ -693,7 +693,7 @@ fn two_summaries_without_progress_end_the_turn() {
 }
 
 #[test]
-fn rejected_requests_and_summary_requests_share_the_limit() {
+fn summary_requests_do_not_use_max_turns() {
     assert_eq!(claude_switch_agent::config::DEFAULT_MAX_TURNS, 1000);
     let dir = Dir::new("rejected-limit");
     let model = FakeModel::start(vec![
@@ -704,7 +704,7 @@ fn rejected_requests_and_summary_requests_share_the_limit() {
             &[],
             Tokens { input: 789, output: 12, ..Default::default() },
         ),
-        fake::anthropic_turn(&["never"], &[], Tokens::default()),
+        fake::anthropic_turn(&["done"], &[], Tokens::default()),
     ]);
     let mut c = Config::new(Format::Anthropic, &model.url, Secret::new("k"), "sonnet");
     c.context_window = Some(272_000);
@@ -723,8 +723,8 @@ fn rejected_requests_and_summary_requests_share_the_limit() {
     .unwrap();
     s.send("work");
     let events = idle(&s, &rx);
-    assert!(matches!(events.last(), Some(Event::Idle(End::TurnLimit))));
-    assert_eq!(model.model_requests().len(), 3);
+    assert!(matches!(events.last(), Some(Event::Idle(End::Done))));
+    assert_eq!(model.model_requests().len(), 4);
     assert_eq!(events.iter().filter(|e| matches!(e, Event::Calling)).count(), 3);
     assert!(events.iter().any(|e| matches!(e,Event::OtherUsage(u) if u.input==789 && u.output==12)));
 }
@@ -945,6 +945,7 @@ fn silent_work_is_evidence_only_for_the_original_destination() {
             Tokens { input: 1000, ..Default::default() },
         ),
         read("second", "missing.txt", 17_000),
+        summary_reply("previous-private-marker"),
         step(3, 1000),
         step(4, 17_000),
         step(5, 1000),
@@ -968,7 +969,10 @@ fn silent_work_is_evidence_only_for_the_original_destination() {
                 2 => writer.base_url.push_str("/other"),
                 _ => {}
             }
-            data.make_for(&writer, "", |_, input| {
+            if i == 0 {
+                return data.own("", &writer, &|| false);
+            }
+            data.make_for(&writer, "", &|| false, |_, input| {
                 assert!(input.len() <= 16_000);
                 let body: serde_json::Value = serde_json::from_str(input.split_once("\nDATA:\n").unwrap().1).unwrap();
                 let evidence = body["evidence"].as_str().unwrap();
@@ -980,11 +984,10 @@ fn silent_work_is_evidence_only_for_the_original_destination() {
                     "File does not exist",
                     "private-command",
                 ] {
-                    assert_eq!(evidence.contains(private), i == 0);
+                    assert!(!evidence.contains(private));
                 }
                 assert!(!evidence.contains("previous-private-marker"));
-                let marker = if i == 0 { "previous-private-marker" } else { "" };
-                Ok(serde_json::json!({"stands":format!("{marker} {evidence}")}).to_string())
+                Ok(r#"{"goal":"public-progress"}"#.into())
             })
         }),
     ));
@@ -1000,78 +1003,38 @@ fn silent_work_is_evidence_only_for_the_original_destination() {
     s.send("private-rule");
     assert!(matches!(idle(&s, &rx).last(), Some(Event::Idle(End::Done))));
     assert_eq!(calls.load(Ordering::Relaxed), 3);
-    assert!(model.model_requests()[3].json()["messages"].to_string().contains("previous-private-marker"));
-}
-
-#[test]
-fn background_parts_keep_private_findings_out_of_outside_merges() {
-    let dir = Dir::new("private-parts");
-    let (release, gate) = mpsc::channel();
-    let (sent, ready) = mpsc::channel();
-    let model = FakeModel::start(vec![
-        fake::anthropic_turn(
-            &[&"a".repeat(72_000)],
-            &[fake::Call("scan", "Glob", serde_json::json!({"pattern":"*.none"}))],
-            Tokens { input: 45_000, ..Default::default() },
-        ),
-        fake::Reply::Gate(gate, Box::new(step(2, 210_000))),
-        fake::anthropic_turn(&["done"], &[], Tokens::default()),
-    ]);
-    let policy = Policy::new(
-        HardPoint::Claude,
-        Arc::new(move |data, own, _| {
-            let own = own.unwrap();
-            let summary = data.make_for(own, "", |_, input| {
-                if input.contains("private-instruction") {
-                    sent.send(()).unwrap();
-                }
-                Ok(r#"{"goal":"private-finding"}"#.into())
-            })?;
-            data.make("", 60_000, |input| {
-                assert!(!input.contains("private-instruction") && !input.contains("private-finding"));
-                assert!(!input.contains("*.none"));
-                Ok(r#"{"goal":"public-progress"}"#.into())
-            })?;
-            Ok(summary)
-        }),
-    )
-    .in_background();
-    let (s, wake) = long(&model, &dir, policy);
-    s.send("private-instruction");
-    ready.recv_timeout(Duration::from_secs(15)).unwrap();
-    release.send(()).unwrap();
-    assert!(matches!(idle(&s, &wake).last(), Some(Event::Idle(End::Done))));
-    assert!(dir.0.join("long.own.parts").is_file() && dir.0.join("long.parts").is_file());
-    assert_eq!(ready.try_iter().count(), 0, "the sealed private prefix was reused");
+    let requests = model.model_requests();
+    let private = requests[3].json()["messages"].to_string();
+    for finding in
+        ["private-rule", "original.txt", "finding-in-file", "missing.txt", "File does not exist", "private-command"]
+    {
+        assert!(private.contains(finding));
+    }
+    assert!(requests[4].json()["messages"].to_string().contains("previous-private-marker"));
 }
 
 #[test]
 fn an_empty_summary_gets_one_clearer_request_and_the_turn_continues() {
     let dir = Dir::new("thin");
-    let model = FakeModel::start(vec![step(1, 210_000), fake::anthropic_turn(&["done"], &[], Tokens::default())]);
-    let tries = Arc::new(AtomicUsize::new(0));
-    let n = tries.clone();
-    let policy = Policy::new(
-        HardPoint::Claude,
-        Arc::new(move |data, own, _| {
-            data.make_for(own.unwrap(), "", |_, input| {
-                let i = n.fetch_add(1, Ordering::Relaxed);
-                assert_eq!(input.contains("Extract concrete facts"), i == 1);
-                assert!(input.contains("*.none"));
-                Ok(if i == 0 {
-                    r#"{"goal":"unknown","stands":"Performed calls but files and progress are unknown."}"#
-                } else {
-                    r#"{"goal":"","stands":"unknown"}"#
-                }
-                .into())
-            })
-        }),
-    );
-    let (s, rx) = long(&model, &dir, policy);
+    let model = FakeModel::start(vec![
+        step(1, 210_000),
+        fake::anthropic_turn(
+            &[r#"{"goal":"unknown","stands":"Performed calls but files and progress are unknown."}"#],
+            &[fake::Call("ignored", "Glob", serde_json::json!({"pattern":"*.none"}))],
+            Tokens::default(),
+        ),
+        fake::anthropic_turn(&[r#"{"goal":"","stands":"unknown"}"#], &[], Tokens::default()),
+        fake::anthropic_turn(&["done"], &[], Tokens::default()),
+    ]);
+    let (s, rx) = long(&model, &dir, Policy::local(Default::default()));
     s.send("standing order");
-    assert!(matches!(idle(&s, &rx).last(), Some(Event::Idle(End::Done))));
-    assert_eq!(tries.load(Ordering::Relaxed), 2);
-    let wire = model.model_requests()[1].json()["messages"].to_string();
+    let events = idle(&s, &rx);
+    assert!(matches!(events.last(), Some(Event::Idle(End::Done))));
+    assert!(!events.iter().any(|e| matches!(e, Event::ToolCall { id, .. } if id == "ignored")));
+    let requests = model.model_requests();
+    assert_eq!(requests.len(), 4);
+    assert!(requests[2].json()["messages"].to_string().contains("Extract concrete facts"));
+    let wire = requests[3].json()["messages"].to_string();
     assert!(wire.contains("standing order") && wire.contains("*.none"));
     assert!(
         s.shown()
@@ -1080,87 +1043,62 @@ fn an_empty_summary_gets_one_clearer_request_and_the_turn_continues() {
     );
 }
 
-/// The background part went to the tab's own model. The final summary goes to a writer that
-/// changed in between: it gets the outside evidence only, and never the private part's findings.
 #[test]
 fn a_final_summary_after_a_changed_writer_gets_no_private_background_part() {
-    use std::sync::Mutex;
     for changed in ["model", "key", "address", "format", "none"] {
         let dir = Dir::new(&format!("changed-{changed}"));
         let (release, gate) = mpsc::channel();
-        let model = FakeModel::start(vec![
+        let mut replies = vec![
             fake::anthropic_turn(
                 &[&"a".repeat(72_000)],
                 &[fake::Call("scan", "Glob", serde_json::json!({"pattern":"*.none"}))],
                 Tokens { input: 45_000, ..Default::default() },
             ),
             fake::Reply::Gate(gate, Box::new(step(2, 210_000))),
-            fake::anthropic_turn(&["done"], &[], Tokens::default()),
-        ]);
-        // The background part is call 0; the final summary is call 1.
-        let calls = Arc::new(AtomicUsize::new(0));
-        let seen = Arc::new(Mutex::new(Vec::<(usize, String)>::new()));
-        let (n, log) = (calls.clone(), seen.clone());
+        ];
+        if changed == "none" {
+            replies.push(summary_reply("private-finding"));
+        }
+        replies.push(fake::anthropic_turn(&["done"], &[], Tokens::default()));
+        let model = FakeModel::start(replies);
+        let (checked, ready) = mpsc::channel();
         let policy = Policy::new(
             HardPoint::Claude,
             Arc::new(move |data, own, _| {
-                let call = n.fetch_add(1, Ordering::Relaxed);
                 let mut writer = own.unwrap().clone();
-                match (call, changed) {
-                    (1, "model") => writer.model.push_str("-other"),
-                    (1, "key") => writer.api_key = Secret::new("another-fixture-key"),
-                    (1, "address") => writer.base_url.push_str("/other"),
-                    (1, "format") => writer.format = Format::OpenAi,
+                if data.preparing_parts() {
+                    let result = data.own("", &writer, &|| false)?;
+                    assert!(result.is_empty());
+                    checked.send(()).unwrap();
+                    return Ok(result);
+                }
+                match changed {
+                    "model" => writer.model.push_str("-other"),
+                    "key" => writer.api_key = Secret::new("another-fixture-key"),
+                    "address" => writer.base_url.push_str("/other"),
+                    "format" => writer.format = Format::OpenAi,
                     _ => {}
                 }
-                data.make_for(&writer, "", |_, input| {
-                    let outside = input.contains("You see the assistant's text");
-                    log.lock().unwrap().push((call, input.to_owned()));
-                    Ok(if outside { r#"{"goal":"public-progress"}"# } else { r#"{"goal":"private-finding"}"# }.into())
+                data.make_for(&writer, "", &|| false, |_, input| {
+                    assert!(input.contains("You see the assistant's text"));
+                    for private in ["private-instruction", "*.none", "private-finding"] {
+                        assert!(!input.contains(private));
+                    }
+                    Ok(r#"{"goal":"public-progress"}"#.into())
                 })
             }),
         )
         .in_background();
         let (s, wake) = long(&model, &dir, policy);
         s.send("private-instruction");
-        let until = Instant::now() + Duration::from_secs(15);
-        while !seen.lock().unwrap().iter().any(|(_, input)| input.contains("private-instruction")) {
-            assert!(Instant::now() < until, "{changed}: the background part was not asked for");
-            std::thread::sleep(Duration::from_millis(10));
-        }
+        ready.recv_timeout(Duration::from_secs(15)).unwrap();
         release.send(()).unwrap();
-        assert!(matches!(idle(&s, &wake).last(), Some(Event::Idle(End::Done))), "{changed}");
-        let log = seen.lock().unwrap();
-        let of = |call: usize| log.iter().filter(move |(c, _)| *c == call).map(|(_, input)| input.as_str());
-        assert!(
-            of(0).any(|input| input.contains("Use the user's words")),
-            "{changed}: the tab's own model wrote the background part"
-        );
-        let summary =
-            |word: &str| s.shown().iter().any(|m| matches!(&m.kind, ShownKind::Compacted(t) if t.contains(word)));
-        if changed == "none" {
-            // The tab's own current model may have all of it.
-            assert!(of(1).any(|input| input.contains("*.none") && input.contains("Use the user's words")));
-            assert_eq!(
-                log.iter().filter(|(_, input)| input.contains("private-instruction")).count(),
-                1,
-                "{changed}: the sealed prefix is reused, not asked again"
-            );
-            assert!(summary("private-finding"), "{changed}");
-        } else {
-            let written: Vec<_> = of(1).collect();
-            assert!(!written.is_empty(), "{changed}: the summary was still written");
-            for input in written {
-                assert!(input.contains("You see the assistant's text"), "{changed}: {input}");
-                for private in ["private-instruction", "*.none", "private-finding"] {
-                    assert!(!input.contains(private), "{changed}: {private} reached a changed writer");
-                }
-            }
-            assert!(summary("public-progress"), "{changed}");
-        }
+        assert!(matches!(idle(&s, &wake).last(), Some(Event::Idle(End::Done))));
+        let word = if changed == "none" { "private-finding" } else { "public-progress" };
+        assert!(s.shown().iter().any(|m| matches!(&m.kind, ShownKind::Compacted(t) if t.contains(word))));
+        assert!(!dir.0.join("long.own.parts").exists());
     }
 }
-
 #[test]
 fn the_key_stays_out_of_every_summary_request_and_the_saved_session() {
     let dir = Dir::new("key");
@@ -1177,6 +1115,7 @@ fn the_key_stays_out_of_every_summary_request_and_the_saved_session() {
             &[fake::Call("send", "Bash", serde_json::json!({"command": format!("echo {key}")}))],
             Tokens { input: 17_000, ..Default::default() },
         ),
+        summary_reply(&format!("carry on without {key}")),
         step(3, 1000),
         fake::anthropic_turn(&["done"], &[], Tokens::default()),
     ]);
@@ -1185,17 +1124,7 @@ fn the_key_stays_out_of_every_summary_request_and_the_saved_session() {
     config.context_window = Some(32_000);
     config.cwd = dir.0.clone();
     config.unattended = Some(claude_switch_agent::config::Unattended(Arc::new(|_, _| "declined".into())));
-    let asked = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
-    let log = asked.clone();
-    config.compaction = Some(Policy::new(
-        HardPoint::Claude,
-        Arc::new(move |data, own, _| {
-            data.make_for(own.unwrap(), "", |_, input| {
-                log.lock().unwrap().push(input.to_owned());
-                Ok(r#"{"goal":"carry on"}"#.into())
-            })
-        }),
-    ));
+    config.compaction = Some(Policy::local(Default::default()));
     let s = Session::open_file(
         "key",
         config,
@@ -1207,20 +1136,167 @@ fn the_key_stays_out_of_every_summary_request_and_the_saved_session() {
     .unwrap();
     s.send("keep the key to yourself");
     assert!(matches!(idle(&s, &rx).last(), Some(Event::Idle(End::Done))));
-    let asked = asked.lock().unwrap();
-    assert!(!asked.is_empty(), "the conversation was compacted");
-    for input in asked.iter() {
-        assert!(
-            input.contains("Use the user's words")
-                && input.contains("keep the key to yourself")
-                && input.contains("echo [key removed]"),
-            "{input}"
-        );
-        assert!(!input.contains(key), "the key reached the summary writer");
-    }
+    let requests = model.model_requests();
+    let input = requests[2].json()["messages"].to_string();
+    assert!(input.contains("Write a checkpoint") && input.contains("keep the key to yourself"));
+    assert!(input.contains("echo [key removed]"));
+    assert!(!input.contains(key), "the key reached the summary writer");
     let saved = std::fs::read_to_string(dir.0.join("key.jsonl")).unwrap();
     assert!(saved.contains("[key removed]") && !saved.contains(key));
     let note =
         s.conversation().messages().iter().find(|m| m.is_compaction_summary()).map(|m| m.as_concat_text()).unwrap();
     assert!(note.contains("carry on") && !note.contains(key), "{note}");
+}
+
+fn summary_reply(finding: &str) -> fake::Reply {
+    fake::anthropic_turn(&[&serde_json::json!({"findings": finding}).to_string()], &[], Tokens::default())
+}
+
+fn read_step(file: usize, used: u64) -> fake::Reply {
+    fake::anthropic_turn(
+        &[],
+        &[fake::Call(&format!("read-{file}"), "Read", serde_json::json!({"file_path":format!("file-{file}.txt")}))],
+        Tokens { input: used, ..Default::default() },
+    )
+}
+
+fn write_finding(dir: &Dir, file: usize) -> String {
+    let marker = format!("finding-{file}-123456");
+    std::fs::write(
+        dir.0.join(format!("file-{file}.txt")),
+        format!(
+            "{}
+{marker}
+{}",
+            "ordinary text
+"
+            .repeat(380),
+            "other text
+"
+            .repeat(420)
+        ),
+    )
+    .unwrap();
+    marker
+}
+
+fn own_job(model: &FakeModel, dir: &Dir, format: Format) -> (Session, mpsc::Receiver<()>) {
+    let (tx, rx) = mpsc::channel();
+    let mut c = Config::new(format, &model.url, Secret::new("k"), "sonnet");
+    c.cwd = dir.0.clone();
+    c.context_window = Some(32_000);
+    c.compaction = Some(Policy::local(Default::default()));
+    let s = Session::open_file(
+        "own",
+        c,
+        &dir.0.join("own.jsonl"),
+        Arc::new(move || {
+            let _ = tx.send(());
+        }),
+    )
+    .unwrap();
+    (s, rx)
+}
+
+#[test]
+fn own_summary_sees_the_middle_of_a_long_tool_result() {
+    let dir = Dir::new("middle");
+    let marker = write_finding(&dir, 0);
+    let model = FakeModel::start(vec![
+        read_step(0, 17_000),
+        summary_reply(&marker),
+        fake::anthropic_turn(&["done"], &[], Tokens::default()),
+    ]);
+    let (s, rx) = own_job(&model, &dir, Format::Anthropic);
+    s.send("Read the file and keep the finding.");
+    assert!(matches!(idle(&s, &rx).last(), Some(Event::Idle(End::Done))));
+    assert!(model.model_requests()[1].json()["messages"].to_string().contains(&marker));
+}
+
+#[test]
+fn own_summary_uses_one_request_with_the_last_request_as_prefix() {
+    let dir = Dir::new("prefix");
+    let step = |id, input| {
+        fake::openai_turn(
+            &[],
+            &[fake::Call(id, "Glob", serde_json::json!({"pattern":"*.none"}))],
+            Some(Tokens { input, ..Default::default() }),
+        )
+    };
+    let model = FakeModel::start(vec![
+        step("first", 1000),
+        step("second", 17_000),
+        fake::openai_turn(&[r#"{"findings":"exact prefix"}"#], &[], None),
+        fake::openai_turn(&["done"], &[], None),
+    ]);
+    let (s, rx) = own_job(&model, &dir, Format::OpenAi);
+    s.send("Inspect and continue.");
+    assert!(matches!(idle(&s, &rx).last(), Some(Event::Idle(End::Done))));
+    let requests = model.model_requests();
+    assert_eq!(requests.len(), 4);
+    let (prior, summary) = (requests[1].json(), requests[2].json());
+    assert_eq!(prior["tools"].to_string(), summary["tools"].to_string());
+    let prior = prior["messages"].as_array().unwrap();
+    let summary = summary["messages"].as_array().unwrap();
+    assert_eq!(serde_json::to_vec(prior).unwrap(), serde_json::to_vec(&summary[..prior.len()]).unwrap());
+    assert!(summary.last().unwrap().to_string().contains("Write a checkpoint"));
+}
+
+#[test]
+fn ten_long_results_keep_the_first_finding_across_32k_compactions() {
+    let dir = Dir::new("findings");
+    let mut replies = Vec::new();
+    let mut findings = Vec::new();
+    for i in 0..10 {
+        findings.push(write_finding(&dir, i));
+        replies.push(read_step(i, if i % 2 == 1 { 17_000 } else { 9_000 }));
+        if i % 2 == 1 {
+            replies.push(summary_reply(&findings.join(
+                "
+",
+            )));
+        }
+    }
+    replies.push(fake::anthropic_turn(&["done"], &[], Tokens::default()));
+    let model = FakeModel::start(replies);
+    let (s, rx) = own_job(&model, &dir, Format::Anthropic);
+    s.send("Read ten files in order. Keep each finding without editing anything.");
+    assert!(matches!(idle(&s, &rx).last(), Some(Event::Idle(End::Done))));
+    let requests = model.model_requests();
+    assert_eq!(requests.len(), 16);
+    for (i, n) in (2..15).step_by(3).enumerate() {
+        let wire = requests[n].json()["messages"].to_string();
+        assert!(wire.contains("Write a checkpoint"));
+        assert!(findings[..2 * (i + 1)].iter().all(|finding| wire.contains(finding)));
+    }
+    let log = s.conversation();
+    let last = log.messages().iter().rfind(|m| m.is_compaction_summary()).unwrap().as_concat_text();
+    assert!(last.contains("## Findings") && findings.iter().all(|finding| last.contains(finding)));
+}
+
+#[test]
+fn own_summary_length_refusal_splits_results_without_losing_the_middle() {
+    let dir = Dir::new("length-fallback");
+    let markers = ["middle-check-123456", "tail-check-654321"];
+    std::fs::write(
+        dir.0.join("file-0.txt"),
+        format!("{}\n{}\n{}\n{}", "ordinary text\n".repeat(600), markers[0], "other text\n".repeat(900), markers[1]),
+    )
+    .unwrap();
+    let model = FakeModel::start(vec![
+        read_step(0, 17_000),
+        full(),
+        summary_reply(markers[0]),
+        summary_reply(markers[1]),
+        fake::anthropic_turn(&["done"], &[], Tokens::default()),
+    ]);
+    let (s, rx) = own_job(&model, &dir, Format::Anthropic);
+    s.send("Keep the findings from both files.");
+    assert!(matches!(idle(&s, &rx).last(), Some(Event::Idle(End::Done))));
+    let requests = model.model_requests();
+    assert_eq!(requests.len(), 5);
+    for (i, marker) in markers.iter().enumerate() {
+        let wire = requests[2 + i].json()["messages"].to_string();
+        assert!(wire.contains("Conversation excerpt") && wire.contains(marker));
+    }
 }

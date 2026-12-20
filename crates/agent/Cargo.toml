@@ -37,6 +37,7 @@ tokio-util = "0.7"
 futures = "0.3"
 anyhow = "1"
 async-trait = "0.1"
+serde = "1"
 serde_json = "1"
 uuid = { version = "1", features = ["v4"] }
 # Grep and Glob in process, honouring .gitignore (MIT or Unlicense): no `rg` to install.

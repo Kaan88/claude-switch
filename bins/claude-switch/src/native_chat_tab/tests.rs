@@ -230,7 +230,7 @@ fn a_handover_continues_in_a_new_session_in_the_same_tab() {
     // conversation: it writes with the assistant's work and the user's words. The user's prompts
     // also go into the handover verbatim. Only an outside writer gets the assistant's work alone
     // (crates/agent, `silent_work_is_evidence_only_for_the_original_destination`).
-    assert!(summary.contains("Summarize only.") && summary.contains("the parser is fixed"), "{summary}");
+    assert!(summary.contains("Write a checkpoint") && summary.contains("the parser is fixed"));
     assert!(summary.contains("Fix the parser please"), "{summary}");
     // The new session's first message is the handover, sent by itself.
     wait(&mut st, "the handover sent", |_| model.model_requests().len() >= 3);
@@ -710,7 +710,7 @@ fn a_compaction_goes_on_in_the_same_session_from_the_summary() {
     assert_eq!(st.tabs.get(id).unwrap().native.as_ref().unwrap().session, saved.session, "the same session");
     assert_eq!(notice(&st, id).as_deref(), Some(crate::native_chat::COMPACTED), "asked for: said in a line");
     let summary = model.model_requests()[1].json().to_string();
-    assert!(summary.contains("Summarize only.") && summary.contains("the parser is fixed"), "{summary}");
+    assert!(summary.contains("Write a checkpoint") && summary.contains("the parser is fixed"));
     // Reopened from its file, the session goes on from the summary.
     let shown = reopened(&saved.session, &model, &file);
     assert!(
@@ -1063,6 +1063,16 @@ fn an_open_tabs_writer_obeys_changed_settings() {
     let model = FakeModel::start(vec![]);
     let (_st, _id, roots) = tab_with_saved_config("live-writer", &model);
     let writer = AppState::native_writer(&roots, true, Default::default());
+    assert!(!writer.prepares_parts());
+    let mut settings = claude_switch_core::config::load(&roots);
+    settings.helpers.handover = true;
+    claude_switch_core::config::save(&roots, &settings).unwrap();
+    claude_switch_core::config::update_compact(&roots, |prefs| {
+        prefs.model = "fixture/model".into();
+        prefs.consents.insert("fixture".into());
+        Ok(())
+    })
+    .unwrap();
     assert!(writer.prepares_parts());
     assert_eq!(writer.point(), HardPoint::Tokens(160_000));
     claude_switch_core::config::update_compact(&roots, |prefs| {
