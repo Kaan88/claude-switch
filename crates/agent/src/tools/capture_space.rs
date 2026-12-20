@@ -61,7 +61,12 @@ impl CaptureSpace {
             if part.as_os_str().to_str().is_some_and(|name| {
                 let name = name.to_ascii_lowercase();
                 name == super::capture::OUTPUT_DIR
-                    || name.strip_prefix("claude-switch-output-").is_some_and(|uid| uid.parse::<u32>().is_ok())
+                    || name.strip_prefix("claude-switch-output-").is_some_and(|id| {
+                        id.parse::<u32>().is_ok()
+                            || id
+                                .strip_prefix("s-1-")
+                                .is_some_and(|sid| sid.split('-').all(|n| n.parse::<u64>().is_ok()))
+                    })
             }) {
                 let own = self.own.strip_prefix(&self.root).expect("capture scope is relative to its root");
                 let relative = parts.as_path();

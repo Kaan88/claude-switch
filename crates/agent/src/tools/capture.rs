@@ -71,20 +71,46 @@ impl Unsaved {
 }
 
 impl Capture {
-    pub fn new(cx: &super::Context) -> io::Result<Self> {
-        let dir = directory()?;
-        if cx.is_private(&dir) {
-            return Err(io::Error::other("command output folder is inside Switch settings"));
-        }
-        let session = cx.capture_space.output_dir(&dir)?;
-        Self::in_dir(&dir, &session, budget::COMMAND)
+    pub fn new(cx: &super::Context) -> Self {
+        Self::with_locations(cx, &root(), fallback_root)
+    }
+
+    fn with_locations(cx: &super::Context, primary: &Path, fallback: impl FnOnce() -> io::Result<PathBuf>) -> Self {
+        let open = |path: &Path| {
+            let dir = prepare(path)?;
+            if cx.is_private(&dir) {
+                return Err(io::Error::other("command output folder is inside Switch settings"));
+            }
+            let session = cx.capture_space.output_dir(&dir)?;
+            Self::in_dir(&dir, &session, budget::COMMAND)
+        };
+        open(primary).or_else(|_| open(&fallback()?)).unwrap_or_else(|error| Self {
+            file: None,
+            path: PathBuf::new(),
+            root: PathBuf::new(),
+            size: 0,
+            #[cfg(test)]
+            read: 0,
+            dropped: 0,
+            unsaved: Unsaved::default(),
+            max_bytes: budget::COMMAND,
+            lease: None,
+            failure: Some(error),
+        })
     }
 
     fn in_dir(root: &Path, dir: &Path, max_bytes: u64) -> io::Result<Self> {
         let _quota = budget::lock(root)?;
         let path = dir.join(format!("bash-{}.log", uuid::Uuid::new_v4()));
         let lease = budget::lease(&path)?;
-        let file = private_file(&path)?;
+        let file = match private_file(&path) {
+            Ok(file) => file,
+            Err(error) => {
+                drop(lease);
+                let _ = fs::remove_file(path.with_extension("active"));
+                return Err(error);
+            }
+        };
         Ok(Self {
             file: Some(file),
             path,
@@ -102,11 +128,14 @@ impl Capture {
 
     pub fn push(&mut self, bytes: &[u8]) {
         if self.failure.is_none() {
+            let before = self.total();
             let growth = (bytes.len() as u64).min(self.max_bytes.saturating_sub(self.size));
             let (root, path) = (self.root.clone(), self.path.clone());
             let result = budget::grow(&root, &path, growth, || self.save(bytes));
             if let Err(error) = result {
                 self.failure = Some(error);
+                self.unsaved.push(&bytes[self.total().saturating_sub(before).min(bytes.len())..]);
+                return;
             } else {
                 return;
             }
@@ -192,13 +221,16 @@ impl Capture {
     pub fn restore(cx: &super::Context, saved: SavedCapture) -> Option<Self> {
         let id = saved.name.strip_prefix("bash-")?.strip_suffix(".log")?;
         let id = uuid::Uuid::parse_str(id).ok()?;
-        let root = fs::canonicalize(root()).ok()?;
-        let dir = cx.capture_space.output_dir(&root).ok()?;
-        let path = dir.join(format!("bash-{id}.log"));
-        let metadata = fs::symlink_metadata(&path).ok()?;
-        if !metadata.is_file() || fs::canonicalize(&path).ok()? != path {
-            return None;
-        }
+        let (root, path, metadata) =
+            [Ok(root()), fallback_root()].into_iter().filter_map(Result::ok).find_map(|root| {
+                let root = fs::canonicalize(check_private_dir(&root).ok()?).ok()?;
+                if cx.is_private(&root) {
+                    return None;
+                }
+                let path = cx.capture_space.output_dir(&root).ok()?.join(format!("bash-{id}.log"));
+                let metadata = fs::symlink_metadata(&path).ok()?;
+                (metadata.is_file() && fs::canonicalize(&path).ok()? == path).then_some((root, path, metadata))
+            })?;
         Some(Self {
             file: None,
             path,
@@ -248,8 +280,12 @@ impl Capture {
                 "\n[{omitted} bytes dropped at the per-command limit. Saved command output: {path}]",
             ));
         }
-        if let Some(reason) = &self.failure {
-            text.push_str(&format!("\n[{} bytes were not saved: {reason}.", self.unsaved.total));
+        if self.failure.is_some() && self.unsaved.total > 0 {
+            let missing = self.unsaved.total - self.unsaved.len();
+            text.push_str(&format!("\n[{} bytes were not saved to a log.", self.unsaved.total));
+            if missing > 0 {
+                text.push_str(&format!(" {missing} bytes outside the in-memory preview were not kept."));
+            }
             if self.size > 0 {
                 text.push_str(&format!(" Saved command output: {}", super::shown(&self.path)));
             }
@@ -302,7 +338,7 @@ impl Capture {
                     self.dropped == 0 && self.failure.is_none(),
                 )
             };
-            if keep < size {
+            if keep < size && !self.path.as_os_str().is_empty() {
                 let path = super::shown(&self.path);
                 let saved =
                     if self.dropped == 0 && self.failure.is_none() { "Full command" } else { "Retained command" };
@@ -332,13 +368,17 @@ fn retain_ends(head: &[u8], tail: &[u8], size: u64, path: &Path, full: bool) -> 
     let h = start_end(head, BYTES / 2, LINES / 2);
     let t = end_start(tail, 3, LINES / 2);
     let cut = size - h as u64 - (tail.len() - t) as u64;
-    let path = super::shown(path);
     let start = String::from_utf8_lossy(&head[..h]);
     let end = String::from_utf8_lossy(&tail[t..]);
     let start = &start[..start.floor_char_boundary(start.len().min(BYTES / 2))];
     let end = &end[end.ceil_char_boundary(end.len().saturating_sub(BYTES / 2))..];
-    let saved = if full { "full command" } else { "retained command" };
-    format!("{start}\n\n[{cut} bytes cut; {saved} output saved to {path}]\n\n{end}")
+    let location = if path.as_os_str().is_empty() {
+        String::new()
+    } else {
+        let saved = if full { "full command" } else { "retained command" };
+        format!("; {saved} output saved to {}", super::shown(path))
+    };
+    format!("{start}\n\n[{cut} bytes cut{location}]\n\n{end}")
 }
 
 fn line_count(bytes: &[u8]) -> usize {
@@ -427,37 +467,41 @@ fn account_home() -> Option<PathBuf> {
 }
 
 pub(super) fn directory() -> io::Result<PathBuf> {
-    let output = root();
+    prepare(&root()).or_else(|_| prepare(&fallback_root()?))
+}
+
+fn fallback_root() -> io::Result<PathBuf> {
+    #[cfg(unix)]
+    // SAFETY: geteuid has no arguments and reads the process identity.
+    let identity = unsafe { libc::geteuid() }.to_string();
+    #[cfg(windows)]
+    let identity = windows_directory::identity()?;
+    let parent = fs::canonicalize(std::env::temp_dir())?;
+    Ok(parent.join(format!("{OUTPUT_DIR}-{identity}")))
+}
+
+fn prepare(output: &Path) -> io::Result<PathBuf> {
     if !output.is_absolute() {
         return Err(io::Error::other("the user cache folder is unavailable"));
     }
     fs::create_dir_all(output.parent().expect("output has a cache parent"))?;
     #[cfg(unix)]
-    let dir = {
-        use std::os::unix::fs::{DirBuilderExt as _, MetadataExt as _};
-        // SAFETY: geteuid has no arguments and reads the current process identity.
-        let uid = unsafe { libc::geteuid() };
-        let dir = root();
-        match fs::DirBuilder::new().mode(0o700).create(&dir) {
+    {
+        use std::os::unix::fs::DirBuilderExt as _;
+        match fs::DirBuilder::new().mode(0o700).create(output) {
             Ok(()) => {}
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
             Err(e) => return Err(e),
         }
-        let meta = fs::symlink_metadata(&dir)?;
-        if !meta.is_dir() || meta.uid() != uid || meta.mode() & 0o077 != 0 {
-            return Err(io::Error::other("command output folder is not private"));
-        }
-        dir
-    };
+    }
     #[cfg(windows)]
-    let dir = {
-        let dir = root();
-        fs::create_dir_all(&dir)?;
-        dir
-    };
-    let dir = fs::canonicalize(dir)?;
-    static SWEEPER: OnceLock<()> = OnceLock::new();
-    SWEEPER.get_or_init(|| {
+    windows_directory::create(output)?;
+    let dir = fs::canonicalize(check_private_dir(output)?)?;
+    drop(budget::lock(&dir)?);
+    static ROOTS: std::sync::Mutex<Vec<PathBuf>> = std::sync::Mutex::new(Vec::new());
+    let mut roots = ROOTS.lock().unwrap();
+    if !roots.contains(&dir) {
+        roots.push(dir.clone());
         sweep(&dir);
         let dir = dir.clone();
         std::thread::spawn(move || {
@@ -466,10 +510,41 @@ pub(super) fn directory() -> io::Result<PathBuf> {
                 sweep(&dir);
             }
         });
-    });
+    }
     Ok(dir)
 }
 
+fn check_private_dir(dir: &Path) -> io::Result<&Path> {
+    if !dir.is_absolute() {
+        return Err(io::Error::other("the user cache folder is unavailable"));
+    }
+    let meta = fs::symlink_metadata(dir)?;
+    if !meta.is_dir() {
+        return Err(io::Error::other("command output folder is not a directory"));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        // SAFETY: geteuid has no arguments and reads the process identity.
+        if meta.uid() != unsafe { libc::geteuid() } || meta.mode() & 0o077 != 0 {
+            return Err(io::Error::other("command output folder is not private"));
+        }
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt as _;
+        use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
+        if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return Err(io::Error::other("command output folder is a reparse point"));
+        }
+        windows_directory::check(dir)?;
+    }
+    Ok(dir)
+}
+
+#[cfg(windows)]
+#[path = "capture_directory_windows.rs"]
+mod windows_directory;
 fn sweep(dir: &Path) {
     let Ok(_quota) = budget::lock(dir) else { return };
     let Ok(entries) = budget::logs(dir) else { return };
@@ -541,6 +616,54 @@ pub(super) fn private_file(path: &Path) -> io::Result<File> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_unusable_cache_uses_a_private_fallback() {
+        let temp = tempfile::tempdir().unwrap();
+        let canonical = fs::canonicalize(temp.path()).unwrap();
+        let cache = canonical.join("unwritable-cache");
+        fs::write(&cache, []).unwrap();
+        let fallback = canonical.join(OUTPUT_DIR);
+        let cx = super::super::Context::new(canonical);
+        let mut log = Capture::with_locations(&cx, &cache, || Ok(fallback.clone()));
+        log.push(b"sample output");
+        log.finish();
+        assert_eq!(check_private_dir(&fallback).unwrap(), fallback);
+        assert_eq!(fs::read(&log.path).unwrap(), b"sample output");
+    }
+
+    #[test]
+    fn an_unusable_cache_and_fallback_keep_both_ends_in_memory() {
+        let temp = tempfile::tempdir().unwrap();
+        let cx = super::super::Context::new(temp.path().to_owned());
+        let blocked = temp.path().join("regular-file");
+        fs::write(&blocked, []).unwrap();
+        let mut log = Capture::with_locations(&cx, &blocked, || Ok(blocked.clone()));
+        log.push(b"first marker\n");
+        log.push(&vec![b'x'; BYTES * 2]);
+        log.push(b"\nlast marker");
+        log.finish();
+        let text = log.preview_at(0, None);
+        assert!(text.contains("first marker") && text.contains("last marker"), "{text}");
+        assert!(text.contains("outside the in-memory preview were not kept"));
+        assert!(!text.contains("saved to "), "{text}");
+        assert!(log.saved().is_none());
+        assert_eq!(log.unsaved.len(), BYTES as u64);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_link_or_public_directory_cannot_be_the_fallback() {
+        use std::os::unix::fs::{PermissionsExt as _, symlink};
+        let temp = tempfile::tempdir().unwrap();
+        let target = temp.path().join("public");
+        fs::create_dir(&target).unwrap();
+        fs::set_permissions(&target, fs::Permissions::from_mode(0o755)).unwrap();
+        let link = temp.path().join(OUTPUT_DIR);
+        symlink(&target, &link).unwrap();
+        assert!(prepare(&target).is_err());
+        assert!(prepare(&link).is_err());
+    }
 
     struct TestFolder(PathBuf);
 
@@ -645,9 +768,9 @@ mod tests {
         let parent = Context::new(cwd.path().into()).with_capture_scope(&[parent_id]);
         let child = Context::new(cwd.path().into()).with_capture_scope(&[parent_id, uuid::Uuid::new_v4()]);
         let stranger = Context::new(cwd.path().into());
-        let mut parent_log = Capture::new(&parent).unwrap();
-        let mut child_log = Capture::new(&child).unwrap();
-        let mut other_log = Capture::new(&stranger).unwrap();
+        let mut parent_log = Capture::new(&parent);
+        let mut child_log = Capture::new(&child);
+        let mut other_log = Capture::new(&stranger);
         for log in [&mut parent_log, &mut child_log, &mut other_log] {
             log.save(b"an output fixture\n").unwrap();
         }
@@ -692,7 +815,7 @@ mod tests {
         let dir = TestFolder::new();
         let owner = super::super::Context::new(dir.path().to_path_buf());
         let other = super::super::Context::new(dir.path().to_path_buf());
-        let mut capture = Capture::new(&owner).unwrap();
+        let mut capture = Capture::new(&owner);
         capture.push(b"the saved command output");
         capture.finish();
         let mut reopened = Capture::restore(&owner, capture.saved().unwrap()).unwrap();

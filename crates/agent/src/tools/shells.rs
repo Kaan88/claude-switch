@@ -530,7 +530,7 @@ pub(crate) fn spawn(
     mut cmd: Command,
     sandboxed: bool,
 ) -> Result<Arc<Background>, String> {
-    let capture = Capture::new(cx).map_err(|e| format!("Cannot save command output: {e}"))?;
+    let capture = Capture::new(cx);
     let (mut reader, writer) = std::io::pipe().map_err(|e| format!("Cannot start the shell: {e}"))?;
     let writer2 = writer.try_clone().map_err(|e| format!("Cannot start the shell: {e}"))?;
     cmd.stdout(writer).stderr(writer2);
