@@ -32,6 +32,72 @@ pub struct History {
 struct State {
     file: File,
     parent: Option<String>,
+    end: Option<FileEnd>,
+}
+
+const TAIL_BYTES: usize = 128;
+
+#[derive(PartialEq, Eq)]
+struct FileEnd {
+    len: u64,
+    tail: Vec<u8>,
+}
+
+impl FileEnd {
+    fn read(file: &mut File) -> io::Result<Self> {
+        let len = file.metadata()?.len();
+        Self::read_at(file, len)
+    }
+
+    fn read_at(file: &mut File, len: u64) -> io::Result<Self> {
+        let start = len.saturating_sub(TAIL_BYTES as u64);
+        file.seek(SeekFrom::Start(start))?;
+        let mut tail = vec![0; (len - start) as usize];
+        file.read_exact(&mut tail)?;
+        Ok(Self { len, tail })
+    }
+
+    fn advance(&mut self, bytes: &[u8]) {
+        self.len += bytes.len() as u64;
+        let keep = TAIL_BYTES.saturating_sub(bytes.len());
+        self.tail.drain(..self.tail.len().saturating_sub(keep));
+        self.tail.extend_from_slice(&bytes[bytes.len().saturating_sub(TAIL_BYTES)..]);
+    }
+}
+
+fn moved() -> io::Error {
+    io::Error::other("The session file changed. Reopen the conversation before compacting it.")
+}
+
+impl State {
+    fn append(&mut self, bytes: &[u8], replacing: bool) -> io::Result<()> {
+        if self.end.is_some() && self.end != Some(FileEnd::read(&mut self.file)?) {
+            self.end = None;
+        }
+        if replacing && self.end.is_none() {
+            return Err(moved());
+        }
+        self.file.write_all(bytes)?;
+        self.file.flush()?;
+        if let Some(end) = &mut self.end {
+            end.advance(bytes);
+        }
+        if replacing
+            && let Some(end) = &self.end
+            && FileEnd::read_at(&mut self.file, end.len)? != *end
+        {
+            self.end = None;
+            return Err(moved());
+        }
+        Ok(())
+    }
+
+    fn write_line(&mut self, record: &Value, replacing: bool) -> io::Result<()> {
+        let mut line = serde_json::to_vec(record).map_err(io::Error::other)?;
+        line.push(b'\n');
+        // One write per record: a crash can cut only the last line.
+        self.append(&line, replacing)
+    }
 }
 
 impl History {
@@ -42,16 +108,18 @@ impl History {
             std::fs::create_dir_all(dir)?;
         }
         let mut file = OpenOptions::new().read(true).append(true).create(true).open(path)?;
+        let end = FileEnd::read(&mut file)?;
         let (conversation, parent, torn, title) = read(&mut file)?;
+        let mut state = State { file, parent, end: Some(end) };
         if torn {
-            file.write_all(b"\n")?;
+            state.append(b"\n", false)?;
         }
         let history = History {
             path: path.to_path_buf(),
             session_id: session_id.into(),
             cwd: cwd.to_string_lossy().into_owned(),
             model: model.into(),
-            state: Mutex::new(State { file, parent }),
+            state: Mutex::new(state),
             title: Mutex::new(title),
         };
         Ok((history, conversation))
@@ -66,7 +134,7 @@ impl History {
     /// shows it, and a rename still comes first.
     pub fn set_title(&self, title: &str) -> io::Result<()> {
         let record = json!({"type": "ai-title", "aiTitle": title, "sessionId": self.session_id});
-        write_line(&mut self.state.lock().unwrap().file, &record)?;
+        self.state.lock().unwrap().write_line(&record, false)?;
         self.title.lock().unwrap().get_or_insert_with(|| title.to_owned());
         Ok(())
     }
@@ -80,7 +148,7 @@ impl History {
         let mut state = self.state.lock().unwrap();
         let uuid = uuid::Uuid::new_v4().to_string();
         let record = self.record(message, usage, &uuid, state.parent.as_deref());
-        write_line(&mut state.file, &record)?;
+        state.write_line(&record, false)?;
         state.parent = Some(uuid);
         Ok(())
     }
@@ -103,7 +171,16 @@ impl History {
         let mut state = self.state.lock().unwrap();
         let mut record = json!({"type": OWN_TYPE, "timestamp": now(), "sessionId": self.session_id});
         record.as_object_mut().unwrap().extend(change.as_object().unwrap().clone());
-        write_line(&mut state.file, &record)
+        let replacing = matches!(effect, ConversationEffect::ReplaceConversation(_));
+        if replacing {
+            let end = state.end.as_ref().ok_or_else(moved)?;
+            if FileEnd::read(&mut File::open(&self.path)?)? != *end {
+                return Err(moved());
+            }
+            // If another append wins the race after the check, replay skips this replacement.
+            record["replacesAt"] = json!(end.len);
+        }
+        state.write_line(&record, replacing)
     }
 
     fn record(&self, message: &Message, usage: Option<&ProviderUsage>, uuid: &str, parent: Option<&str>) -> Value {
@@ -155,14 +232,6 @@ impl History {
         }
         record
     }
-}
-
-fn write_line(file: &mut File, record: &Value) -> io::Result<()> {
-    let mut line = serde_json::to_vec(record).map_err(io::Error::other)?;
-    line.push(b'\n');
-    // One write per record: a crash can cut only the last line.
-    file.write_all(&line)?;
-    file.flush()
 }
 
 fn now() -> String {
@@ -344,9 +413,12 @@ fn read(file: &mut File) -> io::Result<(Conversation, Option<String>, bool, Opti
     let mut torn = false;
     let (mut custom, mut ai) = (None, None);
     let mut line = Vec::new();
+    let mut offset = 0;
     loop {
         line.clear();
-        if reader.read_until(b'\n', &mut line)? == 0 {
+        let start = offset;
+        offset += reader.read_until(b'\n', &mut line)? as u64;
+        if offset == start {
             break;
         }
         let complete = line.last() == Some(&b'\n');
@@ -359,6 +431,9 @@ fn read(file: &mut File) -> io::Result<(Conversation, Option<String>, bool, Opti
         if !complete {
             // Whole JSON but no line end: still a record, the next one needs its own line.
             torn = true;
+        }
+        if record["replacesAt"].as_u64().is_some_and(|at| at != start) {
+            continue;
         }
         if let Some(uuid) = record["uuid"].as_str() {
             parent = Some(uuid.to_string());
