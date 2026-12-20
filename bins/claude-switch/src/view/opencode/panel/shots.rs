@@ -7,7 +7,7 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use claude_switch_core::transcript::{Item, ItemId, ItemKind};
 use mdshared_text::Bitmap;
