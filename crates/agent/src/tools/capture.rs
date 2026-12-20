@@ -276,16 +276,14 @@ impl Capture {
     pub fn restore(cx: &super::Context, saved: SavedCapture) -> Option<Self> {
         let id = saved.name.strip_prefix("bash-")?.strip_suffix(".log")?;
         let id = uuid::Uuid::parse_str(id).ok()?;
-        let (root, path, metadata) =
-            [Ok(root()), fallback_root()].into_iter().filter_map(Result::ok).find_map(|root| {
-                let root = fs::canonicalize(check_private_dir(&root).ok()?).ok()?;
-                if cx.is_private(&root) {
-                    return None;
-                }
-                let path = cx.capture_space.output_dir(&root).ok()?.join(format!("bash-{id}.log"));
-                let metadata = fs::symlink_metadata(&path).ok()?;
-                (metadata.is_file() && fs::canonicalize(&path).ok()? == path).then_some((root, path, metadata))
-            })?;
+        let (root, path, metadata) = existing_roots().find_map(|root| {
+            if cx.is_private(&root) {
+                return None;
+            }
+            let path = cx.capture_space.output_path(&root).join(format!("bash-{id}.log"));
+            let metadata = fs::symlink_metadata(&path).ok()?;
+            (metadata.is_file() && fs::canonicalize(&path).ok()? == path).then_some((root, path, metadata))
+        })?;
         Some(Self {
             file: None,
             path,
@@ -577,6 +575,13 @@ fn account_home() -> Option<PathBuf> {
 
 pub(super) fn directory() -> io::Result<PathBuf> {
     prepare(&root()).or_else(|_| prepare(&fallback_root()?))
+}
+
+pub(super) fn existing_roots() -> impl Iterator<Item = PathBuf> {
+    [Ok(root()), fallback_root()]
+        .into_iter()
+        .filter_map(Result::ok)
+        .filter_map(|root| fs::canonicalize(check_private_dir(&root).ok()?).ok())
 }
 
 fn fallback_root() -> io::Result<PathBuf> {

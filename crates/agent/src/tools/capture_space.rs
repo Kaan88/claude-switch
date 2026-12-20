@@ -43,6 +43,10 @@ impl CaptureSpace {
         Ok(dir)
     }
 
+    pub(super) fn output_path(&self, root: &Path) -> PathBuf {
+        root.join(self.own.strip_prefix(&self.root).expect("capture scope is relative to its root"))
+    }
+
     pub(super) fn resolved(&self) -> Self {
         // The cache root may not have existed when this context was created.
         let root = std::fs::canonicalize(&self.root).unwrap_or_else(|_| self.root.clone());

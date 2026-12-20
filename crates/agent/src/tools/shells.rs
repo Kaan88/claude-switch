@@ -820,6 +820,7 @@ impl Shells {
             record.call.clear();
             record.launch = None;
             record.capture = None;
+            record.archive = record.archive.as_ref().map(Archive::for_transfer);
             record.resume_at = if self.paused(&b) { target.users() + 1 } else { 0 };
             if record.end.is_none() {
                 if let Some(store) = target.store.get() {

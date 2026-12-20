@@ -140,10 +140,12 @@ When a handover is ready, a separate notice brings the new session the results t
   A start with no end is reported as lost. The launching message distinguishes a pending tool
   response from an undone start, even when a provider reuses a call ID. Each stopped run records
   how many saved user submissions will release it. Automatic rounds do not advance that count.
-- Output stays available by ID. Memory holds the first 16 KB and a rolling tail of about 1 MB.
-  Results over 32 KiB keep a bounded prefix on disk and the end in the ledger, up to 200 MB
-  together. The writer masks sensitive text in place and moves the file to `<session>.undo/work`.
-  Missing bytes are reported. Opening the session for writing removes archives over seven days old.
+- Bash logs and background archives share the private user cache and its 2 GB limit.
+  If the account cache is unavailable, Switch tries a private temporary directory for the same user.
+  Commands can still run with a bounded in-memory preview if neither location is available.
+  The ledger keeps a redacted preview of unread command output and uses it when the log is gone.
+  Large background call results keep a redacted archive in the same cache and a tail in the ledger.
+  Cache files expire after seven days and may be removed earlier to stay within the quota.
 - `news::delivery` caches its result per conversation version. It reads structured IDs, byte ranges and end status from notices and tool responses.
   The next request includes visible messages and the model has already seen messages it answered
   before compaction. A failed request is no answer. Undoing a read restores its range. Only the

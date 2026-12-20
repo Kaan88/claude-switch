@@ -3,14 +3,25 @@ use crate::redact::Redactor;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use super::super::{capture, capture_budget as budget, capture_space};
 
 #[derive(Clone)]
-pub(crate) struct Archive {
-    path: PathBuf,
-    staging: Option<Arc<Staging>>,
+pub(crate) struct Archive(Arc<Mutex<Backing>>);
+
+enum Backing {
+    Staging(Staging),
+    Published(PathBuf),
+}
+
+impl Backing {
+    fn path(&self) -> &Path {
+        match self {
+            Self::Staging(staging) => &staging.path,
+            Self::Published(path) => path,
+        }
+    }
 }
 
 pub(super) const PREVIEW: usize = 32 * 1024;
@@ -39,7 +50,11 @@ fn stage(root: PathBuf, dir: &Path) -> io::Result<Staging> {
     let _quota = budget::lock(&root)?;
     let path = path(dir, uuid::Uuid::new_v4());
     let lease = budget::lease(&path)?;
-    capture::private_file(&path)?;
+    if let Err(error) = capture::private_file(&path) {
+        drop(lease);
+        let _ = fs::remove_file(path.with_extension("active"));
+        return Err(error);
+    }
     Ok(Staging { root, path, lease })
 }
 
@@ -50,28 +65,36 @@ fn scope(root: &Path, history: &Path) -> io::Result<PathBuf> {
 impl Archive {
     pub(super) fn new(bytes: &[u8]) -> io::Result<Self> {
         let root = capture::directory()?;
-        let staging = Arc::new(stage(root.clone(), &root)?);
-        let archive = Self { path: staging.path.clone(), staging: Some(staging) };
+        let archive = Self(Arc::new(Mutex::new(Backing::Staging(stage(root.clone(), &root)?))));
         archive.append(bytes)?;
         Ok(archive)
     }
 
     pub(super) fn append(&self, bytes: &[u8]) -> io::Result<()> {
-        let staging = self.staging.as_ref().ok_or_else(|| io::Error::other("background output is read-only"))?;
-        let mut file = OpenOptions::new().append(true).open(&self.path)?;
-        let growth = bytes.len() as u64;
-        if file.metadata()?.len().saturating_add(growth) > budget::COMMAND {
-            return Err(io::Error::other("background output reached the per-result limit"));
+        let backing = self.0.lock().unwrap();
+        let Backing::Staging(staging) = &*backing else {
+            return Err(io::Error::other("background output is read-only"));
+        };
+        let mut file = OpenOptions::new().append(true).open(&staging.path)?;
+        let room = budget::COMMAND.saturating_sub(file.metadata()?.len());
+        let growth = room.min(bytes.len() as u64);
+        if growth == 0 {
+            return Ok(());
         }
-        budget::grow(&staging.root, &self.path, growth, || file.write_all(bytes))
+        budget::grow(&staging.root, &staging.path, growth, || file.write_all(&bytes[..growth as usize]))
     }
 
     pub(super) fn kept(&self) -> usize {
-        fs::metadata(&self.path).map_or(0, |metadata| metadata.len() as usize)
+        fs::metadata(self.0.lock().unwrap().path()).map_or(0, |metadata| metadata.len() as usize)
     }
 
     pub(super) fn range(&self, from: usize, len: usize) -> io::Result<Vec<u8>> {
-        let mut file = File::open(&self.path)?;
+        let backing = self.0.lock().unwrap();
+        let mut file = File::open(backing.path())?;
+        let n = (file.metadata()?.len() as usize).saturating_sub(from).min(len);
+        if n == 0 {
+            return Err(io::ErrorKind::UnexpectedEof.into());
+        }
         file.seek(SeekFrom::Start(from as u64))?;
         let mut bytes = vec![0; n];
         file.read_exact(&mut bytes)?;
@@ -80,29 +103,58 @@ impl Archive {
 
     pub(crate) fn open(history: &Path, name: &str) -> io::Result<Self> {
         let id = uuid::Uuid::parse_str(name).map_err(io::Error::other)?;
-        let root = capture::directory()?;
-        let path = path(&scope(&root, history)?, id);
-        if !fs::symlink_metadata(&path)?.is_file() || fs::canonicalize(&path)? != path {
-            return Err(io::Error::other("background output is outside its cache scope"));
+        capture::existing_roots()
+            .find_map(|root| {
+                let dir =
+                    capture_space::CaptureSpace::new(&capture_space::session_scope(Some(history))).output_path(&root);
+                let path = path(&dir, id);
+                (fs::symlink_metadata(&path).ok()?.is_file() && fs::canonicalize(&path).ok()? == path)
+                    .then(|| Self(Arc::new(Mutex::new(Backing::Published(path)))))
+            })
+            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "the background archive is unavailable"))
+    }
+
+    pub(super) fn for_transfer(&self) -> Self {
+        match &*self.0.lock().unwrap() {
+            Backing::Published(path) => Self(Arc::new(Mutex::new(Backing::Published(path.clone())))),
+            Backing::Staging(_) => self.clone(),
         }
-        Ok(Self { path, staging: None })
     }
 
     pub(crate) fn save(&self, history: &Path, name: &str, redactor: &Redactor) -> io::Result<()> {
         let id = uuid::Uuid::parse_str(name).map_err(io::Error::other)?;
-        let root = capture::directory()?;
-        let dir = scope(&root, history)?;
-        let target = path(&dir, id);
-        if self.path == target || Self::open(history, name).is_ok() {
+        let mut backing = self.0.lock().unwrap();
+        if let Ok(published) = Self::open(history, name) {
+            *backing = Backing::Published(published.0.lock().unwrap().path().to_owned());
             return Ok(());
         }
-        let mut source = File::open(&self.path)?;
-        let growth = source.metadata()?.len();
-        let staging = stage(root, &dir)?;
-        let mut file = OpenOptions::new().write(true).open(&staging.path)?;
-        budget::grow(&staging.root, &staging.path, growth, || redactor.copy(&mut source, &mut file))?;
-        drop(file);
-        fs::rename(&staging.path, target)
+        let root = match &*backing {
+            Backing::Staging(staging) => staging.root.clone(),
+            Backing::Published(_) => capture::directory()?,
+        };
+        let dir = scope(&root, history)?;
+        let target = path(&dir, id);
+        let publish = |staging: &Staging| {
+            let mut file = OpenOptions::new().read(true).write(true).open(&staging.path)?;
+            redactor.archive(&mut file)?;
+            drop(file);
+            let _quota = budget::lock(&staging.root)?;
+            fs::rename(&staging.path, &target)
+        };
+        match &*backing {
+            Backing::Staging(staging) => publish(staging)?,
+            Backing::Published(source) => {
+                let mut source = File::open(source)?;
+                let growth = source.metadata()?.len();
+                let staging = stage(root, &dir)?;
+                let mut file = OpenOptions::new().write(true).open(&staging.path)?;
+                budget::grow(&staging.root, &staging.path, growth, || io::copy(&mut source, &mut file).map(|_| ()))?;
+                drop(file);
+                publish(&staging)?;
+            }
+        }
+        *backing = Backing::Published(target);
+        Ok(())
     }
 }
 
@@ -111,19 +163,27 @@ mod tests {
     use super::*;
 
     #[test]
-    fn background_archive_uses_the_shared_cache_and_scope() {
+    fn publishing_keeps_one_private_archive_without_a_staging_lease() {
         let folder = tempfile::tempdir().unwrap();
         let first = folder.path().join("one.jsonl");
         let other = folder.path().join("two.jsonl");
         let id = uuid::Uuid::new_v4().to_string();
-        let archive = Archive::new(b"sample").unwrap();
+        let archive = Archive::new(b"sample fixture-key").unwrap();
         let root = capture::directory().unwrap();
-        assert!(budget::logs(&root).unwrap().contains(&archive.path));
-        archive.save(&first, &id, &Redactor::default()).unwrap();
+        let staged = archive.0.lock().unwrap().path().to_owned();
+        assert!(budget::logs(&root).unwrap().contains(&staged));
+        let redactor = Redactor::new(&crate::Secret::new("fixture-key"));
+        archive.save(&first, &id, &redactor).unwrap();
+        archive.save(&first, &id, &redactor).unwrap();
         let saved = Archive::open(&first, &id).unwrap();
-        assert!(budget::logs(&root).unwrap().contains(&saved.path));
-        assert_eq!(saved.range(0, 6).unwrap(), b"sample");
+        let published = saved.0.lock().unwrap().path().to_owned();
+        let logs = budget::logs(&root).unwrap();
+        assert!(logs.contains(&published));
+        assert!(!logs.contains(&staged));
+        assert!(!staged.with_extension("active").exists());
+        assert_eq!(archive.range(0, 32).unwrap(), b"sample ***********");
+        assert_eq!(saved.range(0, 32).unwrap(), b"sample ***********");
         assert!(Archive::open(&other, &id).is_err());
-        fs::remove_file(saved.path).unwrap();
+        fs::remove_file(published).unwrap();
     }
 }
