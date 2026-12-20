@@ -189,10 +189,6 @@ impl Background {
             .map_or_else(|| self.out.lock().unwrap().unread().0, |c| c.lock().unwrap().preview(true, false, None))
     }
 
-    pub(crate) fn output_path(&self) -> Option<String> {
-        self.capture.as_ref().and_then(|c| c.lock().unwrap().output_path())
-    }
-
     pub(crate) fn output(&self) -> String {
         self.capture.as_ref().map_or_else(String::new, |c| c.lock().unwrap().preview(false, false, None))
     }
@@ -509,7 +505,7 @@ impl Handler for BashOutput {
     fn description(&self) -> &'static str {
         "Reads the output a background shell (started with Bash and run_in_background) wrote since the last \
          read, with whether it still runs. filter keeps only the lines that match a regular expression; the \
-         others are read all the same. For long command output the filter applies to the preview and the full file is linked."
+         others are read all the same. On long output a filter searches the latest 1 MiB and the full file is linked."
     }
     fn schema(&self) -> Value {
         json!({

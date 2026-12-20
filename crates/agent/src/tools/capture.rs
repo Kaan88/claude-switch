@@ -10,6 +10,7 @@ use std::time::{Duration, SystemTime};
 
 const BYTES: usize = 50 * 1024;
 const LINES: usize = 2_000;
+const FILTER_BYTES: u64 = 1024 * 1024;
 const RETENTION: Duration = Duration::from_secs(7 * 24 * 3600);
 
 pub(super) struct Capture {
@@ -21,10 +22,6 @@ pub(super) struct Capture {
 }
 
 impl Capture {
-    pub fn output_path(&self) -> Option<String> {
-        self.failure.is_none().then(|| super::shown(&self.path))
-    }
-
     pub fn new(cx: &super::Context) -> io::Result<Self> {
         let dir = directory()?;
         if cx.is_private(&dir) {
@@ -76,32 +73,59 @@ impl Capture {
 
     fn preview_from(&mut self, start: u64, filter: Option<&regex::Regex>) -> io::Result<String> {
         let size = self.size - start;
+        if let Some(filter) = filter {
+            let keep = size.min(FILTER_BYTES);
+            let bytes = self.bytes(self.size - keep, keep as usize)?;
+            let filtered = String::from_utf8_lossy(&bytes)
+                .lines()
+                .filter(|line| filter.is_match(line))
+                .collect::<Vec<_>>()
+                .join("\n");
+            let mut text = if filtered.len() <= BYTES && line_count(filtered.as_bytes()) <= LINES {
+                filtered
+            } else {
+                let bytes = filtered.as_bytes();
+                retain_ends(
+                    bytes,
+                    &bytes[bytes.len() - tail_bytes(bytes.len() as u64)..],
+                    bytes.len() as u64,
+                    &self.path,
+                )
+            };
+            if keep < size {
+                let path = super::shown(&self.path);
+                text.push_str(&format!("\n[Filter searched the latest 1 MiB. Full command output saved to {path}]"));
+            }
+            return Ok(text);
+        }
         let head = self.bytes(start, size.min(BYTES as u64) as usize)?;
         if size <= BYTES as u64 && line_count(&head) <= LINES {
-            return Ok(display(&head, filter));
+            let text = String::from_utf8_lossy(&head);
+            if text.len() <= BYTES {
+                return Ok(text.into_owned());
+            }
         }
         // Each end gets half of both budgets. Extra bytes let us find UTF-8 boundaries.
-        let tail_at = self.size - (BYTES / 2).min((size / 2) as usize) as u64;
-        let tail = self.bytes(tail_at.saturating_sub(3).max(start), (self.size - tail_at) as usize + 3)?;
-        let h = start_end(&head, BYTES / 2, LINES / 2);
-        let t = end_start(&tail, 3, LINES / 2);
-        let cut = size - h as u64 - (tail.len() - t) as u64;
-        let path = super::shown(&self.path);
-        let note = if filter.is_some() { " Preview filter applied to the displayed lines." } else { "" };
-        Ok(format!(
-            "{}\n\n[{cut} bytes cut; full command output saved to {path}]{note}\n\n{}",
-            display(&head[..h], filter),
-            display(&tail[t..], filter)
-        ))
+        let tail_len = tail_bytes(size);
+        let tail = self.bytes(self.size - tail_len as u64, tail_len)?;
+        Ok(retain_ends(&head, &tail, size, &self.path))
     }
 }
 
-fn display(bytes: &[u8], filter: Option<&regex::Regex>) -> String {
-    let text = String::from_utf8_lossy(bytes);
-    match filter {
-        Some(re) => text.lines().filter(|line| re.is_match(line)).collect::<Vec<_>>().join("\n"),
-        None => text.into_owned(),
-    }
+fn tail_bytes(size: u64) -> usize {
+    (size / 2).min((BYTES / 2) as u64) as usize + 3
+}
+
+fn retain_ends(head: &[u8], tail: &[u8], size: u64, path: &Path) -> String {
+    let h = start_end(head, BYTES / 2, LINES / 2);
+    let t = end_start(tail, 3, LINES / 2);
+    let cut = size - h as u64 - (tail.len() - t) as u64;
+    let path = super::shown(path);
+    let start = String::from_utf8_lossy(&head[..h]);
+    let end = String::from_utf8_lossy(&tail[t..]);
+    let start = &start[..start.floor_char_boundary(start.len().min(BYTES / 2))];
+    let end = &end[end.ceil_char_boundary(end.len().saturating_sub(BYTES / 2))..];
+    format!("{start}\n\n[{cut} bytes cut; full command output saved to {path}]\n\n{end}")
 }
 
 fn line_count(bytes: &[u8]) -> usize {
@@ -244,5 +268,30 @@ fn private_file(path: &Path) -> io::Result<File> {
         let error = io::Error::last_os_error();
         LocalFree(descriptor);
         if handle == INVALID_HANDLE_VALUE { Err(error) } else { Ok(File::from_raw_handle(handle)) }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_expired_capture_files_are_swept() {
+        let dir = std::env::temp_dir().join(format!("cs-sweep-{}", uuid::Uuid::new_v4()));
+        fs::create_dir(&dir).unwrap();
+        let expired = dir.join(format!("bash-{}.log", uuid::Uuid::new_v4()));
+        let recent = dir.join(format!("bash-{}.log", uuid::Uuid::new_v4()));
+        let unrelated = dir.join("unrelated.log");
+        let old = SystemTime::now() - RETENTION - Duration::from_secs(3600);
+        File::create(&expired).unwrap().set_modified(old).unwrap();
+        File::create(&unrelated).unwrap().set_modified(old).unwrap();
+        fs::write(&recent, "recent").unwrap();
+        sweep(&dir);
+        assert!(!expired.exists());
+        assert!(recent.exists() && unrelated.exists());
+        for path in [recent, unrelated] {
+            fs::remove_file(path).unwrap();
+        }
+        fs::remove_dir(dir).unwrap();
     }
 }

@@ -96,6 +96,16 @@ fn a_finished_shell_reports_its_exit_code_and_unknown_ids_are_refused() {
 }
 
 #[test]
+fn a_background_filter_finds_matches_outside_the_preview() {
+    let cx = context();
+    let command =
+        if cfg!(windows) { "1..6000 | ForEach-Object { \"line $_\" }" } else { "seq 1 6000 | sed 's/^/line /'" };
+    let id = start(&cx, command);
+    until("finished", || cx.shells.list()[0].ended.is_some());
+    assert!(read(&cx, &id, Some("^line 3000$")).contains("line 3000"));
+}
+
+#[test]
 fn dropping_the_session_ends_its_shells() {
     let cx = context();
     let marker = cx.cwd.join(format!("marker-{}", std::process::id()));

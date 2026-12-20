@@ -7,9 +7,11 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
+use std::pin::Pin;
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::task::{Context, Poll};
 use std::time::Duration;
 
 use oi_kit_agent::action_required_manager::ActionRequiredManager;
@@ -17,6 +19,7 @@ use oi_kit_agent::mcp::client::{
     ConnectContext, GooseMcpClientCapabilities, McpCallContext, McpClient, McpClientTrait,
 };
 use rmcp::model::{CallToolResult, ContentBlock, JsonObject, Tool};
+use tokio::io::{AsyncRead, ReadBuf};
 use tokio::sync::OnceCell;
 use tokio_util::sync::CancellationToken;
 
@@ -81,7 +84,32 @@ struct Server {
 struct Connection {
     client: McpClient,
     process: Tree,
-    disconnected: AtomicBool,
+    disconnected: Arc<AtomicBool>,
+}
+
+struct ServerOutput {
+    pipe: tokio::process::ChildStdout,
+    disconnected: Arc<AtomicBool>,
+}
+
+impl AsyncRead for ServerOutput {
+    fn poll_read(mut self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &mut ReadBuf<'_>) -> Poll<std::io::Result<()>> {
+        let before = buf.filled().len();
+        let can_read = buf.remaining() != 0;
+        let result = Pin::new(&mut self.pipe).poll_read(cx, buf);
+        if matches!(&result, Poll::Ready(Err(_)))
+            || (matches!(&result, Poll::Ready(Ok(()))) && can_read && buf.filled().len() == before)
+        {
+            self.disconnected.store(true, Ordering::Release);
+        }
+        result
+    }
+}
+
+impl Drop for ServerOutput {
+    fn drop(&mut self) {
+        self.disconnected.store(true, Ordering::Release);
+    }
 }
 
 impl Connection {
@@ -445,8 +473,12 @@ async fn connect(spec: &ServerSpec, cwd: &std::path::Path, env_remove: &[String]
         return Err("its pipes could not be opened".into());
     };
     let said = last_words(stderr);
+    let disconnected = Arc::new(AtomicBool::new(false));
     let pipes = || -> std::io::Result<_> {
-        Ok((tokio::process::ChildStdout::from_std(stdout)?, tokio::process::ChildStdin::from_std(stdin)?))
+        Ok((
+            ServerOutput { pipe: tokio::process::ChildStdout::from_std(stdout)?, disconnected: disconnected.clone() },
+            tokio::process::ChildStdin::from_std(stdin)?,
+        ))
     };
     let pipes = pipes().map_err(|e| e.to_string())?;
     let ctx = ConnectContext {
@@ -469,7 +501,7 @@ async fn connect(spec: &ServerSpec, cwd: &std::path::Path, env_remove: &[String]
             return Err(if said.trim().is_empty() { e.to_string() } else { format!("{e}: {}", said.trim()) });
         }
     };
-    Ok(Connection { client, process, disconnected: AtomicBool::new(false) })
+    Ok(Connection { client, process, disconnected })
 }
 
 /// Reads a server's stderr to its end, so that it never waits for a reader, and gives the last of it.

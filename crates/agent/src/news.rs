@@ -18,7 +18,6 @@ use serde_json::{Value, json};
 use crate::tools::shells::{Background, Ending, MOVED, STARTED};
 
 /// The most of a command's output, from its end, in the message.
-const COMMAND_OUTPUT: usize = 4_000;
 /// The most of an MCP call's answer (a worker's report).
 const CALL_OUTPUT: usize = 30_000;
 /// The message's note in its metadata, with what the window shows and the IDs told.
@@ -137,22 +136,18 @@ fn result(b: &Background) -> (String, String) {
     }
     let text = b.unread();
     let text = text.trim();
-    let max = if b.is_call() { CALL_OUTPUT } else { COMMAND_OUTPUT };
     if text.is_empty() {
         if !b.is_call() && matches!(b.ending(), Some(Ending::Exit(code)) if code != 0) {
             return (String::new(), crate::tools::bash::NO_INPUT.into());
         }
         return (String::new(), "It wrote nothing that you have not read.".into());
     }
-    if text.len() <= max {
+    // Command capture already gives a bounded preview with both ends and the retained path.
+    if !b.is_call() || text.len() <= CALL_OUTPUT {
         return (text.to_owned(), String::new());
     }
-    let tail = &text[text.ceil_char_boundary(text.len() - max)..];
-    let note = b.output_path().map_or_else(
-        || "Only the end of its output is here. BashOutput gives the unread output.".to_owned(),
-        |path| format!("Only the end is here. BashOutput gives the unread output. Full command output: {path}"),
-    );
-    (tail.to_owned(), note)
+    let tail = &text[text.ceil_char_boundary(text.len() - CALL_OUTPUT)..];
+    (tail.to_owned(), "Only the end of its output is here. BashOutput gives the unread output.".into())
 }
 
 /// The message about `ended`, for a running turn (`steered`) or to start one.

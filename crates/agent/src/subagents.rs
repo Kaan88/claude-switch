@@ -16,6 +16,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use oi_kit_provider_types::conversation::Conversation;
 use oi_kit_provider_types::conversation::message::MessageContent;
 use serde_json::{Value, json};
+use tokio_util::sync::CancellationToken;
 
 use crate::agents::AgentFile;
 use crate::config::{Config, Effort};
@@ -274,10 +275,11 @@ impl Subagents {
         conversation: Option<&Conversation>,
         call_id: &str,
         anchor: Option<String>,
+        cancel: &CancellationToken,
     ) -> Result<String, String> {
         if let Some(c) = conversation {
             for (id, input) in task_calls(c) {
-                self.start(&id, &input, anchor.clone());
+                self.start(&id, &input, anchor.clone(), cancel);
             }
         }
         let child = self
@@ -297,9 +299,15 @@ impl Subagents {
         }
     }
 
-    fn start(self: &Arc<Self>, call: &str, input: &serde_json::Map<String, Value>, anchor: Option<String>) {
+    fn start(
+        self: &Arc<Self>,
+        call: &str,
+        input: &serde_json::Map<String, Value>,
+        anchor: Option<String>,
+        cancel: &CancellationToken,
+    ) {
         let mut children = self.children.lock().unwrap();
-        if children.iter().any(|c| c.call == call) {
+        if cancel.is_cancelled() || children.iter().any(|c| c.call == call) {
             return;
         }
         let text = |k: &str| input.get(k).and_then(Value::as_str).map(str::trim).unwrap_or_default().to_owned();

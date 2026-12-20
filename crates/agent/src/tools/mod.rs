@@ -442,10 +442,12 @@ impl ToolProvider<Loaded> for Tools {
         {
             use oi_kit_agent::machine::MachineSession as _;
             let conversation = session.conversation();
-            return Ok(match subagents.run(conversation, request_id, last_prompt(conversation)).await {
-                Ok(text) => CallToolResult::success(vec![ContentBlock::text(text)]),
-                Err(text) => CallToolResult::error(vec![ContentBlock::text(text)]),
-            });
+            return Ok(
+                match subagents.run(conversation, request_id, last_prompt(conversation), emit.cancel_token()).await {
+                    Ok(text) => CallToolResult::success(vec![ContentBlock::text(text)]),
+                    Err(text) => CallToolResult::error(vec![ContentBlock::text(text)]),
+                },
+            );
         }
         if call.name == "Write" || call.name == "Edit" {
             // The prompt whose turn this is: undo files the change under it.

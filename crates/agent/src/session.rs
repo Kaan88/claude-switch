@@ -764,12 +764,12 @@ impl Session {
     /// Stops the running turn, or leaves the calls that wait for an answer unrun. Messages waiting
     /// behind the turn come back as [`Event::Unsent`].
     pub fn stop(&self) {
-        if let Some(s) = &self.inner.subagents {
-            s.stop_all();
-        }
         let mut state = self.inner.state.lock().unwrap();
         if let Some(cancel) = &state.cancel {
             cancel.cancel();
+        }
+        if let Some(s) = &self.inner.subagents {
+            s.stop_all();
         }
         state.quiet |= state.running || !state.asking.is_empty();
         let unsent: Vec<String> = state.queue.drain(..).map(|p| p.text).collect();
@@ -857,6 +857,9 @@ impl Drop for Session {
         state.closed = true;
         if let Some(cancel) = &state.cancel {
             cancel.cancel();
+        }
+        if let Some(s) = &self.inner.subagents {
+            s.stop_all();
         }
         if !state.running {
             self.close_history();
