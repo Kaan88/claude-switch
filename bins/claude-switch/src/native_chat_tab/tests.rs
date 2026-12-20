@@ -195,7 +195,10 @@ fn tab_with_endpoint_and_draft(name: &str, endpoint: Endpoint, draft: Option<Dra
 }
 
 fn typed_picture_draft() -> DraftText {
-    let png = crate::view::chat::clipboard::Picture::sample_png(16).to_png().unwrap();
+    use base64::Engine as _;
+    let png = base64::engine::general_purpose::STANDARD
+        .decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aH2cAAAAASUVORK5CYII=")
+        .unwrap();
     let mut draft = DraftText::from("unsent text with a picture");
     draft.prompt.pictures = vec![claude_switch_core::transcript::Picture::inline("image/png", png)].into();
     draft

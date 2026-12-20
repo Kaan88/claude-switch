@@ -3328,7 +3328,7 @@ impl ChatPane for OpenCodePane {
     fn hold_handover(&mut self, text: Option<String>, reason: &str) {
         self.handover = None;
         if let Some(text) = text {
-            self.hold_native_messages(vec![Unsent::new(crate::opencode_chat::new_message_id(), text.into())]);
+            self.hold_native_messages(vec![Unsent::new(crate::opencode_chat::new_message_id(), text)]);
         }
         self.composer.set_notice(reason);
     }
