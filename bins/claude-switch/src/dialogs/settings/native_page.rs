@@ -1447,7 +1447,7 @@ mod tests {
         assert!(st.config.native_agent.mcp.is_empty());
         assert!(owns(mcp_id(SHOWN_MCP - 1, MCP_REMOVE)) && owns(IMPORT_MCP) && owns(ALLOWED));
         // No overlap with the endpoints' rows.
-        assert!(id(15, REMOVE) < MCP_FIRST && RULE + SHOWN_RULES as u32 <= MCP_FIRST);
+        assert!(part(mcp_id(0, MCP_ON)).is_none() && part(ALLOWED).is_none());
 
         st.config.native_agent.mcp_allowed.push(claude_switch_core::config::AllowedMcp {
             folder: "/p".into(),

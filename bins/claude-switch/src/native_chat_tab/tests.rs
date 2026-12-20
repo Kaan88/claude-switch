@@ -146,6 +146,10 @@ fn the_handover_point_reads_tokens_percent_and_claudes() {
 
 /// A native tab on a real settings folder, and its history file.
 fn tab_with_history(name: &str, model: &FakeModel) -> (AppState, u64, PathBuf) {
+    tab_with_endpoint(name, endpoint(&model.url))
+}
+
+fn tab_with_endpoint(name: &str, endpoint: Endpoint) -> (AppState, u64, PathBuf) {
     let scratch = crate::testing::Scratch::created(&format!("cs-native-handover-{name}"));
     let roots = claude_switch_core::Roots { home: scratch.join("home"), appdata: scratch.join("appdata") };
     std::fs::create_dir_all(roots.config_file().parent().unwrap()).unwrap();
@@ -154,7 +158,7 @@ fn tab_with_history(name: &str, model: &FakeModel) -> (AppState, u64, PathBuf) {
     std::mem::forget(scratch);
     let mut st = AppState::new(Source::Demo, None, Default::default());
     st.source = Source::Real(roots.clone());
-    st.config.native_agent.endpoints = vec![endpoint(&model.url)];
+    st.config.native_agent.endpoints = vec![endpoint];
     let id = st.open_native_agent_tab(&dir, None, None).unwrap();
     let pane = st.tabs.get_mut(id).unwrap().opencode_chat.as_mut().unwrap();
     pane.drain(Instant::now());
@@ -729,8 +733,8 @@ fn an_automatic_compaction_lands_early_only_once_the_cache_is_cold_and_at_the_po
     st.check_native_points(now);
     assert!(st.native_lives[&id].compaction.is_some(), "at the point");
     // A Responses endpoint with a key is not kept between turns: it never lands early.
-    let (mut st, id, _) = tab_with_history("responses-key", &model);
-    st.config.native_agent.endpoints[0].format = NativeFormat::Responses;
+    let (mut st, id, _) =
+        tab_with_endpoint("responses-key", Endpoint { format: NativeFormat::Responses, ..endpoint(&model.url) });
     set(&mut st, id, 90_000, now);
     st.check_native_points(now + cold);
     assert!(!st.native_lives[&id].writing() && st.native_cold_deadline().is_none());
@@ -752,8 +756,8 @@ fn a_chat_completions_tab_lands_early_once_its_gateway_lets_the_conversation_go(
     let now = Instant::now();
     // No wait of its own: the format's, 28 minutes, just under the 30 the gateway keeps a Codex
     // conversation (claude-workers #57).
-    let (mut st, id, _) = tab_with_history("gpt", &model);
-    st.config.native_agent.endpoints[0].format = NativeFormat::OpenAi;
+    let gpt = Endpoint { format: NativeFormat::OpenAi, ..endpoint(&model.url) };
+    let (mut st, id, _) = tab_with_endpoint("gpt", gpt.clone());
     set(&mut st, id, now);
     st.check_native_points(now);
     assert_eq!(st.native_cold_deadline(), Some(now + minutes(28)));
@@ -763,9 +767,7 @@ fn a_chat_completions_tab_lands_early_once_its_gateway_lets_the_conversation_go(
     assert!(st.native_lives[&id].compaction.is_some(), "at 28 minutes: compacted");
     assert_eq!(st.native_cold_deadline(), None);
     // A wait of the endpoint's own is waited instead of the format's.
-    let (mut st, id, _) = tab_with_history("gpt-own", &model);
-    st.config.native_agent.endpoints[0].format = NativeFormat::OpenAi;
-    st.config.native_agent.endpoints[0].cold_minutes = Some(5);
+    let (mut st, id, _) = tab_with_endpoint("gpt-own", Endpoint { cold_minutes: Some(5), ..gpt });
     set(&mut st, id, now);
     st.check_native_points(now);
     assert_eq!(st.native_cold_deadline(), Some(now + minutes(5)));
