@@ -620,10 +620,8 @@ impl Shells {
             return Some(id.to_owned());
         }
         let jobs = crate::news::jobs(input);
-        let ids: Option<Vec<&str>> = jobs
-            .iter()
-            .map(|j| of_tool().find(|(_, i)| crate::news::waits_only_for(&i, j)).map(|(id, _)| id))
-            .collect();
+        let ids: Option<Vec<&str>> =
+            jobs.iter().map(|j| of_tool().find(|(_, i)| crate::news::waits_only_for(i, j)).map(|(id, _)| id)).collect();
         ids.filter(|ids| !ids.is_empty()).map(|ids| ids.join(", "))
     }
 

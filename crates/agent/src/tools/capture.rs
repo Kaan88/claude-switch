@@ -22,10 +22,45 @@ pub(super) struct Capture {
     size: u64,
     read: u64,
     dropped: u64,
-    unsaved: u64,
+    unsaved: Unsaved,
     max_bytes: u64,
     lease: Option<File>,
     failure: Option<io::Error>,
+}
+
+/// A bounded preview for bytes written after saving stopped.
+#[derive(Default)]
+struct Unsaved {
+    head: Vec<u8>,
+    tail: Vec<u8>,
+    total: u64,
+}
+
+impl Unsaved {
+    fn push(&mut self, bytes: &[u8]) {
+        let head = (BYTES / 2 - self.head.len()).min(bytes.len());
+        self.head.extend_from_slice(&bytes[..head]);
+        self.tail.extend_from_slice(&bytes[head..]);
+        let trim = self.tail.len().saturating_sub(BYTES / 2);
+        self.tail.drain(..trim);
+        self.total += bytes.len() as u64;
+    }
+
+    fn len(&self) -> u64 {
+        (self.head.len() + self.tail.len()) as u64
+    }
+
+    fn retained_offset(&self, offset: u64) -> u64 {
+        let head = self.head.len() as u64;
+        if offset <= head { offset } else { offset.saturating_sub(self.total - self.len()).max(head) }
+    }
+
+    fn append_to(&self, bytes: &mut Vec<u8>, offset: usize, len: usize) {
+        let head = self.head.len();
+        let end = offset + len;
+        bytes.extend_from_slice(&self.head[offset.min(head)..end.min(head)]);
+        bytes.extend_from_slice(&self.tail[offset.saturating_sub(head)..end.saturating_sub(head)]);
+    }
 }
 
 impl Capture {
@@ -61,7 +96,7 @@ impl Capture {
             size: 0,
             read: 0,
             dropped: 0,
-            unsaved: 0,
+            unsaved: Unsaved::default(),
             max_bytes,
             lease: Some(lease),
             failure: None,
@@ -81,7 +116,7 @@ impl Capture {
                 return;
             }
         }
-        self.unsaved += bytes.len() as u64;
+        self.unsaved.push(bytes);
     }
 
     /// Keep the beginning in place. Discard a batch from the middle when the tail
@@ -142,49 +177,64 @@ impl Capture {
 
     pub fn preview(&mut self, unread: bool, consume: bool, filter: Option<&regex::Regex>) -> String {
         let logical_start = if unread { self.read } else { 0 };
+        let disk_end = self.size + self.dropped;
         let head = self.max_bytes / 2;
-        let start =
-            if logical_start <= head { logical_start } else { logical_start.saturating_sub(self.dropped).max(head) };
+        let start = if logical_start >= disk_end {
+            self.size + self.unsaved.retained_offset(logical_start - disk_end)
+        } else if logical_start <= head {
+            logical_start
+        } else {
+            logical_start.saturating_sub(self.dropped).max(head)
+        };
         let omitted = self.dropped.min((head + self.dropped).saturating_sub(logical_start));
-        let result = self.preview_from(start.min(self.size), filter);
+        let result = self.preview_from(start, filter);
         if consume && result.is_ok() {
-            self.read = self.size + self.dropped;
+            self.read = disk_end + self.unsaved.total;
         }
         let mut text = result.unwrap_or_else(|e| format!("[Command output could not be read: {e}]"));
-        if omitted != 0 || self.unsaved != 0 || self.failure.is_some() {
+        if omitted != 0 {
             let path = super::shown(&self.path);
-            let reason = self
-                .failure
-                .as_ref()
-                .map_or_else(|| "the output reached the per-command limit".to_owned(), |error| error.to_string());
             text.push_str(&format!(
-                "\n[{} bytes dropped: {reason}. Saved command output: {path}]",
-                omitted + self.unsaved
+                "\n[{omitted} bytes dropped at the per-command limit. Saved command output: {path}]",
             ));
+        }
+        if let Some(reason) = &self.failure {
+            text.push_str(&format!("\n[{} bytes were not saved: {reason}.", self.unsaved.total));
+            if self.size > 0 {
+                text.push_str(&format!(" Saved command output: {}", super::shown(&self.path)));
+            }
+            text.push(']');
         }
         text
     }
 
     fn bytes(&mut self, start: u64, len: usize) -> io::Result<Vec<u8>> {
-        let mut finished;
-        let file = match &mut self.file {
-            Some(file) => file,
-            None => {
-                finished = File::open(&self.path)?;
-                &mut finished
-            }
-        };
-        file.seek(SeekFrom::Start(start))?;
-        let mut bytes = vec![0; len];
-        file.read_exact(&mut bytes)?;
+        let disk = self.size.saturating_sub(start).min(len as u64) as usize;
+        let mut bytes = vec![0; disk];
+        if disk > 0 {
+            let mut finished;
+            let file = match &mut self.file {
+                Some(file) => file,
+                None => {
+                    finished = File::open(&self.path)?;
+                    &mut finished
+                }
+            };
+            file.seek(SeekFrom::Start(start))?;
+            file.read_exact(&mut bytes)?;
+        }
+        if disk < len {
+            self.unsaved.append_to(&mut bytes, (start + disk as u64).saturating_sub(self.size) as usize, len - disk);
+        }
         Ok(bytes)
     }
 
     fn preview_from(&mut self, start: u64, filter: Option<&regex::Regex>) -> io::Result<String> {
-        let size = self.size - start;
+        let end = self.size + self.unsaved.len();
+        let size = end - start;
         if let Some(filter) = filter {
             let keep = size.min(FILTER_BYTES);
-            let bytes = self.bytes(self.size - keep, keep as usize)?;
+            let bytes = self.bytes(end - keep, keep as usize)?;
             let filtered = String::from_utf8_lossy(&bytes)
                 .lines()
                 .filter(|line| filter.is_match(line))
@@ -219,7 +269,7 @@ impl Capture {
         }
         // Each end gets half of both budgets. Extra bytes let us find UTF-8 boundaries.
         let tail_len = tail_bytes(size);
-        let tail = self.bytes(self.size - tail_len as u64, tail_len)?;
+        let tail = self.bytes(end - tail_len as u64, tail_len)?;
         Ok(retain_ends(&head, &tail, size, &self.path, self.dropped == 0 && self.failure.is_none()))
     }
 }
@@ -432,6 +482,27 @@ mod tests {
         capture.save(b"ABCDEFGHIJKLMNOPQRSTUVWXYZ").unwrap();
         assert_eq!(fs::read(&capture.path).unwrap(), b"0123456789QRSTUVWXYZ");
         assert!(capture.preview(true, true, None).contains("16 bytes dropped"));
+    }
+
+    #[test]
+    fn saving_stops_below_the_free_space_floor_but_output_is_still_visible() {
+        let dir = TestFolder::new();
+        let mut log = Capture::in_dir(dir.path(), dir.path(), 20).unwrap();
+        log.save(b"start ").unwrap();
+        log.failure = budget::reserve(dir.path(), 1, 0, budget::FOLDER, budget::FREE).err();
+        log.push(b"one");
+        assert!(log.preview(true, true, None).starts_with("start one"));
+        log.push(b" two");
+        let report = log.preview(true, true, None);
+        assert!(report.starts_with(" two"));
+        assert!(report.contains("less than 5 GB of free disk space"));
+        assert_eq!(fs::read(&log.path).unwrap(), b"start ");
+        log.push(&vec![b'x'; BYTES * 2]);
+        log.push(b"latest");
+        let report = log.preview(false, false, None);
+        assert!(report.starts_with("start one two"));
+        assert!(report.contains("latest"));
+        assert!(log.unsaved.len() <= BYTES as u64);
     }
 
     #[test]
