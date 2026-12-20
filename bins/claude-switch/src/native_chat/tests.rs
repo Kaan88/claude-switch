@@ -1122,3 +1122,23 @@ fn an_automatic_compaction_lands_as_one_muted_line_and_one_of_a_moved_on_convers
     pane.drain();
     assert_eq!(pane.status.notice.as_deref(), Some("The conversation was not compacted: the writer failed."));
 }
+
+#[test]
+fn a_successful_automatic_compaction_clears_the_context_full_warning() {
+    let dir = tempfile_dir("compacted-full-warning");
+    let model = FakeModel::start(Vec::new());
+    let mut pane = open(&model, &dir);
+    {
+        let mut inner = pane.port.inner.lock().unwrap();
+        inner.event(Event::Idle(End::Failed { kind: Failure::ContextFull, message: String::new() }));
+    }
+    pane.drain();
+    assert_eq!(pane.status.notice.as_deref(), Some(CONTEXT_FULL));
+    {
+        let inner = pane.port.inner.lock().unwrap();
+        let basis = inner.session.version();
+        *inner.meter.compacted.lock().unwrap() = Some((true, Ok(("Summary".into(), basis))));
+    }
+    pane.drain();
+    assert!(pane.status.notice.is_none());
+}

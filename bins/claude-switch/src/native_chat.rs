@@ -36,6 +36,7 @@ use std::path::{Path, PathBuf};
 pub type Wake = Arc<dyn Fn() + Send + Sync>;
 /// A written summary with the conversation's version it covers, or why there is none.
 pub type Summarized = Result<(String, u64), String>;
+const CONTEXT_FULL: &str = "The conversation no longer fits the model. Hand it over to a new tab.";
 #[derive(Debug)]
 pub enum CompactionOutcome {
     Applied,
@@ -840,9 +841,7 @@ impl Inner {
                             Failure::Auth => {
                                 "The gateway refused the key. Check it in Settings › Native agent.".to_owned()
                             }
-                            Failure::ContextFull => {
-                                "The conversation no longer fits the model. Hand it over to a new tab.".to_owned()
-                            }
+                            Failure::ContextFull => CONTEXT_FULL.to_owned(),
                             Failure::Exhausted => "The gateway's account is out of usage for now.".to_owned(),
                             Failure::Other => message.chars().take(300).collect(),
                         };
@@ -893,6 +892,9 @@ impl Inner {
                 let context = &mut self.status.panels.context;
                 context.tokens = None;
                 context.percent = None;
+                if self.status.notice.as_deref() == Some(CONTEXT_FULL) {
+                    self.status.notice = None;
+                }
                 self.status_changed = true;
                 if !quiet {
                     self.notice(COMPACTED);
