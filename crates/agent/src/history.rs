@@ -371,11 +371,11 @@ fn parse(record: &Value) -> Option<Line> {
     serde_json::from_value(Value::Object(native)).ok().map(Line::Message)
 }
 
-/// What [`read`] gives: the conversation, the last record's uuid, whether the file ends in a line
-/// cut short, the title, and the current turn's uncounted calls.
-type Read = (Conversation, Option<String>, bool, Option<String>, u32);
+/// What [`read`] gives back: the conversation, the last record's uuid, whether the file ends in a
+/// line cut short, the title, and the current turn's uncounted calls.
+type ReadBack = (Conversation, Option<String>, bool, Option<String>, u32);
 
-fn read(file: &mut File) -> io::Result<Read> {
+fn read(file: &mut File) -> io::Result<ReadBack> {
     file.seek(SeekFrom::Start(0))?;
     let mut reader = BufReader::new(&mut *file);
     let mut conversation = Conversation::empty();
