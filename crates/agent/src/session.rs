@@ -3,7 +3,7 @@
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use oi_kit_agent::events::AgentEvent;
 use oi_kit_agent::exit_on_error::ExitOnErrorOperation;
@@ -84,7 +84,7 @@ pub struct Session {
 struct Inner {
     id: String,
     config: Config,
-    client: Client,
+    client: OnceLock<Result<Client, String>>,
     store: Store,
     tools: Arc<Tools>,
     events: Events,
@@ -215,7 +215,7 @@ impl Observer for Events {
 impl Session {
     /// A session kept in memory only, with the given history.
     pub fn open(id: impl Into<String>, config: Config, history: Conversation, wake: Wake) -> anyhow::Result<Session> {
-        Self::with_store(id.into(), config, history, None, wake)
+        Self::with_store(id.into(), config, history, None, wake, false)
     }
 
     /// A session kept in a JSONL file: read back if it exists, every change appended to it.
@@ -227,7 +227,19 @@ impl Session {
     ) -> anyhow::Result<Session> {
         let id = id.into();
         let (history, conversation) = History::open(file, &id, &config.cwd, &config.model)?;
-        Self::with_store(id, config, conversation, Some(Arc::new(history)), wake)
+        Self::with_store(id, config, conversation, Some(Arc::new(history)), wake, false)
+    }
+
+    /// Opens a tab's history on the window thread and builds its client on the first turn's worker.
+    pub fn open_tab(id: String, config: Config, file: Option<&std::path::Path>, wake: Wake) -> anyhow::Result<Session> {
+        let (history, store) = match file {
+            Some(file) => {
+                let (store, history) = History::open(file, &id, &config.cwd, &config.model)?;
+                (history, Some(Arc::new(store)))
+            }
+            None => (Conversation::empty(), None),
+        };
+        Self::with_store(id, config, history, store, wake, true)
     }
 
     fn with_store(
@@ -236,12 +248,14 @@ impl Session {
         history: Conversation,
         file: Option<Arc<History>>,
         wake: Wake,
+        defer_client: bool,
     ) -> anyhow::Result<Session> {
         // Assembled once: the same text on every request of the session, for the provider's cache.
         if config.system_prompt.is_empty() {
             config.system_prompt = crate::prompt::system(&crate::prompt::Environment::here(&config.cwd));
         }
-        let client = provider::build_for_session(&config, &id)?;
+        let client =
+            if defer_client { OnceLock::new() } else { OnceLock::from(Ok(provider::build_for_session(&config, &id)?)) };
         let events = Events { queue: Arc::new(Mutex::new(Vec::new())), wake };
         let store = Store::new(id.clone(), history, Arc::new(events.clone()), file.clone());
         let temp_undo = file.is_none();
@@ -699,6 +713,20 @@ impl Session {
     }
 }
 
+#[cfg(test)]
+mod tab_tests {
+    use super::*;
+
+    #[test]
+    fn opening_a_tab_defers_building_the_provider_client() {
+        let mut config = Config::new(crate::Format::OpenAi, "http://localhost", crate::Secret::new(""), "model");
+        config.system_prompt = "Test".into();
+        config.claude_home = None;
+        let session = Session::open_tab("tab".into(), config, None, Arc::new(|| {})).unwrap();
+        assert!(session.inner.client.get().is_none());
+    }
+}
+
 impl Drop for Session {
     fn drop(&mut self) {
         if let Some(cancel) = &self.inner.state.lock().unwrap().cancel {
@@ -794,10 +822,16 @@ impl Inner {
     /// One user turn: the machine runs until the model stops, the turn is stopped, or calls wait
     /// for an answer (`None`: the asks are out as events).
     async fn turn(&self, cancel: CancellationToken) -> Option<End> {
+        let client =
+            self.client.get_or_init(|| provider::build_for_session(&self.config, &self.id).map_err(|e| e.to_string()));
+        let client = match client {
+            Ok(client) => client,
+            Err(message) => return Some(End::Failed { kind: event::Failure::Other, message: message.clone() }),
+        };
         let runner: InferenceRunner<'static, Loaded, crate::store::Effect> =
-            InferenceRunner::new(self.client.provider.clone(), self.client.model.clone()).with_request_preparer(
-                Arc::new(crate::machine::Preparer { system: self.config.system_prompt.clone() }),
-            );
+            InferenceRunner::new(client.provider.clone(), client.model.clone()).with_request_preparer(Arc::new(
+                crate::machine::Preparer { system: self.config.system_prompt.clone() },
+            ));
         let tools: ToolOperation<Loaded> = ToolOperation::new().with_provider(self.tools.clone());
         let approval = ToolApprovalOperation::new(Arc::new(crate::approval::Policy {
             rules: self.config.rules.clone(),

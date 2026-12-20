@@ -39,7 +39,7 @@ Nothing is released or tagged; that is the owner's call after the Fable review.
 | P5 | Question forms | merged |
 | P6 | To-dos and the Tasks panel | merged |
 | P7 | Model picker with the gateway's effort levels | merged |
-| P11 | Every provider of oi-kit in Settings (E14) | built, branch `native/all-providers`; never run against a real service |
+| P11 | Every provider of oi-kit in Settings (E14) | built in PR #171; model windows and picture requests covered by scripted tests |
 | P8 | Pictures in prompts | merged |
 | P9 | Context panel: tokens and an estimated cost (E9) | merged |
 | P10 | Notifications, kept over a restart | merged |

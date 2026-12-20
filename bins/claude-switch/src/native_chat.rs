@@ -35,6 +35,8 @@ use std::path::{Path, PathBuf};
 
 pub type Wake = Arc<dyn Fn() + Send + Sync>;
 
+type ModelLookup = mdshared_app::job::Job<Vec<ModelInfo>>;
+
 /// What the tab reads of its chat without the pane: the context in use and how the last turn
 /// ended, for the handover point (N8).
 #[derive(Default, Debug)]
@@ -129,6 +131,7 @@ pub struct NativePort {
 
 struct Inner {
     session: Session,
+    model_lookup: Option<ModelLookup>,
     status: Status,
     status_changed: bool,
     items: BTreeMap<ItemId, Item>,
@@ -179,13 +182,28 @@ struct Inner {
 impl NativePort {
     /// A port over `session`. The first drain gives the whole conversation and the status.
     /// The models the picker offers; without it, only the tab's own.
-    pub fn with_models(self, models: Vec<ModelInfo>) -> NativePort {
+    pub fn with_models(self, mut models: Vec<(String, ModelInfo)>) -> NativePort {
         {
             let mut inner = self.inner.lock().unwrap();
-            if !models.is_empty() {
-                inner.status.models = models;
-                inner.status_changed = true;
+            if models.is_empty() {
+                models.extend(inner.status.models.iter().cloned().map(|m| (inner.session.catalogue().to_owned(), m)));
             }
+            inner.status.models = models.iter().map(|(_, m)| m.clone()).collect();
+            let wake = self.wake.clone();
+            inner.model_lookup = ModelLookup::start(
+                move || wake(),
+                move |_, _| {
+                    models
+                        .into_iter()
+                        .map(|(catalogue, mut model)| {
+                            model.images = claude_switch_agent::probe::takes_pictures(&catalogue, &model.id);
+                            model
+                        })
+                        .collect()
+                },
+            )
+            .ok();
+            inner.status_changed = true;
         }
         self
     }
@@ -230,7 +248,6 @@ impl NativePort {
         meter: Arc<Meter>,
         wake: Wake,
     ) -> NativePort {
-        let images = claude_switch_agent::probe::takes_pictures(session.catalogue(), &model.id);
         let mut status = Status {
             link: LinkState::Ready { version: "native".into() },
             loaded: true,
@@ -240,7 +257,7 @@ impl NativePort {
                 id: model.id.clone(),
                 name: model.id.clone(),
                 variants: Vec::new(),
-                images,
+                images: None,
             }],
             ..Status::default()
         };
@@ -250,6 +267,7 @@ impl NativePort {
         status.panels.context.limit = context_window;
         let mut inner = Inner {
             session,
+            model_lookup: None,
             status,
             status_changed: true,
             items: BTreeMap::new(),
@@ -872,6 +890,13 @@ impl Inner {
     }
 
     fn drain(&mut self) -> Vec<Update> {
+        if let Some(models) = self.model_lookup.as_ref().and_then(ModelLookup::finished) {
+            self.model_lookup = None;
+            if let Some(models) = models {
+                self.status.models = models;
+                self.status_changed = true;
+            }
+        }
         for e in self.session.drain() {
             self.event(e);
         }

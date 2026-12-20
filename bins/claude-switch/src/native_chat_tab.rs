@@ -256,18 +256,21 @@ impl AppState {
 
     /// Every model of every endpoint, as the model picker lists them: the endpoint is the
     /// provider, effort levels are the variants.
-    pub(crate) fn native_models(&self) -> Vec<crate::opencode_chat::types::ModelInfo> {
+    pub(crate) fn native_models(&self) -> Vec<(String, crate::opencode_chat::types::ModelInfo)> {
         let mut out = Vec::new();
         for e in &self.config.native_agent.endpoints {
             let plain = agent_config_at(e, String::new(), "", None);
             for m in &e.models {
-                out.push(crate::opencode_chat::types::ModelInfo {
-                    provider: e.name.clone(),
-                    id: m.id.clone(),
-                    name: m.id.clone(),
-                    variants: m.efforts.clone(),
-                    images: claude_switch_agent::probe::takes_pictures(plain.catalogue(), &m.id),
-                });
+                out.push((
+                    plain.catalogue().to_owned(),
+                    crate::opencode_chat::types::ModelInfo {
+                        provider: e.name.clone(),
+                        id: m.id.clone(),
+                        name: m.id.clone(),
+                        variants: m.efforts.clone(),
+                        images: None,
+                    },
+                ));
             }
         }
         out
@@ -627,18 +630,18 @@ impl AppState {
         let rules = config.rules.clone();
         let wake = self.opencode_chat_wake();
         let session_wake: claude_switch_agent::Wake = wake.clone();
-        let session = match &self.source {
+        let file = match &self.source {
             crate::source::Source::Real(roots) => {
-                let file = claude_switch_core::config::native_history(roots, folder, &native.session);
-                claude_switch_agent::Session::open_file(native.session.clone(), config.clone(), &file, session_wake)
+                Some(claude_switch_core::config::native_history(roots, folder, &native.session))
             }
-            crate::source::Source::Demo => claude_switch_agent::Session::open(
-                native.session.clone(),
-                config.clone(),
-                Default::default(),
-                session_wake,
-            ),
-        }
+            crate::source::Source::Demo => None,
+        };
+        let session = claude_switch_agent::Session::open_tab(
+            native.session.clone(),
+            config.clone(),
+            file.as_deref(),
+            session_wake,
+        )
         .map_err(|e| e.to_string())?;
         let model =
             ModelRef { provider: endpoint.name.clone(), id: native.model.clone(), variant: native.effort.clone() };

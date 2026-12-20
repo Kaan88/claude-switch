@@ -44,6 +44,28 @@ fn open_port(model: &FakeModel, cwd: &std::path::Path) -> (NativePort, mpsc::Rec
     (NativePort::new(session, model_ref, Some(200_000), Default::default(), wake), rx)
 }
 
+#[test]
+fn a_native_tab_receives_picture_support_from_its_model_lookup() {
+    let server = FakeModel::start(Vec::new());
+    let scratch = crate::testing::Scratch::created("cs-native-picture-lookup");
+    let (port, woke) = open_port(&server, &scratch);
+    let port = port.with_models(vec![(
+        "anthropic".into(),
+        ModelInfo {
+            provider: "Claude".into(),
+            id: "claude-sonnet-4-5".into(),
+            name: "Claude Sonnet".into(),
+            variants: vec![],
+            images: None,
+        },
+    )]);
+    assert_eq!(port.inner.lock().unwrap().status.models[0].images, None);
+    let mut pane =
+        Pane { port, woke, items: BTreeMap::new(), status: Status::default(), put_back: Vec::new(), resets: 0 };
+    pane.until("picture support", |p| p.status.models.iter().any(|m| m.images == Some(true)));
+    assert!(server.requests().is_empty());
+}
+
 impl Pane {
     fn drain(&mut self) {
         for u in self.port.drain() {

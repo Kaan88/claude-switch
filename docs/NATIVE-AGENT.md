@@ -51,8 +51,10 @@ goes before you type it. Some entries carry headers oi-kit's makers agreed with 
   other programs' variables, files or keyrings for it.
 - **Models** are the provider's own list where it has one (its text models that can use tools, 64 at
   most), else oi-kit's. **Models by name** adds any other, and they stay when the list is read again.
-  The context window is filled in where the provider or oi-kit's catalogue gives one; where neither
-  does, it is empty and you can type it.
+  **Read models** refreshes discovered context windows, including the windows of Azure and Databricks
+  deployment aliases and exact OpenRouter variants. A window you type takes precedence. Clear it
+  and read the models again to use a discovered value. Older saved limits with no source recorded
+  are treated as manual limits.
 - **Ollama** runs a model with a window of its own choosing, often a small one. Type a context window
   for the model, and Switch asks Ollama for that.
 - **Effort** levels are offered for the models that take them. oi-kit has one level above high, so
@@ -81,6 +83,8 @@ skills, and the tools of the tab's MCP servers.
   Native agent lists the saved rules, each with Remove. The tab's menu also has
   **Allow edits in this folder without asking**, for Write and Edit only.
 - **Background commands** show in the Shells panel.
+- **CLI sign-in:** Commands run without provider key variables. If a CLI uses one of those variables
+  to sign in, set up that CLI's own sign-in or credential mechanism before using it from a native tab.
 
 ## In the tab
 
@@ -149,6 +153,8 @@ it starts that process again.
 
 - Each turn goes to the tab's endpoint. The header for claude-workers' gateway goes only to your own
   endpoints, never to a provider of the list.
+- Image parts come from pictures you attach or from images returned by Read. A path in message
+  text stays text. Models known to take only text get an image omission marker in replayed history.
 - WebFetch fetches the address the model asks for, after you allow it.
 - WebSearch sends the query to your search provider, after you allow it.
 - Summaries for compaction and handovers go to the handover writer in Settings.
