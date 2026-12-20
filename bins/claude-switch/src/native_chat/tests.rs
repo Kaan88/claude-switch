@@ -881,6 +881,41 @@ fn a_picture_goes_with_the_prompt_and_shows_on_it() {
 }
 
 #[test]
+fn undo_reusing_a_prompt_position_cannot_reuse_its_fork_picture() {
+    let dir = tempfile_dir("fork-picture");
+    let model = FakeModel::start(vec![answer("First."), answer("Second.")]);
+    let mut pane = open(&model, &dir);
+    let prompt = |byte| PromptText {
+        full: "Image fixture".into(),
+        pictures: Arc::new(vec![claude_switch_core::transcript::Picture::inline("image/png", vec![byte])]),
+        ..PromptText::default()
+    };
+    assert!(pane.port.send(Command::Send { operation: 1, id: "old-picture".into(), text: prompt(1) }));
+    pane.until("first picture answered", |p| p.status.run == RunState::Idle && p.items.len() >= 2);
+    let (slot, id) = pane
+        .items
+        .iter()
+        .find_map(|(slot, item)| match &item.kind {
+            ItemKind::Prompt { uuid: Some(id), .. } => Some((*slot, id.clone())),
+            _ => None,
+        })
+        .unwrap();
+    assert!(pane.port.send(Command::RevertStage { message_id: id, files: false }));
+    pane.until("undo staged", |p| p.status.revert.is_some());
+    assert!(pane.port.send(Command::SendCommitRevert {
+        operation: 2,
+        id: "new-picture".into(),
+        text: prompt(2),
+        expected: pane.status.revert.clone().unwrap(),
+    }));
+    pane.until("replacement answered", |p| {
+        p.status.revert.is_none() && p.status.run == RunState::Idle && p.items.len() >= 2
+    });
+    let ItemKind::Prompt { pictures, .. } = &pane.items[&slot].kind else { panic!("replacement prompt missing") };
+    assert_eq!(pictures[0].bytes(), Some(&[2][..]));
+}
+
+#[test]
 fn a_model_picked_is_shown_and_handed_to_the_window() {
     let dir = tempfile_dir("pick");
     let model = FakeModel::start(Vec::new());

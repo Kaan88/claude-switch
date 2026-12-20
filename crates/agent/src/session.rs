@@ -792,8 +792,17 @@ impl Session {
     /// Captures the context for independent, tool-free work that can run on a worker thread.
     pub fn side_question(&self, question: String) -> impl FnOnce() -> Result<String, String> + Send + use<> {
         let config = self.inner.config.clone();
-        let history = self.conversation();
+        let history = self.active_conversation();
         move || crate::btw::answer(&config, &history, &question)
+    }
+
+    fn active_conversation(&self) -> Conversation {
+        let staged = self.staged();
+        let history = self.conversation();
+        let Some(staged) = staged else { return history };
+        let messages = history.messages();
+        let end = messages.iter().position(|m| m.id.as_deref() == Some(&staged.message_id)).unwrap_or(0);
+        Conversation::new_unvalidated(messages[..end].iter().cloned())
     }
 
     /// Fork an in-memory preview session. Saved sessions use the historical journal position.
@@ -801,11 +810,15 @@ impl Session {
         if self.inner.file.is_some() {
             return None;
         }
-        let history = self.conversation();
+        let history = self.active_conversation();
         let at = history.messages().iter().position(|m| m.id.as_deref() == Some(prompt))?;
         let prefix = Conversation::new_unvalidated(history.messages().iter().take(at).cloned());
         let mut config = self.inner.config.clone();
-        config.rules = self.inner.config.rules.read().ok()?.clone().shared();
+        let mut rules = self.inner.config.rules.read().ok()?.clone();
+        rules.folder_edits = false;
+        rules.auto = false;
+        rules.auto_network = false;
+        config.rules = rules.shared();
         config.shared_mcp = None;
         Self::open(id, config, prefix, wake).ok()
     }

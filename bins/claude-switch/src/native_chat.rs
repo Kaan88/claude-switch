@@ -145,8 +145,8 @@ struct Inner {
     send_after_stop: bool,
     context_window: Option<u64>,
     meter: Arc<Meter>,
-    /// Prompts' pictures as the pane shows them, decoded once, by message and block.
-    pictures: BTreeMap<(usize, usize), Vec<claude_switch_core::transcript::Picture>>,
+    /// Prompts' pictures as the pane shows them, decoded once by message identity.
+    pictures: BTreeMap<String, Vec<claude_switch_core::transcript::Picture>>,
     /// The questions of each call shown as a form, by call id.
     forms: BTreeMap<String, Vec<Question>>,
     /// The custom commands of `~/.claude/commands` and the folder's `.claude/commands`, read when
@@ -1272,24 +1272,22 @@ impl Inner {
             if !s.pictures.is_empty()
                 && let ItemKind::Prompt { pictures, .. } = &mut item.kind
             {
-                *pictures = self
-                    .pictures
-                    .entry((s.message, s.block))
-                    .or_insert_with(|| {
-                        s.pictures
-                            .iter()
-                            .filter_map(|(media, data)| {
-                                Some(claude_switch_core::transcript::Picture::inline(
-                                    media,
-                                    STANDARD.decode(data).ok()?,
-                                ))
-                            })
-                            .collect()
-                    })
-                    .clone();
+                let decode = || {
+                    s.pictures
+                        .iter()
+                        .filter_map(|(media, data)| {
+                            Some(claude_switch_core::transcript::Picture::inline(media, STANDARD.decode(data).ok()?))
+                        })
+                        .collect()
+                };
+                *pictures = match &s.message_id {
+                    Some(id) => self.pictures.entry(id.clone()).or_insert_with(decode).clone(),
+                    None => decode(),
+                };
             }
             items.insert(id, item);
         }
+        self.pictures.retain(|id, _| known.contains(id));
         // The task list is the newest TodoWrite call's (its input, as Claude Code's).
         let todos = shown.iter().rev().find_map(|s| match &s.kind {
             ShownKind::Tool { name, input, .. } if name == "TodoWrite" => Some(todo_items(input)),

@@ -26,7 +26,7 @@ impl AppState {
     pub(crate) fn start_native_fork(&mut self, tab: u64, prompt: &str, draft: DraftText) {
         let Some(from) = self.tabs.get(tab) else { return };
         let (Some(folder), Some(old)) = (from.folder.clone(), from.native.clone()) else { return };
-        let native = NativeTab { session: crate::opencode_chat::new_session_id(), ..old.clone() };
+        let native = fork_tab(&old);
         let Source::Real(roots) = &self.source else {
             let Some(session) =
                 from.opencode_chat.as_ref().and_then(|pane| pane.fork_preview(native.session.clone(), prompt))
@@ -84,4 +84,32 @@ impl AppState {
             Err(why) => self.error("Could not open the fork", why),
         }
     }
+}
+
+fn fork_tab(old: &NativeTab) -> NativeTab {
+    NativeTab {
+        session: crate::opencode_chat::new_session_id(),
+        edits: false,
+        auto: false,
+        network: false,
+        ..old.clone()
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn a_fork_starts_with_its_tab_permission_switches_off() {
+    let original = NativeTab {
+        session: "original".into(),
+        endpoint: "fixture".into(),
+        model: "model".into(),
+        effort: Some("low".into()),
+        edits: true,
+        auto: true,
+        network: true,
+    };
+    let fork = fork_tab(&original);
+    assert!(!fork.edits && !fork.auto && !fork.network);
+    assert_ne!(fork.session, original.session);
+    assert_eq!((&fork.endpoint, &fork.model, &fork.effort), (&original.endpoint, &original.model, &original.effort));
 }

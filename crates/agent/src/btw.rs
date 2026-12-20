@@ -19,10 +19,10 @@ pub(crate) fn answer(config: &Config, history: &Conversation, question: &str) ->
         if remaining == 0 {
             break;
         }
-        if !message.is_user_visible() && !message.is_compaction_summary() {
+        if !message.is_agent_visible() {
             continue;
         }
-        let text = message.as_concat_text();
+        let text = message.agent_visible_content().as_concat_text();
         if text.is_empty() {
             continue;
         }
@@ -63,6 +63,30 @@ mod tests {
     use crate::{Format, Secret, Session};
     use std::sync::{Arc, mpsc};
     use std::time::{Duration, Instant};
+
+    #[test]
+    fn side_question_keeps_only_the_model_context_before_staged_undo() {
+        use oi_kit_provider_types::conversation::message::{Message, MessageMetadata};
+        let model = FakeModel::start(vec![anthropic_turn(&["OK"], &[], Tokens::default())]);
+        let mut config = Config::new(Format::Anthropic, &model.url, Secret::new(""), "sonnet");
+        config.system_prompt = "Test.".into();
+        let mut undone = Message::user().with_text("undone-fixture");
+        undone.id = Some("undo-here".into());
+        let history = Conversation::new_unvalidated([
+            Message::user().with_text("visible-fixture"),
+            Message::assistant().with_text("hidden-fixture").with_metadata(MessageMetadata::user_only()),
+            undone,
+        ]);
+        let session = Session::open("side-undo", config, history, Arc::new(|| {})).unwrap();
+        session.stage_undo("undo-here", false).unwrap();
+        let version = session.version();
+        session.side_question("Question".into())().unwrap();
+        let body = model.model_requests()[0].json()["messages"].to_string();
+        assert!(body.contains("visible-fixture"));
+        assert!(!body.contains("hidden-fixture") && !body.contains("undone-fixture"));
+        assert_eq!(session.staged().unwrap().message_id, "undo-here");
+        assert_eq!(session.version(), version);
+    }
 
     #[test]
     fn a_side_question_leaves_the_running_request_and_its_history_alone() {
