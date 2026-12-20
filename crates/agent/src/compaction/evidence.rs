@@ -148,6 +148,7 @@ impl Evidence {
         let redact = &self.source.redact;
         let (text, archived_findings) =
             findings::carry(&redact.text(&text), &redact.text(&self.previous_checkpoint()), limit);
+        let text = redact.text(&self.public.append_context(text)).into_owned();
         Ok(Written { text, archived_findings, destination: None })
     }
     /// Resolve after fallback. The immutable destination checked here is

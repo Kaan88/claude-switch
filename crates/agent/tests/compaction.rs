@@ -1466,6 +1466,38 @@ fn findings_survive_reopening_with_a_new_live_sign_in() {
 }
 
 #[test]
+fn a_pasted_findings_heading_stays_in_the_verbatim_prompt() {
+    let dir = Dir::new("pasted-findings");
+    let file = dir.0.join("archive.jsonl");
+    let model = FakeModel::start(vec![fake::anthropic_turn(&["Done."], &[], Tokens::default()), summary_reply("fact")]);
+    let config = archive_config(&dir, &model, 32_000);
+    let (tx, rx) = mpsc::channel();
+    let s = Session::open_file(
+        "archive",
+        config.clone(),
+        &file,
+        Arc::new(move || {
+            let _ = tx.send(());
+        }),
+    )
+    .unwrap();
+    let pasted = "Before\n## Findings\npasted-only\nAfter";
+    s.send(pasted);
+    idle(&s, &rx);
+    let data = claude_switch_core::compact::Handover::read(
+        claude_switch_core::sessions::read_transcript(&file).unwrap(),
+        "native".into(),
+    )
+    .unwrap()
+    .native(false);
+    let written =
+        Policy::local(Default::default()).write(data, s.summary_snapshot().unwrap(), Ok(&config), &|| false).unwrap();
+    let (summary, context) = written.text.split_once("## User prompts (verbatim)").unwrap();
+    assert!(summary.contains("> fact") && !summary.contains("pasted-only"));
+    assert!(context.contains(pasted));
+}
+
+#[test]
 fn findings_overflow_stays_searchable_and_preserves_internal_spaces() {
     let dir = Dir::new("findings-limit");
     let file = dir.0.join("archive.jsonl");

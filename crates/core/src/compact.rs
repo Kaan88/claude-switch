@@ -114,6 +114,9 @@ impl Turn {
     }
 }
 
+const SPARSE: &str =
+    "**Summary is sparse:** Only one section has a usable summary. Check the source or the excerpts below.\n\n";
+
 type Check = dyn Fn() -> Result<(), String> + Send + Sync;
 
 pub struct Handover {
@@ -121,6 +124,7 @@ pub struct Handover {
     session: Session,
     parts: Option<parts::Options>,
     summary_only: bool,
+    defer_context: bool,
     name: String,
     turns: Vec<Turn>,
     tasks: Vec<Task>,
@@ -245,6 +249,7 @@ impl Handover {
             goal: None,
             parts: None,
             summary_only: false,
+            defer_context: false,
             checks: Vec::new(),
         })
     }
@@ -455,7 +460,30 @@ impl Handover {
         }
     }
 
+    /// Native writers carry findings before appending any verbatim transcript text.
+    pub fn defer_context(mut self) -> Self {
+        self.defer_context = true;
+        self
+    }
+
+    pub fn append_context(&self, summary: String) -> String {
+        if self.summary_only || summary.is_empty() {
+            return summary;
+        }
+        sendable(&self.context(summary, false))
+    }
+
     fn with_handover_context(&self, mut out: String, sparse: bool) -> String {
+        if self.defer_context {
+            if sparse && !self.summary_only {
+                out.push_str(SPARSE);
+            }
+            return out;
+        }
+        self.context(out, sparse)
+    }
+
+    fn context(&self, mut out: String, sparse: bool) -> String {
         if self.summary_only {
             return out;
         }
@@ -464,7 +492,7 @@ impl Handover {
             out.push('\n');
         }
         if sparse {
-            out.push_str("**Summary is sparse:** Only one section has a usable summary. Check the source or the excerpts below.\n\n");
+            out.push_str(SPARSE);
         }
         out.push_str("## Files\n\n");
         let files: Vec<_> = self.files.iter().filter(|(path, _)| !scratch(path)).collect();

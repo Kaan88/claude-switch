@@ -89,7 +89,7 @@ impl Policy {
         } else {
             data
         };
-        let evidence = Evidence { public: data, source, point };
+        let evidence = Evidence { public: data.defer_context(), source, point };
         if evidence.is_checkpoint() && !evidence.preparing_parts() {
             evidence.checkpoint_limits()?;
         }
