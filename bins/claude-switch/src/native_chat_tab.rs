@@ -954,6 +954,7 @@ impl AppState {
     /// once, or compacted in place, when the context passes it or the model says the conversation
     /// is full.
     pub(crate) fn check_native_points(&mut self, now: Instant) {
+        self.apply_native_window_edits(now);
         self.native_lives.retain(|id, _| self.tabs.get(*id).is_some_and(|t| t.native.is_some()));
         self.keep_native_always();
         self.switch_native_models();
@@ -1065,7 +1066,7 @@ impl AppState {
 
     /// When a native tab waiting for its cache to go cold reaches it, so the window wakes then.
     pub(crate) fn native_cold_deadline(&self) -> Option<Instant> {
-        self.native_lives.values().filter_map(|l| l.cold_at).min()
+        self.native_lives.values().filter_map(|l| l.cold_at).chain(self.native_window_edit_deadline()).min()
     }
 
     /// Settings' endpoints are not as they were (`before`): the native tabs' points are judged
