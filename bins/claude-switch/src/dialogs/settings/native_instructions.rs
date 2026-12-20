@@ -4,11 +4,11 @@
 //! path on a slow or offline share would otherwise hold every rebuild of the page. What a job
 //! last found stays on show meanwhile.
 use std::collections::HashMap;
-use std::io;
 use std::path::{Path, PathBuf};
 
 use super::{AppState, Dialog, Row};
-use claude_switch_agent::instructions::{self, Global};
+use claude_switch_agent::instructions::{self, Global, NoteKind};
+use claude_switch_agent::tools::Context;
 use claude_switch_core::config::{
     NativeInstructions, UseInstructions, create_instructions, create_skills_folder, native_folder,
 };
@@ -85,15 +85,13 @@ pub(crate) struct Files {
 
 /// The part's files for `choice`, wherever they are: off the window thread.
 fn look(choice: &Global, own: Option<&Path>, home: Option<&Path>) -> Found {
+    let private: Vec<_> = own.into_iter().map(Path::to_path_buf).collect();
+    let cx = Context::new(PathBuf::new()).with_private(&private).with_own(own);
     let (in_use, there) = match choice.file(own, home) {
-        Some(path) => match std::fs::metadata(&path) {
-            Ok(meta) if meta.is_file() => {
-                (format!("In use, {}: {}", instructions::kib(meta.len()), path.display()), true)
-            }
-            Ok(_) => (format!("Not found: {}", path.display()), false),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => (format!("Not found: {}", path.display()), false),
-            // A share that does not answer, say: not the same as a file that is not there.
-            Err(_) => (format!("Could not check: {}", path.display()), false),
+        Some(path) => match instructions::global_size(&cx, &path) {
+            Ok(size) => (format!("In use, {}: {}", instructions::kib(size), path.display()), true),
+            Err(NoteKind::Missing) => (format!("Not found: {}", path.display()), false),
+            Err(_) => (format!("Could not read: {}", path.display()), false),
         },
         None => ("In use: none".to_owned(), false),
     };
@@ -156,7 +154,7 @@ pub(crate) fn take_job(st: &mut AppState) -> bool {
                     super::native_page::save(st);
                     st.native_page.files.found.insert(choice, found);
                 }
-                None => st.error("The file is not used", "Type the full path of an existing file.".into()),
+                None => st.error("The file is not used", found.in_use),
             }
         }
         Done::Opened { title, result } => {
@@ -476,9 +474,9 @@ mod tests {
         assert_eq!(ids(&st), [SOURCE, OPEN, SKILLS]);
     }
 
-    /// A folder named as the file in Settings is not found: it is no file to read.
+    /// Settings uses the same checks as a session, including its private folder.
     #[test]
-    fn a_folder_named_as_the_file_is_not_found() {
+    fn settings_reports_a_directory_and_private_file_as_unreadable() {
         let (mut st, roots, _scratch) = real("cs-native-instructions-odd");
         let folder = roots.home.join("rules");
         std::fs::create_dir_all(&folder).unwrap();
@@ -486,7 +484,13 @@ mod tests {
             NativeInstructions { source: UseInstructions::File, file: folder.to_string_lossy().into_owned() };
         load(&mut st);
         wait(&mut st);
-        assert_eq!(in_use(&st), format!("Not found: {}", folder.display()));
+        assert_eq!(in_use(&st), format!("Could not read: {}", folder.display()));
+        let private = native_folder(&roots).join("private.md");
+        std::fs::write(&private, "Private fixture").unwrap();
+        st.config.native_instructions.file = private.display().to_string();
+        load(&mut st);
+        wait(&mut st);
+        assert_eq!(in_use(&st), format!("Could not read: {}", private.display()));
         assert_eq!(ids(&st), [SOURCE, FILE, USE_FILE, SKILLS]);
     }
 

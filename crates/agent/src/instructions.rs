@@ -6,6 +6,7 @@
 //! opens; what was cut, left out, is long or was not loaded is kept as [`Note`]s for the tab to
 //! show.
 
+use std::io;
 use std::path::{Path, PathBuf};
 
 use crate::tools::{Context, Open};
@@ -35,17 +36,38 @@ pub enum Global {
 
 impl Global {
     /// The file it stands for now. `own` is Switch's settings folder, `home` the user's home folder.
-    /// One the user named is given even when it is missing, so that the tab can say so.
+    /// Only an absent default permits fallback. An unreadable candidate is reported.
     pub fn file(&self, own: Option<&Path>, home: Option<&Path>) -> Option<PathBuf> {
         match self {
             Global::None => None,
             Global::File(path) => Some(path.clone()),
             Global::Own => {
-                let own = own.map(|d| d.join(OWN_FILE)).filter(|p| p.is_file());
-                own.or_else(|| home.map(claude_file).filter(|p| p.is_file()))
+                let own = own.map(|d| d.join(OWN_FILE)).filter(|p| !absent(p));
+                own.or_else(|| home.map(claude_file).filter(|p| !absent(p)))
             }
         }
     }
+}
+
+/// An entry that exists but cannot be reached (including a broken link) is unreadable.
+fn absent(path: &Path) -> bool {
+    std::fs::symlink_metadata(path).is_err_and(|e| e.kind() == io::ErrorKind::NotFound)
+}
+
+fn open(cx: &Context, path: &Path, within: Option<&Path>) -> Result<Open, NoteKind> {
+    match cx.open_load(path, within) {
+        Ok(Some(file)) => Ok(file),
+        Ok(None) if within.is_some() => Err(NoteKind::Outside),
+        Err(e) if e.kind() == io::ErrorKind::NotFound && absent(path) => Err(NoteKind::Missing),
+        _ => Err(NoteKind::Unreadable),
+    }
+}
+
+/// The global file's size if a session can actually load its instructions.
+pub fn global_size(cx: &Context, path: &Path) -> Result<u64, NoteKind> {
+    let file = open(cx, path, None)?;
+    file.text(GLOBAL_LIMIT as u64 + 8).map_err(|_| NoteKind::Unreadable)?;
+    Ok(file.size())
 }
 
 /// Claude Code's global file under `home`.
@@ -70,6 +92,7 @@ pub enum NoteKind {
     LeftOut(usize),
     /// Sent whole, but long ([`LONG`]).
     Long,
+    Missing,
     Unreadable,
     /// Nothing of it is sent: the project's file is a link to one outside the project, or to a
     /// private file.
@@ -89,6 +112,7 @@ impl Note {
                 format!("{name} ({size}) is not sent: project files are over {}. {place}", kib(limit as u64))
             }
             NoteKind::Long => format!("{name} is {size} and goes with every request; consider shortening it. {place}"),
+            NoteKind::Missing => format!("{name} was not found, so its instructions are not sent. {place}"),
             NoteKind::Unreadable => format!("{name} could not be read, so its instructions are not sent. {place}"),
             NoteKind::Outside => {
                 format!(
@@ -104,6 +128,7 @@ impl Note {
             NoteKind::Cut(_) => "cut",
             NoteKind::LeftOut(_) => "left-out",
             NoteKind::Long => "long",
+            NoteKind::Missing => "missing",
             NoteKind::Unreadable => "unreadable",
             NoteKind::Outside => "outside",
         };
@@ -136,8 +161,8 @@ pub fn load(cx: &Context, folder: &Path, global: Option<&Path>) -> Loaded {
     let mut global_file = None;
     if let Some(path) = global {
         // The user's own choice may be a link; to a private file it is still not read.
-        match cx.open_load(path, None) {
-            Ok(Some(open)) => {
+        match open(cx, path, None) {
+            Ok(open) => {
                 seen.push(open.real.clone());
                 let mut left = GLOBAL_LIMIT;
                 if let Some(file) = out.read(path, &open, GLOBAL_LIMIT) {
@@ -145,21 +170,22 @@ pub fn load(cx: &Context, folder: &Path, global: Option<&Path>) -> Loaded {
                     global_file = Some(open);
                 }
             }
-            _ => out.notes.push(Note { path: path.to_path_buf(), size: 0, kind: NoteKind::Unreadable }),
+            Err(kind) => out.notes.push(Note { path: path.to_path_buf(), size: 0, kind }),
         }
     }
     let mut left = PROJECT_LIMIT;
     let mut dir = Some(folder);
     while let Some(d) = dir {
         dir = d.parent();
-        let Some(path) = ["AGENTS.md", "CLAUDE.md"].iter().map(|n| d.join(n)).find(|p| p.is_file()) else { continue };
-        let open = match cx.open_load(&path, Some(d)) {
-            Ok(Some(open)) => open,
-            Ok(None) => {
-                out.notes.push(Note { path: path.clone(), size: 0, kind: NoteKind::Outside });
+        let Some(path) = ["AGENTS.md", "CLAUDE.md"].iter().map(|n| d.join(n)).find(|p| !absent(p)) else {
+            continue;
+        };
+        let open = match open(cx, &path, Some(d)) {
+            Ok(open) => open,
+            Err(kind) => {
+                out.notes.push(Note { path, size: 0, kind });
                 continue;
             }
-            Err(_) => continue,
         };
         if seen.contains(&open.real) {
             continue;
@@ -288,8 +314,27 @@ mod tests {
         let other = t.0.join("other.md");
         assert_eq!(file(Global::File(other.clone())), Some(other.clone()), "named, though missing");
         let loaded = load(&t.cx(), &t.0.join("home"), Some(&other));
-        assert_eq!(loaded.notes, [Note { path: other, size: 0, kind: NoteKind::Unreadable }]);
+        assert_eq!(loaded.notes, [Note { path: other, size: 0, kind: NoteKind::Missing }]);
         assert_eq!(loaded.global, "");
+    }
+
+    #[test]
+    fn unreadable_defaults_are_reported_instead_of_falling_back() {
+        let t = Tree::new("unreadable");
+        let (own, home, work) = (t.0.join("settings"), t.0.join("home"), t.0.join("work"));
+        let global = own.join(OWN_FILE);
+        let project = work.join(OWN_FILE);
+        std::fs::create_dir_all(&global).unwrap();
+        std::fs::create_dir_all(&project).unwrap();
+        t.file("home/.claude/CLAUDE.md", "Fallback global");
+        t.file("work/CLAUDE.md", "Fallback project");
+        assert_eq!(Global::Own.file(Some(&own), Some(&home)), Some(global.clone()));
+        let loaded = load(&t.cx(), &work, Some(&global));
+        assert!(loaded.global.is_empty() && loaded.project.is_empty());
+        assert_eq!(loaded.notes, [
+            Note { path: global, size: 0, kind: NoteKind::Unreadable },
+            Note { path: project, size: 0, kind: NoteKind::Unreadable },
+        ]);
     }
 
     #[test]

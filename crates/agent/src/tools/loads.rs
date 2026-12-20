@@ -56,6 +56,9 @@ impl Context {
                 return Ok(None);
             }
         }
+        if !std::fs::metadata(&real)?.is_file() {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "The path is not a regular file."));
+        }
         let file = std::fs::File::open(&real)?;
         let meta = file.metadata()?;
         if !meta.is_file() {
