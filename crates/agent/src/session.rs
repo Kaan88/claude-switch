@@ -38,14 +38,17 @@ impl Drop for Inner {
         // then knows the model reads it, and what the work wrote is not lost.
         if self.config.wake {
             let shells = &self.tools.context().shells;
-            let sealed = shells.sealed.lock().unwrap();
+            let mut sealed = shells.sealed.lock().unwrap();
             if !*sealed && self.file.as_ref().is_some_and(|file| file.writer_status().is_ok()) {
-                shells.checkpoint_commands();
-                if let Ok(state) = self.state.try_lock()
-                    && !state.running
-                    && state.asking.is_empty()
-                {
-                    let _ = self.save_news();
+                sealed = shells.drain_ended(sealed, DRAIN);
+                if !*sealed {
+                    shells.checkpoint_commands();
+                    if let Ok(state) = self.state.try_lock()
+                        && !state.running
+                        && state.asking.is_empty()
+                    {
+                        let _ = self.save_news();
+                    }
                 }
             }
         }
@@ -155,6 +158,10 @@ enum Next {
 
 /// Endings that come close together make one message.
 const GATHER: std::time::Duration = std::time::Duration::from_millis(500);
+
+/// How long closing waits at most, in all, for commands whose process already ended to drain
+/// their output and save their final records. Work still running is not waited for.
+const DRAIN: std::time::Duration = std::time::Duration::from_secs(1);
 
 /// What the user sends: text and the pictures with it, each its media type and base64 data.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -1257,11 +1264,17 @@ impl Drop for Session {
         {
             // An idle turn may still be waking the window. It has finished writing, so a
             // reopen can claim ownership now even if that task still holds the last Inner.
-            let mut sealed = self.inner.tools.context().shells.sealed.lock().unwrap();
+            let shells = &self.inner.tools.context().shells;
+            let mut sealed = shells.sealed.lock().unwrap();
             if !*sealed && self.inner.config.wake && file.writer_status().is_ok() {
-                self.inner.tools.context().shells.checkpoint_commands();
-                if state.asking.is_empty() {
-                    let _ = self.inner.save_news();
+                // A command whose process ended may still be draining its output. Its final
+                // record is written before the ledger is sealed and the writer let go.
+                sealed = shells.drain_ended(sealed, DRAIN);
+                if !*sealed {
+                    shells.checkpoint_commands();
+                    if state.asking.is_empty() {
+                        let _ = self.inner.save_news();
+                    }
                 }
             }
             *sealed = true;

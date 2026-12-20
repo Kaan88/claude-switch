@@ -12,8 +12,8 @@ use archive::{Archive, PREVIEW};
 use std::io::Read as _;
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, Mutex, OnceLock, Weak};
-use std::time::Duration;
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, Weak};
+use std::time::{Duration, Instant};
 
 use crate::news::Scan;
 
@@ -510,12 +510,19 @@ impl Background {
     /// the process and its output are finished, so a caller that ends the work and at once reads
     /// its state does not find it running still. Gives up after half a minute.
     pub(crate) fn wait_ended(&self) -> bool {
+        self.wait_ended_within(Duration::from_secs(30))
+    }
+
+    /// As [`Self::wait_ended`], giving up after `limit`.
+    pub(crate) fn wait_ended_within(&self, limit: Duration) -> bool {
         let end = self.published_end.lock().unwrap();
-        let (end, _) = self
-            .published
-            .wait_timeout_while(end, Duration::from_secs(30), |end| !*end)
-            .unwrap_or_else(|e| e.into_inner());
+        let (end, _) = self.published.wait_timeout_while(end, limit, |end| !*end).unwrap_or_else(|e| e.into_inner());
         *end
+    }
+
+    /// Its process ended but its end is not published yet: its output may still be draining.
+    pub(crate) fn draining(&self) -> bool {
+        matches!(&self.work, Work::Command(tree) if tree.has_exited()) && self.end.lock().unwrap().is_none()
     }
 
     fn release_capture(&self) {
@@ -750,6 +757,31 @@ impl Shells {
         (b, path)
     }
 
+    /// A listed command whose process is `tree`, with nobody waiting for it.
+    #[cfg(test)]
+    pub(crate) fn fixture_process(
+        cx: &Context,
+        root: &std::path::Path,
+        tree: tree::Tree,
+    ) -> (Arc<Background>, std::path::PathBuf) {
+        let (capture, path) = Capture::fixture(cx, root);
+        let b = Arc::new(Background::new("work".into(), "launch", Work::Command(tree), Some(capture)));
+        cx.shells.add(&b, None);
+        (b, path)
+    }
+
+    /// Whether something holds the publication gate.
+    #[cfg(test)]
+    pub(crate) fn gate_held(&self) -> bool {
+        self.sealed.try_lock().is_err()
+    }
+
+    /// Holds the list, which closing takes under the gate to look for work that ended.
+    #[cfg(test)]
+    pub(crate) fn hold_list(&self) -> MutexGuard<'_, Vec<Arc<Background>>> {
+        self.list.lock().unwrap()
+    }
+
     fn save_work(&self, item: &Background, checkpoint: bool) {
         if let Some(store) = self.store.get() {
             let mut record = item.record(store.answered().offset(item.id()), checkpoint);
@@ -796,6 +828,26 @@ impl Shells {
                 self.save_work(&item, true);
             }
         }
+    }
+
+    /// Work whose process already ended gets time to drain its output and save its final record
+    /// before the ledger is sealed: at most `limit` in all. Work still running is not waited for.
+    /// The caller holds the publication gate and hands it over; it comes back held.
+    pub(crate) fn drain_ended<'a>(&'a self, gate: MutexGuard<'a, bool>, limit: Duration) -> MutexGuard<'a, bool> {
+        let deadline = Instant::now() + limit;
+        let mut gate = gate;
+        while !*gate {
+            let ended = self.list.lock().unwrap().iter().find(|b| b.draining()).cloned();
+            let Some(ended) = ended else { break };
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                break;
+            }
+            drop(gate);
+            ended.wait_ended_within(left);
+            gate = self.sealed.lock().unwrap();
+        }
+        gate
     }
 
     pub(crate) fn pending(&self, scan: &Scan, delivery: Delivery) -> Vec<Arc<Background>> {

@@ -621,6 +621,56 @@ fn endpoint_replacement_and_restart_never_replay_an_old_output_key() {
     }
 }
 
+/// The process ended, its output is not drained and its end not published, and the tab closes:
+/// the final record is written before the writer is released.
+#[test]
+fn closing_drains_a_command_that_already_ended_before_the_writer_is_released() {
+    use crate::tools::bash::{self, tree};
+    let dir = tempfile::tempdir().unwrap();
+    let mut config = Config::new(Format::Anthropic, "http://127.0.0.1:1", Secret::new("k"), "test");
+    config.cwd = dir.path().into();
+    config.claude_home = None;
+    let path = dir.path().join("source.jsonl");
+    let owner = Session::open_file("source", config, &path, Arc::new(|| ())).unwrap();
+    let (tree, pipes) = tree::Tree::spawn(bash::shell("exit 0"), false).unwrap();
+    drop(pipes);
+    assert_eq!(tree.wait().unwrap(), 0);
+    owner.inner.store.append(request("launch", "Bash", json!({}))).unwrap();
+    let cx = owner.inner.tools.context();
+    let (work, log) = Shells::fixture_process(cx, dir.path(), tree);
+    let id = work.id().to_owned();
+    owner.inner.store.append(response("launch", &id)).unwrap();
+    let ledger = cx.shells.clone();
+    let shells = Arc::downgrade(&ledger);
+    // Closing holds the gate while it looks for work that ended. Holding the list keeps it
+    // there, which a closing that seals the ledger at once never does.
+    let list = ledger.hold_list();
+    let closing = std::thread::spawn(move || drop(owner));
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while !ledger.gate_held() {
+        assert!(Instant::now() < deadline, "closing never took the gate");
+        std::thread::yield_now();
+    }
+    // The waiter drains the output and publishes the end once the gate is free.
+    let waiter = std::thread::spawn(move || {
+        work.collect(b"final-tail");
+        work.finish(Ending::Exit(0), &shells);
+    });
+    drop(list);
+    closing.join().unwrap();
+    waiter.join().unwrap();
+    let last = std::fs::read_to_string(&path)
+        .unwrap()
+        .lines()
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .rfind(|record| record["op"] == "work" && record["item"]["id"] == id)
+        .unwrap();
+    // The latest record for the command is its end, not a checkpoint of a running one.
+    assert_eq!(last["item"]["end"][0], json!({"Exit": 0}), "the writer was released first");
+    assert!(last["item"]["preview"]["text"].as_str().unwrap().contains("final-tail"));
+    std::fs::remove_file(log).unwrap();
+}
+
 #[test]
 fn a_running_handover_preserves_only_unread_command_output_after_reopen() {
     let dir = tempfile::tempdir().unwrap();
