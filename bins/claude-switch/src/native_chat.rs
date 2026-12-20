@@ -36,6 +36,12 @@ use std::path::{Path, PathBuf};
 pub type Wake = Arc<dyn Fn() + Send + Sync>;
 /// A written summary with the conversation's version it covers, or why there is none.
 pub type Summarized = Result<(String, u64), String>;
+#[derive(Debug)]
+pub enum CompactionOutcome {
+    Applied,
+    Discarded,
+    Failed,
+}
 pub const ENDPOINT_CHANGED: &str =
     "This tab's endpoint changed. Choose a model again or restore the endpoint in Settings.";
 
@@ -71,6 +77,7 @@ pub struct Meter {
     /// whether it is an automatic one, said by its muted line alone. The pane compacts the
     /// session with it at its next drain.
     pub compacted: Mutex<Option<(bool, Summarized)>>,
+    pub compaction_outcome: Mutex<Option<CompactionOutcome>>,
 }
 
 /// The saved sessions a tab's `/sessions` picker offers, newest first. Run off the window thread.
@@ -860,11 +867,11 @@ impl Inner {
     /// An automatic one (`quiet`) lands as the muted line alone, and a summary of a conversation
     /// that moved on meanwhile, or is not at rest, is dropped without a word: the window writes it
     /// again at the next idle. A failure is said either way.
-    fn compacted(&mut self, result: Summarized, quiet: bool) {
+    fn compacted(&mut self, result: Summarized, quiet: bool) -> CompactionOutcome {
         let applied = match result {
             Ok((summary, basis)) => {
                 if quiet && (self.session.is_running() || self.session.is_asking() || self.session.version() != basis) {
-                    return;
+                    return CompactionOutcome::Discarded;
                 }
                 self.session.compact(&summary, basis)
             }
@@ -881,8 +888,12 @@ impl Inner {
                 if !quiet {
                     self.notice(COMPACTED);
                 }
+                CompactionOutcome::Applied
             }
-            Err(why) => self.notice(&why),
+            Err(why) => {
+                self.notice(&why);
+                CompactionOutcome::Failed
+            }
         }
     }
 
@@ -916,7 +927,8 @@ impl Inner {
         }
         let compacted = self.meter.compacted.lock().unwrap().take();
         if let Some((quiet, result)) = compacted {
-            self.compacted(result, quiet);
+            let outcome = self.compacted(result, quiet);
+            *self.meter.compaction_outcome.lock().unwrap() = Some(outcome);
             if let Some(items) = self.build() {
                 out.push(items);
             }

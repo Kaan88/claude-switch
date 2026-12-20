@@ -6,12 +6,13 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use claude_switch_core::compact::{AutoHandover, HardPoint};
 use claude_switch_core::config::{Endpoint, NativeFormat, NativeRule, NativeRuleKind};
 use mdshared_app::job::Job;
 
+use crate::native_chat::CompactionOutcome;
 use crate::opencode_chat::types::{Attach, DraftText, ModelRef};
 use crate::opencode_chat_tab::ChatPane;
 use crate::state::AppState;
@@ -37,16 +38,35 @@ pub(crate) struct Live {
     handover: Option<(Job<Result<String, String>>, u64)>,
     /// The compaction summary being written (M5 L1), and the session's version it is written from.
     compaction: Option<(Job<Result<String, String>>, u64)>,
-    /// Whether that compaction was asked for (`/compact` or the menu), so that its end is said in
-    /// words. An automatic one is quiet.
-    compaction_asked: bool,
-    /// Past its point and waiting for its cache to go cold: when it will be.
+    /// Why the automatic compaction started. None for a summary the user asked for.
+    compaction_point: Option<CompactionPoint>,
+    retry: Option<Retry>,
+    /// The next compaction check, when the cache goes cold or a retry is due.
     cold_at: Option<Instant>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum CompactionPoint {
+    Early,
+    Hard,
+    Full,
+}
+
+struct Retry {
+    point: CompactionPoint,
+    at: Instant,
+    pause: Duration,
 }
 
 impl Live {
     fn writing(&self) -> bool {
         self.handover.is_some() || self.compaction.is_some()
+    }
+
+    fn compaction_failed(&mut self, point: CompactionPoint, now: Instant) {
+        let pause =
+            self.retry.as_ref().map_or(Duration::from_secs(15), |r| (r.pause * 2).min(Duration::from_secs(300)));
+        self.retry = Some(Retry { point, at: now + pause, pause });
     }
 }
 
@@ -777,12 +797,11 @@ impl AppState {
     /// Writes the summary that compacts native tab `id` (M5 L1), off the window thread; the pane
     /// compacts the session with it once written, if the conversation has not moved on. Asked for
     /// by `/compact` or the menu, its end is said in words; automatic, it is quiet.
-    pub(crate) fn start_native_compaction(&mut self, id: u64) {
+    fn start_native_compaction(&mut self, id: u64, point: Option<CompactionPoint>, now: Instant) {
         let Some(live) = self.native_lives.get(&id) else { return };
         if live.writing() {
             return;
         }
-        let asked = live.meter.compact.load(Ordering::Relaxed);
         live.meter.compact.store(false, Ordering::Relaxed);
         let basis = live.meter.version.load(Ordering::Relaxed);
         if self.source.is_demo() {
@@ -793,9 +812,17 @@ impl AppState {
             Ok(job) => {
                 let live = self.native_lives.entry(id).or_default();
                 live.compaction = Some((job, basis));
-                live.compaction_asked = asked;
+                live.compaction_point = point;
             }
-            Err(why) => self.error("The conversation was not compacted", why),
+            Err(why) => {
+                if let Some(point) = point
+                    && let Some(live) = self.native_lives.get_mut(&id)
+                {
+                    live.compaction_failed(point, now);
+                    live.cold_at = live.retry.as_ref().map(|r| r.at);
+                }
+                self.error("The conversation was not compacted", why);
+            }
         }
     }
 
@@ -819,33 +846,33 @@ impl AppState {
             .filter(|(_, l)| l.compaction.as_ref().is_some_and(|(j, _)| !j.running()))
             .map(|(id, _)| *id)
             .collect();
-        let mut compacted: Vec<(u64, bool)> = compacted.into_iter().map(|id| (id, false)).collect();
-        for (id, written) in &mut compacted {
+        for id in &compacted {
             let Some(live) = self.native_lives.get_mut(id) else { continue };
             let Some((job, basis)) = live.compaction.take() else { continue };
-            let asked = live.compaction_asked;
-            let taken = job.take();
-            *written = matches!(taken, Some(Ok(_)));
-            let result = match taken {
+            let result = match job.take() {
                 Some(Ok(text)) => Ok((text, basis)),
                 Some(Err(why)) => Err(format!("The conversation was not compacted: {why}")),
                 None => Err("The conversation was not compacted: the summary stopped before it ended.".into()),
             };
             // An automatic one lands as the muted line alone; a failure is said either way.
-            *live.meter.compacted.lock().unwrap() = Some((!asked, result));
+            *live.meter.compacted.lock().unwrap() = Some((live.compaction_point.is_some(), result));
         }
         if !compacted.is_empty() {
             // The panes compact their sessions at this drain.
             let now = Instant::now();
             self.drain_opencode_chat_updates(now);
-            // A compacted conversation starts over toward its point, and one the session turned
-            // down (it moved on, or a turn ran) is tried again at the next idle. Only a summary
-            // the writer could not write is not tried again by itself.
-            for (id, written) in &compacted {
-                if let Some(live) = self.native_lives.get_mut(id)
-                    && (*written || live.meter.tokens.load(Ordering::Relaxed) == 0)
-                {
-                    live.offered = false;
+            for id in &compacted {
+                if let Some(live) = self.native_lives.get_mut(id) {
+                    let point = live.compaction_point.take();
+                    let outcome = live.meter.compaction_outcome.lock().unwrap().take();
+                    match (outcome, point) {
+                        (Some(CompactionOutcome::Applied), _) => {
+                            live.offered = false;
+                            live.retry = None;
+                        }
+                        (Some(CompactionOutcome::Failed), Some(point)) => live.compaction_failed(point, now),
+                        _ => {}
+                    }
                 }
             }
             self.check_native_points(now);
@@ -929,10 +956,10 @@ impl AppState {
             }
             // `/compact` or the menu: at once, cold or not, since the user asked.
             if live.meter.compact.load(Ordering::Relaxed) {
-                compact.push(*id);
+                compact.push((*id, None));
                 continue;
             }
-            if live.offered {
+            if live.offered && prefs.auto != AutoHandover::Automatic {
                 continue;
             }
             let Some(native) = self.tabs.get(*id).and_then(|t| t.native.as_ref()) else { continue };
@@ -971,11 +998,27 @@ impl AppState {
             // Settings › Handovers says for Claude tabs: the chat stays on screen, and the summary
             // lands as one muted line. A new session is the menu's "Hand over to a new session".
             match prefs.auto {
-                AutoHandover::Automatic => compact.push(*id),
+                AutoHandover::Automatic if !self.source.is_demo() => {
+                    let point = if full {
+                        CompactionPoint::Full
+                    } else if at_point {
+                        CompactionPoint::Hard
+                    } else {
+                        CompactionPoint::Early
+                    };
+                    if let Some(retry) = &live.retry
+                        && point <= retry.point
+                        && now < retry.at
+                    {
+                        waiting.push((*id, retry.at));
+                    } else {
+                        compact.push((*id, Some(point)));
+                    }
+                }
                 AutoHandover::Ask => offer.push(*id),
                 // Off: still said once when the model refuses the conversation as too long.
                 AutoHandover::Off if full => offer.push(*id),
-                AutoHandover::Off => {}
+                AutoHandover::Automatic | AutoHandover::Off => {}
             }
         }
         for live in self.native_lives.values_mut() {
@@ -992,16 +1035,12 @@ impl AppState {
                     .into(),
             );
         }
-        for id in compact {
-            let asked = self.native_lives.get(&id).is_some_and(|l| l.meter.compact.load(Ordering::Relaxed));
-            if asked {
+        for (id, point) in compact {
+            if point.is_none() {
                 // `/compact` or the menu: said shortly.
                 self.toast("Compacting this conversation…".into(), now);
-            } else if let Some(live) = self.native_lives.get_mut(&id) {
-                // Automatic: quiet, no toast and nothing in the chat but the muted line.
-                live.offered = true;
             }
-            self.start_native_compaction(id);
+            self.start_native_compaction(id, point, now);
         }
     }
 
