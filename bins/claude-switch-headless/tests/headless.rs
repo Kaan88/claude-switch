@@ -105,6 +105,7 @@ fn every_wire_format_takes_the_key() {
         let end = job.end();
         assert_eq!((end.code, end.last()["result"].as_str()), (Some(0), Some("Hi.")), "{}", end.stderr);
         assert_eq!(model.model_requests()[0].header("authorization"), Some(format!("Bearer {KEY}").as_str()));
+        assert!(end.last()["usage"].get("cache_read_input_tokens").is_none(), "not reported is not none");
     }
 }
 

@@ -1,8 +1,15 @@
 //! The system prompt: a short one of our own, the client's environment (the gateway's CLI describes
 //! its own machine otherwise), and the folder's AGENTS.md or CLAUDE.md. Assembled once when the
 //! session opens, so it is the same text on every request and the provider can cache it.
+//!
+//! What changes from day to day, the date and the git branch, is not in it: a provider caches from
+//! the start of a request, so one changed word there would cost the whole conversation behind it.
+//! They go in a [`note`] after the user's message instead, and again only when they changed.
 
 use std::path::{Path, PathBuf};
+
+use oi_kit_provider_types::conversation::Conversation;
+use oi_kit_provider_types::conversation::message::{Message, MessageMetadata};
 
 /// The most project instructions sent, in bytes.
 pub const INSTRUCTIONS_LIMIT: usize = 32 * 1024;
@@ -56,10 +63,7 @@ pub fn system(env: &Environment) -> String {
     out.push_str(&format!("- System: {}\n", env.system));
     out.push_str(&format!("- Shell (the Bash tool): {}\n", env.shell));
     out.push_str(&format!("- Working folder: {}\n", env.folder.display()));
-    if let Some(branch) = &env.branch {
-        out.push_str(&format!("- Git branch: {branch}\n"));
-    }
-    out.push_str(&format!("- Date: {}\n", env.date));
+    out.push_str("- Date and git branch: in a note after a message of the user's; the newest note holds\n");
     out.push_str(
         "\nPaths and commands are for this system. Any other description of an environment you \
          were given is the server's, not the user's.",
@@ -118,6 +122,35 @@ pub fn instructions(folder: &Path) -> String {
         dir = d.parent();
     }
     out
+}
+
+const NOTE: &str = "<system-reminder>\nFrom the app, not written by the user.\nDate: ";
+const NOTE_END: &str = "\n</system-reminder>";
+
+/// The date and the branch of `folder` now, as the model reads them.
+pub fn note(folder: &Path) -> String {
+    note_of(&today(), branch(folder).as_deref())
+}
+
+fn note_of(date: &str, branch: Option<&str>) -> String {
+    let branch = branch.unwrap_or("none");
+    format!("{NOTE}{date} (UTC)\nGit branch of the working folder: {branch}{NOTE_END}")
+}
+
+/// The note to send with a new message: none while the newest one the model still reads says the
+/// same. Read from the conversation itself, so it holds after reopening, undo and compaction.
+pub(crate) fn fresh_note(conversation: &Conversation, folder: &Path) -> Option<Message> {
+    let now = note(folder);
+    let told = conversation
+        .messages()
+        .iter()
+        .rev()
+        .filter(|m| m.is_agent_visible() && !m.is_user_visible())
+        .map(|m| m.as_concat_text())
+        .find(|t| t.starts_with(NOTE));
+    (told.as_ref() != Some(&now)).then(|| {
+        Message::user().with_text(now).with_metadata(MessageMetadata::agent_only()).with_generated_id_if_missing()
+    })
 }
 
 fn system_name() -> String {
@@ -180,12 +213,32 @@ mod tests {
         let tail = text.split("# Environment").nth(1).unwrap();
         let expected = format!(
             "\n\n- System: Windows\n- Shell (the Bash tool): PowerShell 7 (pwsh)\n- Working folder: {}\n\
-             - Git branch: main\n- Date: 2026-12-19\n\nPaths and commands are for this system. Any other \
+             - Date and git branch: in a note after a message of the user's; the newest note holds\n\nPaths and commands are for this system. Any other \
              description of an environment you were given is the server's, not the user's.",
             dir.display()
         );
         assert_eq!(tail, expected);
         assert!(text.starts_with("You are a coding agent"));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_prompt_is_the_same_on_another_day_and_branch_and_the_note_is_not() {
+        let dir = std::env::temp_dir().join("cs-prompt-no-such-folder");
+        let later = Environment { date: "2026-12-20".into(), branch: None, ..env(&dir) };
+        assert_eq!(system(&env(&dir)), system(&later));
+        assert_ne!(note_of("2026-12-19", Some("main")), note_of("2026-12-20", Some("main")));
+        // Told yesterday, so told again today; told today, not again.
+        let told = |text: String| {
+            Conversation::new_unvalidated([
+                Message::user().with_text("hi"),
+                Message::user().with_text(text).with_metadata(MessageMetadata::agent_only()),
+            ])
+        };
+        assert!(fresh_note(&told(note_of("2020-01-01", None)), &dir).is_some());
+        assert!(fresh_note(&told(note(&dir)), &dir).is_none());
+        // The same words from the user are not the app's note.
+        let typed = Conversation::new_unvalidated([Message::user().with_text(note(&dir))]);
+        assert!(fresh_note(&typed, &dir).is_some());
     }
 }

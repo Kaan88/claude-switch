@@ -229,6 +229,8 @@ struct Events {
     wake: Wake,
     /// Messages the running turn took between two steps and has not saved yet.
     steering: Arc<Mutex<VecDeque<event::Unsent>>>,
+    /// Model calls of the running turn whose usage came as zeros, since the last real count.
+    uncounted: Arc<std::sync::atomic::AtomicU32>,
 }
 
 impl Events {
@@ -262,11 +264,19 @@ impl Events {
 
 impl Observer for Events {
     fn usage(&self, usage: &ProviderUsage) {
+        use std::sync::atomic::Ordering::Relaxed;
         // An endpoint that sends no usage still gets an empty record from oi-kit: not a count.
         if usage.usage.input_tokens.is_none() && usage.usage.output_tokens.is_none() {
             return;
         }
-        self.push([Event::Usage(Usage::from_provider(usage))]);
+        // Nor is a count of nothing: the gateway sends zeros for a Codex or Antigravity answer that
+        // ends in tool calls, and the sum of the turn's calls with its last answer.
+        if !event::counted(usage) {
+            self.uncounted.fetch_add(1, Relaxed);
+            return;
+        }
+        let calls = 1 + self.uncounted.swap(0, Relaxed);
+        self.push([Event::Usage(Usage::from_provider(usage, calls))]);
     }
 
     fn steered(&self, message: &Message) {
@@ -332,7 +342,7 @@ impl Session {
             config.system_prompt = crate::prompt::system(&crate::prompt::Environment::here(&config.cwd));
         }
         let client = provider::build_for_session(&config, &id)?;
-        let events = Events { queue: Arc::default(), wake, steering: Arc::default() };
+        let events = Events { queue: Arc::default(), wake, steering: Arc::default(), uncounted: Arc::default() };
         let store = Store::new(id.clone(), history, Arc::new(events.clone()), file.clone());
         let temp_undo = file.is_none();
         let undo_dir = match &file {
@@ -400,6 +410,11 @@ impl Session {
         // Calls that asked before the session was closed ask again: the conversation reopens
         // paused at them.
         let asks = crate::approval::pending(&store.snapshot());
+        // The turn goes on from the file: the calls before them that came without a count are
+        // still the gateway's to sum, so they are counted again as they were.
+        if !asks.is_empty() && file.is_some() {
+            events.uncounted.store(file.as_ref().map_or(0, |h| h.uncounted()), Ordering::Relaxed);
+        }
         let state = State { asking: asks.iter().map(|a| a.id.clone()).collect(), ..State::default() };
         // Where nobody answers they stay unrun: the next message closes them.
         if config.unattended.is_none() {
@@ -581,7 +596,7 @@ impl Session {
         let mut names = self.inner.tools.names();
         if let Some(m) = &self.inner.config.shared_mcp {
             let without = &self.inner.config.tools_without;
-            names.extend(m.tools().into_iter().map(|t| t.name.to_string()).filter(|n| !without.contains(n)));
+            names.extend(m.tools(|name| !without.iter().any(|n| n == name)).into_iter().map(|t| t.name.to_string()));
         }
         names
     }
@@ -884,8 +899,16 @@ impl Inner {
 
     /// Saves a message that starts a turn and tells of it; ends the turn when it cannot be saved.
     fn enter(&self, submission: Submission) -> bool {
-        match self.store.append(submission.message(submission.prompt.text.clone())) {
+        let note = crate::prompt::fresh_note(&self.store.snapshot(), &self.config.cwd);
+        let saved = self.store.append(submission.message(submission.prompt.text.clone()));
+        // After the user's words: the file still starts with the prompt, and an undo to it takes
+        // its note away with it. The prompt is in, so a note that cannot be saved is left out.
+        if let (Ok(()), Some(note)) = (&saved, note) {
+            let _ = self.store.append(note);
+        }
+        match saved {
             Ok(()) => {
+                self.events.uncounted.store(0, Ordering::Relaxed);
                 self.events.push([Event::Taken(submission.id)]);
                 true
             }
@@ -982,6 +1005,7 @@ impl Inner {
         let approval = ToolApprovalOperation::new(Arc::new(crate::approval::Policy {
             rules: self.config.rules.clone(),
             cwd: self.config.cwd.clone(),
+            refuse: self.config.refuse_tools,
             quiet: crate::mcp::Mcp::quiet_names(&self.config.mcp_servers),
             sandboxed_calls: self.tools.cx.sandboxed_calls(),
             folder_calls: self.tools.cx.folder_calls(),
@@ -1004,13 +1028,17 @@ impl Inner {
                 .extend(prompts.iter().map(|p| event::Unsent { id: p.id.clone(), text: p.prompt.text.clone() }));
             prompts
         });
+        // The date and the branch may have changed while the turn ran, as long as it ran: told
+        // again after the message, where a message that starts a turn has its note.
+        let (store, cwd) = (self.store.clone(), self.config.cwd.clone());
+        let note: crate::steer::Note = Arc::new(move || crate::prompt::fresh_note(&store.snapshot(), &cwd));
         let steps: Vec<Step<'static, Loaded, crate::store::Effect>> = vec![
             Step::Operation(Arc::new(ExitOnErrorOperation)),
             Step::Operation(Arc::new(approval)),
             Step::Operation(Arc::new(tools)),
             Step::Operation(Arc::new(UnhandledToolCallsOperation::new())),
             Step::Operation(Arc::new(MaxTurnsOperation::new(self.config.max_turns))),
-            Step::Operation(Arc::new(crate::steer::Steer { take })),
+            Step::Operation(Arc::new(crate::steer::Steer { take, note })),
             Step::Inference(Arc::new(runner)),
         ];
         let machine = StateMachine::new(steps, cancel.clone());

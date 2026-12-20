@@ -102,7 +102,7 @@ only if every protection test passes in the VM and the outside review is clean, 
 
 | Branch | Items |
 |---|---|
-| `native/headless-binary` (#165), `native/cold-wait-per-endpoint` (#166), `native/wake-on-finish` (#168), `native/all-providers`, `native/global-instructions`, `native/prompt-cache`, `fix/transcript-record-types`, `native/windows-sandbox-mxc` (#167) | under way before the night |
+| `native/headless-binary` (#165), `native/cold-wait-per-endpoint` (#166), `native/wake-on-finish` (#168), `native/all-providers`, `native/global-instructions`, `native/prompt-cache`, `fix/transcript-record-types`, `native/windows-sandbox-mxc` (#167) | under way before the night. The prompt cache's trial (`cache_trial`) is bounded after its review: at most nine requests including retries, with a 600,000 input-token budget based on reported usage and estimates. It stops when input usage is missing and runs no tool |
 | `native/chatgpt-signin-check` | ChatGPT's instructions as a leading developer message. At 2,600 tokens neither form was cached (2026-12-20); the longer test needs the owner's Allow |
 | `native/long-turns` | **Compaction in the middle of a long turn, which then goes on by itself** (today only between turns: a turn that fills the model's window fails and waits for the user; GPT-6.3 Astra has 272K); about 15,000 recent tokens kept word for word; a read-only tool to search and reread the session's own earlier history; summaries of finished parts written in the background |
 | `native/pane-tools` | `@` file picker, `/btw`, comments on diff lines, fork from an earlier prompt, a tab in a new worktree, running entries at the top of the side panel |

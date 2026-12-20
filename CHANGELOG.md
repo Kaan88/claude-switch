@@ -6,6 +6,13 @@
 - The native agent keeps completed tool results in the conversation if a save fails, and retries the save before accepting more work.
 
 - The headless native agent keeps prompt acknowledgements and turn results in order when a save fails or a job is stopped. It reports unsupported pictures before sending a request and keeps the final result after its background shell status.
+- A native session opened again on another day or git branch no longer loses the provider's prompt cache: the date and branch moved out of the system prompt into a note after your message, sent again only when they change. MCP tools are sent in order of name, whatever order their servers start in.
+- A native tab's context size no longer drops to zero, or jumps to the whole turn's sum, with gateway models that count tokens only at the end of a turn. Cached tokens that an endpoint does not report are no longer saved as zero.
+- After an undo, a native tab's context size is measured again instead of staying at the size before the undo, and its token breakdown shows one call's figures rather than a whole turn's beside them. Pricing the average call can give a high or low estimate when the calls fell into different tiers.
+- A native session reopened while a call waits for approval still shares a turn's summed token count over its calls, including those before a steering message and those saved with all-zero usage by older versions.
+- An MCP server's instructions are no longer lost when the first of its tools is held back by a subagent's tool list or the headless binary's exclusions. A tool schema's keys are sent in one order whatever order the server lists them, so the provider's cache holds after the session is reopened.
+- The date and the git branch are told to the model again when they change during a running turn and a message goes in mid-turn, not only with the next message.
+- The cache trial (`cache_trial`) budgets 600,000 input tokens across at most nine requests, retries included, and stops if the endpoint omits input usage. It offers read-only tools and refuses every tool call before it runs.
 
 - Native compaction asks you to reopen a session that continued in another window before it writes
   a summary. Late titles can still arrive, and a typed context window takes effect after a short pause.

@@ -142,6 +142,43 @@ Each native conversation sends a `model-gateway-session` header, so the gateway 
 Claude process, and its cache, per conversation. A summary or handover rewrites the history, so
 it starts that process again.
 
+It also sends `model-gateway-usage: response` in the Chat Completions format, so that a Codex model's
+answers are counted one by one. Where the gateway still gives zeros for an answer with tool calls and
+the sum at the turn's end (Antigravity models), the tab shows the average of the turn's calls as the
+context, or the last known size if that is more (never after an undo, which takes its turns out of
+the conversation); its token breakdown is of one call too. A session reopened while a call waits for
+an answer still averages that way, including calls before a steering message and calls saved with
+all-zero usage by older versions.
+
+The native tab labels catalogue prices as estimates. For summed usage, it prices the average
+call. When the calls fell into different price tiers, the estimate can be high or low.
+
+## Prompt caching
+
+A provider caches a request from its start, so the start stays the same: the system prompt and the
+tools are put together once per session and come out the same in every tab of a folder, and the
+conversation is only added to. The date and the git branch change, so they are not in the system
+prompt. They follow your message in a note that only the model reads, again only when they changed.
+A compaction, an undo, another model, changed instruction files, skills, agents or MCP servers start
+a new cache. Whether something is cached, from what size and for how long is the provider's decision.
+
+`crates/agent/examples/cache_trial` measures it over an invented conversation of about 60,000
+tokens per request: three new sessions of three requests each, one to a turn. It offers the read-only tools as
+a tab does but runs none (a call is refused before anything happens, and the trial ends with it),
+and allows at most nine requests, including retries. The 600,000 input-token budget uses reported
+input plus estimates for attempts without a count. The first estimate uses one token per two measured
+bytes. Later estimates use the last answer's input tokens per byte plus 15%. The byte count includes
+the conversation and system prompt, with an allowance for tools and request fields. The default plan
+is 540,000 tokens, with a 9,000-token margin for the next request at the planned size. The client
+checks the budget before each attempt and follows no redirects. The endpoint supplies the actual token count after answering,
+so an underestimate can exceed the budget. An answer without an input count stops the run. The key
+is read from the variable you name.
+
+```sh
+cargo run --release -p claude-switch-agent --example cache_trial -- \
+  --base-url http://gateway:8080 --model gemini-4-neon --key-env GATEWAY_KEY
+```
+
 ## What is sent where
 
 - Each turn goes to the tab's endpoint.

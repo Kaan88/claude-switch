@@ -370,14 +370,14 @@ impl ToolProvider<Loaded> for Tools {
     async fn tools(&self, _session: &Loaded) -> Result<Vec<Tool>> {
         let mut all = self.definitions.clone();
         if let Some(mcp) = &self.mcp {
-            // The first call starts the servers; the list is the same from then on.
+            // The first call starts the servers; the list is the same from then on. A server keeps
+            // its instructions when the first of its tools as listed is held back.
             mcp.start().await;
-            all.extend(
-                mcp.tools()
-                    .into_iter()
-                    .filter(|t| self.only.as_ref().is_none_or(|o| o.iter().any(|n| *n == t.name)))
-                    .filter(|t| !self.without.iter().any(|n| *n == t.name)),
-            );
+            let offered = |name: &str| {
+                self.only.as_ref().is_none_or(|o| o.iter().any(|n| n == name))
+                    && !self.without.iter().any(|n| n == name)
+            };
+            all.extend(mcp.tools(offered));
         }
         Ok(all)
     }

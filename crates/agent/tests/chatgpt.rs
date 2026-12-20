@@ -136,7 +136,9 @@ fn a_token_that_ends_soon_is_refreshed_once_and_a_responses_session_sends_it() {
     assert_eq!(first["input"][1], second["input"][1]);
     assert_eq!(second["input"][2]["content"][0]["text"], "Hi.");
     assert_eq!(second["input"][3]["content"][0]["text"], "Goodbye");
-    assert_eq!(session.conversation().messages().len(), 4);
+    // Hello, its note of the date and branch, the answer, Goodbye and its answer: one note, since
+    // the day and the branch did not change.
+    assert_eq!(session.conversation().messages().len(), 5);
     assert!(!session.conversation().messages().iter().any(|m| m.as_concat_text().contains(system)));
 }
 

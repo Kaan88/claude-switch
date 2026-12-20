@@ -27,6 +27,9 @@ pub struct History {
     model: String,
     state: Mutex<State>,
     title: Mutex<Option<String>>,
+    /// The current turn's model calls that came without a count, since the last one that had a
+    /// count, as the file has them when it is opened ([`Self::uncounted`]).
+    uncounted: u32,
     /// Takes the endpoint's key out of whatever is written (an error text may repeat it).
     redactor: crate::redact::Redactor,
     /// Writing a record that holds this fails, for tests.
@@ -165,7 +168,7 @@ impl History {
         }
         let mut file = OpenOptions::new().read(true).append(true).create(true).open(path)?;
         let end = FileEnd::read(&mut file)?;
-        let (conversation, parent, torn, title) = read(&mut file)?;
+        let (conversation, parent, torn, title, uncounted) = read(&mut file)?;
         let mut state = State { file, parent, end: Some(end), partial_at: None };
         if torn {
             state.append(b"\n", false, false)?;
@@ -177,6 +180,7 @@ impl History {
             model: model.into(),
             state: Mutex::new(state),
             title: Mutex::new(title),
+            uncounted,
             redactor: Default::default(),
             #[cfg(any(test, feature = "fake"))]
             broken: Default::default(),
@@ -263,6 +267,14 @@ impl History {
         }
     }
 
+    /// Of the current turn's model calls, how many came without a count since the last one that
+    /// had a count, as the file had them when it was opened. For a session opened again while its
+    /// calls wait for an answer: the turn goes on, and the gateway's sum over it is still shared
+    /// out over its calls.
+    pub fn uncounted(&self) -> u32 {
+        self.uncounted
+    }
+
     /// One whole message, with the usage of the model call that wrote it, if any.
     pub fn message(&self, message: &Message, usage: Option<&ProviderUsage>) -> io::Result<()> {
         let mut state = self.state.lock().unwrap();
@@ -330,7 +342,7 @@ impl History {
             if let Some(id) = &message.id {
                 body["id"] = json!(id);
             }
-            if let Some(u) = usage {
+            if let Some(u) = usage.filter(|u| crate::event::counted(u)) {
                 body["usage"] = claude_usage(u);
             }
         }
@@ -374,16 +386,22 @@ fn civil(z: i64) -> (i64, i64, i64) {
     (yoe + era * 400 + i64::from(m <= 2), m, d)
 }
 
-/// Claude Code counts input without the cached part; oi-kit counts it all.
+/// Claude Code counts input without the cached part; oi-kit counts it all. A cache count the
+/// endpoint did not give is left out, not written as none.
 fn claude_usage(u: &ProviderUsage) -> Value {
     let n = |v: Option<i64>| v.unwrap_or(0).max(0);
     let (read, write) = (n(u.usage.cache_read_input_tokens), n(u.usage.cache_write_input_tokens));
-    json!({
+    let mut out = json!({
         "input_tokens": (n(u.usage.input_tokens) - read - write).max(0),
-        "cache_read_input_tokens": read,
-        "cache_creation_input_tokens": write,
         "output_tokens": n(u.usage.output_tokens),
-    })
+    });
+    if u.usage.cache_read_input_tokens.is_some() {
+        out["cache_read_input_tokens"] = json!(read);
+    }
+    if u.usage.cache_write_input_tokens.is_some() {
+        out["cache_creation_input_tokens"] = json!(write);
+    }
+    out
 }
 
 /// The block in Claude Code's shape, when it has one and maps back to the same content.
@@ -515,15 +533,19 @@ fn parse(record: &Value) -> Option<Line> {
     serde_json::from_value(Value::Object(native)).ok().map(Line::Message)
 }
 
-/// Reads every whole record. Returns the conversation, the last record's uuid, and whether the
-/// file ends in a line cut short.
-fn read(file: &mut File) -> io::Result<(Conversation, Option<String>, bool, Option<String>)> {
+/// What [`read`] gives back: the conversation, the last record's uuid, whether the file ends in a
+/// line cut short, the title, and the current turn's uncounted calls.
+type ReadBack = (Conversation, Option<String>, bool, Option<String>, u32);
+
+fn read(file: &mut File) -> io::Result<ReadBack> {
     file.seek(SeekFrom::Start(0))?;
     let mut reader = BufReader::new(&mut *file);
     let mut conversation = Conversation::empty();
     let mut parent = None;
     let mut torn = false;
     let (mut custom, mut ai) = (None, None);
+    // Whether each message's answer kept a count, as the conversation grows.
+    let mut counted: Vec<bool> = Vec::new();
     let mut line = Vec::new();
     let mut offset = 0;
     loop {
@@ -556,12 +578,113 @@ fn read(file: &mut File) -> io::Result<(Conversation, Option<String>, bool, Opti
             _ => {}
         }
         match parse(&record) {
-            Some(Line::Message(m)) => conversation.push(m),
-            Some(Line::Change(effect)) => crate::store::apply(&mut conversation, &effect),
+            Some(Line::Message(m)) => {
+                conversation.push(m);
+                let usage = &record["message"]["usage"];
+                counted.push(
+                    record["type"] == "assistant"
+                        && ["input_tokens", "output_tokens", "cache_read_input_tokens", "cache_creation_input_tokens"]
+                            .iter()
+                            .any(|field| usage[field].as_i64().is_some_and(|n| n > 0)),
+                );
+            }
+            Some(Line::Change(effect)) => {
+                if let ConversationEffect::ReplaceConversation(c) = &effect {
+                    counted = c
+                        .messages()
+                        .iter()
+                        .map(|m| {
+                            m.metadata.usage.as_ref().is_some_and(|u| {
+                                [u.input_tokens, u.output_tokens, u.cache_read_tokens, u.cache_write_tokens]
+                                    .into_iter()
+                                    .flatten()
+                                    .any(|n| n > 0)
+                            })
+                        })
+                        .collect();
+                }
+                crate::store::apply(&mut conversation, &effect);
+            }
             _ => {}
         }
     }
     let mut rest = Vec::new();
     reader.read_to_end(&mut rest)?;
-    Ok((conversation, parent, torn, custom.or(ai)))
+    let uncounted = uncounted_in_turn(&conversation, &counted);
+    Ok((conversation, parent, torn, custom.or(ai), uncounted))
+}
+
+/// Of the current turn's model calls, how many came without a count since the last one that had a
+/// count; `counted` says of each message whether its answer kept one. The gateway gives zeros for
+/// an answer that ends in tool calls and the sum of the turn's calls with its last answer, so a
+/// turn that waits for an answer when the session is closed needs this to read that sum.
+fn uncounted_in_turn(conversation: &Conversation, counted: &[bool]) -> u32 {
+    let messages = conversation.messages();
+    // As in oi-kit's kickoff lookup, prefer the user's message over an agent-only prompt,
+    // but steering already belongs to the active turn.
+    let kickoff = |m: &Message| m.role == Role::User && !m.is_tool_response() && !m.metadata.steer;
+    let Some(start) = messages
+        .iter()
+        .rposition(|m| kickoff(m) && m.is_user_visible())
+        .or_else(|| messages.iter().rposition(|m| kickoff(m) && m.is_agent_visible()))
+    else {
+        return 0;
+    };
+    let mut n = 0;
+    for (i, m) in messages.iter().enumerate().skip(start) {
+        if m.role == Role::Assistant && m.is_agent_visible() {
+            n = if counted.get(i).copied().unwrap_or(false) { 0 } else { n + 1 };
+        }
+    }
+    n
+}
+
+#[cfg(test)]
+mod usage_tests {
+    use super::*;
+
+    fn reopen(messages: &[Message], usage: &[Value]) -> u32 {
+        let dir = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        let path = dir.join("history.jsonl");
+        let (history, _) = History::open(&path, "session", &dir, "model").unwrap();
+        for (i, m) in messages.iter().enumerate() {
+            let mut record = history.record(m, None, &i.to_string(), None);
+            if let Some(u) = usage.get(i).filter(|u| u.is_object()) {
+                record["message"]["usage"] = u.clone();
+            }
+            history.write(&mut history.state.lock().unwrap(), record, false).unwrap();
+        }
+        drop(history);
+        let (history, _) = History::open(&path, "session", &dir, "model").unwrap();
+        let n = history.uncounted();
+        drop(history);
+        std::fs::remove_dir_all(dir).unwrap();
+        n
+    }
+
+    #[test]
+    fn all_zero_legacy_usage_does_not_end_the_uncounted_run() {
+        let messages = [Message::user().with_text("Start."), Message::assistant().with_text("Working.")];
+        let usage = |n| {
+            [
+                Value::Null,
+                json!({"input_tokens": 0, "output_tokens": 0, "cache_creation_input_tokens": 0, "cache_read_input_tokens": n}),
+            ]
+        };
+        assert_eq!(reopen(&messages, &usage(0)), 1);
+        assert_eq!(reopen(&messages, &usage(10)), 0);
+    }
+
+    #[test]
+    fn reopening_counts_from_the_turn_start_before_steering() {
+        let messages = [
+            Message::user().with_text("Previous turn."),
+            Message::assistant().with_text("Finished."),
+            Message::user().with_text("Start."),
+            Message::assistant().with_text("Working."),
+            Message::user().with_text("Continue.").with_steer(),
+            Message::assistant().with_text("Still working."),
+        ];
+        assert_eq!(reopen(&messages, &[]), 2);
+    }
 }

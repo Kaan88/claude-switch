@@ -135,7 +135,7 @@ impl Turn {
             return "no token counts came".into();
         }
         let sum = |f: fn(&Usage) -> u64| self.usage.iter().map(f).sum::<u64>();
-        let (input, cached) = (sum(|u| u.input), sum(|u| u.cache_read));
+        let (input, cached) = (sum(|u| u.input), sum(|u| u.cache_read.unwrap_or(0)));
         format!(
             "{} model call(s), input {} cached + {} uncached, output {}",
             self.usage.len(),

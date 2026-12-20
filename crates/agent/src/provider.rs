@@ -7,7 +7,7 @@ use std::time::Duration;
 use oi_kit_provider_types::base::ModelInfo;
 use oi_kit_provider_types::model::ModelConfig;
 use oi_kit_providers::anthropic::{ANTHROPIC_API_VERSION, AnthropicProviderBuilder};
-use oi_kit_providers::api_client::{ApiClient, AuthMethod};
+use oi_kit_providers::api_client::{ApiClient, AuthMethod, DEFAULT_CONNECT_TIMEOUT_SECS};
 use oi_kit_providers::base::Provider;
 use oi_kit_providers::openai::OpenAiProviderBuilder;
 use serde_json::json;
@@ -62,6 +62,10 @@ fn tools_that_require_an_instructions_property_do_not_trigger_a_fallback() {
 /// ignores it for other models.
 pub const SESSION_HEADER: &str = "model-gateway-session";
 
+/// Asks the gateway for the usage of each answer of a Codex model: without it an answer that ends in
+/// tool calls has zeros, and the turn's last answer the sum of them all (claude-workers #51).
+pub const USAGE_HEADER: &str = "model-gateway-usage";
+
 /// A session id as the gateway takes it: 1 to 128 of letters, digits, `.`, `_` and `-`.
 pub fn session_value(id: &str) -> String {
     let v: String = id
@@ -110,12 +114,15 @@ fn build_with(config: &Config, session: Option<&str>) -> anyhow::Result<Client> 
             let auth = if key.is_empty() { AuthMethod::NoAuth } else { AuthMethod::BearerToken(key) };
             let mut client = ApiClient::with_timeout_and_tls(format!("{root}/v1"), auth, READ_TIMEOUT, None)?;
             if let Some(s) = session {
-                client = client.with_header(SESSION_HEADER, s)?;
+                client = client.with_header(SESSION_HEADER, s)?.with_header(USAGE_HEADER, "response")?;
             }
             // A path of its own, not oi-kit's default: with the default, model names like gpt-6
             // are sent to the Responses API, and the gateway's Chat Completions route is wanted (D10).
             model = model.with_merged_request_params(HashMap::from([("reasoning_effort".to_string(), json!(effort))]));
-            let inner = OpenAiProviderBuilder::new(client).base_path("chat/completions").name("gateway-openai").build();
+            let inner = OpenAiProviderBuilder::new(guarded(config, client)?)
+                .base_path("chat/completions")
+                .name("gateway-openai")
+                .build();
             Arc::new(OpenAiStream { inner: Arc::new(inner), responses: false })
         }
         Format::Responses => {
@@ -129,13 +136,16 @@ fn build_with(config: &Config, session: Option<&str>) -> anyhow::Result<Client> 
                 ("reasoning_effort".to_string(), json!(effort)),
                 ("store".to_string(), json!(false)),
             ]));
-            let inner = OpenAiProviderBuilder::new(client).base_path("responses").name("chatgpt-responses").build();
+            let inner = OpenAiProviderBuilder::new(guarded(config, client)?)
+                .base_path("responses")
+                .name("chatgpt-responses")
+                .build();
             let instructions = OpenAiStream { inner: Arc::new(inner), responses: true };
             match &config.signed {
                 Some(signed) => {
                     let auth = AuthMethod::Custom(Box::new(crate::chatgpt::Auth(signed.clone())));
                     let client = ApiClient::with_timeout_and_tls(format!("{root}/v1"), auth, READ_TIMEOUT, None)?;
-                    Arc::new(signed_responses::SignedResponses::new(client, instructions, signed)?)
+                    Arc::new(signed_responses::SignedResponses::new(guarded(config, client)?, instructions, signed)?)
                 }
                 None => Arc::new(instructions),
             }
@@ -158,11 +168,43 @@ fn build_with(config: &Config, session: Option<&str>) -> anyhow::Result<Client> 
             info.request_params = Some(HashMap::from([("output_config".to_string(), json!({ "effort": effort }))]));
             model = model.with_max_tokens(Some(MIN_MAX_TOKENS));
             Arc::new(
-                AnthropicProviderBuilder::new(client).name("gateway-anthropic").custom_models(Some(vec![info])).build(),
+                AnthropicProviderBuilder::new(guarded(config, client)?)
+                    .name("gateway-anthropic")
+                    .custom_models(Some(vec![info]))
+                    .build(),
             )
         }
     };
     Ok(Client { provider, model })
+}
+
+/// `client` with the session's [`Config::request_guard`] asked before every request it sends,
+/// each of oi-kit's own tries of a failed one included: a refused one is never sent.
+fn guarded(config: &Config, client: ApiClient) -> anyhow::Result<ApiClient> {
+    // Its own copy of the guard: the decorator is kept for the client's life.
+    let Some(guard) = config.request_guard.as_ref().map(|g| g.0.clone()) else {
+        return Ok(client);
+    };
+    // oi-kit decorates the request before reqwest handles redirects. Bind it to a transport
+    // that makes one attempt, keeping the provider's default headers and timeouts.
+    let mut headers = reqwest::header::HeaderMap::new();
+    for name in [SESSION_HEADER, USAGE_HEADER, "anthropic-version"] {
+        if let Some(value) = client.default_header(name) {
+            headers.insert(name, value.parse()?);
+        }
+    }
+    let transport = reqwest::Client::builder()
+        .default_headers(headers)
+        .connect_timeout(Duration::from_secs(DEFAULT_CONNECT_TIMEOUT_SECS))
+        .read_timeout(client.timeout())
+        .redirect(reqwest::redirect::Policy::none())
+        .retry(reqwest::retry::never())
+        .build()?;
+    Ok(client.with_request_builder(Arc::new(move |request| {
+        let request = request.build()?;
+        guard()?;
+        Ok(reqwest::RequestBuilder::from_parts(transport.clone(), request))
+    })))
 }
 
 struct OpenAiStream {

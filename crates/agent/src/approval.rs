@@ -12,9 +12,15 @@ use oi_kit_provider_types::conversation::message::{ActionRequiredData, MessageCo
 use crate::store::Loaded;
 use crate::tools::ASKING;
 
+/// What a call's result says where no tool runs.
+pub const REFUSED: &str = "This session does not run tools, so the call was not made.";
+
 pub struct Policy {
     pub rules: crate::rules::SharedRules,
     pub cwd: std::path::PathBuf,
+    /// No call runs ([`crate::Config::refuse_tools`]): each is refused here, before the tool step
+    /// and without asking, so nothing pauses and nothing is read, written or started.
+    pub refuse: bool,
     /// MCP tools that only read and run without asking, by session name.
     pub quiet: Vec<String>,
     /// Where a Bash call allowed only by auto mode is noted, so it runs sandboxed or not at all.
@@ -44,6 +50,9 @@ impl ToolApproval<Loaded> for Policy {
         _conversation: &Conversation,
         requests: &[&ToolRequest],
     ) -> Result<Vec<ApprovalDecision>> {
+        if self.refuse {
+            return Ok(requests.iter().map(|_| ApprovalDecision::Deny { reason: REFUSED.to_owned() }).collect());
+        }
         Ok(requests
             .iter()
             .map(|r| match &r.tool_call {

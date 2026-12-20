@@ -6,6 +6,11 @@ use std::io::{BufRead, Write};
 use serde_json::{Value, json};
 
 fn main() {
+    // For the tests of the tool list's order: a server that is slow to start, or lists backwards.
+    if let Some(ms) = std::env::var("FAKE_MCP_DELAY_MS").ok().and_then(|v| v.parse().ok()) {
+        std::thread::sleep(std::time::Duration::from_millis(ms));
+    }
+    let reversed = std::env::var_os("FAKE_MCP_REVERSED").is_some();
     let stdin = std::io::stdin();
     let mut out = std::io::stdout();
     for line in stdin.lock().lines() {
@@ -19,11 +24,23 @@ fn main() {
                 "serverInfo": {"name": "fake-mcp", "version": "1"},
                 "instructions": "Echo repeats its text."
             }),
-            "tools/list" => json!({"tools": [
-                {"name": "echo", "description": "Says the text back", "inputSchema": {
-                    "type": "object", "properties": {"text": {"type": "string"}}, "required": ["text"]}},
-                {"name": "fail", "description": "Always fails", "inputSchema": {"type": "object", "properties": {}}}
-            ]}),
+            "tools/list" => {
+                // The same schema with its keys in another order, as a server may list it on
+                // another day (the tests of what a request's start depends on).
+                let schema = if std::env::var_os("FAKE_MCP_OTHER_KEY_ORDER").is_some() {
+                    json!({"required": ["text"], "properties": {"text": {"type": "string"}}, "type": "object"})
+                } else {
+                    json!({"type": "object", "properties": {"text": {"type": "string"}}, "required": ["text"]})
+                };
+                let mut tools = vec![
+                    json!({"name": "echo", "description": "Says the text back", "inputSchema": schema}),
+                    json!({"name": "fail", "description": "Always fails", "inputSchema": {"type": "object", "properties": {}}}),
+                ];
+                if reversed {
+                    tools.reverse();
+                }
+                json!({"tools": tools})
+            }
             "tools/call" => match msg["params"]["name"].as_str() {
                 // Its own environment, for the tests that look for a key in it.
                 Some("echo") if msg["params"]["arguments"]["text"] == "print-environment" => {

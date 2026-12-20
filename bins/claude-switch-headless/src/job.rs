@@ -370,11 +370,8 @@ impl<'a> Job<'a> {
                 );
             }
             Event::Usage(u) => {
-                let total = &mut self.turn().usage;
-                total.input += u.input;
-                total.output += u.output;
-                total.cache_read += u.cache_read;
-                total.cache_write += u.cache_write;
+                let turn = self.turn();
+                turn.usage = turn.usage.plus(u);
                 if let Some(usd) = claude_switch_agent::probe::estimate_cost(self.format, &self.args.model, &u) {
                     *self.cost.get_or_insert(0.0) += usd;
                 }
@@ -502,15 +499,17 @@ impl<'a> Job<'a> {
             "num_turns": turn.calls,
             "duration_ms": u64::try_from(turn.started.elapsed().as_millis()).unwrap_or(u64::MAX),
             "total_cost_usd": self.cost,
-            "usage": {
-                "input_tokens": u.input.saturating_sub(u.cache_read + u.cache_write),
-                "cache_creation_input_tokens": u.cache_write,
-                "cache_read_input_tokens": u.cache_read,
-                "output_tokens": u.output,
-            },
+            "usage": {"input_tokens": u.uncached(), "output_tokens": u.output},
             "permission_denials": turn.denied,
             "user_message_uuids": turn.uuids,
         });
+        // Left out when the endpoint did not report them: not reported is not none.
+        for (name, count) in [("cache_creation_input_tokens", u.cache_write), ("cache_read_input_tokens", u.cache_read)]
+        {
+            if let Some(n) = count {
+                event["usage"][name] = json!(n);
+            }
+        }
         if let Some(s) = &stop {
             event["error_kind"] = json!(s.kind);
             self.out.say(&s.message);

@@ -223,7 +223,9 @@ fn sse(w: &mut TcpStream, chunks: Vec<(Duration, String)>, cut: bool) -> bool {
     w.write_all(b"0\r\n\r\n").is_ok()
 }
 
-/// Usage of one model call. `cache_read` and `cache_write` are the Anthropic format's.
+/// Usage of one model call, in each format's own sense: `input` is without the cached part in the
+/// Anthropic format and with it in the OpenAI ones. Chat Completions gives a cached count only when
+/// there is one, as an endpoint that does not report it; the OpenAI ones have no `cache_write`.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct Tokens {
     pub input: u64,
@@ -285,13 +287,17 @@ pub fn openai_turn(text_pieces: &[&str], calls: &[Call], usage: Option<Tokens>) 
     let finish = if calls.is_empty() { "stop" } else { "tool_calls" };
     out.push((now(), chunk(json!({}), json!(finish))));
     if let Some(t) = usage {
+        let mut usage = json!({"prompt_tokens": t.input, "completion_tokens": t.output,
+                               "total_tokens": t.input + t.output});
+        if t.cache_read > 0 {
+            usage["prompt_tokens_details"] = json!({"cached_tokens": t.cache_read});
+        }
         out.push((
             now(),
             format!(
                 "data: {}\n\n",
                 json!({"id": id, "object": "chat.completion.chunk", "created": 1, "model": "fake", "choices": [],
-                       "usage": {"prompt_tokens": t.input, "completion_tokens": t.output,
-                                 "total_tokens": t.input + t.output}})
+                       "usage": usage})
             ),
         ));
     }
