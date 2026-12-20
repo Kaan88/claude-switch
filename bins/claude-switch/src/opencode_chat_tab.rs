@@ -118,6 +118,10 @@ pub struct Drained {
 /// Method shapes mirror how `view::Pane` receives draw, keys, clipboard, pointer, wheel, focus,
 /// lost press, and timer deadlines so `view::opencode::OpenCodePane` drops in without host rewrites.
 pub trait ChatPane {
+    #[cfg(test)]
+    fn pick_native_model(&mut self, _model: crate::opencode_chat::types::ModelRef) {
+        unreachable!()
+    }
     fn take_side_question(&mut self) -> Option<crate::view::opencode::btw::SideQuestion> {
         None
     }

@@ -92,6 +92,10 @@ pub struct Meter {
     /// The model and effort the picker chose; the window moves the tab to it once its turn is
     /// over.
     pub switch: Mutex<Option<ModelRef>>,
+    pub(crate) switch_key: Mutex<Option<crate::native_chat_tab::SwitchKey>>,
+    /// Only explicit submissions for the pending destination travel with it.
+    /// The pane's normal held records own the text and pictures.
+    pub(crate) switch_sends: Mutex<Vec<String>>,
     /// Servers of the folder's `.mcp.json` that `/mcp allow` let run; the window saves them in
     /// Settings and starts the tab's session again once its turn is over.
     /// Project servers allowed with `/mcp allow`: name and the mark of the entry as shown.
@@ -442,6 +446,10 @@ impl NativePort {
 }
 
 impl Port for NativePort {
+    fn pending_native_model(&self) -> Option<ModelRef> {
+        self.inner.lock().unwrap().meter.switch.lock().unwrap().clone()
+    }
+
     fn send(&self, command: Command) -> bool {
         self.inner.lock().unwrap().command(command);
         (self.wake)();
@@ -453,7 +461,13 @@ impl Port for NativePort {
     }
 
     fn ask_side_question(&self, question: String) -> Option<crate::opencode_chat::types::SideJob> {
-        let work = self.inner.lock().unwrap().session.side_question(question);
+        let work = {
+            let inner = self.inner.lock().unwrap();
+            if inner.changing_endpoint() {
+                return None;
+            }
+            inner.session.side_question(question)
+        };
         let wake = self.wake.clone();
         let cancel = work.cancellation();
         let job = mdshared_app::job::Job::start(move || wake(), move |_, _| work.run()).ok()?;
@@ -497,10 +511,26 @@ impl Inner {
         }
     }
 
+    fn changing_endpoint(&self) -> bool {
+        self.meter.switch.lock().unwrap().as_ref().is_some_and(|next| {
+            self.status.model.as_ref().is_none_or(|old| old.provider != next.provider)
+                || self.meter.endpoint_changed.load(std::sync::atomic::Ordering::Relaxed)
+                || self.meter.switch_key.lock().unwrap().is_some()
+        })
+    }
+
     fn send_text(&mut self, id: String, text: PromptText, expected: Option<&RevertInfo>) -> bool {
         use claude_switch_agent::session::ActionError;
 
         self.meter.limit.lock().unwrap().clear();
+        if self.changing_endpoint() {
+            self.set_outgoing(&id, text, SendState::Held);
+            let mut sends = self.meter.switch_sends.lock().unwrap();
+            if !sends.contains(&id) {
+                sends.push(id);
+            }
+            return true;
+        }
         if !text.pictures.is_empty() {
             if self.waiting_for_pictures.iter().any(|(waiting, _)| waiting == &id) {
                 return true;
@@ -866,6 +896,7 @@ impl Inner {
                     self.notice("That message already went in, so it can't be taken back.");
                     return;
                 }
+                self.meter.switch_sends.lock().unwrap().retain(|sent| sent != &id);
                 let o = self.status.outgoing.remove(i);
                 self.waiting_for_pictures.retain(|(waiting, _)| *waiting != o.id);
                 self.early.push(Update::PutBack { id: o.id, text: o.text });
@@ -1050,6 +1081,10 @@ impl Inner {
                 let rebinding = self.meter.endpoint_changed.load(std::sync::atomic::Ordering::Relaxed);
                 let queued = {
                     let mut pending = self.meter.switch.lock().unwrap();
+                    if pending.as_ref().is_some_and(|old| old.provider != m.provider) {
+                        self.meter.switch_key.lock().unwrap().take();
+                        self.meter.switch_sends.lock().unwrap().clear();
+                    }
                     if shown && (pending.is_some() || !rebinding) {
                         *pending = None;
                         false
@@ -1066,9 +1101,14 @@ impl Inner {
                     } else if self.meter.jobs.load(std::sync::atomic::Ordering::Relaxed) {
                         self.notice(WAITS_FOR_JOBS);
                     }
-                } else if matches!(self.status.notice.as_deref(), Some(WAIT | WAITS_FOR_JOBS)) {
-                    self.status.notice = None;
-                    self.status_changed = true;
+                } else {
+                    self.meter.switch_key.lock().unwrap().take();
+                    self.meter.switch_sends.lock().unwrap().clear();
+                    self.session.switching(false);
+                    if matches!(self.status.notice.as_deref(), Some(WAIT | WAITS_FOR_JOBS)) {
+                        self.status.notice = None;
+                        self.status_changed = true;
+                    }
                 }
             }
             Command::Earlier => {
@@ -1155,6 +1195,7 @@ impl Inner {
     }
 
     fn stop(&mut self) {
+        self.meter.switch_sends.lock().unwrap().clear();
         self.meter.title_waits.store(false, std::sync::atomic::Ordering::Release);
         self.meter.limit.lock().unwrap().clear();
         if let Some(goal) = self.meter.goal.lock().unwrap().as_mut() {
@@ -1478,6 +1519,13 @@ impl Inner {
             if let Some(models) = models {
                 self.status.models = models;
                 self.status_changed = true;
+            }
+        }
+        // Only a successful writer transfer gives a new pane these IDs.
+        if self.meter.switch.lock().unwrap().is_none() {
+            let sends = std::mem::take(&mut *self.meter.switch_sends.lock().unwrap());
+            for id in sends {
+                self.send_held(&id);
             }
         }
         self.finish_picture_wait();

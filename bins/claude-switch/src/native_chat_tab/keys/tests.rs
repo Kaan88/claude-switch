@@ -549,7 +549,7 @@ fn failed_switch_keeps_the_original_writer_and_pane() {
     let to = ModelRef { provider: f.b_name.clone(), id: "sonnet".into(), variant: None };
     *f.st.native_lives[&f.id].meter.switch.lock().unwrap() = Some(to);
     f.st.switch_native_models();
-    wait(&mut f, "switch refused", |f| f.st.native_lives[&f.id].switch_key.is_none());
+    wait(&mut f, "switch refused", |f| f.st.native_lives[&f.id].meter.switch_key.lock().unwrap().is_none());
     assert!(std::sync::Arc::ptr_eq(&old, &f.st.native_session(f.id).unwrap()));
     old.writer_status().unwrap();
     assert_eq!(f.st.tabs.get(f.id).unwrap().native.as_ref().unwrap().endpoint, f.a_name);
@@ -580,5 +580,75 @@ fn discovering_a_key_on_reopen_or_switch_rewrites_the_saved_goal() {
         }
         let marks = Marks::load(&f.roots).unwrap();
         assert_eq!(marks.goal(&tab.session), Some("Check [key removed]"));
+    }
+}
+
+#[test]
+fn delayed_switch_holds_submissions_for_the_selected_endpoint() {
+    use super::super::{
+        SwitchKey,
+        tests::{dispatch_send, stage_send},
+    };
+    use crate::opencode_chat::types::SendState;
+    for outcome in ["success", "failure", "cancel", "cancel-before-checkpoint"] {
+        let mut f = fixture(&format!("delayed-{outcome}"), ".", ".");
+        let id = f.id;
+        let original = f.st.native_session(id).unwrap();
+        let meter = f.st.native_meter(id).unwrap();
+        let pick = |st: &mut AppState, provider: String| {
+            st.tabs.get_mut(id).unwrap().opencode_chat.as_mut().unwrap().pick_native_model(ModelRef {
+                provider,
+                id: "sonnet".into(),
+                variant: None,
+            });
+        };
+        pick(&mut f.st, f.b_name.clone());
+        let endpoint = f.st.endpoint(&f.b_name).unwrap();
+        let load = super::loader(&f.roots, &endpoint);
+        let (release, gate) = std::sync::mpsc::channel();
+        let (done, ended) = std::sync::mpsc::channel();
+        let job = mdshared_app::job::Job::start(
+            || {},
+            move |_, _| {
+                gate.recv().unwrap();
+                let result = if outcome == "failure" { Err("Unavailable".into()) } else { load() };
+                done.send(()).unwrap();
+                result
+            },
+        )
+        .unwrap();
+        *meter.switch_key.lock().unwrap() = Some(SwitchKey { endpoint, job });
+        f.st.switch_native_models();
+        assert!(original.automatic().is_err());
+        stage_send(&mut f.st, id, "For the destination");
+        if outcome != "cancel-before-checkpoint" {
+            dispatch_send(&mut f.st, id);
+        }
+        assert!(!original.is_running());
+        if outcome.starts_with("cancel") {
+            pick(&mut f.st, f.a_name.clone());
+            assert!(meter.switch_key.lock().unwrap().is_none());
+            assert!(original.automatic().is_ok());
+            if outcome == "cancel-before-checkpoint" {
+                dispatch_send(&mut f.st, id);
+            }
+        }
+        release.send(()).unwrap();
+        ended.recv_timeout(Duration::from_secs(20)).unwrap();
+        wait(&mut f, "credential decision", |_| meter.switch.lock().unwrap().is_none());
+        f.st.drain_opencode_chats(Instant::now());
+        if outcome == "success" {
+            wait(&mut f, "B received the held submission", |f| !f.b.model_requests().is_empty());
+            f.turn_ends(id);
+            assert!(f.b.model_requests()[0].json().to_string().contains("For the destination"));
+        } else {
+            assert!(std::sync::Arc::ptr_eq(&original, &f.st.native_session(id).unwrap()));
+            let status = f.st.tabs.get(id).unwrap().opencode_chat.as_ref().unwrap().attention_status().unwrap();
+            assert_eq!(status.outgoing.len(), 1);
+            assert_eq!(status.outgoing[0].state, SendState::Held);
+            assert_eq!(status.outgoing[0].text.full, "For the destination");
+            assert!(f.b.model_requests().is_empty());
+        }
+        assert!(f.a.model_requests().is_empty());
     }
 }

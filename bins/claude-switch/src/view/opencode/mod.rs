@@ -179,6 +179,7 @@ enum ImeSurface {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum StagedOpKind {
+    Hold(Unsent),
     Send(Unsent),
     Handover(Unsent),
     SendCommitRevert { record: Unsent, expected: RevertInfo, from_composer: bool },
@@ -207,7 +208,7 @@ struct StagedOp {
 impl StagedOp {
     fn unsent(&self) -> &Unsent {
         match &self.kind {
-            StagedOpKind::Send(u) | StagedOpKind::Handover(u) | StagedOpKind::TakeBack(u) => u,
+            StagedOpKind::Hold(u) | StagedOpKind::Send(u) | StagedOpKind::Handover(u) | StagedOpKind::TakeBack(u) => u,
             StagedOpKind::SendCommitRevert { record, .. }
             | StagedOpKind::Slash { record, .. }
             | StagedOpKind::Compact { record, .. } => record,
@@ -684,6 +685,7 @@ impl OpenCodePane {
             let take_back = matches!(op.kind, StagedOpKind::TakeBack(_));
             let restore_draft = op.kind.restore_draft();
             let command = match op.kind {
+                StagedOpKind::Hold(_) => Command::Adopt { operation, unsent: vec![record.clone()] },
                 StagedOpKind::Handover(_) => Command::Handover { operation, id, text: record.text.clone() },
                 StagedOpKind::Send(_) => Command::Send { operation, id, text: record.text.clone() },
                 StagedOpKind::SendCommitRevert { expected, .. } => {
@@ -2083,6 +2085,19 @@ impl OpenCodePane {
             }
             ComposerAction::OpenTerminal => Some(PaneEvent::OpenTerminal),
             ComposerAction::PickModel(model) => {
+                // A checkpoint can still be writing when the user cancels or
+                // redirects the pending pick. Keep its prompts for review.
+                if self.native
+                    && !self.pending_ops.is_empty()
+                    && let Some(pending) = self.port.pending_native_model()
+                    && (pending.provider != model.provider || self.status.model.as_ref() == Some(&model))
+                {
+                    for op in &mut self.pending_ops {
+                        if !matches!(op.kind, StagedOpKind::TakeBack(_) | StagedOpKind::Compact { .. }) {
+                            op.kind = StagedOpKind::Hold(op.unsent().clone());
+                        }
+                    }
+                }
                 if !self.port.send(Command::Model(model)) {
                     self.composer.set_notice("Could not change model right now — try again.");
                 }
@@ -3460,6 +3475,10 @@ impl OpenCodePane {
 }
 
 impl ChatPane for OpenCodePane {
+    #[cfg(test)]
+    fn pick_native_model(&mut self, model: crate::opencode_chat::types::ModelRef) {
+        self.handle_composer_action(ComposerAction::PickModel(model), Instant::now());
+    }
     fn take_side_question(&mut self) -> Option<btw::SideQuestion> {
         Some(std::mem::take(&mut self.side_question))
     }

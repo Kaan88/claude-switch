@@ -30,7 +30,7 @@ use crate::term::Term;
 /// A summary being written off the window thread, and the session's version it is written from.
 type SummaryJob = (Job<Result<String, String>>, u64);
 
-struct SwitchKey {
+pub(crate) struct SwitchKey {
     endpoint: Endpoint,
     job: Job<Result<claude_switch_agent::Secret, String>>,
 }
@@ -72,7 +72,6 @@ pub(crate) struct Live {
     /// The endpoint actually used to open this pane.
     endpoint: Option<Endpoint>,
     key_changed: Option<Arc<std::sync::atomic::AtomicBool>>,
-    switch_key: Option<SwitchKey>,
     goal_revision: Option<usize>,
     /// The session's rules, rebuilt from Settings and the tab's switch when either changes.
     rules: claude_switch_agent::rules::SharedRules,
@@ -362,7 +361,7 @@ impl AppState {
                 || live.meter.jobs.load(Ordering::Relaxed)
                 || !(live.meter.idle.load(Ordering::Relaxed) || live.meter.opened_for_switch.load(Ordering::Relaxed))
                 || !live.meter.session_at_rest()
-                || self.native_switch_blocked(*id)
+                || self.model_switch_blocked(*id, live)
             {
                 // If the pane or session became busy after the port deferred, release its
                 // first drain so it can show the work that must finish before switching.
@@ -377,6 +376,10 @@ impl AppState {
         }
         for (id, m) in due {
             if let Err(why) = self.switch_native_model(id, m) {
+                if let Some(live) = self.native_lives.get(&id) {
+                    live.meter.switch_key.lock().unwrap().take();
+                    live.meter.switch_sends.lock().unwrap().clear();
+                }
                 if let Some(session) = self.native_session(id) {
                     session.switching(false);
                 }
@@ -390,6 +393,25 @@ impl AppState {
                 self.opencode_chat_wake()();
             }
         }
+    }
+
+    fn model_switch_blocked(&self, id: u64, live: &Live) -> bool {
+        let sends = live.meter.switch_sends.lock().unwrap();
+        if sends.is_empty() {
+            return self.native_switch_blocked(id);
+        }
+        self.tabs.get(id).and_then(|tab| tab.opencode_chat.as_ref()).is_none_or(|pane| {
+            pane.switching_blocked()
+                || pane.attach().unsent.iter().any(|u| !sends.contains(&u.id))
+                || !pane.attention_status().is_some_and(|status| {
+                    sends.iter().all(|id| {
+                        status
+                            .outgoing
+                            .iter()
+                            .any(|o| &o.id == id && o.state == crate::opencode_chat::types::SendState::Held)
+                    })
+                })
+        })
     }
 
     fn native_switch_blocked(&self, id: u64) -> bool {
@@ -409,7 +431,7 @@ impl AppState {
         // validation. Re-enter through the normal idle and checkpoint gates.
         let wake = self.opencode_chat_wake();
         let live = self.native_lives.get_mut(&id).ok_or("The tab was closed.")?;
-        let pending = live.switch_key.take().filter(|p| p.endpoint.fits(&endpoint));
+        let pending = live.meter.switch_key.lock().unwrap().take().filter(|p| p.endpoint.fits(&endpoint));
         let mut prepared = None;
         if !endpoint.chatgpt
             && endpoint.key_env.is_none()
@@ -425,7 +447,7 @@ impl AppState {
                 SwitchKey { endpoint: endpoint.clone(), job }
             };
             let Some(result) = check.job.finished() else {
-                live.switch_key = Some(check);
+                *live.meter.switch_key.lock().unwrap() = Some(check);
                 *live.meter.switch.lock().unwrap() = Some(m);
                 session.switching(true);
                 return Ok(());
@@ -471,6 +493,7 @@ impl AppState {
         // waited for the cache to go cold keeps waiting, by the new endpoint's window and wait,
         // instead of being forgotten until the next turn.
         if let Some(old) = self.native_lives.get(&id) {
+            *live.meter.switch_sends.lock().unwrap() = std::mem::take(&mut *old.meter.switch_sends.lock().unwrap());
             live.meter.title_waits.store(old.meter.title_waits.swap(false, Ordering::AcqRel), Ordering::Release);
             live.meter.tokens.store(old.meter.tokens.load(Ordering::Relaxed), Ordering::Relaxed);
             *live.meter.idle_since.lock().unwrap() = *old.meter.idle_since.lock().unwrap();
@@ -803,8 +826,9 @@ impl AppState {
 
     pub(crate) fn native_key_saved(&mut self, name: &str, origin: &str, key: &str) {
         for live in self.native_lives.values_mut() {
-            if live.switch_key.as_ref().is_some_and(|p| p.endpoint.secret() == name) {
-                live.switch_key = None;
+            let mut check = live.meter.switch_key.lock().unwrap();
+            if check.as_ref().is_some_and(|p| p.endpoint.secret() == name) {
+                *check = None;
             }
             if let (Some(endpoint), Some(changed)) = (&live.endpoint, &live.key_changed)
                 && endpoint.secret() == name

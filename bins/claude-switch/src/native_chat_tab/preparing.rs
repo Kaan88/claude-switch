@@ -55,6 +55,10 @@ impl Preparing {
 }
 
 impl Port for Preparing {
+    fn pending_native_model(&self) -> Option<ModelRef> {
+        self.meter.switch.lock().unwrap().clone()
+    }
+
     fn send(&self, command: Command) -> bool {
         let mut state = self.state.lock().unwrap();
         match (&*state, command) {
