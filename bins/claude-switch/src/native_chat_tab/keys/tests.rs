@@ -14,7 +14,7 @@ use claude_switch_core::{Roots, config as settings};
 
 use super::super::NativeTab;
 use crate::native_chat::ENDPOINT_CHANGED;
-use crate::opencode_chat::types::{DraftText, ModelRef, Status};
+use crate::opencode_chat::types::{DraftText, ModelRef};
 use crate::source::Source;
 use crate::state::AppState;
 
@@ -106,13 +106,14 @@ fn fixture(name: &str, echo_a: &str, echo_b: &str) -> Fixture {
     };
     let id = st.open_native_agent_tab(&dir, Some(tab), None).unwrap();
     let mut f = Fixture { st, roots, dir, id, a, b, origin_a, origin_b, _scratch: scratch };
-    wait(&mut f, "the tab is ready", |f| f.status(f.id).is_some());
+    wait(&mut f, "the tab is ready", |f| f.ready(f.id));
     f
 }
 
 impl Fixture {
-    fn status(&self, id: u64) -> Option<Status> {
-        self.st.tabs.get(id)?.opencode_chat.as_ref()?.attention_status().cloned()
+    /// The tab's session opened on its worker and the pane read its first drain.
+    fn ready(&self, id: u64) -> bool {
+        self.st.native_meter(id).is_some_and(|meter| meter.idle.load(std::sync::atomic::Ordering::Relaxed))
     }
 
     /// How many model requests both servers had.
@@ -139,6 +140,8 @@ fn keys(server: &FakeModel) -> Vec<String> {
 impl Fixture {
     /// Sends `text` as tab `id`'s message, as its pane does once the message box takes Enter.
     fn say(&mut self, id: u64, text: &str) {
+        // A tab the fork just opened is still opening its session.
+        wait(self, "the tab's session", |f| f.st.native_session(id).is_some());
         self.st.native_session(id).expect("the tab's session").send(text);
     }
 
@@ -209,7 +212,7 @@ fn apply(f: &mut Fixture, change: Change) {
         Change::Switch => {
             let to = ModelRef { provider: B.into(), id: "sonnet".into(), variant: None };
             f.st.switch_native_model(f.id, to).unwrap();
-            wait(f, "the tab reopened on B", |f| f.status(f.id).is_some());
+            wait(f, "the tab reopened on B", |f| f.ready(f.id));
         }
         Change::Rename => {
             f.st.config.native_agent.endpoints[0].name = "Keys fixture A, renamed".into();

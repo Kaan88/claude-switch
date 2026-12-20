@@ -29,7 +29,8 @@ pub const MAX_LIMIT: usize = 16;
 const CHILD_PROMPT: &str = "\n\nYou are a subagent: another agent started you for the one task \
 below. Do it with your tools, then end with a reply that holds everything that agent needs, \
 since it sees only your last message. You cannot ask that agent anything; ask the user only \
-when the task cannot go on without them.";
+when the task cannot go on without them. Say nothing about long instruction files: the other \
+agent does.";
 
 pub fn description(models: &[String], agents: &[AgentFile]) -> String {
     let mut text = "Starts a subagent for one self-contained task: searching or reading widely, or \
@@ -170,8 +171,9 @@ impl Subagents {
         dir: Option<PathBuf>,
         key_loader: Option<crate::KeyLoader>,
         used: Arc<Mutex<crate::redact::Redactor>>,
+        cx: &crate::tools::Context,
     ) -> Subagents {
-        let agents = crate::agents::load(&config.cwd, config.claude_home.as_deref());
+        let agents = crate::agents::load(cx, config.claude_home.as_deref());
         Subagents {
             parent: parent.to_owned(),
             config,

@@ -30,6 +30,7 @@ mod chat;
 mod coordination;
 mod idle_tabs;
 mod native_agent;
+mod native_instructions;
 mod native_providers;
 mod notifications;
 mod terminal;
@@ -45,6 +46,9 @@ pub use native_agent::{
     McpServer as NativeMcpServer, Model as NativeModel, NativeAgent, Rule as NativeRule, RuleKind as NativeRuleKind,
     SearchKind, SearchProvider, browse_plain, browse_server, chatgpt_secret, find_browse, is_browse, native_history,
     opencode_mcp, project_mcp, search_secret, valid_env,
+};
+pub use native_instructions::{
+    NativeInstructions, UseInstructions, create_instructions, create_skills_folder, native_folder,
 };
 pub use native_providers::Provider;
 pub use notifications::{
@@ -341,6 +345,7 @@ fn parse(roots: &Roots, file: Value, damaged: bool) -> Config {
         keep_background_shells,
         idle_tabs: IdleTabs::read(&file["idleTabs"]),
         native_agent: NativeAgent::read(&file["nativeAgent"]).with_providers(&file["nativeProviders"]),
+        native_instructions: NativeInstructions::read(&file["nativeInstructions"]),
         show_archived,
         show_workers,
         show_usage: !damaged && flag("showUsage", true),
@@ -592,6 +597,7 @@ fn config_value(config: &Config) -> Value {
         "idleTabs": config.idle_tabs.json(),
         "nativeAgent": config.native_agent.json(),
         "nativeProviders": config.native_agent.providers_json(),
+        "nativeInstructions": config.native_instructions.json(),
         "showArchived": config.show_archived,
         "showWorkers": config.show_workers,
         "showUsage": config.show_usage,

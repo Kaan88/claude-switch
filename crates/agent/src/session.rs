@@ -3,7 +3,7 @@
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 
 use oi_kit_agent::events::AgentEvent;
 use oi_kit_agent::exit_on_error::ExitOnErrorOperation;
@@ -75,6 +75,136 @@ const TITLER: &str = "You name chat sessions. Reply with a title for the convers
 user's message below: at most eight words, in the language of the message, no quotes, no full stop, \
 nothing else.";
 
+/// Makes the context of a session's tools. With `resolved` the user's folders are looked up where
+/// they are, each as the system resolves it too; otherwise they are taken as the configuration
+/// names them, and nothing is touched.
+fn instruction_context(config: &Config, global: Option<&std::path::Path>, resolved: bool) -> Context {
+    if !resolved {
+        return Context::new(config.cwd.clone()).with_folders(&crate::tools::Folders::given(config, global));
+    }
+    let cx =
+        Context::new(config.cwd.clone()).with_private(&config.private_folders).with_own(config.own_folder.as_deref());
+    if let Some(places) = &config.load_places {
+        return cx.with_resolved_places(places.clone());
+    }
+    let places: Vec<_> = config
+        .own_folder
+        .iter()
+        .cloned()
+        .chain(config.claude_home.iter().map(|h| h.join(".claude")))
+        .chain(global.map(std::path::Path::to_path_buf))
+        .collect();
+    cx.with_places(&places)
+}
+
+type ContextOf = Arc<dyn Fn(&Config, Option<&std::path::Path>, bool) -> Context + Send + Sync>;
+
+/// How long a session waits for the global file, and then for the project's own files. A slow or
+/// offline place costs its own part only, and is said on its own.
+const GLOBAL_WAIT: std::time::Duration = std::time::Duration::from_secs(3);
+const PROJECT_WAIT: std::time::Duration = std::time::Duration::from_secs(3);
+
+fn prepare_instructions(config: &Config) -> (Context, crate::instructions::Loaded) {
+    prepare_with(
+        config,
+        GLOBAL_WAIT,
+        PROJECT_WAIT,
+        Arc::new(instruction_context),
+        |_, cx, path| crate::instructions::read_global(cx, path),
+        |config, cx, read| crate::instructions::load_project(cx, &config.cwd, read.as_ref()),
+    )
+}
+
+/// The instructions in two parts, each read on a thread of its own within its wait: first the
+/// global file, then the project's own files, which are compared with it. A part that does not
+/// end in time is abandoned: what it brings later is dropped, nothing of it is sent, and a notice
+/// says so. The other part is kept whatever the first one did.
+///
+/// Which file is the global one, and the user's folders, are looked up once, in the first part and
+/// on its time: a path that does not answer there is not touched again in this opening. The second
+/// part, and a session left without either, go on with what was resolved.
+fn prepare_with(
+    config: &Config,
+    global_wait: std::time::Duration,
+    project_wait: std::time::Duration,
+    context: ContextOf,
+    read_global: impl FnOnce(&Config, &Context, &std::path::Path) -> crate::instructions::GlobalRead + Send + 'static,
+    load_project: impl FnOnce(&Config, &Context, Option<crate::instructions::GlobalRead>) -> crate::instructions::Loaded
+    + Send
+    + 'static,
+) -> (Context, crate::instructions::Loaded) {
+    use crate::instructions::{Loaded, Note, NoteKind};
+
+    if !config.system_prompt.is_empty() || !config.load_instructions {
+        return (instruction_context(config, None, true), Loaded::default());
+    }
+    let (chosen, context, worker) = (config.clone(), context.clone(), context);
+    let global = within(global_wait, move || {
+        let file = chosen.global.file(chosen.own_folder.as_deref(), chosen.claude_home.as_deref());
+        let cx = worker(&chosen, file.as_deref(), true);
+        let read = file.as_deref().map(|path| read_global(&chosen, &cx, path));
+        (cx.folders(), read)
+    });
+    let mut loaded = Loaded::default();
+    let (folders, read): (Option<crate::tools::Folders>, Option<crate::instructions::GlobalRead>) = match global {
+        Some((folders, read)) => {
+            if let Some(read) = &read {
+                loaded.global = read.text.clone();
+                loaded.notes.extend(read.notes.iter().cloned());
+                loaded.long.extend(read.long.iter().cloned());
+            }
+            (Some(folders), read)
+        }
+        None => {
+            // Which file it is, is not known: said of the one the setting names.
+            let named = config.global.named(config.own_folder.as_deref(), config.claude_home.as_deref());
+            if let Some(path) = named {
+                loaded.notes.push(Note { path, size: 0, kind: NoteKind::TimedOut });
+            }
+            (None, None)
+        }
+    };
+    let chosen = config.clone();
+    // With what the first part resolved; with nothing of it, the folders as the configuration
+    // names them. Either way nothing is looked up again.
+    let context_of = |config: &Config| match &folders {
+        Some(folders) => Context::new(config.cwd.clone()).with_folders(folders),
+        None => context(config, None, false),
+    };
+    let started = context_of(config);
+    let (cx, project) = match within(project_wait, move || {
+        let loaded = load_project(&chosen, &started, read);
+        (started, loaded)
+    }) {
+        Some(found) => found,
+        None => (
+            context_of(config),
+            Loaded {
+                notes: vec![Note { path: config.cwd.clone(), size: 0, kind: NoteKind::ProjectTimedOut }],
+                ..Default::default()
+            },
+        ),
+    };
+    loaded.project = project.project;
+    loaded.notes.extend(project.notes);
+    loaded.long.extend(project.long);
+    (cx, loaded)
+}
+
+/// Runs `work` on a thread of its own and waits `wait` for what it brings. `None` when it did not
+/// end in time, or no thread could be started. A stalled filesystem call cannot be interrupted
+/// portably: the worker only reads files, and its result is dropped when it comes.
+fn within<T: Send + 'static>(wait: std::time::Duration, work: impl FnOnce() -> T + Send + 'static) -> Option<T> {
+    let (send, receive) = std::sync::mpsc::channel();
+    std::thread::Builder::new()
+        .name("native-instructions".into())
+        .spawn(move || {
+            let _ = send.send(work());
+        })
+        .ok()?;
+    receive.recv_timeout(wait).ok()
+}
+
 /// The first prompt's text, cut to a few thousand characters: all a title needs.
 fn first_prompt(conversation: &Conversation) -> Option<String> {
     let first = conversation.messages().iter().find(|m| m.role == rmcp::model::Role::User)?;
@@ -117,8 +247,9 @@ struct Inner {
     config: Config,
     /// The key in use and the client made for it (`keys`).
     keys: Mutex<crate::session::keys::Keys>,
-    /// Set by the window after the endpoint's saved key was replaced.
-    key_changed: Arc<AtomicBool>,
+    /// Set by the window after the endpoint's saved key was replaced. A session opened on a
+    /// worker is given the flag the window keeps for its tab ([`Session::share_key_change_flag`]).
+    key_changed: OnceLock<Arc<AtomicBool>>,
     key_loader: Option<KeyLoader>,
     /// Every key used, kept out of the file and of what is shown. With a history file it is the
     /// file's own.
@@ -134,6 +265,8 @@ struct Inner {
     temp_undo: bool,
     /// A title request is out or done: asked once per session.
     titling: Arc<AtomicBool>,
+    /// What the tab should say about the instruction files, until it takes them.
+    notes: Mutex<Vec<crate::instructions::Note>>,
 }
 
 #[derive(Default)]
@@ -534,10 +667,16 @@ impl Session {
         defer_client: bool,
         key_loader: Option<KeyLoader>,
     ) -> anyhow::Result<Session> {
-        // Assembled once: the same text on every request of the session, for the provider's cache.
+        // What the session loads by itself (instructions, skills) is checked against the tools'
+        // rules, so the context comes first.
+        let (cx, loaded) = prepare_instructions(&config);
+        config.load_places = Some(cx.load_places().to_vec());
         if config.system_prompt.is_empty() {
-            config.system_prompt = crate::prompt::system(&crate::prompt::Environment::here(&config.cwd));
+            let env = crate::prompt::Environment::here(&config.cwd);
+            config.system_prompt = crate::prompt::with_instructions(&env, &loaded);
+            config.system_prompt.push_str(&config.system_prompt_suffix);
         }
+        let notes = loaded.notes;
         config.chatgpt_turn = config.signed.as_ref().map(|_| Arc::default());
         config.refused_reasoning.get_or_insert_with(Arc::default);
         let client = if defer_client { None } else { Some(Arc::new(provider::build_for_session(&config, &id)?)) };
@@ -564,11 +703,10 @@ impl Session {
             let conversation = store.snapshot();
             undo.forget_staged_unless(|id| conversation.messages().iter().any(|m| m.id.as_deref() == Some(id)));
         }
-        let mut cx = Context::new(config.cwd.clone())
-            .with_undo(undo.clone())
-            .with_rules(config.rules.clone())
-            .with_private(&config.private_folders);
+        let mut cx = cx.with_undo(undo.clone()).with_rules(config.rules.clone());
         cx.read_files.clone_from(&config.read_files);
+        // Read before the context is the tools': through its checks, and before it is moved.
+        let skills = crate::skills::load(&cx, &config.cwd, config.claude_home.as_deref(), config.own_folder.as_deref());
         // MCP servers: a subagent shares its parent's; a session with none has none.
         let own_mcp = config.shared_mcp.is_none() && !config.mcp_servers.is_empty();
         let mcp = config.shared_mcp.clone().or_else(|| {
@@ -591,12 +729,19 @@ impl Session {
         }
         let subagents = (!config.child).then(|| {
             let dir = file.as_ref().map(|f| f.path().with_extension("agents"));
-            Arc::new(crate::subagents::Subagents::new(&id, config.clone(), dir, key_loader.clone(), used.clone()))
+            Arc::new(crate::subagents::Subagents::new(
+                &id,
+                config.clone(),
+                dir,
+                key_loader.clone(),
+                used.clone(),
+                tools.context(),
+            ))
         });
         if let Some(s) = &subagents {
             tools = tools.with_subagents(s.clone(), &config.subagent_models, s.agents());
         }
-        tools = tools.with_skills(crate::skills::load(&config.cwd, config.claude_home.as_deref()));
+        tools = tools.with_skills(skills);
         tools = tools.with_search(config.search.clone());
         tools = tools.without(&config.tools_without);
         let tools = Arc::new(tools);
@@ -635,7 +780,7 @@ impl Session {
                 id,
                 config,
                 keys: Mutex::new(crate::session::keys::Keys { now: None, client }),
-                key_changed: Arc::default(),
+                key_changed: OnceLock::new(),
                 key_loader,
                 used,
                 store,
@@ -647,8 +792,36 @@ impl Session {
                 temp_undo,
                 titling,
                 subagents,
+                notes: Mutex::new(notes),
             }),
         })
+    }
+
+    /// What to tell the user about the session's instruction files (cut, left out, long), each
+    /// once: those told before in this session, also before it was reopened, are not given again.
+    /// A notice whose state can pass (cut, left out, too slow, not found, not readable) is not told
+    /// for good: once the file is read well, the next time it is not, that is said again.
+    pub fn take_instruction_notes(&self) -> Vec<crate::instructions::Note> {
+        let mut notes = std::mem::take(&mut *self.inner.notes.lock().unwrap());
+        if let Some(file) = &self.inner.file {
+            let keys: Vec<String> = notes.iter().map(|n| n.key()).collect();
+            let passed: Vec<String> = file
+                .told_keys()
+                .into_iter()
+                .filter(|k| crate::instructions::key_comes_and_goes(k) && !keys.contains(k))
+                .collect();
+            let _ = file.untold(passed);
+            notes.retain(|n| !file.told(&n.key()));
+            // Not saved: at worst it is told again at the next opening.
+            let _ = file.set_told(notes.iter().map(|n| n.key()).collect());
+        }
+        notes
+    }
+
+    /// Carries notices that the old session has yet to tell into a same-session rebuild.
+    pub fn inherit_instruction_notes(&self, previous: &Session) {
+        let notes = std::mem::take(&mut *previous.inner.notes.lock().unwrap());
+        self.inner.notes.lock().unwrap().extend(notes);
     }
 
     pub fn id(&self) -> &str {
@@ -1102,6 +1275,21 @@ impl Session {
     }
 
     /// The folder its tools run in.
+    /// Carries the original prompt and its resolved load locations into a same-session rebuild.
+    pub fn reuse_prompt(&self, config: &mut Config) {
+        config.system_prompt.clone_from(&self.inner.config.system_prompt);
+        config.load_places = Some(self.inner.tools.context().load_places().to_vec());
+    }
+
+    pub fn claude_home(&self) -> Option<&std::path::Path> {
+        self.inner.config.claude_home.as_deref()
+    }
+
+    /// Refreshes slash commands through the same checks as other automatic loads.
+    pub fn commands(&self, home: Option<&std::path::Path>) -> Vec<crate::commands::CustomCommand> {
+        crate::commands::load(self.inner.tools.context(), home)
+    }
+
     pub fn cwd(&self) -> &std::path::Path {
         &self.inner.config.cwd
     }
@@ -1150,7 +1338,13 @@ impl Session {
 
     /// Set this after replacing the tab's saved key to rebuild its client on the next request.
     pub fn key_change_flag(&self) -> Arc<AtomicBool> {
-        self.inner.key_changed.clone()
+        self.inner.key_changed.get_or_init(Default::default).clone()
+    }
+
+    /// A session opened on a worker takes the flag the window already keeps for its tab, so a key
+    /// replaced meanwhile is read again before the first request. Before any request was made.
+    pub fn share_key_change_flag(&self, flag: Arc<AtomicBool>) {
+        let _ = self.inner.key_changed.set(flag);
     }
 
     /// The conversation as stored.
@@ -1855,5 +2049,256 @@ mod tab_tests {
         assert!(session.inner.client().is_err());
         ready.store(true, Ordering::Relaxed);
         assert!(session.inner.client().is_ok());
+    }
+}
+
+#[cfg(test)]
+mod instruction_startup_tests {
+    use super::*;
+    use crate::instructions::{self, Global, Note, NoteKind, PROJECT_LIMIT};
+
+    /// A tab in `work`, with nothing of the user's: `global` is the file it reads, when any.
+    fn tab_config(work: &std::path::Path, global: Global) -> Config {
+        let mut config = Config::new(crate::Format::Anthropic, "http://localhost", Default::default(), "test");
+        config.cwd = work.to_path_buf();
+        config.own_folder = None;
+        config.claude_home = None;
+        config.global = global;
+        config
+    }
+
+    /// The project's files as a session reads them, for the tests that stall another part.
+    fn project(config: &Config, cx: &Context, read: Option<instructions::GlobalRead>) -> instructions::Loaded {
+        instructions::load_project(cx, &config.cwd, read.as_ref())
+    }
+
+    fn read_global(_: &Config, cx: &Context, path: &std::path::Path) -> instructions::GlobalRead {
+        instructions::read_global(cx, path)
+    }
+
+    /// The session's context, counting how often the user's folders are looked up.
+    fn counting(lookups: &Arc<std::sync::atomic::AtomicUsize>) -> ContextOf {
+        let lookups = lookups.clone();
+        Arc::new(move |config, global, resolved| {
+            if resolved {
+                lookups.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }
+            instruction_context(config, global, resolved)
+        })
+    }
+
+    #[test]
+    fn a_stalled_global_read_is_abandoned_and_project_instructions_are_kept() {
+        let work = std::env::temp_dir().join(format!("cs-preparing-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&work).unwrap();
+        std::fs::write(work.join("AGENTS.md"), "Project fixture.").unwrap();
+        let global = work.join("slow.md");
+        let config = tab_config(&work, Global::File(global.clone()));
+        let (release, blocked) = std::sync::mpsc::channel();
+        let (_, loaded) = prepare_with(
+            &config,
+            std::time::Duration::ZERO,
+            std::time::Duration::from_secs(3),
+            Arc::new(instruction_context),
+            move |_, _, _| {
+                let _ = blocked.recv();
+                Default::default()
+            },
+            project,
+        );
+        release.send(()).unwrap();
+        assert_eq!(loaded.notes, [Note { path: global, size: 0, kind: NoteKind::TimedOut }]);
+        assert!(loaded.global.is_empty() && loaded.project.contains("Project fixture."));
+        std::fs::remove_dir_all(work).unwrap();
+    }
+
+    /// The user's folders and the global file are looked up once. A path that does not answer in
+    /// the global part's time is not touched again: the project's files are read on their own time,
+    /// with what was resolved (here nothing), and so is a session left without them.
+    #[test]
+    fn a_global_path_that_does_not_answer_is_not_asked_again_and_the_project_is_kept() {
+        use std::sync::atomic::Ordering;
+        let work = std::env::temp_dir().join(format!("cs-preparing-unanswered-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&work).unwrap();
+        std::fs::write(work.join("AGENTS.md"), "Project fixture.").unwrap();
+        let global = work.join("global.md");
+        std::fs::write(&global, "Global fixture.").unwrap();
+        let config = tab_config(&work, Global::File(global.clone()));
+        let lookups = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let (release, blocked) = std::sync::mpsc::channel();
+        let (entered, worker_entered) = std::sync::mpsc::channel();
+        let (cx, loaded) = prepare_with(
+            &config,
+            std::time::Duration::from_millis(20),
+            std::time::Duration::from_secs(3),
+            counting(&lookups),
+            move |_, _, _| {
+                let _ = entered.send(());
+                let _ = blocked.recv();
+                Default::default()
+            },
+            project,
+        );
+        worker_entered.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
+        assert_eq!(lookups.load(Ordering::SeqCst), 1, "looked up once: what did not answer is not asked again");
+        release.send(()).unwrap();
+        assert!(cx.cwd == work, "the session has a context");
+        assert_eq!(loaded.notes, [Note { path: global, size: 0, kind: NoteKind::TimedOut }]);
+        assert!(loaded.global.is_empty());
+        assert!(loaded.project.contains("Project fixture."), "the project's instructions are kept");
+        std::fs::remove_dir_all(work).unwrap();
+    }
+
+    /// The limit on the global file does not cover the walk through the project's folders: a slow
+    /// project keeps the instructions that were read, and is said of on its own. The session it
+    /// leaves keeps the folders as they were looked up, without looking them up again.
+    #[test]
+    fn a_slow_project_keeps_the_global_instructions_and_is_said_on_its_own() {
+        use std::sync::atomic::Ordering;
+        let work = std::env::temp_dir().join(format!("cs-preparing-project-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&work).unwrap();
+        let global = work.join("global.md");
+        std::fs::write(&global, "Global fixture.").unwrap();
+        let config = tab_config(&work, Global::File(global.clone()));
+        let lookups = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let (release, blocked) = std::sync::mpsc::channel();
+        let (cx, loaded) = prepare_with(
+            &config,
+            std::time::Duration::from_secs(3),
+            std::time::Duration::ZERO,
+            counting(&lookups),
+            read_global,
+            move |_, _, _| {
+                let _ = blocked.recv();
+                unreachable!("abandoned")
+            },
+        );
+        release.send(()).unwrap();
+        assert_eq!(
+            lookups.load(Ordering::SeqCst),
+            1,
+            "the session left without the project's files looks nothing up again"
+        );
+        assert!(cx.cwd == work);
+        assert!(cx.open_load(&global, Some(&work)).unwrap().is_some(), "the folders as they were looked up");
+        assert!(loaded.global.contains("Global fixture."), "{}", loaded.global);
+        assert!(loaded.project.is_empty());
+        assert_eq!(loaded.notes, [Note { path: work.clone(), size: 0, kind: NoteKind::ProjectTimedOut }]);
+        assert_eq!(
+            loaded.notes[0].text(),
+            format!(
+                "Project instructions took too long to read. This session continues without them. {}",
+                work.display()
+            )
+        );
+        std::fs::remove_dir_all(work).unwrap();
+    }
+
+    /// With no global file the project's files still have their own limit.
+    #[test]
+    fn without_a_global_file_a_slow_project_is_said_on_its_own() {
+        let work = std::env::temp_dir().join(format!("cs-preparing-none-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&work).unwrap();
+        let config = tab_config(&work, Global::None);
+        let (release, blocked) = std::sync::mpsc::channel();
+        let (_, loaded) = prepare_with(
+            &config,
+            std::time::Duration::from_secs(3),
+            std::time::Duration::ZERO,
+            Arc::new(instruction_context),
+            read_global,
+            move |_, _, _| {
+                let _ = blocked.recv();
+                unreachable!("abandoned")
+            },
+        );
+        release.send(()).unwrap();
+        assert_eq!(loaded.notes, [Note { path: work.clone(), size: 0, kind: NoteKind::ProjectTimedOut }]);
+        std::fs::remove_dir_all(work).unwrap();
+    }
+
+    /// A file left out, then read, then left out again: said again, as it was the first time.
+    #[test]
+    fn a_file_left_out_again_after_it_fitted_is_said_again() {
+        let dir = std::env::temp_dir().join(format!("cs-told-again-{}", uuid::Uuid::new_v4()));
+        let work = dir.join("work");
+        std::fs::create_dir_all(&work).unwrap();
+        let top = dir.join("AGENTS.md");
+        let big = work.join("AGENTS.md");
+        std::fs::write(&top, "Top rules.").unwrap();
+        let config = tab_config(&work, Global::None);
+        let file = dir.join("s.jsonl");
+        let wake: Wake = Arc::new(|| {});
+        let open = || Session::open_file("s", config.clone(), &file, wake.clone()).unwrap();
+        let left_out = || Note { path: top.clone(), size: 10, kind: NoteKind::LeftOut(PROJECT_LIMIT) };
+        let cut = || Note { path: big.clone(), size: 2 * PROJECT_LIMIT as u64, kind: NoteKind::Cut(PROJECT_LIMIT) };
+
+        std::fs::write(&big, "x".repeat(2 * PROJECT_LIMIT)).unwrap();
+        let s = open();
+        assert_eq!(s.take_instruction_notes(), [cut(), left_out()], "the first time");
+        assert!(s.take_instruction_notes().is_empty(), "once");
+        drop(s);
+        // Everything fits now: nothing to say.
+        std::fs::write(&big, "Fits now.").unwrap();
+        let s = open();
+        assert_eq!(s.take_instruction_notes(), []);
+        drop(s);
+        // Over the limit again: said again, also after the session was saved and reopened.
+        std::fs::write(&big, "x".repeat(2 * PROJECT_LIMIT)).unwrap();
+        let s = open();
+        assert_eq!(s.take_instruction_notes(), [cut(), left_out()], "left out again");
+        assert!(s.take_instruction_notes().is_empty(), "and once only");
+        drop(s);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// Not found and not readable are said once as long as it stays so, and again once the file
+    /// was read well in between.
+    #[test]
+    fn a_file_missing_again_after_it_was_read_is_said_again() {
+        let dir = std::env::temp_dir().join(format!("cs-told-missing-{}", uuid::Uuid::new_v4()));
+        let work = dir.join("work");
+        std::fs::create_dir_all(&work).unwrap();
+        let file = dir.join("global.md");
+        let config = tab_config(&work, Global::File(file.clone()));
+        let history = dir.join("s.jsonl");
+        let wake: Wake = Arc::new(|| {});
+        let open = || Session::open_file("s", config.clone(), &history, wake.clone()).unwrap();
+        let notes = |s: &Session| s.take_instruction_notes();
+        let said = |kind| Note { path: file.clone(), size: 0, kind };
+
+        // Not there: said once.
+        let s = open();
+        assert_eq!(notes(&s), [said(NoteKind::Missing)]);
+        assert!(notes(&s).is_empty());
+        drop(s);
+        // There again, and read: nothing to say, and what was said of it is forgotten.
+        std::fs::write(&file, "Global rules.").unwrap();
+        let s = open();
+        assert_eq!(notes(&s), []);
+        assert!(s.inner.file.as_ref().unwrap().told_keys().is_empty(), "read well: its notices are cleared");
+        drop(s);
+        // Gone again: said again, as it was the first time.
+        std::fs::remove_file(&file).unwrap();
+        let s = open();
+        assert_eq!(notes(&s), [said(NoteKind::Missing)], "missing again");
+        assert!(notes(&s).is_empty(), "and once only");
+        drop(s);
+        // A folder in its place cannot be read: said, then forgotten once the file reads, then said again.
+        std::fs::create_dir(&file).unwrap();
+        let s = open();
+        assert_eq!(notes(&s), [said(NoteKind::Unreadable)]);
+        drop(s);
+        std::fs::remove_dir(&file).unwrap();
+        std::fs::write(&file, "Global rules.").unwrap();
+        let s = open();
+        assert_eq!(notes(&s), []);
+        drop(s);
+        std::fs::remove_file(&file).unwrap();
+        std::fs::create_dir(&file).unwrap();
+        let s = open();
+        assert_eq!(notes(&s), [said(NoteKind::Unreadable)], "unreadable again");
+        drop(s);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }

@@ -48,6 +48,72 @@ fn picture_line() -> String {
 }
 
 #[test]
+fn the_job_inherits_switch_instructions_and_skills_and_can_leave_them_out() {
+    let place = Place::new("instructions");
+    let appdata = if cfg!(target_os = "macos") {
+        place.home.join("Library").join("Application Support")
+    } else {
+        place.home.clone()
+    };
+    let roots = claude_switch_core::Roots { home: place.home.clone(), appdata };
+    let own = claude_switch_core::config::native_folder(&roots);
+    let skill = own.join("skills/instructions-fixture");
+    std::fs::create_dir_all(&skill).unwrap();
+    std::fs::write(
+        skill.join("SKILL.md"),
+        "---\nname: instructions-fixture\ndescription: Fixture skill\n---\nSkill fixture.",
+    )
+    .unwrap();
+    std::fs::write(own.join("AGENTS.md"), "Global fixture.").unwrap();
+    std::fs::write(place.work.join("AGENTS.md"), "Project fixture.").unwrap();
+    for (flags, global, project, skills) in [
+        (&[][..], true, true, true),
+        (&["--no-settings"][..], false, true, false),
+        (&["--no-instructions"][..], false, false, true),
+    ] {
+        let model = FakeModel::start(vec![says("Done.")]);
+        let mut args = vec!["--append-system-prompt", "Job fixture.", "--disallowedTools", "Read"];
+        args.extend_from_slice(flags);
+        let end = run(&place, &model, &args, "Proceed.");
+        assert_eq!(end.code, Some(0));
+        let request = model.model_requests()[0].json();
+        let system = request["system"].to_string();
+        assert_eq!(system.contains("Global fixture."), global);
+        assert_eq!(system.contains("Project fixture."), project);
+        assert!(system.contains("Job fixture."));
+        for fixture in ["Global fixture.", "Project fixture."] {
+            if let Some(at) = system.find(fixture) {
+                assert!(at < system.find("Job fixture.").unwrap());
+            }
+        }
+        let tools: Vec<_> = request["tools"].as_array().unwrap().iter().filter_map(|t| t["name"].as_str()).collect();
+        assert_eq!(tools.contains(&"Skill"), skills);
+        assert!(!tools.contains(&"Read") && !tools.contains(&"AskUserQuestion"));
+    }
+}
+
+/// A job has no tab to say what was cut or left out of its instructions: stderr says it, and the
+/// stream of events on stdout is the one a job without such files gives.
+#[test]
+fn what_was_cut_of_the_instructions_is_said_on_stderr_only() {
+    let place = Place::new("instruction-notices");
+    std::fs::write(place.work.join("AGENTS.md"), "x".repeat(70 * 1024)).unwrap();
+    let plain = Place::new("instruction-plain");
+    let model = FakeModel::start(vec![says("Done.")]);
+    let end = run(&place, &model, &[], "Proceed.");
+    let model = FakeModel::start(vec![says("Done.")]);
+    let quiet = run(&plain, &model, &[], "Proceed.");
+    assert_eq!((end.code, quiet.code), (Some(0), Some(0)), "{}\n{}", end.stderr, quiet.stderr);
+    let said: Vec<&str> = end.stderr.lines().filter(|l| l.contains("AGENTS.md")).collect();
+    let cut = "claude-switch-headless: AGENTS.md is 70 KiB: only its start is sent, the limit is 64 KiB.";
+    assert!(said.iter().any(|l| l.starts_with(cut)), "{}", end.stderr);
+    assert!(!quiet.stderr.contains("AGENTS.md"), "{}", quiet.stderr);
+    let shape = |end: &Ended| end.events.iter().map(|e| format!("{}/{}", e["type"], e["subtype"])).collect::<Vec<_>>();
+    assert_eq!(shape(&end), shape(&quiet), "the stream on stdout is as without the notice");
+    assert!(!end.raw.contains("only its start is sent"), "nothing of it in the events");
+}
+
+#[test]
 fn pictures_are_refused_before_calling_a_text_only_model() {
     let place = Place::new("pictures");
     let model = FakeModel::start(vec![says("Unexpected call.")]);

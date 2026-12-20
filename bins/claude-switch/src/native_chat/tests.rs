@@ -797,17 +797,16 @@ fn a_projects_mcp_server_waits_in_the_panel_until_mcp_allow() {
     let session = Session::open("native-1", config, Default::default(), wake.clone()).unwrap();
     let meter = Arc::new(Meter::default());
     let model_ref = ModelRef { provider: "Claude".into(), id: "sonnet".into(), variant: None };
-    let port = NativePort::new(session, model_ref, None, meter.clone(), wake).with_mcp_waiting(vec![(
-        "files".into(),
-        "files-mcp --root .".into(),
-        "mark".into(),
-    )]);
+    let files = ("files".into(), "files-mcp --root .".into(), "mark".into());
+    let others = (1..=4).map(|n| (format!("more-{n}"), "stand-in".into(), format!("mark-{n}")));
+    let port = NativePort::new(session, model_ref, None, meter.clone(), wake)
+        .with_mcp_waiting(others.chain([files]).collect());
     let mut pane =
         Pane { port, woke, items: BTreeMap::new(), status: Status::default(), put_back: Vec::new(), resets: 0 };
     pane.drain();
     let McpLoadState::Ready(rows) = &pane.status.panels.mcp else { panic!("{:?}", pane.status.panels.mcp) };
-    assert_eq!(rows.len(), 1);
-    assert_eq!((rows[0].name.as_str(), rows[0].status.label()), ("files", MCP_NOT_ALLOWED));
+    assert_eq!(rows.len(), 5);
+    assert!(rows.iter().any(|row| row.name == "files" && row.status.label() == MCP_NOT_ALLOWED));
 
     let slash = |operation, text: &str| Command::Slash {
         operation,
@@ -818,21 +817,23 @@ fn a_projects_mcp_server_waits_in_the_panel_until_mcp_allow() {
     };
     assert!(pane.port.send(slash(1, "")));
     pane.drain();
-    assert!(
-        pane.status
-            .notice
-            .as_deref()
-            .is_some_and(|n| n.contains("/mcp allow files") && n.contains("files-mcp --root .")),
-        "{:?}",
-        pane.status.notice
-    );
+    let notices = pane
+        .items
+        .values()
+        .filter_map(|item| match &item.kind {
+            ItemKind::Notice { kind: NoticeKind::Info, text } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(notices.len(), 5);
+    assert!(notices[4].contains("/mcp allow files") && notices[4].contains("files-mcp --root ."));
     assert!(pane.port.send(slash(2, "allow other")));
     pane.drain();
     assert!(meter.allow_mcp.lock().unwrap().is_empty());
     assert!(pane.port.send(slash(3, "allow files")));
     pane.drain();
     assert_eq!(*meter.allow_mcp.lock().unwrap(), [("files".to_owned(), "mark".to_owned())]);
-    assert_eq!(pane.status.panels.mcp, McpLoadState::Ready(Vec::new()));
+    assert!(matches!(&pane.status.panels.mcp, McpLoadState::Ready(rows) if rows.len() == 4));
 }
 
 #[test]
@@ -1635,6 +1636,126 @@ fn a_workers_run_call_shows_its_job_and_a_failed_or_other_call_does_not() {
 }
 
 #[test]
+fn all_instruction_notices_are_available_in_the_transcript() {
+    let model = FakeModel::start(Vec::new());
+    let dir = crate::testing::Scratch::created("cs-native-chat-instructions");
+    let outer = dir.join("one");
+    let mut work = outer.clone();
+    for part in ["two", "three", "four", "five"] {
+        work.push(part);
+    }
+    std::fs::create_dir_all(&work).unwrap();
+    for folder in work.ancestors().take(5) {
+        std::fs::write(folder.join("AGENTS.md"), "x".repeat(70 * 1024)).unwrap();
+    }
+    let mut config = Config::new(Format::Anthropic, &model.url, Secret::new("k"), "sonnet");
+    config.cwd = work;
+    config.claude_home = None;
+    let wake: Wake = Arc::new(|| {});
+    let session = Session::open("native-1", config, Default::default(), wake.clone()).unwrap();
+    let model_ref = ModelRef { provider: "Claude".into(), id: "sonnet".into(), variant: None };
+    let port = NativePort::new(session, model_ref, None, Default::default(), wake);
+    let notices = port
+        .drain()
+        .into_iter()
+        .find_map(|u| match u {
+            Update::Items { upsert, .. } => Some(upsert),
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(notices.len(), 5);
+    assert!(matches!(&notices[4].1.kind, ItemKind::Notice { kind: NoticeKind::Info, text }
+        if text.contains("is not sent") && text.contains(&outer.join("AGENTS.md").display().to_string())));
+}
+
+/// Notices keep their place in the conversation: one that came before the first message stays
+/// above it, and `/mcp`'s answer stays between the two turns it was typed in.
+#[test]
+fn notices_keep_their_place_and_new_messages_come_after_them() {
+    let dir = tempfile_dir("notice-place");
+    std::fs::write(dir.join("AGENTS.md"), "x".repeat(70 * 1024)).unwrap();
+    let model = FakeModel::start(vec![answer("First."), answer("Second.")]);
+    let (tx, rx) = mpsc::channel();
+    let tx = Mutex::new(tx);
+    let wake: Wake = Arc::new(move || {
+        let _ = tx.lock().unwrap().send(());
+    });
+    let mut config = Config::new(Format::Anthropic, format!("{}/v1", model.url), Secret::new("k"), "sonnet");
+    config.cwd = dir;
+    config.claude_home = None;
+    let session = Session::open("native-1", config, Default::default(), wake.clone()).unwrap();
+    let model_ref = ModelRef { provider: "Claude".into(), id: "sonnet".into(), variant: None };
+    let mut pane = Pane {
+        port: NativePort::new(session, model_ref, Some(200_000), Default::default(), wake),
+        woke: rx,
+        items: BTreeMap::new(),
+        status: Status::default(),
+        put_back: Vec::new(),
+        resets: 0,
+    };
+    let lines = |pane: &Pane| -> Vec<String> {
+        pane.items
+            .values()
+            .map(|i| match &i.kind {
+                ItemKind::Notice { text, .. } => format!("notice: {}", &text[..20]),
+                ItemKind::Prompt { text, .. } => format!("prompt: {text}"),
+                ItemKind::Assistant { markdown, .. } => format!("answer: {markdown}"),
+                other => format!("{other:?}"),
+            })
+            .collect()
+    };
+    pane.drain();
+    assert_eq!(lines(&pane), ["notice: AGENTS.md is 70 KiB:"], "said before anything else");
+    let first = *pane.items.keys().next().unwrap();
+    pane.send(1, "msg-1", "One");
+    pane.until("answered", |p| p.status.run == RunState::Idle && p.items.len() >= 3);
+    let prompt = |pane: &Pane, text: &str| {
+        pane.items
+            .iter()
+            .find(|(_, i)| matches!(&i.kind, ItemKind::Prompt { text: t, .. } if t == text))
+            .map(|(id, _)| *id)
+            .unwrap()
+    };
+    assert!(first < prompt(&pane, "One"), "the notice stays above the first prompt");
+    assert!(pane.port.send(Command::Slash {
+        operation: 2,
+        id: "msg-2".into(),
+        name: MCP.into(),
+        text: String::new(),
+        raw: "/mcp".into(),
+    }));
+    pane.until("mcp answered", |p| p.items.len() >= 4);
+    let mcp = pane
+        .items
+        .iter()
+        .find(|(_, i)| matches!(&i.kind, ItemKind::Notice { text, .. } if text.starts_with("No MCP servers")))
+        .map(|(id, _)| *id)
+        .unwrap();
+    // The turn's prompt and its answer come first (the date's note between them is not shown).
+    let answer_at = |pane: &Pane, text: &str| {
+        pane.items
+            .iter()
+            .find(|(_, i)| matches!(&i.kind, ItemKind::Assistant { markdown, .. } if markdown == text))
+            .map(|(id, _)| *id)
+            .unwrap()
+    };
+    assert!(mcp > prompt(&pane, "One") && mcp > answer_at(&pane, "First."), "after the first turn's two messages");
+    pane.send(3, "msg-3", "Two");
+    pane.until("answered twice", |p| p.status.run == RunState::Idle && p.items.len() >= 6);
+    assert_eq!(
+        lines(&pane),
+        [
+            "notice: AGENTS.md is 70 KiB:",
+            "prompt: One",
+            "answer: First.",
+            "notice: No MCP servers. Add ",
+            "prompt: Two",
+            "answer: Second.",
+        ]
+    );
+}
+
+#[test]
 fn an_automatic_compaction_lands_as_one_muted_line_and_one_of_a_moved_on_conversation_is_dropped() {
     use claude_switch_core::transcript::NoticeKind;
     let dir = tempfile_dir("quiet-compaction");
@@ -1685,7 +1806,7 @@ fn an_automatic_compaction_lands_as_one_muted_line_and_one_of_a_moved_on_convers
     hand("A stale summary", then, true);
     pane.drain();
     assert_eq!(pane.items, before, "neither a line nor a change");
-    assert!(pane.status.notice.is_none(), "not a word");
+    assert!(pane.status.notice.is_none(), "not a word: {:?}", pane.status.notice);
     assert_eq!(version(), settled, "the conversation is not rewritten");
     assert!(tokens() > 0, "not compacted");
 

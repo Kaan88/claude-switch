@@ -439,7 +439,7 @@ impl OpenCodePane {
             self.panel.observe_order(&self.status.panels);
             changed = true;
         }
-        let updates = self.port.drain();
+        let updates = self.port.drain_with_switch_blocked(&|| self.native_switch_blocked());
         if updates.is_empty() {
             return changed;
         }
@@ -953,7 +953,8 @@ impl OpenCodePane {
     fn notice_lines(&self) -> Vec<(String, bool)> {
         let mut lines = Vec::new();
         if let Some(message) = self.status.notice.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-            lines.push((message.to_owned(), false));
+            // One line each, such as several instruction files; a long list is cut, not the chat.
+            lines.extend(message.lines().take(4).map(|l| (l.to_owned(), false)));
         }
         if self.model.agent.is_none()
             && let Some(message) = self.composer.limit_notice()
@@ -1316,7 +1317,9 @@ impl OpenCodePane {
         let clip = p.clip(area);
         let folder_str = self.folder.display().to_string();
         let name = self.folder.file_name().and_then(|s| s.to_str()).filter(|s| !s.is_empty()).unwrap_or("this folder");
-        let heading = if self.native {
+        let heading = if self.native && matches!(self.status.link, LinkState::Connecting) {
+            "Getting the native agent ready…".into()
+        } else if self.native {
             format!("What should the agent do in {name}?")
         } else {
             format!("What should OpenCode do in {name}?")
@@ -3551,6 +3554,10 @@ impl ChatPane for OpenCodePane {
 
     fn arm_handover(&mut self) {
         self.handover = Some(self.composer.prompt());
+    }
+
+    fn handover_armed(&self) -> bool {
+        self.handover.as_ref().is_some_and(|text| text == &self.composer.saved_draft().prompt)
     }
 
     fn stage_handover(&mut self, _now: Instant) -> bool {

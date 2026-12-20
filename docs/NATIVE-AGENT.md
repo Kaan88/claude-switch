@@ -149,6 +149,10 @@ skills, and the tools of the tab's MCP servers.
 ## In the tab
 
 - `/model` and the model picker move the tab to another model or effort once its turn is over.
+  A model picked while the tab opens is applied when the session is ready, including after
+  **Try again**. The choice takes effect before a new tab sends its handover. A message already
+  staged for sending finishes saving and sending before the model changes.
+  Approvals and questions from a reopened session appear first so you can answer them.
 - `/sessions` lists the folder's native sessions. They also show in the Sessions list and Ctrl+K.
 - `/undo` and `/redo` put back the files Write and Edit changed, from copies kept per turn.
   The tab asks before a send makes a staged undo final. A headless job reports that the undo
@@ -162,7 +166,7 @@ skills, and the tools of the tab's MCP servers.
 - `/compact` writes a summary and goes on from it in the same session (below).
 - Custom commands come from Claude Code's folders, `~/.claude/commands` and the project's
   `.claude/commands`; agents from `.claude/agents`; skills from `.claude/skills`. `$ARGUMENTS` and
-  `$1` to `$9` work. Claude Code's `!` commands stay plain text.
+  `$1` to `$9` work. Claude Code's `!` commands and `@` files stay plain text.
 - The native tab menu offers **New native tab in a worktree…**. Name the checkout or use the
   suggested name. Switch starts a new branch at this tab’s commit and uses the project’s worktree
   location, falling back to `.claude/worktrees`. The checkout shows in the existing worktree inventory.
@@ -184,6 +188,51 @@ skills, and the tools of the tab's MCP servers.
 - Type `@` in the message box to find a file or folder in the tab’s working folder. Tab or Enter
   inserts its relative path when results are ready. The picker skips ignored paths, limits the scan,
   and leaves file reads to the usual Read tool.
+
+## Instructions
+
+A native tab reads your instructions in the background when it opens and sends them with every
+request. Model and effort changes and `/mcp allow` keep the instructions the tab started with.
+The global file and the project's files are each read within three seconds. A part that takes
+longer is left out and the tab says so; the other part is kept, and a path that did not answer in
+time is not asked again while the tab opens. A tab whose session could not be opened says what
+went wrong, with **Try again**.
+
+- **Global instructions**, your rules for every project. Settings › Native agent says which file is
+  in use. Switch's own is `AGENTS.md` in its settings folder (`%APPDATA%\claude-switch` on Windows,
+  `~/.config/claude-switch` on Linux, `~/Library/Application Support/claude-switch` on macOS). While
+  it does not exist, `~/.claude/CLAUDE.md` is used. **Copy** makes it from Claude's file, **Create**
+  makes an empty one; from then on Claude's is no longer read. You can also choose another file, or
+  none. At most 32 KiB of it is sent, whatever the project's files take.
+- **Project instructions:** the `AGENTS.md` (or, where there is none, `CLAUDE.md`) of the tab's
+  folder and of each folder above it, nearest first, 64 KiB in all. They win over the global ones.
+
+A file that is both is sent once. Subagents get the same instructions. The tab says when a file was
+cut, missing, unreadable or left out, and again when a file that was read well at one opening is
+cut, left out, missing or unreadable at a later one. It also says when one is over 16 KiB, once per
+file and session, and the agent is told to suggest shortening it, never to cut it unasked.
+
+A project's file is read where it really is. One that is a link to a file outside the project, or
+to a private file such as a key file in Switch's settings folder, is not sent, and the tab says so.
+The files chosen in Settings may be links; one that leads to a private file is not read either.
+The session uses these checks for agent files and custom commands too, including command refreshes.
+Instruction notices and the full `/mcp` list appear in the scrollable chat, where they came in the
+conversation: new messages come after them.
+
+## Skills
+
+A skill is a folder with a `SKILL.md`. Native tabs read them from four places; on equal names the
+first wins:
+
+1. the project's `.agents/skills`, the folder Codex and OpenCode read too
+2. the project's `.claude/skills`
+3. `skills` in Switch's settings folder (Settings › Native agent, **Open**)
+4. `~/.claude/skills`
+
+None of them has to exist. A skill of the project may not lead out of the project (a link), and
+no skill is a private file: such a skill is not listed, and the Skill tool gives an error when a
+listed skill's file was changed into one. A command that names Switch's settings folder always
+asks, so running a script that comes with a skill kept there asks each time.
 
 ## MCP servers and the browser
 
@@ -306,4 +355,5 @@ cargo run --release -p claude-switch-agent --example cache_trial -- \
 - Conversations: `<settings folder>/native/<folder>/<session>.jsonl`, in Claude Code's record
   shape, so Switch's own session tools read them.
 - Undo copies: beside the conversation, per turn.
+- Your global instructions and skills: `AGENTS.md` and `skills` in the settings folder.
 - Keys and sign-ins: the system's credential store.

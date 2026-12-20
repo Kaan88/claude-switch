@@ -53,7 +53,7 @@ impl Inner {
 
     /// A replaced key is taken as new: nothing made for the old one is used again.
     fn settled(&self, keys: &mut Keys) {
-        if self.key_changed.swap(false, std::sync::atomic::Ordering::AcqRel) {
+        if self.key_changed.get_or_init(Default::default).swap(false, std::sync::atomic::Ordering::AcqRel) {
             *keys = Keys::default();
         }
     }

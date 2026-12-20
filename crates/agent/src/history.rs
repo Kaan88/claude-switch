@@ -42,6 +42,8 @@ pub struct History {
     model: String,
     state: Mutex<State>,
     title: Mutex<Option<String>>,
+    /// The notices about instruction files already shown in this session, by their keys.
+    told: Mutex<Vec<String>>,
     /// Takes the endpoint's keys out of whatever is written (an error text may repeat one).
     /// Shared with the session, which adds each key it takes; the same one stays through a
     /// writer taken over or replaced, so a key used before stays out.
@@ -254,7 +256,8 @@ impl FileEnd {
             let harmless = matches!(record["type"].as_str(), Some("ai-title" | "custom-title"))
                 || (record["type"] == OWN_TYPE
                     && (!claude_switch_core::transcript::native_record_at(&record, end.len)
-                        || (record["op"] == "note" && parse(&record).is_some())));
+                        || (matches!(record["op"].as_str(), Some("note" | "told" | "untold"))
+                            && parse(&record).is_some())));
             if !harmless {
                 return Ok(None);
             }
@@ -427,7 +430,8 @@ impl History {
             File::open(path)?
         };
         let end = FileEnd::read(&mut file)?;
-        let LoadedHistory { conversation, parent, submissions, title, complete, uncounted } = read(&mut file, active)?;
+        let LoadedHistory { conversation, parent, submissions, title, complete, uncounted, told } =
+            read(&mut file, active)?;
         let mut state =
             State { writer, file, parent, submissions, end: complete.then(|| end.clone()), separated: None, uncounted };
         if active {
@@ -443,6 +447,7 @@ impl History {
             model: model.into(),
             state: Mutex::new(state),
             title: Mutex::new(title),
+            told: Mutex::new(told),
             redactor: Arc::new(Mutex::new(redactor)),
             #[cfg(any(test, feature = "fake"))]
             broken: Default::default(),
@@ -497,6 +502,7 @@ impl History {
         recover(&history, &mut conversation)?;
         *old = history.state.into_inner().unwrap();
         *self.title.lock().unwrap() = history.title.into_inner().unwrap();
+        *self.told.lock().unwrap() = history.told.into_inner().unwrap();
         Ok(Some(conversation))
     }
 
@@ -527,6 +533,41 @@ impl History {
 
     pub(crate) fn close_writer(&self) {
         self.state.lock().unwrap().writer = Writer::Closed;
+    }
+
+    /// Whether the notice `key` was shown in this session before.
+    pub fn told(&self, key: &str) -> bool {
+        self.told.lock().unwrap().iter().any(|k| k == key)
+    }
+
+    /// Every notice shown in this session before, by its key.
+    pub fn told_keys(&self) -> Vec<String> {
+        self.told.lock().unwrap().clone()
+    }
+
+    /// Remembers that the notices `keys` were shown.
+    pub fn set_told(&self, keys: Vec<String>) -> io::Result<()> {
+        if keys.is_empty() {
+            return Ok(());
+        }
+        let record = json!({"type": OWN_TYPE, "op": "told", "timestamp": now(), "sessionId": self.session_id,
+                            "keys": keys});
+        self.write(&mut self.state.lock().unwrap(), record, false)?;
+        self.told.lock().unwrap().extend(keys);
+        Ok(())
+    }
+
+    /// Forgets that the notices `keys` were shown, so that one that comes again is told again.
+    pub fn untold(&self, keys: Vec<String>) -> io::Result<()> {
+        if keys.is_empty() {
+            return Ok(());
+        }
+        let record = json!({"type": OWN_TYPE, "op": "untold", "timestamp": now(), "sessionId": self.session_id,
+                            "keys": keys});
+        self.write(&mut self.state.lock().unwrap(), record, false)?;
+        let mut told = self.told.lock().unwrap();
+        told.retain(|k| !keys.contains(k));
+        Ok(())
     }
 
     /// Keeps `key` out of every record written from here on, whoever holds the file.
@@ -847,6 +888,8 @@ fn parse(record: &Value) -> Option<Line> {
                 user_visible: record["user_visible"].as_bool()?,
                 agent_visible: record["agent_visible"].as_bool()?,
             },
+            // Which instruction notices were shown: no message of the conversation.
+            "told" | "untold" if record["keys"].is_array() => return Some(Line::Other),
             _ => return None,
         };
         return Some(Line::Change(change));
@@ -881,6 +924,8 @@ struct LoadedHistory {
     title: Option<String>,
     complete: bool,
     uncounted: u32,
+    /// The notices about instruction files shown before, by their keys.
+    told: Vec<String>,
 }
 
 pub(crate) fn submission_id(message: &Message) -> Option<&str> {
@@ -907,6 +952,7 @@ fn read(file: &mut File, writer: bool) -> io::Result<LoadedHistory> {
     let mut line = Vec::new();
     let mut offset = 0;
     let mut understood = true;
+    let mut told: Vec<String> = Vec::new();
     loop {
         line.clear();
         let start = offset;
@@ -939,6 +985,14 @@ fn read(file: &mut File, writer: bool) -> io::Result<LoadedHistory> {
             (Some("custom-title"), Some(t), _) => custom = Some(t.to_owned()),
             (Some("ai-title"), _, Some(t)) => ai = Some(t.to_owned()),
             _ => {}
+        }
+        if record["type"] == OWN_TYPE && record["op"] == "told" {
+            told.extend(record["keys"].as_array().into_iter().flatten().filter_map(|k| Some(k.as_str()?.to_owned())));
+        }
+        if record["type"] == OWN_TYPE && record["op"] == "untold" {
+            let passed: Vec<&str> =
+                record["keys"].as_array().into_iter().flatten().filter_map(|k| k.as_str()).collect();
+            told.retain(|k| !passed.contains(&k.as_str()));
         }
         match parse(&record) {
             Some(Line::Message(m)) => {
@@ -982,7 +1036,7 @@ fn read(file: &mut File, writer: bool) -> io::Result<LoadedHistory> {
     reader.read_to_end(&mut rest)?;
     prefer_saved_results(&mut conversation, &mut counted);
     let uncounted = uncounted_in_turn(&conversation, &counted);
-    Ok(LoadedHistory { conversation, parent, submissions, title: custom.or(ai), complete: understood, uncounted })
+    Ok(LoadedHistory { conversation, parent, submissions, title: custom.or(ai), complete: understood, uncounted, told })
 }
 /// Of the current turn's model calls, how many came without a count since the last one that had a
 /// count; `counted` says of each message whether its answer kept one. The gateway gives zeros for
@@ -1366,5 +1420,47 @@ mod writer_tests {
         assert!(serde_json::to_string(&replay.messages()[4]).unwrap().contains(UNKNOWN_OUTCOME));
         drop(history);
         std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod notice_tests {
+    use super::*;
+
+    #[test]
+    fn a_failed_notice_append_is_retried_and_survives_reopening() {
+        let path = std::env::temp_dir().join(format!("cs-history-told-{}.jsonl", uuid::Uuid::new_v4()));
+        let cwd = path.parent().unwrap();
+        let key = "cut AGENTS.md";
+        let (history, _) = History::open(&path, "notice", cwd, "model", Default::default()).unwrap();
+        *history.broken.lock().unwrap() = Some(key.into());
+        assert!(history.set_told(vec![key.into()]).is_err());
+        assert!(!history.told(key));
+        *history.broken.lock().unwrap() = None;
+        history.set_told(vec![key.into()]).unwrap();
+        drop(history);
+        let (history, _) = History::open(&path, "notice", cwd, "model", Default::default()).unwrap();
+        assert!(history.told(key));
+        drop(history);
+        std::fs::remove_file(path).unwrap();
+    }
+
+    /// A notice whose state passed is forgotten for good, also in the file: told again when it
+    /// comes back.
+    #[test]
+    fn a_notice_that_passed_is_not_told_after_reopening() {
+        let path = std::env::temp_dir().join(format!("cs-history-untold-{}.jsonl", uuid::Uuid::new_v4()));
+        let cwd = path.parent().unwrap();
+        let (passed, kept) = ("left-out AGENTS.md", "unreadable CLAUDE.md");
+        let (history, _) = History::open(&path, "notice", cwd, "model", Default::default()).unwrap();
+        history.set_told(vec![passed.into(), kept.into()]).unwrap();
+        assert_eq!(history.told_keys(), [passed, kept]);
+        history.untold(vec![passed.into()]).unwrap();
+        assert!(!history.told(passed) && history.told(kept));
+        drop(history);
+        let (history, _) = History::open(&path, "notice", cwd, "model", Default::default()).unwrap();
+        assert!(!history.told(passed) && history.told(kept), "the file remembers what was forgotten");
+        drop(history);
+        std::fs::remove_file(path).unwrap();
     }
 }

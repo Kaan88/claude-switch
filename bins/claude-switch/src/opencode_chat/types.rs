@@ -929,6 +929,11 @@ pub trait Port: Send {
     fn fork_preview(&self, _id: String, _prompt: &str) -> Option<claude_switch_agent::Session> {
         None
     }
+
+    /// Startup may defer its first updates for a model switch if the pane can be replaced.
+    fn drain_with_switch_blocked(&self, _blocked: &dyn Fn() -> bool) -> Vec<Update> {
+        self.drain()
+    }
 }
 
 // ---- a chat's state and the connection ------------------------------------------------------

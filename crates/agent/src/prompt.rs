@@ -1,6 +1,7 @@
 //! The system prompt: a short one of our own, the client's environment (the gateway's CLI describes
-//! its own machine otherwise), and the folder's AGENTS.md or CLAUDE.md. Assembled once when the
-//! session opens, so it is the same text on every request and the provider can cache it.
+//! its own machine otherwise), and the user's global and project instructions
+//! ([`crate::instructions`]). Assembled once when the session opens, so it is the same text on
+//! every request and the provider can cache it.
 //!
 //! What changes from day to day, the date and the git branch, is not in it: a provider caches from
 //! the start of a request, so one changed word there would cost the whole conversation behind it.
@@ -11,8 +12,7 @@ use std::path::{Path, PathBuf};
 use oi_kit_provider_types::conversation::Conversation;
 use oi_kit_provider_types::conversation::message::{Message, MessageMetadata};
 
-/// The most project instructions sent, in bytes.
-pub const INSTRUCTIONS_LIMIT: usize = 32 * 1024;
+use crate::instructions::{Loaded, kib};
 
 const OWN: &str = "\
 You are a coding agent working in the user's project through tools: Read, Write, Edit, Bash, Grep, \
@@ -31,6 +31,8 @@ AskUserQuestion; do not ask what you can find out yourself.
 - Fetch a web page with WebFetch when the user points to one or the work needs its text.
 - The user is asked before every Write, Edit, Bash, WebFetch and WebSearch call and may decline one; when \
 that happens, take it as their answer and go on without it.
+- When you add to an AGENTS.md or CLAUDE.md, keep it to lasting rules, replace what is outdated, \
+and put history and progress elsewhere.
 - Keep answers short and plain. Say what you changed and what you could not check.";
 
 /// What the environment block says. Read from the system by [`Environment::here`].
@@ -56,8 +58,16 @@ impl Environment {
     }
 }
 
-/// The whole system prompt for a session in `folder`.
+/// The system prompt with the folder's own instructions and no global file.
 pub fn system(env: &Environment) -> String {
+    with_instructions(
+        env,
+        &crate::instructions::load(&crate::tools::Context::new(env.folder.clone()), &env.folder, None),
+    )
+}
+
+/// The whole system prompt for a session in `env`'s folder.
+pub fn with_instructions(env: &Environment, instructions: &Loaded) -> String {
     let mut out = String::from(OWN);
     out.push_str("\n\n# Environment\n\n");
     out.push_str(&format!("- System: {}\n", env.system));
@@ -68,58 +78,25 @@ pub fn system(env: &Environment) -> String {
         "\nPaths and commands are for this system. Any other description of an environment you \
          were given is the server's, not the user's.",
     );
-    let instructions = instructions(&env.folder);
-    if !instructions.is_empty() {
+    if !instructions.global.is_empty() {
+        out.push_str(
+            "\n\n# Global instructions\n\nThe user's instructions for every project. Follow them. Where the \
+             project's instructions disagree with them, the project's win.\n",
+        );
+        out.push_str(&instructions.global);
+    }
+    if !instructions.project.is_empty() {
         out.push_str(
             "\n\n# Project instructions\n\nThe user's instructions for this project, from its files. Follow them.\n",
         );
-        out.push_str(&instructions);
+        out.push_str(&instructions.project);
     }
-    out
-}
-
-/// The AGENTS.md (or, where a folder has none, CLAUDE.md) of the folder and each folder above it,
-/// nearest first, within [`INSTRUCTIONS_LIMIT`] in all.
-pub fn instructions(folder: &Path) -> String {
-    let mut out = String::new();
-    let mut left = INSTRUCTIONS_LIMIT;
-    let mut dir = Some(folder);
-    while let Some(d) = dir {
-        let file = ["AGENTS.md", "CLAUDE.md"].iter().map(|n| d.join(n)).find(|p| p.is_file());
-        if let Some(file) = file
-            && let Ok(text) = std::fs::read_to_string(&file)
-        {
-            let text = text.trim();
-            if !text.is_empty() {
-                let head = format!("\n## {}\n\n", file.display());
-                if left <= head.len() {
-                    out.push_str(&format!(
-                        "\n[More project instructions in {} were left out: over the limit.]\n",
-                        file.display()
-                    ));
-                    break;
-                }
-                left -= head.len();
-                out.push_str(&head);
-                if text.len() > left {
-                    let mut end = left;
-                    while !text.is_char_boundary(end) {
-                        end -= 1;
-                    }
-                    out.push_str(&text[..end]);
-                    out.push_str(&format!(
-                        "\n\n[{} was cut at {} KiB of project instructions; read the rest of it with Read if needed.]\n",
-                        file.display(),
-                        INSTRUCTIONS_LIMIT / 1024
-                    ));
-                    break;
-                }
-                out.push_str(text);
-                out.push('\n');
-                left -= text.len() + 1;
-            }
+    if !instructions.long.is_empty() {
+        out.push_str("\n\n# Long instruction files\n\nThese go with every request:\n\n");
+        for (path, size) in &instructions.long {
+            out.push_str(&format!("- {} ({})\n", path.display(), kib(*size)));
         }
-        dir = d.parent();
+        out.push_str("\nSuggest shortening them to the user once, when it fits. Never shorten them unasked.\n");
     }
     out
 }
@@ -224,6 +201,7 @@ mod tests {
         );
         assert_eq!(tail, expected);
         assert!(text.starts_with("You are a coding agent"));
+        assert!(text.contains("keep it to lasting rules"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -245,5 +223,31 @@ mod tests {
         // The same words from the user are not the app's note.
         let typed = Conversation::new_unvalidated([Message::user().with_text(note(&dir))]);
         assert!(fresh_note(&typed, &dir).is_some());
+    }
+
+    #[test]
+    fn global_instructions_come_before_the_projects_and_long_files_are_named() {
+        let loaded = Loaded {
+            global: "\n## g\n\nGlobal rule.\n".into(),
+            project: "\n## p\n\nProject rule.\n".into(),
+            long: vec![("p".into(), 20 * 1024)],
+            ..Loaded::default()
+        };
+        let env = env(Path::new("nowhere"));
+        let text = with_instructions(&env, &loaded);
+        let order = [
+            "# Environment",
+            "# Global instructions",
+            "the project's win",
+            "Global rule.",
+            "# Project instructions",
+            "Project rule.",
+            "- p (20 KiB)",
+            "Never shorten them unasked.",
+        ];
+        let at: Vec<usize> = order.iter().map(|s| text.find(s).unwrap_or_else(|| panic!("{s} in {text}"))).collect();
+        assert!(at.is_sorted(), "{text}");
+        let plain = with_instructions(&env, &Loaded::default());
+        assert!(!plain.contains("# Global") && !plain.contains("# Project") && !plain.contains("# Long"));
     }
 }

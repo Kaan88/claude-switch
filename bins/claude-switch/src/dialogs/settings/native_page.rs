@@ -7,7 +7,9 @@
 //! a notice or a log. An endpoint can name an environment variable instead. Reading the models
 //! (`/v1/models`) and Test (one short request) run on a worker thread.
 //!
-//! Saved rules (roadmap M2 P1) are listed under the endpoints, each with Remove: what "Always"
+//! Global instructions and skills follow the endpoints (`native_instructions`).
+//!
+//! Saved rules (roadmap M2 P1) are listed under those, each with Remove: what "Always"
 //! saved, for one folder or every folder.
 //!
 //! MCP servers (roadmap M4 A4, E5) follow: Switch's own list, copied once from OpenCode's local
@@ -15,7 +17,7 @@
 //! that `/mcp allow` let run, each with Remove.
 use std::collections::HashMap;
 
-use super::{AppState, Dialog, Row, native_providers};
+use super::{AppState, Dialog, Row, native_instructions, native_providers};
 use claude_switch_core::config::{
     COLD_CHOICES, Endpoint, NativeFormat, NativeMcpServer, NativeRuleKind, SearchKind, SearchProvider, valid_env,
 };
@@ -140,6 +142,10 @@ pub(crate) struct Read {
     new_search_name: String,
     new_search_kind: usize,
     new_search_url: String,
+    /// The other global instructions file as typed, until it is used.
+    pub(super) instructions_file: Option<String>,
+    /// The global instructions part's files: what a job last found and the job running.
+    pub(super) files: native_instructions::Files,
     /// The running read or test: the endpoint's name and its job.
     pub(super) job: Option<(String, Job<Done>)>,
     model_job_endpoint: Option<(Endpoint, usize)>,
@@ -166,6 +172,7 @@ pub(super) fn owns(id: u32) -> bool {
         || (MCP_FIRST..=BROWSER).contains(&id)
         || (ALLOWED..ALLOWED + SHOWN_ALLOWED as u32).contains(&id)
         || (SEARCH_FIRST..=ADD_SEARCH).contains(&id)
+        || native_instructions::owns(id)
 }
 
 /// The endpoint and the part of it an id stands for.
@@ -235,6 +242,7 @@ pub(super) fn rows(st: &AppState) -> Vec<Row> {
         rows.push(end_rows(i));
     }
     rows.extend(native_providers::add_rows(st));
+    rows.extend(native_instructions::rows(st));
     rows.extend(rule_rows(st));
     rows.extend(mcp_rows(st));
     rows.extend(search_rows(st));
@@ -855,10 +863,13 @@ fn rule_rows(st: &AppState) -> Vec<Row> {
     rows
 }
 
-/// Reads which endpoints have a saved key (the page is opening).
+/// Reads which endpoints have a saved key (the page is opening), and looks at the instructions
+/// part's files in the background.
 pub(super) fn load(st: &mut AppState) {
     sync_endpoint_rows(st);
     key_jobs::load(st);
+    st.native_page.instructions_file = None;
+    native_instructions::load(st);
 }
 
 /// A change or a press on the page. After one that changed the endpoints, the open native tabs'
@@ -881,6 +892,11 @@ pub(super) fn apply(st: &mut AppState, id: u32, value: Option<Value>) {
         (ADD_CHATGPT, None) => add_chatgpt(st),
         (id, value) if (native_providers::PICK..native_providers::ADD_ROWS_END).contains(&id) => {
             if !native_providers::new_change(st, id, value) {
+                return;
+            }
+        }
+        (id, value) if native_instructions::owns(id) => {
+            if !native_instructions::apply(st, id, value) {
                 return;
             }
         }
@@ -1468,6 +1484,17 @@ mod tests {
 
     /// A state on a real settings folder whose file holds one Anthropic endpoint on `model` and
     /// compacts in place, automatically, from 160K tokens; and a folder for its tabs.
+    /// A native tab opens its session in the background: waits until those `tabs` have.
+    fn opened(st: &mut AppState, tabs: &[u64]) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        while !tabs.iter().all(|id| st.native_ready(*id)) {
+            assert!(std::time::Instant::now() < deadline, "the native tabs did not open");
+            st.drain_opencode_chats(std::time::Instant::now());
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        st.drain_opencode_chats(std::time::Instant::now());
+    }
+
     fn real_state(name: &str, model: &claude_switch_agent::fake::FakeModel) -> (AppState, std::path::PathBuf) {
         use claude_switch_core::compact::{AutoHandover, ContinueIn, HardPoint};
         let scratch = crate::testing::Scratch::created(&format!("cs-native-cold-{name}"));
@@ -1511,6 +1538,7 @@ mod tests {
         let (mut st, dir) = real_state("setting", &model);
         let a = st.open_native_agent_tab(&dir, None, None).unwrap();
         let b = st.open_native_agent_tab(&dir, None, None).unwrap();
+        opened(&mut st, &[a, b]);
         let minutes = |m: u64| std::time::Duration::from_secs(m * 60);
         // Past half the point: idle for twenty minutes, and for five.
         let now = std::time::Instant::now();
@@ -1767,6 +1795,7 @@ mod tests {
         })
         .unwrap();
         let tab = st.open_native_agent_tab(&dir, None, None).unwrap();
+        opened(&mut st, &[tab]);
         let meter = st.native_meter(tab).unwrap();
         meter.idle.store(true, Ordering::Relaxed);
         meter.tokens.store(10_000, Ordering::Relaxed);

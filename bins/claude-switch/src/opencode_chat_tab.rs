@@ -144,7 +144,15 @@ pub trait ChatPane {
     fn switching_blocked(&self) -> bool {
         self.awaiting_checkpoint()
     }
+    fn native_switch_blocked(&self) -> bool {
+        self.switching_blocked()
+            || self.attention_status().is_some_and(|status| !status.outgoing.is_empty())
+            || self.unsent_count() > 0
+    }
     fn arm_handover(&mut self) {}
+    fn handover_armed(&self) -> bool {
+        false
+    }
     fn stage_handover(&mut self, _now: Instant) -> bool {
         false
     }

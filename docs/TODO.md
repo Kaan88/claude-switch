@@ -700,6 +700,7 @@ Memory, CPU, sessions, first checks:
   grant lifecycle and accepted both system prompt forms. Signed-in requests now use a leading developer
   message with a session fallback. The longer cache comparison is covered by the stand-in tests.
 - **Side panel: running subagents, workers and shells belong at the top.** The shared panel lists active cards first and keeps the visible card in place when new work starts above it.
+- **Native agent files and commands** use the session’s file checks, including command refreshes.
 - **Claude Code's newer transcript records** (2026-12-20, `crates/core/src/records.rs`, item 1 of "Claude Code 2.1.332 to
   2.1.353 against Switch"). One list instead of four says what each record type is. `api-request-route`, `repl-mode`,
   `denial-counts` and `history-suppression` are bookkeeping; `call-started` and `file-history-delta` announce a running

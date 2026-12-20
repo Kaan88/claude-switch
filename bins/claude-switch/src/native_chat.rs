@@ -34,6 +34,10 @@ use claude_switch_agent::undo::{FileChange, Staged};
 use serde_json::Value;
 use std::path::{Path, PathBuf};
 
+mod notices;
+
+use notices::Notice;
+
 pub type Wake = Arc<dyn Fn() + Send + Sync>;
 /// A written summary with the conversation's version it covers, or why there is none.
 pub type Summarized = Result<(String, u64), String>;
@@ -68,6 +72,8 @@ pub struct Meter {
     pub full: std::sync::atomic::AtomicBool,
     /// No turn runs and nothing waits for an answer.
     pub idle: std::sync::atomic::AtomicBool,
+    /// The opening job has delivered the port, before its first drain.
+    pub opened_for_switch: std::sync::atomic::AtomicBool,
     /// What "Always" saved since the window last looked: command prefixes (`true`) or path
     /// globs, already in the session's rules; the window keeps them in Settings.
     pub always: Mutex<Vec<(bool, Vec<String>)>>,
@@ -89,12 +95,35 @@ pub struct Meter {
     /// session with it at its next drain.
     pub compacted: Mutex<Option<(bool, Summarized)>>,
     pub compaction_outcome: Mutex<Option<CompactionOutcome>>,
+    notices: Mutex<TranscriptNotices>,
 }
 
 impl Meter {
     pub(crate) fn session(&self) -> Option<Arc<Session>> {
         self.session.lock().unwrap().upgrade()
     }
+
+    pub(crate) fn session_at_rest(&self) -> bool {
+        self.session().is_some_and(|session| !session.is_running() && !session.is_asking())
+    }
+
+    pub(crate) fn inherit_notices(&self, previous: &Self) {
+        if let (Some(session), Some(old)) = (self.session(), previous.session()) {
+            session.inherit_instruction_notes(&old);
+        }
+        *self.notices.lock().unwrap() = std::mem::take(&mut *previous.notices.lock().unwrap());
+    }
+
+    #[cfg(test)]
+    pub(crate) fn instruction_notices(&self) -> Vec<String> {
+        self.notices.lock().unwrap().instructions.iter().flatten().map(|notice| notice.text.clone()).collect()
+    }
+}
+
+#[derive(Debug, Default)]
+struct TranscriptNotices {
+    instructions: Option<Vec<Notice>>,
+    mcp: Vec<Notice>,
 }
 
 /// The saved sessions a tab's `/sessions` picker offers, newest first. Run off the window thread.
@@ -166,6 +195,7 @@ struct Inner {
     waiting_for_pictures: Vec<String>,
     status: Status,
     status_changed: bool,
+    notices_changed: bool,
     endpoint_warning: bool,
     history_warning: bool,
     was_read_only: bool,
@@ -317,6 +347,7 @@ impl NativePort {
         status.revert = session.staged().map(|s| revert_info(&s, session.cwd(), session.version()));
         status.client_commands = Some(CLIENT_COMMANDS);
         status.panels.context.limit = context_window;
+        let home = session.claude_home().map(Path::to_path_buf);
         let mut inner = Inner {
             session,
             model_lookup: None,
@@ -324,6 +355,7 @@ impl NativePort {
             waiting_for_pictures: Vec::new(),
             status,
             status_changed: true,
+            notices_changed: false,
             endpoint_warning: false,
             history_warning: false,
             was_read_only,
@@ -342,7 +374,7 @@ impl NativePort {
             viewing: None,
             child_built: None,
             custom: Vec::new(),
-            home: claude_switch_agent::commands::home(),
+            home,
             page: PAGE_PROMPTS,
             lister: None,
             listed: Arc::new(Mutex::new(None)),
@@ -1168,6 +1200,11 @@ impl Inner {
     }
 
     fn drain(&mut self) -> Vec<Update> {
+        if self.built.is_none() {
+            self.meter.notices.lock().unwrap().instructions.get_or_insert_with(|| {
+                self.session.take_instruction_notes().iter().map(|n| Notice::new(n.text())).collect()
+            });
+        }
         if let Some(models) = self.model_lookup.as_ref().and_then(ModelLookup::finished) {
             self.model_lookup = None;
             if let Some(models) = models {
@@ -1381,12 +1418,13 @@ impl Inner {
         if lines.is_empty() {
             lines.push("No MCP servers. Add them in Settings › Native agent, or in this folder's .mcp.json.".into());
         }
-        self.notice(&lines.join("\n"));
+        self.meter.notices.lock().unwrap().mcp = lines.into_iter().map(Notice::new).collect();
+        self.notices_changed = true;
     }
 
     /// Reads the custom commands again; the slash menu offers them.
     fn load_commands(&mut self) {
-        self.custom = claude_switch_agent::commands::load(self.session.cwd(), self.home.as_deref());
+        self.custom = self.session.commands(self.home.as_deref());
         let mut infos = vec![
             CommandInfo { name: BTW.into(), description: "Ask a side question".into() },
             CommandInfo {
@@ -1525,7 +1563,7 @@ impl Inner {
 
     fn build(&mut self) -> Option<Update> {
         let version = self.session.version();
-        if self.built == Some(version) && self.live.is_empty() {
+        if self.built == Some(version) && self.live.is_empty() && !self.notices_changed {
             return None;
         }
         let first = self.built.is_none();
@@ -1586,7 +1624,7 @@ impl Inner {
             if s.message < cutoff || undone.is_some_and(|at| s.message >= at) {
                 continue;
             }
-            let id = ItemId { offset: s.message as u64, block: s.block };
+            let id = ItemId { offset: s.message as u64 + 1, block: s.block };
             message_ids.insert(id.offset, s.message_id.clone().unwrap_or_else(|| format!("native-{}", s.message)));
             let mut item = item(s, running);
             if !s.pictures.is_empty()
@@ -1622,7 +1660,7 @@ impl Inner {
         // Streamed pieces of messages the stored conversation does not have yet.
         self.live.retain(|(m, _, _)| !known.contains(m));
         for (k, (message, text, thought)) in self.live.iter().enumerate() {
-            let id = ItemId { offset: next as u64, block: k };
+            let id = ItemId { offset: next as u64 + 1, block: k };
             message_ids.insert(id.offset, message.clone());
             let kind = if *thought {
                 ItemKind::Notice { kind: NoticeKind::Thought, text: text.clone() }
@@ -1634,6 +1672,27 @@ impl Inner {
         let session = (!items.is_empty()
             || self.status.outgoing.iter().any(|o| !matches!(o.state, SendState::Held | SendState::Draft)))
         .then(|| self.session.id().to_owned());
+        // Lists stay in the scrollable transcript, so they never crowd out the composer. A notice
+        // keeps the place where it came: after the messages there were then (the first message sits
+        // at 1, so one that came before any is at 0), and the messages after it come after it.
+        let mut notices = self.meter.notices.lock().unwrap();
+        let TranscriptNotices { instructions, mcp } = &mut *notices;
+        let instructions = instructions.as_deref_mut().unwrap_or_default();
+        let count = instructions.len() + mcp.len();
+        for (k, notice) in instructions.iter_mut().chain(mcp).enumerate() {
+            let at = *notice.at.get_or_insert(next as u64);
+            // Hidden with the message it follows: one before the first message is not, unless
+            // even that is hidden.
+            if (at <= cutoff as u64 && (at > 0 || cutoff > 0)) || undone.is_some_and(|from| at > from as u64) {
+                continue;
+            }
+            items.insert(
+                ItemId { offset: at, block: usize::MAX - (count - 1 - k) },
+                Item { timestamp: None, kind: ItemKind::Notice { kind: NoticeKind::Info, text: notice.text.clone() } },
+            );
+        }
+        drop(notices);
+        self.notices_changed = false;
         if session != self.status.session {
             self.status.session = session;
             self.status_changed = true;

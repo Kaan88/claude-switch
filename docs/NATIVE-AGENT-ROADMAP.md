@@ -94,6 +94,7 @@ Nothing is released or tagged; that is the owner's call after the Fable review.
 | | [Windows sandbox](NATIVE-WINDOWS-SANDBOX.md) with Microsoft MXC ProcessContainer | off pending approval |
 | | Headless binary on `crates/agent`, for claude-workers as an engine: `claude-switch-headless` ([NATIVE-AGENT-HEADLESS.md](NATIVE-AGENT-HEADLESS.md)). The bridge's side is separate work | built, with one writer per session, tests for recovering tool results before continuing, and a check for staged undo before sending |
 | | Native submission recovery with one ID from checkpoint to history | built, with queued prompts recovered for review and recorded prompts skipped |
+| | Global instructions and skills of Switch's own, with notices about long files (E13) | built, in review; automatic loads share the session's checks, startup has a bounded global read, model picks wait through startup, retry and restored approvals, and rebuilds preserve the prompt |
 | | Removing the OpenCode chat backend | owner's word (E7) |
 | | Summarising in the background | parked |
 
@@ -118,7 +119,7 @@ Agreed on 2026-12-20 for the first usable version:
 
 - **Waking the agent when background work ends** (a command or a worker job). The owner: "crucial,
   must be added in first version."
-- **Global instructions and skills folders of Switch's own**, Claude's as the fallback; 64 KiB of
+- **Global instructions and skills folders of Switch's own** (E13), Claude's as the fallback; 64 KiB of
   project instructions, with a notice when a file is cut or grows long.
 - **The system prompt must be cached** with ChatGPT sign-in: OpenCode found that GPT-6.2 does not cache
   `instructions` ([#64542](https://github.com/anomalyco/opencode/pull/64542)). Measured first, fixed if so.
@@ -564,6 +565,7 @@ decision, after M6's headless binary.
 | E11 | Sandboxing | (a) parked; (b) in M6 | **(a).** Come back to it if rules and asking prove too noisy or too weak. **Owner chose (b), with an auto mode that runs commands without asking inside the sandbox, 2026-12-19.** |
 | E12 | Milestone order | as written, or M4 before M3 if workers and subagents matter more than undo | **As written.** M3 makes it a daily tab; M4 is larger and riskier. **Owner chose this, 2026-12-19.** |
 | E14 | Other model providers | (a) custom endpoints only; (b) presets for the known ones; (c) all that oi-kit brings | **Owner chose (c), 2026-12-20:** "Other providers in the kit - add them all. presets are useful, so are other providers even if most are just openai api." Live voice (not a chat) and `local_inference` (a large native build) are left out. |
+| E13 | Instructions and skills without Claude | (a) only Claude Code's files; (b) Switch's own, with Claude's as the fallback | **Owner chose (b), 2026-12-20, as an exception to the freeze on new features.** A global `AGENTS.md` and a `skills` folder in Switch's settings folder, and a project's `.agents/skills`. Project instructions go up to 64 KiB, the global file has 32 KiB of its own. The tab says what was cut, and files over 16 KiB are pointed out to the user and the agent, since they grow unnoticed. The review of #170 (2026-12-20): a project's file is read where it really is and is not sent when it leads out of the project or to a private file; the files chosen in Settings may be links. |
 
 ## 9. Not checked
 

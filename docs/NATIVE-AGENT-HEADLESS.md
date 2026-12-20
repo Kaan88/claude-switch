@@ -90,6 +90,14 @@ window's tab reads it: one saved for another address, or before addresses were b
 what to do, and nothing is sent. A subagent on another model of the endpoint runs in that model's
 saved context window.
 
+## Instructions and skills
+
+Jobs use the same global and project instruction files and skill folders as native tabs.
+Job instructions and `--append-system-prompt` follow the assembled session prompt.
+Use `--no-instructions` to omit global and project instruction files, or `--no-settings`
+to skip user settings, global instructions and user skills. With `--no-settings`,
+give the endpoint directly with `--api-format` and `--base-url`.
+
 ## What may run
 
 Nobody is there to answer, so a call that would ask is declined at once. The model reads why, and what
@@ -125,7 +133,8 @@ project's `.mcp.json` is never started.
 ## Events
 
 Each line has `type`, `session_id` and a `uuid` of its own. stdout carries nothing else; words for
-people go to stderr.
+people go to stderr. What was cut, left out or could not be read of the instruction files is said
+there when the job starts; the events are as they would be without it.
 
 | Event | |
 |---|---|

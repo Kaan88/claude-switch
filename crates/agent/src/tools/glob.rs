@@ -85,11 +85,11 @@ pub fn walker_for(cx: &Context, root: &std::path::Path) -> ignore::WalkBuilder {
     let mut w = walker(root);
     if !cx.private.is_empty() {
         let canon_root = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
-        let (root, private) = (root.to_path_buf(), cx.private.clone());
+        let (root, private, readable) = (root.to_path_buf(), cx.private.clone(), cx.readable.clone());
         w.filter_entry(move |e| {
             let real =
                 e.path().strip_prefix(&root).map(|rel| canon_root.join(rel)).unwrap_or_else(|_| e.path().to_path_buf());
-            e.file_name() != ".git" && !private.iter().any(|p| real.starts_with(p) || e.path().starts_with(p))
+            e.file_name() != ".git" && ![real.as_path(), e.path()].iter().any(|p| super::barred(&private, &readable, p))
         });
     }
     w

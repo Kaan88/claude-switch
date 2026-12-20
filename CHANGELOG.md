@@ -21,6 +21,26 @@
 - Type `@` in a native tab’s message box to find files and folders in its working folder. The picker skips ignored paths.
 - The Agents and Shells panels in native and OpenCode chats show running entries first, newest first. Worker jobs and subagents share one list, and new entries above the visible cards keep the reader’s place.
 - A native session has one writer across windows and headless jobs. A second tab can read it and continue when the first closes.
+- A native tab reopened with a waiting approval or question shows it even if you pick another model while the tab opens. The choice takes effect after the turn settles.
+- Native tabs keep a model choice made while the session opens and apply it when ready, including after **Try again**.
+- A model picked while a native tab opens is used for its handover's first message. The tab keeps its instruction notices and finishes saving any staged message before changing models.
+- A path that does not answer in time is not asked again while a native tab opens: the project's instructions are still read, on their own time, when the place of the global file is slow or offline. It could cost them their time too, and the tab could wait for good.
+- A native tab says again when an instruction file that was read well is missing or cannot be read at a later opening. That was said once for ever.
+- **Try again** in a native tab takes the session at once when it opened before the pane looked. The tab could stay at Connecting until something else woke it.
+- Instruction notices and `/mcp` results in a native tab stay where they came in the conversation: new messages come after them. They stayed below the newest message for ever.
+- A native tab whose session could not be opened says what went wrong, with Try again. It showed the words for an unsupported OpenCode version and a button to open a terminal.
+- Headless jobs say on stderr what was cut or left out of their instructions. The events on stdout are as before.
+- Native tabs read the global instructions and the project's instructions each within three seconds. A slow project folder no longer takes the global ones down: a part that takes too long is left out on its own and said so. A file that was left out, then sent, then left out again is said again.
+- Native tabs keep their starting instructions when changing effort or allowing an MCP server. Tabs open in the background, report unavailable instruction files, and show every instruction notice and /mcp entry in the chat. Headless jobs use the same instructions and skills.
+
+- Native tabs read **global instructions**: your rules for every project, from Switch's own `AGENTS.md` in its settings folder, or from `~/.claude/CLAUDE.md` while there is none, so they apply from the start and need no Claude. Settings › Native agent shows which file is in use, makes Switch's own (empty or as a copy of Claude's) or opens it, and takes another file or none. The project's instructions win where they disagree.
+- Native tabs also read skills from Switch's own folder (Settings › Native agent › Skills) and from a project's `.agents/skills`. On equal names a project's comes first, and Switch's own before Claude's.
+- Project instructions in native tabs go up to 64 KiB (it was 32). The tab now says when a file was cut or left out, and once per session when one is over 16 KiB; the agent is asked to keep such files short and to suggest shortening them, never to cut them unasked.
+- Switch's settings folder is shown in Settings, opened from there and given to native tabs as a normal path on Windows. It was shown with Windows' `\\?\` long-path form, which "Open" may fail on and `git` and `cmd` refuse.
+- A long instruction file that native tabs cut at the limit no longer ends in a broken character.
+- Native tabs do not send a project file that is a link to a file outside the project or to a private file (an `AGENTS.md`, a `CLAUDE.md` or a `SKILL.md`), and the Skill tool gives an error instead of returning one; the tab says so. A folder you did not trust could otherwise have a key file sent to the model. The files you chose in Settings may still be links.
+- Settings › Native agent › Open for Switch's skills folder works on Linux and macOS; it failed every time there. The folder is made readable by you alone, as the settings folder is.
+- Settings › Native agent looks at, makes and opens its files in the background, so a path on a slow or offline share no longer freezes the page, which shows what it last found meanwhile.
 - Native tabs save any waiting tool results before compaction, handover, model changes, or closing.
 - The native agent keeps completed tool results in the conversation if a save fails, and retries the save before accepting more work.
 
@@ -44,6 +64,7 @@
 - Settings › Native agent: **Add a provider** is a list to search, with every model provider that oi-kit brings: about 60 presets such as DeepSeek, Groq, Mistral, Moonshot, Z.AI, Fireworks, Together, OpenCode Zen, LM Studio and llama-swap, plus OpenAI, Anthropic, Google Gemini, OpenRouter, Ollama, Azure AI Foundry, Databricks and Snowflake. Each asks only for its key (with a link to the page that gives one) or its address, and shows the host the key goes to. **Custom endpoint** and the ChatGPT sign-in work as before. The endpoints are kept apart in the settings file, so an older Switch leaves them alone. None of these providers has been run against the real service yet.
 - Native agent: a picture pasted into a chat on an OpenAI-compatible or Responses endpoint reaches the model. It was replaced by a line saying the image was omitted, on every model. Models known to take no pictures still get that line.
 - Native agent: **Read models** refreshes context windows from the provider and keeps manual limits. Picture attachments are sent as image parts, and paths typed in a prompt stay text. Settings checks and saves provider keys in the background.
+
 - Switch keeps originals when a handover's first message has no finished answer, when work continues after a skill handover, or when an account copy no longer proves the current original.
 
 - A rewind or a new attachment with conversation content makes an earlier handover summary stale and keeps the original session. Switch also keeps the original when it sees an attachment type it does not recognize.

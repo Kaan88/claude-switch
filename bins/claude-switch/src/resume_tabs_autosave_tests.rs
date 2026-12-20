@@ -179,9 +179,16 @@ fn restoring_private_and_owner_native_rows_keeps_both_drafts_and_each_held_messa
     app.load_tab_restore();
     assert_eq!(app.restore.pending.len(), 1);
     app.next_restore_tab(Instant::now());
-    let native: Vec<_> = app.tabs.list.iter().filter(|t| t.native.is_some()).collect();
+    let native: Vec<_> = app.tabs.list.iter().filter(|t| t.native.is_some()).map(|t| t.id).collect();
     assert_eq!(native.len(), 1);
-    let pane = native[0].opencode_chat.as_ref().unwrap();
+    // The native tab's session opens on a worker; its held prompts are adopted once it is ready.
+    let deadline = Instant::now() + std::time::Duration::from_secs(30);
+    while !app.native_meter(native[0]).is_some_and(|meter| meter.idle.load(std::sync::atomic::Ordering::Relaxed)) {
+        assert!(Instant::now() < deadline, "the native tab did not open");
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        app.drain_opencode_chats(Instant::now());
+    }
+    let pane = app.tabs.get(native[0]).unwrap().opencode_chat.as_ref().unwrap();
     assert_eq!(pane.draft().unwrap().prompt.full, "owner draft");
     let mut held: Vec<_> = pane.attach().unsent.into_iter().map(|u| u.text.full).collect();
     held.sort();

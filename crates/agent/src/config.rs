@@ -126,6 +126,11 @@ pub struct Config {
     pub cwd: PathBuf,
     /// The system prompt (N5 assembles it; N1 takes it as given).
     pub system_prompt: String,
+    /// Extra job instructions appended to the assembled system prompt.
+    pub system_prompt_suffix: String,
+    /// Load instruction files for the default prompt.
+    pub load_instructions: bool,
+    pub(crate) load_places: Option<Vec<PathBuf>>,
     /// Variables Bash's commands run without: Switch's sanitized shell environment (Claude
     /// Code's own variables), so no session variable and no key reaches a command.
     pub shell_env_remove: Vec<String>,
@@ -157,6 +162,11 @@ pub struct Config {
     /// The home folder whose `.claude/agents` holds the user's agent files; `None` reads only the
     /// project's.
     pub claude_home: Option<PathBuf>,
+    /// The global instructions file the session reads when it opens ([`crate::instructions`]).
+    pub global: crate::instructions::Global,
+    /// Switch's settings folder, for its own global instructions and skills in it: the two things
+    /// there the tools may read although it is one of the `private_folders`.
+    pub own_folder: Option<PathBuf>,
     /// The MCP servers the session starts (A3).
     pub mcp_servers: Vec<crate::mcp::ServerSpec>,
     /// A subagent's: its parent's servers, shared.
@@ -189,6 +199,9 @@ impl Config {
             max_turns: DEFAULT_MAX_TURNS,
             cwd: std::env::current_dir().unwrap_or_default(),
             system_prompt: String::new(),
+            system_prompt_suffix: String::new(),
+            load_instructions: true,
+            load_places: None,
             shell_env_remove: Vec::new(),
             private_folders: Vec::new(),
             read_files: None,
@@ -202,6 +215,8 @@ impl Config {
             refuse_tools: false,
             request_guard: None,
             claude_home: crate::commands::home(),
+            global: crate::instructions::Global::None,
+            own_folder: None,
             mcp_servers: Vec::new(),
             shared_mcp: None,
             signed: None,

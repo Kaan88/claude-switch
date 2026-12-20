@@ -158,10 +158,28 @@ pub fn config(
     if !Redactor::can_hide(&key) {
         return Err(Stop::start(RESERVED_KEY));
     }
+    let user_roots = roots.filter(|_| !args.no_settings);
+    let saved = user_roots.map(settings::load);
     let variables = excluded_variables(endpoint, &key, roots);
     let mut c = Config::new(endpoint.format, endpoint.base_url.clone(), key, &args.model);
     c.shell_env_remove = variables;
     c.cwd = cwd.to_path_buf();
+    c.load_instructions = !args.no_instructions;
+    c.claude_home = user_roots.map(|r| r.home.clone());
+    c.own_folder = user_roots.map(settings::native_folder);
+    if c.load_instructions
+        && let Some(saved) = saved
+    {
+        use claude_switch_agent::instructions::Global;
+        use settings::UseInstructions;
+        c.global = match saved.native_instructions.source {
+            UseInstructions::None => Global::None,
+            UseInstructions::File if !saved.native_instructions.file.is_empty() => {
+                Global::File(saved.native_instructions.file.into())
+            }
+            _ => Global::Own,
+        };
+    }
     c.effort = args.effort;
     c.context_window = endpoint.context_window;
     c.subagent_models = endpoint.models.clone();
@@ -205,8 +223,7 @@ pub fn config(
         let (mode, allowed) = (args.mode, args.allowed.clone());
         move |name, input| declined(mode, &allowed, name, input)
     })));
-    c.system_prompt = claude_switch_agent::prompt::system(&claude_switch_agent::prompt::Environment::here(cwd));
-    c.system_prompt.push_str(&job_prompt(args));
+    c.system_prompt_suffix = job_prompt(args);
     Ok(c)
 }
 
