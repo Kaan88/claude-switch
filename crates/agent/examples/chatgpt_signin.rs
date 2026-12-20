@@ -229,6 +229,7 @@ fn turns(config: &Config, report: &mut Report<'_>, cancelled: &impl Fn() -> bool
         // The tools' texts are the app's; the user's own agents and skills stay out of it.
         config.claude_home = None;
         config.tools_only = Some(vec!["Read".into()]);
+        config.child = true;
         config.read_files = Some(vec![folder.path.join("note.txt")]);
         config.max_turns = 8;
         let (tx, rx) = mpsc::channel();
@@ -236,7 +237,7 @@ fn turns(config: &Config, report: &mut Report<'_>, cancelled: &impl Fn() -> bool
         let wake = Arc::new(move || {
             let _ = tx.lock().unwrap().send(());
         });
-        let session = Session::open("chatgpt-signin-check", config, Conversation::empty(), wake)
+        let session = Session::open(check_session_id(), config, Conversation::empty(), wake)
             .map_err(|_| "the session did not open".to_owned())?;
         Ok((folder, session, rx))
     });
@@ -291,6 +292,10 @@ fn sample() -> String {
 
 const FIXTURES: [&str; 3] = ["note.txt", "shelf.txt", "tray.txt"];
 
+fn check_session_id() -> String {
+    uuid::Uuid::new_v4().to_string()
+}
+
 fn cache_turns(
     config: &Config,
     budget: &InputBudget,
@@ -302,17 +307,16 @@ fn cache_turns(
     for (file, text) in files[1..].iter().zip(["The shelf is blue.\n", "The tray is round.\n"]) {
         std::fs::write(file, text).map_err(|_| "a fixture file could not be written".to_owned())?;
     }
-    let filler = sample();
     let mut config = config.clone();
-    config.system_prompt = system_prompt(&folder.path) + &filler;
-    budget.estimate_sample(filler, SAMPLE_TOKENS + 100);
+    config.system_prompt = system_prompt(&folder.path) + &sample();
     config.effort = Effort::Low;
     config.cwd = folder.path.clone();
     config.claude_home = None;
     config.tools_only = Some(vec!["Read".into()]);
+    config.child = true;
     config.read_files = Some(files.into());
     config.max_turns = 8;
-    let id = uuid::Uuid::new_v4().to_string();
+    let id = check_session_id();
     let path = folder.path.join("check.jsonl");
     let (tx, rx) = mpsc::channel();
     let tx = Mutex::new(tx);
@@ -345,6 +349,9 @@ fn cache_turns(
                 display(usage.input),
                 display(usage.cached)
             ));
+        }
+        if budget.missing_usage() {
+            return Err("the model did not report input tokens. The cache check stopped.".into());
         }
         let turn = turn?;
         if index == 0 && (calls < 4 || turn.tools.iter().filter(|(name, failed)| name == "Read" && !failed).count() < 3)
@@ -528,7 +535,7 @@ pub fn run_until(options: &Options, out: &mut dyn Write, cancelled: impl Fn() ->
             report.step("native cache check", result);
         } else if !options.cache_only {
             turns(&config, &mut report, &cancelled);
-            if !cancelled() && budget.remaining() > 0 {
+            if !cancelled() && budget.remaining() > 0 && !budget.missing_usage() {
                 renew(&config, &signed, &newest, &mut report, &cancelled);
             }
         }
@@ -646,4 +653,10 @@ fn cache_flags_are_read_from_the_command_line() {
     assert!(options.cache_only);
     assert_eq!(options.max_input, 10_000);
     assert_eq!(options.pause, Duration::from_secs(2));
+}
+
+#[cfg(test)]
+#[test]
+fn check_sessions_get_fresh_ids() {
+    assert_ne!(check_session_id(), check_session_id());
 }

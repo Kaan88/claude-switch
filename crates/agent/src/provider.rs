@@ -1,5 +1,6 @@
 //! The model client for a [`Config`]: one of oi-kit's two providers against the gateway's address.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
@@ -15,7 +16,7 @@ use serde_json::json;
 use async_trait::async_trait;
 use futures::StreamExt as _;
 use oi_kit_provider_types::base::MessageStream;
-use oi_kit_provider_types::conversation::message::Message;
+use oi_kit_provider_types::conversation::message::{Message, MessageContent};
 use oi_kit_provider_types::errors::ProviderError;
 use rmcp::model::Tool;
 
@@ -23,6 +24,30 @@ use crate::config::{Config, Format, MIN_MAX_TOKENS};
 
 mod signed_responses;
 pub(crate) use signed_responses::TurnRouting;
+
+fn responses_identity(config: &Config, root: &str) -> String {
+    use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
+    let (kind, account) = match &config.signed {
+        Some(signed) => ("chatgpt", URL_SAFE_NO_PAD.encode(signed.registration.as_ref())),
+        None => ("key", config.api_key.expose().to_owned()),
+    };
+    let input = serde_json::to_vec(&(root, &config.endpoint_name, kind, account)).expect("strings serialize");
+    format!("responses-{}", URL_SAFE_NO_PAD.encode(ring::digest::digest(&ring::digest::SHA256, &input).as_ref()))
+}
+
+/// The agent runner also filters by provider name. Enforce the same boundary for direct callers.
+fn responses_history<'a>(messages: &'a [Message], name: &str) -> Cow<'a, [Message]> {
+    let foreign = |m: &Message| m.metadata.inference.as_ref().is_none_or(|i| i.provider != name);
+    let reasoning = |c: &MessageContent| matches!(c, MessageContent::Thinking(_) | MessageContent::RedactedThinking(_));
+    if !messages.iter().any(|m| foreign(m) && m.content.iter().any(reasoning)) {
+        return Cow::Borrowed(messages);
+    }
+    let mut filtered = messages.to_vec();
+    for message in filtered.iter_mut().filter(|m| foreign(m)) {
+        message.content.retain(|c| !reasoning(c));
+    }
+    Cow::Owned(filtered)
+}
 
 /// A structured rejection of the prompt form sent to Responses.
 pub fn refused_prompt_form(payload: &serde_json::Value, used_instructions: bool) -> bool {
@@ -131,7 +156,8 @@ fn build_with(config: &Config, session: Option<&str>) -> anyhow::Result<Client> 
                 ("reasoning_effort".to_string(), json!(effort)),
                 ("store".to_string(), json!(false)),
             ]));
-            let inner = OpenAiProviderBuilder::new(client).base_path("responses").name("chatgpt-responses").build();
+            let identity = responses_identity(config, &root);
+            let inner = OpenAiProviderBuilder::new(client).base_path("responses").name(identity).build();
             let instructions = OpenAiStream { inner: Arc::new(inner), responses: true };
             match &config.signed {
                 Some(signed) => {
@@ -202,7 +228,8 @@ impl Provider for OpenAiStream {
                     .clone()
                     .with_merged_request_params(HashMap::from([("instructions".to_string(), json!(system))]))
             };
-            return self.inner.stream(&config, "", messages, tools).await;
+            let messages = responses_history(messages, self.get_name());
+            return self.inner.stream(&config, "", &messages, tools).await;
         }
         let mut id = None;
         let stream = self.inner.stream(model_config, system, messages, tools).await?;
@@ -255,5 +282,32 @@ mod tests {
         assert_eq!(root("http://gw:8080/v1"), "http://gw:8080");
         assert_eq!(root("http://gw:8080/"), "http://gw:8080");
         assert_eq!(root("https://gw.example/api"), "https://gw.example/api");
+    }
+
+    #[test]
+    fn old_responses_reasoning_is_left_out_and_visible_text_is_kept() {
+        use super::{Config, Format, Message, MessageContent, responses_history, responses_identity};
+        use crate::Secret;
+        use oi_kit_provider_types::conversation::message::InferenceMetadata;
+        let mut config =
+            Config::new(Format::Responses, "https://fixture.example/v1", Secret::new("fixture-key"), "gpt-6");
+        config.endpoint_name = Some("first".into());
+        let name = responses_identity(&config, "https://fixture.example");
+        config.endpoint_name = Some("second".into());
+        assert_ne!(responses_identity(&config, "https://fixture.example"), name);
+        let old = Message::assistant()
+            .with_text("Visible fixture.")
+            .with_content(MessageContent::thinking("Fixture summary.", "fixture-encrypted"))
+            .with_inference(InferenceMetadata {
+                provider: "chatgpt-responses".into(),
+                requested_model: "gpt-6".into(),
+                resolved_model: None,
+                provider_session_id: None,
+            });
+        let messages = [old];
+        let kept = responses_history(&messages, &name);
+        assert_eq!(kept[0].as_concat_text(), "Visible fixture.");
+        assert_eq!(kept[0].content.len(), 1);
+        assert_eq!(messages[0].content.len(), 2);
     }
 }

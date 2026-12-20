@@ -452,6 +452,7 @@ pub fn revoke_with_timeout(revoke_url: &str, grant: &Grant, timeout: Duration) -
 /// ends (one refresh at a time), each new grant handed to `save`.
 pub struct Signed {
     grant: tokio::sync::Mutex<Grant>,
+    pub(crate) registration: ring::digest::Digest,
     token_url: String,
     save: Box<dyn Fn(&Grant) + Send + Sync>,
     /// Signed out: no more tokens, refreshes or saves.
@@ -479,7 +480,13 @@ impl Signed {
         save: impl Fn(&Grant) + Send + Sync + 'static,
         budget: Option<Arc<InputBudget>>,
     ) -> Arc<Signed> {
+        // Dynamic registration is bound to the user and workspace and kept across refreshes.
+        let registration = ring::digest::digest(
+            &ring::digest::SHA256,
+            serde_json::to_vec(&(&token_url, &grant.client_id)).expect("strings serialize").as_slice(),
+        );
         Arc::new(Signed {
+            registration,
             grant: tokio::sync::Mutex::new(grant),
             token_url,
             save: Box::new(save),

@@ -316,6 +316,9 @@ fn check_until(
     }
     for r in sent.iter().filter(|r| r.path == "/v1/responses") {
         let body = r.json();
+        if let Some(tools) = body["tools"].as_array() {
+            assert!(tools.iter().all(|t| t["name"] == "Read"), "the check advertised more than Read");
+        }
         assert_eq!((&body["store"], &body["stream"]), (&json!(false), &json!(true)));
         assert!(body["input"].is_array());
         // OpenAI's "Preview limitations" lists these as refused with a ChatGPT plan.
@@ -416,6 +419,29 @@ fn the_native_cache_check_rechecks_the_budget_after_each_request() {
     assert!(out.contains("40000 input tokens charged"), "{out}");
     assert_eq!(sent.len(), 1 + 1 + 2);
 }
+
+#[test]
+fn the_native_check_stops_when_input_usage_is_missing() {
+    let mut reply = fake::responses_turn(
+        &[],
+        &[fake::Call("call_read", "Read", json!({"file_path":"note.txt"}))],
+        Tokens::default(),
+    );
+    if let Reply::Sse(chunks) = &mut reply {
+        for (_, line) in chunks {
+            if line.contains("response.completed") {
+                let mut event: serde_json::Value =
+                    serde_json::from_str(line.trim().strip_prefix("data: ").unwrap()).unwrap();
+                event["response"].as_object_mut().unwrap().remove("usage");
+                *line = format!("data: {event}\n\n");
+            }
+        }
+    }
+    let (failed, out, sent) = check(PLAN, true, 150_000, vec![reply, Reply::status(200, json!({})), refused()]);
+    assert_eq!(failed, 1, "{out}");
+    assert!(out.contains("did not report input tokens"), "{out}");
+    assert_eq!(sent.len(), 4);
+}
 #[test]
 fn interrupt_stops_the_comparison_and_revokes_without_another_refresh() {
     let replies = vec![fake::responses_turn(&["OK"], &[], Tokens::default()), Reply::status(200, json!({}))];
@@ -514,7 +540,7 @@ fn a_failed_provider_attempt_reserves_budget_before_its_retry() {
         },
         format!("{}/oauth/token", model.url),
         |_| {},
-        Some(Arc::new(chatgpt::InputBudget::new(1200))),
+        Some(Arc::new(chatgpt::InputBudget::new(700))),
     );
     let mut config = Config::new(Format::Responses, format!("{}/v1", model.url), Secret::new(""), "gpt-6");
     config.signed = Some(signed);

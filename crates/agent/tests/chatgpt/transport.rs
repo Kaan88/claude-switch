@@ -5,9 +5,13 @@ const TURN: &str = "x-codex-turn-state";
 const HEADERS: [&str; 3] = ["session-id", "thread-id", "x-client-request-id"];
 
 fn account(model: &FakeModel) -> Arc<Signed> {
+    account_named(model, "fixture")
+}
+
+fn account_named(model: &FakeModel, registration: &str) -> Arc<Signed> {
     Signed::new(
         Grant {
-            client_id: "fixture".into(),
+            client_id: registration.into(),
             access: "fixture-access".into(),
             refresh: "fixture-refresh".into(),
             id_token: None,
@@ -32,7 +36,7 @@ fn reply(reply: Reply, tag: &str, turn: &str, reasoning: bool) -> Reply {
             body.push_str(&chunk.replace("\"model\":\"fake\"", "\"model\":\"gpt-6\""));
             body.push_str("data: ");
             body.push_str(&json!({"type":"response.output_item.done", "sequence_number":2, "output_index":0,
-                "item":{"type":"reasoning","id":"rs_fixture","summary":[],"encrypted_content":"opaque-reasoning-fixture"}}).to_string());
+                "item":{"type":"reasoning","id":"rs_fixture","summary":[{"type":"summary_text","text":"fixture-summary"}],"encrypted_content":"opaque-reasoning-fixture"}}).to_string());
             body.push_str("\n\n");
         } else {
             body.push_str(&chunk.replace("msg_1", tag).replace("\"model\":\"fake\"", "\"model\":\"gpt-6\""));
@@ -214,4 +218,48 @@ fn standalone_requests_do_not_share_a_conversation_cache_id() {
     let second = wire[1].json();
     assert!(first["prompt_cache_key"].is_string() && second["prompt_cache_key"].is_string());
     assert_ne!(first["prompt_cache_key"], second["prompt_cache_key"]);
+}
+
+#[test]
+fn reasoning_stays_with_its_endpoint_and_registration() {
+    let a = FakeModel::start(vec![
+        reply(ok(), "msg_original", "", true),
+        reply(ok(), "msg_other_account", "", false),
+        reply(ok(), "msg_return", "", false),
+    ]);
+    let b = FakeModel::start(vec![reply(ok(), "msg_other_endpoint", "", false)]);
+    let dir = Scratch::new();
+    let file = dir.0.join("reasoning.jsonl");
+    let (tx, rx) = mpsc::channel();
+    let tx = Mutex::new(tx);
+    let wake = Arc::new(move || {
+        let _ = tx.lock().unwrap().send(());
+    });
+    let mut config = Config::new(Format::Responses, format!("{}/v1", a.url), Secret::new(""), "gpt-6");
+    config.cwd = dir.0.clone();
+    config.system_prompt = "Fixture prompt.".into();
+    config.signed = Some(account(&a));
+    let session = Session::open_file("reasoning-test", config.clone(), &file, wake.clone()).unwrap();
+    send_turn(&session, &rx, "Begin.");
+    let mut other = config.clone();
+    other.base_url = format!("{}/v1", b.url);
+    other.signed = None;
+    other.api_key = Secret::new("fixture-key");
+    let session = session.reopen_file(other, wake.clone()).unwrap();
+    send_turn(&session, &rx, "Other endpoint.");
+    let mut other = config.clone();
+    other.signed = Some(account_named(&a, "different-registration"));
+    let session = session.reopen_file(other, wake.clone()).unwrap();
+    send_turn(&session, &rx, "Other registration.");
+    config.signed = Some(account(&a));
+    let session = session.reopen_file(config, wake).unwrap();
+    send_turn(&session, &rx, "Back on the original registration.");
+    let sent = a.model_requests();
+    let other = b.model_requests();
+    for request in [&other[0], &sent[1]] {
+        let wire = request.json()["input"].to_string();
+        assert!(!wire.contains("opaque-reasoning-fixture") && !wire.contains("fixture-summary"));
+        assert!(wire.contains("Done."));
+    }
+    assert!(sent[2].json()["input"].to_string().contains("opaque-reasoning-fixture"));
 }

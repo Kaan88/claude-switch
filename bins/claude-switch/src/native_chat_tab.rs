@@ -182,6 +182,7 @@ pub(crate) fn agent_config_at(
     };
     let mut c =
         claude_switch_agent::Config::new(format, e.base_url.clone(), claude_switch_agent::Secret::new(key), model);
+    c.endpoint_name = Some(e.name.clone());
     c.context_window = e.models.iter().find(|m| m.id == model).and_then(|m| m.context_window);
     // A subagent may run on another model of the same endpoint (E10).
     c.subagent_models = e.models.iter().map(|m| m.id.clone()).filter(|m| m != model).collect();

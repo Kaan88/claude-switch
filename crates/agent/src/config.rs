@@ -96,6 +96,8 @@ pub struct Config {
     pub format: Format,
     /// The gateway's address, with or without `/v1` (both are accepted).
     pub base_url: String,
+    /// Local endpoint label, used only as part of the opaque reasoning identity.
+    pub endpoint_name: Option<String>,
     pub api_key: Secret,
     /// The model id as the gateway lists it (`sonnet[1m]`, `gpt-6.2-sol`, ...).
     pub model: String,
@@ -153,6 +155,7 @@ impl Config {
             api_key,
             model: model.into(),
             context_window: None,
+            endpoint_name: None,
             effort: Effort::High,
             max_turns: DEFAULT_MAX_TURNS,
             cwd: std::env::current_dir().unwrap_or_default(),

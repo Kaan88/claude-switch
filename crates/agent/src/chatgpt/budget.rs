@@ -1,5 +1,5 @@
 use std::collections::VecDeque;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use serde_json::Value;
@@ -7,21 +7,21 @@ use serde_json::Value;
 /// Shared by all inference requests of the manual check. Unreported attempts keep their estimate.
 pub struct InputBudget {
     limit: u64,
-    charged: Mutex<u64>,
-    sample: OnceLock<(String, usize, u64)>,
-    samples: Mutex<VecDeque<UsageSample>>,
+    state: Mutex<State>,
     pub(crate) pause: Duration,
+}
+
+#[derive(Default)]
+struct State {
+    charged: u64,
+    last: Option<(u64, u64)>,
+    missing: bool,
+    samples: VecDeque<UsageSample>,
 }
 
 impl InputBudget {
     pub fn new(limit: u64) -> Self {
-        Self {
-            limit,
-            charged: Mutex::new(0),
-            sample: OnceLock::new(),
-            samples: Mutex::default(),
-            pause: Duration::ZERO,
-        }
+        Self { limit, state: Mutex::default(), pause: Duration::ZERO }
     }
 
     pub fn with_pause(mut self, pause: Duration) -> Self {
@@ -29,49 +29,47 @@ impl InputBudget {
         self
     }
 
-    /// Give the manual check's known synthetic suffix its measured rate. The remaining input,
-    /// including the app instructions, history and tools, is reserved at one token per JSON byte.
-    pub fn estimate_sample(&self, sample: String, tokens: u64) {
-        let bytes = serde_json::to_string(&sample).expect("a string serializes").len() - 2;
-        let _ = self.sample.set((sample, bytes, tokens));
-    }
-
-    pub(crate) fn reserve_body(self: &Arc<Self>, body: &Value) -> Option<Reservation> {
-        let mut estimate = body.to_string().len() as u64;
-        if let Some((sample, bytes, tokens)) = self.sample.get() {
-            let instruction = body["instructions"].as_str().or_else(|| body["input"][0]["content"][0]["text"].as_str());
-            if instruction.is_some_and(|text| text.ends_with(sample)) {
-                estimate = estimate.saturating_sub(*bytes as u64).saturating_add(*tokens);
-            }
+    pub(crate) fn reserve_body(self: &Arc<Self>, body: &Value) -> Result<Reservation, &'static str> {
+        let chars = body.to_string().chars().count() as u64;
+        let mut state = self.state.lock().unwrap();
+        if state.missing {
+            return Err("the previous model call reported no input token count");
         }
-        self.reserve(estimate)
+        let estimate = match state.last {
+            None => chars.div_ceil(2),
+            Some((previous, counted)) => counted
+                .saturating_add(counted.saturating_mul(15).div_ceil(100))
+                .saturating_add(chars.saturating_sub(previous).div_ceil(2)),
+        };
+        if estimate > self.limit.saturating_sub(state.charged) {
+            return Err("the input budget would be exceeded");
+        }
+        state.charged += estimate;
+        Ok(Reservation { budget: self.clone(), estimate, chars, completed: false, reported: false })
     }
 
     pub fn charged(&self) -> u64 {
-        *self.charged.lock().unwrap()
+        self.state.lock().unwrap().charged
     }
 
     pub fn take_usage(&self) -> Option<UsageSample> {
-        self.samples.lock().unwrap().pop_front()
+        self.state.lock().unwrap().samples.pop_front()
+    }
+
+    pub fn missing_usage(&self) -> bool {
+        self.state.lock().unwrap().missing
     }
 
     pub fn remaining(&self) -> u64 {
         self.limit.saturating_sub(self.charged())
-    }
-
-    pub fn reserve(self: &Arc<Self>, estimate: u64) -> Option<Reservation> {
-        let mut charged = self.charged.lock().unwrap();
-        if estimate > self.limit.saturating_sub(*charged) {
-            return None;
-        }
-        *charged += estimate;
-        Some(Reservation { budget: self.clone(), estimate, reported: false })
     }
 }
 
 pub struct Reservation {
     budget: Arc<InputBudget>,
     estimate: u64,
+    chars: u64,
+    completed: bool,
     reported: bool,
 }
 
@@ -81,14 +79,45 @@ pub struct UsageSample {
 }
 
 impl Reservation {
+    pub(crate) fn completed_response(&mut self) {
+        self.completed = true;
+    }
+
     pub fn report(&mut self, usage: UsageSample) {
         if !self.reported {
+            let mut state = self.budget.state.lock().unwrap();
             if let Some(actual) = usage.input {
-                let mut charged = self.budget.charged.lock().unwrap();
-                *charged = charged.saturating_sub(self.estimate).saturating_add(actual);
+                state.charged = state.charged.saturating_sub(self.estimate).saturating_add(actual);
+                state.last = Some((self.chars, actual));
+            } else {
+                state.missing = true;
             }
-            self.budget.samples.lock().unwrap().push_back(usage);
+            state.samples.push_back(usage);
             self.reported = true;
         }
     }
+}
+
+impl Drop for Reservation {
+    fn drop(&mut self) {
+        if self.completed && !self.reported {
+            self.report(UsageSample { input: None, cached: None });
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn estimates_use_half_the_initial_characters_then_usage_margin_and_growth() {
+    use serde_json::json;
+    let budget = Arc::new(InputBudget::new(150_000));
+    let first = json!("a".repeat(40_000));
+    let mut call = budget.reserve_body(&first).unwrap();
+    assert_eq!(budget.charged(), 20_001);
+    call.report(UsageSample { input: Some(14_000), cached: None });
+    let next = json!("a".repeat(40_200));
+    let mut call = budget.reserve_body(&next).unwrap();
+    assert_eq!(budget.charged(), 14_000 + 16_100 + 100);
+    call.report(UsageSample { input: Some(130_001), cached: None });
+    assert!(budget.reserve_body(&next).is_err());
 }

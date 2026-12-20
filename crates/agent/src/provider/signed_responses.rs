@@ -127,11 +127,7 @@ impl SignedResponses {
                 .signed
                 .budget
                 .as_ref()
-                .map(|budget| {
-                    budget
-                        .reserve_body(body)
-                        .ok_or_else(|| ProviderError::InvalidValue("the input budget would be exceeded".into()))
-                })
+                .map(|budget| budget.reserve_body(body).map_err(|message| ProviderError::InvalidValue(message.into())))
                 .transpose()?;
             let mut request = self.http.post(&self.endpoint).bearer_auth(access).json(body);
             if routing {
@@ -257,12 +253,13 @@ impl Provider for SignedResponses {
         messages: &[Message],
         tools: &[Tool],
     ) -> Result<MessageStream, ProviderError> {
+        let messages = super::responses_history(messages, self.get_name());
         let mut tools = tools.to_vec();
         tools.sort_by(|a, b| a.name.cmp(&b.name));
         loop {
             let routing = self.routing();
             let leading = !system.is_empty() && !self.use_instructions.load(Ordering::Relaxed);
-            let mut body = create_responses_request(model, if leading { system } else { "" }, messages, &tools)?;
+            let mut body = create_responses_request(model, if leading { system } else { "" }, &messages, &tools)?;
             if leading {
                 body["input"][0]["role"] = json!("developer");
             } else if !system.is_empty() {
@@ -326,6 +323,9 @@ fn metered_stream(
     tokens: Vec<HeaderValue>,
 ) -> Result<MessageStream, ProviderError> {
     let stream = stream_responses_compat(response, None)?;
+    if let Some(reservation) = &mut reservation {
+        reservation.completed_response();
+    }
     Ok(Box::pin(stream.map(move |mut item| {
         if let Err(error) = &mut item
             && let Some(detail) = error.details_mut()

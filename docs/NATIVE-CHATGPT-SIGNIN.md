@@ -45,6 +45,11 @@ that uses the plan; on Pro it does not apply. The user sees and manages each app
   in memory and is cleared at turn end, on model or endpoint change, or when the sign-in changes.
   If the endpoint rejects a routing header or field, Switch retries once with the routing
   additions removed and remembers that response for the endpoint during the sign-in.
+- **Reasoning replay:** The Responses provider stamps reasoning with an opaque identity for
+  the configured endpoint and its credentials. For ChatGPT sign-in the identity uses the
+  user-and-workspace-bound OAuth registration, so a token refresh keeps the identity. Reasoning
+  and its summary stay with that identity. Old shared provider names are excluded from replay,
+  and the visible conversation stays in place.
 - **Models:** `GET https://api.openai.com/v1/models` answers `{"models": [{"slug", "display_name",
   "visibility"}]}` with this token, not the usual `data`; only `visibility: "list"` is to be shown.
 - **Storage:** access, refresh and ID tokens stay in the system's credential store (plan decision
@@ -75,8 +80,10 @@ reads three temporary files in separate steps. The second turn reuses the open s
 third reopens its temporary transcript. The report gives input and cached tokens for every model
 call, with missing usage shown explicitly. The temporary transcript and files are removed.
 `--max-input` sets one budget for all model attempts, including retries, with a default of 150,000.
-Each attempt reserves an estimate before sending. The charge stays in the budget if usage is
-unavailable. `--pause` controls seconds before each model request in cache mode (default 5).
+The first attempt reserves one token per two serialized characters. Later attempts reserve the
+last reported input plus 15% and an allowance for added characters at the same rate. The check
+stops if reported input is missing or the reservation exceeds the remaining budget.
+`--pause` controls seconds before each model request in cache mode (default 5).
 The other options are `--port <n>`, `--localhost` and `--no-browser`. Manual sign-in puts the
 authorization link in a temporary file and removes it after the callback or timeout.
 
