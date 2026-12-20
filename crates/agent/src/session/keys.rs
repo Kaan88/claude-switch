@@ -36,15 +36,23 @@ impl Inner {
         let client =
             Arc::new(crate::provider::build_for_session(&self.config_with(key), &self.id).map_err(|e| e.to_string())?);
         keys.client = Some(client.clone());
-        keys.capture = Some(Arc::new(Capture::new(client.clone())));
+        keys.capture = Some(Arc::new(Capture::new(client.clone(), self.used.clone())));
         Ok(client)
     }
 
     /// The request provider of the session's turns: its client, keeping the last request for a
     /// summary (`compaction::Capture`). The client is made here first when none is yet.
     pub(super) fn capture(&self) -> Result<Arc<Capture>, String> {
+        self.summary_client().map(|(_, capture)| capture)
+    }
+
+    /// Read the capture and its destination under one lock, including after a key replacement.
+    pub(super) fn summary_client(&self) -> Result<(Config, Arc<Capture>), String> {
         self.client()?;
-        Ok(self.keys.lock().unwrap().capture.clone().expect("made with the client"))
+        let keys = self.keys.lock().unwrap();
+        let capture = keys.capture.clone().ok_or("The session key changed. Try again.")?;
+        let config = self.config_with(keys.now.clone().unwrap_or_else(|| self.config.api_key.clone()));
+        Ok((config, capture))
     }
 
     /// The session's destination as a request of it goes out: its settings with the key in use

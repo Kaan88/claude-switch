@@ -100,7 +100,13 @@ fn now() -> i64 {
 
 fn client() -> Result<reqwest::Client, String> {
     crate::runtime::install_crypto();
-    reqwest::Client::builder().timeout(HTTP_LIMIT).build().map_err(|e| e.to_string())
+    // As every client of a provider's: a redirect inside the address it was sent to is followed,
+    // one to another address is not, so a refresh token goes where the sign-in server is.
+    reqwest::Client::builder()
+        .timeout(HTTP_LIMIT)
+        .redirect(crate::provider::redirects(None, false))
+        .build()
+        .map_err(|e| e.to_string())
 }
 
 /// Reads the sign-in server's endpoints from its discovery document. Only https addresses are

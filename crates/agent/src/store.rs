@@ -155,6 +155,7 @@ impl Store {
         c.messages()
             .iter()
             .rev()
+            .filter(|m| !crate::history::inherited(m))
             .find(|m| m.content.iter().any(|c| matches!(c, MessageContent::ToolRequest(r) if r.id == call)))
             .and_then(crate::news::launch)
     }

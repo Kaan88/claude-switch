@@ -81,5 +81,7 @@ fake = []
 
 [dev-dependencies]
 claude-switch-agent = { path = ".", features = ["fake"] }
+# The tests' guard for the keys they save (`secret::testing::Keys`).
+claude-switch-core = { path = "../core", features = ["test-support"] }
 # Magic Context's store, read only, by the opencode_usage example. Bundled: nothing to install.
 rusqlite = { version = "0.44", features = ["bundled"] }

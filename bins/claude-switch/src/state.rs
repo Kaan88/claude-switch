@@ -540,6 +540,11 @@ impl AppState {
             desktop_folder_open: None,
             check_again: None,
             shell_notice: Default::default(),
+            // Under test every AppState has a queue of its own: one test's shell failure is
+            // never shown by another test's window.
+            #[cfg(test)]
+            shell_queue: std::sync::Arc::new(crate::shell_open::Queue::default()),
+            #[cfg(not(test))]
             shell_queue: crate::shell_open::global().clone(),
             gone_folder_choice: None,
             opening: None,

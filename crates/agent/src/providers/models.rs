@@ -127,8 +127,10 @@ pub(crate) async fn list(
                 let usable = if preset.family == Family::OpenRouter {
                     m["supported_parameters"].as_array().is_some_and(|p| p.iter().any(|v| v == "tools"))
                 } else {
+                    // By the provider's own name: the client is named by its connection
+                    // (`provider::responses_identity`), which knows no model.
                     client.provider.skip_canonical_filtering()
-                        || known(client.provider.get_name(), id)
+                        || known(&preset.id, id)
                             .is_none_or(|m| m.modalities.input.contains(&Modality::Text) && m.tool_call)
                 };
                 usable.then(|| id.to_owned())

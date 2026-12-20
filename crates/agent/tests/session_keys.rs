@@ -265,3 +265,42 @@ fn a_side_question_a_title_and_a_subagent_carry_the_key_in_use() {
         "the child's file keeps its parent's old key out too"
     );
 }
+
+#[test]
+fn a_mid_turn_summary_uses_the_replacement_and_hides_both_keys() {
+    let dir = Dir::new("summary");
+    let file = dir.0.join("s.jsonl");
+    let (release, gate) = mpsc::channel();
+    let step = fake::anthropic_turn(
+        &[A1],
+        &[Call("read", "Read", json!({"file_path":"missing.txt"}))],
+        Tokens { input: 17_000, ..Default::default() },
+    );
+    let model = FakeModel::start(vec![
+        fake::Reply::Gate(gate, Box::new(step)),
+        said(&json!({"findings":format!("result {A1} {B1}")}).to_string()),
+        said("Done."),
+    ]);
+    let mut c = config(&model.url, &dir.0);
+    c.context_window = Some(32_000);
+    c.compaction = Some(claude_switch_agent::compaction::Policy::local(Default::default()));
+    let current = Arc::new(Mutex::new(A1));
+    let (load, _) = loader(current.clone());
+    let (wake, told) = woke();
+    let s = Session::open_tab("s".into(), c, Some(&file), wake, Some(load)).unwrap();
+    s.send("Read the file");
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while model.model_requests().is_empty() {
+        assert!(Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    replace(&s, &current, B1);
+    release.send(()).unwrap();
+    assert!(matches!(until_idle(&s, &told).last(), Some(Event::Idle(End::Done))));
+    assert!(keys_sent(&model) == [Some(A1.into()), Some(B1.into()), Some(B1.into())]);
+    for r in &model.model_requests()[1..] {
+        let body = r.json().to_string();
+        assert!(!body.contains(A1) && !body.contains(B1));
+    }
+    assert!(texts(&dir.0).iter().all(|t| !t.contains(A1) && !t.contains(B1)));
+}

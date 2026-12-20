@@ -92,7 +92,12 @@ pub(crate) fn build(config: &Config, choice: &Choice, session: Option<&str>) -> 
     }
     let inner = connect(config, preset, choice, &address, session)?;
     let model = model(config, preset);
-    Ok(Client { provider: redacted(inner, config.api_key.clone()), model })
+    // Named by its connection, whatever client it has: signed reasoning stays with that one.
+    let named = Arc::new(crate::provider::Identified::new(
+        inner,
+        crate::provider::responses_identity(&preset.id, config.endpoint_name.as_deref(), &address, &[]),
+    ));
+    Ok(Client { provider: redacted(named, config.api_key.clone()), model })
 }
 
 pub(crate) fn redacted(inner: Arc<dyn Provider>, key: Secret) -> Arc<dyn Provider> {
@@ -276,21 +281,14 @@ fn ollama_options(config: &Config) -> OllamaOptions {
 /// For the clients that make their connection themselves: each request goes out over one of ours,
 /// which follows no redirect to another origin.
 fn own_client(config: &Config, address: &str) -> Result<RequestBuilderDecorator> {
-    let origin = url::Url::parse(address)?.origin();
-    let client = reqwest::Client::builder()
+    let guarded = crate::provider::guard(config).is_some();
+    let builder = reqwest::Client::builder()
         .user_agent("claude-switch")
         .connect_timeout(std::time::Duration::from_secs(30))
         .read_timeout(READ_TIMEOUT)
-        .redirect(reqwest::redirect::Policy::custom(move |attempt| {
-            if attempt.previous().len() >= 10 {
-                attempt.error("too many redirects")
-            } else if attempt.url().origin() == origin {
-                attempt.follow()
-            } else {
-                attempt.error("the provider redirected to another address")
-            }
-        }))
-        .build()?;
+        .redirect(crate::provider::redirects(Some(address), guarded));
+    // Under a guard every request sent is one the guard allowed: none is tried again unseen.
+    let client = if guarded { builder.retry(reqwest::retry::never()) } else { builder }.build()?;
     let then = rerouted(config);
     let guard = crate::provider::guard(config);
     Ok(Arc::new(move |request: reqwest::RequestBuilder| {

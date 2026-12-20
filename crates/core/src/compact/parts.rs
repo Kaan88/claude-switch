@@ -14,6 +14,11 @@ impl Handover {
     /// Opt in separately for each snapshot. Ordinary Claude handovers
     /// have no cache and make exactly the requests they always made.
     pub fn with_parts(mut self, background: bool, clean: impl Fn(&str) -> String + Send + Sync + 'static) -> Self {
+        // Mask whole fields before a part boundary can split a key.
+        for work in self.turns.iter_mut().flat_map(|turn| &mut turn.work) {
+            let (super::Work::Answer(text) | super::Work::Tool(text) | super::Work::Failure(text)) = work;
+            *text = clean(text);
+        }
         self.parts = Some(Options { background, clean: Box::new(clean) });
         self
     }
@@ -67,7 +72,7 @@ impl<'a> Cache<'a> {
         if let Some(fields) = self.saved.get(&key)
             && (!self.native || informative(fields))
         {
-            return Ok(fields.clone());
+            return Ok(fields.clone().map(|field| (options.clean)(&field)));
         }
         let mut fields = summarize_step(name, input, self.native, submit)?;
         for field in &mut fields {

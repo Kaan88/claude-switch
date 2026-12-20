@@ -1347,6 +1347,72 @@ fn a_picture_waits_for_model_support_and_stays_unsent_on_timeout() {
     release.send(()).unwrap();
 }
 
+/// An undo confirmed with a message that has a picture: the message waits for the model's
+/// capability with its confirmation, and when the lookup ends the confirmation is checked again
+/// at delivery and the undo is made final with the message. The message is not left held.
+#[test]
+fn an_undo_confirmed_with_a_picture_keeps_its_confirmation_through_the_lookup() {
+    let dir = tempfile_dir("picture-undo");
+    let model = FakeModel::start(vec![answer("First."), answer("Second.")]);
+    let mut pane = open(&model, &dir);
+    pane.send(1, "msg_first", "First");
+    pane.until("first answered", |p| {
+        p.kinds().iter().any(|k| matches!(k, ItemKind::Assistant { markdown, .. } if markdown == "First."))
+    });
+    // The answer is shown as it streams: the undo waits for the turn's end.
+    pane.until("the first turn ended", |p| !p.port.inner.lock().unwrap().session.is_running());
+    let (release, blocked) = mpsc::channel();
+    {
+        let mut inner = pane.port.inner.lock().unwrap();
+        // This in-memory session never asks for a title. Once the first turn
+        // is committed, the old fixture's version zero must be refused.
+        inner.stage_undo("msg_first".into(), false);
+        let staged = inner.session.staged().unwrap();
+        let stale = super::revert_info(&staged, inner.session.cwd(), 0);
+        assert!(super::confirmed_undo(Some(&staged), &stale, &inner.session).is_err());
+        assert_eq!(model.model_requests().len(), 1);
+        let mut models = inner.status.models.clone();
+        models[0].images = Some(true);
+        let wake = inner.wake.clone();
+        inner.model_lookup = Some(
+            ModelLookup::start(
+                move || wake(),
+                move |_, _| {
+                    blocked.recv().unwrap();
+                    models
+                },
+            )
+            .unwrap(),
+        );
+        let text = PromptText {
+            full: "Second".into(),
+            pictures: Arc::new(vec![claude_switch_core::transcript::Picture::inline("image/png", vec![1])]),
+            ..Default::default()
+        };
+        let expected = inner.status.revert.clone();
+        inner.send_text("msg_second".into(), text, expected.as_ref());
+        assert_eq!(inner.status.outgoing[0].state, SendState::Held, "waits for the lookup");
+        assert!(inner.session.staged().is_some(), "not final before the message goes");
+    }
+    release.send(()).unwrap();
+    pane.until("second sent", |p| {
+        p.kinds().iter().any(|k| matches!(k, ItemKind::Assistant { markdown, .. } if markdown == "Second."))
+    });
+    {
+        let inner = pane.port.inner.lock().unwrap();
+        assert!(inner.session.staged().is_none(), "the undo is final with the message");
+        assert!(inner.status.revert.is_none(), "the pane shows no staged undo");
+        // Taken removes the outgoing row before the answer arrives.
+        assert!(!inner.status.outgoing.iter().any(|o| o.id == "msg_second"));
+        assert!(pane.put_back.is_empty());
+    }
+    let requests = model.model_requests();
+    assert_eq!(requests.len(), 2);
+    let body = requests.iter().map(|r| r.json()).find(|r| r["messages"].to_string().contains("image/png")).unwrap();
+    let said = body["messages"].to_string();
+    assert!(said.contains("Second") && !said.contains("First"));
+}
+
 #[test]
 fn custom_gateway_names_get_pictures_after_lookup_in_both_formats() {
     let dir = tempfile_dir("gateway-picture");

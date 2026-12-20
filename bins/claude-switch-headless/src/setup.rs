@@ -165,6 +165,9 @@ pub fn config(
     let saved = user_roots.map(settings::load);
     let variables = excluded_variables(endpoint, &key, roots);
     let mut c = Config::new(endpoint.format, endpoint.base_url.clone(), key, &args.model);
+    if let Target::Saved(name) = &args.target {
+        c.endpoint_name = Some(name.clone());
+    }
     c.shell_env_remove = variables;
     c.cwd = cwd.to_path_buf();
     c.load_instructions = !args.no_instructions;

@@ -324,14 +324,17 @@ pub(crate) fn answered(c: &Conversation) -> Scan {
 
 fn delivery(c: &Conversation, mut visible: bool, recent: usize) -> Scan {
     let messages = c.messages();
-    let mut scan = Scan { last_notice: messages.last().is_some_and(is_news), ..Scan::default() };
+    let mut scan = Scan {
+        last_notice: messages.last().is_some_and(|m| !crate::history::inherited(m) && is_news(m)),
+        ..Scan::default()
+    };
     let mut answered = false;
     let mut evidence = Vec::new();
     // Before the newest summary the model reads what the summary keeps of the messages there
     // (`compaction::projected`); the rest is hidden until told again.
     let same_session = visible;
     let mut kept: Option<HashSet<usize>> = None;
-    for (i, m) in messages.iter().enumerate().rev() {
+    for (i, m) in messages.iter().enumerate().rev().filter(|(_, m)| !crate::history::inherited(m)) {
         for content in &m.content {
             if let MessageContent::ToolRequest(r) = content {
                 scan.calls.insert(r.id.clone());
@@ -377,6 +380,11 @@ pub(crate) fn legacy(c: &mut Conversation, records: &mut Vec<crate::tools::shell
     let mut requests = HashMap::new();
     let mut old: Vec<Record> = Vec::new();
     for m in c.messages_mut() {
+        // A fork's inherited messages are the conversation as it was: work the source started is
+        // not rebuilt from them.
+        if crate::history::inherited(m) {
+            continue;
+        }
         if m.metadata.operation_note(NOTE, "reads").is_some() {
             continue;
         }

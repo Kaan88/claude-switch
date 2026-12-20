@@ -133,6 +133,20 @@ fn start<'a>(id: &'a str, command: &str) -> Call<'a> {
     Call(id, "Bash", json!({"command": command, "run_in_background": true, "description": format!("work {id}")}))
 }
 
+/// The session in `dir` under `key`, kept in `name`.jsonl there.
+fn keyed(model: &FakeModel, dir: &Path, name: &str, key: &str) -> Tab {
+    let (tx, rx) = mpsc::channel();
+    let tx = std::sync::Mutex::new(tx);
+    let wake = Arc::new(move || {
+        let _ = tx.lock().unwrap().send(());
+    });
+    let mut config = Config::new(Format::Anthropic, &model.url, Secret::new(key), "sonnet");
+    config.cwd = dir.to_path_buf();
+    config.claude_home = None;
+    let s = Session::open_file(name, config, &dir.join(format!("{name}.jsonl")), wake).unwrap();
+    Tab { s, woke: rx, events: Vec::new(), dir: dir.to_path_buf(), hold: "AskUserQuestion" }
+}
+
 fn turn(calls: &[Call]) -> Reply {
     fake::anthropic_turn(&[], calls, Tokens::default())
 }
@@ -239,6 +253,100 @@ fn a_handovers_first_message_leaves_what_stop_left_waiting() {
     t.s.send("and now?");
     t.turns(3);
     assert!(news(&model, 3).contains("built it"), "with the user's own message");
+}
+
+/// The key is replaced while background work runs, and the work ends with the old key in its
+/// output; then the session hands over to one on the new key. Nothing of the destination, its
+/// file, what it tells the model or what the model reads back, has the old key: what the source
+/// keeps out is kept out in the destination before anything moves, and what moves is read masked.
+#[test]
+fn a_handover_keeps_the_sources_keys_out_of_the_destination() {
+    const OLD: &str = "sk-fixture-old-key-000001";
+    const NEW: &str = "sk-fixture-new-key-000002";
+    // More than a notice carries, so the rest is read back with BashOutput.
+    let wrote = format!("built with {OLD} {}", "x".repeat(5000));
+    let read = Call("read", "BashOutput", json!({"bash_id": "bash_1"}));
+    let model = FakeModel::start(vec![
+        turn(&[start("b1", &after("a", &wrote, 0))]),
+        say("Running."),
+        turn(&[read]),
+        say("Told."),
+    ]);
+    let dir = folder("handover-keys");
+    let mut a = keyed(&model, &dir, "source", OLD);
+    a.s.send("build");
+    a.turns(1);
+    a.go("a");
+    a.until("the work ended", |t| t.s.shells().first().is_some_and(|s| s.ended.is_some()));
+    a.s.settle().unwrap();
+    assert_eq!(a.s.shells().len(), 1);
+
+    // The key is replaced meanwhile: the destination is a session on the new one.
+    let mut b = keyed(&model, &dir, "next", NEW);
+    let basis = a.s.prepare_history_read().unwrap();
+    a.s.handover_to(basis, &b.s).unwrap();
+    drop(a);
+    b.s.send("What came of it?");
+    b.turns(1);
+    // Told of the end: the end of the output, which has no key in it.
+    let told = sent(&model, 2);
+    assert!(told.contains("task-notification") && told.contains("Only the end of its output is here"), "{told}");
+    assert!(!told.contains(OLD), "the old key is the model's in the destination: {told}");
+    // The rest, read back with BashOutput: masked, as long as the key.
+    let read = sent(&model, 3);
+    assert!(read.contains(&format!("built with {}", "*".repeat(OLD.len()))), "masked as it is read: {read}");
+    assert!(!read.contains(OLD), "the old key is the model's in what it reads: {read}");
+    assert_eq!(b.s.shells().len(), 1, "the ended work is the destination's to read");
+    for name in ["source.jsonl", "next.jsonl"] {
+        let text = std::fs::read_to_string(dir.join(name)).unwrap();
+        for key in [OLD, NEW] {
+            assert!(!text.contains(key), "{name} holds a key");
+        }
+        assert!(text.contains(&format!("built with {}", "*".repeat(OLD.len()))), "{name} keeps the masked output");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A fork takes over the conversation as it was, not the live ledger: the command the original
+/// started is not restored as lost in the fork, nor told of there, also once the fork is opened
+/// again. The original's work and news are untouched: it still runs there, and its end is told
+/// there.
+#[test]
+fn a_fork_does_not_inherit_the_live_ledger() {
+    let model = FakeModel::start(vec![
+        turn(&[start("b1", &after("a", "built it", 0))]),
+        say("Running."),
+        say("More."),
+        say("In the fork."),
+        say("In the fork again."),
+        say("It ended."),
+    ]);
+    let dir = folder("fork-ledger");
+    let mut t = open(&model, &dir);
+    t.s.send("build");
+    t.turns(1);
+    assert_eq!(t.s.shells().len(), 1, "the command runs in the original");
+    let second = t.s.send("more");
+    t.turns(2);
+    // From the second prompt, as the window forks: the journal up to it.
+    let fork = dir.join("fork.jsonl");
+    claude_switch_agent::history::History::fork_before(&dir.join("s.jsonl"), &fork, "fork", &second).unwrap();
+    for said in ["In the fork.", "In the fork again."] {
+        let mut fork = keyed(&model, &dir, "fork", "k");
+        assert!(fork.s.shells().is_empty(), "no work of the original is the fork's");
+        fork.s.send(said);
+        fork.turns(1);
+        let fork_told = fork.s.conversation();
+        assert!(
+            !fork_told.messages().iter().any(|m| m.as_concat_text().contains("task-notification")),
+            "the fork is told of work it never started"
+        );
+    }
+    assert_eq!(t.s.shells()[0].ended, None, "still running in the original");
+    t.go("a");
+    t.turns(3);
+    assert!(news(&model, 5).contains("built it"), "the original hears of the end");
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -946,4 +1054,45 @@ fn a_foreground_command_that_wrote_a_lot_keeps_its_start_and_end() {
     // The command itself is in the request, and ends with THE END too: the answer's end is the last.
     let end = answer.rfind("THE END").unwrap_or_else(|| panic!("no end: {answer}"));
     assert!(at("line 0\\") < at("characters cut") && at("characters cut") < end, "{answer}");
+}
+
+#[test]
+fn a_forks_first_command_has_its_own_notice_and_offset() {
+    let model = FakeModel::start(vec![
+        turn(&[start("original", &after("a", "original result", 0))]),
+        say("Running."),
+        say("Seen."),
+        say("Later."),
+        turn(&[start("fresh", &after("b", "fresh result", 0))]),
+        say("Running."),
+        say("Seen."),
+        say("Again."),
+    ]);
+    let dir = folder("fork-receipts");
+    let mut source = open(&model, &dir);
+    source.s.send("start");
+    source.turns(1);
+    source.go("a");
+    source.turns(2);
+    assert!(news(&model, 2).contains("original result"));
+    let later = source.s.send("later");
+    source.turns(3);
+    claude_switch_agent::history::History::fork_before(&dir.join("s.jsonl"), &dir.join("fork.jsonl"), "fork", &later)
+        .unwrap();
+    let mut fork = keyed(&model, &dir, "fork", "k");
+    fork.s.send("start again");
+    fork.turns(1);
+    fork.go("b");
+    fork.turns(2);
+    let told = news(&model, 6);
+    assert!(told.contains("source session"));
+    assert_eq!(told.matches("<task-id>bash_1</task-id>").count(), 2);
+    assert_eq!(told.matches("fresh result").count(), 1);
+    drop(fork);
+    let mut reopened = keyed(&model, &dir, "fork", "k");
+    reopened.s.send("again");
+    reopened.turns(1);
+    assert_eq!(news(&model, 7).matches("fresh result").count(), 1);
+    assert_eq!(reopened.wakes(), 0);
+    let _ = std::fs::remove_dir_all(&dir);
 }

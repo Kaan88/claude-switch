@@ -27,6 +27,15 @@ pub(crate) fn mark_fork_prefix(conversation: &mut Conversation) {
         if let Some(inference) = &mut message.metadata.inference {
             inference.provider_session_id = None;
         }
+        if !inherited(message)
+            && crate::news::is_news(message)
+            && let Some(MessageContent::Text(t)) = message.content.first_mut()
+        {
+            t.text.insert_str(
+                0,
+                "Historical notice from the source session. Its task IDs do not refer to jobs in this fork.\n",
+            );
+        }
         message.metadata.set_operation_note(FORK_PREFIX, "inherited", json!(true));
     }
 }
@@ -361,6 +370,11 @@ impl History {
                     break;
                 }
                 if !matches!(kind, Some("user" | "assistant" | OWN_TYPE)) {
+                    continue;
+                }
+                // The live ledger is not the conversation's: the fork starts none of the source's
+                // work and is told of none, as it goes on in the source.
+                if record["op"] == "work" {
                     continue;
                 }
                 // A replacement counts only at the byte it was written for. Read as it was here,
@@ -1173,7 +1187,11 @@ fn read(
                 }
                 crate::store::apply(&mut conversation, &effect);
             }
-            Some(Line::ForkPrefix) => mark_fork_prefix(&mut conversation),
+            Some(Line::ForkPrefix) => {
+                // Older forks copied ledger entries before this marker.
+                work.clear();
+                mark_fork_prefix(&mut conversation);
+            }
             None if matches!(record["type"].as_str(), Some("user" | "assistant" | OWN_TYPE)) => {
                 understood = false;
             }

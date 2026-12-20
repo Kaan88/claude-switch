@@ -57,7 +57,7 @@ Switch retries without them. A refusal of the developer role triggers a retry wi
 
 API-key Responses sessions use the endpoint address and sign-in method to identify saved
 reasoning. If the endpoint rejects that reasoning after a key change, Switch retries once and
-sends the rest of the conversation without the encrypted reasoning for that session.
+sends the rest of the conversation without the encrypted reasoning for that session. Headless resumes also check the saved endpoint name.
 
 The manual sign-in check reports cached tokens over tool steps, a later turn and a reopened
 session with an approximately 14,000-token prompt. See `NATIVE-CHATGPT-SIGNIN.md`.
@@ -233,7 +233,7 @@ When a handover is ready, a separate notice brings the new session the results t
 - A bridge `run` that takes longer than a call may hold the turn moves to the background like any
   call, and waits for its job once its answer names one. The model's own `result` call for a job the
   background waited for is answered from that wait, so the end is not told twice.
-- `BashOutput` gives the next 28 KB of what was not read. A long notice previews the end and
+- `BashOutput` gives the next 28 KB of what was not read. Keys are masked before paging. A possible key prefix waits until resolved. A long notice previews the end and
   leaves the whole report available to read in order.
 - Subagents are not woken (`Config::wake` is off): their Task call is over once they answer. A
   command of theirs ends at its time limit, as before.
@@ -269,7 +269,7 @@ When a handover is ready, a separate notice brings the new session the results t
 - Right-click a sent prompt and choose **Fork from this prompt**. A new tab starts with the
   conversation before that prompt and puts the prompt in its message box. This also works across
   compaction. The new tab uses the same working folder and leaves project files as they are.
-  The fork starts with its permission switches off and has its own live jobs.
+  The fork starts with its permission switches off and has its own live jobs. Earlier notices belong to the source and do not count as reads in the fork.
 - In the Files panel, open a diff and click a line. Shift-click extends the range. **Add comment**
   appends a quote with the file, line range, and comment to the draft. Repeat to collect more comments.
   If the diff changes while you write, select the lines again before adding the comment.

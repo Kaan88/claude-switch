@@ -156,10 +156,12 @@ impl Progress {
     }
 }
 
+type Current = dyn Fn() -> Result<(Config, Arc<Capture>), String> + Send + Sync;
+
 pub(crate) struct Running {
     pub progress: Arc<Progress>,
     pub runner: InferenceRunner<'static, Loaded, Effect>,
-    pub capture: Arc<Capture>,
+    pub current: Box<Current>,
     pub file: PathBuf,
     pub config: Config,
     pub policy: Policy,
@@ -173,10 +175,10 @@ pub(crate) struct Running {
 }
 
 impl Running {
-    fn writer_config(&self) -> Config {
-        let mut config = self.config.clone();
+    fn writer_config(&self) -> Result<(Config, Arc<Capture>), String> {
+        let (mut config, capture) = (self.current)()?;
         config.summary = Some((self.budget.clone(), self.cancel.clone()));
-        config
+        Ok((config, capture))
     }
 
     /// Every key the session used so far.
@@ -213,11 +215,15 @@ impl Running {
             return;
         }
         self.progress.scanned.store(size, Ordering::Relaxed);
-        let (file, policy, config, cancel, progress) =
-            (self.file.clone(), self.policy.clone(), self.writer_config(), self.cancel.clone(), self.progress.clone());
+        let Ok((config, capture)) = self.writer_config() else {
+            self.progress.writing.store(false, Ordering::Release);
+            return;
+        };
+        let (file, policy, cancel, progress) =
+            (self.file.clone(), self.policy.clone(), self.cancel.clone(), self.progress.clone());
         let budget = self.budget.clone();
         let redact = self.redactor();
-        let source = Snapshot::new(&self.config, conversation.clone(), Some(self.capture.clone()), redact.clone());
+        let source = Snapshot::new(&config, conversation.clone(), Some(capture), redact.clone());
         let task = tokio::task::spawn_blocking(move || {
             let stopped = || cancel.is_cancelled() || progress.closed.load(Ordering::Acquire);
             if !stopped()
@@ -246,10 +252,10 @@ impl Running {
             if attempt > 0 {
                 tokio::time::sleep(std::time::Duration::from_millis(500)).await;
             }
-            let (file, policy, config, cancel) =
-                (self.file.clone(), self.policy.clone(), self.writer_config(), self.cancel.clone());
+            let (config, capture) = self.writer_config().map_err(anyhow::Error::msg)?;
+            let (file, policy, cancel) = (self.file.clone(), self.policy.clone(), self.cancel.clone());
             let redact = self.redactor();
-            let source = Snapshot::new(&self.config, conversation.clone(), Some(self.capture.clone()), redact.clone());
+            let source = Snapshot::new(&config, conversation.clone(), Some(capture), redact.clone());
             let result = tokio::task::spawn_blocking(move || {
                 let stopped = || cancel.is_cancelled();
                 let session = claude_switch_core::sessions::read_transcript(&file)
@@ -351,7 +357,7 @@ impl Inference<Loaded, Effect> for Running {
         } else {
             emit
         };
-        self.capture.begin(c);
+        (self.current)().map_err(anyhow::Error::msg)?.1.begin(c);
         let mut result = self.runner.infer(s, request, input, target).await?;
         // Only retry a rejected request, never a partial stream (which may
         // already have advertised a tool). Keep the failed request out of history.

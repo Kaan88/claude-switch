@@ -256,9 +256,10 @@ fn undo_can_cross_an_appended_compaction() {
     s.redo(false).unwrap();
     assert_eq!(prompt_ids(&s), prompts);
     s.stage_undo(&prompts[1], false).unwrap();
-    s.commit_undo().unwrap();
-    assert_eq!(prompt_ids(&s), prompts[..1]);
-    assert!(s.conversation().messages() == &original.messages()[..at]);
+    let next = s.try_send("Continue", s.undo_boundary().as_ref()).unwrap();
+    idle(&s, &wake);
+    assert_eq!(prompt_ids(&s), [prompts[0].clone(), next]);
+    assert!(s.conversation().messages().starts_with(&original.messages()[..at]));
 }
 
 #[test]
@@ -296,7 +297,7 @@ fn a_handover_after_an_undo_leaves_out_the_undone_turn() {
     s.try_send("Go on", s.undo_boundary().as_ref()).unwrap();
     assert!(std::fs::metadata(&file).unwrap().len() - size < 512);
     idle(&s, &wake);
-    s.commit_undo().unwrap();
+    assert!(s.staged().is_none());
     let session = claude_switch_core::sessions::read_transcript(&file).expect("a session");
     let handover = claude_switch_core::compact::Handover::read(session, "native".into()).unwrap();
     let mut seen = String::new();

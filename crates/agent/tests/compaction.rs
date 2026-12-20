@@ -630,16 +630,16 @@ fn one_request_through_many_compactions_stop_and_undo() {
     assert!(created.exists());
     assert_eq!(s.shown().iter().filter(|x| matches!(x.kind, ShownKind::Compacted(_))).count(), 9);
     s.stage_undo(&id, true).unwrap();
-    s.commit_undo().unwrap();
-    assert!(!created.exists());
-    assert!(s.shown().is_empty());
+
     model.push(fake::anthropic_turn(
         &[],
         &[Call("old-child", "SessionHistory", json!({"task":"child-task","start":1}))],
         Tokens::default(),
     ));
     model.push(fake::anthropic_turn(&["ok"], &[], Tokens::default()));
-    s.send("new branch");
+    s.try_send("new branch", s.undo_boundary().as_ref()).unwrap();
+    assert!(!created.exists());
+    assert!(s.conversation().messages().iter().all(|m| !m.is_compaction_summary()));
     assert!(idle(&s, &rx).iter().any(|e| matches!(e,Event::ToolResult{id,is_error:true,..} if id=="old-child")));
 }
 
@@ -855,11 +855,11 @@ fn legacy_compaction_recovers_instructions_for_projection_recall_and_undo() {
             .any(|e| matches!(e,Event::ToolResult{id,output,..} if id=="lookup" && output.contains("standing rule")))
     );
     s.stage_undo(original[2].id.as_ref().unwrap(), false).unwrap();
-    s.commit_undo().unwrap();
-    drop(s);
-    let (s, wake) = session(&model, &path);
-    s.send("new work");
+    s.try_send("new work", s.undo_boundary().as_ref()).unwrap();
     idle(&s, &wake);
+    drop(s);
+    let (s, _) = session(&model, &path);
+    assert!(!s.conversation().messages().iter().any(|m| m.as_concat_text().contains("later request")));
     let wire = model.model_requests()[2].json()["messages"].to_string();
     assert!(wire.contains("standing rule") && !wire.contains("later request"));
 }

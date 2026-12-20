@@ -843,6 +843,7 @@ impl Session {
             undo.forget_staged_unless(|id| conversation.messages().iter().any(|m| m.id.as_deref() == Some(id)));
         }
         let mut cx = cx.with_undo(undo.clone()).with_rules(config.rules.clone()).with_wake(config.wake);
+        cx.shells.mask_output(used.clone());
         cx.read_files.clone_from(&config.read_files);
         // Read before the context is the tools': through its checks, and before it is moved.
         let skills = crate::skills::load(&cx, &config.cwd, config.claude_home.as_deref(), config.own_folder.as_deref());
@@ -917,7 +918,7 @@ impl Session {
             config,
             keys: Mutex::new(crate::session::keys::Keys {
                 now: None,
-                capture: client.clone().map(|client| Arc::new(crate::compaction::Capture::new(client))),
+                capture: client.clone().map(|client| Arc::new(crate::compaction::Capture::new(client, used.clone()))),
                 client,
             }),
             key_changed: OnceLock::new(),
@@ -1028,18 +1029,6 @@ impl Session {
             .collect();
         let at = prompts.iter().position(|p| p == message_id)?;
         Some(prompts[at..].to_vec())
-    }
-
-    /// Makes the staged undo final: the undone messages leave the conversation. The window
-    /// confirms a staged undo with the message that follows it (`try_send`); a caller that
-    /// confirmed it on its own uses this.
-    pub fn commit_undo(&self) -> Result<(), String> {
-        let (state, _) = self.action_state().map_err(|e| e.to_string())?;
-        if state.running || !state.asking.is_empty() {
-            return Err("Stop the turn before undoing.".into());
-        }
-        let Some(staged) = self.staged() else { return Ok(()) };
-        self.inner.commit_staged(&staged)
     }
 
     /// Undoes to prompt `message_id`: it and what follows are to be hidden, and with `files` the
@@ -1181,8 +1170,7 @@ impl Session {
 
     /// The conversation as this session has it, for a summary written from it.
     pub fn summary_snapshot(&self) -> Result<crate::compaction::Snapshot, String> {
-        let config = self.inner.own_config()?;
-        let capture = self.inner.capture()?;
+        let (config, capture) = self.inner.summary_client()?;
         Ok(crate::compaction::Snapshot::new(&config, self.conversation(), Some(capture), self.redactor()))
     }
 
@@ -1276,10 +1264,10 @@ impl Session {
         self.flush_results()?;
         self.inner.save_news()?;
         let target = &next.inner.tools.context().shells;
-        let running = shells.transfer(&self.inner.store.answered(), target);
-        // Work that goes on in the destination may bring a result with a key of this session in
-        // it: the destination keeps every key used here out too.
+        // Before anything of this session reaches the destination: every key this session ever
+        // used is kept out there too, of its file and of what it shows and tells.
         next.keep_out(&self.inner.redactor());
+        let running = shells.transfer(&self.inner.store.answered(), target);
         next.settle()?;
         if let (Some(old), Some(new)) = (&self.inner.config.shared_mcp, &next.inner.config.shared_mcp) {
             new.inherit(old);
@@ -2031,7 +2019,10 @@ impl Inner {
         let inference = match (&self.config.compaction, &self.file) {
             (Some(policy), Some(file)) => Step::Inference(Arc::new(crate::compaction::Running {
                 runner,
-                capture,
+                current: {
+                    let inner = self.clone();
+                    Box::new(move || inner.summary_client())
+                },
                 file: file.path().to_owned(),
                 config: self.config.clone(),
                 policy: policy.clone(),

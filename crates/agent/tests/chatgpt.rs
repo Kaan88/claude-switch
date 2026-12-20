@@ -145,6 +145,40 @@ fn a_token_that_ends_soon_is_refreshed_once_and_a_responses_session_sends_it() {
     assert!(!session.conversation().messages().iter().any(|m| m.as_concat_text().contains(system)));
 }
 
+/// The sign-in's own client keeps the rule of every other: a token server that answers a refresh
+/// with a redirect to another address does not have the refresh token delivered there. One
+/// inside its own address is followed.
+#[test]
+fn a_token_server_cannot_redirect_a_refresh_to_another_address() {
+    let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    let old = || Grant {
+        client_id: "app_1".into(),
+        access: "at-1".into(),
+        refresh: "rt-1".into(),
+        id_token: None,
+        expires_at: 0,
+        scope: "chatgpt.tokens.use.direct".into(),
+        email: None,
+    };
+    for status in [307, 308] {
+        let other = FakeModel::start(vec![]);
+        let to = format!("{}/oauth/token", other.url);
+        let server = FakeModel::start(vec![Reply::status_with(status, &[("location", &to)], json!({}))]);
+        let signed = Signed::new(old(), format!("{}/oauth/token", server.url), |_| {});
+        assert!(rt.block_on(signed.access()).is_err(), "{status} is no token");
+        assert_eq!(server.model_requests().len(), 1, "{status}: asked once");
+        assert!(other.requests().is_empty(), "{status}: the refresh token reached another address");
+    }
+    let server = FakeModel::start(vec![
+        Reply::status_with(307, &[("location", "/oauth/token/renewed")], json!({})),
+        tokens("at-2", None, &uuid::Uuid::new_v4().to_string(), 3600),
+    ]);
+    let signed = Signed::new(old(), format!("{}/oauth/token", server.url), |_| {});
+    assert_eq!(rt.block_on(signed.access()).unwrap(), "at-2", "inside its own address: followed");
+    let paths: Vec<_> = server.model_requests().iter().map(|r| r.path.clone()).collect();
+    assert_eq!(paths, ["/oauth/token", "/oauth/token/renewed"]);
+}
+
 fn signed_session(model: &FakeModel, signed: Arc<Signed>, system: &str) -> (Session, mpsc::Receiver<()>) {
     let (tx, rx) = mpsc::channel();
     let tx = Mutex::new(tx);

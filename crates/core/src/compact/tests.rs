@@ -123,6 +123,23 @@ fn native_replacement_resets_tasks_and_never_exports_local_appendices() {
 }
 
 #[test]
+fn native_writer_masks_before_part_boundaries() {
+    let t = TempDir::new("masked-parts");
+    let (session, _) = fixture(&t, &[message("user", json!("work")), message("assistant", json!("abcd-hidden-field"))]);
+    let data = Handover::read(session, "native".into())
+        .unwrap()
+        .native(true)
+        .with_parts(false, |s| s.replace("hidden-field", "[removed]"));
+    let mut sent = String::new();
+    data.visit_parts(8, |part, _| {
+        sent.push_str(part);
+        Ok::<_, ()>(())
+    })
+    .unwrap();
+    assert!(sent.contains("[removed]") && !sent.contains("hidden-field"));
+}
+
+#[test]
 fn a_failed_final_merge_can_be_retried_without_rewriting_good_parts() {
     let t = TempDir::new("retry-parts");
     let (session, _) = fixture(&t, &[message("user", json!("prompt")), message("assistant", json!("a".repeat(52000)))]);

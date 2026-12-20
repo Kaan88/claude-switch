@@ -161,7 +161,10 @@ impl Evidence {
     ) -> Result<String, String> {
         if !self.source.matches(writer) {
             let budget = super::Policy::local_part_chars(writer).saturating_sub(256);
-            return self.public.make(focus, budget, |input| send(writer, input));
+            let redact = self.source.redact.clone().and(&writer.api_key);
+            return self.public.make(&redact.text(focus), budget, |input| {
+                send(writer, &redact.text(input)).map(|answer| redact.debug_text(&answer))
+            });
         }
         self.own(focus, writer, stopped)
     }
@@ -176,7 +179,8 @@ impl Evidence {
         let capture = self.source.capture.as_ref().ok_or("The tab's summary client is unavailable.")?;
         // Every key the session used, and the writer's own.
         let redact = self.source.redact.clone().and(&writer.api_key);
-        let focus = excerpt(focus, 512);
+        let focus = redact.text(focus);
+        let focus = excerpt(&focus, 512);
         let prompt = redact.debug_text(&format!(
             "{INSTRUCTION}
 Focus for this summary: {focus}"
@@ -470,7 +474,7 @@ mod tests {
             None,
             Redactor::default(),
         );
-        let text = parts(source.history.messages(), &Redactor::new(&config.api_key), 16_000).join("");
+        let text = parts(source.history.messages(), &Redactor::new(&config.api_key), 13).join("");
         assert!(text.contains("the key is [key removed]"), "{text}");
         assert!(text.contains("echo [key removed]") && text.contains("declined for [key removed]"), "{text}");
         assert!(!text.contains(key) && text.contains("it said [key removed]"), "{text}");

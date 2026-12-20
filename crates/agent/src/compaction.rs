@@ -123,7 +123,7 @@ pub(crate) fn weight(m: &Message) -> usize {
         .sum()
 }
 
-fn shorten(m: &mut Message, limit: usize, index: usize) {
+fn shorten(m: &mut Message, limit: usize, index: usize, redact: &Redactor) {
     use claude_switch_core::compact::excerpt;
     for block in &mut m.content {
         if let MessageContent::ToolResponse(response) = block
@@ -136,6 +136,7 @@ fn shorten(m: &mut Message, limit: usize, index: usize) {
                 .filter_map(|c| c.as_text().map(|t| t.text.as_str()))
                 .collect::<Vec<_>>()
                 .join("\n");
+            let text = redact.text(&text);
             // A screenshot can be the only result. Clip the accompanying
             // diagnostics independently, never flatten media into text.
             use rmcp::model::ContentBlock;
@@ -184,7 +185,7 @@ fn replay_from(before: &[Message], summary: &str) -> usize {
 /// Steering belongs with the preceding exchange. Always keep the newest batch. A notice of
 /// background work is never kept: what no answer followed is told again after the summary
 /// (`news::scan`), so the model reads each end once.
-fn tail(before: &[Message], tokens: usize, verbatim: &str, replay: usize) -> Vec<(usize, Message)> {
+fn tail(before: &[Message], tokens: usize, verbatim: &str, replay: usize, redact: &Redactor) -> Vec<(usize, Message)> {
     let mut messages = before.iter().enumerate().rev().filter(|(_, m)| visible(m) && !crate::news::is_news(m));
     let batches = std::iter::from_fn(|| {
         let mut batch = Vec::new();
@@ -214,13 +215,14 @@ fn tail(before: &[Message], tokens: usize, verbatim: &str, replay: usize) -> Vec
                 batch.reverse();
                 let limit = (tokens * 3 / count.max(1)).clamp(256, 12000);
                 for (index, m) in &mut batch {
-                    shorten(m, limit, *index);
+                    shorten(m, limit, *index, redact);
                     if m.role == rmcp::model::Role::Assistant {
                         for b in &mut m.content {
                             if let MessageContent::Text(t) = b
                                 && t.text.len() > tokens * 3
                             {
-                                t.text = claude_switch_core::compact::excerpt(&t.text, tokens * 3).into_owned();
+                                t.text = claude_switch_core::compact::excerpt(&redact.text(&t.text), tokens * 3)
+                                    .into_owned();
                             }
                         }
                     }
@@ -290,7 +292,7 @@ fn local(before: &[Message], cut: usize, budget: usize, recall: bool, replay: us
                                 calls.detail(&format!(
                                     "#{} {}",
                                     i + 1,
-                                    claude_switch_core::compact::excerpt(&t.text, budget.min(4096))
+                                    claude_switch_core::compact::excerpt(&redact.text(&t.text), budget.min(4096))
                                 ));
                             }
                             // A retained exchange already carries the answer after its question.
@@ -303,7 +305,7 @@ fn local(before: &[Message], cut: usize, budget: usize, recall: bool, replay: us
                                 && (name == "Bash" && t.text.starts_with("Command running in the background with ID:")
                                     || name == "Task")
                             {
-                                calls.detail(&claude_switch_core::compact::excerpt(&t.text, 320));
+                                calls.detail(&claude_switch_core::compact::excerpt(&redact.text(&t.text), 320));
                             }
                         }
                     }
@@ -327,7 +329,8 @@ fn local(before: &[Message], cut: usize, budget: usize, recall: bool, replay: us
     }
     for (i, text) in words {
         let index = i + 1;
-        let _ = writeln!(out, "User message {index}: {}", claude_switch_core::compact::excerpt(&text, cap));
+        let _ =
+            writeln!(out, "User message {index}: {}", claude_switch_core::compact::excerpt(&redact.text(&text), cap));
         if text.len() > cap {
             let source = if recall { "SessionHistory" } else { "the session transcript" };
             let _ = writeln!(out, "User text shortened. Full text in {source}, messages {index} through {index}.");
@@ -360,7 +363,7 @@ pub(crate) fn recent_tokens(point: Option<u64>) -> usize {
 /// are in the conversation. [`projected`] sends the same; the ledger (`news::scan_kept`) reads
 /// the places to know what the model was told of.
 pub(crate) fn retained(messages: &[Message], at: usize, tokens: usize) -> Vec<usize> {
-    kept_before(messages, at, tokens).messages.into_iter().map(|(at, _)| at).collect()
+    kept_before(messages, at, tokens, &Redactor::default()).messages.into_iter().map(|(at, _)| at).collect()
 }
 
 /// What [`retained`] keeps, with what else the projection needs of the same summary.
@@ -373,12 +376,12 @@ struct Kept {
     legacy: bool,
 }
 
-fn kept_before(messages: &[Message], at: usize, tokens: usize) -> Kept {
+fn kept_before(messages: &[Message], at: usize, tokens: usize, redact: &Redactor) -> Kept {
     let before = &messages[..at];
     let legacy = messages.get(at + 1).is_some_and(legacy_continuation);
     let verbatim = if legacy { messages[at].as_concat_text() } else { String::new() };
     let replay = replay_from(before, &verbatim);
-    Kept { messages: tail(before, tokens, &verbatim, replay), replay, legacy }
+    Kept { messages: tail(before, tokens, &verbatim, replay, redact), replay, legacy }
 }
 
 pub(crate) fn projected(c: &Conversation, point: Option<u64>, redact: &Redactor) -> Option<Conversation> {
@@ -387,7 +390,7 @@ pub(crate) fn projected(c: &Conversation, point: Option<u64>, redact: &Redactor)
     let tokens = recent_tokens(point);
     let mut note = messages[at].clone();
     let before = &messages[..at];
-    let Kept { messages: mut kept, replay, legacy } = kept_before(messages, at, tokens);
+    let Kept { messages: mut kept, replay, legacy } = kept_before(messages, at, tokens, redact);
     let cut = kept.first().map_or(at, |(i, _)| *i);
     let recall = note.metadata.operation_note("native", "recall") == Some(&serde_json::Value::Bool(true));
     let mut extra = local(before, cut, tokens * 2, recall, replay, redact);
@@ -400,7 +403,7 @@ pub(crate) fn projected(c: &Conversation, point: Option<u64>, redact: &Redactor)
                 if let MessageContent::Text(t) = b
                     && t.text.len() > tokens * 3
                 {
-                    t.text = claude_switch_core::compact::excerpt(&t.text, tokens * 3).into_owned();
+                    t.text = claude_switch_core::compact::excerpt(&redact.text(&t.text), tokens * 3).into_owned();
                     let source = if recall { "SessionHistory" } else { "the session transcript" };
                     extra.push_str(&format!(
                         "\nUser text shortened. Full text in {source}, messages {} through {}.",
@@ -499,7 +502,7 @@ mod tests {
         let picture: ContentBlock = serde_json::from_value(serde_json::json!({"type":"resource","resource":{"uri":"file:///pic","mimeType":"image/jpeg","blob":"YWFh".repeat(5000)}})).unwrap();
         let mut m = Message::user().with_tool_response("pic", Ok(CallToolResult::success(vec![picture])));
         assert_eq!(weight(&m), 4867);
-        shorten(&mut m, 256, 0);
+        shorten(&mut m, 256, 0, &Redactor::default());
         assert_eq!(weight(&m), 4867);
         let c = Conversation::new_unvalidated([m]);
         let input = serde_json::json!({"start":1});
@@ -534,7 +537,7 @@ mod tests {
             let budget = recent_tokens(Some(actual));
             assert_eq!((actual, budget, actual - budget as u64), (point, kept, room));
             let messages = vec![Message::assistant().with_text("x".repeat(3000)); 20];
-            assert_eq!(tail(&messages, budget, "", 0).len(), kept / 1000);
+            assert_eq!(tail(&messages, budget, "", 0, &Redactor::default()).len(), kept / 1000);
         }
     }
 

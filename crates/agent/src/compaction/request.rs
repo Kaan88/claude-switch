@@ -34,12 +34,13 @@ struct State {
 pub(crate) struct Capture {
     /// The client each request goes through, and the summary written from what it kept.
     pub client: Arc<Client>,
+    used: Arc<Mutex<crate::redact::Redactor>>,
     state: Mutex<State>,
 }
 
 impl Capture {
-    pub fn new(client: Arc<Client>) -> Self {
-        Self { client, state: Mutex::default() }
+    pub fn new(client: Arc<Client>, used: Arc<Mutex<crate::redact::Redactor>>) -> Self {
+        Self { client, used, state: Mutex::default() }
     }
 
     pub fn begin(&self, c: &Conversation) {
@@ -74,13 +75,25 @@ impl Provider for Capture {
         {
             let mut state = self.state.lock().unwrap();
             if let Some(boundary) = state.boundary.take() {
-                state.last = Some(Arc::new(Request {
-                    boundary,
-                    model: model.clone(),
-                    system: system.to_owned(),
-                    messages: messages.to_vec(),
-                    tools: tools.to_vec(),
-                }));
+                // Keep only a masked copy. If it cannot be represented, use fallback parts.
+                let redact = self.used.lock().unwrap().clone();
+                state.last = (|| {
+                    Some(Arc::new(Request {
+                        boundary,
+                        model: model.clone(),
+                        system: redact.text(system).into_owned(),
+                        messages: if redact.is_empty() {
+                            messages.to_vec()
+                        } else {
+                            super::evidence::clean(&redact, messages).ok()?
+                        },
+                        tools: if redact.is_empty() {
+                            tools.to_vec()
+                        } else {
+                            super::evidence::clean(&redact, tools).ok()?
+                        },
+                    }))
+                })();
             }
         }
         self.client.provider.stream(model, system, messages, tools).await
