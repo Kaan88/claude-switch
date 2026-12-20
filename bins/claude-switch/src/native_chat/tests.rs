@@ -1113,3 +1113,101 @@ fn work_that_ends_while_the_user_types_starts_turns_and_leaves_the_draft() {
     assert_eq!(pane.draft(), "and then please tidy up", "the box is left alone");
     assert_eq!(model.model_requests().len(), 4);
 }
+
+/// The meter settles news that was not told yet, as the window asks before it starts the session
+/// again on another model or writes a handover: a session opened on the file then reads it, and
+/// does not call the work lost.
+#[test]
+fn the_meter_settles_untold_news_for_the_next_session_on_the_file() {
+    let dir = tempfile_dir("settle");
+    let after = |name: &str, text: &str| {
+        if cfg!(windows) {
+            format!("while (!(Test-Path '{name}')) {{ Start-Sleep -Milliseconds 50 }}; Write-Output '{text}'")
+        } else {
+            format!("while [ ! -e '{name}' ]; do sleep 0.05; done; echo '{text}'")
+        }
+    };
+    let start = Call(
+        "b1",
+        "Bash",
+        json!({"command": after("a", "built it"), "run_in_background": true, "description": "Job b1"}),
+    );
+    let (gate, gated) = mpsc::channel();
+    // The third request names the session once the first turn is over.
+    let model = FakeModel::start(vec![
+        fake::anthropic_turn(&[], &[start], Tokens::default()),
+        answer("It runs."),
+        answer("Building"),
+        Reply::Gate(gated, Box::new(answer("never read"))),
+        answer("It is built."),
+    ]);
+    let (tx, rx) = mpsc::channel();
+    let tx = Mutex::new(tx);
+    let wake: Wake = Arc::new(move || {
+        let _ = tx.lock().unwrap().send(());
+    });
+    let mut config = Config::new(Format::Anthropic, format!("{}/v1", model.url), Secret::new("k"), "sonnet");
+    config.cwd = dir.clone();
+    config.system_prompt = "Test.".into();
+    let file = dir.join("native-1.jsonl");
+    let meter = Arc::new(Meter::default());
+    let port = {
+        let session = Session::open_file("native-1", config.clone(), &file, wake.clone()).unwrap();
+        NativePort::new(
+            session,
+            ModelRef { provider: "Claude".into(), id: "sonnet".into(), variant: None },
+            Some(200_000),
+            meter.clone(),
+            wake.clone(),
+        )
+    };
+    let mut pane =
+        Pane { port, woke: rx, items: BTreeMap::new(), status: Status::default(), put_back: Vec::new(), resets: 0 };
+    pane.drain();
+    assert!(pane.port.send(Command::Send { operation: 1, id: "msg-1".into(), text: "build".into() }));
+    pane.until("the command asks", |p| !p.status.asks.is_empty());
+    for ask in std::mem::take(&mut pane.status.asks) {
+        let Ask::Permission(ask) = ask else { panic!("a permission ask") };
+        assert!(pane.port.send(Command::Permission { key: ask.key, decision: Decision::Once, message: None }));
+    }
+    pane.until("the first turn is over", |p| p.status.panels.shells.len() == 1 && p.status.run == RunState::Idle);
+    pane.until("the session is named", |_| model.model_requests().len() == 3);
+    // A turn the user stops: nothing is told by itself after it.
+    assert!(pane.port.send(Command::Send { operation: 2, id: "msg-2".into(), text: "wait".into() }));
+    pane.until("the model is asked", |_| model.model_requests().len() == 4);
+    assert!(pane.port.send(Command::Stop));
+    pane.until("stopped", |p| p.status.run == RunState::Idle);
+    std::fs::write(dir.join("a"), "").unwrap();
+    pane.until("the command ended", |p| p.status.panels.shells[0].state == ChildState::Finished);
+    // What the window does before it starts the session again on another model.
+    let settled = meter.settle.call().expect("no turn runs: it could settle");
+    pane.drain();
+    assert_eq!(meter.settle.call(), Some(settled), "settled once: nothing is left to save");
+    assert_eq!(
+        meter.version.load(std::sync::atomic::Ordering::Relaxed),
+        settled,
+        "the pane reads the version it settled at"
+    );
+    drop(pane);
+    let _ = gate.send(());
+    let s = Session::open_file("native-1", config, &file, wake).unwrap();
+    let lines: Vec<String> = s
+        .shown()
+        .into_iter()
+        .filter_map(|s| match s.kind {
+            claude_switch_agent::shown::ShownKind::Background(text) => Some(text),
+            _ => None,
+        })
+        .collect();
+    assert!(lines.len() == 1 && lines[0].contains("built it"), "{lines:?}");
+    assert!(s.shells().is_empty(), "not lost: it was told");
+    s.send("well?");
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while !s.drain().iter().any(|e| matches!(e, claude_switch_agent::Event::Idle(_))) {
+        assert!(Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let last = model.model_requests()[4].json()["messages"].to_string();
+    assert_eq!(last.matches("built it").count(), 1, "{last}");
+    assert!(!last.contains("ended when the session was closed"), "{last}");
+}

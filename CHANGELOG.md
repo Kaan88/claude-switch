@@ -25,7 +25,7 @@
 - The native agent keeps completed tool results in the conversation if a save fails, and retries the save before accepting more work.
 
 - The headless native agent keeps prompt acknowledgements and turn results in order when a save fails or a job is stopped. It reports unsupported pictures before sending a request and keeps the final result after its background shell status.
-
+- **A native tab wakes its agent when background work ends.** A command started in the background or moved there at its time limit, a long call of an MCP server, and the jobs claude-workers' bridge starts tell the agent when they end, with their output: between two steps of a running turn, or by starting a turn in an idle tab (a small "Task notification" line says why). Each end is told once, also through a compaction, an undo, a model pick or a restart; the news does not start a turn's budget of model calls over, and a turn that only news started stops after 40 model calls and says so. `BashOutput` reads a long report part by part.
 ## 0.1.29 (2026-12-18)
 
 - With Claude Workers in CLI mode, the Claude Code update check now also checks the Workers bridge copy OpenCode runs (`bridge\opencode-v1\workers-bridge.exe`, registered as `cliworkers` in OpenCode's config): it must carry the reader checked with the new version, as the Claude bridges must, or the update waits and the notice names it. Not registered, or Print JSON mode, is not checked.

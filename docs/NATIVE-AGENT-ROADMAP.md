@@ -117,6 +117,9 @@ Agreed on 2026-12-20 for the first usable version:
 - **Waking the agent when background work ends** (a command or a worker job). The owner: "crucial,
   must be added in first version." Built (2026-12-20, `docs/NATIVE-AGENT.md`, "Background
   work"), after OpenCode; not yet tried with the real bridge and a real model. Subagents still block.
+  After a review (2026-12-20): whether the model was told of an end is read from the conversation
+  (`news::scan`), never a flag, so it holds through a model pick, a compaction, a handover, an undo,
+  a restart, an explicit `result` or `BashOutput` call and a cancel.
 - **Global instructions and skills folders of Switch's own**, Claude's as the fallback; 64 KiB of
   project instructions, with a notice when a file is cut or grows long.
 - **The system prompt must be cached** with ChatGPT sign-in: OpenCode found that GPT-6.2 does not cache

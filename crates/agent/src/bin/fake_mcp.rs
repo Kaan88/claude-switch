@@ -3,7 +3,8 @@
 //!
 //! With `FAKE_JOBS`, a folder, it also has what claude-workers' bridge has: `run` starts
 //! `job_<n>-<label>`, which is done once `<job>.done` with its answer is in the folder; `result`
-//! waits for it, `cancel` ends it, `list` counts; and `slow`, which waits for a file.
+//! waits for it, `cancel` ends it, `list` counts; and `slow`, which waits for a file. With
+//! `FAKE_RUN_GATE`, a file, `run` answers once that file is there.
 
 use std::io::{BufRead, Write};
 use std::path::PathBuf;
@@ -44,7 +45,14 @@ fn main() {
                 "run" => {
                     started += 1;
                     let label = args["label"].as_str().unwrap_or_default();
-                    Some(format!("started job_{started}-{label} on worker w (m), limit 60s."))
+                    let answer = format!("started job_{started}-{label} on worker w (m), limit 60s.");
+                    // With `FAKE_RUN_GATE`, a file: `run` answers once the file is there, as a
+                    // bridge does that takes long to start a job.
+                    if let Some(gate) = std::env::var_os("FAKE_RUN_GATE") {
+                        when_there(id.clone(), PathBuf::from(gate), move |_| answer);
+                        continue;
+                    }
+                    Some(answer)
                 }
                 "result" => {
                     when_there(id.clone(), done(&args["job"]), |answer| answer);

@@ -336,11 +336,20 @@ impl Mcp {
                 "Not made again: the background already waits for this ({id}). {WILL_HEAR}"
             ))]);
         }
+        // The bridge's `result`, for a job the background waited for and has the answer of: that
+        // answer, so the model does not hear of the end twice.
+        if jobs
+            && tool == RESULT
+            && let Some(shells) = shells
+            && let Some(answer) = shells.answer_of(&server, &input)
+        {
+            return CallToolResult::success(vec![ContentBlock::text(answer)]);
+        }
         let client = match self.connection(index).await {
             Ok(client) => client,
             Err(why) => return CallToolResult::error(vec![ContentBlock::text(why)]),
         };
-        let (mut answer, cancel) = self.start_call(client.clone(), tool.clone(), arguments, call_id);
+        let (mut answer, cancel) = self.start_call(client.clone(), tool.clone(), arguments, call_id, None);
         let end = cancel.clone().drop_guard();
         let limit = if shells.is_some() { patience.unwrap_or(PATIENCE) } else { CALL_LIMIT };
         match (tokio::time::timeout(limit, &mut answer).await, shells) {
@@ -355,10 +364,15 @@ impl Mcp {
                     && let Some(job) = crate::news::started_job(&crate::news::answer_text(&result).0)
                 {
                     let wait = serde_json::json!({"job": job});
-                    let (answer, cancel) =
-                        self.start_call(client, RESULT.into(), wait.as_object().cloned(), &format!("{call_id}-wait"));
+                    let (answer, cancel) = self.start_call(
+                        client,
+                        RESULT.into(),
+                        wait.as_object().cloned(),
+                        &format!("{call_id}-wait"),
+                        None,
+                    );
                     let answer = async move { crate::news::answer_text(&answer.await) };
-                    let id = shells.add_call(call_id, (server, RESULT.into(), wait), cancel, answer);
+                    let id = shells.add_call(call_id, (server, RESULT.into(), wait), cancel, |_| answer);
                     result.content.push(ContentBlock::text(format!(
                         "In this session you need not wait for the job with `result`: that {MOVED}{id}. {WILL_HEAR}"
                     )));
@@ -368,8 +382,29 @@ impl Mcp {
             (Err(_), Some(shells)) => {
                 // The call goes on: from here on only the background work can cancel it.
                 end.disarm();
-                let answer = async move { crate::news::answer_text(&answer.await) };
-                let id = shells.add_call(call_id, (server, tool, input), cancel, answer);
+                // A bridge `run` that took long waits for its job once the answer names it, as
+                // one that answered in time does.
+                let after = (jobs && tool == "run")
+                    .then(|| (client, self.session.clone(), self.cwd.clone(), call_id.to_owned()));
+                let id = shells.add_call(call_id, (server, tool, input), cancel, move |work| async move {
+                    let (text, is_error) = crate::news::answer_text(&answer.await);
+                    let Some((client, session, cwd, call_id)) = after else { return (text, is_error) };
+                    let Some(job) = (!is_error).then(|| crate::news::started_job(&text)).flatten() else {
+                        return (text, is_error);
+                    };
+                    let wait = serde_json::json!({"job": job});
+                    work.set_waiting(RESULT, wait.clone());
+                    let (answer, _token) = start_call(
+                        client,
+                        RESULT.into(),
+                        wait.as_object().cloned(),
+                        &format!("{call_id}-wait"),
+                        work.cancel_token(),
+                        &session,
+                        &cwd,
+                    );
+                    crate::news::answer_text(&answer.await)
+                });
                 CallToolResult::success(vec![ContentBlock::text(format!(
                     "The server has not answered yet, and the call {MOVED}{id}. It goes on there: do not make it \
                      again. {WILL_HEAR} KillShell ends the call."
@@ -389,24 +424,39 @@ impl Mcp {
         tool: String,
         arguments: Option<JsonObject>,
         call_id: &str,
+        parent: Option<CancellationToken>,
     ) -> (futures::future::BoxFuture<'static, CallToolResult>, CancellationToken) {
-        let cx = McpCallContext::new(self.session.clone(), Some(self.cwd.clone()), Some(call_id.to_owned()));
-        let cancel = CancellationToken::new();
-        let token = cancel.clone();
-        let answer = async move {
-            match connection.client.call_tool(&cx, &tool, arguments, token).await {
-                Ok(result) => result,
-                Err(rmcp::ServiceError::TransportClosed | rmcp::ServiceError::TransportSend(_)) => {
-                    connection.disconnected.store(true, Ordering::Release);
-                    CallToolResult::error(vec![ContentBlock::text(
-                        "The MCP server disconnected during the call. It may have run the tool. The call was not repeated.",
-                    )])
-                }
-                Err(e) => CallToolResult::error(vec![ContentBlock::text(format!("The MCP server failed: {e}"))]),
-            }
-        };
-        (Box::pin(answer), cancel)
+        start_call(connection, tool, arguments, call_id, parent, &self.session, &self.cwd)
     }
+}
+
+/// A call under way, and what cancels it: a child of `parent` when background work owns it, so
+/// ending that work ends the call.
+fn start_call(
+    connection: Arc<Connection>,
+    tool: String,
+    arguments: Option<JsonObject>,
+    call_id: &str,
+    parent: Option<CancellationToken>,
+    session: &str,
+    cwd: &std::path::Path,
+) -> (futures::future::BoxFuture<'static, CallToolResult>, CancellationToken) {
+    let cx = McpCallContext::new(session.to_owned(), Some(cwd.to_path_buf()), Some(call_id.to_owned()));
+    let cancel = parent.map_or_else(CancellationToken::new, |p| p.child_token());
+    let token = cancel.clone();
+    let answer = async move {
+        match connection.client.call_tool(&cx, &tool, arguments, token).await {
+            Ok(result) => result,
+            Err(rmcp::ServiceError::TransportClosed | rmcp::ServiceError::TransportSend(_)) => {
+                connection.disconnected.store(true, Ordering::Release);
+                CallToolResult::error(vec![ContentBlock::text(
+                    "The MCP server disconnected during the call. It may have run the tool. The call was not repeated.",
+                )])
+            }
+            Err(e) => CallToolResult::error(vec![ContentBlock::text(format!("The MCP server failed: {e}"))]),
+        }
+    };
+    (Box::pin(answer), cancel)
 }
 
 async fn discover(

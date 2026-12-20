@@ -9,7 +9,6 @@ use oi_kit_agent::events::AgentEvent;
 use oi_kit_agent::exit_on_error::ExitOnErrorOperation;
 use oi_kit_agent::inference::InferenceRunner;
 use oi_kit_agent::machine::{StateMachine, Step};
-use oi_kit_agent::max_turns::MaxTurnsOperation;
 use oi_kit_agent::operation::Emitter;
 use oi_kit_agent::tool::ToolOperation;
 use oi_kit_agent::tool_approval::{ToolApprovalOperation, confirmation_response_message};
@@ -33,6 +32,16 @@ pub type Wake = Arc<dyn Fn() + Send + Sync>;
 
 impl Drop for Inner {
     fn drop(&mut self) {
+        // What ended in the background and nobody saved the telling of goes into the
+        // conversation, as the next message would have brought it: a session opened on the file
+        // then knows the model reads it, and what the work wrote is not lost.
+        if self.config.wake
+            && let Ok(state) = self.state.try_lock()
+            && !state.running
+            && state.asking.is_empty()
+        {
+            let _ = self.save_news();
+        }
         if let Some(s) = &self.subagents {
             s.stop_all();
         }
@@ -80,6 +89,7 @@ pub(crate) fn clean_title(answer: &str) -> Option<String> {
 
 pub struct Session {
     inner: Arc<Inner>,
+    owns_session: bool,
 }
 
 struct Inner {
@@ -114,8 +124,6 @@ struct State {
     /// The turn goes on from words of the user (a question's answer, a reason for a no): news waits
     /// for a later step, so the model does not read it as part of them.
     answered: bool,
-    /// News a turn took, until it is known to be saved: the message's id and what it told of.
-    carried: Vec<(String, Vec<Arc<Background>>)>,
 }
 
 impl State {
@@ -460,8 +468,8 @@ impl Session {
         let tools = Arc::new(tools);
         if config.wake {
             // Work an earlier run left: the model is told with the next message, and no ID is used twice.
-            let (lost, last) = crate::news::lost(&store.snapshot());
-            tools.context().shells.restore(lost, last);
+            let scan = crate::news::scan(&store.snapshot());
+            tools.context().shells.restore(scan.open, scan.last);
         }
         if let Some(s) = &subagents {
             let events = events.clone();
@@ -512,7 +520,7 @@ impl Session {
             inner.events.push([Event::Shells]);
             inner.wake_soon();
         }));
-        Ok(Session { inner })
+        Ok(Session { inner, owns_session: true })
     }
 
     pub fn id(&self) -> &str {
@@ -621,7 +629,10 @@ impl Session {
         }
         let conversation = self.inner.store.snapshot();
         let compacted = crate::compaction::compacted(conversation.messages(), summary);
-        self.inner.store.replace(compacted).map_err(|e| format!("Could not save the compaction: {e}"))
+        self.inner.store.replace(compacted).map_err(|e| format!("Could not save the compaction: {e}"))?;
+        // A notice the summary hides that the model never answered is told again (`news::scan`).
+        self.inner.wake_soon();
+        Ok(())
     }
 
     /// The session's background shells, oldest first.
@@ -642,6 +653,26 @@ impl Session {
             names.extend(m.tools().into_iter().map(|t| t.name.to_string()).filter(|n| !without.contains(n)));
         }
         names
+    }
+
+    /// Another handle on this session.
+    pub fn handle(&self) -> Session {
+        Session { inner: self.inner.clone(), owns_session: false }
+    }
+
+    /// Saves what is told of background work that ended, as the next message would before it:
+    /// the model reads it with that message, and a session opened on the file in the meantime
+    /// knows it is told. For a window that starts the session again on another model, or writes
+    /// a summary of it. Nothing while a turn runs or a call waits for an answer; says whether it
+    /// could.
+    pub fn settle(&self) -> bool {
+        match self.inner.at_rest() {
+            Some(_) => {
+                let _ = self.inner.save_news();
+                true
+            }
+            None => false,
+        }
     }
 
     /// The session's MCP servers and where each stands.
@@ -713,7 +744,7 @@ impl Session {
         let submission = Submission { id: id.clone(), prompt: prompt.into() };
         let mut state = self.inner.state.lock().unwrap();
         if state.closed {
-            return;
+            return id;
         }
         if state.running {
             state.queue.push_back(submission);
@@ -923,6 +954,9 @@ impl Session {
 
 impl Drop for Session {
     fn drop(&mut self) {
+        if !self.owns_session {
+            return;
+        }
         let mut state = self.inner.state.lock().unwrap();
         state.closed = true;
         if let Some(cancel) = &state.cancel {
@@ -932,6 +966,9 @@ impl Drop for Session {
             s.stop_all();
         }
         if !state.running {
+            if state.asking.is_empty() {
+                let _ = self.inner.save_news();
+            }
             self.close_history();
         }
     }
@@ -961,15 +998,8 @@ impl Inner {
             let kept = Conversation::new_unvalidated(conversation.messages()[..at].iter().cloned());
             self.store.replace(kept).map_err(|e| format!("Could not save the undo: {e}"))?;
         }
-        // Work that only undone turns knew of is not told of.
-        let conversation = self.store.snapshot();
-        let calls: std::collections::HashSet<&str> = conversation
-            .messages()
-            .iter()
-            .flat_map(|m| &m.content)
-            .filter_map(|c| c.as_tool_request().map(|r| r.id.as_str()))
-            .collect();
-        self.tools.context().shells.forget_unless(|call| calls.contains(call));
+        // What the undone turns told of background work went with them: it is told again with the
+        // next message, and work only they knew of is not told of (`Shells::untold`).
         self.undo.commit(&prompts)
     }
 
@@ -980,14 +1010,19 @@ impl Inner {
         (!state.running && state.asking.is_empty()).then_some(state)
     }
 
+    /// Background work that ended and the conversation does not tell the model of.
+    fn untold(&self) -> Vec<Arc<Background>> {
+        self.tools.context().shells.untold(&self.store.snapshot())
+    }
+
     /// Whether background work that ended may go to the model now without the user.
     fn may_wake(&self, state: &State) -> bool {
-        self.config.wake && !state.quiet && !state.closed && !self.tools.context().shells.untold().is_empty()
+        self.config.wake && !state.quiet && !state.closed && !self.untold().is_empty()
     }
 
     /// Starts a turn shortly, if background work ended and nothing stands in the way then.
     fn wake_soon(self: &Arc<Self>) {
-        if !self.config.wake || self.tools.context().shells.untold().is_empty() {
+        if !self.config.wake || self.untold().is_empty() {
             return;
         }
         let this = Arc::downgrade(self);
@@ -1011,42 +1046,42 @@ impl Inner {
         });
     }
 
-    /// Takes what ended in the background as one message.
-    fn take_news(&self, steered: bool) -> Option<(Message, Vec<Arc<Background>>)> {
-        let ended = if self.config.wake { self.tools.context().shells.untold() } else { Vec::new() };
-        if ended.is_empty() {
+    /// The message about what ended in the background and the conversation does not tell of yet.
+    fn take_news(&self, steered: bool) -> Option<Message> {
+        if !self.config.wake {
             return None;
         }
-        let message = crate::news::message(&ended, steered);
-        ended.iter().for_each(|b| b.set_told(true));
-        Some((message, ended))
+        let ended = self.untold();
+        (!ended.is_empty()).then(|| crate::news::message(&ended, steered))
+    }
+
+    /// Saves that message, as the next one of the user would have it saved before it: the model
+    /// reads it with the next message.
+    fn save_news(&self) -> Result<(), String> {
+        self.take_news(false)
+            .map_or(Ok(()), |m| self.store.append(m).map_err(|e| format!("Could not save the message: {e}")))
     }
 
     /// Saves what starts a turn and tells of it: the news of background work, if any, then the
     /// user's message, each a message of its own. Ends the turn when it cannot be saved.
-    fn enter(&self, prompt: Option<Submission>) -> bool {
-        if prompt.is_some() {
+    fn enter(&self, submission: Option<Submission>) -> bool {
+        if submission.is_some() {
             let mut approvals = self.bash_approvals().lock().unwrap();
             approvals.ready.clear();
             approvals.waiting.clear();
         }
-        let news = self.take_news(false);
-        let mut saved = Ok(());
-        if let Some((message, ended)) = news {
-            saved = self.store.append(message);
-            if saved.is_err() {
-                ended.iter().for_each(|b| b.set_told(false));
-            }
-        }
-        if let (Ok(()), Some(prompt)) = (&saved, &prompt) {
-            saved = self.store.append(prompt.message(prompt.prompt.text.clone()));
+        let mut saved = self.save_news();
+        if let (Ok(()), Some(submission)) = (&saved, &submission) {
+            saved = self
+                .store
+                .append(submission.message(submission.prompt.text.clone()))
+                .map_err(|e| format!("Could not save the message: {e}"));
             if saved.is_ok() {
-                self.events.push([Event::Taken(prompt.id.clone())]);
+                self.events.push([Event::Taken(submission.id.clone())]);
             }
         }
-        let Err(e) = saved else { return true };
-        let message = format!("Could not save the message: {e}");
-        self.finish(End::Failed { kind: event::Failure::Other, message }, prompt.map(Submission::unsent));
+        let Err(message) = saved else { return true };
+        self.finish(End::Failed { kind: event::Failure::Other, message }, submission.map(Submission::unsent));
         false
     }
 
@@ -1081,13 +1116,6 @@ impl Inner {
             let next = {
                 let mut state = self.state.lock().unwrap();
                 state.answered = false;
-                // News the turn took and did not save (it was stopped between the two) waits again.
-                let conversation = self.store.snapshot();
-                for (id, ended) in state.carried.drain(..) {
-                    if !conversation.messages().iter().any(|m| m.id.as_ref() == Some(&id)) {
-                        ended.iter().for_each(|b| b.set_told(false));
-                    }
-                }
                 // After Stop, an error or a limit only the user starts the next turn.
                 state.quiet |= end != End::Done;
                 // Messages the turn took and could not save: they come back, and the ones behind
@@ -1187,16 +1215,19 @@ impl Inner {
             if std::mem::take(&mut state.answered) {
                 return None;
             }
-            let (message, ended) = this.take_news(true)?;
-            state.carried.push((message.id.clone().unwrap_or_default(), ended));
-            Some(message)
+            // What it tells of is told once the message is in the conversation (`Shells::untold`);
+            // stopped before that, it is told again.
+            this.take_news(true)
         });
         let steps: Vec<Step<'static, Loaded, crate::store::Effect>> = vec![
             Step::Operation(Arc::new(ExitOnErrorOperation)),
             Step::Operation(Arc::new(approval)),
             Step::Operation(Arc::new(tools)),
             Step::Operation(Arc::new(UnhandledToolCallsOperation::new())),
-            Step::Operation(Arc::new(MaxTurnsOperation::new(self.config.max_turns))),
+            Step::Operation(Arc::new(crate::budget::Budget {
+                max_turns: self.config.max_turns,
+                wake_turns: self.config.wake_turns,
+            })),
             Step::Operation(Arc::new(crate::steer::Steer { take, news })),
             Step::Inference(Arc::new(runner)),
         ];

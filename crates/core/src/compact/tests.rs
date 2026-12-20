@@ -1059,3 +1059,82 @@ fn a_failed_calls_error_text_reaches_the_summarizer_and_gets_its_own_section() {
     assert!(sent.contains("errors: failures that still matter"), "the request asks for the field");
     assert!(out.contains("## Errors and fixes\n\n> `EXACT_PANIC` at src/cache.rs:42; still open"), "{out}");
 }
+
+/// The native agent's notice that background work ended reaches a handover's summary when no
+/// model answer followed it: the model never read it, and a new session is the only way. One it
+/// answered after does not, and a compaction's summary carries none: the session tells of it
+/// again itself.
+#[test]
+fn an_unanswered_notice_of_background_work_reaches_a_handover_summary() {
+    let t = TempDir::new("compact-notice");
+    let notice = |text: &str| {
+        let mut r = message(
+            "user",
+            json!([{"type":"text","text":format!(
+            "<system-reminder>\n<task-notification>\n<result>{text}</result>\n</task-notification>\n</system-reminder>")}]),
+        );
+        r["version"] = json!("claude-switch-native");
+        r["origin"] = json!({"kind": "task-notification"});
+        r
+    };
+    let failed = || {
+        let mut r = message("assistant", json!([{"type":"text","text":"API Error: prompt is too long"}]));
+        r["isApiErrorMessage"] = json!(true);
+        r
+    };
+    let read = |records: &[Value], handover: bool| {
+        let (s, _) = fixture(&t, records);
+        let data = if handover {
+            Handover::read_cancel(s, "fixture".into(), || false)
+        } else {
+            Handover::read_for_compaction(s, "fixture".into(), || false)
+        }
+        .unwrap();
+        let mut requests = Vec::new();
+        let _ = data
+            .make("", PART_CHARS, |prompt| {
+                requests.push(prompt.to_owned());
+                Ok(r#"{"goal":"fixture"}"#.into())
+            })
+            .unwrap();
+        requests.join("\n")
+    };
+    let base = [
+        message("user", json!("build it")),
+        message("assistant", json!([tool("Bash", "b1", json!({"command": "cargo build", "run_in_background": true}))])),
+    ];
+    // The request the notice started failed: nobody read it, and the conversation is handed over.
+    let mut records = base.to_vec();
+    records.push(notice("BACKGROUND_RESULT_ONE"));
+    records.push(failed());
+    let body = read(&records, true);
+    assert!(
+        body.contains("BACKGROUND_RESULT_ONE") && body.contains("Notice from the program, not from the user:"),
+        "{body}"
+    );
+    assert!(!body.contains("<system-reminder>"), "{body}");
+    assert!(
+        !read(&records, false).contains("BACKGROUND_RESULT_ONE"),
+        "a compaction's summary leaves it to the session"
+    );
+    // Hidden by a compaction, still unanswered: carried as work of what follows.
+    let mut records = records.clone();
+    records.push(json!({"type": "native-agent", "op": "replace", "conversation": [
+        {"role": "user", "created": 9, "metadata": {"userVisible": false, "agentVisible": true, "compactionSummary": true},
+         "content": [{"type": "text", "text": "SUMMARY_TEXT"}]}
+    ]}));
+    let body = read(&records, true);
+    assert!(body.contains("BACKGROUND_RESULT_ONE") && body.contains("SUMMARY_TEXT"), "{body}");
+    // A notice the model answered after was read: nothing to carry.
+    let mut records = base.to_vec();
+    records.push(notice("BACKGROUND_RESULT_TWO"));
+    records.push(message("assistant", json!("Seen: it is built.")));
+    assert!(!read(&records, true).contains("BACKGROUND_RESULT_TWO"));
+    // Claude Code's own notices are not the native agent's: left as they were.
+    let mut records = base.to_vec();
+    let mut own = notice("CLAUDE_OWN_NOTICE");
+    own["version"] = json!("claude-code");
+    records.push(own);
+    records.push(failed());
+    assert!(!read(&records, true).contains("CLAUDE_OWN_NOTICE"));
+}
