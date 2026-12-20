@@ -363,6 +363,11 @@ impl History {
                 if !matches!(kind, Some("user" | "assistant" | OWN_TYPE)) {
                     continue;
                 }
+                // The live ledger is not the conversation's: the fork starts none of the source's
+                // work and is told of none, as it goes on in the source.
+                if record["op"] == "work" {
+                    continue;
+                }
                 // A replacement counts only at the byte it was written for. Read as it was here,
                 // it is read so in the fork: at its new place, or not at all.
                 if let Some(written_for) = record["replacesAt"].as_u64() {

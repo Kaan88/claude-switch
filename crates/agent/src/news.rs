@@ -360,6 +360,11 @@ pub(crate) fn legacy(c: &mut Conversation, records: &mut Vec<crate::tools::shell
     let mut requests = HashMap::new();
     let mut old: Vec<Record> = Vec::new();
     for m in c.messages_mut() {
+        // A fork's inherited messages are the conversation as it was: work the source started is
+        // not rebuilt from them.
+        if crate::history::inherited(m) {
+            continue;
+        }
         if m.metadata.operation_note(NOTE, "reads").is_some() {
             continue;
         }

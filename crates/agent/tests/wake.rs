@@ -307,6 +307,48 @@ fn a_handover_keeps_the_sources_keys_out_of_the_destination() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A fork takes over the conversation as it was, not the live ledger: the command the original
+/// started is not restored as lost in the fork, nor told of there, also once the fork is opened
+/// again. The original's work and news are untouched: it still runs there, and its end is told
+/// there.
+#[test]
+fn a_fork_does_not_inherit_the_live_ledger() {
+    let model = FakeModel::start(vec![
+        turn(&[start("b1", &after("a", "built it", 0))]),
+        say("Running."),
+        say("More."),
+        say("In the fork."),
+        say("In the fork again."),
+        say("It ended."),
+    ]);
+    let dir = folder("fork-ledger");
+    let mut t = open(&model, &dir);
+    t.s.send("build");
+    t.turns(1);
+    assert_eq!(t.s.shells().len(), 1, "the command runs in the original");
+    let second = t.s.send("more");
+    t.turns(2);
+    // From the second prompt, as the window forks: the journal up to it.
+    let fork = dir.join("fork.jsonl");
+    claude_switch_agent::history::History::fork_before(&dir.join("s.jsonl"), &fork, "fork", &second).unwrap();
+    for said in ["In the fork.", "In the fork again."] {
+        let mut fork = keyed(&model, &dir, "fork", "k");
+        assert!(fork.s.shells().is_empty(), "no work of the original is the fork's");
+        fork.s.send(said);
+        fork.turns(1);
+        let fork_told = fork.s.conversation();
+        assert!(
+            !fork_told.messages().iter().any(|m| m.as_concat_text().contains("task-notification")),
+            "the fork is told of work it never started"
+        );
+    }
+    assert_eq!(t.s.shells()[0].ended, None, "still running in the original");
+    t.go("a");
+    t.turns(3);
+    assert!(news(&model, 5).contains("built it"), "the original hears of the end");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn a_running_turn_hears_of_it_after_the_current_tool() {
     let model = FakeModel::start(vec![

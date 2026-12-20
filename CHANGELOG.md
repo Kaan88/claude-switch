@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- A fork takes over the conversation as it was, not the background work: it is not told that the original tab's work was lost, and that work goes on in the original tab.
 - A handover keeps every key the earlier session used out of the new one: of its file, and of what it is told and reads back, for work that had ended and for work that was still running.
 - No client follows a redirect to another address: the Responses transport of an API-key endpoint and the sign-in's token requests, as every other client before. Under the cache trial's request guard no redirect is followed and no request is sent again on its own.
 - Signed and encrypted reasoning stays with the connection it came from. Every provider and every saved endpoint has an identity of its provider, its endpoint name and its address, never of its key: switching between two connections under one address, or between two addresses of one provider, sends nothing of the first's reasoning to the second, and coming back replays its own. A session saved before goes on without that reasoning.
