@@ -541,19 +541,13 @@ fn asks_like(format: Format, own: &Recorded, side: &Recorded, what: &str) {
         assert!(side_history.last().unwrap().contains("Which?"), "{format:?}, {what}");
         return;
     }
-    // The question is added to the last message: what the tab sent, then the question.
-    let blocks = |v: &Value| match &v["content"] {
-        Value::Array(parts) => parts.clone(),
-        Value::String(text) => vec![json!({"type": "text", "text": text})],
-        other => vec![other.clone()],
-    };
-    let (sent, asked): (Vec<Value>, Vec<Value>) = (blocks(&last), blocks(&with_question));
-    assert_eq!(asked.len(), sent.len() + 1, "{format:?}, {what}: {with_question}");
+    // The question is added to the last message, as a block of its own or to its text: what the
+    // tab sent is there word for word, then the question.
     assert_eq!(last["role"], with_question["role"], "{format:?}, {what}");
-    for (a, b) in sent.iter().zip(&asked) {
-        assert_eq!(a.to_string(), b.to_string(), "{format:?}, {what}: {with_question}");
-    }
-    assert!(asked.last().unwrap().to_string().contains("Which?"), "{format:?}, {what}");
+    let (sent, asked) = (last["content"].to_string(), with_question["content"].to_string());
+    let cut = sent.len() - 1;
+    assert!(asked.starts_with(&sent[..cut]), "{format:?}, {what}: {with_question}");
+    assert!(asked.contains("Which?"), "{format:?}, {what}: {with_question}");
 }
 
 /// A side question starts as the tab's own request does: the same model settings and system
