@@ -29,7 +29,10 @@ impl Drop for Dir {
 fn woke() -> (Arc<dyn Fn() + Send + Sync>, mpsc::Receiver<()>) {
     let (tx, rx) = mpsc::channel();
     let tx = Mutex::new(tx);
-    (Arc::new(move || drop(tx.lock().unwrap().send(()))), rx)
+    let wake = Arc::new(move || {
+        let _ = tx.lock().unwrap().send(());
+    });
+    (wake, rx)
 }
 
 fn until_idle(s: &Session, wake: &mpsc::Receiver<()>) -> Vec<Event> {
@@ -244,7 +247,7 @@ fn a_side_question_a_title_and_a_subagent_carry_the_key_in_use() {
     }
     assert_eq!(s.side_question("Which?".into()).run().unwrap().text, "Side.");
     // The turn, the child, the turn's end, the title, the side question.
-    assert_eq!(keys_sent(&model), [Some(B1.to_owned()); 5]);
+    assert_eq!(keys_sent(&model), vec![Some(B1.to_owned()); 5]);
 
     replace(&s, &current, B2);
     s.send("Ask another child");

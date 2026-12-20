@@ -835,19 +835,30 @@ fn the_request_guard_is_asked_before_every_request_whatever_the_client() {
     let tanzu = [("TANZU_AI_ENDPOINT", "https://tanzu.example/"), ("TANZU_AI_STREAMING", "false")];
     // Each kind of client: a definition's for either engine, oi-kit's own builders, the ones that
     // make their connection themselves, and the one that takes a decorator.
-    let cases: Vec<(&str, &[(&str, &str)], &str, &dyn Fn() -> Vec<Reply>)> = vec![
-        ("groq", &[], "llama-3.3-70b-versatile", &openai_replies),
-        ("custom_deepseek", &[], "deepseek-chat", &openai_replies),
-        ("openai", &[], "gpt-6.1-sol", &responses_replies),
-        ("anthropic", &[], "claude-sonnet-5.5", &anthropic_replies),
-        ("minimax", &[], "MiniMax-M2.5", &anthropic_replies),
-        ("openrouter", &[], "anthropic/claude-sonnet-5.5", &openai_replies),
-        ("google", &[], "gemini-2.5-pro", &gemini),
-        ("azure_foundry", &project, "Phi-4", &openai_replies),
-        ("databricks", &databricks, "my-llama", &openai_replies),
-        ("databricks_v2", &databricks, "databricks-claude-opus-4-7", &anthropic_replies),
-        ("snowflake", &account, "claude-sonnet-4-5", &cortex),
-        ("tanzu_ai", &tanzu, "m", &whole),
+    struct Case<'a> {
+        id: &'a str,
+        values: &'a [(&'a str, &'a str)],
+        model: &'a str,
+        replies: &'a dyn Fn() -> Vec<Reply>,
+    }
+    let cases = [
+        Case { id: "groq", values: &[], model: "llama-3.3-70b-versatile", replies: &openai_replies },
+        Case { id: "custom_deepseek", values: &[], model: "deepseek-chat", replies: &openai_replies },
+        Case { id: "openai", values: &[], model: "gpt-6.1-sol", replies: &responses_replies },
+        Case { id: "anthropic", values: &[], model: "claude-sonnet-5.5", replies: &anthropic_replies },
+        Case { id: "minimax", values: &[], model: "MiniMax-M2.5", replies: &anthropic_replies },
+        Case { id: "openrouter", values: &[], model: "anthropic/claude-sonnet-5.5", replies: &openai_replies },
+        Case { id: "google", values: &[], model: "gemini-2.5-pro", replies: &gemini },
+        Case { id: "azure_foundry", values: &project, model: "Phi-4", replies: &openai_replies },
+        Case { id: "databricks", values: &databricks, model: "my-llama", replies: &openai_replies },
+        Case {
+            id: "databricks_v2",
+            values: &databricks,
+            model: "databricks-claude-opus-4-7",
+            replies: &anthropic_replies,
+        },
+        Case { id: "snowflake", values: &account, model: "claude-sonnet-4-5", replies: &cortex },
+        Case { id: "tanzu_ai", values: &tanzu, model: "m", replies: &whole },
     ];
     let own: Vec<(Format, &dyn Fn() -> Vec<Reply>)> = vec![
         (Format::Anthropic, &anthropic_replies),
@@ -859,7 +870,7 @@ fn the_request_guard_is_asked_before_every_request_whatever_the_client() {
 
     // Refused: nothing reaches the server, not a list of models, and the turn says why. Allowed:
     // every request sent was asked first.
-    for (id, values, model, replies) in &cases {
+    for Case { id, values, model, replies } in &cases {
         let refused = FakeModel::start(replies());
         let mut c = config(&refused, id, values, model);
         c.request_guard = Some(refusing());

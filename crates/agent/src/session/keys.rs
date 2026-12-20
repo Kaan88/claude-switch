@@ -10,17 +10,12 @@ use crate::config::{Config, Secret};
 use crate::provider::Client;
 use crate::redact::Redactor;
 
+#[derive(Default)]
 pub(super) struct Keys {
     /// The key in use, once taken.
     pub(super) now: Option<Secret>,
     /// The client made for the key in use.
     pub(super) client: Option<Arc<Client>>,
-}
-
-impl Default for Keys {
-    fn default() -> Self {
-        Keys { now: None, client: None }
-    }
 }
 
 impl Inner {

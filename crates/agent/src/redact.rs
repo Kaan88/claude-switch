@@ -310,6 +310,6 @@ mod tests {
         both.also(&other);
         both.also(&other);
         assert_eq!(both.keys.len(), 3);
-        assert!(Redactor::default().text("anything").is_borrowed(), "nothing to look for borrows");
+        assert!(matches!(Redactor::default().text("anything"), Cow::Borrowed(_)), "nothing to look for borrows");
     }
 }
