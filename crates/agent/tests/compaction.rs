@@ -731,7 +731,11 @@ fn legacy_compaction_recovers_instructions_for_projection_recall_and_undo() {
         for m in &original {
             h.message(m, None).unwrap();
         }
-        h.change(&ConversationEffect::ReplaceConversation(compacted(&original, "legacy note"))).unwrap();
+        h.change(&ConversationEffect::ReplaceConversation(compacted(
+            &original,
+            "legacy note: standing rule and understood",
+        )))
+        .unwrap();
     }
     let model = FakeModel::start(vec![
         fake::anthropic_turn(
@@ -742,6 +746,16 @@ fn legacy_compaction_recovers_instructions_for_projection_recall_and_undo() {
         fake::anthropic_turn(&["ok"], &[], Tokens::default()),
         fake::anthropic_turn(&["again"], &[], Tokens::default()),
     ]);
+    let first = FakeModel::start(vec![fake::anthropic_turn(&["ok"], &[], Tokens::default())]);
+    {
+        let (s, wake) = session(&first, &path);
+        s.send("continue");
+        idle(&s, &wake);
+        let wire = first.model_requests()[0].json()["messages"].to_string();
+        for phrase in ["standing rule", "understood", "later request", "Your context was compacted."] {
+            assert_eq!(wire.matches(phrase).count(), 1);
+        }
+    }
     let (s, wake) = session(&model, &path);
     s.compact("new note", s.version()).unwrap();
     s.send("continue");

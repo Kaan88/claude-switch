@@ -535,10 +535,7 @@ fn read(file: &mut File) -> io::Result<(Conversation, Option<String>, bool, Opti
                 let old = conversation.messages();
                 let legacy = |messages: &[Message]| {
                     messages.windows(2).rposition(|pair| {
-                        pair[0].is_compaction_summary()
-                            && !pair[1].is_user_visible()
-                            && pair[1].role == Role::Assistant
-                            && pair[1].as_concat_text().starts_with("Your context was compacted.")
+                        pair[0].is_compaction_summary() && crate::compaction::legacy_continuation(&pair[1])
                     })
                 };
                 if let Some(end) = legacy(replacement.messages()).or_else(|| legacy(old)) {
