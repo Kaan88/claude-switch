@@ -95,7 +95,7 @@ pub fn desktop_exe() -> Option<PathBuf> {
 }
 
 #[cfg(windows)]
-pub use desktop::guard_desktop_exe;
+pub use desktop::{guard_desktop_exe, local_app_data};
 
 #[cfg(windows)]
 pub fn is_desktop_request(launch: &Launch) -> bool {

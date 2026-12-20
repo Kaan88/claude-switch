@@ -49,6 +49,10 @@ fn known_folder(id: &GUID) -> Option<PathBuf> {
     }
 }
 
+pub fn local_app_data() -> Option<PathBuf> {
+    known_folder(&FOLDERID_LocalAppData)
+}
+
 fn fixed_path(path: &Path) -> bool {
     let mut parts = path.components();
     let Some(Component::Prefix(prefix)) = parts.next() else { return false };

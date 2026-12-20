@@ -386,14 +386,41 @@ fn continuation(b: u8) -> bool {
 pub(super) const OUTPUT_DIR: &str = "claude-switch-output";
 
 pub(super) fn root() -> PathBuf {
-    let home = std::env::home_dir().unwrap_or_default();
-    #[cfg(target_os = "macos")]
-    let cache = home.join("Library/Caches");
-    #[cfg(all(unix, not(target_os = "macos")))]
-    let cache = home.join(".cache");
-    #[cfg(windows)]
-    let cache = std::env::var_os("LOCALAPPDATA").map_or_else(|| home.join("AppData/Local"), PathBuf::from);
-    cache.join(OUTPUT_DIR)
+    static ROOT: OnceLock<PathBuf> = OnceLock::new();
+    ROOT.get_or_init(|| {
+        #[cfg(target_os = "macos")]
+        let cache = account_home().map(|home| home.join("Library/Caches"));
+        #[cfg(all(unix, not(target_os = "macos")))]
+        let cache = account_home().map(|home| home.join(".cache"));
+        #[cfg(windows)]
+        let cache = claude_switch_core::launch::local_app_data();
+        cache.filter(|p| p.is_absolute()).unwrap_or_default().join(OUTPUT_DIR)
+    })
+    .clone()
+}
+
+#[cfg(unix)]
+fn account_home() -> Option<PathBuf> {
+    use std::ffi::{CStr, OsStr};
+    use std::os::unix::ffi::OsStrExt as _;
+    let mut buffer = vec![0; 16384];
+    loop {
+        let mut entry = std::mem::MaybeUninit::<libc::passwd>::uninit();
+        let mut result = std::ptr::null_mut();
+        // SAFETY: getpwuid_r writes to the supplied storage. Its strings borrow the
+        // buffer and are copied before it is dropped or resized.
+        unsafe {
+            let status =
+                libc::getpwuid_r(libc::geteuid(), entry.as_mut_ptr(), buffer.as_mut_ptr(), buffer.len(), &mut result);
+            if status == 0 && !result.is_null() && !(*result).pw_dir.is_null() {
+                return Some(PathBuf::from(OsStr::from_bytes(CStr::from_ptr((*result).pw_dir).to_bytes())));
+            }
+            if status != libc::ERANGE || buffer.len() >= 1024 * 1024 {
+                return None;
+            }
+        }
+        buffer.resize(buffer.len() * 2, 0);
+    }
 }
 
 pub(super) fn directory() -> io::Result<PathBuf> {

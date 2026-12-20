@@ -56,13 +56,19 @@ impl CaptureSpace {
         }
         // Older builds put the same store in any TMPDIR. Its name identifies it
         // even if its parent is neither this process's temp directory nor its cache.
-        !path.components().any(|part| {
-            part.as_os_str().to_str().is_some_and(|name| {
+        let mut parts = path.components();
+        while let Some(part) = parts.next() {
+            if part.as_os_str().to_str().is_some_and(|name| {
                 let name = name.to_ascii_lowercase();
                 name == super::capture::OUTPUT_DIR
                     || name.strip_prefix("claude-switch-output-").is_some_and(|uid| uid.parse::<u32>().is_ok())
-            })
-        })
+            }) {
+                let own = self.own.strip_prefix(&self.root).expect("capture scope is relative to its root");
+                let relative = parts.as_path();
+                return relative.starts_with(own) || (traverse && own.starts_with(relative));
+            }
+        }
+        true
     }
 }
 
@@ -85,8 +91,27 @@ fn a_foreign_temporary_capture_root_is_private() {
     for name in ["claude-switch-output", "claude-switch-output-1000"] {
         let path = Path::new("another-temp-directory").join(name).join("test.log");
         assert!(!space.allows(&path, false));
-        assert!(!space.allows(path.parent().unwrap(), true));
+        let own = space.own.strip_prefix(&space.root).unwrap();
+        assert!(space.allows(&path.parent().unwrap().join(own).join("test.log"), false));
     }
     assert!(space.allows(&space.own.join("test.log"), false));
     assert!(!super::capture::root().starts_with(std::env::temp_dir()));
+}
+
+#[test]
+fn the_cache_does_not_depend_on_process_folder_overrides() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+    child.args(["--exact", "tools::capture_space::cache_location_fixture", "--ignored"]);
+    child.env("CS_EXPECTED_CAPTURE_CACHE", super::capture::root());
+    for name in ["TMPDIR", "TEMP", "TMP", "HOME", "USERPROFILE", "LOCALAPPDATA", "XDG_CACHE_HOME"] {
+        child.env(name, temp.path());
+    }
+    assert!(child.status().unwrap().success());
+}
+
+#[test]
+#[ignore = "invoked by the cache location test"]
+fn cache_location_fixture() {
+    assert_eq!(super::capture::root(), PathBuf::from(std::env::var_os("CS_EXPECTED_CAPTURE_CACHE").unwrap()));
 }

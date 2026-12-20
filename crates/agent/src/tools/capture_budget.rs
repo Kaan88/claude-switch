@@ -101,18 +101,18 @@ fn recount(root: &Path, growth: u64, limit: u64) -> io::Result<u64> {
 /// The locked counter is shared by every process using the cache. Charge growth
 /// before writing so an interrupted writer can only overcount until the next scan.
 pub(super) fn grow<T>(root: &Path, path: &Path, growth: u64, write: impl FnOnce() -> io::Result<T>) -> io::Result<T> {
-    grow_with_free(root, path, growth, free_space(root)?, write)
+    grow_with_free(root, path, growth, || free_space(root), write)
 }
 
 fn grow_with_free<T>(
     root: &Path,
     path: &Path,
     growth: u64,
-    free: u64,
+    free: impl FnOnce() -> io::Result<u64>,
     write: impl FnOnce() -> io::Result<T>,
 ) -> io::Result<T> {
     let mut quota = lock(root)?;
-    if free.saturating_sub(growth) < FREE {
+    if free()?.saturating_sub(growth) < FREE {
         return Err(io::Error::other("less than 5 GB of free disk space"));
     }
     let mut state = [0; 24];
@@ -140,35 +140,6 @@ fn grow_with_free<T>(
     let size_after = fs::metadata(path)?.len();
     save(used.saturating_sub(size_before).saturating_add(size_after))?;
     result
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn shared_quota_reuses_its_count_until_recount_is_due() {
-        let dir = tempfile::tempdir().unwrap();
-        let root = dir.path();
-        let first = root.join(format!("bash-{}.log", uuid::Uuid::new_v4()));
-        let external = root.join(format!("ledger-{}.log", uuid::Uuid::new_v4()));
-        File::create(&first).unwrap();
-        let write = || OpenOptions::new().append(true).open(&first)?.write_all(b"x");
-        let count = || {
-            let state = fs::read(root.join(".quota")).unwrap();
-            u64::from_le_bytes(state[..8].try_into().unwrap())
-        };
-        grow_with_free(root, &first, 1, u64::MAX, write).unwrap();
-        fs::write(external, b"abc").unwrap();
-        grow_with_free(root, &first, 1, u64::MAX, write).unwrap();
-        assert_eq!(count(), 2);
-        let mut quota = lock(root).unwrap();
-        quota.seek(io::SeekFrom::Start(8)).unwrap();
-        quota.write_all(&RECOUNT_BYTES.to_le_bytes()).unwrap();
-        drop(quota);
-        grow_with_free(root, &first, 1, u64::MAX, write).unwrap();
-        assert_eq!(count(), 6);
-    }
 }
 
 #[cfg(unix)]
@@ -200,4 +171,34 @@ pub(super) fn free_space(dir: &Path) -> io::Result<u64> {
         return Err(io::Error::last_os_error());
     }
     Ok(available)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shared_quota_reuses_its_count_until_recount_is_due() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let first = root.join(format!("bash-{}.log", uuid::Uuid::new_v4()));
+        let external = root.join(format!("ledger-{}.log", uuid::Uuid::new_v4()));
+        File::create(&first).unwrap();
+        let write = || OpenOptions::new().append(true).open(&first)?.write_all(b"x");
+        let count = || {
+            let state = fs::read(root.join(".quota")).unwrap();
+            u64::from_le_bytes(state[..8].try_into().unwrap())
+        };
+        let free = || Ok(u64::MAX);
+        grow_with_free(root, &first, 1, free, write).unwrap();
+        fs::write(external, b"abc").unwrap();
+        grow_with_free(root, &first, 1, free, write).unwrap();
+        assert_eq!(count(), 2);
+        let mut quota = lock(root).unwrap();
+        quota.seek(io::SeekFrom::Start(8)).unwrap();
+        quota.write_all(&RECOUNT_BYTES.to_le_bytes()).unwrap();
+        drop(quota);
+        grow_with_free(root, &first, 1, free, write).unwrap();
+        assert_eq!(count(), 6);
+    }
 }
