@@ -747,6 +747,8 @@ impl Inner {
             Event::Text { message, text } => self.stream(message, text, false),
             Event::Reasoning { message, text } => self.stream(message, text, true),
             Event::ToolCall { .. } | Event::ToolResult { .. } => {}
+            // For programs without a window (the headless binary).
+            Event::Taken(_) | Event::Calling | Event::Retry(_) | Event::Declined { .. } => {}
             Event::Usage(u) => {
                 self.meter.tokens.store(u.input + u.output, std::sync::atomic::Ordering::Relaxed);
                 let context = &mut self.status.panels.context;

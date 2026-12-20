@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/core", "crates/opencode", "crates/stream", "crates/claude-cli", "crates/agent", "bins/claude-switch"]
+members = ["crates/core", "crates/opencode", "crates/stream", "crates/claude-cli", "crates/agent", "bins/claude-switch", "bins/claude-switch-headless"]
 
 [workspace.package]
 edition = "2024"

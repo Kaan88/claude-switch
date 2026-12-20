@@ -217,6 +217,8 @@ pub struct Tools {
     mcp: Option<Arc<crate::mcp::Mcp>>,
     /// An agent file's tool list, which MCP tools are held to as well.
     only: Option<Vec<String>>,
+    /// Tools not offered, MCP ones included (`Config::tools_without`).
+    without: Vec<String>,
     /// The skills the Skill tool loads; none: no Skill tool.
     skills: Vec<crate::skills::SkillFile>,
     subagents: Option<Arc<crate::subagents::Subagents>>,
@@ -242,7 +244,17 @@ impl Tools {
             let Value::Object(schema) = bash::schema() else { unreachable!() };
             definitions.insert(3.min(definitions.len()), Tool::new(bash::NAME, bash::description(), Arc::new(schema)));
         }
-        Tools { cx, handlers, shell, definitions, subagents: None, mcp: None, only: None, skills: Vec::new() }
+        Tools {
+            cx,
+            handlers,
+            shell,
+            definitions,
+            subagents: None,
+            mcp: None,
+            only: None,
+            without: Vec::new(),
+            skills: Vec::new(),
+        }
     }
 
     /// The read-only tools (N3).
@@ -331,6 +343,13 @@ impl Tools {
         self
     }
 
+    /// Takes the tools named in `names` away. Called last, so it holds for every tool.
+    pub(crate) fn without(mut self, names: &[String]) -> Tools {
+        self.definitions.retain(|t| !names.iter().any(|n| *n == t.name));
+        self.without = names.to_vec();
+        self
+    }
+
     pub fn context(&self) -> &Arc<Context> {
         &self.cx
     }
@@ -348,7 +367,10 @@ impl ToolProvider<Loaded> for Tools {
             // The first call starts the servers; the list is the same from then on.
             mcp.start().await;
             all.extend(
-                mcp.tools().into_iter().filter(|t| self.only.as_ref().is_none_or(|o| o.iter().any(|n| *n == t.name))),
+                mcp.tools()
+                    .into_iter()
+                    .filter(|t| self.only.as_ref().is_none_or(|o| o.iter().any(|n| *n == t.name)))
+                    .filter(|t| !self.without.iter().any(|n| *n == t.name)),
             );
         }
         Ok(all)

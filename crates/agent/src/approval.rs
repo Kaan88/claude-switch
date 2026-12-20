@@ -21,6 +21,19 @@ pub struct Policy {
     pub sandboxed_calls: std::sync::Arc<std::sync::Mutex<HashSet<String>>>,
     /// Where a Write or Edit a rule allowed is noted, so its path is checked again before it writes.
     pub folder_calls: std::sync::Arc<std::sync::Mutex<HashSet<String>>>,
+    /// Nobody is there to ask: what would ask is declined here, in the same step, with this reason,
+    /// and `declined` is told. The turn never pauses.
+    pub unattended: Option<crate::config::Unattended>,
+    pub declined: Box<dyn Fn(Pending) + Send + Sync>,
+}
+
+impl Policy {
+    fn ask(&self, id: &str, name: &str, input: serde_json::Value) -> ApprovalDecision {
+        let Some(unattended) = &self.unattended else { return ApprovalDecision::Ask { prompt: None } };
+        let reason = (unattended.0)(name, &input);
+        (self.declined)(Pending { id: id.to_owned(), name: name.to_owned(), input });
+        ApprovalDecision::Deny { reason }
+    }
 }
 
 #[async_trait]
@@ -48,7 +61,8 @@ impl ToolApproval<Loaded> for Policy {
                         }
                         ApprovalDecision::Allow
                     } else {
-                        ApprovalDecision::Ask { prompt: None }
+                        drop(rules);
+                        self.ask(&r.id, &call.name, input)
                     }
                 }
                 _ => ApprovalDecision::Allow,
@@ -65,11 +79,13 @@ pub struct Pending {
     pub input: serde_json::Value,
 }
 
-/// The calls waiting for an answer, in the order they were made.
+/// The calls waiting for an answer, in the order they were made. Only the current turn's, as the
+/// approval step reads them: a model may use a call's id again in a later turn.
 pub fn pending(conversation: &Conversation) -> Vec<Pending> {
+    let Ok(messages) = oi_kit_agent::operation::messages_since_kickoff(conversation) else { return Vec::new() };
     let mut answered = HashSet::new();
     let mut responded = HashSet::new();
-    for m in conversation.messages() {
+    for m in messages {
         for c in &m.content {
             match c {
                 MessageContent::ActionRequired(a) => {
@@ -85,7 +101,7 @@ pub fn pending(conversation: &Conversation) -> Vec<Pending> {
         }
     }
     let mut out = Vec::new();
-    for m in conversation.messages() {
+    for m in messages {
         for c in &m.content {
             if let MessageContent::ActionRequired(a) = c
                 && let ActionRequiredData::ToolConfirmation { id, tool_name, arguments, .. } = &a.data

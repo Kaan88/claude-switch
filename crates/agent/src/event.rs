@@ -20,6 +20,17 @@ pub enum Event {
     Idle(End),
     /// Messages sent while a turn ran that were not sent because the turn was stopped.
     Unsent(Vec<String>),
+    /// This many sent messages are in the conversation and saved, in the order they were sent: one
+    /// that started a turn, or ones the running turn took between two steps. Before that turn's
+    /// `Idle`.
+    Taken(usize),
+    /// A model call is about to be made.
+    Calling,
+    /// A model call failed and is made again ([`crate::retry::listen`]).
+    Retry(crate::retry::Retry),
+    /// A call that would have asked was declined, where nobody answers (`Config::unattended`).
+    /// `parent` is the Task call of the subagent that made it.
+    Declined { id: String, name: String, input: serde_json::Value, parent: Option<String> },
     /// A call waits for the user's answer (`Session::answer`). Several come in the order made;
     /// the turn goes on once all are answered.
     Ask { id: String, name: String, input: serde_json::Value },
