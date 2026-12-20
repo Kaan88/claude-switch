@@ -404,12 +404,10 @@ impl History {
             if current == *written {
                 if matches!(&state.writer, Writer::Active(writer) if writer.lock.is_some()) {
                     file.set_len(*at)?;
-                } else {
+                } else if let Some(end) = &mut state.end {
                     // A different writer could append at any time without a working lock.
                     // Leave this fragment in place and start the retry on its own line.
-                    if state.end.is_some() {
-                        state.end = Some(written.clone());
-                    }
+                    *end = written.clone();
                 }
             } else if let Some(end) = &state.end {
                 // An opener can finish the torn line before adding metadata or a new message.
