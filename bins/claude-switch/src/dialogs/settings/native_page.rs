@@ -770,16 +770,20 @@ fn sign_in(st: &mut AppState, i: usize) {
 fn sign_out(st: &mut AppState, name: &str) {
     let crate::source::Source::Real(roots) = &st.source else { return };
     crate::chatgpt_login::end(name);
+    let mut start_failed = false;
     if let Ok(Some(stored)) = crate::chatgpt_login::read(roots, name)
         && let Some(url) = stored.revoke_url.clone()
     {
         match Job::start(st.wake_fn(), move |_, _| claude_switch_agent::chatgpt::revoke(&url, &stored.grant)) {
             Ok(job) => st.native_page.revoking.push(job),
-            Err(_) => st.warn("ChatGPT did not end the sign-in", "The sign-out request could not start.".into()),
+            Err(_) => start_failed = true,
         }
     }
     if let Err(why) = crate::chatgpt_login::remove(roots, name) {
         st.error("The sign-in was not removed", why);
+    }
+    if start_failed {
+        st.warn("ChatGPT did not end the sign-in", "The sign-out request could not start.".into());
     }
     st.native_page.signed_in.remove(name);
 }

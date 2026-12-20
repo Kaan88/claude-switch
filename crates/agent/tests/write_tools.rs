@@ -199,10 +199,10 @@ fn auto_mode_session_approval_waits_and_only_grants_the_exact_command() {
     let (s, wake) = open(&model, &t.0);
     s.rules().write().unwrap().auto = true;
     s.send("run");
-    assert_eq!(asks(&settle(&s, &wake)), [("a".into(), "Bash".into())]);
+    assert_eq!(asks(&settle(&s, &wake)), [("a".to_owned(), "Bash".to_owned())]);
     assert!(!t.0.join("marker").exists());
     s.answer("a", Answer::ForSession);
-    assert_eq!(asks(&settle(&s, &wake)), [("c".into(), "Bash".into())]);
+    assert_eq!(asks(&settle(&s, &wake)), [("c".to_owned(), "Bash".to_owned())]);
     assert!(t.0.join("marker").exists());
     assert!(!t.0.join("other").exists());
     s.answer("c", Answer::Reject);

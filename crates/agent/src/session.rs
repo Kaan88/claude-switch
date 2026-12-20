@@ -326,6 +326,8 @@ impl Session {
             let history = history.without_key(&config.api_key);
             Self::with_store(id, config, conversation, Some(Arc::new(history)), wake)
         })?;
+        *session.inner.tools.cx.session_commands.lock().unwrap() =
+            self.inner.tools.cx.session_commands.lock().unwrap().clone();
         state.closed = true;
         Ok(session)
     }

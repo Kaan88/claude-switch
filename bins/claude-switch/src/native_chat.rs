@@ -158,6 +158,7 @@ struct Inner {
     pictures: BTreeMap<(usize, usize), Vec<claude_switch_core::transcript::Picture>>,
     /// The questions of each call shown as a form, by call id.
     forms: BTreeMap<String, Vec<Question>>,
+    ask_revision: u64,
     /// The custom commands of `~/.claude/commands` and the folder's `.claude/commands`, read when
     /// the tab opens and after each turn.
     custom: Vec<CustomCommand>,
@@ -267,6 +268,7 @@ impl NativePort {
             live: Vec::new(),
             waiting: VecDeque::new(),
             forms: BTreeMap::new(),
+            ask_revision: 0,
             pictures: BTreeMap::new(),
             prompts: 0,
             early: Vec::new(),
@@ -353,9 +355,9 @@ impl Inner {
 
     /// "Always" for call `id`: what its card offered to save goes into the session's rules now and
     /// to the window, which keeps it in Settings.
-    fn always(&mut self, id: &str) {
+    fn always(&mut self, key: &AskKey) {
         let Some(ask) = self.status.asks.iter().find_map(|a| match a {
-            Ask::Permission(p) if p.key.id == id && !p.save.is_empty() => Some(p.clone()),
+            Ask::Permission(p) if p.key == *key && !p.save.is_empty() => Some(p.clone()),
             _ => None,
         }) else {
             return;
@@ -373,7 +375,8 @@ impl Inner {
     /// A call that waits for the user, the session's own (`subagent` none) or a subagent's: a
     /// form for questions, else a permission card.
     fn add_ask(&mut self, session: &str, id: String, name: String, input: Value, subagent: Option<String>) {
-        let key = AskKey { session: session.to_owned(), id: id.clone(), revision: 0 };
+        self.ask_revision += 1;
+        let key = AskKey { session: session.to_owned(), id: id.clone(), revision: self.ask_revision };
         if name == question::NAME {
             match question::questions(&input) {
                 Ok(questions) => {
@@ -573,7 +576,7 @@ impl Inner {
                     return;
                 }
                 if decision == Decision::Always {
-                    self.always(&key.id);
+                    self.always(&key);
                 }
                 // "No, and tell the agent what to do instead": the reason is the call's result.
                 let answer = match message.filter(|m| !m.trim().is_empty()) {

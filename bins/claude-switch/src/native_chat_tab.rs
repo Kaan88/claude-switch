@@ -600,15 +600,13 @@ impl AppState {
         let rules = config.rules.clone();
         let wake = self.opencode_chat_wake();
         let session_wake: claude_switch_agent::Wake = wake.clone();
-        let session = match &self.source {
-            crate::source::Source::Real(_) if previous.is_some() => {
-                previous.unwrap().reopen_file(config.clone(), session_wake)
-            }
-            crate::source::Source::Real(roots) => {
+        let session = match (&self.source, previous) {
+            (crate::source::Source::Real(_), Some(previous)) => previous.reopen_file(config.clone(), session_wake),
+            (crate::source::Source::Real(roots), None) => {
                 let file = claude_switch_core::config::native_history(roots, folder, &native.session);
                 claude_switch_agent::Session::open_file(native.session.clone(), config.clone(), &file, session_wake)
             }
-            crate::source::Source::Demo => claude_switch_agent::Session::open(
+            (crate::source::Source::Demo, _) => claude_switch_agent::Session::open(
                 native.session.clone(),
                 config.clone(),
                 Default::default(),
