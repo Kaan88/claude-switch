@@ -59,6 +59,7 @@ ring = "0.17"
 base64 = "0.23"
 # WebFetch (M5 L5): a page's HTML as Markdown (already in the build through the app).
 htmd = "0.7.0"
+claude-switch-core = { path = "../core" }
 
 [target.'cfg(windows)'.dependencies]
 # Pin the SDK whose generated telemetry flags we verify in sandbox/windows.rs.
@@ -79,7 +80,5 @@ fake = []
 # Codex's PowerShell fixtures (src/command_safety/codex) are read with serde's derive.
 serde = { version = "1", features = ["derive"] }
 claude-switch-agent = { path = ".", features = ["fake"] }
-# The history file must read back through the transcript reader and the handover (N2).
-claude-switch-core = { path = "../core" }
 # Magic Context's store, read only, by the opencode_usage example. Bundled: nothing to install.
 rusqlite = { version = "0.44", features = ["bundled"] }

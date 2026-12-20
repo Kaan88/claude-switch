@@ -441,6 +441,11 @@ impl Session {
         self.inner.store.replace(compacted).map_err(|e| format!("Could not save the compaction: {e}"))
     }
 
+    /// The history owned by this session, for checking the basis of a summary.
+    pub fn history_file(&self) -> Option<Arc<History>> {
+        self.inner.file.clone()
+    }
+
     /// The session's background shells, oldest first.
     pub fn shells(&self) -> Vec<crate::tools::shells::ShellInfo> {
         self.inner.tools.context().shells.list()
