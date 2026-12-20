@@ -413,8 +413,9 @@ fn use_typed(e: &mut Endpoint, text: &str) {
     }
     let before = std::mem::replace(&mut p.typed, named);
     let rest = e.models.iter().filter(|m| !before.contains(&m.id) || p.typed.contains(&m.id));
-    let rest = rest.map(|m| Listed { id: m.id.clone(), window: m.context_window, efforts: m.efforts.clone() });
-    e.models = merged(e, rest.collect());
+    let rest =
+        rest.map(|m| Listed { id: m.id.clone(), window: m.context_window, efforts: m.efforts.clone() }).collect();
+    e.models = merged(e, rest);
 }
 
 /// Picks `name` in the list, for the page's pictures.
