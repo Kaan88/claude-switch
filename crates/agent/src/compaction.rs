@@ -170,7 +170,9 @@ fn visible(m: &Message) -> bool {
 /// Local-only material is assembled from the current branch at request
 /// time. It never goes through the writer or into a later marker.
 fn local(before: &[Message], cut: usize, budget: usize, recall: bool) -> String {
+    use oi_kit_provider_types::{conversation::message::ActionRequiredData, permission::Permission};
     use std::fmt::Write;
+    let declined = crate::session::declined_with("");
     let mut words = Vec::new();
     let mut calls = String::new();
     let mut jobs = std::collections::BTreeSet::new();
@@ -205,9 +207,22 @@ fn local(before: &[Message], cut: usize, budget: usize, recall: bool) -> String 
                     {
                         for block in result.content {
                             let Some(t) = block.as_text() else { continue };
-                            // An arbitrary tool can print a rejection. Only
-                            // human answers carry the native operation note.
-                            if human && (i < cut || t.text.len() > 256) {
+                            // Main appended DenyOnce just before the failed result.
+                            // A tool can print the same prefix without that decision.
+                            let legacy = !human && failed && t.text.starts_with(&declined);
+                            let denied = legacy && i > 0 && before[i-1].content.iter().any(|part| {
+                                matches!(part, MessageContent::ActionRequired(a)
+                                    if matches!(&a.data, ActionRequiredData::ToolConfirmationResponse { id, permission: Permission::DenyOnce } if id == &r.id))
+                            });
+                            if legacy && !denied && (i < cut || t.text.len() > 256) {
+                                let _ = writeln!(
+                                    calls,
+                                    "#{} {}",
+                                    i + 1,
+                                    claude_switch_core::compact::excerpt(&t.text, budget.min(4096))
+                                );
+                            }
+                            if (human || denied) && (i < cut || t.text.len() > 256) {
                                 words.push((i, t.text.clone()));
                             }
                             // Also scan the omitted middle of long results.
@@ -345,5 +360,19 @@ mod tests {
         let input = serde_json::json!({"start":1});
         let output = crate::tools::recall::read(&c, input.as_object().unwrap(), &Default::default()).unwrap();
         assert!(output.contains("[image]") && !output.contains("YWFh"));
+    }
+
+    #[test]
+    fn legacy_rejection_needs_a_matching_denial_to_count_as_user_words() {
+        use oi_kit_agent::tool_approval::confirmation_response_message;
+        use oi_kit_provider_types::permission::Permission;
+        use rmcp::model::{CallToolResult, ContentBlock};
+        let text = crate::session::declined_with("use the copy");
+        let old = Message::user().with_tool_response("old", Ok(CallToolResult::error(vec![ContentBlock::text(text)])));
+        let ambiguous = local(std::slice::from_ref(&old), 1, 1000, true);
+        assert!(ambiguous.contains("use the copy") && !ambiguous.contains("User message"));
+        let messages = [confirmation_response_message("old", Permission::DenyOnce), old];
+        let note = local(&messages, 2, 1000, true);
+        assert!(note.contains("User message 2: The user declined to run this tool, and said: use the copy"));
     }
 }
