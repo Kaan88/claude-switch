@@ -292,6 +292,20 @@ impl Budget {
         Ok(())
     }
 
+    /// Optional work may use spare calls but cannot deny a real request,
+    /// including one racing the background worker for the last slot.
+    pub(crate) fn background_call(&self, limit: u32) -> Result<(), String> {
+        if self
+            .calls
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |n| (n < limit.saturating_sub(1)).then(|| n + 1))
+            .is_err()
+        {
+            return Err("No spare calls for a background summary.".into());
+        }
+        self.events.push([Event::Calling]);
+        Ok(())
+    }
+
     pub(crate) fn calling(&self, limit: u32) -> anyhow::Result<()> {
         if self.calls.try_update(Ordering::AcqRel, Ordering::Acquire, |n| (n < limit).then(|| n + 1)).is_err() {
             return self.check(limit);

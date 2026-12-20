@@ -177,7 +177,7 @@ impl Running {
             if cancel.is_cancelled() {
                 return Err("Stopped.".into());
             }
-            budget.calling(limit).map_err(|e| e.to_string())
+            if background { budget.background_call(limit) } else { budget.calling(limit).map_err(|e| e.to_string()) }
         })
     }
 

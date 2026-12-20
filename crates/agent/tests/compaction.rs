@@ -708,3 +708,57 @@ fn legacy_compaction_recovers_instructions_for_projection_recall_and_undo() {
     let wire = model.model_requests()[2].json()["messages"].to_string();
     assert!(wire.contains("standing rule") && !wire.contains("later request"));
 }
+
+#[test]
+fn a_background_writer_cannot_take_the_final_call_or_fail_its_answer() {
+    let dir = Dir::new("last-call");
+    let (release, gate) = mpsc::channel();
+    let model = FakeModel::start(vec![
+        fake::anthropic_turn(
+            &[&"x".repeat(52_000)],
+            &[fake::Call("scan", "Glob", serde_json::json!({"pattern":"*.none"}))],
+            Tokens { input: 45_000, ..Default::default() },
+        ),
+        fake::Reply::Gate(gate, Box::new(fake::anthropic_turn(&["done"], &[], Tokens::default()))),
+    ]);
+    let mut c = Config::new(Format::Anthropic, &model.url, Secret::new("k"), "sonnet");
+    c.cwd = dir.0.clone();
+    c.context_window = Some(272_000);
+    c.max_turns = 2;
+    let (tx, rx) = mpsc::channel();
+    let (started, ready) = mpsc::channel();
+    let (resume, wait) = mpsc::channel();
+    let wait = std::sync::Mutex::new(wait);
+    c.compaction = Some(
+        Policy::new(
+            HardPoint::Claude,
+            Arc::new(move |data, _, _| {
+                started.send(()).unwrap();
+                wait.lock().unwrap().recv_timeout(Duration::from_secs(10)).unwrap();
+                data.make("", 60_000, |_| panic!("no spare budget"))
+            }),
+        )
+        .in_background(),
+    );
+    let s = Session::open_file(
+        "long",
+        c,
+        &dir.0.join("long.jsonl"),
+        Arc::new(move || {
+            let _ = tx.send(());
+        }),
+    )
+    .unwrap();
+    s.send("work");
+    ready.recv_timeout(Duration::from_secs(10)).unwrap();
+    let until = Instant::now() + Duration::from_secs(10);
+    while model.model_requests().len() < 2 {
+        assert!(Instant::now() < until);
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    resume.send(()).unwrap();
+    release.send(()).unwrap();
+    let events = idle(&s, &rx);
+    assert!(matches!(events.last(), Some(Event::Idle(End::Done))));
+    assert_eq!(events.iter().filter(|e| matches!(e, Event::Calling)).count(), 2);
+}
