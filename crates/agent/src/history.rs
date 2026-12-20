@@ -426,11 +426,28 @@ fn read(file: &mut File) -> io::Result<ReadBack> {
         match parse(&record) {
             Some(Line::Message(m)) => {
                 conversation.push(m);
-                counted.push(record["type"] == "assistant" && record["message"]["usage"].is_object());
+                let usage = &record["message"]["usage"];
+                counted.push(
+                    record["type"] == "assistant"
+                        && ["input_tokens", "output_tokens", "cache_read_input_tokens", "cache_creation_input_tokens"]
+                            .iter()
+                            .any(|field| usage[field].as_i64().is_some_and(|n| n > 0)),
+                );
             }
             Some(Line::Change(effect)) => {
                 if let ConversationEffect::ReplaceConversation(c) = &effect {
-                    counted = c.messages().iter().map(|m| m.metadata.usage.is_some()).collect();
+                    counted = c
+                        .messages()
+                        .iter()
+                        .map(|m| {
+                            m.metadata.usage.as_ref().is_some_and(|u| {
+                                [u.input_tokens, u.output_tokens, u.cache_read_tokens, u.cache_write_tokens]
+                                    .into_iter()
+                                    .flatten()
+                                    .any(|n| n > 0)
+                            })
+                        })
+                        .collect();
                 }
                 crate::store::apply(&mut conversation, &effect);
             }
@@ -458,4 +475,41 @@ fn uncounted_in_turn(conversation: &Conversation, counted: &[bool]) -> u32 {
         }
     }
     n
+}
+
+#[cfg(test)]
+mod usage_tests {
+    use super::*;
+
+    pub(super) fn reopen(messages: &[Message], usage: &[Value]) -> u32 {
+        let dir = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        let path = dir.join("history.jsonl");
+        let (history, _) = History::open(&path, "session", &dir, "model").unwrap();
+        for (i, m) in messages.iter().enumerate() {
+            let mut record = history.record(m, None, &i.to_string(), None);
+            if let Some(u) = usage.get(i).filter(|u| u.is_object()) {
+                record["message"]["usage"] = u.clone();
+            }
+            history.write(&mut history.state.lock().unwrap(), record).unwrap();
+        }
+        drop(history);
+        let (history, _) = History::open(&path, "session", &dir, "model").unwrap();
+        let n = history.uncounted();
+        drop(history);
+        std::fs::remove_dir_all(dir).unwrap();
+        n
+    }
+
+    #[test]
+    fn all_zero_legacy_usage_does_not_end_the_uncounted_run() {
+        let messages = [Message::user().with_text("Start."), Message::assistant().with_text("Working.")];
+        let usage = |n| {
+            [
+                Value::Null,
+                json!({"input_tokens": 0, "output_tokens": 0, "cache_creation_input_tokens": 0, "cache_read_input_tokens": n}),
+            ]
+        };
+        assert_eq!(reopen(&messages, &usage(0)), 1);
+        assert_eq!(reopen(&messages, &usage(10)), 0);
+    }
 }
