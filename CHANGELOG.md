@@ -7,6 +7,8 @@
 - Set a goal from a native tab’s menu. A separate reviewer checks each result and the tab continues until the goal is met, blocked, paused or at its limit.
 
 - Native tabs can continue a subagent with its earlier conversation and run it in the background. Stop also stops subagents.
+- Native tabs save any waiting tool results before compaction, handover, model changes, or closing.
+- The native agent keeps completed tool results in the conversation if a save fails, and retries the save before accepting more work.
 
 - The headless native agent keeps prompt acknowledgements and turn results in order when a save fails or a job is stopped. It reports unsupported pictures before sending a request and keeps the final result after its background shell status.
 - **A native tab wakes its agent when background work ends.** A command started in the background or moved there at its time limit, a long call of an MCP server, and the jobs claude-workers' bridge starts tell the agent when they end, with their output: between two steps of a running turn, or by starting a turn in an idle tab (a small "Task notification" line says why). Each end is told once, also through a compaction, an undo, a model pick or a restart; the news does not start a turn's budget of model calls over, and a turn that only news started stops after 40 model calls and says so. `BashOutput` reads a long report part by part.

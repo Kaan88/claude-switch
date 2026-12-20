@@ -119,6 +119,16 @@ fn a_reused_task_call_id_starts_a_new_child() {
         event,
         Event::ToolResult { id, output, .. } if id == "reused-task" && output == &expected
     )));
+    use claude_switch_agent::shown::ShownKind;
+    let results: Vec<_> = s
+        .shown()
+        .into_iter()
+        .filter_map(|shown| match shown.kind {
+            ShownKind::Tool { id, result: Some((text, false)), .. } if id == "reused-task" => Some(text),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(results, ["First child answer", "Second child answer"]);
 }
 
 #[test]
