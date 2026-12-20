@@ -1,15 +1,16 @@
 //! From the command line to a session's settings: the endpoint and its key, what may run, the MCP
 //! servers, and the session's file with its lock.
 
-use std::fs::{File, OpenOptions};
+use std::fs::File;
 use std::io::{BufRead as _, Read as _};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use claude_switch_agent::command_safety::{self, Shell};
 use claude_switch_agent::config::Unattended;
-use claude_switch_agent::history::OWN_TYPE;
+use claude_switch_agent::history::{LockedWriter, OWN_TYPE};
 use claude_switch_agent::mcp::{ServerSpec, tool_prefix};
+use claude_switch_agent::redact::{RESERVED_KEY, Redactor, SHORTEST};
 use claude_switch_agent::rules::Rules;
 use claude_switch_agent::{Config, Format, Secret};
 use claude_switch_core::Roots;
@@ -96,7 +97,7 @@ pub fn endpoint(args: &Args, roots: Option<&Roots>) -> Result<Endpoint, Stop> {
         key: Some(key),
         context_window: args.context_window.or_else(|| listed.and_then(|m| m.context_window)),
         models: e.models.iter().map(|m| m.id.clone()).filter(|m| *m != args.model).collect(),
-        variables: Vec::new(),
+        variables: e.key_env.iter().cloned().collect(),
     })
 }
 
@@ -120,8 +121,12 @@ fn excluded_variables(endpoint: &Endpoint, key: &Secret, roots: Option<&Roots>) 
         names.extend(saved.endpoints.into_iter().filter_map(|e| e.key_env));
         names.extend(saved.search.into_iter().filter_map(|p| p.key_env));
     }
+    let key = key.expose().as_bytes();
     if !key.is_empty() {
-        let holds = |v: &std::ffi::OsStr| v.to_str().is_some_and(|v| v.contains(key.expose()));
+        let holds = |v: &std::ffi::OsStr| {
+            let value = v.as_encoded_bytes();
+            value == key || (key.len() >= SHORTEST && value.windows(key.len()).any(|part| part == key))
+        };
         names.extend(std::env::vars_os().filter(|(_, v)| holds(v)).filter_map(|(k, _)| k.into_string().ok()));
     }
     names.sort();
@@ -137,10 +142,8 @@ pub fn config(
     cwd: &Path,
     roots: Option<&Roots>,
 ) -> Result<Config, Stop> {
-    if !claude_switch_agent::redact::Redactor::can_hide(&key) {
-        return Err(Stop::start(
-            "This key is a word that the events themselves use, so it could not be kept out of them.",
-        ));
+    if !Redactor::can_hide(&key) {
+        return Err(Stop::start(RESERVED_KEY));
     }
     let variables = excluded_variables(endpoint, &key, roots);
     let mut c = Config::new(endpoint.format, endpoint.base_url.clone(), key, &args.model);
@@ -314,7 +317,7 @@ pub struct Saved {
     pub file: PathBuf,
     /// The length of a new session's file before anything was said in it.
     empty: Option<u64>,
-    _lock: File,
+    pub writer: LockedWriter,
 }
 
 impl Saved {
@@ -364,22 +367,13 @@ pub fn session(args: &Args, cwd: &Path) -> Result<Saved, Stop> {
     }
     // Held until the process ends, however it ends. The file stays: removing it would let two
     // processes lock two different files of one name.
-    let lock = OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .write(true)
-        .open(dir.join(format!("{id}.lock")))
-        .map_err(|e| Stop::session(format!("Cannot lock session {id}: {e}")))?;
-    lock.try_lock().map_err(|e| match e {
-        std::fs::TryLockError::WouldBlock => Stop::session(format!("Session {id} is in use by another process.")),
-        std::fs::TryLockError::Error(e) => Stop::session(format!("Cannot lock session {id}: {e}")),
-    })?;
+    let writer = LockedWriter::acquire(&file).map_err(|e| Stop::session(format!("Cannot lock session {id}: {e}")))?;
     if args.resume.is_none() {
         // On disk before the id is told to anybody: whose session it is, and where it works.
         let start = json!({"type": OWN_TYPE, "op": "start", "sessionId": id, "cwd": cwd.to_string_lossy()});
         let line = format!("{start}\n");
         std::fs::write(&file, &line).map_err(|e| Stop::start(format!("Cannot write {}: {e}", file.display())))?;
-        return Ok(Saved { id, file, empty: Some(line.len() as u64), _lock: lock });
+        return Ok(Saved { id, file, empty: Some(line.len() as u64), writer });
     }
     let Some(folder) = started_in(&file, &id) else {
         return Err(Stop::session(format!("The file of session {id} does not say which folder it belongs to.")));
@@ -392,7 +386,7 @@ pub fn session(args: &Args, cwd: &Path) -> Result<Saved, Stop> {
         let folder = folder.display();
         return Err(Stop::session(format!("Session {id} belongs to {folder}. Resume it in that folder.")));
     }
-    Ok(Saved { id, file, empty: None, _lock: lock })
+    Ok(Saved { id, file, empty: None, writer })
 }
 
 fn make_private(dir: &Path) -> std::io::Result<()> {

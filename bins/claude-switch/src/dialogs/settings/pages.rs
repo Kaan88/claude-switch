@@ -1387,6 +1387,7 @@ mod tests {
                     key_env: None,
                     chatgpt: false,
                     models: vec![model("sonnet[1m]", Some(1_000_000)), model("opus", None)],
+                    cold_minutes: None,
                 },
                 Endpoint {
                     name: "GPT".into(),
@@ -1395,6 +1396,7 @@ mod tests {
                     key_env: Some("GATEWAY_KEY".into()),
                     chatgpt: false,
                     models: vec![model("gpt-6.2-sol", None)],
+                    cold_minutes: Some(55),
                 },
             ];
             super::super::native_page::type_key_for_pictures(&mut st, "Claude", "sk-never-drawn");

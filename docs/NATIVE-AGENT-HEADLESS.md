@@ -28,7 +28,8 @@ The job's folder is the folder it is started in. Then, on stdin:
 {"type":"user","uuid":"1b0e…","message":{"role":"user","content":"Fix the failing test."}}
 ```
 
-`content` is text, or a list of `text` and base64 `image` blocks. Other fields are ignored.
+`content` is text or a list of `text` blocks. A message with a picture is refused when the
+selected model does not support pictures. Other fields are ignored.
 
 - A line that comes while a turn runs **steers** it: the model reads it between two steps. One that
   comes too late for that starts the next turn.
@@ -196,8 +197,10 @@ Each session is a file of its own, `<id>.jsonl`, in the history format of the wi
 | Linux | `$XDG_STATE_HOME` or `~/.local/state`, then `claude-switch-headless/sessions` |
 
 They do not show in Claude Switch's Sessions list. `--resume` works in the folder the session was
-started in (its first line says which), and one process at a time has a session (`<id>.lock`, held until the process ends). A tool
-call cut off by a kill is not run again. Nothing is deleted by itself.
+started in (its first line says which). The job exits with a session error if the same file is
+open for writing in another job or window. The operating system holds the lock on `<id>.lock`
+and releases it on close or crash. Filesystems without locking support use the history file
+checks. A tool call cut off by a kill is not run again. Nothing is deleted by itself.
 
 ## Differences from Claude Code's stream-json
 

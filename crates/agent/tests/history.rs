@@ -227,6 +227,39 @@ fn the_handover_reads_prompts_files_and_commands() {
 }
 
 #[test]
+fn both_readers_keep_the_message_before_a_misplaced_replacement() {
+    use std::io::Write as _;
+    let dir = Dir::new("misplaced-replacement");
+    let file = dir.0.join("s.jsonl");
+    let (history, _) = History::open(&file, "sess-1", Path::new("/w"), "sonnet").unwrap();
+    history.message(&Message::user().with_text("Keep this exchange"), None).unwrap();
+    let intended = std::fs::metadata(&file).unwrap().len();
+    history.message(&Message::assistant().with_text("Another window answered"), None).unwrap();
+    let mut writer = std::fs::OpenOptions::new().append(true).open(&file).unwrap();
+    writeln!(
+        writer,
+        "{}",
+        serde_json::json!({
+            "type": "native-agent", "op": "replace", "conversation": [], "replacesAt": intended
+        })
+    )
+    .unwrap();
+
+    let (_, replay) = History::open(&file, "sess-1", Path::new("/w"), "sonnet").unwrap();
+    assert_eq!(replay.len(), 2);
+    let session = claude_switch_core::sessions::read_transcript(&file).unwrap();
+    let handover = claude_switch_core::compact::Handover::read(session, "native".into()).unwrap();
+    let mut included = false;
+    handover
+        .make("", claude_switch_core::compact::PART_CHARS, |body| {
+            included |= body.contains("Another window answered");
+            Ok(r#"{"goal":"test the transcript"}"#.into())
+        })
+        .unwrap();
+    assert!(included);
+}
+
+#[test]
 fn a_session_closed_while_asking_asks_again_when_reopened() {
     let dir = Dir::new("reopen-ask");
     let file = dir.0.join("s.jsonl");

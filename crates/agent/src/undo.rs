@@ -128,6 +128,10 @@ fn io(e: std::io::Error) -> String {
 }
 
 impl Undo {
+    pub(crate) fn reload(&self) {
+        *self.state.lock().unwrap() = Self::open(self.dir.clone()).state.into_inner().unwrap();
+    }
+
     /// The undo folder for a history file: beside it, with `.undo` in place of `.jsonl`.
     pub fn dir_for(history: &Path) -> PathBuf {
         history.with_extension("undo")

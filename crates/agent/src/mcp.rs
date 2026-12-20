@@ -247,12 +247,6 @@ async fn connect(
     }
     let env: HashMap<_, _> = spec.env.iter().cloned().collect();
     command.envs(env);
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt as _;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        command.creation_flags(CREATE_NO_WINDOW);
-    }
     #[cfg(target_os = "linux")]
     // SAFETY: one system call between the fork and the program. It asks for SIGTERM when the thread
     // that starts the server ends, which is one of the runtime's workers: they last as the process.
@@ -265,7 +259,7 @@ async fn connect(
     }
     // Started here, not by oi-kit, so that one owner holds the process from its start to its end
     // also when it fails to answer or dies early.
-    let (process, pipes) = Tree::spawn(command).map_err(|e| e.to_string())?;
+    let (process, pipes) = Tree::spawn(command, false).map_err(|e| e.to_string())?;
     let (Some(stdin), Some(stdout), Some(stderr)) = (pipes.stdin, pipes.stdout, pipes.stderr) else {
         return Err("its pipes could not be opened".into());
     };

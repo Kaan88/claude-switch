@@ -4,7 +4,7 @@
 
 use std::io::Read as _;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 
 use rmcp::model::JsonObject;
 use serde_json::{Value, json};
@@ -34,6 +34,7 @@ struct Background {
     out: Mutex<Buffer>,
     killed: AtomicBool,
     end: Mutex<Option<(Ending, i64)>>,
+    ended: Condvar,
 }
 
 #[derive(Default)]
@@ -123,7 +124,8 @@ impl Shells {
         let (reader, writer) = std::io::pipe().map_err(|e| format!("Cannot start the shell: {e}"))?;
         let writer2 = writer.try_clone().map_err(|e| format!("Cannot start the shell: {e}"))?;
         cmd.stdout(writer).stderr(writer2);
-        let (tree, _) = tree::Tree::spawn(cmd).map_err(|e| format!("Cannot start the shell: {e}"))?;
+        let (tree, _) =
+            tree::Tree::spawn(cmd, sandbox.is_some()).map_err(|e| format!("Cannot start the shell: {e}"))?;
         let id = format!("bash_{}", self.next.fetch_add(1, Ordering::Relaxed) + 1);
         let title = description.map(str::trim).filter(|d| !d.is_empty()).unwrap_or(command).to_owned();
         let shell = Arc::new(Background {
@@ -134,6 +136,7 @@ impl Shells {
             out: Mutex::new(Buffer::default()),
             killed: AtomicBool::new(false),
             end: Mutex::new(None),
+            ended: Condvar::new(),
         });
         self.list.lock().unwrap().push(shell.clone());
         let collect = {
@@ -167,6 +170,7 @@ impl Shells {
                 Err(e) => Ending::Failed(e.to_string()),
             };
             *shell.end.lock().unwrap() = Some((ending, now_ms()));
+            shell.ended.notify_all();
             if let Some(shells) = shells.upgrade() {
                 shells.notify();
             }
@@ -275,6 +279,8 @@ impl Handler for KillShell {
         }
         shell.killed.store(true, Ordering::SeqCst);
         shell.tree.end();
+        // The waiter publishes the ending once the process and its output are finished.
+        drop(shell.ended.wait_while(shell.end.lock().unwrap(), |end| end.is_none()).unwrap());
         Ok(format!("Ended {id}."))
     }
 }

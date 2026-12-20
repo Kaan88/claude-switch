@@ -13,7 +13,8 @@ use serde_json::Value;
 use crate::Secret;
 
 /// Keys shorter than this are not looked for: taking them out would cut ordinary words.
-const SHORTEST: usize = 8;
+pub const SHORTEST: usize = 8;
+pub const RESERVED_KEY: &str = "This key is a word that the records use, so it could not be kept out of them.";
 const GONE: &str = "[key removed]";
 
 /// The words of eight letters or more that give a record its shape, in the session file and in the
@@ -108,6 +109,7 @@ const WORDS: &[&str] = &[
     "providerSessionId",
     "redacted_thinking",
     "redactedThinking",
+    "replacesAt",
     "requestedModel",
     "resolvedModel",
     "resourceExhausted",
@@ -179,6 +181,15 @@ impl Redactor {
         Cow::Owned(text.replace(self.key.expose(), GONE))
     }
 
+    /// A Debug-formatted error may contain the escaped spelling of the key.
+    pub(crate) fn debug_text(&self, text: &str) -> String {
+        let text = self.text(text);
+        let key = self.key.expose();
+        let escaped = format!("{key:?}");
+        let escaped = &escaped[1..escaped.len() - 1];
+        if escaped == key { text.into_owned() } else { text.replace(escaped, GONE) }
+    }
+
     pub fn json(&self, value: &mut Value) {
         if self.key.is_empty() {
             return;
@@ -225,7 +236,7 @@ mod tests {
 
     #[test]
     fn a_key_that_is_a_word_of_the_records_is_not_one() {
-        for word in ["assistant", "tool_use", "session_"] {
+        for word in ["assistant", "tool_use", "session_", "replacesAt"] {
             assert!(!Redactor::can_hide(&Secret::new(word)), "{word}");
             let mut v = json!({"type": "assistant", "tool_use_id": "x", "session_id": "y"});
             let before = v.clone();
