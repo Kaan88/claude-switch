@@ -630,11 +630,10 @@ fn replaying_a_picture_to_a_text_only_anthropic_preset_replaces_it_with_text() {
     let server = FakeModel::start(vec![fake::anthropic_turn(&["OK"], &[], USAGE)]);
     let config = config(&server, "minimax", &[], "MiniMax-M2.5");
     assert_eq!(probe::takes_pictures("minimax", &config.model), Some(false));
-    let history = Conversation::new([
+    let history = Conversation::new_unvalidated([
         Message::user().with_text("What is this?").with_image(PNG.to_owned(), "image/png".to_owned()),
         Message::assistant().with_text("A dot."),
-    ])
-    .unwrap();
+    ]);
     let (session, wake) = open_history(config, history);
     session.send("Continue.");
     let events = until_idle(&session, &wake);
