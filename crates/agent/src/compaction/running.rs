@@ -12,7 +12,7 @@ use oi_kit_agent::operation::{
     ConversationEffect, Emitter, Inference, InferenceInput, Operation, OperationResult, applied,
 };
 use oi_kit_provider_types::conversation::Conversation;
-use oi_kit_provider_types::conversation::message::{Message, MessageErrorKind, MessageMetadata};
+use oi_kit_provider_types::conversation::message::{Message, MessageErrorKind};
 use tokio_util::sync::CancellationToken;
 
 use crate::Config;
@@ -173,11 +173,7 @@ impl Running {
             if let Ok(Some(summary)) = result
                 && !summary.trim().is_empty()
             {
-                let summary = super::with_history(&summary, conversation.messages().len(), &self.config);
-                let mut note = Message::user()
-                    .with_text(format!("{summary}\n\n{}", super::CONTINUATION))
-                    .with_metadata(MessageMetadata::agent_only().with_compaction_summary());
-                note.created = note.created.max(conversation.last().map_or(0, |m| m.created));
+                let note = super::marker(conversation, &summary, &self.config);
                 self.usage.store(0, Ordering::Relaxed);
                 return applied([Effect::from(note)]);
             }
@@ -227,7 +223,7 @@ impl Inference<Loaded, Effect> for Running {
             } else {
                 visible.iter().rev().take_while(|m| m.is_tool_response() || m.metadata.steer).count()
             };
-            let bytes = serde_json::to_vec(&visible[visible.len() - extra..])?.len();
+            let bytes: usize = visible[visible.len() - extra..].iter().map(super::weight).sum();
             if used.saturating_add(bytes as u64 / 3) >= point {
                 return self.summarize(c).await;
             }

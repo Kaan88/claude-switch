@@ -184,7 +184,7 @@ pub enum Answer {
 
 /// What the model reads for a call the user turned down with words of their own.
 pub fn declined_with(reason: &str) -> String {
-    format!("The user declined to run this tool, and said: {}", reason.trim())
+    format!("The user declined to run this tool, and said: {}", reason)
 }
 
 /// A session's events in the order they happened. What the running turn streams comes through
@@ -477,18 +477,6 @@ impl Session {
             return Err("Stop the turn before undoing.".into());
         }
         let prompts = self.prompts_from(message_id).ok_or("That message is not in the conversation.")?;
-        // The model reads a compacted conversation from its summary on: undoing to before it would
-        // take the summary away and leave the model nothing before the cut.
-        let conversation = self.inner.store.snapshot();
-        let messages = conversation.messages();
-        let at = messages.iter().position(|m| m.id.as_deref() == Some(message_id));
-        if let Some(at) = at
-            && messages[at..].iter().any(|m| m.is_compaction_summary())
-        {
-            return Err("The conversation was compacted after that message, so it cannot be undone to there. \
-                        Undo to a message after the summary."
-                .into());
-        }
         self.inner.undo.stage(message_id, &prompts, files)
     }
 
@@ -523,10 +511,9 @@ impl Session {
             return Err("The conversation was not compacted: the summary was empty.".into());
         }
         let conversation = self.inner.store.snapshot();
-        let summary = crate::compaction::with_history(summary, conversation.messages().len(), &self.inner.config);
-        let compacted = crate::compaction::compacted(conversation.messages(), &summary);
+        let note = crate::compaction::marker(&conversation, summary, &self.inner.config);
         self.inner.events.usage.store(0, Ordering::Relaxed);
-        self.inner.store.replace(compacted).map_err(|e| format!("Could not save the compaction: {e}"))
+        self.inner.store.append(note).map_err(|e| format!("Could not save the compaction: {e}"))
     }
 
     /// The session's background shells, oldest first.
@@ -670,8 +657,12 @@ impl Session {
             _ => None,
         };
         if let (Ok(()), Some(result)) = (&saved, result)
-            && let Some(result) = self.result_message(id, result)
+            && let Some(mut result) = self.result_message(id, result)
         {
+            // Record provenance separately from untrusted tool text.
+            if matches!(answer, Answer::Reply(_) | Answer::RejectWith(_)) {
+                result.metadata.set_operation_note("native", "answer", serde_json::Value::Bool(true));
+            }
             let mut out = Vec::new();
             event::from_message(&result, &mut out);
             saved = self.inner.store.append(result);
@@ -840,6 +831,7 @@ impl Inner {
         };
         if let Some(at) = conversation.messages().iter().position(|m| m.id.as_deref() == Some(&staged.message_id)) {
             let kept = Conversation::new_unvalidated(conversation.messages()[..at].iter().cloned());
+            self.events.usage.store(0, Ordering::Relaxed);
             self.store.replace(kept).map_err(|e| format!("Could not save the undo: {e}"))?;
         }
         self.undo.commit(&prompts)

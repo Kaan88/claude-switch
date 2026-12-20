@@ -26,7 +26,10 @@ pub fn recent<T>(newest_first: impl IntoIterator<Item = (T, usize)>, tokens: usi
     let mut left = tokens.saturating_mul(4);
     let mut kept = Vec::new();
     for (unit, bytes) in newest_first {
-        let Some(rest) = left.checked_sub(bytes) else { break };
+        if bytes > left && !kept.is_empty() {
+            break;
+        }
+        let rest = left.saturating_sub(bytes);
         kept.push(unit);
         left = rest;
     }

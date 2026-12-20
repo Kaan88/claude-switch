@@ -226,7 +226,7 @@ fn sending_makes_a_staged_undo_final_without_asking_first() {
 }
 
 #[test]
-fn undo_and_compaction_do_not_cross() {
+fn undo_can_cross_an_appended_compaction() {
     let dir = Dir::new("compacted");
     let model = two_turns(&dir);
     let (s, wake) = session(&model, &dir);
@@ -239,9 +239,15 @@ fn undo_and_compaction_do_not_cross() {
     s.stage_undo(&prompts[1], false).unwrap();
     assert!(s.compact("A summary.", s.version()).unwrap_err().contains("undo"));
     s.redo(false).unwrap();
-    // After a compaction, no undo to before it.
+    // The marker belongs to the same undo history as the original messages.
     s.compact("A summary.", s.version()).unwrap();
-    assert!(s.stage_undo(&prompts[0], false).unwrap_err().contains("compacted"));
+    s.stage_undo(&prompts[0], false).unwrap();
+    s.redo(false).unwrap();
+    assert_eq!(prompt_ids(&s), prompts);
+    s.stage_undo(&prompts[1], false).unwrap();
+    s.commit_undo().unwrap();
+    assert_eq!(prompt_ids(&s), prompts[..1]);
+    assert!(s.conversation().messages().iter().all(|m| m.is_agent_visible()));
 }
 
 #[test]

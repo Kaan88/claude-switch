@@ -342,7 +342,10 @@ fn the_model_goes_on_from_the_summary_and_the_earlier_conversation_stays_on_scre
         s.compact("SUMMARY_TEXT", basis).unwrap();
         let shown = s.shown();
         assert!(shown.iter().any(|x| x.kind == ShownKind::Prompt("EARLY_PROMPT".into())), "still on screen");
-        assert!(shown.iter().any(|x| matches!(&x.kind, ShownKind::Compacted(t) if t.contains("SUMMARY_TEXT") && t.contains("SessionHistory covers messages 1 through 2"))), "{shown:?}");
+        assert!(
+            shown.iter().any(|x| matches!(&x.kind, ShownKind::Compacted(t) if t.contains("SUMMARY_TEXT"))),
+            "{shown:?}"
+        );
         assert_eq!(
             s.compact("AGAIN", basis),
             Err("The conversation was not compacted: it moved on while the summary was written.".into())
@@ -411,4 +414,123 @@ fn history_search_and_read_are_local_and_never_ask() {
     assert_eq!(data("read")["range"][0]["text"], "Exact\n  Find");
     assert_eq!(data("child")["range"][1]["text"], "child answer");
     assert!(output("other").1);
+}
+
+#[test]
+fn one_request_through_many_compactions_stop_and_undo() {
+    use claude_switch_agent::Prompt;
+    use fake::Call;
+    use serde_json::json;
+    let dir = Dir::new("many");
+    std::fs::write(dir.0.join("large"), "abcdefghijklmnop\n".repeat(1600)).unwrap();
+    let (release, gate) = mpsc::channel();
+    let (finish, last) = mpsc::channel();
+    let high = |calls: &[Call<'_>]| fake::anthropic_turn(&[], calls, Tokens { input: 210_000, ..Default::default() });
+    let mut batch: Vec<_> = ["r1", "r2", "r3", "r4", "r5", "r6"]
+        .into_iter()
+        .map(|id| Call(id, "Read", json!({"file_path":"large"})))
+        .collect();
+    batch.push(Call("background", "Bash", json!({"command":"echo ready","run_in_background":true})));
+    let mut replies = vec![
+        fake::Reply::Gate(gate, Box::new(high(&batch))),
+        step(1, 1000),
+        high(&[Call("refused", "Write", json!({"file_path":"never","content":"x"}))]),
+        step(2, 1000),
+        high(&[Call(
+            "question",
+            "AskUserQuestion",
+            json!({"questions":[{"question":"Which?","header":"Choice","multiSelect":false,"options":[{"label":"A","description":"first"},{"label":"B","description":"second"}]}]}),
+        )]),
+        step(3, 1000),
+        high(&[Call("child-task", "Task", json!({"description":"test","prompt":"child input"}))]),
+        fake::anthropic_turn(&["child answer"], &[], Tokens::default()),
+    ];
+    for i in 4..=8 {
+        replies.push(step(i, 1000));
+        replies.push(fake::anthropic_turn(
+            &[&"assistant work ".repeat(1200)],
+            &[Call(&format!("next-{i}"), "Glob", json!({"pattern":"*.none"}))],
+            Tokens { input: 210_000, ..Default::default() },
+        ));
+    }
+    let count = replies.len() + 1;
+    replies.push(fake::Reply::Gate(last, Box::new(fake::anthropic_turn(&["end"], &[], Tokens::default()))));
+    let model = FakeModel::start(replies);
+    let policy = Policy::new(
+        HardPoint::Tokens(400_000),
+        Arc::new(|data, _, _| data.make("", 60_000, |_| Ok(r#"{"goal":"checkpoint"}"#.into()))),
+    );
+    let (s, rx) = long(&model, &dir, policy);
+    let prompt = format!("{}important ending", "p".repeat(5000));
+    let id = s.send(prompt.clone());
+    let deadline = Instant::now() + Duration::from_secs(90);
+    let wait = |n| {
+        while model.model_requests().len() < n {
+            assert!(Instant::now() < deadline && (s.is_running() || s.is_asking()));
+            std::thread::sleep(Duration::from_millis(25));
+        }
+    };
+    wait(1);
+    let picture = "YWFh".repeat(350_000);
+    s.send(Prompt { text: "new direction".into(), pictures: vec![("image/png".into(), picture.clone())] });
+    release.send(()).unwrap();
+    for (call, answer) in [
+        ("background", Answer::Once),
+        ("refused", Answer::RejectWith("keep that file".into())),
+        ("question", Answer::Reply("second choice".into())),
+    ] {
+        loop {
+            let events = s.drain();
+            if events.iter().any(|e| matches!(e,Event::Ask{id,..} if id==call)) {
+                break;
+            }
+            assert!(Instant::now() < deadline && (s.is_running() || s.is_asking()));
+            let _ = rx.recv_timeout(Duration::from_millis(50));
+        }
+        s.answer(call, answer);
+    }
+    wait(count);
+    s.stop();
+    let events = idle(&s, &rx);
+    finish.send(()).unwrap();
+    assert!(matches!(events.last(), Some(Event::Idle(End::Stopped))));
+    let requests = model.model_requests();
+    let shells = s.shells();
+    let shell = &shells[0].id;
+    for (i, index) in [1, 3, 5, 8, 10, 12, 14, 16, 18].into_iter().enumerate() {
+        let wire = requests[index].json()["messages"].to_string();
+        for value in ["checkpoint", "new direction", &prompt, shell, "SessionHistory"] {
+            assert!(wire.contains(value), "missing context at compaction {i}");
+        }
+        if i == 0 {
+            assert!(wire.contains(&picture));
+            assert!(wire.matches("middle omitted").count() >= 6);
+            for call in &batch {
+                assert_eq!(wire.matches(&format!("\"{}\"", call.0)).count(), 2);
+            }
+        }
+        if i >= 1 {
+            assert!(wire.contains("keep that file"));
+        }
+        if i >= 2 {
+            assert!(wire.contains("second choice"));
+        }
+        if i >= 3 {
+            assert!(wire.contains("child-task") && wire.contains("child answer"));
+        }
+        for call in &batch {
+            assert!(wire.contains(call.0));
+        }
+    }
+    let history = s.conversation();
+    let markers: Vec<_> = history.messages().iter().filter(|m| m.is_compaction_summary()).collect();
+    assert_eq!(markers.len(), 9);
+    assert!(markers.iter().all(|m| m.as_concat_text().len() < 1000));
+    assert!(std::fs::metadata(dir.0.join("long.jsonl")).unwrap().len() < 2_500_000);
+    s.stage_undo(&id, false).unwrap();
+    s.redo(false).unwrap();
+    assert_eq!(s.shown().iter().filter(|x| matches!(x.kind, ShownKind::Compacted(_))).count(), 9);
+    s.stage_undo(&id, false).unwrap();
+    s.commit_undo().unwrap();
+    assert!(s.shown().is_empty());
 }
