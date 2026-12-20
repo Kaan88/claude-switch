@@ -410,7 +410,13 @@ fn a_repaired_tool_result_allows_switching_compacting_and_handover_even_after_re
             st.close_tab_now(id);
             id = st.open_native_agent_tab(&folder, Some(before.clone()), None).unwrap();
         }
-        st.switch_native_model(id, ModelRef { provider, id: "sonnet".into(), variant: None }).unwrap();
+        st.config.native_agent.endpoints.iter_mut().find(|e| e.name == provider).unwrap().models.push(NativeModel {
+            id: "haiku".into(),
+            context_window: Some(200_000),
+            efforts: Vec::new(),
+        });
+        st.switch_native_model(id, ModelRef { provider, id: "haiku".into(), variant: None }).unwrap();
+        assert_eq!(st.tabs.get(id).unwrap().native.as_ref().unwrap().model, "haiku");
         st.start_native_compaction(id, None, Instant::now());
         assert!(st.native_lives[&id].compaction.is_some());
         finish_summary_job(&mut st, id);

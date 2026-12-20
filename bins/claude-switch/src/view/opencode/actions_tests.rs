@@ -685,7 +685,10 @@ fn sending_while_revert_staged_asks_before_committing_and_blocks_compact_and_sla
 
 #[test]
 fn native_held_send_now_confirms_the_same_prompt_without_clearing_the_composer() {
+    use mdshared_ui::host::KeyPress;
+
     use crate::opencode_chat::types::{Outgoing, SendState};
+    use crate::opencode_chat_tab::ChatPane;
 
     let port = TestPort::default();
     let mut staged = ready_status_with_commands();
@@ -708,7 +711,9 @@ fn native_held_send_now_confirms_the_same_prompt_without_clearing_the_composer()
 
     let armed = now + Duration::from_millis(550);
     pane.key(Some(&KeyName::Down), Mods::default(), None, false, armed);
-    pane.key(Some(&KeyName::Enter), Mods::default(), None, false, armed);
+    let enter = KeyPress { name: Some(KeyName::Enter), mods: Mods::default(), text: None, repeat: false };
+    assert!(ChatPane::key(&mut pane, armed, &enter).checkpoint_send);
+    assert!(port.take_commands().is_empty());
     pane.tag_staged_ops(1);
     assert!(pane.dispatch_staged_ops(1));
     assert_eq!(pane.draft(), "Other draft");
