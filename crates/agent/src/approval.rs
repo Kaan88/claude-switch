@@ -12,22 +12,14 @@ use oi_kit_provider_types::conversation::message::{ActionRequiredData, MessageCo
 use crate::store::Loaded;
 use crate::tools::{ASKING, bash};
 
-pub(crate) type SessionCommands = std::sync::Arc<std::sync::Mutex<HashSet<(String, bool)>>>;
-
-pub(crate) fn session_command(input: &serde_json::Value) -> Option<(String, bool)> {
-    Some((input["command"].as_str()?.to_owned(), bash::outside(input)))
-}
-
 pub struct Policy {
     pub rules: crate::rules::SharedRules,
     pub cwd: std::path::PathBuf,
     /// MCP tools that only read and run without asking, by session name.
     pub quiet: Vec<String>,
-    /// Where a Bash call allowed only by auto mode is noted, so it runs sandboxed or not at all.
-    pub sandboxed_calls: std::sync::Arc<std::sync::Mutex<HashSet<String>>>,
+    pub(crate) bash: std::sync::Arc<std::sync::Mutex<crate::bash_approval::Approvals>>,
     /// Where a Write or Edit a rule allowed is noted, so its path is checked again before it writes.
     pub folder_calls: std::sync::Arc<std::sync::Mutex<HashSet<String>>>,
-    pub(crate) session_commands: SessionCommands,
     /// Nobody is there to ask: what would ask is declined here, in the same step, with this reason,
     /// and `declined` is told. The turn never pauses.
     pub unattended: Option<crate::config::Unattended>,
@@ -59,22 +51,25 @@ impl ToolApproval<Loaded> for Policy {
                     let input = serde_json::Value::Object(call.arguments.clone().unwrap_or_default());
                     let shell = crate::command_safety::Shell::here();
                     let rules = self.rules.read().unwrap();
-                    if rules.auto
-                        && self.unattended.is_none()
-                        && call.name == bash::NAME
-                        && let Some(key) = session_command(&input)
-                        && (key.1 || crate::sandbox::available().is_ok())
-                        && self.session_commands.lock().unwrap().contains(&key)
-                    {
-                        if !key.1 {
-                            self.sandboxed_calls.lock().unwrap().insert(r.id.clone());
+                    let allowed = rules.allows(&self.cwd, shell, &call.name, &input);
+                    if call.name == bash::NAME {
+                        let scope = match crate::bash_approval::Scope::new(&self.cwd, &rules, &input) {
+                            Ok(scope) => scope,
+                            Err(reason) => return ApprovalDecision::Deny { reason },
+                        };
+                        let mut approvals = self.bash.lock().unwrap();
+                        approvals.ready.remove(&r.id);
+                        approvals.waiting.remove(&r.id);
+                        if allowed || (rules.auto && self.unattended.is_none() && approvals.remembered.contains(&scope))
+                        {
+                            approvals.ready.insert(r.id.clone(), scope);
+                            return ApprovalDecision::Allow;
                         }
-                        return ApprovalDecision::Allow;
+                        if self.unattended.is_none() {
+                            approvals.waiting.insert(r.id.clone(), scope);
+                        }
                     }
-                    if rules.allows(&self.cwd, shell, &call.name, &input) {
-                        if rules.allows_only_sandboxed(&self.cwd, shell, &call.name, &input) {
-                            self.sandboxed_calls.lock().unwrap().insert(r.id.clone());
-                        }
+                    if allowed {
                         if call.name == "Write" || call.name == "Edit" {
                             self.folder_calls.lock().unwrap().insert(r.id.clone());
                         }

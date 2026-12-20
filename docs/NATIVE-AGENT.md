@@ -40,7 +40,7 @@ skills, and the tools of the tab's MCP servers.
   **Allow edits in this folder without asking**, for Write and Edit only.
 - **Auto mode approval.** When a Bash command needs approval, you can allow it once, allow the
   exact command in the open session, save a rule if the existing safety checks allow it, or reject
-  it. Session approval includes whether the command asked to run outside the sandbox. The
+  it. Approval keeps the command, folder, sandbox and network access shown when it asked. The
   headless agent declines calls that need approval.
 - **Background commands** show in the Shells panel (see "Background work").
 - **Commands run unattended.** Input is closed, PowerShell is noninteractive, and common pager,

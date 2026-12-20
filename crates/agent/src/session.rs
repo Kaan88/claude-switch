@@ -326,8 +326,8 @@ impl Session {
             let history = history.without_key(&config.api_key);
             Self::with_store(id, config, conversation, Some(Arc::new(history)), wake)
         })?;
-        *session.inner.tools.cx.session_commands.lock().unwrap() =
-            self.inner.tools.cx.session_commands.lock().unwrap().clone();
+        session.inner.bash_approvals().lock().unwrap().remembered =
+            self.inner.bash_approvals().lock().unwrap().remembered.clone();
         state.closed = true;
         Ok(session)
     }
@@ -373,7 +373,7 @@ impl Session {
         let mut cx = Context::new(config.cwd.clone())
             .with_read_images(config.read_images())
             .with_undo(undo.clone())
-            .with_rules(config.rules.clone())
+            .require_bash_approval()
             .with_wake(config.wake)
             .with_private(&config.private_folders);
         if let Some((parent_undo, anchor)) = &config.parent_undo {
@@ -428,6 +428,15 @@ impl Session {
         // Calls that asked before the session was closed ask again: the conversation reopens
         // paused at them.
         let asks = crate::approval::pending(&store.snapshot());
+        {
+            let rules = config.rules.read().unwrap();
+            let mut approvals = tools.cx.bash_approvals.as_ref().unwrap().lock().unwrap();
+            for ask in asks.iter().filter(|ask| ask.name == crate::tools::bash::NAME) {
+                if let Ok(scope) = crate::bash_approval::Scope::new(&config.cwd, &rules, &ask.input) {
+                    approvals.waiting.insert(ask.id.clone(), scope);
+                }
+            }
+        }
         let state = State { asking: asks.iter().map(|a| a.id.clone()).collect(), quiet: true, ..State::default() };
         // Where nobody answers they stay unrun: the next message closes them.
         if config.unattended.is_none() {
@@ -688,21 +697,10 @@ impl Session {
     pub fn answer(&self, id: &str, answer: Answer) {
         let mut state = self.inner.state.lock().unwrap();
         let Some(at) = state.asking.iter().position(|a| a == id) else { return };
-        let grant = if answer == Answer::ForSession {
-            if self.inner.config.unattended.is_some() {
-                return;
-            }
-            let Some(key) = crate::approval::pending(&self.inner.store.snapshot())
-                .iter()
-                .find(|ask| ask.id == id && ask.name == crate::tools::bash::NAME)
-                .and_then(|ask| crate::approval::session_command(&ask.input))
-            else {
-                return;
-            };
-            Some(key)
-        } else {
-            None
-        };
+        let scope = self.inner.bash_approvals().lock().unwrap().waiting.remove(id);
+        if answer == Answer::ForSession && (self.inner.config.unattended.is_some() || scope.is_none()) {
+            return;
+        }
         state.asking.remove(at);
         state.answered |= !matches!(answer, Answer::Once | Answer::ForSession | Answer::Reject);
         let permission = match answer {
@@ -736,8 +734,14 @@ impl Session {
             self.inner.finish(End::Failed { kind: event::Failure::Other, message }, None);
             return;
         }
-        if let Some(key) = grant {
-            self.inner.tools.cx.session_commands.lock().unwrap().insert(key);
+        if matches!(answer, Answer::Once | Answer::ForSession)
+            && let Some(scope) = scope
+        {
+            let mut approvals = self.inner.bash_approvals().lock().unwrap();
+            if answer == Answer::ForSession && !approvals.remembered.contains(&scope) {
+                approvals.remembered.push(scope.clone());
+            }
+            approvals.ready.insert(id.to_owned(), scope);
         }
         if !state.asking.is_empty() {
             return;
@@ -870,6 +874,10 @@ impl Drop for Session {
 }
 
 impl Inner {
+    fn bash_approvals(&self) -> &Arc<Mutex<crate::bash_approval::Approvals>> {
+        self.tools.cx.bash_approvals.as_ref().unwrap()
+    }
+
     /// Makes the staged undo, if any, final: the undone messages leave the conversation.
     fn commit_staged(&self) -> Result<(), String> {
         let Some(staged) = self.undo.staged() else { return Ok(()) };
@@ -953,6 +961,11 @@ impl Inner {
     /// Saves what starts a turn and tells of it: the news of background work, if any, then the
     /// user's message, each a message of its own. Ends the turn when it cannot be saved.
     fn enter(&self, prompt: Option<Prompt>) -> bool {
+        if prompt.is_some() {
+            let mut approvals = self.bash_approvals().lock().unwrap();
+            approvals.ready.clear();
+            approvals.waiting.clear();
+        }
         let news = self.take_news(false);
         let mut saved = Ok(());
         if let Some((message, ended)) = news {
@@ -1081,9 +1094,8 @@ impl Inner {
             rules: self.config.rules.clone(),
             cwd: self.config.cwd.clone(),
             quiet: crate::mcp::Mcp::quiet_names(&self.config.mcp_servers),
-            sandboxed_calls: self.tools.cx.sandboxed_calls(),
+            bash: self.bash_approvals().clone(),
             folder_calls: self.tools.cx.folder_calls(),
-            session_commands: self.tools.cx.session_commands.clone(),
             unattended: self.config.unattended.clone(),
             declined: {
                 let events = self.events.clone();

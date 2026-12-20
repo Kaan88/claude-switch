@@ -54,11 +54,7 @@ pub struct Context {
     /// The prompt whose turn the tools run in (its message id).
     anchor: Mutex<Option<String>>,
     parent_anchor: Option<String>,
-    /// The session's rules: whether the tab is in auto mode, so Bash runs sandboxed.
-    rules: Option<crate::rules::SharedRules>,
-    /// Bash calls that ran unasked only because of auto mode, by call id: they run in the sandbox
-    /// or not at all, even if auto mode was turned off between the decision and the run.
-    sandboxed_calls: Arc<Mutex<std::collections::HashSet<String>>>,
+    pub(crate) bash_approvals: Option<Arc<Mutex<crate::bash_approval::Approvals>>>,
     /// Write and Edit calls a rule let run unasked, by call id: checked again just before they
     /// write, since a link made after the decision could lead out of the folder.
     folder_calls: Arc<Mutex<std::collections::HashSet<String>>>,
@@ -67,7 +63,6 @@ pub struct Context {
     /// The model hears of the end of background work, so long calls move there (`Config::wake`).
     pub wake: bool,
     read_images: bool,
-    pub(crate) session_commands: crate::approval::SessionCommands,
 }
 
 /// A file as it was when read: its size and modification time.
@@ -93,13 +88,11 @@ impl Context {
             undo: None,
             anchor: Mutex::default(),
             parent_anchor: None,
-            rules: None,
-            sandboxed_calls: Arc::default(),
+            bash_approvals: None,
             folder_calls: Arc::default(),
             private: Vec::new(),
             wake: false,
             read_images: false,
-            session_commands: Arc::default(),
         }
     }
 
@@ -130,34 +123,19 @@ impl Context {
         self.private.iter().any(|p| real.starts_with(p) || path.starts_with(p))
     }
 
-    pub fn with_rules(mut self, rules: crate::rules::SharedRules) -> Context {
-        self.rules = Some(rules);
+    pub(crate) fn require_bash_approval(mut self) -> Self {
+        self.bash_approvals = Some(Arc::default());
         self
     }
 
-    /// The sandbox a Bash call runs in: the tab's in auto mode, unless the call asked to run
-    /// outside it (and so was asked about). None outside auto mode, or where there is no sandbox.
     pub fn sandbox_for(
         &self,
         request_id: &str,
-        input: &serde_json::Map<String, Value>,
+        input: &JsonObject,
     ) -> std::result::Result<Option<crate::sandbox::Sandbox>, String> {
-        let required = self.sandboxed_calls.lock().unwrap().remove(request_id);
-        let network = self.rules.as_ref().is_some_and(|r| r.read().unwrap().auto_network);
-        if required {
-            crate::sandbox::available()
-                .map_err(|why| format!("This command was allowed for the sandbox only, and {why}"))?;
-            return Ok(Some(crate::sandbox::Sandbox::for_folder(&self.cwd, network)));
-        }
-        let auto = self.rules.as_ref().is_some_and(|r| r.read().unwrap().auto);
-        if !auto || bash::outside(&Value::Object(input.clone())) || crate::sandbox::available().is_err() {
-            return Ok(None);
-        }
-        Ok(Some(crate::sandbox::Sandbox::for_folder(&self.cwd, network)))
-    }
-
-    pub(crate) fn sandboxed_calls(&self) -> Arc<Mutex<std::collections::HashSet<String>>> {
-        self.sandboxed_calls.clone()
+        let Some(approvals) = &self.bash_approvals else { return Ok(None) };
+        let scope = approvals.lock().unwrap().ready.remove(request_id).ok_or("This command needs a fresh approval.")?;
+        scope.sandbox(&self.cwd, &Value::Object(input.clone()))
     }
 
     pub(crate) fn folder_calls(&self) -> Arc<Mutex<std::collections::HashSet<String>>> {
@@ -529,24 +507,4 @@ pub fn cap(mut text: String, max: usize) -> String {
 /// A path as shown to the model: with the system's separators.
 pub fn shown(path: &Path) -> String {
     path.display().to_string()
-}
-
-#[cfg(test)]
-mod sandbox_tests {
-    use super::*;
-
-    /// A call allowed only by auto mode runs in the sandbox even when auto mode was turned off
-    /// before it ran (the window replaces the rules when Settings or a switch change).
-    #[test]
-    fn a_call_allowed_by_auto_mode_stays_sandboxed_or_does_not_run() {
-        let rules = crate::rules::Rules::new(&[], &[], false).shared();
-        let cx = Context::new(std::env::temp_dir()).with_rules(rules);
-        cx.sandboxed_calls().lock().unwrap().insert("t1".into());
-        let input = serde_json::Map::new();
-        match crate::sandbox::available() {
-            Ok(()) => assert!(cx.sandbox_for("t1", &input).unwrap().is_some()),
-            Err(_) => assert!(cx.sandbox_for("t1", &input).is_err()),
-        }
-        assert!(cx.sandbox_for("t2", &input).unwrap().is_none(), "auto mode is off for other calls");
-    }
 }

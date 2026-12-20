@@ -142,6 +142,50 @@ fn auto_mode_runs_commands_unasked_in_the_sandbox_and_asks_to_leave_it() {
 }
 
 #[test]
+fn approval_keeps_the_sandbox_and_network_from_the_prompt() {
+    use claude_switch_agent::Answer;
+    let work = outside("approved-scope");
+    let other = outside("approved-scope-other").join("marker");
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let cmd = format!(
+        "echo inside > marker; echo outside > '{}'; (exec 3<>/dev/tcp/127.0.0.1/{port}) && echo connected",
+        other.display()
+    );
+    let model = FakeModel::start(vec![
+        fake::anthropic_turn(
+            &[],
+            &[
+                Call("first", "Bash", json!({"command": cmd})),
+                Call("last", "Bash", json!({"command": "echo wait", "outside_sandbox": true})),
+            ],
+            Tokens::default(),
+        ),
+        fake::anthropic_turn(&["done"], &[], Tokens::default()),
+    ]);
+    let (s, wake) = open(&model, &work);
+    {
+        let mut rules = s.rules().write().unwrap();
+        rules.auto = true;
+        rules.private.push(other.to_string_lossy().into_owned());
+    }
+    s.send("Start both");
+    let events = settle(&s, &wake);
+    assert_eq!(events.iter().filter(|event| matches!(event, Event::Ask { .. })).count(), 2);
+    s.answer("first", Answer::ForSession);
+    {
+        let mut rules = s.rules().write().unwrap();
+        rules.auto = false;
+        rules.auto_network = true;
+    }
+    s.answer("last", Answer::Reject);
+    let events = settle(&s, &wake);
+    assert!(work.join("marker").exists());
+    assert!(!other.exists());
+    assert!(events.iter().any(|e| matches!(e, Event::ToolResult { id, is_error: true, .. } if id == "first")));
+}
+
+#[test]
 fn auto_mode_asks_for_a_doubtful_outside_flag_and_for_programs_that_leave_the_sandbox() {
     use claude_switch_agent::command_safety::Shell;
     use claude_switch_agent::rules::Rules;
