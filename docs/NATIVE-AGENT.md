@@ -17,8 +17,8 @@ Settings › Native agent lists the endpoints. Each one has:
 - **Address:** the endpoint's base URL; `/v1` is added.
 - **API key:** kept in the system's credential store (Credential Manager, the Keychain, or a
   private file on Linux). Switch binds the saved key to the scheme, host, and port shown when it
-  is saved. If any of those change, enter the key again. The first start binds existing saved
-  keys to their current addresses. A variable name can stand in for a saved key.
+  is saved. If any of those change, enter the key again. The first start binds legacy keys to the addresses the old version already used them with,
+  because Switch cannot tell which addresses the keys were originally entered for. A variable name can stand in for a saved key.
 - **Models:** **Read models** asks the endpoint for its list, with the effort levels each one has.
   A context window can be set per model; empty uses oi-kit's catalogue.
 - **Test** sends one short request.
@@ -53,7 +53,12 @@ goes before you type it. Some entries carry headers oi-kit's makers agreed with 
   the endpoint and add it again.
 - **Remove** beside the saved key deletes it from the credential store. If the app closes before
   deletion finishes, the next start retries it. Removing an endpoint also removes its saved key.
-  A tab that already opened with the key can still use its current connection until it closes.
+  A tab that already opened with a removed key can keep using its current client until it closes.
+  Saving a replacement key refreshes that endpoint's open tabs before their next request.
+  If the first key save is interrupted, the provider stays in Settings and asks for the key again
+  if the credential store did not receive it.
+- **Pictures** wait up to two seconds for the selected model's capabilities to load. If picture
+  support is unavailable or still unknown, the message and its pictures stay unsent.
 - **Models** are the provider's own list where it has one (its text models that can use tools, 64 at
   most), else oi-kit's. **Models by name** adds any other, and they stay when the list is read again.
   **Read models** refreshes discovered context windows, including the windows of Azure and Databricks

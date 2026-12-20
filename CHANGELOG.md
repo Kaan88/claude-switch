@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Native agent keeps a new provider when its first key save is interrupted, uses replacement keys in open tabs, and reads reported context windows with the model list. Sends with pictures wait briefly for support to be confirmed and stay unsent if it cannot be confirmed.
+
 - Native agent saves API keys for their current origin and asks for them again when it changes. Settings finishes queued key changes at exit or retries interrupted deletions at the next start. Model refresh checks named models first and keeps earlier context windows when discovery falls back.
 - Settings › Native agent: **Add a provider** is a list to search, with every model provider that oi-kit brings: about 60 presets such as DeepSeek, Groq, Mistral, Moonshot, Z.AI, Fireworks, Together, OpenCode Zen, LM Studio and llama-swap, plus OpenAI, Anthropic, Google Gemini, OpenRouter, Ollama, Azure AI Foundry, Databricks and Snowflake. Each asks only for its key (with a link to the page that gives one) or its address, and shows the host the key goes to. **Custom endpoint** and the ChatGPT sign-in work as before. The endpoints are kept apart in the settings file, so an older Switch leaves them alone. None of these providers has been run against the real service yet.
 - Native agent: a picture pasted into a chat on an OpenAI-compatible or Responses endpoint reaches the model. It was replaced by a line saying the image was omitted, on every model. Models known to take no pictures still get that line.
