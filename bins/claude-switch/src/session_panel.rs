@@ -508,6 +508,11 @@ impl AppState {
     }
 
     pub fn ask_rename_session(&mut self) {
+        if let Some((s, _)) = self.selected_native_row() {
+            let original = self.oc_history.native_row(&s.id).unwrap().summary.title.clone();
+            self.dialog = Some(Panel::dialog(Mode::Rename { id: s.id.clone(), original }, &s.title));
+            return;
+        }
         if let Some(s) = self.selected_session() {
             self.dialog =
                 Some(Panel::dialog(Mode::Rename { id: s.id.clone(), original: s.title.clone() }, self.title_of(s)));

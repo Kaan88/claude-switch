@@ -328,6 +328,18 @@ impl AppState {
             MEANING_INDEX => self.ask_meaning_index(),
             MEANING_ASK => self.ask_meaning_question(),
             HIDE_FOLDER if let Some(key) = self.context_folder.take() => self.toggle_group_hidden(now, key),
+            HIDE if let Some((s, _)) = self.selected_native_row() => {
+                let key = s.id.clone();
+                self.set_hidden(now, &key, false, !self.marks.hidden(&key));
+            }
+            PIN if let Some((s, _)) = self.selected_native_row() => {
+                let key = s.id.clone();
+                if let Some(file) = self.native_transcript(&key)
+                    && self.edit_marks(|st| st.marks.pin(&key, &file, !st.marks.pinned(&key)))
+                {
+                    self.rebuild_view();
+                }
+            }
             HIDE | HIDE_FOLDER => self.toggle_hidden(now, id == HIDE_FOLDER),
             PIN => {
                 if let Some(&i) = self.selected.as_ref().and_then(|id| self.by_id.get(id)) {
@@ -409,7 +421,8 @@ impl AppState {
                 }
             }
             MOVE_FOLDER => {
-                if let Some(s) = self.selected.clone() {
+                if let Some(s) = self.selected.clone().or_else(|| self.selected_native_row().map(|(s, _)| s.id.clone()))
+                {
                     self.pick_session_folder(now, &s, None);
                 }
             }
@@ -2034,6 +2047,23 @@ impl AppState {
             }
             return;
         }
+        if self.history_at(entry).is_some_and(|(s, _)| self.oc_history.is_native(&s.id)) {
+            self.context_folder = None;
+            self.select_history(entry);
+            let items = vec![
+                Item::new(OPEN_LAST, "Open in native tab"),
+                Item::new(MOVE_FOLDER, "Continue in another folder…"),
+                Item::new(RENAME, "Rename").hint("F2").sep(),
+                Item::new(PIN, "Pinned").hint("Ctrl+D"),
+                Item::new(HIDE, "Session hidden"),
+                Item::new(OPEN_FOLDER, "Open working folder").sep(),
+                Item::new(COPY_ID, "Copy session id"),
+                Item::new(COPY_PATH, "Copy folder path"),
+                Item::new(REVEAL, "Reveal transcript in Explorer"),
+            ];
+            self.menu = Some((MenuKind::Row, Menu::new(items, 0., 0., false).around(anchor).min_width(244.)));
+            return;
+        }
         let Some(i) = self.session_at(entry) else { return };
         let id = self.sessions[i].id.clone();
         self.context_folder = None;
@@ -2069,6 +2099,9 @@ impl AppState {
     }
 
     pub(crate) fn row_switches(&self) -> [(u32, bool); 3] {
+        if let Some((s, _)) = self.selected_native_row() {
+            return [(PIN, self.marks.pinned(&s.id)), (HIDE, self.marks.hidden(&s.id)), (HIDE_FOLDER, false)];
+        }
         let s = self.selected_session();
         let folder =
             self.context_folder.clone().or_else(|| s.map(|s| claude_switch_core::sessions::folder_key(&s.cwd)));
@@ -2081,23 +2114,30 @@ impl AppState {
 
     fn session_file_action(&mut self, now: Instant, action: u32) {
         use mdshared_ui::platform::set_clipboard_text;
-        let Some(s) = self.selected_session() else { return };
+        let (id, cwd, file) = if let Some((s, path)) = self.selected_native_row() {
+            let Some(file) = self.native_transcript(&s.id) else { return };
+            (&s.id, path, file)
+        } else if let Some(s) = self.selected_session() {
+            (&s.id, &s.cwd, s.file.clone())
+        } else {
+            return;
+        };
         match action {
             COPY_ID => {
-                set_clipboard_text(&s.id);
+                set_clipboard_text(id);
                 self.toast("Session id copied".into(), now);
             }
             COPY_PATH => {
-                set_clipboard_text(&s.cwd.to_string_lossy());
+                set_clipboard_text(&cwd.to_string_lossy());
                 self.toast("Folder path copied".into(), now);
             }
             OPEN_FOLDER => {
-                let folder = s.cwd.clone();
+                let folder = cwd.clone();
                 self.open_working_folder(now, &folder);
             }
             REVEAL if self.source.is_demo() => self.toast("Demo: Explorer was not started".into(), now),
             REVEAL => {
-                let path = s.file.clone();
+                let path = file;
                 if !path.is_file() {
                     self.warn("Transcript not found", path.display().to_string());
                 } else if let Err(e) = crate::run::reveal(&path) {
@@ -2117,8 +2157,12 @@ impl AppState {
             self.toast("Demo: the folder picker was not opened".into(), now);
             return;
         }
-        let Some(&i) = self.by_id.get(id) else { return };
-        let start = Some(self.sessions[i].cwd.clone()).filter(|cwd| cwd.is_dir());
+        let start = if let Some((_, path)) = self.selected_native_row().filter(|(s, _)| s.id == id && then.is_none()) {
+            Some(path.clone())
+        } else {
+            self.by_id.get(id).map(|&i| self.sessions[i].cwd.clone())
+        };
+        let start = start.filter(|cwd| cwd.is_dir());
         let (proxy, id) = (self.proxy.clone(), id.to_owned());
         mdshared_ui::platform::pick_folder_async(start.as_deref(), move |folder| {
             if let Some(folder) = folder
@@ -2237,6 +2281,33 @@ impl AppState {
     /// group and the next Open follow it. Only a session that is not open anywhere: it moves when
     /// it starts again.
     pub(crate) fn continue_in_folder(&mut self, now: Instant, id: &str, folder: &std::path::Path) {
+        if let Some(row) = self.oc_history.native_row(id).cloned() {
+            if !folder.is_dir() {
+                return self.warn("Folder not found", folder.display().to_string());
+            }
+            if self.tabs.list.iter().any(|t| t.native.as_ref().is_some_and(|n| n.session == id)) {
+                return self.warn(
+                    "Close the session first",
+                    "Close the native tab before changing its working folder.".into(),
+                );
+            }
+            let Some(file) = self.native_transcript(id) else { return };
+            if !file.is_file() {
+                return self.warn("Transcript not found", file.display().to_string());
+            }
+            let current = self.marks.folder(id).map(std::path::Path::new).unwrap_or(&row.folder);
+            if current != folder {
+                let origin = self.marks.native_origin(id).unwrap_or(&row.folder).to_owned();
+                if !self.edit_marks(|st| st.marks.move_native(id, &file, &origin, folder)) {
+                    return;
+                }
+                self.refresh_native_rows();
+            }
+            if let Err(why) = self.open_native_session(folder, id.into(), row.model) {
+                self.error("The session was not opened", why);
+            }
+            return;
+        }
         let Some(&i) = self.by_id.get(id) else { return };
         if !folder.is_dir() {
             self.warn("Folder not found", folder.display().to_string());

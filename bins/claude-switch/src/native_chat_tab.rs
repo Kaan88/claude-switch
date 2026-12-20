@@ -779,9 +779,13 @@ impl AppState {
             }
             Some(target) => {
                 let model = match &self.source {
-                    crate::source::Source::Real(roots) => crate::list::native::last_model(
-                        &claude_switch_core::config::native_history(roots, &folder, &target.id),
-                    ),
+                    crate::source::Source::Real(roots) => {
+                        crate::list::native::last_model(&claude_switch_core::config::native_history(
+                            roots,
+                            self.marks.native_origin(&target.id).unwrap_or(&folder),
+                            &target.id,
+                        ))
+                    }
                     crate::source::Source::Demo => None,
                 };
                 self.open_native_session(&folder, target.id, model)
@@ -797,12 +801,23 @@ impl AppState {
         }
     }
 
+    pub(crate) fn native_transcript(&self, id: &str) -> Option<PathBuf> {
+        let crate::source::Source::Real(roots) = &self.source else { return None };
+        let row = self.oc_history.native_row(id)?;
+        Some(claude_switch_core::config::native_history(roots, self.marks.native_origin(id).unwrap_or(&row.folder), id))
+    }
+
     /// Lists the saved native sessions of `folder` for a tab's `/sessions` picker, newest first.
     fn native_lister(&self, folder: &Path) -> Option<crate::native_chat::Lister> {
         let crate::source::Source::Real(roots) = &self.source else { return None };
         let (roots, folder) = (roots.clone(), folder.to_path_buf());
+        let marks = self.marks.clone();
         Some(Arc::new(move || {
-            crate::list::native::index(&roots).into_iter().filter(|r| r.folder == folder).map(|r| r.summary).collect()
+            crate::list::native::index(&roots)
+                .into_iter()
+                .filter(|r| marks.folder(&r.summary.id).map(Path::new).unwrap_or(&r.folder) == folder)
+                .map(|r| r.summary)
+                .collect()
         }))
     }
 
@@ -977,9 +992,11 @@ impl AppState {
         // demo's fork, or a handover's (running work and servers move into it at once) is made
         // here.
         let file = match &self.source {
-            crate::source::Source::Real(roots) => {
-                Some(claude_switch_core::config::native_history(roots, folder, &native.session))
-            }
+            crate::source::Source::Real(roots) => Some(claude_switch_core::config::native_history(
+                roots,
+                self.marks.native_origin(&native.session).unwrap_or(folder),
+                &native.session,
+            )),
             crate::source::Source::Demo => None,
         };
         let background = file.is_some() && previous.is_none() && preview.is_none() && !handover && summary.is_none();
@@ -1257,7 +1274,11 @@ impl AppState {
             return Err("The demo writes no summary.".into());
         };
         let basis = self.native_session(id).ok_or("The tab was closed.")?.prepare_history_read()?;
-        let file = claude_switch_core::config::native_history(roots, &folder, &native.session);
+        let file = claude_switch_core::config::native_history(
+            roots,
+            self.marks.native_origin(&native.session).unwrap_or(&folder),
+            &native.session,
+        );
         let live = self.native_lives.get(&id).ok_or("The native tab was closed.")?;
         // The file's own end: another window's record since makes a summary wait.
         if self

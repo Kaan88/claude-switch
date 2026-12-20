@@ -1812,6 +1812,51 @@ fn the_palette_offers_no_opencode_terminal_for_a_native_tab() {
 }
 
 #[test]
+fn native_row_moves_working_folder_without_losing_history() {
+    use crate::state::{MenuKind, Target};
+    use mdshared_ui::gfx::Rect;
+    let model = FakeModel::start(vec![
+        fake::anthropic_turn(&["Original reply."], &[], Tokens::default()),
+        fake::anthropic_turn(&["Moved."], &[], Tokens::default()),
+    ]);
+    let (mut st, id, file) = tab_with_history("move-native", &model);
+    let session = st.tabs.get(id).unwrap().native.as_ref().unwrap().session.clone();
+    st.hits = vec![(Rect::new(0., 0., 100., 30.), Target::Tab(id))];
+    st.offscreen_mouse(
+        (900., 600.),
+        mdshared_ui::host::Event::Press { x: 10., y: 10., button: mdshared_ui::host::Button::Right, clicks: 1 },
+    );
+    assert!(matches!(st.menu.take(),Some((MenuKind::Tab(t),_)) if t==id));
+    seed_turn(&mut st, id, "Remember this turn");
+    st.close_tab_now(id);
+    st.load_native_history();
+    wait(&mut st, "native index", |st| {
+        st.collect_opencode_history();
+        st.oc_history.is_native(&session)
+    });
+    let entry = (0..st.sections.len()).find(|&e| st.history_at(e).is_some_and(|(s, _)| s.id == session)).unwrap();
+    st.row_menu(entry, Rect::default());
+    let (MenuKind::Row, menu) = st.menu.take().unwrap() else { panic!() };
+    assert!(menu.items.iter().any(|i| i.label == "Continue in another folder…"));
+    assert!(st.rename_session(&session, "Moved session"));
+    let new = folder("new-working-folder");
+    std::fs::write(new.join("AGENTS.md"), "New folder instructions").unwrap();
+    st.continue_in_folder(Instant::now(), &session, &new);
+    let tab = st.tabs.list.iter().find(|t| t.native.as_ref().is_some_and(|n| n.session == session)).unwrap();
+    let id = tab.id;
+    assert_eq!(tab.folder.as_ref(), Some(&new));
+    assert_eq!(st.native_transcript(&session), Some(file));
+    opened(&mut st, id);
+    assert_eq!(live_session(&st, id).cwd(), new);
+    seed_turn(&mut st, id, "Continue");
+    let request = model.model_requests().last().unwrap().json().to_string();
+    assert!(request.contains("Remember this turn") && request.contains("New folder instructions"));
+    let (summary, path) = st.oc_history.rows.iter().find(|(s, _)| s.id == session).unwrap();
+    assert_eq!(summary.title, "Moved session");
+    assert_eq!(path, &new);
+}
+
+#[test]
 fn native_sessions_are_listed_searched_and_opened_from_the_list() {
     let model = FakeModel::start(vec![fake::anthropic_turn(&["Done."], &[], Tokens::default())]);
     let (mut st, id, _) = tab_with_history("listed", &model);

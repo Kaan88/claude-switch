@@ -618,7 +618,14 @@ impl AppState {
         if self.focus != Focus::List || !self.nothing_over() || self.terminal_shown() || self.tabs.workers_shown() {
             return false;
         }
-        let Some(entry) = self.selected.as_deref().and_then(|id| self.entry_of(id)) else { return false };
+        let Some(entry) = self
+            .selected
+            .as_deref()
+            .and_then(|id| self.entry_of(id))
+            .or_else(|| self.history_cursor().filter(|_| self.selected_native_row().is_some()))
+        else {
+            return false;
+        };
         let Some(row) = self.rect_of(Target::Entry(entry)) else { return false };
         let anchor = Rect::new(row.x + 12.0, row.bottom(), 0.0, 0.0);
         self.row_menu(entry, anchor);
@@ -663,6 +670,16 @@ impl AppState {
                 let p = self.palette.as_mut().unwrap();
                 let o = crate::fieldmouse::with_gfx(|gfx| p.secondary_press((x, y), cx.now, gfx));
                 self.palette_outcome(cx.now, o);
+            }
+            Event::Press { x, y, button: Button::Right, .. }
+                if self.nothing_over()
+                    && !self.picture_overlay()
+                    && let Some(Target::Tab(id) | Target::TabClose(id)) = self.hit(x, y)
+                    && self.tabs.get(id).is_some_and(|t| t.native.is_some()) =>
+            {
+                self.field_mouse.cancel();
+                self.mouse = (x, y);
+                self.tab_menu(id, Rect::new(x, y, 0., 0.));
             }
             Event::Press { x, y, button: Button::Right, .. } if self.field_menu(x, y, cx.now) => {}
             Event::Press { x, y, button, clicks } => {

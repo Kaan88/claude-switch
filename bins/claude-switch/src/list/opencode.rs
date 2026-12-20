@@ -91,6 +91,9 @@ pub struct History {
 }
 
 impl History {
+    pub(crate) fn native_row(&self, id: &str) -> Option<&super::native::NativeRow> {
+        self.native_rows.iter().find(|n| n.summary.id == id)
+    }
     /// Whether the row with this id is a native agent session.
     pub fn is_native(&self, id: &str) -> bool {
         self.native_rows.iter().any(|n| n.summary.id == id)
@@ -103,9 +106,16 @@ impl History {
     }
 
     /// The rows from both lists, newest first.
-    fn combined(&self) -> Vec<Row> {
+    fn combined(&self, marks: &claude_switch_core::marks::Marks) -> Vec<Row> {
         let mut rows = self.opencode_rows.clone();
-        rows.extend(self.native_rows.iter().map(|n| (n.summary.clone(), n.folder.clone())));
+        rows.extend(self.native_rows.iter().map(|n| {
+            let mut summary = n.summary.clone();
+            if let Some(name) = marks.name(&summary.id) {
+                summary.title = name.into();
+            }
+            let folder = marks.folder(&summary.id).map(PathBuf::from).unwrap_or_else(|| n.folder.clone());
+            (summary, folder)
+        }));
         rows.sort_by_key(|b| std::cmp::Reverse(b.0.updated));
         rows
     }
@@ -264,7 +274,7 @@ impl AppState {
             self.oc_history.native_loading = None;
             if rows != self.oc_history.native_rows {
                 self.oc_history.native_rows = rows;
-                let combined = self.oc_history.combined();
+                let combined = self.oc_history.combined(&self.marks);
                 self.replace_history(combined);
                 changed = true;
             }
@@ -274,7 +284,7 @@ impl AppState {
             let result = result.ok();
             self.oc_history.failed = result.is_none();
             self.oc_history.opencode_rows = result.unwrap_or_default();
-            let rows = self.oc_history.combined();
+            let rows = self.oc_history.combined(&self.marks);
             if rows != self.oc_history.rows {
                 self.replace_history(rows);
             }
@@ -319,6 +329,10 @@ impl AppState {
             changed = true;
         }
         changed
+    }
+
+    pub(crate) fn refresh_native_rows(&mut self) {
+        self.replace_history(self.oc_history.combined(&self.marks));
     }
 
     fn replace_history(&mut self, rows: Vec<Row>) {
@@ -423,6 +437,9 @@ impl AppState {
     }
     // List selection follows an id through refreshes. Capture exactly the
     // displayed location at activation, then keep it fixed for verification.
+    pub(crate) fn selected_native_row(&self) -> Option<&Row> {
+        self.history_at(self.history_cursor()?).filter(|(s, _)| self.oc_history.is_native(&s.id))
+    }
     pub fn selected_history(&self) -> Option<Choice> {
         self.history_at(self.history_cursor()?).map(|r| self.oc_history.choice(r))
     }
@@ -487,27 +504,31 @@ impl AppState {
                 })
             };
             ranks.push((score.unwrap_or_default(), s.updated));
-            if score.is_none() {
+            if score.is_none() || (!self.config.show_hidden && self.marks.hidden(&s.id)) {
                 continue;
             }
-            let (key, name) = match self.list_mode() {
-                Mode::Recent => {
-                    let b = calendar.bucket(s.updated);
-                    (format!("recent:{b}"), BUCKETS[b].into())
-                }
-                Mode::Projects if self.config.group_by_folder => (format!("folder:{}", folder_key(path)), folder),
-                Mode::Projects => {
-                    let key = folder_key(path);
-                    match self.grouping.projects.get(&key) {
-                        Some(p) => (format!("project:{}", p.key), p.name.clone()),
-                        None => (format!("project:{key}"), folder),
+            let (key, name) = if self.marks.pinned(&s.id) {
+                ("pinned".into(), "Pinned".into())
+            } else {
+                match self.list_mode() {
+                    Mode::Recent => {
+                        let b = calendar.bucket(s.updated);
+                        (format!("recent:{b}"), BUCKETS[b].into())
                     }
+                    Mode::Projects if self.config.group_by_folder => (format!("folder:{}", folder_key(path)), folder),
+                    Mode::Projects => {
+                        let key = folder_key(path);
+                        match self.grouping.projects.get(&key) {
+                            Some(p) => (format!("project:{}", p.key), p.name.clone()),
+                            None => (format!("project:{key}"), folder),
+                        }
+                    }
+                    Mode::Threads => (format!("thread:opencode:{}", s.id), String::new()),
+                    Mode::Topics if self.config.meaning.on() && self.config.meaning.group_topics => {
+                        ("subject-none".into(), "Not summarized".into())
+                    }
+                    Mode::Topics => ("topic-none".into(), "No topic".into()),
                 }
-                Mode::Threads => (format!("thread:opencode:{}", s.id), String::new()),
-                Mode::Topics if self.config.meaning.on() && self.config.meaning.group_topics => {
-                    ("subject-none".into(), "Not summarized".into())
-                }
-                Mode::Topics => ("topic-none".into(), "No topic".into()),
             };
             additions.entry(key.clone()).or_insert_with(|| ViewGroup { key, name, rows: vec![] }).rows.push(index);
         }
@@ -538,6 +559,9 @@ impl AppState {
             if recent { a.key.cmp(&b.key) } else { ranks[b.rows[0]].cmp(&ranks[a.rows[0]]) }
         };
         extra.sort_by(|a, b| order(a, b).then_with(|| a.key.cmp(&b.key)));
+        if let Some(index) = extra.iter().position(|g| g.key == "pinned") {
+            groups.insert(0, extra.remove(index));
+        }
         let mut extra = extra.into_iter().peekable();
         let mut merged = Vec::new();
         for g in groups.drain(..) {
