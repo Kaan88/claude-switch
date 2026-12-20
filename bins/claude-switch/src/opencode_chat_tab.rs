@@ -211,6 +211,9 @@ pub trait ChatPane {
     /// The recoverable part of the message box, including ready pictures.
     fn draft(&self) -> Option<DraftText>;
 
+    /// Keeps drafts and held prompts brought in by a second native window's saved row.
+    fn adopt_native_work(&mut self, _draft: Option<DraftText>, _unsent: Vec<crate::opencode_chat::types::Unsent>) {}
+
     /// Picture chips whose bytes aren't available for autosave yet.
     fn unsaved_pictures(&self) -> bool {
         false

@@ -985,9 +985,11 @@ fn a_model_pick_reaches_the_window_without_changing_the_displayed_model() {
     let pick = ModelRef { provider: "GPT".into(), id: "gpt-6".into(), variant: Some("low".into()) };
     assert!(pane.port.send(Command::Model(pick.clone())));
     pane.drain();
-    assert_eq!(pane.status.model, Some(current));
+    assert_eq!(pane.status.model.as_ref(), Some(&current));
     let meter = pane.port.inner.lock().unwrap().meter.clone();
     assert_eq!(meter.switch.lock().unwrap().as_ref(), Some(&pick));
+    assert!(pane.port.send(Command::Model(current)));
+    assert!(meter.switch.lock().unwrap().is_none(), "picking the active model cancels the request");
 }
 
 #[test]

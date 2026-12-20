@@ -39,6 +39,8 @@ struct State {
     file: File,
     parent: Option<String>,
     end: Option<FileEnd>,
+    /// The expected end after our own failed append and its separating newline.
+    separated: Option<FileEnd>,
 }
 
 // Use the same OS lock and writer transfer as #173, on the sidecar shared with headless.
@@ -216,10 +218,11 @@ impl FileEnd {
             if reader.read_until(b'\n', &mut line)? == 0 || !line.ends_with(b"\n") {
                 return Ok(None);
             }
-            let Ok(record) = serde_json::from_slice::<Value>(&line) else {
+            if line.iter().all(u8::is_ascii_whitespace) {
                 end.advance(&line);
                 continue;
-            };
+            }
+            let Ok(record) = serde_json::from_slice::<Value>(&line) else { return Ok(None) };
             let harmless = matches!(record["type"].as_str(), Some("ai-title" | "custom-title"))
                 || (record["type"] == OWN_TYPE
                     && (record["op"] == "note" || !claude_switch_core::transcript::native_record_at(&record, end.len)));
@@ -243,6 +246,12 @@ impl State {
             // An older writer may be appending concurrently. Only append to the file.
             self.file.write_all(b"\n")?;
         }
+        if let Some(separated) = self.separated.take()
+            && self.file.metadata()?.len() >= separated.len
+            && FileEnd::read_at(&mut self.file, separated.len)? == separated
+        {
+            self.end = Some(separated);
+        }
         Ok(())
     }
 
@@ -251,18 +260,30 @@ impl State {
             self.end = end.with_metadata(&mut self.file)?;
         }
         let mut remaining = if broken { &bytes[..bytes.len() / 2] } else { bytes };
-        while !remaining.is_empty() {
-            match self.file.write(remaining) {
-                Ok(0) => return Err(io::ErrorKind::WriteZero.into()),
-                Ok(n) => remaining = &remaining[n..],
-                Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
-                Err(error) => return Err(error),
+        let attempted = remaining.len();
+        let result = (|| {
+            while !remaining.is_empty() {
+                match self.file.write(remaining) {
+                    Ok(0) => return Err(io::ErrorKind::WriteZero.into()),
+                    Ok(n) => remaining = &remaining[n..],
+                    Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+                    Err(error) => return Err(error),
+                }
             }
+            if broken { Err(io::Error::other("the disk is full")) } else { self.file.flush() }
+        })();
+        if let Err(error) = result {
+            let written = attempted - remaining.len();
+            if written > 0
+                && written < bytes.len()
+                && let Some(mut separated) = self.end.clone()
+            {
+                separated.advance(&bytes[..written]);
+                separated.advance(b"\n");
+                self.separated = Some(separated);
+            }
+            return Err(error);
         }
-        if broken {
-            return Err(io::Error::other("the disk is full"));
-        }
-        self.file.flush()?;
         if let Some(end) = &mut self.end {
             let previous = end.clone();
             end.advance(bytes);
@@ -326,11 +347,13 @@ impl History {
             File::open(path)?
         };
         let end = FileEnd::read(&mut file)?;
-        let (conversation, parent, title) = read(&mut file, active)?;
-        let mut state = State { writer, file, parent, end: Some(end.clone()) };
+        let LoadedHistory { conversation, parent, title, complete } = read(&mut file, active)?;
+        let mut state = State { writer, file, parent, end: complete.then(|| end.clone()), separated: None };
         if active {
             state.separate_tail()?;
-            state.end = end.with_metadata(&mut state.file)?;
+            if complete {
+                state.end = end.with_metadata(&mut state.file)?;
+            }
         }
         let history = History {
             path: path.to_path_buf(),
@@ -703,9 +726,15 @@ fn parse(record: &Value) -> Option<Line> {
     serde_json::from_value(Value::Object(native)).ok().map(Line::Message)
 }
 
-/// Reads every whole record. Returns the conversation, the last record's uuid, and whether the
-/// file ends in a line cut short.
-fn read(file: &mut File, writer: bool) -> io::Result<(Conversation, Option<String>, Option<String>)> {
+struct LoadedHistory {
+    conversation: Conversation,
+    parent: Option<String>,
+    title: Option<String>,
+    complete: bool,
+}
+
+/// Reads the visible conversation and records whether replay omitted any unreadable work.
+fn read(file: &mut File, writer: bool) -> io::Result<LoadedHistory> {
     file.seek(SeekFrom::Start(0))?;
     let mut reader = BufReader::new(&mut *file);
     let mut conversation = Conversation::empty();
@@ -713,6 +742,7 @@ fn read(file: &mut File, writer: bool) -> io::Result<(Conversation, Option<Strin
     let (mut custom, mut ai) = (None, None);
     let mut line = Vec::new();
     let mut offset = 0;
+    let mut understood = true;
     loop {
         line.clear();
         let start = offset;
@@ -724,7 +754,11 @@ fn read(file: &mut File, writer: bool) -> io::Result<(Conversation, Option<Strin
         if !complete && !writer {
             break;
         }
+        if line.iter().all(u8::is_ascii_whitespace) {
+            continue;
+        }
         let Ok(record) = serde_json::from_slice::<Value>(&line) else {
+            understood = false;
             continue;
         };
         if !claude_switch_core::transcript::native_record_at(&record, start) {
@@ -741,13 +775,16 @@ fn read(file: &mut File, writer: bool) -> io::Result<(Conversation, Option<Strin
         match parse(&record) {
             Some(Line::Message(m)) => conversation.push(m),
             Some(Line::Change(effect)) => crate::store::apply(&mut conversation, &effect),
+            None if matches!(record["type"].as_str(), Some("user" | "assistant")) || record["op"] == "replace" => {
+                understood = false;
+            }
             _ => {}
         }
     }
     let mut rest = Vec::new();
     reader.read_to_end(&mut rest)?;
     prefer_saved_results(&mut conversation);
-    Ok((conversation, parent, custom.or(ai)))
+    Ok(LoadedHistory { conversation, parent, title: custom.or(ai), complete: understood })
 }
 
 pub(crate) const UNKNOWN_OUTCOME: &str =
@@ -881,6 +918,27 @@ mod writer_tests {
         );
         drop(state);
         drop((foreign, history));
+        std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn an_unreadable_complete_record_blocks_replacing_history_even_after_reopen() {
+        let path = path();
+        let (history, _) = History::open(&path, "s", Path::new("."), "test", Default::default()).unwrap();
+        history.message(&Message::user().with_text("known"), None).unwrap();
+        let deep = format!("{{\"type\":\"assistant\",\"data\":{}0{}}}\n", "[".repeat(512), "]".repeat(512));
+        let mut foreign = OpenOptions::new().append(true).open(&path).unwrap();
+        foreign.write_all(deep.as_bytes()).unwrap();
+        drop(foreign);
+        let before = std::fs::read(&path).unwrap();
+        let replace = ConversationEffect::ReplaceConversation(Conversation::empty());
+        assert!(history.change(&replace).is_err());
+        drop(history);
+        let (reopened, visible) = History::open(&path, "s", Path::new("."), "test", Default::default()).unwrap();
+        assert_eq!(visible.len(), 1);
+        assert!(reopened.change(&replace).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+        drop(reopened);
         std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
     }
 

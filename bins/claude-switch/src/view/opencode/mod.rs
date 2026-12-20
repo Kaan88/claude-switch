@@ -3525,6 +3525,14 @@ impl ChatPane for OpenCodePane {
         OpenCodePane::attach(self)
     }
 
+    fn adopt_native_work(&mut self, draft: Option<DraftText>, unsent: Vec<Unsent>) {
+        if let Some(draft) = draft {
+            self.composer.put_back(&draft.prompt);
+        }
+        self.unadopted_unsent.extend(unsent);
+        self.drain();
+    }
+
     fn running(&self) -> bool {
         // A lost link leaves the last run state in place until the next sync.
         self.live_session() && matches!(self.status.run, RunState::Running | RunState::Stopping)
