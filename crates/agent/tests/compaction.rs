@@ -306,7 +306,14 @@ fn session(model: &FakeModel, file: &Path) -> (Session, mpsc::Receiver<()>) {
         let _ = tx.lock().unwrap().send(());
     });
     let config = Config::new(Format::Anthropic, &model.url, Secret::new("k"), "sonnet");
-    (Session::open_file("sess-1", config, file, wake).unwrap(), rx)
+    let session = Session::open_file("sess-1", config, file, wake).unwrap();
+    // An idle worker can still be dropping the previous session on reopen.
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while let Err(reason) = session.try_take_writer() {
+        assert!(Instant::now() < deadline, "{reason}");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    (session, rx)
 }
 
 fn idle(s: &Session, wake: &mpsc::Receiver<()>) -> Vec<Event> {
