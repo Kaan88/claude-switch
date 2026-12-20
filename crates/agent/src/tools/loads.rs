@@ -71,6 +71,28 @@ impl Open {
         self.size
     }
 
+    /// Reads a complete UTF-8 file within the caller's size limit.
+    pub(crate) fn whole_text(&self, limit: u64) -> io::Result<String> {
+        if self.size > limit {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "The file is too large."));
+        }
+        let mut bytes = Vec::new();
+        (&self.file).take(limit + 1).read_to_end(&mut bytes)?;
+        if bytes.len() as u64 > limit {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "The file is too large."));
+        }
+        self.check_path()?;
+        String::from_utf8(bytes).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
+    }
+
+    fn check_path(&self) -> io::Result<()> {
+        if std::fs::canonicalize(&self.real).is_ok_and(|now| now == self.real) {
+            Ok(())
+        } else {
+            Err(io::Error::new(io::ErrorKind::NotFound, "The file changed while it was read."))
+        }
+    }
+
     /// The start of the text, at most `most` bytes, and `more` when the file goes on after it.
     /// The read never ends inside a character (what is left of one would be U+FFFD at the end of
     /// what is sent), and the file is still the one that was checked when the reading ends.
@@ -87,9 +109,7 @@ impl Open {
         }
         // No folder of the real path was swapped for a link while the file was read: the path
         // still resolves to itself.
-        if !std::fs::canonicalize(&self.real).is_ok_and(|now| now == self.real) {
-            return Err(io::Error::new(io::ErrorKind::NotFound, "The file changed while it was read."));
-        }
+        self.check_path()?;
         let text = String::from_utf8_lossy(bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&bytes)).into_owned();
         Ok(Text { text, more: self.size > most })
     }

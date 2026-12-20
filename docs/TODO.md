@@ -57,13 +57,6 @@ Updated 2026-12-14. Read `DESIGN.md` first.
 - **Native tabs: everything that is left, for the next release** (owner, 2026-12-20: "do all items related to native tabs
   now"). The list by branch is in `docs/NATIVE-AGENT-ROADMAP.md`, M6. First of them: a long turn that fills the model's
   window fails, and nothing goes on by itself (`native_chat_tab.rs` `check_native_points` compacts only an idle tab).
-- **Agent files and commands of a project are read without the check instructions and skills get** (found while fixing the
-  review of #170, 2026-12-20). `agents::load` and `commands::load` open `.claude/agents/*.md` and `.claude/commands/*.md`
-  of the project as they are named. A folder that is a link (a junction on Windows, a symbolic link elsewhere) to
-  Switch's settings folder makes every `.md` in it an agent whose text becomes a subagent's prompt, or a command `/x`
-  sends; on Windows a file link does the same. To see it: make `work/.claude/agents` a junction to `<settings
-  folder>/handover` in a test tree and call `agents::load(&work, None)`. Fix: pass the session's `Context` and open each
-  file with `Context::open_load`, as `skills::load` does (`crates/agent/src/tools/loads.rs`).
 
 - **Opening a session in another account should just work, without the question about copying the chat** (owner,
   2026-12-20: "the new prompt about copying the chat still pops up instead of automatically being handled"). Choosing the
@@ -671,6 +664,8 @@ Memory, CPU, sessions, first checks:
 - claude-workers items (2026-12-14): closing lost jobs and cancelling a queued job are done there; the concurrency limit, a shared MCP bridge, same-account jobs as subagents (on hold for anthropics/claude-code#97074) and `codexCommand`'s labels are tracked in claude-workers' own `docs/TODO.md` (4b8a170). A queued job can be cancelled by writing `<WORKERS_STATE_DIR>/<job id>.cancel`.
 
 ## Completed follow-ups
+
+- **Native agent files and commands** use the session’s file checks, including command refreshes.
 
 - **Native agent N9: the memory sampler** (2026-12-19, `tools/agent-mem.ps1`). The steps for the owner's PC are in
   the plan, section 7; the numbers are still to be taken.

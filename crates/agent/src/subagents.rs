@@ -162,8 +162,8 @@ fn now_ms() -> i64 {
 
 impl Subagents {
     /// `config` is the parent's, its system prompt assembled; children's files go in `dir`.
-    pub(crate) fn new(parent: &str, config: Config, dir: Option<PathBuf>) -> Subagents {
-        let agents = crate::agents::load(&config.cwd, config.claude_home.as_deref());
+    pub(crate) fn new(parent: &str, config: Config, dir: Option<PathBuf>, cx: &crate::tools::Context) -> Subagents {
+        let agents = crate::agents::load(cx, config.claude_home.as_deref());
         Subagents {
             parent: parent.to_owned(),
             config,

@@ -267,3 +267,26 @@ fn a_project_reached_through_a_link_of_its_own_still_reads_its_files() {
     let loaded = instructions::load(&cx, &work.join("link"), None);
     assert!(loaded.project.contains("INSIDE RULES") && loaded.notes.is_empty(), "{loaded:?}");
 }
+
+#[test]
+fn agent_and_command_loaders_check_project_borders_and_private_user_files() {
+    let t = Tree::new("agents-commands");
+    let (work, home) = (t.dir("work/.claude").parent().unwrap().to_path_buf(), t.dir("home"));
+    let settings = t.dir("settings");
+    let cx = Context::new(work.clone()).with_private(std::slice::from_ref(&settings));
+    t.file("home/.claude/agents/user.md", "User agent.");
+    t.file("home/.claude/commands/user.md", "User command.");
+    t.file("settings/agents/hidden.md", "Private agent.");
+    t.file("outside/commands/hidden.md", "Outside command.");
+    t.dir_link(&settings.join("agents"), &work.join(".claude/agents"));
+    t.dir_link(&t.path("outside/commands"), &work.join(".claude/commands"));
+
+    let agents = claude_switch_agent::agents::load(&cx, Some(&home));
+    assert_eq!(agents.iter().map(|a| a.name.as_str()).collect::<Vec<_>>(), ["user"]);
+    let commands = claude_switch_agent::commands::load(&cx, Some(&home));
+    assert_eq!(commands.iter().map(|c| c.name.as_str()).collect::<Vec<_>>(), ["user"]);
+
+    let private = Context::new(work).with_private(&[home.clone(), settings]);
+    assert!(claude_switch_agent::agents::load(&private, Some(&home)).is_empty());
+    assert!(claude_switch_agent::commands::load(&private, Some(&home)).is_empty());
+}

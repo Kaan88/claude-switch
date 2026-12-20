@@ -1081,7 +1081,7 @@ impl Inner {
 
     /// Reads the custom commands again; the slash menu offers them.
     fn load_commands(&mut self) {
-        self.custom = claude_switch_agent::commands::load(self.session.cwd(), self.home.as_deref());
+        self.custom = self.session.commands(self.home.as_deref());
         let mut infos = vec![
             CommandInfo {
                 name: MCP.into(),

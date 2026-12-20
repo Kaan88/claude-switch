@@ -399,7 +399,7 @@ impl Session {
         }
         let subagents = (!config.child).then(|| {
             let dir = file.as_ref().map(|f| f.path().with_extension("agents"));
-            Arc::new(crate::subagents::Subagents::new(&id, config.clone(), dir))
+            Arc::new(crate::subagents::Subagents::new(&id, config.clone(), dir, tools.context()))
         });
         if let Some(s) = &subagents {
             tools = tools.with_subagents(s.clone(), &config.subagent_models, s.agents());
@@ -821,6 +821,11 @@ impl Session {
     }
 
     /// The folder its tools run in.
+    /// Refreshes slash commands through the same checks as other automatic loads.
+    pub fn commands(&self, home: Option<&std::path::Path>) -> Vec<crate::commands::CustomCommand> {
+        crate::commands::load(self.inner.tools.context(), home)
+    }
+
     pub fn cwd(&self) -> &std::path::Path {
         &self.inner.config.cwd
     }
