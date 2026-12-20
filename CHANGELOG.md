@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- An undo confirmed with a message that has a picture is made final with that message once the model's capability is known, instead of leaving the message held.
 - A fork takes over the conversation as it was, not the background work: it is not told that the original tab's work was lost, and that work goes on in the original tab.
 - A handover keeps every key the earlier session used out of the new one: of its file, and of what it is told and reads back, for work that had ended and for work that was still running.
 - No client follows a redirect to another address: the Responses transport of an API-key endpoint and the sign-in's token requests, as every other client before. Under the cache trial's request guard no redirect is followed and no request is sent again on its own.

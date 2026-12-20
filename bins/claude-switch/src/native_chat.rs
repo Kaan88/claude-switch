@@ -197,7 +197,9 @@ struct Inner {
     session: Arc<Session>,
     model_lookup: Option<ModelLookup>,
     picture_wait: Option<mdshared_app::job::Job<()>>,
-    waiting_for_pictures: Vec<String>,
+    /// Messages with pictures that wait for the model's capability, each with the undo the user
+    /// confirmed for it: checked again when the message is delivered.
+    waiting_for_pictures: Vec<(String, Option<RevertInfo>)>,
     status: Status,
     status_changed: bool,
     notices_changed: bool,
@@ -448,7 +450,7 @@ impl Inner {
         use claude_switch_agent::session::ActionError;
 
         if !text.pictures.is_empty() {
-            if self.waiting_for_pictures.contains(&id) {
+            if self.waiting_for_pictures.iter().any(|(waiting, _)| waiting == &id) {
                 return true;
             }
             match self.picture_support() {
@@ -467,7 +469,7 @@ impl Inner {
                         .ok();
                     }
                     if self.picture_wait.is_some() {
-                        self.waiting_for_pictures.push(id.clone());
+                        self.waiting_for_pictures.push((id.clone(), expected.cloned()));
                         self.set_outgoing(&id, text, SendState::Held);
                         self.notice(CHECKING_PICTURES);
                         return true;
@@ -559,11 +561,12 @@ impl Inner {
             self.status.notice = None;
             self.status_changed = true;
         }
-        for id in std::mem::take(&mut self.waiting_for_pictures) {
+        // Delivered with the undo the user confirmed for it, checked again as any confirmed send.
+        for (id, expected) in std::mem::take(&mut self.waiting_for_pictures) {
             let Some(outgoing) = self.status.outgoing.iter().find(|o| o.id == id).cloned() else { continue };
             match self.picture_support() {
                 Some(true) => {
-                    self.send_text(id, outgoing.text, None);
+                    self.send_text(id, outgoing.text, expected.as_ref());
                 }
                 Some(false) => self.picture_unsent(&id, outgoing.text, PICTURES_UNSUPPORTED),
                 None => self.picture_unsent(&id, outgoing.text, PICTURES_UNKNOWN),
@@ -783,7 +786,7 @@ impl Inner {
                     return;
                 }
                 let o = self.status.outgoing.remove(i);
-                self.waiting_for_pictures.retain(|w| *w != o.id);
+                self.waiting_for_pictures.retain(|(waiting, _)| *waiting != o.id);
                 self.early.push(Update::PutBack { id: o.id, text: o.text });
                 self.status_changed = true;
             }
