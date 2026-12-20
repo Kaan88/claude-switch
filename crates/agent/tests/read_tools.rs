@@ -175,6 +175,11 @@ fn open(model: &FakeModel, cwd: &Path, max_turns: u32) -> (Session, mpsc::Receiv
     let tx = std::sync::Mutex::new(tx);
     let mut config = Config::new(Format::Anthropic, &model.url, Secret::new("k"), "sonnet");
     config.cwd = cwd.to_path_buf();
+    // Its own empty home: whatever the user's real ~/.claude holds (skills, agents) is not this
+    // test's, so outside the release script the tool list is the same.
+    let home = cwd.join(".empty-home");
+    std::fs::create_dir_all(&home).unwrap();
+    config.claude_home = Some(home);
     config.max_turns = max_turns;
     let wake = Arc::new(move || {
         let _ = tx.lock().unwrap().send(());
