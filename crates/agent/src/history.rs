@@ -318,6 +318,7 @@ impl History {
     ) -> io::Result<(History, Conversation)> {
         let active = matches!(writer, Writer::Active(_));
         let mut file = if active {
+            // Older writers can still append without the lock. The OS must choose EOF at write time.
             OpenOptions::new().read(true).append(true).create(true).open(path)?
         } else {
             File::open(path)?
@@ -868,6 +869,29 @@ mod writer_tests {
         assert!(!history.is_current().unwrap());
         assert!(history.change(&ConversationEffect::ReplaceConversation(Conversation::empty())).is_err());
         drop((history, foreign));
+        std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn appends_at_the_actual_end_after_an_unlocked_writer_moves_it() {
+        let path = path();
+        let (history, _) = History::open(&path, "s", Path::new("."), "test").unwrap();
+        history.message(&Message::user().with_text("first"), None).unwrap();
+        let original = std::fs::read(&path).unwrap();
+        assert!(history.is_current().unwrap(), "a separate transcript reader can read under the sidecar lock");
+
+        let mut state = history.state.lock().unwrap();
+        state.file.seek(SeekFrom::End(0)).unwrap();
+        let mut foreign = OpenOptions::new().append(true).open(&path).unwrap();
+        foreign.write_all(b"{\"type\":\"foreign\"}\n").unwrap();
+        // The earlier seek is now stale. The OS append handle must still append.
+        state.file.write_all(b"{\"type\":\"native\"}\n").unwrap();
+        assert_eq!(
+            std::fs::read(&path).unwrap(),
+            [original.as_slice(), b"{\"type\":\"foreign\"}\n", b"{\"type\":\"native\"}\n"].concat()
+        );
+        drop(state);
+        drop((foreign, history));
         std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
     }
 
