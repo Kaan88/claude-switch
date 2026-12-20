@@ -22,6 +22,7 @@ use claude_switch_core::config::{
 };
 use mdshared_app::job::Job;
 use mdshared_ui::settings::Value;
+use std::time::{Duration, Instant};
 
 pub(crate) const NATIVE_AGENT: &str = "Native agent";
 const FORMATS: [&str; 3] = ["OpenAI-compatible", "Anthropic", "OpenAI Responses"];
@@ -104,6 +105,7 @@ const SIGN_IN_LIMIT: std::time::Duration = std::time::Duration::from_secs(300);
 pub(crate) struct Read {
     endpoint_slots: HashMap<String, usize>,
     next_endpoint_slot: usize,
+    window_edits: HashMap<(usize, String), (Instant, Option<u64>)>,
     /// Typed keys not saved yet, by endpoint name. Never shown back, never written anywhere else.
     typed_keys: HashMap<String, String>,
     /// Whether the credential store holds a key, by endpoint name (read when the page opens).
@@ -978,20 +980,50 @@ fn endpoint_change(st: &mut AppState, i: usize, part: u32, value: Option<Value>)
         }
         (p, Some(Value::Text(t))) if (MODEL..MODEL + 64).contains(&p) => {
             let k = (p - MODEL) as usize;
-            if let Some(m) = st.config.native_agent.endpoints[i].models.get_mut(k) {
+            if let Some(m) = st.config.native_agent.endpoints[i].models.get(k) {
+                let key = (st.native_page.endpoint_slots[&name], m.id.clone());
                 let t = t.trim().replace(['_', ',', '.', ' '], "");
-                match t.parse::<u64>() {
-                    Ok(w) if (1_000..=10_000_000).contains(&w) => m.context_window = Some(w),
-                    _ if t.is_empty() => m.context_window = None,
-                    _ => return false,
-                }
-                save(st);
+                let window = match t.parse::<u64>() {
+                    Ok(w) if (1_000..=10_000_000).contains(&w) => Some(w),
+                    _ if t.is_empty() => None,
+                    _ => {
+                        st.native_page.window_edits.remove(&key);
+                        return false;
+                    }
+                };
+                st.native_page.window_edits.insert(key, (Instant::now() + Duration::from_millis(500), window));
             }
             return false;
         }
         _ => return false,
     }
     true
+}
+
+impl AppState {
+    pub(crate) fn native_window_edit_deadline(&self) -> Option<Instant> {
+        self.native_page.window_edits.values().map(|(at, _)| *at).min()
+    }
+
+    pub(crate) fn apply_native_window_edits(&mut self, now: Instant) {
+        let mut changed = false;
+        for ((slot, model), (_, window)) in self.native_page.window_edits.extract_if(|_, (at, _)| *at <= now) {
+            let target = self
+                .config
+                .native_agent
+                .endpoints
+                .iter_mut()
+                .find(|e| self.native_page.endpoint_slots.get(&e.name) == Some(&slot))
+                .and_then(|e| e.models.iter_mut().find(|m| m.id == model));
+            if let Some(m) = target {
+                changed |= m.context_window != window;
+                m.context_window = window;
+            }
+        }
+        if changed {
+            save(self);
+        }
+    }
 }
 
 fn save(st: &mut AppState) {
@@ -1577,11 +1609,41 @@ mod tests {
         st.config.native_agent.endpoints[0].models =
             vec![NativeModel { id: "sonnet[1m]".into(), context_window: None, efforts: Vec::new() }];
         apply(&mut st, id(0, MODEL), Some(Value::Text("1,000,000".into())));
+        st.check_native_points(st.native_window_edit_deadline().unwrap());
         assert_eq!(st.config.native_agent.endpoints[0].models[0].context_window, Some(1_000_000));
         apply(&mut st, id(0, MODEL), Some(Value::Text("12".into())));
         assert_eq!(st.config.native_agent.endpoints[0].models[0].context_window, Some(1_000_000), "too small");
         apply(&mut st, id(0, MODEL), Some(Value::Text(String::new())));
+        st.check_native_points(st.native_window_edit_deadline().unwrap());
         assert_eq!(st.config.native_agent.endpoints[0].models[0].context_window, None);
+    }
+
+    #[test]
+    fn a_partial_context_window_cannot_trigger_compaction() {
+        use claude_switch_core::compact::HardPoint;
+        use std::sync::atomic::Ordering;
+        let model = claude_switch_agent::fake::FakeModel::start(Vec::new());
+        let (mut st, dir) = real_state("typing-context-window", &model);
+        let Source::Real(roots) = &st.source else { unreachable!() };
+        st.config.compact = claude_switch_core::config::update_compact(roots, |prefs| {
+            prefs.auto_point = HardPoint::Percent(50);
+            Ok(())
+        })
+        .unwrap();
+        let tab = st.open_native_agent_tab(&dir, None, None).unwrap();
+        let meter = st.native_meter(tab).unwrap();
+        meter.idle.store(true, Ordering::Relaxed);
+        meter.tokens.store(10_000, Ordering::Relaxed);
+        for partial in ["2000", "20000", "200000"] {
+            apply(&mut st, id(0, MODEL), Some(Value::Text(partial.into())));
+            st.check_native_points(st.native_window_edit_deadline().unwrap() - Duration::from_millis(1));
+            assert!(!st.native_writing(tab));
+            assert_eq!(st.config.native_agent.endpoints[0].models[0].context_window, Some(200_000));
+        }
+        apply(&mut st, id(0, MODEL), Some(Value::Text("18000".into())));
+        st.check_native_points(st.native_window_edit_deadline().unwrap());
+        assert_eq!(st.config.native_agent.endpoints[0].models[0].context_window, Some(18_000));
+        assert!(st.native_writing(tab));
     }
 
     #[test]

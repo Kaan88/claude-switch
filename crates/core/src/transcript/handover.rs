@@ -165,12 +165,12 @@ pub(crate) fn read(path: &Path, cancelled: impl Fn() -> bool, mut visit: impl Fn
     let mut line = Vec::new();
     let mut records = Vec::new();
     let mut replay: Option<std::vec::IntoIter<(LineKind, Value)>> = None;
-    let mut offset = 0;
     let mut tasks = Vec::new();
     let mut native = native_tasks::Tasks::default();
     let mut native_is_latest = false;
     // Calls to the task tools: their results (task subjects included) stay local, failed or not.
     let mut plan_calls = std::collections::HashSet::<String>::new();
+    let mut offset = 0;
     loop {
         if cancelled() {
             return Err(io::Error::new(io::ErrorKind::Interrupted, "Handover cancelled"));
@@ -208,7 +208,7 @@ pub(crate) fn read(path: &Path, cancelled: impl Fn() -> bool, mut visit: impl Fn
                 && value["type"] == "native-agent"
                 && (!oversized || value["op"] == "replace")
             {
-                if value["replacesAt"].as_u64().is_some_and(|at| at != start) {
+                if !native_record_at(&value, start) {
                     continue;
                 }
                 match value["op"].as_str() {
