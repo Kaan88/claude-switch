@@ -29,6 +29,7 @@ use crate::store::{Loaded, Observer, Store};
 use crate::tools::{Context, Tools};
 
 pub type Wake = Arc<dyn Fn() + Send + Sync>;
+pub type KeyLoader = Arc<dyn Fn() -> Result<crate::Secret, String> + Send + Sync>;
 
 impl Drop for Inner {
     fn drop(&mut self) {
@@ -84,7 +85,8 @@ pub struct Session {
 struct Inner {
     id: String,
     config: Config,
-    client: OnceLock<Result<Client, String>>,
+    client: OnceLock<Client>,
+    key_loader: Option<KeyLoader>,
     store: Store,
     tools: Arc<Tools>,
     events: Events,
@@ -215,7 +217,7 @@ impl Observer for Events {
 impl Session {
     /// A session kept in memory only, with the given history.
     pub fn open(id: impl Into<String>, config: Config, history: Conversation, wake: Wake) -> anyhow::Result<Session> {
-        Self::with_store(id.into(), config, history, None, wake, false)
+        Self::with_store(id.into(), config, history, None, wake, false, None)
     }
 
     /// A session kept in a JSONL file: read back if it exists, every change appended to it.
@@ -227,11 +229,17 @@ impl Session {
     ) -> anyhow::Result<Session> {
         let id = id.into();
         let (history, conversation) = History::open(file, &id, &config.cwd, &config.model)?;
-        Self::with_store(id, config, conversation, Some(Arc::new(history)), wake, false)
+        Self::with_store(id, config, conversation, Some(Arc::new(history)), wake, false, None)
     }
 
     /// Opens a tab's history on the window thread and builds its client on the first turn's worker.
-    pub fn open_tab(id: String, config: Config, file: Option<&std::path::Path>, wake: Wake) -> anyhow::Result<Session> {
+    pub fn open_tab(
+        id: String,
+        config: Config,
+        file: Option<&std::path::Path>,
+        wake: Wake,
+        key_loader: Option<KeyLoader>,
+    ) -> anyhow::Result<Session> {
         let (history, store) = match file {
             Some(file) => {
                 let (store, history) = History::open(file, &id, &config.cwd, &config.model)?;
@@ -239,7 +247,7 @@ impl Session {
             }
             None => (Conversation::empty(), None),
         };
-        Self::with_store(id, config, history, store, wake, true)
+        Self::with_store(id, config, history, store, wake, true, key_loader)
     }
 
     fn with_store(
@@ -249,13 +257,14 @@ impl Session {
         file: Option<Arc<History>>,
         wake: Wake,
         defer_client: bool,
+        key_loader: Option<KeyLoader>,
     ) -> anyhow::Result<Session> {
         // Assembled once: the same text on every request of the session, for the provider's cache.
         if config.system_prompt.is_empty() {
             config.system_prompt = crate::prompt::system(&crate::prompt::Environment::here(&config.cwd));
         }
         let client =
-            if defer_client { OnceLock::new() } else { OnceLock::from(Ok(provider::build_for_session(&config, &id)?)) };
+            if defer_client { OnceLock::new() } else { OnceLock::from(provider::build_for_session(&config, &id)?) };
         let events = Events { queue: Arc::new(Mutex::new(Vec::new())), wake };
         let store = Store::new(id.clone(), history, Arc::new(events.clone()), file.clone());
         let temp_undo = file.is_none();
@@ -298,7 +307,7 @@ impl Session {
         }
         let subagents = (!config.child).then(|| {
             let dir = file.as_ref().map(|f| f.path().with_extension("agents"));
-            Arc::new(crate::subagents::Subagents::new(&id, config.clone(), dir))
+            Arc::new(crate::subagents::Subagents::new(&id, config.clone(), dir, key_loader.clone()))
         });
         if let Some(s) = &subagents {
             tools = tools.with_subagents(s.clone(), &config.subagent_models, s.agents());
@@ -330,6 +339,7 @@ impl Session {
                 id,
                 config,
                 client,
+                key_loader,
                 store,
                 tools,
                 events,
@@ -515,7 +525,11 @@ impl Session {
         crate::runtime::get().spawn(async move {
             // Its own client, outside the conversation's: under the session's name, this one-off
             // history would end the gateway's kept process and its cache.
-            let Ok(client) = provider::build(&inner.config) else { return };
+            let Ok(config) = inner.config_with_key() else {
+                inner.titling.store(false, Ordering::SeqCst);
+                return;
+            };
+            let Ok(client) = provider::build(&config) else { return };
             let ask = Message::user().with_text(prompt);
             let Ok((reply, _)) = client.provider.complete(&client.model, TITLER, &[ask], &[]).await else {
                 return;
@@ -722,6 +736,23 @@ impl Drop for Session {
 }
 
 impl Inner {
+    fn config_with_key(&self) -> Result<Config, String> {
+        let mut config = self.config.clone();
+        if let Some(load) = &self.key_loader {
+            config.api_key = load()?;
+        }
+        Ok(config)
+    }
+
+    fn client(&self) -> Result<&Client, String> {
+        if let Some(client) = self.client.get() {
+            return Ok(client);
+        }
+        let config = self.config_with_key()?;
+        let client = provider::build_for_session(&config, &self.id).map_err(|e| e.to_string())?;
+        Ok(self.client.get_or_init(|| client))
+    }
+
     /// Makes the staged undo, if any, final: the undone messages leave the conversation.
     fn commit_staged(&self) -> Result<(), String> {
         let Some(staged) = self.undo.staged() else { return Ok(()) };
@@ -808,11 +839,9 @@ impl Inner {
     /// One user turn: the machine runs until the model stops, the turn is stopped, or calls wait
     /// for an answer (`None`: the asks are out as events).
     async fn turn(&self, cancel: CancellationToken) -> Option<End> {
-        let client =
-            self.client.get_or_init(|| provider::build_for_session(&self.config, &self.id).map_err(|e| e.to_string()));
-        let client = match client {
+        let client = match self.client() {
             Ok(client) => client,
-            Err(message) => return Some(End::Failed { kind: event::Failure::Other, message: message.clone() }),
+            Err(message) => return Some(End::Failed { kind: event::Failure::Other, message }),
         };
         let runner: InferenceRunner<'static, Loaded, crate::store::Effect> =
             InferenceRunner::new(client.provider.clone(), client.model.clone()).with_request_preparer(Arc::new(
@@ -890,7 +919,26 @@ mod tab_tests {
         let mut config = Config::new(crate::Format::OpenAi, "http://localhost", crate::Secret::new(""), "model");
         config.system_prompt = "Test".into();
         config.claude_home = None;
-        let session = Session::open_tab("tab".into(), config, None, Arc::new(|| {})).unwrap();
+        let session = Session::open_tab("tab".into(), config, None, Arc::new(|| {}), None).unwrap();
         assert!(session.inner.client.get().is_none());
+    }
+
+    #[test]
+    fn a_client_can_retry_after_the_key_arrives() {
+        let config = Config::new(crate::Format::OpenAi, "http://localhost", crate::Secret::new(""), "model");
+        let ready = Arc::new(AtomicBool::new(false));
+        let load: KeyLoader = {
+            let ready = ready.clone();
+            Arc::new(move || {
+                ready
+                    .load(Ordering::Relaxed)
+                    .then(|| crate::Secret::new("fixture"))
+                    .ok_or_else(|| "A save is in progress.".to_owned())
+            })
+        };
+        let session = Session::open_tab("tab-key".into(), config, None, Arc::new(|| {}), Some(load)).unwrap();
+        assert!(session.inner.client().is_err());
+        ready.store(true, Ordering::Relaxed);
+        assert!(session.inner.client().is_ok());
     }
 }
