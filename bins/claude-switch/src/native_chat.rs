@@ -195,6 +195,9 @@ struct Inner {
     child_built: Option<(String, u64)>,
     /// An undo asked for while a turn ran: staged once the turn is over.
     pending_undo: Option<(String, bool)>,
+    /// A finished turn would have asked for the title while a goal might still want the last model
+    /// calls: it is asked for once no goal does.
+    title_waits: bool,
     /// How many pages of prompts are drawn, from the newest (Earlier adds one).
     pages: usize,
     /// Prompts in a page: `PAGE_PROMPTS`, fewer in tests.
@@ -310,6 +313,7 @@ impl NativePort {
             meter,
             pages: 1,
             pending_undo: None,
+            title_waits: false,
             mcp_waiting: Vec::new(),
             viewing: None,
             child_built: None,
@@ -357,6 +361,11 @@ impl Inner {
         self.ack(operation);
         self.notice(NOT_HERE);
         self.early.push(Update::PutBack { id: id.to_owned(), text });
+    }
+
+    /// A goal is active and may still ask for a model call: its review, or its next round.
+    fn goal_may_call(&self) -> bool {
+        self.meter.goal.lock().unwrap().as_ref().is_some_and(|g| g.active)
     }
 
     fn start_turn(&mut self) {
@@ -925,7 +934,14 @@ impl Inner {
                 self.forms.clear();
                 self.children();
                 match end {
-                    End::Done => self.session.name_itself(),
+                    End::Done => {
+                        // The title takes a model call too. A goal's review and next round go first.
+                        if self.goal_may_call() {
+                            self.title_waits = true;
+                        } else {
+                            self.session.name_itself();
+                        }
+                    }
                     End::Stopped => {}
                     End::TurnLimit => {
                         self.notice(&format!("{}. Send a message to go on.", self.session.budget_notice()))
@@ -1074,6 +1090,10 @@ impl Inner {
         self.advance_goal(
             !switching && idle && self.status.run == RunState::Idle && self.status.native_limit.is_none(),
         );
+        if self.title_waits && !self.goal_may_call() {
+            self.title_waits = false;
+            self.session.name_itself();
+        }
         let idle = idle
             && self.status.run == RunState::Idle
             && (switching || !self.status.native_goal.as_ref().is_some_and(|g| g.active));

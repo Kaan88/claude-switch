@@ -1693,3 +1693,44 @@ fn a_summary_cannot_land_after_the_last_call() {
     assert!(matches!(inner.compacted(Ok(("summary".into(), basis)), true), CompactionOutcome::Discarded));
     assert_eq!(basis, inner.session.version());
 }
+
+/// The title takes a model call too. When calls run short, the goal's review goes first and the
+/// title waits for the goal to be over; with a call to spare the title follows the review.
+#[test]
+fn native_goal_review_goes_before_the_title_when_calls_run_short() {
+    for (limit, requests, titled) in [(2, 1, false), (3, 2, true)] {
+        let dir = tempfile_dir("title-last-call");
+        let model = FakeModel::start(vec![answer("done"), answer("A title")]);
+        let reviewer = FakeModel::start(vec![answer(r#"{"verdict":"met","reason":"done","changed":true}"#)]);
+        // Only a saved session asks for a title.
+        let (tx, rx) = mpsc::channel();
+        let tx = Mutex::new(tx);
+        let wake: Wake = Arc::new(move || {
+            let _ = tx.lock().unwrap().send(());
+        });
+        let mut config = Config::new(Format::Anthropic, format!("{}/v1", model.url), Secret::new("k"), "sonnet");
+        config.max_turns = limit;
+        config.cwd = dir.clone();
+        config.system_prompt = "Test.".into();
+        let file = dir.join("native-1.jsonl");
+        let session = Session::open_file("native-1", config, &file, wake.clone()).unwrap();
+        let model_ref = ModelRef { provider: "Claude".into(), id: "sonnet".into(), variant: None };
+        let meter = Arc::new(Meter::default());
+        let port = NativePort::new(session, model_ref, Some(200_000), meter.clone(), wake);
+        let mut p =
+            Pane { port, woke: rx, items: BTreeMap::new(), status: Status::default(), put_back: Vec::new(), resets: 0 };
+        p.drain();
+        start_goal(&p, &reviewer, 3);
+        p.until("met", |p| p.status.native_goal.as_ref().is_some_and(|g| g.title == "Goal · Met"));
+        if titled {
+            p.until("the title follows the review", |p| p.status.title.is_some());
+            assert_eq!(p.status.title.as_deref(), Some("A title"));
+        } else {
+            std::thread::sleep(Duration::from_millis(300));
+            p.drain();
+            assert!(p.status.title.is_none(), "the last call went to the review, not the title");
+        }
+        assert_eq!(model.model_requests().len(), requests, "limit {limit}");
+        assert_eq!(reviewer.model_requests().len(), 1);
+    }
+}
