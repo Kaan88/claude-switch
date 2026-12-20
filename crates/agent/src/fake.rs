@@ -63,7 +63,7 @@ pub struct FakeModel {
     requests: Arc<Mutex<Vec<Recorded>>>,
     script: Arc<Mutex<VecDeque<Reply>>>,
     /// The answer to `GET /v1/models` (status and body); none gives a 404.
-    models: Arc<Mutex<Option<(u16, String)>>>,
+    models: Arc<Mutex<Option<(u16, String, bool)>>>,
     /// What other GETs answer, by path without its query.
     pages: Pages,
     /// Off: requests are answered but not kept (a long run's bodies would be most of the memory).
@@ -102,7 +102,12 @@ impl FakeModel {
 
     /// What `GET /v1/models` answers from now on.
     pub fn set_models(&self, status: u16, body: Value) {
-        *self.models.lock().unwrap() = Some((status, body.to_string()));
+        *self.models.lock().unwrap() = Some((status, body.to_string(), false));
+    }
+
+    /// Answer one model inventory request, then return to the unscripted response.
+    pub fn set_models_once(&self, body: Value) {
+        *self.models.lock().unwrap() = Some((200, body.to_string(), true));
     }
 
     /// What `GET path` answers from now on (its query is not looked at).
@@ -129,7 +134,7 @@ fn serve(
     stream: TcpStream,
     requests: &Mutex<Vec<Recorded>>,
     script: &Mutex<VecDeque<Reply>>,
-    models: &Mutex<Option<(u16, String)>>,
+    models: &Mutex<Option<(u16, String, bool)>>,
     pages: &Mutex<HashMap<String, String>>,
     recording: &std::sync::atomic::AtomicBool,
 ) {
@@ -172,7 +177,10 @@ fn serve(
         } else if let Some(body) = page {
             Some(Reply::Status { status: 200, headers: Vec::new(), body })
         } else if listing {
-            models.lock().unwrap().clone().map(|(status, body)| Reply::Status { status, headers: Vec::new(), body })
+            let mut models = models.lock().unwrap();
+            let once = models.as_ref().is_some_and(|(_, _, once)| *once);
+            let response = if once { models.take() } else { models.clone() };
+            response.map(|(status, body, _)| Reply::Status { status, headers: Vec::new(), body })
         } else {
             None
         };

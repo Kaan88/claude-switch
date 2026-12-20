@@ -108,7 +108,48 @@ pub(crate) async fn list(
     config: &Config,
     named: &[String],
 ) -> Result<Vec<Listed>, ProviderError> {
-    let names = match client.provider.fetch_recommended_models(false).await {
+    let own_server = preset.family == Family::OpenAi && preset.key != Key::Needed;
+    let raw_inventory = (preset.family == Family::OpenRouter || own_server)
+        && preset.definition.as_ref().is_none_or(|d| d.dynamic_models != Some(false));
+    let inventory = if raw_inventory { Some(super::client::inventory(config, preset).await) } else { None };
+    let models = inventory
+        .as_ref()
+        .and_then(|body| body.as_ref().ok())
+        .and_then(|body| body["data"].as_array().or_else(|| own_server.then(|| body.as_array()).flatten()));
+    let names = match if let Some(models) = models {
+        // Use the same inventory for both recommendations and windows. Recommendation rules
+        // adapted from oi-kit (Apache-2.0), Provider::fetch_recommended_models and OpenRouter.
+        let mut names: Vec<_> = models
+            .iter()
+            .filter_map(|m| {
+                let id = m["id"].as_str()?;
+                let usable = if preset.family == Family::OpenRouter {
+                    m["supported_parameters"].as_array().is_some_and(|p| p.iter().any(|v| v == "tools"))
+                } else {
+                    client.provider.skip_canonical_filtering()
+                        || known(client.provider.get_name(), id)
+                            .is_none_or(|m| m.modalities.input.contains(&Modality::Text) && m.tool_call)
+                };
+                usable.then(|| id.to_owned())
+            })
+            .collect();
+        if own_server && names.is_empty() {
+            names.extend(models.iter().filter_map(|m| m["id"].as_str().map(str::to_owned)));
+            names.sort();
+        } else {
+            names.sort_by_cached_key(|id| {
+                (std::cmp::Reverse(known(&preset.id, id).and_then(|m| m.release_date)), id.clone())
+            });
+        }
+        Ok(names)
+    } else if let Some(inventory) = &inventory {
+        Err(ProviderError::RequestFailed(match inventory {
+            Err(e) => e.to_string(),
+            Ok(_) => "Missing models array in JSON response".to_owned(),
+        }))
+    } else {
+        client.provider.fetch_recommended_models(false).await
+    } {
         // oi-kit falls back to the definition's list on a 404 only; some servers answer an
         // unknown path with another refusal.
         Err(ProviderError::RequestFailed(why)) => match &preset.definition {
@@ -160,11 +201,7 @@ pub(crate) async fn list(
     }
     // A server of one's own says what window it runs a model with, which goes before the model's
     // largest. OpenRouter prefers a live exact variant over a catalogue entry for the base model.
-    let own_server = preset.family == Family::OpenAi && preset.key != Key::Needed;
-    if (preset.family == Family::OpenRouter || own_server)
-        && let Ok(body) = super::client::inventory(config, preset).await
-        && let Some(models) = body["data"].as_array()
-    {
+    if let Some(models) = models {
         for model in out.iter_mut().take(ASKED) {
             let entry = models.iter().find(|entry| entry["id"].as_str() == Some(&model.id));
             let live = if own_server {

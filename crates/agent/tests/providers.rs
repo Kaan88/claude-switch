@@ -499,6 +499,16 @@ fn named_models_get_the_detail_budget_before_other_models() {
 }
 
 #[test]
+fn a_single_inventory_response_preserves_the_local_servers_smaller_window() {
+    let server = FakeModel::start(vec![]);
+    server.set_models_once(json!({"data": [{"id": "local-model", "meta": {"n_ctx": 8192}}]}));
+    let models = probe::models(&config(&server, "lmstudio", &[], "")).unwrap();
+    assert_eq!(models[0].window, Some(8_192));
+    assert!(models[0].live_window);
+    assert_eq!(server.requests().len(), 1);
+}
+
+#[test]
 fn the_local_servers_exact_128000_context_is_known() {
     let server = FakeModel::start(vec![]);
     server.set_models(200, json!({"data": [{"id": "local-model", "meta": {"n_ctx": 128000}}]}));
