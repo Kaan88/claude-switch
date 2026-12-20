@@ -131,6 +131,26 @@ fn a_compaction_refuses_the_history_another_window_extended() {
 }
 
 #[test]
+fn a_late_title_and_note_do_not_stale_a_reopened_session() {
+    use std::io::Write as _;
+    let dir = Dir::new("compact-late-title");
+    let file = dir.0.join("sess-1.jsonl");
+    let model = FakeModel::start(vec![fake::anthropic_turn(&["Answer."], &[], Tokens::default())]);
+    let (old, wake) = session(&model, &file);
+    old.send("Question");
+    idle(&old, &wake);
+    let (reopened, _) = session(&model, &file);
+    let (older_history, _) =
+        claude_switch_agent::history::History::open(&file, "sess-1", Path::new("/w"), "sonnet").unwrap();
+    older_history.set_title("Title from the old pane").unwrap();
+    let mut writer = std::fs::OpenOptions::new().append(true).open(&file).unwrap();
+    writeln!(writer, "{}", serde_json::json!({
+        "type": "native-agent", "op": "note", "message_id": "fixture", "operation": "test", "key": "status", "value": true
+    })).unwrap();
+    reopened.compact("Summary", reopened.version()).unwrap();
+}
+
+#[test]
 fn a_compaction_checks_the_end_even_at_the_same_length() {
     let dir = Dir::new("compact-same-length");
     let file = dir.0.join("sess-1.jsonl");
