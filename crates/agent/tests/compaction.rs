@@ -765,6 +765,7 @@ fn legacy_compaction_recovers_instructions_for_projection_recall_and_undo() {
 #[test]
 fn a_background_writer_cannot_take_the_final_call_or_fail_its_answer() {
     let dir = Dir::new("last-call");
+    let (refused, deferred) = mpsc::channel();
     let (release, gate) = mpsc::channel();
     let model = FakeModel::start(vec![
         fake::anthropic_turn(
@@ -788,7 +789,9 @@ fn a_background_writer_cannot_take_the_final_call_or_fail_its_answer() {
             Arc::new(move |data, _, _| {
                 started.send(()).unwrap();
                 wait.lock().unwrap().recv_timeout(Duration::from_secs(10)).unwrap();
-                data.make("", 60_000, |_| panic!("no spare budget"))
+                let result = data.make("", 60_000, |_| panic!("no spare budget"));
+                refused.send(result.is_err()).unwrap();
+                result
             }),
         )
         .in_background(),
@@ -810,8 +813,20 @@ fn a_background_writer_cannot_take_the_final_call_or_fail_its_answer() {
         std::thread::sleep(Duration::from_millis(10));
     }
     resume.send(()).unwrap();
+    assert!(deferred.recv_timeout(Duration::from_secs(10)).unwrap());
     release.send(()).unwrap();
     let events = idle(&s, &rx);
     assert!(matches!(events.last(), Some(Event::Idle(End::Done))));
     assert_eq!(events.iter().filter(|e| matches!(e, Event::Calling)).count(), 2);
+
+    // The same sealed part is eligible without another 48K of growth.
+    model.push(step(2, 45_000));
+    let (release, gate) = mpsc::channel();
+    model.push(fake::Reply::Gate(gate, Box::new(fake::anthropic_turn(&["done"], &[], Tokens::default()))));
+    s.send("next");
+    ready.recv_timeout(Duration::from_secs(10)).unwrap();
+    resume.send(()).unwrap();
+    assert!(deferred.recv_timeout(Duration::from_secs(10)).unwrap());
+    release.send(()).unwrap();
+    assert!(matches!(idle(&s, &rx).last(), Some(Event::Idle(End::Done))));
 }

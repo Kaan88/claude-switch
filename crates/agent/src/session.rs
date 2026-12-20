@@ -270,6 +270,7 @@ pub(crate) struct Budget {
     events: Events,
     calls: std::sync::atomic::AtomicU32,
     denied: AtomicBool,
+    pub(crate) background_deferred: AtomicBool,
     pub(crate) weak: std::sync::atomic::AtomicU32,
 }
 
@@ -281,7 +282,13 @@ impl std::fmt::Debug for Budget {
 
 impl Budget {
     fn new(events: Events) -> Self {
-        Self { events, calls: Default::default(), denied: Default::default(), weak: Default::default() }
+        Self {
+            events,
+            calls: Default::default(),
+            denied: Default::default(),
+            background_deferred: Default::default(),
+            weak: Default::default(),
+        }
     }
 
     pub(crate) fn check(&self, limit: u32) -> anyhow::Result<()> {
@@ -300,6 +307,7 @@ impl Budget {
             .try_update(Ordering::AcqRel, Ordering::Acquire, |n| (n < limit.saturating_sub(1)).then(|| n + 1))
             .is_err()
         {
+            self.background_deferred.store(true, Ordering::Release);
             return Err("No spare calls for a background summary.".into());
         }
         self.events.push([Event::Calling]);

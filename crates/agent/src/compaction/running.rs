@@ -184,7 +184,11 @@ impl Running {
     // Check only after substantial growth. Reading, filtering, consent,
     // writing and locking all happen off the inference thread.
     fn prepare_parts(&self, used: u64) {
-        if used < 32_000 || self.progress.writing.load(Ordering::Acquire) || !self.policy.prepares_parts() {
+        if used < 32_000
+            || self.budget.background_deferred.load(Ordering::Acquire)
+            || self.progress.writing.load(Ordering::Acquire)
+            || !self.policy.prepares_parts()
+        {
             return;
         }
         let Ok(info) = self.file.metadata() else { return };
@@ -197,6 +201,7 @@ impl Running {
         self.progress.scanned.store(size, Ordering::Relaxed);
         let (file, policy, config, cancel, progress) =
             (self.file.clone(), self.policy.clone(), self.writer_config(), self.cancel.clone(), self.progress.clone());
+        let budget = self.budget.clone();
         let task = tokio::task::spawn_blocking(move || {
             let stopped = || cancel.is_cancelled() || progress.closed.load(Ordering::Acquire);
             if !stopped()
@@ -209,7 +214,10 @@ impl Running {
                 if policy.prepares_parts() && policy.write(data, Ok(&config), &stopped).is_err() && !stopped() {
                     // Never turn a failing background writer into a retry loop.
                     // Foreground compaction still has its normal retry.
-                    progress.scanned.store(u64::MAX, Ordering::Relaxed);
+                    // A reserved foreground call defers this part only
+                    // until a fresh turn budget, even without further growth.
+                    let deferred = budget.background_deferred.load(Ordering::Acquire);
+                    progress.scanned.store(if deferred { 0 } else { u64::MAX }, Ordering::Relaxed);
                 }
             }
             progress.writing.store(false, Ordering::Release);
