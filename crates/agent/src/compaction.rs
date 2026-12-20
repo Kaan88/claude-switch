@@ -150,8 +150,6 @@ fn shorten(m: &mut Message, limit: usize) {
     }
 }
 
-/// Steering belongs with the preceding exchange. The newest exchange
-/// must survive even if the requests alone exceed the soft budget.
 // Only a continuous prefix can be omitted. A correction after a cut
 // prompt must follow that prompt even when it also appears in the summary.
 fn replay_from(before: &[Message], summary: &str) -> usize {
@@ -172,6 +170,7 @@ fn replay_from(before: &[Message], summary: &str) -> usize {
     before.len()
 }
 
+/// Steering belongs with the preceding exchange. Always keep the newest batch.
 fn tail(before: &[Message], tokens: usize, verbatim: &str, replay: usize) -> Vec<(usize, Message)> {
     let mut messages = before.iter().enumerate().rev().filter(|(_, m)| visible(m));
     let batches = std::iter::from_fn(|| {
@@ -274,7 +273,7 @@ fn local(before: &[Message], cut: usize, budget: usize, recall: bool, replay: us
                                 matches!(part, MessageContent::ActionRequired(a)
                                     if matches!(&a.data, ActionRequiredData::ToolConfirmationResponse { id, permission: Permission::DenyOnce } if id == &r.id))
                             });
-                            if legacy && !denied && (i < cut || t.text.len() > 256) {
+                            if legacy && !denied && i < cut {
                                 let _ = writeln!(
                                     calls,
                                     "#{} {}",
@@ -282,7 +281,8 @@ fn local(before: &[Message], cut: usize, budget: usize, recall: bool, replay: us
                                     claude_switch_core::compact::excerpt(&t.text, budget.min(4096))
                                 );
                             }
-                            if (human || denied) && (i < cut || t.text.len() > 256) {
+                            // A retained exchange already carries the answer after its question.
+                            if (human || denied) && i < cut {
                                 words.push((i, t.text.clone()));
                             }
                             // Also scan the omitted middle of long results.

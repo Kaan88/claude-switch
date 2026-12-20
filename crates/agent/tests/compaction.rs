@@ -556,7 +556,7 @@ fn one_request_through_many_compactions_stop_and_undo() {
         ("background", Answer::Once),
         ("made", Answer::Once),
         ("refused", Answer::RejectWith("keep that file".into())),
-        ("question", Answer::Reply("second choice".into())),
+        ("question", Answer::Reply(format!("second choice {}", "details ".repeat(80)))),
     ] {
         loop {
             let events = s.drain();
@@ -600,7 +600,11 @@ fn one_request_through_many_compactions_stop_and_undo() {
             assert!(wire.contains("keep that file"));
         }
         if i >= 2 {
-            assert!(wire.contains("second choice"));
+            assert_eq!(wire.matches("second choice").count(), 1);
+            if i == 2 {
+                let (_, after_question) = wire.split_once("Which?").unwrap();
+                assert!(after_question.contains("second choice"));
+            }
         }
         if i >= 3 {
             assert!(wire.contains("child-task") && wire.contains("child answer"));
