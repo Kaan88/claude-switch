@@ -125,7 +125,7 @@ fn build_with(config: &Config, session: Option<&str>) -> anyhow::Result<Client> 
 /// Leave at least another sixth of a small window for tool output
 /// when the mid-turn point is at half the window.
 pub(crate) fn answer_limit(config: &Config) -> i32 {
-    config.context_window.map_or(MIN_MAX_TOKENS, |w| (w / 3).clamp(1, MIN_MAX_TOKENS as u64) as i32)
+    (crate::config::effective_window(config.context_window) / 3).clamp(1, MIN_MAX_TOKENS as u64) as i32
 }
 
 struct OpenAiStream {

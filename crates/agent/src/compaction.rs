@@ -2,7 +2,7 @@
 //! sees the recent messages after that marker, with large results shortened.
 
 mod evidence;
-mod findings;
+pub(crate) mod findings;
 mod ledger;
 use crate::redact::Redactor;
 mod request;
@@ -43,8 +43,8 @@ pub(crate) fn marker(c: &Conversation, summary: &Written, config: &crate::Config
     let recall = config.tools_only.as_ref().is_none_or(has) && !has(&config.tools_without);
     let mut note =
         Message::user().with_text(&summary.text).with_metadata(MessageMetadata::agent_only().with_compaction_summary());
-    if let Some(destination) = &summary.destination {
-        note.metadata.set_operation_note("native", "summary_destination", serde_json::json!(destination));
+    if !summary.archived_findings.is_empty() {
+        note.metadata.set_operation_note("native", "archived_findings", serde_json::json!(summary.archived_findings));
     }
     note.metadata.set_operation_note("native", "recall", serde_json::Value::Bool(recall));
     note.created = note.created.max(c.last().map_or(0, |m| m.created));
@@ -353,19 +353,11 @@ fn recent_tokens(point: Option<u64>) -> usize {
     point.map_or(15_000, |n| (n / 4).min(15_000) as usize)
 }
 
-pub(crate) fn projected(
-    c: &Conversation,
-    point: Option<u64>,
-    redact: &Redactor,
-    destination: Option<&str>,
-) -> Option<Conversation> {
+pub(crate) fn projected(c: &Conversation, point: Option<u64>, redact: &Redactor) -> Option<Conversation> {
     let messages = c.messages();
     let at = messages.iter().rposition(Message::is_compaction_summary)?;
     let tokens = recent_tokens(point);
     let mut note = messages[at].clone();
-    if !findings::belongs(&note, destination) {
-        note.content = Message::user().with_text(findings::without(&note.as_concat_text())).content;
-    }
     let before = &messages[..at];
     // Main stored a full handover followed by a private continuation.
     // Keep the archived messages intact for undo and future markers.
@@ -420,7 +412,7 @@ mod tests {
         ]);
         let config = crate::Config::new(crate::Format::Anthropic, "", Default::default(), "test");
         c.push(marker(&c, &"checkpoint".to_owned().into(), &config));
-        let view = projected(&c, Some(4000), &Redactor::default(), None).unwrap();
+        let view = projected(&c, Some(4000), &Redactor::default()).unwrap();
         assert!(view.messages()[0].as_concat_text().contains("Read src/lib.rs ok"));
         assert_eq!(c.last().unwrap().as_concat_text(), "checkpoint");
     }
@@ -454,7 +446,7 @@ mod tests {
         ]);
         let config = crate::Config::new(crate::Format::Anthropic, "", crate::Secret::default(), "test");
         c.push(marker(&c, &"summary".to_owned().into(), &config));
-        let p = projected(&c, None, &Redactor::default(), None).unwrap();
+        let p = projected(&c, None, &Redactor::default()).unwrap();
         let summary = p.messages()[0].as_concat_text();
         assert!(summary.contains("short request"));
         assert!(summary.contains("Full text in SessionHistory, messages 2 through 2"));
@@ -522,8 +514,7 @@ mod tests {
             m.metadata.agent_visible = true;
         }
         for window in [5000, 272000] {
-            let request =
-                projected(&c, running_point(Default::default(), Some(window)), &Redactor::default(), None).unwrap();
+            let request = projected(&c, running_point(Default::default(), Some(window)), &Redactor::default()).unwrap();
             let text = request.messages().iter().map(Message::as_concat_text).collect::<Vec<_>>().join("\n");
             let (_, earlier) = text.split_once("Earlier messages follow in the order they were written.").unwrap();
             let (_, after) = earlier.split_once("obsolete instruction").unwrap();

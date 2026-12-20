@@ -88,14 +88,17 @@ impl Policy {
         } else {
             data
         };
-        let evidence = Evidence { public: data, source, point, private: Default::default() };
+        let evidence = Evidence { public: data, source, point };
+        if evidence.is_checkpoint() && !evidence.preparing_parts() {
+            evidence.checkpoint_limits()?;
+        }
         (policy.write)(&evidence, own, stopped).and_then(|text| evidence.written(text))
     }
 
     /// Reserve space for instructions, JSON framing and the writer's
     /// response even on a small model or a dense transcript.
     pub fn local_part_chars(config: &Config) -> usize {
-        config.context_window.map_or(PART_CHARS, |w| (w / 2).min(PART_CHARS as u64) as usize)
+        (crate::config::effective_window(config.context_window) / 2).min(PART_CHARS as u64) as usize
     }
 
     /// A standalone job never forwards its transcript to another endpoint.
@@ -122,8 +125,8 @@ pub fn threshold(point: HardPoint, window: Option<u64>) -> Option<u64> {
 /// Reserve at least a fifth, and on smaller windows up to half for a
 /// 32K answer and a batch of tool results.
 pub fn running_point(point: HardPoint, window: Option<u64>) -> Option<u64> {
-    let t = threshold(point, window)?;
-    Some(window.map_or(t, |w| t.min(w - (w / 5).max(64_000).min(w / 2))))
+    let w = crate::config::effective_window(window);
+    threshold(point, Some(w)).map(|t| t.min(w - (w / 5).max(64_000).min(w / 2)))
 }
 
 #[derive(Default)]
@@ -301,12 +304,7 @@ impl Inference<Loaded, Effect> for Running {
         let visible = &messages[start..];
         let window = self.config.context_window;
         let point = running_point(self.policy.point(), window);
-        let projected = super::projected(
-            c,
-            point,
-            &crate::redact::Redactor::new(&self.config.api_key),
-            self.config.summary_destination().as_deref(),
-        );
+        let projected = super::projected(c, point, &crate::redact::Redactor::new(&self.config.api_key));
         let request = projected.as_ref().unwrap_or(c);
         let fixed = fixed_tokens(&self.config.system_prompt, &input.tools);
         let estimate = || fixed + request.messages().iter().map(message_tokens).sum::<u64>();

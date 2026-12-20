@@ -46,10 +46,6 @@ impl Capture {
         self.state.lock().unwrap().boundary = Some(boundary);
     }
 
-    pub(super) fn fixed_tokens(&self) -> Option<u64> {
-        self.state.lock().unwrap().last.as_ref().map(|r| super::running::fixed_tokens(&r.system, &r.tools))
-    }
-
     pub(super) fn latest<'a>(&self, history: &'a [Message]) -> Option<(Arc<Request>, &'a [Message])> {
         let last = self.state.lock().unwrap().last.clone()?;
         let Boundary { len, id } = &last.boundary;

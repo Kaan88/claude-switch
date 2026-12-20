@@ -305,7 +305,11 @@ impl AppState {
         let draft = tab.opencode_chat.as_ref().and_then(|p| p.draft());
         let native =
             NativeTab { endpoint: endpoint.name.clone(), model: m.id.clone(), effort: m.variant.clone(), ..old };
-        let (pane, live) = self.native_pane(&folder, &native, draft, None, Some(&session))?;
+        let held = tab.opencode_chat.as_ref().map_or_else(Vec::new, |p| p.attach().unsent);
+        let (mut pane, live) = self.native_pane(&folder, &native, draft, None, Some(&session))?;
+        if !held.is_empty() {
+            pane.hold_native_messages(held);
+        }
         // The same conversation, reopened on another model or endpoint: what its last turn left in
         // the meter comes along, the token count and since when it is idle. So a summary that
         // waited for the cache to go cold keeps waiting, by the new endpoint's window and wait,
@@ -695,10 +699,12 @@ impl AppState {
         pane.set_picture_wake(wake);
         pane.set_native();
         let mut pane: Box<dyn ChatPane> = Box::new(pane);
-        if permits {
-            pane.arm_handover();
-        } else if handover.is_some() {
-            pane.hold_handover(None, HANDOVER_DESTINATION);
+        if let Some(summary) = handover {
+            if permits {
+                pane.arm_native_handover(summary.text.clone().into());
+            } else {
+                pane.hold_handover(Some(summary.text.clone()), HANDOVER_DESTINATION);
+            }
         }
         if self.window_focused {
             pane.focus(Instant::now(), true);
@@ -1001,7 +1007,14 @@ impl AppState {
         let done: Vec<u64> = self
             .native_lives
             .iter()
-            .filter(|(_, l)| l.handover.as_ref().is_some_and(|(j, _)| !j.running()))
+            .filter(|(id, l)| {
+                l.handover.as_ref().is_some_and(|(j, _)| !j.running())
+                    && !self
+                        .tabs
+                        .get(**id)
+                        .and_then(|tab| tab.opencode_chat.as_ref())
+                        .is_some_and(|pane| pane.unsaved_pictures())
+            })
             .map(|(id, _)| *id)
             .collect();
         for id in &done {
@@ -1041,19 +1054,19 @@ impl AppState {
     fn continue_native_here(&mut self, id: u64, summary: Written) -> Result<(), String> {
         let tab = self.tabs.get(id).ok_or("The tab was closed.")?;
         let (old, folder) = (tab.native.clone().ok_or("Not a native tab.")?, tab.folder.clone().ok_or("No folder.")?);
+        let draft = tab.opencode_chat.as_ref().and_then(|pane| pane.draft());
         let native = NativeTab { session: crate::opencode_chat::new_session_id(), ..old };
-        let (pane, live) =
-            match self.native_pane(&folder, &native, Some(summary.text.clone().into()), Some(&summary), None) {
-                Ok(parts) => parts,
-                Err(why) => {
-                    if let Some(pane) = self.tabs.get_mut(id).and_then(|tab| tab.opencode_chat.as_mut()) {
-                        pane.hold_handover(Some(summary.text), &format!("Handover held. {why}"));
-                        self.autosave_soon(Instant::now());
-                        return Ok(());
-                    }
-                    return Err(why);
+        let (pane, live) = match self.native_pane(&folder, &native, draft, Some(&summary), None) {
+            Ok(parts) => parts,
+            Err(why) => {
+                if let Some(pane) = self.tabs.get_mut(id).and_then(|tab| tab.opencode_chat.as_mut()) {
+                    pane.hold_handover(Some(summary.text), &format!("Handover held. {why}"));
+                    self.autosave_soon(Instant::now());
+                    return Ok(());
                 }
-            };
+                return Err(why);
+            }
+        };
         let sends = live.meter.session().is_some_and(|session| session.permits_summary(&summary));
         let tab = self.tabs.get_mut(id).ok_or("The tab was closed.")?;
         tab.opencode_chat = Some(pane);

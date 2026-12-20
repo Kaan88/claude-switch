@@ -88,6 +88,10 @@ impl fmt::Debug for Unattended {
 /// characters a token (docs/NATIVE-AGENT-PLAN.md, "The owner's gateway").
 pub const MIN_MAX_TOKENS: i32 = 32_000;
 
+pub(crate) fn effective_window(window: Option<u64>) -> u64 {
+    window.unwrap_or(64_000)
+}
+
 /// The default number of model calls a turn may make before it stops and asks.
 pub const DEFAULT_MAX_TURNS: u32 = 1_000;
 

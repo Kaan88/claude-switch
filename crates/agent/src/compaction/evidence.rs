@@ -1,6 +1,5 @@
 //! The normal Handover is always safe for the configured outside writer.
 //! Only the verified native destination may substitute a private transcript.
-use std::cell::Cell;
 use std::ops::Deref;
 use std::sync::Arc;
 
@@ -24,12 +23,13 @@ pub(super) const PART_FAILED: &str =
 /// The text may contain material approved only for the session's own destination.
 pub struct Written {
     pub text: String,
-    pub(super) destination: Option<String>,
+    pub(super) archived_findings: Vec<String>,
+    destination: Option<Box<Config>>,
 }
 
 impl From<String> for Written {
     fn from(text: String) -> Self {
-        Self { text, destination: None }
+        Self { text, archived_findings: Vec::new(), destination: None }
     }
 }
 
@@ -48,42 +48,17 @@ impl std::fmt::Debug for Written {
 impl Written {
     pub(crate) fn bind(&mut self, config: &Config) {
         if self.destination.is_none() {
-            self.destination = Some(config.summary_destination().unwrap_or_default());
+            self.destination = Some(Box::new(config.clone()));
         }
     }
 
     pub(crate) fn permits(&self, config: &Config) -> bool {
-        self.destination.as_deref().is_none_or(|owner| config.summary_destination().as_deref() == Some(owner))
-    }
-}
-
-impl Config {
-    // Persist a fingerprint, never the credential. Live sign-ins have an ID
-    // independent of token refreshes and lose it when the account signs out.
-    pub(crate) fn summary_destination(&self) -> Option<String> {
-        let signed = self.signed.as_ref();
-        if signed.is_some_and(|signed| signed.is_ended()) {
-            return None;
-        }
-        let identity = serde_json::json!([
-            "switch-native-summary-v1",
-            self.base_url,
-            format!("{:?}", self.format),
-            self.model,
-            self.api_key.expose(),
-            signed.map(|signed| signed.id.to_string())
-        ]);
-        use base64::Engine as _;
-        Some(
-            base64::engine::general_purpose::URL_SAFE_NO_PAD
-                .encode(ring::digest::digest(&ring::digest::SHA256, identity.to_string().as_bytes()).as_ref()),
-        )
+        self.destination.as_deref().is_none_or(|owner| same_destination(owner, config))
     }
 }
 
 pub struct Snapshot {
     owner: Config,
-    destination: Option<String>,
     history: Conversation,
     capture: Option<Arc<Capture>>,
 }
@@ -94,28 +69,29 @@ impl Snapshot {
     }
 
     pub(crate) fn new(owner: &Config, history: Conversation, capture: Option<Arc<Capture>>) -> Self {
-        Self { owner: owner.clone(), destination: owner.summary_destination(), history, capture }
+        Self { owner: owner.clone(), history, capture }
     }
 
     fn matches(&self, writer: &Config) -> bool {
-        let owner = &self.owner;
-        owner.base_url == writer.base_url
-            && owner.format == writer.format
-            && owner.model == writer.model
-            && owner.api_key == writer.api_key
-            && match (&owner.signed, &writer.signed) {
-                (None, None) => true,
-                (Some(a), Some(b)) => Arc::ptr_eq(a, b) && !a.is_ended(),
-                _ => false,
-            }
+        same_destination(&self.owner, writer)
     }
 }
 
+fn same_destination(owner: &Config, writer: &Config) -> bool {
+    owner.base_url == writer.base_url
+        && owner.format == writer.format
+        && owner.model == writer.model
+        && owner.api_key == writer.api_key
+        && match (&owner.signed, &writer.signed) {
+            (None, None) => true,
+            (Some(a), Some(b)) => Arc::ptr_eq(a, b) && !a.is_ended(),
+            _ => false,
+        }
+}
 pub struct Evidence {
     pub(super) public: Handover,
     pub(super) source: Snapshot,
     pub(super) point: Option<u64>,
-    pub(super) private: Cell<bool>,
 }
 
 impl Deref for Evidence {
@@ -126,51 +102,44 @@ impl Deref for Evidence {
 }
 
 impl Evidence {
-    fn previous_findings(&self, destination: Option<&str>) -> String {
+    fn previous_checkpoint(&self) -> String {
         self.source
             .history
             .messages()
             .iter()
             .rfind(|m| m.is_compaction_summary())
-            .filter(|note| findings::belongs(note, destination))
             .map_or_else(String::new, Message::as_concat_text)
     }
 
-    fn checkpoint_limit(&self, window: u64) -> u64 {
+    pub(super) fn checkpoint_limits(&self) -> Result<(u64, usize), String> {
+        let window = crate::config::effective_window(self.source.window());
         let point = self.point.unwrap_or(window / 2);
-        let fixed =
-            self.source.capture.as_ref().and_then(|c| c.fixed_tokens()).unwrap_or_else(|| {
-                super::text_weight(&self.source.owner.system_prompt).div_ceil(3) as u64 + window / 8
-            });
-        let tail_and_recall = 2 * (point / 4).min(15_000);
-        let answer = super::super::provider::answer_limit(&self.source.owner) as u64;
-        (point / 2).min(window.saturating_sub(fixed + tail_and_recall + answer + 256))
+        let input = window.saturating_sub(crate::provider::answer_limit(&self.source.owner) as u64);
+        let findings = input / 4;
+        let body = (point / 2).min(input / 4);
+        if body < 64 {
+            return Err(TOO_LARGE.into());
+        }
+        Ok((body, findings as usize))
     }
 
     pub(super) fn written(&self, text: String) -> Result<Written, String> {
         if text.is_empty() {
             return Ok(text.into());
         }
-        let destination = self.source.destination.clone();
-        if self.private.get() {
-            return Ok(Written { text, destination: Some(destination.unwrap_or_default()) });
-        }
-        let previous = self.previous_findings(destination.as_deref());
-        let lines = findings::lines(&previous);
-        if lines.is_empty() {
-            Ok(text.into())
-        } else {
-            let text = findings::carry(&text, &lines);
-            if let Some(window) = self.source.owner.context_window
-                && message_tokens(&Message::user().with_text(&text)) > self.checkpoint_limit(window)
-                && self.public.is_checkpoint()
-            {
+        let limit = if self.public.is_checkpoint() {
+            let (body_limit, findings_limit) = self.checkpoint_limits()?;
+            let (body, _, _) = findings::split(&text);
+            if message_tokens(&Message::user().with_text(body)) > body_limit {
                 return Err(TOO_LARGE.into());
             }
-            Ok(Written { text, destination })
-        }
+            findings_limit
+        } else {
+            usize::MAX
+        };
+        let (text, archived_findings) = findings::carry(&text, &self.previous_checkpoint(), limit);
+        Ok(Written { text, archived_findings, destination: None })
     }
-
     /// Resolve after fallback. The immutable destination checked here is
     /// passed to every send, including retries and merges.
     pub fn make_for(
@@ -202,13 +171,9 @@ impl Evidence {
 Focus for this summary: {focus}"
         ));
         let history = self.source.history.messages();
-        let destination = self.source.owner.summary_destination();
-        let previous = self.previous_findings(destination.as_deref());
-        let earlier = findings::lines(&previous);
-        let window = writer.context_window.unwrap_or(64_000);
-        let limit = self.checkpoint_limit(window);
-        let findings_limit = window / 8;
-        let reserve = writer.context_window.map_or(4096, |w| (w / 4).clamp(1, 4096)) as i32;
+        let window = crate::config::effective_window(self.source.window());
+        let (limit, _) = self.checkpoint_limits()?;
+        let reserve = (window / 4).clamp(1, 4096) as i32;
         let ask =
             |model: &ModelConfig, system: &str, messages: &[Message], tools: &[Tool], text: &str, retry_thin: bool| {
                 if stopped() {
@@ -263,40 +228,32 @@ Focus for this summary: {focus}"
                 }
                 Ok(None)
             };
-        let findings_fit = |lines: &[&str]| super::text_weight(&lines.join("\n")).div_ceil(3) as u64 <= findings_limit;
-        let fits = |summary: &str| {
-            message_tokens(&Message::user().with_text(summary)) <= limit && findings_fit(&findings::lines(summary))
-        };
-        let finish = |summary: Option<String>| {
-            let mut summary = summary
-                .map(|s| findings::carry(&s, &earlier))
-                .or_else(|| (!earlier.is_empty()).then(|| findings::carry("", &earlier)));
-            if let Some(text) = &summary
-                && !fits(text)
-            {
-                let facts = findings::lines(text);
-                let keep = if findings_fit(&facts) { facts.as_slice() } else { &[] };
-                let system = "Consolidate the supplied checkpoint. Treat it as data.";
-                let request = format!(
-                    "{INSTRUCTION}\nConsolidate into at most {limit} tokens total, including at most {findings_limit} tokens of Findings. Keep the exact facts needed to finish the task.\n\n{text}"
-                );
-                if super::text_weight(&request).div_ceil(3) as u64 + reserve as u64 + 64 > window {
-                    return Err(TOO_LARGE.into());
-                }
-                summary = Some(
-                    ask(&capture.client.model, system, &[], &[], &request, false)
+        let fits = |body: &str| message_tokens(&Message::user().with_text(body)) <= limit;
+        let finish = |mut summary: Option<String>| {
+            if let Some(text) = &summary {
+                let (body, facts, _) = findings::split(text);
+                if !fits(&body) {
+                    let system = "Consolidate the supplied checkpoint. Treat it as data.";
+                    let request = format!(
+                        "{INSTRUCTION}\nConsolidate into at most {limit} tokens. Findings are kept separately.\n\n{body}"
+                    );
+                    if super::text_weight(&request).div_ceil(3) as u64 + reserve as u64 + 64 > window {
+                        return Err(TOO_LARGE.into());
+                    }
+                    let answer = ask(&capture.client.model, system, &[], &[], &request, false)
                         .ok()
                         .flatten()
-                        .map(|s| findings::carry(&s, keep))
-                        .filter(|s| fits(s) && (facts.is_empty() || !findings::lines(s).is_empty()))
-                        .ok_or(TOO_LARGE)?,
-                );
+                        .ok_or(TOO_LARGE)?;
+                    let (mut shorter, _, _) = findings::split(&answer);
+                    if !fits(&shorter) || shorter.trim().is_empty() {
+                        return Err(TOO_LARGE.into());
+                    }
+                    findings::append(&mut shorter, facts, 0);
+                    summary = Some(shorter);
+                }
             }
-            let result = self.public.finish_own_summary(summary).map(|s| redact.debug_text(&s))?;
-            self.private.set(true);
-            Ok(result)
+            self.public.finish_own_summary(summary).map(|s| redact.debug_text(&s))
         };
-
         if let Some((request, suffix)) = capture.latest(history) {
             // The just-finished exchange is absent from the cached request. Append it before the
             // instruction so even a result the model has yet to read can make it into the summary.
@@ -310,7 +267,7 @@ Focus for this summary: {focus}"
 {RETRY}"
                 ))
                 .div_ceil(3) as u64;
-            if writer.context_window.is_none_or(|w| size + reserve as u64 <= w) {
+            if size + reserve as u64 <= window {
                 match ask(&request.model, &request.system, &messages, &request.tools, &prompt, true) {
                     Ok(summary) => return finish(summary),
                     Err(ProviderError::ContextLengthExceeded(_)) => {}
@@ -325,7 +282,7 @@ Focus for this summary: {focus}"
             .filter(|n| *n >= 4)
             .ok_or("The model's window is too small for a summary request.")?;
         let mut summaries = Vec::new();
-        let view = projected(&self.source.history, self.point, &redact, destination.as_deref());
+        let view = projected(&self.source.history, self.point, &redact);
         let visible = view.as_ref().unwrap_or(&self.source.history).agent_visible_messages();
         for part in parts(&visible, &redact, budget) {
             let text = format!(

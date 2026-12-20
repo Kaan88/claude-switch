@@ -19,7 +19,7 @@ use mdshared_ui::termview::Scheme;
 use mdshared_ui::theme::Palette;
 
 use crate::dialogs::{Dialog, Pending};
-use crate::opencode_chat::types::{Attach, DraftText};
+use crate::opencode_chat::types::{Attach, DraftText, PromptText, Unsent};
 use crate::state::{AppState, Msg};
 use crate::tabs::NewTab;
 use crate::term::Term;
@@ -121,6 +121,8 @@ pub trait ChatPane {
         self.awaiting_checkpoint()
     }
     fn arm_handover(&mut self) {}
+    fn arm_native_handover(&mut self, _text: PromptText) {}
+    fn hold_native_messages(&mut self, _messages: Vec<Unsent>) {}
     fn hold_handover(&mut self, _text: Option<String>, _reason: &str) {}
     fn stage_handover(&mut self, _now: Instant) -> bool {
         false
@@ -211,10 +213,6 @@ pub trait ChatPane {
 
     /// The recoverable part of the message box, including ready pictures.
     fn draft(&self) -> Option<DraftText>;
-
-    fn native_draft(&self) -> Option<DraftText> {
-        self.draft()
-    }
 
     /// Picture chips whose bytes aren't available for autosave yet.
     fn unsaved_pictures(&self) -> bool {

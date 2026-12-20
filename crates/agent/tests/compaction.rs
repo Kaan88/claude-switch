@@ -1370,15 +1370,17 @@ fn write_reopened(
 fn reopening_bounds_archive_requests_and_consolidates_the_checkpoint() {
     let dir = Dir::new("archive-bound");
     seed_archive(&dir.0.join("archive.jsonl"), &dir.0, 4_050);
-    let big = "long-fact ".repeat(1_300);
-    let model = FakeModel::start(vec![summary_reply(&big), summary_reply(&big), summary_reply("consolidated-fact")]);
+    let body =
+        |goal: &str| fake::anthropic_turn(&[&serde_json::json!({"goal":goal}).to_string()], &[], Tokens::default());
+    let big = "long progress ".repeat(650);
+    let model = FakeModel::start(vec![body(&big), body(&big), body("consolidated-progress")]);
     let written = write_reopened(&dir, &model, 32_000).unwrap();
     let requests = model.model_requests();
     assert_eq!(requests.len(), 3);
     assert!(requests[0].json()["messages"].to_string().contains("previous-checkpoint"));
     assert!(requests[2].json()["messages"].to_string().contains("Consolidate into at most"));
-    assert!(written.text.contains("consolidated-fact") && written.text.len() < 2_000);
-    let model = FakeModel::start(vec![summary_reply(&big), summary_reply(&big), summary_reply(&big)]);
+    assert!(written.text.contains("consolidated-progress") && written.text.len() < 2_000);
+    let model = FakeModel::start(vec![body(&big), body(&big), body(&big)]);
     let Err(error) = write_reopened(&dir, &model, 32_000) else {
         panic!("An oversized checkpoint was accepted");
     };
@@ -1387,7 +1389,7 @@ fn reopening_bounds_archive_requests_and_consolidates_the_checkpoint() {
 }
 
 #[test]
-fn smaller_destination_gets_the_projection_and_never_the_archived_results() {
+fn a_smaller_model_gets_findings_and_the_projection() {
     let dir = Dir::new("archive-smaller");
     seed_archive(&dir.0.join("archive.jsonl"), &dir.0, 20);
     let old = FakeModel::start(vec![]);
@@ -1400,7 +1402,8 @@ fn smaller_destination_gets_the_projection_and_never_the_archived_results() {
     )
     .unwrap();
     session.compact("previous-checkpoint\n\n## Findings\n\n> old-destination-fact", session.version()).unwrap();
-    let config = archive_config(&dir, &model, 8_000);
+    let mut config = archive_config(&dir, &model, 8_000);
+    config.model = "smaller-sonnet".into();
     let session = session.reopen_file(config.clone(), Arc::new(|| {})).unwrap();
     let written = write_archive(&session, &config).unwrap();
     assert!(written.text.contains("smaller-window"));
@@ -1408,8 +1411,120 @@ fn smaller_destination_gets_the_projection_and_never_the_archived_results() {
     assert_eq!(requests.len(), 1);
     let wire = requests[0].json()["messages"].to_string();
     assert!(wire.contains("previous-checkpoint") && wire.contains("current-exchange"));
-    assert!(!wire.contains("old-destination-fact"));
+    assert!(wire.contains("old-destination-fact") && written.text.contains("old-destination-fact"));
     assert!(!(0..5).any(|i| wire.contains(&format!("expired-raw-result-{i}"))));
+}
+
+#[test]
+fn findings_survive_reopening_with_a_new_live_sign_in() {
+    use claude_switch_agent::chatgpt::{Grant, Signed};
+    let dir = Dir::new("signed-findings");
+    let model = FakeModel::start(vec![fake::responses_turn(&["done"], &[], Tokens::default())]);
+    let file = dir.0.join("archive.jsonl");
+    seed_archive(&file, &dir.0, 20);
+    let config = || {
+        let mut config = archive_config(&dir, &model, 32_000);
+        config.format = Format::Responses;
+        config.signed = Some(Signed::new(
+            Grant {
+                client_id: "fixture-client".into(),
+                access: "fixture-access-token".into(),
+                refresh: "fixture-refresh-token".into(),
+                id_token: None,
+                expires_at: i64::MAX,
+                scope: String::new(),
+                email: None,
+            },
+            format!("{}/unused", model.url),
+            |_| {},
+        ));
+        config
+    };
+    {
+        let session = Session::open_file("archive", config(), &file, Arc::new(|| {})).unwrap();
+        session.compact("checkpoint\n\n## Findings\n\n> sign-in-finding", session.version()).unwrap();
+    }
+    let (tx, rx) = mpsc::channel();
+    let session = Session::open_file(
+        "archive",
+        config(),
+        &file,
+        Arc::new(move || {
+            let _ = tx.send(());
+        }),
+    )
+    .unwrap();
+    session.send("Continue from the checkpoint.");
+    assert!(matches!(idle(&session, &rx).last(), Some(Event::Idle(End::Done))));
+    assert!(model.model_requests()[0].json().to_string().contains("sign-in-finding"));
+}
+
+#[test]
+fn findings_overflow_stays_searchable_and_preserves_internal_spaces() {
+    let dir = Dir::new("findings-limit");
+    let file = dir.0.join("archive.jsonl");
+    seed_archive(&file, &dir.0, 20);
+    let latest = format!(
+        "src/MyFile.rs\n{}",
+        (0..550).map(|i| format!("recent-{i:03} {}\n", "details ".repeat(6))).collect::<String>()
+    );
+    let model = FakeModel::start(vec![
+        summary_reply(&latest),
+        fake::anthropic_turn(
+            &[],
+            &[fake::Call("find-old", "SessionHistory", serde_json::json!({"query":"oldest-needle"}))],
+            Tokens::default(),
+        ),
+        fake::anthropic_turn(&["done"], &[], Tokens::default()),
+    ]);
+    let config = archive_config(&dir, &model, 32_000);
+    let (tx, rx) = mpsc::channel();
+    let s = Session::open_file(
+        "archive",
+        config.clone(),
+        &file,
+        Arc::new(move || {
+            let _ = tx.send(());
+        }),
+    )
+    .unwrap();
+    s.compact("checkpoint\n\n## Findings\n\n>  src/MyFile.rs  \n> src/My File.rs\n> oldest-needle", s.version())
+        .unwrap();
+    let written = write_archive(&s, &config).unwrap();
+    assert!(written.text.contains("Earlier findings in this session's history:"));
+    assert!(written.text.contains("Search for them with SessionHistory."));
+    assert!(written.text.contains("recent-000"));
+    assert!(!written.text.contains("oldest-needle"));
+    assert_eq!(model.model_requests().len(), 1);
+    s.compact_written(&written, s.version()).unwrap();
+    s.send("Find the old finding.");
+    assert!(matches!(idle(&s, &rx).last(), Some(Event::Idle(End::Done))));
+    let result = model.model_requests()[2].json()["messages"].to_string();
+    assert!(result.contains("tool_result") && result.contains("oldest-needle"));
+}
+
+#[test]
+fn five_context_windows_budget_the_checkpoint_before_sending() {
+    for (window, point, answer) in [
+        (None, 32_000, 4096),
+        (Some(8_000), 4_000, 2000),
+        (Some(32_000), 16_000, 4096),
+        (Some(200_000), 136_000, 4096),
+        (Some(1_000_000), 800_000, 4096),
+    ] {
+        let dir = Dir::new(&format!("checkpoint-window-{point}"));
+        let file = dir.0.join("archive.jsonl");
+        seed_archive(&file, &dir.0, 10);
+        let model = FakeModel::start(vec![summary_reply("one finding")]);
+        let mut config = archive_config(&dir, &model, window.unwrap_or(64_000));
+        config.context_window = window;
+        assert_eq!(running_point(HardPoint::Claude, window), Some(point));
+        let s = Session::open_file("archive", config.clone(), &file, Arc::new(|| {})).unwrap();
+        assert!(write_archive(&s, &config).unwrap().text.contains("one finding"));
+        let requests = model.model_requests();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].json()["max_tokens"], answer);
+    }
 }
 
 #[test]

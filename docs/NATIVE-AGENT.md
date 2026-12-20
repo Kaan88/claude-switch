@@ -112,15 +112,17 @@ Switch verifies the address, wire format, model and key or live sign-in before u
 own model to summarize. It reuses the last request's instructions, tools and messages, appends
 any exchange completed since that request, then asks for a checkpoint. The Findings section
 carries exact numbers, names, paths, decisions and errors forward, including from the previous
-checkpoint. Switch carries forward missing Findings lines itself while the writer's destination
-still matches. Outside writers receive their usual filtered input. Switch adds eligible private
-findings to their checkpoint locally.
+checkpoint. Switch carries Findings forward with the conversation, including after a model or
+account change. Outside writers receive their usual filtered input. Switch adds earlier findings
+to their checkpoint locally.
 
 If the full request exceeds the window, Switch splits the projected conversation into parts. This
 uses the latest checkpoint, its retained tail, and the exchanges after it. Reopened tabs without
 a live request use the same projection. If a part still has no useful fields after one retry,
-the compaction stops. If the combined checkpoint or its Findings section exceeds its window
-budget, Switch asks once for a smaller checkpoint and stops if that still exceeds the budget.
+the compaction stops. Findings get one quarter of the model's input allowance. Older lines give
+way first, and SessionHistory can still find them in saved checkpoints. If the checkpoint body
+exceeds its budget, the tab's model gets one request to shorten it. Switch uses a 64,000-token
+window when the size is unknown.
 An outside writer receives only assistant text, focus and tool categories. Earlier summary
 markers and the local call list stay with the session.
 
@@ -172,8 +174,8 @@ short feedback.
 
 Before automatically sending a native handover, Switch checks the destination against the new
 session's address, format, model and credentials. If the destination changed, the handover stays
-in the message box for review and manual sending. A reopened tab restores an unsent handover as
-a draft.
+in the outgoing list for review and manual sending. The message box keeps the user's text and
+pictures in the new session. Reopening restores the draft and holds any saved unsent handover.
 
 For long conversations with automatic handovers, an outside writer starts on finished parts in
 the background. The session's `.parts` file holds those summaries and intermediate merges.

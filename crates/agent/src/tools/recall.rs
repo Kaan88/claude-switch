@@ -25,6 +25,9 @@ pub fn hint(end: usize) -> String {
 }
 
 fn text(m: &Message, redactor: &crate::redact::Redactor) -> String {
+    if m.is_compaction_summary() {
+        return redactor.debug_text(&crate::compaction::findings::recall(m));
+    }
     if !m.is_agent_visible() || !m.is_user_visible() {
         return String::new();
     }
@@ -75,7 +78,7 @@ pub fn read(c: &Conversation, input: &JsonObject, redactor: &crate::redact::Reda
         let mut hits = Vec::new();
         for (i, m) in messages.iter().enumerate().rev() {
             // Don't return the search request as its own hit.
-            if !m.is_user_visible()
+            if (!m.is_user_visible() && !m.is_compaction_summary())
                 || m.content.iter().any(
                     |b| matches!(b,MessageContent::ToolRequest(r) if r.tool_call.as_ref().is_ok_and(|c|c.name==NAME)),
                 )
@@ -105,7 +108,7 @@ pub fn read(c: &Conversation, input: &JsonObject, redactor: &crate::redact::Reda
         let mut left = LIMIT;
         let mut rows = Vec::new();
         for (i, m) in messages[start - 1..end].iter().enumerate() {
-            if !m.is_user_visible() {
+            if !m.is_user_visible() && !m.is_compaction_summary() {
                 continue;
             }
             let full = text(m, redactor);

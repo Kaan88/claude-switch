@@ -355,7 +355,6 @@ pub fn revoke(revoke_url: &str, grant: &Grant) -> Result<(), String> {
 /// A signed-in account as a request's credentials: the access token, refreshed shortly before it
 /// ends (one refresh at a time), each new grant handed to `save`.
 pub struct Signed {
-    pub(crate) id: uuid::Uuid,
     grant: tokio::sync::Mutex<Grant>,
     token_url: String,
     save: Box<dyn Fn(&Grant) + Send + Sync>,
@@ -374,7 +373,6 @@ impl std::fmt::Debug for Signed {
 impl Signed {
     pub fn new(grant: Grant, token_url: String, save: impl Fn(&Grant) + Send + Sync + 'static) -> Arc<Signed> {
         Arc::new(Signed {
-            id: uuid::Uuid::new_v4(),
             grant: tokio::sync::Mutex::new(grant),
             token_url,
             save: Box::new(save),

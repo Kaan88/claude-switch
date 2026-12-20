@@ -947,7 +947,7 @@ fn native_of(row: &Value, files: &pictures::Files) -> Option<Entry> {
     cwd.is_absolute().then(|| {
         let mut entry = Entry::native(cwd, active, native, read_requests(row), offered_of(row));
         let chat = read_chat(row, files);
-        entry.opencode_chat = chat.draft.is_some().then_some(chat);
+        entry.opencode_chat = (chat.draft.is_some() || !chat.unsent.is_empty()).then_some(chat);
         entry
     })
 }
@@ -1216,14 +1216,16 @@ fn rows(tabs: &Tabs, launched: bool) -> Vec<Entry> {
                 let folder = t.folder.clone()?;
                 let requests = t.attention.request_marks();
                 let mut entry = Entry::native(folder, tabs.active == Some(t.id), native.clone(), requests, 0);
-                if let Some(draft) = t.opencode_chat.as_ref().and_then(|pane| pane.native_draft()) {
-                    entry.opencode_chat = Some(OpenCodeChatRow {
+                if let Some(pane) = &t.opencode_chat {
+                    let draft = pane.draft();
+                    let unsent = pane.attach().unsent;
+                    entry.opencode_chat = (draft.is_some() || !unsent.is_empty()).then_some(OpenCodeChatRow {
                         requests: Default::default(),
                         session: None,
                         planned_session: None,
                         project: None,
-                        draft: Some(draft),
-                        unsent: Vec::new(),
+                        draft,
+                        unsent,
                     });
                 }
                 return Some(entry);
@@ -2652,7 +2654,14 @@ impl AppState {
         let draft = item.opencode_chat.as_ref().and_then(|chat| chat.draft.clone());
         match self.open_native_agent_tab(&item.cwd, Some(native), draft) {
             Ok(id) => {
-                self.tabs.get_mut(id).unwrap().attention.restore_requests(item.native_requests.clone());
+                let tab = self.tabs.get_mut(id).unwrap();
+                tab.attention.restore_requests(item.native_requests.clone());
+                if let Some(chat) = item.opencode_chat
+                    && !chat.unsent.is_empty()
+                    && let Some(pane) = tab.opencode_chat.as_mut()
+                {
+                    pane.hold_native_messages(chat.unsent);
+                }
                 if item.active {
                     self.restore.active = Some(id);
                 }
@@ -3183,7 +3192,7 @@ mod tests {
             "folder": r"C:\project", "active": true, "session": A, "endpoint": "test",
             "model": "model", "auto": true, "network": true, "edits": true
         });
-        let tab = native_of(&row).unwrap().native.unwrap();
+        let tab = native_of(&row, &pictures::Files::new()).unwrap().native.unwrap();
         assert!(tab.edits && !tab.auto && !tab.network);
     }
 

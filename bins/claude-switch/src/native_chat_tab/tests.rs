@@ -173,6 +173,10 @@ fn tab_with_history(name: &str, model: &FakeModel) -> (AppState, u64, PathBuf) {
 }
 
 fn tab_with_endpoint(name: &str, endpoint: Endpoint) -> (AppState, u64, PathBuf) {
+    tab_with_endpoint_and_draft(name, endpoint, None)
+}
+
+fn tab_with_endpoint_and_draft(name: &str, endpoint: Endpoint, draft: Option<DraftText>) -> (AppState, u64, PathBuf) {
     let scratch = crate::testing::Scratch::created(&format!("cs-native-handover-{name}"));
     let roots = claude_switch_core::Roots { home: scratch.join("home"), appdata: scratch.join("appdata") };
     std::fs::create_dir_all(roots.config_file().parent().unwrap()).unwrap();
@@ -182,12 +186,19 @@ fn tab_with_endpoint(name: &str, endpoint: Endpoint) -> (AppState, u64, PathBuf)
     let mut st = AppState::new(Source::Demo, None, Default::default());
     st.source = Source::Real(roots.clone());
     st.config.native_agent.endpoints = vec![endpoint];
-    let id = st.open_native_agent_tab(&dir, None, None).unwrap();
+    let id = st.open_native_agent_tab(&dir, None, draft).unwrap();
     let pane = st.tabs.get_mut(id).unwrap().opencode_chat.as_mut().unwrap();
     pane.drain(Instant::now());
     let session = st.tabs.get(id).unwrap().native.clone().unwrap().session;
     let file = claude_switch_core::config::native_history(&roots, &dir, &session);
     (st, id, file)
+}
+
+fn typed_picture_draft() -> DraftText {
+    let png = crate::view::chat::clipboard::Picture::sample_png(16).to_png().unwrap();
+    let mut draft = DraftText::from("unsent text with a picture");
+    draft.prompt.pictures = vec![claude_switch_core::transcript::Picture::inline("image/png", png)].into();
+    draft
 }
 
 fn wait(st: &mut AppState, what: &str, done: impl Fn(&mut AppState) -> bool) {
@@ -201,13 +212,14 @@ fn wait(st: &mut AppState, what: &str, done: impl Fn(&mut AppState) -> bool) {
 }
 
 #[test]
-fn a_handover_continues_in_a_new_session_in_the_same_tab() {
+fn an_automatic_handover_sends_only_itself_and_keeps_the_picture_draft() {
     let model = FakeModel::start(vec![
         fake::anthropic_turn(&["Done: the parser is fixed."], &[], Tokens::default()),
         fake::anthropic_turn(&[r#"{"goal":"finish the parser"}"#], &[], Tokens::default()),
         fake::anthropic_turn(&["Going on from the handover."], &[], Tokens::default()),
     ]);
-    let (mut st, id, file) = tab_with_history("continue", &model);
+    let draft = typed_picture_draft();
+    let (mut st, id, file) = tab_with_endpoint_and_draft("continue", endpoint(&model.url), Some(draft.clone()));
     // One real turn through the tab, so the file holds a prompt and an answer.
     let pane = st.tabs.get_mut(id).unwrap().opencode_chat.as_mut().unwrap();
     assert!(pane.attached());
@@ -236,6 +248,8 @@ fn a_handover_continues_in_a_new_session_in_the_same_tab() {
     wait(&mut st, "the handover sent", |_| model.model_requests().len() >= 3);
     let first = model.model_requests()[2].json()["messages"].to_string();
     assert!(first.contains("finish the parser") && first.contains("Fix the parser please"), "{first}");
+    assert!(!first.contains("unsent text with a picture") && !first.contains("image/png"));
+    assert!(st.tabs.get(id).unwrap().opencode_chat.as_ref().unwrap().draft() == Some(draft));
 }
 
 fn tab_with_unsaved_result() -> (AppState, u64, PathBuf, FakeModel, String) {
@@ -371,7 +385,7 @@ fn a_summary_after_a_changed_key_gets_the_outside_evidence_only() {
 }
 
 #[test]
-fn a_private_handover_waits_as_a_draft_after_key_replacement_and_reopen() {
+fn a_held_handover_and_picture_draft_stay_separate_after_reopen() {
     const VAR: &str = "CS_SWITCH_TEST_HANDOVER_REPLACED_KEY";
     let (release, gate) = std::sync::mpsc::channel();
     let model = FakeModel::start(vec![
@@ -385,7 +399,8 @@ fn a_private_handover_waits_as_a_draft_after_key_replacement_and_reopen() {
     config.key_env = Some(VAR.into());
     // SAFETY: this variable is dedicated to the fixture.
     unsafe { std::env::set_var(VAR, "original-handover-fixture-key") };
-    let (mut st, id, _) = tab_with_endpoint("hold-after-key-change", config);
+    let draft = typed_picture_draft();
+    let (mut st, id, _) = tab_with_endpoint_and_draft("hold-after-key-change", config, Some(draft.clone()));
     let saved = st.tabs.get(id).unwrap().native.clone().unwrap();
     let session = st.native_session(id).unwrap();
     session.send("Prepare a checkpoint.");
@@ -404,16 +419,20 @@ fn a_private_handover_waits_as_a_draft_after_key_replacement_and_reopen() {
     release.send(()).unwrap();
     wait(&mut st, "handover draft", |st| st.tabs.get(id).unwrap().native.as_ref().unwrap().session != saved.session);
     st.drain_opencode_chats(Instant::now());
-    let draft = st.tabs.get(id).unwrap().opencode_chat.as_ref().unwrap().draft().unwrap();
-    assert!(draft.prompt.full.contains("private fixture checkpoint"));
+    let pane = st.tabs.get(id).unwrap().opencode_chat.as_ref().unwrap();
+    assert!(pane.draft() == Some(draft.clone()));
+    let held = pane.attach().unsent;
+    assert_eq!(held.len(), 1);
+    assert!(held[0].text.full.contains("private fixture checkpoint"));
     assert!(st.toasts.find(|t| t.contains("destination changed")).is_some());
     drop(session);
     let rows = crate::resume_tabs::saved_text(&st.tabs);
     st.close_tab_now(id);
     crate::resume_tabs::restore_native_rows(&mut st, &rows);
     st.drain_opencode_chats(Instant::now());
-    let restored = st.tabs.list.iter().filter_map(|tab| tab.opencode_chat.as_ref()?.draft()).next();
-    assert!(restored == Some(draft));
+    let restored = st.tabs.list.iter().find_map(|tab| tab.opencode_chat.as_ref()).unwrap();
+    assert!(restored.draft() == Some(draft));
+    assert!(restored.attach().unsent == held);
     assert_eq!(model.model_requests().len(), 2);
     unsafe { std::env::remove_var(VAR) };
 }
