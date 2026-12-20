@@ -21,10 +21,6 @@ use serde_json::{Value, json};
 use crate::Stop;
 use crate::args::{Allowed, Args, KeyFrom, Mode, Target};
 
-/// Variables that hold a key whatever the job's endpoint is.
-const KEY_VARIABLES: &[&str] =
-    &["OPENAI_API_KEY", "OPENCODE_SERVER_PASSWORD", "BRAVE_API_KEY", "TAVILY_API_KEY", "EXA_API_KEY"];
-
 /// The endpoint, with its key unless that comes on stdin.
 pub struct Endpoint {
     pub format: Format,
@@ -127,18 +123,17 @@ pub fn checked_key(key: &str) -> Result<Secret, Stop> {
     Ok(Secret::new(key))
 }
 
-/// The variables commands and MCP servers start without, wherever the key came from: Claude Code's
-/// and Anthropic's, the known key variables, the ones Claude Switch's settings name for its
-/// endpoints and search providers, and every one that holds the key.
+/// The variables commands and MCP servers start without, wherever the key came from: the list
+/// the window's native tabs use (`claude_switch_agent::keys::scrubbed`: Claude Code's and
+/// Anthropic's, every key variable a provider of oi-kit's list reads, and the ones Claude
+/// Switch's settings name for its endpoints and search providers), the key's own source, and
+/// every one that holds the key.
 fn excluded_variables(endpoint: &Endpoint, key: &Secret, roots: Option<&Roots>) -> Vec<String> {
-    let mut names = claude_switch_core::launch::scrubbed_names();
-    names.extend(KEY_VARIABLES.iter().map(|k| (*k).to_owned()));
+    let mut names = match roots {
+        Some(roots) => claude_switch_agent::keys::scrubbed(&settings::load(roots).native_agent),
+        None => claude_switch_agent::keys::scrubbed(&settings::NativeAgent::default()),
+    };
     names.extend(endpoint.variables.iter().cloned());
-    if let Some(roots) = roots {
-        let saved = settings::load(roots).native_agent;
-        names.extend(saved.endpoints.into_iter().filter_map(|e| e.key_env));
-        names.extend(saved.search.into_iter().filter_map(|p| p.key_env));
-    }
     let key = key.expose().as_bytes();
     if !key.is_empty() {
         let holds = |v: &std::ffi::OsStr| {

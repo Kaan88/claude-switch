@@ -70,8 +70,8 @@ A flag, or a value, that is not listed here is an error.
 
 It comes from a variable, from stdin or from Claude Switch's store, never as an argument. Wherever it
 came from, commands and MCP servers start without every variable that holds it, without Claude Code's
-and Anthropic's variables, a few known key variables, and the ones Claude Switch's settings name for
-its endpoints and search providers.
+and Anthropic's variables, every key variable a provider of oi-kit's list reads, and the ones Claude
+Switch's settings name for its endpoints and search providers: the list a window's native tabs use.
 
 A key of 8 characters or more is also cut out of every event, stderr and the session's file
 (`[key removed]`), since an endpoint's error may repeat it. Text and the names in a call's input are
@@ -85,7 +85,10 @@ safest way there.
 
 `--endpoint` reads Claude Switch's settings and credential store through `claude-switch-core`, with no
 window code. An endpoint signed in with ChatGPT is refused: renewing its tokens replaces the saved
-ones, which would sign the window out.
+ones, which would sign the window out. The saved key is read for the endpoint's own address, as a
+window's tab reads it: one saved for another address, or before addresses were bound, is refused with
+what to do, and nothing is sent. A subagent on another model of the endpoint runs in that model's
+saved context window.
 
 ## What may run
 

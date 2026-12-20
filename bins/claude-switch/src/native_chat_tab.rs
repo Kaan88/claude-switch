@@ -441,22 +441,12 @@ impl AppState {
         }
     }
 
-    /// Variables a native tab's commands and MCP servers run without: Claude Code's and
-    /// Anthropic's, every endpoint's and search provider's key variable, and the other known key
-    /// variables, so a command cannot print a key into the conversation.
+    /// Variables a native tab's commands and MCP servers run without
+    /// ([`claude_switch_agent::keys::scrubbed`], the headless binary's list too): Claude Code's
+    /// and Anthropic's, every endpoint's, search provider's and known provider's key variable, so
+    /// a command cannot print a key into the conversation.
     pub(crate) fn native_env_remove(&self) -> Vec<String> {
-        let mut names = claude_switch_core::launch::scrubbed_names();
-        let na = &self.config.native_agent;
-        names.extend(na.endpoints.iter().filter_map(|e| e.key_env.clone()));
-        names.extend(na.search.iter().filter_map(|p| p.key_env.clone()));
-        for known in ["OPENAI_API_KEY", "OPENCODE_SERVER_PASSWORD", "BRAVE_API_KEY", "TAVILY_API_KEY", "EXA_API_KEY"] {
-            names.push(known.to_owned());
-        }
-        let providers = claude_switch_agent::providers::all().iter().map(|p| p.key_env.clone());
-        names.extend(providers.filter(|name| !name.is_empty()));
-        names.sort();
-        names.dedup();
-        names
+        claude_switch_agent::keys::scrubbed(&self.config.native_agent)
     }
 
     /// Switch's settings folder: the tools never read it, since on Linux the keys are kept there.

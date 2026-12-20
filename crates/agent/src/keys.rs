@@ -5,9 +5,13 @@
 //! its identity, and a key saved for another address is not given out.
 
 use claude_switch_core::Roots;
-use claude_switch_core::config::Endpoint;
+use claude_switch_core::config::{Endpoint, NativeAgent};
 
 use crate::Secret;
+
+/// Key variables known before the providers of oi-kit's list were read here.
+const KNOWN_KEY_VARIABLES: &[&str] =
+    &["OPENAI_API_KEY", "OPENCODE_SERVER_PASSWORD", "BRAVE_API_KEY", "TAVILY_API_KEY", "EXA_API_KEY"];
 
 /// The key of `e`, as it was saved for the address `e` has now: its variable's value, else the
 /// saved one, and empty when there is none (a server of one's own may want none; a ChatGPT
@@ -28,6 +32,21 @@ pub fn for_endpoint(roots: &Roots, e: &Endpoint) -> Result<Secret, String> {
         Err(e) if e.kind() == std::io::ErrorKind::InvalidInput => Err(e.to_string()),
         Err(e) => Err(format!("The saved key could not be read: {e}")),
     }
+}
+
+/// Variables a native session's commands and MCP servers run without: Claude Code's and
+/// Anthropic's, every endpoint's and search provider's key variable, the known ones, and every key
+/// variable a provider of oi-kit's list reads, so a command cannot print a key into the
+/// conversation, whichever endpoint holds it. The window and the headless binary share this list.
+pub fn scrubbed(agent: &NativeAgent) -> Vec<String> {
+    let mut names = claude_switch_core::launch::scrubbed_names();
+    names.extend(agent.endpoints.iter().filter_map(|e| e.key_env.clone()));
+    names.extend(agent.search.iter().filter_map(|p| p.key_env.clone()));
+    names.extend(KNOWN_KEY_VARIABLES.iter().map(|k| (*k).to_owned()));
+    names.extend(crate::providers::all().iter().map(|p| p.key_env.clone()).filter(|name| !name.is_empty()));
+    names.sort();
+    names.dedup();
+    names
 }
 
 #[cfg(test)]
@@ -71,7 +90,17 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
-}
+    /// Every key variable a provider of the list reads is one a command runs without, with the
+    /// endpoints' and the search providers' own.
+    #[test]
+    fn every_key_variable_is_scrubbed_whatever_endpoint_holds_it() {
+        let mut agent = NativeAgent::default();
+        agent.endpoints.push(Endpoint { key_env: Some("MY_OWN_KEY".into()), ..endpoint("Mine", "http://mine") });
+        let names = scrubbed(&agent);
+        assert!(names.contains(&"MY_OWN_KEY".to_owned()));
+        for known in KNOWN_KEY_VARIABLES {
+            assert!(names.contains(&(*known).to_owned()), "{known}");
+        }
         let providers: Vec<_> = crate::providers::all().iter().filter(|p| !p.key_env.is_empty()).collect();
         assert!(providers.len() > 10, "the list has providers with a key variable");
         for p in providers {
