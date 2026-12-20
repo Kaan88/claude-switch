@@ -478,6 +478,31 @@ fn read(file: &mut File) -> io::Result<(Conversation, Option<String>, bool, Opti
         }
         match parse(&record) {
             Some(Line::Message(m)) => conversation.push(m),
+            Some(Line::Change(ConversationEffect::ReplaceConversation(mut replacement))) => {
+                // Old compaction hid the whole prefix. Recover its original
+                // visibility before projection, recall or an undo can see it.
+                // Deliberately private records and block audiences stay private.
+                let old = conversation.messages();
+                let legacy = |messages: &[Message]| {
+                    messages.windows(2).rposition(|pair| {
+                        pair[0].is_compaction_summary()
+                            && !pair[1].is_user_visible()
+                            && pair[1].role == Role::Assistant
+                            && pair[1].as_concat_text().starts_with("Your context was compacted.")
+                    })
+                };
+                if let Some(end) = legacy(replacement.messages()).or_else(|| legacy(old)) {
+                    for (i, m) in replacement.messages_mut().iter_mut().take(end).enumerate() {
+                        if m.is_user_visible()
+                            && !m.is_agent_visible()
+                            && old.get(i).is_none_or(|prior| prior.id == m.id && prior.is_agent_visible())
+                        {
+                            m.metadata.agent_visible = true;
+                        }
+                    }
+                }
+                conversation = replacement;
+            }
             Some(Line::Change(effect)) => crate::store::apply(&mut conversation, &effect),
             _ => {}
         }

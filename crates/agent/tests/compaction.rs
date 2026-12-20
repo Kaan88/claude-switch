@@ -646,3 +646,52 @@ fn a_compaction_checks_the_end_even_at_the_same_length() {
     assert!(s.compact("stale summary", s.version()).unwrap_err().contains("session file changed"));
     assert_eq!(std::fs::read(&file).unwrap(), changed);
 }
+
+#[test]
+fn legacy_compaction_recovers_instructions_for_projection_recall_and_undo() {
+    use claude_switch_agent::{compaction::compacted, history::History};
+    use oi_kit_agent::operation::ConversationEffect;
+    use oi_kit_provider_types::conversation::message::Message;
+    let dir = Dir::new("legacy");
+    let path = dir.0.join("sess-1.jsonl");
+    let original = [
+        Message::user().with_text("standing rule").with_generated_id_if_missing(),
+        Message::assistant().with_text("understood"),
+        Message::user().with_text("later request").with_generated_id_if_missing(),
+        Message::assistant().with_text("finished"),
+    ];
+    {
+        let (h, _) = History::open(&path, "sess-1", &dir.0, "sonnet").unwrap();
+        for m in &original {
+            h.message(m, None).unwrap();
+        }
+        h.change(&ConversationEffect::ReplaceConversation(compacted(&original, "legacy note"))).unwrap();
+    }
+    let model = FakeModel::start(vec![
+        fake::anthropic_turn(
+            &[],
+            &[fake::Call("lookup", "SessionHistory", serde_json::json!({"start":1}))],
+            Tokens::default(),
+        ),
+        fake::anthropic_turn(&["ok"], &[], Tokens::default()),
+        fake::anthropic_turn(&["again"], &[], Tokens::default()),
+    ]);
+    let (s, wake) = session(&model, &path);
+    s.compact("new note", s.version()).unwrap();
+    s.send("continue");
+    let events = idle(&s, &wake);
+    assert!(model.model_requests()[0].json()["messages"].to_string().contains("standing rule"));
+    assert!(
+        events
+            .iter()
+            .any(|e| matches!(e,Event::ToolResult{id,output,..} if id=="lookup" && output.contains("standing rule")))
+    );
+    s.stage_undo(original[2].id.as_ref().unwrap(), false).unwrap();
+    s.commit_undo().unwrap();
+    drop(s);
+    let (s, wake) = session(&model, &path);
+    s.send("new work");
+    idle(&s, &wake);
+    let wire = model.model_requests()[2].json()["messages"].to_string();
+    assert!(wire.contains("standing rule") && !wire.contains("later request"));
+}
