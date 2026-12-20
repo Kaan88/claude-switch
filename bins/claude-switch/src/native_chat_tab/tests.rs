@@ -236,8 +236,7 @@ fn a_handover_continues_in_a_new_session_in_the_same_tab() {
     assert!(first.contains("finish the parser") && first.contains("Fix the parser please"), "{first}");
 }
 
-#[test]
-fn native_history_is_saved_before_summarizing_reopening_or_closing() {
+fn tab_with_unsaved_result() -> (AppState, u64, PathBuf, FakeModel, String) {
     let command = if cfg!(windows) {
         "Write-Output ('result-awaiting-' + 'save'); exit 1"
     } else {
@@ -264,16 +263,24 @@ fn native_history_is_saved_before_summarizing_reopening_or_closing() {
         claude_switch_agent::shown::ShownKind::Tool { result: Some((output, true)), .. }
             if output.contains("result-awaiting-save")
     )));
-    let result_saved = || {
-        std::fs::read_to_string(&path).unwrap().lines().any(|line| {
-            serde_json::from_str::<serde_json::Value>(line).is_ok_and(|record| {
-                record["message"]["content"].as_array().is_some_and(|blocks| {
-                    blocks.iter().any(|block| block["type"] == "tool_result" && block["tool_use_id"] == "cmd")
-                })
+    (st, id, path, model, provider)
+}
+
+fn result_saved(path: &Path) -> bool {
+    std::fs::read_to_string(path).unwrap().lines().any(|line| {
+        serde_json::from_str::<serde_json::Value>(line).is_ok_and(|record| {
+            record["message"]["content"].as_array().is_some_and(|blocks| {
+                blocks.iter().any(|block| block["type"] == "tool_result" && block["tool_use_id"] == "cmd")
             })
         })
-    };
-    assert!(!result_saved());
+    })
+}
+
+#[test]
+fn native_history_is_saved_before_summarizing_reopening_or_closing() {
+    let (mut st, id, path, model, provider) = tab_with_unsaved_result();
+    let session = st.native_session(id).unwrap();
+    assert!(!result_saved(&path));
 
     st.start_native_compaction(id, None, Instant::now());
     assert!(!st.native_lives[&id].writing());
@@ -293,10 +300,55 @@ fn native_history_is_saved_before_summarizing_reopening_or_closing() {
     st.start_native_compaction(id, None, Instant::now());
     let (_, basis) = st.native_lives[&id].compaction.as_ref().unwrap();
     assert_eq!(*basis, session.version());
-    assert!(result_saved());
+    assert!(result_saved(&path));
     wait(&mut st, "the summary", |st| !st.native_lives[&id].writing());
     assert!(model.model_requests()[1].json().to_string().contains("result-awaiting-save"));
     assert!(session.shown().iter().any(|s| matches!(s.kind, claude_switch_agent::shown::ShownKind::Compacted(_))));
+}
+
+#[test]
+fn a_repaired_result_allows_compaction_unless_another_window_wrote_a_message() {
+    use std::io::Write as _;
+
+    for late in [None, Some("custom-title"), Some("user")] {
+        let (mut st, id, path, model, _) = tab_with_unsaved_result();
+        let session = st.native_session(id).unwrap();
+        let torn = std::fs::read_to_string(&path).unwrap();
+        assert!(!torn.ends_with('\n') && !result_saved(&path));
+        let foreign = serde_json::json!({
+            "type": "user", "message": {"role": "user", "content": "A message from another window."}
+        });
+        if let Some(kind) = late {
+            let record = if kind == "user" {
+                foreign.clone()
+            } else {
+                serde_json::json!({"type": kind, "customTitle": "A late title"})
+            };
+            let mut writer = std::fs::OpenOptions::new().append(true).open(&path).unwrap();
+            writeln!(writer, "\n{record}").unwrap();
+        }
+        session.fail_history_on(None);
+        st.start_native_compaction(id, None, Instant::now());
+        assert!(result_saved(&path), "the pending result must be saved before checking for other edits");
+
+        if late == Some("user") {
+            assert!(!st.native_lives[&id].writing());
+            assert!(st.native_lives[&id].meter.history_changed.load(Ordering::Relaxed));
+            assert_eq!(model.model_requests().len(), 1);
+            assert!(session.compact("stale summary", session.version()).unwrap_err().contains("session file changed"));
+            assert!(
+                std::fs::read_to_string(&path).unwrap().lines().any(|line| {
+                    serde_json::from_str::<serde_json::Value>(line).is_ok_and(|record| record == foreign)
+                })
+            );
+        } else {
+            assert!(st.native_lives[&id].compaction.is_some());
+            finish_summary_job(&mut st, id);
+            assert!(
+                session.shown().iter().any(|s| matches!(s.kind, claude_switch_agent::shown::ShownKind::Compacted(_)))
+            );
+        }
+    }
 }
 
 #[test]

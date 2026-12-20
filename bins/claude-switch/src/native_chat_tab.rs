@@ -40,7 +40,7 @@ pub(crate) struct Live {
     /// The handover summary being written, and the session's version it is written from.
     handover: Option<SummaryJob>,
     /// The compaction summary being written (M5 L1), and the session's version it is written from.
-    compaction: Option<(Job<Result<String, String>>, u64)>,
+    compaction: Option<SummaryJob>,
     /// Why the automatic compaction started. None for a summary the user asked for.
     compaction_point: Option<CompactionPoint>,
     retry: Option<Retry>,
@@ -735,7 +735,7 @@ impl AppState {
     /// Claude (Haiku) on the current account. When neither writes it (no Claude account in Switch,
     /// no Claude Code), the tab's own model does; its endpoint already has the conversation.
     /// Endings travel separately when the summary is applied.
-    fn native_summary_job(&self, id: u64) -> Result<SummaryJob, String> {
+    fn native_summary_job(&self, id: u64, in_place: bool) -> Result<Option<SummaryJob>, String> {
         use claude_switch_core::helpers::Writer;
         let tab = self.tabs.get(id).ok_or("The tab was closed.")?;
         let native = tab.native.clone().ok_or("Not a native tab.")?;
@@ -744,6 +744,12 @@ impl AppState {
             return Err("The demo writes no summary.".into());
         };
         let basis = self.native_session(id).ok_or("The tab was closed.")?.prepare_history_read()?;
+        let live = self.native_lives.get(&id).ok_or("The native tab was closed.")?;
+        if in_place && live.history.as_ref().is_some_and(|history| history.is_current().ok() == Some(false)) {
+            live.meter.history_changed.store(true, Ordering::Relaxed);
+            self.opencode_chat_wake()();
+            return Ok(None);
+        }
         let file = claude_switch_core::config::native_history(roots, &folder, &native.session);
         let roots = roots.clone();
         let prefs = self.config.compact.clone();
@@ -760,7 +766,6 @@ impl AppState {
                 .cloned()
                 .collect()
         };
-        let live = self.native_lives.get(&id).ok_or("The native tab was closed.")?;
         let own = self.bound_endpoint(live).and_then(|e| config_for(&self.source, e, &native.model, None)).map(
             |mut config| {
                 config.effort = claude_switch_agent::Effort::Medium;
@@ -810,7 +815,7 @@ impl AppState {
             })
         })
         .map_err(|e| e.to_string())?;
-        Ok((job, basis))
+        Ok(Some((job, basis)))
     }
 
     /// Writes the handover of native tab `id` with the handover writer in Settings, off the window
@@ -823,8 +828,9 @@ impl AppState {
             self.toast("The demo writes no handover.".into(), Instant::now());
             return;
         }
-        match self.native_summary_job(id) {
-            Ok(summary) => {
+        match self.native_summary_job(id, false) {
+            Ok(None) => {}
+            Ok(Some(summary)) => {
                 self.native_lives.entry(id).or_default().handover = Some(summary);
                 self.toast("Writing the handover…".into(), Instant::now());
             }
@@ -841,21 +847,15 @@ impl AppState {
             return;
         }
         live.meter.compact.store(false, Ordering::Relaxed);
-        if self.native_session(id).is_some_and(|session| session.flush_results().is_ok())
-            && live.history.as_ref().is_some_and(|history| history.is_current().ok() == Some(false))
-        {
-            live.meter.history_changed.store(true, Ordering::Relaxed);
-            self.opencode_chat_wake()();
-            return;
-        }
         if self.source.is_demo() {
             self.toast("The demo compacts nothing.".into(), Instant::now());
             return;
         }
-        match self.native_summary_job(id) {
-            Ok(job) => {
+        match self.native_summary_job(id, true) {
+            Ok(None) => {}
+            Ok(Some(summary)) => {
                 let live = self.native_lives.entry(id).or_default();
-                live.compaction = Some(job);
+                live.compaction = Some(summary);
                 live.compaction_point = point;
                 if point.is_none() {
                     self.toast("Compacting this conversation…".into(), now);

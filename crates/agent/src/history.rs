@@ -41,8 +41,8 @@ pub struct History {
 struct State {
     writer: Option<Arc<LockedWriter>>,
     parent: Option<String>,
-    /// Where to remove a partially written record before trying another append.
-    partial_at: Option<u64>,
+    /// The start and expected end of our failed append.
+    partial_at: Option<(u64, FileEnd)>,
     end: Option<FileEnd>,
 }
 
@@ -115,6 +115,61 @@ impl FileEnd {
 
 fn moved() -> io::Error {
     io::Error::other("The session file changed. Reopen the conversation before compacting it.")
+}
+
+impl State {
+    fn append(&mut self, mut file: &File, bytes: &[u8], replacing: bool, broken: bool) -> io::Result<()> {
+        if !replacing && let Some(end) = &self.end {
+            self.end = end.with_metadata(file)?;
+        }
+        if replacing && self.end.is_none() {
+            return Err(moved());
+        }
+        let mut start = match &self.end {
+            Some(end) => end.clone(),
+            None => FileEnd::read(file)?,
+        };
+        file.seek(SeekFrom::End(0))?;
+        if !replacing && bytes != b"\n" && start.tail.last().is_some_and(|b| *b != b'\n') {
+            // Another writer's torn line must not absorb this record.
+            file.write_all(b"\n")?;
+            start.advance(b"\n");
+            if let Some(end) = &mut self.end {
+                end.advance(b"\n");
+            }
+        }
+        let mut remaining = if broken { &bytes[..bytes.len() / 2] } else { bytes };
+        let len = remaining.len();
+        let result = (|| {
+            while !remaining.is_empty() {
+                match file.write(remaining) {
+                    Ok(0) => return Err(io::ErrorKind::WriteZero.into()),
+                    Ok(n) => remaining = &remaining[n..],
+                    Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+                    Err(error) => return Err(error),
+                }
+            }
+            if broken { Err(io::Error::other("the disk is full")) } else { file.flush() }
+        })();
+        if let Err(error) = result {
+            let written = len - remaining.len();
+            if written > 0 {
+                let at = start.len;
+                start.advance(&bytes[..written]);
+                self.partial_at = Some((at, start));
+            }
+            return Err(error);
+        }
+        if let Some(end) = &mut self.end {
+            let previous = end.clone();
+            end.advance(bytes);
+            if replacing && FileEnd::read_at(file, end.len)? != *end {
+                *end = previous;
+                return Err(moved());
+            }
+        }
+        Ok(())
+    }
 }
 
 struct LoadedHistory {
@@ -227,13 +282,25 @@ impl History {
     }
 
     fn write(&self, state: &mut State, mut record: Value) -> io::Result<()> {
-        let mut file = state
-            .writer
-            .as_ref()
-            .map(|writer| &writer.0)
-            .ok_or_else(|| io::Error::other("This session's writer closed."))?;
-        if let Some(at) = state.partial_at {
-            file.set_len(at)?;
+        let writer = state.writer.clone().ok_or_else(|| io::Error::other("This session's writer closed."))?;
+        let file = &writer.0;
+        if let Some((at, written)) = &state.partial_at {
+            let current = FileEnd::read(file)?;
+            if current != FileEnd::read(&File::open(&self.path)?)? {
+                return Err(moved());
+            }
+            if current == *written {
+                file.set_len(*at)?;
+            } else if let Some(end) = &state.end {
+                // Another writer can finish our torn line before appending its records.
+                let mut separated = written.clone();
+                separated.advance(b"\n");
+                state.end = if current.len >= separated.len && end.len == *at && FileEnd::read_at(file, *at)? == *end {
+                    separated.with_metadata(file)?
+                } else {
+                    None
+                };
+            }
             state.partial_at = None;
         }
         let replacing = record["type"] == OWN_TYPE && record["op"] == "replace";
@@ -248,33 +315,17 @@ impl History {
             // A replacement appended at another offset is ignored when replaying the file.
             record["replacesAt"] = json!(end.len);
             state.end = Some(end);
-        } else if let Some(end) = &state.end {
-            state.end = end.with_metadata(file)?;
         }
         #[cfg(any(test, feature = "fake"))]
         let broken = self.broken.lock().unwrap().as_ref().is_some_and(|b| record.to_string().contains(b));
+        #[cfg(not(any(test, feature = "fake")))]
+        let broken = false;
+        #[cfg(not(any(test, feature = "fake")))]
+        let broken = false;
         self.redactor.json(&mut record);
         let mut line = serde_json::to_vec(&record).map_err(io::Error::other)?;
         line.push(b'\n');
-        let start = file.seek(SeekFrom::End(0))?;
-        #[cfg(any(test, feature = "fake"))]
-        if broken {
-            state.partial_at = Some(start);
-            file.write_all(&line[..line.len() / 2])?;
-            return Err(io::Error::other("the disk is full"));
-        }
-        if let Err(error) = file.write_all(&line).and_then(|()| file.flush()) {
-            state.partial_at = Some(start);
-            return Err(error);
-        }
-        if let Some(end) = &mut state.end {
-            end.advance(&line);
-            if replacing && FileEnd::read_at(file, end.len)? != *end {
-                state.end = None;
-                return Err(moved());
-            }
-        }
-        Ok(())
+        state.append(file, &line, replacing, broken)
     }
 
     /// The session's title: a rename's (`custom-title`) before the model's (`ai-title`).
