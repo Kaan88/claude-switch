@@ -1,0 +1,247 @@
+# The native agent without a window: `claude-switch-headless`
+
+A command line program that runs one job of the native agent (`crates/agent`) for another program:
+prompts come in as JSON lines on stdin, events go out as JSON lines on stdout, in the shape of
+Claude Code's stream-json. It is meant as an engine for claude-workers' bridge, on Windows, Linux and
+macOS, also where Claude Switch is not installed. Roadmap M6.
+
+It is built and tested in CI. It is **not shipped**: not in an installer, a release or the release
+workflow, until the owner says so. Build it with `cargo build --release -p claude-switch-headless`.
+
+It is a package of its own (`bins/claude-switch-headless`), not a second program of `crates/agent`:
+building the window never compiles it, it takes nothing of the window's, and the agent crate does not
+have to depend on `claude-switch-core`, which it needs only for `--endpoint`.
+
+## A job
+
+```sh
+export GATEWAY_KEY=...
+claude-switch-headless --model 'sonnet[1m]' --effort high \
+  --api-format anthropic --base-url http://gateway:8080 --api-key-env GATEWAY_KEY \
+  --permission-mode acceptEdits --allowedTools 'Bash(cargo test:*)' 'Bash(git status:*)' \
+  --timeout 3600
+```
+
+The job's folder is the folder it is started in. Then, on stdin:
+
+```json
+{"type":"user","uuid":"1b0e…","message":{"role":"user","content":"Fix the failing test."}}
+```
+
+`content` is text or a list of `text` blocks. A message with a picture is refused when the
+selected model does not support pictures. Other fields are ignored.
+
+- A line that comes while a turn runs **steers** it: the model reads it between two steps. One that
+  comes too late for that starts the next turn.
+- After a turn the job waits for the next line. Once **stdin has closed** and the turn is over, it
+  ends.
+- A line that is not a user message ends the job with an error (exit code 2), also in the middle of a
+  turn: a steering message is never lost without a word. Blank lines are skipped.
+
+## Flags
+
+A flag, or a value, that is not listed here is an error.
+
+| Flag | |
+|---|---|
+| `--model ID` | Required, as the endpoint names it |
+| `--effort` | `low`, `medium`, `high` (default), `xhigh`, `max` |
+| `--api-format` | `anthropic`, `openai` (Chat Completions) or `responses` |
+| `--base-url URL` | With or without `/v1` |
+| `--api-key-env NAME` | The variable that holds the key |
+| `--api-key-stdin` | The key is the first line of stdin, before the first prompt |
+| `--endpoint NAME` | One of Claude Switch's saved endpoints, in place of the four above |
+| `--context-window TOKENS` | The model's context window |
+| `--resume ID` | Go on with a session (`session_id` of any event) |
+| `--session-dir DIR` | Where sessions are kept |
+| `--append-system-prompt TEXT` | Added at the end of the system prompt |
+| `--permission-mode` | `dontAsk` (default), `acceptEdits`, `auto`; see below |
+| `--sandbox-network` | With `auto`: commands may use the network |
+| `--allowedTools RULE…` | See below. `--allowed-tools` too |
+| `--disallowedTools NAME…` | Tools not offered to the model, whole ones only. `--disallowed-tools` too |
+| `--mcp-config FILE` | `{"mcpServers": {"name": {"command", "args", "env"}}}`, stdio servers |
+| `--max-turns N` | Model calls per prompt, 200 by default |
+| `--timeout SECONDS` | The whole job; no limit without it |
+| `--background-wait SECONDS` | How long a finished turn waits for background commands, 1800 by default |
+| `-p`, `--print`, `--verbose`, `--strict-mcp-config`, `--input-format stream-json`, `--output-format stream-json` | Taken, and always so |
+| `--help`, `--version` | On stderr |
+
+## The key
+
+It comes from a variable, from stdin or from Claude Switch's store, never as an argument. Wherever it
+came from, commands and MCP servers start without every variable that holds it, without Claude Code's
+and Anthropic's variables, a few known key variables, and the ones Claude Switch's settings name for
+its endpoints and search providers.
+
+A key of 8 characters or more is also cut out of every event, stderr and the session's file
+(`[key removed]`), since an endpoint's error may repeat it. Text and the names in a call's input are
+searched before they are written, so a line is always whole JSON; a number that happens to look like
+the key is left. A key that is part of a word the events use themselves (`assistant`, say) could not
+be kept out and is refused at the start.
+
+On Linux the process is not readable by others of the same user (`PR_SET_DUMPABLE`). On Windows and
+macOS a program of the same user can read another's starting environment, so `--api-key-stdin` is the
+safest way there.
+
+`--endpoint` reads Claude Switch's settings and credential store through `claude-switch-core`, with no
+window code. An endpoint signed in with ChatGPT is refused: renewing its tokens replaces the saved
+ones, which would sign the window out.
+
+## What may run
+
+Nobody is there to answer, so a call that would ask is declined at once. The model reads why, and what
+it may do instead. The decision is the crate's own (`approval.rs`, `rules.rs`), the same as in the
+window: dangerous commands, commands that cannot be read, paths outside the folder, `.mcp.json`
+and `.claude/` are never allowed by a rule.
+
+| Mode | |
+|---|---|
+| `dontAsk` | Reading and searching only, plus what `--allowedTools` allows |
+| `acceptEdits` | Also Write and Edit inside the folder |
+| `auto` | Also commands, in the sandbox. An error at the start where there is no sandbox (Windows, for now) |
+
+Rules for `--allowedTools`, apart by spaces or commas:
+
+| Rule | Allows |
+|---|---|
+| `Bash(cargo test:*)`, also `Bash(cargo test *)` and `Bash(cargo test*)` | Plain commands that start with these **words**, whatever follows them |
+| `Edit`, `Edit(docs/**)` | Write and Edit in the folder, or of matching files in it |
+| `WebFetch` | Fetching any page |
+| `mcp__server`, `mcp__server__tool` | An MCP server's tools, or one of them |
+| `Read`, `Grep`, `Glob`, `TodoWrite`, `BashOutput`, `KillShell`, `Task`, `Skill` | Nothing new: they always run |
+
+There is **no way to allow every command** (decision E3): `Bash`, `Bash(*)` and programs that run
+whatever they are given (`Bash(python:*)`, `Bash(bash -c:*)`) are errors. Mind that a rule allows
+whatever follows: `Bash(git diff:*)` also allows `git diff --output=FILE`, which writes a file.
+
+AskUserQuestion is not offered. WebSearch is not either, since it needs a search provider.
+
+Skills and agent files are read from `~/.claude` and the project's `.claude`, as in the window. A
+project's `.mcp.json` is never started.
+
+## Events
+
+Each line has `type`, `session_id` and a `uuid` of its own. stdout carries nothing else; words for
+people go to stderr.
+
+| Event | |
+|---|---|
+| `system` / `init` | First. `cwd`, `model`, `permissionMode`, `tools`, `mcp_servers`, `version` |
+| `system` / `mcp_status` | The MCP servers started (at the first model call): each `connected` or `failed` with `error`, and `tools` |
+| `assistant` | One whole block in `message.content`: `text`, `thinking` or `tool_use` |
+| `user` | One `tool_result`: `tool_use_id`, `content` (text), `is_error` |
+| `system` / `api_retry` | A model call failed and is tried again: `attempt`, `max_retries`, `error` |
+| `system` / `background_tasks_changed` | The background commands that run now: `tasks` of `task_id`, `task_type` (`local_bash`), `description` |
+| `result` | A turn is over |
+
+`result` has:
+
+- `subtype`: `success`, `error_during_execution`, `error_max_turns` or `error_timeout`; `is_error`.
+- `result`: the answer after the last tool call, or the error's text.
+- `error_kind`, on errors: `auth`, `context_full`, `usage_limit`, `provider`, `turn_limit`,
+  `time_limit`, `cancelled`, `input`, `start`, `session`, `stdout_closed` or `internal`.
+- `num_turns` (model calls, failed ones too), `duration_ms` and `usage` of the turn, in Claude Code's fields.
+  Subagents' tokens are not counted.
+- `total_cost_usd` of the job so far, an estimate from the catalogue's prices; `null` when the model
+  has none there.
+- `permission_denials`: the declined calls, a subagent's with `parent_tool_use_id`.
+- `user_message_uuids`: the messages that went into this turn.
+- Reusing a UUID returns a separate error result with `is_error: true`, `error_kind: "duplicate_uuid"`,
+  and the UUID in `rejected_user_message_uuid`. The error says whether that UUID was already recorded
+  or is still waiting. A job whose only input is rejected exits with status 2. To retry, send a new UUID.
+
+**There is one result per turn**, so a job with one prompt and no background command has one. The
+last line is always a result, also for a wrong command line, whenever the program can still write.
+
+**Background commands:** a turn may end while a command it started still runs. The job then stays
+open, also when stdin has closed. When the command ends the model is told and goes on, which gives
+another result. A command that still runs after `--background-wait` is ended.
+
+## Exit codes
+
+| | |
+|---|---|
+| 0 | The last turn succeeded |
+| 1 | It failed: the model call, the key, or a conversation too long for the model |
+| 2 | The job could not start, or stdin held something that is not a prompt |
+| 3 | The session to resume is missing, in use, or belongs to another folder |
+| 4 | The time limit or the turn limit |
+| 5 | The endpoint's account is out of usage or credits, or kept answering 429 |
+| 6 | Nobody reads stdout any more, or its reader had not taken everything 10 seconds after the end |
+| 130 | Cancelled: Ctrl+C, SIGTERM, SIGHUP, or the program that started the job has ended |
+
+## Cancelling
+
+SIGTERM or Ctrl+C (Ctrl+Break on Windows) stops the turn, ends what runs and writes the result; a
+second one ends the program at once. Killing the process outright works too.
+
+However the program ends, what it started ends with it: commands, background commands, subagents and
+MCP servers. On Windows the process is in a Job Object that ends with it. On Linux and macOS a small
+second process of the same program waits for the first one's end and then kills the process groups that
+are left; it shows in the process list while a job runs. Without it no job and no command is started. A command that leaves its process group on
+purpose (`setsid`) gets away on those two.
+
+The job also ends when stdout has no reader any more, within a second, whether or not it has something
+to write; and when the program that started it ends. A job started through a script that does not wait
+for it ends with the script. Where the starting program cannot be watched (on Unix, when it was the
+system's first process, as in a container), stderr says so.
+
+Readers that stall do not hold the job up: the limits and a cancel still work, and notes for stderr are
+dropped. At most 32 lines of stdin are taken in before the model has read them; more wait in the pipe.
+
+## Sessions
+
+Each session is a file of its own, `<id>.jsonl`, in the history format of the window:
+
+| | |
+|---|---|
+| Windows | `%LOCALAPPDATA%\claude-switch-headless\sessions` |
+| macOS | `~/Library/Application Support/claude-switch-headless/sessions` |
+| Linux | `$XDG_STATE_HOME` or `~/.local/state`, then `claude-switch-headless/sessions` |
+
+They do not show in Claude Switch's Sessions list. `--resume` works in the folder the session was
+started in (its first line says which). The job exits with a session error if the same file is
+open for writing in another job or window. The operating system holds the lock on `<id>.lock`
+and releases it on close or crash. Filesystems without locking support use the history file
+checks. A tool call cut off by a kill is not run again. Nothing is deleted by itself.
+
+## Differences from Claude Code's stream-json
+
+- Only the events and flags above. No partial messages, no control requests (interrupt,
+  permissions), no hooks, no `rate_limit_event`.
+- `--input-format` and `--output-format` are always `stream-json`; a prompt as an argument is an
+  error.
+- `acceptEdits` covers Write and Edit only, no file commands. `auto` is Claude Switch's sandbox, not a
+  model that judges calls.
+- `Bash(cargo test)` without `:*` is an error, since rules compare first words. `--disallowedTools`
+  takes no patterns.
+- A failed model call gives `is_error` with `subtype` `error_during_execution`, the text in `result`
+  and `error_kind`; Claude Code says `success` there for some.
+- Own additions: `error_kind`, `mcp_status`, `error_timeout`, the exit codes.
+- A subagent's messages are not shown, only its Task call and answer, so files it edited are not in
+  any event.
+- `--mcp-config` takes a file, not JSON text, stdio servers only, and does not fill in `${VARIABLES}`.
+
+## Known gaps
+
+- **No compaction.** A conversation that outgrows the model ends with `context_full`; in the window the
+  summary is written by Claude Switch's handover writer, which is not here.
+- A 429 whose `retry-after` is up to an hour is waited for, up to three times (oi-kit's rule); the
+  `api_retry` event shows the delay. `--timeout` bounds it.
+- A background command a subagent leaves running is not waited for; it ends with the job.
+
+## What the bridge needs to use it
+
+Read at claude-workers `06baf099ab399e1a63c995c3f25e04d10e1d62d2`. `tests/bridge.rs` checks every
+field `bridge/src/runner/claude.rs` reads.
+
+- Its event loop works as it is: session, texts, tool calls, edited files, retries, background
+  commands, results and delivered messages. Closing stdin after the first result with nothing running
+  is right.
+- Its arguments need a branch: the endpoint and key flags, and other permission flags.
+  `--permission-mode auto` fails on Windows; use `acceptEdits` with `Bash(...)` rules there.
+  Read-only jobs must leave out `--disallowedTools` with patterns, `WebSearch`, and the
+  `Bash(git diff*)` rules or accept their `--output`.
+- `claude_env` removes every `CLAUDE*` variable, so the key's variable needs another name.
+- Quota: read `error_kind` `usage_limit` (or exit code 5) from the result; there are no quota windows.
+- Sessions: exit code 3 tells a session that cannot be resumed from a failed job.

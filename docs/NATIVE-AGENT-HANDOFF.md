@@ -30,7 +30,9 @@ left off. Ask me before any decision the roadmap leaves open, with your suggeste
 - **Merged too:** M6's sandbox with auto mode on Linux and macOS, and the fixes from the Fable
   review below.
 - **Windows sandbox:** [MXC ProcessContainer](NATIVE-WINDOWS-SANDBOX.md), disabled pending owner approval.
-- **Not started:** M6's headless binary.
+- **Built, not shipped:** M6's headless binary, `claude-switch-headless`
+  ([NATIVE-AGENT-HEADLESS.md](NATIVE-AGENT-HEADLESS.md)). Left: a run against a real model, the
+  bridge's side in claude-workers, and the owner's word on putting it in a release.
 - **Waits on the owner:** making native tabs the default and removing the OpenCode chat backend
   (E7).
 

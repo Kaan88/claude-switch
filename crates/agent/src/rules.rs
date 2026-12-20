@@ -32,6 +32,10 @@ pub struct Rules {
     /// Folders auto mode asks before a command names: Switch's settings folder, which holds the
     /// keys on Linux (the sandbox does not stop reading).
     pub private: Vec<String>,
+    /// Tools that run unasked by name: WebFetch, an MCP tool, or every tool of an MCP server
+    /// (`mcp__server`); the headless binary's `--allowedTools`. Never commands, Write or Edit,
+    /// which have rules of their own.
+    pub tools: Vec<String>,
 }
 
 /// Programs that run whatever their arguments say: "Always" keeps their whole command, never a
@@ -132,6 +136,20 @@ const LEAVE_SANDBOX: &[&str] = &[
     "secret-tool",
 ];
 
+/// Whether a path rule's glob can be read; [`Rules::new`] leaves out one that cannot.
+pub fn valid_path(glob: &str) -> bool {
+    globset::Glob::new(&glob.replace('\\', "/")).is_ok()
+}
+
+/// Whether a command prefix would let anything run: a program that runs whatever it is given,
+/// with nothing after it that says what (`python`, `bash -c`).
+pub fn runs_anything(prefix: &str) -> bool {
+    let words = split(prefix);
+    let Some(program) = words.first() else { return true };
+    RUNNERS.contains(&program_name(program).as_str())
+        && (words.len() == 1 || words.last().is_some_and(|w| w.starts_with('-')))
+}
+
 /// Whether a plain command's program is one of [`LEAVE_SANDBOX`], or a runner wrapping one.
 fn leaves_sandbox(words: &[String]) -> bool {
     words.iter().take(4).any(|w| {
@@ -231,7 +249,10 @@ impl Rules {
                 }
                 self.folder_edits || self.auto || self.paths.iter().any(|(_, m)| m.is_match(&rel))
             }
-            _ => false,
+            _ => self
+                .tools
+                .iter()
+                .any(|t| name.strip_prefix(t.as_str()).is_some_and(|rest| rest.is_empty() || rest.starts_with("__"))),
         }
     }
 

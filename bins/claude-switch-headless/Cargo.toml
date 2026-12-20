@@ -1,0 +1,46 @@
+[package]
+name = "claude-switch-headless"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+description = "The native agent without a window: one job, JSON lines in and out (docs/NATIVE-AGENT-HEADLESS.md)"
+publish = false
+
+# A package of its own: the window's build never compiles it, and it takes nothing of the window's.
+
+[[bin]]
+name = "claude-switch-headless"
+path = "src/main.rs"
+
+# A stdio MCP server for the tests, the agent crate's own. Never packaged.
+[[bin]]
+name = "headless-fake-mcp"
+path = "../../crates/agent/src/bin/fake_mcp.rs"
+required-features = ["fake"]
+
+[dependencies]
+claude-switch-agent = { path = "../../crates/agent" }
+# Claude Switch's saved endpoints and their keys (`--endpoint`), and the names of Claude Code's variables.
+claude-switch-core = { path = "../../crates/core" }
+serde_json = "1"
+# Ctrl+C and the signals that end a program, on the agent's own runtime.
+tokio = { version = "1.48", features = ["signal"] }
+uuid = { version = "1", features = ["v4"] }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[target.'cfg(windows)'.dependencies]
+# Whether stdout still has a reader.
+windows-sys = { version = "0.101", features = ["Wdk_Storage_FileSystem", "Win32_Foundation", "Win32_Storage_FileSystem", "Win32_System_IO"] }
+
+[features]
+# The scripted MCP server, for the tests.
+fake = []
+
+[dev-dependencies]
+claude-switch-agent = { path = "../../crates/agent", features = ["fake"] }
+claude-switch-headless = { path = ".", features = ["fake"] }
+
+[target.'cfg(windows)'.dev-dependencies]
+windows-sys = { version = "0.101", features = ["Win32_Foundation", "Win32_System_Console", "Win32_System_Threading"] }

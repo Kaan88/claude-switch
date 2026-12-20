@@ -8,6 +8,29 @@ have proved themselves.
 
 Open one from the ⋯ menu or the palette: **New native agent tab…**.
 
+For jobs run by another program, see [the headless native agent](NATIVE-AGENT-HEADLESS.md). A
+message returned after a save failure is ready to send again. If a tool result cannot be saved, the
+turn stops and the result stays visible. A new turn, compaction, handover, model change, or close
+retries the save first. If saving still fails, the tab stays open and explains why. After reopening
+a session with a missing result, the model is told that the tool's outcome is unknown.
+
+One window or headless job can write a native session at a time. Another window can read the
+saved conversation. It shows who has the session when that information is available. Send
+again after the first window closes to continue in the second. If the conversation or staged
+undo changed, Switch reloads it and asks you to confirm again before sending, undoing,
+redoing, summarizing, or changing models. Prompts return to the box for review. Held prompts
+and queued prompts are saved with the tab until written to the session history. On reopening,
+Switch silently skips prompts already recorded, even if their turns failed. The others are held
+for review and wait for you to send them. Each submission has its own ID, so identical text in
+two prompts is safe. Restoring the same session from two windows keeps their held prompts and
+preserves the second draft as a held prompt. A handover carries pending work to the new tab for review.
+The operating system releases the
+lock if the writer crashes. If Switch cannot open the lock, it opens the transcript for
+reading and retries when you try to continue. Switch separates partial history lines from
+new records with a line break, preserving the bytes already on disk.
+On filesystems without locking support, Switch still checks for outside changes before
+replacing history.
+
 ## Endpoints
 
 Settings › Native agent lists the endpoints. Each one has:
@@ -51,7 +74,10 @@ skills, and the tools of the tab's MCP servers.
 - `/model` and the model picker move the tab to another model or effort once its turn is over.
 - `/sessions` lists the folder's native sessions. They also show in the Sessions list and Ctrl+K.
 - `/undo` and `/redo` put back the files Write and Edit changed, from copies kept per turn.
-  Changes made by Bash commands are not undone, and the tab says so.
+  The tab asks before a send makes a staged undo final. A headless job reports that the undo
+  needs confirmation and leaves it staged. Changes made by Bash commands are not undone.
+- Recovered drafts fill an empty message box. Extra drafts stay below the conversation with
+  **Put in the message box** and **Discard**. They stay out of the send queue.
 - `/subagents N` sets how many subagents run at once, 4 by default. They use the tab's model,
   unless the call or an agent file names another.
 - `/mcp` lists the tab's MCP servers, and `/mcp allow NAME` lets one of the folder's

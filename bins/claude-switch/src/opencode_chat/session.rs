@@ -2792,6 +2792,7 @@ impl Chat {
                 );
                 self.outbox.enqueue_commit_revert_in_flight(id, text, ticket, generation);
             }
+            Command::DiscardDraft { .. } => {}
             Command::Adopt { operation, unsent } => {
                 self.acknowledged_operation = operation;
                 let delivered = self.conversation.message_ids();

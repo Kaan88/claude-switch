@@ -725,6 +725,7 @@ dependencies = [
  "tempfile",
  "tokio",
  "tokio-util",
+ "tracing",
  "tree-sitter",
  "tree-sitter-bash",
  "tree-sitter-powershell",
@@ -746,6 +747,20 @@ dependencies = [
  "serde_json",
  "toml_edit",
  "trash",
+ "windows-sys 0.101.0",
+]
+
+[[package]]
+name = "claude-switch-headless"
+version = "0.1.29"
+dependencies = [
+ "claude-switch-agent",
+ "claude-switch-core",
+ "claude-switch-headless",
+ "libc",
+ "serde_json",
+ "tokio",
+ "uuid",
  "windows-sys 0.101.0",
 ]
 

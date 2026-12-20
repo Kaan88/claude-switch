@@ -7,6 +7,7 @@
 
 use std::collections::HashMap;
 use std::path::PathBuf;
+use std::process::Stdio;
 use std::sync::atomic::AtomicU64;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -18,6 +19,8 @@ use oi_kit_agent::mcp::client::{
 use rmcp::model::{CallToolResult, ContentBlock, JsonObject, Tool};
 use tokio::sync::OnceCell;
 use tokio_util::sync::CancellationToken;
+
+use crate::tools::bash::tree::Tree;
 
 /// The prefix of every MCP tool's name.
 pub const PREFIX: &str = "mcp__";
@@ -57,6 +60,8 @@ pub struct ServerInfo {
 struct Server {
     spec: ServerSpec,
     client: Option<Arc<McpClient>>,
+    /// Its process, ended with the server; after `client`, so the connection closes first.
+    _process: Option<Tree>,
     /// Its tools under their own names.
     tools: Vec<Tool>,
     /// What the server says about using it (`initialize`), cut to `MAX_INSTRUCTIONS`.
@@ -87,6 +92,11 @@ fn clean(name: &str) -> String {
     name.chars().map(|c| if c.is_ascii_alphanumeric() || c == '_' || c == '-' { c } else { '_' }).collect()
 }
 
+/// What the names of `server`'s tools start with in a session, before the `__` and the tool.
+pub fn tool_prefix(server: &str) -> String {
+    format!("{PREFIX}{}", clean(server))
+}
+
 impl Mcp {
     pub(crate) fn new(session: &str, cwd: PathBuf, specs: Vec<ServerSpec>, env_remove: Vec<String>) -> Mcp {
         let servers = specs
@@ -94,6 +104,7 @@ impl Mcp {
             .map(|s| Server {
                 spec: s.clone(),
                 client: None,
+                _process: None,
                 tools: Vec::new(),
                 instructions: None,
                 state: ServerState::Pending,
@@ -147,7 +158,8 @@ impl Mcp {
                     for (name, result) in results {
                         let Some(s) = servers.iter_mut().find(|s| s.spec.name == name) else { continue };
                         match result {
-                            Ok((client, tools, instructions)) => {
+                            Ok((client, process, tools, instructions)) => {
+                                s._process = Some(process);
                                 s.state = ServerState::Ready { tools: tools.len() };
                                 s.instructions = instructions;
                                 s.client = Some(client);
@@ -224,14 +236,38 @@ async fn connect(
     cwd: &std::path::Path,
     session: &str,
     env_remove: &[String],
-) -> Result<(Arc<McpClient>, Vec<Tool>, Option<String>), String> {
-    let mut command = tokio::process::Command::new(&spec.command);
-    command.args(&spec.args);
+) -> Result<(Arc<McpClient>, Tree, Vec<Tool>, Option<String>), String> {
+    let mut command = std::process::Command::new(&spec.command);
+    command.args(&spec.args).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    if cwd.is_dir() {
+        command.current_dir(cwd);
+    }
     for key in env_remove {
         command.env_remove(key);
     }
     let env: HashMap<_, _> = spec.env.iter().cloned().collect();
     command.envs(env);
+    #[cfg(target_os = "linux")]
+    // SAFETY: one system call between the fork and the program. It asks for SIGTERM when the thread
+    // that starts the server ends, which is one of the runtime's workers: they last as the process.
+    unsafe {
+        use std::os::unix::process::CommandExt as _;
+        command.pre_exec(|| {
+            libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM);
+            Ok(())
+        });
+    }
+    // Started here, not by oi-kit, so that one owner holds the process from its start to its end
+    // also when it fails to answer or dies early.
+    let (process, pipes) = Tree::spawn(command, false).map_err(|e| e.to_string())?;
+    let (Some(stdin), Some(stdout), Some(stderr)) = (pipes.stdin, pipes.stdout, pipes.stderr) else {
+        return Err("its pipes could not be opened".into());
+    };
+    let said = last_words(stderr);
+    let pipes = || -> std::io::Result<_> {
+        Ok((tokio::process::ChildStdout::from_std(stdout)?, tokio::process::ChildStdin::from_std(stdin)?))
+    };
+    let pipes = pipes().map_err(|e| e.to_string())?;
     let ctx = ConnectContext {
         timeout: CALL_LIMIT,
         client_name: "claude-switch".into(),
@@ -243,7 +279,14 @@ async fn connect(
         tools_version: Arc::new(AtomicU64::new(0)),
         trace_context: None,
     };
-    let client = oi_kit_agent::mcp::spawn_stdio(command, ctx).await.map_err(|e| e.to_string())?;
+    let client = match McpClient::connect(pipes, ctx).await {
+        Ok(client) => client,
+        Err(e) => {
+            process.end();
+            let said = tokio::task::spawn_blocking(move || said.join().unwrap_or_default()).await.unwrap_or_default();
+            return Err(if said.trim().is_empty() { e.to_string() } else { format!("{e}: {}", said.trim()) });
+        }
+    };
     let mut tools = Vec::new();
     let mut cursor = None;
     loop {
@@ -262,5 +305,24 @@ async fn connect(
         .and_then(|i| i.instructions.clone())
         .map(|t| t.trim().chars().take(MAX_INSTRUCTIONS).collect::<String>())
         .filter(|t| !t.is_empty());
-    Ok((Arc::new(client), tools, instructions))
+    Ok((Arc::new(client), process, tools, instructions))
+}
+
+/// Reads a server's stderr to its end, so that it never waits for a reader, and gives the last of it.
+fn last_words(mut stderr: std::process::ChildStderr) -> std::thread::JoinHandle<String> {
+    const KEEP: usize = 8 * 1024;
+    std::thread::spawn(move || {
+        use std::io::Read as _;
+        let mut kept = Vec::new();
+        let mut buf = [0u8; 4096];
+        while let Ok(n) = stderr.read(&mut buf) {
+            if n == 0 {
+                break;
+            }
+            kept.extend_from_slice(&buf[..n]);
+            let over = kept.len().saturating_sub(KEEP);
+            kept.drain(..over);
+        }
+        String::from_utf8_lossy(&kept).into_owned()
+    })
 }

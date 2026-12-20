@@ -702,6 +702,7 @@ impl AppState {
 
 /// What stopped the exit's saves: the close does not go on.
 pub(crate) enum ExitStop {
+    NativeHistory(String),
     Handover(String),
     Window(claude_switch_core::Refusal),
     Tabs(claude_switch_core::Refusal),
@@ -767,6 +768,9 @@ impl AppState {
     /// first window's place when its channel can be claimed) the saved tabs. Each is tried once
     /// per close: after a failure the next close skips it, as its message says.
     pub(crate) fn exit_saves(&mut self) -> Result<(), ExitStop> {
+        for tab in &self.tabs.list {
+            self.flush_native_history(tab.id).map_err(ExitStop::NativeHistory)?;
+        }
         self.keep_finished_auto_on_exit();
         if let crate::source::Source::Real(roots) = &self.source {
             while let Some((id, text)) = self.compact.unsaved.last() {
@@ -825,6 +829,7 @@ impl AppState {
             self.park_cancelled_codex_reviews(cx.now());
             let restarting = std::mem::take(&mut self.switch_update.restarting);
             match stop {
+                ExitStop::NativeHistory(error) => self.error("The window was not closed", error),
                 ExitStop::Handover(error) => self.error("Could not keep the automatic handover", error),
                 ExitStop::Window(error) | ExitStop::Tabs(error) if restarting => {
                     self.error("Could not save before restarting", error.to_string());

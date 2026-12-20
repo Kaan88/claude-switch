@@ -18,8 +18,17 @@ pub enum Event {
     Usage(Usage),
     /// The turn is over and the session waits for the next message.
     Idle(End),
-    /// Messages sent while a turn ran that were not sent because the turn was stopped.
-    Unsent(Vec<String>),
+    /// Messages returned after stopping or a save failure.
+    Unsent(Vec<Unsent>),
+    /// The submitted message with this id is in the conversation and saved.
+    Taken(String),
+    /// A model call is about to be made.
+    Calling,
+    /// A model call failed and is made again ([`crate::retry::listen`]).
+    Retry(crate::retry::Retry),
+    /// A call that would have asked was declined, where nobody answers (`Config::unattended`).
+    /// `parent` is the Task call of the subagent that made it.
+    Declined { id: String, name: String, input: serde_json::Value, parent: Option<String> },
     /// A call waits for the user's answer (`Session::answer`). Several come in the order made;
     /// the turn goes on once all are answered.
     Ask { id: String, name: String, input: serde_json::Value },
@@ -31,6 +40,12 @@ pub enum Event {
     Shells,
     /// The session's title, once the model has named it (`Session::name_itself`).
     Title(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Unsent {
+    pub id: String,
+    pub text: String,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
