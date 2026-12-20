@@ -207,7 +207,9 @@ fn each_ending_in_the_provider_request_once() {
                     Model | Reopen => {
                         lost = moment == Running;
                         if event == Model {
-                            s = s.switch_model(|| Ok(open("source", "other"))).unwrap();
+                            let mut config = s.inner.config.clone();
+                            config.model = "other".into();
+                            s = s.reopen_file(config, Arc::new(|| ())).unwrap();
                         } else {
                             drop(s);
                             s = open("source", "sonnet");
@@ -338,6 +340,29 @@ fn each_ending_in_the_provider_request_once() {
         }
     }
     std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn a_reader_refreshes_the_ledger_only_after_taking_the_writer() {
+    let dir = tempfile::tempdir().unwrap();
+    let open = || {
+        let mut config = Config::new(Format::Anthropic, "http://127.0.0.1:1", Secret::new("k"), "test");
+        config.cwd = dir.path().to_owned();
+        config.claude_home = None;
+        Session::open_file("s", config, &dir.path().join("s.jsonl"), Arc::new(|| ())).unwrap()
+    };
+    let owner = open();
+    let reader = open();
+    owner.inner.store.append(request("launch", "Bash", json!({}))).unwrap();
+    let ledger = &owner.inner.tools.context().shells;
+    let b = ledger.fixture(false);
+    owner.inner.store.append(response("launch", b.id())).unwrap();
+    finish(ledger, &b);
+    assert!(reader.settle().is_err());
+    drop(owner);
+    assert!(reader.try_take_writer().unwrap());
+    reader.compact("summary", reader.version()).unwrap();
+    assert_eq!(reader.conversation().last().unwrap().as_concat_text().matches("REPORT_END").count(), 1);
 }
 
 #[test]
