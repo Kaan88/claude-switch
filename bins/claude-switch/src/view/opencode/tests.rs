@@ -1333,7 +1333,7 @@ fn open_covering_side_answer(pane: &mut OpenCodePane) {
     pane.side_question.open = true;
     pane.side_question.answer = Some(Ok(claude_switch_agent::SideAnswer {
         text: "An offscreen fixture line.\n".repeat(24),
-        context_note: None,
+        context_note: Some("Some turns were omitted to fit the model's context window."),
     }));
 }
 

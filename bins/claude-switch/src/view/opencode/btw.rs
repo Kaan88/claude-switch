@@ -101,7 +101,7 @@ impl SideQuestion {
         let shown = height.min((anchor.y - area.y - 68.).min(280.));
         self.limit = (height - shown).max(0.);
         self.offset = self.offset.clamp(0., self.limit);
-        let mut card = Flyout::new(anchor, (width, 55. + shown)).padding(12.).side(Side::Above);
+        let mut card = Flyout::new(anchor, (width, 31. + shown)).padding(12.).side(Side::Above);
         self.rect = card.place_in(area);
     }
 
@@ -139,29 +139,21 @@ impl SideQuestion {
         }
         let view = Rect::new(body.x, body.y + 31., body.w, body.h - 31.);
         let clip = p.clip(view);
-        let height = p.paragraph_wrapped(
-            Face::Ui,
-            13.,
-            view.x,
-            view.y - self.offset,
-            body.w - 9.,
-            self.text(),
-            ink,
-            Wrap::Anywhere,
-        );
-        let height = height
-            + self.note().map_or(0., |note| {
-                8. + p.paragraph_wrapped(
-                    Face::Ui,
-                    12.,
-                    view.x,
-                    view.y - self.offset + height + 8.,
-                    body.w - 9.,
-                    note,
-                    pal.muted,
-                    Wrap::Anywhere,
-                )
-            });
+        let top = view.y - self.offset;
+        let note_height = self.note().map_or(0., |note| {
+            8. + p.paragraph_wrapped(Face::Ui, 12., view.x, top, body.w - 9., note, pal.muted, Wrap::Anywhere)
+        });
+        let height = note_height
+            + p.paragraph_wrapped(
+                Face::Ui,
+                13.,
+                view.x,
+                top + note_height,
+                body.w - 9.,
+                self.text(),
+                ink,
+                Wrap::Anywhere,
+            );
         p.restore(clip);
         if let Some((_, thumb)) = mdshared_ui::scroll::scrollbar(
             Rect::new(view.right() - 5., view.y, 5., view.h),
