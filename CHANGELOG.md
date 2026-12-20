@@ -11,7 +11,7 @@
 
 - When native auto mode needs approval for a Bash command, you can allow it once, allow that exact command for the open session, save an eligible rule, or reject it.
 
-- A dropped MCP server reconnects on the next native tool call. A call interrupted by the disconnect is never replayed.
+- A dropped MCP server reconnects on the next native tool call if its working folder still exists. A call interrupted by the disconnect is never replayed.
 
 - Native Read sends pictures to models with confirmed vision support and extracts text by PDF page range. Text-only models see an omission marker for pictures in prior turns.
 

@@ -12,13 +12,17 @@ use oi_kit_provider_types::conversation::Conversation;
 use serde_json::json;
 
 fn open(model: &FakeModel, servers: Vec<ServerSpec>) -> (Session, mpsc::Receiver<()>) {
+    open_in(model, servers, std::env::temp_dir())
+}
+
+fn open_in(model: &FakeModel, servers: Vec<ServerSpec>, cwd: std::path::PathBuf) -> (Session, mpsc::Receiver<()>) {
     let (tx, rx) = mpsc::channel();
     let tx = std::sync::Mutex::new(tx);
     let wake = Arc::new(move || {
         let _ = tx.lock().unwrap().send(());
     });
     let mut config = Config::new(Format::Anthropic, &model.url, Secret::new("k"), "sonnet");
-    config.cwd = std::env::temp_dir();
+    config.cwd = cwd;
     config.claude_home = None;
     config.mcp_servers = servers;
     (Session::open("s", config, Conversation::empty(), wake).unwrap(), rx)
@@ -121,4 +125,41 @@ fn a_disconnected_server_restarts_on_the_next_call_without_replaying_or_rediscov
         assert_eq!(request.json()["tools"].to_string(), first["tools"].to_string());
         assert_eq!(request.json()["system"].to_string(), first["system"].to_string());
     }
+}
+
+#[test]
+fn a_disconnected_server_does_not_restart_after_its_working_folder_is_removed() {
+    let dir = std::env::temp_dir().join(format!("cs-mcp-missing-cwd-{}", uuid::Uuid::new_v4()));
+    let cwd = dir.join("project");
+    let record = dir.join("calls");
+    std::fs::create_dir_all(&cwd).unwrap();
+    let model = FakeModel::start(vec![
+        fake::anthropic_turn(&[], &[Call("drop", "mcp__fake__echo", json!({"text": "drop"}))], Tokens::default()),
+        fake::anthropic_turn(&["Lost the server."], &[], Tokens::default()),
+        fake::anthropic_turn(&[], &[Call("again", "mcp__fake__echo", json!({"text": "hello"}))], Tokens::default()),
+        fake::anthropic_turn(&["Done."], &[], Tokens::default()),
+    ]);
+    let server = ServerSpec {
+        env: vec![("FAKE_RECONNECT".into(), record.to_string_lossy().into_owned())],
+        quiet: vec!["echo".into()],
+        ..fake_server("fake")
+    };
+    let (s, wake) = open_in(&model, vec![server], cwd.clone());
+    s.send("Drop the server");
+    let events = settle(&s, &wake);
+    assert!(events.iter().any(|e| matches!(e, Event::ToolResult { id, output, is_error: true, .. }
+        if id == "drop" && output.contains("disconnected during the call"))));
+
+    std::fs::remove_dir(cwd).unwrap();
+    s.send("Try again");
+    let events = settle(&s, &wake);
+    assert!(
+        events.iter().any(|e| matches!(e, Event::ToolResult { id, output, is_error: true, .. }
+        if id == "again" && output.contains("working folder is unavailable"))),
+        "{events:?}"
+    );
+    assert!(matches!(&s.mcp()[0].state, ServerState::Failed(why) if why.contains("working folder is unavailable")));
+    assert_eq!(std::fs::read_to_string(&record).unwrap(), "called\n");
+    std::fs::remove_file(record).unwrap();
+    std::fs::remove_dir(dir).unwrap();
 }

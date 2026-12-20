@@ -442,9 +442,11 @@ async fn discover(
 async fn connect(spec: &ServerSpec, cwd: &std::path::Path, env_remove: &[String]) -> Result<Connection, String> {
     let mut command = std::process::Command::new(&spec.command);
     command.args(&spec.args).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
-    if cwd.is_dir() {
-        command.current_dir(cwd);
+    let cwd_error = || format!("The MCP working folder is unavailable: {}", crate::tools::shown(cwd));
+    if !cwd.is_dir() {
+        return Err(cwd_error());
     }
+    command.current_dir(cwd);
     for key in env_remove {
         command.env_remove(key);
     }
@@ -468,7 +470,7 @@ async fn connect(spec: &ServerSpec, cwd: &std::path::Path, env_remove: &[String]
     }
     // Started here, not by oi-kit, so that one owner holds the process from its start to its end
     // also when it fails to answer or dies early.
-    let (process, pipes) = Tree::spawn(command).map_err(|e| e.to_string())?;
+    let (process, pipes) = Tree::spawn(command).map_err(|e| if cwd.is_dir() { e.to_string() } else { cwd_error() })?;
     let (Some(stdin), Some(stdout), Some(stderr)) = (pipes.stdin, pipes.stdout, pipes.stderr) else {
         return Err("its pipes could not be opened".into());
     };
