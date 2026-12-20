@@ -1335,6 +1335,12 @@ again after a compaction; an @-mentioned file is already in the prompt's text). 
 lines are not records of their own and are not shown. Attachment records are parsed only for the
 selected kinds above. Compaction and API errors keep their cards.
 
+Handover freshness uses the record kinds in `crates/core/src/records.rs`. A rewind marker or an
+attachment carrying conversation content after the covered end makes the summary stale and keeps
+the original session from being recycled. Routine attachment metadata leaves the summary current.
+An unrecognized attachment type also keeps the original, and the compatibility check reports its
+type as `attachment/<type>`.
+
 Incoming deliveries use the quiet, expandable notice row, not a prompt bubble. They do not
 become the newest human prompt, confirm a send, appear in recall or Rewind, or split a Branch cut
 or a set of changed files. An idle delivery that starts a turn can reveal a rewind only if it

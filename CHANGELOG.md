@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- A rewind or a new attachment with conversation content makes an earlier handover summary stale and keeps the original session. Switch also keeps the original when it sees an attachment type it does not recognize.
+
 - Sessions written by newer Claude Code versions (2.1.340 and later) are handled as before again: their new bookkeeping records no longer make a finished handover summary count as out of date, keep a handed-over original from being cleaned up, hide a session from **Clean up duplicates…** or leave an account copy unverified. A tool call that began and never finished still counts as a change.
 
 ## 0.1.29 (2026-12-18)

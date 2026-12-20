@@ -25,7 +25,7 @@ pub enum Kind {
     /// A tool is at work. The call's own record says the same and more, once it is written; until
     /// then this is the only trace of it, so it is a change, and [`Calls`] looks for that record.
     Running,
-    /// Part of the conversation, or what Claude hears at the next turn.
+    /// Part of the conversation, a change to its history, or new material for the next turn.
     Conversation,
     /// The conversation goes on, or began, in another transcript. Nothing here can tell whether
     /// that one is covered, so a session holding one is kept.
@@ -37,11 +37,7 @@ pub enum Kind {
 pub fn kind(record: &Value) -> Kind {
     match record["type"].as_str().unwrap_or_default() {
         "user" | "assistant" => Kind::Conversation,
-        "attachment" => match record["attachment"]["type"].as_str() {
-            Some("queued_command") => Kind::Conversation,
-            Some(_) => Kind::Aside,
-            None => Kind::Unknown,
-        },
+        "attachment" => attachment_kind(&record["attachment"]),
         "queue-operation" => match record["operation"].as_str() {
             Some("enqueue") => Kind::Conversation,
             Some("remove" | "dequeue" | "popAll") => Kind::Bookkeeping,
@@ -60,6 +56,8 @@ pub fn kind(record: &Value) -> Kind {
             | "bridge_status" => Kind::Conversation,
             _ => Kind::Unknown,
         },
+        // Rewind markers can be the only record of turns being taken back.
+        "last-prompt" if record["rewound"] == true || record.get("cutUuid").is_some() => Kind::Conversation,
         "custom-title" | "last-prompt" => Kind::Aside,
         // Which agent the session runs as: it changes how the conversation goes on.
         "agent-setting" => Kind::Conversation,
@@ -104,8 +102,48 @@ pub fn kind(record: &Value) -> Kind {
     }
 }
 
-/// The name of a record Switch has not classified (`type`, `system/<subtype>` or
-/// `queue-operation/<operation>`); `None` for one it knows.
+fn attachment_kind(attachment: &Value) -> Kind {
+    match attachment["type"].as_str().unwrap_or_default() {
+        "queued_command" => Kind::Conversation, // A queued prompt or delivery.
+        "file" | "directory" | "at_mention_reference" => Kind::Conversation, // Supplied contents or references.
+        "compact_file_reference" => Kind::Conversation, // File context restored after compaction.
+        "edited_text_file" => Kind::Conversation, // Changed file snippets.
+        "task_status" | "poll_events" => Kind::Conversation, // Task and event updates.
+        "structured_output" => Kind::Conversation, // Structured result payload.
+        "hook_additional_context"
+        | "hook_success"
+        | "hook_system_message"
+        | "hook_blocking_error"
+        | "hook_non_blocking_error"
+        | "hook_stopped_continuation"
+        | "hook_cancelled" => Kind::Conversation, // Hook output, errors, or interruption.
+        "instructions" | "mcp_instructions_delta" | "nested_memory" => Kind::Conversation, // Loaded instructions or memory.
+        "invoked_skills" | "skill_mention" => Kind::Conversation, // Selected skills and restored skill context.
+        "plan_file_reference" => Kind::Conversation,              // A plan made available to Claude.
+        "goal_status" | "task_reminder" => Kind::Conversation,    // Goal and task state can include work details.
+        "session_cron_carry" | "workflow_keyword_request" => Kind::Conversation, // Carried scheduled work or a workflow request.
+        "critical_system_reminder" => Kind::Conversation,                        // May carry a substantive instruction.
+
+        "environment" | "date" | "session_context" | "credential_org" | "model" | "remote_session_change" => {
+            Kind::Aside
+        } // Session environment and routing.
+        "deferred_tools_record"
+        | "deferred_tools_delta"
+        | "skill_listing"
+        | "agent_listing_delta"
+        | "repl_mcp_servers" => Kind::Aside, // Inventories of available tools, skills, agents and servers.
+        "prompt_snapshot" => Kind::Aside, // Snapshot of the generated system prompt.
+        "silent_turn_reminder" | "total_tokens_reminder" | "batching_reminder_sent" => Kind::Aside, // Turn and token housekeeping.
+        "thinking_drop" | "read_truncation_notice" => Kind::Aside, // Notices about omitted context.
+        "auto_mode" | "auto_mode_exit" | "auto_mode_rules" | "command_permissions" => Kind::Aside, // Permission mode and its rules.
+        "plan_mode" | "plan_mode_exit" | "ultra_effort_enter" | "ultra_effort_exit" => Kind::Aside, // Plan and effort mode notices.
+        "workflow_size_guideline_change" => Kind::Aside, // Workflow sizing guidance.
+        _ => Kind::Unknown,
+    }
+}
+
+/// The name of a record Switch has not classified, including its subtype, operation or attachment
+/// type where applicable. Returns `None` for a known record.
 pub fn unclassified(record: &Value) -> Option<String> {
     if kind(record) != Kind::Unknown {
         return None;
@@ -117,7 +155,7 @@ pub fn unclassified(record: &Value) -> Option<String> {
         "attachment" => &record["attachment"]["type"],
         _ => return Some(name.to_owned()),
     };
-    Some(format!("{name}/{}", part.as_str().unwrap_or("(none)")))
+    Some(format!("{name}/{}", part.as_str().filter(|part| !part.is_empty()).unwrap_or("(none)")))
 }
 
 /// Whether the conversation is the same with `record` appended to it.
@@ -272,6 +310,9 @@ mod tests {
             (json!({"type":"system","subtype":"brand_new"}), "system/brand_new"),
             (json!({"type":"queue-operation","operation":"shuffle"}), "queue-operation/shuffle"),
             (json!({"type":"attachment"}), "attachment/(none)"),
+            (json!({"type":"attachment","attachment":{}}), "attachment/(none)"),
+            (json!({"type":"attachment","attachment":{"type":""}}), "attachment/(none)"),
+            (json!({"type":"attachment","attachment":{"type":"brand_new"}}), "attachment/brand_new"),
             (json!({"no":"type"}), "(no type)"),
             (json!([]), "(no type)"),
         ] {
@@ -281,6 +322,40 @@ mod tests {
         }
         for known in ["user", "api-request-route", "call-started", "continued-in", "last-prompt"] {
             assert_eq!(unclassified(&json!({"type":known})), None, "{known}");
+        }
+    }
+
+    #[test]
+    fn a_rewind_after_a_summary_changes_the_conversation() {
+        for skill_tail in [false, true] {
+            assert!(tail_covered(&lines(&[json!({"type":"last-prompt","leafUuid":"m","rewound":false})]), skill_tail));
+            for rewind in [
+                json!({"type":"last-prompt","rewound":true,"cutUuid":"u"}),
+                json!({"type":"last-prompt","rewound":true}),
+                json!({"type":"last-prompt","cutUuid":"u"}),
+            ] {
+                assert!(!tail_covered(&lines(&[rewind]), skill_tail));
+            }
+        }
+    }
+
+    #[test]
+    fn attachments_that_carry_content_invalidate_a_summary_on_their_own() {
+        for name in [
+            "file",
+            "directory",
+            "at_mention_reference",
+            "task_status",
+            "poll_events",
+            "hook_additional_context",
+            "hook_blocking_error",
+            "structured_output",
+        ] {
+            let record = json!({"type":"attachment","attachment":{"type":name}});
+            assert_eq!(kind(&record), Kind::Conversation, "{name}");
+            let tail = lines(&[record]);
+            assert!(!tail_covered(&tail, false), "{name}");
+            assert!(!tail_covered(&tail, true), "{name}");
         }
     }
 
@@ -300,8 +375,19 @@ mod tests {
     fn in_a_skills_tail_an_announced_call_needs_its_result() {
         // Announced before its message, as most are, and after it.
         let before = [started("t", "rm x"), delta("m-t"), call("t", "rm x"), result("t")];
-        let after = [call("t", "rm x"), started("t", "rm x"), delta("m-t"), result("t")];
-        for tail in [&before, &after] {
+        let after = [
+            call("t", "rm x"),
+            started("t", "rm x"),
+            delta("m-t"),
+            result("t"),
+            json!({"type":"api-request-route"}),
+            json!({"type":"repl-mode"}),
+            json!({"type":"attachment","attachment":{"type":"environment"}}),
+            json!({"type":"attachment","attachment":{"type":"date"}}),
+            json!({"type":"attachment","attachment":{"type":"model"}}),
+            json!({"type":"attachment","attachment":{"type":"total_tokens_reminder"}}),
+        ];
+        for tail in [&before[..], &after[..]] {
             assert!(tail_covered(&lines(tail), true));
             assert!(!tail_covered(&lines(tail), false), "the session's own turns");
             assert!(!tail_covered(&lines(&tail[..3]), true), "still running");

@@ -440,6 +440,10 @@ fn newer_bookkeeping_after_the_handover_recycles_and_a_started_call_keeps() {
     for (extra, goes) in [
         (json!({"type":"api-request-route","provider":"p","credential":"c"}), true),
         (json!({"type":"repl-mode","replMode":true}), true),
+        (json!({"type":"attachment","attachment":{"type":"environment"}}), true),
+        (json!({"type":"last-prompt","rewound":true,"cutUuid":"u1"}), false),
+        (json!({"type":"attachment","attachment":{"type":"file"}}), false),
+        (json!({"type":"attachment","attachment":{"type":"new_attachment"}}), false),
         (json!({"type":"call-started","toolUseId":"t","name":"Bash","input":{}}), false),
         (json!({"type":"file-history-delta","messageId":"m","backup":{}}), false),
         (json!({"type":"continued-in","continuedInSessionId":"x"}), false),

@@ -76,6 +76,9 @@ mod tests {
         std::fs::write(dir.join("b.jsonl"), new).unwrap();
         let found = unclassified(&transcripts(&dir));
         assert_eq!(found, Unknown::from([("new-kind".to_owned(), 2), ("system/new".to_owned(), 1)]));
+        std::fs::write(dir.join("b.jsonl"), "{\"type\":\"attachment\",\"attachment\":{\"type\":\"new_attachment\"}}\n")
+            .unwrap();
+        assert_eq!(unclassified(&transcripts(&dir)), Unknown::from([("attachment/new_attachment".to_owned(), 1)]));
         assert_eq!(main(&[dir.to_string_lossy().into_owned()]), 1);
         let _ = std::fs::remove_dir_all(&dir);
     }
