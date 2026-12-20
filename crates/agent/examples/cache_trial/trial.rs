@@ -167,6 +167,12 @@ pub fn root(o: &Options) -> PathBuf {
     std::env::temp_dir().join(format!("cs-cache-trial-{}-{}", std::process::id(), o.seed))
 }
 
+/// The characters a request carries of `conversation`: the content of each message, as the wire
+/// has it, without the ids and notes Switch keeps to itself.
+fn carried(conversation: &Conversation) -> usize {
+    conversation.messages().iter().map(|m| serde_json::to_string(&m.content).map_or(0, |c| c.len())).sum()
+}
+
 /// What a run sent. The provider's client asks of it before every request, oi-kit's own new tries
 /// of a failed one included, and a request beyond a limit is refused: nothing goes out for it.
 #[derive(Default)]
@@ -249,9 +255,7 @@ fn one(
         // Opened again for each turn, as a tab is when it is closed and opened, and one request
         // each: the provider's client refuses what goes beyond, tries again included.
         let config = config(o, folder, spent);
-        spent.lock().unwrap().reserve(
-            serde_json::to_string(&conversation).map_or(0, |c| c.len()) + config.system_prompt.len() + question.len(),
-        );
+        spent.lock().unwrap().reserve(carried(&conversation) + config.system_prompt.len() + question.len());
         let (tx, wake) = mpsc::channel();
         let tx = Mutex::new(tx);
         let told = Arc::new(move || {
