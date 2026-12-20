@@ -570,8 +570,9 @@ impl Session {
             .with_wake(config.wake)
             .with_private(&config.private_folders);
         cx.bash_rules = Some(config.rules.clone());
-        config.command_output.remember_key(&config.api_key);
-        cx.command_output = config.command_output.clone();
+        let command_output = config.command_output.get_or_insert_with(Default::default);
+        command_output.remember_key(&config.api_key);
+        cx.command_output = command_output.clone();
         if let Some((parent_undo, anchor)) = &config.parent_undo {
             cx = cx.with_parent_undo(parent_undo.clone(), anchor.clone());
         }

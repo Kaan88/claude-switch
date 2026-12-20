@@ -148,7 +148,7 @@ pub struct Config {
     /// A subagent's: its parent's servers, shared.
     pub(crate) shared_mcp: Option<std::sync::Arc<crate::mcp::Mcp>>,
     pub(crate) capture_scope: Option<Vec<uuid::Uuid>>,
-    pub(crate) command_output: crate::redact::CommandOutput,
+    pub(crate) command_output: Option<crate::redact::CommandOutput>,
     pub(crate) parent_undo: Option<(std::sync::Arc<crate::undo::Undo>, String)>,
     /// A ChatGPT sign-in: requests carry its access token, refreshed as needed, in place of
     /// `api_key` (roadmap M4 A9).
@@ -189,7 +189,7 @@ impl Config {
             mcp_servers: Vec::new(),
             shared_mcp: None,
             capture_scope: None,
-            command_output: Default::default(),
+            command_output: None,
             parent_undo: None,
             signed: None,
             search: None,
