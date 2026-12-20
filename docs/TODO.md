@@ -54,6 +54,24 @@ Updated 2026-12-14. Read `DESIGN.md` first.
 
 ## Open
 
+- **An automatic handover never lands in a chat that keeps being woken** (owner, 2026-12-20: "handover failed on this chat
+  overnight. context is at 774k"). Claude tab, session `9c43a701`, point 400K. `handover-starts.log` has automatic starts at
+  04:44 (370K) and 04:54 (396K), then none until 11:56, though the agent ended nearly every turn with `ROLLOVER: READY`. Worker
+  reports started a new turn every few minutes. At 12:02 a summary was finished and saved (180 KB), but the chat did not
+  continue from it. Probable cause, not proven (the log gives no reason): a turn that starts while the summary is written makes
+  it count as out of date, and after two tries Switch stops trying. To do:
+  - Log why a start was dropped, and say it in the tab: today nothing shows that the handover gave up.
+  - Keep trying after a drop, with growing pauses, for as long as the chat is past its point.
+  - Let it land: hold back reports of background jobs while the summary is written and deliver them to the continued session,
+    or add what came in since to the finished summary instead of throwing it away.
+  - At the hard limit, hand over with the last finished summary plus the newest turns rather than letting the chat grow.
+  - The summary repeats every rollover note of the last turns (126 KB of 180 KB here): keep only the newest note.
+
+- **Claude tabs' handovers: recent messages word for word, summaries in the background** (owner, 2026-12-20: "yes"). Right after
+  the native tabs release, together with the entry above. The shared parts come with #174: keep the newest part of the chat, tool
+  results included, as it was (growing with the model's window), and write the summary ahead of time, so that a handover is quick
+  and a retry does not start over.
+
 - **A save that ends can undo another window's endpoint change** (found 2026-12-20 in the review of #166; older than it).
   `crates/core/src/config.rs`, `carry_edits`, from `config_applied` in `bins/claude-switch/src/state/recovery.rs`: a save that did
   not touch `nativeAgent` brings another window's endpoint change into its result; an endpoint edited here meanwhile is carried by

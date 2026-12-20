@@ -366,35 +366,21 @@ impl Inner {
         self.submit_text(id, text, false);
     }
     fn submit_text(&mut self, id: String, text: PromptText, handover: bool) {
-        let was_read_only = self.session.writer_status().is_err();
-        let before = was_read_only.then(|| (self.session.conversation(), self.session.staged()));
-        match self.session.try_take_writer() {
-            Ok(_) if was_read_only => {
+        match self.session.prepare_action() {
+            Ok(true) => {
                 self.status.notice = None;
-                self.status.title = self.session.title();
-                let staged = self.session.staged();
-                let (conversation_changed, undo_changed) = before
-                    .map(|(conversation, undo)| (conversation != self.session.conversation(), undo != staged))
-                    .unwrap_or_default();
-                let notice = match (conversation_changed || self.session.is_asking(), undo_changed) {
-                    (true, true) => Some("The conversation and staged undo changed. Review them, then send again."),
-                    (true, false) => Some("The conversation changed. Review it, then send again."),
-                    (false, true) => Some("The staged undo changed. Review it, then send again."),
-                    (false, false) => None,
-                };
-                self.status.revert = staged.map(|s| revert_info(&s, self.session.cwd(), 0));
                 self.status_changed = true;
-                if let Some(notice) = notice {
-                    self.status.outgoing.retain(|outgoing| outgoing.id != id);
-                    self.early.push(Update::PutBack { id, text });
-                    self.notice(notice);
-                    return;
-                }
             }
-            Ok(_) => {}
+            Ok(false) => {}
+            Err(claude_switch_agent::session::ActionError::Changed(why)) => {
+                self.status.outgoing.retain(|outgoing| outgoing.id != id);
+                self.early.push(Update::PutBack { id, text });
+                self.notice(why);
+                return;
+            }
             Err(why) => {
                 self.set_outgoing(&id, text, SendState::Held);
-                self.notice(&why);
+                self.notice(&why.to_string());
                 return;
             }
         }
@@ -735,12 +721,7 @@ impl Inner {
             }
             Command::SendCommitRevert { operation, id, text, expected } => {
                 self.ack(operation);
-                if self.status.revert.as_ref().is_none_or(|r| !r.same_boundary(&expected)) {
-                    self.notice(crate::opencode_chat::types::REVERT_CHANGED);
-                    self.early.push(Update::PutBack { id, text });
-                    return;
-                }
-                match self.session.commit_undo() {
+                match self.session.commit_undo_if(|staged| confirmed_undo(staged, &expected, self.session.cwd())) {
                     Ok(()) => {
                         self.status.revert = None;
                         self.status_changed = true;
@@ -754,11 +735,10 @@ impl Inner {
             }
             Command::RevertStage { message_id, files } => self.stage_undo(message_id, files),
             Command::RevertClear { expected, restore_files } => {
-                if self.status.revert.as_ref().is_none_or(|r| !r.same_boundary(&expected)) {
-                    self.notice(crate::opencode_chat::types::REVERT_CHANGED);
-                    return;
-                }
-                match self.session.redo(restore_files) {
+                match self
+                    .session
+                    .redo_if(restore_files, |staged| confirmed_undo(staged, &expected, self.session.cwd()))
+                {
                     Ok(left) => {
                         self.status.revert = None;
                         self.built = self.built.map(|_| u64::MAX);
@@ -777,15 +757,26 @@ impl Inner {
                 }
             }
             Command::Model(m) => {
-                if self.status.model.as_ref() != Some(&m)
-                    || self.meter.endpoint_changed.load(std::sync::atomic::Ordering::Relaxed)
-                {
-                    if self.session.is_running() || self.session.is_asking() {
-                        self.notice("The model changes once this turn is over.");
-                    } else if self.meter.jobs.load(std::sync::atomic::Ordering::Relaxed) {
-                        self.notice(WAITS_FOR_JOBS);
+                const WAIT: &str = "The model changes once this turn is over.";
+                let shown = self.status.model.as_ref() == Some(&m);
+                let rebinding = self.meter.endpoint_changed.load(std::sync::atomic::Ordering::Relaxed);
+                let queued = {
+                    let mut pending = self.meter.switch.lock().unwrap();
+                    if shown && (pending.is_some() || !rebinding) {
+                        *pending = None;
+                        false
+                    } else {
+                        *pending = Some(m);
+                        true
                     }
-                    *self.meter.switch.lock().unwrap() = Some(m);
+                };
+                if queued && (self.session.is_running() || self.session.is_asking()) {
+                    self.notice(WAIT);
+                } else if queued && self.meter.jobs.load(std::sync::atomic::Ordering::Relaxed) {
+                    self.notice(WAITS_FOR_JOBS);
+                } else if !queued && matches!(self.status.notice.as_deref(), Some(WAIT | WAITS_FOR_JOBS)) {
+                    self.status.notice = None;
+                    self.status_changed = true;
                 }
             }
             Command::Earlier => {
@@ -1343,6 +1334,22 @@ impl Inner {
             return None;
         }
         let first = self.built.is_none();
+        if self.built != Some(version) {
+            let staged = self.session.staged().map(|staged| revert_info(&staged, self.session.cwd(), 0));
+            let same = match (&self.status.revert, &staged) {
+                (Some(old), Some(new)) => old.same_boundary(new),
+                _ => self.status.revert.is_none() && staged.is_none(),
+            };
+            if !same {
+                self.status.revert = staged;
+                self.status_changed = true;
+            }
+            let title = self.session.title();
+            if self.status.title != title {
+                self.status.title = title;
+                self.status_changed = true;
+            }
+        }
         self.built = Some(version);
         let shown = self.session.shown();
         // Only the last pages of a long conversation are drawn; Earlier adds a page.
@@ -1434,7 +1441,7 @@ impl Inner {
         // Transferred notices can precede the armed handover's first prompt.
         let session = (shown.iter().any(|s| !matches!(s.kind, ShownKind::Background(_)))
             || !self.live.is_empty()
-            || !self.status.outgoing.is_empty())
+            || self.status.outgoing.iter().any(|o| o.state != SendState::Held))
         .then(|| self.session.id().to_owned());
         if session != self.status.session {
             self.status.session = session;
@@ -1467,6 +1474,14 @@ impl Inner {
 }
 
 /// The pane's view of a staged undo: its prompt and what it did to each file.
+fn confirmed_undo(staged: Option<&Staged>, expected: &RevertInfo, cwd: &Path) -> Result<(), String> {
+    if staged.is_some_and(|staged| revert_info(staged, cwd, 0).same_boundary(expected)) {
+        Ok(())
+    } else {
+        Err(crate::opencode_chat::types::REVERT_CHANGED.into())
+    }
+}
+
 fn revert_info(staged: &Staged, cwd: &Path, hidden: usize) -> RevertInfo {
     RevertInfo {
         message_id: staged.message_id.clone(),

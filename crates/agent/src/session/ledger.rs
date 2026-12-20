@@ -438,7 +438,8 @@ fn a_reader_refreshes_the_ledger_only_after_taking_the_writer() {
     finish(ledger, &b);
     assert!(reader.settle().is_err());
     drop(owner);
-    assert!(reader.try_take_writer().unwrap());
+    assert!(matches!(reader.prepare_action(), Err(ActionError::Changed(_))));
+    assert!(!reader.prepare_action().unwrap());
     reader.compact("summary", reader.version()).unwrap();
     assert_eq!(reader.conversation().last().unwrap().as_concat_text().matches("REPORT_END").count(), 1);
 }

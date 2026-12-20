@@ -746,7 +746,7 @@ impl AppState {
     /// handover writer in Settings, as Claude tabs' handovers: the chosen OpenCode model, then
     /// Claude (Haiku) on the current account. When neither writes it (no Claude account in Switch,
     /// no Claude Code), the tab's own model does; its endpoint already has the conversation.
-    fn native_summary_job(&self, id: u64, in_place: bool) -> Result<Option<SummaryJob>, String> {
+    fn native_summary_job(&self, id: u64) -> Result<Option<SummaryJob>, String> {
         use claude_switch_core::helpers::Writer;
         let tab = self.tabs.get(id).ok_or("The tab was closed.")?;
         let native = tab.native.clone().ok_or("Not a native tab.")?;
@@ -756,7 +756,7 @@ impl AppState {
         };
         let basis = self.native_session(id).ok_or("The tab was closed.")?.prepare_history_read()?;
         let live = self.native_lives.get(&id).ok_or("The native tab was closed.")?;
-        if in_place && live.history.as_ref().is_some_and(|history| history.is_current().ok() == Some(false)) {
+        if live.history.as_ref().is_some_and(|history| !history.is_current().unwrap_or(false)) {
             live.meter.history_changed.store(true, Ordering::Relaxed);
             self.opencode_chat_wake()();
             return Ok(None);
@@ -839,7 +839,7 @@ impl AppState {
             self.toast("The demo writes no handover.".into(), Instant::now());
             return;
         }
-        match self.native_summary_job(id, false) {
+        match self.native_summary_job(id) {
             Ok(None) => {}
             Ok(Some(summary)) => {
                 if let Some(s) = self.native_session(id) {
@@ -865,7 +865,7 @@ impl AppState {
             self.toast("The demo compacts nothing.".into(), Instant::now());
             return;
         }
-        match self.native_summary_job(id, true) {
+        match self.native_summary_job(id) {
             Ok(None) => {}
             Ok(Some(summary)) => {
                 let live = self.native_lives.entry(id).or_default();
@@ -964,9 +964,10 @@ impl AppState {
             let source = self.native_session(*id);
             // The conversation must be as it was when the summary was started, and at rest: a
             // message sent meanwhile would be in neither the summary nor the new session.
-            let still_current = self
-                .native_session(*id)
-                .is_some_and(|session| !session.is_running() && !session.is_asking() && session.version() == basis);
+            let still_current = self.native_session(*id).is_some_and(|session| {
+                session.prepare_history_read().ok() == Some(basis)
+                    && session.history_file().is_some_and(|history| history.is_current().unwrap_or(false))
+            });
             if !still_current {
                 if let Some(s) = source {
                     s.handing_over(false);
@@ -1002,7 +1003,14 @@ impl AppState {
         let tab = self.tabs.get(id).ok_or("The tab was closed.")?;
         let (old, folder) = (tab.native.clone().ok_or("Not a native tab.")?, tab.folder.clone().ok_or("No folder.")?);
         let native = NativeTab { session: crate::opencode_chat::new_session_id(), ..old };
-        let (pane, live) = self.native_pane(&folder, &native, Some(text.into()), Vec::new(), true, None)?;
+        let mut unsent = tab.opencode_chat.as_ref().map(|pane| pane.attach().unsent).unwrap_or_default();
+        if let Some(draft) = tab.opencode_chat.as_ref().and_then(|pane| pane.draft()) {
+            unsent.push(crate::opencode_chat::types::Unsent::new(
+                format!("draft_{}", crate::opencode_chat::new_session_id()),
+                draft.prompt,
+            ));
+        }
+        let (pane, live) = self.native_pane(&folder, &native, Some(text.into()), unsent, true, None)?;
         let next = live.meter.session().ok_or("The new tab was closed.")?;
         self.native_session(id).ok_or("The tab was closed.")?.handover_to(basis, &next)?;
         let tab = self.tabs.get_mut(id).ok_or("The tab was closed.")?;

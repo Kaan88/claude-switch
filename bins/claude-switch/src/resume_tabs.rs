@@ -67,6 +67,48 @@ struct OpenCodeChatRow {
     unsent: Vec<crate::opencode_chat::types::Unsent>,
 }
 
+/// Combine native window snapshots before dropping any duplicate session rows.
+fn merge_native_work(kept: &mut Entry, other: &mut Entry) {
+    kept.active |= other.active;
+    for (key, seen) in std::mem::take(&mut other.native_requests) {
+        kept.native_requests.entry(key).and_modify(|old| *old |= seen).or_insert(seen);
+    }
+    let Some(mut incoming) = other.opencode_chat.take() else { return };
+    let Some(work) = &mut kept.opencode_chat else {
+        kept.opencode_chat = Some(incoming);
+        return;
+    };
+    for mut message in incoming.unsent.drain(..) {
+        if let Some(existing) = work.unsent.iter_mut().find(|u| u.id == message.id) {
+            if existing.text == message.text {
+                existing.cancelling |= message.cancelling;
+                continue;
+            }
+            // Preserve differing copies of a message without reusing its submission id.
+            let copy = format!("draft_copy_{}_", message.id);
+            let named = copy.len() + 32 <= crate::opencode_chat_tab::MAX_ID_LEN;
+            if named && work.unsent.iter().any(|u| u.id.starts_with(&copy) && u.text == message.text) {
+                continue;
+            }
+            let prefix = if named { &copy } else { "draft_copy_" };
+            message.id = format!("{prefix}{}", crate::opencode_chat::new_session_id());
+            message.cancelling = false;
+        }
+        work.unsent.push(message);
+    }
+    if work.draft.is_none() {
+        work.draft = incoming.draft;
+    } else if let Some(draft) = incoming.draft
+        && work.draft.as_ref().is_none_or(|kept| kept.prompt != draft.prompt)
+        && !work.unsent.iter().any(|u| u.id.starts_with("draft_") && u.text == draft.prompt)
+    {
+        work.unsent.push(crate::opencode_chat::types::Unsent::new(
+            format!("draft_{}", crate::opencode_chat::new_session_id()),
+            draft.prompt,
+        ));
+    }
+}
+
 /// Preserve OpenCode unsent messages in full without clipping text or dropping entries beyond a
 /// count cap (limits are enforced before accepting new text or sends in the composer).
 fn clean_oc_unsent(items: &[crate::opencode_chat::types::Unsent]) -> Vec<crate::opencode_chat::types::Unsent> {
@@ -812,10 +854,13 @@ fn decode_with(text: &str, files: &pictures::Files) -> VecDeque<Entry> {
     let mut out: VecDeque<Entry> = VecDeque::new();
     for row in rows {
         if row["kind"] == "native" {
-            if let Some(entry) = native_of(&row, files)
-                && oc_sessions.insert(offer::key(&entry))
-            {
-                out.push_back(entry);
+            if let Some(mut entry) = native_of(&row, files) {
+                let key = offer::key(&entry);
+                if let Some(kept) = out.iter_mut().find(|row| row.native.is_some() && offer::key(row) == key) {
+                    merge_native_work(kept, &mut entry);
+                } else {
+                    out.push_back(entry);
+                }
             }
             continue;
         }
@@ -2656,6 +2701,34 @@ impl AppState {
 
     /// Reopens a native tab from its history file, with the endpoint and model it ran on.
     fn restore_native(&mut self, item: Entry, native: crate::native_chat_tab::NativeTab) {
+        if let Some(tab) =
+            self.tabs.list.iter_mut().find(|tab| tab.native.as_ref().is_some_and(|open| open.session == native.session))
+            && let Some(pane) = tab.opencode_chat.as_mut()
+        {
+            let attach = pane.attach();
+            let draft = pane.draft();
+            let mut merged = item.clone();
+            merged.native_requests = tab.attention.request_marks();
+            merged.opencode_chat = Some(OpenCodeChatRow {
+                requests: Default::default(),
+                session: None,
+                planned_session: None,
+                project: None,
+                draft: draft.clone(),
+                unsent: attach.unsent.clone(),
+            });
+            let mut incoming = item.clone();
+            merge_native_work(&mut merged, &mut incoming);
+            if let Some(work) = merged.opencode_chat {
+                let new = work.unsent.into_iter().filter(|u| !attach.unsent.iter().any(|old| old.id == u.id)).collect();
+                pane.adopt_native_work(work.draft.filter(|_| draft.is_none()), new);
+            }
+            tab.attention.restore_requests(merged.native_requests);
+            if item.active {
+                self.restore.active = Some(tab.id);
+            }
+            return;
+        }
         let (draft, unsent) =
             item.opencode_chat.as_ref().map(|chat| (chat.draft.clone(), chat.unsent.clone())).unwrap_or_default();
         match self.open_native_agent_tab_with_unsent(&item.cwd, Some(native), draft, unsent) {

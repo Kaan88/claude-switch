@@ -145,6 +145,45 @@ fn two_window_takeover_inherits_side_files_and_the_owners_restore_preference() {
 }
 
 #[test]
+fn restoring_private_and_owner_native_rows_keeps_both_drafts_and_each_held_message() {
+    use claude_switch_core::config::{Endpoint, NativeFormat, NativeModel};
+    let Fixture { _scratch: _keep, mut app, file } = fixture("cs-native-two-window-restore");
+    let native = |draft: &str, id: &str, text: &str| {
+        serde_json::json!({
+            "kind": "native", "folder": file.parent().unwrap(), "active": false,
+            "session": A, "endpoint": "Test", "model": "sonnet", "draft": draft,
+            "unsent": [{"id": "common", "text": "shared"}, {"id": id, "text": text}],
+        })
+    };
+    let owner = native("owner draft", "owner", "owner held");
+    let reader = native("reader draft", "reader", "reader held");
+    std::fs::write(&file, serde_json::json!([owner.clone(), owner]).to_string()).unwrap();
+    std::fs::write(file.with_file_name("terminal-tabs-window-2-1.json"), serde_json::json!([reader]).to_string())
+        .unwrap();
+    let model = claude_switch_agent::fake::FakeModel::start(Vec::new());
+    app.config.native_agent.endpoints = vec![Endpoint {
+        name: "Test".into(),
+        base_url: model.url.clone(),
+        format: NativeFormat::Anthropic,
+        key_env: None,
+        chatgpt: false,
+        cold_minutes: None,
+        models: vec![NativeModel { id: "sonnet".into(), context_window: None, efforts: Vec::new() }],
+    }];
+    app.load_tab_restore();
+    assert_eq!(app.restore.pending.len(), 1);
+    app.next_restore_tab(Instant::now());
+    let native: Vec<_> = app.tabs.list.iter().filter(|t| t.native.is_some()).collect();
+    assert_eq!(native.len(), 1);
+    let pane = native[0].opencode_chat.as_ref().unwrap();
+    assert_eq!(pane.draft().unwrap().prompt.full, "owner draft");
+    let mut held: Vec<_> = pane.attach().unsent.into_iter().map(|u| u.text.full).collect();
+    held.sort();
+    assert_eq!(held, ["owner held", "reader draft", "reader held", "shared"]);
+    assert!(model.model_requests().is_empty());
+}
+
+#[test]
 fn two_window_conflict_cannot_delete_an_adopted_draft_that_is_not_in_the_private_file() {
     let Fixture { _scratch: _keep, mut app, file } = fixture("cs-adopt-conflict");
     let orphan = file.with_file_name("terminal-tabs-window-2-1.json");
