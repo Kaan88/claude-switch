@@ -193,6 +193,65 @@ fn one_turn_crosses_twice_without_repeating_tools() {
     assert_eq!(s.shown().iter().filter(|x| matches!(x.kind, ShownKind::Compacted(_))).count(), 2);
 }
 
+#[test]
+fn ten_dense_files_in_pieces_with_zero_usage_on_a_32k_window() {
+    let dir = Dir::new("dense-files");
+    let mut replies = Vec::new();
+    for file in 0..10 {
+        let name = format!("file-{file}.txt");
+        let text = (1..=300)
+            .map(|line| format!("row{file}-{line:03} {}\n", "123 45 up go 6 7 ".repeat(4)))
+            .collect::<String>();
+        std::fs::write(dir.0.join(&name), text).unwrap();
+        for offset in [1, 101, 201] {
+            replies.push(fake::openai_turn(
+                &[],
+                &[fake::Call(
+                    &format!("read-{file}-{offset}"),
+                    "Read",
+                    serde_json::json!({"file_path":name,"offset":offset,"limit":100}),
+                )],
+                Some(Tokens::default()),
+            ));
+        }
+    }
+    replies.push(fake::openai_turn(&["done"], &[], Some(Tokens::default())));
+    let model = FakeModel::start(replies);
+    let n = Arc::new(AtomicUsize::new(0));
+    let mut c = Config::new(Format::OpenAi, &model.url, Secret::new("k"), "gemini-4-neon");
+    c.context_window = Some(32_000);
+    c.cwd = dir.0.clone();
+    c.compaction = Some(counted(n.clone()));
+    let (tx, rx) = mpsc::channel();
+    let s = Session::open_file(
+        "dense",
+        c,
+        &dir.0.join("dense.jsonl"),
+        Arc::new(move || {
+            let _ = tx.send(());
+        }),
+    )
+    .unwrap();
+    s.send("Keep original order. Never edit the files.");
+    let events = idle(&s, &rx);
+    assert!(matches!(events.last(), Some(Event::Idle(End::Done))));
+    assert!(n.load(Ordering::Relaxed) >= 3);
+    let requests = model.model_requests();
+    assert_eq!(requests.len(), 31);
+    for (i, request) in requests.iter().enumerate() {
+        let wire = request.json()["messages"].to_string();
+        assert!(wire.contains("Keep original order. Never edit the files."), "request {i}");
+        if i > 0 {
+            let file = (i - 1) / 3;
+            let offset = (i - 1) % 3 * 100 + 1;
+            assert!(wire.contains(&format!("row{file}-{offset:03}")), "request {i}");
+            assert!(wire.contains(&format!("row{file}-{:03}", offset + 99)), "request {i}");
+            let id = format!("read-{file}-{offset}");
+            assert_eq!(events.iter().filter(|e| matches!(e,Event::ToolResult{id:k,..} if k==&id)).count(), 1);
+        }
+    }
+}
+
 fn full() -> fake::Reply {
     fake::error(
         true,
