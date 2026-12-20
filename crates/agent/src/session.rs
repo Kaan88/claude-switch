@@ -51,11 +51,6 @@ impl Drop for Inner {
             let _ = std::fs::remove_dir_all(crate::undo::Undo::dir(&self.undo));
         }
         if let Some(file) = &self.file {
-            let mut sealed = self.inner.tools.context().shells.sealed.lock().unwrap();
-            if !*sealed && self.inner.config.wake && state.asking.is_empty() && file.writer_status().is_ok() {
-                let _ = self.inner.save_news();
-            }
-            *sealed = true;
             file.close_writer();
         }
     }
@@ -1154,6 +1149,11 @@ impl Drop for Session {
         {
             // An idle turn may still be waking the window. It has finished writing, so a
             // reopen can claim ownership now even if that task still holds the last Inner.
+            let mut sealed = self.inner.tools.context().shells.sealed.lock().unwrap();
+            if !*sealed && self.inner.config.wake && state.asking.is_empty() && file.writer_status().is_ok() {
+                let _ = self.inner.save_news();
+            }
+            *sealed = true;
             file.close_writer();
         }
     }
