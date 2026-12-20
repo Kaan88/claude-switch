@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 use claude_switch_core::transcript::{Item, ItemId, ItemKind, NoticeKind};
 use mdshared_text::Bitmap;
 use mdshared_ui::gfx::{Gfx, Painter, Rect};
-use mdshared_ui::host::Button;
+use mdshared_ui::host::{Button, KeyPress};
 use mdshared_ui::keys::{KeyName, Mods};
 use mdshared_ui::theme::{DARK, LIGHT};
 
@@ -724,7 +724,7 @@ fn native_held_send_now_confirms_the_same_prompt_without_clearing_the_composer()
 }
 
 #[test]
-fn recovered_drafts_offer_put_back_and_discard_without_a_send_action() {
+fn discarding_a_recovered_native_draft_checkpoints_its_removal() {
     use super::OutgoingHit;
     use crate::opencode_chat::types::{Outgoing, SendState};
 
@@ -732,7 +732,7 @@ fn recovered_drafts_offer_put_back_and_discard_without_a_send_action() {
     let mut status = ready_status_with_commands();
     let id = "draft_saved".to_owned();
     status.outgoing = vec![Outgoing { id: id.clone(), text: "Unsaved text".into(), state: SendState::Draft }];
-    port.push(Update::Status(Box::new(status)));
+    port.push(Update::Status(Box::new(status.clone())));
     let mut pane = OpenCodePane::new(Box::new(port.clone()), PathBuf::from("C:/repo"), "Other draft".into());
     pane.set_native();
     let now = Instant::now();
@@ -740,7 +740,13 @@ fn recovered_drafts_offer_put_back_and_discard_without_a_send_action() {
     assert!(pane.outgoing_hit_rect(&OutgoingHit::SendNow(id.clone())).is_none());
     assert!(pane.outgoing_hit_rect(&OutgoingHit::TakeBack(id.clone())).is_some());
     assert!(pane.outgoing_hit_rect(&OutgoingHit::DiscardDraft(id.clone())).is_some());
-    pane.activate_outgoing(OutgoingHit::DiscardDraft(id.clone()), now);
+    pane.outgoing_focus = Some(OutgoingHit::DiscardDraft(id.clone()));
+    status.outgoing.clear();
+    port.push(Update::Status(Box::new(status)));
+    let enter = KeyPress { name: Some(KeyName::Enter), mods: Mods::default(), text: None, repeat: false };
+    let out = crate::opencode_chat_tab::ChatPane::key(&mut pane, now, &enter);
+    assert_eq!(out.actions, [crate::opencode_chat_tab::HostAction::Checkpoint]);
+    assert!(pane.attach().unsent.is_empty());
     assert_eq!(port.take_commands(), [Command::DiscardDraft { id }]);
     assert_eq!(pane.draft(), "Other draft");
 }

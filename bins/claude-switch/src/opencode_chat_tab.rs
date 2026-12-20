@@ -55,6 +55,7 @@ pub struct DrawCtx {
 /// Actions a [`ChatPane`] can ask the window host to perform.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum HostAction {
+    Checkpoint,
     ChoosePictures,
     ReviewWork,
     /// Open another native chat in the source folder. None requests a fresh tab.
@@ -1320,6 +1321,7 @@ impl AppState {
     ) {
         for action in actions {
             match action {
+                HostAction::Checkpoint => self.checkpoint_input(now),
                 HostAction::OpenSession(target) if self.tabs.get(tab_id).is_some_and(|t| t.native.is_some()) => {
                     self.open_from_native_picker(tab_id, target);
                 }

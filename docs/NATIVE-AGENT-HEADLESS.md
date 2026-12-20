@@ -146,6 +146,9 @@ people go to stderr.
   has none there.
 - `permission_denials`: the declined calls, a subagent's with `parent_tool_use_id`.
 - `user_message_uuids`: the messages that went into this turn.
+- Reusing a UUID returns a separate error result with `is_error: true`, `error_kind: "duplicate_uuid"`,
+  and the UUID in `rejected_user_message_uuid`. The error says whether that UUID was already recorded
+  or is still waiting. A job whose only input is rejected exits with status 2. To retry, send a new UUID.
 
 **There is one result per turn**, so a job with one prompt and no background command has one. The
 last line is always a result, also for a wrong command line, whenever the program can still write.

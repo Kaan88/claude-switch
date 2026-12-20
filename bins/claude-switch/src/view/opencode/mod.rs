@@ -78,6 +78,8 @@ const HELD_LABEL: &str = "Send now";
 const HELD_TIP: &str = "Starts a new turn with the waiting messages, in order. Otherwise they go in, first, with your \
                         next message.";
 const HELD_NOTE: &str = "Not sent: stopped before it went in. Your next message sends it first.";
+const NATIVE_HELD_NOTE: &str = "Waiting for you to choose Send now.";
+const NATIVE_HELD_TIP: &str = "Start a new turn with this message.";
 const HELD_SENDING_NOTE: &str = "Sending it now…";
 /// Widest a wrapped tooltip gets.
 const TIP_W: f32 = 320.0;
@@ -85,6 +87,7 @@ const TIP_W: f32 = 320.0;
 /// What `OpenCodePane` asks its host (tab/window) to perform.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PaneEvent {
+    Checkpoint,
     ChoosePictures,
     ReviewWork,
     NewSession,
@@ -141,6 +144,7 @@ impl OutButton {
 
 /// What every row's Send now shares in one frame: whether it can go at all, and why not.
 struct SendNowGate {
+    native: bool,
     ready: bool,
     /// Why it waits whatever the row: a question to answer, or a Take back to settle.
     wait: Option<&'static str>,
@@ -1421,7 +1425,14 @@ impl OpenCodePane {
                     ],
                 ),
                 SendState::Held => (
-                    if self.status.sending_now { HELD_SENDING_NOTE } else { HELD_NOTE }.to_owned(),
+                    if self.status.sending_now {
+                        HELD_SENDING_NOTE
+                    } else if self.native {
+                        NATIVE_HELD_NOTE
+                    } else {
+                        HELD_NOTE
+                    }
+                    .to_owned(),
                     false,
                     vec![
                         (OutgoingHit::SendNow(item.id.clone()), HELD_LABEL),
@@ -2176,7 +2187,7 @@ impl OpenCodePane {
         }
     }
 
-    fn activate_outgoing(&mut self, hit: OutgoingHit, now: Instant) {
+    fn activate_outgoing(&mut self, hit: OutgoingHit, now: Instant) -> PaneEvent {
         self.outgoing_delta = 0.0;
         match hit {
             OutgoingHit::Previous => {
@@ -2194,7 +2205,7 @@ impl OpenCodePane {
                 {
                     let record = Unsent::new(id.clone(), item.text.clone());
                     if self.native && self.confirm_send(record.text.clone(), Some(id.clone()), now) {
-                        return;
+                        return PaneEvent::Redraw;
                     }
                     let operation = self.operation_token();
                     if self.port.send(Command::Resend { operation, id }) {
@@ -2207,15 +2218,15 @@ impl OpenCodePane {
             OutgoingHit::SendNow(id) => {
                 // The status may have moved on since the frame that drew it.
                 let gate = self.send_now_gate();
-                let Some(item) = self.status.outgoing.iter().find(|o| o.id == id) else { return };
+                let Some(item) = self.status.outgoing.iter().find(|o| o.id == id) else { return PaneEvent::Redraw };
                 if !send_now_button(&gate, &self.status.run, &item.state).0 {
-                    return;
+                    return PaneEvent::Redraw;
                 }
                 if self.native
                     && item.state == SendState::Held
                     && self.confirm_send(item.text.clone(), Some(id.clone()), now)
                 {
-                    return;
+                    return PaneEvent::Redraw;
                 }
                 if self.port.send(Command::SendNow { id: id.clone() }) {
                     // It is disabled now: keep the keyboard on the same row.
@@ -2239,13 +2250,17 @@ impl OpenCodePane {
                 }
             }
             OutgoingHit::DiscardDraft(id) => {
-                if self.status.outgoing.iter().any(|o| o.id == id && o.state == SendState::Draft)
-                    && !self.port.send(Command::DiscardDraft { id })
-                {
-                    self.composer.set_notice("Could not discard the draft. Try again.");
+                if self.status.outgoing.iter().any(|o| o.id == id && o.state == SendState::Draft) {
+                    if !self.port.send(Command::DiscardDraft { id }) {
+                        self.composer.set_notice("Could not discard the draft. Try again.");
+                    } else if self.native {
+                        self.drain();
+                        return PaneEvent::Checkpoint;
+                    }
                 }
             }
         }
+        PaneEvent::Redraw
     }
 
     /// What every Send now shares: the link, one already going, a question to answer first (a
@@ -2264,6 +2279,7 @@ impl OpenCodePane {
             None
         };
         SendNowGate {
+            native: self.native,
             ready: matches!(self.status.link, LinkState::Ready { .. }) && !self.status.sending_now,
             wait,
             on_its_way: !self.staged_sends.is_empty()
@@ -2672,7 +2688,7 @@ impl OpenCodePane {
             && let Some(hit) = self.outgoing_pressed.take()
         {
             if self.hit_outgoing(x, y).as_ref() == Some(&hit) {
-                self.activate_outgoing(hit, now);
+                return Some(self.activate_outgoing(hit, now));
             }
             return Some(PaneEvent::Redraw);
         }
@@ -2886,7 +2902,7 @@ impl OpenCodePane {
             } else if name == Some(&KeyName::Escape) {
                 self.outgoing_focus = None;
             } else if matches!(name, Some(KeyName::Enter | KeyName::Space)) && mods.none() && !repeat {
-                self.activate_outgoing(hit, now);
+                return Some(self.activate_outgoing(hit, now));
             }
             return Some(PaneEvent::Redraw);
         }
@@ -3217,7 +3233,9 @@ fn send_now_button(gate: &SendNowGate, run: &RunState, state: &SendState) -> (bo
     let (fits, tip) = match state {
         SendState::Queued => (*run == RunState::Running, SEND_NOW_TIP),
         SendState::Held if gate.on_its_way => (false, ON_ITS_WAY),
-        SendState::Held => (matches!(run, RunState::Idle | RunState::Broken), HELD_TIP),
+        SendState::Held => {
+            (matches!(run, RunState::Idle | RunState::Broken), if gate.native { NATIVE_HELD_TIP } else { HELD_TIP })
+        }
         _ => (false, SEND_NOW_TIP),
     };
     match gate.wait {
@@ -3249,6 +3267,7 @@ fn pane_event_to_outcome(ev: Option<PaneEvent>, save: bool, checkpoint_send: boo
         InputOutcome { handled: ev.is_some(), redraw: ev.is_some(), save, checkpoint_send, actions: Vec::new() };
     if let Some(ev) = ev {
         match ev {
+            PaneEvent::Checkpoint => out.actions.push(HostAction::Checkpoint),
             PaneEvent::ChoosePictures => out.actions.push(HostAction::ChoosePictures),
             PaneEvent::NewSession => out.actions.push(HostAction::OpenSession(None)),
             PaneEvent::ReviewWork => out.actions.push(HostAction::ReviewWork),
