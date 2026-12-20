@@ -1427,14 +1427,17 @@ impl Inner {
             };
             items.insert(id, Item { timestamp: None, kind });
         }
-        // How many pieces each stored message has: what came after one is drawn after them.
-        let mut blocks = vec![0usize; next];
-        for s in &shown {
-            if s.message < next {
-                blocks[s.message] = blocks[s.message].max(s.block + 1);
+        // The pieces of failed turns go after the message they followed: how many pieces each
+        // stored message has is looked at when there are any.
+        if !self.lost.is_empty() {
+            let mut blocks = vec![0usize; next];
+            for s in &shown {
+                if s.message < next {
+                    blocks[s.message] = blocks[s.message].max(s.block + 1);
+                }
             }
+            lost::draw(&mut self.lost, next, &blocks, undone, cutoff, &mut items);
         }
-        lost::draw(&mut self.lost, next, &blocks, undone, cutoff, &mut items);
         let session = (!items.is_empty() || !self.status.outgoing.is_empty()).then(|| self.session.id().to_owned());
         if session != self.status.session {
             self.status.session = session;
