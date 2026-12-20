@@ -127,6 +127,7 @@ struct State {
     /// failed turn and in a session just opened. The news waits for the next message.
     quiet: bool,
     stopped: bool,
+    interruptions: u64,
     switching: bool,
     /// The session was closed.
     closed: bool,
@@ -574,7 +575,7 @@ impl Session {
     /// Undoes to prompt `message_id`: it and what follows are to be hidden, and with `files` the
     /// files Write and Edit changed since go back. Not while a turn runs.
     pub fn stage_undo(&self, message_id: &str, files: bool) -> Result<crate::undo::Staged, String> {
-        let _at_rest = self.inner.at_rest().ok_or("Stop the turn before undoing.")?;
+        let mut state = self.inner.at_rest().ok_or("Stop the turn before undoing.")?;
         let prompts = self.prompts_from(message_id).ok_or("That message is not in the conversation.")?;
         // The model reads a compacted conversation from its summary on: undoing to before it would
         // take the summary away and leave the model nothing before the cut.
@@ -591,7 +592,9 @@ impl Session {
         if let (Some(at), Some(children)) = (at, &self.inner.subagents) {
             children.discard_from(at);
         }
-        self.inner.undo.stage(message_id, &prompts, files)
+        let staged = self.inner.undo.stage(message_id, &prompts, files)?;
+        state.interruptions += 1;
+        Ok(staged)
     }
 
     /// Redo: the staged undo is taken back. The files changed since it are listed, left as they are.
@@ -906,6 +909,7 @@ impl Session {
         if let Some(cancel) = &state.cancel {
             cancel.cancel();
         }
+        state.interruptions += 1;
         state.stopped = true;
         if !self.inner.config.child {
             self.inner.calls.stopped.store(true, Ordering::Release);
@@ -974,6 +978,10 @@ impl Session {
     /// Whether calls wait for an answer.
     pub fn is_asking(&self) -> bool {
         !self.inner.state.lock().unwrap().asking.is_empty()
+    }
+
+    pub fn interruptions(&self) -> u64 {
+        self.inner.state.lock().unwrap().interruptions
     }
 
     pub fn switching(&self, pending: bool) {

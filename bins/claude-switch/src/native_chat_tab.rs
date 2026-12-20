@@ -41,6 +41,7 @@ pub(crate) struct Live {
     offered: bool,
     /// The handover summary being written, and the session's version it is written from.
     handover: Option<SummaryJob>,
+    summary_epoch: u64,
     /// The compaction summary being written (M5 L1), and the session's version it is written from.
     compaction: Option<(Job<Result<String, String>>, u64)>,
     /// Why the automatic compaction started. None for a summary the user asked for.
@@ -887,7 +888,9 @@ impl AppState {
         }
         match self.native_summary_job(id, true, true) {
             Ok(summary) => {
-                self.native_lives.entry(id).or_default().handover = Some(summary);
+                let live = self.native_lives.entry(id).or_default();
+                live.summary_epoch = live.meter.session().map_or(0, |s| s.interruptions());
+                live.handover = Some(summary);
                 self.toast("Writing the handover…".into(), Instant::now());
             }
             Err(why) => self.error("The handover was not written", why),
@@ -912,9 +915,14 @@ impl AppState {
             self.toast("The demo compacts nothing.".into(), Instant::now());
             return;
         }
+        let Some(session) = live.meter.session() else { return };
+        if point.is_some() && session.automatic().is_err() {
+            return;
+        }
         match self.native_summary_job(id, false, false) {
             Ok(summary) => {
                 let live = self.native_lives.entry(id).or_default();
+                live.summary_epoch = session.interruptions();
                 live.compaction = Some(summary);
                 live.compaction_point = point;
                 if point.is_none() {
@@ -973,7 +981,9 @@ impl AppState {
                 None => Err("The conversation was not compacted: the summary stopped before it ended.".into()),
             };
             // An automatic one lands as the muted line alone; a failure is said either way.
-            *live.meter.compacted.lock().unwrap() = Some((live.compaction_point.is_some(), result));
+            if live.meter.session().is_some_and(|s| s.interruptions() == live.summary_epoch) {
+                *live.meter.compacted.lock().unwrap() = Some((live.compaction_point.is_some(), result));
+            }
         }
         if !compacted.is_empty() {
             // The panes compact their sessions at this drain.
@@ -1009,9 +1019,13 @@ impl AppState {
             let Some((job, basis)) = self.native_lives.get_mut(id).and_then(|l| l.handover.take()) else { continue };
             // The conversation must be as it was when the summary was started, and at rest: a
             // message sent meanwhile would be in neither the summary nor the new session.
-            let still_current = self
-                .native_session(*id)
-                .is_some_and(|session| !session.is_running() && !session.is_asking() && session.version() == basis);
+            let still_current = self.native_session(*id).is_some_and(|session| {
+                session.interruptions() == self.native_lives[id].summary_epoch
+                    && session.staged().is_none()
+                    && !session.is_running()
+                    && !session.is_asking()
+                    && session.version() == basis
+            });
             if !still_current {
                 if let Some(live) = self.native_lives.get_mut(id) {
                     live.offered = false;

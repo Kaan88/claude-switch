@@ -961,7 +961,8 @@ impl Inner {
         let applied = match result {
             Ok((summary, basis)) => {
                 if quiet
-                    && (self.session.is_running()
+                    && (self.session.automatic().is_err()
+                        || self.session.is_running()
                         || self.session.is_asking()
                         || self.session.version() != basis
                         || self.status.revert.is_some())

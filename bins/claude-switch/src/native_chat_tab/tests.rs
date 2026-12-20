@@ -1261,3 +1261,30 @@ fn a_foreign_exchange_blocks_the_writer_until_the_tab_is_reopened() {
     assert_eq!(st.native_cold_deadline(), None);
     assert_eq!(model.model_requests().len(), 1);
 }
+
+#[test]
+fn stop_blocks_automatic_summaries_and_interrupted_handovers() {
+    for handover in [false, true] {
+        let model = FakeModel::start(vec![
+            fake::anthropic_turn(&["done"], &[], Tokens::default()),
+            fake::anthropic_turn(&[r#"{"goal":"work","errors":"none"}"#], &[], Tokens::default()),
+        ]);
+        let (mut st, id, _, saved, _) = tab_with_a_turn("stop-summary", &model, "work");
+        let session = live_session(&st, id);
+        st.config.compact.auto = AutoHandover::Automatic;
+        st.native_lives[&id].meter.full.store(true, Ordering::Relaxed);
+        if handover {
+            st.start_native_handover(id)
+        } else {
+            st.check_native_points(Instant::now())
+        }
+        assert!(st.native_writing(id));
+        let version = session.version();
+        session.stop();
+        wait(&mut st, "summary finished", |s| !s.native_writing(id));
+        st.check_native_points(Instant::now());
+        assert!(!st.native_writing(id));
+        assert_eq!(session.version(), version);
+        assert_eq!(st.tabs.get(id).unwrap().native.as_ref().unwrap().session, saved.session);
+    }
+}
