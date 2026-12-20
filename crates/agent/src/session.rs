@@ -1746,8 +1746,10 @@ mod tests {
         *file.broken.lock().unwrap() = None;
         s.flush_results().unwrap();
         let saved = std::fs::read(&path).unwrap();
-        assert!(saved.starts_with(&torn), "the owner keeps the torn bytes");
-        assert_eq!(saved[torn.len()], b'\n', "the repair separates the retry from the torn line");
+        let intact = torn.iter().rposition(|&byte| byte == b'\n').unwrap() + 1;
+        assert_eq!(saved[..intact], torn[..intact], "the retry preserves every complete record");
+        assert_ne!(saved.get(torn.len()), Some(&b'\n'), "the locked writer replaces its own torn record");
+        assert!(serde_json::from_slice::<serde_json::Value>(&saved[intact..]).is_ok());
         let (_, disk) = History::open(&path, "s", &dir, "sonnet", Default::default()).unwrap();
         assert_eq!(disk, s.conversation());
         // The turn's last wake can still hold the inner session when its window closes.
