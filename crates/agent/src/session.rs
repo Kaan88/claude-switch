@@ -137,7 +137,13 @@ fn prepare_instructions(config: &Config) -> (Context, crate::instructions::Loade
         PROJECT_WAIT,
         Arc::new(instruction_context),
         |_, cx, path| crate::instructions::read_global(cx, path),
-        |config, cx, read| crate::instructions::load_project(cx, &config.cwd, read.as_ref()),
+        |config, cx, read| {
+            let mut loaded = crate::instructions::load_project(cx, &config.cwd, read.as_ref());
+            if let Some(home) = &config.claude_home {
+                loaded.load_memory(cx, &config.cwd, home);
+            }
+            loaded
+        },
     )
 }
 
