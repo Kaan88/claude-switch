@@ -34,6 +34,10 @@ impl Drop for Dir {
 }
 
 fn session(model: &FakeModel, dir: &Dir) -> (Session, mpsc::Receiver<()>) {
+    session_with_commands(model, dir, &[])
+}
+
+fn session_with_commands(model: &FakeModel, dir: &Dir, commands: &[String]) -> (Session, mpsc::Receiver<()>) {
     let (tx, rx) = mpsc::channel();
     let tx = std::sync::Mutex::new(tx);
     let wake = Arc::new(move || {
@@ -41,7 +45,7 @@ fn session(model: &FakeModel, dir: &Dir) -> (Session, mpsc::Receiver<()>) {
     });
     let mut config = Config::new(Format::Anthropic, &model.url, Secret::new("k"), "sonnet");
     config.cwd = dir.work();
-    config.rules = Rules::new(&[], &[], true).shared();
+    config.rules = Rules::new(commands, &[], true).shared();
     let file = dir.0.join("native").join("s.jsonl");
     (Session::open_file("s", config, &file, wake).unwrap(), rx)
 }
@@ -277,7 +281,7 @@ fn a_handover_after_an_undo_leaves_out_the_undone_turn() {
         tools("p2", "b2", "discarded"),
         fake::anthropic_turn(&["Second."], &[], Tokens::default()),
     ]);
-    let (s, wake) = session(&model, &dir);
+    let (s, wake) = session_with_commands(&model, &dir, &["echo kept".into(), "echo discarded".into()]);
     s.send("first PROMPT_ONE");
     idle(&s, &wake);
     s.send("second PROMPT_TWO");

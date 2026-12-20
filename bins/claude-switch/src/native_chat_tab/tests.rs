@@ -257,7 +257,7 @@ fn native_history_is_saved_before_summarizing_reopening_or_closing() {
     };
     assert!(!result_saved());
 
-    st.start_native_compaction(id);
+    st.start_native_compaction(id, None, Instant::now());
     assert!(!st.native_lives[&id].writing());
     st.start_native_handover(id);
     assert!(!st.native_lives[&id].writing());
@@ -272,12 +272,14 @@ fn native_history_is_saved_before_summarizing_reopening_or_closing() {
     assert_eq!(model.model_requests().len(), 1);
 
     session.fail_history_on(None);
-    st.start_native_compaction(id);
+    st.start_native_compaction(id, None, Instant::now());
     let (_, basis) = st.native_lives[&id].compaction.as_ref().unwrap();
     assert_eq!(*basis, session.version());
     assert!(result_saved());
     wait(&mut st, "the summary", |st| !st.native_lives[&id].writing());
-    assert!(model.model_requests()[1].json().to_string().contains("result-awaiting-save"));
+    // The result is durable and local. Native writers get the tool category only.
+    let request = model.model_requests()[1].json().to_string();
+    assert!(request.contains("Tool Shell") && !request.contains("result-awaiting-save"));
     assert!(session.shown().iter().any(|s| matches!(s.kind, claude_switch_agent::shown::ShownKind::Compacted(_))));
 }
 
