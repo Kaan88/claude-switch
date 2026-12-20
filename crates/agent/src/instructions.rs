@@ -93,6 +93,9 @@ pub enum NoteKind {
     /// Sent whole, but long ([`LONG`]).
     Long,
     TimedOut,
+    /// The project's own files took too long to read ([`load_project`] was abandoned): nothing
+    /// of them is sent.
+    ProjectTimedOut,
     Missing,
     Unreadable,
     /// Nothing of it is sent: the project's file is a link to one outside the project, or to a
@@ -119,6 +122,9 @@ impl Note {
             NoteKind::TimedOut => {
                 format!("Global instructions took too long to read. This session continues without them. {place}")
             }
+            NoteKind::ProjectTimedOut => {
+                format!("Project instructions took too long to read. This session continues without them. {place}")
+            }
             NoteKind::Missing => format!("{name} was not found, so its instructions are not sent. {place}"),
             NoteKind::Unreadable if self.path.as_os_str().is_empty() => {
                 "Global instructions could not be read. This session continues without them.".into()
@@ -132,19 +138,27 @@ impl Note {
         }
     }
 
-    /// Names the notice in the session's file, so it is shown once.
+    /// Names the notice in the session's file, so that it is shown once: for good, or until its
+    /// state passes for one that can ([`Note::comes_and_goes`]).
     pub fn key(&self) -> String {
         let kind = match self.kind {
             NoteKind::Cut(_) => "cut",
             NoteKind::LeftOut(_) => "left-out",
             NoteKind::Long => "long",
             NoteKind::TimedOut => "timed-out",
+            NoteKind::ProjectTimedOut => "project-timed-out",
             NoteKind::Missing => "missing",
             NoteKind::Unreadable => "unreadable",
             NoteKind::Outside => "outside",
         };
         format!("{kind} {}", self.path.display())
     }
+}
+
+/// Whether a told key names a notice whose state can pass: a file cut, left out or too slow this
+/// time may fit next time, and when it does not fit again after that, that is told again.
+pub fn key_comes_and_goes(key: &str) -> bool {
+    ["cut ", "left-out ", "timed-out ", "project-timed-out "].iter().any(|word| key.starts_with(word))
 }
 
 /// A size in KiB, rounded up: a file just over a limit never shows as the limit.
@@ -163,27 +177,65 @@ pub struct Loaded {
 }
 
 /// Reads `global` and the AGENTS.md (or, where a folder has none, CLAUDE.md) of `folder` and each
-/// folder above it, nearest first. A file the walk reaches that is the global one, or a copy of
-/// it, is not read twice. Every file is opened through [`Context::open_load`]: a private file is
-/// never read, and a project's file may not lead out of its folder.
+/// folder above it, nearest first, in one go. A session reads the two parts one after the other
+/// with a time limit each ([`read_global`], [`load_project`]).
 pub fn load(cx: &Context, folder: &Path, global: Option<&Path>) -> Loaded {
-    let mut out = Loaded::default();
-    let mut seen: Vec<PathBuf> = Vec::new();
-    let mut global_file = None;
-    if let Some(path) = global {
-        // The user's own choice may be a link; to a private file it is still not read.
-        match open(cx, path, None) {
-            Ok(open) => {
-                seen.push(open.real.clone());
-                let mut left = GLOBAL_LIMIT;
-                if let Some(file) = out.read(path, &open, GLOBAL_LIMIT) {
-                    out.global = out.add(path, &file, &mut left, GLOBAL_LIMIT);
-                    global_file = Some(open);
-                }
-            }
-            Err(kind) => out.notes.push(Note { path: path.to_path_buf(), size: 0, kind }),
-        }
+    let read = global.map(|path| read_global(cx, path));
+    let mut out = load_project(cx, folder, read.as_ref());
+    if let Some(read) = read {
+        out.global = read.text;
+        let mut notes = read.notes;
+        notes.append(&mut out.notes);
+        out.notes = notes;
+        let mut long = read.long;
+        long.append(&mut out.long);
+        out.long = long;
     }
+    out
+}
+
+/// The global file as it was read: its text for the prompt, what to tell about it, and the opened
+/// file for [`load_project`] to tell the project's copies of it by.
+#[derive(Debug, Default)]
+pub struct GlobalRead {
+    pub text: String,
+    pub notes: Vec<Note>,
+    pub long: Vec<(PathBuf, u64)>,
+    /// The file, where it really is; `None` when its text was not read.
+    opened: Option<Open>,
+}
+
+/// Reads the global file alone, through [`Context::open_load`]. The user's own choice may be a
+/// link; to a private file it is still not read, and that is said in `notes`.
+pub fn read_global(cx: &Context, path: &Path) -> GlobalRead {
+    let mut loaded = Loaded::default();
+    let mut opened = match open(cx, path, None) {
+        Ok(opened) => Some(opened),
+        Err(kind) => {
+            loaded.notes.push(Note { path: path.to_path_buf(), size: 0, kind });
+            None
+        }
+    };
+    match opened.as_mut().and_then(|o| loaded.read(path, o, GLOBAL_LIMIT)) {
+        Some(file) => {
+            let mut left = GLOBAL_LIMIT;
+            loaded.global = loaded.add(path, &file, &mut left, GLOBAL_LIMIT);
+        }
+        None => opened = None,
+    }
+    let Loaded { global: text, notes, long, project: _ } = loaded;
+    GlobalRead { text, notes, long, opened }
+}
+
+/// The AGENTS.md (or, where a folder has none, CLAUDE.md) of `folder` and each folder above it,
+/// nearest first, under [`PROJECT_LIMIT`]. A file the walk reaches that is the global one
+/// ([`read_global`]), or a copy of it, is not read twice. Every file is opened through
+/// [`Context::open_load`]: a private file is never read, and a project's file may not lead out of
+/// its folder.
+pub fn load_project(cx: &Context, folder: &Path, global: Option<&GlobalRead>) -> Loaded {
+    let mut out = Loaded::default();
+    let global_file = global.and_then(|g| g.opened.as_ref());
+    let mut seen: Vec<PathBuf> = global_file.map(|o| vec![o.real.clone()]).unwrap_or_default();
     let mut left = PROJECT_LIMIT;
     let mut dir = Some(folder);
     while let Some(d) = dir {
@@ -203,7 +255,7 @@ pub fn load(cx: &Context, folder: &Path, global: Option<&Path>) -> Loaded {
         }
         seen.push(open.real.clone());
         let Some(file) = out.read(&path, &open, PROJECT_LIMIT) else { continue };
-        let copy = global_file.as_ref().is_some_and(|g| g.same_contents(&open).unwrap_or(false));
+        let copy = global_file.is_some_and(|g| g.same_contents(&open).unwrap_or(false));
         if !copy {
             let text = out.add(&path, &file, &mut left, PROJECT_LIMIT);
             out.project.push_str(&text);

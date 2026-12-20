@@ -120,6 +120,11 @@ impl History {
         self.told.lock().unwrap().iter().any(|k| k == key)
     }
 
+    /// Every notice shown in this session before, by its key.
+    pub fn told_keys(&self) -> Vec<String> {
+        self.told.lock().unwrap().clone()
+    }
+
     /// Remembers that the notices `keys` were shown.
     pub fn set_told(&self, keys: Vec<String>) -> io::Result<()> {
         if keys.is_empty() {
@@ -129,6 +134,19 @@ impl History {
                             "keys": keys});
         self.write(&mut self.state.lock().unwrap(), record)?;
         self.told.lock().unwrap().extend(keys);
+        Ok(())
+    }
+
+    /// Forgets that the notices `keys` were shown, so that one that comes again is told again.
+    pub fn untold(&self, keys: Vec<String>) -> io::Result<()> {
+        if keys.is_empty() {
+            return Ok(());
+        }
+        let record = json!({"type": OWN_TYPE, "op": "untold", "timestamp": now(), "sessionId": self.session_id,
+                            "keys": keys});
+        self.write(&mut self.state.lock().unwrap(), record)?;
+        let mut told = self.told.lock().unwrap();
+        told.retain(|k| !keys.contains(k));
         Ok(())
     }
 
@@ -428,6 +446,11 @@ fn read(file: &mut File) -> io::Result<Contents> {
         if record["type"] == OWN_TYPE && record["op"] == "told" {
             told.extend(record["keys"].as_array().into_iter().flatten().filter_map(|k| Some(k.as_str()?.to_owned())));
         }
+        if record["type"] == OWN_TYPE && record["op"] == "untold" {
+            let passed: Vec<&str> =
+                record["keys"].as_array().into_iter().flatten().filter_map(|k| k.as_str()).collect();
+            told.retain(|k| !passed.contains(&k.as_str()));
+        }
         match parse(&record) {
             Some(Line::Message(m)) => conversation.push(m),
             Some(Line::Change(effect)) => crate::store::apply(&mut conversation, &effect),
@@ -457,6 +480,24 @@ mod notice_tests {
         drop(history);
         let (history, _) = History::open(&path, "notice", cwd, "model").unwrap();
         assert!(history.told(key));
+        drop(history);
+        std::fs::remove_file(path).unwrap();
+    }
+
+    /// A notice whose state passed is forgotten for good, also in the file: told again when it comes back.
+    #[test]
+    fn a_notice_that_passed_is_not_told_after_reopening() {
+        let path = std::env::temp_dir().join(format!("cs-history-untold-{}.jsonl", uuid::Uuid::new_v4()));
+        let cwd = path.parent().unwrap();
+        let (passed, kept) = ("left-out AGENTS.md", "unreadable CLAUDE.md");
+        let (history, _) = History::open(&path, "notice", cwd, "model").unwrap();
+        history.set_told(vec![passed.into(), kept.into()]).unwrap();
+        assert_eq!(history.told_keys(), [passed, kept]);
+        history.untold(vec![passed.into()]).unwrap();
+        assert!(!history.told(passed) && history.told(kept));
+        drop(history);
+        let (history, _) = History::open(&path, "notice", cwd, "model").unwrap();
+        assert!(!history.told(passed) && history.told(kept), "the file remembers what was forgotten");
         drop(history);
         std::fs::remove_file(path).unwrap();
     }

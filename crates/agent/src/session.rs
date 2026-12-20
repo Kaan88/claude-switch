@@ -61,56 +61,88 @@ fn instruction_context(config: &Config, global: Option<&std::path::Path>) -> Con
     cx.with_places(&places)
 }
 
-fn prepare_instructions(config: &Config) -> (Context, crate::instructions::Loaded) {
-    use crate::instructions::{self, Global};
+/// How long a session waits for the global file, and then for the project's own files. A slow or
+/// offline place costs its own part only, and is said on its own.
+const GLOBAL_WAIT: std::time::Duration = std::time::Duration::from_secs(3);
+const PROJECT_WAIT: std::time::Duration = std::time::Duration::from_secs(3);
 
-    if !config.system_prompt.is_empty() || !config.load_instructions {
-        return (instruction_context(config, None), instructions::Loaded::default());
-    }
-    if config.global == Global::None {
-        let cx = instruction_context(config, None);
-        let loaded = instructions::load(&cx, &config.cwd, None);
-        return (cx, loaded);
-    }
-    prepare_with_global(config, std::time::Duration::from_secs(3), |config| {
-        let global = config.global.file(config.own_folder.as_deref(), config.claude_home.as_deref());
-        let cx = instruction_context(&config, global.as_deref());
-        let loaded = instructions::load(&cx, &config.cwd, global.as_deref());
-        (cx, loaded)
-    })
+fn prepare_instructions(config: &Config) -> (Context, crate::instructions::Loaded) {
+    prepare_with(
+        config,
+        GLOBAL_WAIT,
+        PROJECT_WAIT,
+        |config, path| crate::instructions::read_global(&instruction_context(config, Some(path)), path),
+        |config, read| {
+            let global = config.global.file(config.own_folder.as_deref(), config.claude_home.as_deref());
+            let cx = instruction_context(config, global.as_deref());
+            let loaded = crate::instructions::load_project(&cx, &config.cwd, read.as_ref());
+            (cx, loaded)
+        },
+    )
 }
 
-/// A stalled filesystem call cannot be interrupted portably. The worker only reads files, and
-/// any result that arrives after the deadline is discarded.
-fn prepare_with_global(
+/// The instructions in two parts, each read on a thread of its own within its wait: first the
+/// global file, then the project's own files, which are compared with it. A part that does not
+/// end in time is abandoned: what it brings later is dropped, nothing of it is sent, and a notice
+/// says so. The other part is kept whatever the first one did.
+fn prepare_with(
     config: &Config,
-    wait: std::time::Duration,
-    work: impl FnOnce(Config) -> (Context, crate::instructions::Loaded) + Send + 'static,
+    global_wait: std::time::Duration,
+    project_wait: std::time::Duration,
+    read_global: impl FnOnce(&Config, &std::path::Path) -> crate::instructions::GlobalRead + Send + 'static,
+    load_project: impl FnOnce(&Config, Option<crate::instructions::GlobalRead>) -> (Context, crate::instructions::Loaded)
+    + Send
+    + 'static,
 ) -> (Context, crate::instructions::Loaded) {
-    use crate::instructions::{self, Global, Note, NoteKind};
+    use crate::instructions::{Loaded, Note, NoteKind};
 
-    let (send, receive) = std::sync::mpsc::channel();
-    let chosen = config.clone();
-    let worker = std::thread::Builder::new().name("native-instructions".into()).spawn(move || {
-        let _ = send.send(work(chosen));
-    });
-    let kind = if worker.is_ok() {
-        match receive.recv_timeout(wait) {
-            Ok(result) => return result,
-            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => NoteKind::TimedOut,
-            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => NoteKind::Unreadable,
+    if !config.system_prompt.is_empty() || !config.load_instructions {
+        return (instruction_context(config, None), Loaded::default());
+    }
+    let global = config.global.file(config.own_folder.as_deref(), config.claude_home.as_deref());
+    let mut loaded = Loaded::default();
+    let mut read = None;
+    if let Some(path) = &global {
+        let (chosen, file) = (config.clone(), path.clone());
+        match within(global_wait, move || read_global(&chosen, &file)) {
+            Some(found) => read = Some(found),
+            None => loaded.notes.push(Note { path: path.clone(), size: 0, kind: NoteKind::TimedOut }),
         }
-    } else {
-        NoteKind::Unreadable
+    }
+    if let Some(read) = &read {
+        loaded.global = read.text.clone();
+        loaded.notes.extend(read.notes.iter().cloned());
+        loaded.long.extend(read.long.iter().cloned());
+    }
+    let chosen = config.clone();
+    let (cx, project) = match within(project_wait, move || load_project(&chosen, read)) {
+        Some(found) => found,
+        None => (
+            instruction_context(config, global.as_deref()),
+            Loaded {
+                notes: vec![Note { path: config.cwd.clone(), size: 0, kind: NoteKind::ProjectTimedOut }],
+                ..Default::default()
+            },
+        ),
     };
-    let cx = instruction_context(config, None);
-    let mut loaded = instructions::load(&cx, &config.cwd, None);
-    let path = match &config.global {
-        Global::File(path) => path.clone(),
-        _ => Default::default(),
-    };
-    loaded.notes.insert(0, Note { path, size: 0, kind });
+    loaded.project = project.project;
+    loaded.notes.extend(project.notes);
+    loaded.long.extend(project.long);
     (cx, loaded)
+}
+
+/// Runs `work` on a thread of its own and waits `wait` for what it brings. `None` when it did not
+/// end in time, or no thread could be started. A stalled filesystem call cannot be interrupted
+/// portably: the worker only reads files, and its result is dropped when it comes.
+fn within<T: Send + 'static>(wait: std::time::Duration, work: impl FnOnce() -> T + Send + 'static) -> Option<T> {
+    let (send, receive) = std::sync::mpsc::channel();
+    std::thread::Builder::new()
+        .name("native-instructions".into())
+        .spawn(move || {
+            let _ = send.send(work());
+        })
+        .ok()?;
+    receive.recv_timeout(wait).ok()
 }
 
 /// The first prompt's text, cut to a few thousand characters: all a title needs.
@@ -503,9 +535,18 @@ impl Session {
 
     /// What to tell the user about the session's instruction files (cut, left out, long), each
     /// once: those told before in this session, also before it was reopened, are not given again.
+    /// A notice whose state can pass (cut, left out, too slow) is not told for good: once the file
+    /// fits, the next time it does not, that is said again.
     pub fn take_instruction_notes(&self) -> Vec<crate::instructions::Note> {
         let mut notes = std::mem::take(&mut *self.inner.notes.lock().unwrap());
         if let Some(file) = &self.inner.file {
+            let keys: Vec<String> = notes.iter().map(|n| n.key()).collect();
+            let passed: Vec<String> = file
+                .told_keys()
+                .into_iter()
+                .filter(|k| crate::instructions::key_comes_and_goes(k) && !keys.contains(k))
+                .collect();
+            let _ = file.untold(passed);
             notes.retain(|n| !file.told(&n.key()));
             // Not saved: at worst it is told again at the next opening.
             let _ = file.set_told(notes.iter().map(|n| n.key()).collect());
@@ -1323,28 +1364,143 @@ mod tests {
 #[cfg(test)]
 mod instruction_startup_tests {
     use super::*;
-    use crate::instructions::{Global, NoteKind};
+    use crate::instructions::{self, Global, Note, NoteKind, PROJECT_LIMIT};
+
+    /// A tab in `work`, with nothing of the user's: `global` is the file it reads, when any.
+    fn tab_config(work: &std::path::Path, global: Global) -> Config {
+        let mut config = Config::new(crate::Format::Anthropic, "http://localhost", Default::default(), "test");
+        config.cwd = work.to_path_buf();
+        config.own_folder = None;
+        config.claude_home = None;
+        config.global = global;
+        config
+    }
+
+    /// The project's files as a session reads them, for the tests that stall another part.
+    fn project(config: &Config, read: Option<instructions::GlobalRead>) -> (Context, instructions::Loaded) {
+        let global = config.global.file(config.own_folder.as_deref(), config.claude_home.as_deref());
+        let cx = instruction_context(config, global.as_deref());
+        let loaded = instructions::load_project(&cx, &config.cwd, read.as_ref());
+        (cx, loaded)
+    }
+
+    fn read_global(config: &Config, path: &std::path::Path) -> instructions::GlobalRead {
+        instructions::read_global(&instruction_context(config, Some(path)), path)
+    }
 
     #[test]
     fn a_stalled_global_read_is_abandoned_and_project_instructions_are_kept() {
         let work = std::env::temp_dir().join(format!("cs-preparing-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&work).unwrap();
         std::fs::write(work.join("AGENTS.md"), "Project fixture.").unwrap();
-        let mut config = Config::new(crate::Format::Anthropic, "http://localhost", Default::default(), "test");
-        config.cwd = work.clone();
-        config.own_folder = None;
-        config.claude_home = None;
         let global = work.join("slow.md");
-        config.global = Global::File(global.clone());
+        let config = tab_config(&work, Global::File(global.clone()));
         let (release, blocked) = std::sync::mpsc::channel();
-        let (_, loaded) = prepare_with_global(&config, std::time::Duration::ZERO, move |config| {
-            let _ = blocked.recv();
-            (Context::new(config.cwd), Default::default())
-        });
+        let (_, loaded) = prepare_with(
+            &config,
+            std::time::Duration::ZERO,
+            std::time::Duration::from_secs(3),
+            move |_, _| {
+                let _ = blocked.recv();
+                Default::default()
+            },
+            project,
+        );
         release.send(()).unwrap();
-        assert_eq!(loaded.notes[0].kind, NoteKind::TimedOut);
-        assert_eq!(loaded.notes[0].path, global);
+        assert_eq!(loaded.notes, [Note { path: global, size: 0, kind: NoteKind::TimedOut }]);
         assert!(loaded.global.is_empty() && loaded.project.contains("Project fixture."));
         std::fs::remove_dir_all(work).unwrap();
+    }
+
+    /// The limit on the global file does not cover the walk through the project's folders: a slow
+    /// project keeps the instructions that were read, and is said of on its own.
+    #[test]
+    fn a_slow_project_keeps_the_global_instructions_and_is_said_on_its_own() {
+        let work = std::env::temp_dir().join(format!("cs-preparing-project-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&work).unwrap();
+        let global = work.join("global.md");
+        std::fs::write(&global, "Global fixture.").unwrap();
+        let config = tab_config(&work, Global::File(global));
+        let (release, blocked) = std::sync::mpsc::channel();
+        let (cx, loaded) = prepare_with(
+            &config,
+            std::time::Duration::from_secs(3),
+            std::time::Duration::ZERO,
+            read_global,
+            move |_, _| {
+                let _ = blocked.recv();
+                unreachable!("abandoned")
+            },
+        );
+        release.send(()).unwrap();
+        assert!(cx.cwd == work);
+        assert!(loaded.global.contains("Global fixture."), "{}", loaded.global);
+        assert!(loaded.project.is_empty());
+        assert_eq!(loaded.notes, [Note { path: work.clone(), size: 0, kind: NoteKind::ProjectTimedOut }]);
+        assert_eq!(
+            loaded.notes[0].text(),
+            format!(
+                "Project instructions took too long to read. This session continues without them. {}",
+                work.display()
+            )
+        );
+        std::fs::remove_dir_all(work).unwrap();
+    }
+
+    /// With no global file the project's files still have their own limit.
+    #[test]
+    fn without_a_global_file_a_slow_project_is_said_on_its_own() {
+        let work = std::env::temp_dir().join(format!("cs-preparing-none-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&work).unwrap();
+        let config = tab_config(&work, Global::None);
+        let (release, blocked) = std::sync::mpsc::channel();
+        let (_, loaded) = prepare_with(
+            &config,
+            std::time::Duration::from_secs(3),
+            std::time::Duration::ZERO,
+            read_global,
+            move |_, _| {
+                let _ = blocked.recv();
+                unreachable!("abandoned")
+            },
+        );
+        release.send(()).unwrap();
+        assert_eq!(loaded.notes, [Note { path: work.clone(), size: 0, kind: NoteKind::ProjectTimedOut }]);
+        std::fs::remove_dir_all(work).unwrap();
+    }
+
+    /// A file left out, then read, then left out again: said again, as it was the first time.
+    #[test]
+    fn a_file_left_out_again_after_it_fitted_is_said_again() {
+        let dir = std::env::temp_dir().join(format!("cs-told-again-{}", uuid::Uuid::new_v4()));
+        let work = dir.join("work");
+        std::fs::create_dir_all(&work).unwrap();
+        let top = dir.join("AGENTS.md");
+        let big = work.join("AGENTS.md");
+        std::fs::write(&top, "Top rules.").unwrap();
+        let config = tab_config(&work, Global::None);
+        let file = dir.join("s.jsonl");
+        let wake: Wake = Arc::new(|| {});
+        let open = || Session::open_file("s", config.clone(), &file, wake.clone()).unwrap();
+        let left_out = || Note { path: top.clone(), size: 10, kind: NoteKind::LeftOut(PROJECT_LIMIT) };
+        let cut = || Note { path: big.clone(), size: 2 * PROJECT_LIMIT as u64, kind: NoteKind::Cut(PROJECT_LIMIT) };
+
+        std::fs::write(&big, "x".repeat(2 * PROJECT_LIMIT)).unwrap();
+        let s = open();
+        assert_eq!(s.take_instruction_notes(), [cut(), left_out()], "the first time");
+        assert!(s.take_instruction_notes().is_empty(), "once");
+        drop(s);
+        // Everything fits now: nothing to say.
+        std::fs::write(&big, "Fits now.").unwrap();
+        let s = open();
+        assert_eq!(s.take_instruction_notes(), []);
+        drop(s);
+        // Over the limit again: said again, also after the session was saved and reopened.
+        std::fs::write(&big, "x".repeat(2 * PROJECT_LIMIT)).unwrap();
+        let s = open();
+        assert_eq!(s.take_instruction_notes(), [cut(), left_out()], "left out again");
+        assert!(s.take_instruction_notes().is_empty(), "and once only");
+        drop(s);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }

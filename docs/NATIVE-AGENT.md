@@ -65,8 +65,8 @@ skills, and the tools of the tab's MCP servers.
 
 A native tab reads your instructions in the background when it opens and sends them with every
 request. Model and effort changes and `/mcp allow` keep the instructions the tab started with.
-If the global file takes more than three seconds to load, the tab continues with project
-instructions and shows a notice.
+The global file and the project's files are each read within three seconds. A part that takes
+longer is left out and the tab says so; the other part is kept.
 
 - **Global instructions**, your rules for every project. Settings › Native agent says which file is
   in use. Switch's own is `AGENTS.md` in its settings folder (`%APPDATA%\claude-switch` on Windows,
@@ -78,7 +78,8 @@ instructions and shows a notice.
   folder and of each folder above it, nearest first, 64 KiB in all. They win over the global ones.
 
 A file that is both is sent once. Subagents get the same instructions. The tab says when a file was
-cut, missing, unreadable or left out. It also says when one is over 16 KiB, once per file and session, and the agent is
+cut, missing, unreadable or left out, and again when a file that fits at one opening is cut or left
+out at a later one. It also says when one is over 16 KiB, once per file and session, and the agent is
 told to suggest shortening it, never to cut it unasked.
 
 A project's file is read where it really is. One that is a link to a file outside the project, or
