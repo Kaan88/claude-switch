@@ -113,7 +113,10 @@ data, marked as not coming from you.
 
 Each end reaches the model once. A telling counts only when it is in what the model reads: what a
 compaction hides before the model answered, what an undo takes out, what could not be saved, is told
-again. When you close the tab, pick another model or write a handover, the tab saves the results before switching. If saving fails, the tab stays open so you can retry.
+again. Stop holds back results from work running at that moment until your next message is saved.
+Starting other work or switching models does not release them. When you close the tab, pick another
+model or write a handover, the tab saves the results first. If saving fails, the tab stays open so
+you can retry.
 
 Closing the tab or the app ends all of it, the workers' jobs too, since the tab runs their bridge.
 When the conversation is opened again, the agent is told with your next message what ended that way. A
@@ -126,7 +129,9 @@ When a handover is ready, a separate notice brings the new session the results t
 - `tools/shells.rs` is the session's ledger. Each start, change to a worker wait, cancellation and
   end is a native record in the session file. The same writer and pending queue as for tool results
   save them in order. Reopening restores completed work even when its notice is still visible.
-  A start with no end is reported as lost. Work whose start was undone stays out of the conversation.
+  A start with no end is reported as lost. The launching message distinguishes a pending tool
+  response from an undone start, even when a provider reuses a call ID. Each stopped run records
+  how many saved user submissions will release it. Automatic rounds do not advance that count.
 - Output stays available by ID. Memory holds the first 16 KB and a rolling tail of about 1 MB.
   A temporary file keeps overflow. For results over 32 KiB, the end record points to a redacted
   copy under `<session>.undo/work`. Shorter output fits in the record itself.

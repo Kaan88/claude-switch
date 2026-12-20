@@ -25,6 +25,7 @@ use crate::tools::shells::Record;
 pub struct History {
     pub(crate) work: Mutex<Vec<Record>>,
     environment: Option<(String, Option<String>)>,
+    pub(crate) users: u64,
     path: PathBuf,
     session_id: String,
     cwd: String,
@@ -288,6 +289,7 @@ impl State {
 }
 
 struct LoadedHistory {
+    users: u64,
     conversation: Conversation,
     parent: Option<String>,
     torn: bool,
@@ -337,13 +339,15 @@ impl History {
             File::open(path)?
         };
         let end = FileEnd::read(&mut file)?;
-        let LoadedHistory { conversation, parent, torn, title, environment, work } = read(&mut file, active, path)?;
+        let LoadedHistory { conversation, parent, torn, title, environment, work, users } =
+            read(&mut file, active, path)?;
         let mut state = State { writer, file, parent, end: Some(end), partial_at: None };
         if torn && active {
             state.append(b"\n", false, false)?;
         }
         let history = History {
             work: Mutex::new(work),
+            users,
             environment,
             path: path.to_path_buf(),
             session_id: session_id.into(),
@@ -438,7 +442,17 @@ impl History {
         self.write(&mut self.state.lock().unwrap(), record, false)
     }
 
-    fn write(&self, state: &mut State, mut record: Value, replacing: bool) -> io::Result<()> {
+    fn write(&self, state: &mut State, record: Value, replacing: bool) -> io::Result<()> {
+        self.write_prefixed(state, None, record, replacing)
+    }
+
+    fn write_prefixed(
+        &self,
+        state: &mut State,
+        mut prefix: Option<Value>,
+        mut record: Value,
+        replacing: bool,
+    ) -> io::Result<()> {
         state.writer.check()?;
         if let Some((at, written)) = &state.partial_at {
             // The append handle cannot truncate on Windows. Only remove a tail that is still ours.
@@ -480,11 +494,19 @@ impl History {
             state.end = Some(end);
         }
         #[cfg(any(test, feature = "fake"))]
-        let broken = self.broken.lock().unwrap().as_ref().is_some_and(|b| record.to_string().contains(b));
+        let broken = self.broken.lock().unwrap().as_ref().is_some_and(|b| {
+            record.to_string().contains(b) || prefix.as_ref().is_some_and(|p| p.to_string().contains(b))
+        });
         #[cfg(not(any(test, feature = "fake")))]
         let broken = false;
         self.redactor.json(&mut record);
-        let mut line = serde_json::to_vec(&record).map_err(io::Error::other)?;
+        let mut line = Vec::new();
+        if let Some(first) = &mut prefix {
+            self.redactor.json(first);
+            serde_json::to_writer(&mut line, first).map_err(io::Error::other)?;
+            line.push(b'\n');
+        }
+        serde_json::to_writer(&mut line, &record).map_err(io::Error::other)?;
         line.push(b'\n');
         state.append(&line, replacing, broken)
     }
@@ -523,10 +545,27 @@ impl History {
 
     /// One whole message, with the usage of the model call that wrote it, if any.
     pub fn message(&self, message: &Message, usage: Option<&ProviderUsage>) -> io::Result<()> {
+        self.prefixed(None, message, usage)
+    }
+
+    /// A notice released by a user prompt and that prompt share a single
+    /// append and retry boundary. Never publish the notice alone on failure.
+    pub(crate) fn prefixed(
+        &self,
+        notice: Option<&Message>,
+        message: &Message,
+        usage: Option<&ProviderUsage>,
+    ) -> io::Result<()> {
         let mut state = self.state.lock().unwrap();
+        let first = notice.map(|_| uuid::Uuid::new_v4().to_string());
         let uuid = uuid::Uuid::new_v4().to_string();
-        let record = self.record(message, usage, &uuid, state.parent.as_deref());
-        self.write(&mut state, record, false)?;
+        let prefix = notice.zip(first.as_deref()).map(|(m, id)| {
+            let mut record = self.record(m, None, id, state.parent.as_deref());
+            record["before"] = json!(uuid);
+            record
+        });
+        let record = self.record(message, usage, &uuid, first.as_deref().or(state.parent.as_deref()));
+        self.write_prefixed(&mut state, prefix, record, false)?;
         state.parent = Some(uuid);
         Ok(())
     }
@@ -780,8 +819,10 @@ fn read(file: &mut File, writer: bool, path: &Path) -> io::Result<LoadedHistory>
     let mut reader = BufReader::new(&mut *file);
     let mut conversation = Conversation::empty();
     let mut parent = None;
+    let mut prefix: Option<(String, Message)> = None;
     let mut torn = false;
     let mut work = Vec::new();
+    let mut users = 0;
     let mut environment = None;
     let (mut custom, mut ai) = (None, None);
     let mut line = Vec::new();
@@ -831,7 +872,23 @@ fn read(file: &mut File, writer: bool, path: &Path) -> io::Result<LoadedHistory>
             continue;
         }
         match parse(&record) {
-            Some(Line::Message(m)) => conversation.push(m),
+            Some(Line::Message(m)) => {
+                // A short write can leave a whole notice and only half of
+                // the submission that releases it. Ignore that prefix.
+                if let Some((id, notice)) = prefix.take()
+                    && record["uuid"].as_str() == Some(&id)
+                {
+                    conversation.push(notice);
+                }
+                if let Some(id) = record["before"].as_str()
+                    && crate::news::is_news(&m)
+                {
+                    prefix = Some((id.to_owned(), m));
+                    continue;
+                }
+                users += u64::from(crate::news::own(&m));
+                conversation.push(m);
+            }
             Some(Line::Change(effect)) => crate::store::apply(&mut conversation, &effect),
             _ => {}
         }
@@ -839,7 +896,7 @@ fn read(file: &mut File, writer: bool, path: &Path) -> io::Result<LoadedHistory>
     let mut rest = Vec::new();
     reader.read_to_end(&mut rest)?;
     prefer_saved_results(&mut conversation);
-    Ok(LoadedHistory { conversation, parent, torn, title: custom.or(ai), environment, work })
+    Ok(LoadedHistory { conversation, parent, torn, title: custom.or(ai), environment, work, users })
 }
 
 pub(crate) const UNKNOWN_OUTCOME: &str =

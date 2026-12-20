@@ -550,9 +550,8 @@ fn a_session_that_is_not_woken_ends_a_command_at_its_limit_as_before() {
     assert!(!tools.contains("moves to the background"), "{tools}");
 }
 
-/// What ended while the session was quiet (after Stop) and nobody told of is saved when the
-/// session ends, as the next message would have brought it: a session opened on the file again
-/// knows the model reads it, with what the work wrote, and does not call the work lost.
+/// Stop holds the result in the ledger across a model change or reopen. Only
+/// the next saved user message releases it into the conversation.
 #[test]
 fn news_nobody_told_before_the_session_ended_is_saved_and_not_lost() {
     for settle in [false, true] {
@@ -580,11 +579,12 @@ fn news_nobody_told_before_the_session_ended_is_saved_and_not_lost() {
         if settle {
             // What the window does before it starts the session again on another model.
             t.s.settle().unwrap();
-            assert_eq!(t.background().len(), 1, "saved as the next message would have brought it");
+            assert!(t.background().is_empty(), "settling must not lift Stop");
         }
         drop(t);
         let mut t = open(&model, &dir);
-        assert_eq!(t.background().len(), 1, "{settle}: it is in the conversation the file holds");
+        assert!(t.background().is_empty(), "{settle}: reopening must not lift Stop");
+        assert!(matches!(t.s.shells()[0].ended, Some((Ending::Exit(0), _))));
         t.s.send("well?");
         t.turns(1);
         let last = sent(&model, 3);

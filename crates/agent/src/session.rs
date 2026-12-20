@@ -1,6 +1,7 @@
 //! The blocking front of one native session: the window calls `send`, `stop` and `drain` and is
 //! woken when there are events. The turn runs as one task on the agent runtime.
 
+use crate::tools::shells::Delivery;
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -157,6 +158,7 @@ pub struct Prompt {
 }
 
 pub(crate) struct Submission {
+    own: bool,
     id: String,
     pub(crate) prompt: Prompt,
 }
@@ -165,6 +167,9 @@ impl Submission {
     pub(crate) fn message(&self, text: String) -> Message {
         let mut message = self.prompt.message(text);
         message.id = Some(self.id.clone());
+        if self.own {
+            message.metadata.set_operation_note("background", "own", serde_json::json!(true));
+        }
         message
     }
 
@@ -449,9 +454,19 @@ impl Session {
         let cwd = config.cwd.clone();
         let model = config.model.clone();
         let session = file.replace_writer(&model, &cwd, |history, conversation| {
+            anyhow::ensure!(crate::redact::Redactor::can_hide(&config.api_key), crate::redact::RESERVED_KEY);
             let history = history.without_key(&config.api_key);
             Self::with_store(id, config, conversation, Some(Arc::new(history)), wake)
-        })?;
+        });
+        let session = match session {
+            Ok(session) => session,
+            Err(error) => {
+                drop(sealed);
+                drop(state);
+                self.inner.wake_soon();
+                return Err(error);
+            }
+        };
         session.inner.bash_approvals().lock().unwrap().remembered =
             self.inner.bash_approvals().lock().unwrap().remembered.clone();
         *sealed = true;
@@ -738,7 +753,7 @@ impl Session {
         let _gate = shells.sealed.lock().unwrap();
         let mut compacted = crate::compaction::compacted(conversation.messages(), summary);
         if self.inner.config.wake
-            && let Some(news) = shells.news(&compacted, false)
+            && let Some(news) = shells.news(&compacted, false, Delivery::Automatic)
         {
             compacted.push(news);
         }
@@ -876,7 +891,7 @@ impl Session {
     /// for an answer, they are left unrun and the message starts the next turn. Returns its id.
     pub fn send(&self, prompt: impl Into<Prompt>) -> String {
         let id = format!("msg_{}", uuid::Uuid::new_v4());
-        let submission = Submission { id: id.clone(), prompt: prompt.into() };
+        let submission = Submission { own: true, id: id.clone(), prompt: prompt.into() };
         let mut state = self.inner.state.lock().unwrap();
         if state.closed {
             return id;
@@ -995,14 +1010,17 @@ impl Session {
     /// Stops the running turn, or leaves the calls that wait for an answer unrun. Messages waiting
     /// behind the turn come back as [`Event::Unsent`].
     pub fn stop(&self) {
-        let mut state = self.inner.state.lock().unwrap();
-        if let Some(cancel) = &state.cancel {
-            cancel.cancel();
+        if self.inner.config.wake {
+            self.inner.tools.context().shells.pause_running();
         }
         if let Some(s) = &self.inner.subagents {
             s.stop_all();
         }
-        state.quiet |= state.running || !state.asking.is_empty();
+        let mut state = self.inner.state.lock().unwrap();
+        if let Some(cancel) = &state.cancel {
+            cancel.cancel();
+        }
+        state.quiet = true;
         let unsent: Vec<_> = state.queue.drain(..).map(Submission::unsent).collect();
         let asking = !std::mem::take(&mut state.asking).is_empty() && !state.running;
         if asking {
@@ -1160,7 +1178,7 @@ impl Inner {
         // Compaction can install a notice during the gather delay. The next
         // inference already has it, but still needs to start if allowed.
         conversation.last().is_some_and(crate::news::is_news)
-            || !self.tools.context().shells.pending(&crate::news::scan(&conversation), false).is_empty()
+            || !self.tools.context().shells.pending(&crate::news::scan(&conversation), Delivery::Automatic).is_empty()
     }
 
     /// Whether background work that ended may go to the model now without the user.
@@ -1195,17 +1213,17 @@ impl Inner {
     }
 
     /// The message about what ended in the background and the conversation does not tell of yet.
-    fn take_news(&self, steered: bool) -> Option<Message> {
+    fn take_news(&self, steered: bool, delivery: Delivery) -> Option<Message> {
         if !self.config.wake {
             return None;
         }
-        self.tools.context().shells.news(&self.store.snapshot(), steered)
+        self.tools.context().shells.news(&self.store.snapshot(), steered, delivery)
     }
 
     /// Saves that message, as the next one of the user would have it saved before it: the model
     /// reads it with the next message.
     fn save_news(&self) -> Result<(), String> {
-        self.take_news(false)
+        self.take_news(false, Delivery::Automatic)
             .map_or(Ok(()), |m| self.store.append(m).map_err(|e| format!("Could not save the message: {e}")))
     }
 
@@ -1217,16 +1235,20 @@ impl Inner {
             approvals.ready.clear();
             approvals.waiting.clear();
         }
-        let mut saved = self.save_news();
-        if let (Ok(()), Some(submission)) = (&saved, &submission) {
-            saved = self
+        let saved = if let Some(submission) = &submission {
+            let delivery = if submission.own { Delivery::User } else { Delivery::Automatic };
+            let notice = self.take_news(false, delivery);
+            let saved = self
                 .store
-                .append(submission.message(submission.prompt.text.clone()))
+                .submit(notice, submission.message(submission.prompt.text.clone()))
                 .map_err(|e| format!("Could not save the message: {e}"));
             if saved.is_ok() {
                 self.events.push([Event::Taken(submission.id.clone())]);
             }
-        }
+            saved
+        } else {
+            self.save_news()
+        };
         let Err(message) = saved else { return true };
         self.finish(End::Failed { kind: event::Failure::Other, message }, submission.map(Submission::unsent));
         false
@@ -1364,7 +1386,7 @@ impl Inner {
             }
             // What it tells of is told once the message is in the conversation (`Shells::pending`);
             // stopped before that, it is told again.
-            this.take_news(true)
+            this.take_news(true, Delivery::Automatic)
         });
         let steps: Vec<Step<'static, Loaded, crate::store::Effect>> = vec![
             Step::Operation(Arc::new(ExitOnErrorOperation)),

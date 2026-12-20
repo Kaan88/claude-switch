@@ -65,6 +65,13 @@ pub struct Shells {
     notify: Mutex<Option<Notify>>,
 }
 
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) enum Delivery {
+    Automatic,
+    User,
+    Handover,
+}
+
 /// What ends the work.
 enum Work {
     Command(tree::Tree),
@@ -90,6 +97,8 @@ pub(crate) struct Background {
     /// The tool call that started it.
     call: String,
     launch: OnceLock<String>,
+    /// Number of saved user submissions required to lift Stop for this run.
+    resume_at: AtomicU64,
     started_ms: i64,
     work: Work,
     /// What a call waits for, once that is known: the tool and its input. A bridge `run` that
@@ -210,6 +219,8 @@ pub(crate) struct Record {
     pub call: String,
     #[serde(default)]
     pub launch: Option<String>,
+    #[serde(default, rename = "resume")]
+    pub resume_at: u64,
     pub title: String,
     pub start: i64,
     pub wait: Option<(String, String, Value)>,
@@ -262,6 +273,7 @@ impl Background {
             title: Mutex::new(title),
             call: call.to_owned(),
             launch: OnceLock::new(),
+            resume_at: AtomicU64::new(0),
             started_ms: now_ms(),
             work,
             waiting: Mutex::new(None),
@@ -378,6 +390,7 @@ impl Background {
             id: self.id().into(),
             call: self.call.clone(),
             launch: self.launch.get().cloned(),
+            resume_at: self.resume_at.load(Ordering::Acquire),
             title: self.title(),
             start: self.started_ms,
             wait: self.waits_for().filter(|(_, tool, _)| tool == "result"),
@@ -578,7 +591,28 @@ impl Shells {
         }
     }
 
-    pub(crate) fn pending(&self, scan: &Scan, leaving: bool) -> Vec<Arc<Background>> {
+    fn users(&self) -> u64 {
+        self.store.get().map_or(0, crate::store::Store::users)
+    }
+
+    fn paused(&self, work: &Background) -> bool {
+        work.resume_at.load(Ordering::Acquire) > self.users()
+    }
+
+    /// A new automatic round may start new work. Only an actual, saved
+    /// submission releases the executions in this snapshot.
+    pub(crate) fn pause_running(&self) {
+        let _gate = self.sealed.lock().unwrap();
+        let resume_at = self.users() + 1;
+        let running: Vec<_> = self.list.lock().unwrap().iter().filter(|b| b.ending().is_none()).cloned().collect();
+        for b in running {
+            if b.resume_at.swap(resume_at, Ordering::AcqRel) != resume_at {
+                self.save(&b);
+            }
+        }
+    }
+
+    pub(crate) fn pending(&self, scan: &Scan, delivery: Delivery) -> Vec<Arc<Background>> {
         self.list
             .lock()
             .unwrap()
@@ -586,10 +620,11 @@ impl Shells {
             .filter(|b| {
                 (b.call().is_empty()
                     || b.launch.get().map_or_else(|| scan.calls.contains(b.call()), |id| scan.launches.contains(id)))
+                    && (delivery != Delivery::Automatic || !self.paused(b))
                     && !scan.told.contains(b.id())
                     && !b.killed.load(Ordering::SeqCst)
                     && match b.ending() {
-                        None => leaving,
+                        None => delivery == Delivery::Handover,
                         Some(Ending::Killed) => false,
                         Some(_) => true,
                     }
@@ -602,9 +637,10 @@ impl Shells {
         &self,
         conversation: &Conversation,
         steered: bool,
+        delivery: Delivery,
     ) -> Option<oi_kit_provider_types::conversation::message::Message> {
         let scan = crate::news::scan(conversation);
-        let ended = self.pending(&scan, false);
+        let ended = self.pending(&scan, delivery);
         (!ended.is_empty()).then(|| crate::news::message(&ended, steered, &scan))
     }
 
@@ -636,6 +672,7 @@ impl Shells {
         let mut b =
             Background::new(r.title, &r.call, Work::Gone { call: r.id.starts_with("call_"), wait: r.wait }, capture);
         b.started_ms = r.start;
+        *b.resume_at.get_mut() = r.resume_at;
         let _ = b.id.set(r.id);
         if let Some(launch) = r.launch {
             let _ = b.launch.set(launch);
@@ -658,10 +695,11 @@ impl Shells {
         let target = &cx.shells;
         let scan = crate::news::answered(conversation);
         target.next.fetch_max(self.next.load(Ordering::Relaxed), Ordering::Relaxed);
-        for b in self.pending(&scan, true) {
+        for b in self.pending(&scan, Delivery::Handover) {
             let mut record = b.record();
             record.call.clear();
             record.launch = None;
+            record.resume_at = if self.paused(&b) { target.users() + 1 } else { 0 };
             if record.capture.take().is_some() {
                 // The new session gets the same bounded report as a wake. The full log
                 // stays in the session that ran the command.
@@ -816,6 +854,9 @@ impl Shells {
             if !seen.insert(b.id()) {
                 continue;
             }
+            if self.paused(b) {
+                return Some("The result waits for a message from the user.".into());
+            }
             if b.ending().is_some() {
                 answered.push(b);
             } else {
@@ -953,6 +994,9 @@ impl BashOutput {
             .transpose()
             .map_err(|e| format!("The filter is not a valid expression: {e}"))?;
         let shell = cx.shells.find(id).ok_or_else(|| format!("No background shell has the ID {id}."))?;
+        if cx.shells.paused(&shell) {
+            return Err("The result waits for a message from the user.".into());
+        }
         // Status, range and receipt all refer to the same observation.
         let ending = shell.ending();
         let ended = ending.is_some();
@@ -1016,6 +1060,9 @@ impl Handler for KillShell {
     fn call(&self, cx: &Context, input: &JsonObject) -> Output {
         let id = string(input, "shell_id").ok_or("shell_id is required.")?;
         let shell = cx.shells.find(id).ok_or_else(|| format!("No background shell has the ID {id}."))?;
+        if cx.shells.paused(&shell) {
+            return Err("The result waits for a message from the user.".into());
+        }
         if shell.is_agent() {
             return Err("KillShell cannot stop a subagent.".into());
         }
