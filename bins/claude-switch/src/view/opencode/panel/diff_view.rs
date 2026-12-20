@@ -485,6 +485,6 @@ fn selection_location(file: &str, rows: &[ViewerRow]) -> Option<String> {
         (true, true) => None,
         (false, true) => Some(format!("{file}, old {}", lines(&before))),
         (true, false) => Some(format!("{file}, {}", lines(&after))),
-        (false, false) => Some(format!("{file}, old {}; new {}", lines(&before), lines(&after))),
+        (false, false) => Some(format!("{file}, old {}, new {}", lines(&before), lines(&after))),
     }
 }

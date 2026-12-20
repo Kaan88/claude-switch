@@ -555,13 +555,17 @@ fn git_output(command: &mut Command) -> io::Result<String> {
     if out.status.success() && out.stderr.is_empty() {
         String::from_utf8(out.stdout).map_err(io::Error::other)
     } else {
-        let stderr = String::from_utf8_lossy(&out.stderr);
-        if stderr.contains("unknown option: --no-lazy-fetch") {
-            return Err(io::Error::other("requires Git 2.45.1 or later (--no-lazy-fetch unavailable)"));
-        }
-        let said = stderr.trim().lines().last().unwrap_or("").to_owned();
-        Err(io::Error::other(if said.is_empty() { format!("git ended with {}", out.status) } else { said }))
+        Err(git_failure(&out))
     }
+}
+
+fn git_failure(out: &std::process::Output) -> io::Error {
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    if stderr.contains("unknown option: --no-lazy-fetch") {
+        return io::Error::other("requires Git 2.45.1 or later (--no-lazy-fetch unavailable)");
+    }
+    let said = stderr.trim().lines().last().unwrap_or("").to_owned();
+    io::Error::other(if said.is_empty() { format!("git ended with {}", out.status) } else { said })
 }
 
 /// One block of `git worktree list --porcelain -z`.

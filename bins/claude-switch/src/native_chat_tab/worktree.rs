@@ -41,14 +41,10 @@ impl AppState {
             return Ok(());
         }
         let name = name.to_owned();
-        let wake = self.opencode_chat_wake();
-        let job = Job::start(
-            move || wake(),
-            move |_, _| {
-                let new_folder = add_worktree(&folder, &name).map_err(|e| e.to_string())?;
-                Ok((new_folder, native))
-            },
-        )
+        let job = Job::start(self.wake_fn(), move |_, _| {
+            let new_folder = add_worktree(&folder, &name).map_err(|e| e.to_string())?;
+            Ok((new_folder, native))
+        })
         .map_err(|err| err.to_string())?;
         self.native_worktrees.push(job);
         Ok(())

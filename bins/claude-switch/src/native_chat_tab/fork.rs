@@ -20,7 +20,7 @@ pub(crate) struct Fork {
     draft: DraftText,
 }
 
-pub(super) const NOTICE: &str = "Forked conversation. Project files were not changed.";
+pub(super) const NOTICE: &str = "Forked conversation. Project files preserved.";
 
 impl AppState {
     pub(crate) fn start_native_fork(&mut self, tab: u64, prompt: &str, draft: DraftText) {
@@ -46,14 +46,10 @@ impl AppState {
         let source = native_history(roots, &folder, &old.session);
         let target = native_history(roots, &folder, &native.session);
         let prompt = prompt.to_owned();
-        let wake = self.opencode_chat_wake();
-        match Job::start(
-            move || wake(),
-            move |_, _| {
-                History::fork_before(&source, &target, &native.session, &prompt).map_err(|e| e.to_string())?;
-                Ok(Fork { folder, native, draft })
-            },
-        ) {
+        match Job::start(self.wake_fn(), move |_, _| {
+            History::fork_before(&source, &target, &native.session, &prompt).map_err(|e| e.to_string())?;
+            Ok(Fork { folder, native, draft })
+        }) {
             Ok(job) => self.native_forks.push(job),
             Err(e) => self.error("Could not fork the conversation", e.to_string()),
         }
