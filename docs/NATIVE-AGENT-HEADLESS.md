@@ -130,7 +130,8 @@ project's `.mcp.json` is never started.
 ## Events
 
 Each line has `type`, `session_id` and a `uuid` of its own. stdout carries nothing else; words for
-people go to stderr.
+people go to stderr. What was cut, left out or could not be read of the instruction files is said
+there when the job starts; the events are as they would be without it.
 
 | Event | |
 |---|---|

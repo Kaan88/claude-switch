@@ -83,6 +83,27 @@ fn the_job_inherits_switch_instructions_and_skills_and_can_leave_them_out() {
     }
 }
 
+/// A job has no tab to say what was cut or left out of its instructions: stderr says it, and the
+/// stream of events on stdout is the one a job without such files gives.
+#[test]
+fn what_was_cut_of_the_instructions_is_said_on_stderr_only() {
+    let place = Place::new("instruction-notices");
+    std::fs::write(place.work.join("AGENTS.md"), "x".repeat(70 * 1024)).unwrap();
+    let plain = Place::new("instruction-plain");
+    let model = FakeModel::start(vec![says("Done.")]);
+    let end = run(&place, &model, &[], "Proceed.");
+    let model = FakeModel::start(vec![says("Done.")]);
+    let quiet = run(&plain, &model, &[], "Proceed.");
+    assert_eq!((end.code, quiet.code), (Some(0), Some(0)), "{}\n{}", end.stderr, quiet.stderr);
+    let said: Vec<&str> = end.stderr.lines().filter(|l| l.contains("AGENTS.md")).collect();
+    let cut = "claude-switch-headless: AGENTS.md is 70 KiB: only its start is sent, the limit is 64 KiB.";
+    assert!(said.iter().any(|l| l.starts_with(cut)), "{}", end.stderr);
+    assert!(!quiet.stderr.contains("AGENTS.md"), "{}", quiet.stderr);
+    let shape = |end: &Ended| end.events.iter().map(|e| format!("{}/{}", e["type"], e["subtype"])).collect::<Vec<_>>();
+    assert_eq!(shape(&end), shape(&quiet), "the stream on stdout is as without the notice");
+    assert!(!end.raw.contains("only its start is sent"), "nothing of it in the events");
+}
+
 #[test]
 fn pictures_are_refused_before_calling_a_text_only_model() {
     let place = Place::new("pictures");
