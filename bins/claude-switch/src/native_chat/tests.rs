@@ -1183,11 +1183,7 @@ fn the_meter_settles_untold_news_for_the_next_session_on_the_file() {
     let settled = meter.settle.call().expect("no turn runs: it could settle");
     pane.drain();
     assert_eq!(meter.settle.call(), Some(settled), "settled once: nothing is left to save");
-    assert_eq!(
-        meter.version.load(std::sync::atomic::Ordering::Relaxed),
-        settled,
-        "the pane reads the version it settled at"
-    );
+    assert_eq!(meter.session().unwrap().version(), settled, "the pane reads the version it settled at");
     drop(pane);
     let _ = gate.send(());
     let s = Session::open_file("native-1", config, &file, wake).unwrap();

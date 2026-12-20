@@ -702,7 +702,6 @@ impl AppState {
         if notices && let Some(live) = self.native_lives.get(&id) {
             live.meter.settle.call().ok_or("Could not save completed background work.")?;
             basis = session.prepare_history_read()?;
-            live.meter.version.store(basis, Ordering::Relaxed);
         }
         let file = claude_switch_core::config::native_history(roots, &folder, &native.session);
         let roots = roots.clone();

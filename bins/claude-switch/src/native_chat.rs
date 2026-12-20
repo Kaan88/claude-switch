@@ -39,7 +39,6 @@ pub type Wake = Arc<dyn Fn() + Send + Sync>;
 /// ended, for the handover point (N8).
 #[derive(Default, Debug)]
 pub struct Meter {
-    pub(crate) session: Mutex<std::sync::Weak<Session>>,
     /// Tokens in the context at the newest model call.
     pub tokens: std::sync::atomic::AtomicU64,
     /// The last turn ended because the conversation no longer fits the model.
