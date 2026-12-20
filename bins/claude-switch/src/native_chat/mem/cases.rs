@@ -17,6 +17,11 @@ use crate::opencode_chat::types::{Command, Decision, PromptText};
 const STREAM_BYTES: usize = 51_200;
 const PIECE: usize = 128;
 const PIECE_EVERY: Duration = Duration::from_millis(8);
+/// A very long answer: 2 MB in 512-byte pieces, one every 2 ms, so that a piece's cost is seen next to the
+/// answer's length.
+const VERY_LONG: usize = 2 * 1024 * 1024;
+const VERY_PIECE: usize = 512;
+const VERY_EVERY: Duration = Duration::from_millis(2);
 
 /// What one case may take before it has gone wrong.
 const CASE: Duration = Duration::from_secs(180);
@@ -54,7 +59,12 @@ fn answer(text: &str) -> Reply {
 
 /// `text` streamed in pieces of `PIECE` characters, one every `PIECE_EVERY`.
 fn stream(text: &str) -> Reply {
-    let pieces = fake::pieces(text, PIECE);
+    streamed(text, PIECE, PIECE_EVERY)
+}
+
+/// `text` streamed in pieces of `size` characters, one every `every`.
+fn streamed(text: &str, size: usize, every: Duration) -> Reply {
+    let pieces = fake::pieces(text, size);
     let pieces: Vec<&str> = pieces.iter().map(String::as_str).collect();
     let Reply::Sse(mut chunks) =
         fake::anthropic_turn(&pieces, &[], Tokens { input: 100_000, output: 12_800, ..Tokens::default() })
@@ -63,7 +73,7 @@ fn stream(text: &str) -> Reply {
     };
     for (delay, event) in &mut chunks {
         if event.contains("text_delta") {
-            *delay = PIECE_EVERY;
+            *delay = every;
         }
     }
     Reply::Sse(chunks)
@@ -256,6 +266,25 @@ fn long_session(root: &Path, rows: &mut Vec<Row>) {
     );
     drop(tab);
     drop(fresh);
+
+    // A very long answer, in the long session and in a new tab: a piece's cost next to the answer's length.
+    let text = answer_text(VERY_LONG);
+    let pieces = VERY_LONG.div_ceil(VERY_PIECE);
+    let model = gateway(vec![streamed(&text, VERY_PIECE, VERY_EVERY)]);
+    let (mut tab, _) = Tab::open(&dir, Some(&file), "long-very", &model);
+    tab.frame();
+    let run = turn(&mut tab, "the long session's very long answer", "msg-very", "Write a very long answer.".into());
+    rows.push(run.row(&format!(
+        "long session: a very long answer, {:.1} MB in {pieces} pieces",
+        VERY_LONG as f64 / (1024.0 * 1024.0)
+    )));
+    let model = gateway(vec![streamed(&text, VERY_PIECE, VERY_EVERY)]);
+    let (mut fresh, _) = Tab::open(&dir, None, "fresh-very", &model);
+    fresh.frame();
+    let run = turn(&mut fresh, "the new tab's very long answer", "msg-very", "Write a very long answer.".into());
+    rows.push(run.row("new tab: the same very long answer"));
+    drop(tab);
+    drop(fresh);
 }
 
 // ---- a long tool output -----------------------------------------------------------------------
@@ -289,6 +318,8 @@ fn tool_output(root: &Path, rows: &mut Vec<Row>) {
     let (_, settled_peak) = rest(std::slice::from_ref(&tab), Duration::from_secs(1));
     let after = settled();
     let kept = kept_output(&tab);
+    // The port is let go before the tab is: a closed tab is measured with nothing of it held.
+    drop(port);
     drop(tab);
     let closed = settled();
     rows.push(
@@ -322,6 +353,7 @@ fn tool_output(root: &Path, rows: &mut Vec<Row>) {
     });
     let (_, settled_peak) = rest(std::slice::from_ref(&tab), Duration::from_secs(1));
     let after = settled();
+    drop(port);
     drop(tab);
     let closed = settled();
     rows.push(run.row("tool output: 200 MB, background").note(format!(
