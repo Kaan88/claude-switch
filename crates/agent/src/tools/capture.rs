@@ -69,6 +69,12 @@ impl CommandPreview {
         candidate
     }
 
+    /// Hides every key `privacy` knows in the text. Each gives way to marks of its own length,
+    /// so the byte offsets stay.
+    pub(super) fn hide(&mut self, privacy: &crate::redact::CommandOutput) {
+        privacy.redact(&mut self.text);
+    }
+
     pub(super) fn show(&self, from: usize, filter: Option<&regex::Regex>, note: &str) -> (String, usize) {
         let (mut text, note, to) = self.parts(from, filter, note);
         if !note.is_empty() {

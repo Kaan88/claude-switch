@@ -148,7 +148,8 @@ When a handover is ready, a separate notice brings the new session the results t
   Later reads use every endpoint key the session still knows. If the keys are unavailable after
   restart, Switch shows the saved preview and gives the log location.
   Closing the tab gives a command whose process already ended up to a second to drain its output
-  and save its final record; commands still running get a checkpoint.
+  and save its final record; commands still running get a checkpoint. A preview a handover takes
+  over is masked with the destination's keys too; the source's record stays as it is.
   Large background call results keep a redacted archive in the same cache and a tail in the ledger.
   Cache files expire after seven days and may be removed earlier to stay within the quota.
 - `news::delivery` caches its result per conversation version. It reads structured IDs, byte ranges and end status from notices and tool responses.

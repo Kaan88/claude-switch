@@ -561,6 +561,55 @@ fn a_finished_preview_survives_two_closes_and_handover_with_a_missing_or_empty_l
     }
 }
 
+/// The output happened to contain the destination endpoint's key. The source's stored record
+/// stays as it is; what the destination imports and is told hides its own key.
+#[test]
+fn a_handover_hides_the_destination_key_in_an_imported_preview() {
+    let (source_key, target_key) = ("synthetic-source-endpoint-key", "synthetic-target-endpoint-key");
+    for running in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let open = |id: &str, key: &str| {
+            let mut config = Config::new(Format::Anthropic, "http://127.0.0.1:1", Secret::new(key), "test");
+            config.cwd = dir.path().into();
+            config.claude_home = None;
+            Session::open_file(id, config, &dir.path().join(format!("{id}.jsonl")), Arc::new(|| ())).unwrap()
+        };
+        let owner = open("source", source_key);
+        owner.inner.store.append(request("launch", "Bash", json!({}))).unwrap();
+        let cx = owner.inner.tools.context();
+        // Memory only for the running one, and more than it keeps: its preview stays incomplete,
+        // so the one the source kept is the one the destination goes on with.
+        let (work, log) =
+            if running { Shells::fixture_command(cx, dir.path(), true) } else { Shells::fixture_cached_command(cx) };
+        let id = work.id().to_owned();
+        owner.inner.store.append(response("launch", &id)).unwrap();
+        let output = format!("fixture-output {target_key}\n");
+        work.collect(if running { output.repeat(2_000) } else { output.clone() }.as_bytes());
+        owner.stop();
+        if !running {
+            work.finish(Ending::Exit(0), &Arc::downgrade(&cx.shells));
+        }
+        let (source, target) = (dir.path().join("source.jsonl"), dir.path().join("target.jsonl"));
+        let stored = std::fs::read(&source).unwrap();
+        assert!(String::from_utf8_lossy(&stored).contains(target_key));
+        let next = open("target", target_key);
+        owner.handover_to(owner.version(), &next).unwrap();
+        if running {
+            work.finish(Ending::Exit(0), &Arc::downgrade(&cx.shells));
+        }
+        assert!(!std::fs::read_to_string(&target).unwrap().contains(target_key), "running: {running}");
+        assert_eq!(std::fs::read(&source).unwrap(), stored, "the stored original stays as it is");
+        let report = next.inner.take_news(false, Delivery::User).unwrap().as_concat_text();
+        assert!(report.contains("fixture-output") && !report.contains(target_key), "running: {running}");
+        drop(work);
+        drop(next);
+        drop(owner);
+        if !log.as_os_str().is_empty() {
+            std::fs::remove_file(log).unwrap();
+        }
+    }
+}
+
 #[test]
 fn endpoint_replacement_and_restart_never_replay_an_old_output_key() {
     use crate::tools::{Handler, Read};

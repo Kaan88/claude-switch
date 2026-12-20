@@ -908,6 +908,13 @@ impl Shells {
 
     fn install(&self, cx: &Context, r: Record, transfer: bool) {
         let had_log = r.capture.is_some();
+        // The stored preview was masked with the keys of the session that made it, which may not
+        // include this one's. What this session keeps and tells is a copy with its keys hidden
+        // too; the stored record stays as it is.
+        let mut preview = r.preview;
+        if let Some(preview) = &mut preview {
+            preview.hide(&cx.command_output);
+        }
         let capture = r.capture.clone().and_then(|saved| Capture::restore(cx, saved));
         let mut b =
             Background::new(r.title, &r.call, Work::Gone { call: r.id.starts_with("call_"), wait: r.wait }, capture);
@@ -915,7 +922,7 @@ impl Shells {
         *b.resume_at.get_mut() = r.resume_at;
         let _ = b.id.set(r.id);
         b.restored_log = r.capture;
-        *b.saved_preview.get_mut().unwrap() = r.preview.or_else(|| {
+        *b.saved_preview.get_mut().unwrap() = preview.or_else(|| {
             (had_log || (b.id().starts_with("bash_") && r.output.is_empty() && r.at == 0 && r.file.is_none()))
                 .then(|| CommandPreview::unavailable(0))
         });
@@ -943,6 +950,10 @@ impl Shells {
         target.next.fetch_max(self.next.load(Ordering::Relaxed), Ordering::Relaxed);
         for b in self.pending(scan, Delivery::Handover) {
             let mut record = b.record(scan.offset(b.id()), true);
+            // The destination's file gets a copy masked with its own keys, as `install` keeps.
+            if let Some(preview) = &mut record.preview {
+                preview.hide(&cx.command_output);
+            }
             record.call.clear();
             record.launch = None;
             record.capture = None;
@@ -970,6 +981,11 @@ impl Shells {
         for b in running {
             if let Some(capture) = &b.capture {
                 capture.lock().unwrap().hand_over(&cx.command_output);
+            }
+            // Its kept preview was masked with the source's keys. What the destination is told
+            // of it, and saves from now on, hides its own keys too.
+            if let Some(preview) = b.saved_preview.lock().unwrap().as_mut() {
+                preview.hide(&cx.command_output);
             }
             if let Some(scan) = &answered {
                 b.transferred_read.fetch_max(scan.offset(b.id()), Ordering::AcqRel);
