@@ -159,7 +159,7 @@ fn tab_with_history_on(name: &str, endpoint: Endpoint) -> (AppState, u64, PathBu
     st.source = Source::Real(roots.clone());
     st.config.native_agent.endpoints = vec![endpoint];
     let id = st.open_native_agent_tab(&dir, None, None).unwrap();
-    wait(&mut st, "native tab ready", |st| st.native_session(id).is_some());
+    wait(&mut st, "native tab ready", |st| st.native_lives[&id].meter.idle.load(Ordering::Relaxed));
     let session = st.tabs.get(id).unwrap().native.clone().unwrap().session;
     let file = claude_switch_core::config::native_history(&roots, &dir, &session);
     (st, id, file)
@@ -680,7 +680,7 @@ fn a_tab_reads_the_global_file_chosen_in_settings_and_tells_of_a_long_one_once()
     };
     let open = |st: &mut AppState, session: &str| {
         let id = st.open_native_agent_tab(&dir, Some(native(session)), None).unwrap();
-        wait(st, "native tab ready", |st| st.native_session(id).is_some());
+        wait(st, "native tab ready", |st| st.native_lives[&id].meter.idle.load(Ordering::Relaxed));
         st.close_tab_now(id);
     };
     open(&mut st, "ses_one");
@@ -694,7 +694,7 @@ fn a_tab_reads_the_global_file_chosen_in_settings_and_tells_of_a_long_one_once()
 }
 
 #[test]
-fn effort_rebuild_keeps_the_original_prompt_and_a_new_open_reads_again() {
+fn effort_and_mcp_rebuilds_keep_the_original_prompt_and_a_new_open_reads_again() {
     let model = FakeModel::start(Vec::new());
     let (mut st, id, _) = tab_with_history("stable-prompt", &model);
     let tab = st.tabs.get(id).unwrap();
@@ -713,8 +713,15 @@ fn effort_rebuild_keeps_the_original_prompt_and_a_new_open_reads_again() {
     )
     .unwrap();
     assert_eq!(get_prompt(&st, id), start);
+    st.drain_opencode_chats(Instant::now());
+    std::fs::write(work.join(".mcp.json"), r#"{"mcpServers":{"fixture":{"command":"stand-in"}}}"#).unwrap();
+    let server = claude_switch_core::config::project_mcp(&work).pop().unwrap();
+    st.native_lives[&id].meter.allow_mcp.lock().unwrap().push((server.name.clone(), server.fingerprint()));
+    st.allow_native_mcp();
+    assert!(st.native_session(id).unwrap().mcp().iter().any(|s| s.name == "fixture"));
+    assert_eq!(get_prompt(&st, id), start);
     st.close_tab_now(id);
     let id = st.open_native_agent_tab(&work, Some(saved), None).unwrap();
-    wait(&mut st, "native tab reopened", |st| st.native_session(id).is_some());
+    wait(&mut st, "native tab reopened", |st| st.native_lives[&id].meter.idle.load(Ordering::Relaxed));
     assert!(get_prompt(&st, id).contains("Rules added during the session."));
 }

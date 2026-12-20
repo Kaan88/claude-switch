@@ -400,6 +400,7 @@ impl Session {
         // What the session loads by itself (instructions, skills) is checked against the tools'
         // rules, so the context comes first.
         let (cx, loaded) = prepare_instructions(&config);
+        config.load_places = Some(cx.load_places().to_vec());
         if config.system_prompt.is_empty() {
             let env = crate::prompt::Environment::here(&config.cwd);
             config.system_prompt = crate::prompt::with_instructions(&env, &loaded);
