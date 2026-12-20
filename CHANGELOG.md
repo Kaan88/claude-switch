@@ -17,7 +17,7 @@
 
 - Native Bash runs commands without interactive input, with pagers, editors and Git credential prompts disabled in foreground and background work.
 
-- Native Bash saves full command output privately for seven days. Long results show both ends and a path you can open with Read.
+- Native Bash keeps private output logs for seven days, with per-command and folder size limits and a free-space cutoff. Long results show both ends and a path you can open with Read.
 
 ## 0.1.29 (2026-12-18)
 

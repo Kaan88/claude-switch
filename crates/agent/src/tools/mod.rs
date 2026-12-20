@@ -18,6 +18,7 @@ use crate::store::Loaded;
 
 pub mod bash;
 mod capture;
+mod capture_budget;
 mod edit;
 pub mod fetch;
 mod glob;

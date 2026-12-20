@@ -225,6 +225,9 @@ impl Background {
             _ if self.expired.load(Ordering::SeqCst) => Ending::Expired,
             e => e,
         };
+        if let Some(capture) = &self.capture {
+            capture.lock().unwrap().finish();
+        }
         *self.end.lock().unwrap() = Some((ending, now_ms()));
         self.ended.notify_waiters();
         if self.id.get().is_some()

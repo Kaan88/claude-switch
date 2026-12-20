@@ -8,6 +8,8 @@ use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use std::time::{Duration, SystemTime};
 
+use super::capture_budget as budget;
+
 const BYTES: usize = 50 * 1024;
 const LINES: usize = 2_000;
 const FILTER_BYTES: u64 = 1024 * 1024;
@@ -18,6 +20,10 @@ pub(super) struct Capture {
     path: PathBuf,
     size: u64,
     read: u64,
+    dropped: u64,
+    unsaved: u64,
+    max_bytes: u64,
+    lease: Option<File>,
     failure: Option<io::Error>,
 }
 
@@ -38,28 +44,107 @@ impl Capture {
                 }
             });
         });
+        Self::create(&dir, budget::COMMAND)
+    }
+
+    fn create(dir: &Path, max_bytes: u64) -> io::Result<Self> {
+        let _quota = budget::lock(dir)?;
         let path = dir.join(format!("bash-{}.log", uuid::Uuid::new_v4()));
-        Ok(Self { file: private_file(&path)?, path, size: 0, read: 0, failure: None })
+        let lease = budget::lease(&path)?;
+        let file = private_file(&path)?;
+        Ok(Self { file, path, size: 0, read: 0, dropped: 0, unsaved: 0, max_bytes, lease: Some(lease), failure: None })
     }
 
     pub fn push(&mut self, bytes: &[u8]) {
         if self.failure.is_none() {
-            match self.file.seek(SeekFrom::Start(self.size)).and_then(|_| self.file.write_all(bytes)) {
-                Ok(()) => self.size += bytes.len() as u64,
-                Err(error) => self.failure = Some(error),
+            let dir = self.path.parent().expect("capture has a directory").to_path_buf();
+            let result = budget::lock(&dir).and_then(|_quota| {
+                let growth = (bytes.len() as u64).min(self.max_bytes.saturating_sub(self.size));
+                budget::reserve(&dir, growth, budget::free_space(&dir)?, budget::FOLDER, budget::FREE)?;
+                self.save(bytes)
+            });
+            if let Err(error) = result {
+                self.failure = Some(error);
+            } else {
+                return;
             }
+        }
+        self.unsaved += bytes.len() as u64;
+    }
+
+    /// Keep the beginning in place. Discard a batch from the middle when the tail
+    /// reaches the cap, leaving room for subsequent writes without copying each time.
+    fn save(&mut self, mut bytes: &[u8]) -> io::Result<()> {
+        let head = self.max_bytes / 2;
+        if self.size < head {
+            let len = bytes.len().min((head - self.size) as usize);
+            self.append(&bytes[..len])?;
+            bytes = &bytes[len..];
+        }
+        let tail_limit = self.max_bytes - head;
+        if bytes.len() as u64 > tail_limit {
+            let skip = bytes.len() - tail_limit as usize;
+            self.dropped += skip as u64;
+            bytes = &bytes[skip..];
+        }
+        let overflow = (self.size + bytes.len() as u64).saturating_sub(self.max_bytes);
+        if overflow > 0 {
+            let discard = overflow.max(tail_limit / 10).min(self.size - head);
+            let mut to = head;
+            let mut buf = [0; 64 * 1024];
+            while to + discard < self.size {
+                let len = (self.size - to - discard).min(buf.len() as u64) as usize;
+                self.file.seek(SeekFrom::Start(to + discard))?;
+                self.file.read_exact(&mut buf[..len])?;
+                self.file.seek(SeekFrom::Start(to))?;
+                self.file.write_all(&buf[..len])?;
+                to += len as u64;
+            }
+            self.file.set_len(to)?;
+            self.size = to;
+            self.dropped += discard;
+        }
+        self.append(bytes)
+    }
+
+    fn append(&mut self, bytes: &[u8]) -> io::Result<()> {
+        self.file.seek(SeekFrom::Start(self.size))?;
+        self.file.write_all(bytes)?;
+        self.size += bytes.len() as u64;
+        Ok(())
+    }
+
+    pub fn finish(&mut self) {
+        let _ = self.file.set_modified(SystemTime::now());
+        if let Ok(_quota) = budget::lock(self.path.parent().expect("capture has a directory")) {
+            drop(self.lease.take());
+            let _ = fs::remove_file(self.path.with_extension("active"));
+        } else {
+            drop(self.lease.take());
         }
     }
 
     pub fn preview(&mut self, unread: bool, consume: bool, filter: Option<&regex::Regex>) -> String {
-        let start = if unread { self.read } else { 0 };
-        let result = self.preview_from(start, filter);
+        let logical_start = if unread { self.read } else { 0 };
+        let head = self.max_bytes / 2;
+        let start =
+            if logical_start <= head { logical_start } else { logical_start.saturating_sub(self.dropped).max(head) };
+        let omitted = self.dropped.min((head + self.dropped).saturating_sub(logical_start));
+        let result = self.preview_from(start.min(self.size), filter);
         if consume && result.is_ok() {
-            self.read = self.size;
+            self.read = self.size + self.dropped;
         }
         let mut text = result.unwrap_or_else(|e| format!("[Command output could not be read: {e}]"));
-        if let Some(error) = &self.failure {
-            text.push_str(&format!("\n[Command output could not all be saved: {error}]"));
+        if omitted != 0 || self.unsaved != 0 || self.failure.is_some() {
+            let path = super::shown(&self.path);
+            let reason = self
+                .failure
+                .as_ref()
+                .map_or_else(|| "the output reached the per-command limit".to_owned(), |error| error.to_string());
+            text.push_str(&format!(
+                "\n[{} bytes dropped: {reason}. Saved command output: {path}]",
+                omitted + self.unsaved
+            ));
         }
         text
     }
@@ -90,11 +175,14 @@ impl Capture {
                     &bytes[bytes.len() - tail_bytes(bytes.len() as u64)..],
                     bytes.len() as u64,
                     &self.path,
+                    self.dropped == 0 && self.failure.is_none(),
                 )
             };
             if keep < size {
                 let path = super::shown(&self.path);
-                text.push_str(&format!("\n[Filter searched the latest 1 MiB. Full command output saved to {path}]"));
+                let saved =
+                    if self.dropped == 0 && self.failure.is_none() { "Full command" } else { "Retained command" };
+                text.push_str(&format!("\n[Filter searched the latest 1 MiB. {saved} output saved to {path}]"));
             }
             return Ok(text);
         }
@@ -108,7 +196,7 @@ impl Capture {
         // Each end gets half of both budgets. Extra bytes let us find UTF-8 boundaries.
         let tail_len = tail_bytes(size);
         let tail = self.bytes(self.size - tail_len as u64, tail_len)?;
-        Ok(retain_ends(&head, &tail, size, &self.path))
+        Ok(retain_ends(&head, &tail, size, &self.path, self.dropped == 0 && self.failure.is_none()))
     }
 }
 
@@ -116,7 +204,7 @@ fn tail_bytes(size: u64) -> usize {
     (size / 2).min((BYTES / 2) as u64) as usize + 3
 }
 
-fn retain_ends(head: &[u8], tail: &[u8], size: u64, path: &Path) -> String {
+fn retain_ends(head: &[u8], tail: &[u8], size: u64, path: &Path, full: bool) -> String {
     let h = start_end(head, BYTES / 2, LINES / 2);
     let t = end_start(tail, 3, LINES / 2);
     let cut = size - h as u64 - (tail.len() - t) as u64;
@@ -125,7 +213,8 @@ fn retain_ends(head: &[u8], tail: &[u8], size: u64, path: &Path) -> String {
     let end = String::from_utf8_lossy(&tail[t..]);
     let start = &start[..start.floor_char_boundary(start.len().min(BYTES / 2))];
     let end = &end[end.ceil_char_boundary(end.len().saturating_sub(BYTES / 2))..];
-    format!("{start}\n\n[{cut} bytes cut; full command output saved to {path}]\n\n{end}")
+    let saved = if full { "full command" } else { "retained command" };
+    format!("{start}\n\n[{cut} bytes cut; {saved} output saved to {path}]\n\n{end}")
 }
 
 fn line_count(bytes: &[u8]) -> usize {
@@ -202,10 +291,7 @@ fn sweep(dir: &Path) {
     let now = SystemTime::now();
     for entry in entries.flatten() {
         let name = entry.file_name();
-        let owned = name
-            .to_str()
-            .and_then(|s| s.strip_prefix("bash-")?.strip_suffix(".log"))
-            .is_some_and(|s| uuid::Uuid::parse_str(s).is_ok());
+        let owned = name.to_str().is_some_and(budget::name_is_capture);
         if owned
             && entry.metadata().is_ok_and(|m| {
                 m.is_file()
@@ -274,6 +360,79 @@ fn private_file(path: &Path) -> io::Result<File> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    struct TestFolder(PathBuf);
+
+    impl TestFolder {
+        fn new() -> Self {
+            let path = std::env::temp_dir().join(format!("cs-capture-{}", uuid::Uuid::new_v4()));
+            fs::create_dir(&path).unwrap();
+            Self(path)
+        }
+
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for TestFolder {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn capture_limit_keeps_first_and_latest_output_and_tracks_unread_bytes() {
+        let dir = TestFolder::new();
+        let mut capture = Capture::create(dir.path(), 20).unwrap();
+        capture.save(b"0123456789abcdefghij").unwrap();
+        assert_eq!(capture.preview(true, true, None), "0123456789abcdefghij");
+
+        capture.save(b"klmnop").unwrap();
+        assert_eq!(fs::read(&capture.path).unwrap(), b"0123456789ghijklmnop");
+        assert_eq!(capture.preview(true, true, None), "klmnop");
+        let report = capture.preview(false, false, None);
+        assert!(report.contains("6 bytes dropped"), "{report}");
+        assert!(report.contains(&super::super::shown(&capture.path)), "{report}");
+
+        capture.save(b"ABCDEFGHIJKLMNOPQRSTUVWXYZ").unwrap();
+        assert_eq!(fs::read(&capture.path).unwrap(), b"0123456789QRSTUVWXYZ");
+        assert!(capture.preview(true, true, None).contains("16 bytes dropped"));
+    }
+
+    #[test]
+    fn quota_checks_free_space_and_evicts_oldest_finished_capture() {
+        let dir = TestFolder::new();
+        let old = dir.path().join(format!("bash-{}.log", uuid::Uuid::new_v4()));
+        let recent = dir.path().join(format!("bash-{}.log", uuid::Uuid::new_v4()));
+        fs::write(&old, b"old").unwrap();
+        fs::write(&recent, b"recent").unwrap();
+        File::options()
+            .write(true)
+            .open(&old)
+            .unwrap()
+            .set_modified(SystemTime::now() - Duration::from_secs(60))
+            .unwrap();
+        let mut running = Capture::create(dir.path(), 20).unwrap();
+        running.save(b"active").unwrap();
+        File::options()
+            .write(true)
+            .open(&running.path)
+            .unwrap()
+            .set_modified(SystemTime::now() - Duration::from_secs(120))
+            .unwrap();
+
+        let _quota = budget::lock(dir.path()).unwrap();
+        let error = budget::reserve(dir.path(), 2, 5, 14, 5).unwrap_err();
+        assert!(error.to_string().contains("free disk space"));
+        assert!(old.exists());
+        budget::reserve(dir.path(), 2, 7, 14, 5).unwrap();
+        assert!(!old.exists());
+        assert!(recent.exists() && running.path.exists());
+        let error = budget::reserve(dir.path(), 9, 100, 14, 5).unwrap_err();
+        assert!(error.to_string().contains("folder"));
+        assert!(running.path.exists());
+    }
 
     #[test]
     fn only_expired_capture_files_are_swept() {
