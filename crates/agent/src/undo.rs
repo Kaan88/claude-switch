@@ -117,6 +117,12 @@ pub struct Undo {
     pub(crate) edits: Mutex<()>,
 }
 
+impl std::fmt::Debug for Undo {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Undo").finish_non_exhaustive()
+    }
+}
+
 #[derive(Default)]
 struct State {
     entries: Vec<Entry>,
