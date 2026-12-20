@@ -140,7 +140,10 @@ When a handover is ready, a separate notice brings the new session the results t
   alive: one whose process ended, or whose transport is over, is started anew, so a crashed
   server is not handed over again and again. Otherwise the old server
   stays alive for its outstanding calls and the new session starts its own. A connection that
-  ends with a transport error is dead.
+  ends with a transport error, or that does not take a cancellation in time, is dead.
+- A cancelled call has five seconds to end. A server that stopped reading keeps the cancel
+  notice waiting on a full pipe; past the limit the call is let go of and the process ends with
+  its last owner.
 - A bridge `run` that takes longer than a call may hold the turn moves to the background like any
   call, and waits for its job once its answer names one. The model's own `result` call for a job the
   background waited for is answered from that wait, so the end is not told twice.

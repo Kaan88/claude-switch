@@ -1,4 +1,5 @@
-//! A handover shares the old session's MCP servers only while their connections are alive.
+//! A handover shares the old session's MCP servers only while their connections are alive. A
+//! server that stopped reading does not keep a cancelled call, nor the process, for ever.
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, mpsc};
@@ -6,6 +7,7 @@ use std::time::{Duration, Instant};
 
 use claude_switch_agent::fake::{self, Call, FakeModel, Reply, Tokens};
 use claude_switch_agent::mcp::ServerSpec;
+use claude_switch_agent::tools::shells::Ending;
 use claude_switch_agent::{Answer, Config, Event, Format, Secret, Session};
 use serde_json::json;
 
@@ -27,7 +29,7 @@ fn server(dir: &Path) -> ServerSpec {
             ("FAKE_JOBS".into(), dir.display().to_string()),
             ("FAKE_DIE".into(), dir.join("die").display().to_string()),
         ],
-        quiet: ["slow", "pid"].map(String::from).into(),
+        quiet: ["slow", "stall", "pid"].map(String::from).into(),
         patience: Some(Duration::from_millis(300)),
         jobs: false,
         ..ServerSpec::default()
@@ -164,5 +166,41 @@ fn a_handover_starts_a_crashed_server_anew_and_shares_a_live_one() {
     c.turns(1);
     assert_eq!(answering_server(&model, 5), second, "a live connection is shared");
     drop(c);
+    wait_alive(&dir, 0);
+}
+
+/// A server that stopped reading keeps a cancelled call only for the cancel's time limit. Then
+/// the call is let go of, a handover starts a new server, and the old one ends with its last owner.
+#[test]
+fn a_cancelled_call_of_a_server_that_stopped_reading_is_let_go_of() {
+    let dir = folder("hung");
+    let model = FakeModel::start(vec![
+        turn(&[Call("h1", "mcp__cliworkers__stall", json!({}))]),
+        // More than any pipe holds, so that the request waits for a reader that never comes.
+        turn(&[Call("p1", "mcp__cliworkers__pid", json!({"pad": "x".repeat(1 << 20)}))]),
+        say("It moved."),
+        turn(&[pid("p2")]),
+        say("Anew."),
+    ]);
+    let mut a = open(&model, &dir, "a", server(&dir));
+    a.s.send("hang");
+    a.turns(1);
+    assert!(sent(&model, 2).contains("was moved to the background with ID: call_1"), "{}", sent(&model, 2));
+    wait_alive(&dir, 1);
+    // What closing the tab's work does: the call is cancelled.
+    a.s.end_shells();
+    a.until("the cancelled call ended", |t| t.s.shells()[0].ended.is_some());
+    assert_eq!(a.s.shells()[0].ended.as_ref().unwrap().0, Ending::Killed);
+    // The session still owns the server, hung as it is.
+    assert_eq!(alive(&dir), 1);
+    let mut b = open(&model, &dir, "b", server(&dir));
+    a.s.handover_to(a.s.version(), &b.s).unwrap();
+    b.s.send("and you");
+    b.turns(1);
+    assert!(sent(&model, 4).contains("server "), "{}", sent(&model, 4));
+    wait_alive(&dir, 2);
+    drop(a);
+    wait_alive(&dir, 1);
+    drop(b);
     wait_alive(&dir, 0);
 }

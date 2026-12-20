@@ -27,6 +27,9 @@ use crate::tools::shells::{CALL_MOVED_LIMIT, MOVED, Shells, WILL_HEAR};
 pub const PREFIX: &str = "mcp__";
 const START_LIMIT: Duration = Duration::from_secs(30);
 const CALL_LIMIT: Duration = Duration::from_secs(600);
+/// How long a cancelled call may take to end. oi-kit ends it with a notice to the server and
+/// waits until that is written, which is for ever when the server stopped reading.
+const CANCEL_LIMIT: Duration = Duration::from_secs(5);
 /// How long a call may hold the turn before it moves to the background.
 const PATIENCE: Duration = Duration::from_secs(120);
 /// The bridge's tool that waits for a job.
@@ -386,7 +389,21 @@ fn start_call(
     let cancel = parent.map_or_else(CancellationToken::new, |p| p.child_token());
     let token = cancel.clone();
     let answer = async move {
-        match client.client.call_tool(&cx, &tool, arguments, token).await {
+        let call = client.client.call_tool(&cx, &tool, arguments, token.clone());
+        tokio::pin!(call);
+        let result = tokio::select! {
+            result = &mut call => result,
+            // Once cancelled, the call gets a little time to end. A server that stopped reading
+            // keeps oi-kit's cancel notice waiting on a full pipe, and with it the process.
+            _ = token.cancelled() => match tokio::time::timeout(CANCEL_LIMIT, &mut call).await {
+                Ok(result) => result,
+                Err(_) => {
+                    client.dead.store(true, Ordering::Release);
+                    Err(rmcp::ServiceError::TransportClosed)
+                }
+            },
+        };
+        match result {
             Ok(result) => result,
             Err(e) => {
                 if ended(&e) {

@@ -6,8 +6,9 @@
 //! waits for it, `cancel` ends it, `list` counts; and `slow`, which waits for a file. With
 //! `FAKE_RUN_GATE`, a file, `run` answers once that file is there.
 //!
-//! For a server that stops: `pid` says which server of its folder it is, and with `FAKE_DIE`, a
-//! file, it exits once that file is there, as one that crashes.
+//! For a server that stops: `pid` says which server of its folder it is, `stall` answers and then
+//! reads no more, and with `FAKE_DIE`, a file, it exits once that file is there, as one that
+//! crashes.
 
 use std::io::{BufRead, Write};
 use std::path::PathBuf;
@@ -95,6 +96,13 @@ fn main() {
                     when_there(id.clone(), dir.join(args["file"].as_str().unwrap()), |_| "slow answer".into());
                     continue;
                 }
+                "stall" => {
+                    // Answers, and then reads no more: as a server that hung with a full pipe.
+                    println!("{}", json!({"jsonrpc":"2.0","id":id,"result":text("stalled".into())}));
+                    loop {
+                        std::thread::sleep(Duration::from_secs(3600));
+                    }
+                }
                 "pid" => Some(format!("server {nth}")),
                 "cancel" => {
                     std::fs::write(done(&args["job"]), "cancelled").unwrap();
@@ -118,7 +126,7 @@ fn main() {
             }),
             "tools/list" if jobs.is_some() => {
                 let tool = |name: &str| json!({"name": name, "description": name, "inputSchema": {"type": "object"}});
-                let tools = ["run", "result", "cancel", "list", "slow", "message", "pid"].map(tool);
+                let tools = ["run", "result", "cancel", "list", "slow", "message", "stall", "pid"].map(tool);
                 json!({"tools": tools})
             }
             "tools/list" => json!({"tools": [

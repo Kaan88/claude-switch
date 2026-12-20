@@ -119,7 +119,7 @@ Agreed on 2026-12-20 for the first usable version:
   work"), after OpenCode; not yet tried with the real bridge and a real model. Subagents still block.
   Each session saves a ledger of starts and endings. Notices and explicit reads carry the result ID
   and byte range. Compaction and handover take unanswered results when the summary is applied,
-  including work that ended while it was being written. Running waits keep their bridge and appear in the new tab’s Shells panel; a handover shares a server only while its connection is live. A failed save blocks the change.
+  including work that ended while it was being written. Running waits keep their bridge and appear in the new tab’s Shells panel; a handover shares a server only while its connection is live, and a cancelled call is let go of after five seconds. A failed save blocks the change.
 - **Global instructions and skills folders of Switch's own**, Claude's as the fallback; 64 KiB of
   project instructions, with a notice when a file is cut or grows long.
 - **The system prompt must be cached** with ChatGPT sign-in: OpenCode found that GPT-6.2 does not cache
