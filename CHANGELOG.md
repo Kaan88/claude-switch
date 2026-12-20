@@ -8,6 +8,7 @@
 - The native agent keeps completed tool results in the conversation if a save fails, and retries the save before accepting more work.
 
 - The headless native agent keeps prompt acknowledgements and turn results in order when a save fails or a job is stopped. It reports unsupported pictures before sending a request and keeps the final result after its background shell status.
+
 - Native compaction asks you to reopen a session that continued in another window before it writes
   a summary. Late titles can still arrive, and a typed context window takes effect after a short pause.
 - Native agent compaction refuses a stale session file, waits for staged undo, and retries failed

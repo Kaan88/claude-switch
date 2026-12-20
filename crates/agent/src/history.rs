@@ -37,8 +37,8 @@ pub struct History {
 struct State {
     file: File,
     parent: Option<String>,
-    /// Where to remove a partially written record before trying another append.
-    partial_at: Option<u64>,
+    /// The start and expected end of our failed append.
+    partial_at: Option<(u64, FileEnd)>,
     end: Option<FileEnd>,
 }
 
@@ -103,17 +103,46 @@ fn moved() -> io::Error {
 }
 
 impl State {
-    fn append(&mut self, bytes: &[u8], replacing: bool) -> io::Result<()> {
+    fn append(&mut self, bytes: &[u8], replacing: bool, broken: bool) -> io::Result<()> {
         if !replacing && let Some(end) = &self.end {
             self.end = end.with_metadata(&mut self.file)?;
         }
         if replacing && self.end.is_none() {
             return Err(moved());
         }
-        let start = self.file.metadata()?.len();
-        if let Err(e) = self.file.write_all(bytes).and_then(|()| self.file.flush()) {
-            self.partial_at = Some(start);
-            return Err(e);
+        let mut start = match &self.end {
+            Some(end) => end.clone(),
+            None => FileEnd::read(&mut self.file)?,
+        };
+        if !replacing && bytes != b"\n" && start.tail.last().is_some_and(|b| *b != b'\n') {
+            // Another writer's torn line must not absorb this record.
+            self.file.write_all(b"\n")?;
+            start.advance(b"\n");
+            if let Some(end) = &mut self.end {
+                end.advance(b"\n");
+            }
+        }
+        let mut remaining = if broken { &bytes[..bytes.len() / 2] } else { bytes };
+        let len = remaining.len();
+        let result = (|| {
+            while !remaining.is_empty() {
+                match self.file.write(remaining) {
+                    Ok(0) => return Err(io::ErrorKind::WriteZero.into()),
+                    Ok(n) => remaining = &remaining[n..],
+                    Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+                    Err(error) => return Err(error),
+                }
+            }
+            if broken { Err(io::Error::other("the disk is full")) } else { self.file.flush() }
+        })();
+        if let Err(error) = result {
+            let written = len - remaining.len();
+            if written > 0 {
+                let at = start.len;
+                start.advance(&bytes[..written]);
+                self.partial_at = Some((at, start));
+            }
+            return Err(error);
         }
         if let Some(end) = &mut self.end {
             let previous = end.clone();
@@ -139,7 +168,7 @@ impl History {
         let (conversation, parent, torn, title) = read(&mut file)?;
         let mut state = State { file, parent, end: Some(end), partial_at: None };
         if torn {
-            state.append(b"\n", false)?;
+            state.append(b"\n", false, false)?;
         }
         let history = History {
             path: path.to_path_buf(),
@@ -162,9 +191,27 @@ impl History {
     }
 
     fn write(&self, state: &mut State, mut record: Value, replacing: bool) -> io::Result<()> {
-        if let Some(at) = state.partial_at {
-            // The append handle cannot truncate on Windows.
-            OpenOptions::new().write(true).open(&self.path)?.set_len(at)?;
+        if let Some((at, written)) = &state.partial_at {
+            // The append handle cannot truncate on Windows. Only remove a tail that is still ours.
+            let mut file = OpenOptions::new().read(true).write(true).open(&self.path)?;
+            let current = FileEnd::read(&mut file)?;
+            if current != FileEnd::read(&mut state.file)? {
+                return Err(moved());
+            }
+            if current == *written {
+                file.set_len(*at)?;
+            } else if let Some(end) = &state.end {
+                // An opener can finish the torn line before adding metadata or a new message.
+                // Account for our own fragment and its newline, then check everything after it.
+                let mut separated = written.clone();
+                separated.advance(b"\n");
+                state.end =
+                    if current.len >= separated.len && end.len == *at && FileEnd::read_at(&mut file, *at)? == *end {
+                        separated.with_metadata(&mut file)?
+                    } else {
+                        None
+                    };
+            }
             state.partial_at = None;
         }
         if replacing {
@@ -173,23 +220,18 @@ impl History {
             if FileEnd::read(&mut state.file)? != end {
                 return Err(moved());
             }
+            // If another append wins the race after the check, replay skips this replacement.
             record["replacesAt"] = json!(end.len);
             state.end = Some(end);
         }
         #[cfg(any(test, feature = "fake"))]
         let broken = self.broken.lock().unwrap().as_ref().is_some_and(|b| record.to_string().contains(b));
+        #[cfg(not(any(test, feature = "fake")))]
+        let broken = false;
         self.redactor.json(&mut record);
         let mut line = serde_json::to_vec(&record).map_err(io::Error::other)?;
         line.push(b'\n');
-        #[cfg(any(test, feature = "fake"))]
-        let start = state.file.metadata()?.len();
-        #[cfg(any(test, feature = "fake"))]
-        if broken {
-            state.partial_at = Some(start);
-            state.file.write_all(&line[..line.len() / 2])?;
-            return Err(io::Error::other("the disk is full"));
-        }
-        state.append(&line, replacing)
+        state.append(&line, replacing, broken)
     }
 
     /// The session's title: a rename's (`custom-title`) before the model's (`ai-title`).
