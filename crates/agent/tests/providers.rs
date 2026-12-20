@@ -558,6 +558,15 @@ fn a_picture_goes_out_in_every_format() {
 }
 
 #[test]
+fn replaying_a_picture_to_a_text_only_anthropic_preset_replaces_it_with_text() {
+    let server = FakeModel::start(vec![fake::anthropic_turn(&["OK"], &[], USAGE)]);
+    let config = config(&server, "minimax", &[], "MiniMax-M2.5");
+    assert_eq!(probe::takes_pictures("minimax", &config.model), Some(false));
+    let body = with_picture(config, &server);
+    assert!(!body.contains(PNG) && body.contains("image omitted"));
+}
+
+#[test]
 fn a_model_that_takes_none_is_told_so() {
     let server = FakeModel::start(vec![fake::openai_turn(&["?"], &[], None)]);
     let body = with_picture(config(&server, "groq", &[], "llama-3.3-70b-versatile"), &server);

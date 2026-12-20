@@ -54,8 +54,9 @@ pub(crate) fn build(config: &Config, choice: &Choice, session: Option<&str>) -> 
         bail!("No API key is saved for {}.", preset.name);
     }
     let inner = connect(config, preset, choice, &address, session)?;
-    let provider = Outside { inner, key: config.api_key.clone(), words_only: preset.family == Family::Snowflake };
-    Ok(Client { provider: Arc::new(provider), model: model(config, preset) })
+    let model = model(config, preset);
+    let provider = Outside { inner, key: config.api_key.clone() };
+    Ok(Client { provider: Arc::new(provider), model })
 }
 
 fn model(config: &Config, preset: &Preset) -> ModelConfig {
@@ -290,8 +291,6 @@ fn rerouted(_: &Config) -> Option<RequestBuilderDecorator> {
 struct Outside {
     inner: Arc<dyn Provider>,
     key: Secret,
-    /// Its format has no pictures, and oi-kit leaves them out without a word: the model is told.
-    words_only: bool,
 }
 
 const NO_PICTURE: &str = "[image omitted: this provider takes no pictures]";
@@ -338,7 +337,7 @@ impl Provider for Outside {
         tools: &[Tool],
     ) -> Result<MessageStream, ProviderError> {
         let told;
-        let messages = if self.words_only {
+        let messages = if model_config.supports_vision == Some(false) {
             told = without_pictures(messages);
             &told
         } else {
