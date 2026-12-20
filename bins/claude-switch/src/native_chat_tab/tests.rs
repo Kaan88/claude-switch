@@ -343,7 +343,7 @@ fn always_is_kept_for_the_folder_and_reaches_its_other_tabs() {
     assert!(!allows(&st, b, "Bash", &build));
     assert!(allows(&st, a, "Write", &edit), "the switch stays");
 
-    // Auto mode, where there is a sandbox: kept with the row and through a change in Settings.
+    // Auto mode survives a Settings change. Windows asks again on restore.
     if claude_switch_agent::sandbox::available().is_ok() {
         let anything = serde_json::json!({"command": "make test"});
         assert!(!allows(&st, b, "Bash", &anything));
@@ -354,8 +354,13 @@ fn always_is_kept_for_the_folder_and_reaches_its_other_tabs() {
         assert!(allows(&st, b, "Bash", &anything), "a Settings change keeps auto mode");
         assert!(st.native_lives[&b].rules.read().unwrap().auto_network);
         let text = crate::resume_tabs::saved_text(&st.tabs);
-        assert!(text.contains(r#""auto":true"#) && text.contains(r#""network":true"#), "{text}");
-        assert!(crate::resume_tabs::native_rows(&text).iter().any(|(_, _, n)| n.auto && n.network));
+        let rows = crate::resume_tabs::native_rows(&text);
+        if cfg!(windows) {
+            assert!(rows.iter().all(|(_, _, n)| !n.auto && !n.network));
+        } else {
+            assert!(text.contains(r#""auto":true"#) && text.contains(r#""network":true"#), "{text}");
+            assert!(rows.iter().any(|(_, _, n)| n.auto && n.network));
+        }
     }
 }
 

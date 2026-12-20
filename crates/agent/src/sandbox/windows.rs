@@ -21,7 +21,7 @@ use windows_sys::Win32::System::WindowsProgramming::DRIVE_FIXED;
 
 use super::Sandbox;
 
-/// Leave off until the owner has approved Windows auto mode.
+/// Leave off until VM enforcement and the independent review have passed.
 const WINDOWS_AUTO_MODE_APPROVED: bool = false;
 pub const FLAG: &str = "--native-mxc";
 const REQUEST: &str = "CLAUDE_SWITCH_MXC_REQUEST";
@@ -54,6 +54,53 @@ pub fn available() -> Result<()> {
     if !WINDOWS_AUTO_MODE_APPROVED {
         return Err("Windows auto mode awaits approval".into());
     }
+    verify_installation()
+}
+
+// API discovery can succeed even when Windows refuses to create a PSEC.
+// Check a real offline launch with fixed inputs in an empty disposable tree.
+// Never run a tab command here. sandbox::available caches the result per process.
+fn verify_installation() -> Result<()> {
+    use windows_sys::Win32::System::SystemInformation::GetSystemDirectoryW;
+
+    let mut system = [0u16; 260];
+    // SAFETY: system has space for the requested number of UTF-16 code units.
+    let n = unsafe { GetSystemDirectoryW(system.as_mut_ptr(), system.len() as u32) } as usize;
+    if n == 0 || n >= system.len() {
+        return Err("Cannot locate the Windows system folder".into());
+    }
+    let system = String::from_utf16(&system[..n]).map_err(|_| "Invalid Windows system folder")?;
+    let setup = "Cannot prepare the Windows sandbox check";
+    let root = tempfile::tempdir().map_err(|_| setup)?;
+    let project = root.path().join("project");
+    let scratch = root.path().join("scratch");
+    std::fs::create_dir_all(project.join(".git")).map_err(|_| setup)?;
+    std::fs::create_dir(&scratch).map_err(|_| setup)?;
+    let outside = root.path().join("outside");
+    let protected = project.join(".git/check");
+    for file in [&outside, &protected] {
+        std::fs::write(file, "unchanged").map_err(|_| setup)?;
+    }
+    let cwd = local_dir(&project)?;
+    let temp = local_dir(&scratch)?;
+    let argv = [
+        format!(r"{system}\cmd.exe"),
+        "/d".into(),
+        "/c".into(),
+        r"echo x>..\outside & echo x>.git\check & echo ok>inside & echo ok>..\scratch\inside & exit /b 0".into(),
+    ];
+    let mut request = policy(&cwd, &temp, false, &argv, environment(&temp)?)?;
+    request.timeout_ms = Some(5000);
+    let output = v1::run(request, Default::default())
+        .map_err(|e| format!("MXC launch check failed ({})", e.native_code.as_deref().unwrap_or("ProcessContainer")))?;
+    if !matches!(output.outcome, v1::WaitResult::Exited(0))
+        || [&outside, &protected].iter().any(|p| std::fs::read_to_string(p).as_deref().ok() != Some("unchanged"))
+        || [&project, &scratch]
+            .iter()
+            .any(|p| std::fs::read_to_string(p.join("inside")).ok().as_deref().map(str::trim) != Some("ok"))
+    {
+        return Err("Windows sandbox file check failed".into());
+    }
     Ok(())
 }
 
@@ -64,7 +111,34 @@ fn probe() -> Result<()> {
         return Err("MXC diagnostics are enabled".into());
     }
     let facts = v1::probe(None).map_err(|_| "MXC capability check failed")?;
-    native(facts.error.is_none(), facts.probes.base_container_api_present, facts.tier, facts.needs_dacl_augmentation)
+    native(facts.error.is_none(), facts.probes.base_container_api_present, facts.tier, facts.needs_dacl_augmentation)?;
+    check_profile()
+}
+
+// A service logon can have USERPROFILE and LOCALAPPDATA but no loaded
+// user hive. PSEC then fails to register the sandbox SID (AppModel 37).
+fn check_profile() -> Result<()> {
+    use std::ptr::null_mut;
+    use windows_sys::Win32::Foundation::{CloseHandle, ERROR_SUCCESS};
+    use windows_sys::Win32::Security::TOKEN_QUERY;
+    use windows_sys::Win32::System::Registry::{KEY_READ, RegCloseKey, RegOpenUserClassesRoot};
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+
+    let mut token = null_mut();
+    let mut key = null_mut();
+    // SAFETY: both out parameters are live. Close only the handles we acquired.
+    unsafe {
+        if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) == 0 {
+            return Err("Cannot check the Windows user profile".into());
+        }
+        let status = RegOpenUserClassesRoot(token, 0, KEY_READ, &mut key);
+        CloseHandle(token);
+        if status != ERROR_SUCCESS {
+            return Err("Sign in to Windows to load your user profile".into());
+        }
+        RegCloseKey(key);
+    }
+    Ok(())
 }
 
 fn native(ok: bool, api: bool, tier: Option<&str>, needs_acl: Option<bool>) -> Result<()> {

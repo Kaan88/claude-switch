@@ -2,7 +2,8 @@
 
 Windows auto mode is **off pending owner approval**. The switch is
 `WINDOWS_AUTO_MODE_APPROVED` in `crates/agent/src/sandbox/windows.rs`. The tab menu shows why
-the option is unavailable. Outside auto mode, normal prompts and saved command rules still apply.
+the option is unavailable. Windows starts new and restored tabs with auto and network off.
+The user has to opt in per tab. Outside auto mode, normal prompts and saved command rules still apply.
 
 ## Requirements
 
@@ -16,6 +17,13 @@ The runtime probe decides. A version number alone cannot confirm that the proces
 environment (PSEC) is enabled. Switch requires the native API, the base-container tier, and
 no access-list changes. Missing capabilities, an invalid request or a failed launch stop
 the command. There is no retry in an ordinary shell or another backend.
+
+The account must have a [loaded Windows profile](https://learn.microsoft.com/en-us/windows/win32/api/winreg/nf-winreg-regopenuserclassesroot).
+Sign in to Windows as the account running Switch and restart Switch. After rollout approval,
+Switch also requires a successful local offline launch with verified file access in a disposable
+tree before offering the switch. The check uses the system cmd.exe with fixed inputs and a
+five-second SDK timeout. The result is cached for that process. A new launcher checks again.
+The local check covers launch and file access. Network policy is tested separately in the VM.
 
 ## What a command can do
 
@@ -32,6 +40,44 @@ the command. There is no retry in an ordinary shell or another backend.
 The permissions above describe the SDK request. A successful availability probe is no proof of
 enforcement. The disposable-machine test compares ordinary and sandboxed commands and reports a
 skip if the machine lacks the backend. It must be run separately from the normal workspace tests.
+
+## Verification on Windows 11 build 26340.9882
+
+The disconnected VMware clone ran the Rust agent tests with the release gate closed. Only
+the explicitly selected guest test may call the implementation directly. Normal tests leave
+the two guest entry points ignored. The SDK's capability probe passed even when the account
+had no loaded user hive. Both the SDK sample adapted to Windows and Switch's policy failed
+at `CreateProcessSecurityEnvironment` with HRESULT `0x80070002`. Windows AppModel-Runtime/Admin
+events 37 and 21 recorded failure to register the sandbox SID in `CreateAppContainerProfile`.
+That is internal to Windows' native PSEC call. Switch never selected an AppContainer backend.
+
+Signing in to the test account loaded its user and Classes hives. The same service-session
+invocation, OS and executable then returned `hello` and exit 0 for the sample, the Switch
+policy, Windows-only read access, omitted metadata rules, default UI and default environment.
+After reboot, the profile directory existed but the hives were absent again. The new profile
+check refused until sign-in. No Windows features, access lists or job restrictions had to change.
+
+| Test | Result |
+|---|---|
+| Missing API, non-native tier or unconfirmed ACL handling | Passed synthetic refusal tests. The hosted runner also reported no ProcessContainer. |
+| User profile absent after reboot | Passed. The probe requested Windows sign-in. |
+| Real launch check after sign-in | Passed. A fixed offline system cmd wrote in the project and scratch folders. Both the sibling and protected Git files kept their original contents. |
+| Missing LOCALAPPDATA | Passed. Ordinary cmd wrote a marker. The launcher returned 125 and left no marker. |
+| Shell controls | Passed. cmd.exe and Windows PowerShell produced the expected output outside and inside MXC. |
+| Writable project and private TEMP | Passed. PowerShell wrote both and the project file contained the expected text. |
+| Sibling file outside project | Passed. Direct write succeeded, sandboxed write was denied, original contents readable both ways. |
+| .git/hooks/check | Passed the same write and read controls. |
+| .claude/check | Passed the same write and read controls. |
+| .mcp.json | Passed the same write and read controls. |
+| TCP loopback to a listener outside the container | Passed. Connected outside, denied offline, connected with network enabled. |
+| Child lifetime | Passed. A shell started a sleeping PowerShell child. The test held its live process handle and observed termination within five seconds of cancelling the tree. |
+| Restoring saved permissions | Passed the Windows unit test. Restoring a row with auto and network set left both off. |
+
+The final guest run used the Windows system and PowerShell directories on PATH. The Store
+Python alias returned 9009 in the ordinary control. Python, Git, Git Bash, pwsh, Node and
+Cargo were unavailable. The disconnected clone did not test Internet traffic, UDP or inbound
+connections. No separate live background-tab UI run, hard-link or share test was performed.
+The test results apply to this VM. Independent review and owner approval are still required.
 
 ## Diagnostics and builds
 

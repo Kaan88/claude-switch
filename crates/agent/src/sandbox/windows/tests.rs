@@ -101,10 +101,13 @@ fn smoke() {
         println!("MXC SKIPPED: {reason}");
         return;
     }
+    verify_installation().unwrap();
+    println!("Local launch and file check passed");
     let root = tempfile::tempdir().unwrap();
     let dir = root.path().join("a project");
     std::fs::create_dir_all(dir.join(".git/hooks")).unwrap();
     std::fs::create_dir(dir.join(".claude")).unwrap();
+    failed_launch(&dir);
     for (program, args, expected) in [
         ("cmd.exe", &["/d", "/c", "echo", "hello"][..], "hello"),
         ("powershell.exe", &["-NoProfile", "-Command", "'hello'"], "hello"),
@@ -128,6 +131,7 @@ fn smoke() {
     let writes = r#"$ErrorActionPreference='Stop'; [IO.File]::WriteAllText((Join-Path $pwd 'inside'),'ok'); [IO.File]::WriteAllText((Join-Path $env:TEMP 'scratch'),'ok'); 'wrote-both'"#;
     assert!(powershell(&dir, Some(false), writes).contains("wrote-both"));
     assert_eq!(std::fs::read_to_string(dir.join("inside")).unwrap(), "ok");
+    println!("Project and temporary writes passed");
 
     for relative in ["../outside", ".git/hooks/check", ".claude/check", ".mcp.json"] {
         let target = dir.join(relative);
@@ -139,7 +143,11 @@ fn smoke() {
         std::fs::write(&target, "old").unwrap();
         assert!(powershell(&dir, Some(false), &script).contains("denied"), "{relative}");
         assert_eq!(std::fs::read_to_string(&target).unwrap(), "old");
-        println!("Protected: {relative}");
+        let read = format!(r#"[IO.File]::ReadAllText((Join-Path $pwd '{relative}'))"#);
+        for mode in [None, Some(false)] {
+            assert!(powershell(&dir, mode, &read).lines().any(|line| line == "old"), "{relative} {mode:?}");
+        }
+        println!("Read allowed, write denied: {relative}");
     }
 
     let listener = (38200..38220).find_map(|port| std::net::TcpListener::bind(("127.0.0.1", port)).ok()).unwrap();
@@ -152,7 +160,25 @@ fn smoke() {
     }
     println!("Loopback control and both network policies passed");
     cancellation(&dir);
+    println!("Cancellation ended the live grandchild");
     println!("MXC PASSED");
+}
+
+fn failed_launch(cwd: &Path) {
+    let marker = cwd.join("ran.txt");
+    let mut cmd = Command::new("cmd.exe");
+    cmd.current_dir(cwd).args(["/d", "/c", "echo ran>ran.txt"]).env_remove("LOCALAPPDATA");
+    assert!(cmd.status().unwrap().success());
+    assert!(marker.is_file());
+    std::fs::remove_file(&marker).unwrap();
+    let mut wrapped = command(&Sandbox::for_folder(cwd, false), cmd).unwrap();
+    let mut child = wrapped.stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+    release_launcher(&mut child).unwrap();
+    let output = child.wait_with_output().unwrap();
+    assert_eq!(output.status.code(), Some(125));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("MXC needs LOCALAPPDATA"));
+    assert!(!marker.exists());
+    println!("Missing required environment stopped launch without running the command");
 }
 
 fn cancellation(cwd: &Path) {
