@@ -108,7 +108,8 @@ pub(crate) struct Background {
     waiting: Mutex<Option<(String, Value)>>,
     out: Mutex<Buffer>,
     capture: Option<Mutex<Capture>>,
-    saved_preview: Option<CommandPreview>,
+    saved_preview: Mutex<Option<CommandPreview>>,
+    restored_log: Option<SavedCapture>,
     killed: AtomicBool,
     expired: AtomicBool,
     end: Mutex<Option<(Ending, i64)>>,
@@ -240,6 +241,8 @@ pub(crate) struct Record {
     pub start: i64,
     pub wait: Option<(String, String, Value)>,
     pub end: Option<(Ending, i64)>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub killed: bool,
     pub at: usize,
     pub output: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -298,7 +301,8 @@ impl Background {
             waiting: Mutex::new(None),
             out: Mutex::default(),
             capture: capture.map(Mutex::new),
-            saved_preview: None,
+            saved_preview: Mutex::default(),
+            restored_log: None,
             killed: AtomicBool::new(false),
             expired: AtomicBool::new(false),
             end: Mutex::default(),
@@ -403,13 +407,18 @@ impl Background {
     fn record(&self, from: usize, checkpoint: bool) -> Record {
         let from = from.max(self.transferred_read.load(Ordering::Acquire));
         let end = self.end.lock().unwrap().clone();
-        let (capture, command_preview) = if let Some(capture) = &self.capture {
-            let mut capture = capture.lock().unwrap();
-            let snapshot = end.is_some() || checkpoint;
-            (snapshot.then(|| capture.saved()).flatten(), snapshot.then(|| capture.ledger_preview(from)))
-        } else {
-            (None, self.saved_preview.clone())
-        };
+        let capture = self
+            .capture
+            .as_ref()
+            .and_then(|capture| {
+                let mut capture = capture.lock().unwrap();
+                if end.is_none() && checkpoint {
+                    self.update_preview(&mut capture, from);
+                }
+                (end.is_some() || checkpoint).then(|| capture.saved()).flatten()
+            })
+            .or_else(|| self.restored_log.clone());
+        let command_preview = self.saved_preview.lock().unwrap().clone();
         let mut out = self.out.lock().unwrap();
         // Small answers fit in the end record. Larger ones leave a preview
         // and a reference to the full byte stream.
@@ -445,6 +454,7 @@ impl Background {
             archive: out.archive.clone(),
             output: if end.is_some() { preview(&out.tail) } else { String::new() },
             end,
+            killed: self.killed.load(Ordering::Acquire),
         }
     }
 
@@ -469,7 +479,14 @@ impl Background {
         };
         let killed = ending == Ending::Killed;
         if let Some(capture) = &self.capture {
-            capture.lock().unwrap().finish();
+            let mut capture = capture.lock().unwrap();
+            let from = owner
+                .as_ref()
+                .and_then(|s| s.store.get())
+                .map_or(0, |store| store.answered().offset(self.id()))
+                .max(self.transferred_read.load(Ordering::Acquire));
+            self.update_preview(&mut capture, from);
+            capture.finish();
         }
         *end = Some((ending, now_ms()));
         drop(end);
@@ -527,12 +544,20 @@ impl Background {
         self.read_command(read, None)
     }
 
+    fn update_preview(&self, capture: &mut Capture, from: usize) {
+        let mut saved = self.saved_preview.lock().unwrap();
+        *saved = Some(CommandPreview::retain(capture.ledger_preview(from), saved.as_ref()));
+    }
+
     fn read_command(&self, read: usize, filter: Option<&regex::Regex>) -> Option<(String, usize)> {
         let read = read.max(self.transferred_read.load(Ordering::Acquire));
-        const NOTE: &str = "The full command log is unavailable here. Showing the retained preview.";
+        let running = self.ending().is_none();
+        const NOTE: &str =
+            "The full command log is unavailable here or its redaction keys are unknown. Showing the retained preview.";
+        let saved = self.saved_preview.lock().unwrap().clone();
         if let Some(capture) = &self.capture {
             let mut capture = capture.lock().unwrap();
-            let complete_log = self.saved_preview.as_ref().is_none_or(|p| p.end() <= capture.total());
+            let complete_log = saved.as_ref().is_none_or(|p| p.end() <= capture.total());
             let here = self.destination.lock().unwrap().is_none();
             if complete_log
                 && here
@@ -541,11 +566,15 @@ impl Background {
                 capture.released_summary();
                 return Some((text, capture.total()));
             }
-            let preview = self.saved_preview.clone().unwrap_or_else(|| capture.ledger_preview(read));
+            let preview = if running {
+                CommandPreview::retain(capture.ledger_preview(read), saved.as_ref())
+            } else {
+                saved.unwrap_or_else(|| CommandPreview::unavailable(read))
+            };
             capture.released_summary();
             return Some(preview.show(read, filter, NOTE));
         }
-        self.saved_preview.as_ref().map(|preview| preview.show(read, filter, NOTE))
+        saved.map(|preview| preview.show(read, filter, NOTE))
     }
 
     /// All the output that is kept.
@@ -645,6 +674,21 @@ impl Shells {
         self.list.lock().unwrap().iter().find(|b| b.id() == id).cloned()
     }
 
+    pub(super) fn saved_log_preview(&self, path: &std::path::Path) -> String {
+        let path = super::shown(path);
+        let note = "Redaction keys for this log are unknown. Showing the retained preview.";
+        self.list
+            .lock()
+            .unwrap()
+            .iter()
+            .find_map(|item| {
+                let saved = item.saved_preview.lock().unwrap();
+                let preview = saved.as_ref().filter(|preview| preview.log.as_deref() == Some(path.as_str()))?;
+                Some(preview.show(0, None, note).0)
+            })
+            .unwrap_or_else(|| format!("[{note} Full command log location: {path}]"))
+    }
+
     /// Ends everything that still runs.
     pub fn end_all(&self) {
         let running: Vec<_> =
@@ -682,7 +726,7 @@ impl Shells {
             std::fs::write(&blocked, []).unwrap();
             (Capture::with_locations(cx, &blocked, || Ok(blocked.clone())), std::path::PathBuf::new())
         } else {
-            Capture::fixture(root)
+            Capture::fixture(cx, root)
         };
         let b =
             Arc::new(Background::new("work".into(), "launch", Work::Gone { call: false, wait: None }, Some(capture)));
@@ -692,6 +736,17 @@ impl Shells {
 
     fn save(&self, item: &Background) {
         self.save_work(item, false);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn fixture_cached_command(cx: &Context) -> (Arc<Background>, std::path::PathBuf) {
+        let capture = Capture::new(cx);
+        let path = capture.path_for_test();
+        assert!(path.is_file());
+        let b =
+            Arc::new(Background::new("work".into(), "launch", Work::Gone { call: false, wait: None }, Some(capture)));
+        cx.shells.add(&b, None);
+        (b, path)
     }
 
     fn save_work(&self, item: &Background, checkpoint: bool) {
@@ -736,7 +791,7 @@ impl Shells {
         let scan = store.answered();
         let work = self.list.lock().unwrap().clone();
         for item in work {
-            if item.capture.is_some() && !scan.told.contains(item.id()) {
+            if item.capture.is_some() && item.ending().is_none() && !scan.told.contains(item.id()) {
                 self.save_work(&item, true);
             }
         }
@@ -800,13 +855,14 @@ impl Shells {
 
     fn install(&self, cx: &Context, r: Record, transfer: bool) {
         let had_log = r.capture.is_some();
-        let capture = r.capture.and_then(|saved| Capture::restore(cx, saved));
+        let capture = r.capture.clone().and_then(|saved| Capture::restore(cx, saved));
         let mut b =
             Background::new(r.title, &r.call, Work::Gone { call: r.id.starts_with("call_"), wait: r.wait }, capture);
         b.started_ms = r.start;
         *b.resume_at.get_mut() = r.resume_at;
         let _ = b.id.set(r.id);
-        b.saved_preview = r.preview.or_else(|| {
+        b.restored_log = r.capture;
+        *b.saved_preview.get_mut().unwrap() = r.preview.or_else(|| {
             (had_log || (b.id().starts_with("bash_") && r.output.is_empty() && r.at == 0 && r.file.is_none()))
                 .then(|| CommandPreview::unavailable(0))
         });
@@ -818,7 +874,8 @@ impl Shells {
         out.at = r.at;
         out.push(r.output.as_bytes());
         out.archive = r.archive;
-        *b.end.get_mut().unwrap() = Some(r.end.unwrap_or_else(|| (Ending::Lost, now_ms())));
+        *b.end.get_mut().unwrap() =
+            Some(r.end.unwrap_or_else(|| (if r.killed { Ending::Killed } else { Ending::Lost }, now_ms())));
         if transfer {
             self.save(&b);
         }
@@ -852,11 +909,15 @@ impl Shells {
 
     /// The source gate is still held. Redirect existing waiters only after the
     /// destination saved every record, so a failed handover leaves them intact.
-    pub(crate) fn adopt_running(&self, target: &Arc<Self>, running: Vec<Arc<Background>>) {
+    pub(crate) fn adopt_running(&self, cx: &Context, running: Vec<Arc<Background>>) {
+        let target = &cx.shells;
         let answered = self.store.get().map(crate::store::Store::answered);
         let mut source = self.list.lock().unwrap();
         let mut dest = target.list.lock().unwrap();
         for b in running {
+            if let Some(capture) = &b.capture {
+                capture.lock().unwrap().hand_over(&cx.command_output);
+            }
             if let Some(scan) = &answered {
                 b.transferred_read.fetch_max(scan.offset(b.id()), Ordering::AcqRel);
             }
@@ -1071,9 +1132,7 @@ impl Shells {
         }
         b.killed.store(true, Ordering::SeqCst);
         if let Some(store) = self.store.get() {
-            let mut record = b.record(store.answered().offset(b.id()), true);
-            record.end = Some((Ending::Killed, now_ms()));
-            store.record(record);
+            store.record(b.record(store.answered().offset(b.id()), true));
         }
         drop(sealed);
         b.stop();

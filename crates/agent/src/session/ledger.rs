@@ -515,6 +515,113 @@ fn command_previews_survive_eviction_memory_only_capture_and_close() {
 }
 
 #[test]
+fn a_finished_preview_survives_two_closes_and_handover_with_a_missing_or_empty_log() {
+    for evict in [false, true] {
+        for handover in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let mut config = Config::new(Format::Anthropic, "http://127.0.0.1:1", Secret::new("k"), "test");
+            config.cwd = dir.path().into();
+            config.claude_home = None;
+            let open = |id: &str| {
+                Session::open_file(id, config.clone(), &dir.path().join(format!("{id}.jsonl")), Arc::new(|| ()))
+                    .unwrap()
+            };
+            let owner = open("source");
+            owner.inner.store.append(request("launch", "Bash", json!({}))).unwrap();
+            let cx = owner.inner.tools.context();
+            let (work, log) = Shells::fixture_cached_command(cx);
+            owner.inner.store.append(response("launch", work.id())).unwrap();
+            owner.stop();
+            work.collect(b"durable-output");
+            work.finish(Ending::Exit(0), &Arc::downgrade(&cx.shells));
+            drop(work);
+            drop(owner);
+            let reopened = open("source");
+            if evict {
+                std::fs::remove_file(&log).unwrap();
+            } else {
+                std::fs::write(&log, []).unwrap();
+            }
+            let delivered = if handover {
+                let target = open("target");
+                reopened.handover_to(reopened.version(), &target).unwrap();
+                drop(target);
+                open("target")
+            } else {
+                drop(reopened);
+                drop(open("source"));
+                open("source")
+            };
+            let report = delivered.inner.take_news(false, Delivery::User).unwrap().as_concat_text();
+            assert!(report.contains("durable-output") && report.contains("unavailable"));
+            if !evict {
+                std::fs::remove_file(log).unwrap();
+            }
+        }
+    }
+}
+
+#[test]
+fn endpoint_replacement_and_restart_never_replay_an_old_output_key() {
+    use crate::tools::{Handler, Read};
+    for handover in [false, true] {
+        let model = FakeModel::start(vec![fake::anthropic_turn(&["ok"], &[], Tokens::default())]);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("session.jsonl");
+        let old_key = "synthetic-old-endpoint-key";
+        let mut config = Config::new(Format::Anthropic, &model.url, Secret::new(old_key), "test");
+        config.cwd = dir.path().into();
+        config.claude_home = None;
+        config.system_prompt = "fixture".into();
+        let wake: Wake = Arc::new(|| ());
+        let owner = Session::open_file("s", config.clone(), &path, wake.clone()).unwrap();
+        owner.inner.store.append(request("launch", "Bash", json!({}))).unwrap();
+        let cx = owner.inner.tools.context();
+        let (work, log) = Shells::fixture_cached_command(cx);
+        owner.inner.store.append(response("launch", work.id())).unwrap();
+        owner.stop();
+        work.collect(format!("fixture-output {old_key}").as_bytes());
+        work.finish(Ending::Exit(0), &Arc::downgrade(&cx.shells));
+        drop(work);
+        config.api_key = Secret::new("synthetic-new-endpoint-key");
+        let changed = owner.reopen_file(config.clone(), wake.clone()).unwrap();
+        let read = json!({"file_path": log});
+        let text = Read.call(changed.inner.tools.context(), read.as_object().unwrap()).unwrap();
+        assert!(text.contains("fixture-output") && !text.contains(old_key));
+        drop(owner);
+        drop(changed);
+        let restarted = Session::open_file("s", config, &path, wake).unwrap();
+        let text = Read.call(restarted.inner.tools.context(), read.as_object().unwrap()).unwrap();
+        assert!(
+            text.contains("fixture-output")
+                && text.contains("keys for this log are unknown")
+                && !text.contains(old_key)
+        );
+        let delivered = if handover {
+            let mut next = Config::new(Format::Anthropic, &model.url, Secret::new("synthetic-destination-key"), "test");
+            next.cwd = dir.path().into();
+            next.claude_home = None;
+            next.system_prompt = "fixture".into();
+            let target = Session::open_file("target", next, &dir.path().join("target.jsonl"), Arc::new(|| ())).unwrap();
+            restarted.handover_to(restarted.version(), &target).unwrap();
+            target
+        } else {
+            restarted
+        };
+        delivered.send("Continue");
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while delivered.is_running() {
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let request = model.model_requests()[0].json()["messages"].to_string();
+        assert!(request.contains("fixture-output") && !request.contains(old_key));
+        assert!(!std::fs::read_to_string(path).unwrap().contains(old_key));
+        std::fs::remove_file(log).unwrap();
+    }
+}
+
+#[test]
 fn a_running_handover_preserves_only_unread_command_output_after_reopen() {
     let dir = tempfile::tempdir().unwrap();
     let open = |id: &str| {

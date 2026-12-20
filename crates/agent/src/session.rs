@@ -487,6 +487,7 @@ impl Session {
         let _edit = self.inner.undo.edits.lock().unwrap();
         let file = self.inner.file.as_ref().ok_or_else(|| anyhow::anyhow!("The session has no history file."))?;
         config.capture_scope = self.inner.config.capture_scope.clone();
+        config.command_output = self.inner.config.command_output.clone();
         let id = self.inner.id.clone();
         let cwd = config.cwd.clone();
         let model = config.model.clone();
@@ -569,6 +570,8 @@ impl Session {
             .with_wake(config.wake)
             .with_private(&config.private_folders);
         cx.bash_rules = Some(config.rules.clone());
+        config.command_output.remember_key(&config.api_key);
+        cx.command_output = config.command_output.clone();
         if let Some((parent_undo, anchor)) = &config.parent_undo {
             cx = cx.with_parent_undo(parent_undo.clone(), anchor.clone());
         }
@@ -901,10 +904,9 @@ impl Session {
         let mut sealed = shells.sealed.lock().unwrap();
         self.flush_results()?;
         self.inner.save_news()?;
-        let target = &next.inner.tools.context().shells;
         let running = shells.transfer(&self.inner.store.answered(), next.inner.tools.context());
         next.settle()?;
-        shells.adopt_running(target, running);
+        shells.adopt_running(next.inner.tools.context(), running);
         *sealed = true;
         state.closed = true;
         Ok(())

@@ -462,9 +462,6 @@ impl History {
         if let Value::String(output) = &mut record["item"]["output"] {
             self.redactor.output(output);
         }
-        if let Some(Value::String(output)) = record.pointer_mut("/item/preview/text") {
-            self.redactor.output(output);
-        }
         self.write(&mut state, record, false)
     }
 
@@ -525,7 +522,11 @@ impl History {
         });
         #[cfg(not(any(test, feature = "fake")))]
         let broken = false;
+        let preview = (record["op"] == "work").then(|| record.pointer_mut("/item/preview").map(Value::take)).flatten();
         self.redactor.json(&mut record);
+        if let Some(preview) = preview {
+            record["item"]["preview"] = preview;
+        }
         let mut line = Vec::new();
         if let Some(first) = &mut prefix {
             self.redactor.json(first);

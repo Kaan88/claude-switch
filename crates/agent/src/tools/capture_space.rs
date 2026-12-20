@@ -54,6 +54,17 @@ impl CaptureSpace {
         Self { root, own }
     }
 
+    pub(super) fn is_command_log(path: &Path) -> bool {
+        path.file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| name.starts_with("bash-") && super::capture_budget::name_is_capture(name))
+            && path.components().any(|part| {
+                part.as_os_str()
+                    .to_str()
+                    .is_some_and(|name| name.to_ascii_lowercase().starts_with(super::capture::OUTPUT_DIR))
+            })
+    }
+
     pub(super) fn allows(&self, path: &Path, traverse: bool) -> bool {
         if path.starts_with(&self.root) {
             return path.starts_with(&self.own) || (traverse && self.own.starts_with(path));

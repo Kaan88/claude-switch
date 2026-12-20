@@ -142,8 +142,11 @@ When a handover is ready, a separate notice brings the new session the results t
   how many saved user submissions will release it. Automatic rounds do not advance that count.
 - Bash logs and background archives share the private user cache and its 2 GB limit.
   If the account cache is unavailable, Switch tries a private temporary directory for the same user.
+  Both locations count toward the same quota.
   Commands can still run with a bounded in-memory preview if neither location is available.
-  The ledger keeps a redacted preview of unread command output and uses it when the log is gone.
+  The ledger saves the final redacted preview of unread output when a command ends.
+  Later reads use every endpoint key the session still knows. If the keys are unavailable after
+  restart, Switch shows the saved preview and gives the log location.
   Large background call results keep a redacted archive in the same cache and a tail in the ledger.
   Cache files expire after seven days and may be removed earlier to stay within the quota.
 - `news::delivery` caches its result per conversation version. It reads structured IDs, byte ranges and end status from notices and tool responses.

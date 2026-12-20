@@ -514,6 +514,7 @@ pub(crate) fn legacy(c: &mut Conversation, records: &mut Vec<crate::tools::shell
                         start: m.created * 1000,
                         wait,
                         end: None,
+                        killed: false,
                         at: 0,
                         output: String::new(),
                         capture: None,

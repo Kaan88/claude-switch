@@ -65,6 +65,7 @@ pub struct Context {
     /// Folders the tools never read: Switch's settings folder, which holds the keys on Linux.
     pub private: Vec<PathBuf>,
     capture_space: capture_space::CaptureSpace,
+    pub(crate) command_output: crate::redact::CommandOutput,
     /// The model hears of the end of background work, so long calls move there (`Config::wake`).
     pub wake: bool,
     read_images: bool,
@@ -100,6 +101,7 @@ impl Context {
             folder_calls: Arc::default(),
             private: Vec::new(),
             capture_space: capture_space::CaptureSpace::new(&[uuid::Uuid::new_v4()]),
+            command_output: Default::default(),
             wake: false,
             read_images: false,
             #[cfg(feature = "fake")]

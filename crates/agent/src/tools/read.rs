@@ -55,28 +55,50 @@ impl Handler for Read {
         if !cx.capture_space.resolved().allows(&real, false) {
             return Err("This command output belongs to another session.".into());
         }
-        let meta = std::fs::metadata(&path).map_err(|e| match e.kind() {
-            std::io::ErrorKind::NotFound => format!("File does not exist: {}", shown(&path)),
-            _ => format!("Cannot read {}: {e}", shown(&path)),
+        if super::capture_space::CaptureSpace::is_command_log(&real) {
+            let read = cx.command_output.read(&real, || {
+                self.file_content(cx, input, &real, true)
+                    .map(|blocks| blocks[0].as_text().expect("command logs are text").text.clone())
+            });
+            return match read {
+                Some(result) => result.map(|text| vec![ContentBlock::text(text)]),
+                None => Ok(vec![ContentBlock::text(cx.shells.saved_log_preview(&real))]),
+            };
+        }
+        self.file_content(cx, input, &path, false)
+    }
+}
+
+impl Read {
+    fn file_content(
+        &self,
+        cx: &Context,
+        input: &serde_json::Map<String, Value>,
+        path: &std::path::Path,
+        command_log: bool,
+    ) -> Result<Vec<ContentBlock>, String> {
+        let meta = std::fs::metadata(path).map_err(|e| match e.kind() {
+            std::io::ErrorKind::NotFound => format!("File does not exist: {}", shown(path)),
+            _ => format!("Cannot read {}: {e}", shown(path)),
         })?;
         if meta.is_dir() {
-            return Err(format!("{} is a folder, not a file. Use Glob to list it.", shown(&path)));
+            return Err(format!("{} is a folder, not a file. Use Glob to list it.", shown(path)));
         }
         if !meta.is_file() {
-            return Err(format!("{} is not a regular file.", shown(&path)));
+            return Err(format!("{} is not a regular file.", shown(path)));
         }
-        let read_error = |e| format!("Cannot read {}: {e}", shown(&path));
-        let mut reader = BufReader::new(std::fs::File::open(&path).map_err(read_error)?);
+        let read_error = |e| format!("Cannot read {}: {e}", shown(path));
+        let mut reader = BufReader::new(std::fs::File::open(path).map_err(read_error)?);
         let prefix = reader.fill_buf().map_err(read_error)?;
-        if let Some(mime) = super::read_media::image_mime(prefix) {
-            return super::read_media::image(reader, meta.len(), &path, mime, cx.read_images);
+        if !command_log && let Some(mime) = super::read_media::image_mime(prefix) {
+            return super::read_media::image(reader, meta.len(), path, mime, cx.read_images);
         }
-        if prefix.starts_with(b"%PDF-") {
-            return super::read_media::pdf(reader, meta.len(), &path, input.get("pages"), cx)
+        if !command_log && prefix.starts_with(b"%PDF-") {
+            return super::read_media::pdf(reader, meta.len(), path, input.get("pages"), cx)
                 .map(|text| vec![ContentBlock::text(text)]);
         }
         if prefix.contains(&0) {
-            return Err(format!("{} looks like a binary file; it was not read.", shown(&path)));
+            return Err(format!("{} looks like a binary file; it was not read.", shown(path)));
         }
         if reader.fill_buf().map_err(read_error)?.starts_with(b"\xEF\xBB\xBF") {
             reader.consume(3);
@@ -93,6 +115,9 @@ impl Handler for Read {
             if total < offset || total - offset >= limit || cut_by_bytes {
                 continue;
             }
+            if command_log {
+                cx.command_output.redact_bytes(&mut bytes);
+            }
             let line = String::from_utf8_lossy(bytes.strip_suffix(b"\r").unwrap_or(&bytes));
             let mut shown_line: String = line.chars().take(MAX_LINE_CHARS).collect();
             if clipped || shown_line.len() < line.len() {
@@ -106,12 +131,12 @@ impl Handler for Read {
             out.push_str(&row);
             last = total;
         }
-        cx.note_read(&path);
+        cx.note_read(path);
         if total == 0 {
-            return Ok(vec![ContentBlock::text(format!("{} is empty.", shown(&path)))]);
+            return Ok(vec![ContentBlock::text(format!("{} is empty.", shown(path)))]);
         }
         if offset > total {
-            return Err(format!("{} has {total} lines; offset {offset} is past the end.", shown(&path)));
+            return Err(format!("{} has {total} lines; offset {offset} is past the end.", shown(path)));
         }
         if last < total {
             let why = if cut_by_bytes { format!("{} KiB", MAX_BYTES / 1024) } else { format!("{limit} lines") };

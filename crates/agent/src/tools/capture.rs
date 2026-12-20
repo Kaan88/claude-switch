@@ -29,9 +29,10 @@ pub(super) struct Capture {
     max_bytes: u64,
     lease: Option<File>,
     failure: Option<io::Error>,
+    privacy: crate::redact::CommandOutput,
 }
 
-#[derive(serde::Serialize, serde::Deserialize)]
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
 pub(crate) struct SavedCapture {
     name: String,
     dropped: u64,
@@ -43,6 +44,8 @@ pub(crate) struct CommandPreview {
     to: usize,
     pub(crate) text: String,
     incomplete: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) log: Option<String>,
 }
 
 impl CommandPreview {
@@ -50,7 +53,17 @@ impl CommandPreview {
         self.to
     }
     pub(super) fn unavailable(from: usize) -> Self {
-        Self { from, to: from, text: String::new(), incomplete: true }
+        Self { from, to: from, text: String::new(), incomplete: true, log: None }
+    }
+
+    pub(super) fn retain(candidate: Self, prior: Option<&Self>) -> Self {
+        if let Some(prior) = prior
+            && candidate.incomplete
+            && (candidate.end() <= prior.end() || candidate.text.len() < prior.text.len())
+        {
+            return prior.clone();
+        }
+        candidate
     }
 
     pub(super) fn show(&self, from: usize, filter: Option<&regex::Regex>, note: &str) -> (String, usize) {
@@ -63,6 +76,9 @@ impl CommandPreview {
                 text.push_str("\n[The saved preview may include some output already read.]");
             }
             text.push_str(&format!("\n[{note}]"));
+            if let Some(path) = &self.log {
+                text.push_str(&format!("\n[Full command log location: {path}]"));
+            }
         }
         (text, from.max(self.to))
     }
@@ -119,7 +135,10 @@ impl Capture {
                 return Err(io::Error::other("command output folder is inside Switch settings"));
             }
             let session = cx.capture_space.output_dir(&dir)?;
-            Self::in_dir(&dir, &session, budget::COMMAND)
+            let mut capture = Self::in_dir(&dir, &session, budget::COMMAND)?;
+            capture.privacy = cx.command_output.clone();
+            capture.privacy.remember_log(&capture.path);
+            Ok(capture)
         };
         open(primary).or_else(|_| open(&fallback()?)).unwrap_or_else(|error| Self {
             file: None,
@@ -135,6 +154,7 @@ impl Capture {
             max_bytes: budget::COMMAND,
             lease: None,
             failure: Some(error),
+            privacy: cx.command_output.clone(),
         })
     }
 
@@ -150,6 +170,8 @@ impl Capture {
                 return Err(error);
             }
         };
+        let privacy = crate::redact::CommandOutput::default();
+        privacy.remember_log(&path);
         Ok(Self {
             file: Some(file),
             path,
@@ -164,12 +186,15 @@ impl Capture {
             max_bytes,
             lease: Some(lease),
             failure: None,
+            privacy,
         })
     }
 
     #[cfg(test)]
-    pub(super) fn fixture(root: &Path) -> (Self, PathBuf) {
-        let capture = Self::in_dir(root, root, budget::COMMAND).unwrap();
+    pub(super) fn fixture(cx: &super::Context, root: &Path) -> (Self, PathBuf) {
+        let mut capture = Self::in_dir(root, root, budget::COMMAND).unwrap();
+        capture.privacy = cx.command_output.clone();
+        capture.privacy.remember_log(&capture.path);
         let path = capture.path.clone();
         (capture, path)
     }
@@ -248,6 +273,14 @@ impl Capture {
         self.incomplete = true;
     }
 
+    pub(super) fn hand_over(&mut self, privacy: &crate::redact::CommandOutput) {
+        privacy.include_keys(&self.privacy);
+        if !self.path.as_os_str().is_empty() {
+            privacy.remember_log(&self.path);
+        }
+        self.privacy = privacy.clone();
+    }
+
     pub fn released_summary(&mut self) {
         if self.file.is_some() || self.lease.is_none() {
             return;
@@ -271,6 +304,11 @@ impl Capture {
 
     pub fn saved(&self) -> Option<SavedCapture> {
         Some(SavedCapture { name: self.path.file_name()?.to_str()?.to_owned(), dropped: self.dropped })
+    }
+
+    #[cfg(test)]
+    pub(super) fn path_for_test(&self) -> PathBuf {
+        self.path.clone()
     }
 
     pub fn restore(cx: &super::Context, saved: SavedCapture) -> Option<Self> {
@@ -298,6 +336,7 @@ impl Capture {
             max_bytes: budget::COMMAND,
             lease: None,
             failure: None,
+            privacy: cx.command_output.clone(),
         })
     }
 
@@ -335,7 +374,8 @@ impl Capture {
             return None;
         }
         let (start, omitted) = self.retained_start(logical_start);
-        let mut text = self.preview_from(start, filter, &self.path.clone()).ok()?;
+        let path = self.path.clone();
+        let mut text = self.privacy.clone().read(&path, || self.preview_from(start, filter, &path))?.ok()?;
         if omitted != 0 {
             let path = super::shown(&self.path);
             text.push_str(&format!(
@@ -363,14 +403,17 @@ impl Capture {
 
     pub(super) fn ledger_preview(&mut self, from: usize) -> CommandPreview {
         let (start, omitted) = self.retained_start(from);
-        match self.preview_from(start, None, Path::new("")) {
-            Ok(text) => CommandPreview {
+        let log = (!self.path.as_os_str().is_empty()).then(|| super::shown(&self.path));
+        let path = self.path.clone();
+        match self.privacy.clone().read(&path, || self.preview_from(start, None, Path::new(""))) {
+            Some(Ok(text)) => CommandPreview {
                 from,
                 to: self.total(),
                 text,
                 incomplete: self.incomplete || omitted > 0 || self.unsaved.len() < self.unsaved.total,
+                log,
             },
-            Err(_) => self.memory_preview(from),
+            _ => self.memory_preview(from),
         }
     }
 
@@ -382,13 +425,16 @@ impl Capture {
             let at = memory.retained_offset(from.min(to) as u64);
             memory.append_to(&mut bytes, at as usize, (memory.len() - at) as usize);
         }
-        let text = if bytes.len() <= BYTES && line_count(&bytes) <= LINES {
+        self.privacy.redact_bytes(&mut bytes);
+        let mut text = if bytes.len() <= BYTES && line_count(&bytes) <= LINES {
             String::from_utf8_lossy(&bytes).into_owned()
         } else {
             let tail = tail_bytes(bytes.len() as u64);
             retain_ends(&bytes, &bytes[bytes.len() - tail..], bytes.len() as u64, Path::new(""), false)
         };
-        CommandPreview { from, to, text, incomplete: true }
+        self.privacy.redact(&mut text);
+        let log = (!self.path.as_os_str().is_empty()).then(|| super::shown(&self.path));
+        CommandPreview { from, to, text, incomplete: true, log }
     }
 
     fn retained_start(&self, logical_start: usize) -> (u64, u64) {
@@ -407,6 +453,21 @@ impl Capture {
     }
 
     fn bytes(&mut self, start: u64, len: usize) -> io::Result<Vec<u8>> {
+        let overlap = self.privacy.overlap();
+        if overlap == 0 {
+            let mut bytes = self.raw_bytes(start, len)?;
+            self.privacy.redact_bytes(&mut bytes);
+            return Ok(bytes);
+        }
+        let first = start.saturating_sub(overlap);
+        let last = (start + len as u64 + overlap).min(self.size + self.unsaved.len());
+        let mut bytes = self.raw_bytes(first, (last - first) as usize)?;
+        self.privacy.redact_bytes(&mut bytes);
+        let offset = (start - first) as usize;
+        Ok(bytes[offset..offset + len].to_vec())
+    }
+
+    fn raw_bytes(&mut self, start: u64, len: usize) -> io::Result<Vec<u8>> {
         let disk = self.size.saturating_sub(start).min(len as u64) as usize;
         let mut bytes = vec![0; disk];
         if disk > 0 {
@@ -863,7 +924,8 @@ mod tests {
         let cwd = TestFolder::new();
         let parent_id = uuid::Uuid::new_v4();
         let parent = Context::new(cwd.path().into()).with_capture_scope(&[parent_id]);
-        let child = Context::new(cwd.path().into()).with_capture_scope(&[parent_id, uuid::Uuid::new_v4()]);
+        let mut child = Context::new(cwd.path().into()).with_capture_scope(&[parent_id, uuid::Uuid::new_v4()]);
+        child.command_output = parent.command_output.clone();
         let stranger = Context::new(cwd.path().into());
         let mut parent_log = Capture::new(&parent);
         let mut child_log = Capture::new(&child);
@@ -883,7 +945,7 @@ mod tests {
         assert!(!found.contains(&super::super::shown(&other_log.path)));
         let grep = json!({"path": child_log.root, "pattern": "an output fixture"});
         let found = Grep.call(&parent, grep.as_object().unwrap()).unwrap();
-        assert!(found.contains(&super::super::shown(&child_log.path)));
+        assert!(!found.contains(&super::super::shown(&child_log.path)));
         assert!(!found.contains(&super::super::shown(&other_log.path)));
         let grep_private = json!({"path": other_log.path, "pattern": "an output fixture"});
         assert!(Grep.call(&parent, grep_private.as_object().unwrap()).is_err());

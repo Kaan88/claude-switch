@@ -17,6 +17,75 @@ pub const SHORTEST: usize = 8;
 pub const RESERVED_KEY: &str = "This key is a word that the records use, so it could not be kept out of them.";
 const GONE: &str = "[key removed]";
 
+/// Keys and raw logs witnessed by this live session, including across model changes.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct CommandOutput(std::sync::Arc<std::sync::Mutex<CommandOutputState>>);
+
+#[derive(Debug, Default)]
+struct CommandOutputState {
+    keys: Vec<Secret>,
+    logs: std::collections::HashSet<std::path::PathBuf>,
+}
+
+impl CommandOutput {
+    pub fn remember_key(&self, key: &Secret) {
+        let mut state = self.0.lock().unwrap();
+        if !key.is_empty() && !state.keys.contains(key) {
+            state.keys.push(key.clone());
+            state.keys.sort_by_key(|key| std::cmp::Reverse(key.expose().len()));
+        }
+    }
+
+    pub fn remember_log(&self, path: &std::path::Path) {
+        self.0.lock().unwrap().logs.insert(path.to_owned());
+    }
+
+    pub fn include_keys(&self, other: &Self) {
+        let keys = other.0.lock().unwrap().keys.clone();
+        for key in &keys {
+            self.remember_key(key);
+        }
+    }
+
+    pub fn redact(&self, text: &mut String) {
+        for key in &self.0.lock().unwrap().keys {
+            let key = key.expose();
+            *text = text.replace(key, &"*".repeat(key.len()));
+        }
+    }
+
+    pub fn overlap(&self) -> u64 {
+        self.0.lock().unwrap().keys.first().map_or(0, |key| key.expose().len().saturating_sub(1) as u64)
+    }
+
+    pub fn redact_bytes(&self, bytes: &mut [u8]) {
+        for key in &self.0.lock().unwrap().keys {
+            let key = key.expose().as_bytes();
+            let mut from = 0;
+            while let Some(n) = bytes[from..].windows(key.len()).position(|part| part == key) {
+                let at = from + n;
+                from = at + key.len();
+                bytes[at..from].fill(b'*');
+            }
+        }
+    }
+
+    /// All model-facing raw log reads require a witnessed log and every in-memory session key.
+    pub fn read<E>(
+        &self,
+        path: &std::path::Path,
+        read: impl FnOnce() -> Result<String, E>,
+    ) -> Option<Result<String, E>> {
+        if !path.as_os_str().is_empty() && !self.0.lock().unwrap().logs.contains(path) {
+            return None;
+        }
+        Some(read().map(|mut text| {
+            self.redact(&mut text);
+            text
+        }))
+    }
+}
+
 /// The words of eight letters or more that give a record its shape, in the session file and in the
 /// headless binary's events: what they write themselves, and every name of a message as oi-kit saves
 /// it (`tests/headless.rs` there checks them against a job's own output).

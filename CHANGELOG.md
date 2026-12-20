@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Finished command previews survive repeated closes and handovers. After a restart, Switch uses the saved redacted preview when the original log's keys are unavailable.
+
 - Native Bash approvals retain tighter sandbox settings and ask again when the card changes. Commands still run with a bounded preview if the private output cache is unavailable. Read can extract PDF pages on macOS.
 - Native tabs keep background results through model changes, undo, compaction and handover. A handover carries pending worker waits and leaves stopped results waiting for your next message. The ledger keeps redacted previews of unread command output if the original log is gone.
 - Native tabs keep held prompts through model changes and restart, and ask you to review changes from another window before sending.
