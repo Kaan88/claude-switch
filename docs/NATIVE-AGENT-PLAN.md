@@ -396,6 +396,8 @@ about 19 to 22; two wire formats add about 2 to 3 days).
   `.git/HEAD`, worktrees too), and the project's instructions: in each folder from the tab's up to
   the root, `AGENTS.md`, else `CLAUDE.md`, nearest first, cut at 32 KiB with a note. Assembled once
   per session, so every request of a session sends the same text and the provider's cache holds.
+  Since 2026-12-20 the date and branch follow the user's message in a note instead, so that a
+  session opened again on another day or branch keeps its cache too.
 ### N6. Provider settings and the keys (2 to 3 days)
 
 - **Adds:** Settings › Native agent: one row per endpoint of the gateway, each with its format

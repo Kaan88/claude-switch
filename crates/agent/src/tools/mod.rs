@@ -20,7 +20,9 @@ pub mod bash;
 mod edit;
 pub mod fetch;
 mod glob;
+pub use glob::walker_for;
 mod grep;
+mod loads;
 pub mod question;
 mod read;
 pub mod search;
@@ -32,6 +34,7 @@ pub use edit::Edit;
 pub use fetch::WebFetch;
 pub use glob::Glob;
 pub use grep::Grep;
+pub use loads::{Folders, Open, Text};
 pub use read::Read;
 pub use search::{SearchKind, SearchProvider, WebSearch};
 pub use todo::TodoWrite;
@@ -61,6 +64,15 @@ pub struct Context {
     folder_calls: Arc<Mutex<std::collections::HashSet<String>>>,
     /// Folders the tools never read: Switch's settings folder, which holds the keys on Linux.
     pub private: Vec<PathBuf>,
+    pub(crate) read_files: Option<Vec<PathBuf>>,
+    /// What the tools may read although it is in a private folder: Switch's own global
+    /// instructions and skills.
+    pub(crate) readable: Vec<PathBuf>,
+    /// Where a file of the project may lead to although it is outside the project: the global
+    /// places the user chose ([`Context::with_places`]).
+    places: Vec<PathBuf>,
+    /// The model hears of the end of background work, so long calls move there (`Config::wake`).
+    pub wake: bool,
 }
 
 /// A file as it was when read: its size and modification time.
@@ -77,6 +89,12 @@ impl Stamp {
     }
 }
 
+/// Whether `path`, taken as it is, is in a `private` folder and not under a `readable` path of it.
+pub(crate) fn barred(private: &[PathBuf], readable: &[PathBuf], path: &Path) -> bool {
+    let up = path.components().any(|c| c == std::path::Component::ParentDir);
+    private.iter().any(|p| path.starts_with(p)) && (up || !readable.iter().any(|r| path.starts_with(r)))
+}
+
 impl Context {
     pub fn new(cwd: PathBuf) -> Context {
         Context {
@@ -89,7 +107,16 @@ impl Context {
             sandboxed_calls: Arc::default(),
             folder_calls: Arc::default(),
             private: Vec::new(),
+            read_files: None,
+            readable: Vec::new(),
+            places: Vec::new(),
+            wake: false,
         }
+    }
+
+    pub fn with_wake(mut self, wake: bool) -> Context {
+        self.wake = wake;
+        self
     }
 
     /// Folders the tools never read, as given and as the system resolves them.
@@ -103,10 +130,20 @@ impl Context {
         self
     }
 
+    /// Lets the tools read the global instructions and the skills in Switch's settings folder
+    /// `own`. A link there that leads to another file of the folder stays private.
+    pub fn with_own(mut self, own: Option<&Path>) -> Context {
+        use crate::instructions::{OWN_FILE, OWN_SKILLS};
+        for dir in own.into_iter().flat_map(|d| [Some(d.to_path_buf()), std::fs::canonicalize(d).ok()]).flatten() {
+            self.readable.extend([dir.join(OWN_FILE), dir.join(OWN_SKILLS)]);
+        }
+        self
+    }
+
     /// Whether `path` is in one of the private folders, links resolved where it exists.
     pub fn is_private(&self, path: &Path) -> bool {
         let real = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-        self.private.iter().any(|p| real.starts_with(p) || path.starts_with(p))
+        [real.as_path(), path].iter().any(|p| barred(&self.private, &self.readable, p))
     }
 
     pub fn with_rules(mut self, rules: crate::rules::SharedRules) -> Context {
@@ -247,8 +284,9 @@ impl Tools {
             })
             .collect();
         if shell.is_some() {
-            let Value::Object(schema) = bash::schema() else { unreachable!() };
-            definitions.insert(3.min(definitions.len()), Tool::new(bash::NAME, bash::description(), Arc::new(schema)));
+            let Value::Object(schema) = bash::schema(cx.wake) else { unreachable!() };
+            definitions
+                .insert(3.min(definitions.len()), Tool::new(bash::NAME, bash::description(cx.wake), Arc::new(schema)));
         }
         Tools {
             cx,
@@ -370,14 +408,14 @@ impl ToolProvider<Loaded> for Tools {
     async fn tools(&self, _session: &Loaded) -> Result<Vec<Tool>> {
         let mut all = self.definitions.clone();
         if let Some(mcp) = &self.mcp {
-            // The first call starts the servers; the list is the same from then on.
+            // The first call starts the servers; the list is the same from then on. A server keeps
+            // its instructions when the first of its tools as listed is held back.
             mcp.start().await;
-            all.extend(
-                mcp.tools()
-                    .into_iter()
-                    .filter(|t| self.only.as_ref().is_none_or(|o| o.iter().any(|n| *n == t.name)))
-                    .filter(|t| !self.without.iter().any(|n| *n == t.name)),
-            );
+            let offered = |name: &str| {
+                self.only.as_ref().is_none_or(|o| o.iter().any(|n| n == name))
+                    && !self.without.iter().any(|n| n == name)
+            };
+            all.extend(mcp.tools(offered));
         }
         Ok(all)
     }
@@ -393,7 +431,7 @@ impl ToolProvider<Loaded> for Tools {
             && let Some(env_remove) = &self.shell
         {
             let input = call.arguments.unwrap_or_default();
-            return Ok(match bash::run(&self.cx, request_id, &input, env_remove).await {
+            return Ok(match bash::run_in_step(&self.cx, request_id, &input, env_remove, Some(session)).await {
                 Ok(text) => CallToolResult::success(vec![ContentBlock::text(text)]),
                 Err(text) => CallToolResult::error(vec![ContentBlock::text(text)]),
             });
@@ -401,11 +439,12 @@ impl ToolProvider<Loaded> for Tools {
         if call.name.starts_with(crate::mcp::PREFIX)
             && let Some(mcp) = &self.mcp
         {
-            return Ok(mcp.call(&call.name, call.arguments, request_id).await);
+            let shells = self.cx.wake.then_some(&self.cx.shells);
+            return Ok(mcp.call(&call.name, call.arguments, request_id, shells, session).await);
         }
         if call.name == crate::skills::NAME && !self.skills.is_empty() {
             let input = call.arguments.unwrap_or_default();
-            return Ok(match crate::skills::run(&self.skills, &input) {
+            return Ok(match crate::skills::run(&self.cx, &self.skills, &input) {
                 Ok(text) => CallToolResult::success(vec![ContentBlock::text(text)]),
                 Err(text) => CallToolResult::error(vec![ContentBlock::text(text)]),
             });
@@ -440,9 +479,22 @@ impl ToolProvider<Loaded> for Tools {
         {
             return Ok(CallToolResult::error(vec![ContentBlock::text(why)]));
         }
-        let output = tokio::task::spawn_blocking(move || handler.call(&cx, &input))
-            .await
-            .unwrap_or_else(|e| Err(format!("The tool failed: {e}")));
+        let output = if call.name == "BashOutput" {
+            shells::BashOutput::read(&cx, &input, request_id, &mut session.reads())
+        } else {
+            let killed = if call.name == "KillShell" { string(&input, "shell_id").map(str::to_owned) } else { None };
+            let output = tokio::task::spawn_blocking(move || handler.call(&cx, &input))
+                .await
+                .unwrap_or_else(|e| Err(format!("The tool failed: {e}")));
+            if let Some(id) = killed
+                && output.is_ok()
+            {
+                let mut reads = session.reads();
+                let to = reads.offset(&id);
+                reads.read(request_id, &id, to, true);
+            }
+            output
+        };
         Ok(match output {
             Ok(text) => CallToolResult::success(vec![ContentBlock::text(text)]),
             Err(text) => CallToolResult::error(vec![ContentBlock::text(text)]),

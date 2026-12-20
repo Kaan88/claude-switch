@@ -121,6 +121,7 @@ const WORDS: &[&str] = &[
     "structuredContent",
     "subagent_type",
     "systemNotification",
+    "task-notification",
     "task_type",
     "thinking",
     "thinkingMessage",
@@ -157,16 +158,82 @@ const WORDS: &[&str] = &[
     "WebSearch",
 ];
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Redactor {
-    /// The key; empty: nothing to look for.
-    key: Secret,
+    /// Every key kept out, each one that can be looked for ([`Redactor::add`]); empty: nothing to
+    /// look for. A key used before stays here after it is replaced: what was written with it
+    /// then may still be shown or written again.
+    keys: Vec<Secret>,
+}
+
+/// Only a suffix that might still become a key remains private. A match
+/// beginning before that suffix can already cover some of it.
+#[derive(Default)]
+pub(crate) struct OutputMask {
+    pending: Vec<u8>,
+    covered: usize,
+}
+
+impl OutputMask {
+    pub(crate) fn release(&mut self, keys: &Redactor, bytes: &[u8], eof: bool) -> Vec<u8> {
+        self.pending.extend_from_slice(bytes);
+        let mut ready = Vec::with_capacity(self.pending.len());
+        // Match on the original bytes, even inside another match. Replacing
+        // the short key first would expose the rest of a longer one.
+        'stream: for (i, &byte) in self.pending.iter().enumerate() {
+            let rest = &self.pending[i..];
+            for key in &keys.keys {
+                let key = key.expose().as_bytes();
+                if byte != key[0] {
+                    continue;
+                }
+                if rest.starts_with(key) {
+                    self.covered = self.covered.max(key.len());
+                } else if !eof && key.starts_with(rest) {
+                    break 'stream;
+                }
+            }
+            ready.push(if self.covered == 0 { byte } else { b'*' });
+            self.covered = self.covered.saturating_sub(1);
+        }
+        self.pending.drain(..ready.len());
+        ready
+    }
 }
 
 impl Redactor {
     pub fn new(key: &Secret) -> Redactor {
-        let looked_for = key.expose().len() >= SHORTEST && Self::can_hide(key);
-        Redactor { key: if looked_for { key.clone() } else { Secret::default() } }
+        Redactor::default().and(key)
+    }
+
+    /// A redactor that keeps `key` out too.
+    pub fn and(mut self, key: &Secret) -> Redactor {
+        self.add(key);
+        self
+    }
+
+    /// Keeps `key` out from now on. One shorter than [`SHORTEST`], or a word the records use, is
+    /// not looked for ([`Redactor::can_hide`]).
+    pub fn add(&mut self, key: &Secret) {
+        if key.expose().len() >= SHORTEST && Self::can_hide(key) && !self.hides(key) {
+            self.keys.push(key.clone());
+        }
+    }
+
+    /// Everything `other` keeps out.
+    pub fn also(&mut self, other: &Redactor) {
+        for key in &other.keys {
+            self.add(key);
+        }
+    }
+
+    pub fn hides(&self, key: &Secret) -> bool {
+        self.keys.iter().any(|kept| kept == key)
+    }
+
+    /// Whether anything is looked for.
+    pub fn is_empty(&self) -> bool {
+        self.keys.is_empty()
     }
 
     /// Whether the key is no part of the words that give a record its shape.
@@ -175,23 +242,61 @@ impl Redactor {
     }
 
     pub fn text<'a>(&self, text: &'a str) -> Cow<'a, str> {
-        if self.key.is_empty() || !text.contains(self.key.expose()) {
+        if self.keys.is_empty() || !self.keys.iter().any(|key| text.contains(key.expose())) {
             return Cow::Borrowed(text);
         }
-        Cow::Owned(text.replace(self.key.expose(), GONE))
+        let mut out = text.to_owned();
+        for key in &self.keys {
+            out = out.replace(key.expose(), GONE);
+        }
+        Cow::Owned(out)
+    }
+
+    /// A persisted preview uses the same byte offsets as its archive.
+    pub(crate) fn output(&self, text: &mut String) {
+        if !self.is_empty() {
+            let bytes = OutputMask::default().release(self, text.as_bytes(), true);
+            *text = String::from_utf8(bytes).unwrap();
+        }
+    }
+
+    pub(crate) fn overlap(&self) -> usize {
+        self.keys.iter().map(|k| k.expose().len()).max().unwrap_or(0)
+    }
+
+    /// Move a cut back to the beginning of a crossing match. If this
+    /// would empty the page, include the entire match instead.
+    pub(crate) fn cut(&self, bytes: &[u8], at: usize, floor: Option<usize>) -> usize {
+        let mut cut = at;
+        let mut end = at;
+        for start in (at.saturating_sub(self.overlap())..at).rev() {
+            for key in &self.keys {
+                let key = key.expose().as_bytes();
+                if start + key.len() > cut && bytes[start..].starts_with(key) {
+                    cut = start;
+                    end = end.max(start + key.len());
+                }
+            }
+        }
+        if floor.is_some_and(|from| cut <= from) { end } else { cut }
     }
 
     /// A Debug-formatted error may contain the escaped spelling of the key.
     pub(crate) fn debug_text(&self, text: &str) -> String {
-        let text = self.text(text);
-        let key = self.key.expose();
-        let escaped = format!("{key:?}");
-        let escaped = &escaped[1..escaped.len() - 1];
-        if escaped == key { text.into_owned() } else { text.replace(escaped, GONE) }
+        let mut text = self.text(text).into_owned();
+        for key in &self.keys {
+            let key = key.expose();
+            let escaped = format!("{key:?}");
+            let escaped = &escaped[1..escaped.len() - 1];
+            if escaped != key {
+                text = text.replace(escaped, GONE);
+            }
+        }
+        text
     }
 
     pub fn json(&self, value: &mut Value) {
-        if self.key.is_empty() {
+        if self.keys.is_empty() {
             return;
         }
         match value {
@@ -202,7 +307,7 @@ impl Redactor {
             }
             Value::Array(all) => all.iter_mut().for_each(|v| self.json(v)),
             Value::Object(fields) => {
-                if fields.keys().any(|k| k.contains(self.key.expose())) {
+                if fields.keys().any(|k| self.keys.iter().any(|key| k.contains(key.expose()))) {
                     *fields =
                         std::mem::take(fields).into_iter().map(|(k, v)| (self.text(&k).into_owned(), v)).collect();
                 }
@@ -245,5 +350,31 @@ mod tests {
         }
         assert!(Redactor::can_hide(&Secret::new("k")), "too short to look for, not refused");
         assert!(Redactor::can_hide(&Secret::new("sk-assistant-1")));
+    }
+
+    /// A key that was replaced stays out with the one that replaced it: an error read before may
+    /// be written again, and a file read before may hold either.
+    #[test]
+    fn a_key_used_before_stays_out_after_it_is_replaced() {
+        let (before, after, short) =
+            (Secret::new("sk-before-0123456789"), Secret::new("sk-after-987654321"), Secret::new("tiny"));
+        let mut r = Redactor::new(&before);
+        r.add(&after);
+        r.add(&after);
+        r.add(&short);
+        assert_eq!(r.keys.len(), 2, "each key once, and a short one never");
+        assert!(r.hides(&before) && r.hides(&after) && !r.hides(&short));
+        let mut v = json!({"error": format!("{} then {}", before.expose(), after.expose()),
+                           "tool_input": {after.expose().to_owned(): "x"}});
+        r.json(&mut v);
+        let gone = json!({"error": format!("{GONE} then {GONE}"), "tool_input": {GONE: "x"}});
+        assert_eq!(v, gone);
+        assert_eq!(r.text(&format!("{} {}", after.expose(), before.expose())), format!("{GONE} {GONE}"));
+        let other = Redactor::new(&Secret::new("sk-other-abcdef123456"));
+        let mut both = r.and(&Secret::default());
+        both.also(&other);
+        both.also(&other);
+        assert_eq!(both.keys.len(), 3);
+        assert!(matches!(Redactor::default().text("anything"), Cow::Borrowed(_)), "nothing to look for borrows");
     }
 }

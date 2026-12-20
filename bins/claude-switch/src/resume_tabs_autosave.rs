@@ -362,6 +362,7 @@ impl AppState {
         }
         if changed {
             self.autosave_soon(now);
+            self.opencode_chat_wake()();
         }
         changed
     }

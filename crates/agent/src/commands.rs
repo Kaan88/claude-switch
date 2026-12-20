@@ -7,6 +7,8 @@
 
 use std::path::{Path, PathBuf};
 
+use crate::tools::Context;
+
 /// One command file, read.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CustomCommand {
@@ -22,13 +24,14 @@ const MAX_FILE: u64 = 256 * 1024;
 const MAX_DEPTH: usize = 4;
 
 /// The commands for a tab in `cwd`, by name. `home` is the user's home folder.
-pub fn load(cwd: &Path, home: Option<&Path>) -> Vec<CustomCommand> {
+pub fn load(cx: &Context, home: Option<&Path>) -> Vec<CustomCommand> {
     let mut out: Vec<CustomCommand> = Vec::new();
     if let Some(home) = home {
-        read_dir(&home.join(".claude").join("commands"), "user", 0, &mut out);
+        read_dir(cx, None, &home.join(".claude").join("commands"), "user", 0, &mut out);
     }
+    let cwd = &cx.cwd;
     let mut project = Vec::new();
-    read_dir(&cwd.join(".claude").join("commands"), "project", 0, &mut project);
+    read_dir(cx, Some(cwd), &cwd.join(".claude").join("commands"), "project", 0, &mut project);
     for p in project {
         out.retain(|c| c.name != p.name);
         out.push(p);
@@ -42,7 +45,7 @@ pub fn home() -> Option<PathBuf> {
     std::env::home_dir()
 }
 
-fn read_dir(dir: &Path, scope: &str, depth: usize, out: &mut Vec<CustomCommand>) {
+fn read_dir(cx: &Context, within: Option<&Path>, dir: &Path, scope: &str, depth: usize, out: &mut Vec<CustomCommand>) {
     let Ok(entries) = std::fs::read_dir(dir) else { return };
     let mut entries: Vec<_> = entries.flatten().collect();
     entries.sort_by_key(|e| e.file_name());
@@ -52,18 +55,19 @@ fn read_dir(dir: &Path, scope: &str, depth: usize, out: &mut Vec<CustomCommand>)
         if meta.is_dir() {
             if depth < MAX_DEPTH {
                 let sub = format!("{scope}:{}", e.file_name().to_string_lossy());
-                read_dir(&path, &sub, depth + 1, out);
+                read_dir(cx, within, &path, &sub, depth + 1, out);
             }
             continue;
         }
-        if path.extension().is_none_or(|x| x != "md") || meta.len() > MAX_FILE {
+        if path.extension().is_none_or(|x| x != "md") {
             continue;
         }
         let Some(name) = path.file_stem().map(|s| s.to_string_lossy().into_owned()) else { continue };
         if name.is_empty() || name.contains(char::is_whitespace) || out.iter().any(|c| c.name == name) {
             continue;
         }
-        let Ok(text) = std::fs::read_to_string(&path) else { continue };
+        let Ok(Some(open)) = cx.open_load(&path, within) else { continue };
+        let Ok(text) = open.whole_text(MAX_FILE) else { continue };
         let (front, body) = front_matter(&text);
         let field = |key: &str| front.iter().find(|(k, _)| k == key).map(|(_, v)| v.clone()).filter(|v| !v.is_empty());
         let first = body.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or_default();
@@ -143,7 +147,7 @@ mod tests {
         file(cwd.join(".claude/commands/review.md"), "Review it our way.\n");
         file(cwd.join(".claude/commands/web/page.md"), "Make a page.\n");
         file(cwd.join(".claude/commands/notes.txt"), "not a command");
-        let all = load(&cwd, Some(&home));
+        let all = load(&Context::new(cwd.clone()), Some(&home));
         let names: Vec<_> = all.iter().map(|c| c.name.as_str()).collect();
         assert_eq!(names, ["fix", "page", "review"]);
         let get = |n: &str| all.iter().find(|c| c.name == n).unwrap();

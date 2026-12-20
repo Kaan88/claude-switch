@@ -951,6 +951,7 @@ fn paste_card_payload_is_one_complete_text_with_byte_ranges() {
     use crate::opencode_chat::types::PromptText;
     let full = "Ç: a\nb\nc\nd 🐈".to_owned();
     let text = PromptText {
+        handover: false,
         unavailable: false,
         pictures: Default::default(),
         full: full.clone(),
@@ -969,6 +970,7 @@ fn paste_card_payload_is_one_complete_text_with_byte_ranges() {
 fn paste_card_metadata_is_all_or_nothing() {
     use crate::opencode_chat::types::{MAX_PROMPT_BYTES, PromptText};
     let text = PromptText {
+        handover: false,
         unavailable: false,
         pictures: Default::default(),
         full: "a\nb\nc\ndÇe\nf\ng\nh".into(),

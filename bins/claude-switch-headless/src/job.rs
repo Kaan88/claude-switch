@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 
 use claude_switch_agent::mcp::ServerState;
 use claude_switch_agent::tools::shells::Ending;
-use claude_switch_agent::{End, Event, Failure, Format, Session, Usage, Wake};
+use claude_switch_agent::{End, Event, Failure, Session, Usage, Wake};
 use serde_json::{Value, json};
 
 use crate::args::Args;
@@ -106,7 +106,8 @@ pub struct Job<'a> {
     out: &'a Out,
     args: &'a Args,
     inbox: &'a Inbox,
-    format: Format,
+    /// Where the model's prices are looked up (Config::catalogue).
+    catalogue: String,
     /// The messages sent and not yet in the conversation, by submission id.
     sent: HashMap<String, Sent>,
     turn: Option<Turn>,
@@ -163,13 +164,13 @@ impl Turn {
 
 impl<'a> Job<'a> {
     pub fn new(session: Session, out: &'a Out, args: &'a Args, inbox: &'a Inbox) -> Job<'a> {
-        let format = session.format();
+        let catalogue = session.catalogue().to_owned();
         Job {
             session,
             out,
             args,
             inbox,
-            format,
+            catalogue,
             sent: HashMap::new(),
             turn: None,
             text: String::new(),
@@ -264,7 +265,7 @@ impl<'a> Job<'a> {
                         "was ended: it still ran {} seconds after your turn",
                         self.args.background_wait.as_secs()
                     ),
-                    Ending::Killed => "was ended".to_owned(),
+                    Ending::Killed | Ending::Expired | Ending::Lost => "was ended".to_owned(),
                     Ending::Failed(why) => format!("could not be waited for: {why}"),
                 };
                 ended.push(format!("The background command {} ({}) {how}.", s.id, s.title));
@@ -393,12 +394,9 @@ impl<'a> Job<'a> {
                 );
             }
             Event::Usage(u) => {
-                let total = &mut self.turn().usage;
-                total.input += u.input;
-                total.output += u.output;
-                total.cache_read += u.cache_read;
-                total.cache_write += u.cache_write;
-                if let Some(usd) = claude_switch_agent::probe::estimate_cost(self.format, &self.args.model, &u) {
+                let turn = self.turn();
+                turn.usage = turn.usage.plus(u);
+                if let Some(usd) = claude_switch_agent::probe::estimate_cost(&self.catalogue, &self.args.model, &u) {
                     *self.cost.get_or_insert(0.0) += usd;
                 }
             }
@@ -423,8 +421,8 @@ impl<'a> Job<'a> {
                 }
                 self.turn().denied.push(denial);
             }
-            // Nothing asks here (`setup::config`), and nobody names the session.
-            Event::Ask { .. } | Event::Children | Event::Title(_) => {}
+            // Nothing asks or wakes here (`setup::config`), and nobody names the session.
+            Event::Ask { .. } | Event::Children | Event::Title(_) | Event::Woke => {}
             Event::Idle(end) => {
                 self.flush();
                 // A background command's start or end that came with the turn's last step.
@@ -529,15 +527,17 @@ impl<'a> Job<'a> {
             "num_turns": turn.calls,
             "duration_ms": u64::try_from(turn.started.elapsed().as_millis()).unwrap_or(u64::MAX),
             "total_cost_usd": self.cost,
-            "usage": {
-                "input_tokens": u.input.saturating_sub(u.cache_read + u.cache_write),
-                "cache_creation_input_tokens": u.cache_write,
-                "cache_read_input_tokens": u.cache_read,
-                "output_tokens": u.output,
-            },
+            "usage": {"input_tokens": u.uncached(), "output_tokens": u.output},
             "permission_denials": turn.denied,
             "user_message_uuids": turn.uuids,
         });
+        // Left out when the endpoint did not report them: not reported is not none.
+        for (name, count) in [("cache_creation_input_tokens", u.cache_write), ("cache_read_input_tokens", u.cache_read)]
+        {
+            if let Some(n) = count {
+                event["usage"][name] = json!(n);
+            }
+        }
         if let Some(s) = &stop {
             event["error_kind"] = json!(s.kind);
             self.out.say(&s.message);
@@ -605,7 +605,7 @@ fn failed(kind: Failure, message: String) -> Stop {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use claude_switch_agent::{Config, Secret, event::Unsent};
+    use claude_switch_agent::{Config, Format, Secret, event::Unsent};
 
     fn with_job(test: impl FnOnce(Job<'_>, &dyn Fn() -> Vec<Value>)) {
         with_job_at("http://127.0.0.1:1", test);

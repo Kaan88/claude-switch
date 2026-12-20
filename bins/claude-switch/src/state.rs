@@ -414,6 +414,8 @@ pub struct AppState {
     pub native_page: crate::dialogs::NativeRead,
     /// The open native agent tabs' meters and handovers (`native_chat_tab`).
     pub(crate) native_lives: crate::native_chat_tab::Lives,
+    pub(crate) native_forks: crate::native_chat_tab::fork::Jobs,
+    pub(crate) native_worktrees: crate::native_chat_tab::worktree::Jobs,
     pub confirm_scroll: f32,
     pub compact: crate::compact_dialog::Cache,
     pub opencode: crate::opencode_status::OpenCodeState,
@@ -538,6 +540,11 @@ impl AppState {
             desktop_folder_open: None,
             check_again: None,
             shell_notice: Default::default(),
+            // Under test every AppState has a queue of its own: one test's shell failure is
+            // never shown by another test's window.
+            #[cfg(test)]
+            shell_queue: std::sync::Arc::new(crate::shell_open::Queue::default()),
+            #[cfg(not(test))]
             shell_queue: crate::shell_open::global().clone(),
             gone_folder_choice: None,
             opening: None,
@@ -630,6 +637,8 @@ impl AppState {
             mcp_servers: Default::default(),
             native_page: Default::default(),
             native_lives: Default::default(),
+            native_forks: Default::default(),
+            native_worktrees: Default::default(),
             confirm_scroll: 0.0,
             compact: Default::default(),
             opencode: Default::default(),

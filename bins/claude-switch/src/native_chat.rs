@@ -10,6 +10,7 @@
 
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, Weak};
+use std::time::Duration;
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use claude_switch_agent::shown::{Shown, ShownKind};
@@ -33,6 +34,10 @@ use claude_switch_agent::undo::{FileChange, Staged};
 use serde_json::Value;
 use std::path::{Path, PathBuf};
 
+mod notices;
+
+use notices::Notice;
+
 pub type Wake = Arc<dyn Fn() + Send + Sync>;
 /// A written summary with the conversation's version it covers, or why there is none.
 pub type Summarized = Result<(String, u64), String>;
@@ -46,6 +51,15 @@ pub enum CompactionOutcome {
 pub const ENDPOINT_CHANGED: &str =
     "This tab's endpoint changed. Choose a model again or restore the endpoint in Settings.";
 
+const CHECKING_PICTURES: &str = "Checking whether this model can take pictures.";
+const PICTURES_UNKNOWN: &str =
+    "Could not tell if this model can take pictures. Your message and pictures were kept unsent.";
+const PICTURES_UNSUPPORTED: &str = "This model can’t take pictures. Your message and pictures were kept unsent.";
+
+pub(crate) type ModelLookupEntry = (String, bool, ModelInfo);
+
+type ModelLookup = mdshared_app::job::Job<Vec<ModelInfo>>;
+
 /// What the tab reads of its chat without the pane: the context in use and how the last turn
 /// ended, for the handover point (N8).
 #[derive(Default, Debug)]
@@ -58,6 +72,10 @@ pub struct Meter {
     pub full: std::sync::atomic::AtomicBool,
     /// No turn runs and nothing waits for an answer.
     pub idle: std::sync::atomic::AtomicBool,
+    /// The opening job has delivered the port, before its first drain.
+    pub opened_for_switch: std::sync::atomic::AtomicBool,
+    /// Calls of MCP servers do (a worker's job): a model pick waits for them.
+    pub jobs: std::sync::atomic::AtomicBool,
     /// What "Always" saved since the window last looked: command prefixes (`true`) or path
     /// globs, already in the session's rules; the window keeps them in Settings.
     pub always: Mutex<Vec<(bool, Vec<String>)>>,
@@ -79,12 +97,35 @@ pub struct Meter {
     /// session with it at its next drain.
     pub compacted: Mutex<Option<(bool, Summarized)>>,
     pub compaction_outcome: Mutex<Option<CompactionOutcome>>,
+    notices: Mutex<TranscriptNotices>,
 }
 
 impl Meter {
     pub(crate) fn session(&self) -> Option<Arc<Session>> {
         self.session.lock().unwrap().upgrade()
     }
+
+    pub(crate) fn session_at_rest(&self) -> bool {
+        self.session().is_some_and(|session| !session.is_running() && !session.is_asking())
+    }
+
+    pub(crate) fn inherit_notices(&self, previous: &Self) {
+        if let (Some(session), Some(old)) = (self.session(), previous.session()) {
+            session.inherit_instruction_notes(&old);
+        }
+        *self.notices.lock().unwrap() = std::mem::take(&mut *previous.notices.lock().unwrap());
+    }
+
+    #[cfg(test)]
+    pub(crate) fn instruction_notices(&self) -> Vec<String> {
+        self.notices.lock().unwrap().instructions.iter().flatten().map(|notice| notice.text.clone()).collect()
+    }
+}
+
+#[derive(Debug, Default)]
+struct TranscriptNotices {
+    instructions: Option<Vec<Notice>>,
+    mcp: Vec<Notice>,
 }
 
 /// The saved sessions a tab's `/sessions` picker offers, newest first. Run off the window thread.
@@ -103,11 +144,15 @@ pub const MCP: &str = "mcp";
 
 /// The built-in slash commands a native tab answers.
 pub const CLIENT_COMMANDS: &[&str] = &["model", "redo", "sessions", "undo"];
+pub const BTW: &str = "btw";
 
 /// What a native tab says when asked for something only OpenCode does.
 pub const NOT_HERE: &str = "The native agent does not do that yet.";
 /// Said when `/compact` is taken: the summary is written with the handover writer in Settings.
 pub const COMPACTING: &str = "Writing a summary to compact this conversation, with the handover writer in Settings…";
+/// Said when a model is picked while calls of MCP servers run in the background.
+pub const WAITS_FOR_JOBS: &str =
+    "The model changes once the background calls in the Shells panel have ended: they would end with this session.";
 /// Said once a compaction that was asked for (`/compact` or the menu) has landed. An automatic one
 /// is quiet: the muted line alone.
 pub const COMPACTED: &str =
@@ -121,7 +166,7 @@ fn worker_runs_of(
     use crate::opencode_chat::panels::WorkerRun;
     use crate::opencode_chat::session::worker_runs::started_jobs;
     let mut runs: Vec<WorkerRun> = Vec::new();
-    for s in shown.iter().filter(|s| undone.is_none_or(|at| s.message < at)) {
+    for s in shown.iter().filter(|s| !s.inherited && undone.is_none_or(|at| s.message < at)) {
         let ShownKind::Tool { id, name, input, result: Some((text, false)) } = &s.kind else { continue };
         if !(name.starts_with(claude_switch_agent::mcp::PREFIX) && name.ends_with("__run")) {
             continue;
@@ -150,8 +195,14 @@ pub struct NativePort {
 
 struct Inner {
     session: Arc<Session>,
+    model_lookup: Option<ModelLookup>,
+    picture_wait: Option<mdshared_app::job::Job<()>>,
+    /// Messages with pictures that wait for the model's capability, each with the undo the user
+    /// confirmed for it: checked again when the message is delivered.
+    waiting_for_pictures: Vec<(String, Option<RevertInfo>)>,
     status: Status,
     status_changed: bool,
+    notices_changed: bool,
     endpoint_warning: bool,
     history_warning: bool,
     was_read_only: bool,
@@ -166,8 +217,8 @@ struct Inner {
     send_after_stop: Vec<String>,
     context_window: Option<u64>,
     meter: Arc<Meter>,
-    /// Prompts' pictures as the pane shows them, decoded once, by message and block.
-    pictures: BTreeMap<(usize, usize), Vec<claude_switch_core::transcript::Picture>>,
+    /// Prompts' pictures as the pane shows them, decoded once by message identity.
+    pictures: BTreeMap<String, Vec<claude_switch_core::transcript::Picture>>,
     /// The questions of each call shown as a form, by call id.
     forms: BTreeMap<String, Vec<Question>>,
     /// The custom commands of `~/.claude/commands` and the folder's `.claude/commands`, read when
@@ -199,13 +250,35 @@ struct Inner {
 impl NativePort {
     /// A port over `session`. The first drain gives the whole conversation and the status.
     /// The models the picker offers; without it, only the tab's own.
-    pub fn with_models(self, models: Vec<ModelInfo>) -> NativePort {
+    pub fn with_models(self, mut models: Vec<ModelLookupEntry>) -> NativePort {
         {
             let mut inner = self.inner.lock().unwrap();
-            if !models.is_empty() {
-                inner.status.models = models;
-                inner.status_changed = true;
+            // A resumed or manually named model may be absent from the endpoint's saved list.
+            for model in &inner.status.models {
+                if !models.iter().any(|(_, _, m)| m.provider == model.provider && m.id == model.id) {
+                    models.push((
+                        inner.session.catalogue().into(),
+                        inner.session.uses_custom_endpoint(),
+                        model.clone(),
+                    ));
+                }
             }
+            inner.status.models = models.iter().map(|(_, _, m)| m.clone()).collect();
+            let wake = self.wake.clone();
+            inner.model_lookup = ModelLookup::start(
+                move || wake(),
+                move |_, _| {
+                    models
+                        .into_iter()
+                        .map(|(catalogue, custom, mut model)| {
+                            model.images = claude_switch_agent::probe::picture_support(&catalogue, &model.id, custom);
+                            model
+                        })
+                        .collect()
+                },
+            )
+            .ok();
+            inner.status_changed = true;
         }
         self
     }
@@ -262,7 +335,6 @@ impl NativePort {
     ) -> NativePort {
         let session = Arc::new(session);
         *meter.session.lock().unwrap() = Arc::downgrade(&session);
-        let images = claude_switch_agent::probe::takes_pictures(session.format(), &model.id);
         let mut status = Status {
             link: LinkState::Ready { version: "native".into() },
             loaded: true,
@@ -272,7 +344,7 @@ impl NativePort {
                 id: model.id.clone(),
                 name: model.id.clone(),
                 variants: Vec::new(),
-                images,
+                images: None,
             }],
             ..Status::default()
         };
@@ -282,10 +354,15 @@ impl NativePort {
         status.revert = session.staged().map(|s| revert_info(&s, session.cwd(), session.version()));
         status.client_commands = Some(CLIENT_COMMANDS);
         status.panels.context.limit = context_window;
+        let home = session.claude_home().map(Path::to_path_buf);
         let mut inner = Inner {
             session,
+            model_lookup: None,
+            picture_wait: None,
+            waiting_for_pictures: Vec::new(),
             status,
             status_changed: true,
+            notices_changed: false,
             endpoint_warning: false,
             history_warning: false,
             was_read_only,
@@ -304,7 +381,7 @@ impl NativePort {
             viewing: None,
             child_built: None,
             custom: Vec::new(),
-            home: claude_switch_agent::commands::home(),
+            home,
             page: PAGE_PROMPTS,
             lister: None,
             listed: Arc::new(Mutex::new(None)),
@@ -327,6 +404,18 @@ impl Port for NativePort {
 
     fn drain(&self) -> Vec<Update> {
         self.inner.lock().unwrap().drain()
+    }
+
+    fn ask_side_question(&self, question: String) -> Option<crate::opencode_chat::types::SideJob> {
+        let work = self.inner.lock().unwrap().session.side_question(question);
+        let wake = self.wake.clone();
+        let cancel = work.cancellation();
+        let job = mdshared_app::job::Job::start(move || wake(), move |_, _| work.run()).ok()?;
+        Some(crate::opencode_chat::types::SideJob::new(job, cancel))
+    }
+
+    fn fork_preview(&self, id: String, prompt: &str) -> Option<Session> {
+        self.inner.lock().unwrap().session.fork_preview(id, prompt, self.wake.clone())
     }
 }
 
@@ -360,6 +449,40 @@ impl Inner {
     fn send_text(&mut self, id: String, text: PromptText, expected: Option<&RevertInfo>) -> bool {
         use claude_switch_agent::session::ActionError;
 
+        if !text.pictures.is_empty() {
+            if self.waiting_for_pictures.iter().any(|(waiting, _)| waiting == &id) {
+                return true;
+            }
+            match self.picture_support() {
+                Some(true) => {}
+                Some(false) => {
+                    self.picture_unsent(&id, text, PICTURES_UNSUPPORTED);
+                    return true;
+                }
+                None if self.model_lookup.is_some() => {
+                    if self.picture_wait.is_none() {
+                        let wake = self.wake.clone();
+                        self.picture_wait = mdshared_app::job::Job::start(
+                            move || wake(),
+                            |_, _| std::thread::sleep(Duration::from_secs(2)),
+                        )
+                        .ok();
+                    }
+                    if self.picture_wait.is_some() {
+                        self.waiting_for_pictures.push((id.clone(), expected.cloned()));
+                        self.set_outgoing(&id, text, SendState::Held);
+                        self.notice(CHECKING_PICTURES);
+                        return true;
+                    }
+                    self.picture_unsent(&id, text, PICTURES_UNKNOWN);
+                    return true;
+                }
+                None => {
+                    self.picture_unsent(&id, text, PICTURES_UNKNOWN);
+                    return true;
+                }
+            }
+        }
         let outgoing = self.status.outgoing.iter().any(|o| o.id == id);
         let was_read_only = self.session.writer_status().is_err();
         let idle = !self.session.is_running();
@@ -371,10 +494,10 @@ impl Inner {
                 let boundary = self.session.undo_boundary();
                 confirmed_undo(boundary.as_ref().map(|b| &b.staged), expected, &self.session)
                     .map_err(ActionError::Undo)?;
-                self.session.try_send_with_id(id.clone(), prompt, boundary.as_ref())
+                self.send_as(&id, prompt, boundary.as_ref(), text.handover)
             })
         } else {
-            self.session.try_send_with_id(id.clone(), prompt, None)
+            self.send_as(&id, prompt, None, text.handover)
         };
         // A preflight for undo can reload the file before the send is attempted.
         if matches!(submission, Ok(false)) || (submission.is_err() && self.session.has_submission(&id)) {
@@ -399,14 +522,56 @@ impl Inner {
         }
         if was_read_only {
             self.status.notice = None;
+            // A reader that became the writer: the file's title and staged undo are the tab's now.
+            self.status.title = self.session.title();
+            self.status.revert = self.session.staged().map(|s| revert_info(&s, self.session.cwd(), 0));
+            self.status_changed = true;
         }
         if expected.is_some() {
+            // The staged undo is final: the context is measured again from this message.
             self.status.revert = None;
+            self.undone();
         }
         let state = if idle { SendState::Sending } else { SendState::Queued };
         self.set_outgoing(&id, text, state);
         self.start_turn();
         true
+    }
+
+    fn picture_support(&self) -> Option<bool> {
+        crate::opencode_chat::types::image_support(self.status.model.as_ref(), &self.status.models)
+    }
+
+    fn picture_unsent(&mut self, id: &str, text: PromptText, why: &str) {
+        self.set_outgoing(id, text, SendState::Failed(why.into()));
+        self.notice(why);
+    }
+
+    fn finish_picture_wait(&mut self) {
+        if self.waiting_for_pictures.is_empty() {
+            return;
+        }
+        if self.model_lookup.is_some()
+            && self.picture_wait.as_ref().and_then(mdshared_app::job::Job::finished).is_none()
+        {
+            return;
+        }
+        self.picture_wait = None;
+        if self.status.notice.as_deref() == Some(CHECKING_PICTURES) {
+            self.status.notice = None;
+            self.status_changed = true;
+        }
+        // Delivered with the undo the user confirmed for it, checked again as any confirmed send.
+        for (id, expected) in std::mem::take(&mut self.waiting_for_pictures) {
+            let Some(outgoing) = self.status.outgoing.iter().find(|o| o.id == id).cloned() else { continue };
+            match self.picture_support() {
+                Some(true) => {
+                    self.send_text(id, outgoing.text, expected.as_ref());
+                }
+                Some(false) => self.picture_unsent(&id, outgoing.text, PICTURES_UNSUPPORTED),
+                None => self.picture_unsent(&id, outgoing.text, PICTURES_UNKNOWN),
+            }
+        }
     }
 
     fn set_outgoing(&mut self, id: &str, text: PromptText, state: SendState) {
@@ -573,12 +738,15 @@ impl Inner {
     }
 
     fn command(&mut self, command: Command) {
+        let handover = matches!(&command, Command::Handover { .. });
         match command {
             Command::Send { operation, id, text } | Command::Handover { operation, id, text } => {
                 self.ack(operation);
                 if self.status.outgoing.iter().any(|o| o.id == id) {
                     return;
                 }
+                let mut text = text;
+                text.handover |= handover;
                 self.send_text(id, text, None);
             }
             Command::Resend { operation, id } => {
@@ -618,6 +786,7 @@ impl Inner {
                     return;
                 }
                 let o = self.status.outgoing.remove(i);
+                self.waiting_for_pictures.retain(|(waiting, _)| *waiting != o.id);
                 self.early.push(Update::PutBack { id: o.id, text: o.text });
                 self.status_changed = true;
             }
@@ -788,7 +957,9 @@ impl Inner {
                 };
                 if queued && (self.session.is_running() || self.session.is_asking()) {
                     self.notice(WAIT);
-                } else if !queued && self.status.notice.as_deref() == Some(WAIT) {
+                } else if queued && self.meter.jobs.load(std::sync::atomic::Ordering::Relaxed) {
+                    self.notice(WAITS_FOR_JOBS);
+                } else if !queued && matches!(self.status.notice.as_deref(), Some(WAIT | WAITS_FOR_JOBS)) {
                     self.status.notice = None;
                     self.status_changed = true;
                 }
@@ -816,6 +987,22 @@ impl Inner {
             Command::RefreshDiff => self.turn_diff(),
             // Nothing to retry, start or refresh.
             _ => {}
+        }
+    }
+
+    /// A handover's first message goes in as one: its words release what a handover may, and it
+    /// keeps the pane's id like any message.
+    fn send_as(
+        &self,
+        id: &str,
+        prompt: claude_switch_agent::Prompt,
+        confirmed: Option<&claude_switch_agent::session::UndoBoundary>,
+        handover: bool,
+    ) -> Result<bool, claude_switch_agent::session::ActionError> {
+        if handover {
+            self.session.try_send_handover_with_id(id.to_owned(), prompt, confirmed)
+        } else {
+            self.session.try_send_with_id(id.to_owned(), prompt, confirmed)
         }
     }
 
@@ -879,26 +1066,29 @@ impl Inner {
             }
             Event::Calling | Event::Retry(_) | Event::Declined { .. } => {}
             Event::Usage(u) => {
-                self.meter.tokens.store(u.input + u.output, std::sync::atomic::Ordering::Relaxed);
+                let tokens = u.context(self.meter.tokens.load(std::sync::atomic::Ordering::Relaxed));
+                self.meter.tokens.store(tokens, std::sync::atomic::Ordering::Relaxed);
                 let context = &mut self.status.panels.context;
-                context.tokens = Some(u.input + u.output);
+                context.tokens = Some(tokens);
                 context.limit = self.context_window;
-                context.percent = self
-                    .context_window
-                    .filter(|w| *w > 0)
-                    .map(|w| ((100 * (u.input + u.output)) as f64 / w as f64).round() as u32);
-                // As OpenCode counts a step: input without the cached part, which is apart.
+                context.percent =
+                    self.context_window.filter(|w| *w > 0).map(|w| ((100 * tokens) as f64 / w as f64).round() as u32);
+                // As OpenCode counts a step: input without the cached part, which is apart. The
+                // panel names the cache only when there is something in it, so a count that was not
+                // reported never shows as zero. Of one call, as the context above is: a turn's
+                // counts are shared out over its calls, not shown whole beside a one-call figure.
+                let one = u.per_call();
                 context.step_breakdown = Some(crate::opencode_chat::panels::TokenBreakdown {
-                    input: u.input.saturating_sub(u.cache_read + u.cache_write),
-                    output: u.output,
+                    input: one.uncached(),
+                    output: one.output,
                     reasoning: 0,
-                    cache_read: u.cache_read,
-                    cache_write: u.cache_write,
+                    cache_read: one.cache_read.unwrap_or(0),
+                    cache_write: one.cache_write.unwrap_or(0),
                 });
                 context.step_model = self.status.model.clone();
                 // An estimate from the catalogue's prices; once one call is priced, the sum is.
                 let model = self.status.model.as_ref().map(|m| m.id.as_str()).unwrap_or_default();
-                match claude_switch_agent::probe::estimate_cost(self.session.format(), model, &u) {
+                match claude_switch_agent::probe::estimate_cost(self.session.catalogue(), model, &u) {
                     Some(usd) => {
                         let nanos = (usd * 1e9).round() as u64;
                         context.total_cost_nanos = context.total_cost_nanos.saturating_add(nanos);
@@ -925,6 +1115,7 @@ impl Inner {
                 }
             }
             Event::Shells => self.shells(),
+            Event::Woke => self.start_turn(),
             Event::Mcp => self.mcp_panel(),
             Event::Title(title) => {
                 self.status.title = Some(title);
@@ -970,6 +1161,18 @@ impl Inner {
                 }
             }
         }
+    }
+
+    /// An undo took the undone turns out of the conversation, and what was measured of the context
+    /// counted them: from nothing again, as after a compaction. Kept, a later turn whose calls
+    /// the gateway sums would be held at the old size by it.
+    fn undone(&mut self) {
+        self.meter.tokens.store(0, std::sync::atomic::Ordering::Relaxed);
+        self.meter.full.store(false, std::sync::atomic::Ordering::Relaxed);
+        let context = &mut self.status.panels.context;
+        context.tokens = None;
+        context.percent = None;
+        self.status_changed = true;
     }
 
     /// Compacts the session with the summary the window wrote (M5 L1), or says why it did not.
@@ -1027,6 +1230,19 @@ impl Inner {
     }
 
     fn drain(&mut self) -> Vec<Update> {
+        if self.built.is_none() {
+            self.meter.notices.lock().unwrap().instructions.get_or_insert_with(|| {
+                self.session.take_instruction_notes().iter().map(|n| Notice::new(n.text())).collect()
+            });
+        }
+        if let Some(models) = self.model_lookup.as_ref().and_then(ModelLookup::finished) {
+            self.model_lookup = None;
+            if let Some(models) = models {
+                self.status.models = models;
+                self.status_changed = true;
+            }
+        }
+        self.finish_picture_wait();
         for e in self.session.drain() {
             self.event(e);
         }
@@ -1232,13 +1448,15 @@ impl Inner {
         if lines.is_empty() {
             lines.push("No MCP servers. Add them in Settings › Native agent, or in this folder's .mcp.json.".into());
         }
-        self.notice(&lines.join("\n"));
+        self.meter.notices.lock().unwrap().mcp = lines.into_iter().map(Notice::new).collect();
+        self.notices_changed = true;
     }
 
     /// Reads the custom commands again; the slash menu offers them.
     fn load_commands(&mut self) {
-        self.custom = claude_switch_agent::commands::load(self.session.cwd(), self.home.as_deref());
+        self.custom = self.session.commands(self.home.as_deref());
         let mut infos = vec![
+            CommandInfo { name: BTW.into(), description: "Ask a side question".into() },
             CommandInfo {
                 name: MCP.into(),
                 description: if self.mcp_waiting.is_empty() {
@@ -1258,7 +1476,7 @@ impl Inner {
         infos.extend(
             self.custom
                 .iter()
-                .filter(|c| c.name != SUBAGENTS && c.name != MCP)
+                .filter(|c| c.name != SUBAGENTS && c.name != MCP && !c.name.eq_ignore_ascii_case(BTW))
                 .map(|c| CommandInfo { name: c.name.clone(), description: c.description.clone() }),
         );
         if infos != self.status.commands {
@@ -1353,18 +1571,19 @@ impl Inner {
 
     /// The Shells panel: the session's background shells, as they stand.
     fn shells(&mut self) {
-        let shells: Vec<Shell> = self
-            .session
-            .shells()
+        let all = self.session.shells();
+        let running = all.iter().any(|s| s.ended.is_none() && s.is_call);
+        self.meter.jobs.store(running, std::sync::atomic::Ordering::Relaxed);
+        let shells: Vec<Shell> = all
             .into_iter()
             .map(|s| {
                 let (state, ended) = match s.ended {
                     None => (ChildState::Running, None),
                     Some((Ending::Exit(0), at)) => (ChildState::Finished, Some(at)),
-                    Some((Ending::Killed, at)) => (ChildState::Stopped, Some(at)),
+                    Some((Ending::Killed | Ending::Lost, at)) => (ChildState::Stopped, Some(at)),
                     Some((_, at)) => (ChildState::Failed, Some(at)),
                 };
-                Shell { state, ended, script: false, title: s.title, started: Some(s.started_ms) }
+                Shell { id: s.id, state, ended, script: false, title: s.title, started: Some(s.started_ms) }
             })
             .collect();
         if shells != self.status.panels.shells {
@@ -1375,7 +1594,7 @@ impl Inner {
 
     fn build(&mut self) -> Option<Update> {
         let version = self.session.version();
-        if self.built == Some(version) && self.live.is_empty() {
+        if self.built == Some(version) && self.live.is_empty() && !self.notices_changed {
             return None;
         }
         let first = self.built.is_none();
@@ -1436,30 +1655,28 @@ impl Inner {
             if s.message < cutoff || undone.is_some_and(|at| s.message >= at) {
                 continue;
             }
-            let id = ItemId { offset: s.message as u64, block: s.block };
+            let id = ItemId { offset: s.message as u64 + 1, block: s.block };
             message_ids.insert(id.offset, s.message_id.clone().unwrap_or_else(|| format!("native-{}", s.message)));
             let mut item = item(s, running);
             if !s.pictures.is_empty()
                 && let ItemKind::Prompt { pictures, .. } = &mut item.kind
             {
-                *pictures = self
-                    .pictures
-                    .entry((s.message, s.block))
-                    .or_insert_with(|| {
-                        s.pictures
-                            .iter()
-                            .filter_map(|(media, data)| {
-                                Some(claude_switch_core::transcript::Picture::inline(
-                                    media,
-                                    STANDARD.decode(data).ok()?,
-                                ))
-                            })
-                            .collect()
-                    })
-                    .clone();
+                let decode = || {
+                    s.pictures
+                        .iter()
+                        .filter_map(|(media, data)| {
+                            Some(claude_switch_core::transcript::Picture::inline(media, STANDARD.decode(data).ok()?))
+                        })
+                        .collect()
+                };
+                *pictures = match &s.message_id {
+                    Some(id) => self.pictures.entry(id.clone()).or_insert_with(decode).clone(),
+                    None => decode(),
+                };
             }
             items.insert(id, item);
         }
+        self.pictures.retain(|id, _| known.contains(id));
         // The task list is the newest TodoWrite call's (its input, as Claude Code's).
         let todos = shown.iter().rev().find_map(|s| match &s.kind {
             ShownKind::Tool { name, input, .. } if name == "TodoWrite" => Some(todo_items(input)),
@@ -1474,7 +1691,7 @@ impl Inner {
         // Streamed pieces of messages the stored conversation does not have yet.
         self.live.retain(|(m, _, _)| !known.contains(m));
         for (k, (message, text, thought)) in self.live.iter().enumerate() {
-            let id = ItemId { offset: next as u64, block: k };
+            let id = ItemId { offset: next as u64 + 1, block: k };
             message_ids.insert(id.offset, message.clone());
             let kind = if *thought {
                 ItemKind::Notice { kind: NoticeKind::Thought, text: text.clone() }
@@ -1483,9 +1700,32 @@ impl Inner {
             };
             items.insert(id, Item { timestamp: None, kind });
         }
-        let session = (!items.is_empty()
+        // Transferred notices can precede the armed handover's first prompt.
+        let session = (shown.iter().any(|s| !matches!(s.kind, ShownKind::Background(_)))
+            || !self.live.is_empty()
             || self.status.outgoing.iter().any(|o| !matches!(o.state, SendState::Held | SendState::Draft)))
         .then(|| self.session.id().to_owned());
+        // Lists stay in the scrollable transcript, so they never crowd out the composer. A notice
+        // keeps the place where it came: after the messages there were then (the first message sits
+        // at 1, so one that came before any is at 0), and the messages after it come after it.
+        let mut notices = self.meter.notices.lock().unwrap();
+        let TranscriptNotices { instructions, mcp } = &mut *notices;
+        let instructions = instructions.as_deref_mut().unwrap_or_default();
+        let count = instructions.len() + mcp.len();
+        for (k, notice) in instructions.iter_mut().chain(mcp).enumerate() {
+            let at = *notice.at.get_or_insert(next as u64);
+            // Hidden with the message it follows: one before the first message is not, unless
+            // even that is hidden.
+            if (at <= cutoff as u64 && (at > 0 || cutoff > 0)) || undone.is_some_and(|from| at > from as u64) {
+                continue;
+            }
+            items.insert(
+                ItemId { offset: at, block: usize::MAX - (count - 1 - k) },
+                Item { timestamp: None, kind: ItemKind::Notice { kind: NoticeKind::Info, text: notice.text.clone() } },
+            );
+        }
+        drop(notices);
+        self.notices_changed = false;
         if session != self.status.session {
             self.status.session = session;
             self.status_changed = true;
@@ -1630,6 +1870,7 @@ fn item(s: &Shown, running: bool) -> Item {
         ShownKind::Answer(text) => ItemKind::Assistant { markdown: text.clone(), thought: false },
         ShownKind::Thought(text) => ItemKind::Notice { kind: NoticeKind::Thought, text: text.clone() },
         ShownKind::Error(text) => ItemKind::Notice { kind: NoticeKind::ApiError, text: text.clone() },
+        ShownKind::Background(text) => ItemKind::Notice { kind: NoticeKind::TaskNotification, text: text.clone() },
         ShownKind::Compacted(text) => ItemKind::Notice { kind: NoticeKind::Compaction, text: text.clone() },
         ShownKind::Tool { id, name, input, result } => {
             let summary = claude_switch_core::transcript::tool_summary(name, input);

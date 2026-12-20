@@ -158,16 +158,6 @@ Updated 2026-12-14. Read `DESIGN.md` first.
     Small. Today only the note about two accounts on one login can show it, and only when the new login is already
     another account in Switch.
 
-- **Side panel: running subagents, workers and shells belong at the top** (owner, 2026-12-20, seen in OpenCode chats:
-  "in a random order within the list, not visible unless I scroll down instead of being pinned to the top"). It affects
-  native tabs too, which use the same panel (`view/opencode/panel.rs` `build_cards`). Read in the code, not reproduced:
-  - Agents: all subagents come first, finished ones included, and worker jobs after them, so a running worker sits below
-    every finished subagent. Sort both as one list: active first, newest first, then the ended ones.
-  - Shells: the panel draws the list as it comes. OpenCode's is sorted with active ones first (`reducer.rs:383`); a native
-    tab's is not (`native_chat.rs` `shells`), oldest first, so a running shell is at the bottom. Sort in the panel, for both.
-  - To check: whether the panel keeps its scroll position when something new starts above it, and entries whose start
-    time is unknown (0 or none).
-
 - **Reminder: Fable research on OpenCode and our optimizations** (owner, 2026-12-20): what else to borrow from OpenCode
   and where Switch can be made lighter and faster. Before the stable work on native tabs, not now: first comes an
   almost feature-complete test build. Start from `docs/OPENCODE-BORROW.md`, which holds all of the first research.
@@ -230,13 +220,12 @@ Updated 2026-12-14. Read `DESIGN.md` first.
   `WORKERS_STATE_DIR`; the update check reads the native list's bridge like OpenCode's). Left out of A5: state folders
   set by a project's `.mcp.json` server allowed with `/mcp allow`. A7 (checked: OpenAI's docs open plan usage to
   open-source apps that run locally, no waitlist; details in docs/NATIVE-CHATGPT-SIGNIN.md). A8 (an endpoint's format can be "OpenAI Responses":
-  `/v1/responses`, the system prompt as `instructions`, `store` off, streamed, the effort as `reasoning`; checked
-  against the test server only). A9 (Settings › Native agent has "Sign in with ChatGPT":
+  `/v1/responses`, `store` off, streamed, the effort as `reasoning`). A9 (Settings › Native agent has "Sign in with ChatGPT":
   it adds a ChatGPT endpoint in the Responses format, opens OpenAI's sign-in in the browser, registers Switch on the
   first sign-in, and keeps the tokens in the credential store in pieces, since Windows keeps at most 2560 bytes in one
   credential; the access token is refreshed two minutes before it ends, one refresh at a time; Sign out ends it at
-  OpenAI too; "Open" shows ChatGPT's usage page). Checked against a test sign-in server only: the first real sign-in
-  needs his PC, and the loopback path `/auth/callback` is a guess OpenAI's docs did not name. Not done: the ID token's
+  OpenAI too; "Open" shows ChatGPT's usage page). The owner's live example on 2026-12-20 confirmed the loopback
+  callback, the model list, two turns, refresh and revocation. The ID token's
   signature is not checked (only its nonce; the token came straight from OpenAI over TLS). M4 is built.
 - **Native agent M5, long sessions, in and out, retirement** (roadmap M5). Done: L1 (compaction, as E2 chose:
   `/compact` and "Compact this conversation" in the tab's menu, and the automatic point of Settings › Handovers, always
@@ -707,6 +696,11 @@ Memory, CPU, sessions, first checks:
 
 ## Completed follow-ups
 
+- **Native agent A8 and A9: ChatGPT sign-in check** (2026-12-20). The owner's first live example verified the
+  grant lifecycle and accepted both system prompt forms. Signed-in requests now use a leading developer
+  message with a session fallback. The longer cache comparison is covered by the stand-in tests.
+- **Side panel: running subagents, workers and shells belong at the top.** The shared panel lists active cards first and keeps the visible card in place when new work starts above it.
+- **Native agent files and commands** use the session’s file checks, including command refreshes.
 - **Claude Code's newer transcript records** (2026-12-20, `crates/core/src/records.rs`, item 1 of "Claude Code 2.1.332 to
   2.1.353 against Switch"). One list instead of four says what each record type is. `api-request-route`, `repl-mode`,
   `denial-counts` and `history-suppression` are bookkeeping; `call-started` and `file-history-delta` announce a running
@@ -717,7 +711,6 @@ Memory, CPU, sessions, first checks:
   compatibility run was made with it.
 - **Settings › Native agent refreshes its endpoints after a save** (#166). The open page rebuilds
   when a save brings in another window's endpoint changes, and its controls follow each endpoint.
-
 - **Native agent N9: the memory sampler** (2026-12-19, `tools/agent-mem.ps1`). The steps for the owner's PC are in
   the plan, section 7; the numbers are still to be taken.
 - **Native agent N8: handover in place** (2026-12-19, `native_chat_tab.rs`). Written by the tab's own model, at the

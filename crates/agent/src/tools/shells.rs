@@ -1,65 +1,307 @@
-//! Background shells (roadmap M3 S5): `Bash` with `run_in_background` starts one and answers at
-//! once; `BashOutput` reads what it wrote since the last read, and `KillShell` ends it. The
-//! process is ours, so whether it runs is known, not guessed. Every shell ends with its session.
+//! Background work (roadmap M3 S5 and M6): commands, and calls of MCP servers that took long.
+//! `Bash` with `run_in_background` starts a command here and answers at once; a command that
+//! reaches its time limit, or a long MCP call, moves here and goes on. `BashOutput` reads what it
+//! wrote since the last read, and `KillShell` ends it. The work is ours, so whether it runs is
+//! known, not guessed, and the model hears of its end (`crate::news`). It all ends with its session.
+//!
+//! Whether the model was told of an end is not kept here: it is read from the conversation
+//! (`news::scan`) wherever it matters, so it cannot disagree with what the model has.
 
+pub(crate) mod archive;
+use archive::{Archive, PREVIEW};
 use std::io::Read as _;
+use std::ops::Range;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, Weak};
+use std::time::Duration;
+
+use crate::news::Scan;
+use crate::redact::{OutputMask, Redactor};
 
 use rmcp::model::JsonObject;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use tokio_util::sync::CancellationToken;
 
 use super::bash::{self, tree};
 use super::{Context, Handler, Output, string};
 
-/// How much of a shell's output is kept: the newest part.
+/// How much of the output of listed work is kept: the newest part.
 const KEEP: usize = 1024 * 1024;
+/// How far past [`KEEP`] the kept part may grow before its oldest bytes go.
+const SLACK: usize = 256 * 1024;
+/// The first bytes of any command's output: the answer of a foreground command starts with them.
+const HEAD: usize = 16 * 1024;
+/// What one `BashOutput` answer shows of work that ended: the next part each time.
+const PART: usize = 28_000;
+
+/// How long work that was moved here may run in all. A command started with `run_in_background`
+/// has no limit: it may be a server.
+pub const MOVED_LIMIT: Duration = Duration::from_secs(4 * 3600);
+
+/// The same for an MCP call: it may wait for a worker's job, which takes hours.
+pub const CALL_MOVED_LIMIT: Duration = Duration::from_secs(12 * 3600);
+
+/// What starts the answer of a Bash call with `run_in_background`, before the ID.
+pub(crate) const STARTED: &str = "Command running in the background with ID: ";
+/// What stands before the ID in the answer of a call that was moved here.
+pub(crate) const MOVED: &str = "was moved to the background with ID: ";
+/// What the model reads about work it will hear of (after OpenCode's `shell.ts`, MIT).
+pub(crate) const WILL_HEAR: &str = "You will be told when it ends, with its result, also after your turn is over. Do \
+     not wait for it, even if you need the result to go on: no sleeping, and no reading its output again and again. Go \
+     on with work that does not depend on it, or end your turn.";
 
 pub type Notify = Arc<dyn Fn() + Send + Sync>;
 
-/// The session's background shells, oldest first.
+/// The session's background work, oldest first.
 #[derive(Default)]
 pub struct Shells {
+    store: OnceLock<crate::store::Store>,
+    /// The redactor the session's file shares with its session: every key used there.
+    redactor: OnceLock<Arc<Mutex<crate::redact::Redactor>>>,
+    // Serializes publication with a model change or transfer to a new session.
+    pub(crate) sealed: Mutex<bool>,
     list: Mutex<Vec<Arc<Background>>>,
     next: AtomicU64,
-    /// Told when a shell starts or ends.
+    /// Told when something starts or ends.
     notify: Mutex<Option<Notify>>,
 }
 
-struct Background {
-    id: String,
-    title: String,
-    started_ms: i64,
-    tree: Arc<tree::Tree>,
-    out: Mutex<Buffer>,
-    killed: AtomicBool,
-    end: Mutex<Option<(Ending, i64)>>,
-    ended: Condvar,
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) enum Delivery {
+    Automatic,
+    User,
+    Handover,
 }
 
+/// What ends the work.
+enum Work {
+    Command(tree::Tree),
+    /// An MCP call: cancelled through its token. The server, the connection it goes over and the
+    /// tool with its input tell whether another call is the same one.
+    Call {
+        cancel: CancellationToken,
+        server: String,
+        /// The server's connection, so that a server replaced under the same name is another one.
+        connection: u64,
+        tool: String,
+        input: Value,
+    },
+    /// It ended with an earlier run of the session.
+    Gone {
+        call: bool,
+        wait: Option<(String, String, Value)>,
+    },
+}
+
+pub(crate) struct Background {
+    /// Given when it is listed; a command that still runs in the foreground has none.
+    id: OnceLock<String>,
+    title: Mutex<String>,
+    /// The tool call that started it.
+    call: String,
+    launch: OnceLock<String>,
+    destination: Mutex<Option<Weak<Shells>>>,
+    /// Number of saved user submissions required to lift Stop for this run.
+    resume_at: AtomicU64,
+    started_ms: i64,
+    work: Work,
+    /// What a call waits for, once that is known: the tool and its input. A bridge `run` that
+    /// took long becomes the wait for the job it started.
+    waiting: Mutex<Option<(String, Value)>>,
+    out: Mutex<Buffer>,
+    /// Bound before the first write, including for foreground commands.
+    hide: Mutex<Option<Arc<Mutex<crate::redact::Redactor>>>>,
+    killed: AtomicBool,
+    expired: AtomicBool,
+    end: Mutex<Option<(Ending, i64)>>,
+    ended: tokio::sync::Notify,
+    /// Tells a synchronous waiter (`wait_ended`) that `end` is set.
+    published: Condvar,
+}
+
+/// The output of one piece of work: its first bytes and its newest ([`KEEP`] at most), so a
+/// command that writes without end costs no more memory than one that writes little. Everything
+/// that keeps or reads output goes through it.
 #[derive(Default)]
 struct Buffer {
-    bytes: Vec<u8>,
-    /// Bytes dropped from the front to keep `KEEP`.
-    dropped: usize,
-    /// How far `BashOutput` has read, counted from the very start.
-    read: usize,
+    mask: crate::redact::OutputMask,
+    archive: Option<Archive>,
+    head: Vec<u8>,
+    tail: Vec<u8>,
+    /// Where `tail` starts in all the output.
+    at: usize,
+    /// All that was written.
+    total: usize,
 }
 
-/// How a background shell ended.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// Keep byte offsets stable for binary output. Each malformed input byte
+/// consumes exactly one byte in the saved text too.
+fn preview(bytes: &[u8]) -> String {
+    let mut bytes = bytes.to_vec();
+    let mut pos = 0;
+    while let Err(error) = std::str::from_utf8(&bytes[pos..]) {
+        pos += error.valid_up_to();
+        let n = error.error_len().unwrap_or(bytes.len() - pos);
+        bytes[pos..pos + n].fill(b'?');
+        pos += n;
+    }
+    String::from_utf8(bytes).unwrap()
+}
+
+impl Buffer {
+    fn push(&mut self, bytes: &[u8]) {
+        let first = (HEAD - self.head.len()).min(bytes.len());
+        self.head.extend_from_slice(&bytes[..first]);
+        if let Some(file) = &self.archive
+            && file.append(bytes).is_err()
+        {
+            // Keep draining even on a full disk. Report the gap in the output.
+            self.archive = None;
+        }
+        self.tail.extend_from_slice(bytes);
+        self.total += bytes.len();
+        if self.tail.len() > KEEP + SLACK {
+            if self.at == 0 {
+                self.archive = Archive::new(&self.tail).ok();
+            }
+            let over = self.tail.len() - KEEP;
+            self.tail.copy_within(over.., 0);
+            self.tail.truncate(self.tail.len() - over);
+            self.at += over;
+            // A vector keeps the room it grew to: give back what a command that wrote a lot took.
+            if self.tail.capacity() > KEEP + SLACK + 8192 {
+                self.tail.shrink_to(KEEP + SLACK + 8192);
+            }
+        }
+    }
+
+    /// All the output that is kept, as the answer of a foreground command shows it.
+    fn whole(&self, keys: &Redactor, eof: bool) -> (String, Option<Range<usize>>) {
+        let (range, tail) = self.suffix(0, self.tail.len(), keys, eof);
+        if self.at == 0 {
+            // Nothing was cut: the tail is all of it (the head is a copy of its start).
+            return (String::from_utf8_lossy(&tail).into_owned(), Some(range));
+        }
+        let (base, bytes) = self.window(0, self.head.len(), keys);
+        let head = if base == 0 { &bytes } else { &self.head };
+        let masked = OutputMask::default().release(keys, head, true);
+        let head = &masked[..self.head.len().min(masked.len())];
+        let gap = self.at.saturating_sub(head.len());
+        let text = format!(
+            "{}\n\n[... {gap} bytes written in the middle were not kept ...]\n\n{}",
+            String::from_utf8_lossy(head),
+            String::from_utf8_lossy(&tail)
+        );
+        (text, None)
+    }
+
+    /// Read just the requested interval and its key overlap. The archive
+    /// normally overlaps the tail. Prefer its original bytes at the join
+    /// since a restored preview may already have been masked.
+    fn window(&self, from: usize, end: usize, keys: &Redactor) -> (usize, Vec<u8>) {
+        let pad = keys.overlap().max(1);
+        let start = from.saturating_sub(pad);
+        let stop = end.saturating_add(pad).min(self.total);
+        if start < self.at
+            && let Some(file) = &self.archive
+            && let Ok(mut bytes) = file.range(start, stop - start)
+            && start + bytes.len() > from
+        {
+            let next = start + bytes.len();
+            if next < stop && next >= self.at {
+                bytes.extend_from_slice(&self.tail[next - self.at..stop - self.at]);
+            }
+            return (start, bytes);
+        }
+        let start = start.max(self.at);
+        (start, self.tail[start - self.at..stop.max(start) - self.at].to_vec())
+    }
+
+    /// A suffix for a notice or a saved preview. Include a whole key
+    /// across the planned start, without going back over a read receipt.
+    fn suffix(&self, read: usize, max: usize, keys: &Redactor, eof: bool) -> (Range<usize>, Vec<u8>) {
+        let floor = read.max(self.at).min(self.total);
+        let from = floor.max(self.total.saturating_sub(max));
+        let (base, bytes) = self.window(from, self.total, keys);
+        let mut start = (base + keys.cut(&bytes, from - base, None)).max(floor);
+        while start > floor.max(base) && start < self.total && (bytes[start - base] & 0xc0) == 0x80 {
+            start -= 1;
+        }
+        let masked = OutputMask::default().release(keys, &bytes, eof);
+        // Count stored bytes before lossy UTF-8 conversion or display trimming.
+        let bytes = &masked[(start - base).min(masked.len())..];
+        (start..start + bytes.len(), bytes.to_vec())
+    }
+
+    /// The next page and its receipt, measured in stored bytes.
+    fn page(&self, read: usize, max: usize, keys: &Redactor, eof: bool) -> (String, usize, usize, usize) {
+        let read_at = read.min(self.total);
+        let (base, mut bytes) = self.window(read_at, read_at.saturating_add(max), keys);
+        let from = read_at.max(base);
+        if base > read_at {
+            bytes = self.tail[..self.tail.len().min(max.saturating_add(keys.overlap().max(1)))].to_vec();
+        }
+        let start = from - base;
+        let mut end = (start + max).min(bytes.len());
+        while end > start && end < bytes.len() && (bytes[end] & 0xc0) == 0x80 {
+            end -= 1;
+        }
+        if end == start {
+            end = (start + max).min(bytes.len());
+        }
+        end = keys.cut(&bytes, end, Some(start));
+        let masked = OutputMask::default().release(keys, &bytes, eof || base + bytes.len() < self.total);
+        let end = end.min(masked.len());
+        let text = String::from_utf8_lossy(&masked[start.min(end)..end]).into_owned();
+        let to = end.max(start);
+        let held = bytes.len() - masked.len();
+        (text, from - read_at, (self.total - base - to).saturating_sub(held), read.max(base + to))
+    }
+}
+
+/// The latest record for an ID wins. A start without an end belongs to a
+/// previous process on reopen. Conversation replacement leaves the output intact.
+#[derive(Serialize, Deserialize)]
+pub(crate) struct Record {
+    pub id: String,
+    pub call: String,
+    #[serde(default)]
+    pub launch: Option<String>,
+    #[serde(default, rename = "resume")]
+    pub resume_at: u64,
+    pub title: String,
+    pub start: i64,
+    pub wait: Option<(String, String, Value)>,
+    pub end: Option<(Ending, i64)>,
+    pub at: usize,
+    pub output: String,
+    pub file: Option<String>,
+    #[serde(skip)]
+    pub archive: Option<Archive>,
+}
+
+/// How background work ended.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Ending {
+    /// A command's exit code; for an MCP call 0, or 1 when it answered with an error.
     Exit(i32),
     Killed,
     Failed(String),
+    /// Ended after [`MOVED_LIMIT`] or [`CALL_MOVED_LIMIT`].
+    Expired,
+    /// It ended when an earlier run of the session closed.
+    Lost,
 }
 
-/// One background shell as the Shells panel shows it.
+/// One piece of background work as the Shells panel shows it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ShellInfo {
     pub id: String,
     /// The call's description, else the command.
     pub title: String,
+    /// It is a call of an MCP server, not a command.
+    pub is_call: bool,
     pub started_ms: i64,
     /// How it ended and when (Unix ms); `None` while it runs.
     pub ended: Option<(Ending, i64)>,
@@ -69,6 +311,296 @@ fn now_ms() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX))
+}
+
+impl Background {
+    fn new(title: String, call: &str, work: Work) -> Background {
+        Background {
+            id: OnceLock::new(),
+            title: Mutex::new(title),
+            call: call.to_owned(),
+            launch: OnceLock::new(),
+            destination: Mutex::default(),
+            resume_at: AtomicU64::new(0),
+            started_ms: now_ms(),
+            work,
+            waiting: Mutex::new(None),
+            out: Mutex::default(),
+            hide: Mutex::new(None),
+            killed: AtomicBool::new(false),
+            expired: AtomicBool::new(false),
+            end: Mutex::default(),
+            ended: tokio::sync::Notify::new(),
+            published: Condvar::new(),
+        }
+    }
+
+    pub(crate) fn id(&self) -> &str {
+        self.id.get().map_or("", String::as_str)
+    }
+
+    /// The tool call that started it.
+    pub(crate) fn call(&self) -> &str {
+        &self.call
+    }
+
+    pub(crate) fn title(&self) -> String {
+        self.title.lock().unwrap().clone()
+    }
+
+    // The same IDs survive restoration, when there is no live child or tree.
+    pub(crate) fn is_agent(&self) -> bool {
+        self.id().starts_with("agent_")
+    }
+
+    pub(crate) fn is_call(&self) -> bool {
+        matches!(self.work, Work::Call { .. } | Work::Gone { call: true, .. })
+    }
+
+    pub(crate) fn ending(&self) -> Option<Ending> {
+        self.end.lock().unwrap().as_ref().map(|(e, _)| e.clone())
+    }
+
+    /// How long it ran; `None` while it runs.
+    pub(crate) fn lasted(&self) -> Option<Duration> {
+        let (_, at) = self.end.lock().unwrap().clone()?;
+        Some(Duration::from_millis(u64::try_from(at - self.started_ms).unwrap_or(0)))
+    }
+
+    /// A call's server, tool and input: what it waits for, which another call may wait for too.
+    pub(crate) fn waits_for(&self) -> Option<(String, String, Value)> {
+        if let Work::Gone { wait, .. } = &self.work {
+            return wait.clone();
+        }
+        let Work::Call { server, tool, input, .. } = &self.work else { return None };
+        let (tool, input) = self.waiting.lock().unwrap().clone().unwrap_or_else(|| (tool.clone(), input.clone()));
+        Some((server.clone(), tool, input))
+    }
+
+    /// Names what a call waits for, once that is known, and names the work by it.
+    pub(crate) fn set_waiting(&self, shells: &Weak<Shells>, tool: &str, input: Value) {
+        let Work::Call { server, .. } = &self.work else { return };
+        let previous = shells.upgrade();
+        let gate = previous.as_ref().map(|s| s.sealed.lock().unwrap());
+        let next = self.destination.lock().unwrap().clone();
+        if let Some(next) = next
+            && !next.ptr_eq(shells)
+        {
+            drop(gate);
+            return self.set_waiting(&next, tool, input);
+        }
+        let (Some(shells), Some(sealed)) = (previous.as_ref(), gate) else { return };
+        if *sealed {
+            return;
+        }
+        *self.title.lock().unwrap() = crate::news::call_title(server, tool, &input);
+        *self.waiting.lock().unwrap() = Some((tool.to_owned(), input));
+        shells.save(self);
+    }
+
+    pub(crate) fn cancel_token(&self) -> Option<CancellationToken> {
+        match &self.work {
+            Work::Call { cancel, .. } => Some(cancel.clone()),
+            _ => None,
+        }
+    }
+
+    /// Ends it on purpose: the model is not told.
+    pub(crate) fn kill(&self) {
+        self.killed.store(true, Ordering::SeqCst);
+        self.stop();
+    }
+
+    fn stop(&self) {
+        match &self.work {
+            Work::Command(tree) => tree.end(),
+            Work::Call { cancel, .. } => cancel.cancel(),
+            Work::Gone { .. } => {}
+        }
+    }
+
+    pub(crate) fn collect(&self, bytes: &[u8]) {
+        self.release(bytes, false);
+    }
+
+    fn release(&self, bytes: &[u8], eof: bool) {
+        let hide = self.hide.lock().unwrap().clone();
+        let mut out = self.out.lock().unwrap();
+        if let Some(hide) = hide {
+            let ready = out.mask.release(&hide.lock().unwrap(), bytes, eof);
+            out.push(&ready);
+        } else {
+            out.push(bytes);
+        }
+    }
+
+    fn record(&self) -> Record {
+        let end = self.end.lock().unwrap().clone();
+        let mut out = self.out.lock().unwrap();
+        // Small answers fit in the end record. Larger ones leave a preview
+        // and a reference to the full byte stream.
+        if end.is_some() && out.total > PREVIEW && out.at == 0 && out.archive.is_none() {
+            out.archive = Archive::new(&out.tail).ok();
+        }
+        let mut output = String::new();
+        if end.is_some() {
+            let (range, bytes) = out.suffix(0, PREVIEW, &self.keys(), true);
+            output = preview(&bytes);
+            let skip = range.start - out.at;
+            out.tail.drain(..skip);
+            out.at = range.start;
+        }
+        Record {
+            id: self.id().into(),
+            call: self.call.clone(),
+            launch: self.launch.get().cloned(),
+            resume_at: self.resume_at.load(Ordering::Acquire),
+            title: self.title(),
+            start: self.started_ms,
+            wait: self.waits_for().filter(|(_, tool, _)| tool == "result"),
+            at: out.at,
+            file: out.archive.as_ref().filter(|_| end.is_some()).map(|_| uuid::Uuid::new_v4().to_string()),
+            archive: out.archive.clone(),
+            output,
+            end,
+        }
+    }
+
+    pub(crate) fn finish(&self, ending: Ending, shells: &Weak<Shells>) {
+        let owner = shells.upgrade();
+        let gate = owner.as_ref().map(|s| s.sealed.lock().unwrap());
+        let next = self.destination.lock().unwrap().clone();
+        if let Some(next) = next
+            && !next.ptr_eq(shells)
+        {
+            drop(gate);
+            return self.finish(ending, &next);
+        }
+        let mut end = self.end.lock().unwrap();
+        if end.is_some() {
+            return;
+        }
+        let ending = match ending {
+            _ if self.killed.load(Ordering::SeqCst) => Ending::Killed,
+            _ if self.expired.load(Ordering::SeqCst) => Ending::Expired,
+            e => e,
+        };
+        self.release(&[], true);
+        *end = Some((ending, now_ms()));
+        drop(end);
+        let listed = self.id.get().is_some() && gate.as_deref() == Some(&false);
+        if listed && let Some(s) = &owner {
+            s.save(self);
+        }
+        drop(gate);
+        self.ended.notify_waiters();
+        self.published.notify_all();
+        if listed && let Some(s) = owner {
+            s.notify();
+        }
+    }
+
+    /// Waits, without an async runtime, until the ending is published: the waiter does that once
+    /// the process and its output are finished, so a caller that ends the work and at once reads
+    /// its state does not find it running still. Gives up after half a minute.
+    pub(crate) fn wait_ended(&self) {
+        let end = self.end.lock().unwrap();
+        let (end, _) = self
+            .published
+            .wait_timeout_while(end, Duration::from_secs(30), |end| end.is_none())
+            .unwrap_or_else(|e| e.into_inner());
+        drop(end);
+    }
+
+    /// Waits for its end.
+    pub(crate) async fn wait(&self) {
+        loop {
+            let ended = self.ended.notified();
+            if self.end.lock().unwrap().is_some() {
+                return;
+            }
+            ended.await;
+        }
+    }
+
+    fn keys(&self) -> Redactor {
+        self.hide.lock().unwrap().as_ref().map(|h| h.lock().unwrap().clone()).unwrap_or_default()
+    }
+
+    pub(crate) fn notice(&self, read: usize, max: usize) -> (String, usize, Range<usize>) {
+        let eof = self.ending().is_some();
+        let out = self.out.lock().unwrap();
+        let kept = out.archive.as_ref().map_or(0, Archive::kept);
+        let lost = out.at.saturating_sub(read.max(kept));
+        let (range, bytes) = out.suffix(read, max, &self.keys(), eof);
+        (String::from_utf8_lossy(&bytes).into_owned(), lost, range)
+    }
+
+    fn part(&self, read: usize, max: usize) -> (String, usize, usize, usize) {
+        let eof = self.ending().is_some();
+        self.out.lock().unwrap().page(read, max, &self.keys(), eof)
+    }
+
+    pub(crate) fn output(&self) -> String {
+        let eof = self.ending().is_some();
+        self.out.lock().unwrap().whole(&self.keys(), eof).0
+    }
+
+    #[cfg(test)]
+    pub(crate) fn total(&self) -> usize {
+        self.out.lock().unwrap().total
+    }
+
+    /// For tests: work that ended as `ending` says, listed as `id`.
+    #[cfg(test)]
+    pub(crate) fn test_ended(id: &str, title: &str, is_call: bool, ending: Ending) -> Arc<Background> {
+        let b = Arc::new(Background::new(title.to_owned(), "test", Work::Gone { call: is_call, wait: None }));
+        let _ = b.id.set(id.to_owned());
+        *b.end.lock().unwrap() = Some((ending, b.started_ms));
+        b
+    }
+}
+
+/// Starts `command`, not listed yet. `call` is the tool call's id.
+pub(crate) fn spawn(
+    cx: &Context,
+    call: &str,
+    command: &str,
+    description: Option<&str>,
+    env_remove: &[String],
+    sandbox: Option<&crate::sandbox::Sandbox>,
+) -> Result<Arc<Background>, String> {
+    let mut cmd = bash::prepared(cx, command, env_remove, sandbox)?;
+    let (mut reader, writer) = std::io::pipe().map_err(|e| format!("Cannot start the shell: {e}"))?;
+    let writer2 = writer.try_clone().map_err(|e| format!("Cannot start the shell: {e}"))?;
+    cmd.stdout(writer).stderr(writer2);
+    // Takes the command, and with it the pipe's write ends: only the child holds them now.
+    let (tree, _) = tree::Tree::spawn(cmd, sandbox.is_some()).map_err(|e| format!("Cannot start the shell: {e}"))?;
+    let title = description.map(str::trim).filter(|d| !d.is_empty()).unwrap_or(command).to_owned();
+    let shell = Arc::new(Background::new(title, call, Work::Command(tree)));
+    *shell.hide.lock().unwrap() = cx.shells.keeps_out();
+    let collect = {
+        let shell = shell.clone();
+        std::thread::spawn(move || {
+            let mut buf = [0u8; 8192];
+            while let Ok(n) = reader.read(&mut buf) {
+                if n == 0 {
+                    break;
+                }
+                shell.collect(&buf[..n]);
+            }
+        })
+    };
+    let (waiting, shells) = (shell.clone(), Arc::downgrade(&cx.shells));
+    std::thread::spawn(move || {
+        let Work::Command(tree) = &waiting.work else { return };
+        let waited = tree.wait();
+        // What it left running ends with it, so the output pipe closes.
+        tree.end();
+        let _ = collect.join();
+        waiting.finish(waited.map_or_else(|e| Ending::Failed(e.to_string()), Ending::Exit), &shells);
+    });
+    Ok(shell)
 }
 
 impl Shells {
@@ -88,9 +620,11 @@ impl Shells {
             .lock()
             .unwrap()
             .iter()
+            .filter(|b| !b.is_agent())
             .map(|b| ShellInfo {
-                id: b.id.clone(),
-                title: b.title.clone(),
+                id: b.id().to_owned(),
+                title: b.title(),
+                is_call: b.is_call(),
                 started_ms: b.started_ms,
                 ended: b.end.lock().unwrap().clone(),
             })
@@ -98,106 +632,466 @@ impl Shells {
     }
 
     fn find(&self, id: &str) -> Option<Arc<Background>> {
-        self.list.lock().unwrap().iter().find(|b| b.id == id).cloned()
+        self.list.lock().unwrap().iter().find(|b| b.id() == id).cloned()
     }
 
-    /// Ends every shell that still runs.
+    /// Ends everything that still runs.
     pub fn end_all(&self) {
         let running: Vec<_> =
             self.list.lock().unwrap().iter().filter(|b| b.end.lock().unwrap().is_none()).cloned().collect();
         for shell in running {
-            shell.killed.store(true, Ordering::SeqCst);
-            shell.tree.end();
+            shell.kill();
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn fixture(self: &Arc<Self>, job: bool) -> Arc<Background> {
+        let b = self.unlisted_fixture(job);
+        self.add(&b, None);
+        b
+    }
+
+    #[cfg(test)]
+    pub(crate) fn unlisted_fixture(&self, job: bool) -> Arc<Background> {
+        let work = if job {
+            Work::Call {
+                cancel: CancellationToken::new(),
+                server: "w".into(),
+                connection: 0,
+                tool: "result".into(),
+                input: json!({"job":"job_1"}),
+            }
+        } else {
+            Work::Gone { call: false, wait: None }
+        };
+        let b = Arc::new(Background::new("work".into(), "launch", work));
+        *b.hide.lock().unwrap() = self.keeps_out();
+        b
+    }
+
+    fn save(&self, item: &Background) {
+        if let Some(store) = self.store.get() {
+            let mut record = item.record();
+            if item.destination.lock().unwrap().is_some() {
+                record.call.clear();
+                record.launch = None;
+            }
+            store.record(record);
+        }
+    }
+
+    fn users(&self) -> u64 {
+        self.store.get().map_or(0, crate::store::Store::users)
+    }
+
+    fn paused(&self, work: &Background) -> bool {
+        work.resume_at.load(Ordering::Acquire) > self.users()
+    }
+
+    /// A new automatic round may start new work. Only an actual, saved
+    /// submission releases the executions in this snapshot.
+    pub(crate) fn pause_running(&self) {
+        let _gate = self.sealed.lock().unwrap();
+        let resume_at = self.users() + 1;
+        let running: Vec<_> = self.list.lock().unwrap().iter().filter(|b| b.ending().is_none()).cloned().collect();
+        for b in running {
+            if b.resume_at.swap(resume_at, Ordering::AcqRel) != resume_at {
+                self.save(&b);
+            }
+        }
+    }
+
+    pub(crate) fn pending(&self, scan: &Scan, delivery: Delivery) -> Vec<Arc<Background>> {
+        self.list
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|b| {
+                (b.call().is_empty()
+                    || b.destination.lock().unwrap().is_some()
+                    || b.launch.get().map_or_else(|| scan.calls.contains(b.call()), |id| scan.launches.contains(id)))
+                    && (delivery != Delivery::Automatic || !self.paused(b))
+                    && !scan.told.contains(b.id())
+                    && !b.killed.load(Ordering::SeqCst)
+                    && match b.ending() {
+                        None => delivery == Delivery::Handover,
+                        Some(Ending::Killed) => false,
+                        Some(_) => true,
+                    }
+            })
+            .cloned()
+            .collect()
+    }
+
+    pub(crate) fn news(
+        &self,
+        scan: &Scan,
+        steered: bool,
+        delivery: Delivery,
+    ) -> Option<oi_kit_provider_types::conversation::message::Message> {
+        let ended = self.pending(scan, delivery);
+        (!ended.is_empty()).then(|| crate::news::message(&ended, steered, scan))
+    }
+
+    pub(crate) fn restore(&self, store: crate::store::Store, records: Vec<Record>, known: usize) {
+        let _ = self.store.set(store);
+        // Commands and calls share a counter. Child runs (including resumes)
+        // have their own UUIDs. Preserve launch order and key by the full ID.
+        let mut positions = std::collections::HashMap::new();
+        let mut latest = Vec::new();
+        for (index, record) in records.into_iter().enumerate() {
+            if let Some(n) = record.id.split_once('_').and_then(|(_, n)| n.parse::<u64>().ok()) {
+                self.next.fetch_max(n, Ordering::Relaxed);
+            }
+            let pos = *positions.entry(record.id.clone()).or_insert(latest.len());
+            let entry = (record, index >= known);
+            if pos == latest.len() {
+                latest.push(entry);
+            } else {
+                latest[pos] = entry;
+            }
+        }
+        for (record, imported) in latest {
+            self.install(record, imported);
+        }
+    }
+
+    /// The redactor of the session these shells belong to, once it is known.
+    pub(crate) fn mask_output(&self, redactor: Arc<Mutex<crate::redact::Redactor>>) {
+        let _ = self.redactor.set(redactor);
+    }
+
+    fn keeps_out(&self) -> Option<Arc<Mutex<crate::redact::Redactor>>> {
+        self.redactor.get().cloned()
+    }
+
+    fn install(&self, r: Record, transfer: bool) {
+        let mut b = Background::new(r.title, &r.call, Work::Gone { call: r.id.starts_with("call_"), wait: r.wait });
+        *b.hide.get_mut().unwrap() = self.keeps_out();
+        b.started_ms = r.start;
+        *b.resume_at.get_mut() = r.resume_at;
+        let _ = b.id.set(r.id);
+        if let Some(launch) = r.launch {
+            let _ = b.launch.set(launch);
+        }
+        let out = b.out.get_mut().unwrap();
+        out.total = r.at;
+        out.at = r.at;
+        out.push(r.output.as_bytes());
+        out.archive = r.archive;
+        *b.end.get_mut().unwrap() = Some(r.end.unwrap_or_else(|| (Ending::Lost, now_ms())));
+        if transfer {
+            self.save(&b);
+        }
+        self.list.lock().unwrap().push(Arc::new(b));
+    }
+
+    /// Imported entries have no local launch call. Their output is still
+    /// available to BashOutput in the new session, including after restart.
+    pub(crate) fn transfer(&self, scan: &Scan, target: &Self) -> Vec<Arc<Background>> {
+        let mut running = Vec::new();
+        target.next.fetch_max(self.next.load(Ordering::Relaxed), Ordering::Relaxed);
+        for b in self.pending(scan, Delivery::Handover) {
+            let mut record = b.record();
+            record.call.clear();
+            record.launch = None;
+            record.archive = record.archive.as_ref().map(Archive::for_transfer);
+            record.resume_at = if self.paused(&b) { target.users() + 1 } else { 0 };
+            // Masked before it is the destination's: of its file and of what it reads.
+            if let Some(redactor) = target.keeps_out() {
+                redactor.lock().unwrap().output(&mut record.output);
+            }
+            if record.end.is_none() {
+                if let Some(store) = target.store.get() {
+                    store.record(record);
+                }
+                running.push(b);
+            } else {
+                target.install(record, true);
+            }
+        }
+        running
+    }
+
+    /// The source gate is still held. Redirect existing waiters only after the
+    /// destination saved every record, so a failed handover leaves them intact.
+    pub(crate) fn adopt_running(&self, target: &Arc<Self>, running: Vec<Arc<Background>>) {
+        if running.is_empty() {
+            return;
+        }
+        let mut source = self.list.lock().unwrap();
+        let mut dest = target.list.lock().unwrap();
+        for b in running {
+            let resume = if self.paused(&b) { target.users() + 1 } else { 0 };
+            b.resume_at.store(resume, Ordering::Release);
+            *b.destination.lock().unwrap() = Some(Arc::downgrade(target));
+            *b.hide.lock().unwrap() = target.keeps_out();
+            source.retain(|old| !Arc::ptr_eq(old, &b));
+            dest.push(b);
+        }
+        drop(dest);
+        drop(source);
+        target.notify();
+    }
+
+    /// Register each execution under its own ID and its launching message,
+    /// even when the provider has reused an earlier tool request ID.
+    fn register(&self, shell: &Arc<Background>, id: String) {
+        let gate = self.sealed.lock().unwrap();
+        let _ = shell.id.set(id);
+        if let Some(launch) = self.store.get().and_then(|s| s.launch_message(shell.call())) {
+            let _ = shell.launch.set(launch);
+        }
+        self.list.lock().unwrap().push(shell.clone());
+        self.save(shell);
+        drop(gate);
+        self.notify();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn fixture_child(&self, id: String) -> Arc<Background> {
+        let b = Arc::new(Background::new("child".into(), "task", Work::Gone { call: false, wait: None }));
+        self.register(&b, id);
+        b
+    }
+
+    /// Lists the work, giving it its ID.
+    fn add(self: &Arc<Self>, shell: &Arc<Background>, limit: Option<Duration>) -> String {
+        let kind = if shell.is_call() { "call" } else { "bash" };
+        let id = format!("{kind}_{}", self.next.fetch_add(1, Ordering::Relaxed) + 1);
+        self.register(shell, id.clone());
+        if let Some(limit) = limit {
+            let shell = Arc::downgrade(shell);
+            crate::runtime::get().spawn(async move {
+                tokio::time::sleep(limit).await;
+                if let Some(shell) = shell.upgrade()
+                    && shell.ending().is_none()
+                {
+                    shell.expired.store(true, Ordering::SeqCst);
+                    shell.stop();
+                }
+            });
+        }
+        id
     }
 
     /// Starts `command` in the background and answers with its id.
     pub(crate) fn start(
         self: &Arc<Self>,
         cx: &Context,
+        call: &str,
         command: &str,
         description: Option<&str>,
         env_remove: &[String],
         sandbox: Option<&crate::sandbox::Sandbox>,
     ) -> Output {
-        let mut cmd = bash::prepared(cx, command, env_remove, sandbox)?;
-        let (reader, writer) = std::io::pipe().map_err(|e| format!("Cannot start the shell: {e}"))?;
-        let writer2 = writer.try_clone().map_err(|e| format!("Cannot start the shell: {e}"))?;
-        cmd.stdout(writer).stderr(writer2);
-        let (tree, _) =
-            tree::Tree::spawn(cmd, sandbox.is_some()).map_err(|e| format!("Cannot start the shell: {e}"))?;
-        let id = format!("bash_{}", self.next.fetch_add(1, Ordering::Relaxed) + 1);
-        let title = description.map(str::trim).filter(|d| !d.is_empty()).unwrap_or(command).to_owned();
-        let shell = Arc::new(Background {
-            id: id.clone(),
-            title,
-            started_ms: now_ms(),
-            tree: Arc::new(tree),
-            out: Mutex::new(Buffer::default()),
-            killed: AtomicBool::new(false),
-            end: Mutex::new(None),
-            ended: Condvar::new(),
-        });
-        self.list.lock().unwrap().push(shell.clone());
-        let collect = {
-            let shell = shell.clone();
-            let mut reader = reader;
-            std::thread::spawn(move || {
-                let mut buf = [0u8; 8192];
-                while let Ok(n) = reader.read(&mut buf) {
-                    if n == 0 {
-                        break;
-                    }
-                    let mut out = shell.out.lock().unwrap();
-                    out.bytes.extend_from_slice(&buf[..n]);
-                    if out.bytes.len() > KEEP {
-                        let cut = out.bytes.len() - KEEP;
-                        out.bytes.drain(..cut);
-                        out.dropped += cut;
-                    }
-                }
-            })
+        let shell = spawn(cx, call, command, description, env_remove, sandbox)?;
+        let id = self.add(&shell, None);
+        let hear = if cx.wake { format!(" {WILL_HEAR}") } else { String::new() };
+        Ok(format!("{STARTED}{id}. Read its output with BashOutput and end it with KillShell.{hear}"))
+    }
+
+    /// Takes over a command that reached its time limit in the foreground.
+    pub(crate) fn take_over(
+        self: &Arc<Self>,
+        shell: &Arc<Background>,
+        waited: Duration,
+        limit: Duration,
+        step: Option<&crate::store::Loaded>,
+    ) -> String {
+        let id = self.add(shell, Some(limit));
+        let eof = shell.ending().is_some();
+        let (so_far, range) = shell.out.lock().unwrap().whole(&shell.keys(), eof);
+        // A middle cut leaves a gap, so the model still needs the full result.
+        if let (Some(step), Some(range)) = (step, range)
+            && so_far.len() <= bash::MAX_OUTPUT
+        {
+            step.reads().read(shell.call(), &id, range.end, false);
+        }
+        let so_far = if so_far.trim().is_empty() {
+            "(no output yet)".to_owned()
+        } else {
+            bash::middle_cut(so_far, bash::MAX_OUTPUT)
         };
+        format!(
+            "{so_far}\n\nThe command did not finish in {} seconds and {MOVED}{id}. It goes on there: do not start it \
+             again. {WILL_HEAR} BashOutput reads what it writes, KillShell ends it, and it is ended after {}.",
+            waited.as_secs(),
+            crate::news::duration(limit)
+        )
+    }
+
+    /// Lists a call of an MCP server that goes on in the background, and gives its ID. `answer`
+    /// is made once the work is listed (it may name what the call waits for, `set_waiting`), and
+    /// gives the call's text and whether that is an error.
+    pub(crate) fn add_call<F, Fut>(
+        self: &Arc<Self>,
+        call: &str,
+        (server, tool, input): (String, String, Value),
+        connection: u64,
+        cancel: CancellationToken,
+        answer: F,
+    ) -> String
+    where
+        F: FnOnce(Arc<Background>) -> Fut,
+        Fut: Future<Output = (String, bool)> + Send + 'static,
+    {
+        let title = crate::news::call_title(&server, &tool, &input);
+        let work = Arc::new(Background::new(title, call, Work::Call { cancel, server, connection, tool, input }));
+        *work.hide.lock().unwrap() = self.keeps_out();
+        let id = self.add(&work, Some(CALL_MOVED_LIMIT));
         let shells = Arc::downgrade(self);
-        std::thread::spawn(move || {
-            let waited = shell.tree.wait();
-            // What it left running ends with it, so the output pipe closes.
-            shell.tree.end();
-            let _ = collect.join();
-            let ending = match waited {
-                _ if shell.killed.load(Ordering::SeqCst) => Ending::Killed,
-                Ok(code) => Ending::Exit(code),
-                Err(e) => Ending::Failed(e.to_string()),
-            };
-            *shell.end.lock().unwrap() = Some((ending, now_ms()));
-            shell.ended.notify_all();
-            if let Some(shells) = shells.upgrade() {
-                shells.notify();
-            }
+        let answer = answer(work.clone());
+        crate::runtime::get().spawn(async move {
+            let (text, is_error) = answer.await;
+            work.collect(text.as_bytes());
+            work.finish(Ending::Exit(i32::from(is_error)), &shells);
         });
-        self.notify();
-        Ok(format!(
-            "Command running in the background with ID: {id}. Read its output with BashOutput and end it with \
-             KillShell."
-        ))
+        id
+    }
+
+    /// The ID of background work that already does what this call would: the same call over the
+    /// same connection, or the waits for every job it names. A call that only looks
+    /// (`wait_seconds: 0`) is not one.
+    pub(crate) fn same_call(&self, server: &str, connection: u64, tool: &str, input: &Value) -> Option<String> {
+        if input["wait_seconds"].as_f64() == Some(0.0) {
+            return None;
+        }
+        let running = self.calls(server, connection);
+        let of_tool =
+            || running.iter().filter_map(|b| b.waits_for().filter(|(_, t, _)| t == tool).map(|(_, _, i)| (b.id(), i)));
+        if let Some((id, _)) = of_tool().find(|(_, i)| *i == *input) {
+            return Some(id.to_owned());
+        }
+        let jobs = crate::news::jobs(input);
+        let ids: Option<Vec<&str>> =
+            jobs.iter().map(|j| of_tool().find(|(_, i)| crate::news::waits_only_for(i, j)).map(|(id, _)| id)).collect();
+        ids.filter(|ids| !ids.is_empty()).map(|ids| ids.join(", "))
+    }
+
+    /// A tracked job has exactly one bridge wait, including a zero-second
+    /// lookup. Never start a second request in the gap before it completes.
+    pub(crate) fn answer_of(&self, server: &str, input: &Value, request: &str, scan: &mut Scan) -> Option<String> {
+        use crate::news::ALREADY;
+        let list = self.list.lock().unwrap();
+        let mut answered = Vec::new();
+        let mut waiting = Vec::new();
+        let mut unknown = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        for job in crate::news::jobs(input) {
+            let Some(b) = list.iter().rev().find(|b| {
+                b.waits_for()
+                    .is_some_and(|(s, t, i)| s == server && t == "result" && crate::news::waits_only_for(&i, job))
+                    && (self.paused(b) || matches!(b.ending(), None | Some(Ending::Exit(0))))
+            }) else {
+                unknown.push(job);
+                continue;
+            };
+            if !seen.insert(b.id()) {
+                continue;
+            }
+            if self.paused(b) {
+                return Some("The result waits for a message from the user.".into());
+            }
+            if b.ending().is_some() {
+                answered.push(b);
+            } else {
+                waiting.push(b.id());
+            }
+        }
+        if seen.is_empty() {
+            return None;
+        }
+        let mut text = String::new();
+        if !answered.is_empty() {
+            text.push_str(&format!("{ALREADY}{}.\n", answered.iter().map(|b| b.id()).collect::<Vec<_>>().join(", ")));
+        }
+        for b in answered {
+            let id = b.id();
+            if scan.told.contains(id) {
+                text.push_str(&format!("{id}: already reported. BashOutput gives any remaining output.\n"));
+                continue;
+            }
+            text.push_str(&format!("{id} {}\n", status_line(b, b.ending())));
+            let (part, lost, more, to) = b.part(scan.offset(id), PART);
+            text.push_str(&part);
+            if lost > 0 {
+                text.push_str(&format!("\n[{lost} bytes of its output were not kept]"));
+            }
+            if more > 0 {
+                text.push_str(&format!("\n[{more} more bytes: BashOutput gives the rest, part by part.]"));
+            }
+            text.push('\n');
+            scan.read(request, id, to, true);
+        }
+        if !waiting.is_empty() {
+            text.push_str(&format!(
+                "Not made again: the background already waits for this ({}). {WILL_HEAR}\n",
+                waiting.join(", ")
+            ));
+        }
+        if !unknown.is_empty() {
+            text.push_str(&format!("Ask separately for untracked jobs: {}.\n", unknown.join(", ")));
+        }
+        text.push_str("This is output of the work, not a message from the user.");
+        Some(text)
+    }
+
+    pub(crate) fn terminate(&self, b: &Background) -> bool {
+        let sealed = self.sealed.lock().unwrap();
+        if *sealed || b.ending().is_some() {
+            return false;
+        }
+        b.killed.store(true, Ordering::SeqCst);
+        if let Some(store) = self.store.get() {
+            let mut record = b.record();
+            record.end = Some((Ending::Killed, now_ms()));
+            store.record(record);
+        }
+        drop(sealed);
+        b.stop();
+        true
+    }
+
+    /// The model cancelled `job` on `server`: calls that only wait for it are ended, so it does
+    /// not hear of what it did itself.
+    pub(crate) fn cancelled(&self, server: &str, connection: u64, job: &str) {
+        for b in self.calls(server, connection) {
+            if b.waits_for().is_some_and(|(_, _, input)| crate::news::waits_only_for(&input, job)) {
+                self.terminate(&b);
+            }
+        }
+    }
+
+    /// The running calls of `server` over its connection `connection`.
+    fn calls(&self, server: &str, connection: u64) -> Vec<Arc<Background>> {
+        let list = self.list.lock().unwrap();
+        let of = |b: &&Arc<Background>| {
+            b.ending().is_none()
+                && matches!(&b.work, Work::Call { server: s, connection: c, .. } if s == server && *c == connection)
+        };
+        list.iter().filter(of).cloned().collect()
     }
 }
 
 impl Drop for Shells {
     fn drop(&mut self) {
         for shell in self.list.lock().unwrap().iter() {
-            shell.killed.store(true, Ordering::SeqCst);
-            shell.tree.end();
+            shell.kill();
         }
     }
 }
 
-fn status_line(end: &Option<(Ending, i64)>) -> String {
-    match end {
+fn status_line(shell: &Background, ending: Option<Ending>) -> String {
+    match ending {
         None => "Status: running".into(),
-        Some((Ending::Exit(code), _)) => format!("Status: finished, exit code {code}"),
-        Some((Ending::Killed, _)) => "Status: ended with KillShell".into(),
-        Some((Ending::Failed(e), _)) => format!("Status: could not be waited for: {e}"),
+        Some(Ending::Exit(0)) if shell.is_call() => "Status: answered".into(),
+        Some(Ending::Exit(_)) if shell.is_call() => "Status: answered with an error".into(),
+        Some(Ending::Exit(code)) => format!("Status: finished, exit code {code}"),
+        Some(Ending::Killed) => "Status: ended with KillShell".into(),
+        Some(Ending::Failed(e)) => format!("Status: could not be waited for: {e}"),
+        Some(Ending::Expired) => "Status: ended, it ran longer than background work may".into(),
+        Some(Ending::Lost) => "Status: ended when the session was closed; its output is lost".into(),
     }
 }
 
@@ -210,7 +1104,8 @@ impl Handler for BashOutput {
     fn description(&self) -> &'static str {
         "Reads the output a background shell (started with Bash and run_in_background) wrote since the last \
          read, with whether it still runs. filter keeps only the lines that match a regular expression; the \
-         others are read all the same."
+         others are read all the same. Once the shell ended, each read gives the next part of what was not \
+         read yet, and says how much follows."
     }
     fn schema(&self) -> Value {
         json!({
@@ -224,33 +1119,45 @@ impl Handler for BashOutput {
         })
     }
     fn call(&self, cx: &Context, input: &JsonObject) -> Output {
+        Self::read(cx, input, "", &mut Scan::default())
+    }
+}
+
+impl BashOutput {
+    pub(crate) fn read(cx: &Context, input: &JsonObject, request: &str, scan: &mut Scan) -> Output {
         let id = string(input, "bash_id").ok_or("bash_id is required.")?;
-        let filter = match string(input, "filter").filter(|f| !f.is_empty()) {
-            Some(f) => Some(regex::Regex::new(f).map_err(|e| format!("The filter is not a valid expression: {e}"))?),
-            None => None,
-        };
+        let filter = string(input, "filter")
+            .filter(|s| !s.is_empty())
+            .map(regex::Regex::new)
+            .transpose()
+            .map_err(|e| format!("The filter is not a valid expression: {e}"))?;
         let shell = cx.shells.find(id).ok_or_else(|| format!("No background shell has the ID {id}."))?;
-        // The end first: output read after it is all there is.
-        let end = shell.end.lock().unwrap().clone();
-        let (text, lost) = {
-            let mut out = shell.out.lock().unwrap();
-            let lost = out.dropped.saturating_sub(out.read);
-            let from = out.read.saturating_sub(out.dropped).min(out.bytes.len());
-            let text = String::from_utf8_lossy(&out.bytes[from..]).into_owned();
-            out.read = out.dropped + out.bytes.len();
-            (text, lost)
-        };
-        let text = match &filter {
+        if cx.shells.paused(&shell) {
+            return Err("The result waits for a message from the user.".into());
+        }
+        // Status, range and receipt all refer to the same observation.
+        let ending = shell.ending();
+        let ended = ending.is_some();
+        let mut answer = status_line(&shell, ending);
+        let from = scan.offset(id);
+        let (text, lost, more, to) = shell.part(from, PART);
+        let text = match filter {
             Some(re) => text.lines().filter(|l| re.is_match(l)).collect::<Vec<_>>().join("\n"),
             None => text,
         };
-        let mut answer = status_line(&end);
+        if ended && scan.told.contains(id) {
+            answer = format!("Output of {id}");
+        }
+        scan.read(request, id, to, ended);
         if lost > 0 {
             answer.push_str(&format!("\n[{lost} bytes written since the last read were not kept]"));
         }
         answer.push_str("\n\n");
         answer.push_str(if text.trim().is_empty() { "(no new output)" } else { &text });
-        Ok(bash::middle_cut(answer, bash::MAX_OUTPUT))
+        if more > 0 {
+            answer.push_str(&format!("\n\n[{more} more bytes were not shown: BashOutput again gives the next part]"));
+        }
+        Ok(answer)
     }
 }
 
@@ -274,13 +1181,270 @@ impl Handler for KillShell {
     fn call(&self, cx: &Context, input: &JsonObject) -> Output {
         let id = string(input, "shell_id").ok_or("shell_id is required.")?;
         let shell = cx.shells.find(id).ok_or_else(|| format!("No background shell has the ID {id}."))?;
-        if shell.end.lock().unwrap().is_some() {
-            return Ok(format!("{id} had already ended. {}", status_line(&shell.end.lock().unwrap())));
+        if cx.shells.paused(&shell) {
+            return Err("The result waits for a message from the user.".into());
         }
-        shell.killed.store(true, Ordering::SeqCst);
-        shell.tree.end();
+        if shell.is_agent() {
+            return Err("KillShell cannot stop a subagent.".into());
+        }
+        if !cx.shells.terminate(&shell) {
+            return Ok(format!(
+                "{id} had already ended. {}. BashOutput gives its output.",
+                status_line(&shell, shell.ending())
+            ));
+        }
         // The waiter publishes the ending once the process and its output are finished.
-        drop(shell.ended.wait_while(shell.end.lock().unwrap(), |end| end.is_none()).unwrap());
+        shell.wait_ended();
         Ok(format!("Ended {id}."))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A command's output is given once: what was not cut is the tail alone.
+    #[test]
+    fn short_output_is_answered_once() {
+        let mut out = Buffer::default();
+        out.push(b"hel");
+        out.push(b"lo\n");
+        assert_eq!(out.whole(&Redactor::default(), true).0, "hello\n");
+        assert_eq!(out.page(0, PART, &Redactor::default(), true).0, "hello\n");
+        assert!(out.page(out.total, PART, &Redactor::default(), true).0.is_empty());
+    }
+
+    /// A command that writes without end costs no more memory than one that writes little, and
+    /// its answer still shows how it began and how it ended.
+    #[test]
+    fn the_output_of_a_command_is_bounded_and_keeps_its_start_and_end() {
+        let mut out = Buffer::default();
+        let line = b"0123456789012345678901234567890123456789012345678901234567890123\n";
+        for _ in 0..(48 * 1024 * 1024 / line.len()) {
+            out.push(line);
+        }
+        out.push(b"THE END\n");
+        assert!(out.total > 48_000_000, "{}", out.total);
+        // What is kept is cut back to KEEP only once it grew SLACK past it.
+        assert!(
+            (KEEP..=KEEP + SLACK).contains(&out.tail.len()) && out.head.len() == HEAD,
+            "{} {}",
+            out.tail.len(),
+            out.head.len()
+        );
+        assert!(out.tail.capacity() <= KEEP + SLACK + 8192, "{}", out.tail.capacity());
+        let whole = out.whole(&Redactor::default(), true).0;
+        assert!(
+            whole.starts_with("0123456789") && whole.ends_with("THE END\n") && whole.contains("were not kept"),
+            "{whole}"
+        );
+        let (text, lost, _, _) = out.page(out.at, KEEP + SLACK, &Redactor::default(), true);
+        assert!(text.ends_with("THE END\n") && lost == 0, "{lost}");
+        assert_eq!(out.page(0, 1000, &Redactor::default(), true).0.as_bytes(), &line.repeat(16)[..1000]);
+    }
+
+    #[test]
+    fn ranges_are_repeatable_and_end_on_character_boundaries() {
+        let mut out = Buffer::default();
+        let text = "茶".repeat(25000);
+        out.push(text.as_bytes());
+        let mut all = String::new();
+        loop {
+            let (part, lost, more, _) = out.page(all.len(), PART, &Redactor::default(), true);
+            assert_eq!(lost, 0);
+            assert_eq!(part, out.page(all.len(), PART, &Redactor::default(), true).0);
+            all.push_str(&part);
+            if more == 0 {
+                break;
+            }
+        }
+        assert_eq!(all, text);
+    }
+
+    #[test]
+    fn moved_output_is_masked_before_every_cut() {
+        use crate::{Secret, redact::Redactor};
+        for keys in [vec!["fixture-long"], vec!["fixture-", "fixture-long", "another-key"]] {
+            let mut hide = Redactor::default();
+            for key in &keys {
+                hide.add(&Secret::new(*key));
+            }
+            for key in &keys {
+                let source = Arc::new(Shells::default());
+                let target = Arc::new(Shells::default());
+                target.redactor.set(Arc::new(Mutex::new(hide.clone()))).unwrap();
+                let b = source.fixture(false);
+                source.adopt_running(&target, vec![b.clone()]);
+                let len = KEEP + SLACK + 100;
+                let mut data = vec![b'.'; len];
+                let mut expected = data.clone();
+                for edge in [HEAD, PART, 65536, len - KEEP, len - PREVIEW, len - 4000] {
+                    let range = edge - 4..edge - 4 + key.len();
+                    data[range.clone()].copy_from_slice(key.as_bytes());
+                    expected[range].fill(b'*');
+                }
+                b.collect(&data);
+                assert!(b.output().starts_with(std::str::from_utf8(&expected[..HEAD]).unwrap()));
+                assert!(b.notice(0, usize::MAX).0.as_bytes() == &expected[len - KEEP..]);
+                b.finish(Ending::Exit(0), &Arc::downgrade(&target));
+                let record = b.record();
+                assert!(record.output.as_bytes() == &expected[len - PREVIEW..]);
+                let archive = record.archive.unwrap();
+                assert!(archive.range(PART, 17).unwrap() == expected[PART..PART + 17]);
+                let mut offset = 0;
+                while offset < len {
+                    let (page, lost, more, to) = b.part(offset, PART);
+                    assert_eq!((lost, more, to), (0, len - offset - page.len(), offset + page.len()));
+                    assert!(to > offset && page.as_bytes() == &expected[offset..to]);
+                    offset = to;
+                }
+                let notice = crate::news::message(&[b], false, &Scan::default());
+                assert!(notice.as_concat_text().contains(std::str::from_utf8(&expected[len - 4000..]).unwrap()));
+            }
+        }
+    }
+
+    #[test]
+    fn a_live_read_only_advances_over_released_bytes() {
+        use crate::{Secret, redact::Redactor};
+        for multiple in [false, true] {
+            let mut hide = Redactor::new(&Secret::new("fixture-long"));
+            if multiple {
+                hide.add(&Secret::new("fixture-"));
+                hide.add(&Secret::new("long-overlap"));
+            }
+            for suffix in ["long-overlap!", "lost!", "lo"] {
+                let source = Arc::new(Shells::default());
+                let target = Arc::new(Shells::default());
+                target.redactor.set(Arc::new(Mutex::new(hide.clone()))).unwrap();
+                let b = source.fixture(false);
+                source.adopt_running(&target, vec![b.clone()]);
+                b.collect(b"start fixture-");
+                let (first, _, _, mut at) = b.part(0, PART);
+                assert!(first == "start " && at == first.len() && b.total() == at);
+                let mut released = first;
+                for byte in suffix.bytes() {
+                    b.collect(&[byte]);
+                    let (part, _, _, to) = b.part(at, PART);
+                    released.push_str(&part);
+                    at = to;
+                }
+                b.finish(Ending::Exit(0), &Arc::downgrade(&target));
+                released.push_str(&b.part(at, PART).0);
+                let expected = match (multiple, suffix) {
+                    (true, "long-overlap!") => "start ********************!".to_owned(),
+                    (false, "long-overlap!") => "start ************-overlap!".to_owned(),
+                    (true, _) => format!("start ********{suffix}"),
+                    (false, _) => format!("start fixture-{suffix}"),
+                };
+                assert!(released == expected && b.total() == expected.len());
+            }
+        }
+    }
+
+    fn running() -> (Arc<Shells>, Arc<Background>, Arc<Mutex<Redactor>>) {
+        let shells = Arc::new(Shells::default());
+        let keys = Arc::new(Mutex::new(Redactor::new(&crate::Secret::new("pending-old"))));
+        shells.mask_output(keys.clone());
+        let b = shells.fixture(false);
+        (shells, b, keys)
+    }
+
+    #[test]
+    fn replacement_rechecks_the_live_tail_and_pending_prefix() {
+        let (shells, b, keys) = running();
+        b.collect(b"first newly-known and more-pending");
+        keys.lock().unwrap().add(&crate::Secret::new("newly-known"));
+        keys.lock().unwrap().add(&crate::Secret::new("more-pending-end"));
+        assert!(b.output() == "first *********** and ");
+        b.collect(b"-end next newly");
+        assert!(b.notice(0, usize::MAX).0 == "first *********** and **************** next ");
+        b.finish(Ending::Exit(0), &Arc::downgrade(&shells));
+        assert!(b.record().output == "first *********** and **************** next newly");
+    }
+
+    #[test]
+    fn replacement_masks_archive_only_bytes_and_both_retained_edges() {
+        let (shells, b, keys) = running();
+        let len = KEEP + SLACK + 512;
+        let mut bytes = vec![b'.'; len];
+        let mut expected = bytes.clone();
+        for edge in [HEAD, 65536, len - KEEP, len - PREVIEW] {
+            bytes[edge - 5..edge + 6].copy_from_slice(b"newly-known");
+            expected[edge - 5..edge + 6].fill(b'*');
+        }
+        b.collect(&bytes);
+        keys.lock().unwrap().add(&crate::Secret::new("newly-known"));
+        assert!(b.part(65536 - 6, 13).0 == ".***********.");
+        assert!(b.output().as_bytes().starts_with(&expected[..HEAD]));
+        assert!(b.notice(0, usize::MAX).0.as_bytes() == &expected[len - KEEP..]);
+        b.collect(b"!");
+        b.finish(Ending::Exit(0), &Arc::downgrade(&shells));
+        expected.push(b'!');
+        let record = b.record();
+        assert!(record.output.as_bytes() == &expected[record.at..]);
+        bytes.push(b'!');
+        assert!(record.archive.unwrap().range(0, bytes.len()).unwrap() == bytes);
+    }
+
+    #[test]
+    fn the_next_page_after_a_key_change_starts_at_the_previous_receipt() {
+        let (_shells, b, keys) = running();
+        let mut scan = Scan::default();
+        b.collect(&vec![b'.'; PART - 4]);
+        b.collect(b"newly-known next");
+        let (first, lost, more, to) = b.part(0, PART);
+        assert_eq!((first.len(), lost, more, to), (PART, 0, 12, PART));
+        scan.read("first", b.id(), to, false);
+        keys.lock().unwrap().add(&crate::Secret::new("newly-known"));
+        let (next, lost, more, to) = b.part(scan.offset(b.id()), PART);
+        assert!(next == "******* next");
+        assert_eq!((lost, more, to), (0, 0, PART + 12));
+        scan.read("next", b.id(), to, false);
+        assert!(b.part(scan.offset(b.id()), PART).0.is_empty());
+    }
+
+    #[test]
+    fn reopening_rechecks_saved_ranges_and_preview_with_the_current_key() {
+        let (source, b, _) = running();
+        b.collect(b"newly-known");
+        b.collect(&vec![b'.'; PREVIEW]);
+        b.collect(b"newly-known");
+        b.finish(Ending::Exit(0), &Arc::downgrade(&source));
+        let record = b.record();
+        let dir = tempfile::tempdir().unwrap();
+        assert!(record.archive.as_ref().unwrap().save(&dir.path().join("s.jsonl"), record.file.as_ref().unwrap()));
+        let restored = Shells::default();
+        restored.mask_output(Arc::new(Mutex::new(Redactor::new(&crate::Secret::new("newly-known")))));
+        restored.install(record, false);
+        let b = restored.find("bash_1").unwrap();
+        assert!(b.part(0, 11).0 == "***********");
+        assert!(b.notice(0, usize::MAX).0.ends_with("***********"));
+    }
+
+    #[test]
+    fn learning_a_key_between_pages_moves_the_next_cut_and_preserves_receipts() {
+        let (_shells, b, keys) = running();
+        b.collect(&vec![b'.'; 2 * PART - 4]);
+        b.collect(b"newly-known end");
+        let (_, _, _, first) = b.part(0, PART);
+        keys.lock().unwrap().add(&crate::Secret::new("newly-known"));
+        let (page, lost, more, second) = b.part(first, PART);
+        assert_eq!((page.len(), lost, more, second), (PART - 4, 0, 15, 2 * PART - 4));
+        let (whole, _, more, third) = b.part(second, 3);
+        assert!(whole == "***********");
+        assert_eq!((more, third), (4, second + 11));
+        assert!(b.part(third, PART).0 == " end");
+    }
+
+    #[test]
+    fn a_notice_includes_a_whole_masked_match_at_its_cut() {
+        let (shells, b, keys) = running();
+        b.collect(b"before newly-known");
+        b.collect(&vec![b'.'; 3996]);
+        b.finish(Ending::Exit(0), &Arc::downgrade(&shells));
+        keys.lock().unwrap().add(&crate::Secret::new("newly-known"));
+        let notice = crate::news::message(&[b], false, &Scan::default());
+        assert!(notice.as_concat_text().contains("***********..."));
     }
 }

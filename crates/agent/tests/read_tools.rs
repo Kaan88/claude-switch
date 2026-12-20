@@ -175,6 +175,11 @@ fn open(model: &FakeModel, cwd: &Path, max_turns: u32) -> (Session, mpsc::Receiv
     let tx = std::sync::Mutex::new(tx);
     let mut config = Config::new(Format::Anthropic, &model.url, Secret::new("k"), "sonnet");
     config.cwd = cwd.to_path_buf();
+    // Its own empty home: whatever the user's real ~/.claude holds (skills, agents) is not this
+    // test's, so outside the release script the tool list is the same.
+    let home = cwd.join(".empty-home");
+    std::fs::create_dir_all(&home).unwrap();
+    config.claude_home = Some(home);
     config.max_turns = max_turns;
     let wake = Arc::new(move || {
         let _ = tx.lock().unwrap().send(());
@@ -290,8 +295,9 @@ fn a_conflict_from_the_gateway_ends_the_turn_with_its_words() {
     ]);
     let (tx, rx) = mpsc::channel();
     let tx = std::sync::Mutex::new(tx);
-    let mut config = Config::new(Format::OpenAi, format!("{}/v1", model.url), Secret::new("k"), "gpt-6");
+    let mut config = Config::new(Format::OpenAi, format!("{}/v1", model.url), Secret::new("fixture-key"), "gpt-6");
     config.cwd = t.0.clone();
+    config.claude_home = None;
     let wake = Arc::new(move || {
         let _ = tx.lock().unwrap().send(());
     });
@@ -309,22 +315,21 @@ fn a_conflict_from_the_gateway_ends_the_turn_with_its_words() {
 }
 
 #[test]
-fn project_instructions_come_nearest_first_and_are_capped() {
-    use claude_switch_agent::prompt::{INSTRUCTIONS_LIMIT, instructions};
+fn project_instructions_come_nearest_first() {
     let t = Tree::new("instructions");
     t.file("AGENTS.md", "Top rules.");
     t.file("CLAUDE.md", "Not read: AGENTS.md wins in the same folder.");
     t.file("sub/CLAUDE.md", "Sub rules.");
-    let text = instructions(&t.0.join("sub"));
+    let text = claude_switch_agent::instructions::load(
+        &claude_switch_agent::tools::Context::new(t.0.clone()),
+        &t.0.join("sub"),
+        None,
+    )
+    .project;
     let sub = text.find("Sub rules.").unwrap();
     let top = text.find("Top rules.").unwrap();
     assert!(sub < top, "{text}");
     assert!(!text.contains("Not read"));
-    let big = Tree::new("instructions-big");
-    big.file("AGENTS.md", "x".repeat(INSTRUCTIONS_LIMIT + 5000));
-    let text = instructions(&big.0);
-    assert!(text.len() < INSTRUCTIONS_LIMIT + 400, "{}", text.len());
-    assert!(text.contains("was cut at 32 KiB"));
 }
 
 #[test]
@@ -341,6 +346,7 @@ fn the_system_prompt_is_the_same_on_every_request_of_a_session() {
     let tx = std::sync::Mutex::new(tx);
     let mut config = Config::new(Format::Anthropic, &model.url, Secret::new("k"), "sonnet");
     config.cwd = t.0.clone();
+    config.claude_home = None;
     let s = Session::open(
         "s",
         config,
@@ -385,4 +391,71 @@ fn the_settings_folder_is_never_read() {
     let listed = Glob.call(&cx, &input(serde_json::json!({"pattern": "**/*"}))).unwrap();
     assert!(!listed.contains("native-agent-keys"), "{listed}");
     let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn switchs_own_instructions_and_skills_are_readable_and_nothing_else_in_its_folder() {
+    let t = Tree::new("own-folder");
+    let settings = t.0.join("settings");
+    t.file("settings/AGENTS.md", "own rules");
+    t.file("settings/skills/pdf/notes.md", "own notes");
+    let key = t.file("settings/native-agent-keys.json", "own secret");
+    let cx = t.cx().with_private(std::slice::from_ref(&settings)).with_own(Some(&settings));
+    let read = |p: &str| Read.call(&cx, &input(json!({"file_path": p})));
+    assert!(read("settings/AGENTS.md").unwrap().contains("own rules"));
+    assert!(read("settings/skills/pdf/notes.md").unwrap().contains("own notes"));
+    assert!(read("settings/native-agent-keys.json").is_err());
+    assert!(read("settings/skills/../native-agent-keys.json").is_err());
+    assert!(read("settings/skills/../skills/pdf/../../native-agent-keys.json").is_err());
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(&key, settings.join("skills/link.json")).unwrap();
+        assert!(read("settings/skills/link.json").is_err());
+    }
+    let grep = |path: &str| {
+        let args = json!({"pattern": "own ", "path": path, "output_mode": "content"});
+        Grep.call(&cx, &input(args)).unwrap_or_else(|e| e)
+    };
+    let found = grep("settings");
+    assert!(found.contains("own rules") && found.contains("own notes") && !found.contains("secret"), "{found}");
+    assert!(!grep(".").contains("settings"), "a search from above does not go in");
+    let found = grep(&key.to_string_lossy());
+    assert!(!found.contains("secret"), "{found}");
+}
+
+#[test]
+fn a_session_reads_the_global_file_and_tells_about_long_files_once() {
+    let t = Tree::new("global-session");
+    t.file("settings/AGENTS.md", "Global: answer in French.");
+    t.file("settings/skills/pdf/SKILL.md", "---\ndescription: Make PDFs\n---\nUse it.");
+    let long = t.file("work/AGENTS.md", format!("Project: tabs.\n{}", "x".repeat(17 * 1024)));
+    let model = FakeModel::start(vec![fake::anthropic_turn(&["ok"], &[], Tokens::default())]);
+    let mut config = Config::new(Format::Anthropic, &model.url, Secret::new("k"), "sonnet");
+    config.cwd = t.0.join("work");
+    config.claude_home = None;
+    config.own_folder = Some(t.0.join("settings"));
+    config.global = claude_switch_agent::instructions::Global::Own;
+    let (tx, wake) = mpsc::channel();
+    let tx = std::sync::Mutex::new(tx);
+    let notify: claude_switch_agent::Wake = Arc::new(move || {
+        let _ = tx.lock().unwrap().send(());
+    });
+    let file = t.0.join("s.jsonl");
+    let open = || Session::open_file("s", config.clone(), &file, notify.clone()).unwrap();
+    let s = open();
+    let notes = s.take_instruction_notes();
+    assert_eq!(notes.len(), 1);
+    assert_eq!(notes[0].path, long);
+    assert!(s.take_instruction_notes().is_empty(), "once");
+    s.send("hi");
+    until_idle(&s, &wake);
+    let body = model.model_requests()[0].json();
+    let system = body["system"].to_string();
+    let at = |x: &str| system.find(x).unwrap_or_else(|| panic!("{x}"));
+    assert!(at("Global: answer in French.") < at("Project: tabs.") && at("Project: tabs.") < at("# Long instruction"));
+    assert!(body["tools"].to_string().contains("- pdf: Make PDFs"));
+    drop(s);
+    let s = open();
+    assert!(s.take_instruction_notes().is_empty(), "not again after reopening");
+    assert_eq!(s.shown().len(), 2, "the conversation is as it was");
 }

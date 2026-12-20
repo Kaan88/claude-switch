@@ -135,6 +135,8 @@ pub const MAX_PASTES: usize = 64;
 /// field and remember our card boundaries in optional user metadata (UTF-8 bytes).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct PromptText {
+    /// Native handovers stay generated when a held submission is retried.
+    pub handover: bool,
     pub full: String,
     pub pastes: Vec<Range<usize>>,
     pub pictures: std::sync::Arc<Vec<Picture>>,
@@ -888,6 +890,30 @@ pub enum Command {
     },
 }
 
+pub struct SideJob {
+    job: mdshared_app::job::Job<Result<claude_switch_agent::SideAnswer, String>>,
+    cancel: claude_switch_agent::SideCancel,
+}
+
+impl SideJob {
+    pub fn new(
+        job: mdshared_app::job::Job<Result<claude_switch_agent::SideAnswer, String>>,
+        cancel: claude_switch_agent::SideCancel,
+    ) -> Self {
+        Self { job, cancel }
+    }
+
+    pub fn finished(&self) -> Option<Option<Result<claude_switch_agent::SideAnswer, String>>> {
+        self.job.finished()
+    }
+}
+
+impl Drop for SideJob {
+    fn drop(&mut self) {
+        self.cancel.cancel();
+    }
+}
+
 /// The window's end of a chat. Nothing here blocks; dropping it detaches the tab and leaves the
 /// session running in OpenCode.
 pub trait Port: Send {
@@ -897,6 +923,19 @@ pub trait Port: Send {
     fn send(&self, command: Command) -> bool;
     /// The updates since the last call, oldest first. The window is woken when there are some.
     fn drain(&self) -> Vec<Update>;
+
+    fn ask_side_question(&self, _question: String) -> Option<SideJob> {
+        None
+    }
+
+    fn fork_preview(&self, _id: String, _prompt: &str) -> Option<claude_switch_agent::Session> {
+        None
+    }
+
+    /// Startup may defer its first updates for a model switch if the pane can be replaced.
+    fn drain_with_switch_blocked(&self, _blocked: &dyn Fn() -> bool) -> Vec<Update> {
+        self.drain()
+    }
 }
 
 // ---- a chat's state and the connection ------------------------------------------------------

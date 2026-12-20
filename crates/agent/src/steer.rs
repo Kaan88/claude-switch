@@ -3,7 +3,8 @@
 //!
 //! Through the owner's gateway, user text beside tool results ends the run that waits for them
 //! and starts a fresh one; text that is nothing but `<system-reminder>` blocks goes into the run.
-//! So the message is wrapped in one, and the window shows it unwrapped.
+//! So the message is wrapped in one, and the window shows it unwrapped. A provider of the list
+//! ([`crate::providers`]) has no such run: it gets the user's words as they are.
 
 use std::sync::Arc;
 
@@ -31,8 +32,19 @@ pub fn unwrap(text: &str) -> &str {
 /// Takes the messages waiting behind the turn.
 pub(crate) type Take = Arc<dyn Fn() -> Vec<crate::session::Submission> + Send + Sync>;
 
+/// The note of the date and the git branch, when they changed since the newest one the model
+/// reads ([`crate::prompt::fresh_note`]).
+pub(crate) type Note = Arc<dyn Fn() -> Option<Message> + Send + Sync>;
+
+/// Takes the message about background work that ended, when there is any (`crate::news`).
+pub(crate) type News = Arc<dyn Fn() -> Option<Message> + Send + Sync>;
+
 pub(crate) struct Steer {
     pub take: Take,
+    pub news: News,
+    pub note: Note,
+    /// The gateway may be behind the endpoint: the message goes in wrapped.
+    pub wrapped: bool,
 }
 
 #[async_trait]
@@ -52,12 +64,24 @@ where
         if messages.is_empty() || last_effective_role(messages)? != EffectiveRole::Tool {
             return not_applicable();
         }
+        // The user's own words last: they are what the model should follow.
+        let news = (self.news)().map(|m| E::from(emit.message(m)));
         let texts = (self.take)();
-        if texts.is_empty() {
+        if news.is_none() && texts.is_empty() {
             return not_applicable();
         }
-        let messages = texts.iter().map(|p| E::from(emit.message(p.message(wrap(&p.prompt.text)).with_steer())));
-        applied(messages.collect::<Vec<_>>())
+        let words = |p: &crate::session::Submission| {
+            if self.wrapped { wrap(&p.prompt.text) } else { p.prompt.text.clone() }
+        };
+        let mut messages: Vec<E> = news
+            .into_iter()
+            .chain(texts.iter().map(|p| E::from(emit.message(p.message(words(p)).with_steer()))))
+            .collect();
+        // After the user's words, as after a message that starts a turn: the turn may have run
+        // over midnight, or a command may have changed the branch. It goes at the end, so the
+        // start of the request stays as it was.
+        messages.extend((self.note)().map(|note| E::from(emit.message(note))));
+        applied(messages)
     }
 }
 

@@ -101,7 +101,7 @@ fn run(args: &Args, parent: Parent, out: &Out, mail: &Mailbox, inbox: &Inbox, be
         None => key_from_stdin(inbox, deadline)?,
     };
     out.hide(&key);
-    let (session, saved) = open(args, &endpoint, key, roots.as_ref(), mail)?;
+    let (session, saved) = open(args, &endpoint, key, roots.as_ref(), mail, out)?;
     let code = Job::new(session, out, args, inbox).run(deadline);
     saved.tidy();
     Ok(code)
@@ -113,6 +113,7 @@ fn open(
     key: Secret,
     roots: Option<&Roots>,
     mail: &Mailbox,
+    out: &Out,
 ) -> Result<(Session, setup::Saved), Stop> {
     let cwd = std::env::current_dir().map_err(|e| Stop::start(format!("The working folder cannot be read: {e}")))?;
     let config = setup::config(args, endpoint, key, &cwd, roots)?;
@@ -120,6 +121,11 @@ fn open(
     let session =
         Session::open_file_with_writer(saved.id.clone(), config, &saved.file, saved.writer.clone(), mail.waker())
             .map_err(|e| Stop::session(format!("Session {} cannot be opened: {e}", saved.id)))?;
+    // What was cut, left out or could not be read of the instructions: a tab shows it, here it
+    // is said on stderr. The event stream on stdout stays as it is.
+    for note in session.take_instruction_notes() {
+        out.say(&note.text());
+    }
     Ok((session, saved))
 }
 

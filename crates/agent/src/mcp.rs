@@ -2,13 +2,14 @@
 //! session. Their tools join the session's as `mcp__<server>__<tool>`, as Claude Code names them,
 //! and every call asks first unless a rule allows it. The servers are started at the first model
 //! call and the list is then fixed for the session, so the tool list stays the same from turn to
-//! turn (the gateway keeps a conversation only while it does). A server that fails to start, or
+//! turn (the gateway keeps a conversation only while it does), and in order of name, whatever order
+//! the servers are named, start or list their tools in. A server that fails to start, or
 //! takes longer than the start limit, is left out and says why.
 
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::process::Stdio;
-use std::sync::atomic::AtomicU64;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -21,11 +22,19 @@ use tokio::sync::OnceCell;
 use tokio_util::sync::CancellationToken;
 
 use crate::tools::bash::tree::Tree;
+use crate::tools::shells::{CALL_MOVED_LIMIT, MOVED, Shells, WILL_HEAR};
 
 /// The prefix of every MCP tool's name.
 pub const PREFIX: &str = "mcp__";
 const START_LIMIT: Duration = Duration::from_secs(30);
 const CALL_LIMIT: Duration = Duration::from_secs(600);
+/// How long a cancelled call may take to end. oi-kit ends it with a notice to the server and
+/// waits until that is written, which is for ever when the server stopped reading.
+const CANCEL_LIMIT: Duration = Duration::from_secs(5);
+/// How long a call may hold the turn before it moves to the background.
+const PATIENCE: Duration = Duration::from_secs(120);
+/// The bridge's tool that waits for a job.
+const RESULT: &str = "result";
 /// The most of a server's own instructions passed to the model.
 const MAX_INSTRUCTIONS: usize = 4000;
 
@@ -38,6 +47,11 @@ pub struct ServerSpec {
     pub env: Vec<(String, String)>,
     /// Its tools that only read: they run without asking (Browse's reading tools).
     pub quiet: Vec<String>,
+    /// How long a call may hold the turn before it moves to the background; `None`: [`PATIENCE`].
+    pub patience: Option<Duration>,
+    /// It is claude-workers' bridge: `run` starts a job and answers at once, and `result` waits
+    /// for one. The session waits for each job by itself and tells the model when it ends.
+    pub jobs: bool,
 }
 
 /// Where a server stands, for the MCP panel.
@@ -57,11 +71,39 @@ pub struct ServerInfo {
     pub state: ServerState,
 }
 
+// A pending call holds the process even after its original pane closes.
+struct Connection {
+    // oi-kit binds its client to the session used for list_tools. Handover
+    // changes the conversation, but the transport keeps that identity.
+    session: String,
+    client: McpClient,
+    _process: Tree,
+    /// Its own, for as long as the process lives: background work and a call match on it, so
+    /// two servers under one name (the old one and its replacement) are never taken for each other.
+    id: u64,
+    /// Its transport ended, or it took no cancellation in time: nothing more can be asked of it.
+    dead: AtomicBool,
+}
+
+/// Gives every connection its own number.
+static CONNECTIONS: AtomicU64 = AtomicU64::new(1);
+
+impl Connection {
+    /// Its process still runs and its transport did not end: a handover may share it.
+    fn alive(&self) -> bool {
+        !self.dead.load(Ordering::Acquire) && self._process.running()
+    }
+}
+
+/// Whether a failed call says its connection is over, so nothing more goes over it.
+fn ended(error: &rmcp::ServiceError) -> bool {
+    matches!(error, rmcp::ServiceError::TransportClosed | rmcp::ServiceError::TransportSend(_))
+}
+
+#[derive(Clone)]
 struct Server {
     spec: ServerSpec,
-    client: Option<Arc<McpClient>>,
-    /// Its process, ended with the server; after `client`, so the connection closes first.
-    _process: Option<Tree>,
+    client: Option<Arc<Connection>>,
     /// Its tools under their own names.
     tools: Vec<Tool>,
     /// What the server says about using it (`initialize`), cut to `MAX_INSTRUCTIONS`.
@@ -104,7 +146,6 @@ impl Mcp {
             .map(|s| Server {
                 spec: s.clone(),
                 client: None,
-                _process: None,
                 tools: Vec::new(),
                 instructions: None,
                 state: ServerState::Pending,
@@ -138,11 +179,34 @@ impl Mcp {
             .collect()
     }
 
+    /// Before the first request, inherit only identical, live connections: one whose process
+    /// ended or whose transport is over would come back dead at every later handover.
+    pub(crate) fn inherit(&self, source: &Self) {
+        if self.cwd != source.cwd || self.env_remove != source.env_remove || self.started.initialized() {
+            return;
+        }
+        let old = source.servers.lock().unwrap().clone();
+        for server in self.servers.lock().unwrap().iter_mut() {
+            let live = |s: &&Server| s.spec == server.spec && s.client.as_ref().is_some_and(|c| c.alive());
+            if let Some(ready) = old.iter().find(live) {
+                *server = ready.clone();
+            }
+        }
+    }
+
     /// Starts every server once, together; later calls wait for the first.
     pub(crate) async fn start(&self) {
         self.started
             .get_or_init(|| async {
-                let starts = self.specs.iter().map(|spec| async move {
+                let pending: Vec<_> = self
+                    .servers
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .filter(|s| s.client.is_none())
+                    .map(|s| s.spec.clone())
+                    .collect();
+                let starts = pending.iter().map(|spec| async move {
                     let result =
                         tokio::time::timeout(START_LIMIT, connect(spec, &self.cwd, &self.session, &self.env_remove))
                             .await;
@@ -158,8 +222,7 @@ impl Mcp {
                     for (name, result) in results {
                         let Some(s) = servers.iter_mut().find(|s| s.spec.name == name) else { continue };
                         match result {
-                            Ok((client, process, tools, instructions)) => {
-                                s._process = Some(process);
+                            Ok((client, tools, instructions)) => {
                                 s.state = ServerState::Ready { tools: tools.len() };
                                 s.instructions = instructions;
                                 s.client = Some(client);
@@ -177,21 +240,27 @@ impl Mcp {
             .await;
     }
 
-    /// The servers' tools under their session names. A server's own instructions go at the end
-    /// of its first tool's description, so the model reads them and the system prompt stays the
-    /// same.
-    pub(crate) fn tools(&self) -> Vec<Tool> {
+    /// The servers' tools under their session names, those that `offered` keeps. A server's own
+    /// instructions go at the end of the description of its first tool that is offered, so the
+    /// model reads them and the system prompt stays the same: on the first as listed they would
+    /// go with it whenever a subagent's list or the headless binary's exclusions held it back.
+    pub(crate) fn tools(&self, offered: impl Fn(&str) -> bool) -> Vec<Tool> {
         let servers = self.servers.lock().unwrap();
+        let mut by_name: Vec<&Server> = servers.iter().collect();
+        by_name.sort_by(|a, b| a.spec.name.cmp(&b.spec.name));
         let mut out = Vec::new();
-        for s in servers.iter() {
-            for (i, t) in s.tools.iter().enumerate() {
+        for s in by_name {
+            let mut told = false;
+            for t in s.tools.iter() {
                 let mut t = t.clone();
                 t.name = format!("{PREFIX}{}__{}", clean(&s.spec.name), t.name).into();
-                if i == 0
-                    && let Some(text) = &s.instructions
-                {
+                if !offered(&t.name) {
+                    continue;
+                }
+                if !told && let Some(text) = &s.instructions {
                     let own = t.description.as_deref().unwrap_or_default();
                     t.description = Some(format!("{own}\n\nHow to use the {} tools:\n{text}", s.spec.name).into());
+                    told = true;
                 }
                 out.push(t);
             }
@@ -204,31 +273,161 @@ impl Mcp {
         specs.iter().flat_map(|s| s.quiet.iter().map(move |t| format!("{PREFIX}{}__{t}", clean(&s.name)))).collect()
     }
 
-    /// Calls `name` (a session name) with `arguments`.
-    pub(crate) async fn call(&self, name: &str, arguments: Option<JsonObject>, call_id: &str) -> CallToolResult {
+    /// Calls `name` (a session name) with `arguments`. With `shells`, a call that takes long moves
+    /// to the background there, and its answer comes later.
+    pub(crate) async fn call(
+        &self,
+        name: &str,
+        arguments: Option<JsonObject>,
+        call_id: &str,
+        shells: Option<&Arc<Shells>>,
+        session: &crate::store::Loaded,
+    ) -> CallToolResult {
         let found = {
             let servers = self.servers.lock().unwrap();
             servers.iter().find_map(|s| {
                 let rest = name.strip_prefix(PREFIX)?.strip_prefix(&clean(&s.spec.name))?.strip_prefix("__")?;
                 let tool = s.tools.iter().find(|t| t.name == rest)?;
-                Some((s.client.clone()?, tool.name.to_string()))
+                let jobs = s.spec.jobs && s.tools.iter().any(|t| t.name == RESULT);
+                Some((s.client.clone()?, tool.name.to_string(), s.spec.name.clone(), s.spec.patience, jobs))
             })
         };
-        let Some((client, tool)) = found else {
+        let Some((client, tool, server, patience, jobs)) = found else {
             return CallToolResult::error(vec![ContentBlock::text(format!("No MCP tool named {name}."))]);
         };
-        let cx = McpCallContext::new(self.session.clone(), Some(self.cwd.clone()), Some(call_id.to_owned()));
-        let cancel = CancellationToken::new();
-        let _end = cancel.clone().drop_guard();
-        match tokio::time::timeout(CALL_LIMIT, client.call_tool(&cx, &tool, arguments, cancel)).await {
-            Ok(Ok(result)) => result,
-            Ok(Err(e)) => CallToolResult::error(vec![ContentBlock::text(format!("The MCP server failed: {e}"))]),
-            Err(_) => CallToolResult::error(vec![ContentBlock::text(format!(
+        let connection = client.id;
+        let input = serde_json::Value::Object(arguments.clone().unwrap_or_default());
+        if jobs
+            && tool == RESULT
+            && let Some(shells) = shells
+            && let Some(answer) = shells.answer_of(&server, &input, call_id, &mut session.reads())
+        {
+            return CallToolResult::success(vec![ContentBlock::text(answer)]);
+        }
+        if let Some(id) = shells.and_then(|s| s.same_call(&server, connection, &tool, &input)) {
+            return CallToolResult::success(vec![ContentBlock::text(format!(
+                "Not made again: the background already waits for this ({id}). {WILL_HEAR}"
+            ))]);
+        }
+        let (mut answer, cancel) = self.start_call(client.clone(), tool.clone(), arguments, call_id, None);
+        let end = cancel.clone().drop_guard();
+        let limit = if shells.is_some() { patience.unwrap_or(PATIENCE) } else { CALL_LIMIT };
+        match (tokio::time::timeout(limit, &mut answer).await, shells) {
+            (Ok(result), None) => result,
+            (Ok(result), Some(_)) if result.is_error == Some(true) => result,
+            (Ok(mut result), Some(shells)) => {
+                if let ("cancel", Some(job)) = (tool.as_str(), input["job"].as_str()) {
+                    shells.cancelled(&server, connection, job);
+                }
+                if jobs
+                    && tool == "run"
+                    && let Some(job) = crate::news::started_job(&crate::news::answer_text(&result).0)
+                {
+                    let wait = serde_json::json!({"job": job});
+                    let (answer, cancel) = self.start_call(
+                        client,
+                        RESULT.into(),
+                        wait.as_object().cloned(),
+                        &format!("{call_id}-wait"),
+                        None,
+                    );
+                    let answer = async move { crate::news::answer_text(&answer.await) };
+                    let id = shells.add_call(call_id, (server, RESULT.into(), wait), connection, cancel, |_| answer);
+                    result.content.push(ContentBlock::text(format!(
+                        "In this session you need not wait for the job with `result`: that {MOVED}{id}. {WILL_HEAR}"
+                    )));
+                }
+                result
+            }
+            (Err(_), Some(shells)) => {
+                // The call goes on: from here on only the background work can cancel it.
+                end.disarm();
+                // A bridge `run` that took long waits for its job once the answer names it, as
+                // one that answered in time does.
+                let after = (jobs && tool == "run").then(|| (client, self.cwd.clone(), call_id.to_owned()));
+                let ledger = Arc::downgrade(shells);
+                let id = shells.add_call(call_id, (server, tool, input), connection, cancel, move |work| async move {
+                    let (text, is_error) = crate::news::answer_text(&answer.await);
+                    let Some((client, cwd, call_id)) = after else { return (text, is_error) };
+                    let Some(job) = (!is_error).then(|| crate::news::started_job(&text)).flatten() else {
+                        return (text, is_error);
+                    };
+                    let wait = serde_json::json!({"job": job});
+                    work.set_waiting(&ledger, RESULT, wait.clone());
+                    let (answer, _token) = start_call(
+                        client,
+                        RESULT.into(),
+                        wait.as_object().cloned(),
+                        &format!("{call_id}-wait"),
+                        work.cancel_token(),
+                        &cwd,
+                    );
+                    crate::news::answer_text(&answer.await)
+                });
+                CallToolResult::success(vec![ContentBlock::text(format!(
+                    "The server has not answered yet, and the call {MOVED}{id}. It goes on there: do not make it \
+                     again. {WILL_HEAR} KillShell ends the call."
+                ))])
+            }
+            (Err(_), None) => CallToolResult::error(vec![ContentBlock::text(format!(
                 "The MCP server did not answer in {} seconds.",
                 CALL_LIMIT.as_secs()
             ))]),
         }
     }
+
+    /// A call under way, and what cancels it.
+    fn start_call(
+        &self,
+        client: Arc<Connection>,
+        tool: String,
+        arguments: Option<JsonObject>,
+        call_id: &str,
+        parent: Option<CancellationToken>,
+    ) -> (futures::future::BoxFuture<'static, CallToolResult>, CancellationToken) {
+        start_call(client, tool, arguments, call_id, parent, &self.cwd)
+    }
+}
+
+/// A call under way, and what cancels it: a child of `parent` when background work owns it, so
+/// ending that work ends the call.
+fn start_call(
+    client: Arc<Connection>,
+    tool: String,
+    arguments: Option<JsonObject>,
+    call_id: &str,
+    parent: Option<CancellationToken>,
+    cwd: &std::path::Path,
+) -> (futures::future::BoxFuture<'static, CallToolResult>, CancellationToken) {
+    let cx = McpCallContext::new(client.session.clone(), Some(cwd.to_path_buf()), Some(call_id.to_owned()));
+    let cancel = parent.map_or_else(CancellationToken::new, |p| p.child_token());
+    let token = cancel.clone();
+    let answer = async move {
+        let call = client.client.call_tool(&cx, &tool, arguments, token.clone());
+        tokio::pin!(call);
+        let result = tokio::select! {
+            result = &mut call => result,
+            // Once cancelled, the call gets a little time to end. A server that stopped reading
+            // keeps oi-kit's cancel notice waiting on a full pipe, and with it the process.
+            _ = token.cancelled() => match tokio::time::timeout(CANCEL_LIMIT, &mut call).await {
+                Ok(result) => result,
+                Err(_) => {
+                    client.dead.store(true, Ordering::Release);
+                    Err(rmcp::ServiceError::TransportClosed)
+                }
+            },
+        };
+        match result {
+            Ok(result) => result,
+            Err(e) => {
+                if ended(&e) {
+                    client.dead.store(true, Ordering::Release);
+                }
+                CallToolResult::error(vec![ContentBlock::text(format!("The MCP server failed: {e}"))])
+            }
+        }
+    };
+    (Box::pin(answer), cancel)
 }
 
 async fn connect(
@@ -236,7 +435,7 @@ async fn connect(
     cwd: &std::path::Path,
     session: &str,
     env_remove: &[String],
-) -> Result<(Arc<McpClient>, Tree, Vec<Tool>, Option<String>), String> {
+) -> Result<(Arc<Connection>, Vec<Tool>, Option<String>), String> {
     let mut command = std::process::Command::new(&spec.command);
     command.args(&spec.args).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
     if cwd.is_dir() {
@@ -269,7 +468,8 @@ async fn connect(
     };
     let pipes = pipes().map_err(|e| e.to_string())?;
     let ctx = ConnectContext {
-        timeout: CALL_LIMIT,
+        // Beyond every limit of ours: a call in the background may go on that long.
+        timeout: CALL_MOVED_LIMIT + CALL_LIMIT,
         client_name: "claude-switch".into(),
         client_version: env!("CARGO_PKG_VERSION").into(),
         capabilities: GooseMcpClientCapabilities::default(),
@@ -300,12 +500,47 @@ async fn connect(
             _ => break,
         }
     }
+    // In order of name, and with the keys of every object in order of name: a server that lists
+    // the same schema with its keys in another order another day sends the same bytes, and the
+    // provider's cache holds across the session's being opened again.
+    tools.sort_by(|a, b| a.name.cmp(&b.name));
+    tools.iter_mut().for_each(ordered);
     let instructions = client
         .get_info()
         .and_then(|i| i.instructions.clone())
         .map(|t| t.trim().chars().take(MAX_INSTRUCTIONS).collect::<String>())
         .filter(|t| !t.is_empty());
-    Ok((Arc::new(client), process, tools, instructions))
+    Ok((
+        Arc::new(Connection {
+            session: session.to_owned(),
+            client,
+            _process: process,
+            id: CONNECTIONS.fetch_add(1, Ordering::Relaxed),
+            dead: AtomicBool::new(false),
+        }),
+        tools,
+        instructions,
+    ))
+}
+
+/// The keys of every object of `schema` in order of name, at every level. An array keeps its
+/// order (`required`, `enum`): only the objects in it are ordered.
+fn in_key_order(mut schema: JsonObject) -> JsonObject {
+    let mut whole = serde_json::Value::Object(std::mem::take(&mut schema));
+    whole.sort_all_objects();
+    let serde_json::Value::Object(schema) = whole else { unreachable!() };
+    schema
+}
+
+/// A tool's schemas and metadata with their object keys in order of name ([`in_key_order`]).
+fn ordered(tool: &mut Tool) {
+    tool.input_schema = Arc::new(in_key_order((*tool.input_schema).clone()));
+    if let Some(schema) = &mut tool.output_schema {
+        *schema = Arc::new(in_key_order((**schema).clone()));
+    }
+    if let Some(meta) = &mut tool.meta {
+        meta.0 = in_key_order(std::mem::take(&mut meta.0));
+    }
 }
 
 /// Reads a server's stderr to its end, so that it never waits for a reader, and gives the last of it.
@@ -325,4 +560,29 @@ fn last_words(mut stderr: std::process::ChildStderr) -> std::thread::JoinHandle<
         }
         String::from_utf8_lossy(&kept).into_owned()
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::{Value, json};
+
+    /// Every object's keys come in order of name, at every level; an array keeps its own order.
+    #[test]
+    fn schema_keys_are_ordered_throughout_and_arrays_keep_theirs() {
+        let Value::Object(schema) = json!({
+            "type": "object",
+            "required": ["zeta", "alpha"],
+            "properties": {
+                "b": {"type": "string", "enum": ["two", "one"]},
+                "a": {"anyOf": [{"type": "null", "description": "d"}, {"title": "t", "type": "integer"}]}
+            },
+        }) else {
+            panic!("an object")
+        };
+        assert_eq!(
+            Value::Object(in_key_order(schema)).to_string(),
+            r#"{"properties":{"a":{"anyOf":[{"description":"d","type":"null"},{"title":"t","type":"integer"}]},"b":{"enum":["two","one"],"type":"string"}},"required":["zeta","alpha"],"type":"object"}"#
+        );
+    }
 }

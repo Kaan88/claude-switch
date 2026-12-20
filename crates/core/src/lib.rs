@@ -374,6 +374,8 @@ pub struct Config {
     pub idle_tabs: config::IdleTabs,
     /// Settings › Native agent: the gateway's endpoints (`nativeAgent`); keys are in [`secret`].
     pub native_agent: config::NativeAgent,
+    /// Settings › Native agent › Global instructions (`nativeInstructions`).
+    pub native_instructions: config::NativeInstructions,
     /// Show archived desktop sessions in the list.
     pub show_archived: bool,
     /// Show the sessions started by tools and subagents ([`Session::worker`]) in the list.

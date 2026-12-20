@@ -17,13 +17,17 @@ use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use serde_json::{Value, json};
 
+mod budget;
+pub(crate) use budget::Reservation;
+pub use budget::{InputBudget, UsageSample};
+
 /// OpenAI's sign-in server; its endpoints are read from its discovery document.
 pub const ISSUER: &str = "https://auth.openai.com";
 /// Where requests go once signed in, and the resource every token is asked for.
 pub const API: &str = "https://api.openai.com/v1";
 /// The scope that lets Switch use the user's ChatGPT plan.
 pub const PLAN_SCOPE: &str = "chatgpt.tokens.use.direct";
-const SCOPES: &str = "openid profile email offline_access chatgpt.tokens.use.direct";
+const SCOPES: &str = "openid profile email offline_access resource.invoke chatgpt.tokens.use.direct";
 /// The client id of a first sign-in: OpenAI issues Switch's own in the callback.
 pub const DYNAMIC: &str = "dynamic_agent_client";
 /// The name OpenAI shows for Switch on the consent page and in ChatGPT's Settings › Usage.
@@ -96,10 +100,17 @@ fn now() -> i64 {
 
 fn client() -> Result<reqwest::Client, String> {
     crate::runtime::install_crypto();
-    reqwest::Client::builder().timeout(HTTP_LIMIT).build().map_err(|e| e.to_string())
+    // As every client of a provider's: a redirect inside the address it was sent to is followed,
+    // one to another address is not, so a refresh token goes where the sign-in server is.
+    reqwest::Client::builder()
+        .timeout(HTTP_LIMIT)
+        .redirect(crate::provider::redirects(None, false))
+        .build()
+        .map_err(|e| e.to_string())
 }
 
-/// Reads the sign-in server's endpoints from its discovery document.
+/// Reads the sign-in server's endpoints from its discovery document. Only https addresses are
+/// taken, except from a stand-in server on this computer.
 pub fn discover(issuer: &str) -> Result<Endpoints, String> {
     let url = format!("{}/.well-known/openid-configuration", issuer.trim_end_matches('/'));
     let client = client()?;
@@ -110,7 +121,10 @@ pub fn discover(issuer: &str) -> Result<Endpoints, String> {
         }
         r.json::<Value>().await.map_err(|_| "OpenAI's sign-in answered something unreadable".to_owned())
     })?;
-    let s = |k: &str| v[k].as_str().filter(|u| u.starts_with("https://")).map(str::to_owned);
+    const LOCAL: &str = "http://127.0.0.1:";
+    let local = issuer.starts_with(LOCAL);
+    let safe = |u: &&str| u.starts_with("https://") || (local && u.starts_with(LOCAL));
+    let s = |k: &str| v[k].as_str().filter(safe).map(str::to_owned);
     Ok(Endpoints {
         authorize: s("authorization_endpoint").ok_or("OpenAI's sign-in names no authorization address")?,
         token: s("token_endpoint").ok_or("OpenAI's sign-in names no token address")?,
@@ -143,12 +157,32 @@ impl std::fmt::Debug for Pending {
     }
 }
 
+/// Where the browser comes back to. The default, any free port on `127.0.0.1`, is what OpenAI's docs
+/// ask for; they say the port may vary, the path may not, and `localhost` is not to be used.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Return {
+    /// 0: any free port.
+    pub port: u16,
+    /// Names `localhost` in the address instead of `127.0.0.1` (the listener stays on `127.0.0.1`).
+    pub localhost: bool,
+}
+
 /// Starts a sign-in: a listener on `127.0.0.1` and the address to open in the browser. A first
 /// sign-in (`client_id` none) registers Switch for `host_id`, an opaque id kept for this computer.
 pub fn begin(endpoints: &Endpoints, client_id: Option<&str>, host_id: &str) -> Result<Pending, String> {
-    let listener = TcpListener::bind("127.0.0.1:0").map_err(|e| format!("No port for the sign-in: {e}"))?;
+    begin_at(endpoints, client_id, host_id, Return::default())
+}
+
+/// [`begin`] with the return address chosen.
+pub fn begin_at(
+    endpoints: &Endpoints,
+    client_id: Option<&str>,
+    host_id: &str,
+    back: Return,
+) -> Result<Pending, String> {
+    let listener = TcpListener::bind(("127.0.0.1", back.port)).map_err(|e| format!("No port for the sign-in: {e}"))?;
     let port = listener.local_addr().map_err(|e| e.to_string())?.port();
-    let redirect = format!("http://127.0.0.1:{port}/auth/callback");
+    let redirect = format!("http://{}:{port}/auth/callback", if back.localhost { "localhost" } else { "127.0.0.1" });
     let (state, nonce, verifier) = (random(24)?, random(24)?, random(48)?);
     let challenge = URL_SAFE_NO_PAD.encode(ring::digest::digest(&ring::digest::SHA256, verifier.as_bytes()));
     let mut url = url::Url::parse(&endpoints.authorize).map_err(|e| e.to_string())?;
@@ -208,13 +242,22 @@ impl Pending {
 
     /// Waits up to `limit` for the browser to come back, then exchanges the code for tokens.
     pub fn finish(self, limit: Duration) -> Result<Grant, String> {
+        self.finish_until(limit, || false)
+    }
+
+    /// Stop waiting for browser approval when cancelled. Finish an exchange already sent so its
+    /// grant can be revoked by the caller.
+    pub fn finish_until(self, limit: Duration, cancelled: impl Fn() -> bool) -> Result<Grant, String> {
         let deadline = Instant::now() + limit;
         self.listener.set_nonblocking(true).map_err(|e| e.to_string())?;
         let (code, client_id) = loop {
+            if cancelled() {
+                return Err("Sign-in interrupted.".into());
+            }
             match self.listener.accept() {
                 Ok((mut stream, _)) => {
                     let _ = stream.set_nonblocking(false);
-                    let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
+                    let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
                     let mut line = String::new();
                     if BufReader::new(&stream).read_line(&mut line).is_err() {
                         continue;
@@ -256,6 +299,13 @@ impl Pending {
         if client_id == DYNAMIC {
             return Err("OpenAI did not register Claude Switch; try signing in again.".into());
         }
+        // Signing in again must keep the client id OpenAI issued before.
+        if self.client_id != DYNAMIC && client_id != self.client_id {
+            return Err("OpenAI's answer was for another registration; try signing in again.".into());
+        }
+        if cancelled() {
+            return Err("Sign-in interrupted.".into());
+        }
         let form = [
             ("grant_type", "authorization_code"),
             ("client_id", client_id.as_str()),
@@ -264,7 +314,7 @@ impl Pending {
             ("redirect_uri", self.redirect.as_str()),
             ("resource", API),
         ];
-        let grant = token_request(&self.endpoints.token, &form, &client_id, None)?;
+        let grant = token_request(&self.endpoints.token, &form, &client_id, None).map_err(|e| e.message)?;
         if let Some(id) = &grant.id_token
             && claims(id)["nonce"].as_str() != Some(self.nonce.as_str())
         {
@@ -285,7 +335,29 @@ fn claims(jwt: &str) -> Value {
 
 /// A form POST to the token endpoint; its answer as a grant. `before` keeps what a refresh does
 /// not send again (the refresh token when none comes, the ID token, the email).
-fn token_request(url: &str, form: &[(&str, &str)], client_id: &str, before: Option<&Grant>) -> Result<Grant, String> {
+pub struct TokenError {
+    pub message: String,
+    pub invalid_grant: bool,
+}
+
+impl From<String> for TokenError {
+    fn from(message: String) -> Self {
+        Self { message, invalid_grant: false }
+    }
+}
+
+impl From<&str> for TokenError {
+    fn from(message: &str) -> Self {
+        message.to_owned().into()
+    }
+}
+
+fn token_request(
+    url: &str,
+    form: &[(&str, &str)],
+    client_id: &str,
+    before: Option<&Grant>,
+) -> Result<Grant, TokenError> {
     let client = client()?;
     let v: Value = crate::runtime::get().block_on(async {
         let r = client
@@ -300,8 +372,30 @@ fn token_request(url: &str, form: &[(&str, &str)], client_id: &str, before: Opti
             Ok(v)
         } else {
             // The error's code and words only: never the body whole, which could hold a token.
-            let what = v["error_description"].as_str().or(v["error"].as_str()).unwrap_or("no reason given");
-            Err(format!("OpenAI's sign-in answered {status}: {what}"))
+            let error = &v["error"];
+            let code = error.as_str().or_else(|| error["code"].as_str());
+            let what = v["error_description"]
+                .as_str()
+                .or_else(|| error["message"].as_str())
+                .or(code)
+                .unwrap_or("no reason given");
+            let description = what.to_ascii_lowercase();
+            Err(TokenError {
+                message: format!("OpenAI's sign-in answered {status}: {what}"),
+                invalid_grant: status.is_client_error()
+                    && (code == Some("invalid_grant")
+                        || [
+                            "the refresh token was invalidated",
+                            "refresh token has been invalidated",
+                            "refresh token is invalidated",
+                            "your refresh token has been invalidated",
+                        ]
+                        .iter()
+                        .any(|phrase| {
+                            description == *phrase
+                                || description.strip_prefix(phrase).is_some_and(|rest| rest.starts_with('.'))
+                        })),
+            })
         }
     })?;
     let access = v["access_token"].as_str().ok_or("OpenAI sent no access token")?.to_owned();
@@ -329,6 +423,10 @@ fn token_request(url: &str, form: &[(&str, &str)], client_id: &str, before: Opti
 
 /// A new access token for `grant`; the refresh token may rotate.
 pub fn refresh(token_url: &str, grant: &Grant) -> Result<Grant, String> {
+    refresh_checked(token_url, grant).map_err(|e| e.message)
+}
+
+pub fn refresh_checked(token_url: &str, grant: &Grant) -> Result<Grant, TokenError> {
     let form = [
         ("grant_type", "refresh_token"),
         ("client_id", grant.client_id.as_str()),
@@ -340,6 +438,10 @@ pub fn refresh(token_url: &str, grant: &Grant) -> Result<Grant, String> {
 
 /// Ends the sign-in at OpenAI: the refresh token stops working.
 pub fn revoke(revoke_url: &str, grant: &Grant) -> Result<(), String> {
+    revoke_with_timeout(revoke_url, grant, HTTP_LIMIT)
+}
+
+pub fn revoke_with_timeout(revoke_url: &str, grant: &Grant, timeout: Duration) -> Result<(), String> {
     let client = client()?;
     let form = [
         ("token", grant.refresh.as_str()),
@@ -347,7 +449,7 @@ pub fn revoke(revoke_url: &str, grant: &Grant) -> Result<(), String> {
         ("client_id", grant.client_id.as_str()),
     ];
     crate::runtime::get().block_on(async {
-        let r = client.post(revoke_url).form(&form).send().await.map_err(|e| e.to_string())?;
+        let r = client.post(revoke_url).timeout(timeout).form(&form).send().await.map_err(|e| e.to_string())?;
         if r.status().is_success() { Ok(()) } else { Err(format!("OpenAI answered {}", r.status())) }
     })
 }
@@ -356,10 +458,13 @@ pub fn revoke(revoke_url: &str, grant: &Grant) -> Result<(), String> {
 /// ends (one refresh at a time), each new grant handed to `save`.
 pub struct Signed {
     grant: tokio::sync::Mutex<Grant>,
+    pub(crate) registration: ring::digest::Digest,
     token_url: String,
     save: Box<dyn Fn(&Grant) + Send + Sync>,
     /// Signed out: no more tokens, refreshes or saves.
     ended: std::sync::atomic::AtomicBool,
+    pub(crate) budget: Option<Arc<InputBudget>>,
+    pub(crate) plain_responses: std::sync::Mutex<std::collections::HashSet<String>>,
 }
 
 const SIGNED_OUT: &str = "Signed out of ChatGPT. Sign in again in Settings › Native agent.";
@@ -372,11 +477,28 @@ impl std::fmt::Debug for Signed {
 
 impl Signed {
     pub fn new(grant: Grant, token_url: String, save: impl Fn(&Grant) + Send + Sync + 'static) -> Arc<Signed> {
+        Self::with_budget(grant, token_url, save, None)
+    }
+
+    pub fn with_budget(
+        grant: Grant,
+        token_url: String,
+        save: impl Fn(&Grant) + Send + Sync + 'static,
+        budget: Option<Arc<InputBudget>>,
+    ) -> Arc<Signed> {
+        // Dynamic registration is bound to the user and workspace and kept across refreshes.
+        let registration = ring::digest::digest(
+            &ring::digest::SHA256,
+            serde_json::to_vec(&(&token_url, &grant.client_id)).expect("strings serialize").as_slice(),
+        );
         Arc::new(Signed {
+            registration,
             grant: tokio::sync::Mutex::new(grant),
             token_url,
             save: Box::new(save),
             ended: std::sync::atomic::AtomicBool::new(false),
+            budget,
+            plain_responses: Default::default(),
         })
     }
 
@@ -391,40 +513,53 @@ impl Signed {
     }
 
     /// The access token, refreshed first when it ends within two minutes.
-    pub async fn access(&self) -> Result<String, String> {
-        let mut grant = self.grant.lock().await;
+    pub async fn access(self: &Arc<Self>) -> Result<String, String> {
+        let grant = self.grant.lock().await;
         if self.is_ended() {
             return Err(SIGNED_OUT.into());
         }
         if grant.expires_at - now() > EARLY.as_secs() as i64 {
             return Ok(grant.access.clone());
         }
-        let (url, old) = (self.token_url.clone(), grant.clone());
-        let new =
-            tokio::task::spawn_blocking(move || refresh_blocking(&url, &old)).await.map_err(|e| e.to_string())??;
-        if self.is_ended() {
-            return Err(SIGNED_OUT.into());
-        }
-        (self.save)(&new);
-        *grant = new;
-        Ok(grant.access.clone())
+        drop(grant);
+        self.renew(false).await
     }
 
     /// Refreshes now, whatever the time left (after the API refused the token).
-    async fn force(&self) -> Result<(), String> {
-        let mut grant = self.grant.lock().await;
-        if self.is_ended() {
-            return Err(SIGNED_OUT.into());
-        }
-        let (url, old) = (self.token_url.clone(), grant.clone());
-        let new =
-            tokio::task::spawn_blocking(move || refresh_blocking(&url, &old)).await.map_err(|e| e.to_string())??;
-        if self.is_ended() {
-            return Err(SIGNED_OUT.into());
-        }
-        (self.save)(&new);
-        *grant = new;
-        Ok(())
+    pub async fn force(self: &Arc<Self>) -> Result<(), String> {
+        self.renew(true).await.map(drop)
+    }
+
+    async fn renew(self: &Arc<Self>, force: bool) -> Result<String, String> {
+        let signed = self.clone();
+        // Keep the lock until the rotated grant is saved, even if the caller is cancelled.
+        tokio::spawn(async move {
+            let mut grant = signed.grant.lock().await;
+            if signed.is_ended() {
+                return Err(SIGNED_OUT.into());
+            }
+            if force || grant.expires_at - now() <= EARLY.as_secs() as i64 {
+                let (url, old) = (signed.token_url.clone(), grant.clone());
+                let new = tokio::task::spawn_blocking(move || refresh_blocking(&url, &old))
+                    .await
+                    .map_err(|e| e.to_string())??;
+                if signed.is_ended() {
+                    return Err(SIGNED_OUT.into());
+                }
+                (signed.save)(&new);
+                *grant = new;
+            }
+            Ok(grant.access.clone())
+        })
+        .await
+        .map_err(|e| e.to_string())?
+    }
+
+    /// Wait for any rotating refresh, then prevent new requests and return the latest grant.
+    pub async fn end_with_grant(&self) -> Grant {
+        let grant = self.grant.lock().await;
+        self.end();
+        grant.clone()
     }
 }
 

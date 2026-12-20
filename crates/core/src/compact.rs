@@ -97,7 +97,19 @@ impl Handover {
         Self::read_cancel(session, name, || false)
     }
 
-    pub fn read_cancel(mut session: Session, name: String, cancelled: impl Fn() -> bool) -> io::Result<Self> {
+    /// As [`Self::read_cancel`], with the notices of background work the native agent left
+    /// unanswered: a handover to another session is the only way they reach its model.
+    pub fn read_cancel(session: Session, name: String, cancelled: impl Fn() -> bool) -> io::Result<Self> {
+        Self::reading(session, name, cancelled, true)
+    }
+
+    /// For a summary the session goes on from: it tells of an unanswered notice of background
+    /// work itself, so the summary does not carry it twice.
+    pub fn read_for_compaction(session: Session, name: String, cancelled: impl Fn() -> bool) -> io::Result<Self> {
+        Self::reading(session, name, cancelled, false)
+    }
+
+    fn reading(mut session: Session, name: String, cancelled: impl Fn() -> bool, notices: bool) -> io::Result<Self> {
         session.file = std::path::absolute(&session.file)?;
         // Taken before reading: anything appended meanwhile counts as newer than the handover.
         let basis = std::fs::metadata(&session.file)?.len();
@@ -107,7 +119,7 @@ impl Handover {
         let mut tools = HashMap::<String, &str>::new();
         let mut calls = Calls::default();
         let mut order = 0;
-        let tasks = handover::read(&session.file, cancelled, |entry| {
+        let tasks = handover::read(&session.file, cancelled, notices, |entry| {
             let turn = turns.last_mut().expect("initial turn");
             match entry {
                 // A reminder Switch sent for the session's goal is not the user's prompt: its work
@@ -115,6 +127,14 @@ impl Handover {
                 Entry::Prompt(_, text) if crate::goal::is_nudge(&text) => {}
                 Entry::Prompt(time, text) => {
                     turns.push(Turn { prompt: Some((time, cut_prompt(&text))), ..Turn::default() });
+                }
+                // The native agent's notice that background work ended, which the model never
+                // read: work of the turn it ended in, not the user's words.
+                Entry::Notice(text) => {
+                    let safe = without_reminders(&text);
+                    if !safe.is_empty() {
+                        turn.work.push(Work::Tool(format!("Notice from the program, not from the user:\n{safe}")));
+                    }
                 }
                 Entry::Assistant(markdown) => {
                     let safe = without_reminders(&markdown);

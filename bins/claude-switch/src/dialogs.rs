@@ -29,9 +29,9 @@ pub(crate) use opencode_rows::update_opencode_rows;
 pub(crate) use settings::cc_updates::refresh as refresh_updates;
 pub(crate) use settings::peek::{PEEK_TIP, PeekInput};
 pub(crate) use settings::{
-    CLAUDE_CODE, CcPage, CcRead, MCP_SERVERS, McpRead, NATIVE_AGENT, NativeRead, OPENCODE, TERMINAL,
-    refresh_helper_rows, refresh_native_endpoint_rows, refresh_sessions_page, settings, settings_event, settings_page,
-    take_claude_code_jobs,
+    CLAUDE_CODE, CcPage, CcRead, MCP_SERVERS, McpRead, NATIVE_AGENT, NativeRead, OPENCODE, TERMINAL, finish_key_jobs,
+    native_global, refresh_helper_rows, refresh_native_endpoint_rows, refresh_sessions_page, settings, settings_event,
+    settings_page, start_key_jobs, take_claude_code_jobs,
 };
 
 pub const OK: u32 = 1;
@@ -254,6 +254,11 @@ pub enum NameFor {
     Tab(u64),
     /// The goal Switch keeps for the session of this tab (`view::chat::goal`).
     Goal(u64),
+    DiffComment {
+        tab: u64,
+        comment: crate::opencode_chat::panels::DiffComment,
+    },
+    NativeWorktree(u64),
 }
 
 pub enum Dialog {
@@ -602,8 +607,13 @@ pub fn draw_with(
             d.footer(p, footer, &buttons);
         }
         Dialog::Name { title, field, hit, error, then } => {
-            let goal_note = matches!(then, NameFor::Goal(_)).then(|| goal_explainer(st.config.chat.goal_nudges));
-            let note_h = goal_note.as_ref().map_or(0.0, |n| {
+            let note = match then {
+                NameFor::Goal(_) => Some(goal_explainer(st.config.chat.goal_nudges)),
+                NameFor::DiffComment { comment, .. } => Some(comment.location.clone()),
+                NameFor::NativeWorktree(_) => Some("From this tab’s current Git commit.".into()),
+                _ => None,
+            };
+            let note_h = note.as_ref().map_or(0.0, |n| {
                 p.paragraph_height_wrapped(Face::Ui, 12.0, 420.0 - 2.0 * DIALOG_PAD, n, Wrap::Words) + 12.0
             });
             let card = dialog_card(420.0, 120.0 + note_h + DIALOG_FOOTER, w, h);
@@ -617,6 +627,8 @@ pub fn draw_with(
             let placeholder = match then {
                 NameFor::Tab(_) => "Tab name (blank resets it)",
                 NameFor::Goal(_) => "What Claude should keep working toward (blank clears it)",
+                NameFor::DiffComment { .. } => "Comment",
+                NameFor::NativeWorktree(_) => "Worktree name",
                 _ => "Account name",
             };
             field.draw(p, inner, Face::Ui, 13.0, &colors, placeholder, true, true);
@@ -625,10 +637,15 @@ pub fn draw_with(
             if let Some(e) = error {
                 p.text(Face::Ui, 12.0, fr.x, fr.bottom() + 14.0, e, pal.danger, fr.w);
             }
-            if let Some(note) = &goal_note {
+            if let Some(note) = &note {
                 p.paragraph_wrapped(Face::Ui, 12.0, fr.x, fr.bottom() + 24.0, fr.w, note, pal.muted, Wrap::Words);
             }
-            let ok = if goal_note.is_some() { "Start goal" } else { "OK" };
+            let ok = match then {
+                NameFor::Goal(_) => "Start goal",
+                NameFor::DiffComment { .. } => "Add to draft",
+                NameFor::NativeWorktree(_) => "Create worktree",
+                _ => "OK",
+            };
             d.footer(p, footer, &[(ok, true, OK), ("Cancel", false, CANCEL)]);
         }
         Dialog::About => {
@@ -1040,7 +1057,11 @@ pub fn click(st: &mut AppState, now: Instant, id: u32, x: f32) {
         },
         Dialog::Name { field, hit, then, title, error } => match id {
             OK => submit_name(st, now, field, hit, then, title),
-            CANCEL if matches!(then, NameFor::Tab(_) | NameFor::Goal(_)) => {}
+            CANCEL
+                if matches!(
+                    then,
+                    NameFor::Tab(_) | NameFor::Goal(_) | NameFor::DiffComment { .. } | NameFor::NativeWorktree(_)
+                ) => {}
             CANCEL => st.dialog = Some(accounts(st, now)),
             _ => st.dialog = Some(Dialog::Name { title, field, hit, then, error }),
         },
@@ -1199,9 +1220,9 @@ fn account_action(st: &mut AppState, now: Instant, k: usize, act: u32) {
 
 fn submit_name(st: &mut AppState, now: Instant, field: TextField, hit: Option<FieldHit>, then: NameFor, title: String) {
     let name = field.text().trim().to_string();
-    let result = match &then {
+    let result: Result<(), String> = match &then {
         NameFor::Add if claude_switch_core::accounts::check_name(&name).is_err() => {
-            claude_switch_core::accounts::check_name(&name)
+            claude_switch_core::accounts::check_name(&name).map_err(|e| e.to_string())
         }
         NameFor::Add => {
             // Nothing is linked or synced before the owner has answered.
@@ -1214,7 +1235,7 @@ fn submit_name(st: &mut AppState, now: Instant, field: TextField, hit: Option<Fi
             });
             return;
         }
-        NameFor::Rename(slug) => st.source.rename(&mut st.config, slug, &name),
+        NameFor::Rename(slug) => st.source.rename(&mut st.config, slug, &name).map_err(|e| e.to_string()),
         NameFor::Tab(id) => {
             st.rename_tab(now, *id, &name);
             return;
@@ -1223,13 +1244,32 @@ fn submit_name(st: &mut AppState, now: Instant, field: TextField, hit: Option<Fi
             st.set_goal(now, *id, &name);
             return;
         }
+        NameFor::DiffComment { tab, comment } => {
+            if name.is_empty() {
+                return;
+            }
+            match st.tabs.get_mut(*tab).and_then(|t| t.opencode_chat.as_mut()) {
+                Some(pane) => match pane.append_diff_comment(comment, &name) {
+                    Ok(()) => {
+                        st.autosave_soon(now);
+                        return;
+                    }
+                    Err(why) => Err(why),
+                },
+                None => Err("The source tab has closed.".into()),
+            }
+        }
+        NameFor::NativeWorktree(tab) => match st.start_native_worktree(*tab, &name) {
+            Ok(()) => return,
+            Err(why) => Err(why),
+        },
     };
     match result {
         Ok(()) => {
             accounts_changed(st, now);
             st.dialog = Some(accounts(st, now));
         }
-        Err(e) => st.dialog = Some(Dialog::Name { title, field, hit, then, error: Some(e.to_string()) }),
+        Err(e) => st.dialog = Some(Dialog::Name { title, field, hit, then, error: Some(e) }),
     }
 }
 

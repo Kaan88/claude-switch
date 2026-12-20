@@ -541,7 +541,14 @@ fn tab_activity_keeps_the_ball_lit_while_a_shell_or_script_runs_on() {
     use crate::opencode_chat_tab::ChatPane;
     let port = FakePort::new();
     let mut pane = OpenCodePane::new(Box::new(port.clone()), PathBuf::from("/repo"), String::new());
-    let shell = |state| Shell { state, ended: None, script: false, title: "npm run dev".into(), started: Some(1) };
+    let shell = |state| Shell {
+        id: "shell".into(),
+        state,
+        ended: None,
+        script: false,
+        title: "npm run dev".into(),
+        started: Some(1),
+    };
     for (state, expected) in [(ChildState::Running, true), (ChildState::Finished, false), (ChildState::Unknown, false)]
     {
         let mut status = Status { run: RunState::Idle, ..ready_status() };
@@ -1356,6 +1363,84 @@ fn ime_preedit_blocks_enter_send_until_commit() {
     let cmds = port.take_commands();
     assert_eq!(cmds.len(), 1);
     assert!(matches!(&cmds[0], Command::Send { text, .. } if text.full == "日本"));
+}
+
+fn permission_under_overlay(native: bool) -> (OpenCodePane, FakePort) {
+    let port = FakePort::new();
+    let mut st = ready_status();
+    st.asks = vec![Ask::Permission(PermissionAsk {
+        key: crate::opencode_chat::types::AskKey { session: "ses_01".into(), id: "covered".into(), revision: 1 },
+        subagent: None,
+        action: "edit".into(),
+        resources: vec!["src/main.rs".into()],
+        save: Vec::new(),
+        message: None,
+        incomplete: false,
+    })];
+    port.push_status(st);
+    let mut pane = OpenCodePane::new(Box::new(port.clone()), PathBuf::from("/repo"), String::new());
+    if native {
+        pane.set_native();
+    }
+    (pane, port)
+}
+
+fn open_covering_side_answer(pane: &mut OpenCodePane) {
+    pane.side_question.open = true;
+    pane.side_question.answer = Some(Ok(claude_switch_agent::SideAnswer {
+        text: "An offscreen fixture line.\n".repeat(24),
+        context_note: Some("Some turns were omitted to fit the model's context window."),
+        ..Default::default()
+    }));
+}
+
+#[test]
+fn a_covering_overlay_disarms_permission_keys_and_clicks() {
+    use super::asks::Hit;
+    for native in [false, true] {
+        let (mut pane, port) = permission_under_overlay(native);
+        let now = Instant::now();
+        let ready = now + Duration::from_secs(1);
+        draw_frame(&mut pane, &dark_pal(), 900., 760., 1., now);
+        draw_frame(&mut pane, &dark_pal(), 900., 760., 1., ready);
+        queue_key(&mut pane, KeyName::Tab, ready);
+        assert!(pane.asks.has_focus());
+        let button = pane.asks.painted.hits.iter().find(|(_, hit)| *hit == Hit::AllowOnce).unwrap().0;
+        pane.pointer_press(button.cx(), button.cy(), Button::Left, 1, Mods::default(), ready);
+        open_covering_side_answer(&mut pane);
+        draw_frame(&mut pane, &dark_pal(), 900., 760., 1., ready + Duration::from_millis(16));
+        assert!(pane.asks_covered());
+        pane.pointer_release(button.cx(), button.cy(), Button::Left, Mods::default(), ready);
+        queue_key(&mut pane, KeyName::Tab, ready);
+        assert!(!pane.asks.has_focus());
+        queue_key(&mut pane, KeyName::Enter, ready);
+        assert!(port.take_commands().is_empty());
+        pane.side_question.dismiss();
+        pane.usage_open = true;
+        queue_key(&mut pane, KeyName::Tab, ready);
+        click(&mut pane, button, ready);
+        assert!(port.take_commands().is_empty());
+    }
+}
+
+#[test]
+#[ignore = "writes offscreen permission overlay screenshots"]
+fn permission_overlay_shots() {
+    let dir = std::env::var_os("OC_PANELS_SHOTS")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| std::env::temp_dir().join("claude-switch-opencode-panels-shots"));
+    std::fs::create_dir_all(&dir).unwrap();
+    for (theme, pal) in [("dark", dark_pal()), ("light", light_pal())] {
+        for (size, w) in [("wide", 1040.), ("narrow", 520.)] {
+            let (mut pane, _port) = permission_under_overlay(true);
+            let now = Instant::now();
+            draw_frame(&mut pane, &pal, w, 760., 1., now);
+            open_covering_side_answer(&mut pane);
+            let bmp = draw_frame(&mut pane, &pal, w, 760., 1., now + Duration::from_secs(1));
+            assert!(pane.asks_covered());
+            bmp.write_png(&dir.join(format!("permission-overlay-{theme}-{size}.png"))).unwrap();
+        }
+    }
 }
 
 #[test]
@@ -2753,6 +2838,8 @@ fn side_panel_toggles_opens_diff_and_magic_popup_and_respects_lost_press() {
             compacted_waiting: false,
             total_cost_nanos: 120_000_000,
             root_cost_nanos: 120_000_000,
+            side_tokens: 0,
+            side_cost_nanos: None,
             descendant_cost_nanos: 0,
             descendant_count: 0,
             estimated: None,
@@ -3161,7 +3248,7 @@ mod history {
         }
         check_blocked(&mut pane);
         assert_eq!(pane.attach().unsent, attach.unsent);
-        let bar = super::super::composer::state_infobar(&pane.status).unwrap();
+        let bar = super::super::composer::state_infobar(&pane.status, false).unwrap();
         assert!(bar.message().contains("no longer exists on this server"));
         let reads = |requests: &[crate::opencode_chat::fake_server::RecordedRequest]| {
             requests.iter().filter(|r| r.path == path || r.path == messages).count()
@@ -3193,6 +3280,48 @@ mod history {
     #[test]
     fn deleted_messages_keep_work_until_retry() {
         deleted_session("/message");
+    }
+
+    /// A native tab whose session could not be opened says what went wrong in its own words, with
+    /// Try again: not OpenCode's words for an unsupported version, nor a terminal button.
+    #[test]
+    fn a_native_tab_that_could_not_open_says_why_and_tries_again() {
+        let dir = Scratch::created("native-failed");
+        let port = FakePort::new();
+        port.push_status(Status {
+            link: LinkState::Unsupported { version: "native".into(), why: "The endpoint is gone.".into() },
+            ..Status::default()
+        });
+        let mut pane = OpenCodePane::with_attach(
+            Box::new(port.clone()),
+            Attach { folder: dir.to_path_buf(), ..Default::default() },
+            Default::default(),
+        );
+        pane.set_native();
+        assert!(
+            matches!(&pane.status.link, LinkState::Unsupported { version, why } if version == "native" && why == "The endpoint is gone."),
+            "{:?}",
+            pane.status.link
+        );
+        let bar = super::super::composer::state_infobar(&pane.status, true).unwrap();
+        assert_eq!((bar.title(), bar.message()), ("Could not open the native agent", "The endpoint is gone"));
+        let opencode = super::super::composer::state_infobar(&pane.status, false).unwrap();
+        assert!(opencode.message().contains("OpenCode native is not supported"), "OpenCode's words stay its own");
+        let now = Instant::now();
+        let mut gfx = Gfx::new();
+        let mut bmp = Bitmap::new(900, 700);
+        let mut p = Painter::new(&mut bmp, &mut gfx, 1.0);
+        pane.draw(&mut p, &dark_pal(), Rect::new(0.0, 0.0, 900.0, 700.0), now, false, true);
+        let again = pane.composer.notice_action_rect(&mut p, super::super::composer::ACT_RETRY_HISTORY).unwrap();
+        assert!(
+            pane.composer.notice_action_rect(&mut p, super::super::composer::TEST_OPEN_TERMINAL_ID).is_none(),
+            "no terminal button"
+        );
+        click(&mut pane, again, now);
+        assert!(
+            matches!(port.take_commands().as_slice(), [Command::RetryHistory]),
+            "Try again asks for the opening again"
+        );
     }
 
     #[test]

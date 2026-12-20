@@ -429,10 +429,7 @@ impl Draw<'_> {
     /// The `@` file list or the Ctrl+R prompt search, drawn like the command list.
     fn popup(&mut self, p: &mut Painter, chat: &Chat, plan: popups::Plan) {
         let popups::Plan { kind, bounds: r, items, selected, first, visible } = plan;
-        p.rbox(r, 8.0, self.pal.popup_line);
-        p.rbox(r.inset(1.0), 7.0, self.pal.popup);
         self.hits.push((r, Target::Chat(Control::CommandBackground)));
-        let clip = p.clip(r);
         let heading = match kind {
             popups::Kind::Files if chat.popups.loading_files() => "Files · reading the session folder…".to_owned(),
             popups::Kind::Files => "Files · ↑↓ choose · Tab or Enter inserts · Esc closes".to_owned(),
@@ -440,40 +437,19 @@ impl Draw<'_> {
                 format!("Earlier prompts · search: {}▏ · Ctrl+R next · Enter fills", chat.popups.query)
             }
         };
-        p.text(Face::Ui, 11.0, r.x + 10.0, r.y + 11.0, &heading, self.pal.muted, r.w - 20.0);
-        if items.is_empty() {
-            let empty = match kind {
-                popups::Kind::Files if chat.popups.loading_files() => "",
-                popups::Kind::Files => "No matching file in the session folder.",
-                popups::Kind::History => "No earlier prompt matches. Up loads older history.",
-            };
-            p.text(
-                Face::Ui,
-                12.0,
-                r.x + 10.0,
-                r.y + popups::HEADER + popups::ROW / 2.0,
-                empty,
-                self.pal.muted,
-                r.w - 20.0,
-            );
+        let empty = match kind {
+            popups::Kind::Files if chat.popups.loading_files() => "",
+            popups::Kind::Files => "No matching file in the session folder.",
+            popups::Kind::History => "No earlier prompt matches. Up loads older history.",
+        };
+        let hovered = match self.hover {
+            Some(Target::Chat(Control::Popup(n))) => Some(n),
+            _ => None,
+        };
+        let plan = popups::Plan { kind, bounds: r, items, selected, first, visible };
+        for (row, n) in plan.draw(p, self.pal, &heading, empty, hovered) {
+            self.hits.push((row, Target::Chat(Control::Popup(n))));
         }
-        for (n, item) in items.iter().enumerate().skip(first).take(visible) {
-            let row = Rect::new(
-                r.x + 4.0,
-                r.y + popups::HEADER + (n - first) as f32 * popups::ROW,
-                r.w - 8.0,
-                popups::ROW - 1.0,
-            );
-            let target = Target::Chat(Control::Popup(n));
-            if n == selected || self.hover == Some(target) {
-                p.rbox(row, 5.0, if n == selected { self.pal.on } else { self.pal.hover });
-            }
-            let shown = item.split_whitespace().collect::<Vec<_>>().join(" ");
-            let face = if kind == popups::Kind::Files { Face::Mono } else { Face::Ui };
-            p.text(face, 12.0, row.x + 8.0, row.cy(), &shown, self.pal.text, row.w - 16.0);
-            self.hits.push((row, target));
-        }
-        p.restore(clip);
     }
 
     fn hit(&mut self, p: &mut Painter, r: Rect, label: &str, control: Control, picked: bool) {

@@ -78,7 +78,7 @@ fn a_session_reopens_where_it_was() {
         idle(&s, &wake);
         s.conversation()
     };
-    assert_eq!(before.len(), 2);
+    assert_eq!(before.len(), 3, "the prompt, the note of the date and branch, the answer");
     let (s, wake) = session(&model, &file);
     assert_eq!(json(&s.conversation()), json(&before));
     // It goes on from there: the second request carries the first turn.
@@ -132,11 +132,11 @@ fn a_last_line_cut_short_is_dropped_not_fatal() {
     std::fs::write(&file, &bytes).unwrap();
     let (history, conversation) =
         History::open(&file, "sess-1", Path::new("/w"), "sonnet", Default::default()).unwrap();
-    assert_eq!(conversation.len(), 2);
+    assert_eq!(conversation.len(), 3, "the prompt, its note and the answer");
     // The next record starts on a line of its own.
     history.message(&Message::user().with_text("after").with_generated_id_if_missing(), None).unwrap();
     let (_, again) = History::open(&file, "sess-1", Path::new("/w"), "sonnet", Default::default()).unwrap();
-    assert_eq!(again.len(), 3);
+    assert_eq!(again.len(), 4);
 }
 
 fn tool_turn(history: &History) {

@@ -2,18 +2,86 @@
 
 ## Unreleased
 
+- Background notices leave unread output available after archive gaps. Automatic wakes retry a missing key once.
+- Changing a connection or key protects pending output and notices without rebuilding command archives.
+- Command output hides keys even across page and file boundaries. A possible key prefix waits for more output or the end of the command.
+- A fork announces its own commands even when their IDs appeared in the original conversation.
+- Headless jobs keep reasoning separate for saved endpoints sharing an address.
+- An undo confirmed with a message that has a picture is made final with that message once the model's capability is known, instead of leaving the message held.
+- A fork takes over the conversation as it was, not the background work: it is not told that the original tab's work was lost, and that work goes on in the original tab.
+- A handover keeps every key the earlier session used out of the new one: of its file, and of what it is told and reads back, for work that had ended and for work that was still running.
+- No client follows a redirect to another address: the Responses transport of an API-key endpoint and the sign-in's token requests, as every other client before. Under the cache trial's request guard no redirect is followed and no request is sent again on its own.
+- Signed and encrypted reasoning stays with the connection it came from. Every provider and every saved endpoint has an identity of its provider, its endpoint name and its address, never of its key: switching between two connections under one address, or between two addresses of one provider, sends nothing of the first's reasoning to the second, and coming back replays its own. A session saved before goes on without that reasoning.
 - Native tabs recover queued prompts after quitting or a crash and skip prompts already recorded in the session.
 
 - Native chats can switch models, compact and hand over after recovering a partial history write.
 - Native sends ask before committing a staged undo. Recovered drafts stay in the message box or in a separate draft row until you send them.
+- Native handovers keep the worker bridge alive for pending jobs. Retrying a held summary respects Stop, also when it is sent after a restart from the save made before it left.
+- A native handover starts an MCP server anew when the old one crashed, instead of sharing its dead connection.
+- Closing a native tab no longer leaves an MCP server that stopped reading running for ever.
+- After a handover replaced an MCP server under its name, the same call is made to the new one instead of being refused as already running.
+
+- Native tabs keep background results through model changes, undo, compaction and handover. Long reports stay readable after reopening. A handover carries pending worker waits and leaves stopped results waiting for your next message.
 - Restoring a native session from two windows keeps both drafts and all held prompts. Native actions ask for confirmation again if taking over reveals changed history or a changed undo.
+- Native tabs signed in with ChatGPT send stable cache routing with their Responses requests. The sign-in check reports input and cached tokens across tool steps, later turns and a reopened session, and attempts sign-out on interruption.
+- API-key Responses sessions identify the endpoint independently of the key. If the endpoint rejects saved encrypted reasoning, Switch retries once without it and omits it for the rest of the session.
+
 - Native tabs keep held prompts through model changes and restart, and ask you to review changes from another window before sending.
+- Side questions use the tab’s model settings, show their token counts, and add their cost to the tab’s total.
+- Native pane fixes keep covered permission cards out of reach, wait for `@` file matches, reject stale diff comments, and keep forked permissions and live jobs separate. Side answers use the active context and survive model changes. New worktrees show how to initialize submodules.
+- A native tab can open another tab in a new Git worktree, starting from the current commit with a suggested name.
+- Right-click a sent prompt in a native chat to fork its earlier conversation into a new tab with the prompt ready to edit.
+- A fork is not opened on an endpoint that was replaced while its conversation was copied; the window says so, and the fork stays saved.
+- Select lines in a native tab’s Files diff and add comments as quotes in the draft. Several comments can be collected before sending.
+- Use `/btw` in a native tab to ask a side question while the main conversation runs. The reply opens in a temporary card.
+- Type `@` in a native tab’s message box to find files and folders in its working folder. The picker skips ignored paths.
+- The Agents and Shells panels in native and OpenCode chats show running entries first, newest first. Worker jobs and subagents share one list, and new entries above the visible cards keep the reader’s place.
 - A native session has one writer across windows and headless jobs. A second tab can read it and continue when the first closes.
+- A native tab reopened with a waiting approval or question shows it even if you pick another model while the tab opens. The choice takes effect after the turn settles.
+- Native tabs keep a model choice made while the session opens and apply it when ready, including after **Try again**.
+- A model picked while a native tab opens is used for its handover's first message. The tab keeps its instruction notices and finishes saving any staged message before changing models.
+- A path that does not answer in time is not asked again while a native tab opens: the project's instructions are still read, on their own time, when the place of the global file is slow or offline. It could cost them their time too, and the tab could wait for good.
+- A native tab says again when an instruction file that was read well is missing or cannot be read at a later opening. That was said once for ever.
+- **Try again** in a native tab takes the session at once when it opened before the pane looked. The tab could stay at Connecting until something else woke it.
+- Instruction notices and `/mcp` results in a native tab stay where they came in the conversation: new messages come after them. They stayed below the newest message for ever.
+- A native tab whose session could not be opened says what went wrong, with Try again. It showed the words for an unsupported OpenCode version and a button to open a terminal.
+- Headless jobs say on stderr what was cut or left out of their instructions. The events on stdout are as before.
+- Native tabs read the global instructions and the project's instructions each within three seconds. A slow project folder no longer takes the global ones down: a part that takes too long is left out on its own and said so. A file that was left out, then sent, then left out again is said again.
+- Native tabs keep their starting instructions when changing effort or allowing an MCP server. Tabs open in the background, report unavailable instruction files, and show every instruction notice and /mcp entry in the chat. Headless jobs use the same instructions and skills.
+
+- Native tabs read **global instructions**: your rules for every project, from Switch's own `AGENTS.md` in its settings folder, or from `~/.claude/CLAUDE.md` while there is none, so they apply from the start and need no Claude. Settings › Native agent shows which file is in use, makes Switch's own (empty or as a copy of Claude's) or opens it, and takes another file or none. The project's instructions win where they disagree.
+- Native tabs also read skills from Switch's own folder (Settings › Native agent › Skills) and from a project's `.agents/skills`. On equal names a project's comes first, and Switch's own before Claude's.
+- Project instructions in native tabs go up to 64 KiB (it was 32). The tab now says when a file was cut or left out, and once per session when one is over 16 KiB; the agent is asked to keep such files short and to suggest shortening them, never to cut them unasked.
+- Switch's settings folder is shown in Settings, opened from there and given to native tabs as a normal path on Windows. It was shown with Windows' `\\?\` long-path form, which "Open" may fail on and `git` and `cmd` refuse.
+- A long instruction file that native tabs cut at the limit no longer ends in a broken character.
+- Native tabs do not send a project file that is a link to a file outside the project or to a private file (an `AGENTS.md`, a `CLAUDE.md` or a `SKILL.md`), and the Skill tool gives an error instead of returning one; the tab says so. A folder you did not trust could otherwise have a key file sent to the model. The files you chose in Settings may still be links.
+- Settings › Native agent › Open for Switch's skills folder works on Linux and macOS; it failed every time there. The folder is made readable by you alone, as the settings folder is.
+- Settings › Native agent looks at, makes and opens its files in the background, so a path on a slow or offline share no longer freezes the page, which shows what it last found meanwhile.
 - Native tabs save any waiting tool results before compaction, handover, model changes, or closing.
 - The native agent keeps completed tool results in the conversation if a save fails, and retries the save before accepting more work.
 
 - The headless native agent keeps prompt acknowledgements and turn results in order when a save fails or a job is stopped. It reports unsupported pictures before sending a request and keeps the final result after its background shell status.
+- The headless binary reads a saved endpoint's key for its own address, as the window does, and refuses one saved for another address without sending anything. Its commands and MCP servers start without every provider's key variable, and a subagent runs in its model's saved context window.
+- A native session opened again on another day or git branch no longer loses the provider's prompt cache: the date and branch moved out of the system prompt into a note after your message, sent again only when they change. MCP tools are sent in order of name, whatever order their servers start in.
+- A native tab's context size no longer drops to zero, or jumps to the whole turn's sum, with gateway models that count tokens only at the end of a turn. Cached tokens that an endpoint does not report are no longer saved as zero.
+- After an undo, a native tab's context size is measured again instead of staying at the size before the undo, and its token breakdown shows one call's figures rather than a whole turn's beside them. Pricing the average call can give a high or low estimate when the calls fell into different tiers.
+- A native session reopened while a call waits for approval still shares a turn's summed token count over its calls, including those before a steering message and those saved with all-zero usage by older versions.
+- An MCP server's instructions are no longer lost when the first of its tools is held back by a subagent's tool list or the headless binary's exclusions. A tool schema's keys are sent in one order whatever order the server lists them, so the provider's cache holds after the session is reopened.
+- The date and the git branch are told to the model again when they change during a running turn and a message goes in mid-turn, not only with the next message.
+- The cache trial (`cache_trial`) budgets 600,000 input tokens across at most nine requests, retries included, and stops if the endpoint omits input usage. It offers read-only tools and refuses every tool call before it runs.
+- The cache trial's request limits are asked before every request, on a provider of the list as on an endpoint of your own.
 
+- Native agent sends pictures to custom gateway model names once the capability lookup finishes.
+
+- Native agent keeps a new provider when its first key save is interrupted, uses replacement keys in open tabs, and reads reported context windows with the model list. Sends with pictures wait briefly for the model capability lookup.
+
+- Native agent saves API keys for their current origin and asks for them again when it changes. Settings finishes queued key changes at exit or retries interrupted deletions at the next start. Model refresh checks named models first and keeps earlier context windows when discovery falls back.
+- A native tab keeps the key of the endpoint it opened on, and reads it again for each of its requests: its turns, side questions, subagents, titles and summaries. Moved to another endpoint, it reads that one's key from then on; the key of the endpoint before is never sent to the new address. An endpoint replaced or moved in Settings leaves its open tabs as they were: nothing is sent, and the tab says its endpoint changed.
+- Settings › Native agent: **Add a provider** is a list to search, with every model provider that oi-kit brings: about 60 presets such as DeepSeek, Groq, Mistral, Moonshot, Z.AI, Fireworks, Together, OpenCode Zen, LM Studio and llama-swap, plus OpenAI, Anthropic, Google Gemini, OpenRouter, Ollama, Azure AI Foundry, Databricks and Snowflake. Each asks only for its key (with a link to the page that gives one) or its address, and shows the host the key goes to. **Custom endpoint** and the ChatGPT sign-in work as before. The endpoints are kept apart in the settings file, so an older Switch leaves them alone. None of these providers has been run against the real service yet.
+- Native agent: a picture pasted into a chat on an OpenAI-compatible or Responses endpoint reaches the model. It was replaced by a line saying the image was omitted, on every model. Models known to take no pictures still get that line.
+- Native agent: **Read models** refreshes context windows from the provider and keeps manual limits. Picture attachments are sent as image parts, and paths typed in a prompt stay text. Settings checks and saves provider keys in the background.
+
+- **A native tab wakes its agent when background work ends.** A command started in the background or moved there at its time limit, a long call of an MCP server, and the jobs claude-workers' bridge starts tell the agent when they end, with their output: between two steps of a running turn, or by starting a turn in an idle tab (a small "Task notification" line says why). Each end is told once, also through a compaction, an undo, a model pick or a restart; the news does not start a turn's budget of model calls over, and a turn that only news started stops after 40 model calls and says so. `BashOutput` reads a long report part by part.
 - Switch keeps originals when a handover's first message has no finished answer, when work continues after a skill handover, or when an account copy no longer proves the current original.
 
 - A rewind or a new attachment with conversation content makes an earlier handover summary stale and keeps the original session. Switch also keeps the original when it sees an attachment type it does not recognize.
@@ -26,9 +94,15 @@
   automatic summaries with increasing pauses. A saved summary clears the full-context warning and
   keeps any open subagent transcript in view. Open tabs check the gateway address and format before
   using its wait or model, and Settings refreshes endpoint rows when another window changes them.
+- Every key a native session used stays out of its file and of what it shows: a replaced key together with the one before it, from the moment the first request could carry it, also in a tab opened while its key was still being saved.
 
 - Native agent tabs: an automatic summary is always a **compaction in the same session**, whatever Settings › Handovers says under "Where it continues" (that setting is for Claude tabs, and its help lines say so now). It is quiet: no toast, and nothing in the chat but the muted "Context compacted" line with the summary folded away. The messages, the scroll place and unsent text stay as they are; a message sent while the summary is written is kept, and the summary is written again once the tab is idle; a failure is still said. "Hand over to a new session" stays in the tab's menu.
 - Settings › Native agent: **Wait for a cold cache** is each endpoint's own (under the endpoint, beside its key) instead of one value for all of them. On "Default" it follows the endpoint's format: 55 minutes for Anthropic, 28 for OpenAI-compatible and 30 for OpenAI Responses. They are estimates set just before the gateway lets an idle conversation go (claude-workers 0.8.1: 59 minutes for Claude, 30 for Codex). A native tab uses the wait of the endpoint it is on, also after its model is switched to another endpoint; the tab keeps its token count and idle time over the switch, so a compaction that was waiting is not lost. GPT through the gateway (Codex) now lands an early compaction too; a Responses endpoint with an API key never does and has no wait row. A wait changed in Settings, or brought in by another window's save, is judged at once for open tabs. A single `coldMinutes` saved by an earlier Switch is taken over by every endpoint without a value of its own and leaves the file at the first save; a saved value that is not among the choices is shown as it is, not as another choice.
+
+- The ChatGPT sign-in check tries to sign out on interruption, budgets every inference attempt and shows the cached share of each request.
+
+- ChatGPT sign-in sends the native agent's system prompt in a form eligible for caching, with a fallback for models that refuse it.
+- The native agent's ChatGPT sign-in check compares prompt caching at three sizes and reports the result after sign-out.
 
 ## 0.1.29 (2026-12-18)
 
