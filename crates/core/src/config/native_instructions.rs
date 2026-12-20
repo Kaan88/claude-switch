@@ -101,13 +101,18 @@ pub fn create_instructions(file: &Path, from: Option<&Path>) -> Result<(), Refus
 /// Makes `folder`, Switch's skills folder in its settings folder, when it is missing: as that
 /// folder is made, readable by the owner alone on Unix. One that is there is kept as it is.
 pub fn create_skills_folder(folder: &Path) -> Result<(), Refusal> {
-    match std::fs::symlink_metadata(folder) {
+    match std::fs::metadata(folder) {
         Ok(meta) if meta.is_dir() => return Ok(()),
         Ok(_) => return Err(Refusal::Invalid(format!("{} is not a folder.", folder.display()))),
         Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
             return Err(crate::util::io_refusal("inspect", folder, &e));
         }
-        Err(_) => {}
+        Err(_) => {
+            // A broken link is already an entry and must be kept as it is.
+            if std::fs::symlink_metadata(folder).is_ok() {
+                return Err(Refusal::Invalid(format!("{} is not a folder.", folder.display())));
+            }
+        }
     }
     crate::util::ensure_parent(folder)?;
     crate::util::private_dir(folder).map_err(|e| crate::util::io_refusal("create the folder", folder, &e))
@@ -190,6 +195,28 @@ mod tests {
             assert_eq!(plain(Path::new(r"\\?\UNC\server\share\x")), PathBuf::from(r"\\server\share\x"));
             assert_eq!(plain(Path::new(r"C:\x")), PathBuf::from(r"C:\x"));
         }
+    }
+
+    #[test]
+    fn open_uses_a_linked_skills_folder() {
+        let t = TempDir::new("native-linked-skills");
+        let folder = native_folder(&t.roots()).join("skills");
+        let target = folder.with_file_name("shared");
+        std::fs::create_dir_all(&target).unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&target, &folder).unwrap();
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt as _;
+            let status = std::process::Command::new("cmd.exe")
+                .raw_arg(format!("/c mklink /J \"{}\" \"{}\"", folder.display(), target.display()))
+                .output()
+                .unwrap()
+                .status;
+            assert!(status.success());
+        }
+        create_skills_folder(&folder).unwrap();
+        assert_eq!(std::fs::canonicalize(folder).unwrap(), std::fs::canonicalize(target).unwrap());
     }
 
     /// Unix: Switch's skills folder sits in the settings folder, which holds the keys: it is made
