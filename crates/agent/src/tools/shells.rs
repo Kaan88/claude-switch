@@ -960,11 +960,7 @@ impl BashOutput {
         let from = scan.offset(id);
         let (text, lost, more, to) = if let Some(capture) = &shell.capture {
             let mut capture = capture.lock().unwrap();
-            let text = if request.is_empty() {
-                capture.preview(true, true, filter.as_ref())
-            } else {
-                capture.preview_at(from, filter.as_ref())
-            };
+            let text = capture.preview_at(from, filter.as_ref());
             (text, 0, 0, capture.total())
         } else {
             let out = shell.out.lock().unwrap();

@@ -158,14 +158,15 @@ fn result(b: &Background, read: usize) -> (String, String, usize) {
         return (String::new(), note.to_owned(), read);
     }
     if let Some((text, to)) = b.command_preview(read) {
-        let note = if !text.trim().is_empty() {
+        let text = text.trim();
+        let note = if !text.is_empty() {
             ""
         } else if matches!(b.ending(), Some(Ending::Exit(code)) if code != 0) {
             crate::tools::bash::NO_INPUT
         } else {
             "It wrote nothing that you have not read."
         };
-        return (text, note.to_owned(), to);
+        return (text.to_owned(), note.to_owned(), to);
     }
     let (text, lost) = b.unread(read);
     let text = text.trim();
