@@ -693,7 +693,7 @@ fn a_side_question_follows_the_sessions_rule_for_pictures() {
             pictures: vec![("image/png".into(), "AQID".into())],
         });
         tab.settle();
-        assert_eq!(tab.session.side_question("And now?".into()).run().unwrap().text, "A dot too.");
+        assert_eq!(tab.session.side_question("Which?".into()).run().unwrap().text, "A dot too.");
         let r = server.model_requests();
         assert_eq!(r.len(), 2, "{model}");
         asks_like(format, &r[0], &r[1], &format!("the side question, {model}"));

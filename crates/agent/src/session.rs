@@ -331,14 +331,13 @@ impl Session {
 
     /// Opens a tab's history on the window thread and builds its client on the first turn's worker.
     pub fn open_tab(
-        id: impl Into<String>,
+        id: String,
         config: Config,
         file: Option<&std::path::Path>,
         wake: Wake,
         key_loader: Option<KeyLoader>,
     ) -> anyhow::Result<Session> {
         anyhow::ensure!(crate::redact::Redactor::can_hide(&config.api_key), crate::redact::RESERVED_KEY);
-        let id = id.into();
         match file {
             Some(file) => {
                 let (history, conversation) = History::open(file, &id, &config.cwd, &config.model)?;
