@@ -57,8 +57,8 @@ fn no_tool_runs_though_the_tools_are_offered_and_none_asks() {
         ],
     );
 
-    let names: Vec<&str> =
-        requests[0].json()["tools"].as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap()).collect();
+    let body = requests[0].json();
+    let names: Vec<&str> = body["tools"].as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap()).collect();
     assert!(names.contains(&"Read") && names.contains(&"Write"), "offered as ever: {names:?}");
     // Three model calls: each refusal is the call's result, and the turn went on to its end.
     assert_eq!(requests.len(), 3, "{events:?}");

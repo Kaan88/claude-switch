@@ -350,7 +350,8 @@ fn a_servers_instructions_go_with_its_first_offered_tool() {
     }
     let r = model.model_requests();
     for r in &r {
-        let tools = r.json()["tools"].as_array().unwrap();
+        let body = r.json();
+        let tools = body["tools"].as_array().unwrap();
         assert!(tools.iter().all(|t| t["name"] != "mcp__alpha__echo"), "held back: {tools:?}");
         let fail = tools.iter().find(|t| t["name"] == "mcp__alpha__fail").expect("the other tool is offered");
         assert!(fail["description"].as_str().unwrap().contains("Echo repeats its text."), "{fail}");
@@ -380,7 +381,8 @@ fn schema_keys_come_in_one_order_whatever_the_server_lists() {
         Tab::open(c, &d.0.join(format!("{i}.jsonl"))).turn("Hello");
     }
     let r = model.model_requests();
-    let tools = r[0].json()["tools"].as_array().unwrap();
+    let body = r[0].json();
+    let tools = body["tools"].as_array().unwrap();
     let echo = tools.iter().find(|t| t["name"] == "mcp__alpha__echo").unwrap();
     assert_eq!(
         echo["input_schema"].to_string(),
@@ -442,7 +444,7 @@ fn the_date_and_branch_are_told_again_when_a_message_goes_in_mid_turn() {
     for format in FORMATS {
         let d = Dir::project(&format!("note-mid-{format:?}"));
         let file = d.0.join("s.jsonl");
-        let (gate, open) = mpsc::channel();
+        let (open, gate) = mpsc::channel();
         let look = [Call("g1", "Glob", json!({"pattern": "*"}))];
         let model = FakeModel::start(vec![
             Reply::Gate(gate, Box::new(reply(format, &["Looking."], &look))),
