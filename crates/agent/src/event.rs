@@ -18,12 +18,10 @@ pub enum Event {
     Usage(Usage),
     /// The turn is over and the session waits for the next message.
     Idle(End),
-    /// Messages sent while a turn ran that were not sent because the turn was stopped.
-    Unsent(Vec<String>),
-    /// This many sent messages are in the conversation and saved, in the order they were sent: one
-    /// that started a turn, or ones the running turn took between two steps. Before that turn's
-    /// `Idle`.
-    Taken(usize),
+    /// Messages returned after stopping or a save failure.
+    Unsent(Vec<Unsent>),
+    /// The submitted message with this id is in the conversation and saved.
+    Taken(String),
     /// A model call is about to be made.
     Calling,
     /// A model call failed and is made again ([`crate::retry::listen`]).
@@ -42,6 +40,12 @@ pub enum Event {
     Shells,
     /// The session's title, once the model has named it (`Session::name_itself`).
     Title(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Unsent {
+    pub id: String,
+    pub text: String,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]

@@ -250,12 +250,6 @@ async fn connect(
     }
     let env: HashMap<_, _> = spec.env.iter().cloned().collect();
     command.envs(env);
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt as _;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        command.creation_flags(CREATE_NO_WINDOW);
-    }
     #[cfg(target_os = "linux")]
     // SAFETY: one system call between the fork and the program. It asks for SIGTERM when the thread
     // that starts the server ends, which is one of the runtime's workers: they last as the process.

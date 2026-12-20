@@ -39,6 +39,56 @@ fn a_plain_answer() {
 }
 
 #[test]
+fn pictures_are_refused_before_calling_a_text_only_model() {
+    let place = Place::new("pictures");
+    let model = FakeModel::start(vec![says("Unexpected call.")]);
+    let mut job = place.start(&model, &[]);
+    job.write(
+        &json!({"type": "user", "message": {"role": "user", "content": [
+            {"type": "text", "text": "Read this"},
+            {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "AA=="}}
+        ]}})
+        .to_string(),
+    );
+    job.close();
+    let end = job.end();
+    assert_eq!(end.code, Some(2));
+    assert_eq!(end.last()["result"], "The selected model does not support pictures.");
+    assert!(model.model_requests().is_empty());
+}
+
+#[test]
+fn an_idless_openai_stream_keeps_split_text_and_redaction_together() {
+    let place = Place::new("idless-openai");
+    let (first, last) = KEY.split_at(KEY.len() / 2);
+    let start = format!("Before {first}");
+    let finish = format!("{last} after.");
+    let Reply::Sse(mut chunks) = fake::openai_turn(&[&start, &finish], &[], None) else {
+        unreachable!();
+    };
+    for (_, chunk) in &mut chunks {
+        if let Ok(mut value) = serde_json::from_str::<Value>(chunk.trim_start_matches("data: ").trim()) {
+            value.as_object_mut().unwrap().remove("id");
+            *chunk = format!("data: {value}\n\n");
+        }
+    }
+    let model = FakeModel::start(vec![Reply::Sse(chunks)]);
+    let args = ["--model", "test", "--api-format", "openai", "--base-url", &model.url, "--api-key-env", KEY_VARIABLE];
+    let mut job = Job::start(place.bare(&args));
+    job.prompt("u1", "go");
+    job.close();
+    let end = job.end();
+    let answer = "Before [key removed] after.";
+    assert_eq!(end.code, Some(0));
+    assert!(end.last()["result"] == answer, "the final text was split or redaction failed");
+    let blocks = end.blocks("text");
+    assert_eq!(blocks.len(), 1);
+    assert!(blocks[0]["text"] == answer, "the stream's text was split or redaction failed");
+    let history = place.history();
+    assert!(history.contains(answer) && !history.contains(KEY), "history did not redact the joined text");
+}
+
+#[test]
 fn every_wire_format_takes_the_key() {
     for (format, reply) in [
         ("openai", fake::openai_turn(&["Hi."], &[], None)),
@@ -261,6 +311,25 @@ fn a_failing_provider_is_tried_again_and_then_ends_the_turn() {
 }
 
 #[test]
+fn a_retry_hides_the_debug_escaped_key() {
+    let place = Place::new("escaped-retry");
+    let key = "dummy-quoted-\"and\\escaped";
+    let model =
+        FakeModel::start(vec![fake::error(true, 500, "api_error", &format!("Rate limited: {key}")), says("OK.")]);
+    let mut cmd = place.command(&model, &[]);
+    cmd.env(KEY_VARIABLE, key);
+    let mut job = Job::start(cmd);
+    job.prompt("u1", "go");
+    job.close();
+    let end = job.end();
+    assert_eq!(end.code, Some(0));
+    let retries = end.of("system", "api_retry");
+    assert_eq!(retries.len(), 1);
+    let error = retries[0]["error"].as_str().unwrap();
+    assert!(error.contains("[key removed]") && !error.contains("dummy-quoted-"), "retry leaked the test key");
+}
+
+#[test]
 fn an_account_out_of_usage_has_its_own_code() {
     for (status, name) in [(429, "rate"), (402, "credits")] {
         let place = Place::new(name);
@@ -388,6 +457,51 @@ fn a_finished_turn_waits_for_its_background_command() {
     assert_eq!(results, ["It runs.", "It is done."]);
     let told = model.model_requests()[2].json()["messages"].to_string();
     assert!(told.contains("bash_1") && told.contains("finished with exit code 0"), "{told}");
+}
+
+#[test]
+fn a_successful_kill_publishes_the_shell_end_before_the_final_result() {
+    let place = Place::new("kill-background");
+    let command = sleeper(&place);
+    let model = FakeModel::start(vec![
+        calls(&[Call("start", "Bash", json!({"command": command, "run_in_background": true}))]),
+        calls(&[Call("kill", "KillShell", json!({"shell_id": "bash_1"}))]),
+        says("Report."),
+    ]);
+    let end = run(&place, &model, &["--allowedTools", &format!("Bash({command}:*)")], "go");
+    assert_eq!(end.last()["result"], "Report.");
+    let killed = end.events.iter().position(|e| {
+        e["message"]["content"][0]["tool_use_id"] == "kill" && e["message"]["content"][0]["is_error"] == false
+    });
+    let ended = end.events.iter().position(|e| e["subtype"] == "background_tasks_changed" && e["tasks"] == json!([]));
+    assert!(ended.zip(killed).is_some_and(|(ended, killed)| ended < killed));
+}
+
+#[cfg(unix)]
+#[test]
+fn a_headless_job_can_wait_for_children_with_sigchld_ignored_at_start() {
+    use std::os::unix::process::CommandExt as _;
+
+    let place = Place::new("sigchld");
+    let model = FakeModel::start(vec![bash("print", "echo waited"), says("Done.")]);
+    let mut cmd = place.command(&model, &["--allowedTools", "Bash(echo:*)"]);
+    // SAFETY: this only changes a signal disposition in the forked child before exec.
+    unsafe {
+        cmd.pre_exec(|| {
+            if libc::signal(libc::SIGCHLD, libc::SIG_IGN) == libc::SIG_ERR {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    let mut job = Job::start(cmd);
+    job.prompt("u1", "go");
+    job.close();
+    let end = job.end();
+    assert_eq!(end.code, Some(0));
+    let results = end.blocks("tool_result");
+    assert_eq!(results[0]["is_error"], false);
+    assert!(results[0]["content"].as_str().unwrap().contains("waited"));
 }
 
 #[test]
@@ -744,6 +858,25 @@ fn a_command_gets_no_key_wherever_it_came_from() {
             assert!(!printed.contains(name), "{source}: {name} in {printed}");
         }
     }
+}
+
+#[test]
+fn a_short_key_only_removes_the_source_and_exact_duplicates() {
+    let place = Place::new("short-key");
+    let print = if cfg!(windows) { "cmd /c set" } else { "printenv" };
+    let rule = format!("Bash({print}:*)");
+    let model = FakeModel::start(vec![bash("print", print), says("Done.")]);
+    let mut cmd = place.command(&model, &["--allowedTools", &rule]);
+    cmd.env(KEY_VARIABLE, "a").env("EXACT_ALIAS", "a").env("KEEP_THIS", "a regular value");
+    let mut job = Job::start(cmd);
+    job.prompt("u1", "go");
+    job.close();
+    let end = job.end();
+    assert_eq!(end.code, Some(0));
+    let blocks = end.blocks("tool_result");
+    let printed = blocks[0]["content"].as_str().unwrap();
+    assert!(printed.contains("KEEP_THIS=a regular value"));
+    assert!(!printed.contains(KEY_VARIABLE) && !printed.contains("EXACT_ALIAS"));
 }
 
 /// The words that give the events and the session's file their shape are never taken for the key
