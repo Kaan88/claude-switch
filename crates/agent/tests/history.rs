@@ -328,6 +328,44 @@ fn a_picture_goes_to_the_model_and_round_trips_in_claude_codes_shape() {
 }
 
 #[test]
+fn switching_to_a_text_model_omits_attached_and_read_pictures_from_requests() {
+    let dir = Dir::new("switch-pictures");
+    let file = dir.0.join("session.jsonl");
+    std::fs::write(dir.0.join("picture.png"), b"\x89PNG\r\n\x1a\nfixture").unwrap();
+    let read = fake::Call("read-picture", "Read", serde_json::json!({"file_path": "picture.png"}));
+    let model = FakeModel::start(vec![
+        fake::anthropic_turn(&[], &[read], Tokens::default()),
+        fake::anthropic_turn(&["Both pictures received."], &[], Tokens::default()),
+        fake::openai_turn(&["Text received."], &[], Some(Tokens::default())),
+    ]);
+    let (tx, rx) = mpsc::channel();
+    let wake: claude_switch_agent::Wake = Arc::new(move || {
+        let _ = tx.send(());
+    });
+    let mut vision = Config::new(Format::Anthropic, &model.url, Secret::new("k"), "claude-sonnet-4-5");
+    vision.cwd = dir.0.clone();
+    let session = Session::open_file("pictures", vision, &file, wake.clone()).unwrap();
+    session.send(claude_switch_agent::Prompt {
+        text: "Read the other picture.".into(),
+        pictures: vec![("image/png".into(), "iVBORw0KGgo=".into())],
+    });
+    idle(&session, &rx);
+    let before = model.model_requests()[1].json().to_string();
+    assert_eq!(before.matches("\"type\":\"image\"").count(), 2);
+
+    let mut words = Config::new(Format::OpenAi, &model.url, Secret::new("k"), "gpt-3.5-turbo");
+    words.cwd = dir.0.clone();
+    assert_eq!(claude_switch_agent::probe::takes_pictures(words.format, &words.model), Some(false));
+    let session = session.reopen_file(words, wake).unwrap();
+    session.send("Keep going.");
+    idle(&session, &rx);
+    let after = model.model_requests()[2].json().to_string();
+    assert_eq!(after.matches("[image omitted: this provider takes no pictures]").count(), 2);
+    assert!(!after.contains("iVBORw0KGgo"));
+    assert!(std::fs::read_to_string(file).unwrap().contains("iVBORw0KGgo="));
+}
+
+#[test]
 fn a_session_names_itself_once_from_the_first_prompt() {
     let dir = Dir::new("title");
     let file = dir.0.join("s.jsonl");

@@ -91,8 +91,7 @@ fn build_with(config: &Config, session: Option<&str>) -> anyhow::Result<Client> 
                 ("reasoning_effort".to_string(), json!(effort)),
                 ("store".to_string(), json!(false)),
             ]));
-            let inner = OpenAiProviderBuilder::new(client).base_path("responses").name("chatgpt-responses").build();
-            Arc::new(Instructions { inner: Arc::new(inner) })
+            Arc::new(OpenAiProviderBuilder::new(client).base_path("responses").name("chatgpt-responses").build())
         }
         Format::Anthropic => {
             let auth = if key.is_empty() {
@@ -116,17 +115,23 @@ fn build_with(config: &Config, session: Option<&str>) -> anyhow::Result<Client> 
             )
         }
     };
+    let provider = Arc::new(RequestView {
+        inner: provider,
+        instructions: config.format == Format::Responses,
+        text_only: crate::probe::takes_pictures(config.format, &config.model) == Some(false),
+    });
     Ok(Client { provider, model })
 }
 
-/// The Responses API through oi-kit with the system prompt as `instructions`: ChatGPT sign-in
-/// refuses a `system` message, which oi-kit's Responses request would otherwise start with.
-struct Instructions {
+/// Project request-only details while keeping the conversation and its pictures intact.
+struct RequestView {
     inner: Arc<dyn Provider>,
+    instructions: bool,
+    text_only: bool,
 }
 
 #[async_trait]
-impl Provider for Instructions {
+impl Provider for RequestView {
     fn get_name(&self) -> &str {
         self.inner.get_name()
     }
@@ -138,14 +143,26 @@ impl Provider for Instructions {
         messages: &[Message],
         tools: &[Tool],
     ) -> Result<MessageStream, ProviderError> {
-        let config = if system.is_empty() {
-            model_config.clone()
+        let projected;
+        let messages = if self.text_only {
+            projected = crate::pictures::without_pictures(messages);
+            &projected
         } else {
-            model_config
-                .clone()
-                .with_merged_request_params(HashMap::from([("instructions".to_string(), json!(system))]))
+            messages
         };
-        self.inner.stream(&config, "", messages, tools).await
+        if self.instructions {
+            // ChatGPT sign-in accepts the system prompt as instructions.
+            let config = if system.is_empty() {
+                model_config.clone()
+            } else {
+                model_config
+                    .clone()
+                    .with_merged_request_params(HashMap::from([("instructions".to_string(), json!(system))]))
+            };
+            self.inner.stream(&config, "", messages, tools).await
+        } else {
+            self.inner.stream(model_config, system, messages, tools).await
+        }
     }
 
     async fn get_context_limit(&self, model: &str, override_limit: Option<usize>) -> usize {

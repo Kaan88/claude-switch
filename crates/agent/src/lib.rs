@@ -20,6 +20,7 @@ pub mod mcp;
 mod news;
 pub mod orphans;
 pub mod pdf_worker;
+mod pictures;
 pub mod probe;
 pub mod prompt;
 pub mod provider;

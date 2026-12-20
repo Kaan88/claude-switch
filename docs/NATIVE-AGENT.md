@@ -60,6 +60,7 @@ skills, and the tools of the tab's MCP servers.
   confirmed picture support. It extracts text from PDFs up to 16 MiB in a separate process
   with a 384 MiB memory limit and an eight-second deadline. Use `pages` with a page
   number or range such as `3-8`, up to 20 pages at a time.
+  Switching to a known text-only model replaces old pictures with a marker in its requests.
 
 ## Background work
 
