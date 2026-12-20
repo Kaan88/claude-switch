@@ -109,13 +109,23 @@ pub(crate) fn started_job(answer: &str) -> Option<&str> {
 
 /// How one piece of work ended, in a sentence.
 fn summary(b: &Background) -> String {
-    let what = if b.is_call() { "Background call" } else { "Background command" };
+    let what = if b.is_agent() {
+        "Subagent"
+    } else if b.is_call() {
+        "Background call"
+    } else {
+        "Background command"
+    };
     let title = inside(&short(b.title(), 200));
     let after = b.lasted().map(duration).unwrap_or_default();
     match b.ending() {
         Some(Ending::Lost) => format!("{what} \"{title}\" ended when the session was closed."),
-        Some(Ending::Exit(0)) if b.is_call() => format!("{what} \"{title}\" was answered after {after}."),
-        Some(Ending::Exit(_)) if b.is_call() => format!("{what} \"{title}\" was answered with an error after {after}."),
+        Some(Ending::Exit(0)) if b.is_call() || b.is_agent() => {
+            format!("{what} \"{title}\" was answered after {after}.")
+        }
+        Some(Ending::Exit(_)) if b.is_call() || b.is_agent() => {
+            format!("{what} \"{title}\" was answered with an error after {after}.")
+        }
         Some(Ending::Exit(code)) => format!("{what} \"{title}\" finished with exit code {code} after {after}."),
         Some(Ending::Expired) => format!("{what} \"{title}\" was ended: it still ran after {after}."),
         Some(Ending::Failed(why)) => format!("{what} \"{title}\" could not be waited for: {}", inside(&why)),
@@ -126,7 +136,9 @@ fn summary(b: &Background) -> String {
 /// The end of what the model has not read yet, and what to say of the rest.
 fn result(b: &Background) -> (String, &'static str) {
     if matches!(b.ending(), Some(Ending::Lost)) {
-        let note = if b.is_call() {
+        let note = if b.is_agent() {
+            "Start a new subagent if you still need the result."
+        } else if b.is_call() {
             "No answer will come from it any more. What it waited for may have ended, gone on or been stopped \
              meanwhile. Make the same call again to find out: a worker's job keeps its answer under its job ID."
         } else {
@@ -233,6 +245,7 @@ pub(crate) fn lost(conversation: &Conversation) -> (Vec<Lost>, u64) {
                     let mcp = name.strip_prefix(crate::mcp::PREFIX).and_then(|t| t.split_once("__"));
                     let moved = || text.rsplit_once(MOVED).map(|(_, rest)| rest);
                     let after = match name.as_str() {
+                        "Task" => text.strip_prefix(crate::subagents::STARTED),
                         "Bash" => text.strip_prefix(STARTED).or_else(moved),
                         _ if mcp.is_some() => moved(),
                         _ => None,

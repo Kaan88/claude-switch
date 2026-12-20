@@ -79,6 +79,7 @@ pub(crate) fn clean_title(answer: &str) -> Option<String> {
 }
 
 pub struct Session {
+    owner: bool,
     inner: Arc<Inner>,
 }
 
@@ -362,7 +363,7 @@ impl Session {
         }
         let subagents = (!config.child).then(|| {
             let dir = file.as_ref().map(|f| f.path().with_extension("agents"));
-            Arc::new(crate::subagents::Subagents::new(&id, config.clone(), dir))
+            Arc::new(crate::subagents::Subagents::new(&id, config.clone(), dir, tools.context().shells.clone()))
         });
         if let Some(s) = &subagents {
             tools = tools.with_subagents(s.clone(), &config.subagent_models, s.agents());
@@ -416,7 +417,7 @@ impl Session {
             inner.events.push([Event::Shells]);
             inner.wake_soon();
         }));
-        Ok(Session { inner })
+        Ok(Session { inner, owner: true })
     }
 
     pub fn id(&self) -> &str {
@@ -550,7 +551,7 @@ impl Session {
 
     /// Another handle on this session.
     pub(crate) fn handle(&self) -> Session {
-        Session { inner: self.inner.clone() }
+        Session { inner: self.inner.clone(), owner: false }
     }
 
     /// The session's MCP servers and where each stands.
@@ -572,6 +573,7 @@ impl Session {
     pub fn answer_child(&self, child: &str, call: &str, answer: Answer) {
         if let Some(s) = &self.inner.subagents {
             s.answer(child, call, answer);
+            self.inner.wake_soon();
         }
     }
 
@@ -718,7 +720,7 @@ impl Session {
         if let Some(cancel) = &state.cancel {
             cancel.cancel();
         }
-        state.quiet |= state.running || !state.asking.is_empty();
+        state.quiet = true;
         let unsent: Vec<String> = state.queue.drain(..).map(|p| p.text).collect();
         let asking = !std::mem::take(&mut state.asking).is_empty() && !state.running;
         if asking {
@@ -800,6 +802,9 @@ impl Session {
 
 impl Drop for Session {
     fn drop(&mut self) {
+        if !self.owner {
+            return;
+        }
         let mut state = self.inner.state.lock().unwrap();
         state.closed = true;
         if let Some(cancel) = &state.cancel {
@@ -849,7 +854,11 @@ impl Inner {
 
     /// Whether background work that ended may go to the model now without the user.
     fn may_wake(&self, state: &State) -> bool {
-        self.config.wake && !state.quiet && !state.closed && !self.tools.context().shells.untold().is_empty()
+        self.config.wake
+            && !self.subagents.as_ref().is_some_and(|s| s.asking())
+            && !state.quiet
+            && !state.closed
+            && !self.tools.context().shells.untold().is_empty()
     }
 
     /// Starts a turn shortly, if background work ended and nothing stands in the way then.

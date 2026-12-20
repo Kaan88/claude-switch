@@ -116,7 +116,7 @@ Agreed on 2026-12-20 for the first usable version:
 
 - **Waking the agent when background work ends** (a command or a worker job). The owner: "crucial,
   must be added in first version." Built (2026-12-20, `docs/NATIVE-AGENT.md`, "Background
-  work"), after OpenCode; not yet tried with the real bridge and a real model. Subagents still block.
+  work"), after OpenCode; not yet tried with the real bridge and a real model. Task can also use these notifications.
 - **Global instructions and skills folders of Switch's own**, Claude's as the fallback; 64 KiB of
   project instructions, with a notice when a file is cut or grows long.
 - **The system prompt must be cached** with ChatGPT sign-in: OpenCode found that GPT-6.2 does not cache
@@ -154,7 +154,7 @@ and issues of OpenCode 2.6.5 (CLI and desktop), not by running it. "Missing" is 
 | | Candidate | Today in native tabs | Source |
 |---|---|---|---|
 | 2 | Goals, with a separate reviewer that says when the goal is met | Only in Claude tabs | [#59437](https://github.com/anomalyco/opencode/pull/59437) |
-| 3 | Continue a subagent with its context; optionally in the background (blocking stays the default) | Task blocks and is one-shot | [#64073](https://github.com/anomalyco/opencode/issues/64073) |
+| 3 | Continue a subagent with its context; optionally in the background (blocking stays the default) | Built with Task resume and background notifications | [#64073](https://github.com/anomalyco/opencode/issues/64073) |
 | 4 | `/btw`: a side question that is not added to the conversation | Only in Claude tabs. Check that it does not restart the gateway's kept process | [docs](https://opencode.ai/docs/cli/tui) |
 | 5 | Continue after a usage limit | The tab says the account is out of usage. Needs the reset time from the gateway | [#43126](https://github.com/anomalyco/opencode/issues/43126) |
 | 6 | Comment on lines of a diff | The turn's diff is shown, without comments | [#64410](https://github.com/anomalyco/opencode/pull/64410) |

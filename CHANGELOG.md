@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Native tabs can continue a subagent with its earlier conversation and run it in the background. Stop also stops subagents.
+
 ## 0.1.29 (2026-12-18)
 
 - With Claude Workers in CLI mode, the Claude Code update check now also checks the Workers bridge copy OpenCode runs (`bridge\opencode-v1\workers-bridge.exe`, registered as `cliworkers` in OpenCode's config): it must carry the reader checked with the new version, as the Claude bridges must, or the update waits and the notice names it. Not registered, or Print JSON mode, is not checked.

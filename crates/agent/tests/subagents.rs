@@ -237,3 +237,86 @@ fn an_agent_file_gives_its_instructions_tools_model_and_effort() {
     let states: Vec<_> = s.children().iter().map(|c| (c.kind.clone(), c.state)).collect();
     assert_eq!(states, [("reviewer".to_owned(), ChildState::Done), ("ghost".to_owned(), ChildState::Failed)]);
 }
+
+#[test]
+fn resume_keeps_the_conversation_and_model_only_in_its_own_session() {
+    let model = FakeModel::start(vec![
+        fake::anthropic_turn(
+            &[],
+            &[Call("one", "Task", json!({"description":"Read","prompt":"first step","model":"haiku"}))],
+            Tokens::default(),
+        ),
+        fake::anthropic_turn(&["first result"], &[], Tokens::default()),
+        fake::anthropic_turn(&["done"], &[], Tokens::default()),
+    ]);
+    let (s, wake) = open(&model, "resume");
+    s.send("start");
+    until(&s, &wake, "idle", idle);
+    let id = s.children()[0].id.clone();
+    assert!(model.model_requests()[2].json()["messages"].to_string().contains(&id));
+    let again = || {
+        fake::anthropic_turn(
+            &[],
+            &[Call("two", "Task", json!({"description":"Check","prompt":"second step","resume":id}))],
+            Tokens::default(),
+        )
+    };
+    model.push(again());
+    model.push(fake::anthropic_turn(&["second result"], &[], Tokens::default()));
+    model.push(fake::anthropic_turn(&["done"], &[], Tokens::default()));
+    s.send("continue");
+    until(&s, &wake, "idle", idle);
+    let r = model.model_requests();
+    assert_eq!(s.children().len(), 1);
+    assert_eq!(r[4].json()["model"], "haiku");
+    let m = r[4].json()["messages"].to_string();
+    assert!(m.contains("first step") && m.contains("first result") && m.contains("second step"));
+    assert_eq!(r[5].json()["messages"].to_string().matches("first result").count(), 1);
+    model.push(again());
+    model.push(fake::anthropic_turn(&["done"], &[], Tokens::default()));
+    let (other, wake) = open(&model, "other");
+    other.send("continue");
+    until(&other, &wake, "idle", idle);
+    assert!(other.children().is_empty());
+    assert!(model.model_requests()[7].json()["messages"].to_string().contains("Unknown subagent"));
+}
+
+#[test]
+fn background_permission_waits_after_parent_idle_then_wakes_once_or_stops() {
+    for stop in [false, true] {
+        // The child and parent may reach the provider in either order.
+        let ask = || fake::anthropic_turn(&[], &[Call("b", "Bash", json!({"command":"echo test"}))], Tokens::default());
+        let model = FakeModel::start(vec![
+            fake::anthropic_turn(
+                &[],
+                &[Call("task", "Task", json!({"description":"Check","prompt":"check","run_in_background":true}))],
+                Tokens::default(),
+            ),
+            ask(),
+            ask(),
+            fake::anthropic_turn(&["waiting"], &[], Tokens::default()),
+            fake::anthropic_turn(&["child done"], &[], Tokens::default()),
+            fake::anthropic_turn(&["finished"], &[], Tokens::default()),
+        ]);
+        let (s, wake) = open(&model, "background");
+        s.send("start");
+        until(&s, &wake, "asks", |_, s| s.is_asking() && s.children()[0].state == ChildState::Asking);
+        s.answer("b", Answer::Reject);
+        until(&s, &wake, "idle", idle);
+        let id = s.children()[0].id.clone();
+        drop(s.child(&id));
+        assert_eq!(model.model_requests().len(), 4);
+        if stop {
+            s.stop();
+            until(&s, &wake, "stopped", |_, s| s.children()[0].state == ChildState::Stopped);
+            assert_eq!(model.model_requests().len(), 4);
+        } else {
+            s.answer_child(&id, "b", Answer::Reject);
+            let events = until(&s, &wake, "woke", idle);
+            assert_eq!(events.iter().filter(|e| matches!(e, Event::Woke)).count(), 1);
+            let r = model.model_requests();
+            assert_eq!(r.len(), 6);
+            assert_eq!(r[5].json()["messages"].to_string().matches("child done").count(), 1);
+        }
+    }
+}

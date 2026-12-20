@@ -683,7 +683,8 @@ impl Composer {
         let rsend = Rect::new(r.right() - SEND - 1.0, row_y, SEND, SEND);
         let pill_y = row_y + (SEND - CHIP_H) / 2.0;
 
-        let running = matches!(status.run, RunState::Running | RunState::Stopping);
+        let running = matches!(status.run, RunState::Running | RunState::Stopping)
+            || self.native && status.panels.children.iter().any(|c| c.state.active());
         let stopping = status.run == RunState::Stopping;
         let has_text = !self.pictures.is_empty() || self.saved_draft().has_content();
         let link_ready = matches!(status.link, LinkState::Ready { .. });
@@ -1255,7 +1256,9 @@ impl Composer {
                     ToolbarHit::Send if draft.as_ref() == Some(&self.prompt()) => self.try_send(status, outgoing_count),
                     ToolbarHit::Send => ComposerAction::Redraw,
                     ToolbarHit::Stop => {
-                        if status.run == RunState::Running {
+                        if status.run == RunState::Running
+                            || self.native && status.panels.children.iter().any(|c| c.state.active())
+                        {
                             ComposerAction::Stop
                         } else {
                             ComposerAction::Redraw

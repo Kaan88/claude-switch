@@ -47,6 +47,7 @@ pub struct Shells {
 
 /// What ends the work.
 enum Work {
+    Agent,
     Command(tree::Tree),
     /// An MCP call: cancelled through its token. The server, the tool and its input tell whether
     /// another call is the same one.
@@ -169,6 +170,10 @@ impl Background {
         &self.title
     }
 
+    pub(crate) fn is_agent(&self) -> bool {
+        self.id().starts_with("agent_")
+    }
+
     pub(crate) fn is_call(&self) -> bool {
         matches!(self.work, Work::Call { .. } | Work::Gone { call: true })
     }
@@ -207,7 +212,7 @@ impl Background {
         match &self.work {
             Work::Command(tree) => tree.end(),
             Work::Call { cancel, .. } => cancel.cancel(),
-            Work::Gone { .. } => {}
+            Work::Agent | Work::Gone { .. } => {}
         }
     }
 
@@ -302,6 +307,7 @@ impl Shells {
             .lock()
             .unwrap()
             .iter()
+            .filter(|b| !b.is_agent())
             .map(|b| ShellInfo {
                 id: b.id().to_owned(),
                 title: b.title.clone(),
@@ -313,7 +319,7 @@ impl Shells {
     }
 
     fn find(&self, id: &str) -> Option<Arc<Background>> {
-        self.list.lock().unwrap().iter().find(|b| b.id() == id).cloned()
+        self.list.lock().unwrap().iter().find(|b| b.id() == id && !b.is_agent()).cloned()
     }
 
     /// Ends everything that still runs.
@@ -356,7 +362,13 @@ impl Shells {
 
     /// Lists `shell`, giving it its ID.
     fn add(self: &Arc<Self>, shell: &Arc<Background>, limit: Option<Duration>) -> String {
-        let kind = if shell.is_call() { "call" } else { "bash" };
+        let kind = if matches!(shell.work, Work::Agent) {
+            "agent"
+        } else if shell.is_call() {
+            "call"
+        } else {
+            "bash"
+        };
         let id = format!("{kind}_{}", self.next.fetch_add(1, Ordering::Relaxed) + 1);
         let _ = shell.id.set(id.clone());
         self.list.lock().unwrap().push(shell.clone());
@@ -375,6 +387,23 @@ impl Shells {
             });
         }
         id
+    }
+
+    pub(crate) fn agent(self: &Arc<Self>, call: &str, title: String) -> Arc<Background> {
+        let work = Arc::new(Background::new(title, call, Work::Agent));
+        self.add(&work, None);
+        work
+    }
+
+    pub(crate) fn answered(self: &Arc<Self>, work: &Background, answer: &Result<String, String>, stopped: bool) {
+        let text = match answer {
+            Ok(t) | Err(t) => t,
+        };
+        work.collect(text.as_bytes());
+        work.finish(
+            if stopped { Ending::Killed } else { Ending::Exit(i32::from(answer.is_err())) },
+            &Arc::downgrade(self),
+        );
     }
 
     /// Starts `command` in the background and answers with its id.

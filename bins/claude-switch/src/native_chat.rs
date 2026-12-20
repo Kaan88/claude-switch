@@ -744,8 +744,9 @@ impl Inner {
     }
 
     fn stop(&mut self) {
-        if self.session.is_running() || self.session.is_asking() {
-            self.session.stop();
+        let active = self.session.is_running() || self.session.is_asking();
+        self.session.stop();
+        if active {
             self.status.run = RunState::Stopping;
             self.status_changed = true;
         }
@@ -821,6 +822,7 @@ impl Inner {
                 self.meter.full.store(full, std::sync::atomic::Ordering::Relaxed);
                 self.status.asks.clear();
                 self.forms.clear();
+                self.children();
                 match end {
                     End::Done => self.session.name_itself(),
                     End::Stopped => {}
@@ -911,7 +913,9 @@ impl Inner {
             }
         }
         self.activity();
-        let idle = self.status.run == RunState::Idle && self.status.asks.is_empty();
+        let idle = self.status.run == RunState::Idle
+            && self.status.asks.is_empty()
+            && !self.status.panels.children.iter().any(|c| c.state.active());
         self.meter.idle.store(idle, std::sync::atomic::Ordering::Relaxed);
         self.meter.version.store(self.session.version(), std::sync::atomic::Ordering::Relaxed);
         let mut since = self.meter.idle_since.lock().unwrap();
