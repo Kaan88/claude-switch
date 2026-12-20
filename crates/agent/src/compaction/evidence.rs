@@ -311,8 +311,24 @@ Conversation excerpt:
                 .ok_or(PART_FAILED)?;
             summaries.push(summary);
         }
-        finish((!summaries.is_empty()).then(|| summaries.join("\n")))
+        finish(combine_parts(summaries))
     }
+}
+
+// The body follows the transcript. Findings are newest first because carry evicts from the end.
+fn combine_parts(parts: Vec<String>) -> Option<String> {
+    if parts.is_empty() {
+        return None;
+    }
+    let mut body = String::new();
+    let mut groups = Vec::new();
+    for part in &parts {
+        let (text, facts, _) = findings::split(part);
+        body.push_str(&text);
+        groups.push(facts);
+    }
+    findings::append(&mut body, groups.into_iter().rev().flatten(), 0);
+    Some(body)
 }
 
 const INSTRUCTION: &str = "Write a checkpoint for the model that will continue this task. Do not perform any work \
@@ -414,6 +430,17 @@ mod tests {
     use super::*;
     use oi_kit_provider_types::conversation::message::Message;
     use rmcp::model::{CallToolResult, ContentBlock};
+
+    #[test]
+    fn fallback_evicts_the_oldest_part_first() {
+        let old = "a".repeat(180);
+        let new = "b".repeat(180);
+        let joined =
+            combine_parts(vec![format!("first\n## Findings\n> {old}"), format!("last\n## Findings\n> {new}")]).unwrap();
+        let (text, archive) = findings::carry(&joined, "", 125);
+        assert!(text.starts_with("first\nlast") && text.contains(&new));
+        assert_eq!(archive, [old]);
+    }
 
     #[test]
     fn private_evidence_needs_the_same_address_format_model_key_and_live_sign_in() {
