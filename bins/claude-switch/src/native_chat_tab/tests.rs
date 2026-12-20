@@ -1431,8 +1431,15 @@ fn a_worker_keeps_its_bridge_through_the_window_handover() {
                 .count()
         };
         assert_eq!(alive(), 1 + usize::from(changed));
+        assert_eq!(model.model_requests().len(), 4);
         next.answer("message", Answer::Once);
-        wait(&mut st, "message answer", |_| model.model_requests().len() >= 5 && !next.is_running());
+        assert!(!next.is_asking());
+        wait(&mut st, "message answer", |_| !next.is_running());
+        assert!(
+            model.model_requests().len() >= 5,
+            "no model call after message, changed={changed}, asking={}",
+            next.is_asking()
+        );
         let body = model.model_requests()[4].json()["messages"].to_string();
         assert!(body.contains(if changed { "bridge has 0 jobs" } else { "bridge has 1 jobs" }));
         if !close_early {

@@ -69,6 +69,9 @@ pub struct ServerInfo {
 
 // A pending call holds the process even after its original pane closes.
 struct Connection {
+    // oi-kit binds its client to the session used for list_tools. Handover
+    // changes the conversation, but the transport keeps that identity.
+    session: String,
     client: McpClient,
     _process: Tree,
 }
@@ -308,12 +311,11 @@ impl Mcp {
                 end.disarm();
                 // A bridge `run` that took long waits for its job once the answer names it, as
                 // one that answered in time does.
-                let after = (jobs && tool == "run")
-                    .then(|| (client, self.session.clone(), self.cwd.clone(), call_id.to_owned()));
+                let after = (jobs && tool == "run").then(|| (client, self.cwd.clone(), call_id.to_owned()));
                 let ledger = Arc::downgrade(shells);
                 let id = shells.add_call(call_id, (server, tool, input), cancel, move |work| async move {
                     let (text, is_error) = crate::news::answer_text(&answer.await);
-                    let Some((client, session, cwd, call_id)) = after else { return (text, is_error) };
+                    let Some((client, cwd, call_id)) = after else { return (text, is_error) };
                     let Some(job) = (!is_error).then(|| crate::news::started_job(&text)).flatten() else {
                         return (text, is_error);
                     };
@@ -325,7 +327,6 @@ impl Mcp {
                         wait.as_object().cloned(),
                         &format!("{call_id}-wait"),
                         work.cancel_token(),
-                        &session,
                         &cwd,
                     );
                     crate::news::answer_text(&answer.await)
@@ -351,7 +352,7 @@ impl Mcp {
         call_id: &str,
         parent: Option<CancellationToken>,
     ) -> (futures::future::BoxFuture<'static, CallToolResult>, CancellationToken) {
-        start_call(client, tool, arguments, call_id, parent, &self.session, &self.cwd)
+        start_call(client, tool, arguments, call_id, parent, &self.cwd)
     }
 }
 
@@ -363,10 +364,9 @@ fn start_call(
     arguments: Option<JsonObject>,
     call_id: &str,
     parent: Option<CancellationToken>,
-    session: &str,
     cwd: &std::path::Path,
 ) -> (futures::future::BoxFuture<'static, CallToolResult>, CancellationToken) {
-    let cx = McpCallContext::new(session.to_owned(), Some(cwd.to_path_buf()), Some(call_id.to_owned()));
+    let cx = McpCallContext::new(client.session.clone(), Some(cwd.to_path_buf()), Some(call_id.to_owned()));
     let cancel = parent.map_or_else(CancellationToken::new, |p| p.child_token());
     let token = cancel.clone();
     let answer = async move {
@@ -453,7 +453,7 @@ async fn connect(
         .and_then(|i| i.instructions.clone())
         .map(|t| t.trim().chars().take(MAX_INSTRUCTIONS).collect::<String>())
         .filter(|t| !t.is_empty());
-    Ok((Arc::new(Connection { client, _process: process }), tools, instructions))
+    Ok((Arc::new(Connection { session: session.to_owned(), client, _process: process }), tools, instructions))
 }
 
 /// Reads a server's stderr to its end, so that it never waits for a reader, and gives the last of it.
