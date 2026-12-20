@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Signed and encrypted reasoning stays with the connection it came from. Every provider and every saved endpoint has an identity of its provider, its endpoint name and its address, never of its key: switching between two connections under one address, or between two addresses of one provider, sends nothing of the first's reasoning to the second, and coming back replays its own. A session saved before goes on without that reasoning.
 - Native tabs recover queued prompts after quitting or a crash and skip prompts already recorded in the session.
 
 - Native chats can switch models, compact and hand over after recovering a partial history write.

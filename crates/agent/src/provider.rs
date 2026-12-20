@@ -26,17 +26,84 @@ use crate::config::{Config, Format, MIN_MAX_TOKENS};
 mod signed_responses;
 pub(crate) use signed_responses::{RefusedReasoning, TurnRouting};
 
-fn responses_identity(config: &Config, root: &str) -> String {
+/// The identity of a connection that can replay signed or encrypted reasoning: the name of its
+/// provider, which is what oi-kit's runner and [`responses_history`] keep such reasoning for, and
+/// what each answer's inference says it came from. Opaque, made of the kind of provider, the
+/// endpoint's name and the address it resolved to, so that two connections never share one (two
+/// saved under one address, or one provider saved for two addresses) and one connection keeps
+/// its own under whatever key it uses: nothing here is made of a key. `account` is what tells two
+/// sign-ins of one endpoint apart.
+pub(crate) fn responses_identity(kind: &str, endpoint: Option<&str>, address: &str, account: &[u8]) -> String {
     use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
-    let input = match &config.signed {
-        Some(signed) => {
-            let account = URL_SAFE_NO_PAD.encode(signed.registration.as_ref());
-            serde_json::to_vec(&(root, &config.endpoint_name, "chatgpt", account))
-        }
-        None => serde_json::to_vec(&(root, "key")),
-    }
-    .expect("strings serialize");
+    let input = serde_json::to_vec(&(kind, endpoint, address, account)).expect("strings serialize");
     format!("responses-{}", URL_SAFE_NO_PAD.encode(ring::digest::digest(&ring::digest::SHA256, &input).as_ref()))
+}
+
+/// A provider under the identity of its connection ([`responses_identity`]): signed reasoning
+/// stays with that connection. Everything else is the provider's own, its models' knowledge by
+/// its own name included.
+pub(crate) struct Identified {
+    inner: Arc<dyn Provider>,
+    identity: String,
+}
+
+impl Identified {
+    pub(crate) fn new(inner: Arc<dyn Provider>, identity: String) -> Self {
+        Self { inner, identity }
+    }
+}
+
+#[async_trait]
+impl Provider for Identified {
+    fn get_name(&self) -> &str {
+        &self.identity
+    }
+
+    fn provider_session_id(&self) -> Option<String> {
+        self.inner.provider_session_id()
+    }
+
+    async fn resume(&self, session_id: &str) -> Result<(), ProviderError> {
+        self.inner.resume(session_id).await
+    }
+
+    async fn stream(
+        &self,
+        model_config: &ModelConfig,
+        system: &str,
+        messages: &[Message],
+        tools: &[Tool],
+    ) -> Result<MessageStream, ProviderError> {
+        self.inner.stream(model_config, system, messages, tools).await
+    }
+
+    async fn get_context_limit(&self, model: &str, override_limit: Option<usize>) -> usize {
+        self.inner.get_context_limit(model, override_limit).await
+    }
+
+    fn retry_config(&self) -> oi_kit_provider_types::retry::RetryConfig {
+        self.inner.retry_config()
+    }
+
+    fn skip_canonical_filtering(&self) -> bool {
+        self.inner.skip_canonical_filtering()
+    }
+
+    async fn fetch_supported_models(&self) -> Result<Vec<String>, ProviderError> {
+        self.inner.fetch_supported_models().await
+    }
+
+    async fn fetch_model_info(&self, name: &str) -> Result<ModelInfo, ProviderError> {
+        self.inner.fetch_model_info(name).await
+    }
+
+    async fn fetch_recommended_models(&self, toolshim: bool) -> Result<Vec<String>, ProviderError> {
+        self.inner.fetch_recommended_models(toolshim).await
+    }
+
+    async fn refresh_credentials(&self) -> Result<(), ProviderError> {
+        self.inner.refresh_credentials().await
+    }
 }
 
 /// The agent runner also filters by provider name. Enforce the same boundary for direct callers.
@@ -140,6 +207,7 @@ fn build_with(config: &Config, session: Option<&str>) -> anyhow::Result<Client> 
     let root = root(&config.base_url);
     let key = config.api_key.expose().to_string();
     let effort = config.effort.wire();
+    let account: Vec<u8> = config.signed.as_ref().map_or_else(Vec::new, |signed| signed.registration.as_ref().to_vec());
     // Without it oi-kit puts a line of text in a picture's place. A model the catalogue does not
     // know gets the picture: the gateway's names often are not there, and its refusal says more
     // than an answer about a picture the model never saw.
@@ -163,7 +231,10 @@ fn build_with(config: &Config, session: Option<&str>) -> anyhow::Result<Client> 
                 .base_path("chat/completions")
                 .name("gateway-openai")
                 .build();
-            Arc::new(OpenAiStream { inner: Arc::new(inner) })
+            Arc::new(Identified::new(
+                Arc::new(OpenAiStream { inner: Arc::new(inner) }),
+                responses_identity("chat-completions", config.endpoint_name.as_deref(), &root, &account),
+            ))
         }
         Format::Responses => {
             let auth = match &config.signed {
@@ -177,7 +248,7 @@ fn build_with(config: &Config, session: Option<&str>) -> anyhow::Result<Client> 
                 ("reasoning_effort".to_string(), json!(effort)),
                 ("store".to_string(), json!(false)),
             ]));
-            let identity = responses_identity(config, &root);
+            let identity = responses_identity("responses", config.endpoint_name.as_deref(), &root, &account);
             let inner =
                 OpenAiProviderBuilder::new(guarded(config, client)?).base_path("responses").name(identity).build();
             // A model the catalogue does not know takes pictures here too, as with a sign-in
@@ -197,7 +268,7 @@ fn build_with(config: &Config, session: Option<&str>) -> anyhow::Result<Client> 
             } else {
                 AuthMethod::ApiKey { header_name: "x-api-key".into(), key }
             };
-            let mut client = ApiClient::with_timeout_and_tls(root, auth, READ_TIMEOUT, None)?
+            let mut client = ApiClient::with_timeout_and_tls(root.clone(), auth, READ_TIMEOUT, None)?
                 .with_same_origin_redirects()?
                 .with_header("anthropic-version", ANTHROPIC_API_VERSION)?;
             if let Some(s) = session {
@@ -209,12 +280,15 @@ fn build_with(config: &Config, session: Option<&str>) -> anyhow::Result<Client> 
             info.context_limit = config.context_window.map(|w| w as usize);
             info.request_params = Some(HashMap::from([("output_config".to_string(), json!({ "effort": effort }))]));
             model = model.with_max_tokens(Some(MIN_MAX_TOKENS));
-            Arc::new(
-                AnthropicProviderBuilder::new(guarded(config, client)?)
-                    .name("gateway-anthropic")
-                    .custom_models(Some(vec![info]))
-                    .build(),
-            )
+            Arc::new(Identified::new(
+                Arc::new(
+                    AnthropicProviderBuilder::new(guarded(config, client)?)
+                        .name("gateway-anthropic")
+                        .custom_models(Some(vec![info]))
+                        .build(),
+                ),
+                responses_identity("anthropic", config.endpoint_name.as_deref(), &root, &account),
+            ))
         }
     };
     Ok(Client { provider: crate::providers::redacted(provider, config.api_key.clone()), model })
@@ -342,17 +416,34 @@ mod tests {
         assert_eq!(root("https://gw.example/api"), "https://gw.example/api");
     }
 
+    /// The identity is the connection's: two names under one address, one name under two
+    /// addresses and two kinds of provider are told apart, and one connection keeps its own.
+    #[test]
+    fn the_identity_is_made_of_the_provider_the_name_and_the_address() {
+        use super::responses_identity;
+        let identity = |kind: &str, name: Option<&str>, address: &str| responses_identity(kind, name, address, &[]);
+        let mine = identity("responses", Some("first"), "https://fixture.example");
+        assert_eq!(mine, identity("responses", Some("first"), "https://fixture.example"));
+        assert_ne!(mine, identity("responses", Some("second"), "https://fixture.example"), "two names");
+        assert_ne!(mine, identity("responses", Some("first"), "https://other.example"), "two addresses");
+        assert_ne!(mine, identity("anthropic", Some("first"), "https://fixture.example"), "two providers");
+        assert_ne!(
+            mine,
+            responses_identity("responses", Some("first"), "https://fixture.example", b"account"),
+            "two accounts"
+        );
+        for part in ["first", "fixture", "other"] {
+            assert!(!mine.contains(part), "{part} can be read of {mine}");
+        }
+    }
+
     #[test]
     fn old_responses_reasoning_is_left_out_and_visible_text_is_kept() {
         use super::{Config, Format, Message, MessageContent, responses_history, responses_identity};
         use crate::Secret;
         use oi_kit_provider_types::conversation::message::InferenceMetadata;
-        let mut config =
-            Config::new(Format::Responses, "https://fixture.example/v1", Secret::new("fixture-key"), "gpt-6");
-        config.endpoint_name = Some("first".into());
-        let name = responses_identity(&config, "https://fixture.example");
-        config.endpoint_name = Some("second".into());
-        assert_eq!(responses_identity(&config, "https://fixture.example"), name);
+        let config = Config::new(Format::Responses, "https://fixture.example/v1", Secret::new("fixture-key"), "gpt-6");
+        let name = responses_identity("responses", config.endpoint_name.as_deref(), "https://fixture.example", &[]);
         let old = Message::assistant()
             .with_text("Visible fixture.")
             .with_content(MessageContent::thinking("Fixture summary.", "fixture-encrypted"))

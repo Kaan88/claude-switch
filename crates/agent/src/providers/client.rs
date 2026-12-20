@@ -92,7 +92,12 @@ pub(crate) fn build(config: &Config, choice: &Choice, session: Option<&str>) -> 
     }
     let inner = connect(config, preset, choice, &address, session)?;
     let model = model(config, preset);
-    Ok(Client { provider: redacted(inner, config.api_key.clone()), model })
+    // Named by its connection, whatever client it has: signed reasoning stays with that one.
+    let named = Arc::new(crate::provider::Identified::new(
+        inner,
+        crate::provider::responses_identity(&preset.id, config.endpoint_name.as_deref(), &address, &[]),
+    ));
+    Ok(Client { provider: redacted(named, config.api_key.clone()), model })
 }
 
 pub(crate) fn redacted(inner: Arc<dyn Provider>, key: Secret) -> Arc<dyn Provider> {
