@@ -187,6 +187,31 @@ not Windows's. OpenCode's bench and targets are the design; the targets below ar
 | Long tool output | Peak growth under 10 MB; back within 5 MB afterwards |
 | Pictures | Peak at most 3 times the pictures' size over the store; no growth per piece; a hidden tab back to at most 2 MB of decoded pixels |
 
+#### Numbers, before and after
+
+Linux, the CI VM (a secondary job of four CPUs), release profile, stable toolchain; `RssAnon` after `malloc_trim`. Not
+Windows, and not the owner's PC: the Windows column is still to take with `tools/mem-harness.ps1`. Each column was
+measured at the commit in its head, with the harness as it was there.
+
+| Case | Before, `7feb0c74` | After A | After B |
+|---|---|---|---|
+| Idle, no tab | 3.4 MB | | |
+| Idle, 1 tab, 3 s | first tab +14.3 MB; open 58 ms in 310,593 allocations, first frame 11 ms; 0 wakes in 3 s | | |
+| 10 tabs of 150 calls, 3 s | first tab +5.1 MB, each further +4.7 MB; open 9 ms a tab (max 9, 88,717 allocations), first frame 14 ms; 0 wakes in 3 s | | |
+| Long session, opened (file 3.51 MB, text 1.32 MB in 964 messages, 512 shown) | +8.2 MB; 87 ms in 379,871 allocations; first frame 20 ms | | |
+| Long session, the stream (51,200 B in 400 pieces, one every 8 ms) | 239 drains with updates and 166 empty, 139 frames; per drain 2.5 ms (max 4.3), 30,084 allocations (max 55,005), 8.2 MB; the thread busy 3,292 of 3,306 ms; first text drawn at 183 ms | | |
+| New tab, the same stream | 220 and 184 drains, 219 frames; per drain 0.0 ms, 26 allocations, 46 KB; the thread busy 3,256 of 3,296 ms, in frames of 14.7 ms; first text at 12 ms | | |
+| Command output of 200 MB, foreground | +403.7 MB at the peak, +5.7 MB a second after | | |
+| The same, background | +1.6 MB at the peak, +0.0 MB after | | |
+| Pictures, 10 prompts of a 1.03 MB PNG | +64.2 MB, 6.2 times the pictures | | |
+| Pictures, then the stream | 403 drains with updates, 402 frames; per drain 2.2 ms, 389 allocations, 28.2 MB; the thread busy 1,532 of 3,352 ms; hidden 1 s: 0 MB released | | |
+
+What the before column says, in two lines: the port's whole-conversation copy per piece is as calculated (30,084
+allocations and 8.2 MB a piece in the long session, 26 allocations and 46 KB in a new one), and once the port is quick
+the pane's frame is the next limit: about 15 ms a frame in a new tab on this VM, so a stream of 125 pieces a second
+keeps the thread busy drawing (item "Layout", not in this round). The tool output, the background shell's 1 MB and the
+hidden tab's pictures are as calculated too.
+
 ## Not verified
 
 - Every saving above until the harness measures it: all are calculated or guessed.
