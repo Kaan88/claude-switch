@@ -36,7 +36,14 @@ pub struct History {
     pub(crate) broken: Mutex<Option<String>>,
 }
 
+struct Verification {
+    modified: std::time::SystemTime,
+    matches: std::sync::Arc<std::sync::OnceLock<bool>>,
+}
+
 struct State {
+    modified: Option<std::time::SystemTime>,
+    verification: Option<Verification>,
     digest: ring::digest::Context,
     file: File,
     parent: Option<String>,
@@ -156,20 +163,45 @@ fn moved() -> io::Error {
 }
 
 impl History {
-    // Like #166's file-end check, also catches a same-length rewrite before the tail.
+    // A different length or tail is conclusive. A changed timestamp alone
+    // needs a full comparison. Never read the body or wait for it here.
     pub(crate) fn current(&self) -> bool {
-        let state = self.state.lock().unwrap();
+        let mut state = self.state.lock().unwrap();
+        let Some(end) = state.end.as_ref() else { return false };
         let Ok(mut file) = File::open(&self.path) else { return false };
-        let mut actual = ring::digest::Context::new(&ring::digest::SHA256);
-        let mut buf = [0; 32768];
-        loop {
-            match file.read(&mut buf) {
-                Ok(0) => break,
-                Ok(n) => actual.update(&buf[..n]),
-                Err(_) => return false,
-            }
+        let Ok(modified) = file.metadata().and_then(|m| m.modified()) else { return false };
+        if FileEnd::read(&mut file).as_ref().ok() != Some(end) {
+            return false;
         }
-        actual.finish().as_ref() == state.digest.clone().finish().as_ref()
+        if state.modified == Some(modified) {
+            return true;
+        }
+        if let Some(check) = &state.verification
+            && check.modified == modified
+        {
+            return check.matches.get() == Some(&true);
+        }
+        let expected = state.digest.clone().finish();
+        let check = Verification { modified, matches: Default::default() };
+        let result = check.matches.clone();
+        state.verification = Some(check);
+        crate::runtime::get().spawn_blocking(move || {
+            let matches = (|| -> io::Result<bool> {
+                file.rewind()?;
+                let mut actual = ring::digest::Context::new(&ring::digest::SHA256);
+                let mut buf = [0; 32768];
+                loop {
+                    let n = file.read(&mut buf)?;
+                    if n == 0 {
+                        break;
+                    }
+                    actual.update(&buf[..n]);
+                }
+                Ok(file.metadata()?.modified()? == modified && actual.finish().as_ref() == expected.as_ref())
+            })();
+            let _ = result.set(matches.unwrap_or(false));
+        });
+        false
     }
 
     /// Opens (or makes) the file and reads the conversation in it. A last line cut short by a crash
@@ -197,6 +229,8 @@ impl History {
             model: model.into(),
             state: Mutex::new(State {
                 digest,
+                modified: file.metadata()?.modified().ok(),
+                verification: None,
                 file,
                 parent,
                 partial_at: None,
@@ -243,6 +277,8 @@ impl History {
         }
         let result = state.file.write_all(&line).and_then(|()| state.file.flush());
         if result.is_ok() {
+            state.modified = state.file.metadata().and_then(|m| m.modified()).ok();
+            state.verification = None;
             state.digest.update(&line);
             if let Some(end) = &mut state.end {
                 end.advance(&line);
@@ -627,4 +663,44 @@ fn read(
     let mut rest = Vec::new();
     reader.read_to_end(&mut rest)?;
     Ok((conversation, parent, torn, custom.or(ai)))
+}
+
+#[cfg(test)]
+mod admission_tests {
+    use super::*;
+    #[test]
+    fn unchanged_checks_skip_the_body_and_a_rewrite_before_the_tail_is_verified_off_thread() {
+        let path = std::env::temp_dir().join(format!("{}.jsonl", uuid::Uuid::new_v4()));
+        let mut data = vec![b' '; 1024 * 128];
+        data.push(b'\n');
+        std::fs::write(&path, &data).unwrap();
+        let (h, _) = History::open(&path, "s", path.parent().unwrap(), "m").unwrap();
+        for _ in 0..10 {
+            assert!(h.current());
+        }
+        assert!(h.state.lock().unwrap().verification.is_none());
+        for changed in [false, true] {
+            if changed {
+                data[0] = b'x';
+            }
+            std::fs::write(&path, &data).unwrap();
+            File::options()
+                .write(true)
+                .open(&path)
+                .unwrap()
+                .set_modified(
+                    std::time::UNIX_EPOCH
+                        + std::time::Duration::from_secs(if changed { 1700000001 } else { 1700000000 }),
+                )
+                .unwrap();
+            assert!(!h.current());
+            let result = h.state.lock().unwrap().verification.as_ref().unwrap().matches.clone();
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            while result.get().is_none() {
+                assert!(std::time::Instant::now() < deadline);
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            assert_eq!(h.current(), !changed);
+        }
+    }
 }
