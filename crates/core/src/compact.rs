@@ -374,7 +374,7 @@ impl Handover {
             let input = merge_request(focus, parts, private.map(|_| budget));
             cache.step(end, depth, &format!("Summary merge {merge_no}"), &input, summarize)
         };
-        let mut visit = |part: &str, sealed| -> Result<(), String> {
+        let mut visit = |part: &str, sealed: bool| -> Result<(), String> {
             if background && !sealed {
                 return Ok(());
             }
