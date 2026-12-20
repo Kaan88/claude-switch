@@ -382,7 +382,7 @@ fn automatic_turns_require_the_only_writer_and_unchanged_history() {
 
 #[test]
 fn background_child_lifetime_follows_undo_stop_and_owner() {
-    for action in ["undo", "stop", "close"] {
+    for action in ["undo", "failed-undo", "stop", "close"] {
         let ask = || fake::anthropic_turn(&[], &[Call("b", "Bash", json!({"command":"echo test"}))], Tokens::default());
         let model = FakeModel::start(vec![
             fake::anthropic_turn(
@@ -421,6 +421,12 @@ fn background_child_lifetime_follows_undo_stop_and_owner() {
         let id = s.children()[0].id.clone();
         let child = s.child(&id).unwrap();
         match action {
+            "failed-undo" => {
+                std::fs::create_dir_all(file.with_extension("undo").join("staged.json")).unwrap();
+                assert!(s.stage_undo(&prompt, false).is_err());
+                assert!(s.child(&id).is_some() && child.is_asking());
+                s.stop();
+            }
             "undo" => {
                 s.stage_undo(&prompt, false).unwrap();
                 assert!(s.child(&id).is_none() && s.children().is_empty());

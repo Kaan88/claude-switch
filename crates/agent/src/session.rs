@@ -592,10 +592,10 @@ impl Session {
                         Undo to a message after the summary."
                 .into());
         }
+        let staged = self.inner.undo.stage(message_id, &prompts, files)?;
         if let (Some(at), Some(children)) = (at, &self.inner.subagents) {
             children.discard_from(at);
         }
-        let staged = self.inner.undo.stage(message_id, &prompts, files)?;
         state.interruptions += 1;
         Ok(staged)
     }
