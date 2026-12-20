@@ -130,21 +130,6 @@ fn answer(text: &str) -> Reply {
 }
 
 #[test]
-fn a_requested_model_is_only_displayed_after_the_host_switches_it() {
-    let dir = tempfile_dir("native-model-refused");
-    let model = FakeModel::start(Vec::new());
-    let mut pane = open(&model, &dir);
-    let current = pane.status.model.clone().unwrap();
-    let requested = ModelRef { id: "unavailable".into(), ..current.clone() };
-    assert!(pane.port.send(Command::Model(requested.clone())));
-    let inner = pane.port.inner.lock().unwrap();
-    assert_eq!(inner.meter.switch.lock().unwrap().take(), Some(requested));
-    drop(inner);
-    pane.drain();
-    assert_eq!(pane.status.model, Some(current));
-}
-
-#[test]
 fn takeover_returns_the_prompt_to_the_box_if_the_transcript_or_staged_undo_changed() {
     for stage_undo in [true, false] {
         let dir = crate::testing::Scratch::created("native-takeover-review");
@@ -992,14 +977,15 @@ fn a_picture_goes_with_the_prompt_and_shows_on_it() {
 }
 
 #[test]
-fn a_model_picked_is_shown_and_handed_to_the_window() {
+fn a_model_pick_reaches_the_window_without_changing_the_displayed_model() {
     let dir = tempfile_dir("pick");
     let model = FakeModel::start(Vec::new());
     let mut pane = open(&model, &dir);
+    let current = pane.status.model.clone().unwrap();
     let pick = ModelRef { provider: "GPT".into(), id: "gpt-6".into(), variant: Some("low".into()) };
     assert!(pane.port.send(Command::Model(pick.clone())));
     pane.drain();
-    assert_eq!(pane.status.model.as_ref(), Some(&pick));
+    assert_eq!(pane.status.model, Some(current));
     let meter = pane.port.inner.lock().unwrap().meter.clone();
     assert_eq!(meter.switch.lock().unwrap().as_ref(), Some(&pick));
 }
