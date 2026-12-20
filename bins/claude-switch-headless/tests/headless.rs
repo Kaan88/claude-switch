@@ -318,7 +318,10 @@ fn a_session_resumes_in_its_folder_and_in_one_process_at_a_time() {
         assert!(refused(&place.work, unknown).contains("which folder"));
     }
 
-    let end = run(&place, &model, &["--resume", &id], "Which word?");
+    let mut resumed = place.start(&model, &["--resume", &id]);
+    resumed.prompt("u2", "Which word?");
+    resumed.close();
+    let end = resumed.end();
     assert_eq!((end.code, end.last()["result"].as_str()), (Some(0), Some("Plum.")));
     assert_eq!(end.events[0]["session_id"], id.as_str());
     let again = model.model_requests()[1].json()["messages"].to_string();
@@ -632,7 +635,10 @@ fn killed_outright_it_leaves_nothing_running_and_the_session_resumes() {
     // The call that was cut off is not run again.
     std::fs::remove_file(place.work.join("pid")).unwrap();
     model.push(says("Back."));
-    let end = run(&place, &model, &["--resume", &id], "Go on");
+    let mut resumed = place.start(&model, &["--resume", &id]);
+    resumed.prompt("u2", "Go on");
+    resumed.close();
+    let end = resumed.end();
     assert_eq!((end.code, end.last()["result"].as_str()), (Some(0), Some("Back.")), "{}", end.stderr);
     assert!(!place.work.join("pid").exists());
 }
