@@ -361,7 +361,7 @@ impl Session {
     }
 
     /// Changes models while retaining the writer. A failed rebuild leaves the old session usable.
-    pub fn reopen_file(&self, config: Config, wake: Wake) -> anyhow::Result<Session> {
+    pub fn reopen_file(&self, mut config: Config, wake: Wake) -> anyhow::Result<Session> {
         let mut state = self.inner.state.lock().unwrap();
         if self.take_writer(&mut state)? && !state.asking.is_empty() {
             self.show_recovered_asks();
@@ -372,6 +372,7 @@ impl Session {
         let file = self.inner.file.as_ref().ok_or_else(|| anyhow::anyhow!("The session has no history file."))?;
         let cwd = config.cwd.clone();
         let model = config.model.clone();
+        config.refused_reasoning.clone_from(&self.inner.config.refused_reasoning);
         file.replace_writer(&model, &cwd, crate::redact::Redactor::new(&config.api_key), |history, conversation| {
             Self::with_store(self.inner.id.clone(), config, conversation, Some(Arc::new(history)), wake)
         })
@@ -427,6 +428,7 @@ impl Session {
             config.system_prompt = crate::prompt::system(&crate::prompt::Environment::here(&config.cwd));
         }
         config.chatgpt_turn = config.signed.as_ref().map(|_| Arc::default());
+        config.refused_reasoning.get_or_insert_with(Arc::default);
         let client = provider::build_for_session(&config, &id)?;
         let events = Events { queue: Arc::default(), wake, steering: Arc::default() };
         let store = Store::new(id.clone(), history, Arc::new(events.clone()), file.clone());

@@ -1,6 +1,7 @@
-//! Signed-in Responses transport. The turn token follows Codex's first-token-per-turn rule
+//! Responses transport. The signed-in turn token follows Codex's first-token-per-turn rule
 //! (openai/codex 07dbaa63, Apache-2.0). oi-kit supplies the typed request items and SSE decoder.
 
+use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -18,7 +19,7 @@ use oi_kit_provider_types::model::ModelConfig;
 use oi_kit_provider_types::retry::{ProviderRetry, RetryConfig};
 use oi_kit_providers::base::Provider;
 use oi_kit_providers::http_status::{
-    extract_retry_after, map_http_error, read_json_response, sanitize_url, send_bounded,
+    extract_retry_after, map_http_error, parse_request_id_suffix, read_json_response, sanitize_url, send_bounded,
 };
 use oi_kit_providers::openai_compatible::stream_responses_compat;
 use reqwest::header::HeaderValue;
@@ -26,23 +27,27 @@ use ring::digest::{SHA256, digest};
 use rmcp::model::Tool;
 use serde_json::{Value, json};
 
-use super::OpenAiStream;
 use crate::chatgpt::{Reservation, Signed, UsageSample};
+use crate::config::{Config, Secret};
 
 const SESSION_HEADERS: [&str; 3] = ["session-id", "thread-id", "x-client-request-id"];
 const TURN_STATE: &str = "x-codex-turn-state";
 const CACHE_FIELDS: [&str; 3] = ["prompt_cache_key", "include", "tool_choice"];
 
-pub(super) struct SignedResponses {
+pub(super) struct Responses {
     endpoint: String,
     http: reqwest::Client,
-    instructions: OpenAiStream,
-    signed: Arc<Signed>,
+    inner: Arc<dyn Provider>,
+    signed: Option<Arc<Signed>>,
+    key: Secret,
     cache_id: String,
     turn: Arc<TurnRouting>,
     use_instructions: AtomicBool,
-    skip_reasoning: AtomicBool,
+    refused_reasoning: Arc<RefusedReasoning>,
 }
+
+#[derive(Debug, Default)]
+pub(crate) struct RefusedReasoning(Mutex<HashSet<String>>);
 
 struct TurnState {
     owner: ring::digest::Digest,
@@ -68,6 +73,7 @@ enum Reply {
     Stream(reqwest::Response, Option<Reservation>, Vec<HeaderValue>),
     RoleRefused,
     RoutingRefused,
+    ReasoningRefused,
 }
 
 fn cache_id(session: Option<&str>) -> String {
@@ -80,56 +86,74 @@ fn cache_id(session: Option<&str>) -> String {
     }
 }
 
-impl SignedResponses {
+impl Responses {
     pub(super) fn new(
         endpoint: String,
-        instructions: OpenAiStream,
-        signed: Arc<Signed>,
+        inner: Arc<dyn Provider>,
+        config: &Config,
         session: Option<&str>,
         turn: Arc<TurnRouting>,
     ) -> anyhow::Result<Self> {
+        let http = reqwest::Client::builder();
+        let http = if config.signed.is_some() {
+            http.redirect(reqwest::redirect::Policy::none()).retry(reqwest::retry::never())
+        } else {
+            http.read_timeout(super::READ_TIMEOUT)
+        };
         Ok(Self {
             endpoint,
-            http: reqwest::Client::builder()
-                .redirect(reqwest::redirect::Policy::none())
-                .retry(reqwest::retry::never())
-                .build()?,
-            instructions,
-            signed,
+            http: http.build()?,
+            inner,
+            signed: config.signed.clone(),
+            key: config.api_key.clone(),
             cache_id: cache_id(session),
             turn,
             use_instructions: AtomicBool::new(false),
-            skip_reasoning: AtomicBool::new(false),
+            refused_reasoning: config.refused_reasoning.clone().unwrap_or_default(),
         })
     }
 
     fn routing(&self) -> bool {
-        !self.signed.plain_responses.lock().unwrap().contains(&self.endpoint)
+        self.signed.as_ref().is_some_and(|signed| !signed.plain_responses.lock().unwrap().contains(&self.endpoint))
     }
 
-    async fn send(&self, body: &Value, leading: bool, routing: bool) -> Result<Reply, ProviderError> {
+    fn omit_reasoning(&self) {
+        self.refused_reasoning.0.lock().unwrap().insert(self.get_name().to_owned());
+    }
+
+    async fn send(
+        &self,
+        body: &Value,
+        leading: bool,
+        routing: bool,
+        has_reasoning: bool,
+    ) -> Result<Reply, ProviderError> {
         self.with_retry(|| async {
-            if let Some(budget) = &self.signed.budget
+            let budget = self.signed.as_ref().and_then(|signed| signed.budget.as_ref());
+            if let Some(budget) = budget
                 && !budget.pause.is_zero()
             {
                 tokio::time::sleep(budget.pause).await;
             }
-            let access = self.signed.access().await.map_err(ProviderError::Authentication)?;
-            let owner = digest(&SHA256, access.as_bytes());
-            let token = {
+            let access = match &self.signed {
+                Some(signed) => signed.access().await.map_err(ProviderError::Authentication)?,
+                None => self.key.expose().to_owned(),
+            };
+            let owner = routing.then(|| digest(&SHA256, access.as_bytes()));
+            let token = owner.as_ref().and_then(|owner| {
                 let mut turn = self.turn.0.lock().unwrap();
                 if turn.as_ref().is_some_and(|previous| previous.owner.as_ref() != owner.as_ref()) {
                     *turn = None;
                 }
-                if routing { turn.as_ref().map(|state| state.token.clone()) } else { None }
-            };
-            let reservation = self
-                .signed
-                .budget
-                .as_ref()
+                turn.as_ref().map(|state| state.token.clone())
+            });
+            let reservation = budget
                 .map(|budget| budget.reserve_body(body).map_err(|message| ProviderError::InvalidValue(message.into())))
                 .transpose()?;
-            let mut request = self.http.post(&self.endpoint).bearer_auth(access).json(body);
+            let mut request = self.http.post(&self.endpoint).json(body);
+            if !access.is_empty() {
+                request = request.bearer_auth(access);
+            }
             if routing {
                 for header in SESSION_HEADERS {
                     request = request.header(header, &self.cache_id);
@@ -146,11 +170,18 @@ impl SignedResponses {
                     token.set_sensitive(true);
                     token
                 });
+            let mut tokens: Vec<_> = token.into_iter().chain(received.iter().cloned()).collect();
+            if !self.key.is_empty()
+                && let Ok(mut key) = HeaderValue::from_str(self.key.expose())
+            {
+                key.set_sensitive(true);
+                tokens.push(key);
+            }
             if status.is_success() {
-                if routing && let Some(token) = &received {
-                    self.turn.0.lock().unwrap().get_or_insert_with(|| TurnState { owner, token: token.clone() });
+                if let (Some(owner), Some(token)) = (owner, received) {
+                    self.turn.0.lock().unwrap().get_or_insert(TurnState { owner, token });
                 }
-                return Ok(Reply::Stream(response, reservation, token.into_iter().chain(received).collect()));
+                return Ok(Reply::Stream(response, reservation, tokens));
             }
             let headers = response.headers().clone();
             let url = sanitize_url(response.url().as_str());
@@ -162,8 +193,10 @@ impl SignedResponses {
                 if leading && error.as_ref().is_some_and(|error| super::refused_prompt_form(error, false)) {
                     return Ok(Reply::RoleRefused);
                 }
+                if has_reasoning && error.as_ref().is_some_and(refused_reasoning) {
+                    return Ok(Reply::ReasoningRefused);
+                }
             }
-            let tokens: Vec<_> = token.into_iter().chain(received).collect();
             if let Some(value) = &mut error {
                 redact_value(value, &tokens);
             }
@@ -171,7 +204,6 @@ impl SignedResponses {
             let mut error = map_http_error(status, error, &url, None);
             if matches!(status.as_u16(), 400 | 422)
                 && let ProviderError::RequestFailed(message) = &error
-                && !is_encrypted_reasoning_error(message)
             {
                 return Err(ProviderError::InvalidValue(message.clone()));
             }
@@ -182,6 +214,29 @@ impl SignedResponses {
         })
         .await
     }
+}
+
+fn refused_reasoning(payload: &Value) -> bool {
+    let error = payload.get("error").unwrap_or(payload);
+    error["code"] == "invalid_encrypted_content"
+        || ((error["code"].is_null() || error["code"] == "invalid_request_error")
+            && error["message"].as_str().is_some_and(|message| {
+                let lower = message.trim().to_ascii_lowercase();
+                let lower = lower.strip_prefix("the ").unwrap_or(&lower);
+                lower.starts_with("encrypted content ") && is_encrypted_reasoning_error(lower)
+            }))
+}
+
+fn streamed_reasoning_refusal(error: &ProviderError) -> bool {
+    let ProviderError::RequestFailed(detail) = error else { return false };
+    let detail = match (parse_request_id_suffix(detail), detail.rsplit_once(" (")) {
+        (Some(_), Some((detail, _))) => detail,
+        _ => detail,
+    };
+    detail
+        .strip_prefix("Responses API error: ")
+        .and_then(|json| serde_json::from_str::<Value>(json).ok())
+        .is_some_and(|payload| refused_reasoning(&payload))
 }
 
 fn refused_routing(payload: &Value) -> bool {
@@ -241,9 +296,9 @@ fn redact_value(value: &mut Value, tokens: &[HeaderValue]) {
 }
 
 #[async_trait]
-impl Provider for SignedResponses {
+impl Provider for Responses {
     fn get_name(&self) -> &str {
-        self.instructions.get_name()
+        self.inner.get_name()
     }
 
     async fn stream(
@@ -255,10 +310,12 @@ impl Provider for SignedResponses {
     ) -> Result<MessageStream, ProviderError> {
         let messages = super::responses_history(messages, self.get_name());
         let mut tools = tools.to_vec();
-        tools.sort_by(|a, b| a.name.cmp(&b.name));
+        if self.signed.is_some() {
+            tools.sort_by(|a, b| a.name.cmp(&b.name));
+        }
         loop {
             let routing = self.routing();
-            let leading = !system.is_empty() && !self.use_instructions.load(Ordering::Relaxed);
+            let leading = self.signed.is_some() && !system.is_empty() && !self.use_instructions.load(Ordering::Relaxed);
             let mut body = create_responses_request(model, if leading { system } else { "" }, &messages, &tools)?;
             if leading {
                 body["input"][0]["role"] = json!("developer");
@@ -270,63 +327,75 @@ impl Provider for SignedResponses {
                 body["prompt_cache_key"] = json!(self.cache_id);
                 body["include"] = json!(["reasoning.encrypted_content"]);
                 body["tool_choice"] = json!("auto");
-            } else {
+            } else if self.signed.is_some() {
                 let fields = body.as_object_mut().expect("Responses formatter builds an object");
                 for field in CACHE_FIELDS {
                     fields.remove(field);
                 }
             }
-            let skip_reasoning = self.skip_reasoning.load(Ordering::Relaxed);
+            let skip_reasoning = self.refused_reasoning.0.lock().unwrap().contains(self.get_name());
             if skip_reasoning {
                 strip_reasoning_items(&mut body);
             }
-            match self.send(&body, leading, routing).await {
+            let has_reasoning =
+                body["input"].as_array().is_some_and(|items| items.iter().any(|item| item["type"] == "reasoning"));
+            match self.send(&body, leading, routing, has_reasoning).await {
                 Ok(Reply::Stream(response, reservation, tokens)) => {
-                    return metered_stream(response, reservation, tokens);
+                    let mut stream = stream_responses_compat(response, None)?;
+                    if has_reasoning {
+                        // A rejection before any output can be retried without duplicating a turn.
+                        let first = stream.next().await;
+                        if matches!(&first, Some(Err(error)) if streamed_reasoning_refusal(error)) {
+                            self.omit_reasoning();
+                            continue;
+                        }
+                        stream = Box::pin(futures::stream::iter(first).chain(stream));
+                    }
+                    return Ok(metered_stream(stream, reservation, tokens));
                 }
                 Ok(Reply::RoleRefused) => self.use_instructions.store(true, Ordering::Relaxed),
                 Ok(Reply::RoutingRefused) => {
-                    self.signed.plain_responses.lock().unwrap().insert(self.endpoint.clone());
+                    if let Some(signed) = &self.signed {
+                        signed.plain_responses.lock().unwrap().insert(self.endpoint.clone());
+                    }
                     self.turn.clear();
                 }
-                Err(ProviderError::RequestFailed(message))
-                    if !skip_reasoning && is_encrypted_reasoning_error(&message) =>
-                {
-                    self.skip_reasoning.store(true, Ordering::Relaxed);
-                }
+                Ok(Reply::ReasoningRefused) => self.omit_reasoning(),
                 Err(error) => return Err(error),
             }
         }
     }
 
     async fn get_context_limit(&self, model: &str, override_limit: Option<usize>) -> usize {
-        self.instructions.get_context_limit(model, override_limit).await
+        self.inner.get_context_limit(model, override_limit).await
     }
 
     async fn refresh_credentials(&self) -> Result<(), ProviderError> {
         self.turn.clear();
-        self.signed.force().await.map_err(ProviderError::Authentication)
+        match &self.signed {
+            Some(signed) => signed.force().await.map_err(ProviderError::Authentication),
+            None => self.inner.refresh_credentials().await,
+        }
     }
 
     fn retry_config(&self) -> RetryConfig {
-        Provider::retry_config(&self.instructions)
+        self.inner.retry_config()
     }
 
     async fn fetch_supported_models(&self) -> Result<Vec<String>, ProviderError> {
-        self.instructions.fetch_supported_models().await
+        self.inner.fetch_supported_models().await
     }
 }
 
 fn metered_stream(
-    response: reqwest::Response,
+    stream: MessageStream,
     mut reservation: Option<Reservation>,
     tokens: Vec<HeaderValue>,
-) -> Result<MessageStream, ProviderError> {
-    let stream = stream_responses_compat(response, None)?;
+) -> MessageStream {
     if let Some(reservation) = &mut reservation {
         reservation.completed_response();
     }
-    Ok(Box::pin(stream.map(move |mut item| {
+    Box::pin(stream.map(move |mut item| {
         if let Err(error) = &mut item
             && let Some(detail) = error.details_mut()
         {
@@ -345,5 +414,5 @@ fn metered_stream(
             }
         }
         item
-    })))
+    }))
 }

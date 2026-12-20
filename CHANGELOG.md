@@ -3,6 +3,7 @@
 ## Unreleased
 
 - Native tabs signed in with ChatGPT send stable cache routing with their Responses requests. The sign-in check reports input and cached tokens across tool steps, later turns and a reopened session, and attempts sign-out on interruption.
+- API-key Responses sessions identify the endpoint independently of the key. If the endpoint rejects saved encrypted reasoning, Switch retries once without it and omits it for the rest of the session.
 
 - Native tabs keep held prompts through model changes and restart, and ask you to review changes from another window before sending.
 - A native session has one writer across windows and headless jobs. A second tab can read it and continue when the first closes.

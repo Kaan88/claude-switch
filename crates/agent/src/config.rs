@@ -143,6 +143,8 @@ pub struct Config {
     pub signed: Option<std::sync::Arc<crate::chatgpt::Signed>>,
     /// In-memory Responses routing for the open turn, created by Session.
     pub(crate) chatgpt_turn: Option<std::sync::Arc<crate::provider::TurnRouting>>,
+    /// Responses endpoints that rejected replayed reasoning in this open session.
+    pub(crate) refused_reasoning: Option<std::sync::Arc<crate::provider::RefusedReasoning>>,
     /// The search provider WebSearch uses; none: no WebSearch (M5 L9).
     pub search: Option<crate::tools::SearchProvider>,
 }
@@ -174,6 +176,7 @@ impl Config {
             shared_mcp: None,
             signed: None,
             chatgpt_turn: None,
+            refused_reasoning: None,
             search: None,
         }
     }

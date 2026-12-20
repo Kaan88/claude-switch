@@ -263,3 +263,56 @@ fn reasoning_stays_with_its_endpoint_and_registration() {
     }
     assert!(sent[2].json()["input"].to_string().contains("opaque-reasoning-fixture"));
 }
+
+#[test]
+fn a_replaced_api_key_keeps_the_identity_and_strips_reasoning_after_one_refusal() {
+    for refusal in [
+        Reply::status(400, json!({"error":{"code":"invalid_encrypted_content"}})),
+        Reply::status(422, json!({"error":{"message":"The encrypted content could not be verified."}})),
+        Reply::Status {
+            status: 200,
+            headers: vec![("x-request-id".into(), "req_fixture".into())],
+            body: "data: {\"type\":\"error\",\"error\":{\"code\":\"invalid_encrypted_content\"}}\n\n".into(),
+        },
+    ] {
+        let model = FakeModel::start(vec![
+            reply(ok(), "msg_before_rotation", "", true),
+            refusal,
+            reply(ok(), "msg_retried", "", false),
+            reply(ok(), "msg_later", "", false),
+        ]);
+        let dir = Scratch::new();
+        let file = dir.0.join("rotation.jsonl");
+        let (tx, rx) = mpsc::channel();
+        let tx = Mutex::new(tx);
+        let wake = Arc::new(move || {
+            let _ = tx.lock().unwrap().send(());
+        });
+        let old = uuid::Uuid::new_v4().to_string();
+        let new = uuid::Uuid::new_v4().to_string();
+        let mut config = Config::new(Format::Responses, format!("{}/v1", model.url), Secret::new(&old), "gpt-6");
+        config.cwd = dir.0.clone();
+        config.system_prompt = "Fixture prompt.".into();
+        let before = claude_switch_agent::provider::build(&config).unwrap().provider.get_name().to_owned();
+        let session = Session::open_file("rotation", config.clone(), &file, wake.clone()).unwrap();
+        send_turn(&session, &rx, "Begin.");
+        config.api_key = Secret::new(&new);
+        let after = claude_switch_agent::provider::build(&config).unwrap().provider.get_name().to_owned();
+        assert_eq!(before, after);
+        let session = session.reopen_file(config.clone(), wake.clone()).unwrap();
+        send_turn(&session, &rx, "After rotation.");
+        let session = session.reopen_file(config, wake).unwrap();
+        send_turn(&session, &rx, "Later turn.");
+        let requests = model.model_requests();
+        assert_eq!(requests.len(), 4);
+        assert!(requests[1].json()["input"].to_string().contains("opaque-reasoning-fixture"));
+        for request in &requests[2..] {
+            let input = request.json()["input"].to_string();
+            assert!(!input.contains("opaque-reasoning-fixture") && !input.contains("fixture-summary"));
+            assert!(input.contains("Done."));
+        }
+        let saved = std::fs::read_to_string(file).unwrap();
+        assert!(saved.contains(&before));
+        assert!(!saved.contains(&old) && !saved.contains(&new), "a credential reached the transcript");
+    }
+}

@@ -23,15 +23,18 @@ use rmcp::model::Tool;
 use crate::config::{Config, Format, MIN_MAX_TOKENS};
 
 mod signed_responses;
-pub(crate) use signed_responses::TurnRouting;
+pub(crate) use signed_responses::{RefusedReasoning, TurnRouting};
 
 fn responses_identity(config: &Config, root: &str) -> String {
     use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
-    let (kind, account) = match &config.signed {
-        Some(signed) => ("chatgpt", URL_SAFE_NO_PAD.encode(signed.registration.as_ref())),
-        None => ("key", config.api_key.expose().to_owned()),
-    };
-    let input = serde_json::to_vec(&(root, &config.endpoint_name, kind, account)).expect("strings serialize");
+    let input = match &config.signed {
+        Some(signed) => {
+            let account = URL_SAFE_NO_PAD.encode(signed.registration.as_ref());
+            serde_json::to_vec(&(root, &config.endpoint_name, "chatgpt", account))
+        }
+        None => serde_json::to_vec(&(root, "key")),
+    }
+    .expect("strings serialize");
     format!("responses-{}", URL_SAFE_NO_PAD.encode(ring::digest::digest(&ring::digest::SHA256, &input).as_ref()))
 }
 
@@ -143,7 +146,7 @@ fn build_with(config: &Config, session: Option<&str>) -> anyhow::Result<Client> 
             // are sent to the Responses API, and the gateway's Chat Completions route is wanted (D10).
             model = model.with_merged_request_params(HashMap::from([("reasoning_effort".to_string(), json!(effort))]));
             let inner = OpenAiProviderBuilder::new(client).base_path("chat/completions").name("gateway-openai").build();
-            Arc::new(OpenAiStream { inner: Arc::new(inner), responses: false })
+            Arc::new(OpenAiStream { inner: Arc::new(inner) })
         }
         Format::Responses => {
             let auth = match &config.signed {
@@ -158,23 +161,19 @@ fn build_with(config: &Config, session: Option<&str>) -> anyhow::Result<Client> 
             ]));
             let identity = responses_identity(config, &root);
             let inner = OpenAiProviderBuilder::new(client).base_path("responses").name(identity).build();
-            let instructions = OpenAiStream { inner: Arc::new(inner), responses: true };
-            match &config.signed {
-                Some(signed) => {
-                    model = model.with_vision_support(
-                        crate::probe::takes_pictures(Format::Responses, &config.model).unwrap_or(true),
-                    );
-                    let turn = session.and(config.chatgpt_turn.clone()).unwrap_or_default();
-                    Arc::new(signed_responses::SignedResponses::new(
-                        format!("{root}/v1/responses"),
-                        instructions,
-                        signed.clone(),
-                        session,
-                        turn,
-                    )?)
-                }
-                None => Arc::new(instructions),
+            if config.signed.is_some() {
+                model = model.with_vision_support(
+                    crate::probe::takes_pictures(Format::Responses, &config.model).unwrap_or(true),
+                );
             }
+            let turn = session.and(config.chatgpt_turn.clone()).unwrap_or_default();
+            Arc::new(signed_responses::Responses::new(
+                format!("{root}/v1/responses"),
+                Arc::new(inner),
+                config,
+                session,
+                turn,
+            )?)
         }
         Format::Anthropic => {
             let auth = if key.is_empty() {
@@ -203,7 +202,6 @@ fn build_with(config: &Config, session: Option<&str>) -> anyhow::Result<Client> 
 
 struct OpenAiStream {
     inner: Arc<dyn Provider>,
-    responses: bool,
 }
 
 #[async_trait]
@@ -219,18 +217,6 @@ impl Provider for OpenAiStream {
         messages: &[Message],
         tools: &[Tool],
     ) -> Result<MessageStream, ProviderError> {
-        if self.responses {
-            // ChatGPT sign-in takes the system prompt as instructions.
-            let config = if system.is_empty() {
-                model_config.clone()
-            } else {
-                model_config
-                    .clone()
-                    .with_merged_request_params(HashMap::from([("instructions".to_string(), json!(system))]))
-            };
-            let messages = responses_history(messages, self.get_name());
-            return self.inner.stream(&config, "", &messages, tools).await;
-        }
         let mut id = None;
         let stream = self.inner.stream(model_config, system, messages, tools).await?;
         // Give a Chat Completions response one id before oi-kit emits or stores its pieces.
@@ -294,7 +280,7 @@ mod tests {
         config.endpoint_name = Some("first".into());
         let name = responses_identity(&config, "https://fixture.example");
         config.endpoint_name = Some("second".into());
-        assert_ne!(responses_identity(&config, "https://fixture.example"), name);
+        assert_eq!(responses_identity(&config, "https://fixture.example"), name);
         let old = Message::assistant()
             .with_text("Visible fixture.")
             .with_content(MessageContent::thinking("Fixture summary.", "fixture-encrypted"))

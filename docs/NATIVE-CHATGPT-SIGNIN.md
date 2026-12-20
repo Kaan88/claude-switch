@@ -46,10 +46,13 @@ that uses the plan; on Pro it does not apply. The user sees and manages each app
   If the endpoint rejects a routing header or field, Switch retries once with the routing
   additions removed and remembers that response for the endpoint during the sign-in.
 - **Reasoning replay:** The Responses provider stamps reasoning with an opaque identity for
-  the configured endpoint and its credentials. For ChatGPT sign-in the identity uses the
+  the endpoint address and sign-in kind. For ChatGPT sign-in the identity also uses the
   user-and-workspace-bound OAuth registration, so a token refresh keeps the identity. Reasoning
   and its summary stay with that identity. Old shared provider names are excluded from replay,
   and the visible conversation stays in place.
+  An API-key replacement keeps the same identity. If the endpoint explicitly rejects replayed
+  encrypted reasoning, Switch sends the request once more without it and omits replay for the
+  rest of the open session.
 - **Models:** `GET https://api.openai.com/v1/models` answers `{"models": [{"slug", "display_name",
   "visibility"}]}` with this token, not the usual `data`; only `visibility: "list"` is to be shown.
 - **Storage:** access, refresh and ID tokens stay in the system's credential store (plan decision
