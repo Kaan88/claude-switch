@@ -41,6 +41,20 @@ pub(crate) fn marker(c: &Conversation, summary: &str, config: &crate::Config) ->
     note.with_generated_id_if_missing()
 }
 
+fn result_weight(result: &rmcp::model::CallToolResult) -> usize {
+    use rmcp::model::ContentBlock;
+    let size = result
+        .content
+        .iter()
+        .map(|block| match block {
+            ContentBlock::Image(_) => 4800,
+            ContentBlock::Text(t) => t.text.len(),
+            _ => serde_json::to_vec(block).map_or(0, |v| v.len()),
+        })
+        .sum::<usize>();
+    size + result.structured_content.as_ref().map_or(0, |v| v.to_string().len())
+}
+
 /// Byte-equivalent estimate. A picture costs about 1,600 tokens regardless
 /// of the size of its base64 representation.
 pub(crate) fn weight(m: &Message) -> usize {
@@ -49,6 +63,9 @@ pub(crate) fn weight(m: &Message) -> usize {
         .map(|b| match b {
             MessageContent::Image(_) => 4800,
             MessageContent::Text(t) => t.text.len(),
+            MessageContent::ToolResponse(r) => {
+                r.id.len() + 64 + r.tool_result.as_ref().map_or_else(|e| e.to_string().len(), result_weight)
+            }
             _ => serde_json::to_vec(b).map_or(0, |v| v.len()),
         })
         .sum()
@@ -59,7 +76,7 @@ fn shorten(m: &mut Message, limit: usize) {
     for block in &mut m.content {
         if let MessageContent::ToolResponse(response) = block
             && let Ok(result) = &mut response.tool_result
-            && serde_json::to_vec(result).is_ok_and(|data| data.len() > limit)
+            && result_weight(result) > limit
         {
             let text = result
                 .content
@@ -67,12 +84,18 @@ fn shorten(m: &mut Message, limit: usize) {
                 .filter_map(|c| c.as_text().map(|t| t.text.as_str()))
                 .collect::<Vec<_>>()
                 .join("\n");
-            let shortened = if text.is_empty() {
-                "[Large non-text result omitted]".into()
-            } else {
-                excerpt(&text, limit).into_owned()
-            };
-            result.content = vec![rmcp::model::ContentBlock::text(shortened)];
+            // A screenshot can be the only result. Clip the accompanying
+            // diagnostics independently, never flatten media into text.
+            use rmcp::model::ContentBlock;
+            result.content.retain(|c| matches!(c, ContentBlock::Image(_)));
+            let images = result.content.len() * 4800;
+            if !text.is_empty() {
+                result
+                    .content
+                    .insert(0, ContentBlock::text(excerpt(&text, limit.saturating_sub(images).max(256)).into_owned()));
+            } else if images == 0 {
+                result.content.push(ContentBlock::text("[Large non-text result omitted]"));
+            }
             result.structured_content = None;
         }
     }
