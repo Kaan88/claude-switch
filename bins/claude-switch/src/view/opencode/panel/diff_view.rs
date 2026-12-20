@@ -147,22 +147,22 @@ impl DiffOverlay {
         if button != Button::Left || self.grab.take().is_some() {
             return None;
         }
-        if let Some(pressed) = self.pressed.take() {
-            if self.hit(x, y) == Some(pressed) {
-                match pressed {
-                    DiffHit::Close => self.close(),
-                    DiffHit::Prev => self.step(false, file_count),
-                    DiffHit::Next => self.step(true, file_count),
-                    DiffHit::Scroll => {}
-                    DiffHit::Line(index) => {
-                        if !self.extend || self.anchor.is_none() {
-                            self.anchor = Some(index);
-                        }
-                        self.end = Some(index);
-                        self.location = None;
+        if let Some(pressed) = self.pressed.take()
+            && self.hit(x, y) == Some(pressed)
+        {
+            match pressed {
+                DiffHit::Close => self.close(),
+                DiffHit::Prev => self.step(false, file_count),
+                DiffHit::Next => self.step(true, file_count),
+                DiffHit::Scroll => {}
+                DiffHit::Line(index) => {
+                    if !self.extend || self.anchor.is_none() {
+                        self.anchor = Some(index);
                     }
-                    DiffHit::Comment => return self.location.clone(),
+                    self.end = Some(index);
+                    self.location = None;
                 }
+                DiffHit::Comment => return self.location.clone(),
             }
         }
         None
