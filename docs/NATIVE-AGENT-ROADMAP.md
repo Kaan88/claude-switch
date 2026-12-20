@@ -95,9 +95,24 @@ Nothing is released or tagged; that is the owner's call after the Fable review.
 | | Removing the OpenCode chat backend | owner's word (E7) |
 | | Summarising in the background | parked |
 
-**No new features until native tabs are stable on Windows** (owner, 2026-12-20). What is already
-under way is finished: the Windows sandbox (on Microsoft's MXC), the headless binary, the cold wait
-per endpoint, and all of oi-kit's model providers. Agreed on the same day for the first usable version:
+**The freeze is lifted for native tabs** (owner, 2026-12-20, night): "do all items related to native tabs now", and "if
+native tabs finish before 9 am, make a release and start on other items". There is no separate test build. The release
+needs **every** item below, OpenCode candidates included; otherwise it waits for the owner. Windows auto mode is in it
+only if every protection test passes in the VM and the outside review is clean, off until switched on in a tab.
+
+| Branch | Items |
+|---|---|
+| `native/headless-binary` (#165), `native/cold-wait-per-endpoint` (#166), `native/wake-on-finish` (#168), `native/all-providers`, `native/global-instructions`, `native/prompt-cache`, `fix/transcript-record-types`, `native/windows-sandbox-mxc` (#167) | under way before the night |
+| `native/chatgpt-signin-check` | ChatGPT's instructions as a leading developer message. At 2,600 tokens neither form was cached (2026-12-20); the longer test needs the owner's Allow |
+| `native/long-turns` | **Compaction in the middle of a long turn, which then goes on by itself** (today only between turns: a turn that fills the model's window fails and waits for the user; GPT-6.3 Astra has 272K); about 15,000 recent tokens kept word for word; a read-only tool to search and reread the session's own earlier history; summaries of finished parts written in the background |
+| `native/pane-tools` | `@` file picker, `/btw`, comments on diff lines, fork from an earlier prompt, a tab in a new worktree, running entries at the top of the side panel |
+| `native/tool-upgrades` | Full text of cut command output in a file, no pagers, editors or password prompts, Read for pictures and PDFs, MCP reconnect, "once, this session, always" after an auto mode block, what the Fable review left |
+| `native/goals` | Goals with a separate reviewer, continuing a subagent (also in the background; blocking stays the default), going on after a usage limit |
+| after the Fable research | the memory round (`OPENCODE-BORROW.md`) |
+
+Not in it: the Settings redesign (with the owner), MXC on Linux and macOS (after Windows is stable).
+
+Agreed on 2026-12-20 for the first usable version:
 
 - **Waking the agent when background work ends** (a command or a worker job). The owner: "crucial,
   must be added in first version."
@@ -106,9 +121,7 @@ per endpoint, and all of oi-kit's model providers. Agreed on the same day for th
 - **The system prompt must be cached** with ChatGPT sign-in: OpenCode found that GPT-6.2 does not cache
   `instructions` ([#64542](https://github.com/anomalyco/opencode/pull/64542)). Measured first, fixed if so.
 
-This makes an **almost feature-complete test build**, which the owner wants first. Optimizations wait for the
-stable version: the memory round, the comparison with OpenCode 2.6's Rust desktop app and the code to
-borrow are in `OPENCODE-BORROW.md`, with a Fable research pass before they start.
+The comparison with OpenCode 2.6's Rust desktop app and the code to borrow are in `OPENCODE-BORROW.md`.
 
 **The test is real work** (owner, 2026-12-20): the development of Switch itself goes on in a native tab of the test
 build. What that needs, to be checked before the move:
@@ -132,10 +145,9 @@ It needs MXC proven on Windows first, without telemetry. To settle then: on Linu
 to be installed, and some distributions restrict the user namespaces it needs; where it cannot run,
 auto mode is not offered and commands ask. The current sandbox stays until then.
 
-### Candidates from OpenCode, for later
+### Candidates from OpenCode
 
-None is agreed; the owner picks once native tabs are stable (number 1, waking the agent, moved to the
-first version; see M6). Read on 2026-12-20 from the docs, releases
+All agreed by the owner on 2026-12-20 and being built (M6 above). Read on 2026-12-20 from the docs, releases
 and issues of OpenCode 2.6.5 (CLI and desktop), not by running it. "Missing" is from reading our code.
 
 | | Candidate | Today in native tabs | Source |
