@@ -598,3 +598,27 @@ fn a_long_result_can_be_paged_after_handover_and_restart() {
     }
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn handover_protects_output_written_before_the_destination_key_was_known() {
+    let dir = tempfile::tempdir().unwrap();
+    let open = |id: &str, key: &str| {
+        let mut config = Config::new(Format::Anthropic, "http://127.0.0.1:1", Secret::new(key), "test");
+        config.cwd = dir.path().into();
+        config.claude_home = None;
+        Session::open_file(id, config, &dir.path().join(format!("{id}.jsonl")), Arc::new(|| ())).unwrap()
+    };
+    let source = open("source", "first-fixture");
+    let target = open("next", "later-fixture");
+    source.inner.store.append(request("launch", "Bash", json!({}))).unwrap();
+    let b = source.inner.tools.context().shells.fixture(false);
+    source.inner.store.append(response("launch", b.id())).unwrap();
+    b.collect(b"before later-fixture after");
+    source.handover_to(source.version(), &target).unwrap();
+    finish(&target.inner.tools.context().shells, &b);
+    let notice = crate::news::message(&[b], false, &crate::news::Scan::default());
+    assert!(notice.as_concat_text().contains("before ************* afterREPORT_END"));
+    target.settle().unwrap();
+    let saved = std::fs::read_to_string(dir.path().join("next.jsonl")).unwrap();
+    assert!(!saved.contains("later-fixture"));
+}

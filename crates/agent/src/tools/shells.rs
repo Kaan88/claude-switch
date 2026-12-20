@@ -15,6 +15,7 @@ use std::sync::{Arc, Condvar, Mutex, OnceLock, Weak};
 use std::time::Duration;
 
 use crate::news::Scan;
+use crate::redact::{OutputMask, Redactor};
 
 use rmcp::model::JsonObject;
 use serde::{Deserialize, Serialize};
@@ -108,8 +109,6 @@ pub(crate) struct Background {
     /// took long becomes the wait for the job it started.
     waiting: Mutex<Option<(String, Value)>>,
     out: Mutex<Buffer>,
-    /// Bound before the first write, including for foreground commands.
-    hide: Mutex<Option<Arc<Mutex<crate::redact::Redactor>>>>,
     killed: AtomicBool,
     expired: AtomicBool,
     end: Mutex<Option<(Ending, i64)>>,
@@ -123,7 +122,10 @@ pub(crate) struct Background {
 /// that keeps or reads output goes through it.
 #[derive(Default)]
 struct Buffer {
-    mask: crate::redact::OutputMask,
+    hide: Option<Arc<Mutex<Redactor>>>,
+    keys: Redactor,
+    eof: bool,
+    mask: OutputMask,
     archive: Option<Archive>,
     head: Vec<u8>,
     tail: Vec<u8>,
@@ -148,6 +150,67 @@ fn preview(bytes: &[u8]) -> String {
 }
 
 impl Buffer {
+    /// Rebuild the retained stream only when the session learns another
+    /// key. The archive and tail overlap, so feed only the prefix before
+    /// the tail, then the tail and the still unresolved bytes, exactly once.
+    /// Never edit a published file (other sessions may have linked it).
+    fn refresh(&mut self) -> bool {
+        let Some(hide) = &self.hide else { return false };
+        let keys = {
+            let keys = hide.lock().unwrap();
+            if *keys == self.keys {
+                return false;
+            }
+            keys.clone()
+        };
+        self.keys = keys;
+        let mut mask = OutputMask::default();
+        let mut prefix = 0;
+        let mut copy = None;
+        if let Some(old) = &self.archive {
+            copy = Archive::new(&[]).ok();
+            let kept = old.kept().min(self.at);
+            while prefix < kept {
+                let Ok(block) = old.range(prefix, (kept - prefix).min(65536)) else {
+                    copy = None;
+                    break;
+                };
+                prefix += block.len();
+                let ready = mask.release(&self.keys, &block, prefix == kept && kept < self.at);
+                if let Some(file) = &copy
+                    && file.append(&ready).is_err()
+                {
+                    copy = None;
+                }
+            }
+        }
+        if prefix < self.at {
+            // The bounded archive ended before the tail, or was unavailable.
+            mask = OutputMask::default();
+        }
+        let held = mask.held();
+        let ready = mask.replay(&self.keys, &self.tail, std::mem::take(&mut self.mask), self.eof);
+        if prefix == self.at
+            && let Some(file) = &copy
+            && file.append(&ready).is_err()
+        {
+            copy = None;
+        }
+        self.archive = copy;
+        self.mask = mask;
+        self.at -= held.saturating_sub(ready.len());
+        self.tail = ready[held.min(ready.len())..].to_vec();
+        self.total = self.at + self.tail.len();
+        self.head = if self.at == 0 {
+            self.tail[..HEAD.min(self.total)].to_vec()
+        } else if let Some(bytes) = self.archive.as_ref().and_then(|a| a.range(0, HEAD).ok()) {
+            bytes
+        } else {
+            OutputMask::default().release(&self.keys, &self.head, true)
+        };
+        true
+    }
+
     fn push(&mut self, bytes: &[u8]) {
         let first = (HEAD - self.head.len()).min(bytes.len());
         self.head.extend_from_slice(&bytes[..first]);
@@ -294,7 +357,6 @@ impl Background {
             work,
             waiting: Mutex::new(None),
             out: Mutex::default(),
-            hide: Mutex::new(None),
             killed: AtomicBool::new(false),
             expired: AtomicBool::new(false),
             end: Mutex::default(),
@@ -391,20 +453,25 @@ impl Background {
         self.release(bytes, false);
     }
 
-    fn release(&self, bytes: &[u8], eof: bool) {
-        let hide = self.hide.lock().unwrap().clone();
+    // Readers and writers take the same lock and check the current key
+    // set before touching output. No session lock is held during file I/O.
+    fn buffer(&self) -> std::sync::MutexGuard<'_, Buffer> {
         let mut out = self.out.lock().unwrap();
-        if let Some(hide) = hide {
-            let ready = out.mask.release(&hide.lock().unwrap(), bytes, eof);
-            out.push(&ready);
-        } else {
-            out.push(bytes);
-        }
+        // A replacement may arrive during a long archive copy.
+        while out.refresh() {}
+        out
+    }
+
+    fn release(&self, bytes: &[u8], eof: bool) {
+        let out = &mut *self.buffer();
+        out.eof = eof;
+        let ready = out.mask.release(&out.keys, bytes, eof);
+        out.push(&ready);
     }
 
     fn record(&self) -> Record {
         let end = self.end.lock().unwrap().clone();
-        let mut out = self.out.lock().unwrap();
+        let mut out = self.buffer();
         // Small answers fit in the end record. Larger ones leave a preview
         // and a reference to the full byte stream.
         if end.is_some() && out.total > PREVIEW && out.at == 0 && out.archive.is_none() {
@@ -499,23 +566,23 @@ impl Background {
 
     /// What was not read yet, and how many bytes of it were not kept.
     pub(crate) fn unread(&self, read: usize) -> (String, usize) {
-        self.out.lock().unwrap().unread(read)
+        self.buffer().unread(read)
     }
 
     /// Capture the receipt under the same lock as the page. A writer
     /// can add bytes immediately after the lock is dropped.
     fn part(&self, read: usize, max: usize) -> (String, usize, usize, usize) {
-        let out = self.out.lock().unwrap();
+        let out = self.buffer();
         let (text, lost, more) = out.next_part(read, max);
-        (text, lost, more, out.total - more)
+        (text, lost, more, read.max(out.total - more))
     }
 
     pub(crate) fn output(&self) -> String {
-        self.out.lock().unwrap().whole()
+        self.buffer().whole()
     }
 
     pub(crate) fn total(&self) -> usize {
-        self.out.lock().unwrap().total
+        self.buffer().total
     }
 
     /// For tests: work that ended as `ending` says, listed as `id`.
@@ -545,7 +612,7 @@ pub(crate) fn spawn(
     let (tree, _) = tree::Tree::spawn(cmd, sandbox.is_some()).map_err(|e| format!("Cannot start the shell: {e}"))?;
     let title = description.map(str::trim).filter(|d| !d.is_empty()).unwrap_or(command).to_owned();
     let shell = Arc::new(Background::new(title, call, Work::Command(tree)));
-    *shell.hide.lock().unwrap() = cx.shells.keeps_out();
+    shell.out.lock().unwrap().hide = cx.shells.keeps_out();
     let collect = {
         let shell = shell.clone();
         std::thread::spawn(move || {
@@ -625,7 +692,7 @@ impl Shells {
             Work::Gone { call: false, wait: None }
         };
         let b = Arc::new(Background::new("work".into(), "launch", work));
-        *b.hide.lock().unwrap() = self.keeps_out();
+        b.out.lock().unwrap().hide = self.keeps_out();
         self.add(&b, None);
         b
     }
@@ -735,6 +802,8 @@ impl Shells {
             let _ = b.launch.set(launch);
         }
         let out = b.out.get_mut().unwrap();
+        out.hide = self.keeps_out();
+        out.eof = true;
         out.total = r.at;
         out.at = r.at;
         out.push(r.output.as_bytes());
@@ -757,10 +826,6 @@ impl Shells {
             record.launch = None;
             record.archive = record.archive.as_ref().map(Archive::for_transfer);
             record.resume_at = if self.paused(&b) { target.users() + 1 } else { 0 };
-            // Masked before it is the destination's: of its file and of what it reads.
-            if let Some(redactor) = target.keeps_out() {
-                redactor.lock().unwrap().output(&mut record.output);
-            }
             if record.end.is_none() {
                 if let Some(store) = target.store.get() {
                     store.record(record);
@@ -785,7 +850,7 @@ impl Shells {
             let resume = if self.paused(&b) { target.users() + 1 } else { 0 };
             b.resume_at.store(resume, Ordering::Release);
             *b.destination.lock().unwrap() = Some(Arc::downgrade(target));
-            *b.hide.lock().unwrap() = target.keeps_out();
+            b.out.lock().unwrap().hide = target.keeps_out();
             source.retain(|old| !Arc::ptr_eq(old, &b));
             dest.push(b);
         }
@@ -861,7 +926,7 @@ impl Shells {
     ) -> String {
         let id = self.add(shell, Some(limit));
         let (so_far, to) = {
-            let out = shell.out.lock().unwrap();
+            let out = shell.buffer();
             (out.whole(), out.total)
         };
         if let Some(step) = step
@@ -899,7 +964,7 @@ impl Shells {
     {
         let title = crate::news::call_title(&server, &tool, &input);
         let work = Arc::new(Background::new(title, call, Work::Call { cancel, server, connection, tool, input }));
-        *work.hide.lock().unwrap() = self.keeps_out();
+        work.out.lock().unwrap().hide = self.keeps_out();
         let id = self.add(&work, Some(CALL_MOVED_LIMIT));
         let shells = Arc::downgrade(self);
         let answer = answer(work.clone());
@@ -1301,5 +1366,88 @@ mod tests {
                 assert!(released == expected && b.total() == expected.len());
             }
         }
+    }
+
+    fn running() -> (Arc<Shells>, Arc<Background>, Arc<Mutex<Redactor>>) {
+        let shells = Arc::new(Shells::default());
+        let keys = Arc::new(Mutex::new(Redactor::new(&crate::Secret::new("pending-old"))));
+        shells.mask_output(keys.clone());
+        let b = shells.fixture(false);
+        (shells, b, keys)
+    }
+
+    #[test]
+    fn replacement_rechecks_the_live_tail_and_pending_prefix() {
+        let (shells, b, keys) = running();
+        b.collect(b"first newly-known and more-pending");
+        keys.lock().unwrap().add(&crate::Secret::new("newly-known"));
+        keys.lock().unwrap().add(&crate::Secret::new("more-pending-end"));
+        assert!(b.output() == "first *********** and ");
+        b.collect(b"-end next newly");
+        assert!(b.unread(0).0 == "first *********** and **************** next ");
+        b.finish(Ending::Exit(0), &Arc::downgrade(&shells));
+        assert!(b.record().output == "first *********** and **************** next newly");
+    }
+
+    #[test]
+    fn replacement_masks_archive_only_bytes_and_both_retained_edges() {
+        let (shells, b, keys) = running();
+        let len = KEEP + SLACK + 512;
+        let mut bytes = vec![b'.'; len];
+        let mut expected = bytes.clone();
+        for edge in [HEAD, 65536, len - KEEP, len - PREVIEW] {
+            bytes[edge - 5..edge + 6].copy_from_slice(b"newly-known");
+            expected[edge - 5..edge + 6].fill(b'*');
+        }
+        b.collect(&bytes);
+        keys.lock().unwrap().add(&crate::Secret::new("newly-known"));
+        assert!(b.part(65536 - 6, 13).0 == ".***********.");
+        assert!(b.output().as_bytes().starts_with(&expected[..HEAD]));
+        assert!(b.unread(0).0.as_bytes() == &expected[len - KEEP..]);
+        b.collect(b"!");
+        b.finish(Ending::Exit(0), &Arc::downgrade(&shells));
+        expected.push(b'!');
+        let record = b.record();
+        assert!(record.output.as_bytes() == &expected[record.at..]);
+        assert!(record.archive.unwrap().range(0, expected.len()).unwrap() == expected);
+    }
+
+    #[test]
+    fn the_next_page_after_a_key_change_starts_at_the_previous_receipt() {
+        let (_shells, b, keys) = running();
+        let mut scan = Scan::default();
+        b.collect(&vec![b'.'; PART - 4]);
+        b.collect(b"newly-known next");
+        let (first, lost, more, to) = b.part(0, PART);
+        assert_eq!((first.len(), lost, more, to), (PART, 0, 12, PART));
+        scan.read("first", b.id(), to, false);
+        keys.lock().unwrap().add(&crate::Secret::new("newly-known"));
+        let (next, lost, more, to) = b.part(scan.offset(b.id()), PART);
+        assert!(next == "******* next");
+        assert_eq!((lost, more, to), (0, 0, PART + 12));
+        scan.read("next", b.id(), to, false);
+        assert!(b.part(scan.offset(b.id()), PART).0.is_empty());
+    }
+
+    #[test]
+    fn reopening_rechecks_saved_ranges_and_preview_with_the_current_key() {
+        let (source, b, _) = running();
+        b.collect(b"newly-known");
+        b.collect(&vec![b'.'; PREVIEW]);
+        b.collect(b"newly-known");
+        b.finish(Ending::Exit(0), &Arc::downgrade(&source));
+        let record = b.record();
+        let dir = tempfile::tempdir().unwrap();
+        assert!(record.archive.as_ref().unwrap().save(
+            &dir.path().join("s.jsonl"),
+            record.file.as_ref().unwrap(),
+            &Redactor::default()
+        ));
+        let restored = Shells::default();
+        restored.mask_output(Arc::new(Mutex::new(Redactor::new(&crate::Secret::new("newly-known")))));
+        restored.install(record, false);
+        let b = restored.find("bash_1").unwrap();
+        assert!(b.part(0, 11).0 == "***********");
+        assert!(b.unread(0).0.ends_with("***********"));
     }
 }

@@ -171,12 +171,26 @@ pub struct Redactor {
 #[derive(Default)]
 pub(crate) struct OutputMask {
     pending: Vec<u8>,
-    covered: usize,
+    covered: Vec<bool>,
 }
 
 impl OutputMask {
+    pub(crate) fn held(&self) -> usize {
+        self.pending.len()
+    }
+
+    /// Reconsider the bytes before the held suffix under an expanded key
+    /// set. Preserve coverage from matches beginning in already masked data.
+    pub(crate) fn replay(&mut self, keys: &Redactor, before: &[u8], old: Self, eof: bool) -> Vec<u8> {
+        self.pending.extend_from_slice(before);
+        self.covered.resize(self.pending.len(), false);
+        self.covered.extend(old.covered);
+        self.release(keys, &old.pending, eof)
+    }
+
     pub(crate) fn release(&mut self, keys: &Redactor, bytes: &[u8], eof: bool) -> Vec<u8> {
         self.pending.extend_from_slice(bytes);
+        self.covered.resize(self.pending.len(), false);
         let mut ready = Vec::with_capacity(self.pending.len());
         // Match on the original bytes, even inside another match. Replacing
         // the short key first would expose the rest of a longer one.
@@ -188,15 +202,15 @@ impl OutputMask {
                     continue;
                 }
                 if rest.starts_with(key) {
-                    self.covered = self.covered.max(key.len());
+                    self.covered[i..i + key.len()].fill(true);
                 } else if !eof && key.starts_with(rest) {
                     break 'stream;
                 }
             }
-            ready.push(if self.covered == 0 { byte } else { b'*' });
-            self.covered = self.covered.saturating_sub(1);
+            ready.push(if self.covered[i] { b'*' } else { byte });
         }
         self.pending.drain(..ready.len());
+        self.covered.drain(..ready.len());
         ready
     }
 }
