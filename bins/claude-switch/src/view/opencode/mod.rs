@@ -561,7 +561,7 @@ impl OpenCodePane {
     /// The tab's saved row: folder, session, planned session, project, and unsent messages
     /// (keeping `Sending`, `Cancelling`, `Uncertain`, `Failed`, plus staged/pending sends,
     /// staged/pending Take Backs with `cancelling: true`, and unconfirmed adopted prompts;
-    /// never a plain `Queued` prompt unless Take Back was requested).
+    /// plus native `Queued` prompts, whose queue exists only in this process).
     pub fn attach(&self) -> Attach {
         let mut unsent: Vec<Unsent> = self
             .status
@@ -575,7 +575,7 @@ impl OpenCodePane {
                         | SendState::CancelUnconfirmed
                         | SendState::Uncertain
                         | SendState::Failed(_)
-                ) || (self.native && matches!(o.state, SendState::Held | SendState::Draft))
+                ) || (self.native && matches!(o.state, SendState::Queued | SendState::Held | SendState::Draft))
             })
             .map(|o| Unsent { id: o.id.clone(), text: o.text.clone(), cancelling: o.state.is_cancelling() })
             .collect();

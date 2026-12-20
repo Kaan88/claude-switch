@@ -19,8 +19,11 @@ saved conversation. It shows who has the session when that information is availa
 again after the first window closes to continue in the second. If the conversation or staged
 undo changed, Switch reloads it and asks you to confirm again before sending, undoing,
 redoing, summarizing, or changing models. Prompts return to the box for review. Held prompts
-are saved with the tab and kept when its model changes. Restoring the same session from
-two windows keeps their held prompts and preserves the second draft as a held prompt.
+and queued prompts are saved with the tab until written to the session history. On reopening,
+Switch silently skips prompts already recorded, even if their turns failed. The others are held
+for review and wait for you to send them. Each submission has its own ID, so identical text in
+two prompts is safe. Restoring the same session from two windows keeps their held prompts and
+preserves the second draft as a held prompt. A handover carries pending work to the new tab for review.
 The operating system releases the
 lock if the writer crashes. If Switch cannot open the lock, it opens the transcript for
 reading and retries when you try to continue. Switch separates partial history lines from

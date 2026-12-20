@@ -150,10 +150,6 @@ pub(crate) struct Submission {
 }
 
 impl Submission {
-    fn new(prompt: Prompt) -> Self {
-        Self { id: format!("msg_{}", uuid::Uuid::new_v4()), prompt }
-    }
-
     pub(crate) fn message(&self, text: String) -> Message {
         let mut message = self.prompt.message(text);
         message.id = Some(self.id.clone());
@@ -822,29 +818,62 @@ impl Session {
     /// Sends a message. While a turn runs it waits and goes when the turn ends. While calls wait
     /// for an answer, they are left unrun and the message starts the next turn. Returns its id.
     pub fn send(&self, prompt: impl Into<Prompt>) -> String {
-        let submission = Submission::new(prompt.into());
-        let id = submission.id.clone();
-        let unsent = event::Unsent { id: id.clone(), text: submission.prompt.text.clone() };
-        if let Err(error) = self.submit(submission, None) {
-            self.inner.events.push([
-                Event::Unsent(vec![unsent]),
-                Event::Idle(End::Failed { kind: event::Failure::Other, message: error.to_string() }),
-            ]);
-        }
+        let id = format!("msg_{}", uuid::Uuid::new_v4());
+        self.send_with_id(id.clone(), prompt);
         id
+    }
+
+    /// Submit with a caller's id. Returns false if the prompt was already recorded.
+    pub fn send_with_id(&self, id: String, prompt: impl Into<Prompt>) -> bool {
+        let submission = Submission { id, prompt: prompt.into() };
+        let unsent = event::Unsent { id: submission.id.clone(), text: submission.prompt.text.clone() };
+        match self.submit(submission, None) {
+            Ok(accepted) => accepted,
+            Err(error) => {
+                self.inner.events.push([
+                    Event::Unsent(vec![unsent]),
+                    Event::Idle(End::Failed { kind: event::Failure::Other, message: error.to_string() }),
+                ]);
+                true
+            }
+        }
     }
 
     /// Submit after the caller has handled the prompt in its own interface. Only the staged
     /// boundary the user confirmed can be committed, after ownership and reload.
     pub fn try_send(&self, prompt: impl Into<Prompt>, confirmed: Option<&UndoBoundary>) -> Result<String, ActionError> {
-        let submission = Submission::new(prompt.into());
-        let id = submission.id.clone();
-        self.submit(submission, confirmed)?;
+        let id = format!("msg_{}", uuid::Uuid::new_v4());
+        self.try_send_with_id(id.clone(), prompt, confirmed)?;
         Ok(id)
     }
 
-    fn submit(&self, submission: Submission, confirmed: Option<&UndoBoundary>) -> Result<(), ActionError> {
-        let (mut state, _) = self.action_state()?;
+    /// Submit with the pane's checkpoint id. Returns false if already recorded.
+    pub fn try_send_with_id(
+        &self,
+        id: String,
+        prompt: impl Into<Prompt>,
+        confirmed: Option<&UndoBoundary>,
+    ) -> Result<bool, ActionError> {
+        self.submit(Submission { id, prompt: prompt.into() }, confirmed)
+    }
+
+    /// Whether this prompt id was recorded, even if its turn failed or was undone.
+    pub fn has_submission(&self, id: &str) -> bool {
+        self.inner.store.has_submission(id)
+    }
+
+    fn submit(&self, submission: Submission, confirmed: Option<&UndoBoundary>) -> Result<bool, ActionError> {
+        let action = self.action_state();
+        if matches!(&action, Err(ActionError::Writer(_)))
+            && let Some(file) = &self.inner.file
+        {
+            let _ = file.refresh_submissions();
+        }
+        // Check after any takeover reload, including when it found changes that need review.
+        if self.has_submission(&submission.id) {
+            return Ok(false);
+        }
+        let (mut state, _) = action?;
         match (self.staged().as_ref(), confirmed) {
             (None, None) => {}
             (Some(_), None) => return Err(ActionError::UndoRequired),
@@ -858,7 +887,7 @@ impl Session {
         }
         if state.running {
             state.queue.push_back(submission);
-            return Ok(());
+            return Ok(true);
         }
         let unanswered = !std::mem::take(&mut state.asking).is_empty();
         state.running = true;
@@ -874,7 +903,7 @@ impl Session {
                 inner.run(cancel).await
             }
         });
-        Ok(())
+        Ok(true)
     }
 
     /// Answers a call that asked. An answer for a call that is not waiting is ignored. When the

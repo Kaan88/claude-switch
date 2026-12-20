@@ -290,7 +290,26 @@ impl<'a> Job<'a> {
 
     fn send(&mut self, prompt: claude_switch_agent::Prompt, sent: Sent) {
         self.waiting = None;
-        self.sent.insert(self.session.send(prompt), sent);
+        let Some(id) = sent.uuid.clone() else {
+            self.sent.insert(self.session.send(prompt), sent);
+            return;
+        };
+        if self.sent.contains_key(&id) {
+            self.dealt_with(&sent);
+        } else if self.session.send_with_id(id.clone(), prompt) {
+            self.sent.insert(id, sent);
+        } else {
+            // The input was already recorded (possibly by a previous job).
+            self.dealt_with(&sent);
+            let standalone = self.at_rest();
+            let turn = self.turn();
+            if !turn.uuids.contains(&id) {
+                turn.uuids.push(id);
+            }
+            if standalone {
+                self.result(None, None);
+            }
+        }
     }
 
     fn event_out(&self, kind: &str, mut event: Value) {

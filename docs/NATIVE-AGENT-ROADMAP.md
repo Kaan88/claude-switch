@@ -92,6 +92,7 @@ Nothing is released or tagged; that is the owner's call after the Fable review.
 | | Sandbox for commands with a per-tab auto mode (E11, owner said start 2026-12-19): Linux (Landlock and seccomp) and macOS (sandbox-exec) | merged |
 | | [Windows sandbox](NATIVE-WINDOWS-SANDBOX.md) with Microsoft MXC ProcessContainer | off pending approval |
 | | Headless binary on `crates/agent`, for claude-workers as an engine: `claude-switch-headless` ([NATIVE-AGENT-HEADLESS.md](NATIVE-AGENT-HEADLESS.md)). The bridge's side is separate work | built, with one writer per session, tests for recovering tool results before continuing, and a check for staged undo before sending |
+| | Native submission recovery with one ID from checkpoint to history | built, with queued prompts recovered for review and recorded prompts skipped |
 | | Removing the OpenCode chat backend | owner's word (E7) |
 | | Summarising in the background | parked |
 

@@ -106,6 +106,20 @@ impl Store {
         self.conversation.lock().unwrap().clone()
     }
 
+    pub(crate) fn has_submission(&self, id: &str) -> bool {
+        self.history.as_ref().map_or_else(
+            || {
+                self.conversation
+                    .lock()
+                    .unwrap()
+                    .messages()
+                    .iter()
+                    .any(|m| crate::history::submission_id(m) == Some(id))
+            },
+            |history| history.has_submission(id),
+        )
+    }
+
     pub(crate) fn reload(&self, conversation: Conversation, display_changed: bool) {
         let mut current = self.conversation.lock().unwrap();
         if *current != conversation {

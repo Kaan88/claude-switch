@@ -278,6 +278,18 @@ fn a_session_resumes_in_its_folder_and_in_one_process_at_a_time() {
     assert!(refused(&place.work, &id).contains("in use"));
     first.close();
     assert_eq!(first.end().code, Some(0));
+    let mut retry = place.start(&model, &["--resume", &id]);
+    retry.prompt("u1", "Remember plum");
+    assert_eq!(retry.result()["user_message_uuids"], json!(["u1"]));
+    retry.close();
+    assert_eq!(retry.end().code, Some(0));
+    assert_eq!(model.model_requests().len(), 1, "a recorded input UUID makes no new call");
+    assert!(
+        place
+            .history()
+            .lines()
+            .any(|line| { serde_json::from_str::<Value>(line).is_ok_and(|record| record["native"]["id"] == "u1") })
+    );
     {
         // A tab and the CLI use the very same sidecar, even from different processes.
         let file = place.sessions.join(format!("{id}.jsonl"));

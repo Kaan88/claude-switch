@@ -5,6 +5,7 @@
 //! for. Messages the user never sees, and changes to earlier messages, are records of a type of our
 //! own (`native-agent`) that the transcript reader skips.
 
+use std::collections::HashSet;
 use std::fs::{File, OpenOptions};
 use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -38,6 +39,7 @@ struct State {
     writer: Writer,
     file: File,
     parent: Option<String>,
+    submissions: HashSet<String>,
     end: Option<FileEnd>,
     /// The expected end after our own failed append and its separating newline.
     separated: Option<FileEnd>,
@@ -355,8 +357,9 @@ impl History {
             File::open(path)?
         };
         let end = FileEnd::read(&mut file)?;
-        let LoadedHistory { conversation, parent, title, complete } = read(&mut file, active)?;
-        let mut state = State { writer, file, parent, end: complete.then(|| end.clone()), separated: None };
+        let LoadedHistory { conversation, parent, submissions, title, complete } = read(&mut file, active)?;
+        let mut state =
+            State { writer, file, parent, submissions, end: complete.then(|| end.clone()), separated: None };
         if active {
             state.separate_tail()?;
             if complete {
@@ -379,6 +382,25 @@ impl History {
 
     pub(crate) fn writer_status(&self) -> io::Result<()> {
         self.state.lock().unwrap().writer.check()
+    }
+
+    pub(crate) fn has_submission(&self, id: &str) -> bool {
+        self.state.lock().unwrap().submissions.contains(id)
+    }
+
+    /// A reader may have received saved work from another window since opening the file.
+    pub fn refresh_submissions(&self) -> io::Result<()> {
+        let mut state = self.state.lock().unwrap();
+        if matches!(state.writer, Writer::Busy(_)) {
+            let mut file = File::open(&self.path)?;
+            if let Some(old) = &state.end
+                && old.with_metadata(&mut file)?.is_some()
+            {
+                return Ok(());
+            }
+            state.submissions.extend(read(&mut file, false)?.submissions);
+        }
+        Ok(())
     }
 
     pub(crate) fn take_writer(
@@ -494,6 +516,9 @@ impl History {
         let record = self.record(message, usage, &uuid, state.parent.as_deref());
         self.write(&mut state, record, false)?;
         state.parent = Some(uuid);
+        if let Some(id) = submission_id(message) {
+            state.submissions.insert(id.to_owned());
+        }
         Ok(())
     }
 
@@ -742,8 +767,13 @@ fn parse(record: &Value) -> Option<Line> {
 struct LoadedHistory {
     conversation: Conversation,
     parent: Option<String>,
+    submissions: HashSet<String>,
     title: Option<String>,
     complete: bool,
+}
+
+pub(crate) fn submission_id(message: &Message) -> Option<&str> {
+    if message.role == Role::User && !message.is_tool_response() { message.id.as_deref() } else { None }
 }
 
 fn torn(line: &[u8]) -> bool {
@@ -758,6 +788,8 @@ fn read(file: &mut File, writer: bool) -> io::Result<LoadedHistory> {
     let mut reader = BufReader::new(&mut *file);
     let mut conversation = Conversation::empty();
     let mut parent = None;
+    // Replacements (including a committed undo) can remove prompts from the visible history.
+    let mut submissions = HashSet::new();
     let (mut custom, mut ai) = (None, None);
     let mut line = Vec::new();
     let mut offset = 0;
@@ -796,7 +828,12 @@ fn read(file: &mut File, writer: bool) -> io::Result<LoadedHistory> {
             _ => {}
         }
         match parse(&record) {
-            Some(Line::Message(m)) => conversation.push(m),
+            Some(Line::Message(m)) => {
+                if let Some(id) = submission_id(&m) {
+                    submissions.insert(id.to_owned());
+                }
+                conversation.push(m);
+            }
             Some(Line::Change(effect)) => crate::store::apply(&mut conversation, &effect),
             None if matches!(record["type"].as_str(), Some("user" | "assistant" | OWN_TYPE)) => {
                 understood = false;
@@ -807,7 +844,7 @@ fn read(file: &mut File, writer: bool) -> io::Result<LoadedHistory> {
     let mut rest = Vec::new();
     reader.read_to_end(&mut rest)?;
     prefer_saved_results(&mut conversation);
-    Ok(LoadedHistory { conversation, parent, title: custom.or(ai), complete: understood })
+    Ok(LoadedHistory { conversation, parent, submissions, title: custom.or(ai), complete: understood })
 }
 
 pub(crate) const UNKNOWN_OUTCOME: &str =
@@ -862,6 +899,21 @@ mod writer_tests {
 
     fn path() -> PathBuf {
         std::env::temp_dir().join(format!("cs-history-writer-{}", uuid::Uuid::new_v4())).join("session.jsonl")
+    }
+
+    #[test]
+    fn a_replacement_does_not_erase_recorded_submission_ids() {
+        let path = path();
+        let open = || History::open(&path, "s", Path::new("."), "test", Default::default());
+        let (owner, _) = open().unwrap();
+        let mut prompt = Message::user().with_text("Saved.");
+        prompt.id = Some("submission".into());
+        owner.message(&prompt, None).unwrap();
+        owner.change(&ConversationEffect::ReplaceConversation(Conversation::empty())).unwrap();
+        drop(owner);
+        let (reopened, conversation) = open().unwrap();
+        assert_eq!(conversation.len(), 0);
+        assert!(reopened.has_submission("submission"));
     }
 
     #[test]

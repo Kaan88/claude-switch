@@ -992,6 +992,9 @@ impl AppState {
         let (old, folder) = (tab.native.clone().ok_or("Not a native tab.")?, tab.folder.clone().ok_or("No folder.")?);
         let native = NativeTab { session: crate::opencode_chat::new_session_id(), ..old };
         let mut unsent = tab.opencode_chat.as_ref().map(|pane| pane.attach().unsent).unwrap_or_default();
+        if let Some(source) = self.native_session(id) {
+            unsent.retain(|prompt| !source.has_submission(&prompt.id));
+        }
         if let Some(draft) = tab.opencode_chat.as_ref().and_then(|pane| pane.draft()) {
             unsent.push(crate::opencode_chat::types::Unsent::draft(draft.prompt));
         }
