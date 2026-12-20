@@ -3526,7 +3526,7 @@ impl ChatPane for OpenCodePane {
     }
 
     fn native_draft(&self) -> Option<DraftText> {
-        self.draft().or_else(|| {
+        ChatPane::draft(self).or_else(|| {
             self.pending_ops.iter().find_map(|op| {
                 let StagedOpKind::Handover(record) = &op.kind else { return None };
                 Some(DraftText { prompt: record.text.clone(), ..DraftText::default() })

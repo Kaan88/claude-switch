@@ -467,7 +467,7 @@ mod tests {
         let picture: ContentBlock = serde_json::from_value(serde_json::json!({"type":"resource","resource":{"uri":"file:///pic","mimeType":"image/jpeg","blob":"YWFh".repeat(5000)}})).unwrap();
         let mut m = Message::user().with_tool_response("pic", Ok(CallToolResult::success(vec![picture])));
         assert_eq!(weight(&m), 4867);
-        shorten(&mut m, 256);
+        shorten(&mut m, 256, 0);
         assert_eq!(weight(&m), 4867);
         let c = Conversation::new_unvalidated([m]);
         let input = serde_json::json!({"start":1});

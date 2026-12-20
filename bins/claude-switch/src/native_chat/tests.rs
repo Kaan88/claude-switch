@@ -1109,7 +1109,7 @@ fn an_automatic_compaction_lands_as_one_muted_line_and_one_of_a_moved_on_convers
     let version = || meter.session().unwrap().version();
     let tokens = || meter.tokens.load(std::sync::atomic::Ordering::Relaxed);
     let hand = |summary: &str, basis: u64, quiet: bool| {
-        *meter.compacted.lock().unwrap() = Some((quiet, Ok((summary.to_owned(), basis))));
+        *meter.compacted.lock().unwrap() = Some((quiet, Ok((summary.into(), basis))));
     };
     pane.drain();
     pane.send(1, "m1", "First question");
