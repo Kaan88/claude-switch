@@ -2,11 +2,11 @@
 //! the scripted server.
 
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, mpsc};
+use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
 use claude_switch_agent::prompt::{self, Environment};
-use claude_switch_agent::{Config, Effort, End, Event, Format, Secret, Session, Usage};
+use claude_switch_agent::{Config, Effort, End, Event, Format, RequestGuard, Secret, Session, Usage};
 use oi_kit_provider_types::conversation::Conversation;
 use oi_kit_provider_types::conversation::message::Message;
 use rmcp::model::{CallToolRequestParams, CallToolResult, ContentBlock};
@@ -14,6 +14,11 @@ use serde_json::{Value, json};
 
 /// The most requests of one trial.
 pub const MAX_REQUESTS: usize = 3;
+/// The most trials of a run, of [`MAX_REQUESTS`] each: a run sends at most nine requests.
+pub const MAX_TRIALS: usize = 3;
+/// The most input tokens a run sends, every request counted whole. What the endpoint counted where
+/// it gave a count; where it gave none, the request's text at [`CHARS_PER_TOKEN`] a token.
+pub const MAX_INPUT: u64 = 600_000;
 /// The size the trials are about: below it a warning says the run measured something else.
 pub const WANTED: u64 = 61_000;
 /// About as many characters as a token of plain text has. The listings have fewer, so the
@@ -29,7 +34,9 @@ pub struct Options {
     pub model: String,
     pub effort: Effort,
     pub trials: usize,
-    /// About how many tokens of conversation each trial starts with.
+    /// About how many tokens of conversation each trial starts with. Nine requests of the default
+    /// stay under [`MAX_INPUT`] with room for the text's tokenizing denser than four characters a
+    /// token.
     pub tokens: usize,
     pub seed: u64,
 }
@@ -50,8 +57,8 @@ impl Options {
             key: Secret::new(""),
             model: String::new(),
             effort: Effort::Low,
-            trials: 3,
-            tokens: 66_000,
+            trials: MAX_TRIALS,
+            tokens: 60_000,
             seed,
         };
         let mut args = args;
@@ -74,7 +81,14 @@ impl Options {
                     }
                 }
                 "--effort" => o.effort = Effort::from_wire(&value).ok_or_else(|| format!("--effort {value}?"))?,
-                "--trials" => o.trials = number()?.clamp(1, 10) as usize,
+                // Not more however it is asked: more trials would be more requests than a run may send.
+                "--trials" => {
+                    let n = number()?;
+                    if !(1..=MAX_TRIALS as u64).contains(&n) {
+                        return Err(format!("--trials {value}: 1 to {MAX_TRIALS}."));
+                    }
+                    o.trials = n as usize;
+                }
                 "--tokens" => o.tokens = number()?.clamp(1_000, 500_000) as usize,
                 "--seed" => o.seed = number()?,
                 _ => return Err(format!("{flag} is not a flag of this tool.")),
@@ -135,9 +149,10 @@ pub fn run(o: &Options, say: &mut dyn FnMut(&str)) -> (Vec<Row>, Option<String>)
     let mut rows = Vec::new();
     say(&format!("{:?} format, model {}, {} trials, seed {}", o.format, o.model, o.trials, o.seed));
     let root = root(o);
+    let spent = Arc::new(Mutex::new(Spent::default()));
     let mut failed = None;
     for trial in 1..=o.trials {
-        if let Err(why) = one(o, trial, &root.join(format!("trial-{trial}")), &mut rows, say) {
+        if let Err(why) = one(o, trial, &root.join(format!("trial-{trial}")), &spent, &mut rows, say) {
             let key = o.key.expose();
             failed = Some(if key.is_empty() { why } else { why.replace(key, "<key>") });
             break;
@@ -152,39 +167,101 @@ pub fn root(o: &Options) -> PathBuf {
     std::env::temp_dir().join(format!("cs-cache-trial-{}-{}", std::process::id(), o.seed))
 }
 
-fn one(o: &Options, trial: usize, folder: &Path, rows: &mut Vec<Row>, say: &mut dyn FnMut(&str)) -> Result<(), String> {
+/// What a run sent. The provider's client asks of it before every request, oi-kit's own new tries
+/// of a failed one included, and a request beyond a limit is refused: nothing goes out for it.
+#[derive(Default)]
+struct Spent {
+    /// The requests of the trial running, and of the whole run.
+    trial: usize,
+    all: usize,
+    /// What the endpoint counted: the input of the calls its counts cover, and how many calls.
+    counted: u64,
+    calls: usize,
+    /// One request's input as far as known: the largest the endpoint counted for one call, or
+    /// what a request carries at [`CHARS_PER_TOKEN`] a token.
+    reserve: u64,
+    /// Why the last request was refused.
+    refused: Option<String>,
+}
+
+impl Spent {
+    /// A request is about to be made: counted, or refused with the reason.
+    fn ask(&mut self) -> Result<(), String> {
+        let too_many = if self.trial >= MAX_REQUESTS {
+            Some(format!("a trial makes at most {MAX_REQUESTS} requests"))
+        } else if self.all >= MAX_TRIALS * MAX_REQUESTS {
+            Some(format!("a run makes at most {} requests", MAX_TRIALS * MAX_REQUESTS))
+        } else {
+            None
+        };
+        let sent = self.counted + (self.all - self.calls.min(self.all)) as u64 * self.reserve;
+        let too_much = (sent + self.reserve > MAX_INPUT).then(|| {
+            format!(
+                "about {sent} input tokens were sent, and one more \
+                request would pass {MAX_INPUT}"
+            )
+        });
+        match too_many.or(too_much) {
+            Some(why) => {
+                self.refused = Some(why.clone());
+                Err(why)
+            }
+            None => {
+                self.trial += 1;
+                self.all += 1;
+                Ok(())
+            }
+        }
+    }
+
+    /// A request ended with the endpoint's counts, which cover `u.calls` model calls.
+    fn counted(&mut self, u: &Usage) {
+        self.counted += u.input;
+        self.calls += u.calls as usize;
+        self.reserve = self.reserve.max(u.input / u64::from(u.calls.max(1)));
+    }
+
+    /// Before a turn: what its first request carries, in case the endpoint counts nothing.
+    fn reserve(&mut self, carried: usize) {
+        self.reserve = self.reserve.max(carried as u64 / CHARS_PER_TOKEN as u64);
+    }
+}
+
+fn one(
+    o: &Options,
+    trial: usize,
+    folder: &Path,
+    spent: &Arc<Mutex<Spent>>,
+    rows: &mut Vec<Row>,
+    say: &mut dyn FnMut(&str),
+) -> Result<(), String> {
     std::fs::create_dir_all(folder).map_err(|e| format!("{}: {e}", folder.display()))?;
+    spent.lock().unwrap().trial = 0;
     let mut words = Words::new(o.seed.wrapping_mul(1_000_003).wrapping_add(trial as u64));
-    let code = format!("{}-{}", words.pick(NOUNS), words.below(9_000) + 1_000);
-    std::fs::write(folder.join("release-code.txt"), format!("The code of this release is {code}.\n"))
-        .map_err(|e| e.to_string())?;
     let mut conversation = history(&mut words, o.tokens * CHARS_PER_TOKEN);
     let id = format!("cache-trial-{}-{trial}", o.seed);
-    let mut sent = 0;
     let questions = [
-        ("a turn's start", "Read release-code.txt once with the Read tool, then answer with only the code in it."),
-        ("the next turn", "Without using a tool, say in one sentence what the first note above is about."),
-        ("the turn after", "Without using a tool, say in one sentence what the last note above is about."),
+        ("a turn's start", "Without using a tool, say in one sentence what the first note above is about."),
+        ("the next turn", "Without using a tool, say in one sentence what the last note above is about."),
+        ("the turn after", "Without using a tool, say in one sentence what the note before the last is about."),
     ];
-    for (i, (what, question)) in questions.into_iter().enumerate() {
-        if sent == MAX_REQUESTS {
-            break;
-        }
-        // Opened again for each turn, as a tab is when it is closed and opened: the first turn may
-        // make two requests, the others one, so the trial never makes more than it may.
-        let mut config = config(o, folder);
-        config.max_turns = if i == 0 { 2 } else { 1 };
+    for (request, (what, question)) in questions.into_iter().enumerate() {
+        // Opened again for each turn, as a tab is when it is closed and opened, and one request
+        // each: the provider's client refuses what goes beyond, tries again included.
+        let config = config(o, folder, spent);
+        spent.lock().unwrap().reserve(
+            serde_json::to_string(&conversation).map_or(0, |c| c.len()) + config.system_prompt.len() + question.len(),
+        );
         let (tx, wake) = mpsc::channel();
-        let tx = std::sync::Mutex::new(tx);
+        let tx = Mutex::new(tx);
         let told = Arc::new(move || {
             let _ = tx.lock().unwrap().send(());
         });
         let session = Session::open(id.clone(), config, conversation, told).map_err(|e| e.to_string())?;
         session.send(question);
-        let result = turn(&session, &wake, &mut |usage, first, total, again| {
-            sent += 1;
+        let result = turn(&session, &wake, spent, &mut |usage, first, total, again| {
             let what = if again { "its tool result" } else { what };
-            let row = Row { trial, request: sent, what, usage, first, total };
+            let row = Row { trial, request: request + 1, what, usage, first, total };
             say(&row.line());
             if let Some(u) = row.usage.filter(|u| u.calls <= 1 && u.input < WANTED) {
                 say(&format!("  note: {} tokens is less than the {WANTED} wanted; raise --tokens", u.input));
@@ -197,13 +274,22 @@ fn one(o: &Options, trial: usize, folder: &Path, rows: &mut Vec<Row>, say: &mut 
     Ok(())
 }
 
-fn config(o: &Options, folder: &Path) -> Config {
+fn config(o: &Options, folder: &Path, spent: &Arc<Mutex<Spent>>) -> Config {
     let mut c = Config::new(o.format, o.base_url.clone(), o.key.clone(), o.model.clone());
     c.effort = o.effort;
     c.cwd = folder.to_path_buf();
     c.claude_home = None;
+    // One model call a turn: a call for a tool ends the trial below, whatever the model goes on to.
+    c.max_turns = 1;
+    // Offered, as a tab's are, so the start of a request is a tab's. None runs: a call could read
+    // any file of this computer, by an absolute path or `..`.
     c.tools_only = Some(["Read", "Grep", "Glob"].map(str::to_owned).to_vec());
     c.tools_without = vec![claude_switch_agent::subagents::NAME.to_owned()];
+    c.refuse_tools = true;
+    // Asked of the run's limits before every request, at the client where oi-kit tries a failed
+    // one again by itself.
+    let asking = spent.clone();
+    c.request_guard = Some(RequestGuard(Arc::new(move || asking.lock().unwrap().ask().map_err(anyhow::Error::msg))));
     // A tab's own system prompt, without the instruction files of folders above this one.
     let system = prompt::system(&Environment::here(folder));
     let end = [system.find("\n\n# Global instructions"), system.find("\n\n# Project instructions")];
@@ -214,7 +300,7 @@ fn config(o: &Options, folder: &Path) -> Config {
 type Ended<'a> = &'a mut dyn FnMut(Option<Usage>, Option<Duration>, Duration, bool);
 
 /// Follows one turn to its end; `ended` hears of each request.
-fn turn(session: &Session, wake: &mpsc::Receiver<()>, ended: Ended) -> Result<(), String> {
+fn turn(session: &Session, wake: &mpsc::Receiver<()>, spent: &Arc<Mutex<Spent>>, ended: Ended) -> Result<(), String> {
     let deadline = Instant::now() + LIMIT;
     let mut started: Option<Instant> = None;
     let mut first = None;
@@ -228,11 +314,20 @@ fn turn(session: &Session, wake: &mpsc::Receiver<()>, ended: Ended) -> Result<()
                 Event::Usage(u) => Some(*u),
                 _ => None,
             };
+            if let Some(u) = usage {
+                spent.lock().unwrap().counted(&u);
+            }
             match &e {
                 Event::Calling => (started, first) = (Some(now), None),
-                Event::Text { .. } | Event::Reasoning { .. } | Event::ToolCall { .. } => {
-                    first = first.or(started.map(|s| now - s))
+                // No tool runs in a trial: the call was refused before anything happened, and the
+                // trial ends with what was measured to here.
+                Event::ToolCall { name, .. } => {
+                    session.stop();
+                    return Err(format!(
+                        "the model called {name}. No tool runs in a trial, so it ended at this request."
+                    ));
                 }
+                Event::Text { .. } | Event::Reasoning { .. } => first = first.or(started.map(|s| now - s)),
                 // Tried again by itself it would be one request more.
                 Event::Retry(_) => {
                     session.stop();
@@ -251,6 +346,12 @@ fn turn(session: &Session, wake: &mpsc::Receiver<()>, ended: Ended) -> Result<()
             if matches!(e, Event::Idle(_)) {
                 return Ok(());
             }
+        }
+        // A request the limits refused. oi-kit would try it again by itself, each refused the same
+        // way; nothing more goes out, so the trial ends now.
+        if let Some(why) = spent.lock().unwrap().refused.clone() {
+            session.stop();
+            return Err(why);
         }
         if now > deadline {
             session.stop();

@@ -114,7 +114,11 @@ A compaction, an undo, another model, changed instruction files, skills, agents 
 a new cache. Whether something is cached, from what size and for how long is the provider's decision.
 
 `crates/agent/examples/cache_trial` measures it over an invented conversation of more than 61,000
-tokens: three new sessions of three requests each. The key is read from the variable you name.
+tokens: three new sessions of three requests each, one to a turn. It offers the read-only tools as
+a tab does but runs none (a call is refused before anything happens, and the trial ends with it),
+and sends at most nine requests and 600,000 input tokens in all, oi-kit's own retries included: a
+request beyond that is refused at the client and nothing goes out for it. The key is read from the
+variable you name.
 
 ```sh
 cargo run --release -p claude-switch-agent --example cache_trial -- \

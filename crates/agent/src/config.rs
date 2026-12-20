@@ -84,6 +84,17 @@ impl fmt::Debug for Unattended {
     }
 }
 
+/// Asked before every request the session's client sends, oi-kit's own new tries of a failed one
+/// included. An error refuses the request: nothing is sent. The cache trial keeps its limits here.
+#[derive(Clone)]
+pub struct RequestGuard(pub std::sync::Arc<dyn Fn() -> anyhow::Result<()> + Send + Sync>);
+
+impl fmt::Debug for RequestGuard {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("RequestGuard")
+    }
+}
+
 /// The smallest `max_tokens` sent: below 32000 the gateway cuts the visible answer at about four
 /// characters a token (docs/NATIVE-AGENT-PLAN.md, "The owner's gateway").
 pub const MIN_MAX_TOKENS: i32 = 32_000;
@@ -127,6 +138,11 @@ pub struct Config {
     pub tools_without: Vec<String>,
     /// Set where nobody answers (the headless binary): what would ask is declined at once.
     pub unattended: Option<Unattended>,
+    /// No tool runs: every call is refused before anything happens and none asks, while the tools
+    /// are still offered (the cache trial, which must not touch the computer).
+    pub refuse_tools: bool,
+    /// Asked before every request (the cache trial's limits); `None` sends freely.
+    pub request_guard: Option<RequestGuard>,
     /// The home folder whose `.claude/agents` holds the user's agent files; `None` reads only the
     /// project's.
     pub claude_home: Option<PathBuf>,
@@ -161,6 +177,8 @@ impl Config {
             tools_only: None,
             tools_without: Vec::new(),
             unattended: None,
+            refuse_tools: false,
+            request_guard: None,
             claude_home: crate::commands::home(),
             mcp_servers: Vec::new(),
             shared_mcp: None,

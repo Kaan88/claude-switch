@@ -76,7 +76,8 @@ fn build_with(config: &Config, session: Option<&str>) -> anyhow::Result<Client> 
     let provider: Arc<dyn Provider> = match config.format {
         Format::OpenAi => {
             let auth = if key.is_empty() { AuthMethod::NoAuth } else { AuthMethod::BearerToken(key) };
-            let mut client = ApiClient::with_timeout_and_tls(format!("{root}/v1"), auth, READ_TIMEOUT, None)?;
+            let mut client =
+                guarded(config, ApiClient::with_timeout_and_tls(format!("{root}/v1"), auth, READ_TIMEOUT, None)?);
             if let Some(s) = session {
                 client = client.with_header(SESSION_HEADER, s)?.with_header(USAGE_HEADER, "response")?;
             }
@@ -92,7 +93,8 @@ fn build_with(config: &Config, session: Option<&str>) -> anyhow::Result<Client> 
                 None if key.is_empty() => AuthMethod::NoAuth,
                 None => AuthMethod::BearerToken(key),
             };
-            let client = ApiClient::with_timeout_and_tls(format!("{root}/v1"), auth, READ_TIMEOUT, None)?;
+            let client =
+                guarded(config, ApiClient::with_timeout_and_tls(format!("{root}/v1"), auth, READ_TIMEOUT, None)?);
             model = model.with_merged_request_params(HashMap::from([
                 ("reasoning_effort".to_string(), json!(effort)),
                 ("store".to_string(), json!(false)),
@@ -106,7 +108,7 @@ fn build_with(config: &Config, session: Option<&str>) -> anyhow::Result<Client> 
             } else {
                 AuthMethod::ApiKey { header_name: "x-api-key".into(), key }
             };
-            let mut client = ApiClient::with_timeout_and_tls(root, auth, READ_TIMEOUT, None)?
+            let mut client = guarded(config, ApiClient::with_timeout_and_tls(root, auth, READ_TIMEOUT, None)?)
                 .with_header("anthropic-version", ANTHROPIC_API_VERSION)?;
             if let Some(s) = session {
                 client = client.with_header(SESSION_HEADER, s)?;
@@ -123,6 +125,18 @@ fn build_with(config: &Config, session: Option<&str>) -> anyhow::Result<Client> 
         }
     };
     Ok(Client { provider, model })
+}
+
+/// `client` with the session's [`Config::request_guard`] asked before every request it sends,
+/// each of oi-kit's own tries of a failed one included: a refused one is never sent.
+fn guarded(config: &Config, client: ApiClient) -> ApiClient {
+    match &config.request_guard {
+        Some(guard) => client.with_request_builder(Arc::new(move |request| {
+            (guard.0)()?;
+            Ok(request)
+        })),
+        None => client,
+    }
 }
 
 struct OpenAiStream {
