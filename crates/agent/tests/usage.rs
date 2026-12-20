@@ -5,7 +5,7 @@ use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 
 use claude_switch_agent::fake::{self, Call, FakeModel, Reply, Tokens};
-use claude_switch_agent::{Config, Event, Format, Secret, Session, Usage};
+use claude_switch_agent::{Answer, Config, Event, Format, Secret, Session, Usage};
 use serde_json::{Value, json};
 
 /// Runs one turn over `script`: the usage events and the `usage` of each answer in the file.
@@ -149,4 +149,62 @@ fn counts_add_up_without_turning_unreported_into_zero() {
     assert_eq!(silent.plus(silent).cache_read, None);
     let both = silent.plus(told);
     assert_eq!((both.input, both.cache_read, both.cache_write, both.calls), (110, Some(60), None, 2));
+}
+
+/// A turn that waits for an answer when the session is closed goes on from the file, and the
+/// gateway's sum over the whole turn is still shared out over its calls: the calls before the
+/// answer that came without a count are not lost with the session that made them.
+#[test]
+fn a_turn_resumed_after_reopening_still_shares_the_turns_sum_over_its_calls() {
+    let dir = std::env::temp_dir().join(format!("cs-agent-usage-reopen-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let zeros = Tokens::default();
+    let sum = Tokens { input: 180_000, output: 600, cache_read: 120_000, ..Tokens::default() };
+    let model = FakeModel::start(vec![
+        fake::openai_turn(&[], &[Call("c1", "Glob", json!({"pattern": "*"}))], Some(zeros)),
+        fake::openai_turn(&[], &[Call("w1", "Write", json!({"file_path": "new.txt", "content": "x"}))], Some(zeros)),
+        fake::openai_turn(&["Done."], &[], Some(sum)),
+    ]);
+    let file = dir.join("s.jsonl");
+    let open = || {
+        let (tx, wake) = mpsc::channel();
+        let tx = std::sync::Mutex::new(tx);
+        let told = Arc::new(move || {
+            let _ = tx.lock().unwrap().send(());
+        });
+        let mut config = Config::new(Format::OpenAi, &model.url, Secret::new("k"), "some-model");
+        config.cwd = dir.clone();
+        config.claude_home = None;
+        let s = Session::open_file("s", config, &file, told).unwrap();
+        (s, wake)
+    };
+    let wait = |s: &Session, wake: &mpsc::Receiver<()>, until: &str, mut done: impl FnMut(&Session) -> bool| {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while !done(s) {
+            assert!(Instant::now() < deadline, "{until}");
+            let _ = wake.recv_timeout(Duration::from_millis(50));
+        }
+    };
+    let (s, wake) = open();
+    s.send("hello");
+    wait(&s, &wake, "the ask", |s| s.is_asking());
+    assert!(!dir.join("new.txt").exists());
+    drop(s);
+    let (s, wake) = open();
+    wait(&s, &wake, "the ask again", |s| s.is_asking());
+    let mut events = Vec::new();
+    s.answer("w1", Answer::Once);
+    wait(&s, &wake, "the end", |s| {
+        events.extend(s.drain());
+        events.iter().any(|e| matches!(e, Event::Idle(_)))
+    });
+    let usages: Vec<Usage> =
+        events.into_iter().filter_map(|e| if let Event::Usage(u) = e { Some(u) } else { None }).collect();
+    assert_eq!(usages.len(), 1, "{usages:?}");
+    assert_eq!((usages[0].calls, usages[0].input), (3, 180_000), "the two calls before the ask are still counted");
+    assert_eq!(usages[0].context(0), 60_200, "the average of the turn's three calls, not their sum");
+    assert!(dir.join("new.txt").is_file(), "the allowed call ran once the session was opened again");
+    drop(s);
+    let _ = std::fs::remove_dir_all(dir);
 }

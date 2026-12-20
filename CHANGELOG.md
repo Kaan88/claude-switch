@@ -5,6 +5,7 @@
 - The headless native agent keeps prompt acknowledgements and turn results in order when a save fails or a job is stopped. It reports unsupported pictures before sending a request and keeps the final result after its background shell status.
 - A native session opened again on another day or git branch no longer loses the provider's prompt cache: the date and branch moved out of the system prompt into a note after your message, sent again only when they change. MCP tools are sent in order of name, whatever order their servers start in.
 - A native tab's context size no longer drops to zero, or jumps to the whole turn's sum, with gateway models that count tokens only at the end of a turn. Cached tokens that an endpoint does not report are no longer saved as zero.
+- A native session reopened while a call waits for approval still shares a turn's summed token count over its calls, so it does not look too large and offer a handover too early.
 - An MCP server's instructions are no longer lost when the first of its tools is held back by a subagent's tool list or the headless binary's exclusions. A tool schema's keys are sent in one order whatever order the server lists them, so the provider's cache holds after the session is reopened.
 - The cache trial (`cache_trial`) sends at most 9 requests and 600,000 input tokens in all, oi-kit's own retries included, and runs no tool: it offers them, and a call is refused before anything happens.
 

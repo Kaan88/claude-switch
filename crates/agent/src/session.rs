@@ -389,6 +389,11 @@ impl Session {
         // Calls that asked before the session was closed ask again: the conversation reopens
         // paused at them.
         let asks = crate::approval::pending(&store.snapshot());
+        // The turn goes on from the file: the calls before them that came without a count are
+        // still the gateway's to sum, so they are counted again as they were.
+        if !asks.is_empty() && file.is_some() {
+            events.uncounted.store(file.as_ref().map_or(0, |h| h.uncounted()), Ordering::Relaxed);
+        }
         let state = State { asking: asks.iter().map(|a| a.id.clone()).collect(), ..State::default() };
         // Where nobody answers they stay unrun: the next message closes them.
         if config.unattended.is_none() {

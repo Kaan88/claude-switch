@@ -27,6 +27,9 @@ pub struct History {
     model: String,
     state: Mutex<State>,
     title: Mutex<Option<String>>,
+    /// The current turn's model calls that came without a count, since the last one that had a
+    /// count, as the file has them when it is opened ([`Self::uncounted`]).
+    uncounted: u32,
     /// Takes the endpoint's key out of whatever is written (an error text may repeat it).
     redactor: crate::redact::Redactor,
     /// Writing a record that holds this fails, for tests.
@@ -47,7 +50,7 @@ impl History {
             std::fs::create_dir_all(dir)?;
         }
         let mut file = OpenOptions::new().read(true).append(true).create(true).open(path)?;
-        let (conversation, parent, torn, title) = read(&mut file)?;
+        let (conversation, parent, torn, title, uncounted) = read(&mut file)?;
         if torn {
             file.write_all(b"\n")?;
         }
@@ -58,6 +61,7 @@ impl History {
             model: model.into(),
             state: Mutex::new(State { file, parent }),
             title: Mutex::new(title),
+            uncounted,
             redactor: Default::default(),
             #[cfg(test)]
             broken: Default::default(),
@@ -100,6 +104,14 @@ impl History {
 
     pub fn path(&self) -> &Path {
         &self.path
+    }
+
+    /// Of the current turn's model calls, how many came without a count since the last one that
+    /// had a count, as the file had them when it was opened. For a session opened again while its
+    /// calls wait for an answer: the turn goes on, and the gateway's sum over it is still shared
+    /// out over its calls.
+    pub fn uncounted(&self) -> u32 {
+        self.uncounted
     }
 
     /// One whole message, with the usage of the model call that wrote it, if any.
@@ -359,15 +371,17 @@ fn parse(record: &Value) -> Option<Line> {
     serde_json::from_value(Value::Object(native)).ok().map(Line::Message)
 }
 
-/// Reads every whole record. Returns the conversation, the last record's uuid, and whether the
-/// file ends in a line cut short.
-fn read(file: &mut File) -> io::Result<(Conversation, Option<String>, bool, Option<String>)> {
+/// Reads every whole record. Returns the conversation, the last record's uuid, whether the file
+/// ends in a line cut short, the title, and the current turn's uncounted calls.
+fn read(file: &mut File) -> io::Result<(Conversation, Option<String>, bool, Option<String>, u32)> {
     file.seek(SeekFrom::Start(0))?;
     let mut reader = BufReader::new(&mut *file);
     let mut conversation = Conversation::empty();
     let mut parent = None;
     let mut torn = false;
     let (mut custom, mut ai) = (None, None);
+    // Whether each message's answer kept a count, as the conversation grows.
+    let mut counted: Vec<bool> = Vec::new();
     let mut line = Vec::new();
     loop {
         line.clear();
@@ -394,12 +408,38 @@ fn read(file: &mut File) -> io::Result<(Conversation, Option<String>, bool, Opti
             _ => {}
         }
         match parse(&record) {
-            Some(Line::Message(m)) => conversation.push(m),
-            Some(Line::Change(effect)) => crate::store::apply(&mut conversation, &effect),
+            Some(Line::Message(m)) => {
+                conversation.push(m);
+                counted.push(record["type"] == "assistant" && record["message"]["usage"].is_object());
+            }
+            Some(Line::Change(effect)) => {
+                if let ConversationEffect::ReplaceConversation(c) = &effect {
+                    counted = c.messages().iter().map(|m| m.metadata.usage.is_some()).collect();
+                }
+                crate::store::apply(&mut conversation, &effect);
+            }
             _ => {}
         }
     }
     let mut rest = Vec::new();
     reader.read_to_end(&mut rest)?;
-    Ok((conversation, parent, torn, custom.or(ai)))
+    let uncounted = uncounted_in_turn(&conversation, &counted);
+    Ok((conversation, parent, torn, custom.or(ai), uncounted))
+}
+
+/// Of the current turn's model calls, how many came without a count since the last one that had a
+/// count; `counted` says of each message whether its answer kept one. The gateway gives zeros for
+/// an answer that ends in tool calls and the sum of the turn's calls with its last answer, so a
+/// turn that waits for an answer when the session is closed needs this to read that sum.
+fn uncounted_in_turn(conversation: &Conversation, counted: &[bool]) -> u32 {
+    let messages = conversation.messages();
+    let Ok(turn) = oi_kit_agent::operation::messages_since_kickoff(conversation) else { return 0 };
+    let start = messages.len() - turn.len();
+    let mut n = 0;
+    for (i, m) in messages.iter().enumerate().skip(start) {
+        if m.role == Role::Assistant && m.is_agent_visible() {
+            n = if counted.get(i).copied().unwrap_or(false) { 0 } else { n + 1 };
+        }
+    }
+    n
 }
