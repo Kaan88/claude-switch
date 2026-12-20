@@ -927,7 +927,7 @@ impl Drop for SideJob {
 /// The window's end of a chat. Nothing here blocks; dropping it detaches the tab and leaves the
 /// session running in OpenCode.
 pub trait Port: Send {
-    fn pending_native_model(&self) -> Option<ModelRef> {
+    fn native_endpoint(&self, _pending: bool) -> Option<claude_switch_core::config::Endpoint> {
         None
     }
 

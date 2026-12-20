@@ -47,6 +47,19 @@ fn settle(s: &Session, wake: &mpsc::Receiver<()>) -> Vec<Event> {
 }
 
 #[test]
+fn ordinary_dispatch_masks_mcp_tool_descriptions() {
+    let model = FakeModel::start(vec![fake::anthropic_turn(&["Done."], &[], Tokens::default())]);
+    let (s, wake) = open(&model, vec![fake_server("fake")]);
+    s.protect_key(&claude_switch_agent::Secret::new("Says the text back"));
+    s.send("hello");
+    settle(&s, &wake);
+    let request = model.model_requests()[0].json();
+    let tools = request["tools"].to_string();
+    assert!(tools.contains("mcp__fake__echo") && tools.contains("[key removed]"));
+    assert!(!tools.contains("Says the text back"));
+}
+
+#[test]
 fn an_mcp_tool_is_listed_asks_and_answers() {
     let model = FakeModel::start(vec![
         fake::anthropic_turn(&[], &[Call("m1", "mcp__fake__echo", json!({"text": "hello"}))], Tokens::default()),

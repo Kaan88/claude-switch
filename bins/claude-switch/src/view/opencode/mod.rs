@@ -201,7 +201,7 @@ impl StagedOpKind {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct StagedOp {
-    destination: Option<String>,
+    destination: Option<Box<claude_switch_core::config::Endpoint>>,
     checkpoint_gen: Option<u64>,
     kind: StagedOpKind,
 }
@@ -694,7 +694,11 @@ impl OpenCodePane {
                 }
                 // Only dispatch on the endpoint chosen at submission. A later
                 // model pick cannot redirect an already checkpointed prompt.
-                _ if op.destination != self.submission_endpoint() => {
+                _ if self.native
+                    && !op.destination.as_ref().is_some_and(|bound| {
+                        self.port.native_endpoint(true).is_some_and(|selected| bound.fits(&selected))
+                    }) =>
+                {
                     Command::Adopt { operation, unsent: vec![record.clone()] }
                 }
                 StagedOpKind::Handover { .. } => Command::Handover { operation, id, text: record.text.clone() },
@@ -2133,13 +2137,6 @@ impl OpenCodePane {
         });
     }
 
-    fn submission_endpoint(&self) -> Option<String> {
-        if !self.native {
-            return None;
-        }
-        self.port.pending_native_model().or_else(|| self.status.model.clone()).map(|m| m.provider)
-    }
-
     fn stage_send(&mut self, kind: StagedOpKind) {
         // The checkpoint gives ownership to the staged record in the same snapshot.
         if kind.restore_draft() {
@@ -2147,11 +2144,8 @@ impl OpenCodePane {
         }
         // An automatic summary was verified for the writing endpoint. A
         // pending picker choice cannot claim it as a new user submission.
-        let destination = if matches!(kind, StagedOpKind::Handover { separate: true, .. }) {
-            self.status.model.as_ref().map(|m| m.provider.clone())
-        } else {
-            self.submission_endpoint()
-        };
+        let pending = !matches!(kind, StagedOpKind::Handover { separate: true, .. });
+        let destination = self.port.native_endpoint(pending).map(Box::new);
         self.pending_ops.push(StagedOp { destination, checkpoint_gen: None, kind });
         if !self.defer_checkpoint {
             self.tag_staged_ops(0);

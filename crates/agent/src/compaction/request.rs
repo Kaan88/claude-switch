@@ -104,7 +104,8 @@ impl Provider for Capture {
         }
         let mut safe = messages.to_vec();
         keys.messages(&mut safe).map_err(ProviderError::Authentication)?;
-        self.client.provider.stream(model, &keys.text(system), &safe, tools).await
+        let tools = super::evidence::clean(&keys, tools)?;
+        self.client.provider.stream(model, &keys.text(system), &safe, &tools).await
     }
 
     async fn fetch_model_info(&self, model_name: &str) -> Result<ModelInfo, ProviderError> {

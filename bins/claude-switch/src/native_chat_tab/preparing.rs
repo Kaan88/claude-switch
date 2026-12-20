@@ -55,8 +55,8 @@ impl Preparing {
 }
 
 impl Port for Preparing {
-    fn pending_native_model(&self) -> Option<ModelRef> {
-        self.meter.switch.lock().unwrap().clone()
+    fn native_endpoint(&self, pending: bool) -> Option<claude_switch_core::config::Endpoint> {
+        self.meter.submission_endpoint(pending)
     }
 
     fn send(&self, command: Command) -> bool {

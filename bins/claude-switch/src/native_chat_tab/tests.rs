@@ -1154,6 +1154,10 @@ fn held_open_with(fake: FakeModel, fail_first: bool, handover: bool, restore: Op
 
     struct SharedPort(Arc<preparing::Preparing>);
     impl Port for SharedPort {
+        fn native_endpoint(&self, pending: bool) -> Option<Endpoint> {
+            self.0.native_endpoint(pending)
+        }
+
         fn send(&self, command: Command) -> bool {
             self.0.send(command)
         }
@@ -1197,7 +1201,7 @@ fn held_open_with(fake: FakeModel, fail_first: bool, handover: bool, restore: Op
     };
     let model = ModelRef { provider: native.endpoint.clone(), id: native.model.clone(), variant: None };
     let pick = ModelRef { id: "opus".into(), ..model.clone() };
-    let meter = Arc::new(crate::native_chat::Meter::default());
+    let meter = Arc::new(crate::native_chat::Meter::for_endpoint(&endpoint, &st.config.native_agent.endpoints));
     let (release, hold) = mpsc::channel();
     let hold = Mutex::new(hold);
     let (wake, woken) = mpsc::channel();
@@ -1587,7 +1591,7 @@ fn a_model_picked_while_a_handover_tab_opens_takes_its_first_message_with_its_ow
         network: false,
     };
     let model = ModelRef { provider: a_name.clone(), id: "sonnet".into(), variant: None };
-    let meter = Arc::new(crate::native_chat::Meter::default());
+    let meter = Arc::new(crate::native_chat::Meter::for_endpoint(&on_a, &st.config.native_agent.endpoints));
     let (wake, woken) = std::sync::mpsc::channel();
     let wake: crate::native_chat::Wake = Arc::new(move || {
         let _ = wake.send(());
@@ -1626,6 +1630,10 @@ fn a_model_picked_while_a_handover_tab_opens_takes_its_first_message_with_its_ow
     );
     struct SharedPort(Arc<preparing::Preparing>);
     impl Port for SharedPort {
+        fn native_endpoint(&self, pending: bool) -> Option<Endpoint> {
+            self.0.native_endpoint(pending)
+        }
+
         fn send(&self, command: Command) -> bool {
             self.0.send(command)
         }
@@ -2655,6 +2663,26 @@ fn a_foreign_exchange_blocks_the_writer_until_the_tab_is_reopened() {
 
 /// Stop discards an automatic summary. A handover the user asked for goes on once its summary is
 /// written (wake-on-finish's rule): the tab is on the new session, which waits for the user.
+#[test]
+fn stop_during_an_idle_summary_prevents_the_writer_retry() {
+    let (release, gate) = std::sync::mpsc::channel();
+    let reply = |text: &str| fake::anthropic_turn(&[text], &[], Tokens::default());
+    let model = FakeModel::start(vec![
+        reply("Answer."),
+        fake::Reply::Gate(gate, Box::new(reply("{}"))),
+        reply(r#"{"goal":"unexpected retry"}"#),
+    ]);
+    let (mut st, id, _, _, _) = tab_with_a_turn("stop-idle-retry", &model, "work");
+    st.config.compact.auto = AutoHandover::Automatic;
+    st.native_lives[&id].meter.full.store(true, Ordering::Relaxed);
+    st.check_native_points(Instant::now());
+    wait(&mut st, "writer in flight", |_| model.model_requests().len() == 2);
+    live_session(&st, id).stop();
+    release.send(()).unwrap();
+    wait(&mut st, "writer stopped", |s| !s.native_writing(id));
+    assert_eq!(model.model_requests().len(), 2);
+}
+
 #[test]
 fn stop_blocks_automatic_summaries_and_a_requested_handover_goes_on() {
     for handover in [false, true] {

@@ -827,6 +827,45 @@ fn delayed_switch_holds_submissions_for_the_selected_endpoint() {
 }
 
 #[test]
+fn same_name_replacement_holds_checkpointed_prompts_and_generated_handovers() {
+    use super::super::tests::{dispatch_send, stage_send};
+    use crate::opencode_chat::types::{SendState, Unsent};
+    for generated in [false, true] {
+        let mut f = fixture(&format!("rebind-{generated}"), ".", ".");
+        let id = f.id;
+        let original = f.st.native_meter(id).unwrap();
+        let text = "Private to the original server";
+        if generated {
+            let pane = f.st.tabs.get_mut(id).unwrap().opencode_chat.as_mut().unwrap();
+            pane.arm_native_handover(Unsent::handover(text));
+            assert!(pane.stage_handover(Instant::now()));
+            pane.tag_staged_ops(1);
+        }
+        apply(&mut f, Change::ReplacedEndpoint);
+        f.st.check_native_points(Instant::now());
+        if !generated {
+            stage_send(&mut f.st, id, text);
+        }
+        f.st.tabs.get_mut(id).unwrap().opencode_chat.as_mut().unwrap().pick_native_model(ModelRef {
+            provider: f.a_name.clone(),
+            id: "sonnet".into(),
+            variant: None,
+        });
+        dispatch_send(&mut f.st, id);
+        assert!(original.switch_sends.lock().unwrap().is_empty());
+        wait(&mut f, "reconnected under the same name", |f| {
+            f.st.native_lives[&id].endpoint.as_ref().is_some_and(|e| e.base_url == f.b.url) && f.ready(id)
+        });
+        let status = f.st.tabs.get(id).unwrap().opencode_chat.as_ref().unwrap().attention_status().unwrap();
+        assert_eq!(status.outgoing.len(), 1);
+        assert_eq!(status.outgoing[0].state, SendState::Held);
+        assert_eq!(status.outgoing[0].text.full, text);
+        assert_eq!(status.outgoing[0].text.handover, generated);
+        assert_eq!(f.asked(), 0);
+    }
+}
+
+#[test]
 fn a_pick_after_submission_cannot_redirect_a_checkpointed_prompt() {
     use super::super::tests::{dispatch_send, stage_send};
     use crate::opencode_chat::types::SendState;

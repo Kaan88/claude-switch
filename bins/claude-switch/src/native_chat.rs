@@ -94,6 +94,8 @@ pub struct Meter {
     /// The model and effort the picker chose; the window moves the tab to it once its turn is
     /// over.
     pub switch: Mutex<Option<ModelRef>>,
+    opened: Option<claude_switch_core::config::Endpoint>,
+    pub(crate) destinations: Mutex<Vec<claude_switch_core::config::Endpoint>>,
     pub(crate) switch_key: Mutex<Option<crate::native_chat_tab::SwitchKey>>,
     /// Only explicit submissions for the pending destination travel with it.
     /// The pane's normal held records own the text and pictures.
@@ -119,6 +121,20 @@ pub struct Meter {
 }
 
 impl Meter {
+    pub(crate) fn for_endpoint(
+        opened: &claude_switch_core::config::Endpoint,
+        choices: &[claude_switch_core::config::Endpoint],
+    ) -> Self {
+        Self { opened: Some(opened.clone()), destinations: Mutex::new(choices.to_vec()), ..Self::default() }
+    }
+
+    pub(crate) fn submission_endpoint(&self, pending: bool) -> Option<claude_switch_core::config::Endpoint> {
+        if pending && let Some(choice) = self.switch.lock().unwrap().as_ref() {
+            return self.destinations.lock().unwrap().iter().find(|e| e.name == choice.provider).cloned();
+        }
+        self.opened.clone()
+    }
+
     pub(crate) fn session(&self) -> Option<Arc<Session>> {
         self.session.lock().unwrap().upgrade()
     }
@@ -448,8 +464,8 @@ impl NativePort {
 }
 
 impl Port for NativePort {
-    fn pending_native_model(&self) -> Option<ModelRef> {
-        self.inner.lock().unwrap().meter.switch.lock().unwrap().clone()
+    fn native_endpoint(&self, pending: bool) -> Option<claude_switch_core::config::Endpoint> {
+        self.inner.lock().unwrap().meter.submission_endpoint(pending)
     }
 
     fn send(&self, command: Command) -> bool {
@@ -526,7 +542,11 @@ impl Inner {
 
         self.meter.limit.lock().unwrap().clear();
         if self.changing_endpoint() {
+            let generated = text.handover;
             self.set_outgoing(&id, text, SendState::Held);
+            if generated {
+                return true;
+            }
             let mut sends = self.meter.switch_sends.lock().unwrap();
             if !sends.contains(&id) {
                 sends.push(id);

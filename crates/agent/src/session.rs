@@ -323,6 +323,7 @@ struct Inner {
 struct State {
     running: bool,
     cancel: Option<CancellationToken>,
+    idle_summary: CancellationToken,
     queue: VecDeque<Submission>,
     /// Calls waiting for the user's answer; the turn goes on when every one is answered.
     asking: Vec<String>,
@@ -1886,10 +1887,17 @@ impl Session {
         Some(message)
     }
 
+    /// An automatic idle writer can overlap a later turn. Stop cancels both,
+    /// even if a new prompt immediately reopens automatic admission.
+    pub fn idle_summary_cancel(&self) -> CancellationToken {
+        self.inner.state.lock().unwrap().idle_summary.clone()
+    }
+
     /// Stops the running turn, or leaves the calls that wait for an answer unrun. Messages waiting
     /// behind the turn come back as [`Event::Unsent`]. Work that runs then waits for the user's
     /// next saved message (`Shells::pause_running`); so does all automatic work (`Calls::stopped`).
     pub fn stop(&self) {
+        std::mem::take(&mut self.inner.state.lock().unwrap().idle_summary).cancel();
         if self.inner.config.wake {
             self.inner.tools.context().shells.pause_running();
         }

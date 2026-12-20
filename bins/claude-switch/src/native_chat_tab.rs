@@ -362,6 +362,22 @@ impl AppState {
         let mut due = Vec::new();
         for (id, live) in &self.native_lives {
             let mut choice = live.meter.switch.lock().unwrap();
+            // A replacement during credential lookup also invalidates replay
+            // of prompts already dispatched to the pending switch.
+            let mut destinations = live.meter.destinations.lock().unwrap();
+            let current = &self.config.native_agent.endpoints;
+            if *destinations != *current {
+                if let Some(m) = choice.as_ref()
+                    && !destinations
+                        .iter()
+                        .find(|e| e.name == m.provider)
+                        .is_some_and(|old| current.iter().any(|e| old.fits(e)))
+                {
+                    live.meter.switch_sends.lock().unwrap().clear();
+                }
+                destinations.clone_from(current);
+            }
+            drop(destinations);
             // A worker's job would end with the session.
             if choice.is_none()
                 || live.meter.jobs.load(Ordering::Relaxed)
@@ -965,7 +981,7 @@ impl AppState {
             .collect();
         config.search = search_provider(&self.source, &self.config.native_agent);
         let wake = self.opencode_chat_wake();
-        let meter = Arc::new(crate::native_chat::Meter::default());
+        let meter = Arc::new(crate::native_chat::Meter::for_endpoint(&endpoint, &self.config.native_agent.endpoints));
         let session_wake: claude_switch_agent::Wake = wake.clone();
         // Summaries between model calls come from the tab's writer in Settings, read when due.
         if let crate::source::Source::Real(roots) = &self.source {
@@ -1265,18 +1281,22 @@ impl AppState {
         let writer = Self::native_writer(roots, automatic, live.meter.clone());
         let owner = self.native_session(id).ok_or("The tab was closed.")?;
         let variable = self.bound_endpoint(live)?.key_env.clone();
+        let signal = automatic.then(|| owner.idle_summary_cancel());
+        let guard = signal.clone();
+        // Policy checks this immediately before each request, including retries.
+        let writer = writer.while_current(move || !guard.as_ref().is_some_and(|s| s.is_cancelled()));
         let job = Job::start(self.wake_fn(), move |cancel, _| {
             use claude_switch_agent::compaction::{SUMMARY_FAILED, WRITER_CHANGED};
+            let stopped = || cancel.cancelled() || signal.as_ref().is_some_and(|s| s.is_cancelled());
             for _ in 0..2 {
-                if cancel.cancelled() {
+                if stopped() {
                     return Err("Stopped.".into());
                 }
                 let session = claude_switch_core::sessions::read_transcript(&file)
                     .ok_or("The conversation's file could not be read.")?;
-                let data = claude_switch_core::compact::Handover::read_for_compaction(session, "native".into(), || {
-                    cancel.cancelled()
-                })
-                .map_err(|e| format!("The conversation's file could not be read: {e}"))?;
+                let data =
+                    claude_switch_core::compact::Handover::read_for_compaction(session, "native".into(), stopped)
+                        .map_err(|e| format!("The conversation's file could not be read: {e}"))?;
                 let snapshot = owner.summary_snapshot()?;
                 let mut own = snapshot.owner().clone();
                 let mut attempt = writer.clone();
@@ -1291,7 +1311,7 @@ impl AppState {
                 }
                 let session = owner.clone();
                 let data = data.native(in_place).with_parts(false, move |s| session.redactor().text(s).into_owned());
-                match attempt.write(data, snapshot, Ok(&own), &|| cancel.cancelled()) {
+                match attempt.write(data, snapshot, Ok(&own), &stopped) {
                     Err(why) if why == WRITER_CHANGED => continue,
                     result => return result,
                 }
