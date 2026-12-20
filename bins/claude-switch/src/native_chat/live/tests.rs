@@ -1023,3 +1023,17 @@ fn pieces_and_ends_in_random_orders_keep_what_was_not_saved_where_it_belongs() {
     }
     assert!(step >= 28, "{step} steps");
 }
+
+#[test]
+fn incremental_stream_cleanup_leaves_transcript_notices() {
+    let (dir,_folder)=scratch("notice");
+    let model=FakeModel::start(vec![]);
+    let (port,_)=open(&model,&dir,None);
+    let mut inner=port.inner.lock().unwrap();
+    inner.drain();
+    let id=ItemId{offset:inner.kept.next as u64,block:usize::MAX};
+    inner.items.insert(id,Item{timestamp:None,kind:ItemKind::Notice{kind:NoticeKind::Info,text:"notice".into()}});
+    inner.event(Event::Text{message:"answer".into(),text:"piece".into()});
+    inner.build_live();
+    assert!(inner.items.contains_key(&id));
+}

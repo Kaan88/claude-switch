@@ -22,6 +22,7 @@ pub(super) struct Kept {
     known: HashSet<String>,
     /// Where the streamed pieces are drawn: after the stored conversation's last message.
     next: usize,
+    emitted: usize,
     /// Whether a turn ran at the last full build: a call with no result is running or failed
     /// by it.
     running: bool,
@@ -132,6 +133,7 @@ impl Kept {
     ) {
         self.known = known;
         self.next = next;
+        self.emitted=live.len();
         self.running = running;
         self.revert = facing.0;
         self.pages = facing.1;
@@ -207,11 +209,9 @@ impl Inner {
             upsert.push((id, self.items[&id].clone()));
         }
         // The streamed pieces of the build before that are gone now.
-        let remove: Vec<ItemId> = self
-            .items
-            .range(ItemId { offset: next, block: self.live.len() }..ItemId { offset: next + 1, block: 0 })
-            .map(|(id, _)| *id)
-            .collect();
+        let remove: Vec<ItemId> = (self.live.len()..self.kept.emitted)
+            .map(|block| ItemId { offset: next, block }).collect();
+        self.kept.emitted=self.live.len();
         for id in &remove {
             self.items.remove(id);
         }
