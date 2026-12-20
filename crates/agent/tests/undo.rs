@@ -34,6 +34,10 @@ impl Drop for Dir {
 }
 
 fn session(model: &FakeModel, dir: &Dir) -> (Session, mpsc::Receiver<()>) {
+    session_with_commands(model, dir, &[])
+}
+
+fn session_with_commands(model: &FakeModel, dir: &Dir, commands: &[String]) -> (Session, mpsc::Receiver<()>) {
     let (tx, rx) = mpsc::channel();
     let tx = std::sync::Mutex::new(tx);
     let wake = Arc::new(move || {
@@ -41,7 +45,7 @@ fn session(model: &FakeModel, dir: &Dir) -> (Session, mpsc::Receiver<()>) {
     });
     let mut config = Config::new(Format::Anthropic, &model.url, Secret::new("k"), "sonnet");
     config.cwd = dir.work();
-    config.rules = Rules::new(&[], &[], true).shared();
+    config.rules = Rules::new(commands, &[], true).shared();
     let file = dir.0.join("native").join("s.jsonl");
     (Session::open_file("s", config, &file, wake).unwrap(), rx)
 }
@@ -229,7 +233,7 @@ fn sending_without_confirmation_keeps_the_prompt_and_staged_undo() {
 }
 
 #[test]
-fn undo_and_compaction_do_not_cross() {
+fn undo_can_cross_an_appended_compaction() {
     let dir = Dir::new("compacted");
     let model = two_turns(&dir);
     let (s, wake) = session(&model, &dir);
@@ -242,24 +246,58 @@ fn undo_and_compaction_do_not_cross() {
     s.stage_undo(&prompts[1], false).unwrap();
     assert!(s.compact("A summary.", s.version()).unwrap_err().contains("undo"));
     s.redo(false).unwrap();
-    // After a compaction, no undo to before it.
+    // A turn can include private permission records. Undo must preserve
+    // exactly the original visibility of the retained prefix.
+    let original = s.conversation();
+    let at = original.messages().iter().position(|m| m.id.as_ref() == Some(&prompts[1])).unwrap();
+    // The marker belongs to the same undo history as the original messages.
     s.compact("A summary.", s.version()).unwrap();
-    assert!(s.stage_undo(&prompts[0], false).unwrap_err().contains("compacted"));
+    s.stage_undo(&prompts[0], false).unwrap();
+    s.redo(false).unwrap();
+    assert_eq!(prompt_ids(&s), prompts);
+    s.stage_undo(&prompts[1], false).unwrap();
+    let next = s.try_send("Continue", s.undo_boundary().as_ref()).unwrap();
+    idle(&s, &wake);
+    assert_eq!(prompt_ids(&s), [prompts[0].clone(), next]);
+    assert!(s.conversation().messages().starts_with(&original.messages()[..at]));
 }
 
 #[test]
 fn a_handover_after_an_undo_leaves_out_the_undone_turn() {
     let dir = Dir::new("handover-undone");
-    let model = two_turns(&dir);
-    let (s, wake) = session(&model, &dir);
+    let tools = |plan, shell, name| {
+        fake::anthropic_turn(
+            &[],
+            &[
+                Call(
+                    plan,
+                    "TodoWrite",
+                    json!({"todos":[{"status":"completed","content":format!("{name} task"),"activeForm":"Checking"}]}),
+                ),
+                Call(shell, "Bash", json!({"command":format!("echo {name}")})),
+            ],
+            Tokens::default(),
+        )
+    };
+    let model = FakeModel::start(vec![
+        tools("p1", "b1", "kept"),
+        fake::anthropic_turn(&["First."], &[], Tokens::default()),
+        tools("p2", "b2", "discarded"),
+        fake::anthropic_turn(&["Second."], &[], Tokens::default()),
+    ]);
+    let (s, wake) = session_with_commands(&model, &dir, &["echo kept".into(), "echo discarded".into()]);
     s.send("first PROMPT_ONE");
     idle(&s, &wake);
     s.send("second PROMPT_TWO");
     idle(&s, &wake);
     s.stage_undo(&prompt_ids(&s)[1], false).unwrap();
-    s.try_send("Go on", s.undo_boundary().as_ref()).unwrap();
-    idle(&s, &wake);
     let file = dir.0.join("native").join("s.jsonl");
+    let size = std::fs::metadata(&file).unwrap().len();
+    // The next message confirms the staged undo (the window's rule): what it saves is small.
+    s.try_send("Go on", s.undo_boundary().as_ref()).unwrap();
+    assert!(std::fs::metadata(&file).unwrap().len() - size < 512);
+    idle(&s, &wake);
+    assert!(s.staged().is_none());
     let session = claude_switch_core::sessions::read_transcript(&file).expect("a session");
     let handover = claude_switch_core::compact::Handover::read(session, "native".into()).unwrap();
     let mut seen = String::new();
@@ -269,6 +307,10 @@ fn a_handover_after_an_undo_leaves_out_the_undone_turn() {
             Ok(r#"{"goal":"x"}"#.into())
         })
         .unwrap();
-    assert!(markdown.contains("PROMPT_ONE") && !markdown.contains("PROMPT_TWO"), "{markdown}");
-    assert!(seen.contains("First.") && !seen.contains("Second."), "{seen}");
+    assert!(markdown.contains("PROMPT_ONE") && !markdown.contains("PROMPT_TWO"));
+    assert!(markdown.contains("kept task"));
+    assert!(markdown.contains("echo kept"));
+    assert!(!markdown.contains("discarded"));
+    assert!(seen.contains("First.") && !seen.contains("Second."));
+    assert!(seen.contains("Tool Shell") && !seen.contains("echo kept") && !seen.contains("kept task"));
 }

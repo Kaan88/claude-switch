@@ -24,6 +24,10 @@ pub fn save(roots: &crate::Roots, endpoint: &str, key: &str) -> io::Result<()> {
 
 /// The saved key, or `None` when there is none.
 pub fn read(roots: &crate::Roots, endpoint: &str) -> io::Result<Option<String>> {
+    #[cfg(any(test, feature = "test-support"))]
+    if let Some(value) = testing::READS.lock().unwrap().get(endpoint) {
+        return value.clone().map(Some).ok_or_else(|| io::Error::other("Fixture read failed"));
+    }
     imp::read(roots, &target(endpoint))
 }
 
@@ -347,6 +351,10 @@ pub mod testing {
         made: Mutex<BTreeSet<String>>,
     }
 
+    // Scoped to the guard's unique target, including reads by Settings workers.
+    pub(super) static READS: Mutex<std::collections::BTreeMap<String, Option<String>>> =
+        Mutex::new(std::collections::BTreeMap::new());
+
     static MADE: AtomicU64 = AtomicU64::new(0);
 
     impl Keys {
@@ -364,6 +372,15 @@ pub mod testing {
             let name = self.endpoint(short);
             self.made.lock().unwrap_or_else(|e| e.into_inner()).insert(name.clone());
             name
+        }
+
+        /// Keep returning the current record or a read error while a replacement is written.
+        pub fn during_unreliable_reads(&self, short: &str, stale: bool, save: impl FnOnce()) {
+            let name = self.endpoint(short);
+            let value = stale.then(|| self.read(short).unwrap().unwrap());
+            READS.lock().unwrap().insert(name.clone(), value);
+            save();
+            READS.lock().unwrap().remove(&name);
         }
 
         pub fn save_at(&self, short: &str, origin: Option<&str>, key: &str) -> io::Result<()> {
@@ -403,6 +420,7 @@ pub mod testing {
         fn drop(&mut self) {
             let made = std::mem::take(&mut *self.made.lock().unwrap_or_else(|e| e.into_inner()));
             for name in made {
+                READS.lock().unwrap().remove(&name);
                 // Whether or not a removal of it waited: the entry is gone.
                 let _ = super::queue_remove(&self.roots, &name);
                 let _ = super::remove_queued(&self.roots, &name);

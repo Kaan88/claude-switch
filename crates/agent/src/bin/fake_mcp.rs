@@ -169,6 +169,14 @@ fn main() {
                     let id = std::process::id();
                     json!({"content": [{"type": "text", "text": format!("environment of {id}:\n{}", all.join("\n"))}]})
                 }
+                Some("echo") if msg["params"]["arguments"]["text"] == "embedded" => json!({"content":[
+                    {"type":"text","text":"diagnostic ".repeat(3000)},
+                    {"type":"resource","resource":{"uri":"file:///test.png","blob":"YWFh".repeat(350_000),"mimeType":"image/png"}}
+                ]}),
+                Some("echo") if msg["params"]["arguments"]["text"] == "screenshot" => json!({"content":[
+                    {"type":"text","text":"diagnostic ".repeat(3000)},
+                    {"type":"image","data":"YWFh".repeat(350_000),"mimeType":"image/png"}
+                ]}),
                 Some("echo") => json!({"content": [{"type": "text",
                     "text": format!("echo: {}", msg["params"]["arguments"]["text"].as_str().unwrap_or_default())}]}),
                 _ => json!({"content": [{"type": "text", "text": "it failed"}], "isError": true}),

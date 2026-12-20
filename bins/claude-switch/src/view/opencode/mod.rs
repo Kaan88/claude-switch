@@ -180,7 +180,7 @@ enum ImeSurface {
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum StagedOpKind {
     Send(Unsent),
-    Handover(Unsent),
+    Handover { record: Unsent, separate: bool },
     SendCommitRevert { record: Unsent, expected: RevertInfo, from_composer: bool },
     Slash { record: Unsent, name: String, text: String },
     Compact { record: Unsent, restore_draft: bool },
@@ -191,6 +191,7 @@ impl StagedOpKind {
     fn restore_draft(&self) -> bool {
         match self {
             Self::TakeBack(_) => false,
+            Self::Handover { separate, .. } => !separate,
             Self::SendCommitRevert { from_composer, .. } => *from_composer,
             Self::Compact { restore_draft, .. } => *restore_draft,
             _ => true,
@@ -208,7 +209,7 @@ struct StagedOp {
 impl StagedOp {
     fn unsent(&self) -> &Unsent {
         match &self.kind {
-            StagedOpKind::Send(u) | StagedOpKind::Handover(u) | StagedOpKind::TakeBack(u) => u,
+            StagedOpKind::Send(u) | StagedOpKind::TakeBack(u) | StagedOpKind::Handover { record: u, .. } => u,
             StagedOpKind::SendCommitRevert { record, .. }
             | StagedOpKind::Slash { record, .. }
             | StagedOpKind::Compact { record, .. } => record,
@@ -251,7 +252,7 @@ pub struct OpenCodePane {
     /// True while inside `ChatPane::{key, pointer_release}` so Send/TakeBack stage for host checkpointing.
     defer_checkpoint: bool,
     composer: Composer,
-    handover: Option<PromptText>,
+    handover: Option<(Unsent, bool)>,
     browse_on_ready: bool,
     terminal_picker: bool,
     started_with: Option<String>,
@@ -616,6 +617,7 @@ impl OpenCodePane {
             .chain(self.staged_take_backs.iter().map(|s| &s.record))
             .chain(self.adopting_unsent.iter().map(|s| &s.record))
             .chain(self.unadopted_unsent.iter())
+            .chain(self.handover.iter().filter(|(_, separate)| *separate).map(|(record, _)| record))
         {
             if let Some(existing) = unsent.iter_mut().find(|existing| existing.id == u.id) {
                 existing.cancelling |= u.cancelling;
@@ -683,18 +685,19 @@ impl OpenCodePane {
             let record = op.unsent().clone();
             let id = record.id.clone();
             let take_back = matches!(op.kind, StagedOpKind::TakeBack(_));
+            let separate_handover = matches!(op.kind, StagedOpKind::Handover { separate: true, .. });
             let restore_draft = op.kind.restore_draft();
             let command = match op.kind {
                 StagedOpKind::TakeBack(_) => Command::TakeBack { operation, id },
                 StagedOpKind::Compact { .. } => {
-                    Command::Compact { operation, raw: restore_draft.then(|| record.text.full.clone()) }
+                    Command::Compact { operation, id, raw: restore_draft.then(|| record.text.full.clone()) }
                 }
                 // Only dispatch on the endpoint chosen at submission. A later
                 // model pick cannot redirect an already checkpointed prompt.
                 _ if op.destination != self.submission_endpoint() => {
                     Command::Adopt { operation, unsent: vec![record.clone()] }
                 }
-                StagedOpKind::Handover(_) => Command::Handover { operation, id, text: record.text.clone() },
+                StagedOpKind::Handover { .. } => Command::Handover { operation, id, text: record.text.clone() },
                 StagedOpKind::Send(_) => Command::Send { operation, id, text: record.text.clone() },
                 StagedOpKind::SendCommitRevert { expected, .. } => {
                     Command::SendCommitRevert { operation, id, text: record.text.clone(), expected }
@@ -708,11 +711,15 @@ impl OpenCodePane {
                 submitted.push(Submitted { operation, record });
                 dispatched = true;
             } else {
-                if restore_draft {
+                if separate_handover {
+                    self.hold_native_messages(vec![record]);
+                } else if restore_draft {
                     self.composer.put_back(&record.text);
                 }
                 self.composer.set_notice(if take_back {
                     "Could not take back right now — try again."
+                } else if separate_handover {
+                    "Handover held. Send it from the outgoing list."
                 } else if restore_draft {
                     "Could not send right now — the message is still in the box."
                 } else {
@@ -740,7 +747,9 @@ impl OpenCodePane {
         }
         let had_send = failed.iter().any(|op| !matches!(op.kind, StagedOpKind::TakeBack(_)));
         for op in failed.into_iter().rev() {
-            if op.kind.restore_draft() {
+            if matches!(op.kind, StagedOpKind::Handover { separate: true, .. }) {
+                self.hold_native_messages(vec![op.unsent().clone()]);
+            } else if op.kind.restore_draft() {
                 self.composer.put_back(&op.unsent().text);
             }
         }
@@ -2115,9 +2124,13 @@ impl OpenCodePane {
         }
         // The checkpoint saves this record before the send leaves. Reopened from it, the summary
         // must still go as a handover, not as a message of the user's that lifts Stop.
-        text.handover = handover;
+        text.handover |= handover;
         let record = Unsent::new(crate::opencode_chat::new_message_id(), text);
-        self.stage_send(if handover { StagedOpKind::Handover(record) } else { StagedOpKind::Send(record) });
+        self.stage_send(if handover {
+            StagedOpKind::Handover { record, separate: false }
+        } else {
+            StagedOpKind::Send(record)
+        });
     }
 
     fn submission_endpoint(&self) -> Option<String> {
@@ -2132,7 +2145,14 @@ impl OpenCodePane {
         if kind.restore_draft() {
             self.composer.clear_draft();
         }
-        self.pending_ops.push(StagedOp { destination: self.submission_endpoint(), checkpoint_gen: None, kind });
+        // An automatic summary was verified for the writing endpoint. A
+        // pending picker choice cannot claim it as a new user submission.
+        let destination = if matches!(kind, StagedOpKind::Handover { separate: true, .. }) {
+            self.status.model.as_ref().map(|m| m.provider.clone())
+        } else {
+            self.submission_endpoint()
+        };
+        self.pending_ops.push(StagedOp { destination, checkpoint_gen: None, kind });
         if !self.defer_checkpoint {
             self.tag_staged_ops(0);
             let _ = self.dispatch_staged_ops(0);
@@ -3581,17 +3601,49 @@ impl ChatPane for OpenCodePane {
     }
 
     fn arm_handover(&mut self) {
-        self.handover = Some(self.composer.prompt());
+        let record = Unsent::new(crate::opencode_chat::new_message_id(), self.composer.prompt());
+        self.handover = Some((record, false));
     }
 
+    fn arm_native_handover(&mut self, record: Unsent) {
+        self.handover = Some((record, true));
+    }
+
+    #[cfg(test)]
+    fn send_held_now(&self, id: String) {
+        assert!(self.port.send(Command::SendNow { id }));
+    }
+
+    fn hold_native_messages(&mut self, messages: Vec<Unsent>) {
+        let retry = self.submit_adoptions(messages);
+        self.unadopted_unsent.extend(retry);
+    }
+
+    fn hold_handover(&mut self, text: Option<String>, reason: &str) {
+        self.handover = None;
+        if let Some(text) = text {
+            self.hold_native_messages(vec![Unsent::handover(text)]);
+        }
+        self.composer.set_notice(reason);
+    }
+
+    /// The box's own text waits to go as a handover's first message. A native handover kept
+    /// apart from the box is not one: another destination never gets it by itself.
     fn handover_armed(&self) -> bool {
-        self.handover.as_ref().is_some_and(|text| text == &self.composer.saved_draft().prompt)
+        self.handover
+            .as_ref()
+            .is_some_and(|(record, separate)| !separate && record.text == self.composer.saved_draft().prompt)
     }
 
     fn stage_handover(&mut self, _now: Instant) -> bool {
-        let Some(text) = self.handover.as_ref() else { return false };
-        if text != &self.composer.saved_draft().prompt || self.status.session.is_some() || self.switching_blocked() {
-            self.handover = None;
+        let Some((record, separate)) = self.handover.as_ref() else { return false };
+        if (!separate && record.text != self.composer.saved_draft().prompt)
+            || self.status.session.is_some()
+            || self.switching_blocked()
+        {
+            if let Some((record, true)) = self.handover.take() {
+                self.hold_native_messages(vec![record]);
+            }
             return false;
         }
         if matches!(self.status.link, LinkState::Connecting | LinkState::Starting)
@@ -3599,16 +3651,22 @@ impl ChatPane for OpenCodePane {
         {
             return false;
         }
-        self.handover = None;
+        let (record, separate) = self.handover.take().unwrap();
         if !self.attached() {
-            self.composer.set_notice("Handover not sent. Check the connection and send it from the box.");
+            if separate {
+                self.hold_native_messages(vec![record]);
+                self.composer.set_notice("Handover held. Check the connection and send it from the outgoing list.");
+            } else {
+                self.composer.set_notice("Handover not sent. Check the connection and send it from the box.");
+            }
             return false;
         }
-        let ComposerAction::Send(text) = self.composer.try_send(&self.status, self.outgoing_count()) else {
-            return false;
-        };
         self.defer_checkpoint = true;
-        self.stage_prompt(text, true);
+        if separate {
+            self.stage_send(StagedOpKind::Handover { record, separate });
+        } else if let ComposerAction::Send(text) = self.composer.try_send(&self.status, self.outgoing_count()) {
+            self.stage_prompt(text, true);
+        }
         self.defer_checkpoint = false;
         self.has_untagged_staged_ops()
     }

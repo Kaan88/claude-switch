@@ -44,6 +44,26 @@ pub fn folder() -> PathBuf {
     temp.join("claude-workers")
 }
 
+/// Valid job ids written anywhere in `text`, each once, at most `max`.
+pub fn bare_jobs(text: &str, max: usize) -> Vec<String> {
+    let mut found: Vec<String> = Vec::new();
+    for (at, _) in text.match_indices("job_") {
+        if text[..at].chars().next_back().is_some_and(|c| c.is_ascii_alphanumeric() || c == '_') {
+            continue;
+        }
+        let rest = &text[at..];
+        let end = rest.find(|c: char| !(c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_' || c == '-'));
+        let id = rest[..end.unwrap_or(rest.len())].trim_end_matches('-');
+        if job_id(&format!("{id}.json")).is_some() && !found.iter().any(|j| j == id) {
+            found.push(id.to_owned());
+            if found.len() == max {
+                break;
+            }
+        }
+    }
+    found
+}
+
 /// The job id of a state file's name (`job_<base36>_<n>[-label].json`), as the bridge checks it.
 pub fn job_id(name: &str) -> Option<&str> {
     let id = name.strip_suffix(".json")?;

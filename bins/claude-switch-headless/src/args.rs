@@ -37,7 +37,7 @@ What may run (reading only, unless these say otherwise):
   --mcp-config FILE             MCP servers to start ({\"mcpServers\": {...}}); none without it
 
 Limits:
-  --max-turns N                 model calls per prompt (default 200)
+  --max-turns N                 model calls per prompt (default 1000)
   --timeout SECONDS             the whole job's time
   --background-wait SECONDS     how long a finished turn waits for background commands (default 1800)
 
@@ -120,7 +120,8 @@ pub enum Parsed {
 }
 
 /// Tools that only read, or only touch the session's own things: they always run.
-const UNASKED: &[&str] = &["Read", "Grep", "Glob", "TodoWrite", "BashOutput", "KillShell", "Task", "Skill"];
+const UNASKED: &[&str] =
+    &["Read", "Grep", "Glob", "TodoWrite", "BashOutput", "KillShell", "Task", "Skill", "SessionHistory"];
 /// The built-in tools that need a rule or a mode.
 const ASKED: &[&str] = &["Write", "Edit", "Bash", "WebFetch"];
 

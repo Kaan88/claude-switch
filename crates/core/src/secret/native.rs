@@ -62,6 +62,8 @@ pub fn save_at(roots: &Roots, name: &str, origin: Option<&str>, key: &str) -> io
     if pending(&path)?.contains(name) {
         return Err(io::Error::other("The key is waiting to be removed."));
     }
+    // Settings refreshes open tabs on success. A later read cannot undo a
+    // successful write and must not turn it into a reported save failure.
     match origin {
         Some(origin) => super::save(roots, name, &record(origin, key)),
         None => super::save(roots, name, key),

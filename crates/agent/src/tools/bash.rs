@@ -433,26 +433,10 @@ pub(crate) mod tree {
             Ok((Tree { job, child: Mutex::new(Some(child)) }, pipes))
         }
 
-        /// The MXC fixtures start the held launcher themselves and inspect it by PID.
+        /// The VM lifetime fixture records the launcher PID before the tree ends.
         #[cfg(test)]
-        pub fn new(mut child: Child, sandboxed: bool) -> io::Result<Tree> {
-            let job = new_job().and_then(|job| {
-                // SAFETY: the job and child handles stay live across the assignment.
-                if unsafe { AssignProcessToJobObject(job.as_raw_handle(), child.as_raw_handle()) } == 0 {
-                    return Err(io::Error::last_os_error());
-                }
-                Ok(job)
-            });
-            let job = match job {
-                Ok(job) => job,
-                Err(error) => {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    return Err(error);
-                }
-            };
-            start_workload(&mut child, sandboxed)?;
-            Ok(Tree { job, child: Mutex::new(Some(child)) })
+        pub(crate) fn id(&self) -> u32 {
+            self.child.lock().unwrap().as_ref().expect("live launcher").id()
         }
 
         pub fn wait(&self) -> std::io::Result<i32> {

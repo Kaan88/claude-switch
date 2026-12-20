@@ -236,26 +236,55 @@ fn every_request_of_a_conversation_starts_with_the_one_before() {
     }
 }
 
+/// A compaction is one note before the recent messages the model goes on reading (#174): the
+/// summary leads, what lies beyond them is gone, and the system prompt and the tools are the same.
+#[test]
+fn signed_responses_extend_the_same_prefix_after_compaction() {
+    let d = Dir::project("signed-compact");
+    let format = Format::Responses;
+    let model = FakeModel::start((0..3).map(|_| reply(format, &["Done."], &[])).collect());
+    let mut c = config(&model, format, &d.work());
+    c.signed = Some(signed_in(&model.url));
+    let tab = Tab::open(c, &d.0.join("s.jsonl"));
+    tab.turn("First");
+    tab.session.compact("SUMMARY", tab.session.version()).unwrap();
+    tab.turn("Second");
+    tab.turn("Third");
+    let r = model.model_requests();
+    assert_eq!(r.len(), 3);
+    assert_eq!(r[1].json()["input"][0]["role"], "developer");
+    extends(format, &r[1], &r[2], "signed turn after compaction");
+}
+
 #[test]
 fn compaction_keeps_the_system_prompt_and_the_tools() {
     for format in FORMATS {
         let d = Dir::project(&format!("compact-{format:?}"));
+        // Longer than the recent messages a summary keeps.
+        let long = "older detail ".repeat(4000);
         let model = FakeModel::start(vec![
             reply(format, &["First."], &[]),
-            reply(format, &["Second."], &[]),
+            reply(format, &[&long], &[]),
             reply(format, &["Third."], &[]),
+            reply(format, &["Fourth."], &[]),
         ]);
         let tab = Tab::open(config(&model, format, &d.work()), &d.0.join("s.jsonl"));
         tab.turn("EARLY");
+        tab.turn("RECENT");
         tab.session.compact("SUMMARY", tab.session.version()).unwrap();
         tab.turn("Go on");
         tab.turn("And on");
         let r = model.model_requests();
-        assert_eq!(parts(format, &r[0]).0, parts(format, &r[1]).0, "{format:?}");
-        assert_eq!(system(format, &r[0]), system(format, &r[1]), "{format:?}");
-        let history = parts(format, &r[1]).1.join("\n");
-        assert!(history.contains("SUMMARY") && !history.contains("EARLY"), "{history}");
-        extends(format, &r[1], &r[2], "the turn after compaction");
+        assert_eq!(r.len(), 4, "{format:?}");
+        let before = parts(format, &r[1]).1.join("\n");
+        assert!(before.contains("EARLY") && before.contains("First."), "{format:?}: {before}");
+        assert_eq!(parts(format, &r[2]).0, parts(format, &r[3]).0, "{format:?}");
+        assert_eq!(system(format, &r[2]), system(format, &r[3]), "{format:?}");
+        let history = parts(format, &r[2]).1.join("\n");
+        assert!(history.contains("SUMMARY"), "{format:?}: the summary leads: {history}");
+        assert!(!history.contains("First."), "{format:?}: the answer beyond the kept messages: {history}");
+        assert!(history.contains("RECENT") && history.contains("older detail "), "{format:?}: {history}");
+        extends(format, &r[2], &r[3], "the turn after compaction");
     }
 }
 

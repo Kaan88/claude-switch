@@ -184,7 +184,21 @@ pub fn ask_claude(
     prompt: &str,
     cancelled: impl Fn() -> bool,
 ) -> io::Result<String> {
-    let envelope = run_text(account, prompt, cancelled, program, &[])?;
+    ask_claude_observed(program, account, prompt, cancelled, |_| {})
+}
+
+/// A caller tracking writer usage can inspect the CLI's JSON envelope
+/// before result extraction, including a failed response.
+pub fn ask_claude_observed(
+    program: Program<'_>,
+    account: &Account,
+    prompt: &str,
+    cancelled: impl Fn() -> bool,
+    observe: impl FnOnce(&str),
+) -> io::Result<String> {
+    let result = run_text(account, prompt, cancelled, program, &[]);
+    observe(result.as_deref().unwrap_or_default());
+    let envelope = result?;
     result_text(&envelope).ok_or_else(|| {
         io::Error::other(error_text(&envelope).unwrap_or_else(|| "Claude returned no usable answer".into()))
     })

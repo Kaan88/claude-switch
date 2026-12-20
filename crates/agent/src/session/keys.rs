@@ -44,6 +44,7 @@ impl Family {
 }
 
 use super::Inner;
+use crate::compaction::Capture;
 use crate::config::{Config, Secret};
 use crate::provider::Client;
 use crate::redact::Redactor;
@@ -55,6 +56,9 @@ pub(super) struct Keys {
     pub(super) now: Option<Secret>,
     /// The client made for the key in use.
     pub(super) client: Option<Arc<Client>>,
+    /// The same client as the request provider of its turns, which keeps each request for a
+    /// summary. Made with the client, so a request is never kept for a client replaced since.
+    pub(super) capture: Option<Arc<Capture>>,
 }
 
 impl Inner {
@@ -64,14 +68,56 @@ impl Inner {
     pub(super) fn client(&self) -> Result<Arc<Client>, String> {
         let mut keys = self.keys.lock().unwrap();
         self.settled(&mut keys);
+        self.build_client(&mut keys)
+    }
+
+    fn build_client(&self, keys: &mut Keys) -> Result<Arc<Client>, String> {
         if let Some(client) = &keys.client {
             return Ok(client.clone());
         }
-        let key = self.resolve(&mut keys)?;
+        let key = self.resolve(keys)?;
         let client =
             Arc::new(crate::provider::build_for_session(&self.config_with(key), &self.id).map_err(|e| e.to_string())?);
         keys.client = Some(client.clone());
+        keys.capture = Some(Arc::new(Capture::new(client.clone(), self.used.clone())));
         Ok(client)
+    }
+
+    /// Build from the verified key without settling a replacement into its place.
+    pub(super) fn handover_capture(&self, config: &Config) -> Result<Arc<Capture>, &'static str> {
+        let mut keys = self.keys.lock().unwrap();
+        if !self.calls.credentials.current(&keys) || keys.now.as_ref() != Some(&config.api_key) {
+            return Err("Handover held because the destination changed. Review it before sending.");
+        }
+        self.build_client(&mut keys)
+            .map_err(|_| "Handover held. Could not create the model client. Check Settings and send again.")?;
+        Ok(keys.capture.clone().expect("client and capture are built together"))
+    }
+
+    /// A summary still requires a live destination, even during a bound turn.
+    pub(super) fn current_handover(&self, capture: &Arc<Capture>) -> Result<(Config, Arc<Capture>), String> {
+        let keys = self.keys.lock().unwrap();
+        if !self.calls.credentials.current(&keys) || !keys.capture.as_ref().is_some_and(|now| Arc::ptr_eq(now, capture))
+        {
+            return Err("The session key changed. Try again.".into());
+        }
+        Ok((self.config_with(keys.now.clone().expect("verified key")), capture.clone()))
+    }
+
+    /// The request provider of the session's turns: its client, keeping the last request for a
+    /// summary (`compaction::Capture`). The client is made here first when none is yet.
+    pub(super) fn capture(&self) -> Result<Arc<Capture>, String> {
+        self.summary_client().map(|(_, capture)| capture)
+    }
+
+    /// Read the capture and its destination under one lock, including after a key replacement.
+    pub(super) fn summary_client(&self) -> Result<(Config, Arc<Capture>), String> {
+        let mut keys = self.keys.lock().unwrap();
+        self.settled(&mut keys);
+        self.build_client(&mut keys)?;
+        let capture = keys.capture.clone().ok_or("The session key changed. Try again.")?;
+        let config = self.config_with(keys.now.clone().unwrap_or_else(|| self.config.api_key.clone()));
+        Ok((config, capture))
     }
 
     /// Opening registers the key before publication. Revalidate the binding at

@@ -60,7 +60,7 @@ A flag, or a value, that is not listed here is an error.
 | `--allowedTools RULE…` | See below. `--allowed-tools` too |
 | `--disallowedTools NAME…` | Tools not offered to the model, whole ones only. `--disallowed-tools` too |
 | `--mcp-config FILE` | `{"mcpServers": {"name": {"command", "args", "env"}}}`, stdio servers |
-| `--max-turns N` | Model calls per prompt, 200 by default |
+| `--max-turns N` | Model calls per prompt, 1,000 by default including summaries and rejected calls |
 | `--timeout SECONDS` | The whole job; no limit without it |
 | `--background-wait SECONDS` | How long a finished turn waits for background commands, 1800 by default |
 | `-p`, `--print`, `--verbose`, `--strict-mcp-config`, `--input-format stream-json`, `--output-format stream-json` | Taken, and always so |
@@ -152,9 +152,10 @@ there when the job starts; the events are as they would be without it.
 - `result`: the answer after the last tool call, or the error's text.
 - `error_kind`, on errors: `auth`, `context_full`, `usage_limit`, `provider`, `turn_limit`,
   `time_limit`, `cancelled`, `input`, `start`, `session`, `stdout_closed` or `internal`.
-- `num_turns` (model calls, failed ones too), `duration_ms` and `usage` of the turn, in Claude Code's fields. The two
-  cache counts are left out when the endpoint did not report them, which is not the same as 0.
-  Subagents' tokens are not counted.
+- `num_turns` (ordinary model calls, failed ones too), `duration_ms` and `usage` of the turn, in Claude Code's fields.
+  The two cache counts are left out when the endpoint did not report them, which is not the same as 0. Usage
+  includes summary tokens and any counts the provider reports on rejected calls. Subagents' tokens are not counted.
+  Use `--disallowedTools SessionHistory` to disable history access.
 - `total_cost_usd` of the job so far, an estimate from the catalogue's prices; `null` when the model
   has none there.
 - `permission_denials`: the declined calls, a subagent's with `parent_tool_use_id`.

@@ -62,6 +62,20 @@ impl Notices {
             visit(Entry::Notice(text));
         }
     }
+
+    /// Of records kept back so far ([`retain_record`]), the notice no model answer followed:
+    /// the last one that is a notice or an answer decides.
+    fn unread_in(records: &[(LineKind, Value)]) -> Option<String> {
+        for (_, r) in records.iter().rev() {
+            if r["message"]["role"] == "assistant" && !flag(r, "isApiErrorMessage") {
+                return None;
+            }
+            if let Some(text) = notice_of(r) {
+                return Some(text);
+            }
+        }
+        None
+    }
 }
 
 /// A record of the native agent that is its notice of background work: the text, unwrapped.
@@ -79,59 +93,101 @@ fn notice_of(record: &Value) -> Option<String> {
     Some(unwrap_notice(&text).to_owned())
 }
 
-/// A native agent `replace` record: the conversation as it now is, read as prompts and answers
-/// the model reads. An earlier summary is kept as work, not as the user's words.
-fn replaced(value: &Value, visit: &mut impl FnMut(Entry), notices: &mut Notices, include: bool) {
-    visit(Entry::Reset);
-    // A replacement already containing a reissued notice supersedes the
-    // pre-compaction copy. Older files can have only the original.
-    let reissued =
-        value["conversation"].as_array().into_iter().flatten().any(|m| {
-            m["metadata"]["agentVisible"] == true && m["metadata"]["operations"]["background"]["ids"].is_array()
-        });
-    if include && !reissued {
-        notices.flush(visit);
-    } else {
-        notices.answered();
+/// Calls carrying provider metadata have no lossless Claude Code block.
+/// They live inline in the native message, even in a regular append.
+fn native_tool(block: &Value) -> Option<Value> {
+    use serde_json::json;
+    match block["type"].as_str()? {
+        "toolRequest" => {
+            let call = &block["toolCall"]["value"];
+            Some(json!({"type":"tool_use","id":block["id"],"name":call["name"],"input":call["arguments"]}))
+        }
+        "toolResponse" => {
+            let result = &block["toolResult"]["value"];
+            let text: Vec<_> =
+                blocks(&result["content"]).filter(|b| b["type"] == "text" && b["annotations"].is_null()).collect();
+            Some(json!({"type":"tool_result","tool_use_id":block["id"],"is_error":result["isError"],"content":text}))
+        }
+        _ => None,
     }
-    for m in value["conversation"].as_array().into_iter().flatten() {
-        let meta = &m["metadata"];
-        if meta["agentVisible"] != true {
-            continue;
+}
+
+/// Turn a legacy replacement back into the same blocks as ordinary
+/// records, including the calls that rebuild local plans and shell history.
+/// The native agent's notice of background work keeps its marks, as the record it was has them.
+fn replaced(m: &Value) -> Option<(LineKind, Value)> {
+    use serde_json::json;
+    let meta = &m["metadata"];
+    let notice = meta["operations"]["background"]["ids"].is_array();
+    if notice && meta["agentVisible"] != true {
+        return None;
+    }
+    if (meta["userVisible"] != true && !notice) || meta["compactionSummary"] == true {
+        return None;
+    }
+    let kind = match m["role"].as_str()? {
+        "user" => LineKind::User,
+        "assistant" => LineKind::Assistant,
+        _ => return None,
+    };
+    let mut content = Vec::new();
+    for b in blocks(&m["content"]) {
+        match b["type"].as_str() {
+            Some("text") if b["annotations"].is_null() => content.push(b.clone()),
+            Some("image") => content.push(json!({"type":"image"})),
+            _ => content.extend(native_tool(b)),
         }
-        let text = blocks(&m["content"])
-            .filter_map(|b| (b["type"] == "text").then(|| b["text"].as_str()).flatten())
-            .collect::<Vec<_>>()
-            .join("\n");
-        // The native agent's notice of background work: the program's, not the user's.
-        if meta["operations"]["background"]["ids"].is_array() {
-            if include {
-                notices.notice(unwrap_notice(&text), visit);
-            }
-            continue;
-        }
-        match m["role"].as_str() {
-            Some("assistant") if meta["userVisible"] == true => notices.answered(),
-            _ => {}
-        }
-        if text.trim().is_empty() {
-            continue;
-        }
-        match m["role"].as_str() {
-            Some("user") if meta["compactionSummary"] == true => {
-                visit(Entry::Assistant(format!("Summary of the conversation before this point:\n{text}")))
-            }
-            Some("user") if meta["userVisible"] == true => {
-                let own = crate::prompt_clean::user_blocks(std::iter::once(unwrap_steer(&text))).collect::<Vec<_>>();
-                let own = own.join("\n");
-                if !own.is_empty() {
-                    visit(Entry::Prompt(m["created"].as_i64().map(|s| s.to_string()), own));
+    }
+    let mut record = json!({"type":m["role"],"native":{"id":m["id"]},"timestamp":m["created"].as_i64().map(|n|n.to_string()),
+        "message":{"role":m["role"],"content":content}});
+    if notice {
+        record["version"] = json!("claude-switch-native");
+        record["origin"] = json!({"kind": "task-notification"});
+    }
+    Some((kind, record))
+}
+
+/// Keep the small handover inputs until we know which native turns survive.
+/// Large tool output and pictures stay on disk.
+fn retain_record(records: &mut Vec<(LineKind, Value)>, kind: LineKind, mut record: Value) {
+    // Follow the native order, resolving references into the shared
+    // content array only once. Never turn private text into evidence.
+    if let Some(native) = record["native"].get("content").and_then(Value::as_array)
+        && native.iter().any(|b| matches!(b["type"].as_str(), Some("toolRequest" | "toolResponse")))
+    {
+        let mut shared = record["message"]["content"].take();
+        let content = blocks(&record["native"]["content"])
+            .filter_map(|b| {
+                if let Some(index) = b["cc"].as_u64() {
+                    return shared.get_mut(index as usize).map(Value::take);
                 }
+                native_tool(b)
+            })
+            .collect();
+        record["message"]["content"] = Value::Array(content);
+    }
+    let id = record["native"]["id"].take();
+    record["native"] = serde_json::json!({"id":id});
+    if let Some(parts) = record["message"]["content"].as_array_mut() {
+        for block in parts {
+            match block["type"].as_str() {
+                Some("image") => *block = serde_json::json!({"type":"image"}),
+                Some("tool_result") => {
+                    let text = match &block["content"] {
+                        Value::String(t) => crate::compact::excerpt(t, 4096).into_owned(),
+                        other => blocks(other)
+                            .filter_map(|p| p["text"].as_str())
+                            .map(|t| crate::compact::excerpt(t, 4096))
+                            .collect::<Vec<_>>()
+                            .join("\n"),
+                    };
+                    block["content"] = Value::String(text);
+                }
+                _ => {}
             }
-            Some("assistant") if meta["userVisible"] == true => visit(Entry::Assistant(text)),
-            _ => {}
         }
     }
+    records.push((kind, record));
 }
 
 /// How much of a failed call's text the handover keeps: its first line, and its last lines.
@@ -161,6 +217,97 @@ fn failure_excerpt(text: &str) -> Option<String> {
     Some(format!("[...]{}", joined.chars().skip(skip).collect::<String>()))
 }
 
+/// Record the offsets of payloads only at the content paths native
+/// messages use. Tool arguments and arbitrary metadata are never pictures.
+fn picture_offsets(record: &Value) -> std::collections::HashSet<u64> {
+    fn picture(block: &Value) -> Option<u64> {
+        match block["type"].as_str()? {
+            "image" => block["data"].as_u64().or_else(|| block["source"]["data"].as_u64()),
+            "resource" if block["resource"]["mimeType"].as_str()?.get(..6)?.eq_ignore_ascii_case("image/") => {
+                block["resource"]["blob"].as_u64()
+            }
+            _ => None,
+        }
+    }
+    let mut offsets = std::collections::HashSet::new();
+    for message in [&record["native"], &record["message"]].into_iter().chain(blocks(&record["conversation"])) {
+        for block in blocks(&message["content"]) {
+            let parts = match block["type"].as_str() {
+                Some("toolResponse") => &block["toolResult"]["value"]["content"],
+                Some("tool_result") => &block["content"],
+                _ => {
+                    offsets.extend(picture(block));
+                    continue;
+                }
+            };
+            offsets.extend(blocks(parts).filter_map(picture));
+        }
+    }
+    offsets
+}
+
+/// Native JSONL uses compact keys. Temporarily index candidate strings by
+/// file position so the type and MIME can follow the payload. Serde reads
+/// the complete string, including escaped quotes, without allocating it.
+fn without_pictures(source: &mut File, count: u64, line: &mut Vec<u8>) -> io::Result<bool> {
+    use std::io::{BufRead, Seek, SeekFrom};
+    let start = source.stream_position()?;
+    let mut input = BufReader::new((&mut *source).take(count));
+    let mut fields = Vec::new();
+    let mut pos = 0;
+    while line.len() <= MAX_LINE {
+        let room = MAX_LINE + 1 - line.len();
+        let n = (&mut input).take(room as u64).read_until(b'"', line)?;
+        if n == 0 {
+            break;
+        }
+        pos += n as u64;
+        if line.ends_with(br#""data":""#) || line.ends_with(br#""blob":""#) {
+            let from = pos - 1;
+            let reader = (&b"\""[..]).chain(&mut input);
+            let mut string = serde_json::Deserializer::from_reader(reader).into_iter::<serde::de::IgnoredAny>();
+            if !matches!(string.next(), Some(Ok(_))) {
+                return Ok(false);
+            }
+            pos = from + string.byte_offset() as u64;
+            line.pop();
+            let at = line.len();
+            line.extend_from_slice(from.to_string().as_bytes());
+            fields.push((at..line.len(), from..pos));
+        }
+    }
+    if line.len() > MAX_LINE || fields.is_empty() {
+        return Ok(false);
+    }
+    let Ok(record) = serde_json::from_slice::<Value>(line) else { return Ok(false) };
+    if !record["native"].is_object() && record["type"] != "native-agent" {
+        return Ok(false);
+    }
+    let pictures = picture_offsets(&record);
+    if pictures.is_empty() {
+        return Ok(false);
+    }
+    let mut output = Vec::new();
+    let mut cursor = 0;
+    for (field, bytes) in fields {
+        output.extend_from_slice(&line[cursor..field.start]);
+        cursor = field.end;
+        if pictures.contains(&bytes.start) {
+            output.extend_from_slice(b"\"\"");
+        } else {
+            let len = bytes.end - bytes.start;
+            if len > MAX_LINE.saturating_sub(output.len()) as u64 {
+                return Ok(false);
+            }
+            source.seek(SeekFrom::Start(start + bytes.start))?;
+            (&mut *source).take(len).read_to_end(&mut output)?;
+        }
+    }
+    output.extend_from_slice(&line[cursor..]);
+    *line = output;
+    Ok(line.len() <= MAX_LINE)
+}
+
 pub(crate) fn read(
     path: &Path,
     cancelled: impl Fn() -> bool,
@@ -180,6 +327,8 @@ pub(crate) fn read(
     }
     let mut reader = BufReader::new(file.take(size));
     let mut line = Vec::new();
+    let mut records = Vec::new();
+    let mut replay: Option<std::vec::IntoIter<(LineKind, Value)>> = None;
     let mut tasks = Vec::new();
     let mut native = native_tasks::Tasks::default();
     let mut native_is_latest = false;
@@ -191,29 +340,98 @@ pub(crate) fn read(
         if cancelled() {
             return Err(io::Error::new(io::ErrorKind::Interrupted, "Handover cancelled"));
         }
-        let mut oversized = false;
-        let (count, _) = bounded_line(&mut reader, &mut line, &mut oversized, MAX_LINE)?;
-        if count == 0 {
-            break;
-        }
-        if oversized {
-            return Err(io::Error::new(io::ErrorKind::InvalidData, "A transcript record exceeds 48 MiB"));
-        }
-        let start = offset;
-        offset += count;
-        if line.windows(14).any(|w| w == b"\"native-agent\"")
-            && let Ok(value) = serde_json::from_slice::<Value>(&line)
-            && value["type"] == "native-agent"
-            && value["op"] == "replace"
-        {
-            if native_record_at(&value, start) {
-                replaced(&value, &mut visit, &mut unread, notices);
-                native_is_latest = false;
+        let (kind, value) = if let Some(iter) = &mut replay {
+            let Some(record) = Iterator::next(iter) else { break };
+            record
+        } else {
+            line.clear();
+            let mut oversized = false;
+            let start = offset;
+            let (count, _) = bounded_line(&mut reader, &mut line, &mut oversized, MAX_LINE)?;
+            offset += count;
+            if count == 0 {
+                replay = Some(std::mem::take(&mut records).into_iter());
+                continue;
             }
-            continue;
-        }
-        if let Some((kind, value)) = message_line(&line)
-            && !flag(&value, "isSidechain")
+            // Old native undo wrote the retained conversation as one line.
+            // Keep the ordinary transcript cap for every other record.
+            if oversized {
+                use std::io::{Seek, SeekFrom};
+                let mut source = File::open(path)?;
+                source.seek(SeekFrom::Start(start))?;
+                if without_pictures(&mut source, count, &mut line)? {
+                    oversized = false;
+                } else {
+                    line.clear();
+                    source.seek(SeekFrom::Start(start))?;
+                    let mut source = source.take(count);
+                    (&mut source).take(4096).read_to_end(&mut line)?;
+                    // Sorted keys can put the conversation before the type.
+                    if !line.windows(14).any(|w| w == b"\"native-agent\"" || w == b"\"conversation\"") {
+                        return Err(io::Error::new(io::ErrorKind::InvalidData, "A transcript record exceeds 48 MiB"));
+                    }
+                    source.read_to_end(&mut line)?;
+                }
+            }
+            if (oversized || line.windows(14).any(|w| w == b"\"native-agent\""))
+                && let Ok(value) = serde_json::from_slice::<Value>(&line)
+                && value["type"] == "native-agent"
+                && (!oversized || value["op"] == "replace")
+            {
+                if !native_record_at(&value, start) {
+                    continue;
+                }
+                match value["op"].as_str() {
+                    Some("replace") => {
+                        // A notice of background work that no answer followed before the
+                        // replacement is work a handover carries; a compaction leaves it to the
+                        // session. A replacement that reissues the notice supersedes the old one.
+                        let reissued = value["conversation"].as_array().into_iter().flatten().any(|m| {
+                            m["metadata"]["agentVisible"] == true
+                                && m["metadata"]["operations"]["background"]["ids"].is_array()
+                        });
+                        visit(Entry::Reset);
+                        if notices {
+                            if reissued {
+                                unread.answered();
+                            } else if let Some(text) = Notices::unread_in(&records) {
+                                unread.notice(&text, &mut visit);
+                            }
+                            unread.flush(&mut visit);
+                        }
+                        records.clear();
+                        tasks.clear();
+                        native = native_tasks::Tasks::default();
+                        plan_calls.clear();
+                        native_is_latest = false;
+                        for message in value["conversation"].as_array().into_iter().flatten() {
+                            if let Some((kind, record)) = replaced(message) {
+                                retain_record(&mut records, kind, record);
+                            }
+                        }
+                    }
+                    Some("cut") => {
+                        if let Some(id) = value["before"].as_str()
+                            && let Some(i) = records.iter().position(|(_, r)| r["native"]["id"] == id)
+                        {
+                            records.truncate(i);
+                        }
+                    }
+                    _ => {}
+                }
+                continue;
+            }
+            if oversized {
+                return Err(io::Error::new(io::ErrorKind::InvalidData, "A transcript record exceeds 48 MiB"));
+            }
+            let Some((kind, value)) = message_line(&line) else { continue };
+            if value["native"].is_object() || !records.is_empty() {
+                retain_record(&mut records, kind, value);
+                continue;
+            }
+            (kind, value)
+        };
+        if !flag(&value, "isSidechain")
             && !flag(&value, "isCompactSummary")
             && !flag(&value, "isApiErrorMessage")
             && value["parent_tool_use_id"].is_null()
@@ -329,4 +547,30 @@ fn delegates(name: &str) -> bool {
     }
     let lower = name.to_ascii_lowercase();
     lower.starts_with("mcp__") && ["worker", "agent", "delegate"].iter().any(|w| lower.contains(w))
+}
+
+#[cfg(test)]
+#[test]
+fn picture_filter_preserves_data_and_blob_in_tool_arguments() {
+    use serde_json::json;
+    let t = crate::util::testing::TempDir::new("picture-filter");
+    let file = t.0.join("record");
+    let args = json!({"data":"quoted \"text\"","blob":"a\\b","nested":{"type":"image","data":"text"}});
+    let record = json!({"native":{"content":[
+        {"type":"toolRequest","toolCall":{"value":{"arguments":args}}},
+        {"type":"image","data":"AAAA"},
+        {"type":"toolResponse","toolResult":{"value":{"content":[
+            {"type":"resource","resource":{"blob":"BBBB","mimeType":"image/png"}},
+            {"type":"resource","resource":{"blob":"CCCC","mimeType":"audio/mp3"}}
+        ]}}}
+    ]}});
+    std::fs::write(&file, record.to_string()).unwrap();
+    let mut source = File::open(file).unwrap();
+    let len = source.metadata().unwrap().len();
+    let mut line = Vec::new();
+    assert!(without_pictures(&mut source, len, &mut line).unwrap());
+    let mut expected = record;
+    expected["native"]["content"][1]["data"] = json!("");
+    expected["native"]["content"][2]["toolResult"]["value"]["content"][0]["resource"]["blob"] = json!("");
+    assert!(serde_json::from_slice::<Value>(&line).unwrap() == expected);
 }

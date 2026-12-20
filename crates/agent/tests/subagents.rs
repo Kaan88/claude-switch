@@ -28,6 +28,8 @@ fn open(model: &FakeModel, name: &str) -> (Session, mpsc::Receiver<()>) {
     let mut config = Config::new(Format::Anthropic, &model.url, Secret::new("k"), "sonnet");
     config.cwd = dir;
     config.system_prompt = "Parent prompt.".into();
+    config.context_window = Some(272_000);
+    config.subagent_windows.insert("haiku".into(), 48_000);
     config.subagent_models = vec!["haiku".into(), "opus".into()];
     config.claude_home = None;
     (Session::open("parent", config, Conversation::empty(), wake).unwrap(), rx)
@@ -74,6 +76,8 @@ fn a_task_runs_a_child_on_the_model_it_names_and_answers_with_its_last_message()
     assert!(tool_names(&parent).contains(&"Task".to_owned()));
     assert!(!tool_names(&child).contains(&"Task".to_owned()), "no Task of its own");
     assert_eq!(child["model"], "haiku");
+    assert_eq!(r[0].json()["max_tokens"], 32_000);
+    assert_eq!(child["max_tokens"], 16_000);
     let system = child["system"].to_string();
     assert!(system.contains("Parent prompt.") && system.contains("You are a subagent"), "{system}");
     assert!(child["messages"].to_string().contains("Where is x defined?"));

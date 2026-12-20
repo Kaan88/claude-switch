@@ -161,6 +161,14 @@ impl std::fmt::Debug for Read {
 }
 
 impl Read {
+    #[cfg(test)]
+    pub(crate) fn save_test_key(st: &mut AppState, name: &str, key: &str) {
+        st.native_page.typed_keys.insert(name.to_owned(), key.to_owned());
+        save_key(st, name);
+        key_jobs::finish(st);
+        assert!(!st.native_page.credentials.changing(name));
+    }
+
     pub(crate) fn key_is_changing(&self, name: &str) -> bool {
         self.credentials.changing(name)
     }

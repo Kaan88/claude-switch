@@ -63,6 +63,11 @@ impl Calls {
         }
     }
 
+    /// Background preparation leaves one call for the next inference.
+    pub(super) fn spare(&self) -> bool {
+        self.limit == 0 || total(*self.used.lock().unwrap()) < self.limit.saturating_sub(1)
+    }
+
     pub(crate) fn exhausted(&self) -> bool {
         self.limit != 0 && total(*self.used.lock().unwrap()) >= self.limit
     }
@@ -202,7 +207,11 @@ impl Session {
     /// retry to the same account. Never opens the credential store here.
     pub fn loaded_config(&self) -> Option<crate::Config> {
         let mut config = self.inner.config.clone();
-        config.api_key = self.inner.keys.try_lock().ok()?.now.clone()?;
+        let keys = self.inner.keys.try_lock().ok()?;
+        if !self.inner.calls.credentials.current(&keys) {
+            return None;
+        }
+        config.api_key = keys.now.clone()?;
         Some(config)
     }
 
