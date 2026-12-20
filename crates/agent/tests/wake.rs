@@ -823,7 +823,7 @@ fn a_failed_model_switch_rechecks_waiting_news() {
     t.turns(1);
     t.s.switching(true);
     t.go("a");
-    t.ended(0);
+    t.ended(1);
     t.calm();
     assert_eq!(t.wakes(), 0);
     t.s.switching(false);

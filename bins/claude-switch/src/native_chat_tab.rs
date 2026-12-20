@@ -906,6 +906,12 @@ impl AppState {
             return;
         }
         live.meter.compact.store(false, Ordering::Relaxed);
+        let Some(session) = live.meter.session() else { return };
+        // Flush this writer's partial tool result before checking for a foreign append.
+        if let Err(why) = session.flush_results() {
+            self.error("The conversation was not compacted", why);
+            return;
+        }
         if live.history.as_ref().is_some_and(|history| history.is_current().ok() == Some(false)) {
             live.meter.history_changed.store(true, Ordering::Relaxed);
             self.opencode_chat_wake()();
@@ -915,7 +921,6 @@ impl AppState {
             self.toast("The demo compacts nothing.".into(), Instant::now());
             return;
         }
-        let Some(session) = live.meter.session() else { return };
         if point.is_some() && session.automatic().is_err() {
             return;
         }

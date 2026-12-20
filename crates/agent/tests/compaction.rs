@@ -115,9 +115,13 @@ fn a_compaction_refuses_the_history_another_window_extended() {
     idle(&a, &wake);
     let basis = a.version();
     {
-        let (b, wake) = session(&model, &file);
-        b.send("second prompt");
-        idle(&b, &wake);
+        // A second Switch session cannot acquire the writer. Simulate a
+        // foreign program which ignores the advisory lock.
+        use oi_kit_provider_types::conversation::message::Message;
+        let (other, _) =
+            claude_switch_agent::history::History::open(&file, "sess-1", Path::new("/w"), "sonnet").unwrap();
+        other.message(&Message::user().with_text("second prompt"), None).unwrap();
+        other.message(&Message::assistant().with_text("second answer"), None).unwrap();
     }
     let before = std::fs::read(&file).unwrap();
     assert!(a.compact("first summary", basis).unwrap_err().contains("session file changed"));
@@ -139,6 +143,7 @@ fn a_late_title_and_note_do_not_stale_a_reopened_session() {
     let (old, wake) = session(&model, &file);
     old.send("Question");
     idle(&old, &wake);
+    drop(old);
     let (reopened, _) = session(&model, &file);
     let (older_history, _) =
         claude_switch_agent::history::History::open(&file, "sess-1", Path::new("/w"), "sonnet").unwrap();
