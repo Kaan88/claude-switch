@@ -147,11 +147,16 @@ Four Fable reviewers read the critical parts at `9b85ecdf`. What they found, and
 
 - Subagents' Write and Edit calls share their parent turn's undo record.
 - A session file is locked to a single writer. A model change transfers the lock.
-- Linux blocks file mode and ownership changes inside the sandbox because Landlock cannot
-  limit those operations by path. Unix socket files remain reachable.
 - ChatGPT reports remote sign-out failures and bounds the callback request line. New endpoint
   names reject `/` and `#`, duplicate MCP prefixes are refused, Write keeps the BOM and CRLF,
   and undo removes unreferenced blobs. Reopening keeps the original date and branch in the prompt.
+
+### Left, with the reason
+
+- Landlock cannot limit changes to file mode or ownership by path. Blocking these operations
+  everywhere broke package managers such as npm. Sandboxed commands can change the permissions
+  of files the user owns outside the project. Landlock still blocks writes to those files'
+  contents.
 
 ## Known gaps
 

@@ -41,7 +41,9 @@ skills, and the tools of the tab's MCP servers.
 - **Auto mode approval.** When a Bash command needs approval, you can allow it once, allow the
   exact command in the open session, save a rule if the existing safety checks allow it, or reject
   it. Approval keeps the command, folder, sandbox and network access shown when it asked. The
-  headless agent declines calls that need approval.
+  headless agent declines calls that need approval. On Linux, a sandboxed command can change
+  the permissions of files you own outside the project. Landlock still blocks writes to their
+  contents.
 - **Background commands** show in the Shells panel (see "Background work").
 - **Commands run unattended.** Input is closed, PowerShell is noninteractive, and common pager,
   editor, Git and SSH credential prompts are disabled. Pass required input as arguments or through

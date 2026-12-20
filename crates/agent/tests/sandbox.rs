@@ -68,18 +68,24 @@ fn the_network_is_off_unless_allowed() {
 
 #[cfg(target_os = "linux")]
 #[test]
-fn linux_sandbox_refuses_mode_and_owner_changes_even_with_network_allowed() {
+fn linux_sandbox_allows_owned_file_metadata_changes_and_still_protects_contents() {
     use std::os::unix::fs::PermissionsExt as _;
     let work = outside("metadata");
     let other = outside("metadata-other");
     let file = other.join("protected.txt");
     std::fs::write(&file, "keep").unwrap();
     std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).unwrap();
-    let sb = Sandbox::for_folder(&work, true);
-    assert!(!run(&sb, &work, &format!("chmod 777 '{}'", file.display())).0);
-    assert_eq!(std::fs::metadata(&file).unwrap().permissions().mode() & 0o777, 0o600);
-    // Setting a file's owner to the current owner ordinarily succeeds without privilege.
-    assert!(!run(&sb, &work, &format!("chown \"$(id -u)\" '{}'", file.display())).0);
+    let sb = Sandbox::for_folder(&work, false);
+    let (ok, output) = run(&sb, &work, "touch inside && chmod 700 inside && chown \"$(id -u)\" inside");
+    assert!(ok, "{output}");
+    assert_eq!(std::fs::metadata(work.join("inside")).unwrap().permissions().mode() & 0o777, 0o700);
+    let (ok, output) = run(&sb, &work, &format!("chmod 400 '{}'", file.display()));
+    assert!(ok, "{output}");
+    assert_eq!(std::fs::metadata(&file).unwrap().permissions().mode() & 0o777, 0o400);
+    let (ok, output) =
+        run(&sb, &work, &format!("chmod 600 '{}' && echo changed > '{}'", file.display(), file.display()));
+    assert!(!ok, "{output}");
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "keep");
 }
 
 fn open(model: &FakeModel, cwd: &Path) -> (Session, mpsc::Receiver<()>) {

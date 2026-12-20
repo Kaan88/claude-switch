@@ -218,23 +218,7 @@ mod imp {
             s(JGE_K, 0, 1, 0x4000_0000), // x32's numbers, which would slip past the checks below
             s(RET_K, 0, 0, KILL),
         ];
-        let deny = [
-            libc::SYS_io_uring_setup,
-            libc::SYS_fchmod,
-            libc::SYS_fchmodat,
-            452, // fchmodat2 (both supported architectures)
-            libc::SYS_fchown,
-            libc::SYS_fchownat,
-            #[cfg(target_arch = "x86_64")]
-            libc::SYS_chmod,
-            #[cfg(target_arch = "x86_64")]
-            libc::SYS_chown,
-            #[cfg(target_arch = "x86_64")]
-            libc::SYS_lchown,
-        ];
-        for syscall in deny {
-            filter.extend([s(JEQ_K, 0, 1, syscall as u32), s(RET_K, 0, 0, refuse)]);
-        }
+        filter.extend([s(JEQ_K, 0, 1, libc::SYS_io_uring_setup as u32), s(RET_K, 0, 0, refuse)]);
         if !network {
             filter.extend([
                 s(JEQ_K, 0, 3, libc::SYS_socket as u32),
