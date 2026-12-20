@@ -67,11 +67,16 @@ pub struct ServerInfo {
     pub state: ServerState,
 }
 
+// A pending call holds the process even after its original pane closes.
+struct Connection {
+    client: McpClient,
+    _process: Tree,
+}
+
+#[derive(Clone)]
 struct Server {
     spec: ServerSpec,
-    client: Option<Arc<McpClient>>,
-    /// Its process, ended with the server; after `client`, so the connection closes first.
-    _process: Option<Tree>,
+    client: Option<Arc<Connection>>,
     /// Its tools under their own names.
     tools: Vec<Tool>,
     /// What the server says about using it (`initialize`), cut to `MAX_INSTRUCTIONS`.
@@ -114,7 +119,6 @@ impl Mcp {
             .map(|s| Server {
                 spec: s.clone(),
                 client: None,
-                _process: None,
                 tools: Vec::new(),
                 instructions: None,
                 state: ServerState::Pending,
@@ -148,11 +152,32 @@ impl Mcp {
             .collect()
     }
 
+    /// Before the first request, inherit only identical, live connections.
+    pub(crate) fn inherit(&self, source: &Self) {
+        if self.cwd != source.cwd || self.env_remove != source.env_remove || self.started.initialized() {
+            return;
+        }
+        let old = source.servers.lock().unwrap().clone();
+        for server in self.servers.lock().unwrap().iter_mut() {
+            if let Some(ready) = old.iter().find(|s| s.spec == server.spec && s.client.is_some()) {
+                *server = ready.clone();
+            }
+        }
+    }
+
     /// Starts every server once, together; later calls wait for the first.
     pub(crate) async fn start(&self) {
         self.started
             .get_or_init(|| async {
-                let starts = self.specs.iter().map(|spec| async move {
+                let pending: Vec<_> = self
+                    .servers
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .filter(|s| s.client.is_none())
+                    .map(|s| s.spec.clone())
+                    .collect();
+                let starts = pending.iter().map(|spec| async move {
                     let result =
                         tokio::time::timeout(START_LIMIT, connect(spec, &self.cwd, &self.session, &self.env_remove))
                             .await;
@@ -168,8 +193,7 @@ impl Mcp {
                     for (name, result) in results {
                         let Some(s) = servers.iter_mut().find(|s| s.spec.name == name) else { continue };
                         match result {
-                            Ok((client, process, tools, instructions)) => {
-                                s._process = Some(process);
+                            Ok((client, tools, instructions)) => {
                                 s.state = ServerState::Ready { tools: tools.len() };
                                 s.instructions = instructions;
                                 s.client = Some(client);
@@ -321,7 +345,7 @@ impl Mcp {
     /// A call under way, and what cancels it.
     fn start_call(
         &self,
-        client: Arc<McpClient>,
+        client: Arc<Connection>,
         tool: String,
         arguments: Option<JsonObject>,
         call_id: &str,
@@ -334,7 +358,7 @@ impl Mcp {
 /// A call under way, and what cancels it: a child of `parent` when background work owns it, so
 /// ending that work ends the call.
 fn start_call(
-    client: Arc<McpClient>,
+    client: Arc<Connection>,
     tool: String,
     arguments: Option<JsonObject>,
     call_id: &str,
@@ -346,7 +370,7 @@ fn start_call(
     let cancel = parent.map_or_else(CancellationToken::new, |p| p.child_token());
     let token = cancel.clone();
     let answer = async move {
-        match client.call_tool(&cx, &tool, arguments, token).await {
+        match client.client.call_tool(&cx, &tool, arguments, token).await {
             Ok(result) => result,
             Err(e) => CallToolResult::error(vec![ContentBlock::text(format!("The MCP server failed: {e}"))]),
         }
@@ -359,7 +383,7 @@ async fn connect(
     cwd: &std::path::Path,
     session: &str,
     env_remove: &[String],
-) -> Result<(Arc<McpClient>, Tree, Vec<Tool>, Option<String>), String> {
+) -> Result<(Arc<Connection>, Vec<Tool>, Option<String>), String> {
     let mut command = std::process::Command::new(&spec.command);
     command.args(&spec.args).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
     if cwd.is_dir() {
@@ -429,7 +453,7 @@ async fn connect(
         .and_then(|i| i.instructions.clone())
         .map(|t| t.trim().chars().take(MAX_INSTRUCTIONS).collect::<String>())
         .filter(|t| !t.is_empty());
-    Ok((Arc::new(client), process, tools, instructions))
+    Ok((Arc::new(Connection { client, _process: process }), tools, instructions))
 }
 
 /// Reads a server's stderr to its end, so that it never waits for a reader, and gives the last of it.

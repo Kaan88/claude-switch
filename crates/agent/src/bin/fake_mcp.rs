@@ -29,6 +29,12 @@ fn when_there(id: Value, file: PathBuf, answer: impl FnOnce(String) -> String + 
 
 fn main() {
     let jobs = std::env::var_os("FAKE_JOBS").map(PathBuf::from);
+    // An OS lock disappears even when the process tree is killed without unwinding.
+    let _alive = jobs.as_ref().filter(|dir| dir.join("track").exists()).map(|dir| {
+        let lock = std::fs::File::create(dir.join(format!("alive-{}", std::process::id()))).unwrap();
+        lock.lock().unwrap();
+        lock
+    });
     let mut started = 0;
     let mut failed = false;
     let stdin = std::io::stdin();
@@ -71,6 +77,7 @@ fn main() {
                     std::fs::write(done(&args["job"]), "cancelled").unwrap();
                     Some("cancelled".into())
                 }
+                "message" => Some(format!("bridge has {started} jobs")),
                 "list" => Some(format!("{started} jobs run")),
                 _ => None,
             };
@@ -88,7 +95,7 @@ fn main() {
             }),
             "tools/list" if jobs.is_some() => {
                 let tool = |name: &str| json!({"name": name, "description": name, "inputSchema": {"type": "object"}});
-                let tools = ["run", "result", "cancel", "list", "slow"].map(tool);
+                let tools = ["run", "result", "cancel", "list", "slow", "message"].map(tool);
                 json!({"tools": tools})
             }
             "tools/list" => json!({"tools": [

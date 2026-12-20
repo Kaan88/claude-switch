@@ -1353,3 +1353,89 @@ fn a_foreign_exchange_blocks_the_writer_until_the_tab_is_reopened() {
     assert_eq!(st.native_cold_deadline(), None);
     assert_eq!(model.model_requests().len(), 1);
 }
+
+#[test]
+fn a_worker_keeps_its_bridge_through_the_window_handover() {
+    use claude_switch_agent::Answer;
+    use std::fs;
+
+    // The workspace tests build the agent's fake-mcp alongside the test executables in deps.
+    let exe = std::env::current_exe().unwrap();
+    let bridge = exe.parent().unwrap().parent().unwrap().join(format!("fake-mcp{}", std::env::consts::EXE_SUFFIX));
+    assert!(bridge.is_file(), "build the agent's fake-mcp with the workspace tests");
+    for (changed, close_early) in [(false, false), (true, false), (true, true)] {
+        let say = |text: &str| fake::anthropic_turn(&[text], &[], Tokens::default());
+        let call = |id, tool, args| fake::anthropic_turn(&[], &[fake::Call(id, tool, args)], Tokens::default());
+        let model = FakeModel::start(vec![
+            call("run", "mcp__cliworkers__run", serde_json::json!({"label":"build","prompt":"build"})),
+            say("Working."),
+            say(r#"{"goal":"continue the build"}"#),
+            call("message", "mcp__cliworkers__message", serde_json::json!({"job":"job_1-build"})),
+            say("Waiting."),
+            say("Done."),
+            say("Done."),
+        ]);
+        let (mut st, id, _) = tab_with_history(&format!("bridge-{changed}-{close_early}"), &model);
+        let dir = st.tabs.get(id).unwrap().folder.clone().unwrap();
+        st.close_tab_now(id);
+        fs::write(dir.join("track"), "").unwrap();
+        st.config.native_agent.mcp.push(claude_switch_core::config::NativeMcpServer {
+            name: "cliworkers".into(),
+            enabled: true,
+            command: bridge.display().to_string(),
+            env: vec![("FAKE_JOBS".into(), dir.display().to_string())],
+            ..Default::default()
+        });
+        let id = st.open_native_agent_tab(&dir, None, None).unwrap();
+        let old = st.native_session(id).unwrap();
+        old.send("Start.");
+        wait(&mut st, "run request", |_| old.is_asking());
+        old.answer("run", Answer::Once);
+        // Drain the session directly so an automatic title cannot consume the summary reply.
+        let until = Instant::now() + Duration::from_secs(30);
+        while old.is_running() {
+            assert!(Instant::now() < until);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        old.drain();
+        assert_eq!(old.shells().len(), 1);
+        if changed {
+            st.config.native_agent.mcp.last_mut().unwrap().env.push(("CHANGED".into(), "1".into()));
+        }
+        drop(old);
+        st.start_native_handover(id);
+        wait(&mut st, "message in new session", |st| st.native_session(id).unwrap().is_asking());
+        let next = st.native_session(id).unwrap();
+        let alive = || {
+            fs::read_dir(&dir)
+                .unwrap()
+                .flatten()
+                .filter(|f| f.file_name().to_string_lossy().starts_with("alive-"))
+                .filter(|f| fs::OpenOptions::new().read(true).write(true).open(f.path()).unwrap().try_lock().is_err())
+                .count()
+        };
+        assert_eq!(alive(), 1 + usize::from(changed));
+        next.answer("message", Answer::Once);
+        wait(&mut st, "message answer", |_| model.model_requests().len() >= 5 && !next.is_running());
+        let body = model.model_requests()[4].json()["messages"].to_string();
+        assert!(body.contains(if changed { "bridge has 0 jobs" } else { "bridge has 1 jobs" }));
+        if !close_early {
+            fs::write(dir.join("job_1-build.done"), "UNIQUE_BRIDGE_END").unwrap();
+            wait(&mut st, "worker answer", |_| {
+                model.model_requests().iter().any(|r| r.json()["messages"].to_string().contains("UNIQUE_BRIDGE_END"))
+            });
+            assert_eq!(
+                model
+                    .model_requests()
+                    .iter()
+                    .map(|r| r.json()["messages"].to_string().matches("UNIQUE_BRIDGE_END").count())
+                    .sum::<usize>(),
+                1
+            );
+            wait(&mut st, "idle", |_| !next.is_running());
+        }
+        drop(next);
+        st.close_tab_now(id);
+        wait(&mut st, "last bridge owner closed", |_| alive() == 0);
+    }
+}

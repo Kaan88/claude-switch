@@ -916,6 +916,9 @@ impl Session {
         let target = &next.inner.tools.context().shells;
         let running = shells.transfer(&self.inner.store.answered(), target);
         next.settle()?;
+        if let (Some(old), Some(new)) = (&self.inner.config.shared_mcp, &next.inner.config.shared_mcp) {
+            new.inherit(old);
+        }
         shells.adopt_running(target, running);
         *sealed = true;
         state.closed = true;
