@@ -426,9 +426,7 @@ impl Session {
 
     fn take_writer(&self, state: &mut State) -> anyhow::Result<bool> {
         let Some(file) = &self.inner.file else { return Ok(false) };
-        let Some((mut conversation, mut records, users)) =
-            file.take_writer(Self::recover_results)?
-        else {
+        let Some((mut conversation, mut records, users)) = file.take_writer(Self::recover_results)? else {
             return Ok(false);
         };
         self.inner.undo.reload();
@@ -487,9 +485,12 @@ impl Session {
         let cwd = config.cwd.clone();
         let model = config.model.clone();
         anyhow::ensure!(crate::redact::Redactor::can_hide(&config.api_key), crate::redact::RESERVED_KEY);
-        let session = file.replace_writer(&model, &cwd, crate::redact::Redactor::new(&config.api_key), |history, conversation| {
-            Self::with_store(id, config, conversation, Some(Arc::new(history)), wake)
-        });
+        let session = file.replace_writer(
+            &model,
+            &cwd,
+            crate::redact::Redactor::new(&config.api_key),
+            |history, conversation| Self::with_store(id, config, conversation, Some(Arc::new(history)), wake),
+        );
         let session = match session {
             Ok(session) => session,
             Err(error) => {
@@ -613,6 +614,7 @@ impl Session {
         // Calls that asked before the session was closed ask again: the conversation reopens
         // paused at them.
         let asks = if writable { crate::approval::pending(&store.snapshot()) } else { Vec::new() };
+        config.rules.track(tools.cx.bash_approvals.as_ref().unwrap());
         {
             let rules = config.rules.read().unwrap();
             let mut approvals = tools.cx.bash_approvals.as_ref().unwrap().lock().unwrap();
@@ -924,6 +926,10 @@ impl Session {
         }
     }
 
+    pub fn answer_child_card(&self, child: &str, call: &str, policy: Option<&str>, answer: Answer) -> bool {
+        self.inner.subagents.as_ref().is_some_and(|s| s.answer_card(child, call, policy, answer))
+    }
+
     /// How many subagents may run at once.
     pub fn subagent_limit(&self) -> usize {
         self.inner.subagents.as_ref().map_or(0, |s| s.limit())
@@ -1024,12 +1030,25 @@ impl Session {
     /// Answers a call that asked. An answer for a call that is not waiting is ignored. When the
     /// last waiting call is answered, the turn goes on.
     pub fn answer(&self, id: &str, answer: Answer) {
+        let policy = self.bash_approval_label(id);
+        self.answer_card(id, policy, answer, || {});
+    }
+
+    /// Answers the card only if its displayed policy still matches the pending decision.
+    pub fn answer_card(&self, id: &str, policy: Option<&str>, answer: Answer, on_answer: impl FnOnce()) -> bool {
         let mut state = self.inner.state.lock().unwrap();
-        let Some(at) = state.asking.iter().position(|a| a == id) else { return };
-        let scope = self.inner.bash_approvals().lock().unwrap().waiting.remove(id);
-        if answer == Answer::ForSession && (self.inner.config.unattended.is_some() || scope.is_none()) {
-            return;
-        }
+        let Some(at) = state.asking.iter().position(|a| a == id) else { return false };
+        let scope = {
+            let _rules = self.inner.config.rules.read().unwrap();
+            let mut approvals = self.inner.bash_approvals().lock().unwrap();
+            let scope = approvals.waiting.get(id);
+            if scope.map(crate::bash_approval::Scope::label) != policy
+                || (answer == Answer::ForSession && (self.inner.config.unattended.is_some() || scope.is_none()))
+            {
+                return false;
+            }
+            approvals.waiting.remove(id)
+        };
         state.asking.remove(at);
         state.answered |= !matches!(answer, Answer::Once | Answer::ForSession | Answer::Reject);
         let permission = match answer {
@@ -1061,33 +1080,33 @@ impl Session {
             drop(state);
             let message = format!("Could not save the answer: {e}");
             self.inner.finish(End::Failed { kind: event::Failure::Other, message }, None);
-            return;
+            return false;
         }
         if matches!(answer, Answer::Once | Answer::ForSession)
             && let Some(scope) = scope
         {
-            let scope = scope.tighten(&self.inner.config.rules.read().unwrap());
             let mut approvals = self.inner.bash_approvals().lock().unwrap();
             if answer == Answer::ForSession && !approvals.remembered.contains(&scope) {
                 approvals.remembered.push(scope.clone());
             }
-            approvals.ready.insert(id.to_owned(), scope);
+            approvals.ready.insert(id.to_owned(), crate::bash_approval::Ready::ByAnswer(scope));
         }
+        on_answer();
         if !state.asking.is_empty() {
-            return;
+            return true;
         }
         state.quiet = false;
         let cancel = state.start();
         drop(state);
         let inner = self.inner.clone();
         crate::runtime::get().spawn(async move { inner.run(cancel).await });
+        true
     }
 
     /// The restrictions a waiting Bash call would have if approved now.
     pub fn bash_approval_label(&self, id: &str) -> Option<&'static str> {
-        let rules = self.inner.config.rules.read().unwrap();
-        let scope = self.inner.bash_approvals().lock().unwrap().waiting.get(id)?.clone();
-        Some(scope.tighten(&rules).label())
+        let _rules = self.inner.config.rules.read().unwrap();
+        self.inner.bash_approvals().lock().unwrap().waiting.get(id).map(crate::bash_approval::Scope::label)
     }
 
     /// The message that carries `result` for the waiting call `id`.

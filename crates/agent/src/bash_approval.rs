@@ -75,6 +75,24 @@ mod tests {
 #[derive(Default)]
 pub(crate) struct Approvals {
     pub waiting: HashMap<String, Scope>,
-    pub ready: HashMap<String, Scope>,
+    pub ready: HashMap<String, Ready>,
     pub remembered: Vec<Scope>,
+}
+
+pub(crate) enum Ready {
+    ByRule(Scope),
+    ByAnswer(Scope),
+}
+
+impl Approvals {
+    pub fn tighten(&mut self, rules: &Rules) {
+        for scope in self.waiting.values_mut() {
+            *scope = scope.clone().tighten(rules);
+        }
+        for ready in self.ready.values_mut() {
+            if let Ready::ByRule(scope) = ready {
+                *scope = scope.clone().tighten(rules);
+            }
+        }
+    }
 }

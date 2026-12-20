@@ -421,13 +421,10 @@ impl Inner {
 
     /// "Always" for call `id`: what its card offered to save goes into the session's rules now and
     /// to the window, which keeps it in Settings.
-    fn always(&mut self, key: &AskKey) {
-        let Some(ask) = self.status.asks.iter().find_map(|a| match a {
-            Ask::Permission(p) if p.key == *key && !p.save.is_empty() => Some(p.clone()),
-            _ => None,
-        }) else {
+    fn always(&self, ask: PermissionAsk) {
+        if ask.save.is_empty() {
             return;
-        };
+        }
         let command = ask.action == "bash";
         {
             let mut rules = self.session.rules().write().unwrap();
@@ -570,6 +567,10 @@ impl Inner {
         } else {
             self.session.answer_child(session, id, answer);
         }
+        self.remove_answered(session, id);
+    }
+
+    fn remove_answered(&mut self, session: &str, id: &str) {
         let n = self.status.answers.processed;
         self.status.answers.succeeded.push_back(n);
         while self.status.answers.succeeded.len() > 64 {
@@ -640,15 +641,16 @@ impl Inner {
             Command::Stop => self.stop(),
             Command::Permission { key, decision, message } => {
                 self.status.answers.processed += 1;
-                if !self.status.asks.iter().any(|ask| {
-                    matches!(ask, Ask::Permission(p)
-                    if p.key == key && (decision != Decision::ForSession || p.for_session))
-                }) {
+                self.status_changed = true;
+                self.refresh_bash_asks();
+                let Some(card) = self.status.asks.iter().find_map(|ask| match ask {
+                    Ask::Permission(p) if p.key == key && (decision != Decision::ForSession || p.for_session) => {
+                        Some(p.clone())
+                    }
+                    _ => None,
+                }) else {
                     return;
-                }
-                if decision == Decision::Always {
-                    self.always(&key);
-                }
+                };
                 // "No, and tell the agent what to do instead": the reason is the call's result.
                 let answer = match message.filter(|m| !m.trim().is_empty()) {
                     _ if decision == Decision::ForSession => Answer::ForSession,
@@ -656,7 +658,21 @@ impl Inner {
                     Some(reason) => Answer::RejectWith(reason),
                     None => Answer::Reject,
                 };
-                self.answered(&key.session, &key.id, answer);
+                let policy = (card.action == "bash").then_some(card.message.as_deref()).flatten();
+                let accepted = if key.session == self.session.id() {
+                    self.session.answer_card(&key.id, policy, answer, || {
+                        if decision == Decision::Always {
+                            self.always(card.clone());
+                        }
+                    })
+                } else {
+                    self.session.answer_child_card(&key.session, &key.id, policy, answer)
+                };
+                if accepted {
+                    self.remove_answered(&key.session, &key.id);
+                } else {
+                    self.refresh_bash_asks();
+                }
             }
             Command::FormReply { key, answer } => {
                 self.status.answers.processed += 1;
@@ -1015,10 +1031,7 @@ impl Inner {
         self.status.activity.writing = true;
     }
 
-    fn drain(&mut self) -> Vec<Update> {
-        for e in self.session.drain() {
-            self.event(e);
-        }
+    fn refresh_bash_asks(&mut self) {
         for ask in &mut self.status.asks {
             let Ask::Permission(ask) = ask else { continue };
             let label = if ask.key.session == self.session.id() {
@@ -1030,9 +1043,18 @@ impl Inner {
                 && ask.message.as_deref() != Some(label)
             {
                 ask.message = Some(label.to_owned());
+                self.ask_revision += 1;
+                ask.key.revision = self.ask_revision;
                 self.status_changed = true;
             }
         }
+    }
+
+    fn drain(&mut self) -> Vec<Update> {
+        for e in self.session.drain() {
+            self.event(e);
+        }
+        self.refresh_bash_asks();
         // An undo waits for the turn's end, which may come with no event left to say so.
         if self.pending_undo.is_some() && !self.session.is_running() && !self.session.is_asking() {
             let (message_id, files) = self.pending_undo.take().unwrap();

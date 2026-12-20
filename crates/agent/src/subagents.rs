@@ -245,8 +245,16 @@ impl Subagents {
 
     /// The user's answer to child `child`'s call `call`.
     pub fn answer(&self, child: &str, call: &str, answer: Answer) {
-        let Some(c) = self.find(child) else { return };
-        let Some(session) = c.session.get() else { return };
+        let policy = self.session(child).and_then(|session| session.bash_approval_label(call));
+        self.answer_card(child, call, policy, answer);
+    }
+
+    pub(crate) fn answer_card(&self, child: &str, call: &str, policy: Option<&str>, answer: Answer) -> bool {
+        let Some(c) = self.find(child) else { return false };
+        let Some(session) = c.session.get() else { return false };
+        if !session.answer_card(call, policy, answer, || {}) {
+            return false;
+        }
         {
             let mut run = c.run.lock().unwrap();
             run.asks.retain(|a| a.id != call);
@@ -254,8 +262,8 @@ impl Subagents {
                 run.state = ChildState::Running;
             }
         }
-        session.answer(call, answer);
         self.changed();
+        true
     }
 
     /// Stops every child that has not ended, and those still waiting for a place.

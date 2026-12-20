@@ -156,10 +156,14 @@ impl Context {
         input: &JsonObject,
     ) -> std::result::Result<(PathBuf, Option<crate::sandbox::Sandbox>), String> {
         let Some(approvals) = &self.bash_approvals else { return Ok((self.cwd.clone(), None)) };
+        let rules = self.bash_rules.as_ref().map(|rules| rules.read().unwrap());
         let scope = approvals.lock().unwrap().ready.remove(request_id).ok_or("This command needs a fresh approval.")?;
-        let scope = match &self.bash_rules {
-            Some(rules) => scope.tighten(&rules.read().unwrap()),
-            None => scope,
+        let scope = match scope {
+            crate::bash_approval::Ready::ByAnswer(scope) => scope,
+            crate::bash_approval::Ready::ByRule(scope) => match &rules {
+                Some(rules) => scope.tighten(rules),
+                None => scope,
+            },
         };
         scope.execution(&self.cwd, &Value::Object(input.clone()))
     }
@@ -562,7 +566,13 @@ mod sandbox_tests {
             let cx = Context::new(std::env::temp_dir()).require_bash_approval();
             let input = serde_json::json!({"command": "echo test"});
             let scope = crate::bash_approval::Scope::new(&cx.cwd, &rules, &input).unwrap();
-            cx.bash_approvals.as_ref().unwrap().lock().unwrap().ready.insert("unavailable".into(), scope);
+            cx.bash_approvals
+                .as_ref()
+                .unwrap()
+                .lock()
+                .unwrap()
+                .ready
+                .insert("unavailable".into(), crate::bash_approval::Ready::ByAnswer(scope));
             assert!(cx.bash_execution("unavailable", input.as_object().unwrap()).is_err());
         }
     }

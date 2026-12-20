@@ -934,6 +934,40 @@ fn always_saves_a_rule_and_the_same_command_then_runs_without_asking() {
 }
 
 #[test]
+fn a_stale_bash_card_cannot_save_a_rule_or_approve_the_command() {
+    let dir = tempfile_dir("stale-bash-card");
+    let model = FakeModel::start(vec![
+        fake::anthropic_turn(&[], &[Call("b1", "Bash", json!({"command": "echo sample"}))], Tokens::default()),
+        answer("Finished."),
+    ]);
+    let mut pane = open(&model, &dir);
+    let rules = pane.port.inner.lock().unwrap().session.rules().clone();
+    rules.write().unwrap().auto_network = true;
+    pane.send(1, "msg-1", "Echo");
+    pane.until("asked", |p| !p.status.asks.is_empty());
+    let Ask::Permission(old) = pane.status.asks[0].clone() else { panic!() };
+    assert!(!old.save.is_empty());
+    {
+        let mut rules = rules.write().unwrap();
+        rules.auto = true;
+        rules.auto_network = false;
+    }
+    {
+        let mut rules = rules.write().unwrap();
+        rules.auto = false;
+        rules.auto_network = true;
+    }
+    assert!(pane.port.send(Command::Permission { key: old.key.clone(), decision: Decision::Always, message: None }));
+    pane.until("refreshed", |p| matches!(&p.status.asks[0], Ask::Permission(card) if card.key != old.key));
+    let Ask::Permission(new) = pane.status.asks[0].clone() else { panic!() };
+    assert_eq!(new.message.as_deref(), Some("Runs in the sandbox with network access off."));
+    assert_eq!(model.model_requests().len(), 1);
+    assert!(pane.port.inner.lock().unwrap().meter.always.lock().unwrap().is_empty());
+    assert!(pane.port.send(Command::Permission { key: new.key, decision: Decision::Reject, message: None }));
+    pane.until("answered", |p| p.status.asks.is_empty() && p.status.run == RunState::Idle);
+}
+
+#[test]
 fn a_dangerous_command_offers_no_always() {
     let dir = tempfile_dir("no-always");
     let model = FakeModel::start(vec![fake::anthropic_turn(
@@ -1323,7 +1357,8 @@ fn an_automatic_compaction_lands_as_one_muted_line_and_one_of_a_moved_on_convers
     config.system_prompt = "Test.".into();
     let file = dir.join("native-1.jsonl");
     // This fixture supplies two turn replies. A title request must not compete for either.
-    let (history, _) = claude_switch_agent::history::History::open(&file, "native-1", &dir, "sonnet", Default::default()).unwrap();
+    let (history, _) =
+        claude_switch_agent::history::History::open(&file, "native-1", &dir, "sonnet", Default::default()).unwrap();
     history.set_title("Compaction fixture").unwrap();
     drop(history);
     let session = Session::open_file("native-1", config, &file, wake.clone()).unwrap();

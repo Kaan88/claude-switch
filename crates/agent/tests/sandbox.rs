@@ -216,13 +216,21 @@ fn tightening_a_waiting_approval_updates_the_card_and_the_run() {
         s.send("Start");
         assert!(settle(&s, &wake).iter().any(|e| matches!(e, Event::Ask { .. })));
         assert!(s.bash_approval_label("cmd").unwrap().contains("with network access."));
+        let old = s.bash_approval_label("cmd");
         {
             let mut rules = s.rules().write().unwrap();
             rules.auto = true;
             rules.auto_network = false;
         }
+        {
+            let mut rules = s.rules().write().unwrap();
+            rules.auto = auto_at_ask;
+            rules.auto_network = true;
+        }
         assert_eq!(s.bash_approval_label("cmd"), Some("Runs in the sandbox with network access off."));
-        s.answer("cmd", claude_switch_agent::Answer::Once);
+        assert!(!s.answer_card("cmd", old, claude_switch_agent::Answer::ForSession, || panic!("stale answer")));
+        assert!(s.is_asking());
+        assert!(s.answer_card("cmd", s.bash_approval_label("cmd"), claude_switch_agent::Answer::Once, || {}));
         settle(&s, &wake);
         assert!(work.join("marker").exists());
         assert!(!other.exists());

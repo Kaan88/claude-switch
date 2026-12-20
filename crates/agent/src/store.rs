@@ -117,9 +117,7 @@ impl Store {
             id: id.into(),
             conversation: Arc::new(Mutex::new(conversation)),
             observer,
-            users: Arc::new(std::sync::atomic::AtomicU64::new(
-                history.as_ref().map_or(0, |h| h.users),
-            )),
+            users: Arc::new(std::sync::atomic::AtomicU64::new(history.as_ref().map_or(0, |h| h.users))),
             history,
             pending: Arc::default(),
             version: Arc::new(std::sync::atomic::AtomicU64::new(0)),
