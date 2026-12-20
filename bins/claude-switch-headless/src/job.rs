@@ -127,7 +127,7 @@ pub struct Job<'a> {
     outwaited: bool,
     closed: bool,
     prompted: bool,
-    last: i32,
+    last: Option<i32>,
 }
 
 struct Sent {
@@ -183,7 +183,7 @@ impl<'a> Job<'a> {
             outwaited: false,
             closed: false,
             prompted: false,
-            last: exit::OK,
+            last: None,
         }
     }
 
@@ -285,7 +285,7 @@ impl<'a> Job<'a> {
             return None;
         }
         self.waiting = None;
-        self.closed.then_some(self.last)
+        self.closed.then_some(self.last.unwrap_or(exit::OK))
     }
 
     fn send(&mut self, prompt: claude_switch_agent::Prompt, sent: Sent) {
@@ -493,7 +493,7 @@ impl<'a> Job<'a> {
     /// The turn's result event.
     fn result(&mut self, stop: Option<Stop>, subtype: Option<&str>) {
         let turn = self.turn.take().unwrap_or_else(Turn::new);
-        self.last = stop.as_ref().map_or(exit::OK, |s| s.code);
+        self.last = Some(stop.as_ref().map_or(exit::OK, |s| s.code));
         let u = turn.usage;
         let mut event = json!({
             "subtype": subtype.unwrap_or(if stop.is_some() { "error_during_execution" } else { "success" }),
@@ -541,6 +541,9 @@ impl<'a> Job<'a> {
             let _ = self.inbox.next(Some(Instant::now() + left.min(Duration::from_millis(50))));
         }
         self.flush();
+        if stop.kind == "cancelled" && self.last.is_some() && self.at_rest() && self.running_shells.is_empty() {
+            return stop.code;
+        }
         if !self.running_shells.is_empty() {
             self.running_shells.clear();
             self.event_out("system", json!({"subtype": "background_tasks_changed", "tasks": []}));
@@ -575,17 +578,19 @@ mod tests {
     use claude_switch_agent::{Config, Secret, event::Unsent};
 
     fn with_job(test: impl FnOnce(Job<'_>, &dyn Fn() -> Vec<Value>)) {
+        with_job_at("http://127.0.0.1:1", test);
+    }
+
+    fn with_job_at(base_url: &str, test: impl FnOnce(Job<'_>, &dyn Fn() -> Vec<Value>)) {
         let (_mail, inbox) = inbox();
         let (out, read) = Out::capture();
         let crate::args::Parsed::Run(args) = crate::args::parse(
-            ["--model", "test", "--base-url", "http://127.0.0.1:1", "--api-format", "anthropic"]
-                .into_iter()
-                .map(str::to_owned),
+            ["--model", "test", "--base-url", base_url, "--api-format", "anthropic"].into_iter().map(str::to_owned),
         )
         .unwrap() else {
             panic!("expected run arguments");
         };
-        let mut config = Config::new(Format::Anthropic, "http://127.0.0.1:1", Secret::default(), "test");
+        let mut config = Config::new(Format::Anthropic, base_url, Secret::default(), "test");
         config.claude_home = None;
         let dir = std::env::temp_dir().join(format!("cs-headless-job-{}", uuid::Uuid::new_v4()));
         config.cwd = dir.clone();
@@ -627,6 +632,41 @@ mod tests {
             assert_eq!(results[0]["user_message_uuids"], json!(["u1"]));
             assert_eq!(results[1]["subtype"], "error_timeout");
             assert_eq!(results[1]["user_message_uuids"], json!(["u2"]));
+        });
+    }
+
+    #[test]
+    fn cancellation_after_a_queued_completion_emits_one_result() {
+        use claude_switch_agent::fake::{self, FakeModel};
+
+        let model = FakeModel::start(vec![fake::anthropic_turn(&["Done."], &[], Default::default())]);
+        with_job_at(&model.url, |mut job, read| {
+            job.send("go".into(), Sent { uuid: Some("u1".into()), line: false });
+            let until = Instant::now() + Duration::from_secs(20);
+            while job.session.is_running() {
+                assert!(Instant::now() < until);
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            let code = job.stop(Stop::new("cancelled", exit::CANCELLED, "cancelled"));
+            assert_eq!(code, exit::CANCELLED);
+            let results: Vec<_> = read().into_iter().filter(|event| event["type"] == "result").collect();
+            assert_eq!(results.len(), 1);
+            assert_eq!(results[0]["subtype"], "success");
+            assert_eq!(results[0]["user_message_uuids"], json!(["u1"]));
+        });
+    }
+
+    #[test]
+    fn cancellation_while_waiting_for_another_prompt_keeps_the_result_already_emitted() {
+        with_job(|mut job, read| {
+            pending(&mut job, "first", "u1");
+            job.event(Event::Taken("first".into()));
+            job.event(Event::Idle(End::Done));
+            assert_eq!(read().iter().filter(|event| event["type"] == "result").count(), 1);
+
+            let code = job.stop(Stop::new("cancelled", exit::CANCELLED, "cancelled"));
+            assert_eq!(code, exit::CANCELLED);
+            assert!(read().is_empty());
         });
     }
 

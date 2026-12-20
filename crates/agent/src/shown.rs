@@ -41,9 +41,15 @@ pub enum ShownKind {
 /// The shown pieces of `conversation`, in order. Tool results are put on their calls.
 pub fn shown(conversation: &Conversation) -> Vec<Shown> {
     let mut results = std::collections::HashMap::new();
-    for message in conversation.messages() {
+    let mut calls = std::collections::HashMap::new();
+    for (i, message) in conversation.messages().iter().enumerate() {
         for content in &message.content {
-            if let MessageContent::ToolResponse(r) = content {
+            if let MessageContent::ToolRequest(r) = content {
+                calls.insert(r.id.as_str(), i);
+            }
+            if let MessageContent::ToolResponse(r) = content
+                && let Some(&request) = calls.get(r.id.as_str())
+            {
                 let result = match &r.tool_result {
                     Ok(result) => (
                         result
@@ -56,7 +62,7 @@ pub fn shown(conversation: &Conversation) -> Vec<Shown> {
                     ),
                     Err(e) => (e.to_string(), true),
                 };
-                results.insert(r.id.clone(), result);
+                results.insert((request, r.id.as_str()), result);
             }
         }
     }
@@ -119,7 +125,7 @@ pub fn shown(conversation: &Conversation) -> Vec<Shown> {
                         ),
                         Err(e) => (String::new(), serde_json::Value::String(e.to_string())),
                     };
-                    ShownKind::Tool { id: r.id.clone(), name, input, result: results.get(&r.id).cloned() }
+                    ShownKind::Tool { id: r.id.clone(), name, input, result: results.get(&(i, r.id.as_str())).cloned() }
                 }
                 MessageContent::Error(e) => ShownKind::Error(e.message.clone()),
                 _ => continue,

@@ -294,8 +294,29 @@ impl Session {
     ) -> anyhow::Result<Session> {
         anyhow::ensure!(crate::redact::Redactor::can_hide(&config.api_key), crate::redact::RESERVED_KEY);
         let id = id.into();
-        let (history, conversation) = History::open(file, &id, &config.cwd, &config.model)?;
+        let (history, mut conversation) = History::open(file, &id, &config.cwd, &config.model)?;
         let history = history.without_key(&config.api_key);
+        // After a restart a missing result cannot tell us whether the tool ran. Preserve the
+        // call with an explicit result, as oi-kit's machine does on interruption (Apache-2.0).
+        if let Ok(turn) = oi_kit_agent::operation::messages_since_kickoff(&conversation) {
+            let asking = crate::approval::pending(&conversation);
+            let mut unknown = Message::user().with_generated_id_if_missing();
+            for request in oi_kit_agent::tool_call_state::pending_tool_requests(turn)
+                .filter(|request| !asking.iter().any(|ask| ask.id == request.id))
+            {
+                unknown.add_tool_response_with_metadata(
+                    request.id.clone(),
+                    Ok(CallToolResult::error(vec![ContentBlock::text(
+                        "This tool call's outcome is unknown. Its result was not saved. Check what happened before trying it again.",
+                    )])),
+                    request.metadata.as_ref(),
+                );
+            }
+            if !unknown.content.is_empty() {
+                history.message(&unknown, None).map_err(|e| anyhow::anyhow!("Could not save a tool result: {e}"))?;
+                conversation.push(unknown);
+            }
+        }
         Self::with_store(id, config, conversation, Some(Arc::new(history)), wake)
     }
 
@@ -494,13 +515,37 @@ impl Session {
         self.inner.commit_staged()
     }
 
+    /// Save completed tool results still held in memory.
+    pub fn flush_results(&self) -> Result<(), String> {
+        self.inner.store.flush_results().map_err(|e| e.to_string())
+    }
+
+    /// The version a reader of this idle session's file can use, once its results are saved.
+    pub fn prepare_history_read(&self) -> Result<u64, String> {
+        let state = self.inner.state.lock().unwrap();
+        if state.running || !state.asking.is_empty() {
+            return Err("Wait for the turn to finish.".into());
+        }
+        self.flush_results()?;
+        Ok(self.version())
+    }
+
+    #[cfg(feature = "fake")]
+    pub fn fail_history_on(&self, text: Option<&str>) {
+        *self.inner.file.as_ref().unwrap().broken.lock().unwrap() = text.map(str::to_owned);
+    }
+
     /// Goes on from `summary` (roadmap M5 L1): the model reads it in place of the conversation so
     /// far, which stays in the history and on screen. `basis` is [`Self::version`] when the
     /// summary's writing started: a conversation that moved on since is not compacted, since the
     /// summary would miss what came after.
     pub fn compact(&self, summary: &str, basis: u64) -> Result<(), String> {
-        if self.is_running() || self.is_asking() {
+        let state = self.inner.state.lock().unwrap();
+        if state.running || !state.asking.is_empty() {
             return Err("The conversation was not compacted: a turn was running.".into());
+        }
+        if self.inner.store.has_unsaved_results() {
+            return Err("Save the tool result before writing a summary.".into());
         }
         if self.inner.store.version() != basis {
             return Err("The conversation was not compacted: it moved on while the summary was written.".into());
@@ -910,8 +955,10 @@ impl Inner {
                 // Messages the turn took and could not save: they come back, and the ones behind
                 // them too, so that none overtakes another.
                 let mut unsent: Vec<_> = self.events.steering.lock().unwrap().drain(..).collect();
-                if !unsent.is_empty() {
+                if !unsent.is_empty() || self.store.has_unsaved_results() {
                     unsent.extend(state.queue.drain(..).map(Submission::unsent));
+                }
+                if !unsent.is_empty() {
                     self.events.queue(Event::Unsent(unsent));
                 }
                 let next = match state.queue.pop_front() {
@@ -1022,7 +1069,7 @@ impl Inner {
         drop(emit);
         drop(machine);
         let _ = forward.await;
-        if cancel.is_cancelled() {
+        if cancel.is_cancelled() && !self.store.has_unsaved_results() {
             return Some(End::Stopped);
         }
         match result {
@@ -1117,5 +1164,90 @@ mod tests {
         assert_eq!(s.conversation().messages(), resumed.messages());
         assert!(!s.is_running());
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_tool_result_is_kept_and_saved_before_the_next_request() {
+        use serde_json::json;
+
+        let dir = std::env::temp_dir().join(format!("cs-agent-result-{}", uuid::Uuid::new_v4().simple()));
+        let path = dir.join("s.jsonl");
+        let copied = dir.join("restarted.jsonl");
+        let command = if cfg!(windows) {
+            "Add-Content ran.txt once; Write-Output completed-tool"
+        } else {
+            "echo once >> ran.txt; echo completed-tool"
+        };
+        let model = FakeModel::start(vec![
+            fake::anthropic_turn(&[], &[Call("command", "Bash", json!({"command": command}))], Tokens::default()),
+            fake::anthropic_turn(&["Continued."], &[], Tokens::default()),
+            fake::anthropic_turn(&["Resumed."], &[], Tokens::default()),
+        ]);
+        let mut config = Config::new(Format::Anthropic, &model.url, Secret::new("k"), "sonnet");
+        config.cwd = dir.clone();
+        config.claude_home = None;
+        let wake: Wake = Arc::new(|| ());
+        let s = Session::open_file("s", config.clone(), &path, wake.clone()).unwrap();
+        s.send("Run the command.");
+        let until = Instant::now() + Duration::from_secs(20);
+        while !s.is_asking() {
+            assert!(Instant::now() < until);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let file = s.inner.file.as_ref().unwrap();
+        *file.broken.lock().unwrap() = Some("completed-tool".into());
+        s.answer("command", Answer::Once);
+        let until = Instant::now() + Duration::from_secs(20);
+        loop {
+            let events = s.drain();
+            if let Some(end) = events.iter().find_map(|e| match e {
+                Event::Idle(end) => Some(end),
+                _ => None,
+            }) {
+                assert!(matches!(end, End::Failed { message, .. } if message.contains("Could not save a tool result")));
+                break;
+            }
+            assert!(Instant::now() < until);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(s.shown().iter().any(|shown| matches!(
+            &shown.kind,
+            crate::shown::ShownKind::Tool { id, result: Some((text, false)), .. }
+                if id == "command" && text.contains("completed-tool")
+        )));
+        std::fs::copy(&path, &copied).unwrap();
+
+        s.send("Still blocked.");
+        assert_eq!(told(&s, 1), ["unsent Still blocked.", "idle failed"]);
+        assert_eq!(model.model_requests().len(), 1);
+
+        let check_request = |body: serde_json::Value, output: &str, next: &str| {
+            let blocks: Vec<_> =
+                body["messages"].as_array().unwrap().iter().filter_map(|m| m["content"].as_array()).flatten().collect();
+            let result = blocks
+                .iter()
+                .position(|b| {
+                    b["type"] == "tool_result"
+                        && b["tool_use_id"] == "command"
+                        && b["content"].to_string().contains(output)
+                })
+                .unwrap();
+            let prompt = blocks.iter().position(|b| b["text"] == next).unwrap();
+            assert!(result < prompt);
+        };
+        *file.broken.lock().unwrap() = None;
+        s.send("Continue.");
+        assert_eq!(told(&s, 1), ["taken", "idle"]);
+        check_request(model.model_requests()[1].json(), "completed-tool", "Continue.");
+        let (_, disk) = History::open(&path, "s", &dir, "sonnet").unwrap();
+        assert_eq!(disk, s.conversation());
+
+        let restarted = Session::open_file("s", config, &copied, wake).unwrap();
+        restarted.send("Resume.");
+        assert_eq!(told(&restarted, 1), ["taken", "idle"]);
+        check_request(model.model_requests()[2].json(), "outcome is unknown", "Resume.");
+        assert_eq!(std::fs::read_to_string(dir.join("ran.txt")).unwrap().lines().count(), 1);
+        drop((s, restarted));
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }

@@ -9,6 +9,9 @@
 - Use `/btw` in a native tab to ask a side question while the main conversation runs. The reply opens in a temporary card.
 - Type `@` in a native tab’s message box to find files and folders in its working folder. The picker skips ignored paths.
 - The Agents and Shells panels in native and OpenCode chats show running entries first, newest first. Worker jobs and subagents share one list, and new entries above the visible cards keep the reader’s place.
+- Native tabs save any waiting tool results before compaction, handover, model changes, or closing.
+- The native agent keeps completed tool results in the conversation if a save fails, and retries the save before accepting more work.
+
 - The headless native agent keeps prompt acknowledgements and turn results in order when a save fails or a job is stopped. It reports unsupported pictures before sending a request and keeps the final result after its background shell status.
 
 ## 0.1.29 (2026-12-18)
