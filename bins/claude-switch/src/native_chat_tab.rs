@@ -9,7 +9,7 @@ pub(crate) mod worktree;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use claude_switch_agent::compaction::Written;
@@ -67,7 +67,10 @@ pub(crate) struct Live {
     meter: Arc<crate::native_chat::Meter>,
     /// The endpoint actually used to open this pane.
     endpoint: Option<Endpoint>,
-    key_changed: Option<Arc<std::sync::atomic::AtomicBool>>,
+    key_changed: Option<Arc<AtomicBool>>,
+    /// Travels from the writing session to the submission worker. Loading a
+    /// client consumes key_changed, but must never clear this refusal.
+    handover_changed: Option<Arc<AtomicBool>>,
     /// The session's rules, rebuilt from Settings and the tab's switch when either changes.
     rules: claude_switch_agent::rules::SharedRules,
     offered: bool,
@@ -737,6 +740,9 @@ impl AppState {
                 if let Some(session) = live.meter.session() {
                     session.protect_key(&claude_switch_agent::Secret::new(key));
                 }
+                if let Some(flag) = &live.handover_changed {
+                    flag.store(true, Ordering::Release);
+                }
                 changed.store(true, Ordering::Release);
             }
         }
@@ -754,7 +760,7 @@ impl AppState {
         draft: Option<DraftText>,
         unsent: Vec<crate::opencode_chat::types::Unsent>,
         handover: bool,
-        summary: Option<&claude_switch_agent::compaction::Written>,
+        summary: Option<(&Written, Arc<AtomicBool>)>,
         previous: Option<&claude_switch_agent::Session>,
     ) -> Result<NativeParts, String> {
         self.native_pane_with_session(folder, native, draft, unsent, handover, summary, previous, None)
@@ -770,7 +776,7 @@ impl AppState {
         draft: Option<DraftText>,
         mut unsent: Vec<crate::opencode_chat::types::Unsent>,
         handover: bool,
-        summary: Option<&claude_switch_agent::compaction::Written>,
+        summary: Option<(&Written, Arc<AtomicBool>)>,
         previous: Option<&claude_switch_agent::Session>,
         preview: Option<claude_switch_agent::Session>,
     ) -> Result<NativeParts, String> {
@@ -928,7 +934,8 @@ impl AppState {
         pane.set_native();
         pane.enable_files(private_folders);
         let mut pane: Box<dyn ChatPane> = Box::new(pane);
-        if let Some(summary) = summary {
+        let handover_changed = summary.as_ref().map(|(_, flag)| flag.clone());
+        if let Some((summary, invalidated)) = summary {
             // A handover goes on by itself only where it was written for: the new session must
             // be the same destination, or it stays in the outgoing list for review.
             let session = meter.session().ok_or("The new session was closed.")?;
@@ -941,7 +948,8 @@ impl AppState {
                     _ => None,
                 };
                 session.bind_handover(record.id.clone(), summary, move |config| {
-                    live.upgrade().is_some_and(|m| !m.endpoint_changed.load(Ordering::Acquire))
+                    !invalidated.load(Ordering::Acquire)
+                        && live.upgrade().is_some_and(|m| !m.endpoint_changed.load(Ordering::Acquire))
                         && roots.as_ref().is_none_or(|roots| {
                             let (settings, damaged) = claude_switch_core::config::load_checked(roots);
                             !damaged
@@ -963,7 +971,7 @@ impl AppState {
         if self.window_focused {
             pane.focus(Instant::now(), true);
         }
-        Ok((pane, Live { meter, endpoint: Some(endpoint), key_changed, rules, ..Live::default() }))
+        Ok((pane, Live { meter, endpoint: Some(endpoint), key_changed, handover_changed, rules, ..Live::default() }))
     }
 
     /// The native tab's menu: no terminal, picker or flip, as OpenCode's has.
@@ -1170,7 +1178,9 @@ impl AppState {
                 if let Some(s) = self.native_session(id) {
                     s.handing_over(true);
                 }
-                self.native_lives.entry(id).or_default().handover = Some(summary);
+                let live = self.native_lives.entry(id).or_default();
+                live.handover_changed = Some(Arc::default());
+                live.handover = Some(summary);
                 self.toast("Writing the handover…".into(), Instant::now());
             }
             Err(why) => self.error("The handover was not written", why),
@@ -1373,17 +1383,19 @@ impl AppState {
             unsent.push(crate::opencode_chat::types::Unsent::draft(draft.prompt));
         }
         // The handover is sent by itself, once the pane is ready; the draft stays out of its way.
-        let (pane, live) = match self.native_pane(&folder, &native, None, unsent, false, Some(&summary), None) {
-            Ok(parts) => parts,
-            Err(why) => {
-                if let Some(pane) = self.tabs.get_mut(id).and_then(|tab| tab.opencode_chat.as_mut()) {
-                    pane.hold_handover(Some(summary.text), &format!("Handover held. {why}"));
-                    self.autosave_soon(Instant::now());
-                    return Ok(());
+        let invalidated = self.native_lives[&id].handover_changed.clone().unwrap_or_default();
+        let (pane, live) =
+            match self.native_pane(&folder, &native, None, unsent, false, Some((&summary, invalidated)), None) {
+                Ok(parts) => parts,
+                Err(why) => {
+                    if let Some(pane) = self.tabs.get_mut(id).and_then(|tab| tab.opencode_chat.as_mut()) {
+                        pane.hold_handover(Some(summary.text), &format!("Handover held. {why}"));
+                        self.autosave_soon(Instant::now());
+                        return Ok(());
+                    }
+                    return Err(why);
                 }
-                return Err(why);
-            }
-        };
+            };
         // Sent by itself only in a session that is the destination it was written for; else it
         // waits in the outgoing list for review.
         let sends = live.meter.session().is_some_and(|session| session.can_arm_summary(&summary));

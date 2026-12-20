@@ -135,7 +135,7 @@ impl Fixture {
 fn wait(f: &mut Fixture, what: &str, mut done: impl FnMut(&mut Fixture) -> bool) {
     let deadline = Instant::now() + Duration::from_secs(40);
     while !done(f) {
-        assert!(Instant::now() < deadline, "{what}: A {:?}, B {:?}", keys(&f.a), keys(&f.b));
+        assert!(Instant::now() < deadline, "{what}: {} requests", f.asked());
         std::thread::sleep(Duration::from_millis(20));
         f.st.take_native_handovers();
         f.st.drain_opencode_chats(Instant::now());
@@ -529,7 +529,7 @@ fn a_result_arriving_after_a_handover_to_a_replaced_key_is_masked_with_every_key
 #[test]
 fn automatic_handover_checks_the_saved_key_on_the_submission_worker() {
     use crate::opencode_chat::types::SendState;
-    for case in ["same", "replace", "add", "retry", "unavailable", "endpoint", "after-arm"] {
+    for case in ["same", "replace", "add", "retry", "unavailable", "endpoint", "after-arm", "stale", "stale-writing"] {
         let (release, gate) = std::sync::mpsc::channel();
         let reply = |text: &str| fake::anthropic_turn(&[text], &[], Tokens::default());
         let mut f = fixture_with(
@@ -561,12 +561,31 @@ fn automatic_handover_checks_the_saved_key_on_the_submission_worker() {
         if matches!(case, "replace" | "add") {
             apply(&mut f, Change::ReplacedKey);
         }
-        let failures = match case {
+        if case == "stale-writing" {
+            f.st.native_key_saved(&f.a_name, &f.origin_a, KA2);
+        }
+        let failures: usize = match case {
             "retry" => 1,
             "unavailable" => 2,
             _ => 0,
         };
-        super::FAIL_NEXT_LOADER.set(Some((std::thread::current().id(), failures.into())));
+        let window = std::thread::current().id();
+        let (started, reading) = std::sync::mpsc::channel();
+        let (resume, gate) = std::sync::mpsc::channel();
+        let gate = std::sync::Mutex::new(gate);
+        let attempts = std::sync::atomic::AtomicUsize::new(0);
+        super::NEXT_LOADER.set(Some(Box::new(move || {
+            assert_ne!(window, std::thread::current().id());
+            let n = attempts.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if n == 0 {
+                started.send(()).unwrap();
+                gate.lock().unwrap().recv().map_err(|_| "Fixture closed".to_owned())?;
+            }
+            if n < failures {
+                return Err("Fixture key unavailable".into());
+            }
+            Ok(())
+        })));
         release.send(()).unwrap();
         // Finish writing and arm, but do not dispatch the checkpoint yet.
         loop {
@@ -584,6 +603,11 @@ fn automatic_handover_checks_the_saved_key_on_the_submission_worker() {
         if case == "after-arm" {
             apply(&mut f, Change::ReplacedKey);
         }
+        if case == "stale" {
+            // Settings has announced a replacement, but the next store read
+            // still sees the previous credential.
+            f.st.native_key_saved(&f.a_name, &f.origin_a, KA2);
+        }
         if case == "endpoint" {
             f.st.config.native_agent.endpoints[0].base_url = f.b.url.clone();
             settings::save(&f.roots, &f.st.config).unwrap();
@@ -592,11 +616,18 @@ fn automatic_handover_checks_the_saved_key_on_the_submission_worker() {
         let status = |f: &Fixture| {
             f.st.tabs.get(id).unwrap().opencode_chat.as_ref().unwrap().attention_status().unwrap().clone()
         };
+        wait(&mut f, &format!("{case} worker read"), |_| reading.try_recv().is_ok());
+        wait(&mut f, &format!("{case} checkpoint"), |f| {
+            status(f).outgoing.iter().any(|o| o.state == SendState::Sending)
+        });
+        assert!(crate::resume_tabs::saved_text(&f.st.tabs).contains(&pending[0].id));
+        resume.send(()).unwrap();
+        wait(&mut f, &format!("{case} delivery decision"), |f| {
+            session.has_submission(&pending[0].id)
+                || (status(f).run == crate::opencode_chat::types::RunState::Idle
+                    && status(f).outgoing.iter().any(|o| o.state == SendState::Held))
+        });
         if matches!(case, "same" | "retry") {
-            if case == "retry" {
-                wait(&mut f, "checking key", |f| status(f).outgoing.iter().any(|o| o.state == SendState::Sending));
-                assert!(crate::resume_tabs::saved_text(&f.st.tabs).contains(&pending[0].id));
-            }
             wait(&mut f, "automatic handover", |f| f.asked() >= 3 && !session.is_running());
             f.turn_ends(id);
             assert!(session.has_submission(&pending[0].id));
@@ -612,8 +643,7 @@ fn automatic_handover_checks_the_saved_key_on_the_submission_worker() {
                 1
             );
         } else {
-            wait(&mut f, "handover held", |f| status(f).outgoing.iter().any(|o| o.state == SendState::Held));
-            assert!(!session.has_submission(&pending[0].id));
+            assert!(!session.has_submission(&pending[0].id), "{case} was taken");
             assert_eq!(f.asked(), 2);
             let notice = status(&f).notice.unwrap_or_default();
             assert!(

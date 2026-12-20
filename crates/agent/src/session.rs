@@ -257,6 +257,14 @@ pub struct Session {
     inner: Arc<Inner>,
 }
 
+/// A permission pause resumes the same submission. Only an automatic
+/// handover keeps its verified request provider through the turn.
+#[derive(Clone)]
+struct Turn {
+    budget: Arc<Budget>,
+    verified: Option<Arc<crate::compaction::Capture>>,
+}
+
 struct BoundHandover {
     id: String,
     summary: crate::compaction::Written,
@@ -279,7 +287,7 @@ struct Inner {
     store: Store,
     tools: Arc<Tools>,
     events: Events,
-    budget: Mutex<Arc<Budget>>,
+    turn: Mutex<Turn>,
     state: Arc<Mutex<State>>,
     file: Option<Arc<History>>,
     undo: Arc<crate::undo::Undo>,
@@ -938,7 +946,7 @@ impl Session {
             used,
             store,
             tools,
-            budget: Mutex::new(Arc::new(Budget::new(events.clone()))),
+            turn: Mutex::new(Turn { budget: Arc::new(Budget::new(events.clone())), verified: None }),
             events,
             state,
             file,
@@ -1715,8 +1723,8 @@ impl Session {
         crate::SideRequest::new(
             question,
             move || {
-                let config = inner.own_config()?;
-                let model = inner.client()?.model.clone();
+                let (config, capture) = inner.summary_client()?;
+                let model = capture.client.model.clone();
                 Ok((config, model, inner.redactor()))
             },
             move || {
@@ -1860,6 +1868,7 @@ impl Inner {
             }
         }
         let Some(submission) = submission else {
+            self.turn.lock().unwrap().verified = None;
             // A turn that only tells of background work that ended: saved alone, as it is.
             return match self.save_news() {
                 Ok(()) if self.store.delivery().get().unwrap().last_notice => true,
@@ -1880,32 +1889,37 @@ impl Inner {
         let notice = self.take_news(false, delivery);
         // Check after any wait and immediately before the checkpoint becomes
         // a submission. A refusal returns the same id for explicit review.
+        let mut verified = None;
         if let Some(binding) = binding {
             if self.state.lock().unwrap().cancel.as_ref().is_some_and(|c| c.is_cancelled()) {
                 self.finish(End::Stopped, Some(submission.unsent()));
                 return false;
             }
-            let reason = match destination {
-                None => Some(
-                    "Handover held. Could not read the saved key after two attempts. Check Settings and send again.",
-                ),
-                Some(config)
-                    if !binding.summary.permits(&config)
-                        || !(binding.current)(&config)
-                        || self.key_changed.get().is_some_and(|flag| flag.load(Ordering::Acquire))
-                        || self.keys.lock().unwrap().now.as_ref() != Some(&config.api_key)
-                        || self.state.lock().unwrap().closed =>
-                {
-                    Some("Handover held because the destination changed. Review it before sending.")
+            let prepared = destination
+                .ok_or("Handover held. Could not read the saved key after two attempts. Check Settings and send again.")
+                .and_then(|config| {
+                    let changed = "Handover held because the destination changed. Review it before sending.";
+                    if !binding.summary.permits(&config) {
+                        return Err(changed);
+                    }
+                    let capture = self.handover_capture(&config)?;
+                    if !(binding.current)(&config)
+                        || self.state.lock().unwrap().closed
+                        || self.current_handover(&capture).is_err()
+                    {
+                        return Err(changed);
+                    }
+                    Ok(capture)
+                });
+            match prepared {
+                Ok(capture) => verified = Some(capture),
+                Err(reason) => {
+                    self.finish(
+                        End::Failed { kind: event::Failure::Other, message: reason.into() },
+                        Some(submission.unsent()),
+                    );
+                    return false;
                 }
-                _ => None,
-            };
-            if let Some(reason) = reason {
-                self.finish(
-                    End::Failed { kind: event::Failure::Other, message: reason.into() },
-                    Some(submission.unsent()),
-                );
-                return false;
             }
         }
         let saved = self.store.submit(notice, submission.message(submission.prompt.text.clone()));
@@ -1920,7 +1934,7 @@ impl Inner {
                 // The count of model calls starts over with a message that is the user's or a
                 // handover's, never with a notice that woke the session, which returned above
                 // (`budget`).
-                *self.budget.lock().unwrap() = Arc::new(Budget::new(self.events.clone()));
+                *self.turn.lock().unwrap() = Turn { budget: Arc::new(Budget::new(self.events.clone())), verified };
                 self.events.uncounted.store(0, Ordering::Relaxed);
                 if let Some(routing) = &self.config.chatgpt_turn {
                     routing.clear();
@@ -2094,24 +2108,22 @@ impl Inner {
     /// One user turn: the machine runs until the model stops, the turn is stopped, or calls wait
     /// for an answer (`None`: the asks are out as events).
     async fn turn(self: &Arc<Self>, cancel: CancellationToken) -> Option<End> {
-        let budget = self.budget.lock().unwrap().clone();
+        let Turn { budget, verified } = self.turn.lock().unwrap().clone();
         let limit = self.config.max_turns;
-        let client = match self.client() {
-            Ok(client) => client,
-            Err(message) => return Some(End::Failed { kind: event::Failure::Other, message }),
+        let capture = match &verified {
+            Some(capture) => capture.clone(),
+            None => match self.capture() {
+                Ok(capture) => capture,
+                Err(message) => return Some(End::Failed { kind: event::Failure::Other, message }),
+            },
         };
-        // The client as the request provider of the turn: it keeps each request for a summary
-        // (`compaction::Capture`). With a key loader the client is chosen again at each request,
-        // so one made for a replaced key is never used again (`session::reload`).
-        let capture = match self.capture() {
-            Ok(capture) => capture,
-            Err(message) => return Some(End::Failed { kind: event::Failure::Other, message }),
-        };
-        let request_provider: Arc<dyn oi_kit_providers::base::Provider> = if self.key_loader.is_some() {
-            Arc::new(reload::Reloading { session: self.clone(), original: capture.clone() })
-        } else {
-            capture.clone()
-        };
+        let client = &capture.client;
+        let request_provider: Arc<dyn oi_kit_providers::base::Provider> =
+            if verified.is_none() && self.key_loader.is_some() {
+                Arc::new(reload::Reloading { session: self.clone(), original: capture.clone() })
+            } else {
+                capture.clone()
+            };
         let runner: InferenceRunner<'static, Loaded, crate::store::Effect> =
             InferenceRunner::new(request_provider, client.model.clone()).with_request_preparer(Arc::new(
                 crate::machine::Preparer {
@@ -2127,9 +2139,14 @@ impl Inner {
         let inference = match (&self.config.compaction, &self.file) {
             (Some(policy), Some(file)) => Step::Inference(Arc::new(crate::compaction::Running {
                 runner,
+                verified: verified.clone(),
                 current: {
                     let inner = self.clone();
-                    Arc::new(move || inner.summary_client())
+                    let pinned = verified.clone();
+                    Arc::new(move || match &pinned {
+                        Some(capture) => inner.current_handover(capture),
+                        None => inner.summary_client(),
+                    })
                 },
                 file: file.path().to_owned(),
                 config: self.config.clone(),
@@ -2175,7 +2192,7 @@ impl Inner {
         });
         let this = self.clone();
         let news: crate::steer::News = Arc::new(move || {
-            if this.key_loader.is_some() && !this.notice_key_ready() {
+            if verified.is_none() && this.key_loader.is_some() && !this.notice_key_ready() {
                 let _ = this.client();
             }
             let mut state = this.state.lock().unwrap();

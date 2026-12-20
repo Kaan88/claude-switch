@@ -365,3 +365,44 @@ fn multipart_summary_restarts_before_sending_more_evidence_after_key_replacement
     }
     assert!(texts(&dir.0).iter().all(|t| !t.contains(A1) && !t.contains(B1)));
 }
+
+#[test]
+fn a_key_replaced_at_taken_applies_only_to_the_next_turn() {
+    let dir = Dir::new("taken");
+    let model = FakeModel::start(vec![said("Continued."), said("Next.")]);
+    let current = Arc::new(Mutex::new(A1));
+    let (load, reads) = loader(current.clone());
+    let (wake, told) = woke();
+    let verified = Arc::new(AtomicBool::new(false));
+    let changed = Arc::new(AtomicBool::new(false));
+    // The first wake after the destination check publishes Taken, synchronously
+    // on the submission worker, before the machine starts preparing its request.
+    let on_taken = {
+        let verified = verified.clone();
+        let changed = changed.clone();
+        Arc::new(move || {
+            if verified.swap(false, Ordering::AcqRel) {
+                *current.lock().unwrap() = B1;
+                changed.store(true, Ordering::Release);
+            }
+            wake();
+        })
+    };
+    let mut c = config(&model.url, &dir.0);
+    c.compaction = Some(claude_switch_agent::compaction::Policy::local(Default::default()));
+    let s = Session::open_tab("s".into(), c, Some(&dir.0.join("s.jsonl")), on_taken, Some(load)).unwrap();
+    s.share_key_change_flag(changed);
+    s.bind_handover("handover".into(), &"checkpoint".into(), move |config| {
+        assert!(config.api_key.expose() == A1);
+        verified.store(true, Ordering::Release);
+        true
+    });
+    assert!(s.send_handover_with_id("handover".into(), "checkpoint"));
+    assert!(matches!(until_idle(&s, &told).last(), Some(Event::Idle(End::Done))));
+    assert_eq!(reads.load(Ordering::SeqCst), 1);
+    assert!(keys_sent(&model) == [Some(A1.into())]);
+    s.send("Next turn");
+    assert!(matches!(until_idle(&s, &told).last(), Some(Event::Idle(End::Done))));
+    assert_eq!(reads.load(Ordering::SeqCst), 2);
+    assert!(keys_sent(&model) == [Some(A1.into()), Some(B1.into())]);
+}

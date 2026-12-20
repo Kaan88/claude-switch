@@ -368,7 +368,8 @@ Switch checks the endpoint, wire format, model and key or live sign-in before ea
 request, including retries and consolidation. A changed destination discards the unfinished
 summary and restarts writer selection within a limit of two attempts. Retrying a held handover
 leaves work paused by Stop until you send your own message. A new session checks the saved key
-on its worker before sending the handover. It retries once if the store is unavailable. A changed
+on its worker and builds the client before accepting the handover. It retries once if the store is
+unavailable. The first turn uses that verified client. A later key change applies to the next turn. A changed
 destination or a second failure leaves the handover in the outgoing list for review. Background notices are tracked
 separately and take no space from the text kept for your instructions.
 

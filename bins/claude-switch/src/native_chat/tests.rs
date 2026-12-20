@@ -2267,3 +2267,48 @@ fn stop_in_the_pane_cancels_a_background_summary_and_does_not_restart() {
     assert_eq!(model.model_requests().len(), 2);
     drop(release);
 }
+
+#[test]
+fn failed_handover_client_build_holds_the_original_submission_without_taking_it() {
+    let dir = tempfile_dir("handover-build");
+    let (tx, woke) = mpsc::channel();
+    let wake: Wake = Arc::new(move || {
+        let _ = tx.send(());
+    });
+    let mut config = Config::for_provider(
+        claude_switch_agent::providers::Choice { id: "fixture-missing-provider".into(), values: vec![] },
+        Secret::default(),
+        "sonnet",
+    );
+    config.cwd = dir.clone();
+    config.claude_home = None;
+    let reads = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let count = reads.clone();
+    let session = Session::open_tab(
+        "s".into(),
+        config,
+        Some(&dir.join("s.jsonl")),
+        wake.clone(),
+        Some(Arc::new(move || {
+            count.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            Ok(Secret::new("fixture-handover-key"))
+        })),
+    )
+    .unwrap();
+    let record = crate::opencode_chat::types::Unsent::handover("checkpoint");
+    session.bind_handover(record.id.clone(), &"checkpoint".into(), |_| true);
+    let model = ModelRef { provider: "Fixture".into(), id: "sonnet".into(), variant: None };
+    let port = NativePort::new(session, model, Some(32_000), Default::default(), wake);
+    let mut pane =
+        Pane { port, woke, items: BTreeMap::new(), status: Status::default(), put_back: Vec::new(), resets: 0 };
+    pane.drain();
+    assert!(pane.port.send(Command::Handover { operation: 1, id: record.id.clone(), text: record.text.clone() }));
+    pane.until("held after client failure", |p| {
+        p.status.outgoing.iter().any(|o| o.id == record.id && o.state == SendState::Held)
+    });
+    assert_eq!(reads.load(std::sync::atomic::Ordering::Relaxed), 1);
+    assert!(pane.status.notice.as_deref().is_some_and(|s| s.contains("model client")));
+    let inner = pane.port.inner.lock().unwrap();
+    assert!(!inner.session.has_submission(&record.id));
+    assert!(inner.session.conversation().messages().is_empty());
+}

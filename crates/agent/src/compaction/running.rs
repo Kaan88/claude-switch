@@ -185,6 +185,7 @@ pub(crate) struct Running {
     pub progress: Arc<Progress>,
     pub runner: InferenceRunner<'static, Loaded, Effect>,
     pub current: Arc<Current>,
+    pub verified: Option<Arc<Capture>>,
     pub file: PathBuf,
     pub config: Config,
     pub policy: Policy,
@@ -382,7 +383,11 @@ impl Inference<Loaded, Effect> for Running {
         } else {
             emit
         };
-        (self.current)().map_err(anyhow::Error::msg)?.1.begin(c);
+        if let Some(capture) = &self.verified {
+            capture.begin(c);
+        } else {
+            (self.current)().map_err(anyhow::Error::msg)?.1.begin(c);
+        }
         let mut result = self.runner.infer(s, request, input, target).await?;
         // Only retry a rejected request, never a partial stream (which may
         // already have advertised a tool). Keep the failed request out of history.
