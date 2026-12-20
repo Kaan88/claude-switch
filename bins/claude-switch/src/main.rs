@@ -118,6 +118,10 @@ use mdshared_ui::host::{self, Config};
 use crate::source::Source;
 use crate::state::AppState;
 
+#[cfg(target_os = "macos")]
+#[global_allocator]
+static ALLOCATOR: claude_switch_agent::pdf_worker::WorkerAllocator = claude_switch_agent::pdf_worker::WorkerAllocator;
+
 fn main() {
     #[cfg(windows)]
     if std::env::args_os().nth(1).is_some_and(|a| a == claude_switch_agent::sandbox::windows::FLAG) {

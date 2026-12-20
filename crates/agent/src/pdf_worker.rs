@@ -19,10 +19,7 @@ mod allocation {
     use std::alloc::{GlobalAlloc, Layout, System};
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
 
-    struct WorkerBudget;
-
-    #[global_allocator]
-    static ALLOCATOR: WorkerBudget = WorkerBudget;
+    pub struct WorkerAllocator;
     static ACTIVE: AtomicBool = AtomicBool::new(false);
     static REMAINING: AtomicUsize = AtomicUsize::new(super::MEMORY);
 
@@ -36,7 +33,7 @@ mod allocation {
 
     // SAFETY: allocations and frees use the system allocator with the caller's layout.
     // Counting cumulative allocation avoids relying on allocations made before worker startup.
-    unsafe impl GlobalAlloc for WorkerBudget {
+    unsafe impl GlobalAlloc for WorkerAllocator {
         unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
             if !charge(layout.size()) {
                 return std::ptr::null_mut();
@@ -49,6 +46,9 @@ mod allocation {
         }
     }
 }
+
+#[cfg(target_os = "macos")]
+pub use allocation::WorkerAllocator;
 
 fn command() -> io::Result<Command> {
     let mut command = Command::new(std::env::current_exe()?);

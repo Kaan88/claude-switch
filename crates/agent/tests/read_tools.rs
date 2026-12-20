@@ -207,6 +207,10 @@ fn read_sends_picture_content_only_when_the_model_supports_it() {
     }
 }
 
+#[cfg(target_os = "macos")]
+#[global_allocator]
+static ALLOCATOR: claude_switch_agent::pdf_worker::WorkerAllocator = claude_switch_agent::pdf_worker::WorkerAllocator;
+
 #[test]
 #[ignore = "invoked as a subprocess by the PDF test"]
 fn pdf_fixture_worker() {

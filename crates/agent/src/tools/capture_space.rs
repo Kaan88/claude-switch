@@ -88,5 +88,5 @@ fn a_foreign_temporary_capture_root_is_private() {
         assert!(!space.allows(path.parent().unwrap(), true));
     }
     assert!(space.allows(&space.own.join("test.log"), false));
-    assert!(!super::super::capture::root().starts_with(std::env::temp_dir()));
+    assert!(!super::capture::root().starts_with(std::env::temp_dir()));
 }
