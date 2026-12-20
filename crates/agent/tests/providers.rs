@@ -397,8 +397,14 @@ fn a_message_sent_meanwhile_goes_in_as_the_user_wrote_it() {
     s.send("use tabs");
     gate_tx.send(()).unwrap();
     until_idle(&s, &wake);
-    let messages = server.model_requests()[1].json()["messages"].to_string();
-    assert!(messages.contains("use tabs") && !messages.contains("system-reminder"), "{messages}");
+    let messages = server.model_requests()[1].json()["messages"].as_array().unwrap().clone();
+    // The user's words as they were, not wrapped; the date and branch note is the app's own.
+    let sent = messages.iter().find(|m| m.to_string().contains("use tabs")).expect("the message went in");
+    let words = sent["content"]
+        .as_str()
+        .map(str::to_owned)
+        .unwrap_or_else(|| sent["content"][0]["text"].as_str().unwrap_or_default().to_owned());
+    assert_eq!(words, "use tabs", "{sent}");
 }
 
 #[test]

@@ -1165,7 +1165,12 @@ fn a_picture_goes_with_the_prompt_and_shows_on_it() {
 fn undo_reusing_a_prompt_position_cannot_reuse_its_fork_picture() {
     let dir = tempfile_dir("fork-picture");
     let model = FakeModel::start(vec![answer("First."), answer("Second.")]);
-    let mut pane = open(&model, &dir);
+    // The tab's model is looked up for pictures, as a tab's is when it opens.
+    let (port, woke) = open_port(&model, &dir);
+    let port = port.with_models(vec![]);
+    let mut pane =
+        Pane { port, woke, items: BTreeMap::new(), status: Status::default(), put_back: Vec::new(), resets: 0 };
+    pane.drain();
     let prompt = |byte| PromptText {
         full: "Image fixture".into(),
         pictures: Arc::new(vec![claude_switch_core::transcript::Picture::inline("image/png", vec![byte])]),
