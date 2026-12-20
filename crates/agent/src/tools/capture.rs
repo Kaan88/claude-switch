@@ -67,20 +67,29 @@ impl CommandPreview {
     }
 
     pub(super) fn show(&self, from: usize, filter: Option<&regex::Regex>, note: &str) -> (String, usize) {
+        let (mut text, note, to) = self.parts(from, filter, note);
+        if !note.is_empty() {
+            text.push_str(&format!("\n[{note}]"));
+        }
+        (text, to)
+    }
+
+    pub(super) fn parts(&self, from: usize, filter: Option<&regex::Regex>, note: &str) -> (String, String, usize) {
         let mut text = if from < self.to { self.text.clone() } else { String::new() };
         if let Some(filter) = filter {
             text = text.lines().filter(|line| filter.is_match(line)).collect::<Vec<_>>().join("\n");
         }
+        let mut notice = String::new();
         if self.incomplete || from == 0 || from < self.from.max(self.to) {
             if from > self.from && from < self.to {
-                text.push_str("\n[The saved preview may include some output already read.]");
+                notice.push_str("The saved preview may include some output already read. ");
             }
-            text.push_str(&format!("\n[{note}]"));
+            notice.push_str(note);
             if let Some(path) = &self.log {
-                text.push_str(&format!("\n[Full command log location: {path}]"));
+                notice.push_str(&format!(" Full command log location: {path}"));
             }
         }
-        (text, from.max(self.to))
+        (text, notice, from.max(self.to))
     }
 }
 

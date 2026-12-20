@@ -43,7 +43,7 @@ fn open_with(model: &FakeModel, dir: &Path, change: impl FnOnce(&mut Config)) ->
     let wake = Arc::new(move || {
         let _ = tx.lock().unwrap().send(());
     });
-    let mut config = Config::new(Format::Anthropic, &model.url, Secret::new("k"), "sonnet");
+    let mut config = Config::new(Format::Anthropic, &model.url, Secret::new("synthetic-wake-key"), "sonnet");
     config.cwd = dir.to_path_buf();
     config.claude_home = None;
     change(&mut config);

@@ -540,7 +540,7 @@ impl Background {
         self.out.lock().unwrap().unread(read)
     }
 
-    pub(crate) fn command_preview(&self, read: usize) -> Option<(String, usize)> {
+    pub(crate) fn command_preview(&self, read: usize) -> Option<(String, String, usize)> {
         self.read_command(read, None)
     }
 
@@ -549,7 +549,7 @@ impl Background {
         *saved = Some(CommandPreview::retain(capture.ledger_preview(from), saved.as_ref()));
     }
 
-    fn read_command(&self, read: usize, filter: Option<&regex::Regex>) -> Option<(String, usize)> {
+    fn read_command(&self, read: usize, filter: Option<&regex::Regex>) -> Option<(String, String, usize)> {
         let read = read.max(self.transferred_read.load(Ordering::Acquire));
         let running = self.ending().is_none();
         const NOTE: &str =
@@ -564,7 +564,7 @@ impl Background {
                 && let Some(text) = capture.try_preview_at(read, filter)
             {
                 capture.released_summary();
-                return Some((text, capture.total()));
+                return Some((text, String::new(), capture.total()));
             }
             let preview = if running {
                 CommandPreview::retain(capture.ledger_preview(read), saved.as_ref())
@@ -572,14 +572,15 @@ impl Background {
                 saved.unwrap_or_else(|| CommandPreview::unavailable(read))
             };
             capture.released_summary();
-            return Some(preview.show(read, filter, NOTE));
+            return Some(preview.parts(read, filter, NOTE));
         }
-        saved.map(|preview| preview.show(read, filter, NOTE))
+        saved.map(|preview| preview.parts(read, filter, NOTE))
     }
 
     /// All the output that is kept.
     pub(crate) fn output(&self) -> String {
-        self.capture.as_ref().map_or_else(|| self.out.lock().unwrap().whole(), |_| self.command_preview(0).unwrap().0)
+        self.command_preview(0)
+            .map_or_else(|| self.out.lock().unwrap().whole(), |(text, note, _)| output_with_note(text, &note))
     }
 
     pub(crate) fn total(&self) -> usize {
@@ -995,7 +996,8 @@ impl Shells {
         step: Option<&crate::store::Loaded>,
     ) -> String {
         let id = self.add(shell, Some(limit));
-        let (so_far, to) = shell.command_preview(0).expect("a moved shell has capture");
+        let (so_far, note, to) = shell.command_preview(0).expect("a moved shell has capture");
+        let so_far = output_with_note(so_far, &note);
         if let Some(step) = step {
             step.reads().read(shell.call(), &id, to, false);
         }
@@ -1180,6 +1182,13 @@ fn status_line(shell: &Background, ending: Option<Ending>) -> String {
     }
 }
 
+fn output_with_note(mut text: String, note: &str) -> String {
+    if !note.is_empty() {
+        text.push_str(&format!("\n[{note}]"));
+    }
+    text
+}
+
 pub struct BashOutput;
 
 impl Handler for BashOutput {
@@ -1224,8 +1233,8 @@ impl BashOutput {
         let ended = ending.is_some();
         let mut answer = status_line(&shell, ending);
         let from = scan.offset(id);
-        let (text, lost, more, to) = if let Some((text, to)) = shell.read_command(from, filter.as_ref()) {
-            (text, 0, 0, to)
+        let (text, lost, more, to) = if let Some((text, note, to)) = shell.read_command(from, filter.as_ref()) {
+            (output_with_note(text, &note), 0, 0, to)
         } else {
             let out = shell.out.lock().unwrap();
             let (text, lost, more) = out.next_part(from, PART);

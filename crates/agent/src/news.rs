@@ -157,19 +157,23 @@ fn result(b: &Background, read: usize) -> (String, String, usize) {
         };
         if !b.is_agent()
             && !b.is_call()
-            && let Some((text, to)) = b.command_preview(read)
+            && let Some((text, preview_note, to)) = b.command_preview(read)
         {
             return (
                 text,
-                "Its exit code is unavailable. It may have written more after the last saved preview.".into(),
+                format!(
+                    "Its exit code is unavailable. It may have written more after the last saved preview. {preview_note}"
+                ),
                 to,
             );
         }
         return (String::new(), note.to_owned(), read);
     }
-    if let Some((text, to)) = b.command_preview(read) {
+    if let Some((text, preview_note, to)) = b.command_preview(read) {
         let text = text.trim();
-        let note = if !text.is_empty() || to > read {
+        let note = if !preview_note.is_empty() {
+            preview_note.as_str()
+        } else if !text.is_empty() || to > read {
             ""
         } else if matches!(b.ending(), Some(Ending::Exit(code)) if code != 0) {
             crate::tools::bash::NO_INPUT
