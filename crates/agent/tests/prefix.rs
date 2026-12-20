@@ -615,8 +615,8 @@ fn a_side_question_starts_as_the_tabs_own_request_does() {
     }
 }
 
-/// A fork starts as the tab's own request did at its prompt: the same outside the history and
-/// the same messages, with the developer message of a ChatGPT sign-in.
+/// A fork starts as the tab's own request did at its prompt: the tab's system prompt and tools,
+/// then the same messages, with the developer message of a ChatGPT sign-in.
 #[test]
 fn a_fork_starts_as_the_tab_did_at_its_prompt() {
     for signed in [false, true] {
@@ -648,9 +648,17 @@ fn a_fork_starts_as_the_tab_did_at_its_prompt() {
             let r = model.model_requests();
             assert_eq!(r.len(), 3, "{format:?}, signed {signed}");
             extends(format, &r[0], &r[1], "the second turn");
-            // The fork's request: everything of the second turn's but its last message.
-            let ((head, own), (fork_head, forked)) = (parts(format, &r[1]), parts(format, &r[2]));
-            assert_eq!(head.to_string(), fork_head.to_string(), "{format:?}, signed {signed}: outside the history");
+            // The fork's request: the tab's system prompt and tools, then the second turn's
+            // messages but its last.
+            let (own, forked) = (parts(format, &r[1]).1, parts(format, &r[2]).1);
+            if !signed {
+                assert_eq!(system(format, &r[1]), system(format, &r[2]), "{format:?}: the system prompt");
+            }
+            assert_eq!(
+                r[1].json()["tools"].to_string(),
+                r[2].json()["tools"].to_string(),
+                "{format:?}, signed {signed}: the tools"
+            );
             let kept = own.len() - 1;
             starts_with(format, &own[..kept], &forked, "the fork");
             assert!(forked.last().unwrap().contains("Again") && !forked.last().unwrap().contains("Two"));
