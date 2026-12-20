@@ -256,6 +256,7 @@ fn a_native_row_reopens_a_history_without_submission_ids() {
     st.source = Source::Real(roots);
     st.config.native_agent.endpoints = vec![endpoint(&model.url)];
     let saved = NativeTab {
+        scheduled: None,
         session: "ses_native_saved".into(),
         endpoint: "Claude".into(),
         model: "sonnet".into(),
@@ -280,6 +281,7 @@ fn a_row_whose_endpoint_is_gone_says_so() {
     let mut st = AppState::new(Source::Demo, None, Default::default());
     let dir = folder("gone");
     let saved = NativeTab {
+        scheduled: None,
         session: "ses_x".into(),
         endpoint: "Removed".into(),
         model: "m".into(),
@@ -985,6 +987,7 @@ fn held_open_with(fake: FakeModel, fail_first: bool, handover: bool, restore: Op
     });
     st.config.native_agent.endpoints = vec![endpoint.clone()];
     let native = NativeTab {
+        scheduled: None,
         session: "ses_pending_model".into(),
         endpoint: endpoint.name.clone(),
         model: "sonnet".into(),
@@ -1375,6 +1378,7 @@ fn a_model_picked_while_a_handover_tab_opens_takes_its_first_message_with_its_ow
     // with the key read for A's address as the window reads it, and held here until the user
     // has picked another model.
     let native = NativeTab {
+        scheduled: None,
         session: "ses_opening_order".into(),
         endpoint: a_name.clone(),
         model: "sonnet".into(),
@@ -1929,6 +1933,7 @@ fn a_tab_reads_the_global_file_chosen_in_settings_and_tells_of_a_long_one_once()
     st.source = Source::Real(roots.clone());
     st.config.native_agent.endpoints = vec![endpoint(&model.url)];
     let native = |session: &str| NativeTab {
+        scheduled: None,
         session: session.into(),
         endpoint: "Claude".into(),
         model: "sonnet".into(),
@@ -1988,6 +1993,132 @@ fn effort_and_mcp_rebuilds_keep_the_original_prompt_and_a_new_open_reads_again()
     let id = st.open_native_agent_tab(&work, Some(saved), None).unwrap();
     wait(&mut st, "native tab reopened", |st| st.native_lives[&id].meter.idle.load(Ordering::Relaxed));
     assert!(get_prompt(&st, id).contains("Rules added during the session."));
+}
+
+#[test]
+fn native_goal_menu_edit_pause_restore_clear() {
+    let model = FakeModel::start(vec![]);
+    let mut st = AppState::new(Source::Demo, None, Default::default());
+    st.config.native_agent.endpoints = vec![endpoint(&model.url)];
+    let dir = folder("goal");
+    let id = st.open_native_agent_tab(&dir, None, None).unwrap();
+    assert_eq!(st.native_tab_menu_items(id)[0].label, "Set goal…");
+    st.set_goal(Instant::now(), id, "first goal");
+    assert!(st.native_goal_active(id));
+    st.toggle_goal(id);
+    assert!(!st.native_goal_active(id));
+    st.set_goal(Instant::now(), id, "edited goal");
+    let native = st.tabs.get(id).unwrap().native.clone().unwrap();
+    let (_, live) = st.native_pane(&dir, &native, None, Vec::new(), false, None).unwrap();
+    let g = live.meter.goal.lock().unwrap();
+    assert!(!g.as_ref().unwrap().active);
+    assert_eq!(g.as_ref().unwrap().text, "edited goal");
+    st.clear_goal(id);
+    assert!(st.marks.goal(&native.session).is_none());
+    assert!(model.model_requests().is_empty());
+}
+
+#[test]
+fn native_limit_is_saved_only_in_the_tab_that_chose_it_and_cancel_clears_it() {
+    use crate::native_chat::limit;
+    let reset = limit::now() + 3600;
+    let model = FakeModel::start(vec![fake::Reply::status(
+        402,
+        serde_json::json!({"error":{"type":"billing_error","message":format!("Usage limit reached. Reset at {reset}")}}),
+    )]);
+    let mut st = AppState::new(Source::Demo, None, Default::default());
+    st.config.native_agent.endpoints = vec![endpoint(&model.url)];
+    let dir = folder("limit");
+    let first = st.open_native_agent_tab(&dir, None, None).unwrap();
+    let second = st.open_native_agent_tab(&dir, None, None).unwrap();
+    st.set_goal(Instant::now(), first, "Check the project");
+    assert!(st.native_goal_active(first));
+    wait(&mut st, "limit", |st| !st.native_goal_active(first));
+    assert!(st.native_lives[&first].meter.limit.lock().unwrap().waiting());
+    st.config.compact.auto_point = HardPoint::Tokens(160_000);
+    st.config.compact.auto = AutoHandover::Automatic;
+    st.config.compact.set_continue_in(ContinueIn::SameSession);
+    st.native_lives[&first].meter.tokens.store(170_000, Ordering::Relaxed);
+    st.check_native_points(Instant::now());
+    assert!(!st.native_lives[&first].writing() && !st.native_lives[&first].offered);
+    let saved = |st: &AppState| {
+        crate::resume_tabs::native_rows(&crate::resume_tabs::saved_text(&st.tabs))
+            .into_iter()
+            .filter(|(_, _, n)| n.scheduled.is_some())
+            .map(|(_, _, n)| n.session)
+            .collect::<Vec<_>>()
+    };
+    assert!(saved(&st).is_empty());
+    st.choose_native_limit(second, limit::ARM, Instant::now());
+    assert!(saved(&st).is_empty());
+    st.choose_native_limit(first, limit::ARM, Instant::now());
+    assert_eq!(saved(&st), [st.tabs.get(first).unwrap().native.as_ref().unwrap().session.clone()]);
+    assert!(st.native_cold_deadline().is_some());
+    st.choose_native_limit(first, limit::CANCEL, Instant::now());
+    assert!(saved(&st).is_empty());
+    assert!(st.native_cold_deadline().is_none());
+    assert_eq!(model.model_requests().len(), 1);
+}
+
+#[test]
+fn native_goal_stale_controls_do_not_toggle_or_clear_a_changed_state() {
+    let model = FakeModel::start(vec![]);
+    let mut st = AppState::new(Source::Demo, None, Default::default());
+    st.config.native_agent.endpoints = vec![endpoint(&model.url)];
+    let id = st.open_native_agent_tab(&folder("stale"), None, None).unwrap();
+    st.set_goal(Instant::now(), id, "first");
+    let action = st.native_tab_menu_items(id)[1].id - crate::tabcontrols::GOAL;
+    st.native_lives[&id].meter.goal.lock().unwrap().as_mut().unwrap().pause("Met");
+    st.goal_chosen(id, action);
+    assert!(!st.native_goal_active(id));
+    st.goal_chosen(id, 2);
+    assert!(!st.native_goal(id).unwrap().is_empty());
+    let resume = st.native_tab_menu_items(id)[1].id - crate::tabcontrols::GOAL;
+    st.goal_chosen(id, resume);
+    st.goal_chosen(id, resume);
+    assert!(st.native_goal_active(id));
+}
+
+#[test]
+fn native_goal_default_reviewer_uses_the_live_connection() {
+    let original = FakeModel::start(vec![
+        fake::anthropic_turn(&["done"], &[], Tokens::default()),
+        fake::anthropic_turn(&[r#"{"verdict":"met","reason":"done","changed":true}"#], &[], Tokens::default()),
+    ]);
+    let changed = FakeModel::start(vec![]);
+    let mut st = AppState::new(Source::Demo, None, Default::default());
+    st.config.native_agent.endpoints = vec![endpoint(&original.url)];
+    let id = st.open_native_agent_tab(&folder("address"), None, None).unwrap();
+    st.config.native_agent.endpoints[0].base_url = changed.url.clone();
+    st.set_goal(Instant::now(), id, "work");
+    wait(&mut st, "review", |st| !st.native_goal_active(id));
+    assert_eq!(original.model_requests().len(), 2);
+    assert!(changed.model_requests().is_empty());
+}
+
+#[test]
+fn native_goal_switch_precedes_the_next_round() {
+    let model = FakeModel::start(
+        (0..3)
+            .map(|_| {
+                fake::anthropic_turn(&[r#"{"verdict":"met","changed":true,"reason":"done"}"#], &[], Tokens::default())
+            })
+            .collect(),
+    );
+    let (mut st, id, _) = tab_with_history("goal-switch", &model);
+    st.config.native_agent.endpoints[0].models.push(NativeModel {
+        id: "opus".into(),
+        context_window: None,
+        manual_window: false,
+        efforts: vec![],
+    });
+    st.set_goal(Instant::now(), id, "work");
+    *st.native_lives[&id].meter.switch.lock().unwrap() =
+        Some(ModelRef { provider: "Claude".into(), id: "opus".into(), variant: None });
+    st.drain_opencode_chats(Instant::now());
+    assert!(model.model_requests().is_empty());
+    wait(&mut st, "review", |st| !st.native_goal_active(id) && model.model_requests().len() == 3);
+    assert!(model.model_requests().iter().all(|r| r.json()["model"] == "opus"));
 }
 
 #[test]
@@ -2307,6 +2438,77 @@ fn a_foreign_exchange_blocks_the_writer_until_the_tab_is_reopened() {
     assert!(!st.native_writing(id));
     assert_eq!(st.native_cold_deadline(), None);
     assert_eq!(model.model_requests().len(), 1);
+}
+
+/// Stop discards an automatic summary. A handover the user asked for goes on once its summary is
+/// written (wake-on-finish's rule): the tab is on the new session, which waits for the user.
+#[test]
+fn stop_blocks_automatic_summaries_and_a_requested_handover_goes_on() {
+    for handover in [false, true] {
+        let model = FakeModel::start(vec![
+            fake::anthropic_turn(&["done"], &[], Tokens::default()),
+            fake::anthropic_turn(&[r#"{"goal":"work","errors":"none"}"#], &[], Tokens::default()),
+        ]);
+        let (mut st, id, _, saved, _) = tab_with_a_turn("stop-summary", &model, "work");
+        let session = live_session(&st, id);
+        st.config.compact.auto = AutoHandover::Automatic;
+        st.native_lives[&id].meter.full.store(true, Ordering::Relaxed);
+        if handover {
+            st.start_native_handover(id)
+        } else {
+            st.check_native_points(Instant::now())
+        }
+        assert!(st.native_writing(id));
+        let version = session.version();
+        session.stop();
+        wait(&mut st, "summary finished", |s| !s.native_writing(id));
+        st.check_native_points(Instant::now());
+        assert!(!st.native_writing(id));
+        assert_eq!(session.version(), version);
+        let native = st.tabs.get(id).unwrap().native.as_ref().unwrap();
+        if handover {
+            assert_ne!(native.session, saved.session, "the handover that was asked for goes on");
+        } else {
+            assert_eq!(native.session, saved.session, "the automatic summary was discarded");
+        }
+        // Neither session starts anything by itself.
+        assert!(!session.send_if_idle("automatic"), "the old session is closed");
+        assert!(!live_session(&st, id).send_if_idle("automatic"), "a session just opened waits");
+    }
+}
+
+#[test]
+fn native_goal_setting_and_resuming_lift_stop() {
+    use crate::native_chat::goal::{FRESH, RESUME};
+    let model = FakeModel::start(
+        (0..4)
+            .map(|_| {
+                fake::anthropic_turn(&[r#"{"verdict":"met","reason":"done","changed":true}"#], &[], Tokens::default())
+            })
+            .collect(),
+    );
+    let mut st = AppState::new(Source::Demo, None, Default::default());
+    st.config.native_agent.endpoints = vec![endpoint(&model.url)];
+    let id = st.open_native_agent_tab(&folder("goal-stop"), None, None).unwrap();
+    let s = live_session(&st, id);
+    s.stop();
+    st.set_native_goal(id, "work");
+    wait(&mut st, "first goal", |s| !s.native_goal_active(id));
+    assert_eq!(model.model_requests().len(), 2);
+    s.stop();
+    st.native_goal_action(id, RESUME);
+    wait(&mut st, "resumed", |s| !s.native_goal_active(id));
+    assert_eq!(model.model_requests().len(), 4);
+    for _ in 4..claude_switch_agent::config::DEFAULT_MAX_TURNS {
+        drop(s.begin_review().unwrap().unwrap());
+    }
+    s.stop();
+    st.set_native_goal(id, "more");
+    wait(&mut st, "budget", |s| s.native_goal_exhausted(id));
+    st.native_goal_action(id, RESUME);
+    assert!(!st.native_goal_active(id));
+    st.native_goal_action(id, FRESH);
+    assert!(st.native_goal_active(id) && s.automatic().is_ok());
 }
 
 #[test]

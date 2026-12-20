@@ -62,7 +62,7 @@ pub(super) struct Line {
     pub tone: Tone,
 }
 
-pub(super) fn local_hm(seconds: i64) -> String {
+pub(crate) fn local_hm(seconds: i64) -> String {
     let time = crate::local_clock::at(seconds);
     format!("{:02}:{:02}", time.hour, time.minute)
 }
@@ -1717,6 +1717,14 @@ impl AppState {
 
     /// The dialog that sets or edits a tab's goal.
     pub(crate) fn goal_dialog(&mut self, id: u64) {
+        if let Some(text) = self.native_goal(id) {
+            self.dialog = Some(dialogs::name_dialog(
+                if text.is_empty() { "Set goal" } else { "Edit goal" },
+                &text,
+                NameFor::Goal(id),
+            ));
+            return;
+        }
         let Some(tab) = self.tabs.get(id) else { return };
         if goal_session(tab).is_none() {
             self.toast("A goal needs a Claude session this tab is verified to run.".into(), Instant::now());
@@ -1729,6 +1737,9 @@ impl AppState {
 
     /// Sets the tab's goal (blank text clears it). It starts running, with the counter at nought.
     pub(crate) fn set_goal(&mut self, now: Instant, id: u64, text: &str) {
+        if self.native_goal(id).is_some() {
+            return self.set_native_goal(id, text);
+        }
         self.goal_next = None;
         if goal::clean(text).is_none() {
             return self.clear_goal(id);
@@ -1757,6 +1768,9 @@ impl AppState {
     }
 
     pub(crate) fn clear_goal(&mut self, id: u64) {
+        if self.native_goal(id).is_some() {
+            return self.set_native_goal(id, "");
+        }
         self.goal_next = None;
         let Some(tab) = self.tabs.get_mut(id) else { return };
         let Some(goal) = tab.goal.take() else { return };
@@ -1774,6 +1788,9 @@ impl AppState {
 
     /// Pause, or Resume (which also takes a met goal up again).
     pub(crate) fn toggle_goal(&mut self, id: u64) {
+        if self.native_goal(id).is_some() {
+            return self.native_goal_action(id, TOGGLE);
+        }
         self.goal_next = None;
         let Some(tab) = self.tabs.get_mut(id) else { return };
         let (Some(goal), Some(pane)) = (&mut tab.goal, &mut tab.pane) else { return };
@@ -1846,23 +1863,41 @@ impl AppState {
 
     fn goal_items(&self, id: u64) -> Vec<Item<u32>> {
         let goal = self.tabs.get(id).and_then(|tab| tab.goal.as_ref());
+        let native = self.native_goal(id);
+        let paused = native.is_some() && !self.native_goal_active(id);
+        let exists = goal.is_some() || native.is_some_and(|t| !t.is_empty());
+        let exhausted = paused && self.native_goal_exhausted(id);
         let toggle = match goal.map(|goal| &goal.status) {
+            _ if exhausted => "Resume goal with fresh budget",
+            _ if self.native_goal_active(id) => "Pause goal",
             Some(Status::Active | Status::Waiting(_)) => "Pause goal",
             Some(Status::Paused(Paused::Blocked(_))) => "Resume goal (no longer blocked)",
             Some(Status::Met) => "Take goal up again",
             _ => "Resume goal",
         };
         vec![
-            Item::new(EDIT, if goal.is_some() { "Edit goal…" } else { "Set goal…" }),
-            Item::new(TOGGLE, toggle).enabled(goal.is_some()),
-            Item::new(CLEAR, "Clear goal").enabled(goal.is_some()),
+            Item::new(EDIT, if exists { "Edit goal…" } else { "Set goal…" }),
+            Item::new(
+                if exhausted {
+                    crate::native_chat::goal::FRESH
+                } else if paused {
+                    crate::native_chat::goal::RESUME
+                } else {
+                    TOGGLE
+                },
+                toggle,
+            )
+            .enabled(exists),
+            Item::new(if paused { crate::native_chat::goal::END_PAUSED } else { CLEAR }, "Clear goal").enabled(exists),
         ]
     }
 
     /// The tab menu's goal entries, with ids from `base`.
     pub(crate) fn goal_tab_items(&self, id: u64, base: u32) -> Vec<Item<u32>> {
-        let can = self.tabs.get(id).is_some_and(|tab| tab.goal.is_some() || goal_session(tab).is_some());
-        let goal = self.tabs.get(id).is_some_and(|tab| tab.goal.is_some());
+        let native = self.native_goal(id);
+        let can =
+            native.is_some() || self.tabs.get(id).is_some_and(|tab| tab.goal.is_some() || goal_session(tab).is_some());
+        let goal = native.is_some_and(|t| !t.is_empty()) || self.tabs.get(id).is_some_and(|tab| tab.goal.is_some());
         let mut items = self.goal_items(id);
         // Without a goal the menu has the one entry that sets it.
         items.truncate(if goal { items.len() } else { 1 });
@@ -1875,6 +1910,9 @@ impl AppState {
 
     /// A goal entry chosen in a menu: `item` counts from the first entry.
     pub(crate) fn goal_chosen(&mut self, id: u64, item: u32) {
+        if item != EDIT && self.native_goal(id).is_some() {
+            return self.native_goal_action(id, item);
+        }
         match item {
             EDIT => self.goal_dialog(id),
             TOGGLE => self.toggle_goal(id),

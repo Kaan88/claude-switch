@@ -37,7 +37,9 @@ use std::path::{Path, PathBuf};
 mod notices;
 
 use notices::Notice;
+pub(crate) mod goal;
 mod kept;
+pub(crate) mod limit;
 mod live;
 
 pub type Wake = Arc<dyn Fn() + Send + Sync>;
@@ -66,8 +68,10 @@ type ModelLookup = mdshared_app::job::Job<Vec<ModelInfo>>;
 
 /// What the tab reads of its chat without the pane: the context in use and how the last turn
 /// ended, for the handover point (N8).
-#[derive(Default, Debug)]
+#[derive(Default)]
 pub struct Meter {
+    pub(crate) limit: Mutex<limit::Limit>,
+    pub(crate) goal: Mutex<Option<goal::Goal>>,
     pub endpoint_changed: std::sync::atomic::AtomicBool,
     pub history_changed: std::sync::atomic::AtomicBool,
     /// Tokens in the context at the newest model call.
@@ -232,7 +236,7 @@ struct Inner {
     /// Prompts' pictures as the pane shows them, decoded once by message identity.
     pictures: BTreeMap<String, Vec<claude_switch_core::transcript::Picture>>,
     /// The questions of each call shown as a form, by call id.
-    forms: BTreeMap<String, Vec<Question>>,
+    forms: std::collections::HashMap<AskKey, Vec<Question>>,
     ask_revision: u64,
     /// The custom commands of `~/.claude/commands` and the folder's `.claude/commands`, read when
     /// the tab opens and after each turn.
@@ -248,6 +252,9 @@ struct Inner {
     child_built: Option<(String, u64)>,
     /// An undo asked for while a turn ran: staged once the turn is over.
     pending_undo: Option<(String, bool)>,
+    /// A finished turn would have asked for the title while a goal might still want the last model
+    /// calls: it is asked for once no goal does.
+    title_waits: bool,
     /// How many pages of prompts are drawn, from the newest (Earlier adds one).
     pages: usize,
     /// Prompts in a page: `PAGE_PROMPTS`, fewer in tests.
@@ -388,7 +395,7 @@ impl NativePort {
             kept: live::Kept::default(),
             live: Vec::new(),
             running: Vec::new(),
-            forms: BTreeMap::new(),
+            forms: Default::default(),
             ask_revision: 0,
             pictures: BTreeMap::new(),
             early: Vec::new(),
@@ -397,6 +404,7 @@ impl NativePort {
             meter,
             pages: 1,
             pending_undo: None,
+            title_waits: false,
             mcp_waiting: Vec::new(),
             viewing: None,
             child_built: None,
@@ -458,6 +466,11 @@ impl Inner {
         self.early.push(Update::PutBack { id: id.to_owned(), text });
     }
 
+    /// A goal is active and may still ask for a model call: its review, or its next round.
+    fn goal_may_call(&self) -> bool {
+        self.meter.goal.lock().unwrap().as_ref().is_some_and(|g| g.active)
+    }
+
     fn start_turn(&mut self) {
         if self.status.run != RunState::Running {
             self.status.run = RunState::Running;
@@ -469,6 +482,7 @@ impl Inner {
     fn send_text(&mut self, id: String, text: PromptText, expected: Option<&RevertInfo>) -> bool {
         use claude_switch_agent::session::ActionError;
 
+        self.meter.limit.lock().unwrap().clear();
         if !text.pictures.is_empty() {
             if self.waiting_for_pictures.iter().any(|(waiting, _)| waiting == &id) {
                 return true;
@@ -626,10 +640,10 @@ impl Inner {
         if name == question::NAME {
             match question::questions(&input) {
                 Ok(questions) => {
-                    let mut form = form_ask(key, &questions);
+                    let mut form = form_ask(key.clone(), &questions);
                     form.subagent = subagent;
                     self.status.asks.push(Ask::Form(form));
-                    self.forms.insert(id, questions);
+                    self.forms.insert(key, questions);
                     self.status_changed = true;
                 }
                 // Questions the form cannot show go back to the model as an error.
@@ -709,6 +723,12 @@ impl Inner {
                 ended: c.ended_ms,
             })
             .collect();
+        if self.viewing.as_ref().is_some_and(|id| !rows.iter().any(|c| &c.id == id)) {
+            self.viewing = None;
+            self.status.panels.viewing = None;
+            self.child_built = None;
+            self.built = None;
+        }
         if *self.status.panels.children != rows {
             self.status.panels.children = Arc::new(rows);
             self.status_changed = true;
@@ -763,7 +783,7 @@ impl Inner {
             Ask::Permission(p) => p.key.id != id || p.key.session != session,
             Ask::Form(f) => f.key.id != id || f.key.session != session,
         });
-        if self.status.asks.is_empty() && session == self.session.id() {
+        if session == self.session.id() && !self.session.is_asking() {
             self.start_turn();
         }
         self.status_changed = true;
@@ -871,7 +891,7 @@ impl Inner {
             }
             Command::FormReply { key, answer } => {
                 self.status.answers.processed += 1;
-                let questions = self.forms.remove(&key.id).unwrap_or_default();
+                let questions = self.forms.remove(&key).unwrap_or_default();
                 let answers: Vec<Vec<String>> = (0..questions.len())
                     .map(|i| match answer.get(&format!("q{i}")) {
                         Some(serde_json::Value::String(s)) => vec![s.clone()],
@@ -885,7 +905,7 @@ impl Inner {
             }
             Command::FormCancel { key } => {
                 self.status.answers.processed += 1;
-                self.forms.remove(&key.id);
+                self.forms.remove(&key);
                 self.answered(
                     &key.session,
                     &key.id,
@@ -1009,11 +1029,15 @@ impl Inner {
                         true
                     }
                 };
-                if queued && (self.session.is_running() || self.session.is_asking()) {
-                    self.notice(WAIT);
-                } else if queued && self.meter.jobs.load(std::sync::atomic::Ordering::Relaxed) {
-                    self.notice(WAITS_FOR_JOBS);
-                } else if !queued && matches!(self.status.notice.as_deref(), Some(WAIT | WAITS_FOR_JOBS)) {
+                if queued {
+                    self.meter.limit.lock().unwrap().clear();
+                    self.session.switching(true);
+                    if self.session.is_running() || self.session.is_asking() {
+                        self.notice(WAIT);
+                    } else if self.meter.jobs.load(std::sync::atomic::Ordering::Relaxed) {
+                        self.notice(WAITS_FOR_JOBS);
+                    }
+                } else if matches!(self.status.notice.as_deref(), Some(WAIT | WAITS_FOR_JOBS)) {
                     self.status.notice = None;
                     self.status_changed = true;
                 }
@@ -1102,8 +1126,13 @@ impl Inner {
     }
 
     fn stop(&mut self) {
-        if self.session.is_running() || self.session.is_asking() {
-            self.session.stop();
+        self.meter.limit.lock().unwrap().clear();
+        if let Some(goal) = self.meter.goal.lock().unwrap().as_mut() {
+            goal.pause("Paused");
+        }
+        let active = self.session.is_running() || self.session.is_asking();
+        self.session.stop();
+        if active {
             self.status.run = RunState::Stopping;
             self.status_changed = true;
         }
@@ -1176,6 +1205,13 @@ impl Inner {
                 self.status_changed = true;
             }
             Event::Idle(end) => {
+                if let Some(goal) = self.meter.goal.lock().unwrap().as_mut() {
+                    if end == End::TurnLimit && goal.active {
+                        goal.at_limit(&self.session)
+                    } else {
+                        goal.ended(end == End::Done);
+                    }
+                }
                 self.status.run = RunState::Idle;
                 self.load_commands();
                 self.turn_diff();
@@ -1186,6 +1222,7 @@ impl Inner {
                 self.meter.full.store(full, std::sync::atomic::Ordering::Relaxed);
                 self.status.asks.clear();
                 self.forms.clear();
+                self.children();
                 // What the turn streamed and the conversation does not hold is the model's text only
                 // here. The session says whether all of it is stored; an id stored after all is taken
                 // out first (text, a tool call, then the next call fails before the window drains). The
@@ -1211,18 +1248,25 @@ impl Inner {
                 };
                 let reason = match end {
                     End::Done => {
-                        self.session.name_itself();
+                        if self.goal_may_call() {
+                            self.title_waits = true;
+                        } else {
+                            self.session.name_itself();
+                        }
                         None
                     }
                     End::Stopped => None,
                     End::TurnLimit => {
-                        self.notice("The turn stopped at its limit of model calls. Send a message to go on.");
+                        self.notice(&format!("{}. Send a message to go on.", self.session.budget_notice()));
                         None
                     }
                     End::Failed { kind, message } => Some(match kind {
                         Failure::Auth => "The gateway refused the key. Check it in Settings › Native agent.".to_owned(),
                         Failure::ContextFull => CONTEXT_FULL.to_owned(),
-                        Failure::Exhausted => "The gateway's account is out of usage for now.".to_owned(),
+                        Failure::Exhausted => {
+                            self.exhausted(&message);
+                            "This account is out of usage for now.".to_owned()
+                        }
                         Failure::Other => message.chars().take(300).collect(),
                     }),
                 };
@@ -1282,7 +1326,8 @@ impl Inner {
         let applied = match result {
             Ok((summary, basis)) => {
                 if quiet
-                    && (self.session.is_running()
+                    && (self.session.automatic().is_err()
+                        || self.session.is_running()
                         || self.session.is_asking()
                         || self.session.version() != basis
                         || self.status.revert.is_some())
@@ -1382,6 +1427,14 @@ impl Inner {
             self.status.sessions = Some(SessionList { request, rows: Ok(rows.into()) });
             self.status_changed = true;
         }
+        let extra = self.session.take_review_cost_nanos();
+        if extra != 0 {
+            let context = &mut self.status.panels.context;
+            context.total_cost_nanos = context.total_cost_nanos.saturating_add(extra);
+            context.root_cost_nanos = context.root_cost_nanos.saturating_add(extra);
+            context.estimated = Some(true);
+            self.status_changed = true;
+        }
         let mut out = std::mem::take(&mut self.early);
         let compacted = self.meter.compacted.lock().unwrap().take();
         if let Some((quiet, result)) = compacted {
@@ -1407,7 +1460,21 @@ impl Inner {
                 self.status_changed = true;
             }
         }
-        let idle = self.status.run == RunState::Idle && self.status.asks.is_empty();
+        let idle = self.status.run == RunState::Idle
+            && self.status.asks.is_empty()
+            && !self.status.panels.children.iter().any(|c| c.state.active());
+        let switching = self.meter.switch.lock().unwrap().is_some();
+        self.advance_limit(idle && !switching);
+        self.advance_goal(
+            !switching && idle && self.status.run == RunState::Idle && self.status.native_limit.is_none(),
+        );
+        if self.title_waits && !self.goal_may_call() {
+            self.title_waits = false;
+            self.session.name_itself();
+        }
+        let idle = idle
+            && self.status.run == RunState::Idle
+            && (switching || !self.status.native_goal.as_ref().is_some_and(|g| g.active));
         self.meter.idle.store(idle, std::sync::atomic::Ordering::Relaxed);
         let mut since = self.meter.idle_since.lock().unwrap();
         if !idle {
@@ -1440,6 +1507,10 @@ impl Inner {
     /// Undo to prompt `message_id`: a turn that runs is stopped first, and the undo is staged
     /// once it is over.
     fn stage_undo(&mut self, message_id: String, files: bool) {
+        self.meter.limit.lock().unwrap().clear();
+        if let Some(goal) = self.meter.goal.lock().unwrap().as_mut() {
+            goal.pause("Paused");
+        }
         if self.session.is_running() || self.session.is_asking() {
             self.pending_undo = Some((message_id.clone(), files));
             self.status.revert_busy = Some(RevertBusy::Interrupting { message_id });

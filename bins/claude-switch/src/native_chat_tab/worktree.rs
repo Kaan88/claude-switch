@@ -32,6 +32,7 @@ impl AppState {
         let folder = from.folder.clone().ok_or("The tab has no working folder.")?;
         let old = from.native.clone().ok_or("The source is not a native tab.")?;
         let native = NativeTab {
+            scheduled: None,
             session: crate::opencode_chat::new_session_id(),
             edits: false,
             auto: false,
@@ -127,6 +128,7 @@ fn native_worktree_shots() {
             st.finish_native_worktree(
                 CreatedWorktree { path: checkout.path().to_owned(), has_submodules: true },
                 NativeTab {
+                    scheduled: None,
                     session: "worktree-fixture".into(),
                     endpoint: "Fixture".into(),
                     model: "fixture".into(),

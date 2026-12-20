@@ -75,6 +75,7 @@ pub(super) const IMPORT_MCP: u32 = 15093;
 const ALLOWED: u32 = 15100;
 /// The browser switch: Browse in Switch's MCP list, on or off.
 pub(super) const BROWSER: u32 = 15095;
+pub(super) const GOAL_REVIEWER: u32 = 15097;
 const SHOWN_ALLOWED: usize = 300;
 
 /// A search provider's rows (M5 L9): `SEARCH_FIRST + place * SEARCH_STRIDE + part`.
@@ -171,6 +172,7 @@ pub(super) fn owns(id: u32) -> bool {
         || id >= FIRST
         || (RULE..RULE + SHOWN_RULES as u32).contains(&id)
         || (MCP_FIRST..=BROWSER).contains(&id)
+        || id == GOAL_REVIEWER
         || (ALLOWED..ALLOWED + SHOWN_ALLOWED as u32).contains(&id)
         || (SEARCH_FIRST..=ADD_SEARCH).contains(&id)
         || native_instructions::owns(id)
@@ -211,9 +213,31 @@ pub(super) fn store_name() -> &'static str {
     }
 }
 
+fn reviewers(st: &AppState) -> Vec<(String, String)> {
+    st.config
+        .native_agent
+        .endpoints
+        .iter()
+        .flat_map(|e| e.models.iter().map(|m| (e.name.clone(), m.id.clone())))
+        .collect()
+}
+
 pub(super) fn rows(st: &AppState) -> Vec<Row> {
-    let mut rows = Vec::new();
     let page = &st.native_page;
+    let models = reviewers(st);
+    let labels: Vec<_> = models.iter().map(|(e, m)| format!("{e} · {m}")).collect();
+    let mut names = vec!["Tab’s model"];
+    names.extend(labels.iter().map(String::as_str));
+    let selected = st.config.native_agent.goal_reviewer.as_ref().map_or(0, |r| {
+        models.iter().position(|x| x == r).map_or_else(
+            || {
+                names.push("Unavailable");
+                names.len() - 1
+            },
+            |i| i + 1,
+        )
+    });
+    let mut rows = Vec::new();
     for e in st.config.native_agent.endpoints.iter().take(SHOWN_ENDPOINTS) {
         let Some(&i) = page.endpoint_slots.get(&e.name) else { continue };
         if e.chatgpt {
@@ -243,6 +267,7 @@ pub(super) fn rows(st: &AppState) -> Vec<Row> {
         rows.push(end_rows(i));
     }
     rows.extend(native_providers::add_rows(st));
+    rows.push(Row::choice(GOAL_REVIEWER, "Goal reviewer", &names, selected).help("Use the tab’s endpoint."));
     rows.extend(native_instructions::rows(st));
     rows.extend(rule_rows(st));
     rows.extend(mcp_rows(st));
@@ -896,6 +921,15 @@ pub(super) fn apply(st: &mut AppState, id: u32, value: Option<Value>) {
         (ADD, None) if native_providers::adding(st) => native_providers::add(st),
         (ADD, None) => add(st),
         (ADD_CHATGPT, None) => add_chatgpt(st),
+        (GOAL_REVIEWER, Some(Value::Choice(c))) => {
+            st.config.native_agent.goal_reviewer = if c == 0 {
+                None
+            } else {
+                let Some(r) = reviewers(st).get(c - 1).cloned() else { return };
+                Some(r)
+            };
+            save(st);
+        }
         (id, value) if (native_providers::PICK..native_providers::ADD_ROWS_END).contains(&id) => {
             if !native_providers::new_change(st, id, value) {
                 return;
@@ -1772,6 +1806,20 @@ mod tests {
         apply(&mut st, id(0, REMOVE_KEY), None);
         wait(&mut st);
         assert_eq!(claude_switch_core::secret::read(&roots, "GPT").unwrap(), None);
+    }
+
+    #[test]
+    fn native_goal_reviewer_follows_the_tab_or_a_named_endpoint_and_model() {
+        let mut st = demo();
+        add_one(&mut st, "Review", "http://example.invalid", 1);
+        st.config.native_agent.endpoints[0].models =
+            vec![NativeModel { id: "small".into(), context_window: None, manual_window: false, efforts: Vec::new() }];
+        assert!(owns(GOAL_REVIEWER));
+        assert!(st.config.native_agent.goal_reviewer.is_none());
+        apply(&mut st, GOAL_REVIEWER, Some(Value::Choice(1)));
+        assert_eq!(st.config.native_agent.goal_reviewer, Some(("Review".into(), "small".into())));
+        apply(&mut st, GOAL_REVIEWER, Some(Value::Choice(0)));
+        assert!(st.config.native_agent.goal_reviewer.is_none());
     }
 
     #[test]

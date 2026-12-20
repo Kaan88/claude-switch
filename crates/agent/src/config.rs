@@ -100,7 +100,7 @@ impl fmt::Debug for RequestGuard {
 pub const MIN_MAX_TOKENS: i32 = 32_000;
 
 /// The default number of model answers since the user's last message before a turn stops and asks.
-pub const DEFAULT_MAX_TURNS: u32 = 200;
+pub const DEFAULT_MAX_TURNS: u32 = 1000;
 /// The default number of model answers a turn that background work started may make on its own.
 pub const DEFAULT_WAKE_TURNS: u32 = 40;
 
@@ -124,7 +124,7 @@ pub struct Config {
     /// The model's context window in tokens, from the catalogue or Settings (D8).
     pub context_window: Option<u64>,
     pub effort: Effort,
-    /// Model answers since the last message the user wrote before a turn stops and asks
+    /// Model calls since the last message the user wrote before a turn stops and asks
     /// (`budget`); a notice of background work does not start the count over. `0`: no limit.
     pub max_turns: u32,
     /// Model answers a turn that only a notice of background work started may make, inside
@@ -182,6 +182,8 @@ pub struct Config {
     pub own_folder: Option<PathBuf>,
     /// The MCP servers the session starts (A3).
     pub mcp_servers: Vec<crate::mcp::ServerSpec>,
+    /// One counter shared by this session and all its subagents.
+    pub(crate) calls: Option<std::sync::Arc<crate::session::Calls>>,
     /// A subagent's: its parent's servers, shared.
     pub(crate) shared_mcp: Option<std::sync::Arc<crate::mcp::Mcp>>,
     pub(crate) capture_scope: Option<Vec<uuid::Uuid>>,
@@ -246,6 +248,7 @@ impl Config {
             global: crate::instructions::Global::None,
             own_folder: None,
             mcp_servers: Vec::new(),
+            calls: None,
             shared_mcp: None,
             capture_scope: None,
             command_output: None,

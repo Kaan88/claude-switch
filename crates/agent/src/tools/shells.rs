@@ -76,6 +76,9 @@ pub(crate) enum Delivery {
 
 /// What ends the work.
 enum Work {
+    /// A subagent's run in the background (`crate::subagents`): `Subagents` ends it, and answers it
+    /// through [`Shells::answered`].
+    Agent,
     Command(tree::Tree),
     /// An MCP call: cancelled through its token. The server, the connection it goes over and the
     /// tool with its input tell whether another call is the same one.
@@ -400,7 +403,7 @@ impl Background {
         match &self.work {
             Work::Command(tree) => tree.end(),
             Work::Call { cancel, .. } => cancel.cancel(),
-            Work::Gone { .. } => {}
+            Work::Agent | Work::Gone { .. } => {}
         }
     }
 
@@ -1085,6 +1088,28 @@ impl Shells {
         self.notify();
     }
 
+    /// Lists a subagent's background run, started by the Task call `call`, under its own ID. The
+    /// start is a record of the ledger at once, and the run is known by its launching message: an
+    /// answer that comes before the step's tool responses are saved is kept (`Background::launch`).
+    pub(crate) fn agent(self: &Arc<Self>, title: String, call: &str) -> Arc<Background> {
+        // Each execution, including a resume, has its own durable work ID.
+        let work = Arc::new(Background::new(title, call, Work::Agent, None));
+        self.register(&work, format!("agent_{}", uuid::Uuid::new_v4().simple()));
+        work
+    }
+
+    /// The subagent's run `work` ended with `answer`: its end goes into the ledger like any other.
+    pub(crate) fn answered(self: &Arc<Self>, work: &Background, answer: &Result<String, String>, stopped: bool) {
+        let text = match answer {
+            Ok(t) | Err(t) => t,
+        };
+        work.collect(text.as_bytes());
+        work.finish(
+            if stopped { Ending::Killed } else { Ending::Exit(i32::from(answer.is_err())) },
+            &Arc::downgrade(self),
+        );
+    }
+
     #[cfg(test)]
     pub(crate) fn fixture_child(&self, id: String) -> Arc<Background> {
         let b = Arc::new(Background::new("child".into(), "task", Work::Gone { call: false, wait: None }, None));
@@ -1317,8 +1342,8 @@ impl Drop for Shells {
 fn status_line(shell: &Background, ending: Option<Ending>) -> String {
     match ending {
         None => "Status: running".into(),
-        Some(Ending::Exit(0)) if shell.is_call() => "Status: answered".into(),
-        Some(Ending::Exit(_)) if shell.is_call() => "Status: answered with an error".into(),
+        Some(Ending::Exit(0)) if shell.is_call() || shell.is_agent() => "Status: answered".into(),
+        Some(Ending::Exit(_)) if shell.is_call() || shell.is_agent() => "Status: answered with an error".into(),
         Some(Ending::Exit(code)) => format!("Status: finished, exit code {code}"),
         Some(Ending::Killed) => "Status: ended with KillShell".into(),
         Some(Ending::Failed(e)) => format!("Status: could not be waited for: {e}"),

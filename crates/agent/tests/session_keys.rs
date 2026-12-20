@@ -224,7 +224,7 @@ fn a_side_question_a_title_and_a_subagent_carry_the_key_in_use() {
         fake::anthropic_turn(&[], &[first_child], Tokens::default()),
         said("Child one."),
         said("Parent one."),
-        said("Title: \"Keys\""),
+        said(&format!("{} {B1}", "T".repeat(70))),
         said("Side."),
         fake::anthropic_turn(&[], &[second_child], Tokens::default()),
         said(&format!("Child two, told of {B1}.")),
@@ -246,6 +246,7 @@ fn a_side_question_a_title_and_a_subagent_carry_the_key_in_use() {
         let _ = told.recv_timeout(Duration::from_millis(20));
     }
     assert_eq!(s.side_question("Which?".into()).run().unwrap().text, "Side.");
+    assert!(s.title().unwrap().ends_with("[key remo…"));
     // The turn, the child, the turn's end, the title, the side question.
     assert_eq!(keys_sent(&model), vec![Some(B1.to_owned()); 5]);
 

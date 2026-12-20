@@ -1,7 +1,7 @@
 //! Cross the session boundaries with a deterministic waiter. The last
 //! assertion is on the provider request, independent of the delivery scan.
 use super::*;
-use crate::fake::{self, FakeModel, Tokens};
+use crate::fake::{self, Call, FakeModel, Reply, Tokens};
 use crate::tools::shells::{Background, BashOutput, Ending, Shells};
 use crate::{Format, Secret};
 use oi_kit_provider_types::conversation::message::MessageErrorKind;
@@ -911,4 +911,285 @@ fn a_long_result_can_be_paged_after_handover_and_restart() {
         assert!(all.starts_with(&text) && all.ends_with("REPORT_END"));
     }
     std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// Waits until no turn of `s` runs.
+fn rested(s: &Session, what: &str) {
+    let until = Instant::now() + Duration::from_secs(15);
+    while s.is_running() {
+        assert!(Instant::now() < until, "{what}");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// Waits until the model saw its `n`th request.
+fn requested(model: &FakeModel, n: usize, what: &str) {
+    let until = Instant::now() + Duration::from_secs(15);
+    while model.model_requests().len() < n {
+        assert!(Instant::now() < until, "{what}");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+fn body(model: &FakeModel, at: usize) -> String {
+    model.model_requests()[at].json()["messages"].to_string()
+}
+
+fn settings(model: &FakeModel, folder: &std::path::Path) -> Config {
+    let mut config = Config::new(Format::Anthropic, &model.url, Secret::new("k"), "sonnet");
+    config.cwd = folder.to_owned();
+    config.claude_home = None;
+    config
+}
+
+fn opened(name: &str, config: &Config) -> Session {
+    let file = config.cwd.join(format!("{name}.jsonl"));
+    Session::open_file(name, config.clone(), &file, Arc::new(|| ())).unwrap()
+}
+
+fn ok(_: usize) -> Reply {
+    fake::anthropic_turn(&["ok"], &[], Tokens::default())
+}
+
+/// A goal the user sets or resumes after Stop goes on with work of its own. What ran when Stop
+/// came waits for a message of the user's own, also inside the goal's rounds: it is not told when
+/// a round starts, not steered into one and not saved by a settle. The user's next message tells
+/// it once.
+#[test]
+fn a_goal_after_stop_leaves_the_work_stop_holds_for_the_user() {
+    for during_the_round in [false, true] {
+        let case = if during_the_round { "ended inside the round" } else { "ended before the round" };
+        let mut replies: Vec<Reply> = (0..8).map(ok).collect();
+        let (tx, rx) = std::sync::mpsc::channel();
+        if during_the_round {
+            replies[1] = Reply::Gate(
+                rx,
+                Box::new(fake::anthropic_turn(&[], &[Call("t", "Glob", json!({"pattern": "*"}))], Tokens::default())),
+            );
+        }
+        let model = FakeModel::start(replies);
+        let dir = std::env::temp_dir().join(format!("cs-ledger-goal-{}", uuid::Uuid::new_v4()));
+        let s = opened("source", &settings(&model, &dir));
+        {
+            let store = s.inner.store.clone();
+            let ledger = s.inner.tools.context().shells.clone();
+            let launch = |call: &str, b: &Background| {
+                store.append(request(call, "Bash", json!({"command":"work","run_in_background":true}))).unwrap();
+                store.append(response(call, &format!("{}{}.", crate::tools::shells::STARTED, b.id()))).unwrap();
+            };
+            s.send("start");
+            rested(&s, case);
+            assert_eq!(model.model_requests().len(), 1, "{case}");
+            let older = ledger.fixture(false);
+            launch("launch", &older);
+            // Stop while the older command runs, then a goal again.
+            s.stop();
+            assert!(!s.send_if_idle("automatic"), "{case}: Stop holds automatic work");
+            if !during_the_round {
+                finish(&ledger, &older);
+            }
+            assert!(s.request_goal(false), "{case}");
+            assert!(s.send_if_idle("Work toward the goal"), "{case}");
+            if during_the_round {
+                requested(&model, 2, case);
+                finish(&ledger, &older);
+                tx.send(()).unwrap();
+            }
+            rested(&s, case);
+            let told = model.model_requests().len();
+            for at in 1..told {
+                assert!(!body(&model, at).contains("REPORT_END"), "{case}: request {at}");
+            }
+            // Work the goal started goes on as before: its end wakes the tab.
+            let fresh = ledger.fixture(false);
+            launch("second", &fresh);
+            fresh.collect(b"FRESH_END");
+            fresh.finish(Ending::Exit(0), &Arc::downgrade(&ledger));
+            requested(&model, told + 1, &format!("{case}: the new work wakes the tab"));
+            rested(&s, case);
+            let woken = body(&model, told);
+            assert_eq!(woken.matches("FRESH_END").count(), 1, "{case}");
+            assert!(!woken.contains("REPORT_END"), "{case}");
+            // A later round does not bring it in either, and nothing else starts for it.
+            assert!(s.send_if_idle("Continue toward the goal"), "{case}");
+            rested(&s, case);
+            let before = model.model_requests().len();
+            assert!(!body(&model, before - 1).contains("REPORT_END"), "{case}");
+            std::thread::sleep(Duration::from_millis(800));
+            assert_eq!(model.model_requests().len(), before, "{case}: no turn for the held work");
+            s.settle().unwrap();
+            assert!(
+                !s.conversation().messages().iter().any(|m| m.as_concat_text().contains("REPORT_END")),
+                "{case}: a settle saves nothing of it"
+            );
+            // A message of the user's own releases it, once.
+            s.send("continue");
+            rested(&s, case);
+            let request = body(&model, before);
+            assert_eq!(request.matches("REPORT_END").count(), 1, "{case}: {request}");
+            assert!(request.contains(&format!("<task-id>{}</task-id>", older.id())), "{case}");
+            std::thread::sleep(Duration::from_millis(800));
+            assert_eq!(model.model_requests().len(), before + 1, "{case}");
+            assert!(!s.inner.has_news(), "{case}");
+        }
+        drop(s);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+}
+
+/// A background child that ends while a slow blocking Task of the same step still holds the tool
+/// results back keeps its answer: its start is in the ledger from the moment it is listed, and the
+/// request's message is in the conversation. A start that waits to be saved is not a start that
+/// was undone.
+#[test]
+fn a_child_that_ends_before_its_start_is_saved_keeps_its_answer() {
+    for untold_on_close in [false, true] {
+        let case = if untold_on_close { "reopened with the end untold" } else { "told before the responses" };
+        let model = FakeModel::start((0..4).map(ok).collect());
+        let dir = std::env::temp_dir().join(format!("cs-ledger-child-{}", uuid::Uuid::new_v4()));
+        let settings = settings(&model, &dir);
+        let id = {
+            let s = opened("source", &settings);
+            let store = s.inner.store.clone();
+            let ledger = s.inner.tools.context().shells.clone();
+            store.append(Message::user().with_text("first").with_generated_id_if_missing()).unwrap();
+            // The model asked for a child in the background. The response with its ID is not
+            // saved yet: a slow blocking Task of the same step holds both responses back.
+            store
+                .append(request(
+                    "task",
+                    "Task",
+                    json!({"description":"check","prompt":"check","run_in_background":true}),
+                ))
+                .unwrap();
+            let work = ledger.agent("check".into(), "task");
+            finish(&ledger, &work);
+            assert!(
+                !store.snapshot().messages().iter().any(|m| m.as_concat_text().contains(work.id())),
+                "{case}: only the ledger knows the start"
+            );
+            assert!(s.inner.has_news(), "{case}: the answer is kept");
+            if untold_on_close {
+                // The tab closes before the step's results were saved, without saving the telling.
+                *ledger.sealed.lock().unwrap() = true;
+            } else {
+                store
+                    .append(response(
+                        "task",
+                        &format!("{}{}. Subagent ID: child.", crate::subagents::STARTED, work.id()),
+                    ))
+                    .unwrap();
+                s.settle().unwrap();
+                let last = s.conversation().messages().last().unwrap().as_concat_text();
+                assert_eq!(last.matches("REPORT_END").count(), 1, "{case}: {last}");
+            }
+            let id = work.id().to_owned();
+            drop((store, ledger));
+            id
+        };
+        let s = opened("source", &settings);
+        s.send("continue");
+        rested(&s, case);
+        let request = body(&model, 0);
+        assert_eq!(request.matches("REPORT_END").count(), 1, "{case}: {request}");
+        assert!(request.contains(&format!("<task-id>{id}</task-id>")), "{case}");
+        s.send("once more");
+        rested(&s, case);
+        // Every request carries the whole conversation: the notice is in it once, not twice.
+        assert_eq!(body(&model, 1).matches("REPORT_END").count(), 1, "{case}: told exactly once");
+        let tag = format!("<task-id>{id}</task-id>");
+        assert_eq!(
+            s.conversation().messages().iter().filter(|m| m.as_concat_text().contains(&tag)).count(),
+            1,
+            "{case}"
+        );
+        drop(s);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+}
+
+/// Another program moved the file's time without changing a byte. That is not a change:
+/// automatic work waits for the whole comparison and goes on, so no goal pauses and no planned
+/// continuation is lost.
+#[test]
+fn an_unchanged_file_whose_time_moved_does_not_stop_automatic_work() {
+    let model = FakeModel::start((0..4).map(ok).collect());
+    let dir = std::env::temp_dir().join(format!("cs-ledger-touch-{}", uuid::Uuid::new_v4()));
+    let s = opened("source", &settings(&model, &dir));
+    s.send("start");
+    rested(&s, "the first turn");
+    let file = s.inner.file.as_ref().unwrap().clone();
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(file.path())
+        .unwrap()
+        .set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000))
+        .unwrap();
+    assert_eq!(file.current(), crate::history::Current::Checking, "only the time moved: nothing is known yet");
+    s.automatic().expect("an unchanged file is not a change");
+    assert_eq!(file.current(), crate::history::Current::Same);
+    assert!(s.send_if_idle("Continue the task that reached the usage limit."));
+    rested(&s, "the continuation");
+    assert_eq!(model.model_requests().len(), 2);
+    drop(s);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// A model change that fails after the session saved what ended untold leaves that notice to
+/// nobody unless the session asks about it: the tab wakes once it may, and the end is told once.
+#[test]
+fn a_failed_model_change_still_gets_the_saved_news_to_the_model() {
+    let model = FakeModel::start((0..4).map(|_| fake::anthropic_turn(&["seen"], &[], Tokens::default())).collect());
+    let dir = std::env::temp_dir().join(format!("cs-ledger-change-{}", uuid::Uuid::new_v4()));
+    let s = opened("source", &settings(&model, &dir));
+    {
+        let store = s.inner.store.clone();
+        let ledger = s.inner.tools.context().shells.clone();
+        s.send("start");
+        rested(&s, "the first turn");
+        store.append(request("launch", "Bash", json!({}))).unwrap();
+        let b = ledger.fixture(false);
+        store.append(response("launch", &format!("{}{}.", crate::tools::shells::STARTED, b.id()))).unwrap();
+        store.append(Message::assistant().with_text("started")).unwrap();
+        finish(&ledger, &b);
+        // The change saves what ended untold first, then fails: the old session goes on.
+        assert!(s.switch_model::<()>(|| Err("open failed".into())).is_err());
+        assert!(s.inner.has_news(), "the saved notice is news until a request carries it");
+        requested(&model, 2, "the saved notice starts a turn");
+        rested(&s, "the turn after the failed change");
+        let request = body(&model, 1);
+        assert_eq!(request.matches("REPORT_END").count(), 1, "{request}");
+        std::thread::sleep(Duration::from_millis(800));
+        assert_eq!(model.model_requests().len(), 2, "told once");
+        assert!(!s.inner.has_news());
+        // A compaction afterwards does not tell it again.
+        s.compact("summary", s.version()).unwrap();
+        assert!(!s.inner.has_news());
+    }
+    drop(s);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn review_uses_the_live_endpoint_and_masks_replaced_keys_in_both_directions() {
+    let dir = tempfile::tempdir().unwrap();
+    let model = FakeModel::start(vec![fake::anthropic_turn(&["fixture-old fixture-new"], &[], Tokens::default())]);
+    let other = FakeModel::start(vec![]);
+    let mut config = settings(&model, dir.path());
+    config.api_key = Secret::new("fixture-old");
+    let before = opened("review", &config);
+    config.api_key = Secret::new("fixture-new");
+    let session = before.reopen_file(config.clone(), Arc::new(|| ()), None).unwrap();
+    assert!(session.request_goal(false));
+    let review = session.begin_review().unwrap().unwrap();
+    let mut wrong = config.clone();
+    wrong.base_url = other.url.clone();
+    assert!(review.complete(&wrong, "review", "{}").is_err());
+    let answer = review.complete(&config, "review", r#"{"goal":"fixture-old fixture-new"}"#).unwrap();
+    assert!(other.model_requests().is_empty());
+    let sent = body(&model, 0);
+    for key in ["fixture-old", "fixture-new"] {
+        assert!(!answer.contains(key) && !sent.contains(key));
+    }
+    assert!(sent.contains("key removed") && answer.contains("key removed"));
 }

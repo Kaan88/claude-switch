@@ -462,6 +462,7 @@ pub fn revoke_with_timeout(revoke_url: &str, grant: &Grant, timeout: Duration) -
 /// A signed-in account as a request's credentials: the access token, refreshed shortly before it
 /// ends (one refresh at a time), each new grant handed to `save`.
 pub struct Signed {
+    account: Option<String>,
     grant: tokio::sync::Mutex<Grant>,
     pub(crate) registration: ring::digest::Digest,
     token_url: String,
@@ -496,7 +497,13 @@ impl Signed {
             &ring::digest::SHA256,
             serde_json::to_vec(&(&token_url, &grant.client_id)).expect("strings serialize").as_slice(),
         );
+        let account = grant.id_token.as_deref().and_then(|token| {
+            let c = claims(token);
+            let sub = c["sub"].as_str()?;
+            Some(format!("{}:{}", sub, c["https://api.openai.com/auth"]["chatgpt_account_id"].as_str().unwrap_or("")))
+        });
         Arc::new(Signed {
+            account,
             registration,
             grant: tokio::sync::Mutex::new(grant),
             token_url,
@@ -511,6 +518,11 @@ impl Signed {
     /// refresh under way is not kept.
     pub fn end(&self) {
         self.ended.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Stable across refreshes, unavailable after sign-out.
+    pub fn account(&self) -> Option<&str> {
+        self.account.as_deref().filter(|_| !self.is_ended())
     }
 
     pub fn is_ended(&self) -> bool {

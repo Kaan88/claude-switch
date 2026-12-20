@@ -203,6 +203,13 @@ fn result(b: &Background, read: usize) -> (String, String, usize) {
         return (text.to_owned(), note, b.total());
     }
     let tail = &text[text.ceil_char_boundary(text.len().saturating_sub(max))..];
+    if b.is_agent() {
+        return (
+            tail.to_owned(),
+            note + "Only the end of the reply is here. Resume the subagent for more detail.",
+            read,
+        );
+    }
     (tail.to_owned(), note + "Only the end of its output is here. BashOutput gives the rest, part by part.", read)
 }
 

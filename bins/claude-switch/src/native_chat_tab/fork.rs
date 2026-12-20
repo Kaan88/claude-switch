@@ -103,6 +103,7 @@ impl AppState {
 fn fork_tab(old: &NativeTab) -> NativeTab {
     NativeTab {
         session: crate::opencode_chat::new_session_id(),
+        scheduled: None,
         edits: false,
         auto: false,
         network: false,
@@ -114,6 +115,7 @@ fn fork_tab(old: &NativeTab) -> NativeTab {
 #[test]
 fn a_fork_starts_with_its_tab_permission_switches_off() {
     let original = NativeTab {
+        scheduled: Some(serde_json::from_value(serde_json::json!({"at": 42, "proof": vec![0u8; 32]})).unwrap()),
         session: "original".into(),
         endpoint: "fixture".into(),
         model: "model".into(),
@@ -125,5 +127,6 @@ fn a_fork_starts_with_its_tab_permission_switches_off() {
     let fork = fork_tab(&original);
     assert!(!fork.edits && !fork.auto && !fork.network);
     assert_ne!(fork.session, original.session);
+    assert!(fork.scheduled.is_none());
     assert_eq!((&fork.endpoint, &fork.model, &fork.effort), (&original.endpoint, &original.model, &original.effort));
 }

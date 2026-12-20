@@ -889,14 +889,11 @@ fn a_notice_a_failed_request_never_delivered_is_told_again_after_a_compaction() 
     assert_eq!(t.background().len(), 2, "the first one stays on screen; the model reads the second");
 }
 
-/// `reply` with its first piece `delay` later, so that a command the call before it started has
-/// ended by the time the model's next answer is in: its notice comes between two steps.
-fn slow(delay: Duration, reply: Reply) -> Reply {
-    let Reply::Sse(mut chunks) = reply else { return reply };
-    if let Some(first) = chunks.first_mut() {
-        first.0 = delay;
-    }
-    Reply::Sse(chunks)
+/// Let a model answer through only once the previous command has ended.
+/// Process startup on a busy Windows runner can outlast a fixed delay.
+fn gated_failure(id: &str) -> (mpsc::Sender<()>, Reply) {
+    let (tx, rx) = mpsc::channel();
+    (tx, Reply::Gate(rx, Box::new(turn(&[failing(id)]))))
 }
 
 /// A command that fails at once (a shell still takes a second to start on a busy machine).
@@ -907,32 +904,35 @@ fn failing(id: &str) -> Call<'_> {
 
 #[test]
 fn notices_do_not_start_the_model_call_budget_over() {
-    let ids: Vec<String> = (0..12).map(|i| format!("b{i}")).collect();
-    let replies = ids.iter().map(|id| slow(Duration::from_millis(1500), turn(&[failing(id)]))).collect();
+    let (gates, replies): (Vec<_>, Vec<_>) = (0..6).map(|i| gated_failure(&format!("b{i}"))).unzip();
     let model = FakeModel::start(replies);
     let mut t = open_with(&model, &folder("budget"), |c| c.max_turns = 6);
     t.s.send("keep trying");
+    for (i, gate) in gates.into_iter().enumerate() {
+        t.ended(i);
+        gate.send(()).unwrap();
+    }
     t.turns(1);
     assert!(matches!(t.last_end(), Some(End::TurnLimit)), "{:?}", t.events);
     assert_eq!(model.model_requests().len(), 6, "the budget since the user wrote");
     let last = sent(&model, 5);
-    assert!(last.matches("<task-notification>").count() >= 3, "the notices came between the steps: {last}");
+    assert!(last.matches("<task-notification>").count() >= 4, "the notices came between the steps: {last}");
 }
 
 #[test]
 fn a_wake_has_a_budget_of_its_own() {
-    let replies = vec![
-        turn(&[start("b1", &after("a", "built it", 0))]),
-        say("It runs."),
-        slow(Duration::from_millis(1500), turn(&[failing("c1")])),
-        slow(Duration::from_millis(1500), turn(&[failing("c2")])),
-        slow(Duration::from_millis(1500), turn(&[failing("c3")])),
-    ];
+    let mut replies = vec![turn(&[start("b1", &after("a", "built it", 0))]), say("It runs.")];
+    let (gates, calls): (Vec<_>, Vec<_>) = ["c1", "c2", "c3"].into_iter().map(gated_failure).unzip();
+    replies.extend(calls);
     let model = FakeModel::start(replies);
     let mut t = open_with(&model, &folder("wake-budget"), |c| c.wake_turns = 3);
     t.s.send("build");
     t.turns(1);
     t.go("a");
+    for (i, gate) in gates.into_iter().enumerate() {
+        t.ended(i + 1);
+        gate.send(()).unwrap();
+    }
     t.turns(2);
     assert_eq!(t.wakes(), 1);
     assert!(matches!(t.last_end(), Some(End::TurnLimit)), "{:?}", t.events);
@@ -1126,4 +1126,38 @@ fn a_forks_first_command_has_its_own_notice_and_offset() {
     assert_eq!(news(&model, 7).matches("fresh result").count(), 1);
     assert_eq!(reopened.wakes(), 0);
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_failed_model_switch_rechecks_waiting_news() {
+    let model = FakeModel::start(vec![turn(&[start("b", &after("a", "ok", 0))]), say("running"), say("done")]);
+    let mut t = open(&model, &folder("switch-failed"));
+    t.s.send("start");
+    t.turns(1);
+    t.s.switching(true);
+    t.go("a");
+    t.ended(1);
+    t.calm();
+    assert_eq!(t.wakes(), 0);
+    t.s.switching(false);
+    t.turns(2);
+    assert_eq!(t.wakes(), 1);
+}
+
+#[test]
+fn title_consumes_a_call_and_cannot_exceed_the_limit() {
+    for limit in [1, 2] {
+        let model = FakeModel::start(vec![say("ok"), say("title")]);
+        let mut t = open_with(&model, &folder(&format!("title-{limit}")), |c| c.max_turns = limit);
+        t.s.send("start");
+        t.turns(1);
+        t.s.name_itself();
+        if limit == 2 {
+            t.until("title", |t| t.s.title().is_some());
+        } else {
+            t.calm();
+        }
+        assert!(t.s.automatic().is_err());
+        assert_eq!(model.model_requests().len(), limit as usize);
+    }
 }

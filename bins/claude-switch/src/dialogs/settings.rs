@@ -1319,6 +1319,7 @@ mod tests {
                 native_page::NEW_URL,
                 native_page::ADD,
                 native_page::ADD_CHATGPT,
+                native_page::GOAL_REVIEWER,
                 native_instructions::SOURCE,
                 native_instructions::CREATE,
                 native_instructions::SKILLS,

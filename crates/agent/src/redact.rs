@@ -167,6 +167,7 @@ const WORDS: &[&str] = &[
     "metadata",
     "mimeType",
     "native-agent",
+    "native-budget",
     "notificationType",
     "num_turns",
     "operation",

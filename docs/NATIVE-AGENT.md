@@ -178,6 +178,7 @@ skills, and the tools of the tab's MCP servers.
 The agent need not wait for a long command, a long call of an MCP server or a worker's job. It goes
 on, or ends its turn, and is told when the work ends.
 
+- **Subagents** wait by default. Task returns a subagent ID. Pass it as `resume` in the same open session for another turn with the original model, tools and history. With `run_in_background` the answer comes as a notification, also when a slow call of the same step delays its saving. Permission questions still come to you. Stop ends these children too.
 - **Commands:** started in the background, or moved there when they reach their time limit (2
   minutes unless the call says otherwise, 10 at most). A moved command is ended after 4 hours; one
   started in the background may be a server and has no limit.
@@ -189,9 +190,15 @@ While a turn runs, the news goes in after the current step. When the tab is idle
 and a small "Task notification" line in the chat says why. Endings close together make one message.
 Text in the message box is not touched. You are notified at the end of that turn as of any other.
 
-The news is not your message, so it does not start a turn's budget of model calls over: the budget
-counts from the last message you wrote. A turn that only news starts may make 40 model calls of its
-own. You are told when a turn stops at either limit, and nothing starts by itself after that.
+Stop or Undo during an automatic summary discards it. A handover you asked for goes on once its summary is written;
+the new session then waits for you.
+
+The tab can make up to 1,000 model calls after each message you write. This includes calls by
+subagents, goal rounds, reviews, the title request and scheduled continuations. The count starts
+over when your message enters the conversation, including while a turn is running. Taking a queued
+message back leaves the count alone. The count survives a restart or model change. Subagents
+leave the last 20 calls for the parent to finish and report. The limit notice lists the calls by use. A turn started by background news can use up to 40 of those calls. At the limit the goal
+pauses and the tab waits for you.
 
 Nothing starts by itself after **Stop**, after a failed turn (an error, a used-up limit, the limit of
 model calls), while a question or permission waits for you, while an undo is staged, or in a tab just
@@ -206,7 +213,7 @@ data, marked as not coming from you.
 Each end reaches the model once. A telling counts only when it is in what the model reads: what a
 compaction hides before the model answered, what an undo takes out, what could not be saved, is told
 again. Stop holds back results from work running at that moment until your next message is saved.
-Starting other work or switching models does not release them. When you close the tab, pick another
+Starting other work, resuming a goal or switching models does not release them. When you close the tab, pick another
 model or write a handover, the tab saves the results first. If saving fails, the tab stays open so
 you can retry.
 
@@ -219,23 +226,17 @@ When a handover is ready, a separate notice brings the new session the results t
 ### How it works
 
 - `tools/shells.rs` is the session's ledger. Each start, change to a worker wait, cancellation and
-  end is a native record in the session file. The same writer and pending queue as for tool results
-  save them in order. Reopening restores completed work even when its notice is still visible.
-  A start with no end is reported as lost. The launching message distinguishes a pending tool
-  response from an undone start, even when a provider reuses a call ID. Each stopped run records
-  how many saved user submissions will release it. Automatic rounds do not advance that count.
-- Bash logs and background archives share the private user cache and its 2 GB limit.
-  If the account cache is unavailable, Switch tries a private temporary directory for the same user.
-  Both locations count toward the same quota.
-  Commands can still run with a bounded in-memory preview if neither location is available.
-  The ledger saves the final redacted preview of unread output when a command ends.
-  Later reads use every endpoint key the session still knows. If the keys are unavailable after
-  restart, Switch shows the saved preview and gives the log location.
-  Closing the tab gives a command whose process already ended up to a second to drain its output
-  and save its final record; commands still running get a checkpoint. A preview a handover takes
-  over is masked with the destination's keys too; the source's record stays as it is.
-  Large background call results keep a redacted archive in the same cache and a tail in the ledger.
-  Cache files expire after seven days and may be removed earlier to stay within the quota.
+  end is a native record in the session file, a subagent's background run included. The same writer
+  and pending queue as for tool results save them in order. Reopening restores completed work even
+  when its notice is still visible. A start with no end is reported as lost. The launching message
+  distinguishes a pending tool response from an undone start, even when a provider reuses a call ID.
+  Each stopped run records how many saved user submissions will release it. Automatic rounds do not
+  advance that count, so a goal that is set or resumed after Stop goes on with new work while what
+  Stop held back waits for the user's message.
+- Output stays available by ID. Memory holds the first 16 KB and a rolling tail of about 1 MB.
+  Results over 32 KiB keep a bounded prefix on disk and the end in the ledger, up to 200 MB
+  together. The writer masks sensitive text in place and moves the file to `<session>.undo/work`.
+  Missing bytes are reported. Opening the session for writing removes archives over seven days old.
 - `news::delivery` caches its result per conversation version. It reads structured IDs, byte ranges and end status from notices and tool responses.
   The next request includes visible messages and the model has already seen messages it answered
   before compaction. A failed request is no answer. Undoing a read restores its range. Only the
@@ -247,9 +248,12 @@ When a handover is ready, a separate notice brings the new session the results t
   lift Stop, even if held, restored and retried after a failed save, or sent later from the
   checkpoint saved before it left. Publication and switching
   share a lock so no ending can arrive between that last check and the switch.
-- `budget.rs` counts the model calls of a turn from the last message the user wrote (after oi-kit's
-  `max_turns`, Apache-2.0); a notice is not the user's message. `Config::wake_turns` is what a turn
-  that only a notice started may do.
+- `session/autonomy.rs` admits automatic work (a goal's round, a review, a wake) and counts the
+  tab's model calls at dispatch, shared with the subagents, the reviewer and the title request; the
+  history records the count. Only one writer can hold a conversation file, and automatic work checks
+  that the file still holds what the tab read and wrote: the file's end and time at once, and, when
+  only the time moved, the whole file compared off the thread. `budget.rs` also keeps a turn that
+  only news started to `Config::wake_turns` calls.
 - The message has Claude Code's `<task-notification>` shape and `origin`, which Switch's transcript
   readers know. In a running turn it is wrapped in `<system-reminder>`, as a steered message is.
 - Each call shares ownership of its server process. A handover reuses a running server when
@@ -273,6 +277,22 @@ When a handover is ready, a separate notice brings the new session the results t
 - The rules and much of the wording follow OpenCode (MIT): `packages/core/src/tool/plugin/shell.ts`,
   `shell/result.ts` and PR #63699, read at `c3a0e3dea16b`. Its issue #55981 (a report beside the
   answer to a question confused the model) is why answers come first.
+
+## Goals
+
+Choose **Set goal…** in a native tab's menu. The tab starts work when idle. Each finished round gets a separate review. A missing result starts another round with what is missing. A blocker, a failed review, two rounds without progress or the round limit pauses the goal. The limit uses the goal setting in Settings › Chat (five by default, counting the first round).
+
+Use **Pause**, **Edit goal…** or **Clear goal** above the toolbar or in the tab menu. Pause leaves the current turn to finish. Stop pauses the goal, ends the turn and all subagents, and cancels any planned continuation. A command can finish in the background. Its result waits for your next message. Undo removes the subagents started in the undone turns. Questions and permissions wait for your answer as usual. Switch keeps the goal text in the session's marks and reopens it paused. Setting or resuming a goal after Stop starts a fresh round count and uses the remaining model calls. Work that ran when you stopped still waits for a message of your own, also inside the goal's rounds; work the goal starts itself is told as usual. While a goal is active, the title request waits for it. At the call limit, **Resume with fresh budget** starts a new allowance. The estimated cost includes reviews at the reviewer's price.
+
+**Settings › Native agent › Goal reviewer** defaults to the model, address and account the tab is using. A model change takes effect before the next round. Starting or resuming a goal uses the selected reviewer. It receives only the goal and bounded recent results as data in a separate request without tools.
+
+## Usage limits
+
+After a usage limit, **Try again** continues the interrupted task. When the provider gives a reset time and Switch can identify the account, **Continue at HH:MM** schedules one continuation at that local time. The notice uses the provider’s time zone when given and local time otherwise. It shows the local date for another day. Past or unknown reset times and waits longer than eight days leave only Try again. Nothing is scheduled until you choose it. **Cancel**, Stop, sending a message or changing models cancels it. A repeated limit needs a new choice. A paused goal stays paused.
+
+The saved tab carries the choice across a restart. If the tab is more than 30 minutes late, it waits for you to choose **Try again**. Reopening a conversation separately does not schedule anything. Switch checks the session, last failed turn, folder, endpoint, model and sign-in or API key again. A changed credential invalidates the choice. Anonymous endpoints offer only **Try again**. For gateways, Switch can identify the gateway credential only. A gateway must keep that credential tied to the same upstream account.
+
+Explicit reset fields in provider errors, timestamps and Claude's local reset notices are supported. An ordinary retry delay does not count as a reset time.
 
 ## In the tab
 
@@ -480,6 +500,7 @@ cargo run --release -p claude-switch-agent --example cache_trial -- \
   endpoints, never to a provider of the list.
 - Picture attachments use image parts. A path in message text stays text. Models known to take
   only text get an image omission marker in replayed history.
+- Goal reviews use the selected reviewer model on the tab’s endpoint.
 - WebFetch fetches the address the model asks for, after you allow it.
 - WebSearch sends the query to your search provider, after you allow it.
 - Summaries for compaction and handovers go to the handover writer in Settings.

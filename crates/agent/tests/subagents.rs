@@ -111,10 +111,13 @@ fn a_reused_task_call_id_starts_a_new_child() {
     until(&s, &wake, "first idle", idle);
     s.send("second");
     let events = until(&s, &wake, "second idle", idle);
-    assert_eq!(s.children().len(), 2);
+    let children = s.children();
+    assert_eq!(children.len(), 2);
+    assert_ne!(children[0].id, children[1].id);
+    let expected = format!("Subagent ID: {}\n\nSecond child answer", children[1].id);
     assert!(events.iter().any(|event| matches!(
         event,
-        Event::ToolResult { id, output, .. } if id == "reused-task" && output == "Second child answer"
+        Event::ToolResult { id, output, .. } if id == "reused-task" && output == &expected
     )));
     use claude_switch_agent::shown::ShownKind;
     let results: Vec<_> = s
@@ -125,7 +128,7 @@ fn a_reused_task_call_id_starts_a_new_child() {
             _ => None,
         })
         .collect();
-    assert_eq!(results, ["First child answer", "Second child answer"]);
+    assert!(results == [format!("Subagent ID: {}\n\nFirst child answer", children[0].id), expected]);
 }
 
 #[test]
@@ -379,4 +382,309 @@ fn an_agent_file_gives_its_instructions_tools_model_and_effort() {
     assert!(last.contains("Looks fine.") && last.contains("There is no agent named ghost"), "{last}");
     let states: Vec<_> = s.children().iter().map(|c| (c.kind.clone(), c.state)).collect();
     assert_eq!(states, [("reviewer".to_owned(), ChildState::Done), ("ghost".to_owned(), ChildState::Failed)]);
+}
+
+#[test]
+fn resume_keeps_the_conversation_and_model_only_in_its_own_session() {
+    let model = FakeModel::start(vec![
+        fake::anthropic_turn(
+            &[],
+            &[Call("one", "Task", json!({"description":"Read","prompt":"first step","model":"haiku"}))],
+            Tokens::default(),
+        ),
+        fake::anthropic_turn(&["first result"], &[], Tokens::default()),
+        fake::anthropic_turn(&["done"], &[], Tokens::default()),
+    ]);
+    let (s, wake) = open(&model, "resume");
+    s.send("start");
+    until(&s, &wake, "idle", idle);
+    let id = s.children()[0].id.clone();
+    assert!(model.model_requests()[2].json()["messages"].to_string().contains(&id));
+    let again = || {
+        fake::anthropic_turn(
+            &[],
+            &[Call("two", "Task", json!({"description":"Check","prompt":"second step","resume":id}))],
+            Tokens::default(),
+        )
+    };
+    model.push(again());
+    model.push(fake::anthropic_turn(&["second result"], &[], Tokens::default()));
+    model.push(fake::anthropic_turn(&["done"], &[], Tokens::default()));
+    s.send("continue");
+    until(&s, &wake, "idle", idle);
+    let r = model.model_requests();
+    assert_eq!(s.children().len(), 1);
+    assert_eq!(r[4].json()["model"], "haiku");
+    let m = r[4].json()["messages"].to_string();
+    assert!(m.contains("first step") && m.contains("first result") && m.contains("second step"));
+    assert_eq!(r[5].json()["messages"].to_string().matches("first result").count(), 1);
+    model.push(again());
+    model.push(fake::anthropic_turn(&["done"], &[], Tokens::default()));
+    let (other, wake) = open(&model, "other");
+    other.send("continue");
+    until(&other, &wake, "idle", idle);
+    assert!(other.children().is_empty());
+    assert!(model.model_requests()[7].json()["messages"].to_string().contains("Unknown subagent"));
+}
+
+#[test]
+fn background_permission_waits_after_parent_idle_then_wakes_once_or_stops() {
+    for stop in [false, true] {
+        // The child and parent may reach the provider in either order.
+        let ask = || fake::anthropic_turn(&[], &[Call("b", "Bash", json!({"command":"echo test"}))], Tokens::default());
+        let model = FakeModel::start(vec![
+            fake::anthropic_turn(
+                &[],
+                &[Call("task", "Task", json!({"description":"Check","prompt":"check","run_in_background":true}))],
+                Tokens::default(),
+            ),
+            ask(),
+            ask(),
+            fake::anthropic_turn(&["waiting"], &[], Tokens::default()),
+            fake::anthropic_turn(&["child done"], &[], Tokens::default()),
+            fake::anthropic_turn(&["finished"], &[], Tokens::default()),
+        ]);
+        let (s, wake) = open(&model, "background");
+        s.send("start");
+        until(&s, &wake, "asks", |_, s| s.is_asking() && s.children()[0].state == ChildState::Asking);
+        s.answer("b", Answer::Reject);
+        until(&s, &wake, "idle", idle);
+        let id = s.children()[0].id.clone();
+        drop(s.child(&id));
+        assert_eq!(model.model_requests().len(), 4);
+        if stop {
+            s.stop();
+            until(&s, &wake, "stopped", |_, s| s.children()[0].state == ChildState::Stopped);
+            assert_eq!(model.model_requests().len(), 4);
+        } else {
+            s.answer_child(&id, "b", Answer::Reject);
+            let events = until(&s, &wake, "woke", idle);
+            assert_eq!(events.iter().filter(|e| matches!(e, Event::Woke)).count(), 1);
+            let r = model.model_requests();
+            assert_eq!(r.len(), 6);
+            assert_eq!(r[5].json()["messages"].to_string().matches("child done").count(), 1);
+        }
+    }
+}
+
+#[test]
+fn automatic_turns_require_the_only_writer_and_unchanged_history() {
+    let model = FakeModel::start(vec![]);
+    let config = Config::new(Format::Anthropic, &model.url, Secret::default(), "sonnet");
+    let file = std::env::temp_dir().join(format!("{}.jsonl", uuid::Uuid::new_v4()));
+    let open = || Session::open_file("s", config.clone(), &file, Arc::new(|| {}));
+    let s = open().unwrap();
+    // A second tab reads the file (one writer a session); it starts no automatic work.
+    let reader = open().unwrap();
+    assert!(reader.writer_status().is_err());
+    assert!(!reader.send_if_idle("goal"));
+    drop(reader);
+    std::fs::write(&file, b"{}\n").unwrap();
+    assert!(!s.send_if_idle("retry"));
+    drop(s);
+    let s = open().unwrap();
+    std::fs::write(&file, b"[]\n").unwrap();
+    assert!(!s.send_if_idle("goal"));
+    assert!(model.model_requests().is_empty());
+}
+
+#[test]
+fn background_child_lifetime_follows_undo_stop_and_owner() {
+    for action in ["undo", "failed-undo", "stop", "close"] {
+        let ask = || fake::anthropic_turn(&[], &[Call("b", "Bash", json!({"command":"echo test"}))], Tokens::default());
+        let model = FakeModel::start(vec![
+            fake::anthropic_turn(
+                &[],
+                &[Call("task", "Task", json!({"description":"check","prompt":"check","run_in_background":true}))],
+                Tokens::default(),
+            ),
+            ask(),
+            ask(),
+            fake::anthropic_turn(&["done"], &[], Tokens::default()),
+        ]);
+        let file = std::env::temp_dir().join(format!("{}.jsonl", uuid::Uuid::new_v4()));
+        let mut config = Config::new(Format::Anthropic, &model.url, Secret::default(), "sonnet");
+        config.cwd = file.parent().unwrap().to_owned();
+        config.claude_home = None;
+        let (tx, rx) = mpsc::channel();
+        let open = || {
+            Session::open_file(
+                "s",
+                config.clone(),
+                &file,
+                Arc::new({
+                    let tx = tx.clone();
+                    move || {
+                        let _ = tx.send(());
+                    }
+                }),
+            )
+            .unwrap()
+        };
+        let s = open();
+        let prompt = s.send("start");
+        until(&s, &rx, "both ask", |_, s| s.is_asking() && s.children()[0].state == ChildState::Asking);
+        s.answer("b", Answer::Reject);
+        until(&s, &rx, "idle", idle);
+        let id = s.children()[0].id.clone();
+        let child = s.child(&id).unwrap();
+        match action {
+            "failed-undo" => {
+                std::fs::create_dir_all(file.with_extension("undo").join("staged.json")).unwrap();
+                assert!(s.stage_undo(&prompt, false).is_err());
+                assert!(s.child(&id).is_some() && child.is_asking());
+                s.stop();
+            }
+            "undo" => {
+                s.stage_undo(&prompt, false).unwrap();
+                assert!(s.child(&id).is_none() && s.children().is_empty());
+                assert!(child.shown().is_empty());
+                let boundary = s.undo_boundary().unwrap();
+                model.push(fake::anthropic_turn(
+                    &[],
+                    &[Call("again", "Task", json!({"description":"again","prompt":"go","resume":id}))],
+                    Tokens::default(),
+                ));
+                model.push(fake::anthropic_turn(&["done"], &[], Tokens::default()));
+                s.try_send("again", Some(&boundary)).unwrap();
+                until(&s, &rx, "idle", idle);
+                assert!(s.children().is_empty());
+            }
+            "stop" => {
+                s.stop();
+                until(&s, &rx, "child stops", |_, s| s.children()[0].state == ChildState::Stopped);
+                assert!(!s.send_if_idle("automatic"));
+                drop(s);
+                let reopened = open();
+                reopened.settle().unwrap();
+                assert!(
+                    !reopened
+                        .shown()
+                        .iter()
+                        .any(|x| matches!(x.kind, claude_switch_agent::shown::ShownKind::Background(_)))
+                );
+            }
+            _ => {
+                let retained = s.handle();
+                drop(s);
+                assert!(!child.is_asking());
+                drop(retained);
+            }
+        }
+        assert!(!child.is_asking());
+    }
+}
+
+#[test]
+fn child_and_parent_draw_from_one_budget() {
+    let model = FakeModel::start(vec![
+        fake::anthropic_turn(
+            &[],
+            &[Call("t", "Task", json!({"description":"check","prompt":"check"}))],
+            Tokens::default(),
+        ),
+        fake::anthropic_turn(&[], &[Call("read", "Read", json!({"file_path":"missing.txt"}))], Tokens::default()),
+        fake::anthropic_turn(&["ok"], &[], Tokens::default()),
+    ]);
+    let mut config = Config::new(Format::Anthropic, &model.url, Secret::default(), "sonnet");
+    config.max_turns = 22;
+    let (tx, rx) = mpsc::channel();
+    let s = Session::open(
+        "limited",
+        config,
+        Conversation::empty(),
+        Arc::new(move || {
+            let _ = tx.send(());
+        }),
+    )
+    .unwrap();
+    s.send("start");
+    let events = until(&s, &rx, "limited", idle);
+    assert!(events.iter().any(|e| matches!(e, Event::Idle(claude_switch_agent::End::Done))));
+    assert_eq!(model.model_requests().len(), 3);
+    assert!(model.model_requests()[2].json()["messages"].to_string().contains("reserved for the parent"));
+    assert!(s.budget_notice().contains("tab 2, subagents 1"));
+    for _ in 0..19 {
+        drop(s.begin_review().unwrap().unwrap());
+    }
+    assert!(s.automatic().is_err());
+}
+
+#[test]
+fn reviews_and_continuations_keep_the_count_on_reopen() {
+    let model = FakeModel::start(vec![fake::anthropic_turn(&["ok"], &[], Tokens::default())]);
+    let mut config = Config::new(Format::Anthropic, &model.url, Secret::default(), "sonnet");
+    config.max_turns = 1;
+    let file = std::env::temp_dir().join(format!("{}.jsonl", uuid::Uuid::new_v4()));
+    let (tx, rx) = mpsc::channel();
+    let wake: claude_switch_agent::Wake = Arc::new(move || {
+        let _ = tx.send(());
+    });
+    let open = || Session::open_file("s", config.clone(), &file, wake.clone()).unwrap();
+    let s = open();
+    drop(s.begin_review().unwrap().unwrap());
+    let next = s.reopen_file(config.clone(), wake.clone(), None).unwrap();
+    assert!(!next.send_if_idle("continue"));
+    drop(s);
+    drop(next);
+    let s = open();
+    assert!(s.begin_review().is_err());
+    assert!(!s.send_if_idle("retry"));
+    s.send("fresh");
+    until(&s, &rx, "idle", idle);
+    assert_eq!(model.model_requests().len(), 1);
+}
+
+#[test]
+fn resumed_child_refreshes_the_key_and_masks_both_keys_in_its_result() {
+    let model = FakeModel::start(vec![
+        fake::anthropic_turn(
+            &[],
+            &[Call("one", "Task", json!({"description":"Read","prompt":"first"}))],
+            Tokens::default(),
+        ),
+        fake::anthropic_turn(&["first result"], &[], Tokens::default()),
+        fake::anthropic_turn(&["done"], &[], Tokens::default()),
+    ]);
+    let dir = std::env::temp_dir().join(format!("cs-resume-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut config = Config::new(Format::Anthropic, &model.url, Secret::new("fixture-earlier"), "sonnet");
+    config.cwd = dir.clone();
+    config.claude_home = None;
+    let key = Arc::new(std::sync::Mutex::new("fixture-earlier"));
+    let saved = key.clone();
+    let (tx, wake) = mpsc::channel();
+    let file = dir.join("parent.jsonl");
+    let s = Session::open_tab(
+        "parent".into(),
+        config,
+        Some(&file),
+        Arc::new(move || {
+            let _ = tx.send(());
+        }),
+        Some(Arc::new(move || Ok(Secret::new(*saved.lock().unwrap())))),
+    )
+    .unwrap();
+    s.send("start");
+    until(&s, &wake, "first", idle);
+    let id = s.children()[0].id.clone();
+    *key.lock().unwrap() = "fixture-later";
+    s.key_change_flag().store(true, std::sync::atomic::Ordering::Release);
+    model.push(fake::anthropic_turn(
+        &[],
+        &[Call("two", "Task", json!({"description":"Check","prompt":"second","resume":id}))],
+        Tokens::default(),
+    ));
+    model.push(fake::anthropic_turn(&["fixture-earlier and fixture-later"], &[], Tokens::default()));
+    model.push(fake::anthropic_turn(&["done"], &[], Tokens::default()));
+    s.send("continue");
+    until(&s, &wake, "resumed", idle);
+    let requests = model.model_requests();
+    assert!(requests[4].headers.values().any(|value| value.contains("fixture-later")));
+    let result = requests[5].json()["messages"].to_string();
+    assert!(result.contains("[key removed] and [key removed]"));
+    assert!(!result.contains("fixture-"));
+    drop(s);
+    assert!(!std::fs::read_to_string(file).unwrap().contains("fixture-"));
+    let _ = std::fs::remove_dir_all(dir);
 }

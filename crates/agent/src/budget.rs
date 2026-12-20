@@ -1,8 +1,5 @@
-//! The model-call budget of a turn (after oi-kit's `max_turns`, Apache-2.0): after
-//! `Config::max_turns` model answers since the last message the user wrote, the turn stops and
-//! asks. A notice of background work is the program's, not the user's, so it does not start the
-//! count over, also when it comes between two steps; a turn that only a notice starts (the
-//! session woke) has a budget of its own, `Config::wake_turns`, inside the same count.
+//! Stop before inference when the shared call budget is spent. Only the smaller
+//! wake limit is local to the conversation (after oi-kit's max_turns, Apache-2.0).
 
 use anyhow::Result;
 use async_trait::async_trait;
@@ -15,7 +12,7 @@ use oi_kit_provider_types::conversation::message::{Message, MessageErrorKind};
 use rmcp::model::Role;
 
 pub(crate) struct Budget {
-    pub max_turns: u32,
+    pub calls: std::sync::Arc<crate::session::Calls>,
     pub wake_turns: u32,
 }
 
@@ -46,13 +43,21 @@ where
         };
         let Some(start) = kickoff(true) else { return not_applicable() };
         let turn = &messages[start..];
-        if ends_turn(turn) || self.max_turns == 0 {
+        if ends_turn(turn) {
             return not_applicable();
         }
         let woke = crate::news::is_news(&messages[start]);
         let since_user = kickoff(false).unwrap_or(start);
-        let over = assistant_turn_count(&messages[since_user..]) >= self.max_turns
-            || (woke && assistant_turn_count(turn) >= self.wake_turns.min(self.max_turns));
+        // A wake starts after a turn that ended with an answer of the model's own (nothing starts
+        // by itself after a stopped or failed one); notices that come into the wake do not start
+        // its count over, as the user's message would.
+        let since_wake = if woke {
+            (since_user + 1..start).rev().find(|&i| ends_turn(&messages[i..i + 1])).map(|i| i + 1)
+        } else {
+            None
+        };
+        let over = self.calls.exhausted()
+            || since_wake.is_some_and(|at| assistant_turn_count(&messages[at..]) >= self.wake_turns);
         if !over {
             return not_applicable();
         }
@@ -73,23 +78,19 @@ mod tests {
     }
 
     /// What a turn may still do, as [`Budget::run`] decides it from a conversation.
-    fn stops(max: u32, wake: u32, messages: &[Message]) -> bool {
+    fn stops(used: u32, max: u32, wake: u32, messages: &[Message]) -> bool {
         let runtime = crate::runtime::get();
         runtime.block_on(async {
-            let budget = Budget { max_turns: max, wake_turns: wake };
+            let calls = crate::session::Calls::new(max, None, None);
+            for _ in 0..used {
+                calls.calling(crate::session::Caller::Parent).unwrap();
+            }
+            let budget = Budget { calls, wake_turns: wake };
             let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
             let emitter = Emitter::new(tx, tokio_util::sync::CancellationToken::new());
-            !matches!(
-                <Budget as Operation<(), Message>>::run(
-                    &budget,
-                    &(),
-                    &Conversation::new_unvalidated(messages.to_vec()),
-                    &emitter,
-                )
-                .await
-                .unwrap(),
-                OperationResult::NotApplicable
-            )
+            let result: OperationResult<Message> =
+                budget.run(&(), &Conversation::new_unvalidated(messages.to_vec()), &emitter).await.unwrap();
+            !matches!(result, OperationResult::NotApplicable)
         })
     }
 
@@ -105,18 +106,18 @@ mod tests {
     #[test]
     fn a_notice_does_not_start_the_budget_over() {
         let mut m = vec![Message::user().with_text("build"), call("a"), result("a"), call("b"), result("b"), notice()];
-        assert!(stops(2, 40, &m), "two answers since the user wrote");
-        assert!(!stops(3, 40, &m));
-        assert!(!stops(6, 1, &m), "a notice inside a user turn is not a wake");
+        assert!(stops(2, 2, 40, &m), "two answers since the user wrote");
+        assert!(!stops(2, 3, 40, &m));
+        assert!(!stops(0, 6, 1, &m), "a notice inside a user turn is not a wake");
         m.last_mut().unwrap().metadata.set_operation_note("background", "steered", serde_json::json!(true));
         m.push(call("c"));
         m.push(result("c"));
-        assert!(!stops(6, 1, &m), "a step after a steered notice keeps the user budget");
-        assert!(stops(3, 40, &m), "a third answer since the user wrote");
+        assert!(!stops(0, 6, 1, &m), "a step after a steered notice keeps the user budget");
+        assert!(stops(3, 3, 40, &m), "a third answer since the user wrote");
         m.push(Message::user().with_text("and now?"));
         m.push(call("d"));
         m.push(result("d"));
-        assert!(!stops(3, 40, &m), "the user's message starts the count over");
+        assert!(!stops(1, 3, 40, &m), "the user's message starts the count over");
     }
 
     /// A turn a notice starts has a budget of its own, inside the count since the user wrote.
@@ -125,16 +126,17 @@ mod tests {
         let mut m = vec![Message::user().with_text("build"), call("a"), result("a"), call("b"), result("b")];
         m.push(Message::assistant().with_text("They run."));
         m.push(notice());
-        assert!(!stops(4, 2, &m), "nothing answered yet in the wake");
-        let mut steered = notice();
-        steered.metadata.set_operation_note("background", "steered", serde_json::json!(true));
-        m.extend([call("c"), result("c"), steered, call("d"), result("d")]);
-        assert!(stops(4, 2, &m), "the wake's own limit is reached");
-        assert!(!stops(6, 5, &m), "not the user's");
+        assert!(!stops(3, 4, 2, &m), "nothing answered yet in the wake");
+        m.extend([call("c"), result("c")]);
+        // Another ending comes into the wake: it does not start the wake's count over either.
+        m.push(notice());
+        m.extend([call("d"), result("d")]);
+        assert!(stops(5, 7, 2, &m), "the wake's own limit is reached");
+        assert!(!stops(5, 6, 5, &m), "not the user's");
         m.extend([call("e"), result("e"), call("f"), result("f")]);
-        assert!(stops(6, 5, &m), "six answers since the user wrote, whatever turn made them");
+        assert!(stops(7, 7, 5, &m), "seven answers since the user wrote, whatever turn made them");
         // A finished turn is left alone.
         m.push(Message::assistant().with_text("Done."));
-        assert!(!stops(4, 2, &m));
+        assert!(!stops(7, 7, 2, &m));
     }
 }

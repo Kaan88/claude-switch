@@ -68,6 +68,7 @@ const ACT_REDO: u32 = 3;
 pub(super) const ACT_RETRY_HISTORY: u32 = 4;
 pub(super) const ACT_REVIEW_WORK: u32 = 5;
 const ACT_NEW_CHAT: u32 = 6;
+const NATIVE: u32 = 20;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum ToolbarHit {
@@ -132,6 +133,7 @@ pub(super) enum ComposerAction {
     Stop,
     StartServer,
     RetryHistory,
+    NativeAction(u32),
     ReviewWork,
     OpenTerminal,
     ListSessions(u64),
@@ -731,7 +733,8 @@ impl Composer {
         let rsend = Rect::new(r.right() - SEND - 1.0, row_y, SEND, SEND);
         let pill_y = row_y + (SEND - CHIP_H) / 2.0;
 
-        let running = matches!(status.run, RunState::Running | RunState::Stopping);
+        let running = matches!(status.run, RunState::Running | RunState::Stopping)
+            || self.native && status.panels.children.iter().any(|c| c.state.active());
         let stopping = status.run == RunState::Stopping;
         let has_text = !self.pictures.is_empty() || self.saved_draft().has_content();
         let link_ready = matches!(status.link, LinkState::Ready { .. });
@@ -1315,6 +1318,7 @@ impl Composer {
                     InfoHit::Action(ACT_START_SERVER) => ComposerAction::StartServer,
                     InfoHit::Action(ACT_OPEN_TERMINAL) => ComposerAction::OpenTerminal,
                     InfoHit::Action(ACT_REDO) => ComposerAction::Redo,
+                    InfoHit::Action(id) if self.native && id >= NATIVE => ComposerAction::NativeAction(id - NATIVE),
                     _ => ComposerAction::Redraw,
                 };
             }
@@ -1335,7 +1339,9 @@ impl Composer {
                     ToolbarHit::Send if draft.as_ref() == Some(&self.prompt()) => self.try_send(status, outgoing_count),
                     ToolbarHit::Send => ComposerAction::Redraw,
                     ToolbarHit::Stop => {
-                        if status.run == RunState::Running {
+                        if status.run == RunState::Running
+                            || self.native && status.panels.children.iter().any(|c| c.state.active())
+                        {
                             ComposerAction::Stop
                         } else {
                             ComposerAction::Redraw
@@ -2036,6 +2042,57 @@ pub(super) fn state_infobar(status: &Status, native: bool) -> Option<InfoBar> {
                     "Redo",
                     ActionKind::Accent,
                 ));
+            }
+            if let Some(line) = &status.native_limit {
+                use crate::native_chat::limit::{ARM, CANCEL, TRY};
+                let bar = InfoBar::new(Severity::Warning, "Usage limit", "").closable(false).side_actions(true);
+                if let Some(time) = &line.time {
+                    if line.armed {
+                        return Some(
+                            InfoBar::new(Severity::Info, "Usage limit", format!("Will continue at {time}"))
+                                .closable(false)
+                                .side_actions(true)
+                                .action_with(NATIVE + CANCEL, "Cancel", ActionKind::Secondary),
+                        );
+                    }
+                    return Some(
+                        bar.action_with(NATIVE + ARM, format!("Continue at {time}"), ActionKind::Secondary)
+                            .action_with(NATIVE + TRY, "Try again", ActionKind::Secondary),
+                    );
+                }
+                return Some(bar.action_with(NATIVE + TRY, "Try again", ActionKind::Secondary));
+            }
+            if let Some(goal) = &status.native_goal {
+                use crate::native_chat::goal::{END_ACTIVE, END_PAUSED, FRESH, PAUSE, RESUME};
+                return Some(
+                    InfoBar::new(Severity::Info, &goal.title, &goal.detail)
+                        .closable(false)
+                        .side_actions(true)
+                        .action_with(
+                            NATIVE
+                                + if goal.exhausted {
+                                    FRESH
+                                } else if goal.active {
+                                    PAUSE
+                                } else {
+                                    RESUME
+                                },
+                            if goal.exhausted {
+                                "Resume with fresh budget"
+                            } else if goal.active {
+                                "Pause"
+                            } else {
+                                "Resume"
+                            },
+                            ActionKind::Secondary,
+                        )
+                        .action_with(NATIVE, "Edit goal…", ActionKind::Secondary)
+                        .action_with(
+                            NATIVE + if goal.active { END_ACTIVE } else { END_PAUSED },
+                            "Clear goal",
+                            ActionKind::Secondary,
+                        ),
+                );
             }
             match status.run {
                 RunState::Broken => {

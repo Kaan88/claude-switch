@@ -21,6 +21,17 @@
 
 - Native chats can switch models, compact and hand over after recovering a partial history write.
 - Native sends ask before committing a staged undo. Recovered drafts stay in the message box or in a separate draft row until you send them.
+- A native goal that is set or resumed after Stop no longer brings back the results Stop held back: they wait for your next message. A subagent that finishes before its answer could be saved keeps it. Another program's rewrite of a session file is still found after Switch writes to it, and a file that only changed its time no longer pauses a goal or cancels a continuation. With few model calls left, a goal's review goes before the tab's title.
+- Native goals can resume after Stop with the calls left in the tab. At the limit, choose whether to start a fresh budget. Subagents leave the last 20 calls for the parent, and the estimated cost includes goal reviews.
+- If a scheduled continuation is more than 30 minutes late, the native tab waits for you to choose Try again.
+
+- Stop in a native tab pauses its goal and cancels planned continuations. Background results wait for your next message. Goal rounds, reviews and subagents share the tab’s call limit. Reset times show the local date when needed.
+
+- When a native account reaches its usage limit, choose Try again or schedule one continuation for the reported reset time. A restored tab keeps that choice only on the same account.
+
+- Set a goal from a native tab’s menu. A separate reviewer checks each result and the tab continues until the goal is met, blocked, paused or at its limit.
+
+- Native tabs can continue a subagent with its earlier conversation and run it in the background. Stop also stops subagents.
 - Native handovers keep the worker bridge alive for pending jobs. Retrying a held summary respects Stop, also when it is sent after a restart from the save made before it left.
 - A native handover starts an MCP server anew when the old one crashed, instead of sharing its dead connection.
 - Closing a native tab no longer leaves an MCP server that stopped reading running for ever.

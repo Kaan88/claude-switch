@@ -23,11 +23,15 @@ use tokio_util::sync::CancellationToken;
 
 use crate::config::Config;
 use crate::event::{self, End, Event, Usage};
-use crate::history::{History, LockedWriter};
+use crate::history::{Current, History, LockedWriter};
 use crate::provider;
 use crate::store::{Loaded, Observer, Store};
 
 use crate::tools::{Context, Tools};
+
+mod autonomy;
+pub use autonomy::Review;
+pub(crate) use autonomy::{Caller, Calls, RESERVED};
 
 pub type Wake = Arc<dyn Fn() + Send + Sync>;
 pub type KeyLoader = Arc<dyn Fn() -> Result<crate::Secret, String> + Send + Sync>;
@@ -73,6 +77,7 @@ impl Drop for Inner {
                     if let Ok(state) = self.state.try_lock()
                         && !state.running
                         && state.asking.is_empty()
+                        && self.file.as_ref().is_none_or(|f| f.current() == Current::Same)
                     {
                         let _ = self.save_news();
                     }
@@ -263,6 +268,8 @@ pub struct Session {
 }
 
 struct Inner {
+    /// A standalone check can restrict tools like a child without sharing a parent budget.
+    caller: Caller,
     id: String,
     config: Config,
     /// The key in use and the client made for it (`keys`).
@@ -292,6 +299,8 @@ struct Inner {
     streamed_saved: AtomicBool,
     /// What turns streamed and the conversation did not keep (`unsaved.rs`).
     unsaved: Mutex<crate::unsaved::Kept>,
+    /// The model calls since the user's last message, shared with the children and the reviewer.
+    calls: Arc<Calls>,
 }
 
 #[derive(Default)]
@@ -310,6 +319,8 @@ struct State {
     /// The turn goes on from words of the user (a question's answer, a reason for a no): news waits
     /// for a later step, so the model does not read it as part of them.
     answered: bool,
+    /// The window moves the tab to another model: automatic work waits for it.
+    switching: bool,
 }
 
 impl State {
@@ -467,6 +478,8 @@ impl Stream {
 /// The queue the window drains, and the call that wakes it.
 #[derive(Clone)]
 struct Events {
+    /// The call budget, started over by a message of the user's that a running turn took.
+    calls: Arc<Calls>,
     queue: Arc<Mutex<Stream>>,
     wake: Wake,
     /// Messages the running turn took between two steps and has not saved yet.
@@ -530,6 +543,8 @@ impl Observer for Events {
         let Some(at) = steering.iter().position(|s| Some(&s.id) == message.id.as_ref()) else { return };
         let sent = steering.remove(at).unwrap();
         drop(steering);
+        // The user's message that went in between two steps starts the call budget over.
+        self.calls.reset();
         self.push([Event::Taken(sent.id)]);
     }
 }
@@ -647,6 +662,8 @@ impl Session {
     ) -> anyhow::Result<Session> {
         anyhow::ensure!(crate::redact::Redactor::can_hide(&config.api_key), crate::redact::RESERVED_KEY);
         let file = self.inner.file.as_ref().ok_or_else(|| anyhow::anyhow!("The session has no history file."))?;
+        // The call budget goes along: what was used, and that Stop holds.
+        config.calls = Some(self.inner.calls.clone());
         let cwd = config.cwd.clone();
         let model = config.model.clone();
         config.capture_scope.clone_from(&self.inner.config.capture_scope);
@@ -722,6 +739,7 @@ impl Session {
         let Some(mut conversation) = file.take_writer(Self::recover_results)? else {
             return Ok(false);
         };
+        self.inner.calls.reload(file);
         let old_undo = self.staged();
         self.inner.undo.reload();
         self.inner.undo.forget_staged_unless(|id| conversation.messages().iter().any(|m| m.id.as_deref() == Some(id)));
@@ -770,12 +788,6 @@ impl Session {
         }
     }
 
-    pub(crate) fn close_history(&self) {
-        if let Some(file) = &self.inner.file {
-            file.close_writer();
-        }
-    }
-
     fn with_store(
         id: String,
         mut config: Config,
@@ -797,6 +809,16 @@ impl Session {
             config.system_prompt = crate::prompt::with_instructions(&env, &loaded);
             config.system_prompt.push_str(&config.system_prompt_suffix);
         }
+        // A child draws from its parent's budget; otherwise the file's count goes on, and what the
+        // last session on this file still held (the cost of a review, that Stop holds).
+        let (calls, caller) = if config.child
+            && let Some(shared) = &config.calls
+        {
+            (shared.clone(), Caller::Child)
+        } else {
+            (Calls::new(config.max_turns, file.as_ref(), config.calls.as_deref()), Caller::Parent)
+        };
+        config.calls = Some(calls.clone());
         let notes = loaded.notes;
         config.chatgpt_turn = config.signed.as_ref().map(|_| Arc::default());
         config.refused_reasoning.get_or_insert_with(Arc::default);
@@ -807,7 +829,13 @@ impl Session {
             Some(file) => file.shared(),
             None => Arc::new(Mutex::new(crate::redact::Redactor::new(&config.api_key))),
         };
-        let events = Events { queue: Arc::default(), wake, steering: Arc::default(), uncounted: Arc::default() };
+        let events = Events {
+            calls: calls.clone(),
+            queue: Arc::default(),
+            wake,
+            steering: Arc::default(),
+            uncounted: Arc::default(),
+        };
         let mut history = history;
         let mut records = file.as_ref().map(|h| std::mem::take(&mut *h.work.lock().unwrap())).unwrap_or_default();
         let known = records.len();
@@ -948,6 +976,8 @@ impl Session {
             unsaved: Mutex::default(),
             subagents,
             notes: Mutex::new(notes),
+            calls,
+            caller,
         });
         let this = Arc::downgrade(&inner);
         inner.tools.context().shells.set_notify(Arc::new(move || {
@@ -1064,7 +1094,12 @@ impl Session {
                         Undo to a message after the summary."
                 .into());
         }
-        self.inner.undo.stage(message_id, &prompts, files)
+        let staged = self.inner.undo.stage(message_id, &prompts, files)?;
+        // The subagents the undone turns started go with them.
+        if let (Some(at), Some(children)) = (at, &self.inner.subagents) {
+            children.discard_from(at);
+        }
+        Ok(staged)
     }
 
     /// Redo: the staged undo is taken back. The files changed since it are listed, left as they are.
@@ -1360,6 +1395,7 @@ impl Session {
     pub fn answer_child(&self, child: &str, call: &str, answer: Answer) {
         if let Some(s) = &self.inner.subagents {
             s.answer(child, call, answer);
+            self.inner.wake_soon();
         }
     }
 
@@ -1394,9 +1430,13 @@ impl Session {
         if self.inner.titling.swap(true, Ordering::SeqCst) {
             return;
         }
+        // The title takes a model call of the tab's budget too.
+        if self.inner.calls.calling(Caller::Title).is_err() {
+            return;
+        }
         let inner = self.inner.clone();
         let titling = self.inner.titling.clone();
-        let events = self.inner.events.clone();
+        let weak = Arc::downgrade(&inner);
         crate::runtime::get().spawn(async move {
             // Its own client, outside the conversation's: under the session's name, this one-off
             // history would end the gateway's kept process and its cache. With the key in use,
@@ -1409,13 +1449,22 @@ impl Session {
                 }
             };
             let Ok(client) = provider::build(&config) else { return };
-            let ask = Message::user().with_text(prompt);
+            let ask = Message::user().with_text(inner.redactor().text(&prompt).into_owned());
+            drop(inner);
             let Ok((reply, _)) = client.provider.complete(&client.model, TITLER, &[ask], &[]).await else {
                 return;
             };
-            let Some(title) = clean_title(&reply.as_concat_text()) else { return };
-            if file.set_title(&title).is_ok() {
-                events.push([Event::Title(title)]);
+            // Only the session that asked still holds its file: one that was replaced on a model
+            // change, or that another program wrote to, stays as it is.
+            let Some(inner) = weak.upgrade() else { return };
+            let Some(title) = clean_title(&inner.redactor().text(&reply.as_concat_text())) else { return };
+            let state = inner.state.lock().unwrap();
+            let file = inner.file.as_ref();
+            if !state.closed
+                && file.is_some_and(|file| file.is_current().unwrap_or(false) && file.set_title(&title).is_ok())
+            {
+                drop(state);
+                inner.events.push([Event::Title(title)]);
             }
         });
     }
@@ -1437,7 +1486,7 @@ impl Session {
 
     /// Submit with a caller's id. Returns false if the prompt was already recorded.
     pub fn send_with_id(&self, id: String, prompt: impl Into<Prompt>) -> bool {
-        self.sent(Submission { own: true, id, prompt: prompt.into() })
+        self.sent(Submission { own: self.inner.caller == Caller::Parent, id, prompt: prompt.into() })
     }
 
     /// A handover's first message with a caller's id. Returns false if it was already recorded.
@@ -1476,7 +1525,7 @@ impl Session {
         prompt: impl Into<Prompt>,
         confirmed: Option<&UndoBoundary>,
     ) -> Result<bool, ActionError> {
-        self.submit(Submission { own: true, id, prompt: prompt.into() }, confirmed)
+        self.submit(Submission { own: self.inner.caller == Caller::Parent, id, prompt: prompt.into() }, confirmed)
     }
 
     /// A handover's first message with the pane's checkpoint id, as `try_send_with_id`: the user's
@@ -1495,7 +1544,30 @@ impl Session {
         self.inner.store.has_submission(id)
     }
 
+    pub fn send_if_idle(&self, prompt: impl Into<Prompt>) -> bool {
+        let id = format!("msg_{}", uuid::Uuid::new_v4());
+        let mut prompt = prompt.into();
+        prompt.text = self.mask_text(&prompt.text);
+        self.submit_inner(Submission { id, prompt, own: false }, None, true).unwrap_or(false)
+    }
+
+    pub(crate) fn used_keys(&self) -> crate::redact::Redactor {
+        self.inner.redactor()
+    }
+    pub fn mask_text(&self, text: &str) -> String {
+        self.inner.redactor().text(text).into_owned()
+    }
+
     fn submit(&self, submission: Submission, confirmed: Option<&UndoBoundary>) -> Result<bool, ActionError> {
+        self.submit_inner(submission, confirmed, false)
+    }
+
+    fn submit_inner(
+        &self,
+        submission: Submission,
+        confirmed: Option<&UndoBoundary>,
+        idle_only: bool,
+    ) -> Result<bool, ActionError> {
         let action = self.action_state();
         if matches!(&action, Err(ActionError::Writer(_)))
             && let Some(file) = &self.inner.file
@@ -1507,6 +1579,9 @@ impl Session {
             return Ok(false);
         }
         let (mut state, _) = action?;
+        if state.closed || (idle_only && (state.running || !self.inner.may_continue(&state))) {
+            return Ok(false);
+        }
         match (self.staged().as_ref(), confirmed) {
             (None, None) => {}
             (Some(_), None) => return Err(ActionError::UndoRequired),
@@ -1517,6 +1592,9 @@ impl Session {
                 self.inner.commit_staged(staged).map_err(ActionError::Undo)?;
             }
             (_, Some(_)) => return Err(ActionError::Changed("The staged undo changed. Review it, then send again.")),
+        }
+        if submission.own {
+            self.inner.calls.stopped.store(false, Ordering::Release);
         }
         if state.running {
             state.queue.push_back(submission);
@@ -1636,7 +1714,8 @@ impl Session {
     }
 
     /// Stops the running turn, or leaves the calls that wait for an answer unrun. Messages waiting
-    /// behind the turn come back as [`Event::Unsent`].
+    /// behind the turn come back as [`Event::Unsent`]. Work that runs then waits for the user's
+    /// next saved message (`Shells::pause_running`); so does all automatic work (`Calls::stopped`).
     pub fn stop(&self) {
         if self.inner.config.wake {
             self.inner.tools.context().shells.pause_running();
@@ -1647,6 +1726,9 @@ impl Session {
         let mut state = self.inner.state.lock().unwrap();
         if let Some(cancel) = &state.cancel {
             cancel.cancel();
+        }
+        if self.inner.caller == Caller::Parent {
+            self.inner.calls.stopped.store(true, Ordering::Release);
         }
         state.quiet = true;
         let unsent: Vec<_> = state.queue.drain(..).map(Submission::unsent).collect();
@@ -1733,6 +1815,14 @@ impl Session {
         !self.inner.state.lock().unwrap().asking.is_empty()
     }
 
+    /// The window is moving the tab to another model (`pending`): automatic work waits for it.
+    pub fn switching(&self, pending: bool) {
+        self.inner.state.lock().unwrap().switching = pending;
+        if !pending {
+            self.inner.wake_soon();
+        }
+    }
+
     pub fn is_running(&self) -> bool {
         self.inner.state.lock().unwrap().running
     }
@@ -1757,6 +1847,9 @@ impl Session {
 
     /// The conversation as stored.
     pub fn conversation(&self) -> Conversation {
+        if self.inner.config.child && self.inner.state.lock().unwrap().closed {
+            return Conversation::empty();
+        }
         self.inner.store.snapshot()
     }
 
@@ -1798,6 +1891,7 @@ impl Session {
         rules.auto_network = false;
         config.rules = rules.shared();
         config.shared_mcp = None;
+        config.calls = None;
         config.capture_scope = None;
         config.command_output = None;
         config.api_key = self.inner.own_config().ok()?.api_key;
@@ -1814,7 +1908,32 @@ impl Session {
 
     /// The conversation as the window shows it.
     pub fn shown(&self) -> Vec<crate::shown::Shown> {
-        crate::shown::shown(&self.inner.store.snapshot())
+        crate::shown::shown(&self.conversation())
+    }
+
+    /// Position and creation time of a terminal usage failure, for restoring a scheduled retry.
+    pub fn last_usage_stop(&self) -> Option<(usize, i64)> {
+        let history = self.inner.store.snapshot();
+        let last = history.messages().last()?;
+        matches!(event::end_of(Some(last)), End::Failed { kind: event::Failure::Exhausted, .. })
+            .then_some((history.messages().len(), last.created))
+    }
+
+    pub(crate) fn prepare_child(&self) -> Result<(), String> {
+        if self.inner.key_loader.is_some() {
+            self.key_change_flag().store(true, Ordering::Release);
+        }
+        self.inner.own_config().map(|_| ())
+    }
+
+    pub(crate) fn resume_on(&self, anchor: Option<String>) {
+        self.inner.tools.context().resume_on(anchor);
+    }
+
+    /// A subagent the undo made final is over. Its turn stops and it shows no conversation.
+    pub(crate) fn discard_child(&self) {
+        self.stop();
+        self.inner.state.lock().unwrap().closed = true;
     }
 
     /// A number that changes whenever the conversation does, so the window rebuilds its view
@@ -1850,7 +1969,7 @@ impl Drop for Session {
                 sealed = shells.drain_ended(sealed, DRAIN);
                 if !*sealed {
                     shells.checkpoint_commands();
-                    if state.asking.is_empty() {
+                    if state.asking.is_empty() && file.current() == Current::Same {
                         let _ = self.inner.save_news();
                     }
                 }
@@ -1915,6 +2034,9 @@ impl Inner {
         }
         match saved {
             Ok(()) => {
+                if submission.own {
+                    self.calls.reset();
+                }
                 self.events.uncounted.store(0, Ordering::Relaxed);
                 if let Some(routing) = &self.config.chatgpt_turn {
                     routing.clear();
@@ -1948,7 +2070,17 @@ impl Inner {
 
     /// Whether background work that ended may go to the model now without the user.
     fn may_wake(&self, state: &State) -> bool {
-        self.config.wake && !state.quiet && !state.handing_over && !state.closed && self.has_news()
+        self.config.wake
+            && !state.quiet
+            && !state.handing_over
+            && !state.closed
+            && self.has_news()
+            && self.may_continue(state)
+    }
+
+    /// Whether the program may start automatic work now: a goal's round, a review or a wake.
+    fn may_continue(&self, state: &State) -> bool {
+        self.admission(state).is_ok()
     }
 
     /// Starts a turn shortly, if background work ended and nothing stands in the way then.
@@ -2095,13 +2227,27 @@ impl Inner {
         } else {
             client.provider.clone()
         };
+        // Set when the call budget, not the provider, refused the request.
+        let denied = Arc::new(AtomicBool::new(false));
         let runner: InferenceRunner<'static, Loaded, crate::store::Effect> =
             InferenceRunner::new(request_provider, client.model.clone()).with_request_preparer(Arc::new(
                 crate::machine::Preparer {
                     system: self.config.system_prompt.clone(),
                     calling: {
                         let events = self.events.clone();
-                        Box::new(move || events.push([Event::Calling]))
+                        let calls = self.calls.clone();
+                        let denied = denied.clone();
+                        let who = self.caller;
+                        // Every client of the session draws from one budget, at the dispatch boundary.
+                        Box::new(move || {
+                            if let Err(why) = calls.calling(who) {
+                                denied.store(why == RESERVED || calls.exhausted(), Ordering::Release);
+                                anyhow::bail!(why);
+                            }
+                            crate::retry::new_call();
+                            events.push([Event::Calling]);
+                            Ok(())
+                        })
                     },
                 },
             ));
@@ -2152,8 +2298,8 @@ impl Inner {
             Step::Operation(Arc::new(tools)),
             Step::Operation(Arc::new(UnhandledToolCallsOperation::new())),
             Step::Operation(Arc::new(crate::budget::Budget {
-                max_turns: self.config.max_turns,
-                wake_turns: self.config.wake_turns,
+                calls: self.calls.clone(),
+                wake_turns: if self.config.max_turns == 0 { u32::MAX } else { self.config.wake_turns },
             })),
             Step::Operation(Arc::new(crate::steer::Steer {
                 take,
@@ -2189,7 +2335,7 @@ impl Inner {
             r.error = redact_retry.debug_text(&r.error);
             retried.push([Event::Retry(r)]);
         });
-        let result = crate::retry::telling(retried, machine.run(&self.store, &self.id, &emit)).await;
+        let (result, reset) = crate::retry::telling(retried, machine.run(&self.store, &self.id, &emit)).await;
         drop(emit);
         drop(machine);
         let _ = forward.await;
@@ -2202,6 +2348,9 @@ impl Inner {
         // failure, Stop or not, and the window is told that it is not in the conversation.
         if cancel.is_cancelled() && result.is_ok() && !self.store.has_unsaved_results() {
             return Some(End::Stopped);
+        }
+        if denied.load(Ordering::Acquire) {
+            return Some(End::TurnLimit);
         }
         match result {
             Ok(loaded) => {
@@ -2227,7 +2376,13 @@ impl Inner {
                     self.events.wake();
                     return None;
                 }
-                Some(event::end_of(conversation.last()))
+                let mut end = event::end_of(conversation.last());
+                if let End::Failed { kind: event::Failure::Exhausted, message } = &mut end
+                    && let Some(at) = reset
+                {
+                    *message = format!("Usage limit reached. Reset at {at}");
+                }
+                Some(end)
             }
             Err(e) => Some(End::Failed { kind: event::Failure::Other, message: e.to_string() }),
         }

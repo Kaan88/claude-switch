@@ -106,6 +106,7 @@ fn fixture_with(
     let mut st = AppState::new(Source::Real(roots.clone()), None, Default::default());
     setup(&dir, &mut st);
     let tab = NativeTab {
+        scheduled: None,
         session: format!("ses_keys_{}", name.replace('-', "_")),
         endpoint: a_name.clone(),
         model: "sonnet".into(),
@@ -302,6 +303,7 @@ fn every_caller_of_a_tabs_key_gets_the_key_of_the_endpoint_it_is_on() {
             assert!(f.asked() == 0, "{name}: nothing is sent from a tab whose endpoint is gone");
             // A tab opened on the endpoint that stands in A's name: B's server, with B's key.
             let tab = NativeTab {
+                scheduled: None,
                 session: "ses_keys_replacement".into(),
                 endpoint: f.a_name.clone(),
                 model: "sonnet".into(),

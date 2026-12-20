@@ -294,6 +294,8 @@ pub struct AllowedMcp {
 
 #[derive(Clone, Debug, PartialEq, Eq, Default)]
 pub struct NativeAgent {
+    /// Endpoint and model for tool-free goal reviews. None follows the tab.
+    pub goal_reviewer: Option<(String, String)>,
     pub endpoints: Vec<Endpoint>,
     pub rules: Vec<Rule>,
     pub mcp: Vec<McpServer>,
@@ -571,6 +573,10 @@ impl NativeAgent {
             chatgpt_host_id,
             search,
             search_default,
+            goal_reviewer: v["goalReviewer"][0]
+                .as_str()
+                .zip(v["goalReviewer"][1].as_str())
+                .map(|(e, m)| (e.into(), m.into())),
         }
     }
 
@@ -677,7 +683,7 @@ impl NativeAgent {
         json!({
             "endpoints": endpoints, "rules": rules, "mcp": mcp,
             "mcpImported": self.mcp_imported, "mcpAllowed": allowed, "chatgptHostId": self.chatgpt_host_id,
-            "search": search, "searchDefault": self.search_default,
+            "search": search, "searchDefault": self.search_default, "goalReviewer": self.goal_reviewer,
         })
     }
 }
@@ -780,6 +786,7 @@ mod tests {
             ],
             rules: Vec::new(),
             chatgpt_host_id: Some("urn:uuid:11111111-2222-3333-4444-555555555555".into()),
+            goal_reviewer: Some(("work".into(), "review".into())),
             ..NativeAgent::default()
         };
         assert_eq!(saved.endpoints[0].cold_wait(), std::time::Duration::from_secs(55 * 60));

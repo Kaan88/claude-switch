@@ -59,7 +59,7 @@ pub struct Context {
     undo: Option<Arc<crate::undo::Undo>>,
     /// The prompt whose turn the tools run in (its message id).
     anchor: Mutex<Option<String>>,
-    parent_anchor: Option<String>,
+    parent_anchor: Mutex<Option<String>>,
     pub(crate) bash_approvals: Option<Arc<Mutex<crate::bash_approval::Approvals>>>,
     pub(crate) bash_rules: Option<crate::rules::SharedRules>,
     /// Write and Edit calls a rule let run unasked, by call id: checked again just before they
@@ -111,7 +111,7 @@ impl Context {
             shells: Arc::default(),
             undo: None,
             anchor: Mutex::default(),
-            parent_anchor: None,
+            parent_anchor: Mutex::default(),
             bash_approvals: None,
             bash_rules: None,
             folder_calls: Arc::default(),
@@ -225,12 +225,16 @@ impl Context {
 
     pub(crate) fn with_parent_undo(mut self, undo: Arc<crate::undo::Undo>, anchor: String) -> Context {
         self.undo = Some(undo);
-        self.parent_anchor = Some(anchor);
+        self.parent_anchor = Mutex::new(Some(anchor));
         self
     }
 
+    pub(crate) fn resume_on(&self, anchor: Option<String>) {
+        *self.parent_anchor.lock().unwrap() = anchor;
+    }
+
     pub fn set_anchor(&self, anchor: Option<String>) {
-        *self.anchor.lock().unwrap() = self.parent_anchor.clone().or(anchor);
+        *self.anchor.lock().unwrap() = self.parent_anchor.lock().unwrap().clone().or(anchor);
     }
 
     /// Before Write or Edit changes `path`: undo keeps the file as it is.
@@ -373,11 +377,15 @@ impl Tools {
         models: &[String],
         agents: &[crate::agents::AgentFile],
     ) -> Tools {
-        let Value::Object(schema) = crate::subagents::schema(models) else { unreachable!() };
+        let Value::Object(schema) = crate::subagents::schema(models, self.cx.wake) else { unreachable!() };
         let at = self.definitions.iter().position(|t| t.name == bash::NAME).map_or(self.definitions.len(), |i| i + 1);
         self.definitions.insert(
             at,
-            Tool::new(crate::subagents::NAME, crate::subagents::description(models, agents), Arc::new(schema)),
+            Tool::new(
+                crate::subagents::NAME,
+                crate::subagents::description(models, agents, self.cx.wake),
+                Arc::new(schema),
+            ),
         );
         self.subagents = Some(subagents);
         self
