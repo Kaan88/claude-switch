@@ -1061,3 +1061,28 @@ fn an_open_native_tab_does_not_start_compaction_while_undo_is_staged() {
     st.ask_native_compaction(id);
     assert!(!st.native_lives[&id].writing());
 }
+
+#[test]
+fn a_foreign_exchange_blocks_the_writer_until_the_tab_is_reopened() {
+    use std::io::Write as _;
+    let model = FakeModel::start(vec![fake::anthropic_turn(&["Answer."], &[], Tokens::default())]);
+    let (mut st, id, file, _, _) = tab_with_a_turn("foreign-before-summary", &model, "A question");
+    let mut writer = std::fs::OpenOptions::new().append(true).open(file).unwrap();
+    writeln!(
+        writer,
+        "{}",
+        serde_json::json!({"type": "user", "message": {"role": "user", "content": "Another question"}})
+    )
+    .unwrap();
+    st.config.compact.auto = AutoHandover::Automatic;
+    st.native_lives[&id].meter.full.store(true, Ordering::Relaxed);
+    let now = Instant::now();
+    st.check_native_points(now);
+    assert!(!st.native_writing(id));
+    st.drain_opencode_chats(now);
+    assert!(notice(&st, id).unwrap().contains("Close and reopen this tab"));
+    st.check_native_points(now + Duration::from_secs(301));
+    assert!(!st.native_writing(id));
+    assert_eq!(st.native_cold_deadline(), None);
+    assert_eq!(model.model_requests().len(), 1);
+}

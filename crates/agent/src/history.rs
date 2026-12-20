@@ -37,7 +37,7 @@ struct State {
 
 const TAIL_BYTES: usize = 128;
 
-#[derive(PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 struct FileEnd {
     len: u64,
     tail: Vec<u8>,
@@ -63,6 +63,32 @@ impl FileEnd {
         self.tail.drain(..self.tail.len().saturating_sub(keep));
         self.tail.extend_from_slice(&bytes[bytes.len().saturating_sub(TAIL_BYTES)..]);
     }
+
+    /// Advance over complete records that do not change the conversation being summarized.
+    fn with_metadata(&self, file: &mut File) -> io::Result<Option<Self>> {
+        let len = file.metadata()?.len();
+        if len < self.len || Self::read_at(file, self.len)? != *self {
+            return Ok(None);
+        }
+        let mut end = self.clone();
+        let mut reader = BufReader::new(file.take(len - self.len));
+        let mut line = Vec::new();
+        while end.len < len {
+            line.clear();
+            if reader.by_ref().take(1024 * 1024).read_until(b'\n', &mut line)? == 0 || !line.ends_with(b"\n") {
+                return Ok(None);
+            }
+            let Ok(record) = serde_json::from_slice::<Value>(&line) else { return Ok(None) };
+            let harmless = matches!(record["type"].as_str(), Some("ai-title" | "custom-title"))
+                || (record["type"] == OWN_TYPE
+                    && (record["op"] == "note" || !claude_switch_core::transcript::native_record_at(&record, end.len)));
+            if !harmless {
+                return Ok(None);
+            }
+            end.advance(&line);
+        }
+        Ok(Some(end))
+    }
 }
 
 fn moved() -> io::Error {
@@ -71,8 +97,8 @@ fn moved() -> io::Error {
 
 impl State {
     fn append(&mut self, bytes: &[u8], replacing: bool) -> io::Result<()> {
-        if self.end.is_some() && self.end != Some(FileEnd::read(&mut self.file)?) {
-            self.end = None;
+        if !replacing && let Some(end) = &self.end {
+            self.end = end.with_metadata(&mut self.file)?;
         }
         if replacing && self.end.is_none() {
             return Err(moved());
@@ -80,14 +106,12 @@ impl State {
         self.file.write_all(bytes)?;
         self.file.flush()?;
         if let Some(end) = &mut self.end {
+            let previous = end.clone();
             end.advance(bytes);
-        }
-        if replacing
-            && let Some(end) = &self.end
-            && FileEnd::read_at(&mut self.file, end.len)? != *end
-        {
-            self.end = None;
-            return Err(moved());
+            if replacing && FileEnd::read_at(&mut self.file, end.len)? != *end {
+                *end = previous;
+                return Err(moved());
+            }
         }
         Ok(())
     }
@@ -143,6 +167,17 @@ impl History {
         &self.path
     }
 
+    /// Whether a summary can still apply to this instance's conversation.
+    pub fn is_current(&self) -> io::Result<bool> {
+        let state = self.state.lock().unwrap();
+        let Some(end) = &state.end else { return Ok(false) };
+        match File::open(&self.path) {
+            Ok(mut file) => Ok(end.with_metadata(&mut file)?.is_some()),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+            Err(error) => Err(error),
+        }
+    }
+
     /// One whole message, with the usage of the model call that wrote it, if any.
     pub fn message(&self, message: &Message, usage: Option<&ProviderUsage>) -> io::Result<()> {
         let mut state = self.state.lock().unwrap();
@@ -174,11 +209,13 @@ impl History {
         let replacing = matches!(effect, ConversationEffect::ReplaceConversation(_));
         if replacing {
             let end = state.end.as_ref().ok_or_else(moved)?;
-            if FileEnd::read(&mut File::open(&self.path)?)? != *end {
+            let end = end.with_metadata(&mut File::open(&self.path)?)?.ok_or_else(moved)?;
+            if FileEnd::read(&mut state.file)? != end {
                 return Err(moved());
             }
             // If another append wins the race after the check, replay skips this replacement.
             record["replacesAt"] = json!(end.len);
+            state.end = Some(end);
         }
         state.write_line(&record, replacing)
     }
@@ -432,7 +469,7 @@ fn read(file: &mut File) -> io::Result<(Conversation, Option<String>, bool, Opti
             // Whole JSON but no line end: still a record, the next one needs its own line.
             torn = true;
         }
-        if record["replacesAt"].as_u64().is_some_and(|at| at != start) {
+        if !claude_switch_core::transcript::native_record_at(&record, start) {
             continue;
         }
         if let Some(uuid) = record["uuid"].as_str() {

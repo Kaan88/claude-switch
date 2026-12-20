@@ -9,6 +9,12 @@ use std::time::{Duration, SystemTime};
 
 pub(crate) mod handover;
 
+/// A native replacement is valid only where its writer expected to append it.
+/// Older records without an offset still replay.
+pub fn native_record_at(record: &serde_json::Value, offset: u64) -> bool {
+    record["replacesAt"].as_u64().is_none_or(|at| at == offset)
+}
+
 const MAX_PICTURE: usize = 32 * 1024 * 1024;
 pub(crate) const MAX_LINE: usize = 48 * 1024 * 1024;
 /// The most of a session's history before its tail read for background work (`scan_head`).

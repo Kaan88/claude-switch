@@ -23,6 +23,7 @@ use mdshared_app::job::Job;
 
 pub(super) mod key_jobs;
 use mdshared_ui::settings::Value;
+use std::time::{Duration, Instant};
 
 pub(crate) const NATIVE_AGENT: &str = "Native agent";
 pub(super) const FORMATS: [&str; 3] = ["OpenAI-compatible", "Anthropic", "OpenAI Responses"];
@@ -101,12 +102,15 @@ pub(super) enum Done {
 /// How long the browser has to finish a ChatGPT sign-in.
 const SIGN_IN_LIMIT: std::time::Duration = std::time::Duration::from_secs(300);
 
+type WindowEdits = HashMap<(usize, String), (Instant, Option<u64>)>;
+
 /// The page's state that is not a setting.
 #[derive(Default)]
 pub(crate) struct Read {
     pub(super) endpoint_slots: HashMap<String, usize>,
     pub(super) origin_binding_failed: bool,
     next_endpoint_slot: usize,
+    window_edits: WindowEdits,
     /// Typed keys not saved yet, by their name in the credential store ([`Endpoint::secret`]).
     /// Never shown back, never written anywhere else.
     pub(super) typed_keys: HashMap<String, String>,
@@ -988,11 +992,13 @@ fn endpoint_change(st: &mut AppState, i: usize, part: u32, value: Option<Value>)
         }
         (p, Some(Value::Text(t))) if (MODEL..MODEL + 64).contains(&p) => {
             let k = (p - MODEL) as usize;
-            if let Some(m) = st.config.native_agent.endpoints[i].models.get_mut(k) {
-                let Some(window) = parse_window(&t) else { return false };
-                m.context_window = window;
-                m.manual_window = m.context_window.is_some();
-                save(st);
+            if let Some(m) = st.config.native_agent.endpoints[i].models.get(k) {
+                let key = (st.native_page.endpoint_slots[&name], m.id.clone());
+                if let Some(window) = parse_window(&t) {
+                    st.native_page.window_edits.insert(key, (Instant::now() + Duration::from_millis(500), window));
+                } else {
+                    st.native_page.window_edits.remove(&key);
+                }
             }
             return false;
         }
@@ -1030,6 +1036,33 @@ pub(super) fn name_problem(st: &AppState, name: &str) -> Option<&'static str> {
         Some("The name is too long or has a control character.")
     } else {
         None
+    }
+}
+
+impl AppState {
+    pub(crate) fn native_window_edit_deadline(&self) -> Option<Instant> {
+        self.native_page.window_edits.values().map(|(at, _)| *at).min()
+    }
+
+    pub(crate) fn apply_native_window_edits(&mut self, now: Instant) {
+        let mut changed = false;
+        for ((slot, model), (_, window)) in self.native_page.window_edits.extract_if(|_, (at, _)| *at <= now) {
+            let target = self
+                .config
+                .native_agent
+                .endpoints
+                .iter_mut()
+                .find(|e| self.native_page.endpoint_slots.get(&e.name) == Some(&slot))
+                .and_then(|e| e.models.iter_mut().find(|m| m.id == model));
+            if let Some(m) = target {
+                changed |= m.context_window != window || m.manual_window != window.is_some();
+                m.context_window = window;
+                m.manual_window = window.is_some();
+            }
+        }
+        if changed {
+            save(self);
+        }
     }
 }
 
@@ -1221,7 +1254,12 @@ fn refresh(st: &mut AppState) {
     if matches!(&st.dialog, Some(Dialog::Settings(settings)) if settings.category() == NATIVE_AGENT) {
         let mut rows = rows(st);
         if let Some(Dialog::Settings(settings)) = &mut st.dialog {
-            keep_window_text(&mut rows, settings.form.rows(), settings.form.focused_text_id());
+            keep_window_text(
+                &mut rows,
+                settings.form.rows(),
+                settings.form.focused_text_id(),
+                &st.native_page.window_edits,
+            );
             settings.form.set_rows(rows);
         }
     }
@@ -1237,11 +1275,14 @@ fn parse_window(text: &str) -> Option<Option<u64>> {
     }
 }
 
-fn keep_window_text(rows: &mut [Row], old: &[Row], focused: Option<u32>) {
+fn keep_window_text(rows: &mut [Row], old: &[Row], focused: Option<u32>, edits: &WindowEdits) {
     for row in old {
         let Row::Text { id, label: old_label, value: typed, .. } = row else { continue };
-        if !part(*id).is_some_and(|(_, role)| (MODEL..MODEL + 64).contains(&role))
-            || (focused != Some(*id) && parse_window(typed).is_some())
+        let Some((slot, role)) = part(*id) else { continue };
+        if !(MODEL..MODEL + 64).contains(&role)
+            || (focused != Some(*id)
+                && parse_window(typed).is_some()
+                && !edits.keys().any(|(edit_slot, model)| *edit_slot == slot && model == old_label))
         {
             continue;
         }
@@ -1326,11 +1367,15 @@ mod tests {
         let old = vec![Row::text(id, "model", "8")];
         let mut fresh = vec![Row::text(id, "model", "128000")];
         // The key button can have focus by the time its job finishes.
-        keep_window_text(&mut fresh, &old, None);
+        keep_window_text(&mut fresh, &old, None, &WindowEdits::new());
         assert!(matches!(&fresh[0], Row::Text { value, .. } if value == "8"));
         let mut replaced = vec![Row::text(id, "other", "4000")];
-        keep_window_text(&mut replaced, &old, Some(id));
+        keep_window_text(&mut replaced, &old, Some(id), &WindowEdits::new());
         assert!(matches!(&replaced[0], Row::Text { value, .. } if value == "4000"));
+        let old = vec![Row::text(id, "model", "8,192")];
+        let edits = WindowEdits::from([((0, "model".into()), (Instant::now(), Some(8192)))]);
+        keep_window_text(&mut fresh, &old, None, &edits);
+        assert!(matches!(&fresh[0], Row::Text { value, .. } if value == "8,192"));
     }
 
     fn add_one(st: &mut AppState, name: &str, url: &str, format: usize) {
@@ -1691,11 +1736,43 @@ mod tests {
             efforts: Vec::new(),
         }];
         apply(&mut st, id(0, MODEL), Some(Value::Text("1,000,000".into())));
+        st.check_native_points(st.native_window_edit_deadline().unwrap());
         assert_eq!(st.config.native_agent.endpoints[0].models[0].context_window, Some(1_000_000));
+        assert!(st.config.native_agent.endpoints[0].models[0].manual_window);
         apply(&mut st, id(0, MODEL), Some(Value::Text("12".into())));
         assert_eq!(st.config.native_agent.endpoints[0].models[0].context_window, Some(1_000_000), "too small");
         apply(&mut st, id(0, MODEL), Some(Value::Text(String::new())));
+        st.check_native_points(st.native_window_edit_deadline().unwrap());
         assert_eq!(st.config.native_agent.endpoints[0].models[0].context_window, None);
+        assert!(!st.config.native_agent.endpoints[0].models[0].manual_window);
+    }
+
+    #[test]
+    fn a_partial_context_window_cannot_trigger_compaction() {
+        use claude_switch_core::compact::HardPoint;
+        use std::sync::atomic::Ordering;
+        let model = claude_switch_agent::fake::FakeModel::start(Vec::new());
+        let (mut st, dir) = real_state("typing-context-window", &model);
+        let Source::Real(roots) = &st.source else { unreachable!() };
+        st.config.compact = claude_switch_core::config::update_compact(roots, |prefs| {
+            prefs.auto_point = HardPoint::Percent(50);
+            Ok(())
+        })
+        .unwrap();
+        let tab = st.open_native_agent_tab(&dir, None, None).unwrap();
+        let meter = st.native_meter(tab).unwrap();
+        meter.idle.store(true, Ordering::Relaxed);
+        meter.tokens.store(10_000, Ordering::Relaxed);
+        for partial in ["2000", "20000", "200000"] {
+            apply(&mut st, id(0, MODEL), Some(Value::Text(partial.into())));
+            st.check_native_points(st.native_window_edit_deadline().unwrap() - Duration::from_millis(1));
+            assert!(!st.native_writing(tab));
+            assert_eq!(st.config.native_agent.endpoints[0].models[0].context_window, Some(200_000));
+        }
+        apply(&mut st, id(0, MODEL), Some(Value::Text("18000".into())));
+        st.check_native_points(st.native_window_edit_deadline().unwrap());
+        assert_eq!(st.config.native_agent.endpoints[0].models[0].context_window, Some(18_000));
+        assert!(st.native_writing(tab));
     }
 
     #[test]
@@ -1708,6 +1785,7 @@ mod tests {
         st.config.native_agent.endpoints[0].models =
             vec![NativeModel { id: "sonnet[1m]".into(), ..NativeModel::default() }];
         apply(&mut st, id(0, MODEL), Some(Value::Text("900000".into())));
+        st.apply_native_window_edits(st.native_window_edit_deadline().unwrap());
         let wait = |st: &mut AppState| {
             let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
             while !take_job(st) {

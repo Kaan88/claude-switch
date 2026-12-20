@@ -75,7 +75,7 @@ Nothing is released or tagged; that is the owner's call after the Fable review.
 
 | | Item | State |
 |---|---|---|
-| L1 | Compaction on Switch's own handover writer and the Settings handover model (E2); the Settings point is the cap; an early summary from half the point once the tab has waited its endpoint's cold wait; "Wait for a cold cache" in Settings, per endpoint | #166 review fixes cover stale history, endpoint changes and retries |
+| L1 | Compaction on Switch's own handover writer and the Settings handover model (E2); the Settings point is the cap; an early summary from half the point once the tab has waited its endpoint's cold wait; "Wait for a cold cache" in Settings, per endpoint | #166 covers stale history in both readers, endpoint changes and retries |
 | | "Errors and fixes" field in the handover summary, shared with Claude tabs (E2) | merged |
 | L2 | Handover into a native tab | merged |
 | L3 | A native endpoint as summary writer and search model | merged |

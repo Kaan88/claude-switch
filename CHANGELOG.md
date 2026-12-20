@@ -6,6 +6,8 @@
 - Settings › Native agent: **Add a provider** is a list to search, with every model provider that oi-kit brings: about 60 presets such as DeepSeek, Groq, Mistral, Moonshot, Z.AI, Fireworks, Together, OpenCode Zen, LM Studio and llama-swap, plus OpenAI, Anthropic, Google Gemini, OpenRouter, Ollama, Azure AI Foundry, Databricks and Snowflake. Each asks only for its key (with a link to the page that gives one) or its address, and shows the host the key goes to. **Custom endpoint** and the ChatGPT sign-in work as before. The endpoints are kept apart in the settings file, so an older Switch leaves them alone. None of these providers has been run against the real service yet.
 - Native agent: a picture pasted into a chat on an OpenAI-compatible or Responses endpoint reaches the model. It was replaced by a line saying the image was omitted, on every model. Models known to take no pictures still get that line.
 - Native agent: **Read models** refreshes context windows from the provider and keeps manual limits. Picture attachments are sent as image parts, and paths typed in a prompt stay text. Settings checks and saves provider keys in the background.
+- Native compaction asks you to reopen a session that continued in another window before it writes
+  a summary. Late titles can still arrive, and a typed context window takes effect after a short pause.
 - Native agent compaction refuses a stale session file, waits for staged undo, and retries failed
   automatic summaries with increasing pauses. A saved summary clears the full-context warning and
   keeps any open subagent transcript in view. Open tabs check the gateway address and format before

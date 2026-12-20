@@ -53,6 +53,7 @@ type ModelLookup = mdshared_app::job::Job<Vec<ModelInfo>>;
 #[derive(Default, Debug)]
 pub struct Meter {
     pub endpoint_changed: std::sync::atomic::AtomicBool,
+    pub history_changed: std::sync::atomic::AtomicBool,
     /// Tokens in the context at the newest model call.
     pub tokens: std::sync::atomic::AtomicU64,
     /// The last turn ended because the conversation no longer fits the model.
@@ -150,6 +151,7 @@ struct Inner {
     status: Status,
     status_changed: bool,
     endpoint_warning: bool,
+    history_warning: bool,
     items: BTreeMap<ItemId, Item>,
     /// The conversation's version the items were built from; `None` before the first build.
     built: Option<u64>,
@@ -287,6 +289,7 @@ impl NativePort {
             status,
             status_changed: true,
             endpoint_warning: false,
+            history_warning: false,
             items: BTreeMap::new(),
             built: None,
             live: Vec::new(),
@@ -677,6 +680,9 @@ impl Inner {
             }
             Command::Compact { operation, .. } => {
                 self.ack(operation);
+                if self.meter.history_changed.load(std::sync::atomic::Ordering::Relaxed) {
+                    return;
+                }
                 self.meter.compact.store(true, std::sync::atomic::Ordering::Relaxed);
                 self.notice(if self.status.revert.is_some() {
                     "Compaction waits for Redo or the next message."
@@ -922,7 +928,11 @@ impl Inner {
                 CompactionOutcome::Applied
             }
             Err(why) => {
-                self.notice(&why);
+                if self.session.history_file().is_some_and(|h| h.is_current().ok() == Some(false)) {
+                    self.meter.history_changed.store(true, std::sync::atomic::Ordering::Relaxed);
+                } else {
+                    self.notice(&why);
+                }
                 CompactionOutcome::Failed
             }
         }
@@ -969,6 +979,10 @@ impl Inner {
             out.push(items);
         }
         self.activity();
+        if !self.history_warning && self.meter.history_changed.load(std::sync::atomic::Ordering::Relaxed) {
+            self.history_warning = true;
+            self.notice("This conversation has continued in another window. Close and reopen this tab to reload it.");
+        }
         let endpoint_changed = self.meter.endpoint_changed.load(std::sync::atomic::Ordering::Relaxed);
         if self.endpoint_warning != endpoint_changed {
             self.endpoint_warning = endpoint_changed;

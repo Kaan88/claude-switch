@@ -147,8 +147,9 @@ message box keeps what you typed, and the point can trigger again later in the s
 message sent while the summary is written is kept: that summary is dropped without a word and
 written again once the tab is idle. A failed automatic summary is reported and retried with growing
 pauses. Reaching the handover point or getting a full-context error brings the next attempt forward.
-Compaction waits for a staged undo to be resolved. If another window has changed the conversation
-file, reopen the session before compacting. **Hand over to a new session** in the tab's
+Compaction waits for a staged undo to be resolved. If another window has continued the conversation,
+the tab asks you to close and reopen it before writing a summary.
+Late titles are safe. **Hand over to a new session** in the tab's
 menu goes on in a new session in the same tab; `/compact` and the menu's **Compact** keep their
 short feedback.
 
@@ -163,7 +164,8 @@ OpenAI-compatible and 30 for OpenAI Responses. These are estimates set just befo
 gives an idle conversation up (claude-workers 0.8.1: 59 minutes for Claude, 30 for Codex), so its
 cache has usually gone by then; a summary can still cost a fresh write of the cache. Set the wait
 to your gateway's idle time when yours differs. A change in Settings takes effect at once: a tab
-that has already waited longer than the new wait is compacted right away. A Responses endpoint
+that has already waited longer than the new wait is compacted right away. An edited model context
+window takes effect after a short pause in typing. A Responses endpoint
 with an API key (not ChatGPT) is not kept between turns and never lands early, so it has no wait
 row. A single wait saved by an earlier Switch (`coldMinutes` under `nativeAgent`) is taken over by
 every gateway endpoint without a value of its own; the first save moves it into the endpoints in the file
