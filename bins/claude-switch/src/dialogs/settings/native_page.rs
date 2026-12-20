@@ -1,6 +1,6 @@
 //! Settings › Native agent (docs/NATIVE-AGENT-PLAN.md, N6): the gateway's endpoints the native
-//! agent tab talks to, each with its wire format, address, models and their context windows, and
-//! its API key.
+//! agent tab talks to, each with its wire format, address, API key, cold wait (M5 L1: how long a
+//! tab on it waits for its cache to go cold), models and their context windows.
 //!
 //! The key is typed into a secret field and kept in this page's state until Save puts it in the
 //! system's credential store (`claude_switch_core::secret`, D4); it is never in the settings file,
@@ -17,7 +17,8 @@ use std::collections::HashMap;
 
 use super::{AppState, Dialog, Row};
 use claude_switch_core::config::{
-    Endpoint, NativeFormat, NativeMcpServer, NativeModel, NativeRuleKind, SearchKind, SearchProvider, valid_env,
+    COLD_CHOICES, Endpoint, NativeFormat, NativeMcpServer, NativeModel, NativeRuleKind, SearchKind, SearchProvider,
+    valid_env,
 };
 use mdshared_app::job::Job;
 use mdshared_ui::settings::Value;
@@ -49,6 +50,8 @@ const KEY_ENV: u32 = 9;
 const SIGN_IN: u32 = 10;
 const SIGN_OUT: u32 = 11;
 const USAGE: u32 = 12;
+/// The endpoint's cold wait: how long a tab on it waits for its cache to go cold (M5 L1).
+const COLD: u32 = 13;
 /// A model's context window: `MODEL + its place`, up to 64 models.
 const MODEL: u32 = 20;
 /// A saved rule's Remove: `RULE + its place`, for the first `SHOWN_RULES`.
@@ -68,8 +71,6 @@ pub(super) const IMPORT_MCP: u32 = 15093;
 const ALLOWED: u32 = 15100;
 /// The browser switch: Browse in Switch's MCP list, on or off.
 pub(super) const BROWSER: u32 = 15095;
-/// How long a tab waits for its cache to go cold before an early compaction (M5 L1).
-pub(super) const COLD_WAIT: u32 = 15096;
 const SHOWN_ALLOWED: usize = 300;
 
 /// A search provider's rows (M5 L9): `SEARCH_FIRST + place * SEARCH_STRIDE + part`.
@@ -140,7 +141,6 @@ pub(super) fn owns(id: u32) -> bool {
     (NEW_NAME..LAST).contains(&id)
         || (RULE..RULE + SHOWN_RULES as u32).contains(&id)
         || (MCP_FIRST..=BROWSER).contains(&id)
-        || id == COLD_WAIT
         || (ALLOWED..ALLOWED + SHOWN_ALLOWED as u32).contains(&id)
         || (SEARCH_FIRST..=ADD_SEARCH).contains(&id)
 }
@@ -221,6 +221,11 @@ pub(super) fn rows(st: &AppState) -> Vec<Row> {
                 .placeholder("none")
                 .help("Used instead of the saved key."),
         );
+        // Only where an early compaction can wait for the cache: a Responses endpoint with a key
+        // is not kept between turns, so its wait would do nothing.
+        if e.caches_between_turns() {
+            rows.push(cold_row(i, e));
+        }
         let busy = page.job.as_ref().is_some_and(|(name, _)| *name == e.name);
         let models = if busy {
             "Working…".to_owned()
@@ -263,20 +268,35 @@ pub(super) fn rows(st: &AppState) -> Vec<Row> {
     rows.extend(rule_rows(st));
     rows.extend(mcp_rows(st));
     rows.extend(search_rows(st));
-    rows.push(Row::header("Compaction"));
-    rows.push(cold_row(st));
     rows
 }
 
-/// How long a native tab waits after its last turn before an early compaction (M5 L1): the
-/// gateway's idle limit, after which its cache is cold anyway.
-fn cold_row(st: &AppState) -> Row {
-    use claude_switch_core::config::{COLD_CHOICES, COLD_MINUTES};
-    let labels: Vec<String> = COLD_CHOICES.iter().map(|m| format!("{m} minutes")).collect();
+/// What the cold-wait row's choices mean, in order: the format's default, [`COLD_CHOICES`], and
+/// the endpoint's own saved value last when it is among neither, so that it is shown as it is.
+fn cold_values(e: &Endpoint) -> Vec<Option<u32>> {
+    let mut values: Vec<Option<u32>> = std::iter::once(None).chain(COLD_CHOICES.map(Some)).collect();
+    if e.cold_minutes.is_some_and(|m| !COLD_CHOICES.contains(&m)) {
+        values.push(e.cold_minutes);
+    }
+    values
+}
+
+/// How long a native tab on the endpoint waits after its last turn before an early compaction
+/// (M5 L1): an estimate set just before the gateway gives an idle conversation up, so that its
+/// cache has usually gone by then. The first choice is the format's default, with its number of
+/// minutes.
+fn cold_row(i: usize, e: &Endpoint) -> Row {
+    let values = cold_values(e);
+    let labels: Vec<String> = values
+        .iter()
+        .map(|m| match m {
+            None => format!("Default ({} minutes)", e.format.cold_minutes()),
+            Some(m) => format!("{m} minutes"),
+        })
+        .collect();
     let labels: Vec<&str> = labels.iter().map(String::as_str).collect();
-    let minutes = st.config.native_agent.cold_minutes.unwrap_or(COLD_MINUTES);
-    let at = COLD_CHOICES.iter().position(|m| *m == minutes).unwrap_or(2);
-    Row::choice(COLD_WAIT, "Wait for a cold cache", &labels, at).help("Match the gateway's idle time.")
+    let at = values.iter().position(|m| *m == e.cold_minutes).unwrap_or(0);
+    Row::choice(id(i, COLD), "Wait for a cold cache", &labels, at).help("Match the gateway's idle time.")
 }
 
 /// The search providers WebSearch can use (M5 L9, E8), and the form for a new one.
@@ -669,6 +689,7 @@ fn chatgpt_rows(st: &AppState, i: usize, e: &claude_switch_core::config::Endpoin
         rows.push(Row::action(id(i, SIGN_OUT), "This computer's sign-in", "Sign out"));
     }
     rows.push(Row::action(id(i, USAGE), "What Switch used of your plan", "Open"));
+    rows.push(cold_row(i, e));
     let models = if let Some(note) = page.model_notes.get(&e.name) {
         note.clone()
     } else if e.models.is_empty() {
@@ -715,6 +736,7 @@ fn add_chatgpt(st: &mut AppState) {
         key_env: None,
         chatgpt: true,
         models: Vec::new(),
+        cold_minutes: None,
     });
     save(st);
     sign_in(st, st.config.native_agent.endpoints.len() - 1);
@@ -830,8 +852,11 @@ pub(super) fn load(st: &mut AppState) {
     }
 }
 
-/// A change or a press on the page.
+/// A change or a press on the page. After one that changed the endpoints, the open native tabs'
+/// points are judged again at once: a tab whose wait grew short is compacted now, and the window's
+/// next timer takes the new deadline.
 pub(super) fn apply(st: &mut AppState, id: u32, value: Option<Value>) {
+    let endpoints = st.config.native_agent.endpoints.clone();
     match (id, value) {
         (NEW_NAME, Some(Value::Text(t))) => {
             st.native_page.new_name = t;
@@ -844,11 +869,6 @@ pub(super) fn apply(st: &mut AppState, id: u32, value: Option<Value>) {
         }
         (ADD, None) => add(st),
         (ADD_CHATGPT, None) => add_chatgpt(st),
-        (COLD_WAIT, Some(Value::Choice(c))) => {
-            let choices = claude_switch_core::config::COLD_CHOICES;
-            st.config.native_agent.cold_minutes = Some(choices[c.min(choices.len() - 1)]);
-            save(st);
-        }
         (id, value) if (SEARCH_FIRST..=ADD_SEARCH).contains(&id) => {
             if !search_change(st, id, value) {
                 return;
@@ -880,6 +900,7 @@ pub(super) fn apply(st: &mut AppState, id: u32, value: Option<Value>) {
             }
         }
     }
+    st.native_endpoints_changed(&endpoints);
     refresh(st);
 }
 
@@ -912,6 +933,12 @@ fn endpoint_change(st: &mut AppState, i: usize, part: u32, value: Option<Value>)
                 save(st);
             }
             return false;
+        }
+        // As the row's choices were made: the default, a listed wait, or the endpoint's own as it is.
+        (COLD, Some(Value::Choice(c))) => {
+            let Some(&minutes) = cold_values(&st.config.native_agent.endpoints[i]).get(c) else { return false };
+            st.config.native_agent.endpoints[i].cold_minutes = minutes;
+            save(st);
         }
         (SAVE_KEY, None) => save_key(st, &name),
         (REMOVE_KEY, None) => remove_key(st, &name),
@@ -988,6 +1015,7 @@ fn add(st: &mut AppState) {
         key_env: None,
         chatgpt: false,
         models: Vec::new(),
+        cold_minutes: None,
     });
     st.native_page.new_name.clear();
     st.native_page.new_url.clear();
@@ -1075,6 +1103,7 @@ pub(crate) fn take_job(st: &mut AppState) -> bool {
         return false;
     }
     let Some((name, job)) = st.native_page.job.take() else { return false };
+    let endpoints = st.config.native_agent.endpoints.clone();
     let mut models = true;
     let note = match job.take() {
         Some(Done::Models(Ok(listed))) => {
@@ -1142,6 +1171,8 @@ pub(crate) fn take_job(st: &mut AppState) -> bool {
     } else {
         st.native_page.notes.insert(name, note);
     }
+    // A read that changed the models (their context windows) is judged again too.
+    st.native_endpoints_changed(&endpoints);
     refresh(st);
     true
 }
@@ -1204,6 +1235,116 @@ mod tests {
         assert_eq!(st.config.native_agent.endpoints[0].format, NativeFormat::OpenAi);
         apply(&mut st, id(0, REMOVE), None);
         assert!(st.config.native_agent.endpoints.is_empty());
+    }
+
+    #[test]
+    fn the_cold_wait_is_each_endpoints_own_and_an_unlisted_value_is_shown_as_itself() {
+        let mut st = demo();
+        add_one(&mut st, "Claude", "http://gw", 1);
+        add_one(&mut st, "GPT", "http://gw", 0);
+        let choices = |st: &AppState, i: usize| match rows(st).into_iter().find(|r| r.id() == Some(id(i, COLD))) {
+            Some(Row::Choice { options, value, .. }) => (options, value),
+            _ => panic!("endpoint {i} has no cold-wait row"),
+        };
+        // Unset: the first choice is the format's default, with its number of minutes.
+        let (options, at) = choices(&st, 0);
+        assert_eq!((options[0].as_str(), at), ("Default (55 minutes)", 0));
+        assert!(options.contains(&"28 minutes".to_owned()) && options.contains(&"55 minutes".to_owned()));
+        assert_eq!(choices(&st, 1).0[0], "Default (28 minutes)", "the OpenAI format's default");
+        assert_eq!(options.len(), 1 + COLD_CHOICES.len());
+        // A choice is that endpoint's own; the first choice is the default again.
+        let five = options.iter().position(|o| o == "5 minutes").unwrap();
+        apply(&mut st, id(0, COLD), Some(Value::Choice(five)));
+        assert_eq!(st.config.native_agent.endpoints[0].cold_minutes, Some(5));
+        assert_eq!(st.config.native_agent.endpoints[1].cold_minutes, None);
+        assert_eq!(choices(&st, 0).1, five);
+        apply(&mut st, id(0, COLD), Some(Value::Choice(0)));
+        assert_eq!(st.config.native_agent.endpoints[0].cold_minutes, None);
+        // A Responses endpoint with a key never lands an early compaction, so it has no row; the
+        // wait saved for it stays, and is shown again when the format changes back.
+        apply(&mut st, id(0, COLD), Some(Value::Choice(five)));
+        apply(&mut st, id(0, FORMAT), Some(Value::Choice(2)));
+        assert!(!rows(&st).iter().any(|r| r.id() == Some(id(0, COLD))), "no row for a Responses endpoint with a key");
+        assert_eq!(st.config.native_agent.endpoints[0].cold_minutes, Some(5), "its saved wait stays");
+        apply(&mut st, id(0, FORMAT), Some(Value::Choice(1)));
+        let (options, at) = choices(&st, 0);
+        assert_eq!((options[0].as_str(), at), ("Default (55 minutes)", five));
+        // A saved value that is not among the choices is shown as itself, and the page leaves it be.
+        st.config.native_agent.endpoints[1].cold_minutes = Some(37);
+        let before = st.config.native_agent.clone();
+        let (options, at) = choices(&st, 1);
+        assert_eq!((options[at].as_str(), options.len()), ("37 minutes", 2 + COLD_CHOICES.len()));
+        load(&mut st);
+        assert_eq!(st.config.native_agent, before, "opening the page changes nothing");
+        apply(&mut st, id(1, COLD), Some(Value::Choice(at)));
+        assert_eq!(st.config.native_agent.endpoints[1].cold_minutes, Some(37), "chosen again: as it was");
+        apply(&mut st, id(1, COLD), Some(Value::Choice(options.len() + 3)));
+        assert_eq!(st.config.native_agent.endpoints[1].cold_minutes, Some(37), "no such choice: nothing");
+    }
+
+    /// A state on a real settings folder whose file holds one Anthropic endpoint on `model` and
+    /// compacts in place, automatically, from 160K tokens; and a folder for its tabs.
+    fn real_state(name: &str, model: &claude_switch_agent::fake::FakeModel) -> (AppState, std::path::PathBuf) {
+        use claude_switch_core::compact::{AutoHandover, ContinueIn, HardPoint};
+        let scratch = crate::testing::Scratch::created(&format!("cs-native-cold-{name}"));
+        let roots = claude_switch_core::Roots { home: scratch.join("home"), appdata: scratch.join("appdata") };
+        std::fs::create_dir_all(roots.config_file().parent().unwrap()).unwrap();
+        let mut file = claude_switch_core::config::load(&roots);
+        file.native_agent.endpoints = vec![Endpoint {
+            name: "Claude".into(),
+            format: NativeFormat::Anthropic,
+            base_url: model.url.clone(),
+            key_env: None,
+            chatgpt: false,
+            models: vec![NativeModel { id: "sonnet".into(), context_window: Some(200_000), efforts: Vec::new() }],
+            cold_minutes: None,
+        }];
+        claude_switch_core::config::save(&roots, &file).unwrap();
+        claude_switch_core::config::update_compact(&roots, |p| {
+            p.auto_point = HardPoint::Tokens(160_000);
+            p.auto = AutoHandover::Automatic;
+            p.set_continue_in(ContinueIn::SameSession);
+            Ok(())
+        })
+        .unwrap();
+        let dir = scratch.join("work");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::mem::forget(scratch);
+        (AppState::new(Source::Real(roots), None, Default::default()), dir)
+    }
+
+    #[test]
+    fn a_wait_changed_on_the_page_is_judged_at_once_for_the_open_native_tabs() {
+        let model = claude_switch_agent::fake::FakeModel::start(Vec::new());
+        let (mut st, dir) = real_state("setting", &model);
+        let a = st.open_native_agent_tab(&dir, None, None).unwrap();
+        let b = st.open_native_agent_tab(&dir, None, None).unwrap();
+        let minutes = |m: u64| std::time::Duration::from_secs(m * 60);
+        // Past half the point: idle for twenty minutes, and for five.
+        let now = std::time::Instant::now();
+        for (id, idle) in [(a, 20), (b, 5)] {
+            let meter = st.native_meter(id).unwrap();
+            meter.idle.store(true, std::sync::atomic::Ordering::Relaxed);
+            *meter.idle_since.lock().unwrap() = Some(now - minutes(idle));
+            meter.tokens.store(90_000, std::sync::atomic::Ordering::Relaxed);
+        }
+        st.check_native_points(now);
+        assert_eq!(st.native_cold_deadline(), Some(now - minutes(20) + minutes(55)), "55 minutes: not yet");
+        // Settings: 55 → 15. Twenty minutes idle is past it: compacted now, not at the wake its
+        // old deadline asked for; the tab idle for five gets an earlier deadline.
+        apply(&mut st, id(0, COLD), Some(Value::Choice(2)));
+        assert_eq!(st.config.native_agent.endpoints[0].cold_minutes, Some(15));
+        assert!(st.native_writing(a), "past the shorter wait: compacted at once");
+        assert!(!st.native_writing(b), "five minutes idle: not yet");
+        assert_eq!(st.native_cold_deadline(), Some(now - minutes(5) + minutes(15)));
+        // 15 → 60: the tab still waiting waits longer.
+        apply(&mut st, id(0, COLD), Some(Value::Choice(7)));
+        assert!(!st.native_writing(b));
+        assert_eq!(st.native_cold_deadline(), Some(now - minutes(5) + minutes(60)), "a later deadline");
+        // 60 → 5: past it as well.
+        apply(&mut st, id(0, COLD), Some(Value::Choice(1)));
+        assert!(st.native_writing(b), "compacted too");
+        assert_eq!(st.native_cold_deadline(), None);
     }
 
     #[test]
@@ -1304,6 +1445,13 @@ mod tests {
         let ids: Vec<u32> = rows(&st).iter().filter_map(Row::id).collect();
         assert!(ids.contains(&id(0, SIGN_IN)) && ids.contains(&id(0, USAGE)));
         assert!(!ids.contains(&id(0, KEY)) && !ids.contains(&id(0, URL)) && !ids.contains(&id(0, SIGN_OUT)));
+        assert!(
+            matches!(
+                rows(&st).into_iter().find(|r| r.id() == Some(id(0, COLD))),
+                Some(Row::Choice { options, .. }) if options[0] == "Default (30 minutes)"
+            ),
+            "a ChatGPT endpoint has the cold wait too"
+        );
         apply(&mut st, ADD_CHATGPT, None);
         assert_eq!(st.config.native_agent.endpoints[1].name, "ChatGPT 2");
         apply(&mut st, id(0, REMOVE), None);
