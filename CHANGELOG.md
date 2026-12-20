@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Command output hides keys even across page and file boundaries. A possible key prefix waits for more output or the end of the command.
 - A fork announces its own commands even when their IDs appeared in the original conversation.
 - Headless jobs keep reasoning separate for saved endpoints sharing an address.
 - An undo confirmed with a message that has a picture is made final with that message once the model's capability is known, instead of leaving the message held.

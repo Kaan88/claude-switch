@@ -166,6 +166,41 @@ pub struct Redactor {
     keys: Vec<Secret>,
 }
 
+/// Only a suffix that might still become a key remains private. A match
+/// beginning before that suffix can already cover some of it.
+#[derive(Default)]
+pub(crate) struct OutputMask {
+    pending: Vec<u8>,
+    covered: usize,
+}
+
+impl OutputMask {
+    pub(crate) fn release(&mut self, keys: &Redactor, bytes: &[u8], eof: bool) -> Vec<u8> {
+        self.pending.extend_from_slice(bytes);
+        let mut ready = Vec::with_capacity(self.pending.len());
+        // Match on the original bytes, even inside another match. Replacing
+        // the short key first would expose the rest of a longer one.
+        'stream: for (i, &byte) in self.pending.iter().enumerate() {
+            let rest = &self.pending[i..];
+            for key in &keys.keys {
+                let key = key.expose().as_bytes();
+                if byte != key[0] {
+                    continue;
+                }
+                if rest.starts_with(key) {
+                    self.covered = self.covered.max(key.len());
+                } else if !eof && key.starts_with(rest) {
+                    break 'stream;
+                }
+            }
+            ready.push(if self.covered == 0 { byte } else { b'*' });
+            self.covered = self.covered.saturating_sub(1);
+        }
+        self.pending.drain(..ready.len());
+        ready
+    }
+}
+
 impl Redactor {
     pub fn new(key: &Secret) -> Redactor {
         Redactor::default().and(key)
@@ -219,52 +254,31 @@ impl Redactor {
 
     /// A persisted preview uses the same byte offsets as its archive.
     pub(crate) fn output(&self, text: &mut String) {
-        // Every key the session used: one replaced before may come back in a later result.
-        for key in &self.keys {
-            let key = key.expose();
-            if !key.is_empty() && text.contains(key) {
-                *text = text.replace(key, &"*".repeat(key.len()));
-            }
+        if !self.is_empty() {
+            let bytes = OutputMask::default().release(self, text.as_bytes(), true);
+            *text = String::from_utf8(bytes).unwrap();
         }
     }
 
-    /// Mask in place with enough lookahead to catch a match across chunks.
-    /// Keep the original byte offsets without allocating a second archive.
+    /// The write cursor trails the read cursor by the unresolved suffix.
     pub(crate) fn archive(&self, file: &mut std::fs::File) -> std::io::Result<()> {
-        for key in &self.keys {
-            self.archive_key(file, key.expose().as_bytes())?;
-        }
-        Ok(())
-    }
-
-    fn archive_key(&self, file: &mut std::fs::File, key: &[u8]) -> std::io::Result<()> {
         use std::io::{Read, Seek, SeekFrom, Write};
-        if key.is_empty() {
+        if self.is_empty() {
             return Ok(());
         }
-        let mut buf = vec![0; 64 * 1024 + key.len()];
-        let len = file.metadata()?.len() as usize;
-        let mut start = 0;
-        while start < len {
-            file.seek(SeekFrom::Start(start as u64))?;
-            let n = (len - start).min(buf.len());
+        let mut mask = OutputMask::default();
+        let mut buf = vec![0; 64 * 1024];
+        let len = file.metadata()?.len();
+        let (mut read, mut written) = (0, 0);
+        while read < len {
+            file.seek(SeekFrom::Start(read))?;
+            let n = (len - read).min(buf.len() as u64) as usize;
             file.read_exact(&mut buf[..n])?;
-            let mut pos = 0;
-            let mut dirty = false;
-            while pos < n.min(64 * 1024) {
-                if buf[pos..n].starts_with(key) {
-                    buf[pos..pos + key.len()].fill(b'*');
-                    dirty = true;
-                    pos += key.len();
-                } else {
-                    pos += 1;
-                }
-            }
-            if dirty {
-                file.seek(SeekFrom::Start(start as u64))?;
-                file.write_all(&buf[..pos])?;
-            }
-            start += pos;
+            read += n as u64;
+            let ready = mask.release(self, &buf[..n], read == len);
+            file.seek(SeekFrom::Start(written))?;
+            file.write_all(&ready)?;
+            written += ready.len() as u64;
         }
         Ok(())
     }
@@ -313,7 +327,7 @@ mod tests {
 
     #[test]
     fn redaction_across_archive_chunks_preserves_ranges() {
-        let r = Redactor::new(&Secret::new("redact-me"));
+        let r = Redactor::new(&Secret::new("redact-m")).and(&Secret::new("redact-me"));
         let source = format!("{}redact-meend", "x".repeat(65533));
         use std::io::{Read, Seek, Write};
         let mut file = tempfile::tempfile().unwrap();

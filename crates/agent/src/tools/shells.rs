@@ -108,8 +108,7 @@ pub(crate) struct Background {
     /// took long becomes the wait for the job it started.
     waiting: Mutex<Option<(String, Value)>>,
     out: Mutex<Buffer>,
-    /// A guest came from another session (a handover). Its output is read through that
-    /// session's redactor, since what it wrote may hold a key used there.
+    /// Bound before the first write, including for foreground commands.
     hide: Mutex<Option<Arc<Mutex<crate::redact::Redactor>>>>,
     killed: AtomicBool,
     expired: AtomicBool,
@@ -124,6 +123,7 @@ pub(crate) struct Background {
 /// that keeps or reads output goes through it.
 #[derive(Default)]
 struct Buffer {
+    mask: crate::redact::OutputMask,
     archive: Option<Archive>,
     head: Vec<u8>,
     tail: Vec<u8>,
@@ -388,7 +388,18 @@ impl Background {
     }
 
     pub(crate) fn collect(&self, bytes: &[u8]) {
-        self.out.lock().unwrap().push(bytes);
+        self.release(bytes, false);
+    }
+
+    fn release(&self, bytes: &[u8], eof: bool) {
+        let hide = self.hide.lock().unwrap().clone();
+        let mut out = self.out.lock().unwrap();
+        if let Some(hide) = hide {
+            let ready = out.mask.release(&hide.lock().unwrap(), bytes, eof);
+            out.push(&ready);
+        } else {
+            out.push(bytes);
+        }
     }
 
     fn record(&self) -> Record {
@@ -448,6 +459,7 @@ impl Background {
             _ if self.expired.load(Ordering::SeqCst) => Ending::Expired,
             e => e,
         };
+        self.release(&[], true);
         *end = Some((ending, now_ms()));
         drop(end);
         let listed = self.id.get().is_some() && gate.as_deref() == Some(&false);
@@ -487,33 +499,19 @@ impl Background {
 
     /// What was not read yet, and how many bytes of it were not kept.
     pub(crate) fn unread(&self, read: usize) -> (String, usize) {
-        let (mut text, lost) = self.out.lock().unwrap().unread(read);
-        self.keep_out(&mut text);
-        (text, lost)
+        self.out.lock().unwrap().unread(read)
     }
 
-    /// The next `max` bytes of what was not read, ending at a character's end; how many unread
-    /// bytes were not kept; and how many follow this part.
-    pub(crate) fn part(&self, read: usize, max: usize) -> (String, usize, usize) {
-        let (mut text, lost, more) = self.out.lock().unwrap().next_part(read, max);
-        self.keep_out(&mut text);
-        (text, lost, more)
+    /// Capture the receipt under the same lock as the page. A writer
+    /// can add bytes immediately after the lock is dropped.
+    fn part(&self, read: usize, max: usize) -> (String, usize, usize, usize) {
+        let out = self.out.lock().unwrap();
+        let (text, lost, more) = out.next_part(read, max);
+        (text, lost, more, out.total - more)
     }
 
-    /// All the output that is kept.
     pub(crate) fn output(&self) -> String {
-        let mut text = self.out.lock().unwrap().whole();
-        self.keep_out(&mut text);
-        text
-    }
-
-    /// A guest's output is read masked with the session's redactor: every key used in the
-    /// session it came from stays out of what this session is shown and told, as of its file.
-    /// Each key as `*` of its own length, so byte offsets hold.
-    fn keep_out(&self, text: &mut String) {
-        if let Some(redactor) = self.hide.lock().unwrap().as_ref() {
-            redactor.lock().unwrap().output(text);
-        }
+        self.out.lock().unwrap().whole()
     }
 
     pub(crate) fn total(&self) -> usize {
@@ -547,6 +545,7 @@ pub(crate) fn spawn(
     let (tree, _) = tree::Tree::spawn(cmd, sandbox.is_some()).map_err(|e| format!("Cannot start the shell: {e}"))?;
     let title = description.map(str::trim).filter(|d| !d.is_empty()).unwrap_or(command).to_owned();
     let shell = Arc::new(Background::new(title, call, Work::Command(tree)));
+    *shell.hide.lock().unwrap() = cx.shells.keeps_out();
     let collect = {
         let shell = shell.clone();
         std::thread::spawn(move || {
@@ -626,6 +625,7 @@ impl Shells {
             Work::Gone { call: false, wait: None }
         };
         let b = Arc::new(Background::new("work".into(), "launch", work));
+        *b.hide.lock().unwrap() = self.keeps_out();
         self.add(&b, None);
         b
     }
@@ -694,15 +694,8 @@ impl Shells {
         (!ended.is_empty()).then(|| crate::news::message(&ended, steered, scan))
     }
 
-    pub(crate) fn restore(
-        &self,
-        store: crate::store::Store,
-        redactor: Arc<Mutex<crate::redact::Redactor>>,
-        records: Vec<Record>,
-        known: usize,
-    ) {
+    pub(crate) fn restore(&self, store: crate::store::Store, records: Vec<Record>, known: usize) {
         let _ = self.store.set(store);
-        let _ = self.redactor.set(redactor);
         // Commands and calls share a counter. Child runs (including resumes)
         // have their own UUIDs. Preserve launch order and key by the full ID.
         let mut positions = std::collections::HashMap::new();
@@ -725,16 +718,16 @@ impl Shells {
     }
 
     /// The redactor of the session these shells belong to, once it is known.
+    pub(crate) fn mask_output(&self, redactor: Arc<Mutex<crate::redact::Redactor>>) {
+        let _ = self.redactor.set(redactor);
+    }
+
     fn keeps_out(&self) -> Option<Arc<Mutex<crate::redact::Redactor>>> {
         self.redactor.get().cloned()
     }
 
     fn install(&self, r: Record, transfer: bool) {
         let mut b = Background::new(r.title, &r.call, Work::Gone { call: r.id.starts_with("call_"), wait: r.wait });
-        if transfer {
-            // A guest: what it wrote is read masked in the session it is installed in.
-            *b.hide.get_mut().unwrap() = self.keeps_out();
-        }
         b.started_ms = r.start;
         *b.resume_at.get_mut() = r.resume_at;
         let _ = b.id.set(r.id);
@@ -906,6 +899,7 @@ impl Shells {
     {
         let title = crate::news::call_title(&server, &tool, &input);
         let work = Arc::new(Background::new(title, call, Work::Call { cancel, server, connection, tool, input }));
+        *work.hide.lock().unwrap() = self.keeps_out();
         let id = self.add(&work, Some(CALL_MOVED_LIMIT));
         let shells = Arc::downgrade(self);
         let answer = answer(work.clone());
@@ -980,7 +974,7 @@ impl Shells {
                 continue;
             }
             text.push_str(&format!("{id} {}\n", status_line(b, b.ending())));
-            let (part, lost, more) = b.part(scan.offset(id), PART);
+            let (part, lost, more, to) = b.part(scan.offset(id), PART);
             text.push_str(&part);
             if lost > 0 {
                 text.push_str(&format!("\n[{lost} bytes of its output were not kept]"));
@@ -989,7 +983,7 @@ impl Shells {
                 text.push_str(&format!("\n[{more} more bytes: BashOutput gives the rest, part by part.]"));
             }
             text.push('\n');
-            scan.read(request, id, b.total() - more, true);
+            scan.read(request, id, to, true);
         }
         if !waiting.is_empty() {
             text.push_str(&format!(
@@ -1107,8 +1101,7 @@ impl BashOutput {
         let ended = ending.is_some();
         let mut answer = status_line(&shell, ending);
         let from = scan.offset(id);
-        let (text, lost, more) = shell.part(from, PART);
-        let to = shell.total() - more;
+        let (text, lost, more, to) = shell.part(from, PART);
         let text = match filter {
             Some(re) => text.lines().filter(|l| re.is_match(l)).collect::<Vec<_>>().join("\n"),
             None => text,
@@ -1227,5 +1220,86 @@ mod tests {
             }
         }
         assert_eq!(all, text);
+    }
+
+    #[test]
+    fn moved_output_is_masked_before_every_cut() {
+        use crate::{Secret, redact::Redactor};
+        for keys in [vec!["fixture-long"], vec!["fixture-", "fixture-long", "another-key"]] {
+            let mut hide = Redactor::default();
+            for key in &keys {
+                hide.add(&Secret::new(*key));
+            }
+            for key in &keys {
+                let source = Arc::new(Shells::default());
+                let target = Arc::new(Shells::default());
+                target.redactor.set(Arc::new(Mutex::new(hide.clone()))).unwrap();
+                let b = source.fixture(false);
+                source.adopt_running(&target, vec![b.clone()]);
+                let len = KEEP + SLACK + 100;
+                let mut data = vec![b'.'; len];
+                let mut expected = data.clone();
+                for edge in [HEAD, PART, 65536, len - KEEP, len - PREVIEW, len - 4000] {
+                    let range = edge - 4..edge - 4 + key.len();
+                    data[range.clone()].copy_from_slice(key.as_bytes());
+                    expected[range].fill(b'*');
+                }
+                b.collect(&data);
+                assert!(b.output().starts_with(std::str::from_utf8(&expected[..HEAD]).unwrap()));
+                assert!(b.unread(0).0.as_bytes() == &expected[len - KEEP..]);
+                b.finish(Ending::Exit(0), &Arc::downgrade(&target));
+                let record = b.record();
+                assert!(record.output.as_bytes() == &expected[len - PREVIEW..]);
+                let archive = record.archive.unwrap();
+                assert!(archive.range(PART, 17).unwrap() == expected[PART..PART + 17]);
+                let mut offset = 0;
+                while offset < len {
+                    let (page, lost, more, to) = b.part(offset, PART);
+                    assert_eq!((lost, more, to), (0, len - offset - page.len(), offset + page.len()));
+                    assert!(to > offset && page.as_bytes() == &expected[offset..to]);
+                    offset = to;
+                }
+                let notice = crate::news::message(&[b], false, &Scan::default());
+                assert!(notice.as_concat_text().contains(std::str::from_utf8(&expected[len - 4000..]).unwrap()));
+            }
+        }
+    }
+
+    #[test]
+    fn a_live_read_only_advances_over_released_bytes() {
+        use crate::{Secret, redact::Redactor};
+        for multiple in [false, true] {
+            let mut hide = Redactor::new(&Secret::new("fixture-long"));
+            if multiple {
+                hide.add(&Secret::new("fixture-"));
+                hide.add(&Secret::new("long-overlap"));
+            }
+            for suffix in ["long-overlap!", "lost!", "lo"] {
+                let source = Arc::new(Shells::default());
+                let target = Arc::new(Shells::default());
+                target.redactor.set(Arc::new(Mutex::new(hide.clone()))).unwrap();
+                let b = source.fixture(false);
+                source.adopt_running(&target, vec![b.clone()]);
+                b.collect(b"start fixture-");
+                let (first, _, _, mut at) = b.part(0, PART);
+                assert!(first == "start " && at == first.len() && b.total() == at);
+                let mut released = first;
+                for byte in suffix.bytes() {
+                    b.collect(&[byte]);
+                    let (part, _, _, to) = b.part(at, PART);
+                    released.push_str(&part);
+                    at = to;
+                }
+                b.finish(Ending::Exit(0), &Arc::downgrade(&target));
+                released.push_str(&b.part(at, PART).0);
+                let expected = match (multiple, suffix) {
+                    (true, "long-overlap!") => "start ********************!".to_owned(),
+                    (false, "long-overlap!") => "start ************-overlap!".to_owned(),
+                    (true, _) => format!("start ********{suffix}"),
+                    (false, _) => format!("start fixture-{suffix}"),
+                };
+                assert!(released == expected && b.total() == expected.len());
+            }
+        }
     }
 }

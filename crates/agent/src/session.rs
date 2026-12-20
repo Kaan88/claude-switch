@@ -693,12 +693,7 @@ impl Session {
             let mut records = std::mem::take(&mut *file.work.lock().unwrap());
             let known = records.len();
             crate::news::legacy(&mut conversation, &mut records);
-            self.inner.tools.context().shells.restore(
-                self.inner.store.clone(),
-                self.inner.used.clone(),
-                records,
-                known,
-            );
+            self.inner.tools.context().shells.restore(self.inner.store.clone(), records, known);
         }
         let title = file.title();
         self.inner.store.reload(
@@ -772,6 +767,7 @@ impl Session {
             undo.forget_staged_unless(|id| conversation.messages().iter().any(|m| m.id.as_deref() == Some(id)));
         }
         let mut cx = cx.with_undo(undo.clone()).with_rules(config.rules.clone()).with_wake(config.wake);
+        cx.shells.mask_output(used.clone());
         cx.read_files.clone_from(&config.read_files);
         // Read before the context is the tools': through its checks, and before it is moved.
         let skills = crate::skills::load(&cx, &config.cwd, config.claude_home.as_deref(), config.own_folder.as_deref());
@@ -814,7 +810,7 @@ impl Session {
         tools = tools.without(&config.tools_without);
         let tools = Arc::new(tools);
         if config.wake && writable {
-            tools.context().shells.restore(store.clone(), used.clone(), records, known);
+            tools.context().shells.restore(store.clone(), records, known);
         }
         if let Some(s) = &subagents {
             let events = events.clone();

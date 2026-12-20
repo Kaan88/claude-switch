@@ -229,7 +229,7 @@ When a handover is ready, a separate notice brings the new session the results t
 - A bridge `run` that takes longer than a call may hold the turn moves to the background like any
   call, and waits for its job once its answer names one. The model's own `result` call for a job the
   background waited for is answered from that wait, so the end is not told twice.
-- `BashOutput` gives the next 28 KB of what was not read. A long notice previews the end and
+- `BashOutput` gives the next 28 KB of what was not read. Keys are masked before paging. A possible key prefix waits until resolved. A long notice previews the end and
   leaves the whole report available to read in order.
 - Subagents are not woken (`Config::wake` is off): their Task call is over once they answer. A
   command of theirs ends at its time limit, as before.
