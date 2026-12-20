@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- A native tab reopened with a waiting approval or question shows it even if you pick another model while the tab opens. The choice takes effect after the turn settles.
 - Native tabs keep a model choice made while the session opens and apply it when ready, including after **Try again**.
 - A model picked while a native tab opens is used for its handover's first message. The tab keeps its instruction notices and finishes saving any staged message before changing models.
 - A path that does not answer in time is not asked again while a native tab opens: the project's instructions are still read, on their own time, when the place of the global file is slow or offline. It could cost them their time too, and the tab could wait for good.

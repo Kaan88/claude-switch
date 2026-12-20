@@ -874,6 +874,11 @@ pub trait Port: Send {
     fn send(&self, command: Command) -> bool;
     /// The updates since the last call, oldest first. The window is woken when there are some.
     fn drain(&self) -> Vec<Update>;
+
+    /// Startup may defer its first updates for a model switch if the pane can be replaced.
+    fn drain_with_switch_blocked(&self, _blocked: &dyn Fn() -> bool) -> Vec<Update> {
+        self.drain()
+    }
 }
 
 // ---- a chat's state and the connection ------------------------------------------------------

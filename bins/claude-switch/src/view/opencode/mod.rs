@@ -412,7 +412,7 @@ impl OpenCodePane {
         if self.workers.collect(Instant::now()) {
             changed |= self.workers.fill(&mut self.status.panels.workers);
         }
-        let updates = self.port.drain();
+        let updates = self.port.drain_with_switch_blocked(&|| self.native_switch_blocked());
         if updates.is_empty() {
             return changed;
         }

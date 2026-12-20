@@ -508,6 +508,11 @@ impl HeldOpen {
 }
 
 fn held_open(fail_first: bool, handover: bool) -> HeldOpen {
+    let fake = FakeModel::start(vec![fake::anthropic_turn(&["Done."], &[], Tokens::default())]);
+    held_open_with(fake, fail_first, handover, None)
+}
+
+fn held_open_with(fake: FakeModel, fail_first: bool, handover: bool, restore: Option<fake::Call<'static>>) -> HeldOpen {
     use crate::opencode_chat::types::{Command, Update};
     use std::sync::{Mutex, mpsc};
 
@@ -520,9 +525,12 @@ fn held_open(fail_first: bool, handover: bool) -> HeldOpen {
         fn drain(&self) -> Vec<Update> {
             self.0.drain()
         }
+
+        fn drain_with_switch_blocked(&self, blocked: &dyn Fn() -> bool) -> Vec<Update> {
+            self.0.drain_with_switch_blocked(blocked)
+        }
     }
 
-    let fake = FakeModel::start(vec![fake::anthropic_turn(&["Done."], &[], Tokens::default())]);
     let scratch = crate::testing::Scratch::created("cs-native-pending-model");
     let roots = claude_switch_core::Roots { home: scratch.join("home"), appdata: scratch.join("appdata") };
     std::fs::create_dir_all(roots.config_file().parent().unwrap()).unwrap();
@@ -563,15 +571,48 @@ fn held_open(fail_first: bool, handover: bool) -> HeldOpen {
             config.global = claude_switch_agent::instructions::Global::File(global);
             config.claude_home = None;
             let file = claude_switch_core::config::native_history(&roots, &dir, &session_id);
+            if let Some(call) = restore {
+                let seed = FakeModel::start(vec![fake::anthropic_turn(&[], &[call], Tokens::default())]);
+                let mut seed_config = config.clone();
+                seed_config.base_url = seed.url;
+                let (notify, notified) = mpsc::channel();
+                let session = claude_switch_agent::Session::open_file(
+                    session_id.clone(),
+                    seed_config,
+                    &file,
+                    Arc::new(move || {
+                        let _ = notify.send(());
+                    }),
+                )
+                .unwrap();
+                session.send("Set up the fixture.");
+                let deadline = Instant::now() + Duration::from_secs(5);
+                while !session.is_asking() || session.is_running() {
+                    notified.recv_timeout(deadline.saturating_duration_since(Instant::now())).unwrap();
+                }
+            }
+            // Only completion of the opening job releases finish_opening. A restored Ask can
+            // wake its session before the worker has built and returned the port.
+            let session_wake: crate::native_chat::Wake = Arc::new(|| {});
             move || {
                 let attempt = hold.lock().unwrap().recv().map_err(|_| "Fixture closed.".to_owned())?;
                 if fail_first && attempt == 1 {
                     return Err("Fixture could not open history.".into());
                 }
-                let session =
-                    claude_switch_agent::Session::open_file(session_id.clone(), config.clone(), &file, wake.clone())
-                        .map_err(|e| e.to_string())?;
-                Ok(crate::native_chat::NativePort::new(session, model.clone(), None, meter.clone(), wake.clone()))
+                let session = claude_switch_agent::Session::open_file(
+                    session_id.clone(),
+                    config.clone(),
+                    &file,
+                    session_wake.clone(),
+                )
+                .map_err(|e| e.to_string())?;
+                Ok(crate::native_chat::NativePort::new(
+                    session,
+                    model.clone(),
+                    None,
+                    meter.clone(),
+                    session_wake.clone(),
+                ))
             }
         })
         .unwrap(),
@@ -656,10 +697,15 @@ fn a_startup_model_choice_runs_before_the_handover_is_staged() {
     tab.st.drain_opencode_chats(now);
     assert!(tab.st.tabs.get(tab.id).unwrap().opencode_chat.as_ref().unwrap().awaiting_checkpoint());
     tab.st.autosave_drain();
-    wait(&mut tab.st, "handover request", |_| !tab.fake.model_requests().is_empty());
-    let request = tab.fake.model_requests()[0].json();
-    assert_eq!(request["model"], "opus");
-    assert!(request["messages"].to_string().contains(HANDOVER_DRAFT));
+    wait(&mut tab.st, "handover finished", |st| {
+        let session = st.native_session(tab.id).unwrap();
+        !session.is_running()
+            && session.shown().iter().any(|line| {
+                matches!(&line.kind,
+                claude_switch_agent::shown::ShownKind::Answer(text) if text == "Done.")
+            })
+    });
+    assert_one_handover(&tab.fake, "opus");
 }
 
 #[test]
@@ -680,9 +726,110 @@ fn a_model_change_waits_for_a_staged_handover_to_be_saved_and_sent() {
     wait(&mut tab.st, "switched after sending", |st| {
         st.tabs.get(tab.id).unwrap().native.as_ref().unwrap().model == "opus"
     });
-    let request = tab.fake.model_requests()[0].json();
-    assert_eq!(request["model"], "sonnet");
-    assert!(request["messages"].to_string().contains(HANDOVER_DRAFT));
+    assert_one_handover(&tab.fake, "sonnet");
+}
+
+fn assert_one_handover(fake: &FakeModel, model: &str) {
+    let sent_on: Vec<_> = fake
+        .model_requests()
+        .iter()
+        .map(|request| request.json())
+        .filter(|request| {
+            request["messages"].as_array().into_iter().flatten().any(|message| {
+                message["role"] == "user"
+                    && message["content"].as_array().into_iter().flatten().any(|block| block["text"] == HANDOVER_DRAFT)
+            })
+        })
+        .map(|request| request["model"].clone())
+        .collect();
+    assert_eq!(sent_on, [serde_json::json!(model)]);
+}
+
+#[test]
+fn startup_only_defers_the_drain_when_the_pending_model_can_switch() {
+    use crate::opencode_chat::types::{Ask, Command, Decision, LinkState, Update};
+    use serde_json::json;
+
+    for activity in ["idle", "running", "approval", "question"] {
+        for pending in [false, true] {
+            for blocked in [false, true] {
+                let case = (activity, pending, blocked);
+                let (release, gate) = std::sync::mpsc::channel();
+                let reply = fake::anthropic_turn(&["Done."], &[], Tokens::default());
+                let reply = if activity == "running" { fake::Reply::Gate(gate, Box::new(reply)) } else { reply };
+                let fake = FakeModel::start(vec![reply]);
+                let restore = match activity {
+                    "approval" => Some(fake::Call("ask", "Bash", json!({"command": "echo fixture"}))),
+                    "question" => Some(fake::Call(
+                        "ask",
+                        "AskUserQuestion",
+                        json!({"questions": [{"question": "Which one?", "header": "Choice",
+                            "multiSelect": false, "options": [{"label": "One", "description": "First"},
+                                                            {"label": "Two", "description": "Second"}]}]}),
+                    )),
+                    _ => None,
+                };
+                let asking = restore.is_some();
+                let mut tab = held_open_with(fake, false, false, restore);
+                if pending {
+                    tab.pick_model();
+                }
+                tab.finish_opening(1);
+                let meter = tab.st.native_meter(tab.id).unwrap();
+                let session = meter.session().unwrap();
+                if activity == "running" {
+                    session.send("Start the fixture turn.");
+                    assert!(session.is_running(), "{case:?}");
+                }
+                assert_eq!(session.is_asking(), asking, "{case:?}");
+                if blocked {
+                    // Supply the pane's veto directly. The staged-handover test exercises the
+                    // window's corresponding veto with an actual outstanding checkpoint.
+                    let updates = tab.port.drain_with_switch_blocked(&|| true);
+                    assert!(
+                        updates.iter().any(|update| {
+                            matches!(update, Update::Status(status) if matches!(status.link, LinkState::Ready { .. }))
+                        }),
+                        "{case:?}"
+                    );
+                    assert!(!meter.opened_for_switch.load(Ordering::Relaxed), "{case:?}");
+                    assert_eq!(meter.switch.lock().unwrap().is_some(), pending, "{case:?}");
+                } else {
+                    tab.st.drain_opencode_chats(Instant::now());
+                    let state = tab.st.tabs.get(tab.id).unwrap();
+                    let switches_now = pending && activity == "idle";
+                    assert_eq!(
+                        state.native.as_ref().unwrap().model,
+                        if switches_now { "opus" } else { "sonnet" },
+                        "{case:?}"
+                    );
+                    assert_eq!(meter.switch.lock().unwrap().is_some(), pending && !switches_now, "{case:?}");
+                    let status = state.opencode_chat.as_ref().unwrap().attention_status().unwrap();
+                    assert!(matches!(status.link, LinkState::Ready { .. }), "{case:?}");
+                    assert_eq!(!status.asks.is_empty(), asking, "{case:?}");
+                    if asking {
+                        let answer = match &status.asks[0] {
+                            Ask::Permission(ask) => Command::Permission {
+                                key: ask.key.clone(),
+                                decision: Decision::Reject,
+                                message: Some("Use the fixture answer.".into()),
+                            },
+                            Ask::Form(ask) => Command::FormCancel { key: ask.key.clone() },
+                        };
+                        assert!(tab.port.send(answer), "{case:?}");
+                    }
+                }
+                if activity == "running" {
+                    release.send(()).unwrap();
+                }
+                if !blocked && pending && activity != "idle" {
+                    wait(&mut tab.st, "switch at the next rest", |st| {
+                        st.tabs.get(tab.id).unwrap().native.as_ref().unwrap().model == "opus"
+                    });
+                }
+            }
+        }
+    }
 }
 
 #[test]

@@ -61,10 +61,6 @@ struct Retry {
 }
 
 impl Live {
-    fn session_at_rest(&self) -> bool {
-        self.meter.session().is_some_and(|session| !session.is_running() && !session.is_asking())
-    }
-
     fn writing(&self) -> bool {
         self.handover.is_some() || self.compaction.is_some()
     }
@@ -277,9 +273,14 @@ impl AppState {
             let mut choice = live.meter.switch.lock().unwrap();
             if choice.is_none()
                 || !(live.meter.idle.load(Ordering::Relaxed) || live.meter.opened_for_switch.load(Ordering::Relaxed))
-                || !live.session_at_rest()
+                || !live.meter.session_at_rest()
                 || self.native_switch_blocked(*id)
             {
+                // If the pane or session became busy after the port deferred, release its
+                // first drain so it can show the work that must finish before switching.
+                if live.meter.opened_for_switch.swap(false, Ordering::Relaxed) {
+                    self.opencode_chat_wake()();
+                }
                 continue;
             }
             if let Some(m) = choice.take() {
@@ -295,11 +296,7 @@ impl AppState {
     }
 
     fn native_switch_blocked(&self, id: u64) -> bool {
-        self.tabs.get(id).and_then(|tab| tab.opencode_chat.as_ref()).is_some_and(|pane| {
-            pane.switching_blocked()
-                || pane.attention_status().is_some_and(|status| !status.outgoing.is_empty())
-                || pane.unsent_count() > 0
-        })
+        self.tabs.get(id).and_then(|tab| tab.opencode_chat.as_ref()).is_some_and(|pane| pane.native_switch_blocked())
     }
 
     fn switch_native_model(&mut self, id: u64, m: ModelRef) -> Result<(), String> {
@@ -379,7 +376,7 @@ impl AppState {
             let mut names = live.meter.allow_mcp.lock().unwrap();
             if !names.is_empty()
                 && live.meter.idle.load(Ordering::Relaxed)
-                && live.session_at_rest()
+                && live.meter.session_at_rest()
                 && !self.native_switch_blocked(*id)
             {
                 due.push((*id, std::mem::take(&mut *names)));

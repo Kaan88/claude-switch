@@ -93,6 +93,10 @@ impl Meter {
         self.session.lock().unwrap().upgrade()
     }
 
+    pub(crate) fn session_at_rest(&self) -> bool {
+        self.session().is_some_and(|session| !session.is_running() && !session.is_asking())
+    }
+
     pub(crate) fn inherit_notices(&self, previous: &Self) {
         if let (Some(session), Some(old)) = (self.session(), previous.session()) {
             session.inherit_instruction_notes(&old);

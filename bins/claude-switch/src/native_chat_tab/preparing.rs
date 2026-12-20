@@ -75,6 +75,10 @@ impl Port for Preparing {
     }
 
     fn drain(&self) -> Vec<Update> {
+        self.drain_with_switch_blocked(&|| false)
+    }
+
+    fn drain_with_switch_blocked(&self, blocked: &dyn Fn() -> bool) -> Vec<Update> {
         let mut state = self.state.lock().unwrap();
         let mut out = Vec::new();
         if let State::Opening(job, again) = &mut *state {
@@ -100,7 +104,13 @@ impl Port for Preparing {
         if let State::Ready(port) = &*state {
             // Let the window move the session before its first drain tells notices or stages
             // the handover. A refusal clears the choice and wakes this pane to finish opening.
-            if self.meter.opened_for_switch.load(Ordering::Relaxed) && self.meter.switch.lock().unwrap().is_some() {
+            // The conditions must also let the window take the choice. In particular, a restored
+            // approval has to reach the pane so the user can bring the session back to rest.
+            if self.meter.opened_for_switch.load(Ordering::Relaxed)
+                && self.meter.switch.lock().unwrap().is_some()
+                && self.meter.session_at_rest()
+                && !blocked()
+            {
                 return out;
             }
             self.meter.opened_for_switch.store(false, Ordering::Relaxed);
