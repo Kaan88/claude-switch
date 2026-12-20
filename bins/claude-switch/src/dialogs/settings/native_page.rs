@@ -1280,8 +1280,14 @@ mod tests {
             base_url: model.url.clone(),
             key_env: None,
             chatgpt: false,
-            models: vec![NativeModel { id: "sonnet".into(), context_window: Some(200_000), efforts: Vec::new() }],
+            models: vec![NativeModel {
+                id: "sonnet".into(),
+                context_window: Some(200_000),
+                manual_window: true,
+                efforts: Vec::new(),
+            }],
             cold_minutes: None,
+            provider: None,
         }];
         claude_switch_core::config::save(&roots, &file).unwrap();
         claude_switch_core::config::update_compact(&roots, |p| {
