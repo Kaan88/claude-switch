@@ -43,6 +43,7 @@ struct State {
     end: Option<FileEnd>,
 }
 
+// Use the same OS lock and writer transfer as #173, on the sidecar shared with headless.
 #[derive(Clone)]
 pub struct LockedWriter {
     path: PathBuf,
@@ -283,8 +284,8 @@ impl State {
 }
 
 impl History {
-    /// Opens (or makes) the file and reads the conversation in it. A last line cut short by a crash
-    /// is left out; a new record starts on a line of its own after it.
+    /// Reads the conversation, opening read-only if another writer owns the file. Only the
+    /// writer may create the file or separate a line cut short by a crash from the next record.
     pub fn open(path: &Path, session_id: &str, cwd: &Path, model: &str) -> io::Result<(History, Conversation)> {
         match LockedWriter::acquire(path) {
             Ok(writer) => Self::with_writer(path, session_id, cwd, model, writer),
@@ -877,9 +878,9 @@ mod writer_tests {
         let path = path();
         let (history, _) = History::open(&path, "s", Path::new("."), "test").unwrap();
         let call = || {
-            let mut message = Message::assistant().with_generated_id_if_missing();
-            message.content.push(MessageContent::tool_request("reused".into(), Ok(CallToolRequestParams::new("Read"))));
-            message
+            Message::assistant()
+                .with_tool_request("reused", Ok(CallToolRequestParams::new("Read")))
+                .with_generated_id_if_missing()
         };
         let result = |text, error| {
             let mut message = Message::user().with_generated_id_if_missing();
@@ -888,7 +889,7 @@ mod writer_tests {
             } else {
                 CallToolResult::success(vec![ContentBlock::text(text)])
             };
-            message.add_tool_response_with_metadata("reused".into(), Ok(result), None);
+            message.add_tool_response_with_metadata("reused", Ok(result), None);
             message
         };
         for message in [
