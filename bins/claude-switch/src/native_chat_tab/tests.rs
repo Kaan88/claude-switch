@@ -274,9 +274,15 @@ fn a_handover_continues_in_a_new_session_in_the_same_tab() {
 
 #[test]
 fn handover_delivers_the_summary_and_each_worker_result_through_the_pane() {
-    for (when, stopped) in
-        [("before", false), ("read", false), ("during", false), ("after", false), ("during", true), ("after", true)]
-    {
+    for (when, stopped) in [
+        ("before", false),
+        ("read", false),
+        ("during", false),
+        ("after", false),
+        ("before", true),
+        ("during", true),
+        ("after", true),
+    ] {
         let (send, gate) = std::sync::mpsc::channel();
         let say = |text: &str| fake::anthropic_turn(&[text], &[], Tokens::default());
         let model = FakeModel::start(vec![
@@ -322,7 +328,7 @@ fn handover_delivers_the_summary_and_each_worker_result_through_the_pane() {
         send.send(()).unwrap();
         wait(&mut st, "summary at provider", |_| model.model_requests().len() >= 3);
         let first = model.model_requests()[2].json()["messages"].to_string();
-        assert!(first.contains("SUMMARY_READY"), "{when} {stopped}");
+        assert_eq!(first.matches("SUMMARY_READY").count(), 1, "{when} {stopped}");
         let next = st.native_session(id).unwrap();
         assert_ne!(old.id(), next.id());
         drop(old);
@@ -334,13 +340,25 @@ fn handover_delivers_the_summary_and_each_worker_result_through_the_pane() {
             complete(&mut st, &next, &mut finish, &mut second);
         }
         if stopped {
+            // A completion after the summary also has to stay quiet through the wake delay.
+            wait(&mut st, "idle after summary", |_| !next.is_running());
+            if when == "after" {
+                let since = Instant::now();
+                wait(&mut st, "wake delay", |_| since.elapsed() >= Duration::from_secs(1));
+            }
+            assert!(
+                model.model_requests().iter().skip(3).all(|r| !r.json()["messages"].to_string().contains("REPORT_")),
+                "{when} woke a stopped session"
+            );
             next.send("resume");
         }
         if stopped || when == "after" {
             wait(&mut st, "released results", |_| {
                 model.model_requests().iter().skip(3).any(|r| {
                     let messages = r.json()["messages"].to_string();
-                    messages.matches("REPORT_first").count() == 1 && messages.matches("REPORT_second").count() == 1
+                    (!stopped || messages.contains("resume"))
+                        && messages.matches("REPORT_first").count() == 1
+                        && messages.matches("REPORT_second").count() == 1
                 })
             });
         }
