@@ -353,7 +353,8 @@ fn switching_to_a_text_model_omits_attached_and_read_pictures_from_requests() {
     let before = model.model_requests()[1].json().to_string();
     assert_eq!(before.matches("\"type\":\"image\"").count(), 2);
 
-    let mut words = Config::new(Format::OpenAi, &model.url, Secret::new("k"), "gpt-3.5-turbo");
+    // The fake endpoint accepts a catalogue fixture with an explicit text-only input modality.
+    let mut words = Config::new(Format::OpenAi, &model.url, Secret::new("k"), "text-embedding-3-small");
     words.cwd = dir.0.clone();
     assert_eq!(claude_switch_agent::probe::takes_pictures(words.format, &words.model), Some(false));
     let session = session.reopen_file(words, wake).unwrap();

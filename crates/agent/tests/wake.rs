@@ -524,6 +524,7 @@ fn news_nobody_told_before_the_session_ended_is_saved_and_not_lost() {
         let (gate, gated) = mpsc::channel();
         let model = FakeModel::start(vec![
             turn(&[start("b1", &after("a", "built it", 0))]),
+            say("It runs."),
             Reply::Gate(gated, Box::new(say("never read"))),
             say("It is built."),
         ]);
@@ -532,7 +533,7 @@ fn news_nobody_told_before_the_session_ended_is_saved_and_not_lost() {
         t.turns(1);
         // A turn the user stops: nothing starts by itself after it.
         t.s.send("wait");
-        t.until("the second call", |_| model.model_requests().len() == 2);
+        t.until("the request to stop", |_| model.model_requests().len() == 3);
         t.s.stop();
         t.turns(2);
         t.go("a");
@@ -550,7 +551,7 @@ fn news_nobody_told_before_the_session_ended_is_saved_and_not_lost() {
         assert_eq!(t.background().len(), 1, "{settle}: it is in the conversation the file holds");
         t.s.send("well?");
         t.turns(1);
-        let last = sent(&model, 2);
+        let last = news(&model, 3);
         assert_eq!(last.matches("built it").count(), 1, "{settle}: {last}");
         assert!(!last.contains("ended when the session was closed"), "{settle}: {last}");
     }
@@ -564,6 +565,7 @@ fn a_notice_an_undo_took_out_is_told_again() {
     let look = Call("f1", "Bash", json!({"command": after("b", "looked", 0)}));
     let model = FakeModel::start(vec![
         turn(&[start("b1", &after("a", "built it", 0))]),
+        say("It runs."),
         Reply::Gate(gated, Box::new(turn(&[look]))),
         say("Seen, built."),
         say("Hello."),
@@ -572,23 +574,23 @@ fn a_notice_an_undo_took_out_is_told_again() {
     t.s.send("build");
     t.turns(1);
     t.s.send("hi");
-    t.until("the second call", |_| model.model_requests().len() == 2);
+    t.until("the request for the second prompt", |_| model.model_requests().len() == 3);
     t.go("a");
     t.ended(1);
     gate.send(()).unwrap();
     t.go("b");
     t.turns(2);
-    assert!(news(&model, 2).contains("built it"), "told in the turn that is undone");
+    assert!(news(&model, 3).contains("built it"), "told in the turn that is undone");
     let shown = t.s.shown();
     let hi = shown.iter().rfind(|s| matches!(&s.kind, ShownKind::Prompt(p) if p == "hi")).unwrap();
     t.s.stage_undo(hi.message_id.as_ref().unwrap(), false).unwrap();
     // The next message makes the undo final: the notice went with the turn.
     t.s.send("again");
     t.turns(3);
-    let last = sent(&model, 3);
+    let last = sent(&model, 4);
     assert!(!last.contains("\"hi\"") && last.contains("\"again\""), "{last}");
     assert_eq!(
-        news(&model, 3).matches("built it").count(),
+        news(&model, 4).matches("built it").count(),
         1,
         "told once more, with the message that replaced it: {last}"
     );
@@ -621,12 +623,13 @@ fn a_notice_a_failed_request_never_delivered_is_told_again_after_a_compaction() 
     assert_eq!(t.background().len(), 1, "the notice was saved before the request");
     t.s.compact("The user asked for a build.", t.s.version()).unwrap();
     // After a failed turn only the user starts the next one: told with that message.
-    assert!(t.wakes() == 0);
+    t.calm();
+    assert_eq!(t.wakes(), 1, "the failed wake did not start another turn");
     t.s.send("go on");
     t.turns(3);
-    let last = sent(&model, 2);
-    assert_eq!(news(&model, 2).matches("<task-id>bash_1</task-id>").count(), 1, "{last}");
-    assert!(news(&model, 2).contains("built it") && last.contains("The user asked for a build."), "{last}");
+    let last = sent(&model, 3);
+    assert_eq!(news(&model, 3).matches("<task-id>bash_1</task-id>").count(), 1, "{last}");
+    assert!(news(&model, 3).contains("built it") && last.contains("The user asked for a build."), "{last}");
     assert_eq!(t.background().len(), 2, "the first one stays on screen; the model reads the second");
 }
 
@@ -692,6 +695,7 @@ fn an_explicit_result_for_a_job_the_background_waited_for_is_answered_once() {
         let (gate, gated) = mpsc::channel();
         let model = FakeModel::start(vec![
             turn(&[job("r1", "build")]),
+            say("It runs."),
             Reply::Gate(gated, Box::new(turn(&[look]))),
             say("There it is."),
         ]);
@@ -699,17 +703,17 @@ fn an_explicit_result_for_a_job_the_background_waited_for_is_answered_once() {
         t.s.send("start it");
         t.turns(1);
         t.s.send("well?");
-        t.until("the second call", |_| model.model_requests().len() == 2);
+        t.until("the request for the second prompt", |_| model.model_requests().len() == 3);
         std::fs::write(dir.join("job_1-build.done"), "All tests pass.").unwrap();
         t.ended(1);
         gate.send(()).unwrap();
         t.turns(2);
-        let last = sent(&model, 2);
+        let last = sent(&model, 3);
         assert!(last.contains("The background already waited for this: call_1"), "{wait}: {last}");
         assert_eq!(last.matches("All tests pass.").count(), 1, "{wait}: {last}");
         assert!(!last.contains("<task-notification>"), "{wait}: told once: {last}");
         t.calm();
-        assert_eq!((t.wakes(), model.model_requests().len()), (0, 3), "{wait}");
+        assert_eq!((t.wakes(), model.model_requests().len()), (0, 4), "{wait}");
     }
 }
 
@@ -719,6 +723,7 @@ fn a_job_the_model_cancelled_is_not_lost_in_a_reopened_session() {
     let dir = folder("jobs-cancelled");
     let model = FakeModel::start(vec![
         turn(&[job("r1", "build"), job("r2", "review")]),
+        say("Both are running."),
         turn(&[Call("c1", "mcp__cliworkers__cancel", json!({"job": "job_1-build"}))]),
         say("The build is cancelled."),
         say("The review is lost."),
@@ -728,12 +733,15 @@ fn a_job_the_model_cancelled_is_not_lost_in_a_reopened_session() {
     t.turns(1);
     t.s.send("cancel the build");
     t.turns(2);
-    assert_eq!(t.s.shells()[0].ended.as_ref().unwrap().0, Ending::Killed);
+    assert_eq!(
+        t.s.shells().iter().find(|shell| shell.title.contains("job_1-build")).unwrap().ended.as_ref().unwrap().0,
+        Ending::Killed
+    );
     drop(t);
     let mut t = open_with(&model, &dir, |c| c.mcp_servers = vec![bridge(&dir)]);
     t.s.send("well?");
     t.turns(1);
-    let news = news(&model, 3);
+    let news = news(&model, 4);
     assert!(!news.contains("job_1-build"), "{news}");
     assert!(news.contains("job_2-review\" ended when the session was closed"), "{news}");
 }
@@ -808,8 +816,16 @@ fn a_foreground_command_that_wrote_a_lot_keeps_its_start_and_end() {
     let mut t = open(&model, &folder("big"));
     t.s.send("big");
     t.turns(1);
-    let answer = sent(&model, 1);
-    let at = |needle: &str| answer.find(needle).unwrap_or_else(|| panic!("{needle}: {answer}"));
-    assert!(at("line 1\\") < at("characters cut") && at("characters cut") < at("THE END"), "{answer}");
-    assert!(!answer.contains("line 100000"), "the middle is not kept: {answer}");
+    let request = model.model_requests()[1].json();
+    let answer = request["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .flat_map(|m| m["content"].as_array().unwrap())
+        .find(|c| c["type"] == "tool_result" && c["tool_use_id"] == "f1")
+        .and_then(|c| c["content"].as_str())
+        .expect("the recorded command result");
+    let cut = answer.find("bytes cut; full command output saved to").expect("a path to the saved output");
+    assert!(answer.starts_with("line 1") && cut < answer.find("THE END").unwrap());
+    assert!(!answer.contains("line 100000"), "the preview skips the middle");
 }

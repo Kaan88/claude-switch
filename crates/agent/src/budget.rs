@@ -40,7 +40,7 @@ where
                 m.role == Role::User
                     && !m.is_tool_response()
                     && m.is_user_visible()
-                    && (notices || !crate::news::is_news(m))
+                    && (!crate::news::is_news(m) || (notices && !crate::news::is_steered_news(m)))
             })
         };
         let Some(start) = kickoff(true) else { return not_applicable() };
@@ -122,7 +122,9 @@ mod tests {
         m.push(Message::assistant().with_text("They run."));
         m.push(notice());
         assert!(!stops(4, 2, &m), "nothing answered yet in the wake");
-        m.extend([call("c"), result("c"), call("d"), result("d")]);
+        let mut steered = notice();
+        steered.metadata.set_operation_note("background", "steered", serde_json::json!(true));
+        m.extend([call("c"), result("c"), steered, call("d"), result("d")]);
         assert!(stops(4, 2, &m), "the wake's own limit is reached");
         assert!(!stops(6, 5, &m), "not the user's");
         m.extend([call("e"), result("e"), call("f"), result("f")]);

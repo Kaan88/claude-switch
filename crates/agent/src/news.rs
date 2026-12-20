@@ -192,6 +192,7 @@ pub(crate) fn message(ended: &[Arc<Background>], steered: bool) -> Message {
     let ids: Vec<&str> = ended.iter().map(|b| b.id()).collect();
     message.metadata.set_operation_note(NOTE, "shown", json!(shown));
     message.metadata.set_operation_note(NOTE, "ids", json!(ids));
+    message.metadata.set_operation_note(NOTE, "steered", json!(steered));
     message
 }
 
@@ -208,6 +209,16 @@ pub(crate) fn shown(message: &Message) -> Option<Vec<String>> {
 /// Whether `message` is the program's notice of background work, not the user's words.
 pub(crate) fn is_news(message: &Message) -> bool {
     message.metadata.operation_note(NOTE, "ids").is_some()
+}
+
+/// A notice sent between steps of a turn already in progress.
+pub(crate) fn is_steered_news(message: &Message) -> bool {
+    is_news(message)
+        && (message
+            .metadata
+            .operation_note(NOTE, "steered")
+            .and_then(Value::as_bool)
+            .unwrap_or_else(|| message.as_concat_text().starts_with("<system-reminder>")))
 }
 
 /// Work an earlier run of the session started, whose end is not in the conversation.
