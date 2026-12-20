@@ -21,6 +21,7 @@ use serde_json::{Value, json};
 pub const OWN_TYPE: &str = "native-agent";
 
 pub struct History {
+    pub(crate) stopped: std::collections::HashSet<String>,
     path: PathBuf,
     session_id: String,
     cwd: String,
@@ -35,13 +36,81 @@ pub struct History {
 }
 
 struct State {
+    digest: ring::digest::Context,
     file: File,
     parent: Option<String>,
     /// Where to remove a partially written record before trying another append.
     partial_at: Option<u64>,
 }
 
+// Same writer protocol as native/tool-upgrades (#173). Keep the lock across model changes.
+pub(crate) fn writer(path: &Path) -> io::Result<std::sync::Arc<File>> {
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    let file = OpenOptions::new().read(true).write(true).create(true).truncate(false).open(path)?;
+    lock_writer(&file)?;
+    Ok(std::sync::Arc::new(file))
+}
+fn writer_busy() -> io::Error {
+    io::Error::new(io::ErrorKind::WouldBlock, "This session is open for writing elsewhere.")
+}
+
+#[cfg(not(windows))]
+fn lock_writer(file: &File) -> io::Result<()> {
+    match file.try_lock() {
+        Ok(()) => Ok(()),
+        Err(std::fs::TryLockError::WouldBlock) => Err(writer_busy()),
+        Err(std::fs::TryLockError::Error(e)) => Err(e),
+    }
+}
+
+#[cfg(windows)]
+fn lock_writer(file: &File) -> io::Result<()> {
+    // Lock a byte far beyond EOF so transcript readers can still read normal records.
+    lock_writer_at(file, 1 << 62)
+}
+
+#[cfg(windows)]
+fn lock_writer_at(file: &File, offset: u64) -> io::Result<()> {
+    use std::os::windows::io::AsRawHandle as _;
+    use windows_sys::Win32::Foundation::ERROR_LOCK_VIOLATION;
+    use windows_sys::Win32::Storage::FileSystem::{LOCKFILE_EXCLUSIVE_LOCK, LOCKFILE_FAIL_IMMEDIATELY, LockFileEx};
+    use windows_sys::Win32::System::IO::{OVERLAPPED, OVERLAPPED_0, OVERLAPPED_0_0};
+    let mut at = OVERLAPPED {
+        Anonymous: OVERLAPPED_0 {
+            Anonymous: OVERLAPPED_0_0 { Offset: offset as u32, OffsetHigh: (offset >> 32) as u32 },
+        },
+        ..OVERLAPPED::default()
+    };
+    // SAFETY: the file handle is live, synchronous, and owns the lock until it closes.
+    if unsafe {
+        LockFileEx(file.as_raw_handle(), LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY, 0, 1, 0, &mut at)
+    } != 0
+    {
+        return Ok(());
+    }
+    let error = io::Error::last_os_error();
+    if error.raw_os_error() == Some(ERROR_LOCK_VIOLATION as i32) { Err(writer_busy()) } else { Err(error) }
+}
+
 impl History {
+    // Like #166's file-end check, also catches a same-length rewrite before the tail.
+    pub(crate) fn current(&self) -> bool {
+        let state = self.state.lock().unwrap();
+        let Ok(mut file) = File::open(&self.path) else { return false };
+        let mut actual = ring::digest::Context::new(&ring::digest::SHA256);
+        let mut buf = [0; 32768];
+        loop {
+            match file.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => actual.update(&buf[..n]),
+                Err(_) => return false,
+            }
+        }
+        actual.finish().as_ref() == state.digest.clone().finish().as_ref()
+    }
+
     /// Opens (or makes) the file and reads the conversation in it. A last line cut short by a crash
     /// is left out; a new record starts on a line of its own after it.
     pub fn open(path: &Path, session_id: &str, cwd: &Path, model: &str) -> io::Result<(History, Conversation)> {
@@ -49,16 +118,20 @@ impl History {
             std::fs::create_dir_all(dir)?;
         }
         let mut file = OpenOptions::new().read(true).append(true).create(true).open(path)?;
-        let (conversation, parent, torn, title) = read(&mut file)?;
+        let mut digest = ring::digest::Context::new(&ring::digest::SHA256);
+        let mut stopped = Default::default();
+        let (conversation, parent, torn, title) = read(&mut file, &mut digest, &mut stopped)?;
         if torn {
             file.write_all(b"\n")?;
+            digest.update(b"\n");
         }
         let history = History {
+            stopped,
             path: path.to_path_buf(),
             session_id: session_id.into(),
             cwd: cwd.to_string_lossy().into_owned(),
             model: model.into(),
-            state: Mutex::new(State { file, parent, partial_at: None }),
+            state: Mutex::new(State { digest, file, parent, partial_at: None }),
             title: Mutex::new(title),
             redactor: Default::default(),
             #[cfg(any(test, feature = "fake"))]
@@ -92,10 +165,16 @@ impl History {
             return Err(io::Error::other("the disk is full"));
         }
         let result = state.file.write_all(&line).and_then(|()| state.file.flush());
-        if result.is_err() {
+        if result.is_ok() {
+            state.digest.update(&line);
+        } else {
             state.partial_at = Some(start);
         }
         result
+    }
+
+    pub(crate) fn stopped_agents(&self, ids: Vec<String>) -> io::Result<()> {
+        self.write(&mut self.state.lock().unwrap(), json!({"type":"native-stopped","agents":ids}))
     }
 
     /// The session's title: a rename's (`custom-title`) before the model's (`ai-title`).
@@ -373,7 +452,11 @@ fn parse(record: &Value) -> Option<Line> {
 
 /// Reads every whole record. Returns the conversation, the last record's uuid, and whether the
 /// file ends in a line cut short.
-fn read(file: &mut File) -> io::Result<(Conversation, Option<String>, bool, Option<String>)> {
+fn read(
+    file: &mut File,
+    digest: &mut ring::digest::Context,
+    stopped: &mut std::collections::HashSet<String>,
+) -> io::Result<(Conversation, Option<String>, bool, Option<String>)> {
     file.seek(SeekFrom::Start(0))?;
     let mut reader = BufReader::new(&mut *file);
     let mut conversation = Conversation::empty();
@@ -386,6 +469,7 @@ fn read(file: &mut File) -> io::Result<(Conversation, Option<String>, bool, Opti
         if reader.read_until(b'\n', &mut line)? == 0 {
             break;
         }
+        digest.update(&line);
         let complete = line.last() == Some(&b'\n');
         let Ok(record) = serde_json::from_slice::<Value>(&line) else {
             if !complete {
@@ -396,6 +480,10 @@ fn read(file: &mut File) -> io::Result<(Conversation, Option<String>, bool, Opti
         if !complete {
             // Whole JSON but no line end: still a record, the next one needs its own line.
             torn = true;
+        }
+        if record["type"] == "native-stopped" {
+            stopped
+                .extend(record["agents"].as_array().into_iter().flatten().filter_map(Value::as_str).map(str::to_owned));
         }
         if let Some(uuid) = record["uuid"].as_str() {
             parent = Some(uuid.to_string());

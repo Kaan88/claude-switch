@@ -128,7 +128,7 @@ fn a_reused_task_call_id_starts_a_new_child() {
             _ => None,
         })
         .collect();
-    assert_eq!(results, ["First child answer", "Second child answer"]);
+    assert!(results == [format!("Subagent ID: {}\n\nFirst child answer", children[0].id), expected]);
 }
 
 #[test]
@@ -360,5 +360,102 @@ fn background_permission_waits_after_parent_idle_then_wakes_once_or_stops() {
             assert_eq!(r.len(), 6);
             assert_eq!(r[5].json()["messages"].to_string().matches("child done").count(), 1);
         }
+    }
+}
+
+#[test]
+fn automatic_turns_require_the_only_writer_and_unchanged_history() {
+    let model = FakeModel::start(vec![]);
+    let config = Config::new(Format::Anthropic, &model.url, Secret::default(), "sonnet");
+    let file = std::env::temp_dir().join(format!("{}.jsonl", uuid::Uuid::new_v4()));
+    let open = || Session::open_file("s", config.clone(), &file, Arc::new(|| {}));
+    let s = open().unwrap();
+    assert!(open().is_err());
+    std::fs::write(&file, b"{}\n").unwrap();
+    assert!(!s.send_if_idle("retry"));
+    drop(s);
+    let s = open().unwrap();
+    std::fs::write(&file, b"[]\n").unwrap();
+    assert!(!s.send_if_idle("goal"));
+    assert!(model.model_requests().is_empty());
+}
+
+#[test]
+fn background_child_lifetime_follows_undo_stop_and_owner() {
+    for action in ["undo", "stop", "close"] {
+        let ask = || fake::anthropic_turn(&[], &[Call("b", "Bash", json!({"command":"echo test"}))], Tokens::default());
+        let model = FakeModel::start(vec![
+            fake::anthropic_turn(
+                &[],
+                &[Call("task", "Task", json!({"description":"check","prompt":"check","run_in_background":true}))],
+                Tokens::default(),
+            ),
+            ask(),
+            ask(),
+            fake::anthropic_turn(&["done"], &[], Tokens::default()),
+        ]);
+        let file = std::env::temp_dir().join(format!("{}.jsonl", uuid::Uuid::new_v4()));
+        let mut config = Config::new(Format::Anthropic, &model.url, Secret::default(), "sonnet");
+        config.cwd = file.parent().unwrap().to_owned();
+        config.claude_home = None;
+        let (tx, rx) = mpsc::channel();
+        let open = || {
+            Session::open_file(
+                "s",
+                config.clone(),
+                &file,
+                Arc::new({
+                    let tx = tx.clone();
+                    move || {
+                        let _ = tx.send(());
+                    }
+                }),
+            )
+            .unwrap()
+        };
+        let s = open();
+        let prompt = s.send("start");
+        until(&s, &rx, "both ask", |_, s| s.is_asking() && s.children()[0].state == ChildState::Asking);
+        s.answer("b", Answer::Reject);
+        until(&s, &rx, "idle", idle);
+        let id = s.children()[0].id.clone();
+        let child = s.child(&id).unwrap();
+        match action {
+            "undo" => {
+                s.stage_undo(&prompt, false).unwrap();
+                assert!(s.child(&id).is_none() && s.children().is_empty());
+                s.commit_undo().unwrap();
+                model.push(fake::anthropic_turn(
+                    &[],
+                    &[Call("again", "Task", json!({"description":"again","prompt":"go","resume":id}))],
+                    Tokens::default(),
+                ));
+                model.push(fake::anthropic_turn(&["done"], &[], Tokens::default()));
+                s.send("again");
+                until(&s, &rx, "idle", idle);
+                assert!(s.children().is_empty());
+            }
+            "stop" => {
+                s.stop();
+                until(&s, &rx, "child stops", |_, s| s.children()[0].state == ChildState::Stopped);
+                assert!(!s.send_if_idle("automatic"));
+                drop(s);
+                let reopened = open();
+                assert!(reopened.settle());
+                assert!(
+                    !reopened
+                        .shown()
+                        .iter()
+                        .any(|x| matches!(x.kind, claude_switch_agent::shown::ShownKind::Background(_)))
+                );
+            }
+            _ => {
+                let retained = s.handle();
+                drop(s);
+                assert!(!child.is_asking());
+                drop(retained);
+            }
+        }
+        assert!(!child.is_asking());
     }
 }

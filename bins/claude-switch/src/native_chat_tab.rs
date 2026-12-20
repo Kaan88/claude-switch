@@ -287,7 +287,8 @@ impl AppState {
             effort: m.variant.clone(),
             ..old
         };
-        let (pane, meter, rules) = self.native_pane(&folder, &native, draft, false)?;
+        let previous = self.native_session(id);
+        let (pane, meter, rules) = self.native_pane_with(&folder, &native, draft, false, previous.as_deref())?;
         let tab = self.tabs.get_mut(id).ok_or("The tab was closed.")?;
         tab.opencode_chat = Some(pane);
         tab.native = Some(native);
@@ -588,6 +589,16 @@ impl AppState {
         draft: Option<DraftText>,
         handover: bool,
     ) -> Result<NativeParts, String> {
+        self.native_pane_with(folder, native, draft, handover, None)
+    }
+    fn native_pane_with(
+        &mut self,
+        folder: &Path,
+        native: &NativeTab,
+        draft: Option<DraftText>,
+        handover: bool,
+        previous: Option<&claude_switch_agent::Session>,
+    ) -> Result<NativeParts, String> {
         let endpoint = self.endpoint(&native.endpoint)?;
         let mut config = config_for(&self.source, &endpoint, &native.model, native.effort.as_deref())?;
         config.cwd = folder.to_path_buf();
@@ -628,6 +639,9 @@ impl AppState {
         let wake = self.opencode_chat_wake();
         let session_wake: claude_switch_agent::Wake = wake.clone();
         let session = match &self.source {
+            crate::source::Source::Real(_) if previous.is_some() => {
+                previous.unwrap().reopen(config.clone(), session_wake)
+            }
             crate::source::Source::Real(roots) => {
                 let file = claude_switch_core::config::native_history(roots, folder, &native.session);
                 claude_switch_agent::Session::open_file(native.session.clone(), config.clone(), &file, session_wake)

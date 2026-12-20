@@ -287,8 +287,11 @@ impl NativePort {
         status.client_commands = Some(CLIENT_COMMANDS);
         status.panels.context.limit = context_window;
         // The window settles the session's news before it starts the session again or writes a summary.
-        let handle = session.handle();
-        let _ = meter.settle.0.set(Arc::new(move || handle.settle().then_some(handle.version())));
+        let handle = Arc::downgrade(&session);
+        let _ = meter.settle.0.set(Arc::new(move || {
+            let handle = handle.upgrade()?;
+            handle.settle().then_some(handle.version())
+        }));
         let mut inner = Inner {
             session,
             status,
@@ -481,6 +484,12 @@ impl Inner {
                 ended: c.ended_ms,
             })
             .collect();
+        if self.viewing.as_ref().is_some_and(|id| !rows.iter().any(|c| &c.id == id)) {
+            self.viewing = None;
+            self.status.panels.viewing = None;
+            self.child_built = None;
+            self.built = None;
+        }
         if *self.status.panels.children != rows {
             self.status.panels.children = Arc::new(rows);
             self.status_changed = true;

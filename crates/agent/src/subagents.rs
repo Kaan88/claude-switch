@@ -125,6 +125,8 @@ pub struct ChildInfo {
 }
 
 struct Child {
+    // Last Task that contributed to this context, including a resume.
+    position: usize,
     id: String,
     call: String,
     kind: String,
@@ -287,6 +289,32 @@ impl Subagents {
         self.changed();
     }
 
+    pub(crate) fn stopped_ids(&self) -> Vec<String> {
+        self.children
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|c| c.run.lock().unwrap().result.is_none())
+            .filter_map(|c| c.background.as_ref().map(|w| w.id().to_owned()))
+            .collect()
+    }
+
+    pub(crate) fn discard_from(&self, at: usize) {
+        *self.step.lock().unwrap() = Step::default();
+        self.children.lock().unwrap().retain(|c| {
+            if c.position < at {
+                return true;
+            }
+            c.stop.store(true, Ordering::SeqCst);
+            if let Some(s) = c.session.get() {
+                s.stop();
+            }
+            false
+        });
+        self.place.notify_waiters();
+        self.changed();
+    }
+
     /// Stops every child that has not ended, and those still waiting for a place.
     pub fn stop_all(&self) {
         for c in self.children.lock().unwrap().iter() {
@@ -322,7 +350,7 @@ impl Subagents {
                 step.message = Some(message);
                 step.calls.clear();
                 for (id, input) in task_calls(last) {
-                    let result = self.start(&id, &input);
+                    let result = self.start(&id, &input, conversation.unwrap().messages().len().saturating_sub(1));
                     step.calls.insert(id, result);
                 }
             }
@@ -343,7 +371,7 @@ impl Subagents {
         }
     }
 
-    fn start(self: &Arc<Self>, call: &str, input: &serde_json::Map<String, Value>) -> Started {
+    fn start(self: &Arc<Self>, call: &str, input: &serde_json::Map<String, Value>, position: usize) -> Started {
         let mut children = self.children.lock().unwrap();
         let text = |k: &str| input.get(k).and_then(Value::as_str).map(str::trim).unwrap_or_default().to_owned();
         let resume = text("resume");
@@ -378,6 +406,7 @@ impl Subagents {
             .or_else(|| crate::agents::resolve_model(agent.as_ref().and_then(|a| a.model.as_deref()), &models))
             .unwrap_or_else(|| self.config.model.clone());
         let child = Arc::new(Child {
+            position,
             id: previous
                 .as_ref()
                 .map(|c| c.id.clone())

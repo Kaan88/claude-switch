@@ -104,13 +104,7 @@ fn a_native_row_reopens_its_conversation_from_the_history_file() {
     let id = st.open_native_agent_tab(&dir, Some(saved.clone()), None).unwrap();
     assert_eq!(st.tabs.get(id).unwrap().native.as_ref(), Some(&saved));
     // What the tab's pane was given: the stored conversation, whole.
-    let reopened = claude_switch_agent::Session::open_file(
-        "ses_native_saved",
-        crate::native_chat_tab::agent_config(&endpoint(&model.url), String::new(), "sonnet"),
-        &file,
-        std::sync::Arc::new(|| {}),
-    )
-    .unwrap();
+    let reopened = live_session(&st, id);
     let texts: Vec<_> = reopened.shown().into_iter().map(|s| s.kind).collect();
     use claude_switch_agent::shown::ShownKind;
     assert_eq!(texts, vec![ShownKind::Prompt("Remember this".into()), ShownKind::Answer("Saved answer.".into())]);
@@ -178,6 +172,22 @@ fn wait(st: &mut AppState, what: &str, done: impl Fn(&mut AppState) -> bool) {
     }
 }
 
+fn live_session(st: &AppState, id: u64) -> Arc<claude_switch_agent::Session> {
+    st.native_lives[&id].meter.session().expect("the tab owns its session")
+}
+
+/// Seed a finished turn through the tab's writer, before the pane asks for a title.
+fn seed_turn(st: &mut AppState, id: u64, prompt: &str) {
+    let session = live_session(st, id);
+    session.send(prompt);
+    let deadline = Instant::now() + std::time::Duration::from_secs(20);
+    while !session.drain().iter().any(|e| matches!(e, claude_switch_agent::Event::Idle(_))) {
+        assert!(Instant::now() < deadline, "the seeded turn did not finish");
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    st.tabs.get_mut(id).unwrap().opencode_chat.as_mut().unwrap().drain(Instant::now());
+}
+
 #[test]
 fn a_handover_continues_in_a_new_session_in_the_same_tab() {
     let model = FakeModel::start(vec![
@@ -190,22 +200,7 @@ fn a_handover_continues_in_a_new_session_in_the_same_tab() {
     let pane = st.tabs.get_mut(id).unwrap().opencode_chat.as_mut().unwrap();
     assert!(pane.attached());
     let session = st.tabs.get(id).unwrap().native.clone().unwrap().session;
-    {
-        let mut config = agent_config(&endpoint(&model.url), String::new(), "sonnet");
-        config.cwd = file.parent().unwrap().to_path_buf();
-        let (tx, rx) = std::sync::mpsc::channel();
-        let tx = std::sync::Mutex::new(tx);
-        let wake: claude_switch_agent::Wake = std::sync::Arc::new(move || {
-            let _ = tx.lock().unwrap().send(());
-        });
-        let s = claude_switch_agent::Session::open_file(session.clone(), config, &file, wake).unwrap();
-        s.send("Fix the parser please");
-        let deadline = Instant::now() + std::time::Duration::from_secs(20);
-        while !s.drain().iter().any(|e| matches!(e, claude_switch_agent::Event::Idle(_))) {
-            assert!(Instant::now() < deadline);
-            let _ = rx.recv_timeout(std::time::Duration::from_millis(50));
-        }
-    }
+    seed_turn(&mut st, id, "Fix the parser please");
     st.start_native_handover(id);
     wait(&mut st, "a new session", |st| st.tabs.get(id).unwrap().native.as_ref().unwrap().session != session);
     assert!(file.exists(), "the earlier conversation's file stays");
@@ -328,23 +323,15 @@ fn a_question_marks_the_tab_and_its_seen_mark_is_kept_over_a_restart() {
         &[Call("b1", "Bash", serde_json::json!({"command": "cargo build"}))],
         Tokens::default(),
     )]);
-    let (mut st, id, file) = tab_with_history("asks", &model);
-    let session = st.tabs.get(id).unwrap().native.clone().unwrap().session;
+    let (mut st, id, _) = tab_with_history("asks", &model);
     // A turn that stops at a question, written to the tab's history file.
     {
-        let mut config = agent_config(&endpoint(&model.url), String::new(), "sonnet");
-        config.cwd = file.parent().unwrap().to_path_buf();
-        let (tx, rx) = std::sync::mpsc::channel();
-        let tx = std::sync::Mutex::new(tx);
-        let wake: claude_switch_agent::Wake = std::sync::Arc::new(move || {
-            let _ = tx.lock().unwrap().send(());
-        });
-        let s = claude_switch_agent::Session::open_file(session.clone(), config, &file, wake).unwrap();
+        let s = live_session(&st, id);
         s.send("Build it");
         let deadline = Instant::now() + std::time::Duration::from_secs(20);
         while !(s.is_asking() && !s.is_running()) {
             assert!(Instant::now() < deadline);
-            let _ = rx.recv_timeout(std::time::Duration::from_millis(50));
+            std::thread::sleep(std::time::Duration::from_millis(20));
         }
     }
     let saved = st.tabs.get(id).unwrap().native.clone().unwrap();
@@ -492,25 +479,10 @@ fn the_palette_offers_no_opencode_terminal_for_a_native_tab() {
 #[test]
 fn native_sessions_are_listed_searched_and_opened_from_the_list() {
     let model = FakeModel::start(vec![fake::anthropic_turn(&["Done."], &[], Tokens::default())]);
-    let (mut st, id, file) = tab_with_history("listed", &model);
+    let (mut st, id, _) = tab_with_history("listed", &model);
     let session = st.tabs.get(id).unwrap().native.clone().unwrap().session;
     let folder = st.tabs.get(id).unwrap().folder.clone().unwrap();
-    {
-        let mut config = agent_config(&endpoint(&model.url), String::new(), "sonnet");
-        config.cwd = folder.clone();
-        let (tx, rx) = std::sync::mpsc::channel();
-        let tx = std::sync::Mutex::new(tx);
-        let wake: claude_switch_agent::Wake = std::sync::Arc::new(move || {
-            let _ = tx.lock().unwrap().send(());
-        });
-        let s = claude_switch_agent::Session::open_file(session.clone(), config, &file, wake).unwrap();
-        s.send("Fix the parser in the lexer module");
-        let deadline = Instant::now() + std::time::Duration::from_secs(20);
-        while !s.drain().iter().any(|e| matches!(e, claude_switch_agent::Event::Idle(_))) {
-            assert!(Instant::now() < deadline);
-            let _ = rx.recv_timeout(std::time::Duration::from_millis(50));
-        }
-    }
+    seed_turn(&mut st, id, "Fix the parser in the lexer module");
     st.close_tab_now(id);
     st.load_native_history();
     wait(&mut st, "the index", |st| {
@@ -615,6 +587,7 @@ fn a_compaction_goes_on_in_the_same_session_from_the_summary() {
     let summary = model.model_requests()[1].json().to_string();
     assert!(summary.contains("Summarize only.") && summary.contains("the parser is fixed"), "{summary}");
     // Reopened from its file, the session goes on from the summary.
+    st.close_tab_now(id);
     let config = agent_config(&endpoint(&model.url), String::new(), "sonnet");
     let s = claude_switch_agent::Session::open_file(saved.session, config, &file, std::sync::Arc::new(|| {})).unwrap();
     let shown = s.shown();

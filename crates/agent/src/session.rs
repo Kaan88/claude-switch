@@ -39,6 +39,7 @@ impl Drop for Inner {
             && let Ok(state) = self.state.try_lock()
             && !state.running
             && state.asking.is_empty()
+            && self.file.as_ref().is_none_or(|f| f.current())
         {
             let _ = self.save_news();
         }
@@ -90,6 +91,7 @@ pub(crate) fn clean_title(answer: &str) -> Option<String> {
 pub struct Session {
     owner: bool,
     inner: Arc<Inner>,
+    writer: Option<Arc<std::fs::File>>,
 }
 
 struct Inner {
@@ -119,6 +121,7 @@ struct State {
     /// Background work that ends starts no turn until the user does something: after Stop, after a
     /// failed turn and in a session just opened. The news waits for the next message.
     quiet: bool,
+    stopped: bool,
     /// The session was closed.
     closed: bool,
     /// The turn goes on from words of the user (a question's answer, a reason for a no): news waits
@@ -331,7 +334,29 @@ impl Session {
         wake: Wake,
     ) -> anyhow::Result<Session> {
         anyhow::ensure!(crate::redact::Redactor::can_hide(&config.api_key), crate::redact::RESERVED_KEY);
-        let id = id.into();
+        let writer = crate::history::writer(file)?;
+        Self::open_locked(id.into(), config, file, wake, writer)
+    }
+
+    /// Replace this window's session on a model change without releasing its writer.
+    pub fn reopen(&self, config: Config, wake: Wake) -> anyhow::Result<Self> {
+        let mut state = self.inner.at_rest().ok_or_else(|| anyhow::anyhow!("The session is busy."))?;
+        let file = self.inner.file.as_ref().ok_or_else(|| anyhow::anyhow!("No session file."))?;
+        anyhow::ensure!(!state.closed && file.current(), "The session file changed. Reopen the tab.");
+        let writer = self.writer.clone().ok_or_else(|| anyhow::anyhow!("No session writer."))?;
+        let next = Self::open_locked(self.id().to_owned(), config, file.path(), wake, writer)?;
+        state.closed = true;
+        Ok(next)
+    }
+
+    fn open_locked(
+        id: String,
+        config: Config,
+        file: &std::path::Path,
+        wake: Wake,
+        writer: Arc<std::fs::File>,
+    ) -> anyhow::Result<Self> {
+        anyhow::ensure!(crate::redact::Redactor::can_hide(&config.api_key), crate::redact::RESERVED_KEY);
         let (history, mut conversation) = History::open(file, &id, &config.cwd, &config.model)?;
         let history = history.without_key(&config.api_key);
         // After a restart a missing result cannot tell us whether the tool ran. Preserve the
@@ -355,7 +380,9 @@ impl Session {
                 conversation.push(unknown);
             }
         }
-        Self::with_store(id, config, conversation, Some(Arc::new(history)), wake)
+        let mut session = Self::with_store(id, config, conversation, Some(Arc::new(history)), wake)?;
+        session.writer = Some(writer);
+        Ok(session)
     }
 
     fn with_store(
@@ -424,7 +451,10 @@ impl Session {
         let tools = Arc::new(tools);
         if config.wake {
             // Work an earlier run left: the model is told with the next message, and no ID is used twice.
-            let scan = crate::news::scan(&store.snapshot());
+            let mut scan = crate::news::scan(&store.snapshot());
+            if let Some(file) = &file {
+                scan.open.retain(|lost| !file.stopped.contains(&lost.id));
+            }
             tools.context().shells.restore(scan.open, scan.last);
         }
         if let Some(s) = &subagents {
@@ -467,7 +497,7 @@ impl Session {
             inner.events.push([Event::Shells]);
             inner.wake_soon();
         }));
-        Ok(Session { inner, owner: true })
+        Ok(Session { inner, owner: true, writer: None })
     }
 
     pub fn id(&self) -> &str {
@@ -541,6 +571,9 @@ impl Session {
             return Err("The conversation was compacted after that message, so it cannot be undone to there. \
                         Undo to a message after the summary."
                 .into());
+        }
+        if let (Some(at), Some(children)) = (at, &self.inner.subagents) {
+            children.discard_from(at);
         }
         self.inner.undo.stage(message_id, &prompts, files)
     }
@@ -630,7 +663,7 @@ impl Session {
 
     /// Another handle on this session.
     pub fn handle(&self) -> Session {
-        Session { inner: self.inner.clone(), owner: false }
+        Session { inner: self.inner.clone(), owner: false, writer: None }
     }
 
     /// Saves what is told of background work that ended, as the next message would before it:
@@ -705,7 +738,7 @@ impl Session {
                 return;
             };
             let Some(title) = clean_title(&reply.as_concat_text()) else { return };
-            if file.set_title(&title).is_ok() {
+            if !inner.state.lock().unwrap().closed && file.set_title(&title).is_ok() {
                 inner.events.push([Event::Title(title)]);
             }
         });
@@ -727,14 +760,14 @@ impl Session {
         let id = format!("msg_{}", uuid::Uuid::new_v4());
         let submission = Submission { id: id.clone(), prompt: text };
         let mut state = self.inner.state.lock().unwrap();
-        if idle_only
-            && (state.closed
-                || state.running
-                || !state.asking.is_empty()
-                || self.staged().is_some()
-                || self.inner.subagents.as_ref().is_some_and(|s| s.asking()))
-        {
+        if idle_only && (state.running || !self.inner.may_continue(&state)) {
             return None;
+        }
+        if state.closed {
+            return Some(id);
+        }
+        if !idle_only {
+            state.stopped = false;
         }
         if state.running {
             state.queue.push_back(submission);
@@ -804,7 +837,7 @@ impl Session {
         if !state.asking.is_empty() {
             return;
         }
-        state.quiet = false;
+        state.quiet = state.stopped;
         let cancel = state.start();
         drop(state);
         let inner = self.inner.clone();
@@ -828,14 +861,22 @@ impl Session {
     /// Stops the running turn, or leaves the calls that wait for an answer unrun. Messages waiting
     /// behind the turn come back as [`Event::Unsent`].
     pub fn stop(&self) {
-        if let Some(s) = &self.inner.subagents {
-            s.stop_all();
-        }
         let mut state = self.inner.state.lock().unwrap();
+        if let Some(s) = &self.inner.subagents {
+            let ids = s.stopped_ids();
+            s.stop_all();
+            if !ids.is_empty()
+                && let Some(file) = &self.inner.file
+                && file.current()
+            {
+                let _ = file.stopped_agents(ids);
+            }
+        }
         if let Some(cancel) = &state.cancel {
             cancel.cancel();
         }
-        state.quiet |= state.running || !state.asking.is_empty();
+        state.stopped = true;
+        state.quiet = true;
         let unsent: Vec<_> = state.queue.drain(..).map(Submission::unsent).collect();
         let asking = !std::mem::take(&mut state.asking).is_empty() && !state.running;
         if asking {
@@ -943,6 +984,9 @@ impl Drop for Session {
         }
         let mut state = self.inner.state.lock().unwrap();
         state.closed = true;
+        if let Some(s) = &self.inner.subagents {
+            s.stop_all();
+        }
         if let Some(cancel) = &state.cancel {
             cancel.cancel();
         }
@@ -988,11 +1032,16 @@ impl Inner {
 
     /// Whether background work that ended may go to the model now without the user.
     fn may_wake(&self, state: &State) -> bool {
-        self.config.wake
-            && !self.subagents.as_ref().is_some_and(|s| s.asking())
-            && !state.quiet
+        self.config.wake && !state.quiet && !self.untold().is_empty() && self.may_continue(state)
+    }
+
+    fn may_continue(&self, state: &State) -> bool {
+        !state.stopped
             && !state.closed
-            && !self.untold().is_empty()
+            && state.asking.is_empty()
+            && !self.subagents.as_ref().is_some_and(|s| s.asking())
+            && self.undo.staged().is_none()
+            && self.file.as_ref().is_none_or(|f| f.current())
     }
 
     /// Starts a turn shortly, if background work ended and nothing stands in the way then.
