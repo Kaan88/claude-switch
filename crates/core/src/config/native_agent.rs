@@ -87,7 +87,7 @@ pub struct Model {
 
 #[derive(Clone, Debug, PartialEq, Eq, Default)]
 pub struct Endpoint {
-    /// Unique among the endpoints; also names its key in the credential store.
+    /// The display name, unique among the endpoints. Use `secret()` for the credential name.
     pub name: String,
     pub format: Format,
     pub base_url: String,

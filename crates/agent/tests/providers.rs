@@ -11,6 +11,7 @@ use claude_switch_agent::fake::{self, Call, FakeModel, Recorded, Reply, Tokens};
 use claude_switch_agent::providers::{self, Choice};
 use claude_switch_agent::{Config, End, Event, Format, Prompt, Secret, Session, probe};
 use oi_kit_provider_types::conversation::Conversation;
+use oi_kit_provider_types::conversation::message::Message;
 use serde_json::{Value, json};
 
 const KEY: &str = "sk-provider-key-0123456789";
@@ -44,12 +45,16 @@ fn config(server: &FakeModel, id: &str, values: &[(&str, &str)], model: &str) ->
 }
 
 fn open(config: Config) -> (Session, mpsc::Receiver<()>) {
+    open_history(config, Conversation::empty())
+}
+
+fn open_history(config: Config, history: Conversation) -> (Session, mpsc::Receiver<()>) {
     let (tx, rx) = mpsc::channel();
     let tx = std::sync::Mutex::new(tx);
     let wake = Arc::new(move || {
         let _ = tx.lock().unwrap().send(());
     });
-    (Session::open("conversation-1", config, Conversation::empty(), wake).unwrap(), rx)
+    (Session::open("conversation-1", config, history, wake).unwrap(), rx)
 }
 
 fn until_idle(s: &Session, wake: &mpsc::Receiver<()>) -> Vec<Event> {
@@ -625,7 +630,16 @@ fn replaying_a_picture_to_a_text_only_anthropic_preset_replaces_it_with_text() {
     let server = FakeModel::start(vec![fake::anthropic_turn(&["OK"], &[], USAGE)]);
     let config = config(&server, "minimax", &[], "MiniMax-M2.5");
     assert_eq!(probe::takes_pictures("minimax", &config.model), Some(false));
-    let body = with_picture(config, &server);
+    let history = Conversation::new([
+        Message::user().with_text("What is this?").with_image(PNG.to_owned(), "image/png".to_owned()),
+        Message::assistant().with_text("A dot."),
+    ])
+    .unwrap();
+    let (session, wake) = open_history(config, history);
+    session.send("Continue.");
+    let events = until_idle(&session, &wake);
+    assert!(matches!(events.last(), Some(Event::Idle(End::Done))));
+    let body = server.model_requests()[0].json().to_string();
     assert!(!body.contains(PNG) && body.contains("image omitted"));
 }
 

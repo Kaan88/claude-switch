@@ -1,6 +1,6 @@
 # Canonical Model System
 
-Provides a unified view of model metadata (pricing, capabilities, context limits) across different LLM providers. 
+Provides a unified view of model metadata (pricing, capabilities, context limits) across different LLM providers.
 Normalizes provider-specific model names (e.g., `claude-sonnet-4-5-20250929`)
 to canonical IDs (e.g., `anthropic/claude-sonnet-4.5`).
 
