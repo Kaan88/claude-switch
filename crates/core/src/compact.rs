@@ -18,6 +18,34 @@ pub use storage::{
 };
 
 pub const PART_CHARS: usize = 60_000;
+/// Choose a contiguous suffix of whole transcript units, newest first on
+/// input. Each unit includes any calls and their answers. Use UTF-8 bytes
+/// as a rough token estimate, including provider framing.
+pub fn recent<T>(newest_first: impl IntoIterator<Item = (T, usize)>, tokens: usize) -> Vec<T> {
+    let mut left = tokens.saturating_mul(4);
+    let mut kept = Vec::new();
+    for (unit, bytes) in newest_first {
+        let Some(rest) = left.checked_sub(bytes) else { break };
+        kept.push(unit);
+        left = rest;
+    }
+    kept.reverse();
+    kept
+}
+
+/// Keep both the start (command and diagnostics) and the end (final status)
+/// of a long excerpt. The source transcript is never edited.
+pub fn excerpt(text: &str, bytes: usize) -> std::borrow::Cow<'_, str> {
+    if text.len() <= bytes {
+        return text.into();
+    }
+    const CUT: &str = "\n[… middle omitted …]\n";
+    let half = bytes.saturating_sub(CUT.len()) / 2;
+    let head = &text[..text.floor_char_boundary(half)];
+    let tail = &text[text.ceil_char_boundary(text.len() - half)..];
+    format!("{head}{CUT}{tail}").into()
+}
+
 const FIELDS: usize = 8;
 const HEADINGS: [&str; FIELDS] = [
     "Goal",

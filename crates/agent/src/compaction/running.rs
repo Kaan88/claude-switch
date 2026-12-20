@@ -172,8 +172,8 @@ impl Inference<Loaded, Effect> for Running {
                 return self.summarize(c).await;
             }
         }
-        let projected = Conversation::new_unvalidated(visible.iter().cloned());
-        let mut result = self.runner.infer(s, &projected, input, emit).await?;
+        let projected = super::projected(c, window);
+        let mut result = self.runner.infer(s, projected.as_ref().unwrap_or(c), input, emit).await?;
         // Only retry a rejected request, never a partial stream (which may
         // already have advertised a tool). Keep the failed request out of history.
         if let OperationResult::Applied(step) = &mut result {

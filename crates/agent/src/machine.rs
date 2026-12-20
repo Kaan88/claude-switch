@@ -18,6 +18,12 @@ pub(crate) struct Preparer {
 
 #[async_trait]
 impl InferenceRequestPreparer<Loaded> for Preparer {
+    // The plain runner (without automatic compaction) can reopen an
+    // already compacted session or receive a manual compaction.
+    async fn prepare_session(&self, session: &Loaded) -> Result<Option<Loaded>> {
+        Ok(session.projected())
+    }
+
     async fn prepare(
         &self,
         _session: &Loaded,

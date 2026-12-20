@@ -39,6 +39,24 @@ fn a_plain_answer() {
 }
 
 #[test]
+fn continues_after_compaction() {
+    let place = Place::new("compact");
+    let step = fake::anthropic_turn(
+        &[],
+        &[Call("scan", "Glob", json!({"pattern":"*.none"}))],
+        fake::Tokens { input: 220_000, ..Default::default() },
+    );
+    let model = FakeModel::start(vec![step, says(r#"{"goal":"finish scanning the folder"}"#), says("Complete.")]);
+    let end = run(&place, &model, &["--context-window", "272000"], "scan");
+    assert_eq!(end.code, Some(0));
+    assert_eq!(end.last()["num_turns"], 2);
+    let requests = model.model_requests();
+    assert_eq!(requests.len(), 3);
+    let wire = requests[2].json()["messages"].to_string();
+    assert!(wire.contains("finish scanning the folder") && wire.contains("tool_result"));
+}
+
+#[test]
 fn every_wire_format_takes_the_key() {
     for (format, reply) in [
         ("openai", fake::openai_turn(&["Hi."], &[], None)),

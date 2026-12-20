@@ -83,7 +83,8 @@ It waits for all tools, permissions and subagents in the step. It reserves at le
 the window for answers and tool results (64K on a 272K model). A rejected context gets one
 retry after compaction. If two attempts to write the summary fail, work stops with the session
 saved. Automatic handovers use the configured writer. Otherwise mid-turn summaries stay on
-the tab's own endpoint, as they do in headless jobs. The default call limit is 2,000.
+the tab's own endpoint, as they do in headless jobs. The model also keeps roughly 15,000 recent
+tokens, including whole tool exchanges. Large results are shortened in the model's copy only. The default call limit is 2,000.
 
 When the context passes the handover point in Settings › Handovers, the tab offers or starts a
 handover or a compaction, as those settings say. **Compact** keeps the same session: the summary

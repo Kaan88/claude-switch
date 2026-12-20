@@ -48,6 +48,12 @@ pub struct Loaded {
     conversation: Conversation,
 }
 
+impl Loaded {
+    pub(crate) fn projected(&self) -> Option<Self> {
+        Some(Self { id: self.id.clone(), conversation: crate::compaction::projected(&self.conversation, None)? })
+    }
+}
+
 impl MachineSession for Loaded {
     fn id(&self) -> &str {
         &self.id

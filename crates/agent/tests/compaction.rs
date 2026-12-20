@@ -22,6 +22,47 @@ impl Dir {
 }
 
 #[test]
+fn shortens_only_the_model_copy_and_keeps_a_parallel_batch_whole() {
+    let dir = Dir::new("parallel-tail");
+    std::fs::write(
+        dir.0.join("large"),
+        format!("start-result\n{}center-result\n{}end-result", "İstanbul line\n".repeat(1000), "line\n".repeat(900)),
+    )
+    .unwrap();
+    let model = FakeModel::start(vec![
+        step(1, 1000),
+        fake::anthropic_turn(
+            &[],
+            &[
+                fake::Call("read-large", "Read", serde_json::json!({"file_path":"large"})),
+                fake::Call("other-glob", "Glob", serde_json::json!({"pattern":"*.none"})),
+            ],
+            Tokens { input: 210_000, ..Default::default() },
+        ),
+        fake::anthropic_turn(&["ok"], &[], Tokens::default()),
+    ]);
+    let (s, rx) = long(&model, &dir, counted(Default::default()));
+    s.send("work");
+    assert!(matches!(idle(&s, &rx).last(), Some(Event::Idle(End::Done))));
+    let wire = model.model_requests()[2].json()["messages"].to_string();
+    for id in ["call-1", "read-large", "other-glob"] {
+        assert_eq!(wire.matches(id).count(), 2);
+    }
+    assert!(wire.contains("start-result") && wire.contains("end-result") && wire.contains("middle omitted"));
+    assert!(!wire.contains("center-result"));
+    let shown = s.shown();
+    assert_eq!(
+        shown
+            .iter()
+            .filter(
+                |x| matches!(&x.kind,ShownKind::Tool{result:Some((output,_)),..} if output.contains("center-result"))
+            )
+            .count(),
+        1
+    );
+}
+
+#[test]
 fn parent_waits_for_the_child_and_its_answer() {
     let dir = Dir::new("child-compaction");
     let task = fake::anthropic_turn(
@@ -105,6 +146,10 @@ fn one_turn_crosses_twice_without_repeating_tools() {
     assert!(matches!(events.last(), Some(Event::Idle(End::Done))));
     assert_eq!(n.load(Ordering::Relaxed), 2);
     assert_eq!(model.model_requests().len(), 25);
+    let wire = model.model_requests()[24].json()["messages"].to_string();
+    assert_eq!(wire.matches("call-24").count(), 2);
+    assert!(wire.find("checkpoint1") < wire.find("call-24"));
+    assert!(!wire.contains("checkpoint0"));
     for i in 1..=24 {
         let id = format!("call-{i}");
         assert_eq!(events.iter().filter(|e| matches!(e,Event::ToolResult{id:k,..} if k==&id)).count(), 1);
@@ -276,7 +321,8 @@ fn the_model_goes_on_from_the_summary_and_the_earlier_conversation_stays_on_scre
     let last = requests.last().unwrap().json()["messages"].to_string();
     assert!(last.contains("SUMMARY_TEXT") && last.contains("Your context was compacted"), "{last}");
     assert!(last.contains("LATER_PROMPT"), "{last}");
-    assert!(!last.contains("EARLY_PROMPT") && !last.contains("EARLY_ANSWER"), "the model no longer reads it: {last}");
+    assert!(last.contains("EARLY_PROMPT") && last.contains("EARLY_ANSWER"));
+    assert!(last.find("SUMMARY_TEXT") < last.find("EARLY_PROMPT"));
     assert!(CONTINUATION.starts_with("Your context was compacted"));
     assert!(s.shown().iter().any(|x| x.kind == ShownKind::Prompt("EARLY_PROMPT".into())));
 }
