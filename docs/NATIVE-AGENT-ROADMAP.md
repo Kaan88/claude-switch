@@ -153,7 +153,7 @@ and issues of OpenCode 2.6.5 (CLI and desktop), not by running it. "Missing" is 
 
 | | Candidate | Today in native tabs | Source |
 |---|---|---|---|
-| 2 | Goals, with a separate reviewer that says when the goal is met | Only in Claude tabs | [#59437](https://github.com/anomalyco/opencode/pull/59437) |
+| 2 | Goals, with a separate reviewer that says when the goal is met | Built for native tabs with a tool-free reviewer | [#59437](https://github.com/anomalyco/opencode/pull/59437) |
 | 3 | Continue a subagent with its context; optionally in the background (blocking stays the default) | Built with Task resume and background notifications | [#64073](https://github.com/anomalyco/opencode/issues/64073) |
 | 4 | `/btw`: a side question that is not added to the conversation | Only in Claude tabs. Check that it does not restart the gateway's kept process | [docs](https://opencode.ai/docs/cli/tui) |
 | 5 | Continue after a usage limit | The tab says the account is out of usage. Needs the reset time from the gateway | [#43126](https://github.com/anomalyco/opencode/issues/43126) |

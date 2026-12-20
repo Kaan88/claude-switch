@@ -56,6 +56,7 @@ pub struct DrawCtx {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum HostAction {
     ChoosePictures,
+    NativeAction(u32),
     ReviewWork,
     /// Open another native chat in the source folder. None requests a fresh tab.
     OpenSession(Option<crate::opencode_chat::types::SessionTarget>),
@@ -1335,6 +1336,7 @@ impl AppState {
                         }
                     }
                 }
+                HostAction::NativeAction(item) => self.goal_chosen(tab_id, item),
                 HostAction::ReviewWork => {
                     if self.tabs.get(tab_id).is_some_and(|tab| tab.can_review_work()) {
                         self.review_opencode_work(tab_id);

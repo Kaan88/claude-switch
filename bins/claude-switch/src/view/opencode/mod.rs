@@ -86,6 +86,7 @@ const TIP_W: f32 = 320.0;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PaneEvent {
     ChoosePictures,
+    NativeAction(u32),
     ReviewWork,
     NewSession,
     OpenTerminal,
@@ -1959,6 +1960,7 @@ impl OpenCodePane {
                 }
                 Some(PaneEvent::Redraw)
             }
+            ComposerAction::NativeAction(id) => Some(PaneEvent::NativeAction(id)),
             ComposerAction::ReviewWork => Some(PaneEvent::ReviewWork),
             ComposerAction::RetryHistory => {
                 if !self.port.send(Command::RetryHistory) {
@@ -3204,6 +3206,7 @@ fn pane_event_to_outcome(ev: Option<PaneEvent>, save: bool, checkpoint_send: boo
         match ev {
             PaneEvent::ChoosePictures => out.actions.push(HostAction::ChoosePictures),
             PaneEvent::NewSession => out.actions.push(HostAction::OpenSession(None)),
+            PaneEvent::NativeAction(id) => out.actions.push(HostAction::NativeAction(id)),
             PaneEvent::ReviewWork => out.actions.push(HostAction::ReviewWork),
             PaneEvent::OpenTerminal => out.actions.push(HostAction::OpenTerminal),
             PaneEvent::Copy(text) => out.actions.push(HostAction::Copy(text)),

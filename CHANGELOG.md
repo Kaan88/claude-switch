@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Set a goal from a native tab’s menu. A separate reviewer checks each result and the tab continues until the goal is met, blocked, paused or at its limit.
+
 - Native tabs can continue a subagent with its earlier conversation and run it in the background. Stop also stops subagents.
 
 ## 0.1.29 (2026-12-18)

@@ -149,7 +149,7 @@ fn result(b: &Background) -> (String, &'static str) {
     }
     let text = b.unread();
     let text = text.trim();
-    let max = if b.is_call() { CALL_OUTPUT } else { COMMAND_OUTPUT };
+    let max = if b.is_call() || b.is_agent() { CALL_OUTPUT } else { COMMAND_OUTPUT };
     if text.is_empty() {
         return (String::new(), "It wrote nothing that you have not read.");
     }
@@ -157,6 +157,9 @@ fn result(b: &Background) -> (String, &'static str) {
         return (text.to_owned(), "");
     }
     let tail = &text[text.ceil_char_boundary(text.len() - max)..];
+    if b.is_agent() {
+        return (tail.to_owned(), "Only the end of the reply is here. Resume the subagent for more detail.");
+    }
     (tail.to_owned(), "Only the end of its output is here. BashOutput gives all of it that you have not read.")
 }
 

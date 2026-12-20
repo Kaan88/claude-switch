@@ -608,3 +608,26 @@ fn the_workers_bridge_waits_as_long_as_a_job_may_take() {
     };
     assert_eq!((wait(None), wait(Some("50")), wait(Some("90000"))), ("21600".into(), "21600".into(), "90000".into()));
 }
+
+#[test]
+fn native_goal_menu_edit_pause_restore_clear() {
+    let model = FakeModel::start(vec![]);
+    let mut st = AppState::new(Source::Demo, None, Default::default());
+    st.config.native_agent.endpoints = vec![endpoint(&model.url)];
+    let dir = folder("goal");
+    let id = st.open_native_agent_tab(&dir, None, None).unwrap();
+    assert_eq!(st.native_tab_menu_items(id)[0].label, "Set goal…");
+    st.set_goal(Instant::now(), id, "first goal");
+    assert!(st.native_goal_active(id));
+    st.toggle_goal(id);
+    assert!(!st.native_goal_active(id));
+    st.set_goal(Instant::now(), id, "edited goal");
+    let native = st.tabs.get(id).unwrap().native.clone().unwrap();
+    let (_, meter, _) = st.native_pane(&dir, &native, None, false).unwrap();
+    let g = meter.goal.lock().unwrap();
+    assert!(!g.as_ref().unwrap().active);
+    assert_eq!(g.as_ref().unwrap().text, "edited goal");
+    st.clear_goal(id);
+    assert!(st.marks.goal(&native.session).is_none());
+    assert!(model.model_requests().is_empty());
+}

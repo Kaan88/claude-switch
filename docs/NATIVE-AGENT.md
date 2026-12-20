@@ -87,6 +87,14 @@ work while the conversation still fits.
   `shell/result.ts` and PR #63699, read at `c3a0e3dea16b`. Its issue #55981 (a report beside the
   answer to a question confused the model) is why answers come first.
 
+## Goals
+
+Choose **Set goal…** in a native tab's menu. The tab starts work when idle. Each finished round gets a separate review. A missing result starts another round with what is missing. A blocker, a failed review, two rounds without progress or the round limit pauses the goal. The limit uses the goal setting in Settings › Chat (five by default, counting the first round).
+
+Use **Pause**, **Edit goal…** or **Clear goal** above the toolbar or in the tab menu. Pause leaves the current turn to finish. Stop pauses the goal and ends the turn. Questions and permissions wait for your answer as usual. Switch keeps the goal text in the session's marks and reopens it paused. Resume starts a fresh round count.
+
+**Settings › Native agent › Goal reviewer** defaults to the tab's model. Starting or resuming a goal uses the selected reviewer. It receives only the goal and bounded recent results as data in a separate request without tools.
+
 ## In the tab
 
 - `/model` and the model picker move the tab to another model or effort once its turn is over.
@@ -145,7 +153,7 @@ it starts that process again.
 
 ## What is sent where
 
-- Each turn goes to the tab's endpoint.
+- Each turn goes to the tab's endpoint. Goal reviews go to the reviewer chosen in Settings.
 - WebFetch fetches the address the model asks for, after you allow it.
 - WebSearch sends the query to your search provider, after you allow it.
 - Summaries for compaction and handovers go to the handover writer in Settings.

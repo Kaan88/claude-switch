@@ -35,13 +35,20 @@ below. Do it with your tools, then end with a reply that holds everything that a
 since it sees only your last message. You cannot ask that agent anything; ask the user only \
 when the task cannot go on without them.";
 
-pub fn description(models: &[String], agents: &[AgentFile]) -> String {
+pub fn description(models: &[String], agents: &[AgentFile], wake: bool) -> String {
     let mut text = "Starts a subagent for one self-contained task: searching or reading widely, or \
          work that can go on beside other work. It has the same tools except Task, works in the same \
          folder, and answers with one final message, which is this call's result. Several Task calls \
          in one reply run at the same time. Give it everything it needs in prompt: it sees nothing \
-         of this conversation. description is a few words for the user. Pass resume with a returned subagent ID to continue its conversation in this session with the same model and tools. By default wait for its answer. Set run_in_background to true to return immediately and receive the result later without polling."
+         of this conversation. description is a few words for the user."
         .to_owned();
+    if wake {
+        text.push_str(
+            " Pass resume with a returned subagent ID to continue its conversation in this session \
+        with the same model and tools. The call waits by default. Set run_in_background to true to return \
+        immediately and receive the result later without polling.",
+        );
+    }
     if !models.is_empty() {
         text.push_str(&format!(
             " model runs it on another model than yours, for a harder task or a cheaper one: one of {}.",
@@ -57,24 +64,28 @@ pub fn description(models: &[String], agents: &[AgentFile]) -> String {
     text
 }
 
-pub fn schema(models: &[String]) -> Value {
+pub fn schema(models: &[String], wake: bool) -> Value {
     let mut model = json!({"type": "string", "description": "The model to run it on; yours if left out"});
     if !models.is_empty() {
         model["enum"] = json!(models);
     }
-    json!({
+    let mut schema = json!({
         "type": "object",
         "properties": {
             "description": {"type": "string", "description": "The task in a few words"},
             "prompt": {"type": "string", "description": "The whole task, with what the subagent needs to know"},
             "subagent_type": {"type": "string", "description": "The kind of agent; general-purpose if left out"},
-            "resume": {"type":"string","description":"A finished subagent ID from this session"},
-            "run_in_background": {"type":"boolean"},
             "model": model
         },
         "required": ["description", "prompt"],
         "additionalProperties": false
-    })
+    });
+    if wake {
+        schema["properties"]["resume"] =
+            json!({"type":"string","description":"A finished subagent ID from this session"});
+        schema["properties"]["run_in_background"] = json!({"type":"boolean"});
+    }
+    schema
 }
 
 /// Where a child stands.
@@ -309,6 +320,9 @@ impl Subagents {
         loop {
             let finished = child.finished.notified();
             if let Some(result) = child.run.lock().unwrap().result.clone() {
+                if !self.config.wake {
+                    return result;
+                }
                 return result.map(|text| format!("Subagent ID: {}\n\n{text}", child.id));
             }
             finished.await;
@@ -319,7 +333,7 @@ impl Subagents {
         let mut children = self.children.lock().unwrap();
         let text = |k: &str| input.get(k).and_then(Value::as_str).map(str::trim).unwrap_or_default().to_owned();
         let resume = text("resume");
-        let previous = if input.get("resume").is_some_and(|id| !id.is_null()) {
+        let previous = if self.config.wake && input.get("resume").is_some_and(|id| !id.is_null()) {
             let old = children.iter().position(|c| c.id == resume).ok_or("Unknown subagent ID in this session.")?;
             if children[old].run.lock().unwrap().result.is_none() {
                 return Err("That subagent is still working.".into());

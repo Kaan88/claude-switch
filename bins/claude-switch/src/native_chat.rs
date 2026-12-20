@@ -33,12 +33,15 @@ use claude_switch_agent::undo::{FileChange, Staged};
 use serde_json::Value;
 use std::path::{Path, PathBuf};
 
+pub(crate) mod goal;
+
 pub type Wake = Arc<dyn Fn() + Send + Sync>;
 
 /// What the tab reads of its chat without the pane: the context in use and how the last turn
 /// ended, for the handover point (N8).
-#[derive(Default, Debug)]
+#[derive(Default)]
 pub struct Meter {
+    pub(crate) goal: Mutex<Option<goal::Goal>>,
     /// Tokens in the context at the newest model call.
     pub tokens: std::sync::atomic::AtomicU64,
     /// The last turn ended because the conversation no longer fits the model.
@@ -156,7 +159,7 @@ struct Inner {
     /// Prompts' pictures as the pane shows them, decoded once, by message and block.
     pictures: BTreeMap<(usize, usize), Vec<claude_switch_core::transcript::Picture>>,
     /// The questions of each call shown as a form, by call id.
-    forms: BTreeMap<String, Vec<Question>>,
+    forms: std::collections::HashMap<AskKey, Vec<Question>>,
     /// The custom commands of `~/.claude/commands` and the folder's `.claude/commands`, read when
     /// the tab opens and after each turn.
     custom: Vec<CustomCommand>,
@@ -263,7 +266,7 @@ impl NativePort {
             built: None,
             live: Vec::new(),
             waiting: VecDeque::new(),
-            forms: BTreeMap::new(),
+            forms: Default::default(),
             pictures: BTreeMap::new(),
             prompts: 0,
             early: Vec::new(),
@@ -350,9 +353,9 @@ impl Inner {
 
     /// "Always" for call `id`: what its card offered to save goes into the session's rules now and
     /// to the window, which keeps it in Settings.
-    fn always(&mut self, id: &str) {
+    fn always(&mut self, key: &AskKey) {
         let Some(ask) = self.status.asks.iter().find_map(|a| match a {
-            Ask::Permission(p) if p.key.id == id && !p.save.is_empty() => Some(p.clone()),
+            Ask::Permission(p) if &p.key == key && !p.save.is_empty() => Some(p.clone()),
             _ => None,
         }) else {
             return;
@@ -374,10 +377,10 @@ impl Inner {
         if name == question::NAME {
             match question::questions(&input) {
                 Ok(questions) => {
-                    let mut form = form_ask(key, &questions);
+                    let mut form = form_ask(key.clone(), &questions);
                     form.subagent = subagent;
                     self.status.asks.push(Ask::Form(form));
-                    self.forms.insert(id, questions);
+                    self.forms.insert(key, questions);
                     self.status_changed = true;
                 }
                 // Questions the form cannot show go back to the model as an error.
@@ -497,7 +500,7 @@ impl Inner {
             Ask::Permission(p) => p.key.id != id || p.key.session != session,
             Ask::Form(f) => f.key.id != id || f.key.session != session,
         });
-        if self.status.asks.is_empty() && session == self.session.id() {
+        if session == self.session.id() && !self.session.is_asking() {
             self.start_turn();
         }
         self.status_changed = true;
@@ -554,7 +557,7 @@ impl Inner {
             Command::Permission { key, decision, message } => {
                 self.status.answers.processed += 1;
                 if decision == Decision::Always {
-                    self.always(&key.id);
+                    self.always(&key);
                 }
                 // "No, and tell the agent what to do instead": the reason is the call's result.
                 let answer = match message.filter(|m| !m.trim().is_empty()) {
@@ -566,7 +569,7 @@ impl Inner {
             }
             Command::FormReply { key, answer } => {
                 self.status.answers.processed += 1;
-                let questions = self.forms.remove(&key.id).unwrap_or_default();
+                let questions = self.forms.remove(&key).unwrap_or_default();
                 let answers: Vec<Vec<String>> = (0..questions.len())
                     .map(|i| match answer.get(&format!("q{i}")) {
                         Some(serde_json::Value::String(s)) => vec![s.clone()],
@@ -580,7 +583,7 @@ impl Inner {
             }
             Command::FormCancel { key } => {
                 self.status.answers.processed += 1;
-                self.forms.remove(&key.id);
+                self.forms.remove(&key);
                 self.answered(
                     &key.session,
                     &key.id,
@@ -744,6 +747,9 @@ impl Inner {
     }
 
     fn stop(&mut self) {
+        if let Some(goal) = self.meter.goal.lock().unwrap().as_mut() {
+            goal.pause("Paused");
+        }
         let active = self.session.is_running() || self.session.is_asking();
         self.session.stop();
         if active {
@@ -812,6 +818,9 @@ impl Inner {
                 self.status_changed = true;
             }
             Event::Idle(end) => {
+                if let Some(goal) = self.meter.goal.lock().unwrap().as_mut() {
+                    goal.ended(end == End::Done);
+                }
                 self.status.run = RunState::Idle;
                 self.load_commands();
                 self.turn_diff();
@@ -916,6 +925,9 @@ impl Inner {
         let idle = self.status.run == RunState::Idle
             && self.status.asks.is_empty()
             && !self.status.panels.children.iter().any(|c| c.state.active());
+        self.advance_goal(idle);
+        let idle =
+            idle && self.status.run == RunState::Idle && !self.status.native_goal.as_ref().is_some_and(|g| g.active);
         self.meter.idle.store(idle, std::sync::atomic::Ordering::Relaxed);
         self.meter.version.store(self.session.version(), std::sync::atomic::Ordering::Relaxed);
         let mut since = self.meter.idle_since.lock().unwrap();
@@ -960,6 +972,9 @@ impl Inner {
     /// Undo to prompt `message_id`: a turn that runs is stopped first, and the undo is staged
     /// once it is over.
     fn stage_undo(&mut self, message_id: String, files: bool) {
+        if let Some(goal) = self.meter.goal.lock().unwrap().as_mut() {
+            goal.pause("Paused");
+        }
         if self.session.is_running() || self.session.is_asking() {
             self.pending_undo = Some((message_id.clone(), files));
             self.status.revert_busy = Some(RevertBusy::Interrupting { message_id });

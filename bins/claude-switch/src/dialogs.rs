@@ -601,7 +601,16 @@ pub fn draw_with(
             d.footer(p, footer, &buttons);
         }
         Dialog::Name { title, field, hit, error, then } => {
-            let goal_note = matches!(then, NameFor::Goal(_)).then(|| goal_explainer(st.config.chat.goal_nudges));
+            let native = matches!(then, NameFor::Goal(id) if st.native_lives.contains_key(id));
+            let goal_note = matches!(then, NameFor::Goal(_)).then(|| {
+                let rounds = st.config.chat.goal_nudges;
+                if !native {
+                    return goal_explainer(rounds);
+                }
+                let reviewer = st.config.native_agent.goal_reviewer.as_ref()
+                    .map_or_else(|| "the tab’s model".to_owned(), |(e, m)| format!("{e} · {m}"));
+                format!("Switch sends the goal and recent results to {reviewer} after each turn. Up to {rounds} rounds. Pause or clear the goal from the tab menu.")
+            });
             let note_h = goal_note.as_ref().map_or(0.0, |n| {
                 p.paragraph_height_wrapped(Face::Ui, 12.0, 420.0 - 2.0 * DIALOG_PAD, n, Wrap::Words) + 12.0
             });
@@ -615,6 +624,7 @@ pub fn draw_with(
                 FieldColors { text: pal.text, placeholder: pal.muted, selection: pal.selection, caret: pal.text };
             let placeholder = match then {
                 NameFor::Tab(_) => "Tab name (blank resets it)",
+                NameFor::Goal(_) if native => "What the agent should keep working toward (blank clears it)",
                 NameFor::Goal(_) => "What Claude should keep working toward (blank clears it)",
                 _ => "Account name",
             };

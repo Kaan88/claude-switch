@@ -620,11 +620,29 @@ impl Session {
     /// Sends a message. While a turn runs it waits and goes when the turn ends. While calls wait
     /// for an answer, they are left unrun and the message starts the next turn.
     pub fn send(&self, prompt: impl Into<Prompt>) {
-        let text: Prompt = prompt.into();
+        self.send_prompt(prompt.into(), false);
+    }
+
+    /// A goal or a scheduled continuation must never take the place of an answer,
+    /// commit a staged undo, or queue behind a turn that just started.
+    pub fn send_if_idle(&self, prompt: impl Into<Prompt>) -> bool {
+        self.send_prompt(prompt.into(), true)
+    }
+
+    fn send_prompt(&self, text: Prompt, idle_only: bool) -> bool {
         let mut state = self.inner.state.lock().unwrap();
+        if idle_only
+            && (state.closed
+                || state.running
+                || !state.asking.is_empty()
+                || self.staged().is_some()
+                || self.inner.subagents.as_ref().is_some_and(|s| s.asking()))
+        {
+            return false;
+        }
         if state.running {
             state.queue.push_back(text);
-            return;
+            return true;
         }
         let unanswered = !std::mem::take(&mut state.asking).is_empty();
         state.answered = false;
@@ -646,6 +664,7 @@ impl Session {
                 inner.run(cancel).await
             }
         });
+        true
     }
 
     /// Answers a call that asked. An answer for a call that is not waiting is ignored. When the

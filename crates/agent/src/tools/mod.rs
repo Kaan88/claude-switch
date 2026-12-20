@@ -311,11 +311,15 @@ impl Tools {
         models: &[String],
         agents: &[crate::agents::AgentFile],
     ) -> Tools {
-        let Value::Object(schema) = crate::subagents::schema(models) else { unreachable!() };
+        let Value::Object(schema) = crate::subagents::schema(models, self.cx.wake) else { unreachable!() };
         let at = self.definitions.iter().position(|t| t.name == bash::NAME).map_or(self.definitions.len(), |i| i + 1);
         self.definitions.insert(
             at,
-            Tool::new(crate::subagents::NAME, crate::subagents::description(models, agents), Arc::new(schema)),
+            Tool::new(
+                crate::subagents::NAME,
+                crate::subagents::description(models, agents, self.cx.wake),
+                Arc::new(schema),
+            ),
         );
         self.subagents = Some(subagents);
         self

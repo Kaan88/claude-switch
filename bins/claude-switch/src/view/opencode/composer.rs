@@ -67,6 +67,7 @@ const ACT_REDO: u32 = 3;
 pub(super) const ACT_RETRY_HISTORY: u32 = 4;
 pub(super) const ACT_REVIEW_WORK: u32 = 5;
 const ACT_NEW_CHAT: u32 = 6;
+const NATIVE: u32 = 20;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum ToolbarHit {
@@ -131,6 +132,7 @@ pub(super) enum ComposerAction {
     Stop,
     StartServer,
     RetryHistory,
+    NativeAction(u32),
     ReviewWork,
     OpenTerminal,
     ListSessions(u64),
@@ -1236,6 +1238,7 @@ impl Composer {
                     InfoHit::Action(ACT_START_SERVER) => ComposerAction::StartServer,
                     InfoHit::Action(ACT_OPEN_TERMINAL) => ComposerAction::OpenTerminal,
                     InfoHit::Action(ACT_REDO) => ComposerAction::Redo,
+                    InfoHit::Action(id) if self.native && id >= NATIVE => ComposerAction::NativeAction(id - NATIVE),
                     _ => ComposerAction::Redraw,
                 };
             }
@@ -1901,6 +1904,16 @@ pub(super) fn state_infobar(status: &Status) -> Option<InfoBar> {
                     "Redo",
                     ActionKind::Accent,
                 ));
+            }
+            if let Some(goal) = &status.native_goal {
+                return Some(
+                    InfoBar::new(Severity::Info, &goal.title, &goal.detail)
+                        .closable(false)
+                        .side_actions(true)
+                        .action_with(NATIVE + 1, if goal.active { "Pause" } else { "Resume" }, ActionKind::Secondary)
+                        .action_with(NATIVE, "Edit goal…", ActionKind::Secondary)
+                        .action_with(NATIVE + 2, "Clear goal", ActionKind::Secondary),
+                );
             }
             match status.run {
                 RunState::Broken => {

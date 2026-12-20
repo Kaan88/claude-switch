@@ -1,0 +1,70 @@
+//! Claude's tab menu and goal dialog, with the native tab's tool-free reviewer.
+use super::{AppState, config_for};
+use crate::native_chat::goal::Goal;
+
+impl AppState {
+    pub(crate) fn native_goal(&self, id: u64) -> Option<String> {
+        let live = self.native_lives.get(&id)?;
+        Some(live.meter.goal.lock().unwrap().as_ref().map(|g| g.text.clone()).unwrap_or_default())
+    }
+
+    pub(crate) fn native_goal_active(&self, id: u64) -> bool {
+        self.native_lives
+            .get(&id)
+            .is_some_and(|live| live.meter.goal.lock().unwrap().as_ref().is_some_and(|g| g.active))
+    }
+
+    pub(crate) fn set_native_goal(&mut self, id: u64, text: &str) {
+        let Some(native) = self.tabs.get(id).and_then(|t| t.native.clone()) else { return };
+        let Some(live) = self.native_lives.get(&id) else { return };
+        let changed = if let Some(text) = claude_switch_core::goal::clean(text) {
+            if live.writing() {
+                self.toast("Wait for the summary to finish.".into(), std::time::Instant::now());
+                return;
+            }
+            let (name, model) = self
+                .config
+                .native_agent
+                .goal_reviewer
+                .as_ref()
+                .map_or((&native.endpoint, &native.model), |(e, m)| (e, m));
+            let config = self.endpoint(name).and_then(|e| {
+                if !e.models.iter().any(|m| m.id == *model) {
+                    return Err("Choose a goal reviewer in Settings › Native agent.".into());
+                }
+                config_for(&self.source, &e, model, None)
+            });
+            let reviewer = match config {
+                Ok(config) => config,
+                Err(e) => {
+                    self.error("Could not start the goal", e);
+                    return;
+                }
+            };
+            *live.meter.goal.lock().unwrap() = Some(Goal::start(&text, self.config.chat.goal_nudges, reviewer));
+            self.marks.set_native_goal(&native.session, &text)
+        } else {
+            *live.meter.goal.lock().unwrap() = None;
+            self.marks.clear_goal(&native.session)
+        };
+        if changed && !self.marks_read_only {
+            self.save_marks();
+        }
+        self.opencode_chat_wake()();
+    }
+
+    pub(crate) fn toggle_native_goal(&mut self, id: u64) {
+        let Some(live) = self.native_lives.get(&id) else { return };
+        let mut guard = live.meter.goal.lock().unwrap();
+        let Some(goal) = guard.as_mut() else { return };
+        if goal.active {
+            goal.pause("Paused");
+            drop(guard);
+            self.opencode_chat_wake()();
+        } else {
+            let text = goal.text.clone();
+            drop(guard);
+            self.set_native_goal(id, &text);
+        }
+    }
+}
