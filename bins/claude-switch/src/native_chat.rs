@@ -244,6 +244,16 @@ impl NativePort {
         self
     }
 
+    pub fn with_unsent(self, unsent: Vec<crate::opencode_chat::types::Unsent>) -> Self {
+        {
+            let mut inner = self.inner.lock().unwrap();
+            for prompt in unsent {
+                inner.set_outgoing(&prompt.id, prompt.text, SendState::Held);
+            }
+        }
+        self
+    }
+
     pub fn new(
         session: Session,
         model: ModelRef,
@@ -349,12 +359,23 @@ impl Inner {
 
     fn send_text(&mut self, id: String, text: PromptText) {
         let was_read_only = self.session.writer_status().is_err();
+        let before = was_read_only.then(|| (self.session.conversation(), self.session.staged()));
         match self.session.try_take_writer() {
             Ok(_) if was_read_only => {
                 self.status.notice = None;
                 self.status.title = self.session.title();
-                self.status.revert = self.session.staged().map(|s| revert_info(&s, self.session.cwd(), 0));
+                let staged = self.session.staged();
+                let changed = before
+                    .is_some_and(|(conversation, undo)| conversation != self.session.conversation() || undo != staged)
+                    || self.session.is_asking();
+                self.status.revert = staged.map(|s| revert_info(&s, self.session.cwd(), 0));
                 self.status_changed = true;
+                if changed {
+                    self.status.outgoing.retain(|outgoing| outgoing.id != id);
+                    self.early.push(Update::PutBack { id, text });
+                    self.notice("The conversation or undo changed in another window. Review it, then send again.");
+                    return;
+                }
             }
             Ok(_) => {}
             Err(why) => {
@@ -746,8 +767,6 @@ impl Inner {
                     if self.session.is_running() || self.session.is_asking() {
                         self.notice("The model changes once this turn is over.");
                     }
-                    self.status.model = Some(m.clone());
-                    self.status_changed = true;
                     *self.meter.switch.lock().unwrap() = Some(m);
                 }
             }

@@ -30,6 +30,43 @@ fn auto_menu_explains_permissions_before_opt_in() {
     }
 }
 
+#[test]
+fn held_native_prompts_survive_model_switch_save_and_restore_and_count_as_unsent() {
+    use crate::opencode_chat::types::Unsent;
+
+    let model = FakeModel::start(Vec::new());
+    let (mut st, id, _) = tab_with_history("native-held", &model);
+    let native = st.tabs.get(id).unwrap().native.clone().unwrap();
+    let folder = st.tabs.get(id).unwrap().folder.clone().unwrap();
+    st.close_tab_now(id);
+    let held = Unsent::new("msg_held", "Hold this prompt");
+    let id = st
+        .open_native_agent_tab_with_unsent(
+            &folder,
+            Some(native.clone()),
+            Some("Draft in the box".into()),
+            vec![held.clone()],
+        )
+        .unwrap();
+    let check = |st: &AppState, id| {
+        let tab = st.tabs.get(id).unwrap();
+        assert_eq!(tab.opencode_work().unsent, 1);
+        let pane = tab.opencode_chat.as_ref().unwrap();
+        assert_eq!(pane.attach().unsent, [held.clone()]);
+        assert_eq!(pane.draft().unwrap().prompt.full, "Draft in the box");
+        assert_eq!(pane.attention_status().unwrap().outgoing[0].state, crate::opencode_chat::types::SendState::Held);
+    };
+    check(&st, id);
+    st.switch_native_model(id, ModelRef { provider: native.endpoint, id: native.model, variant: None }).unwrap();
+    check(&st, id);
+    let saved = crate::resume_tabs::saved_text(&st.tabs);
+    st.close_tab_now(id);
+    crate::resume_tabs::restore_native_rows(&mut st, &saved);
+    let restored = st.tabs.list.iter().find(|t| t.native.is_some()).unwrap();
+    check(&st, restored.id);
+    assert!(model.model_requests().is_empty());
+}
+
 fn endpoint(url: &str) -> Endpoint {
     Endpoint {
         name: "Claude".into(),
@@ -609,7 +646,8 @@ fn the_sessions_picker_opens_a_saved_session_or_a_new_one_in_a_tab_of_its_own() 
     let file = claude_switch_core::config::native_history(&roots, &folder, &other);
     std::fs::create_dir_all(file.parent().unwrap()).unwrap();
     {
-        let (h, _) = claude_switch_agent::history::History::open(&file, &other, &folder, "sonnet").unwrap();
+        let (h, _) =
+            claude_switch_agent::history::History::open(&file, &other, &folder, "sonnet", Default::default()).unwrap();
         h.set_title("Earlier work").unwrap();
     }
     let target = crate::opencode_chat::types::SessionTarget { id: other.clone(), project: None };

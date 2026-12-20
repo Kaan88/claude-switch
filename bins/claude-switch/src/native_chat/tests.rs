@@ -91,7 +91,8 @@ fn an_open_reader_holds_its_prompt_then_takes_over_without_reopening() {
     let dir = crate::testing::Scratch::created("native-writer-port");
     let path = dir.join("session.jsonl");
     let model = FakeModel::start(vec![fake::anthropic_turn(&["Continued."], &[], Tokens::default())]);
-    let (owner, _) = claude_switch_agent::history::History::open(&path, "s", &dir, "sonnet").unwrap();
+    let (owner, _) =
+        claude_switch_agent::history::History::open(&path, "s", &dir, "sonnet", Default::default()).unwrap();
     let mut config = Config::new(Format::Anthropic, &model.url, Secret::new("k"), "sonnet");
     config.cwd = dir.to_path_buf();
     config.claude_home = None;
@@ -126,6 +127,77 @@ fn an_open_reader_holds_its_prompt_then_takes_over_without_reopening() {
 
 fn answer(text: &str) -> Reply {
     fake::anthropic_turn(&[text], &[], Tokens { input: 100, output: 5, ..Tokens::default() })
+}
+
+#[test]
+fn a_requested_model_is_only_displayed_after_the_host_switches_it() {
+    let dir = tempfile_dir("native-model-refused");
+    let model = FakeModel::start(Vec::new());
+    let mut pane = open(&model, &dir);
+    let current = pane.status.model.clone().unwrap();
+    let requested = ModelRef { id: "unavailable".into(), ..current.clone() };
+    assert!(pane.port.send(Command::Model(requested.clone())));
+    let inner = pane.port.inner.lock().unwrap();
+    assert_eq!(inner.meter.switch.lock().unwrap().take(), Some(requested));
+    drop(inner);
+    pane.drain();
+    assert_eq!(pane.status.model, Some(current));
+}
+
+#[test]
+fn takeover_returns_the_prompt_to_the_box_if_the_transcript_or_staged_undo_changed() {
+    for stage_undo in [true, false] {
+        let dir = crate::testing::Scratch::created("native-takeover-review");
+        let path = dir.join("session.jsonl");
+        let mut replies = vec![answer("First.")];
+        if !stage_undo {
+            replies.push(answer("Added in the first window."));
+        }
+        replies.push(answer("Continued."));
+        let model = FakeModel::start(replies);
+        let mut config = Config::new(Format::Anthropic, &model.url, Secret::new("k"), "sonnet");
+        config.cwd = dir.to_path_buf();
+        config.claude_home = None;
+        let wake: Wake = Arc::new(|| {});
+        let owner = Session::open_file("s", config.clone(), &path, wake.clone()).unwrap();
+        owner.send("First prompt.");
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while owner.is_running() {
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let reader = Session::open_file("s", config, &path, wake.clone()).unwrap();
+        let model_ref = ModelRef { provider: "Claude".into(), id: "sonnet".into(), variant: None };
+        let port = NativePort::new(reader, model_ref, None, Default::default(), wake);
+        port.drain();
+        if stage_undo {
+            let prompt = owner.shown().into_iter().find_map(|s| s.message_id).unwrap();
+            owner.stage_undo(&prompt, false).unwrap();
+        } else {
+            owner.send("Another prompt.");
+            while owner.is_running() {
+                assert!(Instant::now() < deadline);
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+        let before = model.model_requests().len();
+        drop(owner);
+        let send =
+            |operation| port.send(Command::Send { operation, id: format!("msg-{operation}"), text: "Go on.".into() });
+        assert!(send(1));
+        let updates = port.drain();
+        assert!(updates.iter().any(|u| matches!(u, Update::PutBack { text, .. } if text.full == "Go on.")));
+        assert!(updates.iter().any(|u| matches!(u, Update::Status(status) if status.revert.is_some() == stage_undo
+            && status.notice.as_deref().is_some_and(|text| text.contains("send again")))));
+        assert_eq!(model.model_requests().len(), before);
+        assert!(send(2));
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while port.inner.lock().unwrap().session.is_running() {
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(model.model_requests().len(), before + 1);
+    }
 }
 
 #[test]

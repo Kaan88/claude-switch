@@ -298,7 +298,8 @@ impl Session {
     ) -> anyhow::Result<Session> {
         anyhow::ensure!(crate::redact::Redactor::can_hide(&config.api_key), crate::redact::RESERVED_KEY);
         let id = id.into();
-        let (history, conversation) = History::open(file, &id, &config.cwd, &config.model)?;
+        let (history, conversation) =
+            History::open(file, &id, &config.cwd, &config.model, crate::redact::Redactor::new(&config.api_key))?;
         Self::with_history(id, config, history, conversation, wake)
     }
 
@@ -312,7 +313,14 @@ impl Session {
     ) -> anyhow::Result<Session> {
         anyhow::ensure!(crate::redact::Redactor::can_hide(&config.api_key), crate::redact::RESERVED_KEY);
         let id = id.into();
-        let (history, conversation) = History::with_writer(file, &id, &config.cwd, &config.model, writer)?;
+        let (history, conversation) = History::with_writer(
+            file,
+            &id,
+            &config.cwd,
+            &config.model,
+            writer,
+            crate::redact::Redactor::new(&config.api_key),
+        )?;
         Self::with_history(id, config, history, conversation, wake)
     }
 
@@ -323,7 +331,6 @@ impl Session {
         mut conversation: Conversation,
         wake: Wake,
     ) -> anyhow::Result<Session> {
-        let history = history.without_key(&config.api_key);
         if history.writer_status().is_ok() {
             Self::recover_results(&history, &mut conversation)?;
         }
@@ -365,7 +372,7 @@ impl Session {
         let file = self.inner.file.as_ref().ok_or_else(|| anyhow::anyhow!("The session has no history file."))?;
         let cwd = config.cwd.clone();
         let model = config.model.clone();
-        file.replace_writer(&model, &cwd, |history, conversation| {
+        file.replace_writer(&model, &cwd, crate::redact::Redactor::new(&config.api_key), |history, conversation| {
             Self::with_store(self.inner.id.clone(), config, conversation, Some(Arc::new(history)), wake)
         })
     }
@@ -377,12 +384,16 @@ impl Session {
 
     /// An already open reader may continue as soon as the prior writer closes.
     pub fn try_take_writer(&self) -> Result<bool, String> {
-        self.take_writer(&mut self.inner.state.lock().unwrap()).map_err(|e| e.to_string())
+        let taken = self.take_writer(&mut self.inner.state.lock().unwrap()).map_err(|e| e.to_string())?;
+        if taken {
+            self.show_recovered_asks();
+        }
+        Ok(taken)
     }
 
     fn take_writer(&self, state: &mut State) -> anyhow::Result<bool> {
         let Some(file) = &self.inner.file else { return Ok(false) };
-        let Some(conversation) = file.take_writer(&self.inner.config.api_key, Self::recover_results)? else {
+        let Some(conversation) = file.take_writer(Self::recover_results)? else {
             return Ok(false);
         };
         self.inner.undo.reload();
@@ -1245,7 +1256,7 @@ mod tests {
         s.send("unsavable two");
         open.send(()).unwrap();
         assert_eq!(told(&s, 1), ["taken", "unsent unsavable two", "idle failed"]);
-        let (_, resumed) = History::open(&dir.join("s.jsonl"), "s", &dir, "sonnet").unwrap();
+        let (_, resumed) = History::open(&dir.join("s.jsonl"), "s", &dir, "sonnet", Default::default()).unwrap();
         assert_eq!(s.conversation().messages(), resumed.messages());
         assert!(!s.is_running());
         let _ = std::fs::remove_dir_all(dir);
@@ -1331,12 +1342,9 @@ mod tests {
         *file.broken.lock().unwrap() = None;
         s.flush_results().unwrap();
         let saved = std::fs::read(&path).unwrap();
-        assert_eq!(
-            saved.split(|b| *b == b'\n').count(),
-            torn.split(|b| *b == b'\n').count() + 1,
-            "the owner replaces its torn record"
-        );
-        let (_, disk) = History::open(&path, "s", &dir, "sonnet").unwrap();
+        assert!(saved.starts_with(&torn), "the owner keeps the torn bytes");
+        assert_eq!(saved[torn.len()], b'\n', "the repair separates the retry from the torn line");
+        let (_, disk) = History::open(&path, "s", &dir, "sonnet", Default::default()).unwrap();
         assert_eq!(disk, s.conversation());
         // The turn's last wake can still hold the inner session when its window closes.
         let finishing = s.inner.clone();
@@ -1393,6 +1401,32 @@ mod tests {
         assert!(reader.try_take_writer().unwrap());
         assert!(reader.conversation().last().unwrap().as_concat_text().contains("Second answer."));
         drop(reader);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn rebuilding_a_session_redacts_the_current_endpoint_key() {
+        let dir = std::env::temp_dir().join(format!("cs-agent-rebuild-key-{}", uuid::Uuid::new_v4()));
+        let path = dir.join("session.jsonl");
+        let model = FakeModel::start(Vec::new());
+        let first = "test-fixture-redaction-first";
+        let second = "test-fixture-redaction-second";
+        let mut config = Config::new(Format::Anthropic, &model.url, Secret::new(first), "first");
+        config.cwd = dir.clone();
+        config.claude_home = None;
+        let wake: Wake = Arc::new(|| ());
+        let old = Session::open_file("s", config.clone(), &path, wake.clone()).unwrap();
+        // The same rebuild is used after MCP permission changes.
+        let rebuilt = old.reopen_file(config.clone(), wake.clone()).unwrap();
+        rebuilt.history_file().unwrap().set_title(first).unwrap();
+        config.model = "second".into();
+        config.api_key = Secret::new(second);
+        let switched = rebuilt.reopen_file(config, wake).unwrap();
+        switched.history_file().unwrap().set_title(second).unwrap();
+        let disk = std::fs::read_to_string(&path).unwrap();
+        assert!(!disk.contains(first) && !disk.contains(second));
+        assert_eq!(disk.matches("[key removed]").count(), 2);
+        drop((old, rebuilt, switched));
         std::fs::remove_dir_all(dir).unwrap();
     }
 }

@@ -16,9 +16,14 @@ a session with a missing result, the model is told that the tool's outcome is un
 
 One window or headless job can write a native session at a time. Another window can read the
 saved conversation. It shows who has the session when that information is available. Send
-again after the first window closes to continue in the second. The operating system releases
-the lock if the writer crashes. On filesystems without locking support, Switch still checks
-for outside changes before replacing history and leaves partial lines in place.
+again after the first window closes to continue in the second. If the conversation or staged
+undo changed, Switch reloads it and returns your prompt to the box for review. Held prompts
+are saved with the tab and kept when its model changes. The operating system releases the
+lock if the writer crashes. If Switch cannot open the lock, it opens the transcript for
+reading and retries when you try to continue. Switch separates partial history lines from
+new records with a line break, preserving the bytes already on disk.
+On filesystems without locking support, Switch still checks for outside changes before
+replacing history.
 
 ## Endpoints
 

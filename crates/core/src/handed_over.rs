@@ -327,7 +327,7 @@ fn answered_prompt(file: &Path) -> Option<String> {
         if line.iter().all(u8::is_ascii_whitespace) {
             continue;
         }
-        let Ok(v) = serde_json::from_slice::<Value>(&line) else { return None };
+        let Ok(v) = serde_json::from_slice::<Value>(&line) else { continue };
         if !v.is_object() {
             return None;
         }
