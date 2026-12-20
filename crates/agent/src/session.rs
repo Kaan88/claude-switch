@@ -3,7 +3,7 @@
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex};
 
 use oi_kit_agent::events::AgentEvent;
 use oi_kit_agent::exit_on_error::ExitOnErrorOperation;
@@ -85,7 +85,8 @@ pub struct Session {
 struct Inner {
     id: String,
     config: Config,
-    client: OnceLock<Client>,
+    client: Mutex<Option<Arc<Client>>>,
+    key_changed: Arc<AtomicBool>,
     key_loader: Option<KeyLoader>,
     store: Store,
     tools: Arc<Tools>,
@@ -263,8 +264,7 @@ impl Session {
         if config.system_prompt.is_empty() {
             config.system_prompt = crate::prompt::system(&crate::prompt::Environment::here(&config.cwd));
         }
-        let client =
-            if defer_client { OnceLock::new() } else { OnceLock::from(provider::build_for_session(&config, &id)?) };
+        let client = if defer_client { None } else { Some(Arc::new(provider::build_for_session(&config, &id)?)) };
         let events = Events { queue: Arc::new(Mutex::new(Vec::new())), wake };
         let store = Store::new(id.clone(), history, Arc::new(events.clone()), file.clone());
         let temp_undo = file.is_none();
@@ -338,7 +338,8 @@ impl Session {
             inner: Arc::new(Inner {
                 id,
                 config,
-                client,
+                client: Mutex::new(client),
+                key_changed: Arc::default(),
                 key_loader,
                 store,
                 tools,
@@ -715,6 +716,11 @@ impl Session {
         std::mem::take(&mut *self.inner.events.queue.lock().unwrap())
     }
 
+    /// Set this after replacing the tab's saved key to rebuild its client on the next request.
+    pub fn key_change_flag(&self) -> Arc<AtomicBool> {
+        self.inner.key_changed.clone()
+    }
+
     /// The conversation as stored.
     pub fn conversation(&self) -> Conversation {
         self.inner.store.snapshot()
@@ -749,13 +755,18 @@ impl Inner {
         Ok(config)
     }
 
-    fn client(&self) -> Result<&Client, String> {
-        if let Some(client) = self.client.get() {
-            return Ok(client);
+    fn client(&self) -> Result<Arc<Client>, String> {
+        let mut slot = self.client.lock().unwrap();
+        if self.key_changed.swap(false, Ordering::AcqRel) {
+            *slot = None;
+        }
+        if let Some(client) = &*slot {
+            return Ok(client.clone());
         }
         let config = self.config_with_key()?;
-        let client = provider::build_for_session(&config, &self.id).map_err(|e| e.to_string())?;
-        Ok(self.client.get_or_init(|| client))
+        let client = Arc::new(provider::build_for_session(&config, &self.id).map_err(|e| e.to_string())?);
+        *slot = Some(client.clone());
+        Ok(client)
     }
 
     /// Makes the staged undo, if any, final: the undone messages leave the conversation.
@@ -835,7 +846,7 @@ impl Inner {
 
     /// Answers every call that waits as left unrun (the machine's own "interrupted" result), so
     /// the history stays whole.
-    async fn close_asks(&self) {
+    async fn close_asks(self: &Arc<Self>) {
         let cancel = CancellationToken::new();
         cancel.cancel();
         let _ = self.turn(cancel).await;
@@ -843,13 +854,19 @@ impl Inner {
 
     /// One user turn: the machine runs until the model stops, the turn is stopped, or calls wait
     /// for an answer (`None`: the asks are out as events).
-    async fn turn(&self, cancel: CancellationToken) -> Option<End> {
+    async fn turn(self: &Arc<Self>, cancel: CancellationToken) -> Option<End> {
         let client = match self.client() {
             Ok(client) => client,
             Err(message) => return Some(End::Failed { kind: event::Failure::Other, message }),
         };
-        let runner: InferenceRunner<'static, Loaded, crate::store::Effect> =
-            InferenceRunner::new(client.provider.clone(), client.model.clone()).with_request_preparer(Arc::new(
+        let request_provider = if self.key_loader.is_some() {
+            Arc::new(reload::Reloading { session: self.clone(), original: client.provider.clone() })
+                as Arc<dyn oi_kit_providers::base::Provider>
+        } else {
+            client.provider.clone()
+        };
+        let runner: InferenceRunner<'_, Loaded, crate::store::Effect> =
+            InferenceRunner::new(request_provider, client.model.clone()).with_request_preparer(Arc::new(
                 crate::machine::Preparer { system: self.config.system_prompt.clone() },
             ));
         let tools: ToolOperation<Loaded> = ToolOperation::new().with_provider(self.tools.clone());
@@ -862,7 +879,7 @@ impl Inner {
         }));
         let state = self.state.clone();
         let take: crate::steer::Take = Arc::new(move || state.lock().unwrap().queue.drain(..).collect());
-        let steps: Vec<Step<'static, Loaded, crate::store::Effect>> = vec![
+        let steps: Vec<Step<'_, Loaded, crate::store::Effect>> = vec![
             Step::Operation(Arc::new(ExitOnErrorOperation)),
             Step::Operation(Arc::new(approval)),
             Step::Operation(Arc::new(tools)),
@@ -915,6 +932,8 @@ impl Inner {
     }
 }
 
+mod reload;
+
 #[cfg(test)]
 mod tab_tests {
     use super::*;
@@ -925,7 +944,24 @@ mod tab_tests {
         config.system_prompt = "Test".into();
         config.claude_home = None;
         let session = Session::open_tab("tab".into(), config, None, Arc::new(|| {}), None).unwrap();
-        assert!(session.inner.client.get().is_none());
+        assert!(session.inner.client.lock().unwrap().is_none());
+    }
+
+    #[test]
+    fn replacing_a_saved_key_discards_the_cached_client() {
+        let config = Config::new(crate::Format::OpenAi, "http://localhost", crate::Secret::new(""), "model");
+        let reads = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counted = reads.clone();
+        let load: KeyLoader = Arc::new(move || {
+            let n = counted.fetch_add(1, Ordering::Relaxed);
+            Ok(crate::Secret::new(format!("fixture-{n}")))
+        });
+        let session = Session::open_tab("replace-key".into(), config, None, Arc::new(|| {}), Some(load)).unwrap();
+        let old = session.inner.client().unwrap();
+        session.key_change_flag().store(true, Ordering::Release);
+        let new = session.inner.client().unwrap();
+        assert!(!Arc::ptr_eq(&old, &new));
+        assert_eq!(reads.load(Ordering::Relaxed), 2);
     }
 
     #[test]

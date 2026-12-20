@@ -1086,3 +1086,26 @@ fn a_foreign_exchange_blocks_the_writer_until_the_tab_is_reopened() {
     assert_eq!(st.native_cold_deadline(), None);
     assert_eq!(model.model_requests().len(), 1);
 }
+
+#[test]
+fn completing_a_key_save_invalidates_only_tabs_with_that_credential_and_origin() {
+    let mut st = AppState::new(crate::source::Source::Demo, None, Default::default());
+    for (id, name, address) in [
+        (1, "Fixture", "https://fixture.invalid/v1"),
+        (2, "Other", "https://fixture.invalid/v1"),
+        (3, "Fixture", "https://other.invalid/v1"),
+    ] {
+        st.native_lives.insert(
+            id,
+            Live {
+                endpoint: Some(Endpoint { name: name.into(), base_url: address.into(), ..Default::default() }),
+                key_changed: Some(Arc::default()),
+                ..Default::default()
+            },
+        );
+    }
+    st.native_key_saved("Fixture", "https://fixture.invalid");
+    for (id, live) in &st.native_lives {
+        assert_eq!(live.key_changed.as_ref().unwrap().load(Ordering::Acquire), *id == 1);
+    }
+}

@@ -32,6 +32,7 @@ pub(crate) struct Live {
     history: Option<Arc<claude_switch_agent::history::History>>,
     /// The endpoint actually used to open this pane.
     endpoint: Option<Endpoint>,
+    key_changed: Option<Arc<std::sync::atomic::AtomicBool>>,
     /// The session's rules, rebuilt from Settings and the tab's switch when either changes.
     rules: claude_switch_agent::rules::SharedRules,
     offered: bool,
@@ -653,6 +654,17 @@ impl AppState {
             .ok_or_else(|| crate::native_chat::ENDPOINT_CHANGED.into())
     }
 
+    pub(crate) fn native_key_saved(&self, name: &str, origin: &str) {
+        for live in self.native_lives.values() {
+            if let (Some(endpoint), Some(changed)) = (&live.endpoint, &live.key_changed)
+                && endpoint.secret() == name
+                && claude_switch_agent::providers::origin(&endpoint.base_url).as_deref() == Some(origin)
+            {
+                changed.store(true, Ordering::Release);
+            }
+        }
+    }
+
     /// The pane of a native chat, on its session's history file, with `draft` in the box; a
     /// handover's draft is sent by itself once the pane is ready (`arm_handover`).
     fn native_pane(
@@ -663,23 +675,19 @@ impl AppState {
         handover: bool,
     ) -> Result<NativeParts, String> {
         let endpoint = self.endpoint(&native.endpoint)?;
-        let (mut config, key_loader): (_, Option<claude_switch_agent::KeyLoader>) = if !endpoint.chatgpt
-            && endpoint.key_env.is_none()
-            && self.native_page.key_is_changing(&endpoint.secret())
-        {
-            check_endpoint_address(&endpoint)?;
+        let saved_key = !endpoint.chatgpt && endpoint.key_env.is_none() && !self.source.is_demo();
+        let key_loader: Option<claude_switch_agent::KeyLoader> = saved_key.then(|| {
             let source = self.source.clone();
             let saved_for = endpoint.clone();
-            let load = move || {
-                let key = key_of(&source, &saved_for)?;
-                if key.is_empty() {
-                    return Err("Save the API key in Settings, then try again.".to_owned());
-                }
-                Ok(claude_switch_agent::Secret::new(key))
-            };
-            (agent_config_at(&endpoint, String::new(), &native.model, native.effort.as_deref()), Some(Arc::new(load)))
+            let load: claude_switch_agent::KeyLoader =
+                Arc::new(move || key_of(&source, &saved_for).map(claude_switch_agent::Secret::new));
+            load
+        });
+        let mut config = if saved_key && self.native_page.key_is_changing(&endpoint.secret()) {
+            check_endpoint_address(&endpoint)?;
+            agent_config_at(&endpoint, String::new(), &native.model, native.effort.as_deref())
         } else {
-            (config_for(&self.source, &endpoint, &native.model, native.effort.as_deref())?, None)
+            config_for(&self.source, &endpoint, &native.model, native.effort.as_deref())?
         };
         config.cwd = folder.to_path_buf();
         config.rules = self.native_rules(folder, native).shared();
@@ -730,6 +738,7 @@ impl AppState {
             ModelRef { provider: endpoint.name.clone(), id: native.model.clone(), variant: native.effort.clone() };
         let meter = Arc::new(crate::native_chat::Meter::default());
         let history = session.history_file();
+        let key_changed = saved_key.then(|| session.key_change_flag());
         let port =
             crate::native_chat::NativePort::new(session, model, config.context_window, meter.clone(), wake.clone())
                 .with_models(self.native_models())
@@ -748,7 +757,7 @@ impl AppState {
         if self.window_focused {
             pane.focus(Instant::now(), true);
         }
-        Ok((pane, Live { meter, history, endpoint: Some(endpoint), rules, ..Live::default() }))
+        Ok((pane, Live { meter, history, endpoint: Some(endpoint), key_changed, rules, ..Live::default() }))
     }
 
     /// The native tab's menu: no terminal, picker or flip, as OpenCode's has.

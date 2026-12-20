@@ -215,6 +215,7 @@ fn take_with(st: &mut AppState, refresh_page: bool) -> bool {
                 }
                 if let Some(origin) = origin {
                     confirm_saved(st, &name, &origin);
+                    st.native_key_saved(&name, &origin);
                 }
                 st.toast("The key is saved.".into(), Instant::now());
             }
