@@ -364,6 +364,13 @@ fn streamed_pieces_update_as_a_whole_rebuild_would_over_a_random_sequence() {
         assert!(port.send(Command::RevertClear { expected, restore_files: false }));
     }
     assert!(port.send(Command::ViewChild(None)));
+    {
+        // Pieces the driver made up for turns that failed stay on screen by design (`lost.rs`):
+        // they are the driver's, not the saved session's.
+        let mut inner = port.inner.lock().unwrap();
+        inner.lost.clear();
+        inner.built = inner.built.map(|_| u64::MAX);
+    }
     while woke.recv_timeout(Duration::from_millis(150)).is_ok() {
         shown.take(port.drain());
     }
@@ -468,4 +475,93 @@ fn a_streamed_piece_copies_nothing_of_the_conversation() {
     // The way it was, the whole conversation walked for every piece.
     let (whole, _) = pieces(Some(&file), true);
     assert!(whole[8..].iter().all(|(n, _)| *n > 1_000), "a whole rebuild per piece: {whole:?}");
+}
+
+/// Drains until the tab is idle and nothing wakes it for a while; what was shown goes into `shown`.
+fn settle(port: &NativePort, woke: &mpsc::Receiver<()>, shown: &mut Shown) {
+    let deadline = Instant::now() + Duration::from_secs(60);
+    loop {
+        shown.take(port.drain());
+        let state = read(port);
+        assert!(Instant::now() < deadline, "the tab did not settle: {:?}", state.run);
+        assert!(state.asks.is_empty(), "a turn asked, which this test does not answer");
+        if state.run == RunState::Idle {
+            match woke.recv_timeout(Duration::from_millis(150)) {
+                Ok(()) => continue,
+                Err(_) => break,
+            }
+        }
+        let _ = woke.recv_timeout(Duration::from_millis(20));
+    }
+}
+
+/// What is on screen, in order: an answer's text, a prompt's first word, or what else it is.
+fn screen(shown: &Shown) -> Vec<String> {
+    shown
+        .items
+        .values()
+        .map(|item| match &item.kind {
+            ItemKind::Assistant { markdown, .. } => markdown.clone(),
+            ItemKind::Prompt { text, .. } => text.split(' ').next().unwrap_or_default().to_owned(),
+            other => format!("{other:?}").chars().take(12).collect(),
+        })
+        .collect()
+}
+
+/// A turn that fails before saving what it streamed: its pieces are the model's text only on
+/// screen, so they stay there, after the message they followed, through the turns after them,
+/// and the notice says they were not saved. A turn that ends any other way saved what it
+/// streamed, and what the conversation does not hold of it leaves the screen with the turn.
+#[test]
+fn the_pieces_of_a_failed_turn_stay_on_screen_and_the_notice_says_so() {
+    let dir = scratch("unsaved");
+    let model = FakeModel::start(vec![
+        fake::anthropic_turn(&["First answer."], &[], Tokens::default()),
+        fake::anthropic_turn(&["Second answer."], &[], Tokens::default()),
+    ]);
+    let (port, woke) = open(&model, &dir, None);
+    let mut shown = Shown::default();
+    let send = |port: &NativePort, id: &str, text: &str| {
+        assert!(port.send(Command::Send {
+            operation: 0,
+            id: id.into(),
+            text: PromptText { full: text.into(), ..Default::default() }
+        }))
+    };
+    send(&port, "one", "First prompt");
+    settle(&port, &woke, &mut shown);
+    assert_eq!(screen(&shown), ["First", "First answer."], "a turn that ended well");
+
+    // The gateway's pieces of an answer, then the turn's end: it could not save the answer.
+    {
+        let mut inner = port.inner.lock().unwrap();
+        for text in ["Half an ", "answer."] {
+            inner.event(Event::Text { message: "msg_unsaved".into(), text: text.into() });
+        }
+        inner.event(Event::Idle(End::Failed {
+            kind: Failure::Other,
+            message: "Could not save the answer: the disk is full.".into(),
+        }));
+    }
+    settle(&port, &woke, &mut shown);
+    assert_eq!(screen(&shown), ["First", "First answer.", "Half an answer."], "the failed turn's text stays");
+    let notice = port.inner.lock().unwrap().status.notice.clone();
+    assert!(
+        notice.as_deref().is_some_and(|n| n.starts_with("Could not save the answer") && n.contains("it was not saved")),
+        "the notice says the text was not saved: {notice:?}"
+    );
+
+    // A turn after it: the text stays where it was written, before the new prompt.
+    send(&port, "two", "Second prompt");
+    settle(&port, &woke, &mut shown);
+    assert_eq!(screen(&shown), ["First", "First answer.", "Half an answer.", "Second", "Second answer."]);
+
+    // Pieces a turn that ended well did not save (the model's message replaced them): they leave.
+    {
+        let mut inner = port.inner.lock().unwrap();
+        inner.event(Event::Text { message: "msg_spaces".into(), text: "  ".into() });
+        inner.event(Event::Idle(End::Done));
+    }
+    settle(&port, &woke, &mut shown);
+    assert_eq!(screen(&shown), ["First", "First answer.", "Half an answer.", "Second", "Second answer."]);
 }

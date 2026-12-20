@@ -34,6 +34,7 @@ use serde_json::Value;
 use std::path::{Path, PathBuf};
 
 mod live;
+mod lost;
 
 pub type Wake = Arc<dyn Fn() + Send + Sync>;
 /// A written summary with the conversation's version it covers, or why there is none.
@@ -163,6 +164,8 @@ struct Inner {
     kept: live::Kept,
     /// Pieces streamed but not yet in the stored conversation: message id, text, reasoning.
     live: Vec<(String, String, bool)>,
+    /// The pieces of turns that failed before saving them, kept on screen (`lost.rs`).
+    lost: Vec<lost::Lost>,
     /// Sent messages not in the conversation yet, oldest first, with their text.
     waiting: BTreeMap<String, (String, PromptText)>,
     /// Updates that go out before the next items and status (text put back).
@@ -286,6 +289,7 @@ impl NativePort {
             built: None,
             kept: live::Kept::default(),
             live: Vec::new(),
+            lost: Vec::new(),
             waiting: BTreeMap::new(),
             forms: BTreeMap::new(),
             pictures: BTreeMap::new(),
@@ -872,6 +876,14 @@ impl Inner {
                 self.meter.full.store(full, std::sync::atomic::Ordering::Relaxed);
                 self.status.asks.clear();
                 self.forms.clear();
+                // A failed turn's pieces are the model's text only here: they stay on screen (`lost.rs`)
+                // and the notice says so. A turn that ended any other way saved what it streamed; what
+                // the conversation does not hold of it is nothing to keep, but the items still show it,
+                // so the next drain builds the conversation again.
+                let (failed, unsaved) = (matches!(end, End::Failed { .. }), !self.live.is_empty());
+                if failed && unsaved {
+                    self.lost.extend(lost::Lost::pieces(std::mem::take(&mut self.live)));
+                }
                 match end {
                     End::Done => self.session.name_itself(),
                     End::Stopped => {}
@@ -887,12 +899,17 @@ impl Inner {
                             Failure::Exhausted => "The gateway's account is out of usage for now.".to_owned(),
                             Failure::Other => message.chars().take(300).collect(),
                         };
+                        let text = if unsaved {
+                            format!(
+                                "{text} What the model wrote before that is still on screen, but it was not saved: copy it if you need it."
+                            )
+                        } else {
+                            text
+                        };
                         self.notice(&text);
                     }
                 }
-                // Pieces the turn ended without saving leave the screen with it: the items
-                // still show them, so the next drain builds the conversation again.
-                if !self.live.is_empty() {
+                if unsaved {
                     self.live.clear();
                     self.built = self.built.map(|_| u64::MAX);
                 }
@@ -1410,6 +1427,14 @@ impl Inner {
             };
             items.insert(id, Item { timestamp: None, kind });
         }
+        // How many pieces each stored message has: what came after one is drawn after them.
+        let mut blocks = vec![0usize; next];
+        for s in &shown {
+            if s.message < next {
+                blocks[s.message] = blocks[s.message].max(s.block + 1);
+            }
+        }
+        lost::draw(&mut self.lost, next, &blocks, undone, cutoff, &mut items);
         let session = (!items.is_empty() || !self.status.outgoing.is_empty()).then(|| self.session.id().to_owned());
         if session != self.status.session {
             self.status.session = session;

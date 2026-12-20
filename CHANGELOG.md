@@ -2,7 +2,7 @@
 
 ## Unreleased
 
-- Native tabs: text a turn streamed and then ended without saving (a call that failed mid-answer) leaves the screen with the turn, instead of staying until the next message.
+- Native tabs: text a turn streamed and then ended without saving leaves the screen with the turn, instead of staying until the next message. When the turn failed before saving its answer, the text stays on screen and the notice says it was not saved, so nothing the model wrote goes without a word.
 
 - Native tabs: while an answer streams, the tab changes only the new text instead of copying its whole conversation for every piece the model sends, so a long session no longer keeps the window busy while the model writes.
 
