@@ -1135,3 +1135,43 @@ fn the_records_words_cannot_be_the_key() {
         .collect();
     assert!(missing.is_empty(), "add to redact::WORDS: {missing:?}");
 }
+
+#[test]
+fn saved_responses_reasoning_stays_with_its_endpoint_on_resume() {
+    let place = Place::new("saved-resume");
+    let plain = || fake::responses_turn(&["Done."], &[], Default::default());
+    let Reply::Sse(mut chunks) = plain() else { unreachable!() };
+    let item = json!({"type":"response.output_item.done","sequence_number":2,"output_index":0,
+        "item":{"type":"reasoning","id":"rs_saved","encrypted_content":"opaque-saved",
+                "summary":[{"type":"summary_text","text":"summary-saved"}]}});
+    let i = chunks.iter().position(|(_, s)| s.contains("response.created")).unwrap();
+    chunks.insert(i + 1, (Duration::ZERO, format!("data: {item}\n\n")));
+    let model = FakeModel::start(vec![Reply::Sse(chunks), plain(), plain()]);
+    let endpoints = ["A", "B"].map(|name| {
+        json!({"name":name,"format":"responses",
+        "baseUrl":model.url,"keyEnv":KEY_VARIABLE,"models":[{"id":"big"}]})
+    });
+    let settings = json!({"nativeAgent":{"endpoints":endpoints}});
+    for dir in [place.home.clone(), place.home.join("Library").join("Application Support")] {
+        std::fs::create_dir_all(dir.join("claude-switch")).unwrap();
+        std::fs::write(dir.join("claude-switch/config.json"), settings.to_string()).unwrap();
+    }
+    let mut id = String::new();
+    for (prompt, name) in [("u1", "A"), ("u2", "A"), ("u3", "B")] {
+        let mut args = vec!["--model", "big", "--endpoint", name];
+        if !id.is_empty() {
+            args.extend(["--resume", id.as_str()]);
+        }
+        let mut job = Job::start(place.bare(&args));
+        job.prompt(prompt, "continue");
+        job.close();
+        let end = job.end();
+        assert_eq!(end.code, Some(0));
+        id = end.last()["session_id"].as_str().unwrap().to_owned();
+    }
+    let requests = model.model_requests();
+    assert!(requests[1].json().to_string().contains("opaque-saved"));
+    for mark in ["opaque-saved", "summary-saved", "rs_saved"] {
+        assert!(!requests[2].json().to_string().contains(mark));
+    }
+}

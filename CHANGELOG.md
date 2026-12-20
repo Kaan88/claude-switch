@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Headless jobs keep reasoning separate for saved endpoints sharing an address.
 - An undo confirmed with a message that has a picture is made final with that message once the model's capability is known, instead of leaving the message held.
 - A fork takes over the conversation as it was, not the background work: it is not told that the original tab's work was lost, and that work goes on in the original tab.
 - A handover keeps every key the earlier session used out of the new one: of its file, and of what it is told and reads back, for work that had ended and for work that was still running.

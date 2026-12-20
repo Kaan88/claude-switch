@@ -57,7 +57,7 @@ Switch retries without them. A refusal of the developer role triggers a retry wi
 
 API-key Responses sessions use the endpoint address and sign-in method to identify saved
 reasoning. If the endpoint rejects that reasoning after a key change, Switch retries once and
-sends the rest of the conversation without the encrypted reasoning for that session.
+sends the rest of the conversation without the encrypted reasoning for that session. Headless resumes also check the saved endpoint name.
 
 The manual sign-in check reports cached tokens over tool steps, a later turn and a reopened
 session with an approximately 14,000-token prompt. See `NATIVE-CHATGPT-SIGNIN.md`.
