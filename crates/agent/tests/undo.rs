@@ -264,8 +264,10 @@ fn a_handover_after_an_undo_leaves_out_the_undone_turn() {
     s.send("second PROMPT_TWO");
     idle(&s, &wake);
     s.stage_undo(&prompt_ids(&s)[1], false).unwrap();
-    s.commit_undo().unwrap();
     let file = dir.0.join("native").join("s.jsonl");
+    let size = std::fs::metadata(&file).unwrap().len();
+    s.commit_undo().unwrap();
+    assert!(std::fs::metadata(&file).unwrap().len() - size < 512);
     let session = claude_switch_core::sessions::read_transcript(&file).expect("a session");
     let handover = claude_switch_core::compact::Handover::read(session, "native".into()).unwrap();
     let mut seen = String::new();

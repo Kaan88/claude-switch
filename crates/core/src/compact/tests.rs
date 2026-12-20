@@ -1174,3 +1174,38 @@ fn a_failed_calls_error_text_reaches_the_summarizer_and_gets_its_own_section() {
     assert!(sent.contains("errors: failures that still matter"), "the request asks for the field");
     assert!(out.contains("## Errors and fixes\n\n> `EXACT_PANIC` at src/cache.rs:42; still open"), "{out}");
 }
+
+#[test]
+fn oversized_native_replacement_keeps_tools_on_the_retained_branch() {
+    use std::io::Write;
+    let t = TempDir::new("big-undo");
+    let (session, _) = fixture(&t, &[message("user", json!("before"))]);
+    let call = |id: &str, name: &str, args: Value| json!({"type":"toolRequest","id":id,"toolCall":{"status":"success","value":{"name":name,"arguments":args}}});
+    let record = json!({"type":"native-agent","op":"replace","conversation":[
+        {"role":"assistant","metadata":{"userVisible":true},"content":[
+            call("plan","TodoWrite",json!({"todos":[{"status":"completed","content":"retained task"}]})),
+            call("sh","Bash",json!({"command":"retained shell"}))]},
+        {"role":"user","id":"gone","metadata":{"userVisible":true},"content":[{"type":"text","text":"removed prompt"}]},
+        {"role":"assistant","metadata":{"userVisible":true},"content":[call("old","Bash",json!({"command":"removed shell"}))]}
+    ]});
+    {
+        let mut out = std::fs::OpenOptions::new().append(true).open(&session.file).unwrap();
+        write!(out, "{record}").unwrap();
+        let padding = vec![b' '; 1024 * 1024];
+        for _ in 0..49 {
+            out.write_all(&padding).unwrap();
+        }
+        writeln!(out, "\n{}", json!({"type":"native-agent","op":"cut","before":"gone"})).unwrap();
+        writeln!(out, "{}", message("user", json!("new request"))).unwrap();
+    }
+    let text = Handover::read(session, "native".into())
+        .unwrap()
+        .native(false)
+        .make("", PART_CHARS, |input| {
+            assert!(input.contains("Tool Shell") && !input.contains("retained shell"));
+            Ok(r#"{"goal":"finish the work"}"#.into())
+        })
+        .unwrap();
+    assert!(text.contains("retained shell") && text.contains("retained task"));
+    assert!(text.contains("new request") && !text.contains("removed"));
+}

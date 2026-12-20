@@ -194,6 +194,12 @@ impl History {
         Ok(())
     }
 
+    /// An undo names the first discarded prompt, whose local id is unique.
+    pub(crate) fn cut(&self, id: &str) -> io::Result<()> {
+        let record = json!({"type":OWN_TYPE,"timestamp":now(),"sessionId":self.session_id,"op":"cut","before":id});
+        self.write(&mut self.state.lock().unwrap(), record, true)
+    }
+
     /// A change to messages already written (notes, patches, visibility, a replaced history).
     pub fn change(&self, effect: &ConversationEffect) -> io::Result<()> {
         let change = match effect {
@@ -382,6 +388,7 @@ fn from_claude_block(block: &Value) -> Option<MessageContent> {
 
 /// The message a record holds, or the change it makes.
 enum Line {
+    Cut(String),
     Message(Message),
     Change(ConversationEffect),
     Other,
@@ -394,6 +401,7 @@ fn parse(record: &Value) -> Option<Line> {
         }
         let s = |k: &str| record[k].as_str().map(str::to_string);
         let change = match record["op"].as_str()? {
+            "cut" => return Some(Line::Cut(s("before")?)),
             "replace" => {
                 ConversationEffect::ReplaceConversation(serde_json::from_value(record["conversation"].clone()).ok()?)
             }
@@ -478,6 +486,11 @@ fn read(file: &mut File) -> io::Result<(Conversation, Option<String>, bool, Opti
         }
         match parse(&record) {
             Some(Line::Message(m)) => conversation.push(m),
+            Some(Line::Cut(id)) => {
+                if let Some(at) = conversation.messages().iter().position(|m| m.id.as_ref() == Some(&id)) {
+                    conversation = Conversation::new_unvalidated(conversation.messages()[..at].iter().cloned());
+                }
+            }
             Some(Line::Change(ConversationEffect::ReplaceConversation(mut replacement))) => {
                 // Old compaction hid the whole prefix. Recover its original
                 // visibility before projection, recall or an undo can see it.

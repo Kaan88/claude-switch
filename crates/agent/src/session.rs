@@ -896,7 +896,7 @@ impl Inner {
         if let Some(at) = conversation.messages().iter().position(|m| m.id.as_deref() == Some(&staged.message_id)) {
             let kept = Conversation::new_unvalidated(conversation.messages()[..at].iter().cloned());
             self.events.usage.store(0, Ordering::Relaxed);
-            self.store.replace(kept).map_err(|e| format!("Could not save the undo: {e}"))?;
+            self.store.cut(&staged.message_id, kept).map_err(|e| format!("Could not save the undo: {e}"))?;
             if let Some(children) = &self.subagents {
                 children.truncate(at, conversation.messages());
             }

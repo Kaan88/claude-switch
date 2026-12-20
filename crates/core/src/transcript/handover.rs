@@ -32,34 +32,67 @@ fn unwrap_steer(text: &str) -> &str {
     text.strip_prefix(STEER_OPEN).and_then(|t| t.strip_suffix(STEER_CLOSE)).unwrap_or(text)
 }
 
-/// A native agent `replace` record: the conversation as it now is, read as prompts and answers
-/// the user saw. A rendered summary contains local-only material and is never evidence.
-fn replaced(value: &Value, visit: &mut impl FnMut(Entry)) {
-    visit(Entry::Reset);
-    for m in value["conversation"].as_array().into_iter().flatten() {
-        let meta = &m["metadata"];
-        if meta["userVisible"] != true || meta["compactionSummary"] == true {
-            continue;
-        }
-        let text = blocks(&m["content"])
-            .filter_map(|b| (b["type"] == "text").then(|| b["text"].as_str()).flatten())
-            .collect::<Vec<_>>()
-            .join("\n");
-        if text.trim().is_empty() {
-            continue;
-        }
-        match m["role"].as_str() {
-            Some("user") if meta["userVisible"] == true => {
-                let own = crate::prompt_clean::user_blocks(std::iter::once(unwrap_steer(&text))).collect::<Vec<_>>();
-                let own = own.join("\n");
-                if !own.is_empty() {
-                    visit(Entry::Prompt(m["created"].as_i64().map(|s| s.to_string()), own));
-                }
+/// Turn a legacy replacement back into the same blocks as ordinary
+/// records, including the calls that rebuild local plans and shell history.
+fn replaced(m: &Value) -> Option<(LineKind, Value)> {
+    use serde_json::json;
+    let meta = &m["metadata"];
+    if meta["userVisible"] != true || meta["compactionSummary"] == true {
+        return None;
+    }
+    let kind = match m["role"].as_str()? {
+        "user" => LineKind::User,
+        "assistant" => LineKind::Assistant,
+        _ => return None,
+    };
+    let mut content = Vec::new();
+    for b in blocks(&m["content"]) {
+        match b["type"].as_str() {
+            Some("text") if b["annotations"].is_null() => content.push(b.clone()),
+            Some("image") => content.push(json!({"type":"image"})),
+            Some("toolRequest") => {
+                let call = &b["toolCall"]["value"];
+                content.push(json!({"type":"tool_use","id":b["id"],"name":call["name"],"input":call["arguments"]}));
             }
-            Some("assistant") if meta["userVisible"] == true => visit(Entry::Assistant(text)),
+            Some("toolResponse") => {
+                let result = &b["toolResult"]["value"];
+                content.push(json!({"type":"tool_result","tool_use_id":b["id"],"is_error":result["isError"],"content":result["content"]}));
+            }
             _ => {}
         }
     }
+    Some((
+        kind,
+        json!({"type":m["role"],"native":{"id":m["id"]},"timestamp":m["created"].as_i64().map(|n|n.to_string()),
+        "message":{"role":m["role"],"content":content}}),
+    ))
+}
+
+/// Keep the small handover inputs until we know which native turns survive.
+/// Large tool output and pictures stay on disk.
+fn retain_record(records: &mut Vec<(LineKind, Value)>, kind: LineKind, mut record: Value) {
+    let id = record["native"]["id"].take();
+    record["native"] = serde_json::json!({"id":id});
+    if let Some(parts) = record["message"]["content"].as_array_mut() {
+        for block in parts {
+            match block["type"].as_str() {
+                Some("image") => *block = serde_json::json!({"type":"image"}),
+                Some("tool_result") => {
+                    let text = match &block["content"] {
+                        Value::String(t) => crate::compact::excerpt(t, 4096).into_owned(),
+                        other => blocks(other)
+                            .filter_map(|p| p["text"].as_str())
+                            .map(|t| crate::compact::excerpt(t, 4096))
+                            .collect::<Vec<_>>()
+                            .join("\n"),
+                    };
+                    block["content"] = Value::String(text);
+                }
+                _ => {}
+            }
+        }
+    }
+    records.push((kind, record));
 }
 
 /// How much of a failed call's text the handover keeps: its first line, and its last lines.
@@ -103,6 +136,9 @@ pub(crate) fn read(path: &Path, cancelled: impl Fn() -> bool, mut visit: impl Fn
     }
     let mut reader = BufReader::new(file.take(size));
     let mut line = Vec::new();
+    let mut records = Vec::new();
+    let mut replay: Option<std::vec::IntoIter<(LineKind, Value)>> = None;
+    let mut offset = 0;
     let mut tasks = Vec::new();
     let mut native = native_tasks::Tasks::default();
     let mut native_is_latest = false;
@@ -112,29 +148,75 @@ pub(crate) fn read(path: &Path, cancelled: impl Fn() -> bool, mut visit: impl Fn
         if cancelled() {
             return Err(io::Error::new(io::ErrorKind::Interrupted, "Handover cancelled"));
         }
-        let mut oversized = false;
-        let (count, _) = bounded_line(&mut reader, &mut line, &mut oversized, MAX_LINE)?;
-        if count == 0 {
-            break;
-        }
-        if oversized {
-            return Err(io::Error::new(io::ErrorKind::InvalidData, "A transcript record exceeds 48 MiB"));
-        }
-        if line.windows(14).any(|w| w == b"\"native-agent\"")
-            && let Ok(value) = serde_json::from_slice::<Value>(&line)
-            && value["type"] == "native-agent"
-            && value["op"] == "replace"
-        {
+        let (kind, value) = if let Some(iter) = &mut replay {
+            let Some(record) = Iterator::next(iter) else { break };
+            record
+        } else {
             line.clear();
-            tasks.clear();
-            native = native_tasks::Tasks::default();
-            plan_calls.clear();
-            replaced(&value, &mut visit);
-            native_is_latest = false;
-            continue;
-        }
-        if let Some((kind, value)) = message_line(&line)
-            && !flag(&value, "isSidechain")
+            let mut oversized = false;
+            let start = offset;
+            let (count, _) = bounded_line(&mut reader, &mut line, &mut oversized, MAX_LINE)?;
+            offset += count;
+            if count == 0 {
+                replay = Some(std::mem::take(&mut records).into_iter());
+                continue;
+            }
+            // Old native undo wrote the retained conversation as one line.
+            // Keep the ordinary transcript cap for every other record.
+            if oversized {
+                use std::io::{Seek, SeekFrom};
+                let mut source = File::open(path)?;
+                source.seek(SeekFrom::Start(start))?;
+                let mut source = source.take(count);
+                (&mut source).take(4096).read_to_end(&mut line)?;
+                if !line.windows(14).any(|w| w == b"\"native-agent\"") {
+                    return Err(io::Error::new(io::ErrorKind::InvalidData, "A transcript record exceeds 48 MiB"));
+                }
+                source.read_to_end(&mut line)?;
+            }
+            if (oversized || line.windows(14).any(|w| w == b"\"native-agent\""))
+                && let Ok(value) = serde_json::from_slice::<Value>(&line)
+                && value["type"] == "native-agent"
+            {
+                if value["replacesAt"].as_u64().is_some_and(|at| at != start) {
+                    continue;
+                }
+                match value["op"].as_str() {
+                    Some("replace") => {
+                        visit(Entry::Reset);
+                        records.clear();
+                        tasks.clear();
+                        native = native_tasks::Tasks::default();
+                        plan_calls.clear();
+                        native_is_latest = false;
+                        for message in value["conversation"].as_array().into_iter().flatten() {
+                            if let Some((kind, record)) = replaced(message) {
+                                retain_record(&mut records, kind, record);
+                            }
+                        }
+                    }
+                    Some("cut") => {
+                        if let Some(id) = value["before"].as_str()
+                            && let Some(i) = records.iter().position(|(_, r)| r["native"]["id"] == id)
+                        {
+                            records.truncate(i);
+                        }
+                    }
+                    _ => {}
+                }
+                continue;
+            }
+            if oversized {
+                return Err(io::Error::new(io::ErrorKind::InvalidData, "A transcript record exceeds 48 MiB"));
+            }
+            let Some((kind, value)) = message_line(&line) else { continue };
+            if value["native"].is_object() || !records.is_empty() {
+                retain_record(&mut records, kind, value);
+                continue;
+            }
+            (kind, value)
+        };
+        if !flag(&value, "isSidechain")
             && !flag(&value, "isCompactSummary")
             && !flag(&value, "isApiErrorMessage")
             && value["parent_tool_use_id"].is_null()

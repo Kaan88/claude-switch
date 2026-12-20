@@ -123,14 +123,13 @@ impl Store {
     }
 
     /// Puts `conversation` in place of the stored one (an undo made final), saved as a change.
-    pub fn replace(&self, conversation: Conversation) -> Result<()> {
+    pub fn cut(&self, before: &str, conversation: Conversation) -> Result<()> {
         let mut unsaved = self.unsaved_results.lock().unwrap();
         self.save_results(&mut unsaved)?;
-        let effect = ConversationEffect::ReplaceConversation(conversation);
         if let Some(h) = &self.history {
-            h.change(&effect)?;
+            h.cut(before)?;
         }
-        apply(&mut self.conversation.lock().unwrap(), &effect);
+        *self.conversation.lock().unwrap() = conversation;
         self.changed();
         Ok(())
     }
