@@ -4,7 +4,9 @@ use std::path::{Path, PathBuf};
 
 use super::{AppState, Row};
 use claude_switch_agent::instructions::{self, Global};
-use claude_switch_core::config::{NativeInstructions, UseInstructions, create_instructions, native_folder};
+use claude_switch_core::config::{
+    NativeInstructions, UseInstructions, create_instructions, create_skills_folder, native_folder,
+};
 use mdshared_ui::settings::Value;
 
 pub(super) const SOURCE: u32 = 15900;
@@ -125,7 +127,9 @@ pub(super) fn apply(st: &mut AppState, id: u32, value: Option<Value>) -> bool {
                 }
                 _ => {
                     let folder = own.join(instructions::OWN_SKILLS);
-                    let opened = std::fs::create_dir_all(&folder).and_then(|()| crate::run::open_folder(&folder));
+                    // Made as the settings folder is, readable by the owner alone on Unix.
+                    let made = create_skills_folder(&folder).map_err(|e| std::io::Error::other(e.to_string()));
+                    let opened = made.and_then(|()| crate::run::open_folder(&folder));
                     if let Err(e) = opened {
                         st.error("Could not open the folder", format!("{e}\n{}", folder.display()));
                     }

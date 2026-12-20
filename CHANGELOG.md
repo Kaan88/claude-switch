@@ -8,6 +8,7 @@
 - Switch's settings folder is shown in Settings, opened from there and given to native tabs as a normal path on Windows. It was shown with Windows' `\\?\` long-path form, which "Open" may fail on and `git` and `cmd` refuse.
 - A long instruction file that native tabs cut at the limit no longer ends in a broken character.
 - Native tabs do not send a project file that is a link to a file outside the project or to a private file (an `AGENTS.md`, a `CLAUDE.md` or a `SKILL.md`), and the Skill tool gives an error instead of returning one; the tab says so. A folder you did not trust could otherwise have a key file sent to the model. The files you chose in Settings may still be links.
+- Settings › Native agent › Open for Switch's skills folder works on Linux and macOS; it failed every time there. The folder is made readable by you alone, as the settings folder is.
 
 ## 0.1.29 (2026-12-18)
 

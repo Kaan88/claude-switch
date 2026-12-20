@@ -98,6 +98,21 @@ pub fn create_instructions(file: &Path, from: Option<&Path>) -> Result<(), Refus
     crate::util::write_new_atomic(file, &bytes)
 }
 
+/// Makes `folder`, Switch's skills folder in its settings folder, when it is missing: as that
+/// folder is made, readable by the owner alone on Unix. One that is there is kept as it is.
+pub fn create_skills_folder(folder: &Path) -> Result<(), Refusal> {
+    match std::fs::symlink_metadata(folder) {
+        Ok(meta) if meta.is_dir() => return Ok(()),
+        Ok(_) => return Err(Refusal::Invalid(format!("{} is not a folder.", folder.display()))),
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+            return Err(crate::util::io_refusal("inspect", folder, &e));
+        }
+        Err(_) => {}
+    }
+    crate::util::ensure_parent(folder)?;
+    crate::util::private_dir(folder).map_err(|e| crate::util::io_refusal("create the folder", folder, &e))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -175,5 +190,27 @@ mod tests {
             assert_eq!(plain(Path::new(r"\\?\UNC\server\share\x")), PathBuf::from(r"\\server\share\x"));
             assert_eq!(plain(Path::new(r"C:\x")), PathBuf::from(r"C:\x"));
         }
+    }
+
+    /// Unix: Switch's skills folder sits in the settings folder, which holds the keys: it is made
+    /// readable by the owner alone, as that folder is.
+    #[cfg(unix)]
+    #[test]
+    fn the_skills_folder_is_made_like_the_settings_folder() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let t = TempDir::new("native-skills-folder");
+        let roots = t.roots();
+        let folder = native_folder(&roots).join("skills");
+        create_skills_folder(&folder).unwrap();
+        let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode(&folder), 0o700);
+        assert_eq!(mode(folder.parent().unwrap()), 0o700, "the settings folder, made with it");
+        // One that is there already is kept as it is.
+        std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(0o755)).unwrap();
+        create_skills_folder(&folder).unwrap();
+        assert_eq!(mode(&folder), 0o755);
+        std::fs::remove_dir_all(&folder).unwrap();
+        std::fs::write(&folder, "x").unwrap();
+        assert!(create_skills_folder(&folder).is_err(), "a file in its place");
     }
 }

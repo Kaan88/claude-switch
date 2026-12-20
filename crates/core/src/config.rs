@@ -46,7 +46,9 @@ pub use native_agent::{
     RuleKind as NativeRuleKind, SearchKind, SearchProvider, browse_plain, browse_server, chatgpt_secret, find_browse,
     is_browse, native_history, opencode_mcp, project_mcp, search_secret, valid_env,
 };
-pub use native_instructions::{NativeInstructions, UseInstructions, create_instructions, native_folder};
+pub use native_instructions::{
+    NativeInstructions, UseInstructions, create_instructions, create_skills_folder, native_folder,
+};
 pub use notifications::{
     Attention, Notifications, WarningWindow, WarningWindows, claim_warning, load_warning_windows,
     prune_warning_windows, same_warning_window, warning_threshold,
