@@ -301,19 +301,28 @@ fn a_handover_continues_in_a_new_session_in_the_same_tab() {
 }
 
 fn tab_with_unsaved_result() -> (AppState, u64, PathBuf, FakeModel, String) {
+    tab_with_unsaved_result_then(vec![fake::anthropic_turn(
+        &[r#"{"goal":"review the failed command"}"#],
+        &[],
+        Tokens::default(),
+    )])
+}
+
+fn tab_with_unsaved_result_then(replies: Vec<fake::Reply>) -> (AppState, u64, PathBuf, FakeModel, String) {
     let command = if cfg!(windows) {
         "Write-Output ('result-awaiting-' + 'save'); exit 1"
     } else {
         "printf '%s%s\\n' result-awaiting- save; exit 1"
     };
-    let model = FakeModel::start(vec![
-        fake::anthropic_turn(
+    let model = FakeModel::start(
+        std::iter::once(fake::anthropic_turn(
             &[],
             &[fake::Call("cmd", "Bash", serde_json::json!({"command": command}))],
             Tokens::default(),
-        ),
-        fake::anthropic_turn(&[r#"{"goal":"review the failed command"}"#], &[], Tokens::default()),
-    ]);
+        ))
+        .chain(replies)
+        .collect(),
+    );
     let provider = crate::opencode_chat::new_session_id();
     let (mut st, id, path) = tab_with_endpoint("flush", Endpoint { name: provider.clone(), ..endpoint(&model.url) });
     let session = st.native_session(id).unwrap();
@@ -338,6 +347,43 @@ fn result_saved(path: &Path) -> bool {
             })
         })
     })
+}
+
+#[test]
+fn a_repaired_tool_result_allows_switching_compacting_and_handover_even_after_reopen() {
+    for reopen in [false, true] {
+        let (mut st, mut id, path, model, provider) = tab_with_unsaved_result_then(vec![
+            fake::anthropic_turn(&[r#"{"goal":"compact the result"}"#], &[], Tokens::default()),
+            fake::anthropic_turn(&[r#"{"goal":"hand over the result"}"#], &[], Tokens::default()),
+            fake::anthropic_turn(&["Continued."], &[], Tokens::default()),
+        ]);
+        {
+            let session = st.native_session(id).unwrap();
+            session.fail_history_on(None);
+            session.flush_results().unwrap();
+            assert!(session.history_file().unwrap().is_current().unwrap());
+        }
+        assert!(result_saved(&path));
+        let tab = st.tabs.get(id).unwrap();
+        let before = tab.native.clone().unwrap();
+        if reopen {
+            let folder = tab.folder.clone().unwrap();
+            st.close_tab_now(id);
+            id = st.open_native_agent_tab(&folder, Some(before.clone()), None).unwrap();
+        }
+        st.switch_native_model(id, ModelRef { provider, id: "sonnet".into(), variant: None }).unwrap();
+        st.start_native_compaction(id, None, Instant::now());
+        assert!(st.native_lives[&id].compaction.is_some());
+        finish_summary_job(&mut st, id);
+        assert!(model.model_requests()[1].json().to_string().contains("result-awaiting-save"));
+        st.start_native_handover(id);
+        assert!(st.native_lives[&id].handover.is_some());
+        wait(&mut st, "continuing from the handover", |st| {
+            st.tabs.get(id).unwrap().native.as_ref().unwrap().session != before.session
+                && model.model_requests().len() >= 4
+        });
+        assert!(model.model_requests()[3].json().to_string().contains("hand over the result"));
+    }
 }
 
 #[test]

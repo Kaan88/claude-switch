@@ -222,10 +222,18 @@ impl FileEnd {
                 end.advance(&line);
                 continue;
             }
-            let Ok(record) = serde_json::from_slice::<Value>(&line) else { return Ok(None) };
+            let record = match serde_json::from_slice::<Value>(&line) {
+                Ok(record) => record,
+                Err(_) if torn(&line) => {
+                    end.advance(&line);
+                    continue;
+                }
+                Err(_) => return Ok(None),
+            };
             let harmless = matches!(record["type"].as_str(), Some("ai-title" | "custom-title"))
                 || (record["type"] == OWN_TYPE
-                    && (record["op"] == "note" || !claude_switch_core::transcript::native_record_at(&record, end.len)));
+                    && (!claude_switch_core::transcript::native_record_at(&record, end.len)
+                        || (record["op"] == "note" && parse(&record).is_some())));
             if !harmless {
                 return Ok(None);
             }
@@ -707,7 +715,7 @@ fn parse(record: &Value) -> Option<Line> {
                 user_visible: record["user_visible"].as_bool()?,
                 agent_visible: record["agent_visible"].as_bool()?,
             },
-            _ => return Some(Line::Other),
+            _ => return None,
         };
         return Some(Line::Change(change));
     }
@@ -738,6 +746,12 @@ struct LoadedHistory {
     complete: bool,
 }
 
+fn torn(line: &[u8]) -> bool {
+    // IgnoredAny validates JSON using serde_json's iterative scanner, with no nested Value
+    // to deserialize or drop. Validate UTF-8 separately for strings the scanner skips.
+    !std::str::from_utf8(line).is_ok_and(|text| serde_json::from_str::<serde::de::IgnoredAny>(text).is_ok())
+}
+
 /// Reads the visible conversation and records whether replay omitted any unreadable work.
 fn read(file: &mut File, writer: bool) -> io::Result<LoadedHistory> {
     file.seek(SeekFrom::Start(0))?;
@@ -764,6 +778,7 @@ fn read(file: &mut File, writer: bool) -> io::Result<LoadedHistory> {
         }
         let record = match serde_json::from_slice::<Value>(&line) {
             Ok(record) if record.is_object() => record,
+            Err(_) if torn(&line) => continue,
             _ => {
                 understood = false;
                 continue;
@@ -927,6 +942,16 @@ mod writer_tests {
         drop(state);
         drop((foreign, history));
         std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn only_invalid_json_is_a_torn_line() {
+        assert!(torn(b"{\"type\":\"native-agent\",\"native\":{\"content\":\"part"));
+        assert!(torn(b"\"\xff\""));
+        let deep = format!("{}0{}", "[".repeat(4096), "]".repeat(4096));
+        assert!(!torn(deep.as_bytes()));
+        assert!(torn(deep[..deep.len() - 1].as_bytes()));
+        assert!(!torn(b"1e10000"));
     }
 
     #[test]
