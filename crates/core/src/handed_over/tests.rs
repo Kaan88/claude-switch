@@ -102,6 +102,23 @@ fn separated_torn_records_do_not_hide_a_successor_answer_or_invalidate_coverage(
 }
 
 #[test]
+fn only_a_separator_is_safe_after_a_covered_incomplete_record() {
+    let f = Fixture::new("ho-torn-boundary");
+    let at = "2026-12-14T10:00:00Z";
+    let file = f.proj.join(format!("{A}.jsonl"));
+    let prefix = format!("{}\n{{\"type\":\"us", turn("user", "original", at));
+    put(&file, &prefix);
+    for skill in [false, true] {
+        let coverage = Coverage::capture(&file, prefix.len() as u64, B, skill).unwrap();
+        put(&file, &format!("{prefix}\n"));
+        assert!(coverage.verify(&file).is_ok());
+        put(&file, &format!("{prefix}er\",\"message\":{{\"content\":\"new work\"}}}}\n"));
+        assert!(matches!(coverage.verify(&file), Err(KeepReason::OriginalChanged)));
+        put(&file, &prefix);
+    }
+}
+
+#[test]
 fn successor_ended_recycles_original_and_cleans_marks_and_meaning() {
     let f = Fixture::new("ho-ended");
     let orig = f.write_session(

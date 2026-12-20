@@ -9,7 +9,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::fs::File;
-use std::io::{BufRead as _, BufReader, Read as _, Seek as _};
+use std::io::{BufRead as _, BufReader, Read as _, Seek as _, SeekFrom};
 use std::path::{Path, PathBuf};
 
 use ring::digest::{Context, SHA256};
@@ -207,6 +207,16 @@ impl Coverage {
             let session = file.file_stem().and_then(|stem| stem.to_str()).ok_or(KeepReason::OriginalUnverifiable)?;
             crate::records::skill_tail_covered(BufReader::new((&f).take(before.size())), self.covered_bytes, session)
         } else {
+            if self.covered_bytes != 0 && tail.first().is_some_and(|b| *b != b'\n') {
+                f.seek(SeekFrom::Start(self.covered_bytes - 1)).map_err(|_| KeepReason::OriginalUnverifiable)?;
+                let mut previous = [0];
+                f.read_exact(&mut previous).map_err(|_| KeepReason::OriginalUnverifiable)?;
+                if previous != *b"\n" {
+                    // This suffix can finish a real record whose prefix was in the summary's
+                    // snapshot. A line break by itself is safe, because it only separates it.
+                    return Err(KeepReason::OriginalChanged);
+                }
+            }
             crate::records::tail_covered(&tail)
         };
         if !covered {

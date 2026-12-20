@@ -29,13 +29,16 @@ pub fn skill_tail_covered(mut reader: impl BufRead, covered: u64, session: &str)
         }
         let start = offset;
         offset += read as u64;
-        if (start < covered && offset > covered) || line.last() != Some(&b'\n') {
+        if line.last() != Some(&b'\n') {
             return false;
         }
         if line.iter().all(u8::is_ascii_whitespace) {
             continue;
         }
         let Ok(record) = serde_json::from_slice::<Value>(&line) else { continue };
+        if start < covered && offset > covered {
+            return false;
+        }
         if state.record(&record, start >= covered, session).is_none() {
             return false;
         }
