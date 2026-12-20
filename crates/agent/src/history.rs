@@ -432,7 +432,7 @@ fn read(file: &mut File) -> io::Result<(Conversation, Option<String>, bool, Opti
             // Whole JSON but no line end: still a record, the next one needs its own line.
             torn = true;
         }
-        if record["replacesAt"].as_u64().is_some_and(|at| at != start) {
+        if !claude_switch_core::transcript::native_record_at(&record, start) {
             continue;
         }
         if let Some(uuid) = record["uuid"].as_str() {
