@@ -30,7 +30,7 @@ enum EventKind {
 }
 
 fn request(id: &str, name: &str, args: Value) -> Message {
-    Message::assistant().with_tool_request(
+    Message::assistant().with_generated_id_if_missing().with_tool_request(
         id,
         Ok(rmcp::model::CallToolRequestParams::new(name.to_owned()).with_arguments(args.as_object().unwrap().clone())),
     )
@@ -249,6 +249,45 @@ fn each_ending_in_the_provider_request_once() {
         }
     }
     std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn child_runs_keep_their_own_ids_when_a_tool_call_is_reused() {
+    let dir = tempfile::tempdir().unwrap();
+    let open = || {
+        let mut config = Config::new(Format::Anthropic, "http://127.0.0.1:1", Secret::new("k"), "test");
+        config.cwd = dir.path().to_owned();
+        config.claude_home = None;
+        Session::open_file("s", config, &dir.path().join("s.jsonl"), Arc::new(|| ())).unwrap()
+    };
+    let child = || format!("agent_{}", uuid::Uuid::new_v4().simple());
+    let (old, new) = (child(), child());
+    {
+        let s = open();
+        let store = &s.inner.store;
+        let ledger = &s.inner.tools.context().shells;
+        let start = |id: &str| {
+            store.append(request("task", "Task", json!({"run_in_background":true}))).unwrap();
+            let work = ledger.fixture_child(id.into());
+            store.append(response("task", id)).unwrap();
+            finish(ledger, &work);
+        };
+        let prompt = Message::user().with_text("first").with_generated_id_if_missing();
+        let cut = prompt.id.clone().unwrap();
+        store.append(prompt).unwrap();
+        start(&old);
+        s.stage_undo(&cut, false).unwrap();
+        s.commit_undo().unwrap();
+        store.append(Message::user().with_text("second")).unwrap();
+        start(&new);
+        s.settle().unwrap();
+    }
+    let s = open();
+    s.compact("summary", s.version()).unwrap();
+    let notice = s.inner.store.snapshot().last().unwrap().as_concat_text();
+    assert!(notice.contains(&new) && !notice.contains(&old));
+    assert_eq!(notice.matches("REPORT_END").count(), 1);
+    assert!(s.shells().is_empty());
 }
 
 #[test]

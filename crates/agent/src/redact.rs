@@ -183,6 +183,14 @@ impl Redactor {
         Cow::Owned(text.replace(self.key.expose(), GONE))
     }
 
+    /// A persisted preview uses the same byte offsets as its archive.
+    pub(crate) fn output(&self, text: &mut String) {
+        let key = self.key.expose();
+        if !key.is_empty() && text.contains(key) {
+            *text = text.replace(key, &"*".repeat(key.len()));
+        }
+    }
+
     /// Copy a byte stream, retaining enough lookahead to redact keys that
     /// straddle a chunk boundary. Preserve byte offsets for range reads.
     pub(crate) fn copy(&self, source: &mut impl std::io::Read, dest: &mut impl std::io::Write) -> std::io::Result<()> {
@@ -259,6 +267,9 @@ mod tests {
         r.copy(&mut source.as_bytes(), &mut out).unwrap();
         assert_eq!(out.len(), source.len());
         assert!(out.ends_with(b"*********end"));
+        let mut preview = source;
+        r.output(&mut preview);
+        assert_eq!(preview.as_bytes(), out);
     }
 
     #[test]

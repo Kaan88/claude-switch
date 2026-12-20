@@ -116,6 +116,20 @@ impl Store {
         self.version.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
     }
 
+    /// The same provider tool ID can be used again after undo.
+    pub(crate) fn launch_message(&self, call: &str) -> Option<String> {
+        use oi_kit_provider_types::conversation::message::MessageContent;
+        self.conversation
+            .lock()
+            .unwrap()
+            .messages()
+            .iter()
+            .rev()
+            .find(|m| m.content.iter().any(|c| matches!(c, MessageContent::ToolRequest(r) if r.id == call)))?
+            .id
+            .clone()
+    }
+
     pub fn snapshot(&self) -> Conversation {
         self.conversation.lock().unwrap().clone()
     }

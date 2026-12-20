@@ -89,6 +89,7 @@ pub(crate) struct Background {
     title: Mutex<String>,
     /// The tool call that started it.
     call: String,
+    launch: OnceLock<String>,
     started_ms: i64,
     work: Work,
     /// What a call waits for, once that is known: the tool and its input. A bridge `run` that
@@ -207,6 +208,8 @@ impl Buffer {
 pub(crate) struct Record {
     pub id: String,
     pub call: String,
+    #[serde(default)]
+    pub launch: Option<String>,
     pub title: String,
     pub start: i64,
     pub wait: Option<(String, String, Value)>,
@@ -258,6 +261,7 @@ impl Background {
             id: OnceLock::new(),
             title: Mutex::new(title),
             call: call.to_owned(),
+            launch: OnceLock::new(),
             started_ms: now_ms(),
             work,
             waiting: Mutex::new(None),
@@ -373,6 +377,7 @@ impl Background {
         Record {
             id: self.id().into(),
             call: self.call.clone(),
+            launch: self.launch.get().cloned(),
             title: self.title(),
             start: self.started_ms,
             wait: self.waits_for().filter(|(_, tool, _)| tool == "result"),
@@ -579,7 +584,8 @@ impl Shells {
             .unwrap()
             .iter()
             .filter(|b| {
-                (b.call().is_empty() || scan.calls.contains(b.call()))
+                (b.call().is_empty()
+                    || b.launch.get().map_or_else(|| scan.calls.contains(b.call()), |id| scan.launches.contains(id)))
                     && !scan.told.contains(b.id())
                     && !b.killed.load(Ordering::SeqCst)
                     && match b.ending() {
@@ -604,14 +610,23 @@ impl Shells {
 
     pub(crate) fn restore(&self, cx: &Context, store: crate::store::Store, records: Vec<Record>, known: usize) {
         let _ = self.store.set(store);
-        let mut latest = std::collections::BTreeMap::new();
+        // Commands and calls share a counter. Child runs (including resumes)
+        // have their own UUIDs. Preserve launch order and key by the full ID.
+        let mut positions = std::collections::HashMap::new();
+        let mut latest = Vec::new();
         for (index, record) in records.into_iter().enumerate() {
             if let Some(n) = record.id.split_once('_').and_then(|(_, n)| n.parse::<u64>().ok()) {
                 self.next.fetch_max(n, Ordering::Relaxed);
-                latest.insert(n, (record, index >= known));
+            }
+            let pos = *positions.entry(record.id.clone()).or_insert(latest.len());
+            let entry = (record, index >= known);
+            if pos == latest.len() {
+                latest.push(entry);
+            } else {
+                latest[pos] = entry;
             }
         }
-        for (record, imported) in latest.into_values() {
+        for (record, imported) in latest {
             self.install(cx, record, imported);
         }
     }
@@ -622,6 +637,9 @@ impl Shells {
             Background::new(r.title, &r.call, Work::Gone { call: r.id.starts_with("call_"), wait: r.wait }, capture);
         b.started_ms = r.start;
         let _ = b.id.set(r.id);
+        if let Some(launch) = r.launch {
+            let _ = b.launch.set(launch);
+        }
         let out = b.out.get_mut().unwrap();
         out.total = r.at;
         out.at = r.at;
@@ -643,6 +661,7 @@ impl Shells {
         for b in self.pending(&scan, true) {
             let mut record = b.record();
             record.call.clear();
+            record.launch = None;
             if record.capture.take().is_some() {
                 // The new session gets the same bounded report as a wake. The full log
                 // stays in the session that ran the command.
@@ -652,17 +671,32 @@ impl Shells {
         }
     }
 
+    /// Register each execution under its own ID and its launching message,
+    /// even when the provider has reused an earlier tool request ID.
+    fn register(&self, shell: &Arc<Background>, id: String) {
+        let gate = self.sealed.lock().unwrap();
+        let _ = shell.id.set(id);
+        if let Some(launch) = self.store.get().and_then(|s| s.launch_message(shell.call())) {
+            let _ = shell.launch.set(launch);
+        }
+        self.list.lock().unwrap().push(shell.clone());
+        self.save(shell);
+        drop(gate);
+        self.notify();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn fixture_child(&self, id: String) -> Arc<Background> {
+        let b = Arc::new(Background::new("child".into(), "task", Work::Gone { call: false, wait: None }, None));
+        self.register(&b, id);
+        b
+    }
+
     /// Lists the work, giving it its ID.
     fn add(self: &Arc<Self>, shell: &Arc<Background>, limit: Option<Duration>) -> String {
         let kind = if shell.is_call() { "call" } else { "bash" };
         let id = format!("{kind}_{}", self.next.fetch_add(1, Ordering::Relaxed) + 1);
-        let gate = self.sealed.lock().unwrap();
-        let _ = shell.id.set(id.clone());
-        self.list.lock().unwrap().push(shell.clone());
-        self.save(shell);
-        drop(gate);
-        // It may have ended before it was listed; then this is what tells of its end.
-        self.notify();
+        self.register(shell, id.clone());
         if let Some(limit) = limit {
             let shell = Arc::downgrade(shell);
             crate::runtime::get().spawn(async move {
