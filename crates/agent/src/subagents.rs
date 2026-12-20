@@ -307,7 +307,7 @@ impl Subagents {
             }
             c.stop.store(true, Ordering::SeqCst);
             if let Some(s) = c.session.get() {
-                s.stop();
+                s.discard_child();
             }
             false
         });
@@ -373,6 +373,9 @@ impl Subagents {
 
     fn start(self: &Arc<Self>, call: &str, input: &serde_json::Map<String, Value>, position: usize) -> Started {
         let mut children = self.children.lock().unwrap();
+        if let Some(calls) = &self.config.calls {
+            calls.allowed()?;
+        }
         let text = |k: &str| input.get(k).and_then(Value::as_str).map(str::trim).unwrap_or_default().to_owned();
         let resume = text("resume");
         let previous = if self.config.wake && input.get("resume").is_some_and(|id| !id.is_null()) {

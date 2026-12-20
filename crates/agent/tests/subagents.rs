@@ -424,6 +424,7 @@ fn background_child_lifetime_follows_undo_stop_and_owner() {
             "undo" => {
                 s.stage_undo(&prompt, false).unwrap();
                 assert!(s.child(&id).is_none() && s.children().is_empty());
+                assert!(child.shown().is_empty());
                 s.commit_undo().unwrap();
                 model.push(fake::anthropic_turn(
                     &[],
@@ -458,4 +459,57 @@ fn background_child_lifetime_follows_undo_stop_and_owner() {
         }
         assert!(!child.is_asking());
     }
+}
+
+#[test]
+fn child_and_parent_draw_from_one_budget() {
+    let model = FakeModel::start(vec![
+        fake::anthropic_turn(
+            &[],
+            &[Call("t", "Task", json!({"description":"check","prompt":"check"}))],
+            Tokens::default(),
+        ),
+        fake::anthropic_turn(&["ok"], &[], Tokens::default()),
+    ]);
+    let mut config = Config::new(Format::Anthropic, &model.url, Secret::default(), "sonnet");
+    config.max_turns = 2;
+    let (tx, rx) = mpsc::channel();
+    let s = Session::open(
+        "limited",
+        config,
+        Conversation::empty(),
+        Arc::new(move || {
+            let _ = tx.send(());
+        }),
+    )
+    .unwrap();
+    s.send("start");
+    let events = until(&s, &rx, "limited", idle);
+    assert!(events.iter().any(|e| matches!(e, Event::Idle(claude_switch_agent::End::TurnLimit))));
+    assert_eq!(model.model_requests().len(), 2);
+}
+
+#[test]
+fn reviews_and_continuations_keep_the_count_on_reopen() {
+    let model = FakeModel::start(vec![fake::anthropic_turn(&["ok"], &[], Tokens::default())]);
+    let mut config = Config::new(Format::Anthropic, &model.url, Secret::default(), "sonnet");
+    config.max_turns = 1;
+    let file = std::env::temp_dir().join(format!("{}.jsonl", uuid::Uuid::new_v4()));
+    let (tx, rx) = mpsc::channel();
+    let wake: claude_switch_agent::Wake = Arc::new(move || {
+        let _ = tx.send(());
+    });
+    let open = || Session::open_file("s", config.clone(), &file, wake.clone()).unwrap();
+    let s = open();
+    drop(s.begin_review().unwrap().unwrap());
+    let next = s.reopen(config.clone(), wake.clone()).unwrap();
+    assert!(!next.send_if_idle("continue"));
+    drop(s);
+    drop(next);
+    let s = open();
+    assert!(s.begin_review().is_err());
+    assert!(!s.send_if_idle("retry"));
+    s.send("fresh");
+    until(&s, &rx, "idle", idle);
+    assert_eq!(model.model_requests().len(), 1);
 }

@@ -21,6 +21,7 @@ use serde_json::{Value, json};
 pub const OWN_TYPE: &str = "native-agent";
 
 pub struct History {
+    pub(crate) calls: u32,
     pub(crate) stopped: std::collections::HashSet<String>,
     path: PathBuf,
     session_id: String,
@@ -120,12 +121,14 @@ impl History {
         let mut file = OpenOptions::new().read(true).append(true).create(true).open(path)?;
         let mut digest = ring::digest::Context::new(&ring::digest::SHA256);
         let mut stopped = Default::default();
-        let (conversation, parent, torn, title) = read(&mut file, &mut digest, &mut stopped)?;
+        let mut calls = 0;
+        let (conversation, parent, torn, title) = read(&mut file, &mut digest, &mut stopped, &mut calls)?;
         if torn {
             file.write_all(b"\n")?;
             digest.update(b"\n");
         }
         let history = History {
+            calls,
             stopped,
             path: path.to_path_buf(),
             session_id: session_id.into(),
@@ -171,6 +174,12 @@ impl History {
             state.partial_at = Some(start);
         }
         result
+    }
+
+    pub(crate) fn save_calls(&self, n: u32) -> io::Result<()> {
+        let mut state = self.state.lock().unwrap();
+        let record = json!({"type":"native-budget","calls":n,"parentUuid":state.parent});
+        self.write(&mut state, record)
     }
 
     pub(crate) fn stopped_agents(&self, ids: Vec<String>) -> io::Result<()> {
@@ -456,6 +465,7 @@ fn read(
     file: &mut File,
     digest: &mut ring::digest::Context,
     stopped: &mut std::collections::HashSet<String>,
+    calls: &mut u32,
 ) -> io::Result<(Conversation, Option<String>, bool, Option<String>)> {
     file.seek(SeekFrom::Start(0))?;
     let mut reader = BufReader::new(&mut *file);
@@ -480,6 +490,11 @@ fn read(
         if !complete {
             // Whole JSON but no line end: still a record, the next one needs its own line.
             torn = true;
+        }
+        if record["type"] == "native-budget"
+            && let Some(n) = record["calls"].as_u64()
+        {
+            *calls = n.min(u32::MAX as u64) as u32;
         }
         if record["type"] == "native-stopped" {
             stopped

@@ -89,7 +89,7 @@ impl fmt::Debug for Unattended {
 pub const MIN_MAX_TOKENS: i32 = 32_000;
 
 /// The default number of model answers since the user's last message before a turn stops and asks.
-pub const DEFAULT_MAX_TURNS: u32 = 200;
+pub const DEFAULT_MAX_TURNS: u32 = 1000;
 /// The default number of model answers a turn that background work started may make on its own.
 pub const DEFAULT_WAKE_TURNS: u32 = 40;
 
@@ -104,7 +104,7 @@ pub struct Config {
     /// The model's context window in tokens, from the catalogue or Settings (D8).
     pub context_window: Option<u64>,
     pub effort: Effort,
-    /// Model answers since the last message the user wrote before a turn stops and asks
+    /// Model calls since the last message the user wrote before a turn stops and asks
     /// (`budget`); a notice of background work does not start the count over. `0`: no limit.
     pub max_turns: u32,
     /// Model answers a turn that only a notice of background work started may make, inside
@@ -143,6 +143,8 @@ pub struct Config {
     pub claude_home: Option<PathBuf>,
     /// The MCP servers the session starts (A3).
     pub mcp_servers: Vec<crate::mcp::ServerSpec>,
+    /// One counter shared by this session and all its subagents.
+    pub(crate) calls: Option<std::sync::Arc<crate::session::Calls>>,
     /// A subagent's: its parent's servers, shared.
     pub(crate) shared_mcp: Option<std::sync::Arc<crate::mcp::Mcp>>,
     /// A ChatGPT sign-in: requests carry its access token, refreshed as needed, in place of
@@ -176,6 +178,7 @@ impl Config {
             unattended: None,
             claude_home: crate::commands::home(),
             mcp_servers: Vec::new(),
+            calls: None,
             shared_mcp: None,
             signed: None,
             search: None,
