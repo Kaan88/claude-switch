@@ -1624,8 +1624,13 @@ mod tests {
         use std::sync::atomic::Ordering;
         let model = claude_switch_agent::fake::FakeModel::start(Vec::new());
         let (mut st, dir) = real_state("typing-context-window", &model);
+        let Source::Real(roots) = &st.source else { unreachable!() };
+        st.config.compact = claude_switch_core::config::update_compact(roots, |prefs| {
+            prefs.auto_point = HardPoint::Percent(50);
+            Ok(())
+        })
+        .unwrap();
         let tab = st.open_native_agent_tab(&dir, None, None).unwrap();
-        st.config.compact.auto_point = HardPoint::Percent(50);
         let meter = st.native_meter(tab).unwrap();
         meter.idle.store(true, Ordering::Relaxed);
         meter.tokens.store(10_000, Ordering::Relaxed);
