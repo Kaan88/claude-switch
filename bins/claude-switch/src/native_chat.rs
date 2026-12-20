@@ -645,6 +645,9 @@ impl Inner {
         }
         // Delivered with the undo the user confirmed for it, checked again as any confirmed send.
         for (id, expected) in std::mem::take(&mut self.waiting_for_pictures) {
+            if self.changing_endpoint() {
+                continue;
+            }
             let Some(outgoing) = self.status.outgoing.iter().find(|o| o.id == id).cloned() else { continue };
             match self.picture_support() {
                 Some(true) => {
@@ -1364,6 +1367,9 @@ impl Inner {
                 }
                 self.status_changed = true;
                 for id in std::mem::take(&mut self.send_after_stop) {
+                    if self.changing_endpoint() {
+                        break;
+                    }
                     if self.status.outgoing.iter().any(|o| o.id == id && o.state == SendState::Held)
                         && !self.send_held(&id)
                     {

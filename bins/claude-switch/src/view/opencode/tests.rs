@@ -2135,9 +2135,17 @@ fn only_operations_covered_by_a_save_leave_the_pending_queue() {
         let mut pane = OpenCodePane::new(Box::new(port.clone()), PathBuf::from("/repo"), String::new());
         let a = Unsent::new("msg_a", "covered by the first write");
         let b = Unsent { id: "msg_b".into(), text: "take back after the next write".into(), cancelling: true };
-        pane.pending_ops.push(StagedOp { checkpoint_gen: None, kind: StagedOpKind::Send(a.clone()) });
+        pane.pending_ops.push(StagedOp {
+            destination: None,
+            checkpoint_gen: None,
+            kind: StagedOpKind::Send(a.clone()),
+        });
         pane.tag_staged_ops(1);
-        pane.pending_ops.push(StagedOp { checkpoint_gen: None, kind: StagedOpKind::TakeBack(b.clone()) });
+        pane.pending_ops.push(StagedOp {
+            destination: None,
+            checkpoint_gen: None,
+            kind: StagedOpKind::TakeBack(b.clone()),
+        });
 
         if success {
             assert!(pane.dispatch_staged_ops(1));
@@ -2190,8 +2198,11 @@ fn old_take_back_ack_cannot_retire_a_retry_and_put_back_retires_it_without_statu
     let mut queued = ready_status();
     queued.outgoing.push(Outgoing { id: request.id.clone(), text: request.text.clone(), state: SendState::Queued });
     for generation in [1, 2] {
-        pane.pending_ops
-            .push(StagedOp { checkpoint_gen: Some(generation), kind: StagedOpKind::TakeBack(request.clone()) });
+        pane.pending_ops.push(StagedOp {
+            destination: None,
+            checkpoint_gen: Some(generation),
+            kind: StagedOpKind::TakeBack(request.clone()),
+        });
         assert!(pane.dispatch_staged_ops(generation));
         queued.acknowledged_operation = 1;
         port.push_status(queued.clone());

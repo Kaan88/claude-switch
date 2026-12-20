@@ -397,20 +397,21 @@ impl AppState {
 
     fn model_switch_blocked(&self, id: u64, live: &Live) -> bool {
         let sends = live.meter.switch_sends.lock().unwrap();
-        if sends.is_empty() {
-            return self.native_switch_blocked(id);
-        }
         self.tabs.get(id).and_then(|tab| tab.opencode_chat.as_ref()).is_none_or(|pane| {
-            pane.switching_blocked()
-                || pane.attach().unsent.iter().any(|u| !sends.contains(&u.id))
-                || !pane.attention_status().is_some_and(|status| {
-                    sends.iter().all(|id| {
-                        status
-                            .outgoing
-                            .iter()
-                            .any(|o| &o.id == id && o.state == crate::opencode_chat::types::SendState::Held)
-                    })
+            if pane.switching_blocked() {
+                return true;
+            }
+            // Held records travel with the pane. Only IDs explicitly submitted
+            // for this switch may resume on the destination.
+            let held = |id: &str| {
+                pane.attention_status().is_some_and(|status| {
+                    status
+                        .outgoing
+                        .iter()
+                        .any(|o| o.id == id && o.state == crate::opencode_chat::types::SendState::Held)
                 })
+            };
+            sends.iter().any(|id| !held(id)) || pane.attach().unsent.iter().any(|u| !held(&u.id))
         })
     }
 

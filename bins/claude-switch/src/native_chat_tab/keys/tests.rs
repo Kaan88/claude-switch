@@ -652,3 +652,26 @@ fn delayed_switch_holds_submissions_for_the_selected_endpoint() {
         assert!(f.a.model_requests().is_empty());
     }
 }
+
+#[test]
+fn a_pick_after_submission_cannot_redirect_a_checkpointed_prompt() {
+    use super::super::tests::{dispatch_send, stage_send};
+    use crate::opencode_chat::types::SendState;
+    let mut f = fixture("checkpoint-before-pick", ".", ".");
+    let id = f.id;
+    stage_send(&mut f.st, id, "For the original endpoint");
+    f.st.tabs.get_mut(id).unwrap().opencode_chat.as_mut().unwrap().pick_native_model(ModelRef {
+        provider: f.b_name.clone(),
+        id: "sonnet".into(),
+        variant: None,
+    });
+    dispatch_send(&mut f.st, id);
+    wait(&mut f, "switched with held prompt", |f| {
+        f.st.tabs.get(id).unwrap().native.as_ref().unwrap().endpoint == f.b_name && f.ready(id)
+    });
+    let status = f.st.tabs.get(id).unwrap().opencode_chat.as_ref().unwrap().attention_status().unwrap();
+    assert_eq!(status.outgoing.len(), 1);
+    assert_eq!(status.outgoing[0].state, SendState::Held);
+    assert_eq!(status.outgoing[0].text.full, "For the original endpoint");
+    assert_eq!(f.asked(), 0);
+}

@@ -179,7 +179,6 @@ enum ImeSurface {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum StagedOpKind {
-    Hold(Unsent),
     Send(Unsent),
     Handover(Unsent),
     SendCommitRevert { record: Unsent, expected: RevertInfo, from_composer: bool },
@@ -201,6 +200,7 @@ impl StagedOpKind {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct StagedOp {
+    destination: Option<String>,
     checkpoint_gen: Option<u64>,
     kind: StagedOpKind,
 }
@@ -208,7 +208,7 @@ struct StagedOp {
 impl StagedOp {
     fn unsent(&self) -> &Unsent {
         match &self.kind {
-            StagedOpKind::Hold(u) | StagedOpKind::Send(u) | StagedOpKind::Handover(u) | StagedOpKind::TakeBack(u) => u,
+            StagedOpKind::Send(u) | StagedOpKind::Handover(u) | StagedOpKind::TakeBack(u) => u,
             StagedOpKind::SendCommitRevert { record, .. }
             | StagedOpKind::Slash { record, .. }
             | StagedOpKind::Compact { record, .. } => record,
@@ -685,7 +685,15 @@ impl OpenCodePane {
             let take_back = matches!(op.kind, StagedOpKind::TakeBack(_));
             let restore_draft = op.kind.restore_draft();
             let command = match op.kind {
-                StagedOpKind::Hold(_) => Command::Adopt { operation, unsent: vec![record.clone()] },
+                StagedOpKind::TakeBack(_) => Command::TakeBack { operation, id },
+                StagedOpKind::Compact { .. } => {
+                    Command::Compact { operation, raw: restore_draft.then(|| record.text.full.clone()) }
+                }
+                // Only dispatch on the endpoint chosen at submission. A later
+                // model pick cannot redirect an already checkpointed prompt.
+                _ if op.destination != self.submission_endpoint() => {
+                    Command::Adopt { operation, unsent: vec![record.clone()] }
+                }
                 StagedOpKind::Handover(_) => Command::Handover { operation, id, text: record.text.clone() },
                 StagedOpKind::Send(_) => Command::Send { operation, id, text: record.text.clone() },
                 StagedOpKind::SendCommitRevert { expected, .. } => {
@@ -694,10 +702,6 @@ impl OpenCodePane {
                 StagedOpKind::Slash { name, text, .. } => {
                     Command::Slash { operation, id, name, text, raw: record.text.full.clone() }
                 }
-                StagedOpKind::Compact { .. } => {
-                    Command::Compact { operation, id, raw: restore_draft.then(|| record.text.full.clone()) }
-                }
-                StagedOpKind::TakeBack(_) => Command::TakeBack { operation, id },
             };
             if self.port.send(command) {
                 let submitted = if take_back { &mut self.staged_take_backs } else { &mut self.staged_sends };
@@ -2085,19 +2089,6 @@ impl OpenCodePane {
             }
             ComposerAction::OpenTerminal => Some(PaneEvent::OpenTerminal),
             ComposerAction::PickModel(model) => {
-                // A checkpoint can still be writing when the user cancels or
-                // redirects the pending pick. Keep its prompts for review.
-                if self.native
-                    && !self.pending_ops.is_empty()
-                    && let Some(pending) = self.port.pending_native_model()
-                    && (pending.provider != model.provider || self.status.model.as_ref() == Some(&model))
-                {
-                    for op in &mut self.pending_ops {
-                        if !matches!(op.kind, StagedOpKind::TakeBack(_) | StagedOpKind::Compact { .. }) {
-                            op.kind = StagedOpKind::Hold(op.unsent().clone());
-                        }
-                    }
-                }
                 if !self.port.send(Command::Model(model)) {
                     self.composer.set_notice("Could not change model right now — try again.");
                 }
@@ -2129,12 +2120,19 @@ impl OpenCodePane {
         self.stage_send(if handover { StagedOpKind::Handover(record) } else { StagedOpKind::Send(record) });
     }
 
+    fn submission_endpoint(&self) -> Option<String> {
+        if !self.native {
+            return None;
+        }
+        self.port.pending_native_model().or_else(|| self.status.model.clone()).map(|m| m.provider)
+    }
+
     fn stage_send(&mut self, kind: StagedOpKind) {
         // The checkpoint gives ownership to the staged record in the same snapshot.
         if kind.restore_draft() {
             self.composer.clear_draft();
         }
-        self.pending_ops.push(StagedOp { checkpoint_gen: None, kind });
+        self.pending_ops.push(StagedOp { destination: self.submission_endpoint(), checkpoint_gen: None, kind });
         if !self.defer_checkpoint {
             self.tag_staged_ops(0);
             let _ = self.dispatch_staged_ops(0);
@@ -2368,7 +2366,11 @@ impl OpenCodePane {
                     && !self.has_pending_or_staged_take_back(&id)
                 {
                     let record = Unsent { id, text: o.text.clone(), cancelling: true };
-                    self.pending_ops.push(StagedOp { checkpoint_gen: None, kind: StagedOpKind::TakeBack(record) });
+                    self.pending_ops.push(StagedOp {
+                        destination: None,
+                        checkpoint_gen: None,
+                        kind: StagedOpKind::TakeBack(record),
+                    });
                     if !self.defer_checkpoint {
                         self.tag_staged_ops(0);
                         let _ = self.dispatch_staged_ops(0);
