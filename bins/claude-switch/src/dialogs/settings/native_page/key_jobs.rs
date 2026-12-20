@@ -342,7 +342,7 @@ mod tests {
         let (release, gate) = std::sync::mpsc::channel();
         let job = Job::start(st.wake_fn(), move |_, _| {
             gate.recv().unwrap();
-            Update::Changed { name: "provider/Groq".into(), typed: None, then: None, result: Ok(()) }
+            Update::Changed { name: "provider/Groq".into(), typed: None, then: None, origin: None, result: Ok(()) }
         })
         .unwrap();
         st.native_page.credentials.job = Some((Some("provider/Groq".into()), job));
