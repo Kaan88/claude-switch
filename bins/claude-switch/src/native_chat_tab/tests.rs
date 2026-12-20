@@ -52,7 +52,7 @@ fn held_native_prompts_survive_model_switch_save_and_restore_and_count_as_unsent
         let tab = st.tabs.get(id).unwrap();
         assert_eq!(tab.opencode_work().unsent, 1);
         let pane = tab.opencode_chat.as_ref().unwrap();
-        assert_eq!(pane.attach().unsent, [held.clone()]);
+        assert_eq!(pane.attach().unsent.as_slice(), std::slice::from_ref(&held));
         assert_eq!(pane.draft().unwrap().prompt.full, "Draft in the box");
         assert_eq!(pane.attention_status().unwrap().outgoing[0].state, crate::opencode_chat::types::SendState::Held);
     };
