@@ -37,6 +37,7 @@ pub(crate) struct Live {
     history: Option<Arc<claude_switch_agent::history::History>>,
     /// The endpoint actually used to open this pane.
     endpoint: Option<Endpoint>,
+    key_changed: Option<Arc<std::sync::atomic::AtomicBool>>,
     /// The session's rules, rebuilt from Settings and the tab's switch when either changes.
     rules: claude_switch_agent::rules::SharedRules,
     offered: bool,
@@ -109,8 +110,16 @@ pub(crate) fn key_of(source: &crate::source::Source, e: &Endpoint) -> Result<Str
         return std::env::var(var).map_err(|_| format!("{var} is not set."));
     }
     match source {
-        crate::source::Source::Real(roots) => match claude_switch_core::secret::read(roots, &e.name) {
+        crate::source::Source::Real(roots) => match claude_switch_core::secret::read_at(
+            roots,
+            &e.secret(),
+            &claude_switch_agent::providers::origin(&e.base_url).unwrap_or_default(),
+        ) {
+            Ok(None) if e.provider.as_ref().is_some_and(|p| p.key_pending) => {
+                Err("Enter the API key again in Settings.".into())
+            }
             Ok(key) => Ok(key.unwrap_or_default()),
+            Err(e) if e.kind() == std::io::ErrorKind::InvalidInput => Err(e.to_string()),
             Err(e) => Err(format!("The saved key could not be read: {e}")),
         },
         crate::source::Source::Demo => Ok(String::new()),
@@ -130,7 +139,9 @@ pub(crate) fn search_provider(
     let key = match (&p.key_env, source) {
         (Some(var), _) => std::env::var(var).ok(),
         (None, crate::source::Source::Real(roots)) => {
-            claude_switch_core::secret::read(roots, &claude_switch_core::config::search_secret(&p.name)).ok().flatten()
+            claude_switch_core::secret::read_unbound(roots, &claude_switch_core::config::search_secret(&p.name))
+                .ok()
+                .flatten()
         }
         (None, crate::source::Source::Demo) => None,
     };
@@ -156,6 +167,7 @@ pub(crate) fn config_for(
     model: &str,
     effort: Option<&str>,
 ) -> Result<claude_switch_agent::Config, String> {
+    check_endpoint_address(e)?;
     let key = key_of(source, e)?;
     let mut config = agent_config_at(e, key, model, effort);
     if e.chatgpt {
@@ -163,6 +175,35 @@ pub(crate) fn config_for(
         config.base_url = claude_switch_agent::chatgpt::API.to_owned();
     }
     Ok(config)
+}
+
+fn check_endpoint_address(e: &Endpoint) -> Result<(), String> {
+    if let Some(p) = &e.provider {
+        let address = address_of(p)?;
+        // The key was entered for the address shown then: when the provider's entry in oi-kit has
+        // moved to another host since, it does not follow by itself.
+        let origin = claude_switch_agent::providers::origin;
+        if origin(&address) != origin(&e.base_url) {
+            return Err(format!(
+                "{} was added for {}, and its address is now {address}. Remove it in Settings › Native agent and add \
+                 it again.",
+                e.name, e.base_url
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// The provider as the agent crate takes it.
+pub(crate) fn choice_of(p: &claude_switch_core::config::Provider) -> claude_switch_agent::providers::Choice {
+    claude_switch_agent::providers::Choice { id: p.id.clone(), values: p.values.clone() }
+}
+
+/// The address a provider's requests go to, with the user's values in it.
+pub(crate) fn address_of(p: &claude_switch_core::config::Provider) -> Result<String, String> {
+    claude_switch_agent::providers::find(&p.id)
+        .ok_or_else(|| format!("This version of Claude Switch does not know the provider {}.", p.id))?
+        .address(&p.values)
 }
 
 /// The agent's settings for `e` and `model`.
@@ -178,20 +219,34 @@ pub(crate) fn agent_config_at(
     model: &str,
     effort: Option<&str>,
 ) -> claude_switch_agent::Config {
-    let format = match e.format {
-        NativeFormat::OpenAi => claude_switch_agent::Format::OpenAi,
-        NativeFormat::Anthropic => claude_switch_agent::Format::Anthropic,
-        NativeFormat::Responses => claude_switch_agent::Format::Responses,
+    use claude_switch_agent::{Config, Format, Secret};
+    let key = Secret::new(key);
+    let mut c = match (&e.provider, e.format) {
+        (Some(p), _) => Config::for_provider(choice_of(p), key, model),
+        (None, NativeFormat::OpenAi | NativeFormat::Provider) => {
+            Config::new(Format::OpenAi, e.base_url.clone(), key, model)
+        }
+        (None, NativeFormat::Anthropic) => Config::new(Format::Anthropic, e.base_url.clone(), key, model),
+        (None, NativeFormat::Responses) => Config::new(Format::Responses, e.base_url.clone(), key, model),
     };
-    let mut c =
-        claude_switch_agent::Config::new(format, e.base_url.clone(), claude_switch_agent::Secret::new(key), model);
     c.context_window = e.models.iter().find(|m| m.id == model).and_then(|m| m.context_window);
     // A subagent may run on another model of the same endpoint (E10).
     c.subagent_models = e.models.iter().map(|m| m.id.clone()).filter(|m| m != model).collect();
+    c.subagent_windows =
+        e.models.iter().filter(|m| m.id != model).filter_map(|m| Some((m.id.clone(), m.context_window?))).collect();
     if let Some(effort) = effort.and_then(claude_switch_agent::Effort::from_wire) {
         c.effort = effort;
     }
     c
+}
+
+/// Whether an endpoint keeps a conversation's cache between turns for long enough that an early
+/// summary is worth waiting for the cache to go cold.
+pub(crate) fn keeps_cache(e: &Endpoint) -> bool {
+    let marks = |p: &claude_switch_core::config::Provider| {
+        claude_switch_agent::providers::find(&p.id).is_some_and(|p| p.family.marks_cache())
+    };
+    e.provider.as_ref().map_or_else(|| e.caches_between_turns(), marks)
 }
 
 /// The endpoint and model a new tab uses: the first endpoint that has a model read.
@@ -248,22 +303,22 @@ impl AppState {
 
     /// Every model of every endpoint, as the model picker lists them: the endpoint is the
     /// provider, effort levels are the variants.
-    pub(crate) fn native_models(&self) -> Vec<crate::opencode_chat::types::ModelInfo> {
+    pub(crate) fn native_models(&self) -> Vec<crate::native_chat::ModelLookupEntry> {
         let mut out = Vec::new();
         for e in &self.config.native_agent.endpoints {
+            let plain = agent_config_at(e, String::new(), "", None);
             for m in &e.models {
-                let format = match e.format {
-                    NativeFormat::OpenAi => claude_switch_agent::Format::OpenAi,
-                    NativeFormat::Anthropic => claude_switch_agent::Format::Anthropic,
-                    NativeFormat::Responses => claude_switch_agent::Format::Responses,
-                };
-                out.push(crate::opencode_chat::types::ModelInfo {
-                    provider: e.name.clone(),
-                    id: m.id.clone(),
-                    name: m.id.clone(),
-                    variants: m.efforts.clone(),
-                    images: claude_switch_agent::probe::takes_pictures(format, &m.id),
-                });
+                out.push((
+                    plain.catalogue().to_owned(),
+                    plain.provider.is_none(),
+                    crate::opencode_chat::types::ModelInfo {
+                        provider: e.name.clone(),
+                        id: m.id.clone(),
+                        name: m.id.clone(),
+                        variants: m.efforts.clone(),
+                        images: None,
+                    },
+                ));
             }
         }
         out
@@ -408,6 +463,8 @@ impl AppState {
         for known in ["OPENAI_API_KEY", "OPENCODE_SERVER_PASSWORD", "BRAVE_API_KEY", "TAVILY_API_KEY", "EXA_API_KEY"] {
             names.push(known.to_owned());
         }
+        let providers = claude_switch_agent::providers::all().iter().map(|p| p.key_env.clone());
+        names.extend(providers.filter(|name| !name.is_empty()));
         names.sort();
         names.dedup();
         names
@@ -618,6 +675,17 @@ impl AppState {
             .ok_or_else(|| crate::native_chat::ENDPOINT_CHANGED.into())
     }
 
+    pub(crate) fn native_key_saved(&self, name: &str, origin: &str) {
+        for live in self.native_lives.values() {
+            if let (Some(endpoint), Some(changed)) = (&live.endpoint, &live.key_changed)
+                && endpoint.secret() == name
+                && claude_switch_agent::providers::origin(&endpoint.base_url).as_deref() == Some(origin)
+            {
+                changed.store(true, Ordering::Release);
+            }
+        }
+    }
+
     /// The pane of a native chat, on its session's history file, with `draft` in the box; a
     /// handover's draft is sent by itself once the pane is ready (`arm_handover`).
     fn native_pane(
@@ -643,7 +711,20 @@ impl AppState {
         preview: Option<claude_switch_agent::Session>,
     ) -> Result<NativeParts, String> {
         let endpoint = self.endpoint(&native.endpoint)?;
-        let mut config = config_for(&self.source, &endpoint, &native.model, native.effort.as_deref())?;
+        let saved_key = !endpoint.chatgpt && endpoint.key_env.is_none() && !self.source.is_demo();
+        let key_loader: Option<claude_switch_agent::KeyLoader> = saved_key.then(|| {
+            let source = self.source.clone();
+            let saved_for = endpoint.clone();
+            let load: claude_switch_agent::KeyLoader =
+                Arc::new(move || key_of(&source, &saved_for).map(claude_switch_agent::Secret::new));
+            load
+        });
+        let mut config = if saved_key && self.native_page.key_is_changing(&endpoint.secret()) {
+            check_endpoint_address(&endpoint)?;
+            agent_config_at(&endpoint, String::new(), &native.model, native.effort.as_deref())
+        } else {
+            config_for(&self.source, &endpoint, &native.model, native.effort.as_deref())?
+        };
         config.cwd = folder.to_path_buf();
         config.rules = self.native_rules(folder, native).shared();
         config.shell_env_remove = self.native_env_remove();
@@ -681,13 +762,20 @@ impl AppState {
                 (crate::source::Source::Real(_), Some(previous)) => previous.reopen_file(config.clone(), session_wake),
                 (crate::source::Source::Real(roots), None) => {
                     let file = claude_switch_core::config::native_history(roots, folder, &native.session);
-                    claude_switch_agent::Session::open_file(native.session.clone(), config.clone(), &file, session_wake)
+                    claude_switch_agent::Session::open_tab(
+                        native.session.clone(),
+                        config.clone(),
+                        Some(&file),
+                        session_wake,
+                        key_loader,
+                    )
                 }
-                (crate::source::Source::Demo, _) => claude_switch_agent::Session::open(
+                (crate::source::Source::Demo, _) => claude_switch_agent::Session::open_tab(
                     native.session.clone(),
                     config.clone(),
-                    Default::default(),
+                    None,
                     session_wake,
+                    key_loader,
                 ),
             }
         }
@@ -697,6 +785,7 @@ impl AppState {
             ModelRef { provider: endpoint.name.clone(), id: native.model.clone(), variant: native.effort.clone() };
         let meter = Arc::new(crate::native_chat::Meter::default());
         let history = session.history_file();
+        let key_changed = saved_key.then(|| session.key_change_flag());
         let port =
             crate::native_chat::NativePort::new(session, model, config.context_window, meter.clone(), wake.clone())
                 .with_models(self.native_models())
@@ -716,7 +805,7 @@ impl AppState {
         if self.window_focused {
             pane.focus(Instant::now(), true);
         }
-        Ok((pane, Live { meter, history, endpoint: Some(endpoint), rules, ..Live::default() }))
+        Ok((pane, Live { meter, history, endpoint: Some(endpoint), key_changed, rules, ..Live::default() }))
     }
 
     /// The native tab's menu: no terminal, picker or flip, as OpenCode's has.
@@ -1060,12 +1149,9 @@ impl AppState {
             let point = threshold(prefs.auto_point, window);
             let at_point = full || point.is_some_and(|p| tokens >= p);
             // The cold-cache rule (the Magic Context research): on a tab whose history is cached
-            // between turns (Claude and Codex through the gateway, ChatGPT signed in), an automatic
-            // summary may land early, from half the point, once the tab has been idle for its
-            // endpoint's cold wait. The wait is an estimate set just before the gateway gives an
-            // idle conversation up, so its cache has usually gone by then. At the point itself the
-            // summary lands at once.
-            let caches = endpoint.is_some_and(Endpoint::caches_between_turns);
+            // between turns, an automatic summary may land early, from half the point, once the
+            // tab has been idle for its endpoint's cold wait. At the point itself it lands at once.
+            let caches = endpoint.is_some_and(keeps_cache);
             let early = !at_point
                 && caches
                 && prefs.auto == AutoHandover::Automatic

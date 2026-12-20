@@ -610,7 +610,8 @@ fn a_side_question_starts_as_the_tabs_own_request_does() {
 }
 
 /// A fork starts as the tab's own request did at its prompt: the tab's system prompt and tools,
-/// then the same messages, with the developer message of a ChatGPT sign-in.
+/// then the same messages, a picture among them where the session's rule lets it go, with the
+/// developer message of a ChatGPT sign-in.
 #[test]
 fn a_fork_starts_as_the_tab_did_at_its_prompt() {
     for signed in [false, true] {
@@ -620,18 +621,26 @@ fn a_fork_starts_as_the_tab_did_at_its_prompt() {
             }
             let d = Dir::project(&format!("fork-{signed}-{format:?}"));
             let file = d.0.join("s.jsonl");
-            let model = FakeModel::start(vec![
+            let server = FakeModel::start(vec![
                 reply(format, &["First."], &[]),
                 reply(format, &["Second."], &[]),
                 reply(format, &["Again."], &[]),
             ]);
-            let mut c = config(&model, format, &d.work());
+            let mut c = config(&server, format, &d.work());
+            // The gateway's own name of a model the catalogue does not know: on the user's
+            // endpoint it takes pictures.
+            c.model = "sonnet[1m]".into();
             if signed {
-                c.signed = Some(signed_in(&model.url));
+                c.signed = Some(signed_in(&server.url));
             }
             let at = {
                 let tab = Tab::open(c.clone(), &file);
-                tab.turn("One");
+                assert!(tab.session.supports_images(), "{format:?}, signed {signed}");
+                tab.session.send(claude_switch_agent::Prompt {
+                    text: "One".into(),
+                    pictures: vec![("image/png".into(), "AQID".into())],
+                });
+                tab.settle();
                 let id = tab.session.send("Two");
                 tab.settle();
                 id
@@ -639,11 +648,11 @@ fn a_fork_starts_as_the_tab_did_at_its_prompt() {
             let fork = d.0.join("fork.jsonl");
             History::fork_before(&file, &fork, "fork", &at).unwrap();
             Tab::open(c, &fork).turn("Again");
-            let r = model.model_requests();
+            let r = server.model_requests();
             assert_eq!(r.len(), 3, "{format:?}, signed {signed}");
             extends(format, &r[0], &r[1], "the second turn");
             // The fork's request: the tab's system prompt and tools, then the second turn's
-            // messages but its last.
+            // messages but its last, the picture with them as the tab sent it.
             let (own, forked) = (parts(format, &r[1]).1, parts(format, &r[2]).1);
             if !signed {
                 assert_eq!(system(format, &r[1]), system(format, &r[2]), "{format:?}: the system prompt");
@@ -655,11 +664,43 @@ fn a_fork_starts_as_the_tab_did_at_its_prompt() {
             );
             let kept = own.len() - 1;
             starts_with(format, &own[..kept], &forked, "the fork");
+            assert!(forked[..kept].concat().contains("AQID"), "{format:?}, signed {signed}: the picture went");
             assert!(forked.last().unwrap().contains("Again") && !forked.last().unwrap().contains("Two"));
             if signed {
                 let first: Value = serde_json::from_str(&forked[0]).unwrap();
                 assert_eq!(first["role"], "developer");
             }
+        }
+    }
+}
+
+/// The one rule for pictures holds for a side question as for the turn's own request: a model
+/// the catalogue does not know on the user's endpoint takes them (`sonnet[1m]`), and a text-only
+/// model it knows gets the omission marker in their place.
+#[test]
+fn a_side_question_follows_the_sessions_rule_for_pictures() {
+    for (format, model, pictures) in
+        [(Format::Anthropic, "sonnet[1m]", true), (Format::OpenAi, "text-embedding-3-small", false)]
+    {
+        let d = Dir::project(&format!("btw-pictures-{}", if pictures { "unknown" } else { "text-only" }));
+        let server = FakeModel::start(vec![reply(format, &["A dot."], &[]), reply(format, &["A dot too."], &[])]);
+        let mut c = config(&server, format, &d.work());
+        c.model = model.into();
+        let tab = Tab::open(c, &d.0.join("s.jsonl"));
+        assert_eq!(tab.session.supports_images(), pictures, "{model}");
+        tab.session.send(claude_switch_agent::Prompt {
+            text: "What is this?".into(),
+            pictures: vec![("image/png".into(), "AQID".into())],
+        });
+        tab.settle();
+        assert_eq!(tab.session.side_question("And now?".into()).run().unwrap().text, "A dot too.");
+        let r = server.model_requests();
+        assert_eq!(r.len(), 2, "{model}");
+        asks_like(format, &r[0], &r[1], &format!("the side question, {model}"));
+        for request in &r {
+            let sent = request.json()[history_key(format)].to_string();
+            assert_eq!(sent.contains("AQID"), pictures, "{model}: {sent}");
+            assert_eq!(sent.contains("image omitted"), !pictures, "{model}: {sent}");
         }
     }
 }

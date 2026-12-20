@@ -3,7 +3,8 @@
 //!
 //! Through the owner's gateway, user text beside tool results ends the run that waits for them
 //! and starts a fresh one; text that is nothing but `<system-reminder>` blocks goes into the run.
-//! So the message is wrapped in one, and the window shows it unwrapped.
+//! So the message is wrapped in one, and the window shows it unwrapped. A provider of the list
+//! ([`crate::providers`]) has no such run: it gets the user's words as they are.
 
 use std::sync::Arc;
 
@@ -38,6 +39,8 @@ pub(crate) type Note = Arc<dyn Fn() -> Option<Message> + Send + Sync>;
 pub(crate) struct Steer {
     pub take: Take,
     pub note: Note,
+    /// The gateway may be behind the endpoint: the message goes in wrapped.
+    pub wrapped: bool,
 }
 
 #[async_trait]
@@ -61,8 +64,11 @@ where
         if texts.is_empty() {
             return not_applicable();
         }
+        let words = |p: &crate::session::Submission| {
+            if self.wrapped { wrap(&p.prompt.text) } else { p.prompt.text.clone() }
+        };
         let mut messages: Vec<E> =
-            texts.iter().map(|p| E::from(emit.message(p.message(wrap(&p.prompt.text)).with_steer()))).collect();
+            texts.iter().map(|p| E::from(emit.message(p.message(words(p)).with_steer()))).collect();
         // After the user's words, as after a message that starts a turn: the turn may have run
         // over midnight, or a command may have changed the branch. It goes at the end, so the
         // start of the request stays as it was.

@@ -29,6 +29,7 @@ use crate::store::{Loaded, Observer, Store};
 use crate::tools::{Context, Tools};
 
 pub type Wake = Arc<dyn Fn() + Send + Sync>;
+pub type KeyLoader = Arc<dyn Fn() -> Result<crate::Secret, String> + Send + Sync>;
 
 impl Drop for Inner {
     fn drop(&mut self) {
@@ -88,7 +89,9 @@ pub struct Session {
 struct Inner {
     id: String,
     config: Config,
-    client: Client,
+    client: Mutex<Option<Arc<Client>>>,
+    key_changed: Arc<AtomicBool>,
+    key_loader: Option<KeyLoader>,
     store: Store,
     tools: Arc<Tools>,
     events: Events,
@@ -99,7 +102,7 @@ struct Inner {
     /// The undo folder is a temporary one (a session kept in memory): removed with the session.
     temp_undo: bool,
     /// A title request is out or done: asked once per session.
-    titling: AtomicBool,
+    titling: Arc<AtomicBool>,
 }
 
 #[derive(Default)]
@@ -296,7 +299,7 @@ impl Session {
     /// A session kept in memory only, with the given history.
     pub fn open(id: impl Into<String>, config: Config, history: Conversation, wake: Wake) -> anyhow::Result<Session> {
         anyhow::ensure!(crate::redact::Redactor::can_hide(&config.api_key), crate::redact::RESERVED_KEY);
-        Self::with_store(id.into(), config, history, None, wake)
+        Self::with_store(id.into(), config, history, None, wake, false, None)
     }
 
     /// A session kept in a JSONL file: read back if it exists, every change appended to it.
@@ -309,7 +312,7 @@ impl Session {
         anyhow::ensure!(crate::redact::Redactor::can_hide(&config.api_key), crate::redact::RESERVED_KEY);
         let id = id.into();
         let (history, conversation) = History::open(file, &id, &config.cwd, &config.model)?;
-        Self::with_history(id, config, history, conversation, wake)
+        Self::with_history(id, config, history, conversation, wake, false, None)
     }
 
     /// Uses the ownership already acquired by a caller that also prepares the session file.
@@ -323,7 +326,26 @@ impl Session {
         anyhow::ensure!(crate::redact::Redactor::can_hide(&config.api_key), crate::redact::RESERVED_KEY);
         let id = id.into();
         let (history, conversation) = History::with_writer(file, &id, &config.cwd, &config.model, writer)?;
-        Self::with_history(id, config, history, conversation, wake)
+        Self::with_history(id, config, history, conversation, wake, false, None)
+    }
+
+    /// Opens a tab's history on the window thread and builds its client on the first turn's worker.
+    pub fn open_tab(
+        id: impl Into<String>,
+        config: Config,
+        file: Option<&std::path::Path>,
+        wake: Wake,
+        key_loader: Option<KeyLoader>,
+    ) -> anyhow::Result<Session> {
+        anyhow::ensure!(crate::redact::Redactor::can_hide(&config.api_key), crate::redact::RESERVED_KEY);
+        let id = id.into();
+        match file {
+            Some(file) => {
+                let (history, conversation) = History::open(file, &id, &config.cwd, &config.model)?;
+                Self::with_history(id, config, history, conversation, wake, true, key_loader)
+            }
+            None => Self::with_store(id, config, Conversation::empty(), None, wake, true, key_loader),
+        }
     }
 
     fn with_history(
@@ -332,12 +354,14 @@ impl Session {
         history: History,
         mut conversation: Conversation,
         wake: Wake,
+        defer_client: bool,
+        key_loader: Option<KeyLoader>,
     ) -> anyhow::Result<Session> {
         let history = history.without_key(&config.api_key);
         if history.writer_status().is_ok() {
             Self::recover_results(&history, &mut conversation)?;
         }
-        Self::with_store(id, config, conversation, Some(Arc::new(history)), wake)
+        Self::with_store(id, config, conversation, Some(Arc::new(history)), wake, defer_client, key_loader)
     }
 
     fn recover_results(history: &History, conversation: &mut Conversation) -> anyhow::Result<()> {
@@ -376,7 +400,15 @@ impl Session {
         let cwd = config.cwd.clone();
         let model = config.model.clone();
         file.replace_writer(&model, &cwd, |history, conversation| {
-            Self::with_store(self.inner.id.clone(), config, conversation, Some(Arc::new(history)), wake)
+            Self::with_store(
+                self.inner.id.clone(),
+                config,
+                conversation,
+                Some(Arc::new(history)),
+                wake,
+                self.inner.key_loader.is_some(),
+                self.inner.key_loader.clone(),
+            )
         })
     }
 
@@ -425,12 +457,14 @@ impl Session {
         history: Conversation,
         file: Option<Arc<History>>,
         wake: Wake,
+        defer_client: bool,
+        key_loader: Option<KeyLoader>,
     ) -> anyhow::Result<Session> {
         // Assembled once: the same text on every request of the session, for the provider's cache.
         if config.system_prompt.is_empty() {
             config.system_prompt = crate::prompt::system(&crate::prompt::Environment::here(&config.cwd));
         }
-        let client = provider::build_for_session(&config, &id)?;
+        let client = if defer_client { None } else { Some(Arc::new(provider::build_for_session(&config, &id)?)) };
         let events = Events { queue: Arc::default(), wake, steering: Arc::default(), uncounted: Arc::default() };
         let store = Store::new(id.clone(), history, Arc::new(events.clone()), file.clone());
         let temp_undo = file.is_none();
@@ -474,7 +508,7 @@ impl Session {
         }
         let subagents = (!config.child).then(|| {
             let dir = file.as_ref().map(|f| f.path().with_extension("agents"));
-            Arc::new(crate::subagents::Subagents::new(&id, config.clone(), dir))
+            Arc::new(crate::subagents::Subagents::new(&id, config.clone(), dir, key_loader.clone()))
         });
         if let Some(s) = &subagents {
             tools = tools.with_subagents(s.clone(), &config.subagent_models, s.agents());
@@ -511,13 +545,15 @@ impl Session {
             events.push(asks.into_iter().map(|a| Event::Ask { id: a.id, name: a.name, input: a.input }));
         }
         let state = Arc::new(Mutex::new(state));
-        let titling = AtomicBool::new(file.as_ref().is_some_and(|f| f.title().is_some()));
+        let titling = Arc::new(AtomicBool::new(file.as_ref().is_some_and(|f| f.title().is_some())));
         Ok(Session {
             owner: true,
             inner: Arc::new(Inner {
                 id,
                 config,
-                client,
+                client: Mutex::new(client),
+                key_changed: Arc::default(),
+                key_loader,
                 store,
                 tools,
                 events,
@@ -754,10 +790,22 @@ impl Session {
             return;
         }
         let config = self.inner.config.clone();
+        let key_loader = self.inner.key_loader.clone();
+        let titling = self.inner.titling.clone();
         let events = self.inner.events.clone();
         crate::runtime::get().spawn(async move {
             // Its own client, outside the conversation's: under the session's name, this one-off
             // history would end the gateway's kept process and its cache.
+            let mut config = config;
+            if let Some(load) = &key_loader {
+                match load() {
+                    Ok(key) => config.api_key = key,
+                    Err(_) => {
+                        titling.store(false, Ordering::SeqCst);
+                        return;
+                    }
+                }
+            }
             let Ok(client) = provider::build(&config) else { return };
             let ask = Message::user().with_text(prompt);
             let Ok((reply, _)) = client.provider.complete(&client.model, TITLER, &[ask], &[]).await else {
@@ -903,14 +951,18 @@ impl Session {
         }
     }
 
-    /// The wire format it talks.
-    pub fn format(&self) -> crate::Format {
-        self.inner.config.format
+    pub fn uses_custom_endpoint(&self) -> bool {
+        self.inner.config.provider.is_none()
+    }
+
+    /// Where its model's data is looked up ([`Config::catalogue`]).
+    pub fn catalogue(&self) -> &str {
+        self.inner.config.catalogue()
     }
 
     /// Whether the selected model can receive pictures.
     pub fn supports_images(&self) -> bool {
-        self.inner.client.model.supports_vision == Some(true)
+        self.inner.client().is_ok_and(|client| client.model.supports_vision == Some(true))
     }
 
     /// The folder its tools run in.
@@ -960,18 +1012,28 @@ impl Session {
         std::mem::take(&mut q.events)
     }
 
+    /// Set this after replacing the tab's saved key to rebuild its client on the next request.
+    pub fn key_change_flag(&self) -> Arc<AtomicBool> {
+        self.inner.key_changed.clone()
+    }
+
     /// The conversation as stored.
     pub fn conversation(&self) -> Conversation {
         self.inner.store.snapshot()
     }
 
-    /// Captures the request settings and undo boundary. The worker reads the messages.
+    /// Captures the request settings and undo boundary. The worker reads the messages, and takes
+    /// the settings as the turn's own request does: the saved key, and the model with the
+    /// session's rule for pictures.
     pub fn side_question(&self, question: String) -> crate::SideRequest {
+        let inner = self.inner.clone();
         let store = self.inner.store.clone();
         let boundary = self.inner.undo.staged_message_id();
-        crate::SideRequest::new(self.inner.config.clone(), self.inner.client.model.clone(), question, move || {
-            store.snapshot_before(boundary.as_deref())
-        })
+        crate::SideRequest::new(
+            question,
+            move || Ok((inner.config_with_key()?, inner.client()?.model.clone())),
+            move || store.snapshot_before(boundary.as_deref()),
+        )
     }
 
     fn active_conversation(&self) -> Conversation {
@@ -1027,6 +1089,28 @@ impl Drop for Session {
 }
 
 impl Inner {
+    fn config_with_key(&self) -> Result<Config, String> {
+        let mut config = self.config.clone();
+        if let Some(load) = &self.key_loader {
+            config.api_key = load()?;
+        }
+        Ok(config)
+    }
+
+    fn client(&self) -> Result<Arc<Client>, String> {
+        let mut slot = self.client.lock().unwrap();
+        if self.key_changed.swap(false, Ordering::AcqRel) {
+            *slot = None;
+        }
+        if let Some(client) = &*slot {
+            return Ok(client.clone());
+        }
+        let config = self.config_with_key()?;
+        let client = Arc::new(provider::build_for_session(&config, &self.id).map_err(|e| e.to_string())?);
+        *slot = Some(client.clone());
+        Ok(client)
+    }
+
     /// Makes the staged undo, if any, final: the undone messages leave the conversation.
     fn commit_staged(&self) -> Result<(), String> {
         let Some(staged) = self.undo.staged() else { return Ok(()) };
@@ -1134,7 +1218,7 @@ impl Inner {
 
     /// Answers every call that waits as left unrun (the machine's own "interrupted" result), so
     /// the history stays whole.
-    async fn close_asks(&self) {
+    async fn close_asks(self: &Arc<Self>) {
         let cancel = CancellationToken::new();
         cancel.cancel();
         let _ = self.turn(cancel).await;
@@ -1142,17 +1226,27 @@ impl Inner {
 
     /// One user turn: the machine runs until the model stops, the turn is stopped, or calls wait
     /// for an answer (`None`: the asks are out as events).
-    async fn turn(&self, cancel: CancellationToken) -> Option<End> {
-        let runner: InferenceRunner<'static, Loaded, crate::store::Effect> =
-            InferenceRunner::new(self.client.provider.clone(), self.client.model.clone()).with_request_preparer(
-                Arc::new(crate::machine::Preparer {
+    async fn turn(self: &Arc<Self>, cancel: CancellationToken) -> Option<End> {
+        let client = match self.client() {
+            Ok(client) => client,
+            Err(message) => return Some(End::Failed { kind: event::Failure::Other, message }),
+        };
+        let request_provider = if self.key_loader.is_some() {
+            Arc::new(reload::Reloading { session: self.clone(), original: client.provider.clone() })
+                as Arc<dyn oi_kit_providers::base::Provider>
+        } else {
+            client.provider.clone()
+        };
+        let runner: InferenceRunner<'_, Loaded, crate::store::Effect> =
+            InferenceRunner::new(request_provider, client.model.clone()).with_request_preparer(Arc::new(
+                crate::machine::Preparer {
                     system: self.config.system_prompt.clone(),
                     calling: {
                         let events = self.events.clone();
                         Box::new(move || events.push([Event::Calling]))
                     },
-                }),
-            );
+                },
+            ));
         let tools: ToolOperation<Loaded> = ToolOperation::new().with_provider(self.tools.clone());
         let approval = ToolApprovalOperation::new(Arc::new(crate::approval::Policy {
             rules: self.config.rules.clone(),
@@ -1184,13 +1278,13 @@ impl Inner {
         // again after the message, where a message that starts a turn has its note.
         let (store, cwd) = (self.store.clone(), self.config.cwd.clone());
         let note: crate::steer::Note = Arc::new(move || crate::prompt::fresh_note(&store.snapshot(), &cwd));
-        let steps: Vec<Step<'static, Loaded, crate::store::Effect>> = vec![
+        let steps: Vec<Step<'_, Loaded, crate::store::Effect>> = vec![
             Step::Operation(Arc::new(ExitOnErrorOperation)),
             Step::Operation(Arc::new(approval)),
             Step::Operation(Arc::new(tools)),
             Step::Operation(Arc::new(UnhandledToolCallsOperation::new())),
             Step::Operation(Arc::new(MaxTurnsOperation::new(self.config.max_turns))),
-            Step::Operation(Arc::new(crate::steer::Steer { take, note })),
+            Step::Operation(Arc::new(crate::steer::Steer { take, note, wrapped: self.config.provider.is_none() })),
             Step::Inference(Arc::new(runner)),
         ];
         let machine = StateMachine::new(steps, cancel.clone());
@@ -1459,5 +1553,57 @@ mod tests {
         assert!(reader.conversation().last().unwrap().as_concat_text().contains("Second answer."));
         drop(reader);
         std::fs::remove_dir_all(dir).unwrap();
+    }
+}
+
+mod reload;
+
+#[cfg(test)]
+mod tab_tests {
+    use super::*;
+
+    #[test]
+    fn opening_a_tab_defers_building_the_provider_client() {
+        let mut config = Config::new(crate::Format::OpenAi, "http://localhost", crate::Secret::new(""), "model");
+        config.system_prompt = "Test".into();
+        config.claude_home = None;
+        let session = Session::open_tab("tab".into(), config, None, Arc::new(|| {}), None).unwrap();
+        assert!(session.inner.client.lock().unwrap().is_none());
+    }
+
+    #[test]
+    fn replacing_a_saved_key_discards_the_cached_client() {
+        let config = Config::new(crate::Format::OpenAi, "http://localhost", crate::Secret::new(""), "model");
+        let reads = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counted = reads.clone();
+        let load: KeyLoader = Arc::new(move || {
+            let n = counted.fetch_add(1, Ordering::Relaxed);
+            Ok(crate::Secret::new(format!("fixture-{n}")))
+        });
+        let session = Session::open_tab("replace-key".into(), config, None, Arc::new(|| {}), Some(load)).unwrap();
+        let old = session.inner.client().unwrap();
+        session.key_change_flag().store(true, Ordering::Release);
+        let new = session.inner.client().unwrap();
+        assert!(!Arc::ptr_eq(&old, &new));
+        assert_eq!(reads.load(Ordering::Relaxed), 2);
+    }
+
+    #[test]
+    fn a_client_can_retry_after_the_key_arrives() {
+        let config = Config::new(crate::Format::OpenAi, "http://localhost", crate::Secret::new(""), "model");
+        let ready = Arc::new(AtomicBool::new(false));
+        let load: KeyLoader = {
+            let ready = ready.clone();
+            Arc::new(move || {
+                ready
+                    .load(Ordering::Relaxed)
+                    .then(|| crate::Secret::new("fixture"))
+                    .ok_or_else(|| "A save is in progress.".to_owned())
+            })
+        };
+        let session = Session::open_tab("tab-key".into(), config, None, Arc::new(|| {}), Some(load)).unwrap();
+        assert!(session.inner.client().is_err());
+        ready.store(true, Ordering::Relaxed);
+        assert!(session.inner.client().is_ok());
     }
 }

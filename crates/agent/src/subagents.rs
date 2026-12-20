@@ -141,6 +141,7 @@ type Relay = Arc<dyn Fn(Event) + Send + Sync>;
 pub struct Subagents {
     parent: String,
     config: Config,
+    key_loader: Option<crate::KeyLoader>,
     dir: Option<PathBuf>,
     limit: Mutex<usize>,
     running: Mutex<usize>,
@@ -161,11 +162,17 @@ fn now_ms() -> i64 {
 
 impl Subagents {
     /// `config` is the parent's, its system prompt assembled; children's files go in `dir`.
-    pub(crate) fn new(parent: &str, config: Config, dir: Option<PathBuf>) -> Subagents {
+    pub(crate) fn new(
+        parent: &str,
+        config: Config,
+        dir: Option<PathBuf>,
+        key_loader: Option<crate::KeyLoader>,
+    ) -> Subagents {
         let agents = crate::agents::load(&config.cwd, config.claude_home.as_deref());
         Subagents {
             parent: parent.to_owned(),
             config,
+            key_loader,
             dir,
             limit: Mutex::new(DEFAULT_LIMIT),
             running: Mutex::new(0),
@@ -390,6 +397,12 @@ impl Subagents {
 
     async fn run_child(&self, child: &Child) -> Result<String, String> {
         let mut config = self.config.clone();
+        if let Some(load) = &self.key_loader {
+            config.api_key = load()?;
+        }
+        if child.model != config.model {
+            config.context_window = config.subagent_windows.get(&child.model).copied();
+        }
         config.model = child.model.clone();
         config.system_prompt = format!("{}{CHILD_PROMPT}", self.config.system_prompt);
         if let Some(agent) = &child.agent {
@@ -402,6 +415,7 @@ impl Subagents {
             config.effort = effort;
         }
         config.subagent_models = Vec::new();
+        config.subagent_windows.clear();
         config.child = true;
         let woke = Arc::new(tokio::sync::Notify::new());
         let wake: crate::session::Wake = {

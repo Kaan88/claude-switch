@@ -8,8 +8,9 @@
 //! Commands the agent does not have (models, agents, slash commands, compaction, undo, sessions)
 //! are answered with a notice and their text put back, never dropped.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::sync::{Arc, Mutex, Weak};
+use std::time::Duration;
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use claude_switch_agent::shown::{Shown, ShownKind};
@@ -45,6 +46,15 @@ pub enum CompactionOutcome {
 }
 pub const ENDPOINT_CHANGED: &str =
     "This tab's endpoint changed. Choose a model again or restore the endpoint in Settings.";
+
+const CHECKING_PICTURES: &str = "Checking whether this model can take pictures.";
+const PICTURES_UNKNOWN: &str =
+    "Could not tell if this model can take pictures. Your message and pictures were kept unsent.";
+const PICTURES_UNSUPPORTED: &str = "This model can’t take pictures. Your message and pictures were kept unsent.";
+
+pub(crate) type ModelLookupEntry = (String, bool, ModelInfo);
+
+type ModelLookup = mdshared_app::job::Job<Vec<ModelInfo>>;
 
 /// What the tab reads of its chat without the pane: the context in use and how the last turn
 /// ended, for the handover point (N8).
@@ -151,6 +161,9 @@ pub struct NativePort {
 
 struct Inner {
     session: Arc<Session>,
+    model_lookup: Option<ModelLookup>,
+    picture_wait: Option<mdshared_app::job::Job<()>>,
+    waiting_for_pictures: Vec<String>,
     status: Status,
     status_changed: bool,
     endpoint_warning: bool,
@@ -201,13 +214,35 @@ struct Inner {
 impl NativePort {
     /// A port over `session`. The first drain gives the whole conversation and the status.
     /// The models the picker offers; without it, only the tab's own.
-    pub fn with_models(self, models: Vec<ModelInfo>) -> NativePort {
+    pub fn with_models(self, mut models: Vec<ModelLookupEntry>) -> NativePort {
         {
             let mut inner = self.inner.lock().unwrap();
-            if !models.is_empty() {
-                inner.status.models = models;
-                inner.status_changed = true;
+            // A resumed or manually named model may be absent from the endpoint's saved list.
+            for model in &inner.status.models {
+                if !models.iter().any(|(_, _, m)| m.provider == model.provider && m.id == model.id) {
+                    models.push((
+                        inner.session.catalogue().into(),
+                        inner.session.uses_custom_endpoint(),
+                        model.clone(),
+                    ));
+                }
             }
+            inner.status.models = models.iter().map(|(_, _, m)| m.clone()).collect();
+            let wake = self.wake.clone();
+            inner.model_lookup = ModelLookup::start(
+                move || wake(),
+                move |_, _| {
+                    models
+                        .into_iter()
+                        .map(|(catalogue, custom, mut model)| {
+                            model.images = claude_switch_agent::probe::picture_support(&catalogue, &model.id, custom);
+                            model
+                        })
+                        .collect()
+                },
+            )
+            .ok();
+            inner.status_changed = true;
         }
         self
     }
@@ -254,7 +289,6 @@ impl NativePort {
     ) -> NativePort {
         let session = Arc::new(session);
         *meter.session.lock().unwrap() = Arc::downgrade(&session);
-        let images = claude_switch_agent::probe::takes_pictures(session.format(), &model.id);
         let mut status = Status {
             link: LinkState::Ready { version: "native".into() },
             loaded: true,
@@ -264,7 +298,7 @@ impl NativePort {
                 id: model.id.clone(),
                 name: model.id.clone(),
                 variants: Vec::new(),
-                images,
+                images: None,
             }],
             ..Status::default()
         };
@@ -275,6 +309,9 @@ impl NativePort {
         status.panels.context.limit = context_window;
         let mut inner = Inner {
             session,
+            model_lookup: None,
+            picture_wait: None,
+            waiting_for_pictures: Vec::new(),
             status,
             status_changed: true,
             endpoint_warning: false,
@@ -361,6 +398,33 @@ impl Inner {
     }
 
     fn send_text(&mut self, id: String, text: PromptText) {
+        if !text.pictures.is_empty() {
+            if self.waiting_for_pictures.contains(&id) {
+                return;
+            }
+            match self.picture_support() {
+                Some(true) => {}
+                Some(false) => return self.picture_unsent(&id, text, PICTURES_UNSUPPORTED),
+                None if self.model_lookup.is_some() => {
+                    if self.picture_wait.is_none() {
+                        let wake = self.wake.clone();
+                        self.picture_wait = mdshared_app::job::Job::start(
+                            move || wake(),
+                            |_, _| std::thread::sleep(Duration::from_secs(2)),
+                        )
+                        .ok();
+                    }
+                    if self.picture_wait.is_some() {
+                        self.waiting_for_pictures.push(id.clone());
+                        self.set_outgoing(&id, text, SendState::Held);
+                        self.notice(CHECKING_PICTURES);
+                        return;
+                    }
+                    return self.picture_unsent(&id, text, PICTURES_UNKNOWN);
+                }
+                None => return self.picture_unsent(&id, text, PICTURES_UNKNOWN),
+            }
+        }
         let was_read_only = self.session.writer_status().is_err();
         match self.session.try_take_writer() {
             Ok(_) if was_read_only => {
@@ -389,6 +453,39 @@ impl Inner {
         self.set_outgoing(&id, text.clone(), state);
         self.waiting.insert(submission, (id, text));
         self.start_turn();
+    }
+
+    fn picture_support(&self) -> Option<bool> {
+        crate::opencode_chat::types::image_support(self.status.model.as_ref(), &self.status.models)
+    }
+
+    fn picture_unsent(&mut self, id: &str, text: PromptText, why: &str) {
+        self.set_outgoing(id, text, SendState::Failed(why.into()));
+        self.notice(why);
+    }
+
+    fn finish_picture_wait(&mut self) {
+        if self.waiting_for_pictures.is_empty() {
+            return;
+        }
+        if self.model_lookup.is_some()
+            && self.picture_wait.as_ref().and_then(mdshared_app::job::Job::finished).is_none()
+        {
+            return;
+        }
+        self.picture_wait = None;
+        if self.status.notice.as_deref() == Some(CHECKING_PICTURES) {
+            self.status.notice = None;
+            self.status_changed = true;
+        }
+        for id in std::mem::take(&mut self.waiting_for_pictures) {
+            let Some(outgoing) = self.status.outgoing.iter().find(|o| o.id == id).cloned() else { continue };
+            match self.picture_support() {
+                Some(true) => self.send_text(id, outgoing.text),
+                Some(false) => self.picture_unsent(&id, outgoing.text, PICTURES_UNSUPPORTED),
+                None => self.picture_unsent(&id, outgoing.text, PICTURES_UNKNOWN),
+            }
+        }
     }
 
     fn set_outgoing(&mut self, id: &str, text: PromptText, state: SendState) {
@@ -596,6 +693,7 @@ impl Inner {
                 }
                 let o = self.status.outgoing.remove(i);
                 self.waiting.retain(|_, (w, _)| *w != o.id);
+                self.waiting_for_pictures.retain(|w| *w != o.id);
                 self.early.push(Update::PutBack { id: o.id, text: o.text });
                 self.status_changed = true;
             }
@@ -847,7 +945,7 @@ impl Inner {
                 context.step_model = self.status.model.clone();
                 // An estimate from the catalogue's prices; once one call is priced, the sum is.
                 let model = self.status.model.as_ref().map(|m| m.id.as_str()).unwrap_or_default();
-                match claude_switch_agent::probe::estimate_cost(self.session.format(), model, &u) {
+                match claude_switch_agent::probe::estimate_cost(self.session.catalogue(), model, &u) {
                     Some(usd) => {
                         let nanos = (usd * 1e9).round() as u64;
                         context.total_cost_nanos = context.total_cost_nanos.saturating_add(nanos);
@@ -992,6 +1090,14 @@ impl Inner {
     }
 
     fn drain(&mut self) -> Vec<Update> {
+        if let Some(models) = self.model_lookup.as_ref().and_then(ModelLookup::finished) {
+            self.model_lookup = None;
+            if let Some(models) = models {
+                self.status.models = models;
+                self.status_changed = true;
+            }
+        }
+        self.finish_picture_wait();
         for e in self.session.drain() {
             self.event(e);
         }

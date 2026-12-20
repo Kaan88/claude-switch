@@ -56,9 +56,9 @@ start after those are merged. Measure before and after each.
    keep 48 MB of pictures (`B/view/model.rs:1032`).
 5. **Finished subagents keep their whole session** until the tab closes (`A/subagents.rs:323`), though it is on disk too.
 6. **Background shells** keep up to 1 MB each, even after they end (`A/tools/shells.rs:16`).
-7. **The model catalogue**, roughly 10 MB kept and more while loading: the first native tab calls `takes_pictures`
-   (`B/native_chat.rs:233`, `A/probe.rs:87`), which loads oi-kit's 9,945 models (6.7 MB of JSON) for good; prices use it
-   too (`B/native_chat.rs:770`). Check whether oi-kit loads it by itself anyway.
+7. **The model catalogue**, roughly 10 MB kept and more while loading: oi-kit holds its bundled
+   catalogue for the life of the process after its first lookup. Native tabs resolve picture
+   support and initialize their model clients on workers. Cost estimates also use the catalogue.
 
 Already good: only 12 Markdown answers keep their drawing data, shared by all tabs (`B/view/preview.rs:1549`). The CI memory
 test would miss most of this: Linux only, one tiny file read repeatedly, the pane never opened.

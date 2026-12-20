@@ -1,4 +1,5 @@
-//! The model client for a [`Config`]: one of oi-kit's two providers against the gateway's address.
+//! The model client for a [`Config`]: one of oi-kit's two providers against the gateway's address,
+//! or a provider of oi-kit's list ([`crate::providers`]).
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -77,7 +78,7 @@ pub fn session_value(id: &str) -> String {
 }
 
 /// A model call may take long: the gateway holds a Claude Code run behind it.
-const READ_TIMEOUT: Duration = Duration::from_secs(600);
+pub(crate) const READ_TIMEOUT: Duration = Duration::from_secs(600);
 
 /// The address without a trailing `/` or `/v1`: the paths below add their own.
 pub(crate) fn root(base_url: &str) -> String {
@@ -103,16 +104,24 @@ pub fn build_for_session(config: &Config, session: &str) -> anyhow::Result<Clien
 
 fn build_with(config: &Config, session: Option<&str>) -> anyhow::Result<Client> {
     crate::runtime::install_crypto();
+    if let Some(choice) = &config.provider {
+        return crate::providers::build(config, choice, session);
+    }
     let root = root(&config.base_url);
     let key = config.api_key.expose().to_string();
     let effort = config.effort.wire();
+    // Without it oi-kit puts a line of text in a picture's place. A model the catalogue does not
+    // know gets the picture: the gateway's names often are not there, and its refusal says more
+    // than an answer about a picture the model never saw.
+    let pictures = crate::probe::picture_support(config.catalogue(), &config.model, true).unwrap_or(false);
     let mut model = ModelConfig::new(&config.model)
         .with_context_limit(config.context_window.map(|w| w as usize))
-        .with_vision_support(false);
+        .with_vision_support(pictures);
     let provider: Arc<dyn Provider> = match config.format {
         Format::OpenAi => {
             let auth = if key.is_empty() { AuthMethod::NoAuth } else { AuthMethod::BearerToken(key) };
-            let mut client = ApiClient::with_timeout_and_tls(format!("{root}/v1"), auth, READ_TIMEOUT, None)?;
+            let mut client = ApiClient::with_timeout_and_tls(format!("{root}/v1"), auth, READ_TIMEOUT, None)?
+                .with_same_origin_redirects()?;
             if let Some(s) = session {
                 client = client.with_header(SESSION_HEADER, s)?.with_header(USAGE_HEADER, "response")?;
             }
@@ -131,7 +140,8 @@ fn build_with(config: &Config, session: Option<&str>) -> anyhow::Result<Client> 
                 None if key.is_empty() => AuthMethod::NoAuth,
                 None => AuthMethod::BearerToken(key),
             };
-            let client = ApiClient::with_timeout_and_tls(format!("{root}/v1"), auth, READ_TIMEOUT, None)?;
+            let client = ApiClient::with_timeout_and_tls(format!("{root}/v1"), auth, READ_TIMEOUT, None)?
+                .with_same_origin_redirects()?;
             model = model.with_merged_request_params(HashMap::from([
                 ("reasoning_effort".to_string(), json!(effort)),
                 ("store".to_string(), json!(false)),
@@ -144,7 +154,8 @@ fn build_with(config: &Config, session: Option<&str>) -> anyhow::Result<Client> 
             match &config.signed {
                 Some(signed) => {
                     let auth = AuthMethod::Custom(Box::new(crate::chatgpt::Auth(signed.clone())));
-                    let client = ApiClient::with_timeout_and_tls(format!("{root}/v1"), auth, READ_TIMEOUT, None)?;
+                    let client = ApiClient::with_timeout_and_tls(format!("{root}/v1"), auth, READ_TIMEOUT, None)?
+                        .with_same_origin_redirects()?;
                     Arc::new(signed_responses::SignedResponses::new(guarded(config, client)?, instructions, signed)?)
                 }
                 None => Arc::new(instructions),
@@ -157,6 +168,7 @@ fn build_with(config: &Config, session: Option<&str>) -> anyhow::Result<Client> 
                 AuthMethod::ApiKey { header_name: "x-api-key".into(), key }
             };
             let mut client = ApiClient::with_timeout_and_tls(root, auth, READ_TIMEOUT, None)?
+                .with_same_origin_redirects()?
                 .with_header("anthropic-version", ANTHROPIC_API_VERSION)?;
             if let Some(s) = session {
                 client = client.with_header(SESSION_HEADER, s)?;
@@ -175,7 +187,7 @@ fn build_with(config: &Config, session: Option<&str>) -> anyhow::Result<Client> 
             )
         }
     };
-    Ok(Client { provider, model })
+    Ok(Client { provider: crate::providers::redacted(provider, config.api_key.clone()), model })
 }
 
 /// `client` with the session's [`Config::request_guard`] asked before every request it sends,

@@ -31,17 +31,49 @@ fn open(model: &FakeModel, cwd: &std::path::Path) -> Pane {
 
 /// A port that has not been drained yet, as a new tab's pane gets it.
 fn open_port(model: &FakeModel, cwd: &std::path::Path) -> (NativePort, mpsc::Receiver<()>) {
+    open_port_on(model, cwd, Format::Anthropic, "sonnet")
+}
+
+fn open_port_on(
+    model: &FakeModel,
+    cwd: &std::path::Path,
+    format: Format,
+    id: &str,
+) -> (NativePort, mpsc::Receiver<()>) {
     let (tx, rx) = mpsc::channel();
     let tx = Mutex::new(tx);
     let wake: Wake = Arc::new(move || {
         let _ = tx.lock().unwrap().send(());
     });
-    let mut config = Config::new(Format::Anthropic, format!("{}/v1", model.url), Secret::new("k"), "sonnet");
+    let mut config = Config::new(format, format!("{}/v1", model.url), Secret::new("k"), id);
     config.cwd = cwd.to_path_buf();
     config.system_prompt = "Test.".into();
     let session = Session::open("native-1", config, Default::default(), wake.clone()).unwrap();
-    let model_ref = ModelRef { provider: "Claude".into(), id: "sonnet".into(), variant: None };
+    let model_ref = ModelRef { provider: "Claude".into(), id: id.into(), variant: None };
     (NativePort::new(session, model_ref, Some(200_000), Default::default(), wake), rx)
+}
+
+#[test]
+fn a_native_tab_receives_picture_support_from_its_model_lookup() {
+    let server = FakeModel::start(Vec::new());
+    let scratch = crate::testing::Scratch::created("cs-native-picture-lookup");
+    let (port, woke) = open_port(&server, &scratch);
+    let port = port.with_models(vec![(
+        "anthropic".into(),
+        true,
+        ModelInfo {
+            provider: "Claude".into(),
+            id: "claude-sonnet-4-5".into(),
+            name: "Claude Sonnet".into(),
+            variants: vec![],
+            images: None,
+        },
+    )]);
+    assert_eq!(port.inner.lock().unwrap().status.models[0].images, None);
+    let mut pane =
+        Pane { port, woke, items: BTreeMap::new(), status: Status::default(), put_back: Vec::new(), resets: 0 };
+    pane.until("picture support", |p| p.status.models.iter().any(|m| m.images == Some(true)));
+    assert!(server.requests().is_empty());
 }
 
 impl Pane {
@@ -1006,10 +1038,104 @@ fn a_dangerous_command_offers_no_always() {
 }
 
 #[test]
+fn a_picture_waits_for_model_support_and_stays_unsent_on_timeout() {
+    let dir = tempfile_dir("picture-wait");
+    let model = FakeModel::start(vec![]);
+    let pane = open(&model, &dir);
+    let (release, blocked) = mpsc::channel();
+    let mut inner = pane.port.inner.lock().unwrap();
+    inner.model_lookup = Some(
+        ModelLookup::start(
+            || {},
+            move |_, _| {
+                blocked.recv().unwrap();
+                vec![]
+            },
+        )
+        .unwrap(),
+    );
+    let text = PromptText {
+        full: "Fixture".into(),
+        pictures: Arc::new(vec![claude_switch_core::transcript::Picture::inline("image/png", vec![1])]),
+        ..Default::default()
+    };
+    inner.send_text("picture".into(), text);
+    assert_eq!(inner.status.outgoing[0].state, SendState::Held);
+    assert!(!inner.session.is_running());
+    inner.picture_wait = Some(mdshared_app::job::Job::start(|| {}, |_, _| {}).unwrap());
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !inner.waiting_for_pictures.is_empty() {
+        assert!(Instant::now() < deadline);
+        inner.finish_picture_wait();
+        std::thread::yield_now();
+    }
+    assert_eq!(inner.status.outgoing[0].state, SendState::Failed(PICTURES_UNKNOWN.into()));
+    assert_eq!(inner.status.outgoing[0].text.pictures.len(), 1);
+    assert!(model.requests().is_empty());
+    release.send(()).unwrap();
+}
+
+#[test]
+fn custom_gateway_names_get_pictures_after_lookup_in_both_formats() {
+    let dir = tempfile_dir("gateway-picture");
+    for format in [Format::Anthropic, Format::OpenAi] {
+        for id in ["sonnet[1m]", "gpt-6.2-sol", "gemini-4-neon"] {
+            let reply = if format == Format::Anthropic {
+                answer("Fixture.")
+            } else {
+                fake::openai_turn(&["Fixture."], &[], None)
+            };
+            let server = FakeModel::start(vec![reply]);
+            let (port, woke) = open_port_on(&server, &dir, format, id);
+            let port = port.with_models(vec![]);
+            let mut pane =
+                Pane { port, woke, items: BTreeMap::new(), status: Status::default(), put_back: Vec::new(), resets: 0 };
+            let png = vec![0x89, b'P', b'N', b'G', 1, 2, 3];
+            let text = PromptText {
+                full: "Fixture".into(),
+                pictures: Arc::new(vec![claude_switch_core::transcript::Picture::inline("image/png", png.clone())]),
+                ..Default::default()
+            };
+            assert!(pane.port.send(Command::Send { operation: 1, id: "picture".into(), text }));
+            pane.until("picture sent", |p| {
+                p.kinds().iter().any(|k| matches!(k, ItemKind::Assistant { markdown, .. } if markdown == "Fixture."))
+            });
+            let body = server.model_requests()[0].json();
+            assert_eq!(body["model"], id);
+            let user = body["messages"].as_array().unwrap().iter().find(|m| m["role"] == "user").unwrap();
+            let part = &user["content"][1];
+            let data = STANDARD.encode(&png);
+            if format == Format::Anthropic {
+                assert_eq!(part["source"]["data"], data);
+            } else {
+                assert_eq!(part["image_url"]["url"], format!("data:image/png;base64,{data}"));
+            }
+        }
+    }
+}
+
+#[test]
 fn a_picture_goes_with_the_prompt_and_shows_on_it() {
     let dir = tempfile_dir("picture");
     let model = FakeModel::start(vec![answer("A red dot.")]);
     let mut pane = open(&model, &dir);
+    let (release, blocked) = mpsc::channel();
+    {
+        let mut inner = pane.port.inner.lock().unwrap();
+        let mut models = inner.status.models.clone();
+        models[0].images = Some(true);
+        let wake = inner.wake.clone();
+        inner.model_lookup = Some(
+            ModelLookup::start(
+                move || wake(),
+                move |_, _| {
+                    blocked.recv().unwrap();
+                    models
+                },
+            )
+            .unwrap(),
+        );
+    }
     let png = vec![0x89, b'P', b'N', b'G', 1, 2, 3];
     let text = PromptText {
         full: "What is this?".into(),
@@ -1017,6 +1143,8 @@ fn a_picture_goes_with_the_prompt_and_shows_on_it() {
         ..PromptText::default()
     };
     assert!(pane.port.send(Command::Send { operation: 1, id: "msg-1".into(), text }));
+    assert!(model.requests().is_empty());
+    release.send(()).unwrap();
     pane.until("answered", |p| {
         p.status.run == RunState::Idle
             && p.kinds().iter().any(|k| matches!(k, ItemKind::Assistant { markdown, .. } if markdown == "A red dot."))

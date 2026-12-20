@@ -39,6 +39,7 @@ Nothing is released or tagged; that is the owner's call after the Fable review.
 | P5 | Question forms | merged |
 | P6 | To-dos and the Tasks panel | merged |
 | P7 | Model picker with the gateway's effort levels | merged |
+| P11 | Every provider of oi-kit in Settings (E14) | built in PR #171; saved keys bound to their origin, first saves recoverable, replacement keys refreshed before requests, model windows read with the inventory, and picture sends wait for lookup and allow unknown custom gateway names |
 | P8 | Pictures in prompts | merged |
 | P9 | Context panel: tokens and an estimated cost (E9) | merged |
 | P10 | Notifications, kept over a restart | merged |
@@ -276,7 +277,8 @@ stands in. Order is the item id in section 4.
 | Code Mode (`execute`, inner calls, script jobs) | **Skip. No sense:** it needs a JavaScript runtime inside the agent, which is the memory this work removes. **Instead:** direct tools, several calls in one reply. | | |
 | OpenCode plugins | **Skip.** No plugin API. **Instead:** MCP servers, skills, custom commands, agent files. | | |
 | OpenCode config, Config Studio, Settings › OpenCode | **Skip** for native tabs. Settings › Native agent holds providers, rules, MCP. The OpenCode page stays while OpenCode tabs exist. | | |
-| Provider logins | **Skip.** API keys only (plan, D4). No subscription login of any vendor. | | |
+| Other model providers | **Build** (owner, E14): all that oi-kit brings, from its own definitions and clients, by API key or token. | 3 | P11 |
+| Provider logins | **Skip.** API keys only (plan, D4). No subscription login of any vendor but ChatGPT's own (A7 to A9). | | |
 | Language servers OpenCode starts | **Skip.** Switch shows nothing of them, and they cost memory. | | |
 
 ### The tab
@@ -560,6 +562,7 @@ decision, after M6's headless binary.
 | E10 | Subagents' defaults | model: the parent's or a set cheaper one; how many at once | **The parent's model, at most 4 at once**, both in Settings. **Owner chose: the tab's model by default, 4 at once changeable from the chat, and a call or agent file may name a higher or lower model, 2026-12-19.** |
 | E11 | Sandboxing | (a) parked; (b) in M6 | **(a).** Come back to it if rules and asking prove too noisy or too weak. **Owner chose (b), with an auto mode that runs commands without asking inside the sandbox, 2026-12-19.** |
 | E12 | Milestone order | as written, or M4 before M3 if workers and subagents matter more than undo | **As written.** M3 makes it a daily tab; M4 is larger and riskier. **Owner chose this, 2026-12-19.** |
+| E14 | Other model providers | (a) custom endpoints only; (b) presets for the known ones; (c) all that oi-kit brings | **Owner chose (c), 2026-12-20:** "Other providers in the kit - add them all. presets are useful, so are other providers even if most are just openai api." Live voice (not a chat) and `local_inference` (a large native build) are left out. |
 
 ## 9. Not checked
 

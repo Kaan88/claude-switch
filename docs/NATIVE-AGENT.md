@@ -28,7 +28,9 @@ Settings › Native agent lists the endpoints. Each one has:
   (GPT models) or OpenAI Responses.
 - **Address:** the endpoint's base URL; `/v1` is added.
 - **API key:** kept in the system's credential store (Credential Manager, the Keychain, or a
-  private file on Linux), never in the settings file. A variable name can stand in for it.
+  private file on Linux). Switch binds the saved key to the scheme, host, and port shown when it
+  is saved. If any of those change, enter the key again. The first start binds legacy keys to the addresses the old version already used them with,
+  because Switch cannot tell which addresses the keys were originally entered for. A variable name can stand in for a saved key.
 - **Models:** **Read models** asks the endpoint for its list, with the effort levels each one has.
   A context window can be set per model; empty uses oi-kit's catalogue.
 - **Test** sends one short request.
@@ -45,6 +47,60 @@ can reuse it from cache. If the endpoint identifies a refusal of that form, the 
 The manual sign-in check can compare prompt cache reads across three input sizes. Its first live
 run verified sign-in, tools, a second turn, refresh and revocation. See `NATIVE-CHATGPT-SIGNIN.md`.
 
+## Providers
+
+**Add a provider** in Settings › Native agent is one list to search: **Custom endpoint** (an address
+of your own, as above), **ChatGPT plan**, then every model provider that oi-kit, the library under
+the native agent, brings: about 60. Picking one asks only for what it needs:
+
+| Provider | What it asks for |
+|---|---|
+| Most (DeepSeek, Groq, Mistral, Moonshot, Z.AI, Fireworks, Together, NVIDIA, OpenCode Zen, OpenRouter, Google Gemini, OpenAI, Anthropic, …) | An API key, with a link to the page that gives one |
+| Servers of your own (Ollama, LM Studio, llama-swap, Lemonade, …) | Their address, filled in for this computer. No key; one can be saved if your server asks for it |
+| Azure AI Foundry | The endpoint (a project, a resource or one serverless deployment), the deployments' names and a key |
+| Databricks, Databricks AI Gateway | The workspace URL and a token |
+| Snowflake Cortex | The account and a token |
+| amazee.ai, VMware Tanzu | Your endpoint's address and a key |
+
+The address, the format and the headers come from oi-kit and are shown, so you see where your key
+goes before you type it. Some entries carry headers oi-kit's makers agreed with the provider (such as
+`x-title: goose`); they are shown too.
+
+- **Keys** are API keys and tokens only. Provider requests can follow redirects within the same
+  origin. Requests refuse a redirect that changes the scheme, host, or port. Reading the model list
+  on a custom endpoint requires a direct response. If a preset update changes its origin, remove
+  the endpoint and add it again.
+- **Remove** beside the saved key deletes it from the credential store. If the app closes before
+  deletion finishes, the next start retries it. Removing an endpoint also removes its saved key.
+  A tab that already opened with a removed key can keep using its current client until it closes.
+  Saving a replacement key refreshes that endpoint's open tabs before their next request.
+  If the first key save is interrupted, the provider stays in Settings and asks for the key again
+  if the credential store did not receive it.
+- **Pictures** wait up to two seconds for the selected model's capabilities to load. If picture
+  support is still unknown after lookup, custom endpoints can receive the picture and presets keep
+  it unsent. A model known to take only text keeps the message and its pictures unsent.
+- **Models** are the provider's own list where it has one (its text models that can use tools, 64 at
+  most), else oi-kit's. **Models by name** adds any other, and they stay when the list is read again.
+  **Read models** refreshes discovered context windows, including the windows of Azure and Databricks
+  deployment aliases and exact OpenRouter variants. Switch checks models added by name first and
+  keeps a previously read window if it gets only a fallback. A window you type takes precedence. Clear it
+  and read the models again to use a discovered value. Older saved limits with no source recorded
+  are treated as manual limits.
+- **Ollama** runs a model with a window of its own choosing, often a small one. Type a context window
+  for the model, and Switch asks Ollama for that.
+- **Effort** levels are offered for the models that take them. oi-kit has one level above high, so
+  **max** and **xhigh** are the same there.
+- **Snowflake** gives its answer whole rather than in pieces, takes no pictures and reports no token
+  counts, so the context panel stays empty.
+
+**Not tried yet:** every provider in this list was tested against a scripted server in Switch's own
+tests, never against the real service. That includes OpenAI's and Anthropic's own APIs with a key.
+Addresses, formats and model names are oi-kit's; if one fails, **Test** shows what the provider
+answered.
+
+Left out of oi-kit's list: live voice, which is not a chat, and models run inside Switch itself
+(`local_inference`), which would add a large native build. Use Ollama or LM Studio for local models.
+
 ## Tools
 
 Read, Write, Edit, Bash, Grep, Glob, WebFetch, TodoWrite, AskUserQuestion, BashOutput and
@@ -60,6 +116,8 @@ skills, and the tools of the tab's MCP servers.
 - **Background commands** show in the Shells panel. Agents combines subagents and worker jobs.
   Both panels put active entries first and sort by recency. New entries above the visible cards
   keep the reader's place.
+- **CLI sign-in:** Commands run without provider key variables. If a CLI uses one of those variables
+  to sign in, set up that CLI's own sign-in or credential mechanism before using it from a native tab.
 - **Auto mode** runs commands in a sandbox on supported Linux and macOS systems.
   Commands can read almost all your files, including browser profiles, SSH files and
   Switch's own settings and sessions. They can write in the project and in the system's
@@ -144,8 +202,8 @@ menu goes on in a new session in the same tab; `/compact` and the menu's **Compa
 short feedback.
 
 At the handover point a summary lands at once. On a tab whose history stays cached between turns
-(Claude and Codex through the claude-workers gateway, or ChatGPT signed in), an automatic summary
-may land earlier, from half the point, but only once the tab has been idle for its endpoint's
+(Claude and Codex through the claude-workers gateway, ChatGPT signed in, or providers using
+Anthropic cache markers), an automatic summary may land earlier, from half the point, once the tab has been idle for its endpoint's
 **Wait for a cold cache** (Settings › Native agent, under each endpoint beside its key). The wait
 is each endpoint's own: a tab uses the wait of the endpoint it is on now, and one moved to another
 endpoint by the model picker takes its token count and idle time along and waits that endpoint's
@@ -158,7 +216,7 @@ that has already waited longer than the new wait is compacted right away. An edi
 window takes effect after a short pause in typing. A Responses endpoint
 with an API key (not ChatGPT) is not kept between turns and never lands early, so it has no wait
 row. A single wait saved by an earlier Switch (`coldMinutes` under `nativeAgent`) is taken over by
-every endpoint without a value of its own; the first save moves it into the endpoints in the file
+every gateway endpoint without a value of its own; the first save moves it into the endpoints in the file
 and removes it.
 
 If the endpoint is removed or its address or format changes, choose a model again in the tab or
@@ -210,7 +268,10 @@ cargo run --release -p claude-switch-agent --example cache_trial -- \
 
 ## What is sent where
 
-- Each turn goes to the tab's endpoint.
+- Each turn goes to the tab's endpoint. The header for claude-workers' gateway goes only to your own
+  endpoints, never to a provider of the list.
+- Picture attachments use image parts. A path in message text stays text. Models known to take
+  only text get an image omission marker in replayed history.
 - WebFetch fetches the address the model asks for, after you allow it.
 - WebSearch sends the query to your search provider, after you allow it.
 - Summaries for compaction and handovers go to the handover writer in Settings.

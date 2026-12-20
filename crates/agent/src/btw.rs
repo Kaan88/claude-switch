@@ -36,9 +36,13 @@ impl SideCancel {
     }
 }
 
+/// The endpoint with its saved key, and the model with the session's rule for pictures.
+type Settings = (Config, ModelConfig);
+
 pub struct SideRequest {
-    config: Config,
-    model: ModelConfig,
+    /// The settings as the turn's own request takes them: the endpoint with its saved key, and
+    /// the model with the session's rule for pictures.
+    settings: Box<dyn FnOnce() -> Result<Settings, String> + Send>,
     history: Box<dyn FnOnce() -> Conversation + Send>,
     question: String,
     cancel: SideCancel,
@@ -46,12 +50,11 @@ pub struct SideRequest {
 
 impl SideRequest {
     pub(crate) fn new(
-        config: Config,
-        model: ModelConfig,
         question: String,
+        settings: impl FnOnce() -> Result<Settings, String> + Send + 'static,
         history: impl FnOnce() -> Conversation + Send + 'static,
     ) -> Self {
-        Self { config, model, history: Box::new(history), question, cancel: SideCancel::default() }
+        Self { settings: Box::new(settings), history: Box::new(history), question, cancel: SideCancel::default() }
     }
 
     pub fn cancellation(&self) -> SideCancel {
@@ -63,25 +66,29 @@ impl SideRequest {
             tokio::select! {
                 biased;
                 _ = self.cancel.0.cancelled() => Err("The side question was canceled.".into()),
-                result = async { answer(&self.config, &self.model, &(self.history)(), &self.question).await } => result,
+                result = async {
+                    let settings = (self.settings)()?;
+                    answer(&settings, &(self.history)(), &self.question).await
+                } => result,
             }
         })
     }
 }
 
 async fn answer(
-    config: &Config,
-    model: &ModelConfig,
+    settings: &(Config, ModelConfig),
     history: &Conversation,
     question: &str,
 ) -> Result<SideAnswer, String> {
+    let (config, model) = settings;
     let failed = || "The model could not answer the side question.".to_owned();
     // No conversation header, provider-session state, tool definitions or Session runner.
     let client = crate::provider::build(config).map_err(|_| failed())?;
     let window = client.provider.get_context_limit(&config.model, config.context_window.map(|w| w as usize)).await;
     let output = model.max_output_tokens().max(0) as usize;
     let ask = Message::user().with_text(format!("{INSTRUCTIONS}\n\n{question}"));
-    let mut messages = model_context(history, client.provider.get_name(), model.supports_vision == Some(true));
+    // Pictures stay in: the client keeps or omits them by the session's rule, as for the turn.
+    let mut messages = model_context(history, client.provider.get_name());
     let budget = window.saturating_sub(output + text_tokens(&config.system_prompt) + message_tokens(&ask) + 32);
     let context_note = fit_context(&mut messages, budget)?;
     messages.push(ask);
@@ -92,7 +99,7 @@ async fn answer(
     // One call of its own: never the sum of a turn's calls.
     let usage = crate::Usage::from_provider(&usage, 1);
     let cost_nanos =
-        crate::probe::estimate_cost(config.format, &config.model, &usage).map(|usd| (usd * 1e9).round() as u64);
+        crate::probe::estimate_cost(config.catalogue(), &config.model, &usage).map(|usd| (usd * 1e9).round() as u64);
     let text = reply.as_concat_text();
     let text = if text.trim().is_empty() {
         "The model returned no text for the side question.".to_owned()
@@ -102,13 +109,12 @@ async fn answer(
     Ok(SideAnswer { text, context_note, usage, cost_nanos })
 }
 
-fn model_context(history: &Conversation, provider: &str, pictures: bool) -> Vec<Message> {
+fn model_context(history: &Conversation, provider: &str) -> Vec<Message> {
     let mut messages = history.agent_visible_messages();
     let results: HashSet<String> = messages.iter().flat_map(|m| m.get_tool_response_ids()).map(str::to_owned).collect();
     for message in &mut messages {
         let foreign = message.metadata.inference.as_ref().is_some_and(|i| i.provider != provider);
         message.content.retain(|part| match part {
-            MessageContent::Image(_) => pictures,
             MessageContent::ToolRequest(call) => results.contains(&call.id),
             MessageContent::Thinking(t) if foreign => t.signature.is_empty(),
             MessageContent::RedactedThinking(_) if foreign => false,
@@ -325,7 +331,7 @@ mod tests {
         let mut config = Config::new(Format::Anthropic, &model.url, Secret::new(""), "sonnet");
         config.context_window = Some(100_000);
         let settings = crate::provider::build(&config).unwrap().model;
-        let request = SideRequest::new(config, settings, "Cancel this".into(), Conversation::default);
+        let request = SideRequest::new("Cancel this".into(), move || Ok((config, settings)), Conversation::default);
         let cancel = request.cancellation();
         let (done, completed) = mpsc::channel();
         std::thread::spawn(move || {
@@ -369,8 +375,11 @@ mod tests {
         ]);
         let settings =
             crate::provider::build(&config).unwrap().model.with_max_tokens(Some(512)).with_vision_support(true);
-        let request =
-            SideRequest::new(config, settings, "Side prompt".into(), move || Conversation::new_unvalidated(messages));
+        let request = SideRequest::new(
+            "Side prompt".into(),
+            move || Ok((config, settings)),
+            move || Conversation::new_unvalidated(messages),
+        );
         let reply = request.run().unwrap();
         let note = reply.context_note.unwrap();
         assert!(note.contains("omitted") && note.contains("shortened"), "{note}");

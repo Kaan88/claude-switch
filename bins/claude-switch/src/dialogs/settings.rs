@@ -18,6 +18,7 @@ mod claude_code;
 mod mcp;
 mod meaning;
 mod native_page;
+mod native_providers;
 mod pages;
 pub(crate) mod peek;
 mod theme_editor;
@@ -31,6 +32,7 @@ pub(crate) use mcp::Read as McpRead;
 pub(crate) use mcp::{Plan as McpPlan, run_plan as mcp_run};
 pub(crate) use native_page::NATIVE_AGENT;
 pub(crate) use native_page::Read as NativeRead;
+pub(crate) use native_page::key_jobs::{finish as finish_key_jobs, startup as start_key_jobs};
 pub(crate) use pages::Settings;
 
 pub(crate) fn refresh_native_endpoint_rows(st: &mut AppState, before: &[claude_switch_core::config::Endpoint]) {
@@ -360,6 +362,9 @@ fn page_form(st: &AppState, index: usize) -> Form {
         form.show_as_colour_with_confirmation(id);
     }
     crate::workers_page::mark(&mut form);
+    if name == native_page::NATIVE_AGENT {
+        native_providers::mark(&mut form);
+    }
     form
 }
 
@@ -1305,6 +1310,7 @@ mod tests {
             ],
             // Settings › Native agent with no endpoint yet: the form that adds one.
             &[
+                native_providers::PICK,
                 native_page::NEW_NAME,
                 native_page::NEW_FORMAT,
                 native_page::NEW_URL,

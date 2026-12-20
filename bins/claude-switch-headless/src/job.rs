@@ -106,7 +106,8 @@ pub struct Job<'a> {
     out: &'a Out,
     args: &'a Args,
     inbox: &'a Inbox,
-    format: Format,
+    /// Where the model's prices are looked up (Config::catalogue).
+    catalogue: String,
     /// The messages sent and not yet in the conversation, by submission id.
     sent: HashMap<String, Sent>,
     turn: Option<Turn>,
@@ -163,13 +164,13 @@ impl Turn {
 
 impl<'a> Job<'a> {
     pub fn new(session: Session, out: &'a Out, args: &'a Args, inbox: &'a Inbox) -> Job<'a> {
-        let format = session.format();
+        let catalogue = session.catalogue().to_owned();
         Job {
             session,
             out,
             args,
             inbox,
-            format,
+            catalogue,
             sent: HashMap::new(),
             turn: None,
             text: String::new(),
@@ -372,7 +373,7 @@ impl<'a> Job<'a> {
             Event::Usage(u) => {
                 let turn = self.turn();
                 turn.usage = turn.usage.plus(u);
-                if let Some(usd) = claude_switch_agent::probe::estimate_cost(self.format, &self.args.model, &u) {
+                if let Some(usd) = claude_switch_agent::probe::estimate_cost(&self.catalogue, &self.args.model, &u) {
                     *self.cost.get_or_insert(0.0) += usd;
                 }
             }

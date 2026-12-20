@@ -37,8 +37,14 @@ fn endpoint(url: &str) -> Endpoint {
         base_url: url.into(),
         key_env: None,
         chatgpt: false,
-        models: vec![NativeModel { id: "sonnet".into(), context_window: Some(200_000), efforts: Vec::new() }],
+        models: vec![NativeModel {
+            id: "sonnet".into(),
+            context_window: Some(200_000),
+            manual_window: true,
+            efforts: Vec::new(),
+        }],
         cold_minutes: None,
+        provider: None,
     }
 }
 
@@ -506,12 +512,13 @@ fn the_picker_moves_the_tab_to_another_model_and_effort_once_idle() {
     st.config.native_agent.endpoints[0].models.push(NativeModel {
         id: "opus".into(),
         context_window: None,
+        manual_window: false,
         efforts: vec!["high".into(), "max".into()],
     });
     let session = st.tabs.get(id).unwrap().native.clone().unwrap().session;
     // The picker lists every endpoint's models with their effort levels.
     let models = st.native_models();
-    assert!(models.iter().any(|m| m.id == "opus" && m.variants == ["high", "max"]), "{models:?}");
+    assert!(models.iter().any(|(_, _, m)| m.id == "opus" && m.variants == ["high", "max"]), "{models:?}");
     // What the port does on a pick: the window moves the tab once its turn is over.
     let pick = ModelRef { provider: "Claude".into(), id: "opus".into(), variant: Some("max".into()) };
     *st.native_lives[&id].meter.switch.lock().unwrap() = Some(pick.clone());
@@ -1209,4 +1216,27 @@ fn a_foreign_exchange_blocks_the_writer_until_the_tab_is_reopened() {
     assert!(!st.native_writing(id));
     assert_eq!(st.native_cold_deadline(), None);
     assert_eq!(model.model_requests().len(), 1);
+}
+
+#[test]
+fn completing_a_key_save_invalidates_only_tabs_with_that_credential_and_origin() {
+    let mut st = AppState::new(crate::source::Source::Demo, None, Default::default());
+    for (id, name, address) in [
+        (1, "Fixture", "https://fixture.invalid/v1"),
+        (2, "Other", "https://fixture.invalid/v1"),
+        (3, "Fixture", "https://other.invalid/v1"),
+    ] {
+        st.native_lives.insert(
+            id,
+            Live {
+                endpoint: Some(Endpoint { name: name.into(), base_url: address.into(), ..Default::default() }),
+                key_changed: Some(Arc::default()),
+                ..Default::default()
+            },
+        );
+    }
+    st.native_key_saved("Fixture", "https://fixture.invalid");
+    for (id, live) in &st.native_lives {
+        assert_eq!(live.key_changed.as_ref().unwrap().load(Ordering::Acquire), *id == 1);
+    }
 }

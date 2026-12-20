@@ -104,7 +104,12 @@ pub const DEFAULT_MAX_TURNS: u32 = 200;
 
 #[derive(Debug, Clone)]
 pub struct Config {
+    /// The wire format of the user's own endpoint; not looked at when `provider` is set.
     pub format: Format,
+    /// A provider of oi-kit's list ([`crate::providers`]) in place of an endpoint of the user's
+    /// own: its client, address and format come from there, and nothing meant for the gateway is
+    /// sent to it.
+    pub provider: Option<crate::providers::Choice>,
     /// The gateway's address, with or without `/v1` (both are accepted).
     pub base_url: String,
     pub api_key: Secret,
@@ -129,6 +134,8 @@ pub struct Config {
     pub rules: crate::rules::SharedRules,
     /// Other models of the same endpoint the Task tool may run a subagent on (E10).
     pub subagent_models: Vec<String>,
+    /// Known windows for those other models.
+    pub subagent_windows: std::collections::HashMap<String, u64>,
     /// A subagent's session: it has no Task tool of its own.
     pub child: bool,
     /// Only these tools, by name (an agent file's `tools`); `None` is all.
@@ -155,12 +162,16 @@ pub struct Config {
     pub signed: Option<std::sync::Arc<crate::chatgpt::Signed>>,
     /// The search provider WebSearch uses; none: no WebSearch (M5 L9).
     pub search: Option<crate::tools::SearchProvider>,
+    /// Tests: a provider's requests go to this address instead of its own.
+    #[cfg(any(test, feature = "fake"))]
+    pub reroute: Option<String>,
 }
 
 impl Config {
     pub fn new(format: Format, base_url: impl Into<String>, api_key: Secret, model: impl Into<String>) -> Self {
         Config {
             format,
+            provider: None,
             base_url: base_url.into(),
             api_key,
             model: model.into(),
@@ -173,6 +184,7 @@ impl Config {
             private_folders: Vec::new(),
             rules: crate::rules::Rules::default().shared(),
             subagent_models: Vec::new(),
+            subagent_windows: Default::default(),
             child: false,
             tools_only: None,
             tools_without: Vec::new(),
@@ -184,6 +196,23 @@ impl Config {
             shared_mcp: None,
             signed: None,
             search: None,
+            #[cfg(any(test, feature = "fake"))]
+            reroute: None,
+        }
+    }
+
+    /// The settings for `model` of a provider of the list ([`crate::providers`]).
+    pub fn for_provider(provider: crate::providers::Choice, api_key: Secret, model: impl Into<String>) -> Self {
+        Config { provider: Some(provider), ..Config::new(Format::OpenAi, "", api_key, model) }
+    }
+
+    /// The name the model's data is looked up by in [`crate::probe`]: the provider's id, or the
+    /// vendor whose models the endpoint's format carries.
+    pub fn catalogue(&self) -> &str {
+        match (&self.provider, self.format) {
+            (Some(p), _) => &p.id,
+            (None, Format::Anthropic) => "anthropic",
+            (None, Format::OpenAi | Format::Responses) => "openai",
         }
     }
 }
