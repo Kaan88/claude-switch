@@ -12,7 +12,9 @@ use claude_switch_core::compact::{AutoHandover, ContinueIn, HardPoint};
 use claude_switch_core::config::{Endpoint, NativeFormat, NativeRule, NativeRuleKind};
 use mdshared_app::job::Job;
 
-use crate::opencode_chat::types::{Attach, DraftText, ModelRef};
+use crate::opencode_chat::types::{Attach, DraftText, ModelRef, Port};
+
+mod preparing;
 use crate::opencode_chat_tab::ChatPane;
 use crate::state::AppState;
 use crate::tabs::NewTab;
@@ -615,32 +617,41 @@ impl AppState {
         config.search = search_provider(&self.source, &self.config.native_agent);
         let rules = config.rules.clone();
         let wake = self.opencode_chat_wake();
-        let session_wake: claude_switch_agent::Wake = wake.clone();
-        let session = match &self.source {
-            crate::source::Source::Real(roots) => {
-                let file = claude_switch_core::config::native_history(roots, folder, &native.session);
-                claude_switch_agent::Session::open_file(native.session.clone(), config.clone(), &file, session_wake)
-            }
-            crate::source::Source::Demo => claude_switch_agent::Session::open(
-                native.session.clone(),
-                config.clone(),
-                Default::default(),
-                session_wake,
-            ),
-        }
-        .map_err(|e| e.to_string())?;
+        let session_wake = wake.clone();
+        let id = native.session.clone();
+        let file = match &self.source {
+            crate::source::Source::Real(roots) => Some(claude_switch_core::config::native_history(roots, folder, &id)),
+            crate::source::Source::Demo => None,
+        };
+        let background = file.is_some() && previous.is_none();
         let model =
             ModelRef { provider: endpoint.name.clone(), id: native.model.clone(), variant: native.effort.clone() };
         let meter = Arc::new(crate::native_chat::Meter::default());
-        let port =
-            crate::native_chat::NativePort::new(session, model, config.context_window, meter.clone(), wake.clone())
-                .with_models(self.native_models())
-                .with_sessions(self.native_lister(folder))
-                .with_mcp_waiting(waiting.into_iter().map(|s| (s.name.clone(), s.shown(), s.fingerprint())).collect());
+        let port_meter = meter.clone();
+        let models = self.native_models();
+        let sessions = self.native_lister(folder);
+        let waiting = waiting.into_iter().map(|s| (s.name.clone(), s.shown(), s.fingerprint())).collect();
+        let open = move || {
+            use claude_switch_agent::Session;
+            let window = config.context_window;
+            let session = match file {
+                Some(file) => Session::open_file(id, config, &file, session_wake.clone()),
+                None => Session::open(id, config, Default::default(), session_wake.clone()),
+            }.map_err(|e| e.to_string())?;
+            Ok(crate::native_chat::NativePort::new(session, model, window, port_meter, session_wake)
+                .with_models(models)
+                .with_sessions(sessions)
+                .with_mcp_waiting(waiting))
+        };
+        let port: Box<dyn Port> = if background {
+            Box::new(preparing::Preparing::start(wake.clone(), open).map_err(|e| e.to_string())?)
+        } else {
+            Box::new(open()?)
+        };
         let attach =
             Attach { folder: folder.to_path_buf(), planned_session: Some(native.session.clone()), ..Attach::default() };
         let mut pane =
-            crate::view::opencode::OpenCodePane::with_attach(Box::new(port), attach, draft.unwrap_or_default());
+            crate::view::opencode::OpenCodePane::with_attach(port, attach, draft.unwrap_or_default());
         pane.set_picture_wake(wake);
         pane.set_native();
         let mut pane: Box<dyn ChatPane> = Box::new(pane);

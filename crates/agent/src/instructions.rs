@@ -92,6 +92,7 @@ pub enum NoteKind {
     LeftOut(usize),
     /// Sent whole, but long ([`LONG`]).
     Long,
+    TimedOut,
     Missing,
     Unreadable,
     /// Nothing of it is sent: the project's file is a link to one outside the project, or to a
@@ -112,7 +113,14 @@ impl Note {
                 format!("{name} ({size}) is not sent: project files are over {}. {place}", kib(limit as u64))
             }
             NoteKind::Long => format!("{name} is {size} and goes with every request; consider shortening it. {place}"),
+            NoteKind::TimedOut if self.path.as_os_str().is_empty() => {
+                "Global instructions took too long to read. This session continues without them.".into()
+            }
+            NoteKind::TimedOut => format!("Global instructions took too long to read. This session continues without them. {place}"),
             NoteKind::Missing => format!("{name} was not found, so its instructions are not sent. {place}"),
+            NoteKind::Unreadable if self.path.as_os_str().is_empty() => {
+                "Global instructions could not be read. This session continues without them.".into()
+            }
             NoteKind::Unreadable => format!("{name} could not be read, so its instructions are not sent. {place}"),
             NoteKind::Outside => {
                 format!(
@@ -128,6 +136,7 @@ impl Note {
             NoteKind::Cut(_) => "cut",
             NoteKind::LeftOut(_) => "left-out",
             NoteKind::Long => "long",
+            NoteKind::TimedOut => "timed-out",
             NoteKind::Missing => "missing",
             NoteKind::Unreadable => "unreadable",
             NoteKind::Outside => "outside",

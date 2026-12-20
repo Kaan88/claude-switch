@@ -159,8 +159,7 @@ fn tab_with_history_on(name: &str, endpoint: Endpoint) -> (AppState, u64, PathBu
     st.source = Source::Real(roots.clone());
     st.config.native_agent.endpoints = vec![endpoint];
     let id = st.open_native_agent_tab(&dir, None, None).unwrap();
-    let pane = st.tabs.get_mut(id).unwrap().opencode_chat.as_mut().unwrap();
-    pane.drain(Instant::now());
+    wait(&mut st, "native tab ready", |st| st.native_session(id).is_some());
     let session = st.tabs.get(id).unwrap().native.clone().unwrap().session;
     let file = claude_switch_core::config::native_history(&roots, &dir, &session);
     (st, id, file)
@@ -679,13 +678,18 @@ fn a_tab_reads_the_global_file_chosen_in_settings_and_tells_of_a_long_one_once()
         let file = claude_switch_core::config::native_history(&roots, &dir, session);
         std::fs::read_to_string(file).unwrap().matches("long ").count()
     };
-    st.native_pane(&dir, &native("ses_one"), None, false, None).unwrap().0.drain(Instant::now());
+    let open = |st: &mut AppState, session: &str| {
+        let id = st.open_native_agent_tab(&dir, Some(native(session)), None).unwrap();
+        wait(st, "native tab ready", |st| st.native_session(id).is_some());
+        st.close_tab_now(id);
+    };
+    open(&mut st, "ses_one");
     assert_eq!(told("ses_one"), 1);
-    st.native_pane(&dir, &native("ses_one"), None, false, None).unwrap().0.drain(Instant::now());
+    open(&mut st, "ses_one");
     assert_eq!(told("ses_one"), 1, "not again when the session is opened again");
     assert!(crate::list::native::index(&roots).is_empty(), "a session with no message yet is not listed");
     st.config.native_instructions.source = claude_switch_core::config::UseInstructions::None;
-    st.native_pane(&dir, &native("ses_two"), None, false, None).unwrap().0.drain(Instant::now());
+    open(&mut st, "ses_two");
     assert_eq!(told("ses_two"), 0, "no global file");
 }
 
@@ -711,5 +715,6 @@ fn effort_rebuild_keeps_the_original_prompt_and_a_new_open_reads_again() {
     assert_eq!(get_prompt(&st, id), start);
     st.close_tab_now(id);
     let id = st.open_native_agent_tab(&work, Some(saved), None).unwrap();
+    wait(&mut st, "native tab reopened", |st| st.native_session(id).is_some());
     assert!(get_prompt(&st, id).contains("Rules added during the session."));
 }

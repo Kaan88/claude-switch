@@ -1285,7 +1285,9 @@ impl OpenCodePane {
         let clip = p.clip(area);
         let folder_str = self.folder.display().to_string();
         let name = self.folder.file_name().and_then(|s| s.to_str()).filter(|s| !s.is_empty()).unwrap_or("this folder");
-        let heading = if self.native {
+        let heading = if self.native && matches!(self.status.link, LinkState::Connecting) {
+            "Getting the native agent ready…".into()
+        } else if self.native {
             format!("What should the agent do in {name}?")
         } else {
             format!("What should OpenCode do in {name}?")

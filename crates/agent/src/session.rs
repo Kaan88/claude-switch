@@ -45,17 +45,73 @@ const TITLER: &str = "You name chat sessions. Reply with a title for the convers
 user's message below: at most eight words, in the language of the message, no quotes, no full stop, \
 nothing else.";
 
-/// The global places the user chose, where a file of the project may lead to although it is
-/// outside the project: Switch's settings folder, Claude's `~/.claude`, and the file named in
-/// Settings.
-fn places(config: &Config, global: Option<&std::path::Path>) -> Vec<std::path::PathBuf> {
-    config
+fn instruction_context(config: &Config, global: Option<&std::path::Path>) -> Context {
+    let cx = Context::new(config.cwd.clone())
+        .with_private(&config.private_folders)
+        .with_own(config.own_folder.as_deref());
+    if let Some(places) = &config.load_places {
+        return cx.with_resolved_places(places.clone());
+    }
+    let places: Vec<_> = config
         .own_folder
         .iter()
         .cloned()
         .chain(config.claude_home.iter().map(|h| h.join(".claude")))
         .chain(global.map(std::path::Path::to_path_buf))
-        .collect()
+        .collect();
+    cx.with_places(&places)
+}
+
+fn prepare_instructions(config: &Config) -> (Context, crate::instructions::Loaded) {
+    use crate::instructions::{self, Global};
+
+    if !config.system_prompt.is_empty() {
+        return (instruction_context(config, None), instructions::Loaded::default());
+    }
+    if config.global == Global::None {
+        let cx = instruction_context(config, None);
+        let loaded = instructions::load(&cx, &config.cwd, None);
+        return (cx, loaded);
+    }
+    prepare_with_global(config, std::time::Duration::from_secs(3), |config| {
+        let global = config.global.file(config.own_folder.as_deref(), config.claude_home.as_deref());
+        let cx = instruction_context(&config, global.as_deref());
+        let loaded = instructions::load(&cx, &config.cwd, global.as_deref());
+        (cx, loaded)
+    })
+}
+
+/// A stalled filesystem call cannot be interrupted portably. The worker only reads files, and
+/// any result that arrives after the deadline is discarded.
+fn prepare_with_global(
+    config: &Config,
+    wait: std::time::Duration,
+    work: impl FnOnce(Config) -> (Context, crate::instructions::Loaded) + Send + 'static,
+) -> (Context, crate::instructions::Loaded) {
+    use crate::instructions::{self, Global, Note, NoteKind};
+
+    let (send, receive) = std::sync::mpsc::channel();
+    let chosen = config.clone();
+    let worker = std::thread::Builder::new().name("native-instructions".into()).spawn(move || {
+        let _ = send.send(work(chosen));
+    });
+    let kind = if worker.is_ok() {
+        match receive.recv_timeout(wait) {
+            Ok(result) => return result,
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => NoteKind::TimedOut,
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => NoteKind::Unreadable,
+        }
+    } else {
+        NoteKind::Unreadable
+    };
+    let cx = instruction_context(config, None);
+    let mut loaded = instructions::load(&cx, &config.cwd, None);
+    let path = match &config.global {
+        Global::File(path) => path.clone(),
+        _ => Default::default(),
+    };
+    loaded.notes.insert(0, Note { path, size: 0, kind });
+    (cx, loaded)
 }
 
 /// The first prompt's text, cut to a few thousand characters: all a title needs.
@@ -344,23 +400,12 @@ impl Session {
     ) -> anyhow::Result<Session> {
         // What the session loads by itself (instructions, skills) is checked against the tools'
         // rules, so the context comes first.
-        let cx = Context::new(config.cwd.clone())
-            .with_private(&config.private_folders)
-            .with_own(config.own_folder.as_deref());
-        let (cx, global) = if let Some(places) = config.load_places.take() {
-            (cx.with_resolved_places(places), None)
-        } else {
-            let global = config.global.file(config.own_folder.as_deref(), config.claude_home.as_deref());
-            (cx.with_places(&places(&config, global.as_deref())), global)
-        };
-        // Assembled once: the same text on every request of the session, for the provider's cache.
-        let mut notes = Vec::new();
+        let (cx, loaded) = prepare_instructions(&config);
         if config.system_prompt.is_empty() {
-            let loaded = crate::instructions::load(&cx, &config.cwd, global.as_deref());
             let env = crate::prompt::Environment::here(&config.cwd);
             config.system_prompt = crate::prompt::with_instructions(&env, &loaded);
-            notes = loaded.notes;
         }
+        let notes = loaded.notes;
         let client = provider::build_for_session(&config, &id)?;
         let events = Events { queue: Arc::default(), wake, steering: Arc::default() };
         let store = Store::new(id.clone(), history, Arc::new(events.clone()), file.clone());
@@ -831,6 +876,10 @@ impl Session {
         config.load_places = Some(self.inner.tools.context().load_places().to_vec());
     }
 
+    pub fn claude_home(&self) -> Option<&std::path::Path> {
+        self.inner.config.claude_home.as_deref()
+    }
+
     /// Refreshes slash commands through the same checks as other automatic loads.
     pub fn commands(&self, home: Option<&std::path::Path>) -> Vec<crate::commands::CustomCommand> {
         crate::commands::load(self.inner.tools.context(), home)
@@ -1267,5 +1316,34 @@ mod tests {
         assert_eq!(std::fs::read_to_string(dir.join("ran.txt")).unwrap().lines().count(), 1);
         drop((s, restarted));
         std::fs::remove_dir_all(dir).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod instruction_startup_tests {
+    use super::*;
+    use crate::instructions::{Global, NoteKind};
+
+    #[test]
+    fn a_stalled_global_read_is_abandoned_and_project_instructions_are_kept() {
+        let work = std::env::temp_dir().join(format!("cs-preparing-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&work).unwrap();
+        std::fs::write(work.join("AGENTS.md"), "Project fixture.").unwrap();
+        let mut config = Config::new(crate::Format::Anthropic, "http://localhost", Default::default(), "test");
+        config.cwd = work.clone();
+        config.own_folder = None;
+        config.claude_home = None;
+        let global = work.join("slow.md");
+        config.global = Global::File(global.clone());
+        let (release, blocked) = std::sync::mpsc::channel();
+        let (_, loaded) = prepare_with_global(&config, std::time::Duration::ZERO, move |config| {
+            let _ = blocked.recv();
+            (Context::new(config.cwd), Default::default())
+        });
+        release.send(()).unwrap();
+        assert_eq!(loaded.notes[0].kind, NoteKind::TimedOut);
+        assert_eq!(loaded.notes[0].path, global);
+        assert!(loaded.global.is_empty() && loaded.project.contains("Project fixture."));
+        std::fs::remove_dir_all(work).unwrap();
     }
 }

@@ -256,6 +256,7 @@ impl NativePort {
         status.revert = session.staged().map(|s| revert_info(&s, session.cwd(), 0));
         status.client_commands = Some(CLIENT_COMMANDS);
         status.panels.context.limit = context_window;
+        let home = session.claude_home().map(Path::to_path_buf);
         let mut inner = Inner {
             session,
             status,
@@ -279,7 +280,7 @@ impl NativePort {
             viewing: None,
             child_built: None,
             custom: Vec::new(),
-            home: claude_switch_agent::commands::home(),
+            home,
             page: PAGE_PROMPTS,
             lister: None,
             listed: Arc::new(Mutex::new(None)),
