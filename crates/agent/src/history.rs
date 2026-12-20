@@ -33,7 +33,7 @@ pub struct History {
     /// Takes the endpoint's key out of whatever is written (an error text may repeat it).
     redactor: crate::redact::Redactor,
     /// Writing a record that holds this fails, for tests.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "fake"))]
     pub(crate) broken: Mutex<Option<String>>,
 }
 
@@ -65,7 +65,7 @@ impl History {
             title: Mutex::new(title),
             uncounted,
             redactor: Default::default(),
-            #[cfg(test)]
+            #[cfg(any(test, feature = "fake"))]
             broken: Default::default(),
         };
         Ok((history, conversation))
@@ -83,13 +83,13 @@ impl History {
             OpenOptions::new().write(true).open(&self.path)?.set_len(at)?;
             state.partial_at = None;
         }
-        #[cfg(test)]
+        #[cfg(any(test, feature = "fake"))]
         let broken = self.broken.lock().unwrap().as_ref().is_some_and(|b| record.to_string().contains(b));
         self.redactor.json(&mut record);
         let mut line = serde_json::to_vec(&record).map_err(io::Error::other)?;
         line.push(b'\n');
         let start = state.file.metadata()?.len();
-        #[cfg(test)]
+        #[cfg(any(test, feature = "fake"))]
         if broken {
             state.partial_at = Some(start);
             state.file.write_all(&line[..line.len() / 2])?;

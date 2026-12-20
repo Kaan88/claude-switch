@@ -133,6 +133,10 @@ impl Store {
         !self.unsaved_results.lock().unwrap().is_empty()
     }
 
+    pub fn flush_results(&self) -> Result<()> {
+        self.save_results(&mut self.unsaved_results.lock().unwrap())
+    }
+
     fn save_results(&self, unsaved: &mut VecDeque<Message>) -> Result<()> {
         if let Some(h) = &self.history {
             while let Some(message) = unsaved.front() {
@@ -182,7 +186,7 @@ impl Store {
 impl SessionLoader<Loaded> for Store {
     async fn load(&self, session_id: &str) -> Result<Loaded> {
         anyhow::ensure!(session_id == self.id, "unknown session {session_id}");
-        self.save_results(&mut self.unsaved_results.lock().unwrap())?;
+        self.flush_results()?;
         Ok(Loaded { id: self.id.clone(), conversation: self.snapshot() })
     }
 }
