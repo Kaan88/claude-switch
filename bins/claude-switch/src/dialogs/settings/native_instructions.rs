@@ -389,9 +389,13 @@ mod tests {
         assert_eq!(ids(&st), [SOURCE, COPY, CREATE, SKILLS]);
         let own = native_folder(&roots).join("AGENTS.md");
         assert!(!apply(&mut st, COPY, None), "made by the job, not here");
-        assert!(!own.exists());
-        wait(&mut st);
+        // Exercise a fast worker too: the file exists before the window consumes the result.
+        while st.native_page.files.job.as_ref().unwrap().running() {
+            std::thread::yield_now();
+        }
         assert_eq!(std::fs::read_to_string(&own).unwrap(), "My rules.");
+        assert_eq!(in_use(&st), format!("In use, 1 KiB: {}", claude.display()));
+        wait(&mut st);
         assert_eq!(in_use(&st), format!("In use, 1 KiB: {}", own.display()));
         assert_eq!(ids(&st), [SOURCE, OPEN, SKILLS]);
 
