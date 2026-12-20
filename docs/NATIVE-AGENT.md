@@ -126,7 +126,9 @@ When a handover is ready, a separate notice brings the new session the results t
 - `session.rs` decides when to send news. After a reply in the user's words it waits one step.
   A model change saves pending results and notices before opening the file again. Compaction
   appends a separate notice to the replacement conversation. Handover transfers unanswered
-  results and their running waiters when the summary is applied. The summary does not\n  lift Stop, even if held, restored and retried after a failed save. Publication and switching
+  results and their running waiters when the summary is applied. The summary does not
+  lift Stop, even if held, restored and retried after a failed save, or sent later from the
+  checkpoint saved before it left. Publication and switching
   share a lock so no ending can arrive between that last check and the switch.
 - `budget.rs` counts the model calls of a turn from the last message the user wrote (after oi-kit's
   `max_turns`, Apache-2.0); a notice is not the user's message. `Config::wake_turns` is what a turn
