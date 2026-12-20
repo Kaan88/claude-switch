@@ -102,7 +102,7 @@ struct Inner {
 struct State {
     running: bool,
     cancel: Option<CancellationToken>,
-    queue: VecDeque<Prompt>,
+    queue: VecDeque<Submission>,
     /// Calls waiting for the user's answer; the turn goes on when every one is answered.
     asking: Vec<String>,
 }
@@ -112,6 +112,23 @@ struct State {
 pub struct Prompt {
     pub text: String,
     pub pictures: Vec<(String, String)>,
+}
+
+pub(crate) struct Submission {
+    id: String,
+    pub(crate) prompt: Prompt,
+}
+
+impl Submission {
+    pub(crate) fn message(&self, text: String) -> Message {
+        let mut message = self.prompt.message(text);
+        message.id = Some(self.id.clone());
+        message
+    }
+
+    fn unsent(self) -> event::Unsent {
+        event::Unsent { id: self.id, text: self.prompt.text }
+    }
 }
 
 impl From<String> for Prompt {
@@ -136,7 +153,7 @@ impl Prompt {
         for (media, data) in &self.pictures {
             m = m.with_image(data.clone(), media.clone());
         }
-        m.with_generated_id_if_missing()
+        m
     }
 }
 
@@ -211,7 +228,7 @@ struct Events {
     queue: Arc<Mutex<Stream>>,
     wake: Wake,
     /// Messages the running turn took between two steps and has not saved yet.
-    steering: Arc<Mutex<VecDeque<String>>>,
+    steering: Arc<Mutex<VecDeque<event::Unsent>>>,
 }
 
 impl Events {
@@ -252,15 +269,19 @@ impl Observer for Events {
         self.push([Event::Usage(Usage::from_provider(usage))]);
     }
 
-    fn steered(&self) {
-        self.steering.lock().unwrap().pop_front();
-        self.push([Event::Taken(1)]);
+    fn steered(&self, message: &Message) {
+        let mut steering = self.steering.lock().unwrap();
+        let Some(at) = steering.iter().position(|s| Some(&s.id) == message.id.as_ref()) else { return };
+        let sent = steering.remove(at).unwrap();
+        drop(steering);
+        self.push([Event::Taken(sent.id)]);
     }
 }
 
 impl Session {
     /// A session kept in memory only, with the given history.
     pub fn open(id: impl Into<String>, config: Config, history: Conversation, wake: Wake) -> anyhow::Result<Session> {
+        anyhow::ensure!(crate::redact::Redactor::can_hide(&config.api_key), crate::redact::RESERVED_KEY);
         Self::with_store(id.into(), config, history, None, wake)
     }
 
@@ -271,6 +292,7 @@ impl Session {
         file: &std::path::Path,
         wake: Wake,
     ) -> anyhow::Result<Session> {
+        anyhow::ensure!(crate::redact::Redactor::can_hide(&config.api_key), crate::redact::RESERVED_KEY);
         let id = id.into();
         let (history, conversation) = History::open(file, &id, &config.cwd, &config.model)?;
         let history = history.without_key(&config.api_key);
@@ -582,13 +604,14 @@ impl Session {
     }
 
     /// Sends a message. While a turn runs it waits and goes when the turn ends. While calls wait
-    /// for an answer, they are left unrun and the message starts the next turn.
-    pub fn send(&self, prompt: impl Into<Prompt>) {
-        let text: Prompt = prompt.into();
+    /// for an answer, they are left unrun and the message starts the next turn. Returns its id.
+    pub fn send(&self, prompt: impl Into<Prompt>) -> String {
+        let id = format!("msg_{}", uuid::Uuid::new_v4());
+        let submission = Submission { id: id.clone(), prompt: prompt.into() };
         let mut state = self.inner.state.lock().unwrap();
         if state.running {
-            state.queue.push_back(text);
-            return;
+            state.queue.push_back(submission);
+            return id;
         }
         let unanswered = !std::mem::take(&mut state.asking).is_empty();
         state.running = true;
@@ -603,13 +626,14 @@ impl Session {
             // A staged undo is made final before the next message, whichever way it is sent, so
             // the model never reads undone turns over files that were put back.
             if let Err(e) = inner.commit_staged() {
-                inner.finish(End::Failed { kind: event::Failure::Other, message: e }, Some(text.text));
+                inner.finish(End::Failed { kind: event::Failure::Other, message: e }, Some(submission.unsent()));
                 return;
             }
-            if inner.enter(text) {
+            if inner.enter(submission) {
                 inner.run(cancel).await
             }
         });
+        id
     }
 
     /// Answers a call that asked. An answer for a call that is not waiting is ignored. When the
@@ -684,7 +708,7 @@ impl Session {
         if let Some(cancel) = &state.cancel {
             cancel.cancel();
         }
-        let unsent: Vec<String> = state.queue.drain(..).map(|p| p.text).collect();
+        let unsent: Vec<_> = state.queue.drain(..).map(Submission::unsent).collect();
         let asking = !std::mem::take(&mut state.asking).is_empty() && !state.running;
         if asking {
             state.running = true;
@@ -708,6 +732,11 @@ impl Session {
         self.inner.config.format
     }
 
+    /// Whether the selected model can receive pictures.
+    pub fn supports_images(&self) -> bool {
+        self.inner.client.model.supports_vision == Some(true)
+    }
+
     /// The folder its tools run in.
     pub fn cwd(&self) -> &std::path::Path {
         &self.inner.config.cwd
@@ -720,8 +749,17 @@ impl Session {
 
     /// Takes a message back from those waiting behind the turn. False when it already went in.
     pub fn take_back(&self, text: &str) -> bool {
+        self.take_back_where(|p| p.prompt.text == text)
+    }
+
+    /// Takes back the queued submission with the id returned by [`Self::send`].
+    pub fn take_back_submission(&self, id: &str) -> bool {
+        self.take_back_where(|p| p.id == id)
+    }
+
+    fn take_back_where(&self, matches: impl FnMut(&Submission) -> bool) -> bool {
         let mut state = self.inner.state.lock().unwrap();
-        match state.queue.iter().position(|p| p.text == text) {
+        match state.queue.iter().position(matches) {
             Some(at) => {
                 state.queue.remove(at);
                 true
@@ -816,15 +854,15 @@ impl Inner {
     }
 
     /// Saves a message that starts a turn and tells of it; ends the turn when it cannot be saved.
-    fn enter(&self, prompt: Prompt) -> bool {
-        match self.store.append(prompt.message(prompt.text.clone())) {
+    fn enter(&self, submission: Submission) -> bool {
+        match self.store.append(submission.message(submission.prompt.text.clone())) {
             Ok(()) => {
-                self.events.push([Event::Taken(1)]);
+                self.events.push([Event::Taken(submission.id)]);
                 true
             }
             Err(e) => {
                 let message = format!("Could not save the message: {e}");
-                self.finish(End::Failed { kind: event::Failure::Other, message }, Some(prompt.text));
+                self.finish(End::Failed { kind: event::Failure::Other, message }, Some(submission.unsent()));
                 false
             }
         }
@@ -832,11 +870,11 @@ impl Inner {
 
     /// Ends the turn without running it. `lost` is the message that should have started it: it
     /// comes back with the ones that waited.
-    fn finish(&self, end: End, lost: Option<String>) {
+    fn finish(&self, end: End, lost: Option<event::Unsent>) {
         let mut state = self.state.lock().unwrap();
         state.running = false;
         state.cancel = None;
-        let unsent: Vec<String> = lost.into_iter().chain(state.queue.drain(..).map(|p| p.text)).collect();
+        let unsent: Vec<_> = lost.into_iter().chain(state.queue.drain(..).map(Submission::unsent)).collect();
         // Queued under the lock: a message sent from now on starts its turn after them.
         if !unsent.is_empty() {
             self.events.queue(Event::Unsent(unsent));
@@ -857,9 +895,9 @@ impl Inner {
                 let mut state = self.state.lock().unwrap();
                 // Messages the turn took and could not save: they come back, and the ones behind
                 // them too, so that none overtakes another.
-                let mut unsent: Vec<String> = self.events.steering.lock().unwrap().drain(..).collect();
+                let mut unsent: Vec<_> = self.events.steering.lock().unwrap().drain(..).collect();
                 if !unsent.is_empty() {
-                    unsent.extend(state.queue.drain(..).map(|p| p.text));
+                    unsent.extend(state.queue.drain(..).map(Submission::unsent));
                     self.events.queue(Event::Unsent(unsent));
                 }
                 let next = match state.queue.pop_front() {
@@ -927,8 +965,12 @@ impl Inner {
         let state = self.state.clone();
         let steering = self.events.steering.clone();
         let take: crate::steer::Take = Arc::new(move || {
-            let prompts: Vec<Prompt> = state.lock().unwrap().queue.drain(..).collect();
-            steering.lock().unwrap().extend(prompts.iter().map(|p| p.text.clone()));
+            let state = &mut *state.lock().unwrap();
+            let prompts: Vec<_> = state.queue.drain(..).collect();
+            steering
+                .lock()
+                .unwrap()
+                .extend(prompts.iter().map(|p| event::Unsent { id: p.id.clone(), text: p.prompt.text.clone() }));
             prompts
         });
         let steps: Vec<Step<'static, Loaded, crate::store::Effect>> = vec![
@@ -957,7 +999,11 @@ impl Inner {
             polled
         }));
         let retried = self.events.clone();
-        let retried = Arc::new(move |r| retried.push([Event::Retry(r)]));
+        let redact_retry = crate::redact::Redactor::new(&self.config.api_key);
+        let retried = Arc::new(move |mut r: crate::retry::Retry| {
+            r.error = redact_retry.debug_text(&r.error);
+            retried.push([Event::Retry(r)]);
+        });
         let result = crate::retry::telling(retried, machine.run(&self.store, &self.id, &emit)).await;
         drop(emit);
         drop(machine);
@@ -996,6 +1042,20 @@ mod tests {
     use crate::{Format, Secret};
     use std::time::{Duration, Instant};
 
+    #[test]
+    fn a_reserved_key_prevents_a_session_from_opening() {
+        let dir = std::env::temp_dir().join(format!("cs-agent-reserved-{}", uuid::Uuid::new_v4()));
+        let mut config = Config::new(Format::Anthropic, "http://127.0.0.1:1", Secret::new("provider"), "test");
+        config.cwd = dir.clone();
+        config.claude_home = None;
+        let wake: Wake = Arc::new(|| ());
+        let file = dir.join("test.jsonl");
+        assert!(Session::open("test", config.clone(), Conversation::empty(), wake.clone()).is_err());
+        let error = Session::open_file("test", config, &file, wake).err().unwrap();
+        assert_eq!(error.to_string(), crate::redact::RESERVED_KEY);
+        assert!(!dir.exists());
+    }
+
     /// The turn's events that say where messages went.
     fn told(s: &Session, idles: usize) -> Vec<String> {
         let deadline = Instant::now() + Duration::from_secs(20);
@@ -1004,8 +1064,10 @@ mod tests {
             assert!(Instant::now() < deadline, "{out:?}");
             std::thread::sleep(Duration::from_millis(10));
             out.extend(s.drain().into_iter().filter_map(|e| match e {
-                Event::Taken(n) => Some(format!("taken {n}")),
-                Event::Unsent(texts) => Some(format!("unsent {}", texts.join(","))),
+                Event::Taken(_) => Some("taken".into()),
+                Event::Unsent(prompts) => {
+                    Some(format!("unsent {}", prompts.into_iter().map(|p| p.text).collect::<Vec<_>>().join(",")))
+                }
                 Event::Idle(End::Failed { .. }) => Some("idle failed".into()),
                 Event::Idle(_) => Some("idle".into()),
                 _ => None,
@@ -1036,7 +1098,9 @@ mod tests {
         s.send("good");
         s.send("unsavable two");
         open.send(()).unwrap();
-        assert_eq!(told(&s, 1), ["taken 1", "unsent unsavable two", "idle failed"]);
+        assert_eq!(told(&s, 1), ["taken", "unsent unsavable two", "idle failed"]);
+        let (_, resumed) = History::open(&dir.join("s.jsonl"), "s", &dir, "sonnet").unwrap();
+        assert_eq!(s.conversation().messages(), resumed.messages());
         assert!(!s.is_running());
         let _ = std::fs::remove_dir_all(dir);
     }
