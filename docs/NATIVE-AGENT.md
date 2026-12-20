@@ -230,7 +230,8 @@ When a handover is ready, a separate notice brings the new session the results t
   call, and waits for its job once its answer names one. The model's own `result` call for a job the
   background waited for is answered from that wait, so the end is not told twice.
 - `BashOutput` gives the next 28 KB of what was not read. Keys are masked before paging.
-  After a key change or handover, earlier output is checked again before it is read.
+  After a key change or handover, each requested range is checked again without rewriting the archive.
+  A page the model received before a key was known stays as it was delivered.
   A possible key prefix waits until resolved. A long notice previews the end and
   leaves the whole report available to read in order.
 - Subagents are not woken (`Config::wake` is off): their Task call is over once they answer. A

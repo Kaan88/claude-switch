@@ -192,7 +192,7 @@ fn each_ending_in_the_provider_request_once() {
                         s = open("source", "sonnet");
                     }
                     FailedModel => {
-                        assert!(s.switch_model::<()>(|| Err("open failed".into())).is_err());
+                        assert!(s.switch_model::<()>(&Secret::default(), false, || Err("open failed".into())).is_err());
                         assert_eq!(s.inner.has_news(), moment == Finished, "{case}");
                         if moment == Finished && job {
                             s.compact("summary", s.version()).unwrap();
@@ -335,7 +335,7 @@ fn each_ending_in_the_provider_request_once() {
                             broken(Some("replace"));
                         }
                         if moment != Told {
-                            assert!(s.switch_model(|| Ok(())).is_err(), "{case}");
+                            assert!(s.switch_model(&Secret::default(), false, || Ok(())).is_err(), "{case}");
                             assert!(s.handover_to(basis, &open("failed", "sonnet")).is_err(), "{case}");
                         }
                         assert!(s.compact("summary", s.version()).is_err(), "{case}");
@@ -621,4 +621,105 @@ fn handover_protects_output_written_before_the_destination_key_was_known() {
     target.settle().unwrap();
     let saved = std::fs::read_to_string(dir.path().join("next.jsonl")).unwrap();
     assert!(!saved.contains("later-fixture"));
+}
+
+fn pending_command(s: &Session) -> Arc<Background> {
+    s.inner.store.append(Message::user().with_text("start")).unwrap();
+    s.inner.store.append(request("launch", "Bash", json!({}))).unwrap();
+    let b = s.inner.tools.context().shells.fixture(false);
+    s.inner.store.append(response("launch", b.id())).unwrap();
+    s.inner.store.append(Message::assistant().with_text("started")).unwrap();
+    b
+}
+
+#[test]
+fn a_replacement_precedes_the_notice_on_wake_and_on_submission() {
+    for automatic in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        let model = FakeModel::start(vec![fake::anthropic_turn(&["done"], &[], Tokens::default())]);
+        let mut config = Config::new(Format::Anthropic, &model.url, Secret::default(), "sonnet");
+        config.cwd = dir.path().into();
+        config.claude_home = None;
+        let current = Arc::new(Mutex::new("earlier-fixture"));
+        let load = current.clone();
+        let s = Session::open_tab(
+            "s".into(),
+            config,
+            None,
+            Arc::new(|| ()),
+            Some(Arc::new(move || Ok(Secret::new(*load.lock().unwrap())))),
+        )
+        .unwrap();
+        s.inner.client().unwrap();
+        let b = pending_command(&s);
+        b.collect(b"before later-fixture after");
+        *current.lock().unwrap() = "later-fixture";
+        s.key_change_flag().store(true, Ordering::Release);
+        s.inner.state.lock().unwrap().quiet = !automatic;
+        finish(&s.inner.tools.context().shells, &b);
+        if !automatic {
+            s.send("continue");
+        }
+        let deadline = Instant::now() + Duration::from_secs(15);
+        while model.model_requests().is_empty() || s.is_running() {
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let body = model.model_requests()[0].json()["messages"].to_string();
+        assert!(body.contains("before ************* after") && !body.contains("later-fixture"));
+    }
+}
+
+#[test]
+fn a_switch_protects_pending_news_before_the_old_writer_saves_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut config = Config::new(Format::Anthropic, "http://127.0.0.1:1", Secret::default(), "test");
+    config.cwd = dir.path().into();
+    config.claude_home = None;
+    let s = Session::open_file("s", config.clone(), &dir.path().join("s.jsonl"), Arc::new(|| ())).unwrap();
+    let b = pending_command(&s);
+    b.collect(b"before later-fixture after");
+    finish(&s.inner.tools.context().shells, &b);
+    config.api_key = Secret::new("later-fixture");
+    let next = s.reopen_file(config, Arc::new(|| ()), None).unwrap();
+    assert!(next.conversation().last().unwrap().as_concat_text().contains("before ************* after"));
+}
+
+#[test]
+fn handover_reads_only_a_preview_and_links_the_original_archive() {
+    use crate::tools::shells::archive::READ_BYTES;
+    let dir = tempfile::tempdir().unwrap();
+    let open = |id: &str, key: &str| {
+        let mut config = Config::new(Format::Anthropic, "http://127.0.0.1:1", Secret::new(key), "test");
+        config.cwd = dir.path().into();
+        config.claude_home = None;
+        Session::open_file(id, config, &dir.path().join(format!("{id}.jsonl")), Arc::new(|| ())).unwrap()
+    };
+    let source = open("source", "first-fixture");
+    let target = open("next", "later-fixture");
+    let b = pending_command(&source);
+    b.collect(b"before later-fixture after");
+    for _ in 0..64 {
+        b.collect(&[b'.'; 65536]);
+    }
+    finish(&source.inner.tools.context().shells, &b);
+    let archive = |id: &str| {
+        std::fs::read_dir(dir.path().join(format!("{id}.undo/work"))).unwrap().next().unwrap().unwrap().path()
+    };
+    let original = archive("source");
+    let bytes = std::fs::read(&original).unwrap();
+    READ_BYTES.set(0);
+    source.handover_to(source.version(), &target).unwrap();
+    assert!(READ_BYTES.get() < 256 * 1024);
+    let linked = archive("next");
+    assert!(std::fs::read(&original).unwrap() == bytes && std::fs::read(&linked).unwrap() == bytes);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        assert_eq!(original.metadata().unwrap().ino(), linked.metadata().unwrap().ino());
+    }
+    let mut scan = crate::news::Scan::default();
+    let args = json!({"bash_id":b.id()});
+    let page = BashOutput::read(target.inner.tools.context(), args.as_object().unwrap(), "page", &mut scan).unwrap();
+    assert!(page.contains("before ************* after"));
 }

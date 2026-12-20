@@ -109,6 +109,8 @@ pub(crate) struct Background {
     /// took long becomes the wait for the job it started.
     waiting: Mutex<Option<(String, Value)>>,
     out: Mutex<Buffer>,
+    /// Bound before the first write, including for foreground commands.
+    hide: Mutex<Option<Arc<Mutex<crate::redact::Redactor>>>>,
     killed: AtomicBool,
     expired: AtomicBool,
     end: Mutex<Option<(Ending, i64)>>,
@@ -122,10 +124,7 @@ pub(crate) struct Background {
 /// that keeps or reads output goes through it.
 #[derive(Default)]
 struct Buffer {
-    hide: Option<Arc<Mutex<Redactor>>>,
-    keys: Redactor,
-    eof: bool,
-    mask: OutputMask,
+    mask: crate::redact::OutputMask,
     archive: Option<Archive>,
     head: Vec<u8>,
     tail: Vec<u8>,
@@ -150,67 +149,6 @@ fn preview(bytes: &[u8]) -> String {
 }
 
 impl Buffer {
-    /// Rebuild the retained stream only when the session learns another
-    /// key. The archive and tail overlap, so feed only the prefix before
-    /// the tail, then the tail and the still unresolved bytes, exactly once.
-    /// Never edit a published file (other sessions may have linked it).
-    fn refresh(&mut self) -> bool {
-        let Some(hide) = &self.hide else { return false };
-        let keys = {
-            let keys = hide.lock().unwrap();
-            if *keys == self.keys {
-                return false;
-            }
-            keys.clone()
-        };
-        self.keys = keys;
-        let mut mask = OutputMask::default();
-        let mut prefix = 0;
-        let mut copy = None;
-        if let Some(old) = &self.archive {
-            copy = Archive::new(&[]).ok();
-            let kept = old.kept().min(self.at);
-            while prefix < kept {
-                let Ok(block) = old.range(prefix, (kept - prefix).min(65536)) else {
-                    copy = None;
-                    break;
-                };
-                prefix += block.len();
-                let ready = mask.release(&self.keys, &block, prefix == kept && kept < self.at);
-                if let Some(file) = &copy
-                    && file.append(&ready).is_err()
-                {
-                    copy = None;
-                }
-            }
-        }
-        if prefix < self.at {
-            // The bounded archive ended before the tail, or was unavailable.
-            mask = OutputMask::default();
-        }
-        let held = mask.held();
-        let ready = mask.replay(&self.keys, &self.tail, std::mem::take(&mut self.mask), self.eof);
-        if prefix == self.at
-            && let Some(file) = &copy
-            && file.append(&ready).is_err()
-        {
-            copy = None;
-        }
-        self.archive = copy;
-        self.mask = mask;
-        self.at -= held.saturating_sub(ready.len());
-        self.tail = ready[held.min(ready.len())..].to_vec();
-        self.total = self.at + self.tail.len();
-        self.head = if self.at == 0 {
-            self.tail[..HEAD.min(self.total)].to_vec()
-        } else if let Some(bytes) = self.archive.as_ref().and_then(|a| a.range(0, HEAD).ok()) {
-            bytes
-        } else {
-            OutputMask::default().release(&self.keys, &self.head, true)
-        };
-        true
-    }
-
     fn push(&mut self, bytes: &[u8]) {
         let first = (HEAD - self.head.len()).min(bytes.len());
         self.head.extend_from_slice(&bytes[..first]);
@@ -238,56 +176,83 @@ impl Buffer {
     }
 
     /// All the output that is kept, as the answer of a foreground command shows it.
-    fn whole(&self) -> String {
+    fn whole(&self, keys: &Redactor, eof: bool) -> String {
+        let (_, tail) = self.suffix(0, self.tail.len(), keys, eof);
         if self.at == 0 {
             // Nothing was cut: the tail is all of it (the head is a copy of its start).
-            return String::from_utf8_lossy(&self.tail).into_owned();
+            return String::from_utf8_lossy(&tail).into_owned();
         }
-        let gap = self.at.saturating_sub(self.head.len());
+        let (base, bytes) = self.window(0, self.head.len(), keys);
+        let head = if base == 0 { &bytes } else { &self.head };
+        let masked = OutputMask::default().release(keys, head, true);
+        let head = &masked[..self.head.len().min(masked.len())];
+        let gap = self.at.saturating_sub(head.len());
         format!(
             "{}\n\n[... {gap} bytes written in the middle were not kept ...]\n\n{}",
-            String::from_utf8_lossy(&self.head),
-            String::from_utf8_lossy(&self.tail)
+            String::from_utf8_lossy(head),
+            String::from_utf8_lossy(&tail)
         )
     }
 
-    /// Where what was not read starts, in all the output, and how many unread bytes were not kept.
-    fn start(&self, read: usize) -> (usize, usize) {
-        let from = read.max(self.at).min(self.total);
-        (from, from.saturating_sub(read))
+    /// Read just the requested interval and its key overlap. The archive
+    /// normally overlaps the tail. Prefer its original bytes at the join
+    /// since a restored preview may already have been masked.
+    fn window(&self, from: usize, end: usize, keys: &Redactor) -> (usize, Vec<u8>) {
+        let pad = keys.overlap().max(1);
+        let start = from.saturating_sub(pad);
+        let stop = end.saturating_add(pad).min(self.total);
+        if start < self.at
+            && let Some(file) = &self.archive
+            && let Ok(mut bytes) = file.range(start, stop - start)
+            && start + bytes.len() > from
+        {
+            let next = start + bytes.len();
+            if next < stop && next >= self.at {
+                bytes.extend_from_slice(&self.tail[next - self.at..stop - self.at]);
+            }
+            return (start, bytes);
+        }
+        let start = start.max(self.at);
+        (start, self.tail[start - self.at..stop.max(start) - self.at].to_vec())
     }
 
-    /// What was not read yet, and how many bytes of it were not kept.
-    fn unread(&self, read: usize) -> (String, usize) {
-        let (from, _) = self.start(read);
-        let kept = self.archive.as_ref().map_or(0, Archive::kept);
-        (String::from_utf8_lossy(&self.tail[from - self.at..]).into_owned(), from.saturating_sub(read.max(kept)))
+    /// A suffix for a notice or a saved preview. Include a whole key
+    /// across the planned start, without going back over a read receipt.
+    fn suffix(&self, read: usize, max: usize, keys: &Redactor, eof: bool) -> (usize, Vec<u8>) {
+        let floor = read.max(self.at).min(self.total);
+        let from = floor.max(self.total.saturating_sub(max));
+        let (base, bytes) = self.window(from, self.total, keys);
+        let mut start = (base + keys.cut(&bytes, from - base, None)).max(floor);
+        while start > floor.max(base) && start < self.total && (bytes[start - base] & 0xc0) == 0x80 {
+            start -= 1;
+        }
+        let masked = OutputMask::default().release(keys, &bytes, eof);
+        (start, masked[(start - base).min(masked.len())..].to_vec())
     }
 
-    /// The next `max` bytes of what was not read, ending at a character's end; they count as
-    /// read. Also how many unread bytes were not kept, and how many follow this part.
-    fn next_part(&self, read: usize, max: usize) -> (String, usize, usize) {
-        let (from, lost) = self.start(read);
-        let earlier = if lost > 0 {
-            self.archive.as_ref().and_then(|f| f.range(read, (max + 1).min(self.total - read)).ok())
-        } else {
-            None
-        };
-        let (bytes, lost, from) = match &earlier {
-            Some(block) => (block.as_slice(), 0, read),
-            None => (&self.tail[from - self.at..], lost, from),
-        };
-        let mut n = max.min(bytes.len());
-        while n > 0 && n < bytes.len() && (bytes[n] & 0xC0) == 0x80 {
-            n -= 1;
+    /// The next page and its receipt, measured in stored bytes.
+    fn page(&self, read: usize, max: usize, keys: &Redactor, eof: bool) -> (String, usize, usize, usize) {
+        let read_at = read.min(self.total);
+        let (base, mut bytes) = self.window(read_at, read_at.saturating_add(max), keys);
+        let from = read_at.max(base);
+        if base > read_at {
+            bytes = self.tail[..self.tail.len().min(max.saturating_add(keys.overlap().max(1)))].to_vec();
         }
-        if n == 0 {
-            // Invalid UTF-8 (for example binary output) must still advance.
-            n = max.min(bytes.len());
+        let start = from - base;
+        let mut end = (start + max).min(bytes.len());
+        while end > start && end < bytes.len() && (bytes[end] & 0xc0) == 0x80 {
+            end -= 1;
         }
-        let text = String::from_utf8_lossy(&bytes[..n]).into_owned();
-        let more = self.total - from - n;
-        (text, lost, more)
+        if end == start {
+            end = (start + max).min(bytes.len());
+        }
+        end = keys.cut(&bytes, end, Some(start));
+        let masked = OutputMask::default().release(keys, &bytes, eof || base + bytes.len() < self.total);
+        let end = end.min(masked.len());
+        let text = String::from_utf8_lossy(&masked[start.min(end)..end]).into_owned();
+        let to = end.max(start);
+        let held = bytes.len() - masked.len();
+        (text, from - read_at, (self.total - base - to).saturating_sub(held), read.max(base + to))
     }
 }
 
@@ -357,6 +322,7 @@ impl Background {
             work,
             waiting: Mutex::new(None),
             out: Mutex::default(),
+            hide: Mutex::new(None),
             killed: AtomicBool::new(false),
             expired: AtomicBool::new(false),
             end: Mutex::default(),
@@ -453,43 +419,32 @@ impl Background {
         self.release(bytes, false);
     }
 
-    // Readers and writers take the same lock and check the current key
-    // set before touching output. No session lock is held during file I/O.
-    fn buffer(&self) -> std::sync::MutexGuard<'_, Buffer> {
-        let mut out = self.out.lock().unwrap();
-        // A replacement may arrive during a long archive copy.
-        while out.refresh() {}
-        out
-    }
-
     fn release(&self, bytes: &[u8], eof: bool) {
-        let out = &mut *self.buffer();
-        out.eof = eof;
-        let ready = out.mask.release(&out.keys, bytes, eof);
-        out.push(&ready);
+        let hide = self.hide.lock().unwrap().clone();
+        let mut out = self.out.lock().unwrap();
+        if let Some(hide) = hide {
+            let ready = out.mask.release(&hide.lock().unwrap(), bytes, eof);
+            out.push(&ready);
+        } else {
+            out.push(bytes);
+        }
     }
 
     fn record(&self) -> Record {
         let end = self.end.lock().unwrap().clone();
-        let mut out = self.buffer();
+        let mut out = self.out.lock().unwrap();
         // Small answers fit in the end record. Larger ones leave a preview
         // and a reference to the full byte stream.
         if end.is_some() && out.total > PREVIEW && out.at == 0 && out.archive.is_none() {
             out.archive = Archive::new(&out.tail).ok();
         }
-        let mut skip = out.tail.len().saturating_sub(PREVIEW);
-        // The persisted preview must start on a character boundary. Replacing
-        // half a character on reopen would change every later byte offset.
-        while skip > 0
-            && skip < out.tail.len()
-            && skip < out.tail.len().saturating_sub(PREVIEW) + 3
-            && (out.tail[skip] & 0xC0) == 0x80
-        {
-            skip += 1;
-        }
-        if end.is_some() && skip > 0 {
+        let mut output = String::new();
+        if end.is_some() {
+            let (at, bytes) = out.suffix(0, PREVIEW, &self.keys(), true);
+            output = preview(&bytes);
+            let skip = at - out.at;
             out.tail.drain(..skip);
-            out.at += skip;
+            out.at = at;
         }
         Record {
             id: self.id().into(),
@@ -502,7 +457,7 @@ impl Background {
             at: out.at,
             file: out.archive.as_ref().filter(|_| end.is_some()).map(|_| uuid::Uuid::new_v4().to_string()),
             archive: out.archive.clone(),
-            output: if end.is_some() { preview(&out.tail) } else { String::new() },
+            output,
             end,
         }
     }
@@ -564,25 +519,31 @@ impl Background {
         }
     }
 
-    /// What was not read yet, and how many bytes of it were not kept.
-    pub(crate) fn unread(&self, read: usize) -> (String, usize) {
-        self.buffer().unread(read)
+    fn keys(&self) -> Redactor {
+        self.hide.lock().unwrap().as_ref().map(|h| h.lock().unwrap().clone()).unwrap_or_default()
     }
 
-    /// Capture the receipt under the same lock as the page. A writer
-    /// can add bytes immediately after the lock is dropped.
+    pub(crate) fn notice(&self, read: usize, max: usize) -> (String, usize) {
+        let eof = self.ending().is_some();
+        let out = self.out.lock().unwrap();
+        let kept = out.archive.as_ref().map_or(0, Archive::kept);
+        let lost = out.at.saturating_sub(read.max(kept));
+        let (_, bytes) = out.suffix(read, max, &self.keys(), eof);
+        (String::from_utf8_lossy(&bytes).into_owned(), lost)
+    }
+
     fn part(&self, read: usize, max: usize) -> (String, usize, usize, usize) {
-        let out = self.buffer();
-        let (text, lost, more) = out.next_part(read, max);
-        (text, lost, more, read.max(out.total - more))
+        let eof = self.ending().is_some();
+        self.out.lock().unwrap().page(read, max, &self.keys(), eof)
     }
 
     pub(crate) fn output(&self) -> String {
-        self.buffer().whole()
+        let eof = self.ending().is_some();
+        self.out.lock().unwrap().whole(&self.keys(), eof)
     }
 
     pub(crate) fn total(&self) -> usize {
-        self.buffer().total
+        self.out.lock().unwrap().total
     }
 
     /// For tests: work that ended as `ending` says, listed as `id`.
@@ -612,7 +573,7 @@ pub(crate) fn spawn(
     let (tree, _) = tree::Tree::spawn(cmd, sandbox.is_some()).map_err(|e| format!("Cannot start the shell: {e}"))?;
     let title = description.map(str::trim).filter(|d| !d.is_empty()).unwrap_or(command).to_owned();
     let shell = Arc::new(Background::new(title, call, Work::Command(tree)));
-    shell.out.lock().unwrap().hide = cx.shells.keeps_out();
+    *shell.hide.lock().unwrap() = cx.shells.keeps_out();
     let collect = {
         let shell = shell.clone();
         std::thread::spawn(move || {
@@ -692,7 +653,7 @@ impl Shells {
             Work::Gone { call: false, wait: None }
         };
         let b = Arc::new(Background::new("work".into(), "launch", work));
-        b.out.lock().unwrap().hide = self.keeps_out();
+        *b.hide.lock().unwrap() = self.keeps_out();
         self.add(&b, None);
         b
     }
@@ -795,6 +756,7 @@ impl Shells {
 
     fn install(&self, r: Record, transfer: bool) {
         let mut b = Background::new(r.title, &r.call, Work::Gone { call: r.id.starts_with("call_"), wait: r.wait });
+        *b.hide.get_mut().unwrap() = self.keeps_out();
         b.started_ms = r.start;
         *b.resume_at.get_mut() = r.resume_at;
         let _ = b.id.set(r.id);
@@ -802,8 +764,6 @@ impl Shells {
             let _ = b.launch.set(launch);
         }
         let out = b.out.get_mut().unwrap();
-        out.hide = self.keeps_out();
-        out.eof = true;
         out.total = r.at;
         out.at = r.at;
         out.push(r.output.as_bytes());
@@ -826,6 +786,10 @@ impl Shells {
             record.launch = None;
             record.archive = record.archive.as_ref().map(Archive::for_transfer);
             record.resume_at = if self.paused(&b) { target.users() + 1 } else { 0 };
+            // Masked before it is the destination's: of its file and of what it reads.
+            if let Some(redactor) = target.keeps_out() {
+                redactor.lock().unwrap().output(&mut record.output);
+            }
             if record.end.is_none() {
                 if let Some(store) = target.store.get() {
                     store.record(record);
@@ -850,7 +814,7 @@ impl Shells {
             let resume = if self.paused(&b) { target.users() + 1 } else { 0 };
             b.resume_at.store(resume, Ordering::Release);
             *b.destination.lock().unwrap() = Some(Arc::downgrade(target));
-            b.out.lock().unwrap().hide = target.keeps_out();
+            *b.hide.lock().unwrap() = target.keeps_out();
             source.retain(|old| !Arc::ptr_eq(old, &b));
             dest.push(b);
         }
@@ -926,8 +890,11 @@ impl Shells {
     ) -> String {
         let id = self.add(shell, Some(limit));
         let (so_far, to) = {
-            let out = shell.buffer();
-            (out.whole(), out.total)
+            let eof = shell.ending().is_some();
+            let out = shell.out.lock().unwrap();
+            let text = out.whole(&shell.keys(), eof);
+            let to = out.total.min(text.len());
+            (text, to)
         };
         if let Some(step) = step
             && to <= bash::MAX_OUTPUT
@@ -964,7 +931,7 @@ impl Shells {
     {
         let title = crate::news::call_title(&server, &tool, &input);
         let work = Arc::new(Background::new(title, call, Work::Call { cancel, server, connection, tool, input }));
-        work.out.lock().unwrap().hide = self.keeps_out();
+        *work.hide.lock().unwrap() = self.keeps_out();
         let id = self.add(&work, Some(CALL_MOVED_LIMIT));
         let shells = Arc::downgrade(self);
         let answer = answer(work.clone());
@@ -1235,9 +1202,9 @@ mod tests {
         let mut out = Buffer::default();
         out.push(b"hel");
         out.push(b"lo\n");
-        assert_eq!(out.whole(), "hello\n");
-        assert_eq!(out.unread(0).0, "hello\n");
-        assert_eq!(out.unread(0).0, out.whole());
+        assert_eq!(out.whole(&Redactor::default(), true), "hello\n");
+        assert_eq!(out.page(0, PART, &Redactor::default(), true).0, "hello\n");
+        assert!(out.page(out.total, PART, &Redactor::default(), true).0.is_empty());
     }
 
     /// A command that writes without end costs no more memory than one that writes little, and
@@ -1259,14 +1226,14 @@ mod tests {
             out.head.len()
         );
         assert!(out.tail.capacity() <= KEEP + SLACK + 8192, "{}", out.tail.capacity());
-        let whole = out.whole();
+        let whole = out.whole(&Redactor::default(), true);
         assert!(
             whole.starts_with("0123456789") && whole.ends_with("THE END\n") && whole.contains("were not kept"),
             "{whole}"
         );
-        let (text, lost) = out.unread(0);
+        let (text, lost, _, _) = out.page(out.at, KEEP + SLACK, &Redactor::default(), true);
         assert!(text.ends_with("THE END\n") && lost == 0, "{lost}");
-        assert_eq!(out.next_part(0, 1000).0.as_bytes(), &line.repeat(16)[..1000]);
+        assert_eq!(out.page(0, 1000, &Redactor::default(), true).0.as_bytes(), &line.repeat(16)[..1000]);
     }
 
     #[test]
@@ -1276,9 +1243,9 @@ mod tests {
         out.push(text.as_bytes());
         let mut all = String::new();
         loop {
-            let (part, lost, more) = out.next_part(all.len(), PART);
+            let (part, lost, more, _) = out.page(all.len(), PART, &Redactor::default(), true);
             assert_eq!(lost, 0);
-            assert_eq!(part, out.next_part(all.len(), PART).0);
+            assert_eq!(part, out.page(all.len(), PART, &Redactor::default(), true).0);
             all.push_str(&part);
             if more == 0 {
                 break;
@@ -1311,7 +1278,7 @@ mod tests {
                 }
                 b.collect(&data);
                 assert!(b.output().starts_with(std::str::from_utf8(&expected[..HEAD]).unwrap()));
-                assert!(b.unread(0).0.as_bytes() == &expected[len - KEEP..]);
+                assert!(b.notice(0, usize::MAX).0.as_bytes() == &expected[len - KEEP..]);
                 b.finish(Ending::Exit(0), &Arc::downgrade(&target));
                 let record = b.record();
                 assert!(record.output.as_bytes() == &expected[len - PREVIEW..]);
@@ -1384,7 +1351,7 @@ mod tests {
         keys.lock().unwrap().add(&crate::Secret::new("more-pending-end"));
         assert!(b.output() == "first *********** and ");
         b.collect(b"-end next newly");
-        assert!(b.unread(0).0 == "first *********** and **************** next ");
+        assert!(b.notice(0, usize::MAX).0 == "first *********** and **************** next ");
         b.finish(Ending::Exit(0), &Arc::downgrade(&shells));
         assert!(b.record().output == "first *********** and **************** next newly");
     }
@@ -1403,13 +1370,14 @@ mod tests {
         keys.lock().unwrap().add(&crate::Secret::new("newly-known"));
         assert!(b.part(65536 - 6, 13).0 == ".***********.");
         assert!(b.output().as_bytes().starts_with(&expected[..HEAD]));
-        assert!(b.unread(0).0.as_bytes() == &expected[len - KEEP..]);
+        assert!(b.notice(0, usize::MAX).0.as_bytes() == &expected[len - KEEP..]);
         b.collect(b"!");
         b.finish(Ending::Exit(0), &Arc::downgrade(&shells));
         expected.push(b'!');
         let record = b.record();
         assert!(record.output.as_bytes() == &expected[record.at..]);
-        assert!(record.archive.unwrap().range(0, expected.len()).unwrap() == expected);
+        bytes.push(b'!');
+        assert!(record.archive.unwrap().range(0, bytes.len()).unwrap() == bytes);
     }
 
     #[test]
@@ -1438,16 +1406,38 @@ mod tests {
         b.finish(Ending::Exit(0), &Arc::downgrade(&source));
         let record = b.record();
         let dir = tempfile::tempdir().unwrap();
-        assert!(record.archive.as_ref().unwrap().save(
-            &dir.path().join("s.jsonl"),
-            record.file.as_ref().unwrap(),
-            &Redactor::default()
-        ));
+        assert!(record.archive.as_ref().unwrap().save(&dir.path().join("s.jsonl"), record.file.as_ref().unwrap()));
         let restored = Shells::default();
         restored.mask_output(Arc::new(Mutex::new(Redactor::new(&crate::Secret::new("newly-known")))));
         restored.install(record, false);
         let b = restored.find("bash_1").unwrap();
         assert!(b.part(0, 11).0 == "***********");
-        assert!(b.unread(0).0.ends_with("***********"));
+        assert!(b.notice(0, usize::MAX).0.ends_with("***********"));
+    }
+
+    #[test]
+    fn learning_a_key_between_pages_moves_the_next_cut_and_preserves_receipts() {
+        let (_shells, b, keys) = running();
+        b.collect(&vec![b'.'; 2 * PART - 4]);
+        b.collect(b"newly-known end");
+        let (_, _, _, first) = b.part(0, PART);
+        keys.lock().unwrap().add(&crate::Secret::new("newly-known"));
+        let (page, lost, more, second) = b.part(first, PART);
+        assert_eq!((page.len(), lost, more, second), (PART - 4, 0, 15, 2 * PART - 4));
+        let (whole, _, more, third) = b.part(second, 3);
+        assert!(whole == "***********");
+        assert_eq!((more, third), (4, second + 11));
+        assert!(b.part(third, PART).0 == " end");
+    }
+
+    #[test]
+    fn a_notice_includes_a_whole_masked_match_at_its_cut() {
+        let (shells, b, keys) = running();
+        b.collect(b"before newly-known");
+        b.collect(&vec![b'.'; 3996]);
+        b.finish(Ending::Exit(0), &Arc::downgrade(&shells));
+        keys.lock().unwrap().add(&crate::Secret::new("newly-known"));
+        let notice = crate::news::message(&[b], false, &Scan::default());
+        assert!(notice.as_concat_text().contains("***********..."));
     }
 }

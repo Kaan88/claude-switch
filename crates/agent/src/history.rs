@@ -624,7 +624,7 @@ impl History {
         // Masked with every key the session has used: the redactor is the one it shares.
         let redactor = self.redactor.lock().unwrap().clone();
         if let (Some(archive), Some(name)) = (&item.archive, &item.file)
-            && !archive.save(&self.path, name, &redactor)
+            && !archive.save(&self.path, name)
         {
             record["item"]["file"] = Value::Null;
         }

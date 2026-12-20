@@ -725,12 +725,15 @@ impl AppState {
             .ok_or_else(|| crate::native_chat::ENDPOINT_CHANGED.into())
     }
 
-    pub(crate) fn native_key_saved(&self, name: &str, origin: &str) {
+    pub(crate) fn native_key_saved(&self, name: &str, origin: &str, key: &str) {
         for live in self.native_lives.values() {
             if let (Some(endpoint), Some(changed)) = (&live.endpoint, &live.key_changed)
                 && endpoint.secret() == name
                 && claude_switch_agent::providers::origin(&endpoint.base_url).as_deref() == Some(origin)
             {
+                if let Some(session) = live.meter.session() {
+                    session.protect_key(&claude_switch_agent::Secret::new(key));
+                }
                 changed.store(true, Ordering::Release);
             }
         }
@@ -771,7 +774,7 @@ impl AppState {
             let crate::source::Source::Real(roots) = &self.source else { unreachable!("not a demo") };
             keys::loader(roots, &endpoint)
         });
-        let mut config = if saved_key && self.native_page.key_is_changing(&endpoint.secret()) {
+        let mut config = if saved_key {
             check_endpoint_address(&endpoint)?;
             agent_config_at(&endpoint, String::new(), &native.model, native.effort.as_deref())
         } else {

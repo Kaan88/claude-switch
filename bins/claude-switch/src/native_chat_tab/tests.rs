@@ -2341,7 +2341,7 @@ fn completing_a_key_save_invalidates_only_tabs_with_that_credential_and_origin()
             },
         );
     }
-    st.native_key_saved("Fixture", "https://fixture.invalid");
+    st.native_key_saved("Fixture", "https://fixture.invalid", "");
     for (id, live) in &st.native_lives {
         assert_eq!(live.key_changed.as_ref().unwrap().load(Ordering::Acquire), *id == 1);
     }
