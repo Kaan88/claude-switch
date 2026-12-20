@@ -116,7 +116,8 @@ pub enum Parsed {
 }
 
 /// Tools that only read, or only touch the session's own things: they always run.
-const UNASKED: &[&str] = &["Read", "Grep", "Glob", "TodoWrite", "BashOutput", "KillShell", "Task", "Skill"];
+const UNASKED: &[&str] =
+    &["Read", "Grep", "Glob", "TodoWrite", "BashOutput", "KillShell", "Task", "Skill", "SessionHistory"];
 /// The built-in tools that need a rule or a mode.
 const ASKED: &[&str] = &["Write", "Edit", "Bash", "WebFetch"];
 

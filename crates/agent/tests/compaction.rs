@@ -533,4 +533,12 @@ fn one_request_through_many_compactions_stop_and_undo() {
     s.stage_undo(&id, false).unwrap();
     s.commit_undo().unwrap();
     assert!(s.shown().is_empty());
+    model.push(fake::anthropic_turn(
+        &[],
+        &[Call("old-child", "SessionHistory", json!({"task":"child-task","start":1}))],
+        Tokens::default(),
+    ));
+    model.push(fake::anthropic_turn(&["ok"], &[], Tokens::default()));
+    s.send("new branch");
+    assert!(idle(&s, &rx).iter().any(|e| matches!(e,Event::ToolResult{id,is_error:true,..} if id=="old-child")));
 }

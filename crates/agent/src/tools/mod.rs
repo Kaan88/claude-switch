@@ -223,6 +223,7 @@ pub struct Tools {
     /// The skills the Skill tool loads; none: no Skill tool.
     skills: Vec<crate::skills::SkillFile>,
     subagents: Option<Arc<crate::subagents::Subagents>>,
+    history_redactor: crate::redact::Redactor,
     handlers: Vec<Arc<dyn Handler>>,
     /// Whether Bash is offered, and the variables its commands run without.
     shell: Option<Vec<String>>,
@@ -251,6 +252,7 @@ impl Tools {
             shell,
             definitions,
             subagents: None,
+            history_redactor: Default::default(),
             mcp: None,
             only: None,
             without: Vec::new(),
@@ -284,7 +286,8 @@ impl Tools {
         )
     }
 
-    pub(crate) fn with_history(mut self) -> Self {
+    pub(crate) fn with_history(mut self, key: &crate::Secret) -> Self {
+        self.history_redactor = crate::redact::Redactor::new(key);
         let Value::Object(schema) = recall::schema() else { unreachable!() };
         self.definitions.push(Tool::new(recall::NAME, recall::DESCRIPTION, Arc::new(schema)));
         self
@@ -398,7 +401,7 @@ impl ToolProvider<Loaded> for Tools {
             return Ok(
                 match source
                     .ok_or_else(|| "No such Task in this session.".to_owned())
-                    .and_then(|c| recall::read(c, &input))
+                    .and_then(|c| recall::read(c, &input, &self.history_redactor))
                 {
                     Ok(text) => CallToolResult::success(vec![ContentBlock::text(text)]),
                     Err(text) => CallToolResult::error(vec![ContentBlock::text(text)]),

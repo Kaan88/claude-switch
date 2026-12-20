@@ -39,6 +39,16 @@ fn a_plain_answer() {
 }
 
 #[test]
+fn session_history_can_be_disabled() {
+    let place = Place::new("no-recall");
+    let model = FakeModel::start(vec![says("done")]);
+    let end = run(&place, &model, &["--disallowedTools", "SessionHistory"], "go");
+    assert_eq!(end.code, Some(0));
+    assert!(!end.events[0]["tools"].to_string().contains("SessionHistory"));
+    assert!(!model.model_requests()[0].json()["tools"].to_string().contains("SessionHistory"));
+}
+
+#[test]
 fn continues_after_compaction() {
     let place = Place::new("compact");
     let step = fake::anthropic_turn(

@@ -234,10 +234,23 @@ impl Subagents {
         self.children.lock().unwrap().iter().find(|c| c.id == id).cloned()
     }
 
+    /// A Task belongs to its kickoff and its position within that turn.
+    /// A later branch can even reuse the same provider call id.
+    pub(crate) fn truncate(&self, at: usize, messages: &[oi_kit_provider_types::conversation::message::Message]) {
+        self.children.lock().unwrap().retain(|child| {
+            let (kickoff, index) = &child.message;
+            messages[..at].iter().enumerate().any(|(i, m)| {
+                &m.id == kickoff
+                    && i + index < at
+                    && messages[i + index].get_tool_request_ids().contains(child.call.as_str())
+            })
+        });
+    }
+
     /// Take a snapshot directly. Dropping a temporary Session handle
     /// could cancel a running child.
     pub(crate) fn history(&self, call: &str) -> Option<Conversation> {
-        let child = self.children.lock().unwrap().iter().find(|c| c.call == call).cloned()?;
+        let child = self.children.lock().unwrap().iter().rfind(|c| c.call == call).cloned()?;
         Some(child.session.get()?.conversation())
     }
 

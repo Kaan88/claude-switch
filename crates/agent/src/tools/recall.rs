@@ -24,7 +24,11 @@ pub fn hint(end: usize) -> String {
     )
 }
 
-fn text(m: &Message) -> String {
+fn text(m: &Message, redactor: &crate::redact::Redactor) -> String {
+    if !m.is_agent_visible() || !m.is_user_visible() {
+        return String::new();
+    }
+    let m = m.agent_visible_content();
     let mut blocks = Vec::new();
     for part in &m.content {
         match part {
@@ -48,12 +52,12 @@ fn text(m: &Message) -> String {
             _ => {}
         }
     }
-    blocks.join("\n")
+    redactor.debug_text(&blocks.join("\n"))
 }
 
 const LIMIT: usize = 12_000;
 
-pub fn read(c: &Conversation, input: &JsonObject) -> Output {
+pub fn read(c: &Conversation, input: &JsonObject, redactor: &crate::redact::Redactor) -> Output {
     if input.keys().any(|key| !matches!(key.as_str(), "query" | "task" | "start" | "end" | "offset")) {
         return Err("Only query, start, end, offset and task are accepted.".into());
     }
@@ -76,7 +80,7 @@ pub fn read(c: &Conversation, input: &JsonObject) -> Output {
             {
                 continue;
             }
-            let original = text(m);
+            let original = text(m, redactor);
             let lower = original.to_lowercase();
             if query.split_whitespace().all(|word| lower.contains(word)) {
                 hits.push(json!({"message":i+1,"excerpt":claude_switch_core::compact::excerpt(&original,240)}));
@@ -102,7 +106,7 @@ pub fn read(c: &Conversation, input: &JsonObject) -> Output {
             if !m.is_user_visible() {
                 continue;
             }
-            let full = text(m);
+            let full = text(m, redactor);
             let mut chars = full.chars();
             if skip > 0 {
                 let n = chars.by_ref().take(skip).count();
@@ -137,10 +141,39 @@ pub fn read(c: &Conversation, input: &JsonObject) -> Output {
 mod tests {
     use super::*;
     #[test]
+    fn search_and_read_use_the_same_filtered_redacted_text() {
+        use rmcp::model::{Annotations, CallToolResult, ContentBlock, Role, TextContent};
+        let private =
+            TextContent::new("private").with_annotations(Annotations::default().with_audience(vec![Role::User]));
+        let c = Conversation::new_unvalidated([
+            Message::user().with_text("hidden").with_metadata(
+                oi_kit_provider_types::conversation::message::MessageMetadata::default().with_agent_invisible(),
+            ),
+            Message::user()
+                .with_text("public synthetic-credential")
+                .with_content(MessageContent::Text(private.clone())),
+            Message::user().with_tool_response("call", Ok(CallToolResult::success(vec![ContentBlock::Text(private)]))),
+        ]);
+        let redactor = crate::redact::Redactor::new(&crate::Secret::new("synthetic-credential"));
+        let ask = |v: Value| -> Value {
+            serde_json::from_str(&read(&c, v.as_object().unwrap(), &redactor).unwrap()).unwrap()
+        };
+        let rows = ask(json!({"start":1,"end":3}));
+        assert_eq!(rows["range"].as_array().unwrap().len(), 1);
+        assert!(rows.to_string().contains("public"));
+        for word in ["private", "hidden", "synthetic"] {
+            assert!(!rows.to_string().contains(word));
+            assert_eq!(ask(json!({"query":word}))["matches"], json!([]));
+        }
+    }
+
+    #[test]
     fn exact_pages_search_and_bounds() {
         let original = "one\r\nİki  ".repeat(3000);
         let c = Conversation::new_unvalidated([Message::user().with_text(&original)]);
-        let ask = |v: Value| -> Value { serde_json::from_str(&read(&c, v.as_object().unwrap()).unwrap()).unwrap() };
+        let ask = |v: Value| -> Value {
+            serde_json::from_str(&read(&c, v.as_object().unwrap(), &Default::default()).unwrap()).unwrap()
+        };
         assert_eq!(ask(json!({"query":"missing term"}))["matches"].as_array().unwrap().len(), 0);
         assert_eq!(ask(json!({"query":"ONE"}))["matches"][0]["message"], 1);
         let mut offset = 0;
@@ -155,7 +188,7 @@ mod tests {
         }
         assert_eq!(original, loaded);
         for bad in [json!({"start":0}), json!({"start":1,"end":2}), json!({"query":"x","path":"other.jsonl"})] {
-            assert!(read(&c, bad.as_object().unwrap()).is_err());
+            assert!(read(&c, bad.as_object().unwrap(), &Default::default()).is_err());
         }
     }
 }

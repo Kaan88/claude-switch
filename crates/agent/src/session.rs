@@ -355,7 +355,7 @@ impl Session {
             })
         });
         config.shared_mcp = mcp.clone();
-        let mut tools = Tools::all(Arc::new(cx), config.shell_env_remove.clone()).with_history();
+        let mut tools = Tools::all(Arc::new(cx), config.shell_env_remove.clone()).with_history(&config.api_key);
         if let Some(m) = &mcp {
             tools = tools.with_mcp(m.clone());
         }
@@ -833,6 +833,9 @@ impl Inner {
             let kept = Conversation::new_unvalidated(conversation.messages()[..at].iter().cloned());
             self.events.usage.store(0, Ordering::Relaxed);
             self.store.replace(kept).map_err(|e| format!("Could not save the undo: {e}"))?;
+            if let Some(children) = &self.subagents {
+                children.truncate(at, conversation.messages());
+            }
         }
         self.undo.commit(&prompts)
     }
