@@ -27,6 +27,8 @@ pub struct Provider {
     pub values: Vec<(String, String)>,
     /// Models the user named, which the provider's list may lack: kept when the list is read again.
     pub typed: Vec<String>,
+    /// Credential name when it differs from the endpoint's display name.
+    pub key_name: Option<String>,
 }
 
 const MAX_VALUES: usize = 16;
@@ -36,14 +38,29 @@ impl Endpoint {
     /// Switch, where an endpoint of the user's may have the same name, never takes the key for
     /// that endpoint's and sends it to another address.
     pub fn secret(&self) -> String {
-        if self.provider.is_some() { format!("provider/{}", self.name) } else { self.name.clone() }
+        match &self.provider {
+            Some(p) => format!("provider/{}", p.key_name.as_deref().unwrap_or(&self.name)),
+            None => self.name.clone(),
+        }
     }
 }
 
 impl NativeAgent {
     /// Adds an endpoint where the file will have it, the user's own before the providers, and
     /// gives its place.
-    pub fn add_endpoint(&mut self, e: Endpoint) -> usize {
+    pub fn add_endpoint(&mut self, mut e: Endpoint) -> usize {
+        if let Some(p) = &mut e.provider {
+            let original = p.key_name.as_deref().unwrap_or(&e.name);
+            let taken = |key: &str| {
+                self.endpoints
+                    .iter()
+                    .filter_map(|other| Some(other.provider.as_ref()?.key_name.as_deref().unwrap_or(&other.name)))
+                    .any(|other| other == key)
+            };
+            if taken(original) {
+                p.key_name = (2..).map(|n| format!("{original} {n}")).find(|key| !taken(key));
+            }
+        }
         let at = match e.provider {
             Some(_) => self.endpoints.len(),
             None => self.endpoints.iter().position(|x| x.provider.is_some()).unwrap_or(self.endpoints.len()),
@@ -57,19 +74,22 @@ impl NativeAgent {
     pub(super) fn with_providers(mut self, v: &Value) -> Self {
         for e in v.as_array().into_iter().flatten().take(MAX_ENDPOINTS) {
             let text = |k: &str| e[k].as_str().map(str::trim).unwrap_or_default().to_owned();
-            let (name, id) = (text("name"), text("provider"));
-            if name.is_empty() || id.is_empty() {
+            let (original, id) = (text("name"), text("provider"));
+            if original.is_empty() || id.is_empty() {
                 continue;
             }
             let taken = |n: &str| self.endpoints.iter().any(|x| x.name == n);
-            let name = std::iter::once(name.clone())
-                .chain((2..).map(|n| format!("{name} {n}")))
+            let name = std::iter::once(original.clone())
+                .chain((2..).map(|n| format!("{original} {n}")))
                 .find(|n| !taken(n))
                 .unwrap_or_default();
             let values = e["values"].as_object().into_iter().flatten().take(MAX_VALUES);
             let values = values.filter_map(|(k, v)| Some((k.clone(), v.as_str()?.to_owned()))).collect();
             let typed = e["typed"].as_array().into_iter().flatten().filter_map(|t| t.as_str().map(str::to_owned));
-            self.endpoints.push(Endpoint {
+            let saved = text("keyName");
+            let saved = if saved.is_empty() { original } else { saved };
+            let key_name = (saved != name).then_some(saved);
+            self.add_endpoint(Endpoint {
                 name,
                 format: Format::Provider,
                 base_url: text("baseUrl"),
@@ -77,7 +97,7 @@ impl NativeAgent {
                 chatgpt: false,
                 models: read_models(&e["models"]),
                 cold_minutes: read_cold_minutes(&e["coldMinutes"]),
-                provider: Some(Provider { id, values, typed: typed.collect() }),
+                provider: Some(Provider { id, values, typed: typed.collect(), key_name }),
             });
         }
         self
@@ -95,6 +115,7 @@ impl NativeAgent {
                 "baseUrl": e.base_url,
                 "keyEnv": e.key_env,
                 "typed": p.typed,
+                "keyName": p.key_name,
                 "coldMinutes": e.cold_minutes,
                 "models": models_json(&e.models),
             }))
@@ -125,6 +146,7 @@ mod tests {
                 id: "groq".into(),
                 values: vec![("X_HOST".into(), "http://h".into())],
                 typed: vec!["m".into()],
+                key_name: None,
             }),
             ..Endpoint::default()
         }
@@ -171,5 +193,17 @@ mod tests {
         save_changes(&roots, &before, &edited).unwrap();
         let raw = read_json(&roots.config_file()).unwrap();
         assert_eq!(raw["nativeProviders"][1]["provider"], "from-the-future");
+    }
+
+    #[test]
+    fn a_provider_renamed_on_load_keeps_its_credential_identity() {
+        let old = NativeAgent { endpoints: vec![own("Groq")], ..NativeAgent::default() }
+            .with_providers(&json!([{"name": "Groq", "provider": "groq"}]));
+        assert_eq!(old.endpoints[1].name, "Groq 2");
+        assert_eq!(old.endpoints[1].secret(), "provider/Groq");
+        let mut reopened = NativeAgent::default().with_providers(&old.providers_json());
+        assert_eq!(reopened.endpoints[0].secret(), "provider/Groq");
+        let index = reopened.add_endpoint(groq("Groq"));
+        assert_ne!(reopened.endpoints[index].secret(), reopened.endpoints[0].secret());
     }
 }

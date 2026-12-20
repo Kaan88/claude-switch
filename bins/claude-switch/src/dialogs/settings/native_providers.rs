@@ -276,12 +276,12 @@ pub(super) fn add(st: &mut AppState) {
         name,
         format: NativeFormat::Provider,
         base_url: address,
-        provider: Some(Provider { id: preset.id.clone(), values, typed: Vec::new() }),
+        provider: Some(Provider { id: preset.id.clone(), values, ..Provider::default() }),
         ..Endpoint::default()
     };
     use_typed(&mut endpoint, &new.deployments);
-    let secret = endpoint.secret();
     let i = st.config.native_agent.add_endpoint(endpoint);
+    let secret = st.config.native_agent.endpoints[i].secret();
     save(st);
     let has_key = !new.key.trim().is_empty();
     let read = (has_key || preset.key != Key::Needed).then(|| st.config.native_agent.endpoints[i].clone());
