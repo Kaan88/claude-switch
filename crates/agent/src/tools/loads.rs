@@ -71,6 +71,30 @@ impl Open {
         self.size
     }
 
+    /// Compares the checked handles byte for byte with bounded memory.
+    pub(crate) fn same_contents(&self, other: &Open) -> io::Result<bool> {
+        if self.size != other.size {
+            return Ok(false);
+        }
+        let (mut a, mut b) = (&self.file, &other.file);
+        a.seek(io::SeekFrom::Start(0))?;
+        b.seek(io::SeekFrom::Start(0))?;
+        let (mut left, mut right) = ([0; 8192], [0; 8192]);
+        let mut remaining = self.size;
+        while remaining != 0 {
+            let n = remaining.min(left.len() as u64) as usize;
+            a.read_exact(&mut left[..n])?;
+            b.read_exact(&mut right[..n])?;
+            if left[..n] != right[..n] {
+                return Ok(false);
+            }
+            remaining -= n as u64;
+        }
+        self.check_path()?;
+        other.check_path()?;
+        Ok(a.read(&mut left[..1])? == 0 && b.read(&mut right[..1])? == 0)
+    }
+
     /// Reads a complete UTF-8 file within the caller's size limit.
     pub(crate) fn whole_text(&self, limit: u64) -> io::Result<String> {
         if self.size > limit {

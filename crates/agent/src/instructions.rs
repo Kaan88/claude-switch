@@ -142,7 +142,7 @@ pub fn load(cx: &Context, folder: &Path, global: Option<&Path>) -> Loaded {
                 let mut left = GLOBAL_LIMIT;
                 if let Some(file) = out.read(path, &open, GLOBAL_LIMIT) {
                     out.global = out.add(path, &file, &mut left, GLOBAL_LIMIT);
-                    global_file = Some(file);
+                    global_file = Some(open);
                 }
             }
             _ => out.notes.push(Note { path: path.to_path_buf(), size: 0, kind: NoteKind::Unreadable }),
@@ -168,7 +168,7 @@ pub fn load(cx: &Context, folder: &Path, global: Option<&Path>) -> Loaded {
         let Some(file) = out.read(&path, &open, PROJECT_LIMIT) else { continue };
         let copy = global_file
             .as_ref()
-            .is_some_and(|g| g.size == file.size && file.text.starts_with(start(&g.text, GLOBAL_LIMIT)));
+            .is_some_and(|g| g.same_contents(&open).unwrap_or(false));
         if !copy {
             let text = out.add(&path, &file, &mut left, PROJECT_LIMIT);
             out.project.push_str(&text);
@@ -354,6 +354,18 @@ mod tests {
         // A copy of it (or a hard link to it) is not sent twice either.
         let own = t.file("settings/AGENTS.md", "Only once.");
         assert_eq!(load(&t.cx(), &work, Some(&own)).project, "");
+    }
+
+    #[test]
+    fn same_size_instructions_with_the_same_prefix_are_compared_to_the_end() {
+        let t = Tree::new("copy-tail");
+        let prefix = "x".repeat(PROJECT_LIMIT + 1);
+        let global = t.file("settings/AGENTS.md", &format!("{prefix}A"));
+        let work = t.0.join("work");
+        t.file("work/AGENTS.md", &format!("{prefix}B"));
+        assert!(!load(&t.cx(), &work, Some(&global)).project.is_empty());
+        t.file("work/AGENTS.md", &format!("{prefix}A"));
+        assert!(load(&t.cx(), &work, Some(&global)).project.is_empty());
     }
 
     /// A file over the limit is read a little past it. With leading whitespace all that was read
