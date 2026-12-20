@@ -1655,3 +1655,21 @@ fn choosing_the_same_model_can_reconnect_a_tab_after_its_endpoint_changes() {
     assert!(pane.port.send(Command::Model(current.clone())));
     assert_eq!(meter.switch.lock().unwrap().as_ref(), Some(&current));
 }
+
+#[test]
+fn native_goal_review_uses_the_reviewers_price_once() {
+    let model = FakeModel::start(vec![answer("done")]);
+    let reviewer = FakeModel::start(vec![fake::anthropic_turn(
+        &[r#"{"verdict":"met","reason":"done","changed":true}"#],
+        &[],
+        Tokens { input: 10000, output: 1000, ..Default::default() },
+    )]);
+    let mut p = open(&model, &tempfile_dir("review-cost"));
+    let config = Config::new(Format::Anthropic, &reviewer.url, Secret::default(), "claude-sonnet-4-5");
+    *p.port.inner.lock().unwrap().meter.goal.lock().unwrap() = Some(goal::Goal::start("work", 3, config));
+    p.until("met", |p| p.status.native_goal.as_ref().is_some_and(|g| !g.active));
+    let cost = p.status.panels.context.total_cost_nanos;
+    assert!(cost > 0);
+    p.drain();
+    assert_eq!(cost, p.status.panels.context.total_cost_nanos);
+}

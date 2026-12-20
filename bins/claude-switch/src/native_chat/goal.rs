@@ -192,8 +192,7 @@ impl Goal {
         self.review = Job::start(
             move || wake(),
             move |_, _| {
-                let _permit = permit;
-                let text = claude_switch_agent::probe::complete(&config, REVIEW, &prompt).ok()?;
+                let text = permit.complete(&config, REVIEW, &prompt).ok()?;
                 verdict(&text)
             },
         )

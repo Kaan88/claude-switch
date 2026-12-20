@@ -11,6 +11,7 @@ pub(crate) struct Calls {
     limit: u32,
     history: Option<Weak<History>>,
     reviewing: Arc<AtomicBool>,
+    review_cost: Arc<Mutex<u64>>,
     pub(super) stopped: AtomicBool,
 }
 
@@ -26,6 +27,7 @@ impl Calls {
             used: Mutex::new(file.map_or(0, |f| f.calls)),
             limit,
             history: file.map(Arc::downgrade),
+            review_cost: previous.map(|p| p.review_cost.clone()).unwrap_or_default(),
             reviewing: previous.map(|p| p.reviewing.clone()).unwrap_or_default(),
             stopped: AtomicBool::new(previous.is_some_and(|p| p.stopped.load(Ordering::Acquire))),
         })
@@ -74,10 +76,21 @@ impl Calls {
 }
 
 /// Held by the worker until the provider returns, even when a goal was edited.
-pub struct Review(Arc<AtomicBool>);
+pub struct Review(Arc<Calls>);
+impl Review {
+    /// Record usage even when the goal is edited while its review runs.
+    pub fn complete(&self, config: &crate::Config, system: &str, prompt: &str) -> Result<String, String> {
+        let (text, usage) = crate::probe::complete_metered(config, system, prompt)?;
+        if let Some(usd) = crate::probe::estimate_cost(config.format, &config.model, &usage) {
+            let mut pending = self.0.review_cost.lock().unwrap();
+            *pending = pending.saturating_add((usd * 1e9).round() as u64);
+        }
+        Ok(text)
+    }
+}
 impl Drop for Review {
     fn drop(&mut self) {
-        self.0.store(false, Ordering::Release);
+        self.0.reviewing.store(false, Ordering::Release);
     }
 }
 
@@ -130,9 +143,13 @@ impl Session {
         if calls.reviewing.swap(true, Ordering::AcqRel) {
             return Ok(None);
         }
-        let guard = Review(calls.reviewing.clone());
+        let guard = Review(calls.clone());
         calls.calling()?;
         Ok(Some(guard))
+    }
+
+    pub fn take_review_cost_nanos(&self) -> u64 {
+        std::mem::take(&mut *self.inner.calls.review_cost.lock().unwrap())
     }
 
     pub fn reviewer(&self) -> crate::Config {

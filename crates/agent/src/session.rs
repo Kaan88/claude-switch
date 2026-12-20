@@ -757,6 +757,9 @@ impl Session {
         if self.inner.titling.swap(true, Ordering::SeqCst) {
             return;
         }
+        if self.inner.calls.calling().is_err() {
+            return;
+        }
         let weak = Arc::downgrade(&self.inner);
         let config = self.inner.config.clone();
         crate::runtime::get().spawn(async move {

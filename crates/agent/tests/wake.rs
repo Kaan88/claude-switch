@@ -830,3 +830,21 @@ fn a_failed_model_switch_rechecks_waiting_news() {
     t.turns(2);
     assert_eq!(t.wakes(), 1);
 }
+
+#[test]
+fn title_consumes_a_call_and_cannot_exceed_the_limit() {
+    for limit in [1, 2] {
+        let model = FakeModel::start(vec![say("ok"), say("title")]);
+        let mut t = open_with(&model, &folder(&format!("title-{limit}")), |c| c.max_turns = limit);
+        t.s.send("start");
+        t.turns(1);
+        t.s.name_itself();
+        if limit == 2 {
+            t.until("title", |t| t.s.title().is_some());
+        } else {
+            t.calm();
+        }
+        assert!(t.s.automatic().is_err());
+        assert_eq!(model.model_requests().len(), limit as usize);
+    }
+}

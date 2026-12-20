@@ -1023,6 +1023,14 @@ impl Inner {
             self.status.sessions = Some(SessionList { request, rows: Ok(rows.into()) });
             self.status_changed = true;
         }
+        let extra = self.session.take_review_cost_nanos();
+        if extra != 0 {
+            let context = &mut self.status.panels.context;
+            context.total_cost_nanos = context.total_cost_nanos.saturating_add(extra);
+            context.root_cost_nanos = context.root_cost_nanos.saturating_add(extra);
+            context.estimated = Some(true);
+            self.status_changed = true;
+        }
         let mut out = std::mem::take(&mut self.early);
         let compacted = self.meter.compacted.lock().unwrap().take();
         if let Some((quiet, result)) = compacted {

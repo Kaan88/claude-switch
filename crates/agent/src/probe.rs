@@ -114,15 +114,19 @@ pub fn test(config: &Config) -> Result<String, String> {
 /// One request with no tools: `system` and `prompt` in, the answer's text out. For the
 /// handover's summary (N8), which the tab's own endpoint and model write.
 pub fn complete(config: &Config, system: &str, prompt: &str) -> Result<String, String> {
+    complete_metered(config, system, prompt).map(|(text, _)| text)
+}
+
+pub(crate) fn complete_metered(config: &Config, system: &str, prompt: &str) -> Result<(String, crate::Usage), String> {
     let client = crate::provider::build(config).map_err(|e| clean(config, &e.to_string()))?;
     crate::runtime::get().block_on(async {
         let ask = Message::user().with_text(prompt);
-        let (reply, _) = client
+        let (reply, usage) = client
             .provider
             .complete(&client.model, system, &[ask], &[])
             .await
             .map_err(|e| clean(config, &e.to_string()))?;
-        Ok(reply.as_concat_text())
+        Ok((reply.as_concat_text(), crate::Usage::from_provider(&usage)))
     })
 }
 
