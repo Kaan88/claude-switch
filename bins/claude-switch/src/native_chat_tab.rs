@@ -1102,9 +1102,10 @@ impl AppState {
                 }
                 let session = claude_switch_core::sessions::read_transcript(&file)
                     .ok_or("The conversation's file could not be read.")?;
-                let data =
-                    claude_switch_core::compact::Handover::read_cancel(session, "native".into(), || cancel.cancelled())
-                        .map_err(|e| format!("The conversation's file could not be read: {e}"))?;
+                let data = claude_switch_core::compact::Handover::read_for_compaction(session, "native".into(), || {
+                    cancel.cancelled()
+                })
+                .map_err(|e| format!("The conversation's file could not be read: {e}"))?;
                 let snapshot = owner.summary_snapshot()?;
                 let mut own = snapshot.owner().clone();
                 let mut attempt = writer.clone();

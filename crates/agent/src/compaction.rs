@@ -170,7 +170,7 @@ fn replay_from(before: &[Message], summary: &str) -> usize {
     }
     let mut remaining = summary;
     for (i, m) in before.iter().enumerate() {
-        if !visible(m) || m.role != rmcp::model::Role::User {
+        if !reconstructible(m) || m.role != rmcp::model::Role::User {
             continue;
         }
         for part in &m.content {
@@ -186,7 +186,7 @@ fn replay_from(before: &[Message], summary: &str) -> usize {
 /// background work is never kept: what no answer followed is told again after the summary
 /// (`news::scan`), so the model reads each end once.
 fn tail(before: &[Message], tokens: usize, verbatim: &str, replay: usize, redact: &Redactor) -> Vec<(usize, Message)> {
-    let mut messages = before.iter().enumerate().rev().filter(|(_, m)| visible(m) && !crate::news::is_news(m));
+    let mut messages = before.iter().enumerate().rev().filter(|(_, m)| reconstructible(m));
     let batches = std::iter::from_fn(|| {
         let mut batch = Vec::new();
         let mut pending = std::collections::HashSet::new();
@@ -236,8 +236,8 @@ fn tail(before: &[Message], tokens: usize, verbatim: &str, replay: usize, redact
     claude_switch_core::compact::recent(batches, tokens).into_iter().flatten().collect()
 }
 
-fn visible(m: &Message) -> bool {
-    m.is_user_visible() && m.is_agent_visible() && m.error_kind().is_none()
+fn reconstructible(m: &Message) -> bool {
+    m.is_user_visible() && m.is_agent_visible() && m.error_kind().is_none() && !crate::news::is_news(m)
 }
 
 /// Assemble session recall material at request time. Only the session's own
@@ -250,7 +250,7 @@ fn local(before: &[Message], cut: usize, budget: usize, recall: bool, replay: us
     let mut calls = ledger::Ledger::default();
     let mut jobs = std::collections::BTreeSet::new();
     let mut names = std::collections::HashMap::new();
-    for (i, m) in before.iter().enumerate().filter(|(_, m)| visible(m)) {
+    for (i, m) in before.iter().enumerate().filter(|(_, m)| reconstructible(m)) {
         let answer = m.metadata.operation_note("native", "answer").is_some();
         for b in &m.content {
             match b {
@@ -429,6 +429,18 @@ pub(crate) fn projected(c: &Conversation, point: Option<u64>, redact: &Redactor)
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_worker_report_never_spends_the_user_budget_or_interrupts_legacy_matching() {
+        let words = "keep this instruction ".repeat(40);
+        let mut notice = Message::user().with_text("worker output ".repeat(4000));
+        notice.metadata.set_operation_note("background", "ids", serde_json::json!(["worker"]));
+        let before = [Message::user().with_text(&words), notice, Message::assistant().with_text("seen")];
+        let extra = local(&before, before.len(), 1024, false, 0, &Redactor::default());
+        assert!(extra.contains(&words));
+        assert!(!extra.contains("worker output") && !extra.contains("shortened"));
+        assert_eq!(replay_from(&before, &words), before.len());
+    }
 
     #[test]
     fn projection_hides_both_the_previous_key_and_its_replacement() {

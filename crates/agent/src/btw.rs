@@ -175,7 +175,10 @@ fn fit_context(messages: &mut Vec<Message>, budget: usize) -> Result<Option<&'st
 /// A message of the user's that starts a turn. The app's note of the date and the branch follows
 /// a message and belongs to its turn, as a tool result does.
 fn turn_start(message: &Message) -> bool {
-    message.role == Role::User && message.get_tool_response_ids().is_empty() && !crate::prompt::is_note(message)
+    message.role == Role::User
+        && !crate::news::is_news(message)
+        && message.get_tool_response_ids().is_empty()
+        && !crate::prompt::is_note(message)
 }
 
 fn shorten_tool_results(message: &mut Message, cap: usize) -> bool {

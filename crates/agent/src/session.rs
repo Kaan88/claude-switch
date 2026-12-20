@@ -220,7 +220,9 @@ fn within<T: Send + 'static>(wait: std::time::Duration, work: impl FnOnce() -> T
 
 /// The first prompt's text, cut to a few thousand characters: all a title needs.
 fn first_prompt(conversation: &Conversation) -> Option<String> {
-    let first = conversation.messages().iter().find(|m| m.role == rmcp::model::Role::User)?;
+    let first = conversation.messages().iter().find(|m| {
+        m.role == rmcp::model::Role::User && m.is_user_visible() && !m.is_tool_response() && !crate::news::is_news(m)
+    })?;
     let text: String = first
         .content
         .iter()
@@ -2198,6 +2200,14 @@ mod ledger;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn title_skips_a_worker_notice_before_the_first_prompt() {
+        let mut notice = Message::user().with_text("worker output");
+        notice.metadata.set_operation_note("background", "ids", serde_json::json!(["worker"]));
+        let c = Conversation::new_unvalidated([notice, Message::user().with_text("instruction")]);
+        assert_eq!(first_prompt(&c).as_deref(), Some("instruction"));
+    }
     use crate::fake::{self, Call, FakeModel, Reply, Tokens};
     use crate::{Format, Secret};
     use std::time::{Duration, Instant};

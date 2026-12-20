@@ -819,7 +819,7 @@ impl History {
             "sessionId": self.session_id, "cwd": self.cwd, "isSidechain": false, "userType": "external",
             "version": "claude-switch-native", "message": body, "native": native,
         });
-        if crate::news::shown(message).is_some() {
+        if crate::news::is_news(message) {
             // As Claude Code marks one: Switch's readers do not take it for the user's words.
             record["origin"] = json!({"kind": "task-notification"});
         }

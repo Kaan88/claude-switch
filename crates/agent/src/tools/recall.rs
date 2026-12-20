@@ -125,6 +125,8 @@ pub fn read(c: &Conversation, input: &JsonObject, redactor: &crate::redact::Reda
             if !value.is_empty() {
                 let role = if m.is_tool_response() {
                     "tool"
+                } else if crate::news::is_news(m) {
+                    "background"
                 } else if m.role == rmcp::model::Role::User {
                     "user"
                 } else {

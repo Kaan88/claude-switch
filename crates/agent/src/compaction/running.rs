@@ -254,7 +254,7 @@ impl Running {
             let stopped = || cancel.is_cancelled() || progress.closed.load(Ordering::Acquire);
             if !stopped()
                 && let Some(session) = claude_switch_core::sessions::read_transcript(&file)
-                && let Ok(data) = Handover::read_cancel(session, "native".into(), stopped)
+                && let Ok(data) = Handover::read_for_compaction(session, "native".into(), stopped)
                 && !stopped()
             {
                 let data = Self::evidence(data, &config, used, true);
@@ -287,7 +287,8 @@ impl Running {
                 let stopped = || cancel.is_cancelled();
                 let session = claude_switch_core::sessions::read_transcript(&file)
                     .ok_or("The conversation could not be read.")?;
-                let data = Handover::read_cancel(session, "native".into(), stopped).map_err(|e| e.to_string())?;
+                let data =
+                    Handover::read_for_compaction(session, "native".into(), stopped).map_err(|e| e.to_string())?;
                 if stopped() {
                     return Err("Stopped.".into());
                 }

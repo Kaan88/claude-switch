@@ -376,7 +376,7 @@ fn parts(history: &[Message], redact: &Redactor, budget: usize) -> Vec<String> {
     let mut out = Vec::new();
     let mut part = String::new();
     for m in history {
-        if m.error_kind().is_some() {
+        if m.error_kind().is_some() || crate::news::is_news(m) {
             continue;
         }
         for block in m.agent_visible_content().content {
@@ -497,6 +497,14 @@ mod tests {
         live.end();
         signed.signed = Some(live);
         assert!(!snapshot.matches(&signed), "a sign-in that ended");
+    }
+
+    #[test]
+    fn fallback_parts_leave_background_reports_to_the_ledger() {
+        let mut notice = Message::user().with_text("worker output");
+        notice.metadata.set_operation_note("background", "ids", serde_json::json!(["worker"]));
+        let text = parts(&[notice, Message::user().with_text("instruction")], &Redactor::default(), 256).join("");
+        assert!(text.contains("instruction") && !text.contains("worker output"));
     }
 
     #[test]

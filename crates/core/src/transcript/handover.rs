@@ -118,7 +118,10 @@ fn native_tool(block: &Value) -> Option<Value> {
 fn replaced(m: &Value) -> Option<(LineKind, Value)> {
     use serde_json::json;
     let meta = &m["metadata"];
-    let notice = meta["agentVisible"] == true && meta["operations"]["background"]["ids"].is_array();
+    let notice = meta["operations"]["background"]["ids"].is_array();
+    if notice && meta["agentVisible"] != true {
+        return None;
+    }
     if (meta["userVisible"] != true && !notice) || meta["compactionSummary"] == true {
         return None;
     }
