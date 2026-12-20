@@ -174,6 +174,17 @@ mod imp {
     }
 
     pub fn start() -> Result<(), String> {
+        // An inherited SIG_IGN would let the kernel reap children automatically. Tree needs
+        // each group leader to stay waitable until it has ended the group and unregistered it.
+        // SAFETY: this runs before threads or children exist, with a local action buffer.
+        unsafe {
+            let mut action: libc::sigaction = std::mem::zeroed();
+            action.sa_sigaction = libc::SIG_DFL;
+            libc::sigemptyset(&mut action.sa_mask);
+            if libc::sigaction(libc::SIGCHLD, &action, std::ptr::null_mut()) != 0 {
+                return Err(format!("Cannot set child process handling: {}", Error::last_os_error()));
+            }
+        }
         let reports = pipe()?;
         let ready = pipe()?;
         // SAFETY: plain system calls; the process has one thread (the caller's promise), so the
