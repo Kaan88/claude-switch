@@ -371,6 +371,87 @@ fn a_summary_after_a_changed_key_gets_the_outside_evidence_only() {
 }
 
 #[test]
+fn a_private_handover_waits_as_a_draft_after_key_replacement_and_reopen() {
+    const VAR: &str = "CS_SWITCH_TEST_HANDOVER_REPLACED_KEY";
+    let (release, gate) = std::sync::mpsc::channel();
+    let model = FakeModel::start(vec![
+        fake::anthropic_turn(&["Original answer."], &[], Tokens::default()),
+        fake::Reply::Gate(
+            gate,
+            Box::new(fake::anthropic_turn(&[r#"{"goal":"private fixture checkpoint"}"#], &[], Tokens::default())),
+        ),
+    ]);
+    let mut config = endpoint(&model.url);
+    config.key_env = Some(VAR.into());
+    // SAFETY: this variable is dedicated to the fixture.
+    unsafe { std::env::set_var(VAR, "original-handover-fixture-key") };
+    let (mut st, id, _) = tab_with_endpoint("hold-after-key-change", config);
+    let saved = st.tabs.get(id).unwrap().native.clone().unwrap();
+    let session = st.native_session(id).unwrap();
+    session.send("Prepare a checkpoint.");
+    let deadline = Instant::now() + std::time::Duration::from_secs(20);
+    while session.is_running() {
+        assert!(Instant::now() < deadline);
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    session.drain();
+    st.start_native_handover(id);
+    while model.model_requests().len() < 2 {
+        assert!(Instant::now() < deadline);
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    unsafe { std::env::set_var(VAR, "replacement-handover-fixture-key") };
+    release.send(()).unwrap();
+    wait(&mut st, "handover draft", |st| st.tabs.get(id).unwrap().native.as_ref().unwrap().session != saved.session);
+    st.drain_opencode_chats(Instant::now());
+    let draft = st.tabs.get(id).unwrap().opencode_chat.as_ref().unwrap().draft().unwrap();
+    assert!(draft.prompt.full.contains("private fixture checkpoint"));
+    assert!(st.toasts.find(|t| t.contains("destination changed")).is_some());
+    drop(session);
+    let rows = crate::resume_tabs::saved_text(&st.tabs);
+    st.close_tab_now(id);
+    crate::resume_tabs::restore_native_rows(&mut st, &rows);
+    st.drain_opencode_chats(Instant::now());
+    let restored = st.tabs.list.iter().filter_map(|tab| tab.opencode_chat.as_ref()?.draft()).next();
+    assert!(restored == Some(draft));
+    assert_eq!(model.model_requests().len(), 2);
+    unsafe { std::env::remove_var(VAR) };
+}
+
+#[test]
+fn a_staged_undo_blocks_a_handover_at_start_and_at_apply() {
+    let (release, gate) = std::sync::mpsc::channel();
+    let model = FakeModel::start(vec![
+        fake::anthropic_turn(&["Answer."], &[], Tokens::default()),
+        fake::Reply::Gate(
+            gate,
+            Box::new(fake::anthropic_turn(&[r#"{"goal":"fixture checkpoint"}"#], &[], Tokens::default())),
+        ),
+    ]);
+    let (mut st, id, _, saved, _) = tab_with_a_turn("handover-staged-undo", &model, "One question");
+    let session = st.native_session(id).unwrap();
+    let prompt = session.shown().into_iter().find_map(|item| item.message_id).unwrap();
+    session.stage_undo(&prompt, false).unwrap();
+    st.start_native_handover(id);
+    assert!(!st.native_lives[&id].writing());
+    assert_eq!(model.model_requests().len(), 1);
+    session.redo(false).unwrap();
+    st.start_native_handover(id);
+    let deadline = Instant::now() + std::time::Duration::from_secs(20);
+    while model.model_requests().len() < 2 {
+        assert!(Instant::now() < deadline);
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    session.stage_undo(&prompt, false).unwrap();
+    release.send(()).unwrap();
+    wait(&mut st, "handover blocked by staged undo", |st| !st.native_lives[&id].writing());
+    assert_eq!(st.tabs.get(id).unwrap().native.as_ref().unwrap().session, saved.session);
+    assert!(session.staged().is_some());
+    assert!(st.toasts.find(|t| t.contains(HANDOVER_UNDO)).is_some());
+    assert_eq!(model.model_requests().len(), 2);
+}
+
+#[test]
 fn a_repaired_result_allows_compaction_unless_another_window_wrote_a_message() {
     use std::io::Write as _;
 
@@ -1140,7 +1221,7 @@ fn a_discarded_automatic_summary_is_retried_on_the_completion_wake() {
     st.config.compact.auto = AutoHandover::Automatic;
     let live = st.native_lives.get_mut(&id).unwrap();
     live.meter.tokens.store(170_000, Ordering::Relaxed);
-    live.compaction = Some((Job::start(|| {}, |_, _| Ok("Outdated summary".into())).unwrap(), u64::MAX));
+    live.compaction = Some((Job::start(|| {}, |_, _| Ok("Outdated summary".to_owned().into())).unwrap(), u64::MAX));
     live.compaction_point = Some(CompactionPoint::Hard);
     finish_summary_job(&mut st, id);
     assert!(st.native_lives[&id].compaction.is_some(), "the completion wake alone starts the retry");

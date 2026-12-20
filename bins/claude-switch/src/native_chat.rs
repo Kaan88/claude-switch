@@ -35,7 +35,7 @@ use std::path::{Path, PathBuf};
 
 pub type Wake = Arc<dyn Fn() + Send + Sync>;
 /// A written summary with the conversation's version it covers, or why there is none.
-pub type Summarized = Result<(String, u64), String>;
+pub type Summarized = Result<(claude_switch_agent::compaction::Written, u64), String>;
 const CONTEXT_FULL: &str =
     "The conversation still does not fit after compaction and one retry. Hand it over to a new tab.";
 #[derive(Debug)]
@@ -926,7 +926,7 @@ impl Inner {
                 {
                     return CompactionOutcome::Discarded;
                 }
-                self.session.compact(&summary, basis)
+                self.session.compact_written(&summary, basis)
             }
             Err(why) => Err(why),
         };

@@ -812,7 +812,7 @@ fn decode_with(text: &str, files: &pictures::Files) -> VecDeque<Entry> {
     let mut out: VecDeque<Entry> = VecDeque::new();
     for row in rows {
         if row["kind"] == "native" {
-            if let Some(entry) = native_of(&row)
+            if let Some(entry) = native_of(&row, files)
                 && oc_sessions.insert(offer::key(&entry))
             {
                 out.push_back(entry);
@@ -925,7 +925,7 @@ fn decode_with(text: &str, files: &pictures::Files) -> VecDeque<Entry> {
 
 /// A native tab's row: `{"kind": "native", "folder", "active", "session", "endpoint", "model"}`.
 /// It has no `id`, so a Switch from before native tabs skips it and keeps the other rows.
-fn native_of(row: &Value) -> Option<Entry> {
+fn native_of(row: &Value, files: &pictures::Files) -> Option<Entry> {
     let cwd = PathBuf::from(row["folder"].as_str()?);
     let active = row["active"].as_bool()?;
     let session = row["session"].as_str().filter(|s| crate::opencode_chat_tab::valid_id(s))?;
@@ -944,7 +944,12 @@ fn native_of(row: &Value) -> Option<Entry> {
             .filter(|e| claude_switch_core::config::NATIVE_EFFORTS.contains(e))
             .map(str::to_owned),
     };
-    cwd.is_absolute().then(|| Entry::native(cwd, active, native, read_requests(row), offered_of(row)))
+    cwd.is_absolute().then(|| {
+        let mut entry = Entry::native(cwd, active, native, read_requests(row), offered_of(row));
+        let chat = read_chat(row, files);
+        entry.opencode_chat = chat.draft.is_some().then_some(chat);
+        entry
+    })
 }
 
 /// The saved tabs' text. Storage chooses inline or staged rows after encoding.
@@ -977,6 +982,9 @@ fn encode_with(rows: impl IntoIterator<Item = Entry>, files: &mut pictures::File
                     }
                     if let Some(effort) = &native.effort {
                         obj["effort"] = json!(effort);
+                    }
+                    if let Some(chat) = &row.opencode_chat {
+                        write_chat(&mut obj, chat, files);
                     }
                     write_requests(&mut obj, &row.native_requests);
                     obj
@@ -1207,7 +1215,18 @@ fn rows(tabs: &Tabs, launched: bool) -> Vec<Entry> {
             if let Some(native) = &t.native {
                 let folder = t.folder.clone()?;
                 let requests = t.attention.request_marks();
-                return Some(Entry::native(folder, tabs.active == Some(t.id), native.clone(), requests, 0));
+                let mut entry = Entry::native(folder, tabs.active == Some(t.id), native.clone(), requests, 0);
+                if let Some(draft) = t.opencode_chat.as_ref().and_then(|pane| pane.native_draft()) {
+                    entry.opencode_chat = Some(OpenCodeChatRow {
+                        requests: Default::default(),
+                        session: None,
+                        planned_session: None,
+                        project: None,
+                        draft: Some(draft),
+                        unsent: Vec::new(),
+                    });
+                }
+                return Some(entry);
             }
             if let Some(pane) = &t.opencode_chat
                 && t.flipping.is_none()
@@ -2630,7 +2649,8 @@ impl AppState {
 
     /// Reopens a native tab from its history file, with the endpoint and model it ran on.
     fn restore_native(&mut self, item: Entry, native: crate::native_chat_tab::NativeTab) {
-        match self.open_native_agent_tab(&item.cwd, Some(native), None) {
+        let draft = item.opencode_chat.as_ref().and_then(|chat| chat.draft.clone());
+        match self.open_native_agent_tab(&item.cwd, Some(native), draft) {
             Ok(id) => {
                 self.tabs.get_mut(id).unwrap().attention.restore_requests(item.native_requests.clone());
                 if item.active {

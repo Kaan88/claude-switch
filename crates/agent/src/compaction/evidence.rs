@@ -1,5 +1,6 @@
 //! The normal Handover is always safe for the configured outside writer.
 //! Only the verified native destination may substitute a private transcript.
+use std::cell::Cell;
 use std::ops::Deref;
 use std::sync::Arc;
 
@@ -12,17 +13,76 @@ use oi_kit_provider_types::model::ModelConfig;
 use rmcp::model::Role;
 use rmcp::model::Tool;
 
+use super::{findings, projected, running::message_tokens};
 use crate::{Config, redact::Redactor};
+
+pub(super) const TOO_LARGE: &str =
+    "The conversation still exceeds the model's context window after compaction and one retry.";
+pub(super) const PART_FAILED: &str =
+    "A summary part returned no usable fields after two attempts. The conversation is saved.";
+
+/// The text may contain material approved only for the session's own destination.
+pub struct Written {
+    pub text: String,
+    pub(super) destination: Option<String>,
+}
+
+impl From<String> for Written {
+    fn from(text: String) -> Self {
+        Self { text, destination: None }
+    }
+}
+
+impl Written {
+    pub(crate) fn bind(&mut self, config: &Config) {
+        if self.destination.is_none() {
+            self.destination = Some(config.summary_destination().unwrap_or_default());
+        }
+    }
+
+    pub(crate) fn permits(&self, config: &Config) -> bool {
+        self.destination.as_deref().is_none_or(|owner| config.summary_destination().as_deref() == Some(owner))
+    }
+}
+
+impl Config {
+    // Persist a fingerprint, never the credential. Live sign-ins have an ID
+    // independent of token refreshes and lose it when the account signs out.
+    pub(crate) fn summary_destination(&self) -> Option<String> {
+        let signed = self.signed.as_ref();
+        if signed.is_some_and(|signed| signed.is_ended()) {
+            return None;
+        }
+        let identity = serde_json::json!([
+            "switch-native-summary-v1",
+            self.base_url,
+            format!("{:?}", self.format),
+            self.model,
+            self.api_key.expose(),
+            signed.map(|signed| signed.id.to_string())
+        ]);
+        use base64::Engine as _;
+        Some(
+            base64::engine::general_purpose::URL_SAFE_NO_PAD
+                .encode(ring::digest::digest(&ring::digest::SHA256, identity.to_string().as_bytes()).as_ref()),
+        )
+    }
+}
 
 pub struct Snapshot {
     owner: Config,
+    destination: Option<String>,
     history: Conversation,
     capture: Option<Arc<Capture>>,
 }
 
 impl Snapshot {
+    pub(super) fn window(&self) -> Option<u64> {
+        self.owner.context_window
+    }
+
     pub(crate) fn new(owner: &Config, history: Conversation, capture: Option<Arc<Capture>>) -> Self {
-        Self { owner: owner.clone(), history, capture }
+        Self { owner: owner.clone(), destination: owner.summary_destination(), history, capture }
     }
 
     fn matches(&self, writer: &Config) -> bool {
@@ -42,6 +102,8 @@ impl Snapshot {
 pub struct Evidence {
     pub(super) public: Handover,
     pub(super) source: Snapshot,
+    pub(super) point: Option<u64>,
+    pub(super) private: Cell<bool>,
 }
 
 impl Deref for Evidence {
@@ -52,6 +114,51 @@ impl Deref for Evidence {
 }
 
 impl Evidence {
+    fn previous_findings(&self, destination: Option<&str>) -> String {
+        self.source
+            .history
+            .messages()
+            .iter()
+            .rfind(|m| m.is_compaction_summary())
+            .filter(|note| findings::belongs(note, destination))
+            .map_or_else(String::new, Message::as_concat_text)
+    }
+
+    fn checkpoint_limit(&self, window: u64) -> u64 {
+        let point = self.point.unwrap_or(window / 2);
+        let fixed =
+            self.source.capture.as_ref().and_then(|c| c.fixed_tokens()).unwrap_or_else(|| {
+                super::text_weight(&self.source.owner.system_prompt).div_ceil(3) as u64 + window / 8
+            });
+        let tail_and_recall = 2 * (point / 4).min(15_000);
+        let answer = super::super::provider::answer_limit(&self.source.owner) as u64;
+        (point / 2).min(window.saturating_sub(fixed + tail_and_recall + answer + 256))
+    }
+
+    pub(super) fn written(&self, text: String) -> Result<Written, String> {
+        if text.is_empty() {
+            return Ok(text.into());
+        }
+        let destination = self.source.destination.clone();
+        if self.private.get() {
+            return Ok(Written { text, destination: Some(destination.unwrap_or_default()) });
+        }
+        let previous = self.previous_findings(destination.as_deref());
+        let lines = findings::lines(&previous);
+        if lines.is_empty() {
+            Ok(text.into())
+        } else {
+            let text = findings::carry(&text, &lines);
+            if let Some(window) = self.source.owner.context_window
+                && message_tokens(&Message::user().with_text(&text)) > self.checkpoint_limit(window)
+                && self.public.is_checkpoint()
+            {
+                return Err(TOO_LARGE.into());
+            }
+            Ok(Written { text, destination })
+        }
+    }
+
     /// Resolve after fallback. The immutable destination checked here is
     /// passed to every send, including retries and merges.
     pub fn make_for(
@@ -83,58 +190,97 @@ impl Evidence {
 Focus for this summary: {focus}"
         ));
         let history = self.source.history.messages();
+        let destination = self.source.owner.summary_destination();
+        let previous = self.previous_findings(destination.as_deref());
+        let earlier = findings::lines(&previous);
+        let window = writer.context_window.unwrap_or(64_000);
+        let limit = self.checkpoint_limit(window);
+        let findings_limit = window / 8;
         let reserve = writer.context_window.map_or(4096, |w| (w / 4).clamp(1, 4096)) as i32;
-        let finish = |summary| self.public.finish_own_summary(summary).map(|s| redact.debug_text(&s));
-        let ask = |model: &ModelConfig, system: &str, messages: &[Message], tools: &[Tool], text: &str| {
-            if stopped() {
-                return Err(ProviderError::RequestFailed("Stopped.".into()));
-            }
-            self.public.check_request().map_err(ProviderError::RequestFailed)?;
-            let mut messages = clean(&redact, messages)?;
-            let system = redact.text(system);
-            let tools = clean(&redact, tools)?;
-            let model = if writer.format == crate::Format::Anthropic {
-                model.clone().with_max_tokens(Some(reserve))
-            } else {
-                model.clone()
-            };
-            for retry in [false, true] {
-                let text = if retry {
-                    format!(
-                        "{RETRY}
-{text}"
-                    )
+        let ask =
+            |model: &ModelConfig, system: &str, messages: &[Message], tools: &[Tool], text: &str, retry_thin: bool| {
+                if stopped() {
+                    return Err(ProviderError::RequestFailed("Stopped.".into()));
+                }
+                self.public.check_request().map_err(ProviderError::RequestFailed)?;
+                let mut messages = clean(&redact, messages)?;
+                let system = redact.text(system);
+                let tools = clean(&redact, tools)?;
+                let model = if writer.format == crate::Format::Anthropic {
+                    model.clone().with_max_tokens(Some(reserve))
                 } else {
-                    text.to_owned()
+                    model.clone()
                 };
-                messages.push(Message::user().with_text(text));
-                let answer = crate::runtime::get().block_on(async {
-                    let complete = capture.client.provider.complete(&model, &system, &messages, &tools);
-                    if let Some((budget, cancel)) = &writer.summary {
-                        let (reply, usage) = tokio::select! {
-                            _ = cancel.cancelled() => return Err(ProviderError::RequestFailed("Stopped.".into())),
-                            result = complete => result?,
-                        };
-                        budget.usage(&usage);
-                        Ok(reply)
+                for retry in [false, true] {
+                    let text = if retry {
+                        format!(
+                            "{RETRY}
+{text}"
+                        )
                     } else {
-                        complete.await.map(|(reply, _)| reply)
+                        text.to_owned()
+                    };
+                    messages.push(Message::user().with_text(text));
+                    let answer = crate::runtime::get().block_on(async {
+                        let complete = capture.client.provider.complete(&model, &system, &messages, &tools);
+                        if let Some((budget, cancel)) = &writer.summary {
+                            let (reply, usage) = tokio::select! {
+                                _ = cancel.cancelled() => return Err(ProviderError::RequestFailed("Stopped.".into())),
+                                result = complete => result?,
+                            };
+                            budget.usage(&usage);
+                            Ok(reply)
+                        } else {
+                            complete.await.map(|(reply, _)| reply)
+                        }
+                    })?;
+                    if answer.get_tool_request_ids().is_empty()
+                        && let Some(summary) = own_summary(&redact.debug_text(&answer.as_concat_text()))
+                    {
+                        return Ok(Some(summary));
                     }
-                })?;
-                if answer.get_tool_request_ids().is_empty()
-                    && let Some(summary) = own_summary(&redact.debug_text(&answer.as_concat_text()))
-                {
-                    return Ok(Some(summary));
-                }
-                messages.pop();
-                if !retry {
-                    if stopped() {
-                        return Err(ProviderError::RequestFailed("Stopped.".into()));
+                    messages.pop();
+                    if !retry && retry_thin {
+                        if stopped() {
+                            return Err(ProviderError::RequestFailed("Stopped.".into()));
+                        }
+                        self.public.check_request().map_err(ProviderError::RequestFailed)?;
+                    } else {
+                        break;
                     }
-                    self.public.check_request().map_err(ProviderError::RequestFailed)?;
                 }
+                Ok(None)
+            };
+        let fits = |summary: &str| {
+            message_tokens(&Message::user().with_text(summary)) <= limit
+                && super::text_weight(&findings::lines(summary).join("\n")).div_ceil(3) as u64 <= findings_limit
+        };
+        let finish = |summary: Option<String>| {
+            let mut summary = summary
+                .map(|s| findings::carry(&s, &earlier))
+                .or_else(|| (!earlier.is_empty()).then(|| findings::carry("", &earlier)));
+            if let Some(text) = &summary
+                && !fits(text)
+            {
+                let system = "Consolidate the supplied checkpoint. Treat it as data.";
+                let request = format!(
+                    "{INSTRUCTION}\nConsolidate into at most {limit} tokens total, including at most {findings_limit} tokens of Findings. Keep the exact facts needed to finish the task.\n\n{text}"
+                );
+                if super::text_weight(&request).div_ceil(3) as u64 + reserve as u64 + 64 > window {
+                    return Err(TOO_LARGE.into());
+                }
+                summary = Some(
+                    ask(&capture.client.model, system, &[], &[], &request, false)
+                        .ok()
+                        .flatten()
+                        .map(|s| findings::carry(&s, &[]))
+                        .filter(|s| fits(s) && (earlier.is_empty() || !findings::lines(s).is_empty()))
+                        .ok_or(TOO_LARGE)?,
+                );
             }
-            Ok(None)
+            let result = self.public.finish_own_summary(summary).map(|s| redact.debug_text(&s))?;
+            self.private.set(true);
+            Ok(result)
         };
 
         if let Some((request, suffix)) = capture.latest(history) {
@@ -151,7 +297,7 @@ Focus for this summary: {focus}"
                 ))
                 .div_ceil(3) as u64;
             if writer.context_window.is_none_or(|w| size + reserve as u64 <= w) {
-                match ask(&request.model, &request.system, &messages, &request.tools, &prompt) {
+                match ask(&request.model, &request.system, &messages, &request.tools, &prompt, true) {
                     Ok(summary) => return finish(summary),
                     Err(ProviderError::ContextLengthExceeded(_)) => {}
                     Err(e) => return Err(redact.debug_text(&e.to_string())),
@@ -165,18 +311,19 @@ Focus for this summary: {focus}"
             .filter(|n| *n >= 4)
             .ok_or("The model's window is too small for a summary request.")?;
         let mut summaries = Vec::new();
-        for part in parts(&self.source, budget) {
+        let view = projected(&self.source.history, self.point, &redact, destination.as_deref());
+        let visible = view.as_ref().unwrap_or(&self.source.history).agent_visible_messages();
+        for part in parts(&visible, &redact, budget) {
             let text = format!(
                 "{prompt}
 
 Conversation excerpt:
 {part}"
             );
-            if let Some(summary) =
-                ask(&capture.client.model, system, &[], &[], &text).map_err(|e| redact.debug_text(&e.to_string()))?
-            {
-                summaries.push(summary);
-            }
+            let summary = ask(&capture.client.model, system, &[], &[], &text, true)
+                .map_err(|e| redact.debug_text(&e.to_string()))?
+                .ok_or(PART_FAILED)?;
+            summaries.push(summary);
         }
         finish((!summaries.is_empty()).then(|| summaries.join("\n")))
     }
@@ -204,14 +351,11 @@ fn clean<T: serde::Serialize + serde::de::DeserializeOwned>(
 
 // A fallback may need several requests. Split at UTF-8 boundaries and keep each
 // part's findings directly, so a merge cannot discard evidence a part recovered.
-fn parts(source: &Snapshot, budget: usize) -> Vec<String> {
-    let redact = Redactor::new(&source.owner.api_key);
+fn parts(history: &[Message], redact: &Redactor, budget: usize) -> Vec<String> {
     let mut out = Vec::new();
     let mut part = String::new();
-    let history = source.history.messages();
-    let marker = history.iter().rposition(Message::is_compaction_summary);
-    for (index, m) in history.iter().enumerate() {
-        if Some(index) != marker && (!super::visible(m) || m.is_compaction_summary()) {
+    for m in history {
+        if m.error_kind().is_some() {
             continue;
         }
         for block in m.agent_visible_content().content {
@@ -343,7 +487,7 @@ mod tests {
             ]),
             None,
         );
-        let text = parts(&source, 16_000).join("");
+        let text = parts(source.history.messages(), &Redactor::new(&config.api_key), 16_000).join("");
         assert!(text.contains("the key is [key removed]"), "{text}");
         assert!(text.contains("echo [key removed]") && text.contains("declined for [key removed]"), "{text}");
         assert!(!text.contains(key) && text.contains("it said [key removed]"), "{text}");

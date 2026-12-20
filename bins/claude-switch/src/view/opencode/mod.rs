@@ -3301,6 +3301,14 @@ impl ChatPane for OpenCodePane {
         self.handover = Some(self.composer.prompt());
     }
 
+    fn hold_handover(&mut self, text: Option<String>, reason: &str) {
+        self.handover = None;
+        if let Some(text) = text {
+            self.composer.put_back(&text.into());
+        }
+        self.composer.set_notice(reason);
+    }
+
     fn stage_handover(&mut self, _now: Instant) -> bool {
         let Some(text) = self.handover.as_ref() else { return false };
         if text != &self.composer.saved_draft().prompt || self.status.session.is_some() || self.switching_blocked() {
@@ -3515,6 +3523,15 @@ impl ChatPane for OpenCodePane {
     fn draft(&self) -> Option<DraftText> {
         let text = self.composer.saved_draft();
         (!text.is_empty()).then(|| text.as_ref().clone())
+    }
+
+    fn native_draft(&self) -> Option<DraftText> {
+        self.draft().or_else(|| {
+            self.pending_ops.iter().find_map(|op| {
+                let StagedOpKind::Handover(record) = &op.kind else { return None };
+                Some(DraftText { prompt: record.text.clone(), ..DraftText::default() })
+            })
+        })
     }
 
     fn unsaved_pictures(&self) -> bool {

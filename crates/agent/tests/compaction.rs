@@ -678,17 +678,20 @@ fn two_summaries_without_progress_end_the_turn() {
         .unwrap();
         s.send("work");
         let events = idle(&s, &rx);
-        assert!(
-            matches!(events.last(),Some(Event::Idle(End::Failed{message,..})) if message.contains("17000 of 16000") && message.contains("Fixed instructions") && message.contains("newest results"))
-        );
+        if final_answer {
+            assert!(matches!(events.last(), Some(Event::Idle(End::Done))));
+            assert!(events.iter().any(|e| matches!(e, Event::Text { .. })));
+            assert!(s.conversation().last().unwrap().as_concat_text().contains("done"));
+        } else {
+            assert!(
+                matches!(events.last(),Some(Event::Idle(End::Failed{message,..})) if message.contains("17000 of 16000") && message.contains("Fixed instructions") && message.contains("newest results"))
+            );
+            assert!(!events.iter().any(|e| matches!(e, Event::Text { .. })));
+        }
         assert_eq!(model.model_requests().len(), 3);
         assert_eq!(s.shown().iter().filter(|m| matches!(m.kind, ShownKind::Compacted(_))).count(), 2);
         assert_eq!(events.iter().filter(|e| matches!(e, Event::ToolResult { .. })).count(), 2);
-        assert!(
-            !events
-                .iter()
-                .any(|e| matches!(e,Event::ToolCall{id,..} if id=="call-3") || matches!(e, Event::Text { .. }))
-        );
+        assert!(!events.iter().any(|e| matches!(e,Event::ToolCall{id,..} if id=="call-3")));
     }
 }
 
@@ -1251,10 +1254,7 @@ fn ten_long_results_keep_the_first_finding_across_32k_compactions() {
         findings.push(write_finding(&dir, i));
         replies.push(read_step(i, if i % 2 == 1 { 17_000 } else { 9_000 }));
         if i % 2 == 1 {
-            replies.push(summary_reply(&findings.join(
-                "
-",
-            )));
+            replies.push(summary_reply(&findings[i - 1..=i].join("\n")));
         }
     }
     replies.push(fake::anthropic_turn(&["done"], &[], Tokens::default()));
@@ -1299,4 +1299,169 @@ fn own_summary_length_refusal_splits_results_without_losing_the_middle() {
         let wire = requests[2 + i].json()["messages"].to_string();
         assert!(wire.contains("Conversation excerpt") && wire.contains(marker));
     }
+}
+
+fn seed_archive(path: &Path, folder: &Path, fresh: usize) {
+    use oi_kit_provider_types::conversation::message::{Message, MessageMetadata};
+    use rmcp::model::{CallToolRequestParams, CallToolResult, ContentBlock};
+
+    let (history, _) = claude_switch_agent::history::History::open(path, "archive", folder, "sonnet").unwrap();
+    history.message(&Message::user().with_text("Inspect the files."), None).unwrap();
+    for i in 0..7 {
+        let id = format!("read-{i}");
+        let text = if i < 6 {
+            format!("expired-raw-result-{i}\n{}", "old ".repeat(10_000))
+        } else {
+            format!("current-exchange\n{}", "new ".repeat(fresh))
+        };
+        if i == 6 {
+            history
+                .message(
+                    &Message::user()
+                        .with_text("previous-checkpoint")
+                        .with_metadata(MessageMetadata::agent_only().with_compaction_summary()),
+                    None,
+                )
+                .unwrap();
+        }
+        let mut call = CallToolRequestParams::new("Read");
+        call.arguments = Some(serde_json::json!({"file_path":"fixture.txt"}).as_object().unwrap().clone());
+        history.message(&Message::assistant().with_tool_request(&id, Ok(call)), None).unwrap();
+        history
+            .message(
+                &Message::user().with_tool_response(&id, Ok(CallToolResult::success(vec![ContentBlock::text(text)]))),
+                None,
+            )
+            .unwrap();
+    }
+}
+
+fn archive_config(dir: &Dir, model: &FakeModel, window: u64) -> Config {
+    let mut config = Config::new(Format::Anthropic, &model.url, Secret::new("new-fixture-key"), "sonnet");
+    config.cwd = dir.0.clone();
+    config.context_window = Some(window);
+    config.system_prompt = "Continue the task.".into();
+    config
+}
+
+fn write_archive(session: &Session, config: &Config) -> Result<claude_switch_agent::compaction::Written, String> {
+    let file = config.cwd.join("archive.jsonl");
+    let data = claude_switch_core::compact::Handover::read(
+        claude_switch_core::sessions::read_transcript(&file).unwrap(),
+        "native".into(),
+    )
+    .unwrap()
+    .native(true);
+    Policy::local(Default::default()).write(data, session.summary_snapshot(), Ok(config), &|| false)
+}
+
+fn write_reopened(
+    dir: &Dir,
+    model: &FakeModel,
+    window: u64,
+) -> Result<claude_switch_agent::compaction::Written, String> {
+    let config = archive_config(dir, model, window);
+    let file = dir.0.join("archive.jsonl");
+    let session = Session::open_file("archive", config.clone(), &file, Arc::new(|| {})).unwrap();
+    write_archive(&session, &config)
+}
+
+#[test]
+fn reopening_bounds_archive_requests_and_consolidates_the_checkpoint() {
+    let dir = Dir::new("archive-bound");
+    seed_archive(&dir.0.join("archive.jsonl"), &dir.0, 4_050);
+    let big = "long-fact ".repeat(1_300);
+    let model = FakeModel::start(vec![summary_reply(&big), summary_reply(&big), summary_reply("consolidated-fact")]);
+    let written = write_reopened(&dir, &model, 32_000).unwrap();
+    let requests = model.model_requests();
+    assert_eq!(requests.len(), 3);
+    assert!(requests[0].json()["messages"].to_string().contains("previous-checkpoint"));
+    assert!(requests[2].json()["messages"].to_string().contains("Consolidate into at most"));
+    assert!(written.text.contains("consolidated-fact") && written.text.len() < 2_000);
+    let model = FakeModel::start(vec![summary_reply(&big), summary_reply(&big), summary_reply(&big)]);
+    let Err(error) = write_reopened(&dir, &model, 32_000) else {
+        panic!("An oversized checkpoint was accepted");
+    };
+    assert!(error.contains("still exceeds the model's context window"));
+    assert_eq!(model.model_requests().len(), 3);
+}
+
+#[test]
+fn smaller_destination_gets_the_projection_and_never_the_archived_results() {
+    let dir = Dir::new("archive-smaller");
+    seed_archive(&dir.0.join("archive.jsonl"), &dir.0, 20);
+    let old = FakeModel::start(vec![]);
+    let model = FakeModel::start(vec![summary_reply("smaller-window")]);
+    let session = Session::open_file(
+        "archive",
+        archive_config(&dir, &old, 272_000),
+        &dir.0.join("archive.jsonl"),
+        Arc::new(|| {}),
+    )
+    .unwrap();
+    session.compact("previous-checkpoint\n\n## Findings\n\n> old-destination-fact", session.version()).unwrap();
+    let config = archive_config(&dir, &model, 8_000);
+    let session = session.reopen_file(config.clone(), Arc::new(|| {})).unwrap();
+    let written = write_archive(&session, &config).unwrap();
+    assert!(written.text.contains("smaller-window"));
+    let requests = model.model_requests();
+    assert_eq!(requests.len(), 1);
+    let wire = requests[0].json()["messages"].to_string();
+    assert!(wire.contains("previous-checkpoint") && wire.contains("current-exchange"));
+    assert!(!wire.contains("old-destination-fact"));
+    assert!(!(0..5).any(|i| wire.contains(&format!("expired-raw-result-{i}"))));
+}
+
+#[test]
+fn a_part_that_fails_twice_cannot_be_saved_as_covered() {
+    let dir = Dir::new("archive-failed");
+    seed_archive(&dir.0.join("archive.jsonl"), &dir.0, 4_050);
+    let empty = || fake::anthropic_turn(&[r#"{"goal":"unknown"}"#], &[], Tokens::default());
+    let model = FakeModel::start(vec![summary_reply("first-part"), empty(), empty()]);
+    let file = dir.0.join("archive.jsonl");
+    let before = std::fs::read(&file).unwrap();
+    let Err(error) = write_reopened(&dir, &model, 32_000) else {
+        panic!("An unanswered part was treated as covered");
+    };
+    assert!(error.contains("A summary part returned no usable fields after two attempts"));
+    assert_eq!(model.model_requests().len(), 3);
+    assert!(std::fs::read(&file).unwrap() == before);
+}
+
+#[test]
+fn private_findings_survive_an_outside_checkpoint_without_leaving_the_tab() {
+    let dir = Dir::new("outside-between");
+    let model = FakeModel::start(vec![
+        step(1, 17_000),
+        summary_reply("first-private-fact"),
+        step(2, 1_000),
+        step(3, 17_000),
+        step(4, 1_000),
+        step(5, 17_000),
+        summary_reply("later-private-fact"),
+        fake::anthropic_turn(&["done"], &[], Tokens::default()),
+    ]);
+    let sequence = AtomicUsize::new(0);
+    let policy = Policy::new(
+        HardPoint::Tokens(16_000),
+        Arc::new(move |data, own, stopped| {
+            if sequence.fetch_add(1, Ordering::Relaxed) == 1 {
+                data.make("", 60_000, |prompt| {
+                    assert!(!prompt.contains("first-private-fact"));
+                    Ok(r#"{"goal":"outside-checkpoint"}"#.into())
+                })
+            } else {
+                data.own("", own.unwrap(), stopped)
+            }
+        }),
+    );
+    let (s, rx) = long(&model, &dir, policy);
+    s.send("Check the work.");
+    assert!(matches!(idle(&s, &rx).last(), Some(Event::Idle(End::Done))));
+    let log = s.conversation();
+    let notes: Vec<_> =
+        log.messages().iter().filter(|m| m.is_compaction_summary()).map(|m| m.as_concat_text()).collect();
+    assert_eq!(notes.len(), 3);
+    assert!(notes[1].contains("outside-checkpoint") && notes[1].contains("first-private-fact"));
+    assert!(notes[2].contains("later-private-fact") && notes[2].contains("first-private-fact"));
 }

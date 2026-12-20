@@ -2,11 +2,12 @@
 //! sees the recent messages after that marker, with large results shortened.
 
 mod evidence;
+mod findings;
 mod ledger;
 use crate::redact::Redactor;
 mod request;
 mod running;
-pub use evidence::{Evidence, Snapshot};
+pub use evidence::{Evidence, Snapshot, Written};
 use oi_kit_provider_types::conversation::Conversation;
 use oi_kit_provider_types::conversation::message::{Message, MessageContent, MessageMetadata};
 pub(crate) use request::Capture;
@@ -36,12 +37,15 @@ pub fn compacted(messages: &[Message], summary: &str) -> Conversation {
 
 /// Never persist a second copy of prior turns. Both idle and running
 /// compaction append one note. Undo simply truncates the log before it.
-pub(crate) fn marker(c: &Conversation, summary: &str, config: &crate::Config) -> Message {
+pub(crate) fn marker(c: &Conversation, summary: &Written, config: &crate::Config) -> Message {
     use crate::tools::recall;
     let has = |names: &Vec<String>| names.iter().any(|name| name == recall::NAME);
     let recall = config.tools_only.as_ref().is_none_or(has) && !has(&config.tools_without);
     let mut note =
-        Message::user().with_text(summary).with_metadata(MessageMetadata::agent_only().with_compaction_summary());
+        Message::user().with_text(&summary.text).with_metadata(MessageMetadata::agent_only().with_compaction_summary());
+    if let Some(destination) = &summary.destination {
+        note.metadata.set_operation_note("native", "summary_destination", serde_json::json!(destination));
+    }
     note.metadata.set_operation_note("native", "recall", serde_json::Value::Bool(recall));
     note.created = note.created.max(c.last().map_or(0, |m| m.created));
     note.with_generated_id_if_missing()
@@ -119,7 +123,7 @@ pub(crate) fn weight(m: &Message) -> usize {
         .sum()
 }
 
-fn shorten(m: &mut Message, limit: usize) {
+fn shorten(m: &mut Message, limit: usize, index: usize) {
     use claude_switch_core::compact::excerpt;
     for block in &mut m.content {
         if let MessageContent::ToolResponse(response) = block
@@ -140,13 +144,14 @@ fn shorten(m: &mut Message, limit: usize) {
             if !text.is_empty() {
                 result.content.insert(
                     0,
-                    ContentBlock::text(
+                    ContentBlock::text(format!(
+                        "{}\nFull result in session history, messages {index} through {index}.",
                         excerpt(
                             &text,
                             (limit.saturating_sub(images).saturating_mul(text.len()) / text_weight(&text)).max(256),
-                        )
-                        .into_owned(),
-                    ),
+                        ),
+                        index = index + 1
+                    )),
                 );
             } else if images == 0 {
                 result.content.push(ContentBlock::text("[Large non-text result omitted]"));
@@ -206,8 +211,8 @@ fn tail(before: &[Message], tokens: usize, verbatim: &str, replay: usize) -> Vec
             if pending.is_empty() && !m.metadata.steer && !batch.is_empty() {
                 batch.reverse();
                 let limit = (tokens * 3 / count.max(1)).clamp(256, 12000);
-                for (_, m) in &mut batch {
-                    shorten(m, limit);
+                for (index, m) in &mut batch {
+                    shorten(m, limit, *index);
                     if m.role == rmcp::model::Role::Assistant {
                         for b in &mut m.content {
                             if let MessageContent::Text(t) = b
@@ -348,11 +353,19 @@ fn recent_tokens(point: Option<u64>) -> usize {
     point.map_or(15_000, |n| (n / 4).min(15_000) as usize)
 }
 
-pub(crate) fn projected(c: &Conversation, point: Option<u64>, redact: &Redactor) -> Option<Conversation> {
+pub(crate) fn projected(
+    c: &Conversation,
+    point: Option<u64>,
+    redact: &Redactor,
+    destination: Option<&str>,
+) -> Option<Conversation> {
     let messages = c.messages();
     let at = messages.iter().rposition(Message::is_compaction_summary)?;
     let tokens = recent_tokens(point);
     let mut note = messages[at].clone();
+    if !findings::belongs(&note, destination) {
+        note.content = Message::user().with_text(findings::without(&note.as_concat_text())).content;
+    }
     let before = &messages[..at];
     // Main stored a full handover followed by a private continuation.
     // Keep the archived messages intact for undo and future markers.
@@ -406,8 +419,8 @@ mod tests {
             Message::assistant().with_text("a".repeat(5000)),
         ]);
         let config = crate::Config::new(crate::Format::Anthropic, "", Default::default(), "test");
-        c.push(marker(&c, "checkpoint", &config));
-        let view = projected(&c, Some(4000), &Redactor::default()).unwrap();
+        c.push(marker(&c, &"checkpoint".to_owned().into(), &config));
+        let view = projected(&c, Some(4000), &Redactor::default(), None).unwrap();
         assert!(view.messages()[0].as_concat_text().contains("Read src/lib.rs ok"));
         assert_eq!(c.last().unwrap().as_concat_text(), "checkpoint");
     }
@@ -440,8 +453,8 @@ mod tests {
             image,
         ]);
         let config = crate::Config::new(crate::Format::Anthropic, "", crate::Secret::default(), "test");
-        c.push(marker(&c, "summary", &config));
-        let p = projected(&c, None, &Redactor::default()).unwrap();
+        c.push(marker(&c, &"summary".to_owned().into(), &config));
+        let p = projected(&c, None, &Redactor::default(), None).unwrap();
         let summary = p.messages()[0].as_concat_text();
         assert!(summary.contains("short request"));
         assert!(summary.contains("Full text in SessionHistory, messages 2 through 2"));
@@ -509,7 +522,8 @@ mod tests {
             m.metadata.agent_visible = true;
         }
         for window in [5000, 272000] {
-            let request = projected(&c, running_point(Default::default(), Some(window)), &Redactor::default()).unwrap();
+            let request =
+                projected(&c, running_point(Default::default(), Some(window)), &Redactor::default(), None).unwrap();
             let text = request.messages().iter().map(Message::as_concat_text).collect::<Vec<_>>().join("\n");
             let (_, earlier) = text.split_once("Earlier messages follow in the order they were written.").unwrap();
             let (_, after) = earlier.split_once("obsolete instruction").unwrap();

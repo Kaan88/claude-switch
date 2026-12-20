@@ -340,6 +340,10 @@ impl Handover {
         self.parts.as_ref().is_some_and(|p| p.background)
     }
 
+    pub fn is_checkpoint(&self) -> bool {
+        self.summary_only
+    }
+
     pub fn make(
         &self,
         focus: &str,

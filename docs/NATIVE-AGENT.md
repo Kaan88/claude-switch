@@ -112,8 +112,15 @@ Switch verifies the address, wire format, model and key or live sign-in before u
 own model to summarize. It reuses the last request's instructions, tools and messages, appends
 any exchange completed since that request, then asks for a checkpoint. The Findings section
 carries exact numbers, names, paths, decisions and errors forward, including from the previous
-checkpoint. If the full request exceeds the window, Switch splits long evidence across requests
-and keeps their findings together. A reopened tab without a live request also uses excerpts.
+checkpoint. Switch carries forward missing Findings lines itself while the writer's destination
+still matches. Outside writers receive their usual filtered input. Switch adds eligible private
+findings to their checkpoint locally.
+
+If the full request exceeds the window, Switch splits the projected conversation into parts. This
+uses the latest checkpoint, its retained tail, and the exchanges after it. Reopened tabs without
+a live request use the same projection. If a part still has no useful fields after one retry,
+the compaction stops. If the combined checkpoint or its Findings section exceeds its window
+budget, Switch asks once for a smaller checkpoint and stops if that still exceeds the budget.
 An outside writer receives only assistant text, focus and tool categories. Earlier summary
 markers and the local call list stay with the session.
 
@@ -139,8 +146,9 @@ can still read older sessions with large replacement records.
 
 A turn allows 1,000 ordinary model calls by default, including rejected calls. Summary requests are separate.
 When usage is zero, Switch estimates the projected messages, instructions and tool definitions.
-Two consecutive summaries that leave more than three quarters of the point in use stop the turn with
-an explanation before another tool can run. Background preparation leaves the last call for
+Two consecutive summaries that leave more than three quarters of the point in use stop further
+automatic work with an explanation. A completed final answer is shown and saved.
+Background preparation leaves the last call for
 the turn. Stop cancels it and clears any compaction waiting for the end of this turn.
 The context panel includes reported outside writer tokens and costs in the totals. It shows
 **not counted** when a writer gives no counts. Summary requests do not fill the tab's window.
@@ -156,11 +164,16 @@ message box keeps what you typed, and the point can trigger again later in the s
 message sent while the summary is written is kept: that summary is dropped without a word and
 written again once the tab is idle. A failed automatic summary is reported and retried with growing
 pauses. Reaching the handover point or getting a full-context error brings the next attempt forward.
-Compaction waits for a staged undo to be resolved. If another window has continued the conversation,
+Compaction and handover wait for a staged undo to be resolved. If another window has continued the conversation,
 the tab asks you to close and reopen it before writing a summary.
 Late titles are safe. **Hand over to a new session** in the tab's
 menu goes on in a new session in the same tab; `/compact` and the menu's **Compact** keep their
 short feedback.
+
+Before automatically sending a native handover, Switch checks the destination against the new
+session's address, format, model and credentials. If the destination changed, the handover stays
+in the message box for review and manual sending. A reopened tab restores an unsent handover as
+a draft.
 
 For long conversations with automatic handovers, an outside writer starts on finished parts in
 the background. The session's `.parts` file holds those summaries and intermediate merges.

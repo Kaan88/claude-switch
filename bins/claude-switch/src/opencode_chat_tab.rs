@@ -121,6 +121,7 @@ pub trait ChatPane {
         self.awaiting_checkpoint()
     }
     fn arm_handover(&mut self) {}
+    fn hold_handover(&mut self, _text: Option<String>, _reason: &str) {}
     fn stage_handover(&mut self, _now: Instant) -> bool {
         false
     }
@@ -210,6 +211,10 @@ pub trait ChatPane {
 
     /// The recoverable part of the message box, including ready pictures.
     fn draft(&self) -> Option<DraftText>;
+
+    fn native_draft(&self) -> Option<DraftText> {
+        self.draft()
+    }
 
     /// Picture chips whose bytes aren't available for autosave yet.
     fn unsaved_pictures(&self) -> bool {

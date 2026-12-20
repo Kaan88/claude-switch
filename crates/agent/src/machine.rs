@@ -15,6 +15,7 @@ pub(crate) struct Preparer {
     pub system: String,
     pub capture: std::sync::Arc<crate::compaction::Capture>,
     pub point: Option<u64>,
+    pub destination: Option<String>,
     pub redact: crate::redact::Redactor,
     /// Told that a model call is about to be made.
     pub calling: Box<dyn Fn() -> Result<()> + Send + Sync>,
@@ -28,7 +29,7 @@ impl InferenceRequestPreparer<Loaded> for Preparer {
         if let Some(conversation) = session.conversation() {
             self.capture.begin(conversation);
         }
-        Ok(session.projected(self.point, &self.redact))
+        Ok(session.projected(self.point, &self.redact, self.destination.as_deref()))
     }
 
     async fn prepare(

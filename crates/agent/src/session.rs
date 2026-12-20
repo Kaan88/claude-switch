@@ -676,6 +676,9 @@ impl Session {
         if state.running || !state.asking.is_empty() {
             return Err("Wait for the turn to finish.".into());
         }
+        if self.inner.undo.staged().is_some() {
+            return Err("Resolve the staged undo with Redo or the next message first.".into());
+        }
         self.flush_results()?;
         Ok(self.version())
     }
@@ -690,6 +693,19 @@ impl Session {
     /// summary's writing started: a conversation that moved on since is not compacted, since the
     /// summary would miss what came after.
     pub fn compact(&self, summary: &str, basis: u64) -> Result<(), String> {
+        self.compact_written(&self.bind_handover(summary.to_owned().into()), basis)
+    }
+
+    pub fn permits_summary(&self, summary: &crate::compaction::Written) -> bool {
+        summary.permits(&self.inner.config)
+    }
+
+    pub fn bind_handover(&self, mut summary: crate::compaction::Written) -> crate::compaction::Written {
+        summary.bind(&self.inner.config);
+        summary
+    }
+
+    pub fn compact_written(&self, summary: &crate::compaction::Written, basis: u64) -> Result<(), String> {
         let state = self.inner.state.lock().unwrap();
         self.writer_status()?;
         if state.running || !state.asking.is_empty() {
@@ -704,7 +720,10 @@ impl Session {
         if self.inner.undo.staged().is_some() {
             return Err("The conversation was not compacted: an undo waits for Redo or the next message.".into());
         }
-        if summary.trim().is_empty() {
+        if !self.permits_summary(summary) {
+            return Err("The conversation was not compacted: the summary destination changed.".into());
+        }
+        if summary.text.trim().is_empty() {
             return Err("The conversation was not compacted: the summary was empty.".into());
         }
         let conversation = self.inner.store.snapshot();
@@ -1164,6 +1183,7 @@ impl Inner {
                 Arc::new(crate::machine::Preparer {
                     system: self.config.system_prompt.clone(),
                     capture: self.client.clone(),
+                    destination: self.config.summary_destination(),
                     redact: crate::redact::Redactor::new(&self.config.api_key),
                     point: crate::compaction::running_point(Default::default(), self.config.context_window),
                     calling: {

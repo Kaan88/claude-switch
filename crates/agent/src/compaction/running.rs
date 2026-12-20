@@ -15,7 +15,10 @@ use oi_kit_provider_types::conversation::Conversation;
 use oi_kit_provider_types::conversation::message::{Message, MessageErrorKind};
 use tokio_util::sync::CancellationToken;
 
-use super::{Capture, Evidence, Snapshot};
+use super::{
+    Capture, Evidence, Snapshot, Written,
+    evidence::{PART_FAILED, TOO_LARGE},
+};
 use crate::Config;
 use crate::store::{Effect, Loaded};
 
@@ -77,14 +80,16 @@ impl Policy {
         source: Snapshot,
         own: Result<&Config, &str>,
         stopped: &dyn Fn() -> bool,
-    ) -> Result<String, String> {
+    ) -> Result<Written, String> {
         let policy = self.resolve();
+        let point = running_point(policy.point, source.window());
         let data = if let Some(check) = policy.current {
             data.before_request(move || if check() { Ok(()) } else { Err("Handover settings changed.".into()) })
         } else {
             data
         };
-        (policy.write)(&Evidence { public: data, source }, own, stopped)
+        let evidence = Evidence { public: data, source, point, private: Default::default() };
+        (policy.write)(&evidence, own, stopped).and_then(|text| evidence.written(text))
     }
 
     /// Reserve space for instructions, JSON framing and the writer's
@@ -230,22 +235,25 @@ impl Running {
             let source = Snapshot::new(&self.config, conversation.clone(), Some(self.capture.clone()));
             let result = tokio::task::spawn_blocking(move || {
                 let stopped = || cancel.is_cancelled();
-                let session = claude_switch_core::sessions::read_transcript(&file)?;
-                let data = Handover::read_cancel(session, "native".into(), stopped).ok()?;
+                let session = claude_switch_core::sessions::read_transcript(&file)
+                    .ok_or("The conversation could not be read.")?;
+                let data = Handover::read_cancel(session, "native".into(), stopped).map_err(|e| e.to_string())?;
                 if stopped() {
-                    return None;
+                    return Err("Stopped.".into());
                 }
                 let data = Self::evidence(data, &config, false);
-                policy.write(data, source, Ok(&config), &stopped).ok()
+                policy.write(data, source, Ok(&config), &stopped)
             })
             .await;
-            if let Ok(Some(summary)) = result
-                && !summary.trim().is_empty()
-            {
-                let note = super::marker(conversation, &summary, &self.config);
-                self.check_point.store(point, Ordering::Release);
-                self.usage.store(0, Ordering::Relaxed);
-                return applied([Effect::from(note)]);
+            match result {
+                Ok(Ok(summary)) if !summary.text.trim().is_empty() => {
+                    let note = super::marker(conversation, &summary, &self.config);
+                    self.check_point.store(point, Ordering::Release);
+                    self.usage.store(0, Ordering::Relaxed);
+                    return applied([Effect::from(note)]);
+                }
+                Ok(Err(why)) if why.contains(PART_FAILED) || why.contains(TOO_LARGE) => bail!("{why}"),
+                _ => {}
             }
         }
         bail!(
@@ -293,7 +301,12 @@ impl Inference<Loaded, Effect> for Running {
         let visible = &messages[start..];
         let window = self.config.context_window;
         let point = running_point(self.policy.point(), window);
-        let projected = super::projected(c, point, &crate::redact::Redactor::new(&self.config.api_key));
+        let projected = super::projected(
+            c,
+            point,
+            &crate::redact::Redactor::new(&self.config.api_key),
+            self.config.summary_destination().as_deref(),
+        );
         let request = projected.as_ref().unwrap_or(c);
         let fixed = fixed_tokens(&self.config.system_prompt, &input.tools);
         let estimate = || fixed + request.messages().iter().map(message_tokens).sum::<u64>();
@@ -345,7 +358,12 @@ impl Inference<Loaded, Effect> for Running {
                     .map(|n| n as u64)
                     .unwrap_or_else(estimate);
                 if after > limit - limit.div_ceil(4) {
-                    if self.budget.weak.swap(1, Ordering::AcqRel) > 0 {
+                    let continues = step.effects.iter().any(|effect| {
+                        matches!(effect, Effect::Conversation(ConversationEffect::AppendMessage(m))
+                            if !m.get_tool_request_ids().is_empty()
+                                || m.error_kind() == Some(MessageErrorKind::ContextLengthExceeded))
+                    });
+                    if self.budget.weak.swap(1, Ordering::AcqRel) > 0 && continues {
                         if let Some(u) = usage {
                             self.budget.usage(&u);
                         }
@@ -379,10 +397,7 @@ impl Inference<Loaded, Effect> for Running {
                     }
                     return self.summarize(c, point.unwrap_or_default()).await;
                 }
-                *m = Message::assistant().with_error(
-                    MessageErrorKind::ContextLengthExceeded,
-                    "The conversation still exceeds the model's context window after compaction and one retry.",
-                );
+                *m = Message::assistant().with_error(MessageErrorKind::ContextLengthExceeded, TOO_LARGE);
             }
         }
         if let Some(mut rx) = held {
