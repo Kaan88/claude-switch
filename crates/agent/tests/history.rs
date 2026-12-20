@@ -275,6 +275,7 @@ fn both_readers_keep_the_message_before_a_misplaced_replacement() {
     )
     .unwrap();
 
+    drop(history);
     let (_, replay) = History::open(&file, "sess-1", Path::new("/w"), "sonnet").unwrap();
     assert_eq!(replay.len(), 2);
     let session = claude_switch_core::sessions::read_transcript(&file).unwrap();
