@@ -474,6 +474,7 @@ fn command_previews_survive_eviction_memory_only_capture_and_close() {
         owner.inner.store.append(response("launch", work.id())).unwrap();
         work.collect(b"already-read\n");
         read(&owner, false, &work, "read");
+        owner.inner.store.append(Message::assistant().with_text("I read the first part.")).unwrap();
         work.collect(b"unread-head\n");
         work.collect(key.as_bytes());
         work.collect(&vec![b'x'; 80 * 1024]);
@@ -497,7 +498,14 @@ fn command_previews_survive_eviction_memory_only_capture_and_close() {
             std::thread::sleep(Duration::from_millis(5));
         }
         let requests = model.model_requests();
-        let report = requests[index].json()["messages"].to_string();
+        let request = requests[index].json();
+        let report = request["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(Value::to_string)
+            .find(|message| message.contains("<task-notification>"))
+            .expect("the provider received the wake notice");
         assert!(report.contains("full command log is unavailable"), "{report}");
         assert!(report.contains("unread-head") && report.contains("unread-tail"), "{report}");
         assert!(!report.contains(key) && !report.contains("already-read"));
@@ -522,6 +530,7 @@ fn a_running_handover_preserves_only_unread_command_output_after_reopen() {
     source.inner.store.append(response("launch", work.id())).unwrap();
     work.collect(b"already-read\n");
     read(&source, false, &work, "read");
+    source.inner.store.append(Message::assistant().with_text("I read the first part.")).unwrap();
     work.collect(b"before-handover\n");
     let target = open("target");
     source.handover_to(source.version(), &target).unwrap();

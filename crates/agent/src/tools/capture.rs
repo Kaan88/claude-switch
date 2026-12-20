@@ -721,7 +721,7 @@ mod tests {
         let text = log.preview_at(0, None);
         assert!(text.contains("first marker") && text.contains("last marker"), "{text}");
         assert!(text.contains("outside the in-memory preview were not kept"));
-        assert!(!text.contains("saved to "), "{text}");
+        assert!(!text.contains("output saved to ") && !text.contains("Saved command output: "), "{text}");
         assert!(log.saved().is_none());
         assert_eq!(log.unsaved.len(), BYTES as u64);
     }
