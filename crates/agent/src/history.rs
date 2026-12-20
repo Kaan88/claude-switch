@@ -40,6 +40,42 @@ struct State {
 }
 
 impl History {
+    /// Copies the journal up to the selected prompt, using the history as it was when that
+    /// prompt arrived. A later compaction or undo must not rewrite the new session's prefix.
+    pub fn fork_before(source: &Path, target: &Path, session: &str, prompt: &str) -> io::Result<()> {
+        let mut input = BufReader::new(File::open(source)?);
+        let dir = target.parent().ok_or_else(|| io::Error::other("The fork has no history folder."))?;
+        std::fs::create_dir_all(dir)?;
+        let temporary = dir.join(format!(".fork-{}.tmp", uuid::Uuid::new_v4()));
+        let mut output = OpenOptions::new().write(true).create_new(true).open(&temporary)?;
+        let result = (|| {
+            let mut line = Vec::new();
+            loop {
+                line.clear();
+                if input.read_until(b'\n', &mut line)? == 0 {
+                    return Err(io::Error::new(io::ErrorKind::NotFound, "The prompt is no longer in the journal."));
+                }
+                let Ok(mut record) = serde_json::from_slice::<Value>(&line) else { continue };
+                let kind = record["type"].as_str();
+                if kind == Some("user") && record["native"]["id"].as_str() == Some(prompt) {
+                    break;
+                }
+                if !matches!(kind, Some("user" | "assistant" | OWN_TYPE)) {
+                    continue;
+                }
+                record["sessionId"] = json!(session);
+                serde_json::to_writer(&mut output, &record).map_err(io::Error::other)?;
+                output.write_all(b"\n")?;
+            }
+            output.sync_all()
+        })();
+        drop(output);
+        // Publish only a complete fork, and refuse a destination already claimed by another tab.
+        let result = result.and_then(|()| std::fs::hard_link(&temporary, target));
+        let _ = std::fs::remove_file(temporary);
+        result
+    }
+
     /// Opens (or makes) the file and reads the conversation in it. A last line cut short by a crash
     /// is left out; a new record starts on a line of its own after it.
     pub fn open(path: &Path, session_id: &str, cwd: &Path, model: &str) -> io::Result<(History, Conversation)> {
@@ -396,4 +432,50 @@ fn read(file: &mut File) -> io::Result<(Conversation, Option<String>, bool, Opti
     let mut rest = Vec::new();
     reader.read_to_end(&mut rest)?;
     Ok((conversation, parent, torn, custom.or(ai)))
+}
+
+#[cfg(test)]
+mod fork_tests {
+    use super::*;
+
+    #[test]
+    fn a_fork_restores_the_context_at_the_prompt_even_after_compaction() {
+        let dir = std::env::temp_dir().join(format!("cs-fork-{}", uuid::Uuid::new_v4()));
+        let original = dir.join("original.jsonl");
+        let before = dir.join("before.jsonl");
+        let after = dir.join("after.jsonl");
+        let (source, _) = History::open(&original, "original", &dir, "test").unwrap();
+        let mut first = Message::user().with_text("First question");
+        first.id = Some("one".into());
+        let reply = Message::assistant().with_text("First answer");
+        let mut second = Message::user().with_text("Second question");
+        second.id = Some("two".into());
+        for message in [&first, &reply, &second] {
+            source.message(message, None).unwrap();
+        }
+        let compacted = crate::compaction::compacted(&[first, reply, second], "Earlier summary");
+        source.change(&ConversationEffect::ReplaceConversation(compacted)).unwrap();
+        let mut third = Message::user().with_text("Third question");
+        third.id = Some("three".into());
+        source.message(&third, None).unwrap();
+
+        let original_bytes = std::fs::read(&original).unwrap();
+        History::fork_before(&original, &before, "before", "two").unwrap();
+        History::fork_before(&original, &after, "after", "three").unwrap();
+        assert!(std::fs::read_to_string(&before).unwrap().contains("\"sessionId\":\"before\""));
+        let (fork, prefix) = History::open(&before, "before", &dir, "test").unwrap();
+        assert_eq!(prefix.messages().len(), 2);
+        assert_eq!(prefix.messages()[1].as_concat_text(), "First answer");
+        assert!(prefix.messages().iter().all(|m| m.metadata.agent_visible));
+        let (after_fork, prefix) = History::open(&after, "after", &dir, "test").unwrap();
+        assert!(prefix.messages().iter().any(|m| m.is_compaction_summary()));
+        assert!(prefix.messages().iter().all(|m| m.id.as_deref() != Some("three")));
+        assert!(History::fork_before(&original, &before, "ignored", "one").is_err());
+        assert!(std::fs::read(&original).unwrap() == original_bytes);
+        drop((source, fork, after_fork));
+        for file in [original, before, after] {
+            std::fs::remove_file(file).unwrap();
+        }
+        std::fs::remove_dir(dir).unwrap();
+    }
 }

@@ -2,6 +2,8 @@
 //! experimental), opening one in a folder on an endpoint of Settings › Native agent, and the
 //! row it is saved as. The chat is the OpenCode chat pane over [`crate::native_chat::NativePort`].
 
+mod fork;
+
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -37,6 +39,7 @@ pub(crate) struct Live {
     compaction: Option<(Job<Result<String, String>>, u64)>,
     /// Past its point and waiting for its cache to go cold: when it will be.
     cold_at: Option<Instant>,
+    fork: Option<Job<Result<fork::Fork, String>>>,
 }
 
 impl Live {
@@ -557,6 +560,17 @@ impl AppState {
         draft: Option<DraftText>,
         handover: bool,
     ) -> Result<NativeParts, String> {
+        self.native_pane_with_session(folder, native, draft, handover, None)
+    }
+
+    fn native_pane_with_session(
+        &mut self,
+        folder: &Path,
+        native: &NativeTab,
+        draft: Option<DraftText>,
+        handover: bool,
+        preview: Option<claude_switch_agent::Session>,
+    ) -> Result<NativeParts, String> {
         let endpoint = self.endpoint(&native.endpoint)?;
         let mut config = config_for(&self.source, &endpoint, &native.model, native.effort.as_deref())?;
         config.cwd = folder.to_path_buf();
@@ -590,17 +604,21 @@ impl AppState {
         let rules = config.rules.clone();
         let wake = self.opencode_chat_wake();
         let session_wake: claude_switch_agent::Wake = wake.clone();
-        let session = match &self.source {
-            crate::source::Source::Real(roots) => {
-                let file = claude_switch_core::config::native_history(roots, folder, &native.session);
-                claude_switch_agent::Session::open_file(native.session.clone(), config.clone(), &file, session_wake)
+        let session = if let Some(session) = preview {
+            Ok(session)
+        } else {
+            match &self.source {
+                crate::source::Source::Real(roots) => {
+                    let file = claude_switch_core::config::native_history(roots, folder, &native.session);
+                    claude_switch_agent::Session::open_file(native.session.clone(), config.clone(), &file, session_wake)
+                }
+                crate::source::Source::Demo => claude_switch_agent::Session::open(
+                    native.session.clone(),
+                    config.clone(),
+                    Default::default(),
+                    session_wake,
+                ),
             }
-            crate::source::Source::Demo => claude_switch_agent::Session::open(
-                native.session.clone(),
-                config.clone(),
-                Default::default(),
-                session_wake,
-            ),
         }
         .map_err(|e| e.to_string())?;
         let model =
@@ -819,7 +837,7 @@ impl AppState {
                 }
             }
         }
-        !compacted.is_empty() | self.take_written_native_handovers()
+        !compacted.is_empty() | self.take_written_native_handovers() | self.take_native_forks()
     }
 
     fn take_written_native_handovers(&mut self) -> bool {

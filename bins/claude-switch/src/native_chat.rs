@@ -300,6 +300,10 @@ impl Port for NativePort {
         let wake = self.wake.clone();
         mdshared_app::job::Job::start(move || wake(), move |_, _| work()).ok()
     }
+
+    fn fork_preview(&self, id: String, prompt: &str) -> Option<Session> {
+        self.inner.lock().unwrap().session.fork_preview(id, prompt, self.wake.clone())
+    }
 }
 
 impl Inner {

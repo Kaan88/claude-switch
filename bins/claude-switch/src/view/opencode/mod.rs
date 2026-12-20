@@ -55,6 +55,7 @@ use self::revert::{RevertAction, RevertCard};
 
 /// Conversation context menu ID for staging a revert at the right-clicked user prompt.
 const MENU_UNDO: u32 = 100;
+const MENU_FORK: u32 = 101;
 
 /// Height of the quiet one-line `Status.notice` strip under the composer box.
 const NOTICE_LINE_H: f32 = 20.0;
@@ -96,6 +97,10 @@ pub enum PaneEvent {
     /// Show a worker job in the Workers tab.
     WorkerJob(String, Option<PathBuf>),
     DiffComment(String),
+    Fork {
+        prompt: String,
+        draft: DraftText,
+    },
     Redraw,
 }
 
@@ -2163,6 +2168,34 @@ impl OpenCodePane {
         self.revert.open(msg_id, text, running, now);
     }
 
+    fn fork_from_menu(&self) -> Option<PaneEvent> {
+        let item = self.model.items.get(&self.ui.menu_item()?)?;
+        let claude_switch_core::transcript::ItemKind::Prompt {
+            text,
+            uuid: Some(prompt),
+            pastes,
+            pictures,
+            synthetic: false,
+            queued: false,
+        } = &item.kind
+        else {
+            return None;
+        };
+        if !self.native || prompt.is_empty() {
+            return None;
+        }
+        let draft = DraftText {
+            prompt: PromptText {
+                full: text.clone(),
+                pastes: pastes.clone(),
+                pictures: std::sync::Arc::new(pictures.clone()),
+                unavailable: false,
+            },
+            shown: Vec::new(),
+        };
+        Some(PaneEvent::Fork { prompt: prompt.clone(), draft })
+    }
+
     fn open_revert_for_latest(&mut self, now: Instant) {
         let latest = self.model.items.iter().rev().find_map(|(&id, item)| {
             matches!(
@@ -2463,6 +2496,9 @@ impl OpenCodePane {
                         }
                         return Some(PaneEvent::Redraw);
                     }
+                    if id == MENU_FORK {
+                        return self.fork_from_menu().or(Some(PaneEvent::Redraw));
+                    }
                     if id == crate::view::ui::QUOTE {
                         return self.quote_reply(now);
                     }
@@ -2611,6 +2647,9 @@ impl OpenCodePane {
                         });
                     if is_user_prompt && self.model.agent.is_none() {
                         items.push(mdshared_ui::menu::Item::new(MENU_UNDO, "Undo to here…").sep());
+                        if self.native {
+                            items.push(mdshared_ui::menu::Item::new(MENU_FORK, "Fork from this prompt"));
+                        }
                     }
                     let mut menu = Menu::new(items, x, y, false);
                     menu.set_high_contrast(self.high_contrast);
@@ -2838,6 +2877,9 @@ impl OpenCodePane {
                                     self.open_revert_for_item(item_id, now);
                                 }
                                 return Some(PaneEvent::Redraw);
+                            }
+                            if id == MENU_FORK {
+                                return self.fork_from_menu().or(Some(PaneEvent::Redraw));
                             }
                             if id == crate::view::ui::QUOTE {
                                 return self.quote_reply(now);
@@ -3265,6 +3307,7 @@ fn pane_event_to_outcome(ev: Option<PaneEvent>, save: bool, checkpoint_send: boo
             PaneEvent::OpenLink(url) => out.actions.push(HostAction::OpenLink(url)),
             PaneEvent::WorkerJob(job, dir) => out.actions.push(HostAction::ShowWorkerJob(job, dir)),
             PaneEvent::DiffComment(location) => out.actions.push(HostAction::DiffComment(location)),
+            PaneEvent::Fork { prompt, draft } => out.actions.push(HostAction::Fork { prompt, draft }),
             PaneEvent::Redraw => {}
         }
     }
@@ -3283,6 +3326,14 @@ impl OpenCodePane {
 }
 
 impl ChatPane for OpenCodePane {
+    fn fork_preview(&self, id: String, prompt: &str) -> Option<claude_switch_agent::Session> {
+        self.port.fork_preview(id, prompt)
+    }
+
+    fn draft_notice(&mut self, text: &str) {
+        self.composer.set_notice(text);
+    }
+
     fn append_diff_comment(&mut self, location: &str, text: &str) -> bool {
         let annotation = format!("{location}\n{text}");
         matches!(self.composer.quote(&annotation), ComposerAction::Inserted)

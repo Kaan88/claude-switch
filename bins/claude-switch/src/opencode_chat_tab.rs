@@ -70,6 +70,10 @@ pub enum HostAction {
     /// Show a worker job (by id, in this bridge state folder when known) in the Workers tab.
     ShowWorkerJob(String, Option<PathBuf>),
     DiffComment(String),
+    Fork {
+        prompt: String,
+        draft: DraftText,
+    },
 }
 
 /// Result of routing a user input event or timer tick into a [`ChatPane`].
@@ -112,6 +116,12 @@ pub struct Drained {
 /// Method shapes mirror how `view::Pane` receives draw, keys, clipboard, pointer, wheel, focus,
 /// lost press, and timer deadlines so `view::opencode::OpenCodePane` drops in without host rewrites.
 pub trait ChatPane {
+    fn fork_preview(&self, _id: String, _prompt: &str) -> Option<claude_switch_agent::Session> {
+        None
+    }
+
+    fn draft_notice(&mut self, _text: &str) {}
+
     fn append_diff_comment(&mut self, _location: &str, _text: &str) -> bool {
         false
     }
@@ -1360,6 +1370,7 @@ impl AppState {
                         crate::dialogs::NameFor::DiffComment { tab: tab_id, location },
                     ));
                 }
+                HostAction::Fork { prompt, draft } => self.start_native_fork(tab_id, &prompt, draft),
                 HostAction::Copy(text) => {
                     if !copy(&text) {
                         self.toast("Could not copy: the clipboard did not take the text".into(), now);

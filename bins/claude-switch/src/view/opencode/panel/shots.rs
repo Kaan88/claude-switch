@@ -1178,3 +1178,51 @@ fn native_diff_comment_shots() {
         }
     }
 }
+
+fn fork_prompt_menu(dark: bool, width: f32) -> OpenCodePane {
+    let mut pane = sample_pane(false);
+    pane.drain();
+    pane.set_native();
+    pane.set_panel_open(false);
+    let items = pane.model.items.values().cloned().collect::<Vec<_>>();
+    let items = items
+        .into_iter()
+        .enumerate()
+        .map(|(i, mut item)| {
+            if let ItemKind::Prompt { uuid, .. } = &mut item.kind {
+                *uuid = Some("source-prompt".into());
+            }
+            (ItemId { offset: i as u64 + 1, block: 0 }, item)
+        })
+        .collect();
+    pane.model.set_items(items);
+    render_size(&mut pane, dark, width, 750., 1.);
+    let (x, y) = pane.ui.prompt_point().unwrap();
+    pane.pointer_press(x, y, Button::Right, 1, Mods::default(), Instant::now());
+    pane
+}
+
+#[test]
+fn a_native_prompt_menu_carries_the_source_id_and_draft_into_the_fork() {
+    let pane = fork_prompt_menu(true, W);
+    let Some(crate::view::opencode::PaneEvent::Fork { prompt, draft }) = pane.fork_from_menu() else {
+        panic!("a sent native prompt should offer a fork");
+    };
+    assert_eq!(prompt, "source-prompt");
+    assert!(draft.prompt.full.starts_with("Add the OpenCode side panel"));
+}
+
+#[test]
+#[ignore = "writes offscreen fork prompt menu screenshots"]
+fn native_fork_shots() {
+    let dir = output_dir();
+    std::fs::create_dir_all(&dir).unwrap();
+    for (theme, dark) in [("dark", true), ("light", false)] {
+        for (size, width) in [("wide", W), ("narrow", 520.)] {
+            let mut pane = fork_prompt_menu(dark, width);
+            assert!(pane.conv_menu.is_some());
+            let path = dir.join(format!("native-fork-{theme}-{size}.png"));
+            render_size(&mut pane, dark, width, 750., 1.).write_png(&path).unwrap();
+        }
+    }
+}

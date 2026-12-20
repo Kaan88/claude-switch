@@ -878,6 +878,10 @@ pub trait Port: Send {
     fn ask_side_question(&self, _question: String) -> Option<mdshared_app::job::Job<Result<String, String>>> {
         None
     }
+
+    fn fork_preview(&self, _id: String, _prompt: &str) -> Option<claude_switch_agent::Session> {
+        None
+    }
 }
 
 // ---- a chat's state and the connection ------------------------------------------------------

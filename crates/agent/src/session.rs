@@ -758,6 +758,19 @@ impl Session {
         move || crate::btw::answer(&config, &history, &question)
     }
 
+    /// Fork an in-memory preview session. Saved sessions use the historical journal position.
+    pub fn fork_preview(&self, id: String, prompt: &str, wake: Wake) -> Option<Session> {
+        if self.inner.file.is_some() {
+            return None;
+        }
+        let history = self.conversation();
+        let at = history.messages().iter().position(|m| m.id.as_deref() == Some(prompt))?;
+        let prefix = Conversation::new_unvalidated(history.messages().iter().take(at).cloned());
+        let mut config = self.inner.config.clone();
+        config.shared_mcp = None;
+        Self::open(id, config, prefix, wake).ok()
+    }
+
     /// The conversation as the window shows it.
     pub fn shown(&self) -> Vec<crate::shown::Shown> {
         crate::shown::shown(&self.inner.store.snapshot())

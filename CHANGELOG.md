@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Right-click a sent prompt in a native chat to fork its earlier conversation into a new tab with the prompt ready to edit.
 - Select lines in a native tab’s Files diff and add comments as quotes in the draft. Several comments can be collected before sending.
 - Use `/btw` in a native tab to ask a side question while the main conversation runs. The reply opens in a temporary card.
 - Type `@` in a native tab’s message box to find files and folders in its working folder. The picker skips ignored paths.

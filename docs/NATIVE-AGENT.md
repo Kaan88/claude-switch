@@ -56,6 +56,9 @@ skills, and the tools of the tab's MCP servers.
 - Custom commands come from Claude Code's folders, `~/.claude/commands` and the project's
   `.claude/commands`; agents from `.claude/agents`; skills from `.claude/skills`. `$ARGUMENTS` and
   `$1` to `$9` work. Claude Code's `!` commands stay plain text.
+- Right-click a sent prompt and choose **Fork from this prompt**. A new tab starts with the
+  conversation before that prompt and puts the prompt in its message box. This also works across
+  compaction. The new tab uses the same working folder and leaves project files as they are.
 - In the Files panel, open a diff and click a line. Shift-click extends the range. **Add comment**
   appends a quote with the file, line range, and comment to the draft. Repeat to collect more comments.
 - `/btw QUESTION` opens a temporary answer card. It can run during a turn and has no tools.
