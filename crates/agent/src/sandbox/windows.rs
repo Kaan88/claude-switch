@@ -50,10 +50,16 @@ static BUILD: BuildRecord = BuildRecord {
 };
 
 pub fn available() -> Result<()> {
-    probe()?;
+    // Keep the passive build record in release binaries even when the compiler
+    // eliminates all calls to the SDK. The release checker reads it on disk.
+    let record = std::hint::black_box(&BUILD);
     if !WINDOWS_AUTO_MODE_APPROVED {
-        return Err("Windows auto mode awaits approval".into());
+        return Err("Auto mode is not available on Windows yet".into());
     }
+    if record.routed != 0 || record.eligible != 0 {
+        return Err("MXC diagnostics are enabled".into());
+    }
+    probe()?;
     verify_installation()
 }
 
@@ -106,10 +112,6 @@ fn verify_installation() -> Result<()> {
 
 /// This checks capabilities only. It never creates a process security environment.
 fn probe() -> Result<()> {
-    let record = std::hint::black_box(&BUILD);
-    if record.routed != 0 || record.eligible != 0 {
-        return Err("MXC diagnostics are enabled".into());
-    }
     let facts = v1::probe(None).map_err(|_| "MXC capability check failed")?;
     native(facts.error.is_none(), facts.probes.base_container_api_present, facts.tier, facts.needs_dacl_augmentation)?;
     check_profile()
@@ -184,7 +186,7 @@ fn protected(path: &Path) -> bool {
 
 /// Both Bash and Shells use this wrapper. The original filtered environment
 /// travels to the launcher. Its request is never passed on to the workload.
-pub fn command(sandbox: &Sandbox, cmd: Command) -> Result<Command> {
+pub(super) fn command(sandbox: &Sandbox, cmd: Command) -> Result<Command> {
     let [folder] = sandbox.writable.as_slice() else { return Err("MXC needs one project folder.".into()) };
     let cwd = local_dir(cmd.get_current_dir().ok_or("The sandbox has no working folder.")?)?;
     if cwd != local_dir(folder)? || protected(&cwd) {

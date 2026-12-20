@@ -40,8 +40,11 @@ skills, and the tools of the tab's MCP servers.
   **Allow edits in this folder without asking**, for Write and Edit only.
 - **Background commands** show in the Shells panel.
 - **Auto mode** runs commands in a sandbox on supported Linux and macOS systems.
-  [Windows auto mode](NATIVE-WINDOWS-SANDBOX.md) uses Microsoft MXC ProcessContainer
-  and remains disabled pending approval. There is nothing to install or set up.
+  Commands can read almost all your files, including browser profiles, SSH files and
+  Switch's own settings and sessions. They can write only in the project and a temporary
+  folder. If you allow network access, commands can send what they read and accept
+  incoming connections. [Windows auto mode](NATIVE-WINDOWS-SANDBOX.md) is unavailable
+  in this release.
 
 ## In the tab
 

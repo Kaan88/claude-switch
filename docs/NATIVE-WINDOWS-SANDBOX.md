@@ -1,10 +1,27 @@
 # Windows auto mode
 
-Windows auto mode is **off**. Protection tests failed and others remain unverified.
-Release requires passing VM tests, a clean independent review and owner approval. The switch is
-`WINDOWS_AUTO_MODE_APPROVED` in `crates/agent/src/sandbox/windows.rs`. The tab menu shows why
-the option is unavailable. Windows starts new and restored tabs with auto and network off.
-The user has to opt in per tab. Outside auto mode, normal prompts and saved command rules still apply.
+Windows auto mode is **unavailable in this release**. The tab menu says so.
+`WINDOWS_AUTO_MODE_APPROVED` is false in `crates/agent/src/sandbox/windows.rs`. Ordinary
+Switch returns before probing MXC or launching a test command, including at startup, when
+opening or restoring tabs and in Settings. It creates no MXC process, folder or registration.
+Even a direct launcher request returns 125. Normal prompts and saved command rules still apply.
+The requirements and test results below describe the experimental backend.
+
+## Before it may be switched on
+
+- Prove that only one temporary folder is writable and that crash and power-loss recovery
+  remove leftover scratch folders, packages and registrations.
+- Verify every row under [Not verified](#not-verified), including file aliases and shares,
+  protected replacements, system services, startup keys, Switch processes and pipes,
+  desktop interactions and Credential Manager.
+- Repeat the corrected UDP test live. Check outbound delivery, a separate LAN peer,
+  inbound connections from another machine and the system proxy with networking off and on.
+- Set and verify memory and process-count limits for the whole job.
+- Document and test what Stop in the window does to foreground and background commands.
+- Deny reads of private folders, including Switch settings and sessions, SSH files and
+  browser profiles. Verify those denials on the user's machine.
+- Require all protection tests to pass in the VM, a clean independent review and owner
+  approval. Keep new and restored Windows tabs off until the user opts in per tab.
 
 ## Requirements
 
@@ -36,7 +53,7 @@ The local check covers launch and file access. Network policy is tested separate
 | Other paths | Fixed local drive roots are read-only, subject to the user's existing permissions. This can include private files in the user profile. Removable volumes, mapped network drives and UNC shares get no implicit grants. Switch requires a local fixed drive for both project and temporary storage. |
 | Links | Windows applies policy to resolved directory aliases. Hard links have separate path permissions. A writable name can change contents also visible through a read-only name. The boundary is on paths, so do not use auto mode in a tree with hard links to protected data. |
 | Network | The tab switch controls outbound, inbound and host loopback access together. Offline requests deny all three. Online requests allow all three, including local services, subject to Windows support. There is no proxy exception. |
-| Processes | Foreground and background shells share the same launcher. MXC starts the child suspended, assigns a kill-on-close job and then resumes it. The launcher waits with the policy alive. Remaining descendants end with the command, including when the launcher is killed. A detached server cannot outlive the shell. |
+| Processes | Foreground and background shells share a launcher that requests a kill-on-close job. The VM tests observed one sleeping child after tree cancellation and a foreground workload after its owner died. They did not establish what happens to every descendant or to background commands when the user presses Stop. |
 | Desktop | PowerShell needs desktop and Win32k access. The policy retains clipboard and input-injection restrictions. It requests registry read access. |
 
 The permissions above describe the SDK request. A successful availability probe is no proof of
@@ -192,8 +209,9 @@ For the repeat the controller flushed its records to disk before signalling read
 directories went from 67 to 68. Mappings returned to 101. These are observations after sign-in.
 They do not establish permanent residue or a machine-wide audit of permissions.
 
-Abrupt termination bypasses the launcher's normal temporary-directory cleanup. Closing the job
-ended the processes but did not clean up all storage. Power was cut while the container was
+On normal exit the launcher attempts to remove its temporary folder. Abrupt termination
+bypasses this step. After the owner crash the tracked processes were gone and the Switch
+scratch folder remained. Power was cut while the container was
 active. The cause of the inconsistent mapping cleanup is unresolved. Use a supported
 per-container recovery mechanism before relying on this backend after a power failure. Any
 startup cleanup must verify ownership and inactivity of each individual directory. Never sweep
@@ -208,13 +226,16 @@ same number after sign-in. A failure in `files` or `observe` is a release blocke
 
 ## Diagnostics and builds
 
+MXC diagnostic collection is switched off in this build. The checks below establish the
+build configuration. They do not prove the absence of telemetry code or measure runtime traffic.
+
 The pinned SDK can load a signed DLL **during compilation** to configure Microsoft diagnostic
 routing. The absence of a shipped DLL alone proves little. The workspace forces
 `MXC_TELEMETRY_COMPONENT_PATH` to the empty string. Switch also checks the SDK's generated
 `IS_UTC_ROUTED` and `REQUIRED_COLLECTION_ELIGIBLE` constants at compile time and rejects
 either flag. The Windows executable retains their values in a small build record, even after
 stripping. `tools/check-mxc.ps1 -Executable target/release/claude-switch.exe` checks that record
-and checks for a reference to the component. Windows CI and packaging run it before upload.
+and looks for the component's DLL name. The Windows release build checks it before upload.
 Recheck the [SDK build script](https://github.com/microsoft/mxc/blob/6ed7dd96129b1acce9abcf612a353e5ef93cf20c/src/mxc-sdk/build/build_mxc_telemetry.rs)
 and its generated flags before changing the pin.
 

@@ -17,11 +17,16 @@ fn unavailable_is_final() {
     ] {
         assert!(native(facts.0, facts.1, facts.2, facts.3).is_err());
     }
-    if !WINDOWS_AUTO_MODE_APPROVED {
-        assert!(super::super::available().is_err());
-        let sb = Sandbox::for_folder(&std::env::temp_dir(), true);
-        assert!(super::super::command(&sb, Command::new("cmd.exe")).is_err());
-    }
+}
+
+#[test]
+fn disabled_rollout_refuses_even_the_launcher_entry_point() {
+    // Fail before invoking any entry point if this release's gate changes.
+    assert!(!std::hint::black_box(WINDOWS_AUTO_MODE_APPROVED));
+    assert_eq!(super::super::available().unwrap_err(), "Auto mode is not available on Windows yet");
+    let sb = Sandbox::for_folder(&std::env::temp_dir(), true);
+    assert!(super::super::command(&sb, Command::new("cmd.exe")).is_err());
+    assert_eq!(entry(), 125);
 }
 
 #[test]
@@ -66,11 +71,6 @@ fn test_machine() -> bool {
 fn launcher() {
     assert!(test_machine());
     std::process::exit(finish(probe().and_then(|()| run())));
-}
-
-#[test]
-fn report_probe() {
-    println!("ProcessContainer availability: {:?}", probe());
 }
 
 fn execute(cwd: &Path, sandbox: Option<bool>, program: &str, args: &[&str]) -> String {

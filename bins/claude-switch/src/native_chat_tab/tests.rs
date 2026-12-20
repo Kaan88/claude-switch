@@ -7,6 +7,29 @@ use super::*;
 use crate::source::Source;
 use claude_switch_core::compact::{AutoHandover, HardPoint};
 
+#[test]
+fn auto_menu_explains_permissions_before_opt_in() {
+    let off = auto_menu(Err("Auto mode is not available on Windows yet".into()), true, true);
+    assert_eq!(off.len(), 1);
+    assert!(!off[0].enabled && !off[0].checked);
+    if cfg!(windows) {
+        assert_eq!(off[0].label, "Auto mode is not available on Windows yet");
+    }
+    for auto in [false, true] {
+        let rows = auto_menu(Ok(()), auto, false);
+        let text = rows.iter().map(|row| row.label.as_str()).collect::<Vec<_>>().join(" ");
+        for warning in [
+            "read almost all your files",
+            "browser profiles, SSH files, Switch settings and sessions",
+            "write only in the project and a temporary folder",
+            "send what they read and accept connections",
+        ] {
+            assert!(text.contains(warning));
+        }
+        assert_eq!(rows.iter().find(|row| row.id == NATIVE_NETWORK).unwrap().enabled, auto);
+    }
+}
+
 fn endpoint(url: &str) -> Endpoint {
     Endpoint {
         name: "Claude".into(),
