@@ -41,6 +41,7 @@ serde_json = "1"
 uuid = { version = "1", features = ["v4"] }
 # Grep and Glob in process, honouring .gitignore (MIT or Unlicense): no `rg` to install.
 ignore = "0.4"
+same-file = "1"
 globset = "0.4"
 grep-regex = "0.1"
 grep-searcher = "0.1"

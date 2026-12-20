@@ -156,9 +156,35 @@ impl Archive {
         match &*backing {
             Backing::Staging(staging) => publish(staging)?,
             Backing::Published(source) => {
-                // A handover links immutable bytes. Charge the new name to the
-                // destination quota and never rewrite the source for a later key.
-                budget::grow(&root, source, fs::metadata(source)?.len(), || fs::hard_link(source, &target))?;
+                let quota = budget::lock(&root)?;
+                match fs::hard_link(source, &target) {
+                    Ok(()) => {}
+                    Err(e) if e.kind() == io::ErrorKind::CrossesDevices => {
+                        // Pin the source while grow takes the quota lock again.
+                        let pin = budget::lease(source)?;
+                        drop(quota);
+                        let copied = (|| {
+                            let staging = stage(root.clone(), &dir)?;
+                            let mut input = File::open(source)?;
+                            let len = input.metadata()?.len();
+                            if len > budget::COMMAND {
+                                return Err(io::Error::other("oversized ledger archive"));
+                            }
+                            budget::grow(&root, &staging.path, len, || {
+                                let mut output = OpenOptions::new().write(true).open(&staging.path)?;
+                                if io::copy(&mut Read::by_ref(&mut input).take(len), &mut output)? != len {
+                                    return Err(io::ErrorKind::UnexpectedEof.into());
+                                }
+                                Ok(())
+                            })?;
+                            publish(&staging)
+                        })();
+                        drop(pin);
+                        let _ = fs::remove_file(source.with_extension("active"));
+                        copied?;
+                    }
+                    Err(e) => return Err(e),
+                }
             }
         }
         *backing = Backing::Published(target);

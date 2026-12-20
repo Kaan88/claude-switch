@@ -78,20 +78,38 @@ pub(super) fn reserve(root: &Path, growth: u64, free: u64, limit: u64, floor: u6
 }
 
 fn recount(roots: impl IntoIterator<Item = PathBuf>, growth: u64, limit: u64) -> io::Result<u64> {
-    let mut files = Vec::<(_, PathBuf, u64)>::new();
+    let mut files = Vec::<(_, Vec<PathBuf>, u64)>::new();
+    let mut links = std::collections::HashMap::new();
     for root in roots {
         for path in logs(&root)? {
-            let meta = fs::metadata(&path)?;
-            files.push((meta.modified()?, path, meta.len()));
+            // A busy cache can contain more archives than the process fd limit.
+            #[cfg(unix)]
+            let identity = {
+                use std::os::unix::fs::MetadataExt;
+                let metadata = fs::metadata(&path)?;
+                (metadata.dev(), metadata.ino())
+            };
+            #[cfg(not(unix))]
+            let identity = same_file::Handle::from_path(&path)?;
+            let group = links.entry(identity).or_insert_with(Vec::new);
+            group.push(path);
         }
+    }
+    for paths in links.into_values() {
+        let meta = fs::metadata(&paths[0])?;
+        files.push((meta.modified()?, paths, meta.len()));
     }
     let mut used = files.iter().map(|(_, _, len)| len).sum::<u64>();
     if used.saturating_add(growth) <= limit {
         return Ok(used);
     }
     files.sort_unstable();
-    for (_, path, len) in files {
-        if remove_finished(&path)? {
+    for (_, paths, len) in files {
+        let mut gone = true;
+        for path in paths {
+            gone &= remove_finished(&path)?;
+        }
+        if gone {
             used -= len;
             if used.saturating_add(growth) <= limit {
                 return Ok(used);
@@ -188,6 +206,16 @@ pub(super) fn free_space(dir: &Path) -> io::Result<u64> {
 mod tests {
     use super::*;
 
+    #[test]
+    fn linked_archives_cost_one_quota_charge() {
+        let dir = tempfile::tempdir().unwrap();
+        let name = || dir.path().join(format!("ledger-{}.log", uuid::Uuid::new_v4()));
+        let (a, b) = (name(), name());
+        fs::write(&a, [0; 8]).unwrap();
+        fs::hard_link(&a, &b).unwrap();
+        assert_eq!(recount([dir.path().to_owned()], 0, 8).unwrap(), 8);
+        assert!(a.exists() && b.exists());
+    }
     #[test]
     fn a_recount_evicts_across_both_output_roots() {
         let primary = tempfile::tempdir().unwrap();
