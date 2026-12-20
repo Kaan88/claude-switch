@@ -64,10 +64,16 @@ mod tests {
     fn a_blocked_startup_can_be_drained_without_waiting() {
         let (release, wait) = std::sync::mpsc::channel();
         let (wake, woken) = std::sync::mpsc::channel();
-        let port = Preparing::start(std::sync::Arc::new(move || { let _ = wake.send(()); }), move || {
-            wait.recv().unwrap();
-            Err("fixture".into())
-        }).unwrap();
+        let port = Preparing::start(
+            std::sync::Arc::new(move || {
+                let _ = wake.send(());
+            }),
+            move || {
+                wait.recv().unwrap();
+                Err("fixture".into())
+            },
+        )
+        .unwrap();
         assert!(port.drain().is_empty());
         release.send(()).unwrap();
         woken.recv_timeout(std::time::Duration::from_secs(5)).unwrap();

@@ -485,10 +485,14 @@ fn a_projects_mcp_server_waits_in_the_panel_until_mcp_allow() {
     };
     assert!(pane.port.send(slash(1, "")));
     pane.drain();
-    let notices = pane.items.values().filter_map(|item| match &item.kind {
-        ItemKind::Notice { kind: NoticeKind::Info, text } => Some(text.as_str()),
-        _ => None,
-    }).collect::<Vec<_>>();
+    let notices = pane
+        .items
+        .values()
+        .filter_map(|item| match &item.kind {
+            ItemKind::Notice { kind: NoticeKind::Info, text } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
     assert_eq!(notices.len(), 5);
     assert!(notices[4].contains("/mcp allow files") && notices[4].contains("files-mcp --root ."));
     assert!(pane.port.send(slash(2, "allow other")));
@@ -1060,10 +1064,14 @@ fn all_instruction_notices_are_available_in_the_transcript() {
     let session = Session::open("native-1", config, Default::default(), wake.clone()).unwrap();
     let model_ref = ModelRef { provider: "Claude".into(), id: "sonnet".into(), variant: None };
     let port = NativePort::new(session, model_ref, None, Default::default(), wake);
-    let notices = port.drain().into_iter().find_map(|u| match u {
-        Update::Items { upsert, .. } => Some(upsert),
-        _ => None,
-    }).unwrap();
+    let notices = port
+        .drain()
+        .into_iter()
+        .find_map(|u| match u {
+            Update::Items { upsert, .. } => Some(upsert),
+            _ => None,
+        })
+        .unwrap();
     assert_eq!(notices.len(), 5);
     assert!(matches!(&notices[4].1.kind, ItemKind::Notice { kind: NoticeKind::Info, text }
         if text.contains("is not sent") && text.contains(&outer.join("AGENTS.md").display().to_string())));

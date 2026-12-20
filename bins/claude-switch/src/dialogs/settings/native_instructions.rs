@@ -262,7 +262,8 @@ fn use_file(st: &mut AppState) -> bool {
     }
     // Whether the file is there is looked at off the window thread; `take_job` takes it then.
     let choice = Global::File(path.into());
-    let job = Job::start(st.wake_fn(), move |_, _| Done::Took(typed, choice.clone(), look(&choice, Some(&own), Some(&home))));
+    let job =
+        Job::start(st.wake_fn(), move |_, _| Done::Took(typed, choice.clone(), look(&choice, Some(&own), Some(&home))));
     match job {
         Ok(job) => st.native_page.files.job = Some(job),
         Err(e) => st.error("The file is not used", e.to_string()),

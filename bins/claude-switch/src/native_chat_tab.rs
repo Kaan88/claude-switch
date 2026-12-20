@@ -637,7 +637,8 @@ impl AppState {
             let session = match file {
                 Some(file) => Session::open_file(id, config, &file, session_wake.clone()),
                 None => Session::open(id, config, Default::default(), session_wake.clone()),
-            }.map_err(|e| e.to_string())?;
+            }
+            .map_err(|e| e.to_string())?;
             Ok(crate::native_chat::NativePort::new(session, model, window, port_meter, session_wake)
                 .with_models(models)
                 .with_sessions(sessions)
@@ -650,8 +651,7 @@ impl AppState {
         };
         let attach =
             Attach { folder: folder.to_path_buf(), planned_session: Some(native.session.clone()), ..Attach::default() };
-        let mut pane =
-            crate::view::opencode::OpenCodePane::with_attach(port, attach, draft.unwrap_or_default());
+        let mut pane = crate::view::opencode::OpenCodePane::with_attach(port, attach, draft.unwrap_or_default());
         pane.set_picture_wake(wake);
         pane.set_native();
         let mut pane: Box<dyn ChatPane> = Box::new(pane);

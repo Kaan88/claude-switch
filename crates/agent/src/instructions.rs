@@ -116,7 +116,9 @@ impl Note {
             NoteKind::TimedOut if self.path.as_os_str().is_empty() => {
                 "Global instructions took too long to read. This session continues without them.".into()
             }
-            NoteKind::TimedOut => format!("Global instructions took too long to read. This session continues without them. {place}"),
+            NoteKind::TimedOut => {
+                format!("Global instructions took too long to read. This session continues without them. {place}")
+            }
             NoteKind::Missing => format!("{name} was not found, so its instructions are not sent. {place}"),
             NoteKind::Unreadable if self.path.as_os_str().is_empty() => {
                 "Global instructions could not be read. This session continues without them.".into()
@@ -201,9 +203,7 @@ pub fn load(cx: &Context, folder: &Path, global: Option<&Path>) -> Loaded {
         }
         seen.push(open.real.clone());
         let Some(file) = out.read(&path, &open, PROJECT_LIMIT) else { continue };
-        let copy = global_file
-            .as_ref()
-            .is_some_and(|g| g.same_contents(&open).unwrap_or(false));
+        let copy = global_file.as_ref().is_some_and(|g| g.same_contents(&open).unwrap_or(false));
         if !copy {
             let text = out.add(&path, &file, &mut left, PROJECT_LIMIT);
             out.project.push_str(&text);
@@ -340,10 +340,13 @@ mod tests {
         assert_eq!(Global::Own.file(Some(&own), Some(&home)), Some(global.clone()));
         let loaded = load(&t.cx(), &work, Some(&global));
         assert!(loaded.global.is_empty() && loaded.project.is_empty());
-        assert_eq!(loaded.notes, [
-            Note { path: global, size: 0, kind: NoteKind::Unreadable },
-            Note { path: project, size: 0, kind: NoteKind::Unreadable },
-        ]);
+        assert_eq!(
+            loaded.notes,
+            [
+                Note { path: global, size: 0, kind: NoteKind::Unreadable },
+                Note { path: project, size: 0, kind: NoteKind::Unreadable },
+            ]
+        );
     }
 
     #[test]

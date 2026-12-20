@@ -707,11 +707,11 @@ fn effort_rebuild_keeps_the_original_prompt_and_a_new_open_reads_again() {
     };
     let start = get_prompt(&st, id);
     std::fs::write(work.join("AGENTS.md"), "Rules added during the session.").unwrap();
-    st.switch_native_model(id, ModelRef {
-        provider: saved.endpoint.clone(),
-        id: saved.model.clone(),
-        variant: Some("low".into()),
-    }).unwrap();
+    st.switch_native_model(
+        id,
+        ModelRef { provider: saved.endpoint.clone(), id: saved.model.clone(), variant: Some("low".into()) },
+    )
+    .unwrap();
     assert_eq!(get_prompt(&st, id), start);
     st.close_tab_now(id);
     let id = st.open_native_agent_tab(&work, Some(saved), None).unwrap();

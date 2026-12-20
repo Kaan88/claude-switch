@@ -87,6 +87,14 @@ safest way there.
 window code. An endpoint signed in with ChatGPT is refused: renewing its tokens replaces the saved
 ones, which would sign the window out.
 
+## Instructions and skills
+
+Jobs use the same global and project instruction files and skill folders as native tabs.
+Job instructions and `--append-system-prompt` follow the assembled session prompt.
+Use `--no-instructions` to omit global and project instruction files, or `--no-settings`
+to skip user settings, global instructions and user skills. With `--no-settings`,
+give the endpoint directly with `--api-format` and `--base-url`.
+
 ## What may run
 
 Nobody is there to answer, so a call that would ask is declined at once. The model reads why, and what

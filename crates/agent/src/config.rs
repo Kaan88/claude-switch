@@ -108,6 +108,10 @@ pub struct Config {
     pub cwd: PathBuf,
     /// The system prompt (N5 assembles it; N1 takes it as given).
     pub system_prompt: String,
+    /// Extra job instructions appended to the assembled system prompt.
+    pub system_prompt_suffix: String,
+    /// Load instruction files for the default prompt.
+    pub load_instructions: bool,
     pub(crate) load_places: Option<Vec<PathBuf>>,
     /// Variables Bash's commands run without: Switch's sanitized shell environment (Claude
     /// Code's own variables), so no session variable and no key reaches a command.
@@ -159,6 +163,8 @@ impl Config {
             max_turns: DEFAULT_MAX_TURNS,
             cwd: std::env::current_dir().unwrap_or_default(),
             system_prompt: String::new(),
+            system_prompt_suffix: String::new(),
+            load_instructions: true,
             load_places: None,
             shell_env_remove: Vec::new(),
             private_folders: Vec::new(),

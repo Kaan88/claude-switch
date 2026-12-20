@@ -92,7 +92,7 @@ Nothing is released or tagged; that is the owner's call after the Fable review.
 | | Sandbox for commands with a per-tab auto mode (E11, owner said start 2026-12-19): Linux (Landlock and seccomp) and macOS (sandbox-exec) | merged |
 | | The sandbox on Windows; auto mode is not offered there yet | not started |
 | | Headless binary on `crates/agent`, for claude-workers as an engine: `claude-switch-headless` ([NATIVE-AGENT-HEADLESS.md](NATIVE-AGENT-HEADLESS.md)). The bridge's side is separate work | built, with tests for recovering tool results before continuing |
-| | Global instructions and skills of Switch's own, with notices about long files (E13) | built, in review; its findings fixed 2026-12-20 (a project's links, the long-path form, Open elsewhere than Windows, file work off the window thread, a cut inside a character) |
+| | Global instructions and skills of Switch's own, with notices about long files (E13) | built, in review; automatic loads share the session's checks, startup has a bounded global read, and rebuilds preserve the prompt |
 | | Removing the OpenCode chat backend | owner's word (E7) |
 | | Summarising in the background | parked |
 

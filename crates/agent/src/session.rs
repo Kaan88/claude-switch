@@ -46,9 +46,8 @@ user's message below: at most eight words, in the language of the message, no qu
 nothing else.";
 
 fn instruction_context(config: &Config, global: Option<&std::path::Path>) -> Context {
-    let cx = Context::new(config.cwd.clone())
-        .with_private(&config.private_folders)
-        .with_own(config.own_folder.as_deref());
+    let cx =
+        Context::new(config.cwd.clone()).with_private(&config.private_folders).with_own(config.own_folder.as_deref());
     if let Some(places) = &config.load_places {
         return cx.with_resolved_places(places.clone());
     }
@@ -65,7 +64,7 @@ fn instruction_context(config: &Config, global: Option<&std::path::Path>) -> Con
 fn prepare_instructions(config: &Config) -> (Context, crate::instructions::Loaded) {
     use crate::instructions::{self, Global};
 
-    if !config.system_prompt.is_empty() {
+    if !config.system_prompt.is_empty() || !config.load_instructions {
         return (instruction_context(config, None), instructions::Loaded::default());
     }
     if config.global == Global::None {
@@ -404,6 +403,7 @@ impl Session {
         if config.system_prompt.is_empty() {
             let env = crate::prompt::Environment::here(&config.cwd);
             config.system_prompt = crate::prompt::with_instructions(&env, &loaded);
+            config.system_prompt.push_str(&config.system_prompt_suffix);
         }
         let notes = loaded.notes;
         let client = provider::build_for_session(&config, &id)?;
