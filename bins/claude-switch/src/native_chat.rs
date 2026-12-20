@@ -890,7 +890,12 @@ impl Inner {
                         self.notice(&text);
                     }
                 }
-                self.live.clear();
+                // Pieces the turn ended without saving leave the screen with it: the items
+                // still show them, so the next drain builds the conversation again.
+                if !self.live.is_empty() {
+                    self.live.clear();
+                    self.built = self.built.map(|_| u64::MAX);
+                }
                 self.status_changed = true;
                 if std::mem::take(&mut self.send_after_stop) {
                     let held: Vec<String> = self

@@ -401,8 +401,18 @@ fn streamed_pieces_update_as_a_whole_rebuild_would_over_a_random_sequence() {
     fresh.inner.lock().unwrap().pages = pages;
     let mut again = Shown::default();
     again.take(fresh.drain());
-    assert_eq!(shown.items, again.items, "the screen is the one a tab opened on the saved session shows");
-    assert_eq!(shown.ids, again.ids);
+    // What differs, item by item: the whole screens are too long to read.
+    let differs = |a: &BTreeMap<ItemId, Item>, b: &BTreeMap<ItemId, Item>| {
+        a.iter().filter(|(id, item)| b.get(id) != Some(item)).map(|(id, item)| format!("{id:?}: {item:?}"))
+    };
+    let left = differs(&shown.items, &again.items).take(4).collect::<Vec<_>>();
+    let right = differs(&again.items, &shown.items).take(4).collect::<Vec<_>>();
+    assert!(
+        left.is_empty() && right.is_empty() && shown.ids == again.ids,
+        "the screen is the one a tab opened on the saved session shows; only the first: {left:?}; only the second: {right:?}; ids {:?} and {:?}",
+        shown.ids,
+        again.ids
+    );
     assert_eq!(again.resets, 1);
 }
 
