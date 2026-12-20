@@ -42,6 +42,10 @@ pub(crate) struct SavedCapture {
 pub(crate) struct CommandPreview {
     from: usize,
     to: usize,
+    /// End of the contiguous prefix actually shown, in stored bytes.
+    /// The later tail is useful context but cannot acknowledge the gap.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    through: Option<usize>,
     pub(crate) text: String,
     incomplete: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -53,7 +57,7 @@ impl CommandPreview {
         self.to
     }
     pub(super) fn unavailable(from: usize) -> Self {
-        Self { from, to: from, text: String::new(), incomplete: true, log: None }
+        Self { from, to: from, through: Some(from), text: String::new(), incomplete: true, log: None }
     }
 
     /// The one to keep. An incomplete candidate that reaches no further than the one kept adds
@@ -98,7 +102,12 @@ impl CommandPreview {
                 notice.push_str(&format!(" Full command log location: {path}"));
             }
         }
-        (text, notice, from.max(self.to))
+        // Legacy short previews did not store a receipt. An incomplete
+        // or shortened one cannot prove the range across its cut.
+        let through = self.through.unwrap_or_else(|| {
+            if self.incomplete || self.text.len() != self.to.saturating_sub(self.from) { self.from } else { self.to }
+        });
+        (text, notice, from.max(through.min(self.to)))
     }
 }
 
@@ -374,9 +383,9 @@ impl Capture {
 
     #[cfg(test)]
     pub fn preview_at(&mut self, logical_start: usize, filter: Option<&regex::Regex>) -> String {
-        let Some(text) = self.try_preview_at(logical_start, filter) else {
+        let Some((text, _)) = self.try_preview_at(logical_start, filter, 0) else {
             return self
-                .memory_preview(logical_start)
+                .memory_preview(logical_start, 0)
                 .show(
                     logical_start,
                     filter,
@@ -387,13 +396,53 @@ impl Capture {
         text
     }
 
-    pub(super) fn try_preview_at(&mut self, logical_start: usize, filter: Option<&regex::Regex>) -> Option<String> {
+    /// A key learned since the last write may start at the live edge.
+    /// Hold that prefix back on reads and checkpoints without changing the log.
+    pub(super) fn pending(&mut self, keys: &crate::redact::Redactor, running: bool) -> usize {
+        self.privacy.include(keys);
+        if !running || keys.is_empty() {
+            return 0;
+        }
+        let end = self.size + self.unsaved.len();
+        let len = end.min(keys.overlap() as u64) as usize;
+        let Ok(bytes) = self.raw_bytes(end - len as u64, len) else { return len };
+        len - crate::redact::OutputMask::default().release(keys, &bytes, false).len()
+    }
+
+    fn receipt(&self, from: usize, to: usize, prefix: Option<usize>) -> usize {
+        let mut end = prefix.map_or(to, |n| from.saturating_add(n).min(to));
+        for (at, missing) in [
+            (self.max_bytes / 2, self.dropped),
+            (self.size + self.dropped + self.unsaved.head.len() as u64, self.unsaved.total - self.unsaved.len()),
+        ] {
+            if missing > 0 && (from as u64) < at {
+                end = end.min(at as usize);
+            }
+        }
+        end.max(from)
+    }
+
+    pub(super) fn try_preview_at(
+        &mut self,
+        logical_start: usize,
+        filter: Option<&regex::Regex>,
+        pending: usize,
+    ) -> Option<(String, usize)> {
         if self.file.is_none() && !self.path.as_os_str().is_empty() && !self.path.is_file() {
             return None;
         }
         let (start, omitted) = self.retained_start(logical_start);
         let path = self.path.clone();
-        let mut text = self.privacy.clone().read(&path, || self.preview_from(start, filter, &path))?.ok()?;
+        let mut to = self.total().saturating_sub(pending).max(logical_start);
+        let mut text = self
+            .privacy
+            .clone()
+            .read(&path, || {
+                let (text, prefix) = self.preview_from(start, filter, &path, pending)?;
+                to = self.receipt(logical_start, to, prefix);
+                Ok::<_, io::Error>(text)
+            })?
+            .ok()?;
         if omitted != 0 {
             let path = super::shown(&self.path);
             text.push_str(&format!(
@@ -416,43 +465,59 @@ impl Capture {
         if self.incomplete {
             text.push_str("\n[The command output stream could not be read to its end.]");
         }
-        Some(text)
+        Some((text, to))
     }
 
-    pub(super) fn ledger_preview(&mut self, from: usize) -> CommandPreview {
+    pub(super) fn ledger_preview(&mut self, from: usize, pending: usize) -> CommandPreview {
         let (start, omitted) = self.retained_start(from);
         let log = (!self.path.as_os_str().is_empty()).then(|| super::shown(&self.path));
         let path = self.path.clone();
-        match self.privacy.clone().read(&path, || self.preview_from(start, None, Path::new(""))) {
+        let to = self.total().saturating_sub(pending);
+        let mut through = None;
+        match self.privacy.clone().read(&path, || {
+            let (text, prefix) = self.preview_from(start, None, Path::new(""), pending)?;
+            through = Some(self.receipt(from, to, prefix));
+            Ok::<_, io::Error>(text)
+        }) {
             Some(Ok(text)) => CommandPreview {
                 from,
-                to: self.total(),
+                to,
+                through,
                 text,
                 incomplete: self.incomplete || omitted > 0 || self.unsaved.len() < self.unsaved.total,
                 log,
             },
-            _ => self.memory_preview(from),
+            _ => self.memory_preview(from, pending),
         }
     }
 
-    fn memory_preview(&self, from: usize) -> CommandPreview {
+    fn memory_preview(&self, from: usize, pending: usize) -> CommandPreview {
         let to = self.total();
         let mut bytes = Vec::new();
         let memory = if self.path.as_os_str().is_empty() { &self.unsaved } else { &self.observed };
         if memory.total as usize == to {
             let at = memory.retained_offset(from.min(to) as u64);
-            memory.append_to(&mut bytes, at as usize, (memory.len() - at) as usize);
+            memory.append_to(&mut bytes, 0, memory.len() as usize);
+            self.privacy.redact_bytes(&mut bytes);
+            bytes.drain(..at as usize);
         }
-        self.privacy.redact_bytes(&mut bytes);
-        let mut text = if bytes.len() <= BYTES && line_count(&bytes) <= LINES {
-            String::from_utf8_lossy(&bytes).into_owned()
-        } else {
-            let tail = tail_bytes(bytes.len() as u64);
-            retain_ends(&bytes, &bytes[bytes.len() - tail..], bytes.len() as u64, Path::new(""), false)
-        };
+        bytes.truncate(bytes.len().saturating_sub(pending));
+        let to = to.saturating_sub(pending);
+        let mut n = bytes.len();
+        let mut text =
+            if bytes.len() <= BYTES && line_count(&bytes) <= LINES && String::from_utf8_lossy(&bytes).len() <= BYTES {
+                String::from_utf8_lossy(&bytes).into_owned()
+            } else {
+                n = shown_prefix(&bytes);
+                let tail = tail_bytes(bytes.len() as u64);
+                retain_ends(&bytes, &bytes[bytes.len() - tail..], bytes.len() as u64, Path::new(""), false)
+            };
         self.privacy.redact(&mut text);
         let log = (!self.path.as_os_str().is_empty()).then(|| super::shown(&self.path));
-        CommandPreview { from, to, text, incomplete: true, log }
+        if memory.total > memory.len() && from < memory.head.len() {
+            n = n.min(memory.head.len() - from);
+        }
+        CommandPreview { from, to, through: Some(from.saturating_add(n).min(to)), text, incomplete: true, log }
     }
 
     fn retained_start(&self, logical_start: usize) -> (u64, u64) {
@@ -506,9 +571,15 @@ impl Capture {
         Ok(bytes)
     }
 
-    fn preview_from(&mut self, start: u64, filter: Option<&regex::Regex>, path: &Path) -> io::Result<String> {
-        let end = self.size + self.unsaved.len();
-        let size = end - start;
+    fn preview_from(
+        &mut self,
+        start: u64,
+        filter: Option<&regex::Regex>,
+        path: &Path,
+        pending: usize,
+    ) -> io::Result<(String, Option<usize>)> {
+        let end = (self.size + self.unsaved.len()).saturating_sub(pending as u64);
+        let size = end.saturating_sub(start);
         if let Some(filter) = filter {
             let keep = size.min(FILTER_BYTES);
             let bytes = self.bytes(end - keep, keep as usize)?;
@@ -535,19 +606,47 @@ impl Capture {
                     if self.dropped == 0 && self.failure.is_none() { "Full command" } else { "Retained command" };
                 text.push_str(&format!("\n[Filter searched the latest 1 MiB. {saved} output saved to {path}]"));
             }
-            return Ok(text);
+            return Ok((text, None));
         }
         let head = self.bytes(start, size.min(BYTES as u64) as usize)?;
         if size <= BYTES as u64 && line_count(&head) <= LINES {
             let text = String::from_utf8_lossy(&head);
             if text.len() <= BYTES {
-                return Ok(text.into_owned());
+                return Ok((text.into_owned(), None));
             }
         }
         // Each end gets half of both budgets. Extra bytes let us find UTF-8 boundaries.
         let tail_len = tail_bytes(size);
         let tail = self.bytes(end - tail_len as u64, tail_len)?;
-        Ok(retain_ends(&head, &tail, size, path, self.dropped == 0 && self.failure.is_none()))
+        let prefix = shown_prefix(&head);
+        Ok((retain_ends(&head, &tail, size, path, self.dropped == 0 && self.failure.is_none()), Some(prefix)))
+    }
+}
+
+fn shown_prefix(head: &[u8]) -> usize {
+    let prefix = start_end(head, BYTES / 2, LINES / 2);
+    let shown = String::from_utf8_lossy(&head[..prefix]);
+    if shown.len() <= BYTES / 2 {
+        prefix
+    } else {
+        // Invalid UTF-8 can expand on display. Count only whole source
+        // bytes whose replacement characters fit the displayed prefix.
+        let mut used = 0;
+        let mut room = BYTES / 2;
+        for chunk in head[..prefix].utf8_chunks() {
+            let valid = chunk.valid();
+            let n = valid.floor_char_boundary(valid.len().min(room));
+            used += n;
+            room -= n;
+            if n < valid.len() || room < 3 {
+                break;
+            }
+            if !chunk.invalid().is_empty() {
+                used += chunk.invalid().len();
+                room -= 3;
+            }
+        }
+        used
     }
 }
 

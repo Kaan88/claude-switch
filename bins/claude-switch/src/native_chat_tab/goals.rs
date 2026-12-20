@@ -1,5 +1,5 @@
 //! Claude's tab menu and goal dialog, with the native tab's tool-free reviewer.
-use super::{AppState, config_for};
+use super::AppState;
 use crate::native_chat::goal::{END_ACTIVE, END_PAUSED, FRESH, Goal, PAUSE, RESUME};
 
 impl AppState {
@@ -38,7 +38,7 @@ impl AppState {
                     if !e.models.iter().any(|m| m.id == *model) {
                         return Err("Choose a goal reviewer in Settings › Native agent.".into());
                     }
-                    config_for(&self.source, e, model, None)
+                    Ok(super::agent_config_at(e, String::new(), model, None))
                 })
             } else {
                 live.meter.session().map(|s| s.reviewer()).ok_or_else(|| "The tab was closed.".to_owned())

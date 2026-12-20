@@ -1,5 +1,8 @@
 //! Pageable background results in the same quota-controlled cache as Bash logs.
-use crate::redact::Redactor;
+#[cfg(test)]
+thread_local! {
+    pub(crate) static READ_BYTES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -98,6 +101,8 @@ impl Archive {
         file.seek(SeekFrom::Start(from as u64))?;
         let mut bytes = vec![0; n];
         file.read_exact(&mut bytes)?;
+        #[cfg(test)]
+        READ_BYTES.set(READ_BYTES.get() + n);
         Ok(bytes)
     }
 
@@ -122,12 +127,16 @@ impl Archive {
     }
 
     #[cfg(test)]
+    pub(crate) fn fixture_path(&self) -> PathBuf {
+        self.0.lock().unwrap().path().to_owned()
+    }
+    #[cfg(test)]
     pub(crate) fn evict_fixture(&self) -> io::Result<()> {
         let backing = self.0.lock().unwrap();
         fs::remove_file(backing.path())
     }
 
-    pub(crate) fn save(&self, history: &Path, name: &str, redactor: &Redactor) -> io::Result<()> {
+    pub(crate) fn save(&self, history: &Path, name: &str) -> io::Result<()> {
         let id = uuid::Uuid::parse_str(name).map_err(io::Error::other)?;
         let mut backing = self.0.lock().unwrap();
         if let Ok(published) = Self::open(history, name) {
@@ -141,22 +150,15 @@ impl Archive {
         let dir = scope(&root, history)?;
         let target = path(&dir, id);
         let publish = |staging: &Staging| {
-            let mut file = OpenOptions::new().read(true).write(true).open(&staging.path)?;
-            redactor.archive(&mut file)?;
-            drop(file);
             let _quota = budget::lock(&staging.root)?;
             fs::rename(&staging.path, &target)
         };
         match &*backing {
             Backing::Staging(staging) => publish(staging)?,
             Backing::Published(source) => {
-                let mut source = File::open(source)?;
-                let growth = source.metadata()?.len();
-                let staging = stage(root, &dir)?;
-                let mut file = OpenOptions::new().write(true).open(&staging.path)?;
-                budget::grow(&staging.root, &staging.path, growth, || io::copy(&mut source, &mut file).map(|_| ()))?;
-                drop(file);
-                publish(&staging)?;
+                // A handover links immutable bytes. Charge the new name to the
+                // destination quota and never rewrite the source for a later key.
+                budget::grow(&root, source, fs::metadata(source)?.len(), || fs::hard_link(source, &target))?;
             }
         }
         *backing = Backing::Published(target);
@@ -178,17 +180,16 @@ mod tests {
         let root = capture::directory().unwrap();
         let staged = archive.0.lock().unwrap().path().to_owned();
         assert!(budget::logs(&root).unwrap().contains(&staged));
-        let redactor = Redactor::new(&crate::Secret::new("fixture-key"));
-        archive.save(&first, &id, &redactor).unwrap();
-        archive.save(&first, &id, &redactor).unwrap();
+        archive.save(&first, &id).unwrap();
+        archive.save(&first, &id).unwrap();
         let saved = Archive::open(&first, &id).unwrap();
         let published = saved.0.lock().unwrap().path().to_owned();
         let logs = budget::logs(&root).unwrap();
         assert!(logs.contains(&published));
         assert!(!logs.contains(&staged));
         assert!(!staged.with_extension("active").exists());
-        assert_eq!(archive.range(0, 32).unwrap(), b"sample ***********");
-        assert_eq!(saved.range(0, 32).unwrap(), b"sample ***********");
+        assert_eq!(archive.range(0, 32).unwrap(), b"sample fixture-key");
+        assert_eq!(saved.range(0, 32).unwrap(), b"sample fixture-key");
         assert!(Archive::open(&other, &id).is_err());
         fs::remove_file(published).unwrap();
     }

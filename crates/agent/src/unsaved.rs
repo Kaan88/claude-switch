@@ -24,15 +24,6 @@ pub struct Kept {
 }
 
 impl Kept {
-    pub(crate) fn redact(&mut self, redactor: &crate::redact::Redactor) {
-        for piece in &mut self.pieces {
-            piece.text = redactor.text(&piece.text).into_owned();
-        }
-        if let Some(notice) = &mut self.notice {
-            *notice = redactor.text(notice).into_owned();
-        }
-    }
-
     /// Keeps `pieces`, from now on with `notice`.
     pub fn keep(&mut self, pieces: Vec<Unsaved>, notice: String) {
         self.pieces.extend(pieces);

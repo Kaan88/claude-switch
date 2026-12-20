@@ -15,6 +15,9 @@ impl AppState {
         let mut wake = false;
         let mut changed = false;
         for (&id, live) in &self.native_lives {
+            if live.meter.session().is_none() {
+                continue;
+            }
             let mut limit = live.meter.limit.lock().unwrap();
             let Some(tab) = self.tabs.get(id) else { continue };
             let Some(native) = &tab.native else { continue };

@@ -188,29 +188,29 @@ fn result(b: &Background, read: usize) -> (String, String, usize) {
         };
         return (text.to_owned(), note.to_owned(), to);
     }
-    let (text, lost) = b.unread(read);
-    let text = text.trim();
     let max = if b.is_call() || b.is_agent() { CALL_OUTPUT } else { COMMAND_OUTPUT };
+    let (text, lost, range) = b.notice(read, max);
+    let text = text.trim();
     let mut note = String::new();
     if lost > 0 {
         note.push_str(&format!("[{lost} bytes of its output that you have not read were not kept.] "));
     }
-    let preview = text.len() > max || (lost == 0 && b.total().saturating_sub(read) > max);
-    if !preview {
-        if text.is_empty() && lost == 0 && b.total() <= read {
+    // Only a gap of unavailable bytes may precede a complete suffix.
+    // A readable archive prefix or an omitted part of the tail still needs paging.
+    if range.start == read.saturating_add(lost) {
+        if text.is_empty() {
             note.push_str("It wrote nothing that you have not read.");
         }
-        return (text.to_owned(), note, b.total());
+        return (text.to_owned(), note, range.end);
     }
-    let tail = &text[text.ceil_char_boundary(text.len().saturating_sub(max))..];
     if b.is_agent() {
         return (
-            tail.to_owned(),
+            text.to_owned(),
             note + "Only the end of the reply is here. Resume the subagent for more detail.",
             read,
         );
     }
-    (tail.to_owned(), note + "Only the end of its output is here. BashOutput gives the rest, part by part.", read)
+    (text.to_owned(), note + "Only the end of its output is here. BashOutput gives the rest, part by part.", read)
 }
 
 /// The message about `ended`, for a running turn (`steered`) or to start one.

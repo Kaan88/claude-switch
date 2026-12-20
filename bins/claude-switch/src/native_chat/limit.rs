@@ -25,6 +25,7 @@ pub(crate) struct Line {
 #[derive(Default)]
 pub(crate) struct Limit {
     account: Option<[u8; 32]>,
+    deferred: Option<NativeTab>,
     stop: Option<(usize, i64)>,
     at: Option<i64>,
     pub scheduled: Option<Scheduled>,
@@ -159,6 +160,9 @@ fn account(config: &Config, native: &NativeTab, demo: bool) -> Option<[u8; 32]> 
 impl Limit {
     pub fn open(config: &Config, native: &NativeTab, session: &Session, demo: bool) -> Self {
         let mut this = Self { account: account(config, native, demo), ..Self::default() };
+        if !demo && config.api_key.is_empty() && config.signed.is_none() {
+            this.deferred = Some(native.clone());
+        }
         if let Some(saved) = &native.scheduled {
             this.stop = session.last_usage_stop();
             if saved.at <= now() + MAX_WAIT && this.choice(saved.at).as_ref() == Some(saved) {
@@ -173,6 +177,10 @@ impl Limit {
             }
         }
         this
+    }
+
+    pub(crate) fn defer_identity(&mut self, native: &NativeTab) {
+        self.deferred = Some(native.clone());
     }
 
     pub fn same_account(&self, config: &Config, native: &NativeTab, demo: bool) -> bool {
@@ -194,7 +202,7 @@ impl Limit {
     }
 
     pub fn clear(&mut self) {
-        *self = Self { account: self.account, ..Self::default() };
+        *self = Self { account: self.account, deferred: self.deferred.take(), ..Self::default() };
     }
 
     pub fn choose(&mut self, item: u32) {
@@ -240,6 +248,9 @@ impl Inner {
     pub(super) fn exhausted(&mut self, message: &str) {
         let mut l = self.meter.limit.lock().unwrap();
         l.clear();
+        if let Some(native) = &l.deferred {
+            l.account = self.session.loaded_config().and_then(|c| account(&c, native, false));
+        }
         l.stop = self.session.last_usage_stop();
         l.at = reset(message, now());
     }

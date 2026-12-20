@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Background notices leave unread output available after archive gaps. Automatic wakes retry a missing key once.
+- Changing a connection or key protects pending output and notices without rebuilding command archives.
 - Command output hides keys even across page and file boundaries. A possible key prefix waits for more output or the end of the command.
 - A fork announces its own commands even when their IDs appeared in the original conversation.
 - Headless jobs keep reasoning separate for saved endpoints sharing an address.

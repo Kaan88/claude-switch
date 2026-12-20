@@ -41,6 +41,8 @@ pub enum Reply {
     Status { status: u16, headers: Vec<(String, String)>, body: String },
     /// Waits until the test sends on the gate, then answers with the inner reply.
     Gate(mpsc::Receiver<()>, Box<Reply>),
+    /// Signals receipt, then waits before making this request visible to the test.
+    BeforeRecord(mpsc::Sender<()>, mpsc::Receiver<()>, Box<Reply>),
     /// Ends the connection without a word: the request was sent, and no answer came.
     Close,
 }
@@ -172,9 +174,6 @@ fn serve(
         let page =
             pages.lock().unwrap().get(path.split('?').next().unwrap_or_default()).filter(|_| method == "GET").cloned();
         let listing = method == "GET" && path.trim_end_matches('/').ends_with("/models");
-        if recording.load(std::sync::atomic::Ordering::Relaxed) {
-            requests.lock().unwrap().push(Recorded { method: method.clone(), path, headers, body });
-        }
         let reply = if method == "POST" {
             script.lock().unwrap().pop_front()
         } else if let Some(body) = page {
@@ -188,6 +187,13 @@ fn serve(
             None
         };
         let reply = reply.unwrap_or_else(|| Reply::status(404, json!({"error": "no reply scripted"})));
+        if let Reply::BeforeRecord(arrived, release, _) = &reply {
+            let _ = arrived.send(());
+            let _ = release.recv();
+        }
+        if recording.load(std::sync::atomic::Ordering::Relaxed) {
+            requests.lock().unwrap().push(Recorded { method: method.clone(), path, headers, body });
+        }
         if !answer(&mut writer, reply) {
             return;
         }
@@ -212,6 +218,7 @@ fn answer(w: &mut TcpStream, reply: Reply) -> bool {
         }
         Reply::Sse(chunks) => sse(w, chunks, false),
         Reply::SseCut(chunks) => sse(w, chunks, true),
+        Reply::BeforeRecord(_, _, inner) => answer(w, *inner),
         Reply::Close => false,
     }
 }

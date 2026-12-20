@@ -196,6 +196,14 @@ impl Session {
         Ok(Some(guard))
     }
 
+    /// The credential already taken on the worker, for binding a usage
+    /// retry to the same account. Never opens the credential store here.
+    pub fn loaded_config(&self) -> Option<crate::Config> {
+        let mut config = self.inner.config.clone();
+        config.api_key = self.inner.keys.try_lock().ok()?.now.clone()?;
+        Some(config)
+    }
+
     pub fn take_review_cost_nanos(&self) -> u64 {
         std::mem::take(&mut *self.inner.calls.review_cost.lock().unwrap())
     }

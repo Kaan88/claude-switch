@@ -2069,6 +2069,43 @@ fn limit_tab() -> crate::native_chat_tab::NativeTab {
 }
 
 #[test]
+fn native_limit_binds_a_deferred_key_only_after_the_worker_takes_it() {
+    let dir = tempfile_dir("deferred-limit");
+    let model = FakeModel::start(vec![usage_stop(Some(limit::now() + 3600))]);
+    let (tx, woke) = mpsc::channel();
+    let wake: Wake = Arc::new(move || {
+        let _ = tx.send(());
+    });
+    let mut config = Config::new(Format::Anthropic, &model.url, Secret::default(), "sonnet");
+    config.cwd = dir;
+    config.claude_home = None;
+    let tab = limit_tab();
+    let session = Session::open_tab(
+        tab.session.clone(),
+        config.clone(),
+        None,
+        wake.clone(),
+        Some(Arc::new(|| Ok(Secret::new("fixture-account")))),
+    )
+    .unwrap();
+    assert!(session.loaded_config().is_none());
+    let meter = Arc::new(Meter::default());
+    *meter.limit.lock().unwrap() = limit::Limit::open(&config, &tab, &session, false);
+    let model_ref = ModelRef { provider: tab.endpoint.clone(), id: tab.model.clone(), variant: None };
+    let port = NativePort::new(session, model_ref, None, meter.clone(), wake);
+    let mut p = Pane { port, woke, items: BTreeMap::new(), status: Status::default(), put_back: vec![], resets: 0 };
+    p.send(1, "m1", "check");
+    p.until("offer", |p| p.status.native_limit.is_some());
+    let mut retry = meter.limit.lock().unwrap();
+    retry.choose(limit::ARM);
+    assert!(retry.scheduled.is_some());
+    config.api_key = Secret::new("fixture-account");
+    assert!(retry.same_account(&config, &tab, false));
+    config.api_key = Secret::new("another-account");
+    assert!(!retry.same_account(&config, &tab, false));
+}
+
+#[test]
 fn native_limit_needs_a_choice_and_the_same_saved_tab_and_account() {
     let dir = tempfile_dir("usage");
     let file = dir.join("ses_test.jsonl");

@@ -670,8 +670,10 @@ impl Session {
         config.command_output.clone_from(&self.inner.config.command_output);
         config.refused_reasoning.clone_from(&self.inner.config.refused_reasoning);
         // No wake or publication can slip between the final save and opening the file again.
+        let incoming = config.api_key.clone();
+        let deferred = key_loader.is_some() && incoming.is_empty();
         let session = self
-            .switch_model(|| {
+            .switch_model(&incoming, deferred, || {
                 file.replace_writer(
                     &model,
                     &cwd,
@@ -1142,9 +1144,12 @@ impl Session {
     /// Keeps what a turn streamed and the conversation did not hold, with the notice that goes
     /// with it: a pane opened on the session later shows both (`unsaved.rs`).
     pub fn keep_unsaved(&self, pieces: Vec<crate::unsaved::Unsaved>, notice: String) {
-        let mut kept = self.inner.unsaved.lock().unwrap();
-        kept.keep(pieces, notice);
-        kept.redact(&self.inner.redactor());
+        let keys = self.inner.redactor();
+        let mut pieces = pieces;
+        for piece in &mut pieces {
+            piece.text = keys.text(&piece.text).into_owned();
+        }
+        self.inner.unsaved.lock().unwrap().keep(pieces, keys.text(&notice).into_owned());
     }
 
     /// Whether the session keeps pieces of a turn that the conversation did not hold.
@@ -1157,16 +1162,18 @@ impl Session {
     pub fn unsaved(&self) -> (Vec<crate::unsaved::Unsaved>, Option<String>) {
         let store = &self.inner.store;
         let mut kept = self.inner.unsaved.lock().unwrap();
-        kept.redact(&self.inner.redactor());
-        let pieces = kept.prune(&|id| store.holds(id)).to_vec();
-        (pieces, kept.notice().map(str::to_owned))
+        let keys = self.inner.redactor();
+        let mut pieces = kept.prune(&|id| store.holds(id)).to_vec();
+        for piece in &mut pieces {
+            piece.text = keys.text(&piece.text).into_owned();
+        }
+        (pieces, kept.notice().map(|text| keys.text(text).into_owned()))
     }
 
     /// The notice that goes with the kept pieces, while there is one.
     pub fn unsaved_notice(&self) -> Option<String> {
-        let mut kept = self.inner.unsaved.lock().unwrap();
-        kept.redact(&self.inner.redactor());
-        kept.notice().map(str::to_owned)
+        let kept = self.inner.unsaved.lock().unwrap();
+        kept.notice().map(|text| self.inner.redactor().text(text).into_owned())
     }
 
     /// For the tests: says what the next end of a turn will about its streamed text.
@@ -1261,6 +1268,7 @@ impl Session {
         let _gate = shells.sealed.lock().unwrap();
         let mut compacted = crate::compaction::compacted(conversation.messages(), summary);
         if self.inner.config.wake
+            && self.inner.notice_key_ready()
             && let Some(news) = shells.news(&crate::news::scan(&compacted), false, Delivery::Automatic)
         {
             compacted.push(news);
@@ -1314,16 +1322,26 @@ impl Session {
 
     /// No wake or publication can slip between the final save and opening
     /// the file again. On failure the old session retains ownership.
-    fn switch_model<T>(&self, open: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
+    fn switch_model<T>(
+        &self,
+        incoming: &crate::Secret,
+        deferred: bool,
+        open: impl FnOnce() -> Result<T, String>,
+    ) -> Result<T, String> {
         let (mut state, _) = self.action_state().map_err(|e| e.to_string())?;
         if state.running || !state.asking.is_empty() {
             return Err("Wait for the turn to finish.".into());
         }
         let shells = &self.inner.tools.context().shells;
         let mut sealed = shells.sealed.lock().unwrap();
+        self.protect_key(incoming);
         shells.checkpoint_commands();
         self.flush_results()?;
-        self.inner.save_news()?;
+        // A saved key may only be read on the new turn's worker. Leave
+        // the durable work pending for it instead of saving a stale notice.
+        if !deferred {
+            self.inner.save_news()?;
+        }
         let _edit = self.inner.undo.edits.lock().unwrap();
         let next = match open() {
             Ok(next) => next,
@@ -1360,8 +1378,11 @@ impl Session {
         }
         let shells = &self.inner.tools.context().shells;
         let mut sealed = shells.sealed.lock().unwrap();
+        self.keep_out(&next.inner.redactor());
         self.flush_results()?;
-        self.inner.save_news()?;
+        if next.inner.notice_key_ready() {
+            self.inner.save_news()?;
+        }
         // Before anything of this session reaches the destination: every key this session ever
         // used is kept out there too, of its file and of what it shows and tells.
         next.keep_out(&self.inner.redactor());
@@ -1610,7 +1631,7 @@ impl Session {
             if unanswered {
                 inner.close_asks().await;
             }
-            if inner.enter(Some(submission)) {
+            if inner.enter(Some(submission)).await {
                 inner.run(cancel).await
             }
         });
@@ -1834,6 +1855,12 @@ impl Session {
         std::mem::take(&mut q.events)
     }
 
+    /// Protect the key already available to Settings without reading the credential store.
+    pub fn protect_key(&self, key: &crate::Secret) {
+        self.inner.tools.context().command_output.remember_key(key);
+        self.inner.used.lock().unwrap().add(key);
+    }
+
     /// Set this after replacing the tab's saved key to rebuild its client on the next request.
     pub fn key_change_flag(&self) -> Arc<AtomicBool> {
         self.inner.key_changed.get_or_init(Default::default).clone()
@@ -2010,11 +2037,32 @@ impl Inner {
 
     /// Saves a message that starts a turn and tells of it; ends the turn when it cannot be saved.
     /// `None`: a turn that only tells of background work that ended, saved alone.
-    fn enter(&self, submission: Option<Submission>) -> bool {
+    async fn enter(&self, submission: Option<Submission>) -> bool {
+        // Both a submission and a wake enter on a worker. Register the
+        // current key before either can materialize a pending notice.
+        let load_failed = self.key_loader.is_some() && self.config.wake && self.client().is_err();
+        if submission.is_none() && load_failed {
+            // One more gather interval for a transient credential-store failure.
+            // Stop, undo and handover still take precedence over an automatic wake.
+            tokio::time::sleep(GATHER).await;
+            if !self.may_wake(&self.state.lock().unwrap()) || self.undo.staged().is_some() {
+                self.finish(End::Stopped, None);
+                return false;
+            }
+            if let Err(message) = self.client() {
+                self.finish(End::Failed { kind: event::Failure::Other, message }, None);
+                return false;
+            }
+        }
         let Some(submission) = submission else {
             // A turn that only tells of background work that ended: saved alone, as it is.
             return match self.save_news() {
-                Ok(()) => true,
+                Ok(()) if self.store.delivery().get().unwrap().last_notice => true,
+                Ok(()) => {
+                    // The key changed again before collection. Never infer without the notice.
+                    self.finish(End::Stopped, None);
+                    false
+                }
                 Err(message) => {
                     self.finish(End::Failed { kind: event::Failure::Other, message }, None);
                     false
@@ -2103,15 +2151,23 @@ impl Inner {
                 state.start()
             };
             inner.events.wake();
-            if inner.enter(None) {
+            if inner.enter(None).await {
                 inner.run(cancel).await;
             }
         });
     }
 
+    /// Window-thread saves never wait for a credential read. The work
+    /// ledger keeps undelivered results until the worker knows the key.
+    fn notice_key_ready(&self) -> bool {
+        self.key_loader.is_none()
+            || (self.keys.try_lock().is_ok_and(|keys| keys.now.is_some())
+                && !self.key_changed.get().is_some_and(|changed| changed.load(Ordering::Acquire)))
+    }
+
     /// The message about what ended in the background and the conversation does not tell of yet.
     fn take_news(&self, steered: bool, delivery: Delivery) -> Option<Message> {
-        if !self.config.wake {
+        if !self.config.wake || !self.notice_key_ready() {
             return None;
         }
         self.tools.context().shells.news(self.store.delivery().get().unwrap(), steered, delivery)
@@ -2201,7 +2257,7 @@ impl Inner {
                 Some(Next::News) => None,
                 None => return,
             };
-            if !self.enter(prompt) {
+            if !self.enter(prompt).await {
                 return;
             }
         }
@@ -2280,6 +2336,9 @@ impl Inner {
         });
         let this = self.clone();
         let news: crate::steer::News = Arc::new(move || {
+            if this.key_loader.is_some() && !this.notice_key_ready() {
+                let _ = this.client();
+            }
             let mut state = this.state.lock().unwrap();
             if std::mem::take(&mut state.answered) {
                 return None;
@@ -2852,6 +2911,7 @@ mod tab_tests {
         let (pieces, notice) = session.unsaved();
         assert_eq!(pieces[0].text, "[key removed] [key removed]");
         assert_eq!(notice.as_deref(), Some(pieces[0].text.as_str()));
+        assert!(session.inner.unsaved.lock().unwrap().notice().unwrap().ends_with("fixture-later"));
     }
 
     #[test]
