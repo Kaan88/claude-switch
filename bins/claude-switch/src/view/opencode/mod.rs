@@ -3473,6 +3473,15 @@ impl OpenCodePane {
 }
 
 impl ChatPane for OpenCodePane {
+    fn native_compaction(&mut self, settings: &claude_switch_core::Config) {
+        let prefs = &settings.compact;
+        self.panel.compaction = Some(panel::compaction_note(
+            prefs.auto,
+            prefs.auto_point,
+            self.status.panels.context.limit,
+            settings.helpers.handover_writer(prefs),
+        ));
+    }
     fn take_side_question(&mut self) -> Option<btw::SideQuestion> {
         Some(std::mem::take(&mut self.side_question))
     }
