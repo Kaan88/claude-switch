@@ -96,12 +96,17 @@ impl Responses {
         session: Option<&str>,
         turn: Arc<TurnRouting>,
     ) -> anyhow::Result<Self> {
-        let http = reqwest::Client::builder();
-        let http = if config.signed.is_some() {
-            http.redirect(reqwest::redirect::Policy::none()).retry(reqwest::retry::never())
-        } else {
-            http.read_timeout(super::READ_TIMEOUT)
-        };
+        // As every other client: no redirect to another address, so the conversation goes where
+        // the endpoint is and nowhere else. Signed in, or under the session's request guard:
+        // no redirect at all and no try of the transport's own, since each request sent must be
+        // one that was allowed.
+        let guarded = config.signed.is_some() || config.request_guard.is_some();
+        let mut builder = reqwest::Client::builder().redirect(super::redirects(Some(&endpoint), guarded));
+        if config.signed.is_none() {
+            // A sign-in bounds each request itself (`send_bounded`).
+            builder = builder.read_timeout(super::READ_TIMEOUT);
+        }
+        let http = if guarded { builder.retry(reqwest::retry::never()) } else { builder };
         Ok(Self {
             endpoint,
             http: http.build()?,

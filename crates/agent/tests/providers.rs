@@ -543,6 +543,67 @@ fn a_custom_endpoint_cannot_redirect_a_key_to_another_origin() {
     assert!(other.requests().is_empty());
 }
 
+/// #175's Responses transport makes its own connection, and follows the rule of every other
+/// client: a 307 or a 308 to another origin would carry the whole request, the conversation in
+/// it, wherever it points, so nothing is delivered there. One inside the same origin is
+/// followed. With the session's request guard set, none is followed, and a request that ended
+/// before any answer is not sent again on the transport's own: every request that reached the
+/// server was one the guard allowed. (The transport's own new tries of a failed request are
+/// made elsewhere, each after the guard said so.)
+#[test]
+fn a_responses_transport_follows_no_redirect_away_and_none_unasked() {
+    use claude_switch_agent::RequestGuard;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let ok = || fake::responses_turn(&["OK"], &[], Tokens::default());
+    let same = "/v1/responses/moved";
+    for status in [307, 308] {
+        let other = FakeModel::start(vec![]);
+        let destination = format!("{}/v1/responses", other.url);
+        let server = FakeModel::start(vec![Reply::status_with(status, &[("location", &destination)], json!({}))]);
+        let c = Config::new(Format::Responses, &server.url, Secret::new(KEY), "fixture");
+        assert!(probe::test(&c).is_err(), "{status} is not an answer");
+        assert!(!server.model_requests().is_empty());
+        assert!(other.requests().is_empty(), "{status}: the request reached another origin");
+    }
+    // Inside the same origin: followed, as by every other client.
+    let server = FakeModel::start(vec![Reply::status_with(307, &[("location", same)], json!({})), ok()]);
+    let c = Config::new(Format::Responses, &server.url, Secret::new(KEY), "fixture");
+    assert_eq!(probe::test(&c).unwrap(), "OK");
+    let paths: Vec<_> = server.model_requests().iter().map(|r| r.path.clone()).collect();
+    assert_eq!(paths, ["/v1/responses", same]);
+
+    // With the session's request guard set: no redirect is followed, even inside the origin. (A
+    // new try of the failed request is the transport's own, made after the guard said so.)
+    let asked = Arc::new(AtomicUsize::new(0));
+    let count = asked.clone();
+    let server = FakeModel::start(vec![Reply::status_with(307, &[("location", same)], json!({})), ok(), ok(), ok()]);
+    let mut c = Config::new(Format::Responses, &server.url, Secret::new(KEY), "fixture");
+    c.request_guard = Some(RequestGuard(Arc::new(move || {
+        count.fetch_add(1, Ordering::SeqCst);
+        Ok(())
+    })));
+    let _ = probe::test(&c);
+    let sent = server.model_requests().len();
+    assert!(sent >= 1);
+    assert!(server.model_requests().iter().all(|r| r.path == "/v1/responses"), "the redirected request was made");
+
+    // A request that ended before any answer is not sent again on the transport's own, unseen by
+    // the guard: every request that reached the server was one the guard allowed.
+    let asked = Arc::new(AtomicUsize::new(0));
+    let count = asked.clone();
+    let server = FakeModel::start(vec![Reply::Close, ok(), ok(), ok()]);
+    let mut c = Config::new(Format::Responses, &server.url, Secret::new(KEY), "fixture");
+    c.request_guard = Some(RequestGuard(Arc::new(move || {
+        count.fetch_add(1, Ordering::SeqCst);
+        Ok(())
+    })));
+    let _ = probe::test(&c);
+    let sent = server.model_requests().len();
+    assert!(sent >= 1);
+    assert_eq!(sent, asked.load(Ordering::SeqCst), "every request sent was asked first: {sent} sent");
+}
+
 #[test]
 fn listed_deployments_use_the_underlying_models_window() {
     let server = FakeModel::start(vec![]);

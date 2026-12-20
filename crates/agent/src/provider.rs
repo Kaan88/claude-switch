@@ -294,6 +294,25 @@ fn build_with(config: &Config, session: Option<&str>) -> anyhow::Result<Client> 
     Ok(Client { provider: crate::providers::redacted(provider, config.api_key.clone()), model })
 }
 
+/// Where a client made on its own may follow a redirect to: inside the origin of `address` (of
+/// the request itself when none is given), never to another: the key, or the conversation,
+/// stays where it was sent. With the session's request guard set, nowhere, and nothing is tried
+/// again on its own, so every request sent is one the guard allowed.
+pub(crate) fn redirects(address: Option<&str>, guarded: bool) -> reqwest::redirect::Policy {
+    if guarded {
+        return reqwest::redirect::Policy::none();
+    }
+    let fixed = address.and_then(|address| url::Url::parse(address).ok()).map(|url| url.origin());
+    reqwest::redirect::Policy::custom(move |attempt| {
+        let own = fixed.clone().or_else(|| attempt.previous().first().map(url::Url::origin));
+        match own {
+            _ if attempt.previous().len() >= 10 => attempt.error("too many redirects"),
+            Some(own) if attempt.url().origin() == own => attempt.follow(),
+            _ => attempt.error("the provider redirected to another address"),
+        }
+    })
+}
+
 /// The session's [`Config::request_guard`], to ask before a request goes out where no
 /// [`ApiClient`] carries it (a provider that makes its own connection).
 pub(crate) fn guard(config: &Config) -> Option<Arc<dyn Fn() -> anyhow::Result<()> + Send + Sync>> {

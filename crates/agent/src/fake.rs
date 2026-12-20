@@ -41,6 +41,8 @@ pub enum Reply {
     Status { status: u16, headers: Vec<(String, String)>, body: String },
     /// Waits until the test sends on the gate, then answers with the inner reply.
     Gate(mpsc::Receiver<()>, Box<Reply>),
+    /// Ends the connection without a word: the request was sent, and no answer came.
+    Close,
 }
 
 impl Reply {
@@ -210,6 +212,7 @@ fn answer(w: &mut TcpStream, reply: Reply) -> bool {
         }
         Reply::Sse(chunks) => sse(w, chunks, false),
         Reply::SseCut(chunks) => sse(w, chunks, true),
+        Reply::Close => false,
     }
 }
 
