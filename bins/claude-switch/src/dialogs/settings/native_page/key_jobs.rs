@@ -159,6 +159,7 @@ fn enqueue(st: &mut AppState, action: Action) {
 
 fn next(st: &mut AppState) {
     let Source::Real(roots) = &st.source else { return };
+    let roots = roots.clone();
     while st.native_page.credentials.job.is_none() {
         let Some(action) = st.native_page.credentials.pending.front() else { return };
         if let Action::Save { name, add: Some(_), .. } = action
