@@ -465,17 +465,16 @@ fn a_projects_mcp_server_waits_in_the_panel_until_mcp_allow() {
     let session = Session::open("native-1", config, Default::default(), wake.clone()).unwrap();
     let meter = Arc::new(Meter::default());
     let model_ref = ModelRef { provider: "Claude".into(), id: "sonnet".into(), variant: None };
-    let port = NativePort::new(session, model_ref, None, meter.clone(), wake).with_mcp_waiting(vec![(
-        "files".into(),
-        "files-mcp --root .".into(),
-        "mark".into(),
-    )]);
+    let files = ("files".into(), "files-mcp --root .".into(), "mark".into());
+    let others = (1..=4).map(|n| (format!("more-{n}"), "stand-in".into(), format!("mark-{n}")));
+    let port = NativePort::new(session, model_ref, None, meter.clone(), wake)
+        .with_mcp_waiting(others.chain([files]).collect());
     let mut pane =
         Pane { port, woke, items: BTreeMap::new(), status: Status::default(), put_back: Vec::new(), resets: 0 };
     pane.drain();
     let McpLoadState::Ready(rows) = &pane.status.panels.mcp else { panic!("{:?}", pane.status.panels.mcp) };
-    assert_eq!(rows.len(), 1);
-    assert_eq!((rows[0].name.as_str(), rows[0].status.label()), ("files", MCP_NOT_ALLOWED));
+    assert_eq!(rows.len(), 5);
+    assert!(rows.iter().any(|row| row.name == "files" && row.status.label() == MCP_NOT_ALLOWED));
 
     let slash = |operation, text: &str| Command::Slash {
         operation,
@@ -486,21 +485,19 @@ fn a_projects_mcp_server_waits_in_the_panel_until_mcp_allow() {
     };
     assert!(pane.port.send(slash(1, "")));
     pane.drain();
-    assert!(
-        pane.status
-            .notice
-            .as_deref()
-            .is_some_and(|n| n.contains("/mcp allow files") && n.contains("files-mcp --root .")),
-        "{:?}",
-        pane.status.notice
-    );
+    let notices = pane.items.values().filter_map(|item| match &item.kind {
+        ItemKind::Notice { kind: NoticeKind::Info, text } => Some(text.as_str()),
+        _ => None,
+    }).collect::<Vec<_>>();
+    assert_eq!(notices.len(), 5);
+    assert!(notices[4].contains("/mcp allow files") && notices[4].contains("files-mcp --root ."));
     assert!(pane.port.send(slash(2, "allow other")));
     pane.drain();
     assert!(meter.allow_mcp.lock().unwrap().is_empty());
     assert!(pane.port.send(slash(3, "allow files")));
     pane.drain();
     assert_eq!(*meter.allow_mcp.lock().unwrap(), [("files".to_owned(), "mark".to_owned())]);
-    assert_eq!(pane.status.panels.mcp, McpLoadState::Ready(Vec::new()));
+    assert!(matches!(&pane.status.panels.mcp, McpLoadState::Ready(rows) if rows.len() == 4));
 }
 
 #[test]
@@ -1044,22 +1041,30 @@ fn a_workers_run_call_shows_its_job_and_a_failed_or_other_call_does_not() {
 }
 
 #[test]
-fn a_new_tab_says_which_instruction_file_is_cut() {
+fn all_instruction_notices_are_available_in_the_transcript() {
     let model = FakeModel::start(Vec::new());
     let dir = crate::testing::Scratch::created("cs-native-chat-instructions");
-    let file = dir.join("AGENTS.md");
-    std::fs::write(&file, "x".repeat(70 * 1024)).unwrap();
+    let outer = dir.join("one");
+    let mut work = outer.clone();
+    for part in ["two", "three", "four", "five"] {
+        work.push(part);
+    }
+    std::fs::create_dir_all(&work).unwrap();
+    for folder in work.ancestors().take(5) {
+        std::fs::write(folder.join("AGENTS.md"), "x".repeat(70 * 1024)).unwrap();
+    }
     let mut config = Config::new(Format::Anthropic, &model.url, Secret::new("k"), "sonnet");
-    config.cwd = dir.to_path_buf();
+    config.cwd = work;
     config.claude_home = None;
     let wake: Wake = Arc::new(|| {});
     let session = Session::open("native-1", config, Default::default(), wake.clone()).unwrap();
     let model_ref = ModelRef { provider: "Claude".into(), id: "sonnet".into(), variant: None };
     let port = NativePort::new(session, model_ref, None, Default::default(), wake);
-    let notice = port.drain().into_iter().find_map(|u| match u {
-        Update::Status(s) => s.notice,
+    let notices = port.drain().into_iter().find_map(|u| match u {
+        Update::Items { upsert, .. } => Some(upsert),
         _ => None,
-    });
-    let want = format!("AGENTS.md is 70 KiB: only its start is sent, the limit is 64 KiB. {}", file.display());
-    assert_eq!(notice, Some(want));
+    }).unwrap();
+    assert_eq!(notices.len(), 5);
+    assert!(matches!(&notices[4].1.kind, ItemKind::Notice { kind: NoticeKind::Info, text }
+        if text.contains("is not sent") && text.contains(&outer.join("AGENTS.md").display().to_string())));
 }

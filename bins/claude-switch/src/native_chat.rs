@@ -136,6 +136,9 @@ struct Inner {
     session: Arc<Session>,
     status: Status,
     status_changed: bool,
+    instruction_notices: Vec<String>,
+    mcp_notices: Vec<String>,
+    notices_changed: bool,
     items: BTreeMap<ItemId, Item>,
     /// The conversation's version the items were built from; `None` before the first build.
     built: Option<u64>,
@@ -257,6 +260,9 @@ impl NativePort {
             session,
             status,
             status_changed: true,
+            instruction_notices: Vec::new(),
+            mcp_notices: Vec::new(),
+            notices_changed: false,
             items: BTreeMap::new(),
             built: None,
             live: Vec::new(),
@@ -280,10 +286,6 @@ impl NativePort {
             known: Vec::new(),
             wake: wake.clone(),
         };
-        let notes: Vec<String> = inner.session.take_instruction_notes().iter().map(|n| n.text()).collect();
-        if !notes.is_empty() {
-            inner.notice(&notes.join("\n"));
-        }
         inner.turn_diff();
         inner.mcp_panel();
         inner.load_commands();
@@ -889,6 +891,9 @@ impl Inner {
     }
 
     fn drain(&mut self) -> Vec<Update> {
+        if self.built.is_none() && self.instruction_notices.is_empty() {
+            self.instruction_notices = self.session.take_instruction_notes().iter().map(|n| n.text()).collect();
+        }
         for e in self.session.drain() {
             self.event(e);
         }
@@ -1076,7 +1081,8 @@ impl Inner {
         if lines.is_empty() {
             lines.push("No MCP servers. Add them in Settings › Native agent, or in this folder's .mcp.json.".into());
         }
-        self.notice(&lines.join("\n"));
+        self.mcp_notices = lines;
+        self.notices_changed = true;
     }
 
     /// Reads the custom commands again; the slash menu offers them.
@@ -1219,7 +1225,7 @@ impl Inner {
 
     fn build(&mut self) -> Option<Update> {
         let version = self.session.version();
-        if self.built == Some(version) && self.live.is_empty() {
+        if self.built == Some(version) && self.live.is_empty() && !self.notices_changed {
             return None;
         }
         let first = self.built.is_none();
@@ -1312,6 +1318,14 @@ impl Inner {
             items.insert(id, Item { timestamp: None, kind });
         }
         let session = (!items.is_empty() || !self.status.outgoing.is_empty()).then(|| self.session.id().to_owned());
+        // Lists stay in the scrollable transcript, so they never crowd out the composer.
+        for (block, text) in self.instruction_notices.iter().chain(&self.mcp_notices).enumerate() {
+            items.insert(
+                ItemId { offset: u64::MAX, block },
+                Item { timestamp: None, kind: ItemKind::Notice { kind: NoticeKind::Info, text: text.clone() } },
+            );
+        }
+        self.notices_changed = false;
         if session != self.status.session {
             self.status.session = session;
             self.status_changed = true;
