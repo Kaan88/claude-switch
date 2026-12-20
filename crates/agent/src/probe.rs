@@ -146,7 +146,9 @@ mod picture_tests {
 
 /// A call's cost in US dollars, estimated from oi-kit's catalogue prices for the model (long
 /// context rates included); `None` when the catalogue has no price for it (decision E9: shown
-/// as an estimate).
+/// as an estimate). Counts that are the sum of several calls an endpoint did not count one by one
+/// are priced as calls of equal size: priced as one request, their sum could cross into a
+/// long-context rate that no single call reached, and an estimate may sit low, never high.
 pub fn estimate_cost(format: Format, model: &str, usage: &crate::Usage) -> Option<f64> {
     use oi_kit_provider_types::canonical::{CanonicalModelRegistry, map_to_canonical_model};
     use oi_kit_provider_types::conversation::token_usage::Usage;
@@ -158,14 +160,20 @@ pub fn estimate_cost(format: Format, model: &str, usage: &crate::Usage) -> Optio
     let id = map_to_canonical_model(catalogue, model, &registry)?;
     let (provider, name) = id.split_once('/')?;
     let n = |v: u64| Some(i64::try_from(v).unwrap_or(i64::MAX));
-    let usage = Usage {
-        input_tokens: n(usage.input),
-        output_tokens: n(usage.output),
-        total_tokens: n(usage.input.saturating_add(usage.output)),
-        cache_read_input_tokens: usage.cache_read.and_then(n),
-        cache_write_input_tokens: usage.cache_write.and_then(n),
+    let price = |input: u64, output: u64, read: Option<u64>, write: Option<u64>| -> Option<f64> {
+        let usage = Usage {
+            input_tokens: n(input),
+            output_tokens: n(output),
+            total_tokens: n(input.saturating_add(output)),
+            cache_read_input_tokens: read.and_then(n),
+            cache_write_input_tokens: write.and_then(n),
+        };
+        registry.get(provider, name)?.cost.estimate_cost(&usage).filter(|c| c.is_finite() && *c >= 0.0)
     };
-    registry.get(provider, name)?.cost.estimate_cost(&usage).filter(|c| c.is_finite() && *c >= 0.0)
+    let shares = u64::from(usage.calls.max(1));
+    let shared = |c: Option<u64>| c.map(|c| c / shares);
+    price(usage.input / shares, usage.output / shares, shared(usage.cache_read), shared(usage.cache_write))
+        .map(|one| one * shares as f64)
 }
 
 #[cfg(test)]
@@ -178,5 +186,29 @@ mod cost_tests {
         let cost = estimate_cost(Format::Anthropic, "claude-sonnet-4-5", &usage).unwrap();
         assert!(cost > 0.5 && cost < 50.0, "{cost}");
         assert_eq!(estimate_cost(Format::OpenAi, "gateway-only-name", &usage), None);
+    }
+
+    /// Three 80K calls reported together are three calls at the usual rate, not one request past
+    /// the long-context threshold; one request of that size costs more.
+    #[test]
+    fn a_sum_of_calls_is_priced_as_calls_and_not_as_one_long_request() {
+        let cost = |usage: &crate::Usage| estimate_cost(Format::Anthropic, "claude-sonnet-4-5", usage).unwrap();
+        let one = cost(&crate::Usage {
+            input: 80_000,
+            output: 1_000,
+            cache_read: Some(60_000),
+            calls: 1,
+            ..Default::default()
+        });
+        let together = cost(&crate::Usage {
+            input: 240_000,
+            output: 3_000,
+            cache_read: Some(180_000),
+            calls: 3,
+            ..Default::default()
+        });
+        assert!((together - 3.0 * one).abs() < 1e-9, "{together} against {}", 3.0 * one);
+        let one_request = cost(&crate::Usage { input: 240_000, output: 3_000, calls: 1, ..Default::default() });
+        assert!(one_request > together, "{one_request} against {together}: the sum crossed a threshold no call did");
     }
 }

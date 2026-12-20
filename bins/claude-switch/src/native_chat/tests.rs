@@ -139,9 +139,92 @@ fn the_context_counts_cached_tokens_once_and_one_call_at_a_time() {
     assert_eq!((b.input, b.cache_read, b.total()), (2_000, 61_000, 63_500));
     pane.send(2, "msg-2", "Second");
     pane.until("answered again", |p| {
-        p.status.run == RunState::Idle && p.status.panels.context.step_breakdown.unwrap().input == 8_000
+        let b = p.status.panels.context.step_breakdown.unwrap_or_default();
+        p.status.run == RunState::Idle && (b.output, b.cache_read) == (500, 61_000)
     });
     assert_eq!(tokens(&pane), (Some(65_500), 65_500), "half of the two calls' sum, not 131000");
+    // The breakdown is of one call too, and adds up to the context: not the turn's whole beside it.
+    let b = pane.status.panels.context.step_breakdown.unwrap();
+    assert_eq!((b.input, b.cache_read, b.output, b.total()), (4_000, 61_000, 500, 65_500));
+}
+
+/// An undo takes the undone turns out of the conversation, and the context with them: a later
+/// turn whose calls the gateway sums is measured from nothing again, not held at the size before.
+#[test]
+fn after_an_undo_the_context_is_measured_again_and_not_held_at_the_old_size() {
+    let dir = tempfile_dir("undo-context");
+    let made = dir.join("made.txt");
+    let look = [Call("g1", "Glob", json!({"pattern": "*"}))];
+    let zeros = Tokens::default();
+    let counted = |input| Tokens { input, output: 5, ..Tokens::default() };
+    let model = FakeModel::start(vec![
+        fake::anthropic_turn(&[], &look, zeros),
+        fake::anthropic_turn(&["One."], &[], Tokens { input: 60_000, output: 600, ..Tokens::default() }),
+        fake::anthropic_turn(
+            &[],
+            &[Call("w1", "Write", json!({"file_path": made.to_string_lossy(), "content": "x\n"}))],
+            counted(99_000),
+        ),
+        fake::anthropic_turn(&["Made it."], &[], counted(100_000)),
+        fake::anthropic_turn(&[], &look, zeros),
+        fake::anthropic_turn(&[], &look, zeros),
+        fake::anthropic_turn(&["Again."], &[], Tokens { input: 91_500, output: 900, ..Tokens::default() }),
+    ]);
+    let (tx, woke) = mpsc::channel();
+    let tx = Mutex::new(tx);
+    let wake: Wake = Arc::new(move || {
+        let _ = tx.lock().unwrap().send(());
+    });
+    let mut config = Config::new(Format::Anthropic, format!("{}/v1", model.url), Secret::new("k"), "sonnet");
+    config.cwd = dir.clone();
+    config.system_prompt = "Test.".into();
+    config.rules = claude_switch_agent::rules::Rules::new(&[], &[], true).shared();
+    let session = Session::open("native-1", config, Default::default(), wake.clone()).unwrap();
+    let model_ref = ModelRef { provider: "Claude".into(), id: "sonnet".into(), variant: None };
+    let port = NativePort::new(session, model_ref, Some(200_000), Default::default(), wake);
+    let mut pane =
+        Pane { port, woke, items: BTreeMap::new(), status: Status::default(), put_back: Vec::new(), resets: 0 };
+    pane.drain();
+    let meter = pane.port.inner.lock().unwrap().meter.clone();
+    pane.send(1, "msg-1", "First");
+    pane.until("first", |p| p.status.run == RunState::Idle && p.status.panels.context.tokens == Some(30_300));
+    pane.send(2, "msg-2", "Make a file");
+    pane.until("second", |p| {
+        p.status.run == RunState::Idle
+            && p.status.outgoing.is_empty()
+            && p.status.panels.context.tokens == Some(100_005)
+    });
+    assert!(made.exists());
+    let second = pane
+        .items
+        .values()
+        .find_map(|i| match &i.kind {
+            ItemKind::Prompt { text, uuid: Some(id), .. } if text == "Make a file" => Some(id.clone()),
+            _ => None,
+        })
+        .expect("prompts carry their message id");
+    assert!(pane.port.send(Command::RevertStage { message_id: second, files: true }));
+    pane.until("staged", |p| p.status.revert.is_some());
+    let expected = pane.status.revert.clone().unwrap();
+    assert!(pane.port.send(Command::SendCommitRevert {
+        operation: 3,
+        id: "msg-3",
+        text: "Start over".into(),
+        expected
+    }));
+    pane.until("third", |p| {
+        p.status.run == RunState::Idle
+            && p.status.outgoing.is_empty()
+            && p.items.values().any(|i| matches!(&i.kind, ItemKind::Assistant { markdown, .. } if markdown == "Again."))
+    });
+    assert!(!made.exists() && pane.status.revert.is_none());
+    let shown = pane.status.panels.context.tokens;
+    let measured = meter.tokens.load(std::sync::atomic::Ordering::Relaxed);
+    assert_eq!(
+        (shown, measured),
+        (Some(30_800), 30_800),
+        "the average of the three calls over the conversation that is left, not the 100005 from before the undo"
+    );
 }
 
 #[test]

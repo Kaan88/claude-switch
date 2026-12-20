@@ -320,6 +320,11 @@ impl Inner {
     }
 
     fn send_text(&mut self, id: String, text: PromptText) {
+        // The session makes a staged undo final before it takes this message: the undone turns
+        // leave the conversation with what was measured of the context.
+        if self.status.revert.is_some() {
+            self.undone();
+        }
         let idle = !self.session.is_running();
         let pictures =
             text.pictures.iter().filter_map(|p| Some((p.media_type.clone(), STANDARD.encode(p.bytes()?)))).collect();
@@ -657,6 +662,7 @@ impl Inner {
                     Ok(()) => {
                         self.status.revert = None;
                         self.status_changed = true;
+                        self.undone();
                         self.send_text(id, text);
                     }
                     Err(e) => {
@@ -763,13 +769,15 @@ impl Inner {
                     self.context_window.filter(|w| *w > 0).map(|w| ((100 * tokens) as f64 / w as f64).round() as u32);
                 // As OpenCode counts a step: input without the cached part, which is apart. The
                 // panel names the cache only when there is something in it, so a count that was not
-                // reported never shows as zero.
+                // reported never shows as zero. Of one call, as the context above is: a turn's
+                // counts are shared out over its calls, not shown whole beside a one-call figure.
+                let one = u.per_call();
                 context.step_breakdown = Some(crate::opencode_chat::panels::TokenBreakdown {
-                    input: u.uncached(),
-                    output: u.output,
+                    input: one.uncached(),
+                    output: one.output,
                     reasoning: 0,
-                    cache_read: u.cache_read.unwrap_or(0),
-                    cache_write: u.cache_write.unwrap_or(0),
+                    cache_read: one.cache_read.unwrap_or(0),
+                    cache_write: one.cache_write.unwrap_or(0),
                 });
                 context.step_model = self.status.model.clone();
                 // An estimate from the catalogue's prices; once one call is priced, the sum is.
@@ -852,6 +860,18 @@ impl Inner {
                 }
             }
         }
+    }
+
+    /// An undo took the undone turns out of the conversation, and what was measured of the context
+    /// counted them: from nothing again, as after a compaction. Kept, a later turn whose calls
+    /// the gateway sums would be held at the old size by it.
+    fn undone(&mut self) {
+        self.meter.tokens.store(0, std::sync::atomic::Ordering::Relaxed);
+        self.meter.full.store(false, std::sync::atomic::Ordering::Relaxed);
+        let context = &mut self.status.panels.context;
+        context.tokens = None;
+        context.percent = None;
+        self.status_changed = true;
     }
 
     /// Compacts the session with the summary the window wrote (M5 L1), or says why it did not.

@@ -95,6 +95,20 @@ impl Usage {
         }
     }
 
+    /// The counts of one call when these are the sum of `calls`: each shared out over them, in
+    /// whole tokens. For a breakdown shown beside [`Self::context`], so that both speak of one
+    /// call and not of a turn beside it.
+    pub fn per_call(self) -> Usage {
+        let n = u64::from(self.calls.max(1));
+        Usage {
+            input: self.input / n,
+            output: self.output / n,
+            cache_read: self.cache_read.map(|c| c / n),
+            cache_write: self.cache_write.map(|c| c / n),
+            calls: self.calls,
+        }
+    }
+
     /// The sum of both. A cache count is reported in the sum when either reported it.
     pub fn plus(self, other: Usage) -> Usage {
         let sum = |a: Option<u64>, b: Option<u64>| a.map_or(b, |a| Some(a + b.unwrap_or(0)));

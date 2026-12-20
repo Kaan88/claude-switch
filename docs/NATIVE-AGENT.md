@@ -102,7 +102,9 @@ it starts that process again.
 It also sends `model-gateway-usage: response` in the Chat Completions format, so that a Codex model's
 answers are counted one by one. Where the gateway still gives zeros for an answer with tool calls and
 the sum at the turn's end (Antigravity models), the tab shows the average of the turn's calls as the
-context, or the last known size if that is more.
+context, or the last known size if that is more (never after an undo, which takes its turns out of
+the conversation); its token breakdown is of one call too. A session reopened while a call waits for
+an answer still averages that way.
 
 ## Prompt caching
 
