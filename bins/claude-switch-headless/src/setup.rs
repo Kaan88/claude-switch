@@ -83,12 +83,12 @@ pub fn endpoint(args: &Args, roots: Option<&Roots>) -> Result<Endpoint, Stop> {
         // Each renewal replaces the saved sign-in, so a second program using it would end the window's.
         return Err(Stop::start(format!("{name} is a ChatGPT sign-in, which only Claude Switch itself can use.")));
     }
+    // Through the one function the window's tabs use: the saved key at this address, or an
+    // error that says what to do, and nothing sent.
     let key = match &e.key_env {
         Some(name) => variable(name)?,
-        None => claude_switch_core::secret::read(roots, &e.name)
-            .map_err(|why| Stop::start(format!("The saved key of {name} cannot be read: {why}")))?
-            .map(Secret::new)
-            .unwrap_or_default(),
+        None => claude_switch_agent::keys::for_endpoint(roots, &e)
+            .map_err(|why| Stop::start(format!("The saved key of {name} cannot be used: {why}")))?,
     };
     let listed = e.models.iter().find(|m| m.id == args.model);
     let format = match e.format {

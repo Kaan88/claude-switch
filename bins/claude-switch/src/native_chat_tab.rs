@@ -100,28 +100,17 @@ pub struct NativeTab {
     pub network: bool,
 }
 
-/// The key an endpoint uses: its variable's value, else the saved one; empty when there is none
-/// (and for a ChatGPT sign-in, whose requests carry its token instead: [`config_for`]).
+/// The key an endpoint uses, through the one function that answers it for the window, the headless
+/// binary, a side question, a subagent, a title, a fork and a summary
+/// ([`claude_switch_agent::keys::for_endpoint`]): its variable's value, else the saved one at its
+/// address; empty when there is none (and for a ChatGPT sign-in, whose requests carry its token
+/// instead: [`config_for`]).
 pub(crate) fn key_of(source: &crate::source::Source, e: &Endpoint) -> Result<String, String> {
-    if e.chatgpt {
-        return Ok(String::new());
-    }
-    if let Some(var) = &e.key_env {
-        return std::env::var(var).map_err(|_| format!("{var} is not set."));
-    }
     match source {
-        crate::source::Source::Real(roots) => match claude_switch_core::secret::read_at(
-            roots,
-            &e.secret(),
-            &claude_switch_agent::providers::origin(&e.base_url).unwrap_or_default(),
-        ) {
-            Ok(None) if e.provider.as_ref().is_some_and(|p| p.key_pending) => {
-                Err("Enter the API key again in Settings.".into())
-            }
-            Ok(key) => Ok(key.unwrap_or_default()),
-            Err(e) if e.kind() == std::io::ErrorKind::InvalidInput => Err(e.to_string()),
-            Err(e) => Err(format!("The saved key could not be read: {e}")),
-        },
+        crate::source::Source::Real(roots) => {
+            claude_switch_agent::keys::for_endpoint(roots, e).map(|key| key.expose().to_owned())
+        }
+        // A demo keeps no keys.
         crate::source::Source::Demo => Ok(String::new()),
     }
 }
