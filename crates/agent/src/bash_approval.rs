@@ -14,7 +14,7 @@ pub(crate) struct Scope {
     command: String,
     cwd: PathBuf,
     sandbox: Option<Sandbox>,
-    asked_in_auto: bool,
+    was_auto: bool,
     asked_with_network: bool,
 }
 
@@ -23,13 +23,15 @@ impl Scope {
         let command = input["command"].as_str().ok_or("command is required.")?.to_owned();
         let cwd = cwd.canonicalize().map_err(|_| "The working folder is unavailable.")?;
         let sandbox = (rules.auto && !bash::outside(input)).then(|| Sandbox::for_folder(&cwd, rules.auto_network));
-        Ok(Self { command, cwd, sandbox, asked_in_auto: rules.auto, asked_with_network: rules.auto_network })
+        Ok(Self { command, cwd, sandbox, was_auto: rules.auto, asked_with_network: rules.auto_network })
     }
 
     pub fn tighten(mut self, rules: &Rules) -> Self {
-        if self.sandbox.is_some() || (rules.auto && !self.asked_in_auto) {
+        let network_tightened = self.asked_with_network && !rules.auto_network;
+        if self.sandbox.is_some() || (rules.auto && !self.was_auto) || network_tightened {
             self.sandbox = Some(Sandbox::for_folder(&self.cwd, self.asked_with_network && rules.auto_network));
         }
+        self.was_auto = rules.auto;
         self.asked_with_network &= rules.auto_network;
         self
     }
@@ -69,6 +71,20 @@ mod tests {
         let approved = Scope::new(Path::new("."), &wide, &input).unwrap().tighten(&narrow);
         assert!(approved.sandbox.as_ref().is_some_and(|s| !s.network));
         assert!(approved.tighten(&wide).sandbox.is_some_and(|s| !s.network));
+    }
+
+    #[test]
+    fn switching_network_off_tightens_an_outside_sandbox_card() {
+        let input = serde_json::json!({"command": "echo sample", "outside_sandbox": true});
+        let mut wide = Rules::default();
+        wide.auto = true;
+        wide.auto_network = true;
+        let mut narrow = wide.clone();
+        narrow.auto_network = false;
+        let pending = Scope::new(Path::new("."), &wide, &input).unwrap();
+        assert!(pending.sandbox.is_none());
+        let updated = pending.tighten(&narrow).tighten(&wide);
+        assert_eq!(updated.label(), "Runs in the sandbox with network access off.");
     }
 }
 
