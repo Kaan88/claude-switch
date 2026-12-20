@@ -179,13 +179,13 @@ fn a_turn_resumed_after_reopening_still_shares_the_turns_sum_over_its_calls() {
         let s = Session::open_file("s", config, &file, told).unwrap();
         (s, wake)
     };
-    let wait = |s: &Session, wake: &mpsc::Receiver<()>, until: &str, mut done: impl FnMut(&Session) -> bool| {
+    fn wait(s: &Session, wake: &mpsc::Receiver<()>, until: &str, mut done: impl FnMut(&Session) -> bool) {
         let deadline = Instant::now() + Duration::from_secs(20);
         while !done(s) {
             assert!(Instant::now() < deadline, "{until}");
             let _ = wake.recv_timeout(Duration::from_millis(50));
         }
-    };
+    }
     let (s, wake) = open();
     s.send("hello");
     wait(&s, &wake, "the ask", |s| s.is_asking());

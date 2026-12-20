@@ -194,7 +194,7 @@ impl Spent {
         } else {
             None
         };
-        let sent = self.counted + (self.all - self.calls.min(self.all)) as u64 * self.reserve;
+        let sent = self.counted + self.all.saturating_sub(self.calls) as u64 * self.reserve;
         let too_much = (sent + self.reserve > MAX_INPUT).then(|| {
             format!(
                 "about {sent} input tokens were sent, and one more \

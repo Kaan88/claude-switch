@@ -208,7 +208,7 @@ fn after_an_undo_the_context_is_measured_again_and_not_held_at_the_old_size() {
     let expected = pane.status.revert.clone().unwrap();
     assert!(pane.port.send(Command::SendCommitRevert {
         operation: 3,
-        id: "msg-3",
+        id: "msg-3".into(),
         text: "Start over".into(),
         expected
     }));

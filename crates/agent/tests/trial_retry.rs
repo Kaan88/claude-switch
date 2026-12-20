@@ -23,5 +23,6 @@ fn a_request_that_would_be_tried_again_ends_the_trial() {
     let (rows, failed) = trial::run(&o, &mut |_| ());
     assert_eq!(failed.as_deref(), Some("a request failed, and was not tried again"));
     assert_eq!((rows.len(), model.model_requests().len()), (1, 2), "nothing after the failed request");
+    assert!(trial::summary(&rows).contains("all requests (1)"), "what was measured to there is kept");
     assert!(!trial::root(&o).exists(), "its folder is gone");
 }
