@@ -32,6 +32,7 @@ pub type Wake = Arc<dyn Fn() + Send + Sync>;
 
 impl Drop for Inner {
     fn drop(&mut self) {
+        self.events.parts.close();
         if let Some(s) = &self.subagents {
             s.stop_all();
         }
@@ -213,6 +214,7 @@ struct Events {
     /// Messages the running turn took between two steps and has not saved yet.
     steering: Arc<Mutex<VecDeque<String>>>,
     usage: Arc<std::sync::atomic::AtomicU64>,
+    parts: Arc<crate::compaction::Progress>,
 }
 
 impl Events {
@@ -292,7 +294,13 @@ impl Session {
             config.system_prompt = crate::prompt::system(&crate::prompt::Environment::here(&config.cwd));
         }
         let client = provider::build_for_session(&config, &id)?;
-        let events = Events { queue: Arc::default(), wake, steering: Arc::default(), usage: Arc::default() };
+        let events = Events {
+            queue: Arc::default(),
+            wake,
+            steering: Arc::default(),
+            usage: Arc::default(),
+            parts: Arc::default(),
+        };
         let store = Store::new(id.clone(), history, Arc::new(events.clone()), file.clone());
         let temp_undo = file.is_none();
         let undo_dir = match &file {
@@ -900,6 +908,7 @@ impl Inner {
                 config: self.config.clone(),
                 policy: policy.clone(),
                 usage: self.events.usage.clone(),
+                progress: self.events.parts.clone(),
                 cancel: cancel.clone(),
                 retried: AtomicBool::new(false),
             })),

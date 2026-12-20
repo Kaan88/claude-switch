@@ -12,6 +12,41 @@ use claude_switch_agent::{Config, Event, Format, Secret, Session};
 
 struct Dir(PathBuf);
 
+#[test]
+fn a_finished_part_is_written_while_the_next_request_is_out_and_reused() {
+    let dir = Dir::new("background-parts");
+    let (release, gate) = mpsc::channel();
+    let first = fake::anthropic_turn(
+        &[&"a".repeat(52_000)],
+        &[fake::Call("first", "Glob", serde_json::json!({"pattern":"*.none"}))],
+        Tokens { input: 45_000, ..Default::default() },
+    );
+    let model = FakeModel::start(vec![
+        first,
+        fake::Reply::Gate(gate, Box::new(step(2, 210_000))),
+        fake::anthropic_turn(&["done"], &[], Tokens::default()),
+    ]);
+    let (tx, rx) = mpsc::channel();
+    let policy = Policy::new(
+        HardPoint::Claude,
+        Arc::new(move |data, _, _| {
+            data.make("", claude_switch_core::compact::PART_CHARS, |_| {
+                tx.send(()).unwrap();
+                Ok(r#"{"goal":"finish the work"}"#.into())
+            })
+        }),
+    )
+    .in_background();
+    let (s, wake) = long(&model, &dir, policy);
+    s.send("work");
+    rx.recv_timeout(Duration::from_secs(15)).unwrap();
+    assert!(s.is_running());
+    release.send(()).unwrap();
+    assert!(matches!(idle(&s, &wake).last(), Some(Event::Idle(End::Done))));
+    assert!(dir.0.join("long.parts").is_file());
+    assert_eq!(rx.try_iter().count(), 2, "only the tail and final merge remain");
+}
+
 impl Dir {
     fn new(name: &str) -> Dir {
         let p = std::env::temp_dir().join(format!("cs-agent-{name}-{}", std::process::id()));

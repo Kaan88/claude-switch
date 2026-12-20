@@ -594,7 +594,7 @@ impl AppState {
             crate::source::Source::Real(roots) => {
                 let file = claude_switch_core::config::native_history(roots, folder, &native.session);
                 config.compaction = Some(if self.config.compact.auto == AutoHandover::Automatic {
-                    self.native_writer(roots)
+                    self.native_writer(roots).in_background()
                 } else {
                     // Without automatic handovers, keep every request on the tab's endpoint.
                     claude_switch_agent::compaction::Policy::local(self.config.compact.clone())
@@ -741,6 +741,9 @@ impl AppState {
             let data =
                 claude_switch_core::compact::Handover::read_cancel(session, "native".into(), || cancel.cancelled())
                     .map_err(|e| format!("The conversation's file could not be read: {e}"))?;
+            let redact =
+                own.as_ref().ok().map(|c| claude_switch_agent::redact::Redactor::new(&c.api_key)).unwrap_or_default();
+            let data = data.with_parts(false, move |s| redact.text(s).into_owned());
             writer.write(&data, own.as_ref().map_err(String::as_str), &|| cancel.cancelled())
         })
         .map_err(|e| e.to_string())

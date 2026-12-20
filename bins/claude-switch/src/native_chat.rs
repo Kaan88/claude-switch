@@ -807,8 +807,15 @@ impl Inner {
                 if let Some((message_id, files)) = self.pending_undo.take() {
                     self.stage_undo(message_id, files);
                 }
+                // A failed in-turn compaction has already exhausted its retries.
+                // Don't start the idle writer against the same failed step.
                 let full = matches!(end, End::Failed { kind: Failure::ContextFull, .. });
-                self.meter.full.store(full, std::sync::atomic::Ordering::Relaxed);
+                let exhausted = full
+                    || matches!(&end, End::Failed { message, .. } if message.starts_with("Could not write a summary after two attempts"));
+                if exhausted {
+                    self.meter.tokens.store(0, std::sync::atomic::Ordering::Relaxed);
+                }
+                self.meter.full.store(false, std::sync::atomic::Ordering::Relaxed);
                 self.status.asks.clear();
                 self.forms.clear();
                 match end {

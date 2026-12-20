@@ -24,6 +24,7 @@ type Write = dyn Fn(&Handover, Result<&Config, &str>, &dyn Fn() -> bool) -> Resu
 pub struct Policy {
     point: HardPoint,
     write: Arc<Write>,
+    background: bool,
 }
 
 impl std::fmt::Debug for Policy {
@@ -34,7 +35,13 @@ impl std::fmt::Debug for Policy {
 
 impl Policy {
     pub fn new(point: HardPoint, write: Arc<Write>) -> Self {
-        Self { point, write }
+        Self { point, write, background: false }
+    }
+
+    /// Only configured writers whose make() uses Handover's part cache.
+    pub fn in_background(mut self) -> Self {
+        self.background = true;
+        self
     }
 
     pub fn write(
@@ -83,7 +90,21 @@ pub fn running_point(point: HardPoint, window: Option<u64>) -> Option<u64> {
     Some(window.map_or(t, |w| t.min(w - (w / 5).max(64_000).min(w / 2))))
 }
 
+#[derive(Default)]
+pub(crate) struct Progress {
+    writing: AtomicBool,
+    scanned: AtomicU64,
+    closed: AtomicBool,
+}
+
+impl Progress {
+    pub fn close(&self) {
+        self.closed.store(true, Ordering::Release);
+    }
+}
+
 pub(crate) struct Running {
+    pub progress: Arc<Progress>,
     pub runner: InferenceRunner<'static, Loaded, Effect>,
     pub file: PathBuf,
     pub config: Config,
@@ -94,6 +115,42 @@ pub(crate) struct Running {
 }
 
 impl Running {
+    // Check only after substantial growth. Reading, filtering, consent,
+    // writing and locking all happen off the inference thread.
+    fn prepare_parts(&self, used: u64) {
+        if !self.policy.background || used < 32_000 || self.progress.writing.load(Ordering::Acquire) {
+            return;
+        }
+        let Ok(info) = self.file.metadata() else { return };
+        let size = info.len();
+        if size < self.progress.scanned.load(Ordering::Relaxed).saturating_add(48_000)
+            || self.progress.writing.swap(true, Ordering::AcqRel)
+        {
+            return;
+        }
+        self.progress.scanned.store(size, Ordering::Relaxed);
+        let (file, policy, config, cancel, progress) =
+            (self.file.clone(), self.policy.clone(), self.config.clone(), self.cancel.clone(), self.progress.clone());
+        tokio::task::spawn_blocking(move || {
+            let stopped = || cancel.is_cancelled() || progress.closed.load(Ordering::Acquire);
+            if !stopped()
+                && let Some(session) = claude_switch_core::sessions::read_transcript(&file)
+                && let Ok(data) = Handover::read_cancel(session, "native".into(), stopped)
+                && data.has_finished_part()
+                && !stopped()
+            {
+                let redact = crate::redact::Redactor::new(&config.api_key);
+                let data = data.with_parts(true, move |s| redact.text(s).into_owned());
+                if policy.write(&data, Ok(&config), &stopped).is_err() && !stopped() {
+                    // Never turn a failing background writer into a retry loop.
+                    // Foreground compaction still has its normal retry.
+                    progress.scanned.store(u64::MAX, Ordering::Relaxed);
+                }
+            }
+            progress.writing.store(false, Ordering::Release);
+        });
+    }
+
     async fn summarize(&self, conversation: &Conversation) -> Result<OperationResult<Effect>> {
         for attempt in 0..2 {
             if attempt > 0 {
@@ -108,6 +165,8 @@ impl Running {
                 if stopped() {
                     return None;
                 }
+                let redact = crate::redact::Redactor::new(&config.api_key);
+                let data = data.with_parts(false, move |s| redact.text(s).into_owned());
                 policy.write(&data, Ok(&config), &stopped).ok()
             })
             .await;
@@ -172,6 +231,9 @@ impl Inference<Loaded, Effect> for Running {
             if used.saturating_add(bytes as u64 / 3) >= point {
                 return self.summarize(c).await;
             }
+        }
+        if !self.retried.load(Ordering::Relaxed) {
+            self.prepare_parts(used);
         }
         let projected = super::projected(c, window);
         let mut result = self.runner.infer(s, projected.as_ref().unwrap_or(c), input, emit).await?;

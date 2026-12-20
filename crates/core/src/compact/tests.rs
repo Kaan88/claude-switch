@@ -87,6 +87,58 @@ fn message(kind: &str, content: Value) -> Value {
 }
 
 #[test]
+fn finished_parts_and_their_merges_cost_no_more_than_one_handover() {
+    let t = TempDir::new("finished-parts");
+    let (session, _) =
+        fixture(&t, &[message("user", json!("request")), message("assistant", json!("a".repeat(151_000)))]);
+    let read = || Handover::read(session.clone(), "fixture".into()).unwrap();
+    let answer = r#"{"goal":"finish the work"}"#;
+    let mut once = Vec::new();
+    let expected = read()
+        .make("", PART_CHARS, |input| {
+            once.push(input.to_owned());
+            Ok(answer.into())
+        })
+        .unwrap();
+    let mut actual = Vec::new();
+    let mut write = |input: &str| {
+        actual.push(input.to_owned());
+        Ok(answer.to_owned())
+    };
+    let data = read().with_parts(true, str::to_owned);
+    assert!(data.has_finished_part());
+    assert!(data.make("", PART_CHARS, &mut write).unwrap().is_empty());
+    assert!(session.file.with_extension("parts").exists());
+    read().with_parts(true, str::to_owned).make("", PART_CHARS, |_| panic!("paid twice")).unwrap();
+    let got = read().with_parts(false, str::to_owned).make("", PART_CHARS, &mut write).unwrap();
+    assert_eq!(got, expected);
+    assert!(once == actual);
+    assert_eq!(once.len(), 7);
+    let (changed, _) =
+        fixture(&t, &[message("user", json!("request")), message("assistant", json!("b".repeat(151_000)))]);
+    let mut calls = 0;
+    Handover::read(changed, "fixture".into())
+        .unwrap()
+        .with_parts(true, str::to_owned)
+        .make("", PART_CHARS, |_| {
+            calls += 1;
+            Ok(answer.into())
+        })
+        .unwrap();
+    assert!(calls > 0);
+}
+
+#[test]
+fn no_background_calls_or_sidecar_for_a_short_transcript() {
+    let t = TempDir::new("short-parts");
+    let (session, _) = fixture(&t, &[message("user", json!("request")), message("assistant", json!("a little work"))]);
+    let data = Handover::read(session.clone(), "fixture".into()).unwrap().with_parts(true, str::to_owned);
+    assert!(!data.has_finished_part());
+    data.make("", PART_CHARS, |_| panic!("short transcript")).unwrap();
+    assert!(!session.file.with_extension("parts").exists());
+}
+
+#[test]
 fn split_assistant_reminders_never_reach_provider_and_inline_user_reminders_never_reach_markdown() {
     let t = TempDir::new("compact-split-reminder");
     let (session, _) = fixture(

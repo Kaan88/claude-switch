@@ -93,7 +93,7 @@ Nothing is released or tagged; that is the owner's call after the Fable review.
 | | The sandbox on Windows; auto mode is not offered there yet | not started |
 | | Headless binary on `crates/agent`, for claude-workers as an engine: `claude-switch-headless` ([NATIVE-AGENT-HEADLESS.md](NATIVE-AGENT-HEADLESS.md)). Not in a release until the owner says so; the bridge's side is separate work | built |
 | | Removing the OpenCode chat backend | owner's word (E7) |
-| | Summarising in the background | parked |
+| | Summarising in the background | built for native tabs and headless jobs |
 
 **The freeze is lifted for native tabs** (owner, 2026-12-20, night): "do all items related to native tabs now", and "if
 native tabs finish before 9 am, make a release and start on other items". There is no separate test build. The release
@@ -104,7 +104,7 @@ only if every protection test passes in the VM and the outside review is clean, 
 |---|---|
 | `native/headless-binary` (#165), `native/cold-wait-per-endpoint` (#166), `native/wake-on-finish` (#168), `native/all-providers`, `native/global-instructions`, `native/prompt-cache`, `fix/transcript-record-types`, `native/windows-sandbox-mxc` (#167) | under way before the night |
 | `native/chatgpt-signin-check` | ChatGPT's instructions as a leading developer message. At 2,600 tokens neither form was cached (2026-12-20); the longer test needs the owner's Allow |
-| `native/long-turns` | Mid-turn compaction and a single retry on context overflow built for native tabs and headless jobs. The model keeps about 15,000 recent tokens in whole exchanges. SessionHistory searches and rereads this session. Remaining work includes summaries of finished parts written in the background |
+| `native/long-turns` | Mid-turn compaction and a single retry on context overflow built for native tabs and headless jobs. The model keeps about 15,000 recent tokens in whole exchanges. SessionHistory searches and rereads this session. Finished parts and their merges are cached in the background |
 | `native/pane-tools` | `@` file picker, `/btw`, comments on diff lines, fork from an earlier prompt, a tab in a new worktree, running entries at the top of the side panel |
 | `native/tool-upgrades` | Full text of cut command output in a file, no pagers, editors or password prompts, Read for pictures and PDFs, MCP reconnect, "once, this session, always" after an auto mode block, what the Fable review left |
 | `native/goals` | Goals with a separate reviewer, continuing a subagent (also in the background; blocking stays the default), going on after a usage limit |
@@ -471,8 +471,7 @@ can use. Items inside a milestone are in order.
   allowed. A per-tab **auto mode** on top runs commands without asking, but only inside the
   sandbox, as other harnesses do. Outside auto mode, asking and the saved rules work as now, and
   E3's "no allow-all for commands" still holds there.
-- Parked, not estimated into M6: **summarising in the background** (the Magic Context research's
-  suggestion 1; about 5 days, and it serves Claude tabs too).
+- Native agents reuse finished handover parts. Claude tabs still write their handovers on demand.
 
 ## 5. The retirement point
 

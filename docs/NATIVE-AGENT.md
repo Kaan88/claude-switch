@@ -97,6 +97,12 @@ is written by the handover writer in Settings (your OpenCode model, then Claude 
 or the tab's own model when neither can), and the model goes on from it. The earlier conversation
 stays on screen and in its file. **Hand over** goes on in a new session in the same tab.
 
+For long conversations with automatic handovers, and for headless jobs, the same writer
+starts on finished parts in the background. The session's private `.parts` file holds the
+summaries and intermediate merges. A growing final part waits until compaction. Short
+conversations make no background requests. A change to the evidence or summary instructions
+invalidates the affected parts.
+
 At the handover point a summary lands at once. On a tab whose history stays cached between turns
 (Claude through a gateway that keeps the session, or ChatGPT signed in), an automatic summary may
 land earlier, from half the point, but only after the tab has been idle for **Wait for a cold

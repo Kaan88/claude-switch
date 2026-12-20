@@ -8,6 +8,7 @@ use std::fmt::Write as _;
 use std::io;
 
 mod focus;
+mod parts;
 mod storage;
 pub use focus::{FOCUS_MAX, FocusKind, clean_focus};
 pub use storage::{
@@ -108,6 +109,7 @@ impl Turn {
 
 pub struct Handover {
     session: Session,
+    parts: Option<parts::Options>,
     name: String,
     turns: Vec<Turn>,
     tasks: Vec<Task>,
@@ -200,7 +202,7 @@ impl Handover {
         let mut files: Vec<_> = files.into_iter().collect();
         files.sort_by_key(|(_, (last, _))| *last);
         let files = files.into_iter().map(|(path, (_, count))| (path, count)).collect();
-        Ok(Self { session, name, turns, tasks, files, commands, calls, basis, goal: None })
+        Ok(Self { session, name, turns, tasks, files, commands, calls, basis, goal: None, parts: None })
     }
 
     /// With the goal Claude Switch keeps for the session, if any: the handover then says so, and
@@ -246,7 +248,7 @@ impl Handover {
     }
 
     /// Prefer turn boundaries, but split a turn that exceeds the hard per-part budget.
-    fn visit_parts<E>(&self, budget: usize, mut visit: impl FnMut(&str) -> Result<(), E>) -> Result<(), E> {
+    fn visit_parts<E>(&self, budget: usize, mut visit: impl FnMut(&str, bool) -> Result<(), E>) -> Result<(), E> {
         let budget = budget.clamp(6, 48_000);
         let weight = |c| match c {
             '\n' | '\r' | '\t' | '"' | '\\' | '\u{8}' | '\u{c}' => 2,
@@ -263,14 +265,14 @@ impl Handover {
             let text = || turn.work.iter().map(Work::text);
             let len = text().map(|s| s.chars().map(weight).sum::<usize>() + 4).sum::<usize>();
             if !part.is_empty() && chars + len > budget {
-                visit(&part)?;
+                visit(&part, true)?;
                 sent = true;
                 part.clear();
                 chars = 0;
             }
             for ch in text().flat_map(|s| s.chars().chain(['\n', '\n'])) {
                 if chars + weight(ch) > budget {
-                    visit(&part)?;
+                    visit(&part, true)?;
                     sent = true;
                     part.clear();
                     chars = 0;
@@ -280,7 +282,7 @@ impl Handover {
             }
         }
         if !part.is_empty() || !sent {
-            visit(&part)?;
+            visit(&part, false)?;
         }
         Ok(())
     }
@@ -291,19 +293,26 @@ impl Handover {
         budget: usize,
         mut summarize: impl FnMut(&str) -> Result<String, String>,
     ) -> Result<String, String> {
+        let mut cache = parts::Cache::open(self)?;
+        let background = self.parts.as_ref().is_some_and(|p| p.background);
+        let mut end = 0;
         let mut levels = Vec::<Vec<[String; FIELDS]>>::new();
         let mut part_no = 0;
         let mut merge_no = 0;
-        let mut merge = |parts: &[[String; FIELDS]], summarize: &mut _| {
+        let mut merge = |parts: &[[String; FIELDS]], end, depth, summarize: &mut _, cache: &mut parts::Cache<'_>| {
             merge_no += 1;
             let evidence = serde_json::to_string(parts).expect("strings serialize");
             let input = request(focus, "partial summaries in chronological order", &evidence);
-            summarize_step(&format!("Summary merge {merge_no}"), &input, summarize)
+            cache.step(end, depth, &format!("Summary merge {merge_no}"), &input, summarize)
         };
-        self.visit_parts(budget, |part| -> Result<(), String> {
+        self.visit_parts(budget, |part, sealed| -> Result<(), String> {
+            if background && !sealed {
+                return Ok(());
+            }
+            end += part.len();
             part_no += 1;
             let input = request(focus, "assistant work between prompts", part);
-            let mut item = summarize_step(&format!("Summary part {part_no}"), &input, &mut summarize)?;
+            let mut item = cache.step(end, 0, &format!("Summary part {part_no}"), &input, &mut summarize)?;
             for i in 0.. {
                 if levels.len() == i {
                     levels.push(Vec::new());
@@ -312,20 +321,25 @@ impl Handover {
                 if levels[i].len() < 2 {
                     break;
                 }
-                item = merge(&levels[i], &mut summarize)?;
+                item = merge(&levels[i], end, i + 1, &mut summarize, &mut cache)?;
                 levels[i].clear();
             }
             Ok(())
         })?;
+        // A partial level might get a sibling later. Folding it now would
+        // spend a merge request which a one-shot handover never makes.
+        if background {
+            return Ok(String::new());
+        }
         let mut summary = None;
-        for mut level in levels {
+        for (depth, mut level) in levels.into_iter().enumerate() {
             if let Some(later) = summary.take() {
                 level.push(later);
             }
             summary = match level.len() {
                 0 => None,
                 1 => level.pop(),
-                _ => Some(merge(&level, &mut summarize)?),
+                _ => Some(merge(&level, end, depth + 1, &mut summarize, &mut cache)?),
             };
         }
         let summary = summary.expect("at least one part");

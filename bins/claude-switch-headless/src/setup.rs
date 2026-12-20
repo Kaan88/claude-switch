@@ -151,7 +151,7 @@ pub fn config(
     c.cwd = cwd.to_path_buf();
     c.effort = args.effort;
     c.context_window = endpoint.context_window;
-    c.compaction = Some(claude_switch_agent::compaction::Policy::local(endpoint.compact.clone()));
+    c.compaction = Some(claude_switch_agent::compaction::Policy::local(endpoint.compact.clone()).in_background());
     c.subagent_models = endpoint.models.clone();
     if let Some(n) = args.max_turns {
         c.max_turns = n;
