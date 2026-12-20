@@ -49,8 +49,15 @@ pub struct DeleteGuard {
     pub coverage: Option<crate::auto_handover::Stamp>,
     /// The account copy's transcript and its stamp at verification. Sibling
     /// files can change without either transcript changing.
-    pub account_copy: Option<(PathBuf, crate::auto_handover::Stamp)>,
+    pub account_copy: Option<AccountCopyProof>,
     pub carry_copy: Option<CarryCopy>,
+}
+
+#[derive(Clone, Debug)]
+pub struct AccountCopyProof {
+    pub original: crate::auto_handover::Stamp,
+    pub copy: PathBuf,
+    pub verified: crate::auto_handover::Stamp,
 }
 
 enum WorkerOutcome {
@@ -515,11 +522,14 @@ impl AppState {
                         return Err("The original transcript changed before deletion. Nothing was deleted.".into());
                     }
                 }
-                if let Some((copy, verified)) = &guard.account_copy {
-                    if !claude_switch_core::duplicates::sibling_folder_covered(&worker_file, copy) {
+                if let Some(proof) = &guard.account_copy {
+                    if !claude_switch_core::duplicates::sibling_folder_covered(&worker_file, &proof.copy) {
                         return Err(crate::account_copy::FILES_UNVERIFIED.into());
                     }
-                    if crate::auto_handover::stamp(copy) != Some(*verified) {
+                    if crate::auto_handover::stamp(&worker_file) != Some(proof.original) {
+                        return Err("The original changed after Switch verified the copy.".into());
+                    }
+                    if crate::auto_handover::stamp(&proof.copy) != Some(proof.verified) {
                         return Err("The copy changed after Switch verified its history.".into());
                     }
                 }

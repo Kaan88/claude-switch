@@ -286,6 +286,7 @@ pub struct ConversationHistory {
     active: Active,
     turns: Vec<String>,
     records: Vec<(u64, [u8; 32])>,
+    calls: crate::records::Calls,
     uncertain: bool,
 }
 
@@ -296,6 +297,7 @@ impl ConversationHistory {
         use super::{LineKind, incoming};
         // Keep the ordered proof separate from the message IDs used to
         // recognize partial forks. Enqueues and resume metadata can lack IDs.
+        self.calls.add(value);
         match crate::duplicates::fork_digest(value) {
             Ok(Some(digest)) => self.records.push((offset, digest)),
             Ok(None) => {}
@@ -354,7 +356,12 @@ impl ConversationHistory {
     /// Require the retained turns in order and consistent links where the two
     /// histories share records (including intervening compaction boundaries).
     pub fn covers(&mut self, original: &mut Self) -> bool {
-        if self.uncertain || original.uncertain || original.retained().next().is_none() {
+        // A call only its announcement tells of is nowhere else to be compared.
+        if self.uncertain
+            || original.uncertain
+            || !original.calls.all_recorded()
+            || original.retained().next().is_none()
+        {
             return false;
         }
         let covered = {

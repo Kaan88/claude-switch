@@ -29,7 +29,7 @@ left off. Ask me before any decision the roadmap leaves open, with your suggeste
   own merge commit, after CI passed on all three systems for the whole set.
 - **Merged too:** M6's sandbox with auto mode on Linux and macOS, and the fixes from the Fable
   review below.
-- **Not started:** the sandbox on Windows (auto mode is not offered there until it exists).
+- **Windows sandbox:** [MXC ProcessContainer](NATIVE-WINDOWS-SANDBOX.md), disabled pending owner approval.
 - **Built, not shipped:** M6's headless binary, `claude-switch-headless`
   ([NATIVE-AGENT-HEADLESS.md](NATIVE-AGENT-HEADLESS.md)). Left: a run against a real model, the
   bridge's side in claude-workers, and the owner's word on putting it in a release.
@@ -63,15 +63,23 @@ Each was built and tested on a Linux cloud machine with stand-ins; this PC is th
    runs from its `context.db`), read only; `-- --since YYYY-MM-DD` narrows it.
 6. **Auto mode (M6):** on Linux and macOS, the tab menu's "Auto mode: run commands in a sandbox
    without asking", and "Let auto mode use the network". On Linux it needs kernel 6.2 or later.
-   Not built for Windows yet; Codex's `windows-sandbox-rs` needs a one-time elevated setup, and
-   only this PC can test it.
+   On Windows only the availability probe is approved on the owner's PC. Run MXC tests on a
+   disposable VM or a hosted Windows runner. No elevated setup is needed.
 
 ## Settings to set
 
-- **Settings › Native agent › Wait for a cold cache:** the gateway's idle time, 30 minutes now. Once
-  claude-workers #55 lands and keeps session conversations for an hour, set 55.
-- **Settings › Handovers:** the handover point (400K for the owner) is also the native compaction
-  cap; "continue in the same session" makes native tabs compact rather than hand over.
+- **Settings › Native agent › each endpoint's Wait for a cold cache:** the wait is each endpoint's
+  own now, under the endpoint beside its key, not one value at the bottom of the page. On
+  "Default (N minutes)" it follows the format: 55 for Anthropic, 28 for OpenAI-compatible (Codex),
+  30 for a ChatGPT sign-in. All three are estimates set just before the gateway lets an idle
+  conversation go: claude-workers #55 is closed (PR #56: 59 minutes for Claude) and #54's Codex
+  part is done (PR #57: 30 minutes, so a GPT tab lands early too). There is nothing to set unless
+  your gateway differs. A Responses endpoint with an API key never lands early and has no row. A
+  single wait saved before was taken over by every endpoint and leaves the file at the first save:
+  one that shows 55 or 60 minutes on an OpenAI-compatible endpoint keeps that until you choose
+  Default.
+- **Settings › Handovers:** the handover point (400K for the owner) is also the native compaction cap. "Where it
+  continues" is for Claude tabs only: a native tab always compacts in the same session, quietly, whatever it says.
 - **SearXNG:** its `settings.yml` must list `json` under `search.formats`, or WebSearch is refused
   with 403. Add it under Settings › Native agent › Web search.
 - **Gateway:** run it with the session header honoured (claude-workers #53, merged). After #55, the
@@ -85,8 +93,8 @@ Each was built and tested on a Linux cloud machine with stand-ins; this PC is th
 | #47 | Each model's context window in `/v1/models` | closed |
 | #48 | Continue the same CLI session across a conversation's user turns | closed (#53) |
 | #49 | Per-response usage and Codex's own failures | closed |
-| #54 | Keep Codex (and optionally agy) conversations warm across user turns | open |
-| #55 | Keep session conversations idle for the agent's cache life, not `--followup-timeout` | open |
+| #54 | Keep Codex (and optionally agy) conversations warm across user turns | open (Codex part done by #57; the optional agy part left open) |
+| #55 | Keep session conversations idle for the agent's cache life, not `--followup-timeout` | closed (#56) |
 
 ## Decisions taken (2026-12-19)
 

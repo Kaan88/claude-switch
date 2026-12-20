@@ -53,6 +53,19 @@ pub fn main(args: &[String]) -> i32 {
     let mut extra: Vec<String> = header_args(&text, &script, &work);
     extra.extend(args[3..].iter().cloned());
     let name = script.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| "stream".into());
+    let copies: Vec<&str> = ops
+        .iter()
+        .filter_map(|op| match op {
+            Op::TsCopy(name) => Some(name.as_str()),
+            _ => None,
+        })
+        .collect();
+    let manifest = out.join(format!("{name}.transcripts.json"));
+    let save_manifest = |complete| std::fs::write(&manifest, json!({"copies":copies, "complete":complete}).to_string());
+    if let Err(e) = save_manifest(false) {
+        eprintln!("{}: {e}", manifest.display());
+        return 1;
+    }
     let mut run = match Run::start(&workdir, &out, &name, extra) {
         Ok(run) => run,
         Err(e) => {
@@ -77,7 +90,18 @@ pub fn main(args: &[String]) -> i32 {
     for why in done.failed {
         eprintln!("not scrubbed: {why}");
     }
+    if code == 0
+        && let Err(e) = save_manifest(true)
+    {
+        eprintln!("{}: {e}", manifest.display());
+        return 1;
+    }
     code
+}
+
+pub(crate) fn transcript_name(name: &str) -> Option<String> {
+    (!name.is_empty() && name.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_')))
+        .then(|| format!("{name}.transcript.jsonl"))
 }
 
 /// `REC_ENV`'s `NAME=value` pairs, separated by `;`.
@@ -705,11 +729,10 @@ impl Run {
         let project = self.project_dir();
         let session = self.current_session();
         let source = project.join(format!("{session}.jsonl"));
-        let target = self.out.join(format!("{name}.transcript.jsonl"));
-        match std::fs::copy(&source, &target) {
-            Ok(n) => self.note(&format!("tscopy {name}: {session}.jsonl, {n} bytes")),
-            Err(e) => self.note(&format!("tscopy {name}: {session}.jsonl: {e}")),
-        }
+        let target = self.out.join(transcript_name(name).ok_or("Invalid transcript copy name.")?);
+        let n = std::fs::copy(&source, &target)
+            .map_err(|e| format!("tscopy {name}: could not copy {} ({e})", source.display()))?;
+        self.note(&format!("tscopy {name}: {session}.jsonl, {n} bytes"));
         let agents = project.join(&session).join("subagents");
         if agents.is_dir() {
             let dir = self.out.join(format!("{name}.subagents"));

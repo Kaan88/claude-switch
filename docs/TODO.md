@@ -54,6 +54,12 @@ Updated 2026-12-14. Read `DESIGN.md` first.
 
 ## Open
 
+- **A save that ends can undo another window's endpoint change** (found 2026-12-20 in the review of #166; older than it).
+  `crates/core/src/config.rs`, `carry_edits`, from `config_applied` in `bins/claude-switch/src/state/recovery.rs`: a save that did
+  not touch `nativeAgent` brings another window's endpoint change into its result; an endpoint edited here meanwhile is carried by
+  putting this window's whole `nativeAgent` on top, which brings back a removed endpoint or undoes that change, and the follow-up
+  save writes it. The carried group needs the field-by-field merge `save_changes` already does.
+
 - **Native tabs: everything that is left, for the next release** (owner, 2026-12-20: "do all items related to native tabs
   now"). The list by branch is in `docs/NATIVE-AGENT-ROADMAP.md`, M6. First of them: a long turn that fills the model's
   window fails, and nothing goes on by itself (`native_chat_tab.rs` `check_native_points` compacts only an idle tab).
@@ -72,10 +78,8 @@ Updated 2026-12-14. Read `DESIGN.md` first.
 
 - **Claude Code 2.1.332 to 2.1.353 against Switch** (read 2026-12-20: changelog, docs, strings in the installed program, our
   code; nothing was seen in the running app, though 2.1.353 passed the compatibility check). Most urgent first:
-  1. **Unknown transcript record types count as "the conversation changed"** (being fixed, branch
-     `fix/transcript-record-types`): `api-request-route`, `call-started`, `repl-mode`, `file-history-delta` are missing at
-     `auto_handover.rs:385`, `handed_over.rs:104`, `duplicates.rs:70`. Expected: finished summaries judged stale, originals not
-     cleaned up, duplicates skipped, account copies not verified.
+  1. Done (2026-12-20, see "Completed follow-ups"): transcript record types Switch did not know counted as "the
+     conversation changed".
   2. **"Blocked by auto mode: Run anyway?" has no card in Chat** (since 2.1.347; since 2.1.353 only when auto mode gives a
      reason). `question/screens.rs:80` and `screen_permission_prompt` in `attention.rs` know only "Do you want to…" and
      "Would you like to…", so the "needs you" mark may be missing too. Record a block with a reason first. Offer once,
@@ -196,11 +200,11 @@ Updated 2026-12-14. Read `DESIGN.md` first.
   callback, the model list, two turns, refresh and revocation. The ID token's
   signature is not checked (only its nonce; the token came straight from OpenAI over TLS). M4 is built.
 - **Native agent M5, long sessions, in and out, retirement** (roadmap M5). Done: L1 (compaction, as E2 chose:
-  `/compact` and "Compact this conversation" in the tab's menu, and the automatic point when Settings › Handovers
-  continues in the same session; the summary is written by the handover writer in Settings, with the tab's own model only
+  `/compact` and "Compact this conversation" in the tab's menu, and the automatic point of Settings › Handovers, always
+  a compaction in the same session and a quiet one; the summary is written by the handover writer in Settings, with the tab's own model only
   when no other can, and the session goes on from it in the same file; at the Settings point it lands at once, and on a
   tab whose cache lasts between turns an automatic one may land from half the point once the tab has been idle for the
-  wait in Settings › Native agent, 30 minutes by default). L9 (WebSearch, as E8 chose: a list of
+  wait of its endpoint in Settings › Native agent, each endpoint's own: 55, 28 or 30 minutes by format). L9 (WebSearch, as E8 chose: a list of
   search providers in Settings › Native agent, SearXNG, Brave Search, Tavily or Exa, one used at a time, keys in the
   credential store; SearXNG answers only once its `settings.yml` lists `json` under `search.formats`; it asks before
   each search). L7 (docs: `docs/NATIVE-AGENT.md` and the README; OpenCode stays the default and is not
@@ -667,6 +671,17 @@ Memory, CPU, sessions, first checks:
 - **Native agent A8 and A9: ChatGPT sign-in check** (2026-12-20). The owner's first live example verified the
   grant lifecycle and accepted both system prompt forms. Signed-in requests now use a leading developer
   message with a session fallback. The longer cache comparison is covered by the stand-in tests.
+
+- **Claude Code's newer transcript records** (2026-12-20, `crates/core/src/records.rs`, item 1 of "Claude Code 2.1.332 to
+  2.1.353 against Switch"). One list instead of four says what each record type is. `api-request-route`, `repl-mode`,
+  `denial-counts` and `history-suppression` are bookkeeping; `call-started` and `file-history-delta` announce a running
+  call, so they are ignored only once the call's own message (for a skill's tail: its result) is there; `continued-in`
+  and any type nobody has classified keep the session. A successor counts as started only by a real turn. The
+  compatibility check fails on an unclassified type, and `recorder records <folder>` looks for them in real sessions.
+  Checked with invented transcripts and by type names over this PC's sessions; not seen in the running app, and no
+  compatibility run was made with it.
+- **Settings › Native agent refreshes its endpoints after a save** (#166). The open page rebuilds
+  when a save brings in another window's endpoint changes, and its controls follow each endpoint.
 
 - **Native agent N9: the memory sampler** (2026-12-19, `tools/agent-mem.ps1`). The steps for the owner's PC are in
   the plan, section 7; the numbers are still to be taken.

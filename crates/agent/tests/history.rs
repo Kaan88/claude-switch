@@ -130,11 +130,12 @@ fn a_last_line_cut_short_is_dropped_not_fatal() {
     let mut bytes = std::fs::read(&file).unwrap();
     bytes.extend_from_slice(br#"{"type":"user","message":{"role":"user","content":"cut sh"#);
     std::fs::write(&file, &bytes).unwrap();
-    let (history, conversation) = History::open(&file, "sess-1", Path::new("/w"), "sonnet").unwrap();
+    let (history, conversation) =
+        History::open(&file, "sess-1", Path::new("/w"), "sonnet", Default::default()).unwrap();
     assert_eq!(conversation.len(), 2);
     // The next record starts on a line of its own.
     history.message(&Message::user().with_text("after").with_generated_id_if_missing(), None).unwrap();
-    let (_, again) = History::open(&file, "sess-1", Path::new("/w"), "sonnet").unwrap();
+    let (_, again) = History::open(&file, "sess-1", Path::new("/w"), "sonnet", Default::default()).unwrap();
     assert_eq!(again.len(), 3);
 }
 
@@ -172,9 +173,9 @@ fn tool_turn(history: &History) {
 fn tool_calls_and_results_round_trip() {
     let dir = Dir::new("tools");
     let file = dir.0.join("s.jsonl");
-    let (history, _) = History::open(&file, "sess-1", Path::new("/w"), "sonnet").unwrap();
+    let (history, _) = History::open(&file, "sess-1", Path::new("/w"), "sonnet", Default::default()).unwrap();
     tool_turn(&history);
-    let (_, read) = History::open(&file, "sess-1", Path::new("/w"), "sonnet").unwrap();
+    let (_, read) = History::open(&file, "sess-1", Path::new("/w"), "sonnet", Default::default()).unwrap();
     assert_eq!(read.len(), 6);
     let tool_result = &serde_json::to_value(&read.messages()[4]).unwrap();
     assert!(tool_result.to_string().contains("declined"));
@@ -185,7 +186,7 @@ fn tool_calls_and_results_round_trip() {
 fn switchs_transcript_reader_sees_prompts_answers_and_tool_cards() {
     let dir = Dir::new("reader");
     let file = dir.0.join("s.jsonl");
-    let (history, _) = History::open(&file, "sess-1", Path::new("/w"), "sonnet").unwrap();
+    let (history, _) = History::open(&file, "sess-1", Path::new("/w"), "sonnet", Default::default()).unwrap();
     tool_turn(&history);
     let reader = Reader::open(&file, 1 << 20).unwrap();
     let kinds: Vec<&ItemKind> = reader.items().map(|(_, item)| &item.kind).collect();
@@ -207,10 +208,15 @@ fn switchs_transcript_reader_sees_prompts_answers_and_tool_cards() {
 
 #[test]
 fn the_handover_reads_prompts_files_and_commands() {
+    use std::io::Write as _;
     let dir = Dir::new("handover");
     let file = dir.0.join("s.jsonl");
-    let (history, _) = History::open(&file, "sess-1", Path::new("/w"), "sonnet").unwrap();
+    let (history, _) = History::open(&file, "sess-1", Path::new("/w"), "sonnet", Default::default()).unwrap();
+    history.message(&Message::user().with_text("Before the torn line"), None).unwrap();
+    std::fs::OpenOptions::new().append(true).open(&file).unwrap().write_all(b"{\"type\":\"torn\xff\n").unwrap();
     tool_turn(&history);
+    let reader = Reader::open(&file, 1 << 20).unwrap();
+    assert!(reader.items().any(|(_, item)| matches!(&item.kind, ItemKind::Assistant { markdown, .. } if markdown.contains("Done: the test passes now."))));
     let session = claude_switch_core::sessions::read_transcript(&file).expect("a session");
     let handover = claude_switch_core::compact::Handover::read(session, "native".into()).unwrap();
     let mut seen = String::new();
@@ -224,6 +230,39 @@ fn the_handover_reads_prompts_files_and_commands() {
     assert!(markdown.contains("Fix the failing test please"), "{markdown}");
     assert!(markdown.contains("/w/src/lib.rs"), "{markdown}");
     assert!(markdown.contains("cargo test"), "{markdown}");
+}
+
+#[test]
+fn both_readers_keep_the_message_before_a_misplaced_replacement() {
+    use std::io::Write as _;
+    let dir = Dir::new("misplaced-replacement");
+    let file = dir.0.join("s.jsonl");
+    let (history, _) = History::open(&file, "sess-1", Path::new("/w"), "sonnet", Default::default()).unwrap();
+    history.message(&Message::user().with_text("Keep this exchange"), None).unwrap();
+    let intended = std::fs::metadata(&file).unwrap().len();
+    history.message(&Message::assistant().with_text("Another window answered"), None).unwrap();
+    let mut writer = std::fs::OpenOptions::new().append(true).open(&file).unwrap();
+    writeln!(
+        writer,
+        "{}",
+        serde_json::json!({
+            "type": "native-agent", "op": "replace", "conversation": [], "replacesAt": intended
+        })
+    )
+    .unwrap();
+
+    let (_, replay) = History::open(&file, "sess-1", Path::new("/w"), "sonnet", Default::default()).unwrap();
+    assert_eq!(replay.len(), 2);
+    let session = claude_switch_core::sessions::read_transcript(&file).unwrap();
+    let handover = claude_switch_core::compact::Handover::read(session, "native".into()).unwrap();
+    let mut included = false;
+    handover
+        .make("", claude_switch_core::compact::PART_CHARS, |body| {
+            included |= body.contains("Another window answered");
+            Ok(r#"{"goal":"test the transcript"}"#.into())
+        })
+        .unwrap();
+    assert!(included);
 }
 
 #[test]
@@ -345,7 +384,7 @@ fn a_rename_wins_over_the_models_title() {
     let file = dir.0.join("s.jsonl");
     let model = FakeModel::start(vec![]);
     {
-        let (h, _) = History::open(&file, "sess-1", Path::new("/tmp"), "sonnet").unwrap();
+        let (h, _) = History::open(&file, "sess-1", Path::new("/tmp"), "sonnet", Default::default()).unwrap();
         h.set_title("From the model").unwrap();
     }
     std::fs::OpenOptions::new()

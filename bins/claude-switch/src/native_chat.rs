@@ -8,8 +8,8 @@
 //! Commands the agent does not have (models, agents, slash commands, compaction, undo, sessions)
 //! are answered with a notice and their text put back, never dropped.
 
-use std::collections::{BTreeMap, VecDeque};
-use std::sync::{Arc, Mutex};
+use std::collections::BTreeMap;
+use std::sync::{Arc, Mutex, Weak};
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use claude_switch_agent::shown::{Shown, ShownKind};
@@ -34,11 +34,24 @@ use serde_json::Value;
 use std::path::{Path, PathBuf};
 
 pub type Wake = Arc<dyn Fn() + Send + Sync>;
+/// A written summary with the conversation's version it covers, or why there is none.
+pub type Summarized = Result<(String, u64), String>;
+const CONTEXT_FULL: &str = "The conversation no longer fits the model. Hand it over to a new tab.";
+#[derive(Debug)]
+pub enum CompactionOutcome {
+    Applied,
+    Discarded,
+    Failed,
+}
+pub const ENDPOINT_CHANGED: &str =
+    "This tab's endpoint changed. Choose a model again or restore the endpoint in Settings.";
 
 /// What the tab reads of its chat without the pane: the context in use and how the last turn
 /// ended, for the handover point (N8).
 #[derive(Default, Debug)]
 pub struct Meter {
+    pub endpoint_changed: std::sync::atomic::AtomicBool,
+    pub history_changed: std::sync::atomic::AtomicBool,
     /// Tokens in the context at the newest model call.
     pub tokens: std::sync::atomic::AtomicU64,
     /// The last turn ended because the conversation no longer fits the model.
@@ -57,14 +70,21 @@ pub struct Meter {
     pub allow_mcp: Mutex<Vec<(String, String)>>,
     /// `/compact` was asked (M5 L1): the window writes the summary once the tab is idle.
     pub compact: std::sync::atomic::AtomicBool,
-    /// The session's version (`Session::version`): a summary applies only to the conversation
-    /// it was written from.
-    pub version: std::sync::atomic::AtomicU64,
+    /// Access to the session for history reads and close, while the pane owns it.
+    session: Mutex<Weak<Session>>,
     /// Since when the tab is idle, for the cold-cache rule; `None` while a turn runs.
     pub idle_since: Mutex<Option<std::time::Instant>>,
-    /// A summary the window wrote and the version it was written from, or why none was. The
-    /// pane compacts the session with it at its next drain.
-    pub compacted: Mutex<Option<Result<(String, u64), String>>>,
+    /// A summary the window wrote and the version it was written from, or why none was, with
+    /// whether it is an automatic one, said by its muted line alone. The pane compacts the
+    /// session with it at its next drain.
+    pub compacted: Mutex<Option<(bool, Summarized)>>,
+    pub compaction_outcome: Mutex<Option<CompactionOutcome>>,
+}
+
+impl Meter {
+    pub(crate) fn session(&self) -> Option<Arc<Session>> {
+        self.session.lock().unwrap().upgrade()
+    }
 }
 
 /// The saved sessions a tab's `/sessions` picker offers, newest first. Run off the window thread.
@@ -88,7 +108,8 @@ pub const CLIENT_COMMANDS: &[&str] = &["model", "redo", "sessions", "undo"];
 pub const NOT_HERE: &str = "The native agent does not do that yet.";
 /// Said when `/compact` is taken: the summary is written with the handover writer in Settings.
 pub const COMPACTING: &str = "Writing a summary to compact this conversation, with the handover writer in Settings…";
-/// Said once the conversation is compacted.
+/// Said once a compaction that was asked for (`/compact` or the menu) has landed. An automatic one
+/// is quiet: the muted line alone.
 pub const COMPACTED: &str =
     "Compacted: the model goes on from the summary. The earlier conversation stays above and in its file.";
 
@@ -128,18 +149,18 @@ pub struct NativePort {
 }
 
 struct Inner {
-    session: Session,
+    session: Arc<Session>,
     status: Status,
     status_changed: bool,
+    endpoint_warning: bool,
+    history_warning: bool,
     items: BTreeMap<ItemId, Item>,
     /// The conversation's version the items were built from; `None` before the first build.
     built: Option<u64>,
     /// Pieces streamed but not yet in the stored conversation: message id, text, reasoning.
     live: Vec<(String, String, bool)>,
     /// Sent messages not in the conversation yet, oldest first, with their text.
-    waiting: VecDeque<(String, PromptText)>,
-    /// How many prompts the conversation showed at the last build.
-    prompts: usize,
+    waiting: BTreeMap<String, (String, PromptText)>,
     /// Updates that go out before the next items and status (text put back).
     early: Vec<Update>,
     /// Stop and send the held messages once the turn has stopped ("Stop and send now").
@@ -223,6 +244,16 @@ impl NativePort {
         self
     }
 
+    pub fn with_unsent(self, unsent: Vec<crate::opencode_chat::types::Unsent>) -> Self {
+        {
+            let mut inner = self.inner.lock().unwrap();
+            for prompt in unsent {
+                inner.set_outgoing(&prompt.id, prompt.text, SendState::Held);
+            }
+        }
+        self
+    }
+
     pub fn new(
         session: Session,
         model: ModelRef,
@@ -230,6 +261,8 @@ impl NativePort {
         meter: Arc<Meter>,
         wake: Wake,
     ) -> NativePort {
+        let session = Arc::new(session);
+        *meter.session.lock().unwrap() = Arc::downgrade(&session);
         let images = claude_switch_agent::probe::takes_pictures(session.format(), &model.id);
         let mut status = Status {
             link: LinkState::Ready { version: "native".into() },
@@ -245,6 +278,7 @@ impl NativePort {
             ..Status::default()
         };
         status.title = session.title();
+        status.notice = session.writer_status().err();
         status.revert = session.staged().map(|s| revert_info(&s, session.cwd(), 0));
         status.client_commands = Some(CLIENT_COMMANDS);
         status.panels.context.limit = context_window;
@@ -252,13 +286,14 @@ impl NativePort {
             session,
             status,
             status_changed: true,
+            endpoint_warning: false,
+            history_warning: false,
             items: BTreeMap::new(),
             built: None,
             live: Vec::new(),
-            waiting: VecDeque::new(),
+            waiting: BTreeMap::new(),
             forms: BTreeMap::new(),
             pictures: BTreeMap::new(),
-            prompts: 0,
             early: Vec::new(),
             send_after_stop: false,
             context_window,
@@ -323,13 +358,45 @@ impl Inner {
     }
 
     fn send_text(&mut self, id: String, text: PromptText) {
+        let was_read_only = self.session.writer_status().is_err();
+        let before = was_read_only.then(|| (self.session.conversation(), self.session.staged()));
+        match self.session.try_take_writer() {
+            Ok(_) if was_read_only => {
+                self.status.notice = None;
+                self.status.title = self.session.title();
+                let staged = self.session.staged();
+                let (conversation_changed, undo_changed) = before
+                    .map(|(conversation, undo)| (conversation != self.session.conversation(), undo != staged))
+                    .unwrap_or_default();
+                let notice = match (conversation_changed || self.session.is_asking(), undo_changed) {
+                    (true, true) => Some("The conversation and staged undo changed. Review them, then send again."),
+                    (true, false) => Some("The conversation changed. Review it, then send again."),
+                    (false, true) => Some("The staged undo changed. Review it, then send again."),
+                    (false, false) => None,
+                };
+                self.status.revert = staged.map(|s| revert_info(&s, self.session.cwd(), 0));
+                self.status_changed = true;
+                if let Some(notice) = notice {
+                    self.status.outgoing.retain(|outgoing| outgoing.id != id);
+                    self.early.push(Update::PutBack { id, text });
+                    self.notice(notice);
+                    return;
+                }
+            }
+            Ok(_) => {}
+            Err(why) => {
+                self.set_outgoing(&id, text, SendState::Held);
+                self.notice(&why);
+                return;
+            }
+        }
         let idle = !self.session.is_running();
         let pictures =
             text.pictures.iter().filter_map(|p| Some((p.media_type.clone(), STANDARD.encode(p.bytes()?)))).collect();
-        self.session.send(claude_switch_agent::Prompt { text: text.full.clone(), pictures });
+        let submission = self.session.send(claude_switch_agent::Prompt { text: text.full.clone(), pictures });
         let state = if idle { SendState::Sending } else { SendState::Queued };
         self.set_outgoing(&id, text.clone(), state);
-        self.waiting.push_back((id, text));
+        self.waiting.insert(submission, (id, text));
         self.start_turn();
     }
 
@@ -524,7 +591,11 @@ impl Inner {
                 // A queued message is still in the session's queue until the step's results are
                 // in; one that already went in cannot come back.
                 let back = match o.state {
-                    SendState::Queued => self.session.take_back(&o.text.full),
+                    SendState::Queued => self
+                        .waiting
+                        .iter()
+                        .find(|(_, (id, _))| id == &o.id)
+                        .is_some_and(|(id, _)| self.session.take_back_submission(id)),
                     SendState::Sending => false,
                     _ => true,
                 };
@@ -533,7 +604,7 @@ impl Inner {
                     return;
                 }
                 let o = self.status.outgoing.remove(i);
-                self.waiting.retain(|(w, _)| *w != o.id);
+                self.waiting.retain(|_, (w, _)| *w != o.id);
                 self.early.push(Update::PutBack { id: o.id, text: o.text });
                 self.status_changed = true;
             }
@@ -642,8 +713,15 @@ impl Inner {
             }
             Command::Compact { operation, .. } => {
                 self.ack(operation);
+                if self.meter.history_changed.load(std::sync::atomic::Ordering::Relaxed) {
+                    return;
+                }
                 self.meter.compact.store(true, std::sync::atomic::Ordering::Relaxed);
-                self.notice(COMPACTING);
+                self.notice(if self.status.revert.is_some() {
+                    "Compaction waits for Redo or the next message."
+                } else {
+                    COMPACTING
+                });
             }
             Command::SendCommitRevert { operation, id, text, expected } => {
                 self.ack(operation);
@@ -656,9 +734,6 @@ impl Inner {
                     Ok(()) => {
                         self.status.revert = None;
                         self.status_changed = true;
-                        // The undone prompts left the conversation: the outbox counts from here.
-                        self.prompts =
-                            self.session.shown().iter().filter(|s| matches!(s.kind, ShownKind::Prompt(_))).count();
                         self.send_text(id, text);
                     }
                     Err(e) => {
@@ -692,12 +767,12 @@ impl Inner {
                 }
             }
             Command::Model(m) => {
-                if self.status.model.as_ref() != Some(&m) {
+                if self.status.model.as_ref() != Some(&m)
+                    || self.meter.endpoint_changed.load(std::sync::atomic::Ordering::Relaxed)
+                {
                     if self.session.is_running() || self.session.is_asking() {
                         self.notice("The model changes once this turn is over.");
                     }
-                    self.status.model = Some(m.clone());
-                    self.status_changed = true;
                     *self.meter.switch.lock().unwrap() = Some(m);
                 }
             }
@@ -748,7 +823,13 @@ impl Inner {
             Event::Reasoning { message, text } => self.stream(message, text, true),
             Event::ToolCall { .. } | Event::ToolResult { .. } => {}
             // For programs without a window (the headless binary).
-            Event::Taken(_) | Event::Calling | Event::Retry(_) | Event::Declined { .. } => {}
+            Event::Taken(submission) => {
+                if let Some((id, _)) = self.waiting.remove(&submission) {
+                    self.status.outgoing.retain(|o| o.id != id);
+                    self.status_changed = true;
+                }
+            }
+            Event::Calling | Event::Retry(_) | Event::Declined { .. } => {}
             Event::Usage(u) => {
                 self.meter.tokens.store(u.input + u.output, std::sync::atomic::Ordering::Relaxed);
                 let context = &mut self.status.panels.context;
@@ -786,12 +867,12 @@ impl Inner {
                 self.add_ask(&session, id, name, input, None);
             }
             Event::Children => self.children(),
-            Event::Unsent(texts) => {
+            Event::Unsent(prompts) => {
                 // The queued messages the stopped turn did not take: held for the user.
-                let n = texts.len().min(self.waiting.len());
-                let held: Vec<_> = self.waiting.drain(self.waiting.len() - n..).collect();
-                for (id, text) in held {
-                    self.set_outgoing(&id, text, SendState::Held);
+                for prompt in prompts {
+                    if let Some((id, text)) = self.waiting.remove(&prompt.id) {
+                        self.set_outgoing(&id, text, SendState::Held);
+                    }
                 }
             }
             Event::Shells => self.shells(),
@@ -822,9 +903,7 @@ impl Inner {
                             Failure::Auth => {
                                 "The gateway refused the key. Check it in Settings › Native agent.".to_owned()
                             }
-                            Failure::ContextFull => {
-                                "The conversation no longer fits the model. Hand it over to a new tab.".to_owned()
-                            }
+                            Failure::ContextFull => CONTEXT_FULL.to_owned(),
                             Failure::Exhausted => "The gateway's account is out of usage for now.".to_owned(),
                             Failure::Other => message.chars().take(300).collect(),
                         };
@@ -850,8 +929,24 @@ impl Inner {
     }
 
     /// Compacts the session with the summary the window wrote (M5 L1), or says why it did not.
-    fn compacted(&mut self, result: Result<(String, u64), String>) {
-        let applied = result.and_then(|(summary, basis)| self.session.compact(&summary, basis));
+    /// An automatic one (`quiet`) lands as the muted line alone, and a summary of a conversation
+    /// that moved on meanwhile, or is not at rest, is dropped without a word: the window writes it
+    /// again at the next idle. A failure is said either way.
+    fn compacted(&mut self, result: Summarized, quiet: bool) -> CompactionOutcome {
+        let applied = match result {
+            Ok((summary, basis)) => {
+                if quiet
+                    && (self.session.is_running()
+                        || self.session.is_asking()
+                        || self.session.version() != basis
+                        || self.status.revert.is_some())
+                {
+                    return CompactionOutcome::Discarded;
+                }
+                self.session.compact(&summary, basis)
+            }
+            Err(why) => Err(why),
+        };
         match applied {
             Ok(()) => {
                 self.meter.tokens.store(0, std::sync::atomic::Ordering::Relaxed);
@@ -859,9 +954,23 @@ impl Inner {
                 let context = &mut self.status.panels.context;
                 context.tokens = None;
                 context.percent = None;
-                self.notice(COMPACTED);
+                if self.status.notice.as_deref() == Some(CONTEXT_FULL) {
+                    self.status.notice = None;
+                }
+                self.status_changed = true;
+                if !quiet {
+                    self.notice(COMPACTED);
+                }
+                CompactionOutcome::Applied
             }
-            Err(why) => self.notice(&why),
+            Err(why) => {
+                if self.session.history_file().is_some_and(|h| h.is_current().ok() == Some(false)) {
+                    self.meter.history_changed.store(true, std::sync::atomic::Ordering::Relaxed);
+                } else {
+                    self.notice(&why);
+                }
+                CompactionOutcome::Failed
+            }
         }
     }
 
@@ -889,21 +998,32 @@ impl Inner {
             self.status_changed = true;
         }
         let mut out = std::mem::take(&mut self.early);
+        let compacted = self.meter.compacted.lock().unwrap().take();
+        if let Some((quiet, result)) = compacted {
+            let outcome = self.compacted(result, quiet);
+            *self.meter.compaction_outcome.lock().unwrap() = Some(outcome);
+        }
         let items = if self.viewing.is_some() { self.build_child() } else { self.build() };
         if let Some(items) = items {
             out.push(items);
         }
-        let compacted = self.meter.compacted.lock().unwrap().take();
-        if let Some(result) = compacted {
-            self.compacted(result);
-            if let Some(items) = self.build() {
-                out.push(items);
+        self.activity();
+        if !self.history_warning && self.meter.history_changed.load(std::sync::atomic::Ordering::Relaxed) {
+            self.history_warning = true;
+            self.notice("This conversation has continued in another window. Close and reopen this tab to reload it.");
+        }
+        let endpoint_changed = self.meter.endpoint_changed.load(std::sync::atomic::Ordering::Relaxed);
+        if self.endpoint_warning != endpoint_changed {
+            self.endpoint_warning = endpoint_changed;
+            if endpoint_changed {
+                self.notice(ENDPOINT_CHANGED);
+            } else if self.status.notice.as_deref() == Some(ENDPOINT_CHANGED) {
+                self.status.notice = None;
+                self.status_changed = true;
             }
         }
-        self.activity();
         let idle = self.status.run == RunState::Idle && self.status.asks.is_empty();
         self.meter.idle.store(idle, std::sync::atomic::Ordering::Relaxed);
-        self.meter.version.store(self.session.version(), std::sync::atomic::Ordering::Relaxed);
         let mut since = self.meter.idle_since.lock().unwrap();
         if !idle {
             *since = None;
@@ -1241,14 +1361,10 @@ impl Inner {
         let mut items = BTreeMap::new();
         let mut message_ids = BTreeMap::new();
         let mut known = std::collections::HashSet::new();
-        let mut prompts = 0;
         let mut next = 0;
         for s in &shown {
             if let Some(id) = &s.message_id {
                 known.insert(id.clone());
-            }
-            if matches!(s.kind, ShownKind::Prompt(_)) {
-                prompts += 1;
             }
             next = next.max(s.message + 1);
             if s.message < cutoff || undone.is_some_and(|at| s.message >= at) {
@@ -1301,14 +1417,6 @@ impl Inner {
             };
             items.insert(id, Item { timestamp: None, kind });
         }
-        // Messages that are in the conversation now leave the outbox.
-        for _ in self.prompts..prompts {
-            if let Some((id, _)) = self.waiting.pop_front() {
-                self.status.outgoing.retain(|o| o.id != id);
-                self.status_changed = true;
-            }
-        }
-        self.prompts = prompts;
         let session = (!items.is_empty() || !self.status.outgoing.is_empty()).then(|| self.session.id().to_owned());
         if session != self.status.session {
             self.status.session = session;

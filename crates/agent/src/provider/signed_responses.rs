@@ -24,19 +24,19 @@ use oi_kit_providers::openai_compatible::stream_responses_compat;
 use rmcp::model::Tool;
 use serde_json::{Value, json};
 
-use super::Instructions;
+use super::OpenAiStream;
 use crate::chatgpt::{Reservation, Signed};
 
 pub(super) struct SignedResponses {
     client: ApiClient,
-    instructions: Instructions,
+    instructions: OpenAiStream,
     // The provider is built for one session. A new session can try the leading message again.
     use_instructions: AtomicBool,
     metered: Option<(Arc<Signed>, reqwest::Client)>,
 }
 
 impl SignedResponses {
-    pub(super) fn new(client: ApiClient, instructions: Instructions, signed: &Arc<Signed>) -> anyhow::Result<Self> {
+    pub(super) fn new(client: ApiClient, instructions: OpenAiStream, signed: &Arc<Signed>) -> anyhow::Result<Self> {
         let metered = if signed.budget.is_some() {
             Some((
                 signed.clone(),

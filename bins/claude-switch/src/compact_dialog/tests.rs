@@ -570,6 +570,7 @@ fn in_native_agent_opens_a_native_tab_with_the_handover_and_keeps_the_original()
         key_env: None,
         chatgpt: false,
         models: vec![NativeModel { id: "sonnet".into(), context_window: None, efforts: Vec::new() }],
+        cold_minutes: None,
     });
     let mut dialog = Compact::new(&st, source.clone(), None);
     assert!(dialog.elsewhere_actions().iter().any(|(_, id)| *id == NATIVE));
@@ -593,6 +594,7 @@ fn a_native_endpoint_writes_the_handover_after_its_own_consent() {
         key_env: None,
         chatgpt: false,
         models: vec![NativeModel { id: "sonnet[1m]".into(), context_window: None, efforts: Vec::new() }],
+        cold_minutes: None,
     });
     let source = st.selected_session().unwrap().clone();
     let mut dialog = Compact::new(&st, source, None);

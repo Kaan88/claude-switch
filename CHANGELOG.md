@@ -7,6 +7,29 @@
 - ChatGPT sign-in sends the native agent's system prompt in a form eligible for caching, with a fallback for models that refuse it.
 - The native agent's ChatGPT sign-in check compares prompt caching at three sizes and reports the result after sign-out.
 
+- Native tabs keep held prompts through model changes and restart, and ask you to review changes from another window before sending.
+- A native session has one writer across windows and headless jobs. A second tab can read it and continue when the first closes.
+- Native tabs save any waiting tool results before compaction, handover, model changes, or closing.
+- The native agent keeps completed tool results in the conversation if a save fails, and retries the save before accepting more work.
+
+- The headless native agent keeps prompt acknowledgements and turn results in order when a save fails or a job is stopped. It reports unsupported pictures before sending a request and keeps the final result after its background shell status.
+
+- Switch keeps originals when a handover's first message has no finished answer, when work continues after a skill handover, or when an account copy no longer proves the current original.
+
+- A rewind or a new attachment with conversation content makes an earlier handover summary stale and keeps the original session. Switch also keeps the original when it sees an attachment type it does not recognize.
+
+- Sessions written by newer Claude Code versions (2.1.340 and later) are handled as before again: their new bookkeeping records no longer make a finished handover summary count as out of date, keep a handed-over original from being cleaned up, hide a session from **Clean up duplicates…** or leave an account copy unverified. A tool call that began and never finished still counts as a change.
+
+- Native compaction asks you to reopen a session that continued in another window before it writes
+  a summary. Late titles can still arrive, and a typed context window takes effect after a short pause.
+- Native agent compaction refuses a stale session file, waits for staged undo, and retries failed
+  automatic summaries with increasing pauses. A saved summary clears the full-context warning and
+  keeps any open subagent transcript in view. Open tabs check the gateway address and format before
+  using its wait or model, and Settings refreshes endpoint rows when another window changes them.
+
+- Native agent tabs: an automatic summary is always a **compaction in the same session**, whatever Settings › Handovers says under "Where it continues" (that setting is for Claude tabs, and its help lines say so now). It is quiet: no toast, and nothing in the chat but the muted "Context compacted" line with the summary folded away. The messages, the scroll place and unsent text stay as they are; a message sent while the summary is written is kept, and the summary is written again once the tab is idle; a failure is still said. "Hand over to a new session" stays in the tab's menu.
+- Settings › Native agent: **Wait for a cold cache** is each endpoint's own (under the endpoint, beside its key) instead of one value for all of them. On "Default" it follows the endpoint's format: 55 minutes for Anthropic, 28 for OpenAI-compatible and 30 for OpenAI Responses. They are estimates set just before the gateway lets an idle conversation go (claude-workers 0.8.1: 59 minutes for Claude, 30 for Codex). A native tab uses the wait of the endpoint it is on, also after its model is switched to another endpoint; the tab keeps its token count and idle time over the switch, so a compaction that was waiting is not lost. GPT through the gateway (Codex) now lands an early compaction too; a Responses endpoint with an API key never does and has no wait row. A wait changed in Settings, or brought in by another window's save, is judged at once for open tabs. A single `coldMinutes` saved by an earlier Switch is taken over by every endpoint without a value of its own and leaves the file at the first save; a saved value that is not among the choices is shown as it is, not as another choice.
+
 ## 0.1.29 (2026-12-18)
 
 - With Claude Workers in CLI mode, the Claude Code update check now also checks the Workers bridge copy OpenCode runs (`bridge\opencode-v1\workers-bridge.exe`, registered as `cliworkers` in OpenCode's config): it must carry the reader checked with the new version, as the Claude bridges must, or the update waits and the notice names it. Not registered, or Print JSON mode, is not checked.
