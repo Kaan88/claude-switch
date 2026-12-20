@@ -2,7 +2,11 @@
 //! functions: sign in, the plan's scope, two turns of a native session, what OpenAI caches of a system
 //! text sent in two ways, a token refresh, and the sign-in's end. The user presses Allow in the browser.
 //!
-//! `cargo run -p claude-switch-agent --example chatgpt_signin -- [--model <id>] [--port <n>] [--localhost] [--no-browser]`
+//! `cargo run -p claude-switch-agent --example chatgpt_signin -- [options]`
+//!
+//! Options: `--model <id>`, `--cache-only` (only the sign-in, the cache comparison and the sign-out),
+//! `--max-input <tokens>` (the comparison's estimated budget, 310000), `--pause <seconds>` (before each
+//! of its requests, 5), `--port <n>`, `--localhost`, `--no-browser`.
 //!
 //! The tokens stay in memory: nothing is saved, and no token, code, verifier or email is printed.
 //! The sign-in is always revoked at the end, also after a failed step. Exit code 0: every step ok.
@@ -23,9 +27,14 @@ const SIGN_IN_LIMIT: Duration = Duration::from_secs(600);
 const TURN_LIMIT: Duration = Duration::from_secs(300);
 /// Used when the model list cannot be read: the model in OpenAI's own examples.
 const FALLBACK_MODEL: &str = "gpt-6.2-sol";
-/// Requests of each way to send the system text, and the lines of filler in it (about 3000 tokens).
+/// Requests of each way to send the system text, at each size.
 const CACHE_REQUESTS: usize = 3;
-const FILLER_LINES: usize = 150;
+/// Measured on 2026-12-20: 150 lines were about 2600 tokens.
+const TOKENS_IN_TEN_LINES: u64 = 173;
+/// What the whole comparison is planned to use is just under this.
+const MAX_INPUT: u64 = 310_000;
+const REQUEST_OVERHEAD: u64 = 100;
+const TURN_STATE: &str = "x-codex-turn-state";
 
 type Open = Box<dyn Fn(&str) -> Result<(), String>>;
 
@@ -34,26 +43,24 @@ pub struct Options {
     pub api: String,
     pub model: Option<String>,
     pub back: Return,
-    /// Between two requests of the cache comparison.
+    /// Before each request of the cache comparison.
     pub pause: Duration,
+    /// The estimated input token budget.
+    pub max_input: u64,
+    /// Only the sign-in, the comparison and the sign-out.
+    pub cache_only: bool,
     /// Opens the sign-in address in the browser.
     pub open: Open,
 }
 
-/// The lines for the user, each flushed at once, with everything secret taken out.
+/// Only local descriptions and selected counts go into the report.
 struct Report<'a> {
     out: &'a mut dyn Write,
-    /// The newest grant and what must never be printed of it and of those before.
-    secrets: Arc<Mutex<Vec<String>>>,
     failed: usize,
 }
 
 impl Report<'_> {
     fn line(&mut self, text: &str) {
-        let mut text = text.replace(['\r', '\n'], " ");
-        for s in self.secrets.lock().unwrap().iter() {
-            text = text.replace(s.as_str(), "<hidden>");
-        }
         let _ = writeln!(self.out, "{text}");
         let _ = self.out.flush();
     }
@@ -72,16 +79,6 @@ impl Report<'_> {
             }
         }
     }
-}
-
-fn secrets_of(grant: &Grant) -> impl Iterator<Item = String> {
-    [Some(&grant.access), Some(&grant.refresh), grant.id_token.as_ref(), grant.email.as_ref()]
-        .into_iter()
-        .flatten()
-        .filter(|s| s.len() >= 4)
-        .cloned()
-        .collect::<Vec<_>>()
-        .into_iter()
 }
 
 /// The temporary folder with the small file the model reads; removed when dropped.
@@ -165,7 +162,7 @@ fn turn(session: &Session, wake: &mpsc::Receiver<()>, text: &str) -> Result<Turn
                 Event::Ask { id, .. } => asks.push(id),
                 Event::Usage(u) => turn.usage.push(u),
                 Event::Idle(End::Done) => return Ok(turn),
-                Event::Idle(End::Failed { message, .. }) => return Err(message),
+                Event::Idle(End::Failed { .. }) => return Err("the model call failed".into()),
                 Event::Idle(End::Stopped) => return Err("the turn was stopped".into()),
                 Event::Idle(End::TurnLimit) => return Err("the model made too many calls".into()),
                 _ => {}
@@ -188,9 +185,10 @@ fn turn(session: &Session, wake: &mpsc::Receiver<()>, text: &str) -> Result<Turn
 /// The model a new tab would take: the first one listed.
 fn choose_model(config: &mut Config, wanted: Option<&str>, report: &mut Report<'_>) {
     let listed = probe::models(config)
+        .map_err(|_| "the model list could not be read".to_owned())
         .and_then(|l| if l.is_empty() { Err("the list is empty".to_owned()) } else { Ok(l) })
         .map(|l| {
-            let note = format!("{} listed, the first is {}", l.len(), l[0].id);
+            let note = format!("{} listed", l.len());
             (l, note)
         });
     let listed = report.step("model list", listed).unwrap_or_default();
@@ -201,7 +199,6 @@ fn choose_model(config: &mut Config, wanted: Option<&str>, report: &mut Report<'
     };
     config.context_window = listed.iter().find(|m| m.id == config.model).and_then(|m| m.window);
     config.subagent_models = listed.into_iter().map(|m| m.id).filter(|m| *m != config.model).collect();
-    report.line(&format!("        using {}", config.model));
 }
 
 /// Steps c and d: two turns in one session.
@@ -221,7 +218,7 @@ fn turns(config: &Config, report: &mut Report<'_>) {
             let _ = tx.lock().unwrap().send(());
         });
         let session = Session::open("chatgpt-signin-check", config, Conversation::empty(), wake)
-            .map_err(|e| format!("the session did not open: {e}"))?;
+            .map_err(|_| "the session did not open".to_owned())?;
         Ok((folder, session, rx))
     });
     let (folder, session, rx) = match opened {
@@ -270,50 +267,54 @@ enum NoCounts {
     Other(String),
 }
 
-/// One streamed request with the signed-in token; its token counts. Only an error's code and words
-/// are kept of a refusal, never the body whole.
-fn direct(api: &str, signed: &Signed, body: &Value) -> Result<Usage, NoCounts> {
-    let words = |e: &Value| {
-        let part = |k: &str| e[k].as_str().unwrap_or_default();
-        format!("{} {}", part("code"), part("message")).trim().chars().take(300).collect::<String>()
-    };
+/// One request's token counts.
+struct Counts {
+    input: u64,
+    cached: u64,
+    output: u64,
+    /// The routing token Codex sends back with a turn's later requests, when one came.
+    turn_state: Option<String>,
+}
+
+/// One streamed request with the signed-in token. Remote text stays out of the report.
+fn direct(api: &str, signed: &Signed, body: &Value, headers: &[(&str, String)]) -> Result<Counts, NoCounts> {
     runtime::install_crypto();
     runtime::get().block_on(async {
-        let other = |e: reqwest::Error| NoCounts::Other(e.without_url().to_string());
-        let token = signed.access().await.map_err(NoCounts::Other)?;
+        let other = |_| NoCounts::Other("the model endpoint could not be reached".into());
+        let token = signed.access().await.map_err(|_| NoCounts::Other("no access token was available".into()))?;
         let client = reqwest::Client::builder().timeout(Duration::from_secs(120)).build().map_err(other)?;
-        let url = format!("{}/responses", api.trim_end_matches('/'));
-        let response = client.post(url).bearer_auth(token).json(body).send().await.map_err(other)?;
+        let mut request = client.post(format!("{}/responses", api.trim_end_matches('/'))).bearer_auth(token).json(body);
+        for (name, value) in headers {
+            request = request.header(*name, value);
+        }
+        let response = request.send().await.map_err(other)?;
         let status = response.status();
-        let text = response.text().await.map_err(other)?;
+        let turn_state = response.headers().get(TURN_STATE).and_then(|v| v.to_str().ok()).map(str::to_owned);
         if !status.is_success() {
-            let v: Value = serde_json::from_str(&text).unwrap_or_default();
-            let what = v["detail"].as_str().map_or_else(|| words(&v["error"]), str::to_owned);
-            let what = format!("{status}: {what}");
+            let what = format!("HTTP {}", status.as_u16());
             return Err(if matches!(status.as_u16(), 400 | 422) {
                 NoCounts::Refused(what)
             } else {
                 NoCounts::Other(what)
             });
         }
+        let text = response.text().await.map_err(other)?;
         let events = text.lines().filter_map(|l| serde_json::from_str::<Value>(l.strip_prefix("data:")?.trim()).ok());
         for e in events {
             match e["type"].as_str() {
                 Some("response.completed") => {
                     let u = &e["response"]["usage"];
-                    let n = |v: &Value| v.as_u64().unwrap_or(0);
-                    if u["input_tokens"].is_null() {
+                    let Some(input) = u["input_tokens"].as_u64() else {
                         return Err(NoCounts::Other("the answer held no token counts".into()));
-                    }
-                    return Ok(Usage {
-                        input: n(&u["input_tokens"]),
-                        output: n(&u["output_tokens"]),
-                        cache_read: n(&u["input_tokens_details"]["cached_tokens"]),
-                        cache_write: 0,
+                    };
+                    return Ok(Counts {
+                        input,
+                        cached: u["input_tokens_details"]["cached_tokens"].as_u64().unwrap_or(0),
+                        output: u["output_tokens"].as_u64().unwrap_or(0),
+                        turn_state,
                     });
                 }
-                Some("response.failed") => return Err(NoCounts::Other(words(&e["response"]["error"]))),
-                Some("error") => return Err(NoCounts::Other(words(&e))),
+                Some("response.failed" | "error") => return Err(NoCounts::Other("the model call failed".into())),
                 _ => {}
             }
         }
@@ -321,58 +322,213 @@ fn direct(api: &str, signed: &Signed, body: &Value) -> Result<Usage, NoCounts> {
     })
 }
 
-/// What OpenAI caches of a long system text sent as `instructions` (as provider.rs does) and as a
-/// leading developer message. The requests of one way are a short conversation that grows, as a turn's
-/// steps do, under one `prompt_cache_key`; each way's text starts with its own random line, so the
-/// two share nothing.
-fn cache_comparison(config: &Config, signed: &Signed, pause: Duration, report: &mut Report<'_>) {
-    for (name, developer) in [("instructions", false), ("developer message", true)] {
-        let mut system = format!("Reference sheet {}.\n", chatgpt::new_host_id());
-        for n in 1..=FILLER_LINES {
-            system.push_str(&format!("Entry {n}: shelf {} holds {} plain boxes and one empty tray.\n", n * 7, n + 3));
-        }
-        let key = chatgpt::new_host_id();
-        let mut input = Vec::new();
-        system.push_str("Answer every question with the single word OK.");
-        for n in 1..=CACHE_REQUESTS {
-            if n > 1 {
-                std::thread::sleep(pause);
-            }
-            if developer && n == 1 {
-                input.push(json!({"role": "developer", "content": system}));
-            }
-            input.push(json!({"role": "user", "content": format!("Question {n}: ready?")}));
-            let mut body = json!({"model": config.model, "store": false, "stream": true, "input": input,
-                                  "prompt_cache_key": key, "reasoning": {"effort": "low"}});
-            if !developer {
-                body["instructions"] = json!(system);
-            }
-            input.push(json!({"role": "assistant", "content": "OK"}));
-            let step = format!("cache, {name}, request {n}");
-            match direct(&config.base_url, signed, &body) {
-                Ok(u) => {
-                    let note =
-                        format!("accepted; input {}, of it cached {}, output {}", u.input, u.cache_read, u.output);
-                    report.step(&step, Ok(((), note)));
-                }
-                Err(NoCounts::Refused(why)) => {
-                    report.line(&format!("result  {step}: refused ({why})"));
-                    break;
-                }
-                Err(NoCounts::Other(why)) => {
-                    report.step::<()>(&step, Err(why));
-                    break;
-                }
-            }
+/// How the long system text is sent.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Way {
+    /// As `instructions`, as provider.rs does.
+    Instructions,
+    /// As a developer message at the start of `input`.
+    Developer,
+    /// The developer message with what else the open-source Codex client sends that could matter to
+    /// a cache: its session headers, its routing token sent back, `include` and typed content.
+    /// Nothing that would name Codex as the caller.
+    LikeCodex,
+}
+
+impl Way {
+    fn name(self) -> &'static str {
+        match self {
+            Way::Instructions => "instructions",
+            Way::Developer => "developer message",
+            Way::LikeCodex => "developer message, as Codex sends it",
         }
     }
+}
+
+/// What the comparison sends, in order: the system text's size in tokens and the way. Which way goes
+/// first changes from size to size.
+const PLAN: [(u64, Way); 7] = [
+    (2_600, Way::Instructions),
+    (2_600, Way::Developer),
+    (14_000, Way::Developer),
+    (14_000, Way::Instructions),
+    (14_000, Way::LikeCodex),
+    (26_000, Way::Instructions),
+    (26_000, Way::Developer),
+];
+
+/// Harmless filler of about `tokens` tokens. Every line has numbers of at most three digits, so
+/// that the lines stay the same length.
+fn filler(tokens: u64) -> String {
+    let mut text = format!("Reference sheet {}.\n", chatgpt::new_host_id());
+    for n in 1..=tokens * 10 / TOKENS_IN_TEN_LINES {
+        let (entry, shelf, boxes) = (n % 1000, n * 7 % 1000, n * 3 % 1000);
+        text.push_str(&format!("Entry {entry}: shelf {shelf} holds {boxes} plain boxes and one empty tray.\n"));
+    }
+    text.push_str("Answer every question with the single word OK.");
+    text
+}
+
+/// The requests of one way at one size: a short conversation that grows, as a turn's steps do, under
+/// one `prompt_cache_key` and a text of its own, so that nothing is shared with another way. The
+/// second value is whether the later requests read most of the text from the cache; none when they
+/// did not all answer.
+fn cache_run(
+    config: &Config,
+    signed: &Signed,
+    (size, way): (u64, Way),
+    pause: Duration,
+    budget: u64,
+    report: &mut Report<'_>,
+) -> (u64, Option<bool>, bool) {
+    let (system, key) = (filler(size), chatgpt::new_host_id());
+    let message = |role: &str, text: &str| match way {
+        Way::LikeCodex => {
+            let content = if role == "assistant" {
+                json!({"type": "output_text", "text": text, "annotations": []})
+            } else {
+                json!({"type": "input_text", "text": text})
+            };
+            json!({"type": "message", "role": role, "content": [content]})
+        }
+        _ => json!({"role": role, "content": text}),
+    };
+    let mut input = Vec::new();
+    if way != Way::Instructions {
+        input.push(message("developer", &system));
+    }
+    let mut headers = Vec::new();
+    if way == Way::LikeCodex {
+        headers.extend(["session-id", "thread-id", "x-client-request-id"].map(|h| (h, key.clone())));
+    }
+    let (mut spent, mut hits) = (0_u64, 0);
+    for n in 1..=CACHE_REQUESTS {
+        if budget.saturating_sub(spent) < size + REQUEST_OVERHEAD {
+            report.line("skipped the rest of this case because of the input budget");
+            return (spent, None, true);
+        }
+        std::thread::sleep(pause);
+        input.push(message("user", &format!("Question {n}: ready?")));
+        let mut body = json!({"model": config.model, "store": false, "stream": true, "input": input,
+                              "prompt_cache_key": key, "reasoning": {"effort": "low"}});
+        match way {
+            Way::Instructions => body["instructions"] = json!(system),
+            Way::Developer => {}
+            Way::LikeCodex => {
+                body["include"] = json!(["reasoning.encrypted_content"]);
+                body["tool_choice"] = json!("auto");
+            }
+        }
+        let step = format!("cache, {size} tokens, {}, request {n}", way.name());
+        match direct(&config.base_url, signed, &body, &headers) {
+            Ok(c) => {
+                spent = spent.saturating_add(c.input);
+                if n > 1 && c.cached >= size / 2 {
+                    hits += 1;
+                }
+                let mut note = format!("input {}, cached {}, output {}", c.input, c.cached, c.output);
+                if way == Way::LikeCodex && !headers.iter().any(|(h, _)| *h == TURN_STATE) {
+                    note.push_str(if c.turn_state.is_some() { ", a routing token came" } else { ", no routing token" });
+                    headers.extend(c.turn_state.map(|t| (TURN_STATE, t)));
+                }
+                report.step(&step, Ok(((), note)));
+            }
+            Err(NoCounts::Refused(why)) => {
+                report.line(&format!("result  {step}: refused ({why})"));
+                return (spent, None, true);
+            }
+            Err(NoCounts::Other(why)) => {
+                report.step::<()>(&step, Err(why));
+                return (spent, None, false);
+            }
+        }
+        input.push(message("assistant", "OK"));
+    }
+    (spent, Some(hits > 0), true)
+}
+
+/// What OpenAI caches of a long system text, by size and by the way it is sent.
+fn cache_comparison(config: &Config, signed: &Signed, options: &Options, report: &mut Report<'_>) -> Vec<String> {
+    report.line(&format!(
+        "        Cache comparison: {} requests of each kind, {} s before each, estimated budget {} input tokens",
+        CACHE_REQUESTS,
+        options.pause.as_secs(),
+        options.max_input
+    ));
+    let mut spent = 0;
+    let mut results = Vec::new();
+    for (size, way) in PLAN {
+        if (size + REQUEST_OVERHEAD) * CACHE_REQUESTS as u64 > options.max_input.saturating_sub(spent) {
+            report.line(&format!(
+                "skipped cache, {size} tokens, {}: it would go over the limit ({spent} used)",
+                way.name()
+            ));
+            continue;
+        }
+        let (used, cached, usage_known) =
+            cache_run(config, signed, (size, way), options.pause, options.max_input - spent, report);
+        spent = spent.saturating_add(used);
+        results.push((size, way, cached));
+        if !usage_known {
+            report.line("stopped the comparison because the last request gave no usage");
+            break;
+        }
+    }
+    report.line(&format!("        {spent} input tokens reported for the comparison"));
+    verdict(&results)
+}
+
+/// The comparison in plain words: where each way was cached, then which of the cases holds.
+fn verdict(results: &[(u64, Way, Option<bool>)]) -> Vec<String> {
+    let sizes = |way: Way, cached: Option<bool>| {
+        results.iter().filter(|(_, w, c)| *w == way && *c == cached).map(|(s, ..)| *s).collect::<Vec<_>>()
+    };
+    let list = |v: &[u64]| v.iter().map(u64::to_string).collect::<Vec<_>>().join(", ");
+    let mut lines = Vec::new();
+    for way in [Way::Instructions, Way::Developer, Way::LikeCodex] {
+        let parts: Vec<String> =
+            [("cached at", Some(true)), ("not cached at", Some(false)), ("no full answer at", None)]
+                .into_iter()
+                .map(|(word, c)| (word, sizes(way, c)))
+                .filter(|(_, v)| !v.is_empty())
+                .map(|(word, v)| format!("{word} {} tokens", list(&v)))
+                .collect();
+        if !parts.is_empty() {
+            lines.push(format!("{}: {}", way.name(), parts.join("; ")));
+        }
+    }
+    // Only sizes both ways answered at are compared.
+    let of = |way: Way, size: u64| results.iter().find(|(s, w, _)| *s == size && *w == way).and_then(|(.., c)| *c);
+    let both: Vec<(bool, bool)> = PLAN
+        .iter()
+        .filter(|(_, w)| *w == Way::Developer)
+        .filter_map(|(s, _)| Some((of(Way::Instructions, *s)?, of(Way::Developer, *s)?)))
+        .collect();
+    let instructions = both.iter().any(|(i, _)| *i);
+    let developer = both.iter().any(|(_, d)| *d);
+    let mut conclusion = if both.is_empty() {
+        "NO CONCLUSION: at no size did both ways answer".to_owned()
+    } else if both.iter().all(|(i, d)| i == d) && developer {
+        "CONCLUSION: instructions are cached as well as a developer message".to_owned()
+    } else if developer && !instructions {
+        "CONCLUSION: only the developer message is cached".to_owned()
+    } else if !developer && !instructions {
+        "CONCLUSION: neither form read half the prompt from cache at the sizes compared".to_owned()
+    } else {
+        "CONCLUSION: mixed, see the sizes above".to_owned()
+    };
+    if of(Way::Developer, 14_000) == Some(false) && of(Way::LikeCodex, 14_000) == Some(true) {
+        conclusion.push_str(". At 14,000 tokens the Codex variant read at least half the prompt from cache");
+    }
+    lines.push(conclusion);
+    lines
 }
 
 /// Step e: a forced refresh, then a short request with the new token.
 fn renew(config: &Config, signed: &Signed, newest: &Mutex<Grant>, report: &mut Report<'_>) {
     const REQUEST: &str = "request with the new token";
     let before = newest.lock().unwrap().clone();
-    let forced = runtime::get().block_on(signed.force()).and_then(|()| {
+    let forced = runtime::get().block_on(signed.force()).map_err(|_| "the refresh failed".to_owned()).and_then(|()| {
         let now = newest.lock().unwrap();
         if now.access == before.access {
             return Err("the same access token came back".into());
@@ -384,114 +540,146 @@ fn renew(config: &Config, signed: &Signed, newest: &Mutex<Grant>, report: &mut R
         report.line(&format!("skipped {REQUEST}: there is none"));
         return;
     }
-    report.step(REQUEST, probe::test(config).map(|_| ((), "answered".to_owned())));
+    report.step(
+        REQUEST,
+        probe::test(config)
+            .map(|_| ((), "answered".to_owned()))
+            .map_err(|_| "the request with the new token failed".to_owned()),
+    );
 }
 
-/// Step f: ends the sign-in at OpenAI and checks that its refresh token is dead.
-fn end(endpoints: &chatgpt::Endpoints, newest: &Mutex<Grant>, report: &mut Report<'_>) {
-    const DEAD: &str = "refresh after the sign-out";
-    let grant = newest.lock().unwrap().clone();
-    let revoke = || {
-        let url = endpoints.revoke.as_deref().ok_or("OpenAI's sign-in names no address to revoke at")?;
-        let mut tries = 0;
-        loop {
-            match chatgpt::revoke(url, &grant) {
-                Ok(()) => return Ok(((), "OpenAI ended the sign-in".to_owned())),
-                Err(why) if tries >= 2 => return Err(why),
-                Err(_) => {
-                    tries += 1;
-                    std::thread::sleep(Duration::from_secs(2));
-                }
-            }
+fn revoke(url: &str, grant: &Grant) -> Result<((), String), String> {
+    for attempt in 0..3 {
+        if chatgpt::revoke(url, grant).is_ok() {
+            return Ok(((), "OpenAI ended the sign-in".into()));
         }
-    };
-    if report.step("sign-out (revoke)", revoke()).is_none() {
-        report.line(&format!("skipped {DEAD}: the sign-in was not revoked"));
-        report.line("        Disconnect Claude Switch yourself in ChatGPT's settings.");
+        if attempt < 2 {
+            std::thread::sleep(Duration::from_secs(2));
+        }
+    }
+    Err("revocation failed after three attempts".into())
+}
+
+/// End the sign-in and check that the revoked token cannot refresh.
+fn end(endpoints: &chatgpt::Endpoints, revoke_url: &str, newest: &Mutex<Grant>, report: &mut Report<'_>) {
+    let grant = newest.lock().unwrap().clone();
+    let disconnect = "        Disconnect Claude Switch yourself in ChatGPT's settings.";
+    if report.step("sign-out (revoke)", revoke(revoke_url, &grant)).is_none() {
+        report.line(disconnect);
         return;
     }
     let dead = match chatgpt::refresh(&endpoints.token, &grant) {
         Ok(new) => {
-            report.secrets.lock().unwrap().extend(secrets_of(&new));
-            if let Some(url) = &endpoints.revoke {
-                let _ = chatgpt::revoke(url, &new);
+            if report.step("revoke the replacement token", revoke(revoke_url, &new)).is_none() {
+                report.line(disconnect);
             }
             Err("the revoked refresh token still gave a new token".to_owned())
         }
-        // A refusal (4xx); anything else says nothing about the token.
-        Err(why) if why.contains("answered 4") => Ok(((), format!("refused as it should be ({why})"))),
-        Err(why) => Err(format!("no clear answer: {why}")),
+        Err(why) if why.starts_with("OpenAI's sign-in answered 400 ") => Ok(((), "the refresh was refused".into())),
+        Err(_) => Err("the server did not confirm that the refresh token was refused".into()),
     };
-    report.step(DEAD, dead);
+    report.step("refresh after the sign-out", dead);
 }
 
-/// Runs every step; the number that failed.
+/// Runs every step and returns the number that failed.
 pub fn run(options: &Options, out: &mut dyn Write) -> usize {
-    let secrets: Arc<Mutex<Vec<String>>> = Arc::default();
-    let mut report = Report { out, secrets: secrets.clone(), failed: 0 };
+    let mut report = Report { out, failed: 0 };
+    let endpoints = chatgpt::discover(&options.issuer)
+        .map_err(|_| "the sign-in endpoints could not be read".to_owned())
+        .and_then(|e| {
+            let revoke_url = e.revoke.clone().ok_or("the sign-in server gave no revocation address")?;
+            Ok(((e, revoke_url), "found the sign-in and revocation endpoints".into()))
+        });
+    let Some((endpoints, revoke_url)) = report.step("discovery", endpoints) else { return report.failed };
 
-    let endpoints = chatgpt::discover(&options.issuer).map(|e| {
-        let note = format!("authorize at {}", e.authorize);
-        (e, note)
-    });
-    let Some(endpoints) = report.step("discovery", endpoints) else { return report.failed };
-
-    let started = chatgpt::begin_at(&endpoints, None, &chatgpt::new_host_id(), options.back).map(|p| {
-        let back = url::Url::parse(p.url())
-            .ok()
-            .and_then(|u| u.query_pairs().find(|(k, _)| k == "redirect_uri").map(|(_, v)| v.into_owned()))
-            .unwrap_or_default();
-        (p, format!("waiting for the browser on {back}"))
-    });
+    let started = chatgpt::begin_at(&endpoints, None, &chatgpt::new_host_id(), options.back)
+        .map(|p| (p, "waiting for the browser on loopback".into()))
+        .map_err(|_| "the sign-in listener could not start".into());
     let Some(pending) = report.step("listener", started) else { return report.failed };
-    report.line(&format!("        Sign in and press Allow at: {}", pending.url()));
-    if let Err(why) = (options.open)(pending.url()) {
-        report.line(&format!("        The browser could not be opened ({why}): open the address yourself."));
-    }
-    let grant = pending.finish(SIGN_IN_LIMIT).map(|g| {
-        secrets.lock().unwrap().extend(secrets_of(&g));
-        let left = if g.id_token.is_some() { "with" } else { "without" };
-        (g, format!("the browser came back and the code was exchanged, {left} an ID token"))
-    });
+    let manual_link = if (options.open)(pending.url()).is_ok() {
+        report.line("        Sign in and press Allow in the browser.");
+        None
+    } else {
+        let file = SignInFile::new(pending.url()).map(|file| {
+            let note = format!("copy the address from {} into the browser and press Allow", file.0.display());
+            (file, note)
+        });
+        let Some(file) = report.step("manual sign-in", file) else { return report.failed };
+        Some(file)
+    };
+    let grant = pending
+        .finish(SIGN_IN_LIMIT)
+        .map(|g| (g, "the browser came back and the code was exchanged".into()))
+        .map_err(|_| "the callback or code exchange failed".to_owned());
+    drop(manual_link);
     let Some(grant) = report.step("sign-in", grant) else {
         report.line("        If the browser showed an error about the address, try --port 1455.");
         return report.failed;
     };
-    report.line("        Leave this running until the sign-out line: it ends the sign-in again.");
 
     let newest = Arc::new(Mutex::new(grant.clone()));
-    let keep = (newest.clone(), secrets);
+    let keep = newest.clone();
     let signed = Signed::new(grant.clone(), endpoints.token.clone(), move |g| {
-        keep.1.lock().unwrap().extend(secrets_of(g));
-        *keep.0.lock().unwrap() = g.clone();
+        *keep.lock().unwrap() = g.clone();
     });
-    // Whatever goes wrong in these steps, the sign-in is ended after them.
     let steps = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        report.line("        Leave this running until it signs out.");
         let plan = if grant.uses_plan() {
-            Ok(((), format!("granted: {}", grant.scope)))
+            Ok(((), "the ChatGPT plan scope was granted".to_owned()))
         } else {
-            Err(format!("{} was not granted, only: {}", chatgpt::PLAN_SCOPE, grant.scope))
+            Err("the ChatGPT plan scope was missing".to_owned())
         };
         if report.step("plan scope", plan).is_none() {
-            report.line("skipped the turns and the refresh: Switch may not use the plan");
-            return;
+            return Vec::new();
         }
         let mut config = Config::new(Format::Responses, options.api.clone(), Secret::new(""), "");
         config.signed = Some(signed.clone());
-        choose_model(&mut config, options.model.as_deref(), &mut report);
-        turns(&config, &mut report);
-        cache_comparison(&config, &signed, options.pause, &mut report);
-        renew(&config, &signed, &newest, &mut report);
+        if let (true, Some(model)) = (options.cache_only, &options.model) {
+            config.model.clone_from(model);
+        } else {
+            choose_model(&mut config, options.model.as_deref(), &mut report);
+        }
+        if !options.cache_only {
+            turns(&config, &mut report);
+        }
+        let conclusion = cache_comparison(&config, &signed, options, &mut report);
+        if !options.cache_only {
+            renew(&config, &signed, &newest, &mut report);
+        }
+        conclusion
     }));
+    signed.end();
+    end(&endpoints, &revoke_url, &newest, &mut report);
     if steps.is_err() {
         report.failed += 1;
-        report.line("failed  the program itself broke in the step above");
+        report.line("failed  the program broke during a check");
     }
-    signed.end();
-    end(&endpoints, &newest, &mut report);
+    for line in steps.unwrap_or_default() {
+        report.line(&format!("result  {line}"));
+    }
     let failed = report.failed;
     report.line(&if failed == 0 { "All steps ok.".to_owned() } else { format!("{failed} step(s) failed.") });
     failed
+}
+
+/// Keep the manual authorization link out of stdout and remove it after the callback.
+struct SignInFile(PathBuf);
+
+impl SignInFile {
+    fn new(url: &str) -> Result<Self, String> {
+        let path = std::env::temp_dir().join(format!("claude-switch-sign-in-{}.txt", uuid::Uuid::new_v4()));
+        let mut file = std::fs::File::create_new(&path).map_err(|_| "could not create the link file".to_owned())?;
+        let link = Self(path);
+        let result = writeln!(file, "{url}").map_err(|_| "could not write the link file".to_owned());
+        drop(file);
+        result.map(|()| link)
+    }
+}
+
+impl Drop for SignInFile {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
 }
 
 fn open_browser(url: &str) -> Result<(), String> {
@@ -511,7 +699,9 @@ fn options(args: impl Iterator<Item = String>) -> Result<Options, String> {
         api: chatgpt::API.to_owned(),
         model: None,
         back: Return::default(),
-        pause: Duration::from_secs(4),
+        pause: Duration::from_secs(5),
+        max_input: MAX_INPUT,
+        cache_only: false,
         open: Box::new(open_browser),
     };
     let mut args = args;
@@ -520,11 +710,16 @@ fn options(args: impl Iterator<Item = String>) -> Result<Options, String> {
         match arg.as_str() {
             "--model" => o.model = Some(value()?),
             "--port" => o.back.port = value()?.parse().map_err(|_| "--port needs a number from 1 to 65535")?,
+            "--cache-only" => o.cache_only = true,
+            "--max-input" => o.max_input = value()?.parse().map_err(|_| "--max-input needs a number of tokens")?,
+            "--pause" => {
+                o.pause = Duration::from_secs(value()?.parse().map_err(|_| "--pause needs a number of seconds")?)
+            }
             "--localhost" => o.back.localhost = true,
-            "--no-browser" => o.open = Box::new(|_| Ok(())),
+            "--no-browser" => o.open = Box::new(|_| Err("browser not requested".into())),
             "--issuer" => o.issuer = value()?,
             "--api" => o.api = value()?,
-            _ => return Err(format!("unknown option {arg}")),
+            _ => return Err("unknown option".into()),
         }
     }
     if (o.issuer == chatgpt::ISSUER) != (o.api == chatgpt::API) {
@@ -534,10 +729,14 @@ fn options(args: impl Iterator<Item = String>) -> Result<Options, String> {
 }
 
 fn main() {
+    std::panic::set_hook(Box::new(|_| {}));
     let code = match options(std::env::args().skip(1)) {
         Ok(o) => i32::from(run(&o, &mut std::io::stdout()) > 0),
         Err(why) => {
-            eprintln!("{why}\nusage: chatgpt_signin [--model <id>] [--port <n>] [--localhost] [--no-browser]");
+            eprintln!(
+                "{why}\nusage: chatgpt_signin [--model <id>] [--cache-only] [--max-input <tokens>] [--pause <seconds>] \
+                 [--port <n>] [--localhost] [--no-browser]"
+            );
             2
         }
     };

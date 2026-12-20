@@ -26,6 +26,9 @@ OpenAI's own sign-in in your browser, with no key (see `NATIVE-CHATGPT-SIGNIN.md
 are kept in the credential store and renewed on their own. **Sign out** also ends the sign-in at
 OpenAI.
 
+The manual sign-in check can compare prompt cache reads across three input sizes. Its first live
+run verified sign-in, tools, a second turn, refresh and revocation. See `NATIVE-CHATGPT-SIGNIN.md`.
+
 ## Tools
 
 Read, Write, Edit, Bash, Grep, Glob, WebFetch, TodoWrite, AskUserQuestion, BashOutput and
