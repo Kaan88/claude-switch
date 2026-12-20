@@ -134,22 +134,17 @@ pub(crate) async fn list(client: &Client, preset: &Preset) -> Result<Vec<Listed>
         }
     }
     // A server of one's own says what window it runs a model with, which goes before the model's
-    // largest; OpenRouter knows the window of models too new for the catalogue.
+    // largest. OpenRouter prefers a live exact variant over a catalogue entry for the base model.
     let own_server = preset.family == Family::OpenAi && preset.key != Key::Needed;
     if preset.family == Family::OpenRouter || own_server {
-        let asked: Vec<(usize, String)> = out
-            .iter()
-            .take(ASKED)
-            .enumerate()
-            .filter(|(_, l)| own_server || l.window.is_none())
-            .map(|(i, l)| (i, l.id.clone()))
-            .collect();
+        let asked: Vec<(usize, String)> = out.iter().take(ASKED).enumerate().map(|(i, l)| (i, l.id.clone())).collect();
         let limits = asked.iter().map(|(_, id)| client.provider.get_context_limit(id, None));
         let limits = futures::future::join_all(limits).await;
         for ((i, _), limit) in asked.iter().zip(limits) {
             // oi-kit's number for "nobody knows" is left out, so that Settings does not show it
             // as the model's own.
-            out[*i].window = (limit != DEFAULT_CONTEXT_LIMIT).then_some(limit as u64);
+            let model = &mut out[*i];
+            model.window = (limit != DEFAULT_CONTEXT_LIMIT || model.window.is_some()).then_some(limit as u64);
         }
     }
     Ok(out)

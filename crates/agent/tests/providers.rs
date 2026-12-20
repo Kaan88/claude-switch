@@ -495,6 +495,21 @@ fn openrouters_best_known_models_come_first_and_only_those_that_call_tools() {
 }
 
 #[test]
+fn openrouter_uses_the_live_variant_window_before_the_base_catalogue() {
+    let server = FakeModel::start(vec![]);
+    let variant = "deepseek/deepseek-v4-flash:nitro";
+    server.set_models(
+        200,
+        json!({"data": [{
+            "id": variant, "context_length": 64_000, "supported_parameters": ["tools"]
+        }]}),
+    );
+    let models = probe::models(&config(&server, "openrouter", &[], "")).unwrap();
+    assert_eq!(ids(&models), [variant]);
+    assert_eq!(models[0].window, Some(64_000));
+}
+
+#[test]
 fn what_is_known_of_a_model() {
     let usage = claude_switch_agent::Usage { input: 1_000_000, output: 100_000, cache_read: 0, cache_write: 0 };
     assert!(probe::estimate_cost("google", "gemini-2.5-pro", &usage).is_some_and(|c| c > 0.0));
