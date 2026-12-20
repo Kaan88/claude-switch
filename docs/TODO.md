@@ -72,6 +72,26 @@ Updated 2026-12-14. Read `DESIGN.md` first.
   results included, as it was (growing with the model's window), and write the summary ahead of time, so that a handover is quick
   and a retry does not start over.
 
+- **Spending limits well: six changes** (owner, 2026-12-20: "put all after release"). Not before the native tabs release. From a
+  study of the owner's own jobs; full plans with risks and tests are in `SWITCH-IDEAS.md` and `METHOD.md`, kept on the owner's PC
+  in `Desktop\temp_claude\usage-guide-2026-12-20`. In this order:
+  1. **What a job, a session and a branch really used.** A worker's final counter covers its whole session, so a reused session
+     shows many times the job's own use. Show this job, session and branch apart, with fresh input, cached input, output, model
+     and effort, and say when the data are incomplete. `bridge.rs` (`Job::parse`, `scan_all`), `bridge/log/codex.rs`
+     (`Pending::observe`), `worker_calls.rs::fill`, `workers_tab.rs` (`detail_facts`, `draw_details`). Count each response once
+     and only turns this job started. 3 to 5 days.
+  2. **One current note per handover.** Part of the first two entries above: one complete note plus what changed since, no new
+     full note at every wake. `auto_handover.rs`, `rollover.rs` (`marker`, `note`, `compose`), `compact/focus.rs`. 2 to 4 days.
+  3. **Reviews and fixes as one list.** Per change: the findings, their evidence, what the reviewer said to each fix, the reviewed
+     commit; two ready briefs (full review, check of the fixes), and "Resolve disagreement" after two failed passes. A clean
+     reply alone never allows a merge. Needs 1. 2 to 4 days.
+  4. **Suggest a plan and effort before a job starts,** from the usage readings Switch already has; never switch by itself.
+     `workers.rs` (`bills`, `job_effort`), `workers_page.rs`, `usage.rs`, `usage_warnings.rs`. 2 to 3 days.
+  5. **Workers' routine reports in one digest** (about every five minutes); failures, questions and blockers at once. Needs the
+     worker bridge: hiding rows in the app does not stop a turn. No report may get lost, a handover included. 4 to 7 days.
+  6. **"Continue" or "Fresh with a brief"** before a large session goes on, from the last request's size, not the lifetime count.
+     A hint only, and a small fix usually belongs in the same session. Needs 1. 2 to 3 days.
+
 - **A save that ends can undo another window's endpoint change** (found 2026-12-20 in the review of #166; older than it).
   `crates/core/src/config.rs`, `carry_edits`, from `config_applied` in `bins/claude-switch/src/state/recovery.rs`: a save that did
   not touch `nativeAgent` brings another window's endpoint change into its result; an endpoint edited here meanwhile is carried by
