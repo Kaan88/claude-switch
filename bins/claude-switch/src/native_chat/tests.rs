@@ -1142,3 +1142,42 @@ fn a_successful_automatic_compaction_clears_the_context_full_warning() {
     pane.drain();
     assert!(pane.status.notice.is_none());
 }
+
+#[test]
+fn parent_compaction_keeps_the_open_subagent_transcript() {
+    let dir = tempfile_dir("compact-viewing-child");
+    let model = FakeModel::start(vec![
+        fake::anthropic_turn(
+            &[],
+            &[Call("task", "Task", json!({"description": "Child task", "prompt": "Child prompt", "model": "haiku"}))],
+            Tokens::default(),
+        ),
+        answer("Child answer."),
+        answer("Parent answer."),
+    ]);
+    let mut pane = open(&model, &dir);
+    pane.send(1, "m1", "Parent prompt");
+    pane.until("parent answered", |p| {
+        p.status.run == RunState::Idle
+            && p.items
+                .values()
+                .any(|i| matches!(&i.kind, ItemKind::Assistant { markdown, .. } if markdown == "Parent answer."))
+    });
+    let child = pane.status.panels.children[0].id.clone();
+    assert!(pane.port.send(Command::ViewChild(Some(child.clone()))));
+    pane.drain();
+    let before = pane.items.clone();
+    assert!(before.values().any(|i| matches!(&i.kind, ItemKind::Prompt { text, .. } if text == "Child prompt")));
+    {
+        let inner = pane.port.inner.lock().unwrap();
+        *inner.meter.compacted.lock().unwrap() = Some((true, Ok(("Parent summary".into(), inner.session.version()))));
+    }
+    pane.drain();
+    assert_eq!(pane.status.panels.viewing.as_deref(), Some(child.as_str()));
+    assert_eq!(pane.items, before);
+    assert!(pane.port.send(Command::ViewChild(None)));
+    pane.drain();
+    assert!(pane.items.values().any(|i| {
+        matches!(&i.kind, ItemKind::Notice { kind: claude_switch_core::transcript::NoticeKind::Compaction, text } if text == "Parent summary")
+    }));
+}

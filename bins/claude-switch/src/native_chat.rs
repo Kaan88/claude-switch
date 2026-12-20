@@ -932,17 +932,14 @@ impl Inner {
             self.status_changed = true;
         }
         let mut out = std::mem::take(&mut self.early);
-        let items = if self.viewing.is_some() { self.build_child() } else { self.build() };
-        if let Some(items) = items {
-            out.push(items);
-        }
         let compacted = self.meter.compacted.lock().unwrap().take();
         if let Some((quiet, result)) = compacted {
             let outcome = self.compacted(result, quiet);
             *self.meter.compaction_outcome.lock().unwrap() = Some(outcome);
-            if let Some(items) = self.build() {
-                out.push(items);
-            }
+        }
+        let items = if self.viewing.is_some() { self.build_child() } else { self.build() };
+        if let Some(items) = items {
+            out.push(items);
         }
         self.activity();
         let endpoint_changed = self.meter.endpoint_changed.load(std::sync::atomic::Ordering::Relaxed);
