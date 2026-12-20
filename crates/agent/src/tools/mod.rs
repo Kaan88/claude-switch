@@ -24,6 +24,7 @@ mod glob;
 mod grep;
 pub mod question;
 mod read;
+mod read_media;
 pub mod search;
 pub mod shells;
 mod todo;
@@ -64,6 +65,7 @@ pub struct Context {
     pub private: Vec<PathBuf>,
     /// The model hears of the end of background work, so long calls move there (`Config::wake`).
     pub wake: bool,
+    read_images: bool,
 }
 
 /// A file as it was when read: its size and modification time.
@@ -93,11 +95,17 @@ impl Context {
             folder_calls: Arc::default(),
             private: Vec::new(),
             wake: false,
+            read_images: false,
         }
     }
 
     pub fn with_wake(mut self, wake: bool) -> Context {
         self.wake = wake;
+        self
+    }
+
+    pub(crate) fn with_read_images(mut self, supported: bool) -> Context {
+        self.read_images = supported;
         self
     }
 
@@ -218,6 +226,10 @@ pub trait Handler: Send + Sync {
     /// The JSON schema of the input. The same text on every request.
     fn schema(&self) -> Value;
     fn call(&self, cx: &Context, input: &JsonObject) -> Output;
+
+    fn content(&self, cx: &Context, input: &JsonObject) -> std::result::Result<Vec<ContentBlock>, String> {
+        self.call(cx, input).map(|text| vec![ContentBlock::text(text)])
+    }
 }
 
 /// The tools as an oi-kit tool provider.
@@ -445,11 +457,11 @@ impl ToolProvider<Loaded> for Tools {
         {
             return Ok(CallToolResult::error(vec![ContentBlock::text(why)]));
         }
-        let output = tokio::task::spawn_blocking(move || handler.call(&cx, &input))
+        let output = tokio::task::spawn_blocking(move || handler.content(&cx, &input))
             .await
             .unwrap_or_else(|e| Err(format!("The tool failed: {e}")));
         Ok(match output {
-            Ok(text) => CallToolResult::success(vec![ContentBlock::text(text)]),
+            Ok(content) => CallToolResult::success(content),
             Err(text) => CallToolResult::error(vec![ContentBlock::text(text)]),
         })
     }

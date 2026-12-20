@@ -171,15 +171,72 @@ fn grep_caps_its_output() {
 }
 
 fn open(model: &FakeModel, cwd: &Path, max_turns: u32) -> (Session, mpsc::Receiver<()>) {
+    open_model(model, cwd, max_turns, "sonnet")
+}
+
+fn open_model(model: &FakeModel, cwd: &Path, max_turns: u32, name: &str) -> (Session, mpsc::Receiver<()>) {
     let (tx, rx) = mpsc::channel();
     let tx = std::sync::Mutex::new(tx);
-    let mut config = Config::new(Format::Anthropic, &model.url, Secret::new("k"), "sonnet");
+    let mut config = Config::new(Format::Anthropic, &model.url, Secret::new("k"), name);
     config.cwd = cwd.to_path_buf();
     config.max_turns = max_turns;
     let wake = Arc::new(move || {
         let _ = tx.lock().unwrap().send(());
     });
     (Session::open("s", config, Conversation::empty(), wake).unwrap(), rx)
+}
+
+#[test]
+fn read_sends_picture_content_only_when_the_model_supports_it() {
+    use base64::{Engine as _, engine::general_purpose::STANDARD};
+    let t = Tree::new("image");
+    let png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jP9sAAAAASUVORK5CYII=";
+    t.file("one.png", STANDARD.decode(png).unwrap());
+    for (name, supported) in [("claude-sonnet-4-5", true), ("unknown-model", false)] {
+        let model = FakeModel::start(vec![
+            fake::anthropic_turn(&[], &[Call("img", "Read", json!({"file_path": "one.png"}))], Tokens::default()),
+            fake::anthropic_turn(&["done"], &[], Tokens::default()),
+        ]);
+        let (s, wake) = open_model(&model, &t.0, 10, name);
+        s.send("Read this picture");
+        until_idle(&s, &wake);
+        let reqs = model.model_requests();
+        let wire = reqs[1].json()["messages"].to_string();
+        assert_eq!(wire.contains(png), supported);
+        assert_eq!(wire.contains("no confirmed picture support"), !supported);
+    }
+}
+
+#[test]
+fn read_extracts_only_the_requested_pdf_pages() {
+    use lopdf::{Document, Object, Stream, dictionary};
+    let t = Tree::new("pdf");
+    let mut doc = Document::with_version("1.4");
+    let parent = doc.new_object_id();
+    let font = doc.add_object(dictionary! { "Type" => "Font", "Subtype" => "Type1", "BaseFont" => "Helvetica" });
+    let kids: Vec<Object> = ["First page text", "Second page text"]
+        .into_iter()
+        .map(|text| {
+            let body = format!("BT /F1 12 Tf 10 50 Td ({text}) Tj ET");
+            let content = doc.add_object(Stream::new(dictionary! {}, body.into_bytes()));
+            doc.add_object(dictionary! {
+                "Type" => "Page", "Parent" => parent, "Contents" => content,
+                "Resources" => dictionary! { "Font" => dictionary! { "F1" => font } },
+            })
+            .into()
+        })
+        .collect();
+    doc.objects.insert(parent, dictionary! {
+        "Type" => "Pages", "Kids" => kids, "Count" => 2, "MediaBox" => vec![0.into(), 0.into(), 100.into(), 100.into()],
+    }.into());
+    let catalog = doc.add_object(dictionary! { "Type" => "Catalog", "Pages" => parent });
+    doc.trailer.set("Root", catalog);
+    doc.save(t.0.join("two.pdf")).unwrap();
+    let cx = t.cx();
+    let out = Read.call(&cx, &input(json!({"file_path": "two.pdf", "pages": "2"}))).unwrap();
+    assert!(out.contains("Page 2 of 2") && out.contains("Second page text") && !out.contains("First page text"));
+    let over = Read.call(&cx, &input(json!({"file_path": "two.pdf", "pages": "1-21"}))).unwrap_err();
+    assert!(over.contains("at most 20 PDF pages"));
 }
 
 fn until_idle(s: &Session, wake: &mpsc::Receiver<()>) -> Vec<Event> {

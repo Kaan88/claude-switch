@@ -202,7 +202,7 @@ fn private_file(path: &Path) -> io::Result<File> {
 #[cfg(windows)]
 fn private_file(path: &Path) -> io::Result<File> {
     use std::os::windows::{ffi::OsStrExt as _, io::FromRawHandle as _};
-    use std::ptr::{null, null_mut};
+    use std::ptr::null_mut;
     use windows_sys::Win32::Foundation::{GENERIC_READ, GENERIC_WRITE, INVALID_HANDLE_VALUE, LocalFree};
     use windows_sys::Win32::Security::{
         Authorization::{ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1},

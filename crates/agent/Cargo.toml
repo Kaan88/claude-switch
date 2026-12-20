@@ -57,6 +57,8 @@ rmcp = { version = "3.9", default-features = false }
 # ChatGPT sign-in (M4 A9): PKCE's SHA-256 and random values, and base64url (both already in the build).
 ring = "0.17"
 base64 = "0.23"
+# Text from selected PDF pages in Read, without an external viewer.
+lopdf = { version = "0.48", default-features = false }
 # WebFetch (M5 L5): a page's HTML as Markdown (already in the build through the app).
 htmd = "0.7.0"
 # oi-kit says that it tries a request again only in its log (retry.rs; already in the build).

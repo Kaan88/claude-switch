@@ -67,7 +67,7 @@ fn build_with(config: &Config, session: Option<&str>) -> anyhow::Result<Client> 
     let effort = config.effort.wire();
     let mut model = ModelConfig::new(&config.model)
         .with_context_limit(config.context_window.map(|w| w as usize))
-        .with_vision_support(false);
+        .with_vision_support(config.read_images());
     let provider: Arc<dyn Provider> = match config.format {
         Format::OpenAi => {
             let auth = if key.is_empty() { AuthMethod::NoAuth } else { AuthMethod::BearerToken(key) };

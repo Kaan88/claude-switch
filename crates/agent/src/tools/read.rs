@@ -2,6 +2,7 @@
 
 use std::io::{self, BufRead as _, BufReader};
 
+use rmcp::model::ContentBlock;
 use serde_json::{Value, json};
 
 use super::{Context, Handler, Output, number, shown, string};
@@ -18,10 +19,10 @@ impl Handler for Read {
     }
 
     fn description(&self) -> &'static str {
-        "Reads a text file and returns its lines numbered from 1 (cat -n style). file_path is absolute or \
+        "Reads text, pictures (PNG, JPEG, GIF, WebP) and PDF text. file_path is absolute or \
          relative to the working folder. offset is the first line to read (1-based) and limit the number of \
-         lines; by default up to 2000 lines from the start. Long lines are cut at 2000 characters. Read a \
-         file before you Edit or Write it."
+         numbered lines, up to 2000. Long lines are cut at 2000 characters. PDF pages are 1-based; use pages \
+         like 3-8, up to 20 pages. Read a text file before you Edit or Write it."
     }
 
     fn schema(&self) -> Value {
@@ -30,7 +31,8 @@ impl Handler for Read {
             "properties": {
                 "file_path": {"type": "string", "description": "The file to read"},
                 "offset": {"type": "integer", "description": "The line number to start from (1-based)"},
-                "limit": {"type": "integer", "description": "How many lines to read"}
+                "limit": {"type": "integer", "description": "How many lines to read"},
+                "pages": {"type": "string", "description": "PDF page or inclusive range, such as 3 or 3-8"}
             },
             "required": ["file_path"],
             "additionalProperties": false
@@ -38,6 +40,10 @@ impl Handler for Read {
     }
 
     fn call(&self, cx: &Context, input: &serde_json::Map<String, Value>) -> Output {
+        self.content(cx, input).map(|blocks| blocks[0].as_text().expect("Read includes a text result").text.clone())
+    }
+
+    fn content(&self, cx: &Context, input: &serde_json::Map<String, Value>) -> Result<Vec<ContentBlock>, String> {
         let path = cx.resolve(string(input, "file_path").ok_or("file_path is required.")?);
         if cx.is_private(&path) {
             return Err(format!(
@@ -57,7 +63,15 @@ impl Handler for Read {
         }
         let read_error = |e| format!("Cannot read {}: {e}", shown(&path));
         let mut reader = BufReader::new(std::fs::File::open(&path).map_err(read_error)?);
-        if reader.fill_buf().map_err(read_error)?.contains(&0) {
+        let prefix = reader.fill_buf().map_err(read_error)?;
+        if let Some(mime) = super::read_media::image_mime(prefix) {
+            return super::read_media::image(reader, meta.len(), &path, mime, cx.read_images);
+        }
+        if prefix.starts_with(b"%PDF-") {
+            return super::read_media::pdf(reader, meta.len(), &path, input.get("pages"))
+                .map(|text| vec![ContentBlock::text(text)]);
+        }
+        if prefix.contains(&0) {
             return Err(format!("{} looks like a binary file; it was not read.", shown(&path)));
         }
         if reader.fill_buf().map_err(read_error)?.starts_with(b"\xEF\xBB\xBF") {
@@ -90,7 +104,7 @@ impl Handler for Read {
         }
         cx.note_read(&path);
         if total == 0 {
-            return Ok(format!("{} is empty.", shown(&path)));
+            return Ok(vec![ContentBlock::text(format!("{} is empty.", shown(&path)))]);
         }
         if offset > total {
             return Err(format!("{} has {total} lines; offset {offset} is past the end.", shown(&path)));
@@ -103,7 +117,7 @@ impl Handler for Read {
                 last + 1
             ));
         }
-        Ok(out)
+        Ok(vec![ContentBlock::text(out)])
     }
 }
 

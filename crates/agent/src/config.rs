@@ -147,6 +147,10 @@ pub struct Config {
 }
 
 impl Config {
+    pub(crate) fn read_images(&self) -> bool {
+        crate::probe::takes_pictures(self.format, &self.model) == Some(true)
+    }
+
     pub fn new(format: Format, base_url: impl Into<String>, api_key: Secret, model: impl Into<String>) -> Self {
         Config {
             format,

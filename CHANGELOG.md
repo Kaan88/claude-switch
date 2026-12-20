@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Native Read sends pictures to models with confirmed vision support and extracts text by PDF page range.
+
 - Native Bash runs commands without interactive input, with pagers, editors and Git credential prompts disabled in foreground and background work.
 
 - Native Bash saves full command output privately for seven days. Long results show both ends and a path you can open with Read.

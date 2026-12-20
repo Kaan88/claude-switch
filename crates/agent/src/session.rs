@@ -336,6 +336,7 @@ impl Session {
             undo.forget_staged_unless(|id| conversation.messages().iter().any(|m| m.id.as_deref() == Some(id)));
         }
         let cx = Context::new(config.cwd.clone())
+            .with_read_images(config.read_images())
             .with_undo(undo.clone())
             .with_rules(config.rules.clone())
             .with_wake(config.wake)
