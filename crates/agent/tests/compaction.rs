@@ -1002,3 +1002,45 @@ fn silent_work_is_evidence_only_for_the_original_destination() {
     assert_eq!(calls.load(Ordering::Relaxed), 3);
     assert!(model.model_requests()[3].json()["messages"].to_string().contains("previous-private-marker"));
 }
+
+#[test]
+fn background_parts_keep_private_findings_out_of_outside_merges() {
+    let dir = Dir::new("private-parts");
+    let (release, gate) = mpsc::channel();
+    let (sent, ready) = mpsc::channel();
+    let model = FakeModel::start(vec![
+        fake::anthropic_turn(
+            &[&"a".repeat(72_000)],
+            &[fake::Call("scan", "Glob", serde_json::json!({"pattern":"*.none"}))],
+            Tokens { input: 45_000, ..Default::default() },
+        ),
+        fake::Reply::Gate(gate, Box::new(step(2, 210_000))),
+        fake::anthropic_turn(&["done"], &[], Tokens::default()),
+    ]);
+    let policy = Policy::new(
+        HardPoint::Claude,
+        Arc::new(move |data, own, _| {
+            let own = own.unwrap();
+            let summary = data.make_for(own, "", |_, input| {
+                if input.contains("private-instruction") {
+                    sent.send(()).unwrap();
+                }
+                Ok(r#"{"goal":"private-finding"}"#.into())
+            })?;
+            data.make("", 60_000, |input| {
+                assert!(!input.contains("private-instruction") && !input.contains("private-finding"));
+                assert!(!input.contains("*.none"));
+                Ok(r#"{"goal":"public-progress"}"#.into())
+            })?;
+            Ok(summary)
+        }),
+    )
+    .in_background();
+    let (s, wake) = long(&model, &dir, policy);
+    s.send("private-instruction");
+    ready.recv_timeout(Duration::from_secs(15)).unwrap();
+    release.send(()).unwrap();
+    assert!(matches!(idle(&s, &wake).last(), Some(Event::Idle(End::Done))));
+    assert!(dir.0.join("long.own.parts").is_file() && dir.0.join("long.parts").is_file());
+    assert_eq!(ready.try_iter().count(), 0, "the sealed private prefix was reused");
+}
