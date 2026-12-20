@@ -142,6 +142,8 @@ pub struct Subagents {
     parent: String,
     config: Config,
     key_loader: Option<crate::KeyLoader>,
+    /// Every key the parent used: kept out of a child's file and of what it shows too.
+    used: Arc<Mutex<crate::redact::Redactor>>,
     dir: Option<PathBuf>,
     limit: Mutex<usize>,
     running: Mutex<usize>,
@@ -167,12 +169,14 @@ impl Subagents {
         config: Config,
         dir: Option<PathBuf>,
         key_loader: Option<crate::KeyLoader>,
+        used: Arc<Mutex<crate::redact::Redactor>>,
     ) -> Subagents {
         let agents = crate::agents::load(&config.cwd, config.claude_home.as_deref());
         Subagents {
             parent: parent.to_owned(),
             config,
             key_loader,
+            used,
             dir,
             limit: Mutex::new(DEFAULT_LIMIT),
             running: Mutex::new(0),
@@ -427,8 +431,12 @@ impl Subagents {
             None => Session::open(child.id.clone(), config, Conversation::empty(), wake),
         }
         .map_err(|e| format!("The subagent could not be started: {e}"))?;
+        // The parent's keys stay out of the child's file too: the conversation it reads from may
+        // hold one, and the key it loads is the parent's.
+        let used = self.used.lock().unwrap().clone();
         let _ = child.session.set(session);
         let session = child.session.get().unwrap();
+        session.keep_out(&used);
         child.run.lock().unwrap().state = ChildState::Running;
         self.changed();
         if child.stop.load(Ordering::SeqCst) {

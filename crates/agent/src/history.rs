@@ -41,8 +41,10 @@ pub struct History {
     model: String,
     state: Mutex<State>,
     title: Mutex<Option<String>>,
-    /// Takes the endpoint's key out of whatever is written (an error text may repeat it).
-    redactor: crate::redact::Redactor,
+    /// Takes the endpoint's keys out of whatever is written (an error text may repeat one).
+    /// Shared with the session, which adds each key it takes; the same one stays through a
+    /// writer taken over or replaced, so a key used before stays out.
+    redactor: Arc<Mutex<crate::redact::Redactor>>,
     /// Writing a record that holds this fails, for tests.
     #[cfg(any(test, feature = "fake"))]
     pub(crate) broken: Mutex<Option<String>>,
@@ -404,7 +406,7 @@ impl History {
             model: model.into(),
             state: Mutex::new(state),
             title: Mutex::new(title),
-            redactor: Default::default(),
+            redactor: Arc::default(),
             #[cfg(any(test, feature = "fake"))]
             broken: Default::default(),
         };
@@ -417,7 +419,6 @@ impl History {
 
     pub(crate) fn take_writer(
         &self,
-        key: &crate::Secret,
         recover: impl FnOnce(&History, &mut Conversation) -> anyhow::Result<()>,
     ) -> anyhow::Result<Option<Conversation>> {
         let mut old = self.state.lock().unwrap();
@@ -429,7 +430,7 @@ impl History {
         let writer = LockedWriter::acquire(&self.path)?;
         let (history, mut conversation) =
             Self::with_writer(&self.path, &self.session_id, Path::new(&self.cwd), &self.model, writer)?;
-        let history = history.without_key(key);
+        let history = history.keeping_out(self.redactor.clone());
         recover(&history, &mut conversation)?;
         *old = history.state.into_inner().unwrap();
         *self.title.lock().unwrap() = history.title.into_inner().unwrap();
@@ -446,6 +447,8 @@ impl History {
         old.writer.check()?;
         let Writer::Active(writer) = &old.writer else { unreachable!() };
         let (history, conversation) = Self::with_writer(&self.path, &self.session_id, cwd, model, writer.clone())?;
+        // The keys used before stay out under the new model.
+        let history = history.keeping_out(self.redactor.clone());
         let new = replace(history, conversation)?;
         old.writer = Writer::Closed;
         Ok(new)
@@ -455,9 +458,19 @@ impl History {
         self.state.lock().unwrap().writer = Writer::Closed;
     }
 
-    /// Keeps `key` out of every record written from here on.
-    pub fn without_key(mut self, key: &crate::Secret) -> History {
-        self.redactor = crate::redact::Redactor::new(key);
+    /// Keeps `key` out of every record written from here on, whoever holds the file.
+    pub(crate) fn protect(&self, key: &crate::Secret) {
+        self.redactor.lock().unwrap().add(key);
+    }
+
+    /// What the file keeps out, to add to from a session that shares the file.
+    pub(crate) fn shared(&self) -> Arc<Mutex<crate::redact::Redactor>> {
+        self.redactor.clone()
+    }
+
+    /// Writes with `redactor` from here on, shared with whoever holds it.
+    pub(crate) fn keeping_out(mut self, redactor: Arc<Mutex<crate::redact::Redactor>>) -> History {
+        self.redactor = redactor;
         self
     }
 
@@ -506,7 +519,7 @@ impl History {
         let broken = self.broken.lock().unwrap().as_ref().is_some_and(|b| record.to_string().contains(b));
         #[cfg(not(any(test, feature = "fake")))]
         let broken = false;
-        self.redactor.json(&mut record);
+        self.redactor.lock().unwrap().json(&mut record);
         let mut line = serde_json::to_vec(&record).map_err(io::Error::other)?;
         line.push(b'\n');
         state.append(&line, replacing, broken)

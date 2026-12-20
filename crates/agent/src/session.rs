@@ -24,7 +24,7 @@ use tokio_util::sync::CancellationToken;
 use crate::config::Config;
 use crate::event::{self, End, Event, Usage};
 use crate::history::{History, LockedWriter};
-use crate::provider::{self, Client};
+use crate::provider;
 use crate::store::{Loaded, Observer, Store};
 use crate::tools::{Context, Tools};
 
@@ -89,9 +89,14 @@ pub struct Session {
 struct Inner {
     id: String,
     config: Config,
-    client: Mutex<Option<Arc<Client>>>,
+    /// The key in use and the client made for it (`keys`).
+    keys: Mutex<crate::session::keys::Keys>,
+    /// Set by the window after the endpoint's saved key was replaced.
     key_changed: Arc<AtomicBool>,
     key_loader: Option<KeyLoader>,
+    /// Every key used, kept out of the file and of what is shown. With a history file it is the
+    /// file's own.
+    used: Arc<Mutex<crate::redact::Redactor>>,
     store: Store,
     tools: Arc<Tools>,
     events: Events,
@@ -356,11 +361,12 @@ impl Session {
         defer_client: bool,
         key_loader: Option<KeyLoader>,
     ) -> anyhow::Result<Session> {
-        let history = history.without_key(&config.api_key);
-        if history.writer_status().is_ok() {
-            Self::recover_results(&history, &mut conversation)?;
+        let file = Arc::new(history);
+        file.protect(&config.api_key);
+        if file.writer_status().is_ok() {
+            Self::recover_results(&file, &mut conversation)?;
         }
-        Self::with_store(id, config, conversation, Some(Arc::new(history)), wake, defer_client, key_loader)
+        Self::with_store(id, config, conversation, Some(file), wake, defer_client, key_loader)
     }
 
     fn recover_results(history: &History, conversation: &mut Conversation) -> anyhow::Result<()> {
@@ -423,7 +429,7 @@ impl Session {
 
     fn take_writer(&self, state: &mut State) -> anyhow::Result<bool> {
         let Some(file) = &self.inner.file else { return Ok(false) };
-        let Some(conversation) = file.take_writer(&self.inner.config.api_key, Self::recover_results)? else {
+        let Some(conversation) = file.take_writer(Self::recover_results)? else {
             return Ok(false);
         };
         self.inner.undo.reload();
@@ -464,6 +470,12 @@ impl Session {
             config.system_prompt = crate::prompt::system(&crate::prompt::Environment::here(&config.cwd));
         }
         let client = if defer_client { None } else { Some(Arc::new(provider::build_for_session(&config, &id)?)) };
+        // What the session keeps out: the file's own when there is one, so that it and the session
+        // add to the same.
+        let used = match &file {
+            Some(file) => file.shared(),
+            None => Arc::new(Mutex::new(crate::redact::Redactor::new(&config.api_key))),
+        };
         let events = Events { queue: Arc::default(), wake, steering: Arc::default(), uncounted: Arc::default() };
         let store = Store::new(id.clone(), history, Arc::new(events.clone()), file.clone());
         let temp_undo = file.is_none();
@@ -507,7 +519,7 @@ impl Session {
         }
         let subagents = (!config.child).then(|| {
             let dir = file.as_ref().map(|f| f.path().with_extension("agents"));
-            Arc::new(crate::subagents::Subagents::new(&id, config.clone(), dir, key_loader.clone()))
+            Arc::new(crate::subagents::Subagents::new(&id, config.clone(), dir, key_loader.clone(), used.clone()))
         });
         if let Some(s) = &subagents {
             tools = tools.with_subagents(s.clone(), &config.subagent_models, s.agents());
@@ -550,9 +562,10 @@ impl Session {
             inner: Arc::new(Inner {
                 id,
                 config,
-                client: Mutex::new(client),
+                keys: Mutex::new(crate::session::keys::Keys { now: None, client }),
                 key_changed: Arc::default(),
                 key_loader,
+                used,
                 store,
                 tools,
                 events,
@@ -788,23 +801,20 @@ impl Session {
         if self.inner.titling.swap(true, Ordering::SeqCst) {
             return;
         }
-        let config = self.inner.config.clone();
-        let key_loader = self.inner.key_loader.clone();
+        let inner = self.inner.clone();
         let titling = self.inner.titling.clone();
         let events = self.inner.events.clone();
         crate::runtime::get().spawn(async move {
             // Its own client, outside the conversation's: under the session's name, this one-off
-            // history would end the gateway's kept process and its cache.
-            let mut config = config;
-            if let Some(load) = &key_loader {
-                match load() {
-                    Ok(key) => config.api_key = key,
-                    Err(_) => {
-                        titling.store(false, Ordering::SeqCst);
-                        return;
-                    }
+            // history would end the gateway's kept process and its cache. With the key in use,
+            // as the turn's own request has it; a key not there yet is tried again later.
+            let config = match inner.own_config() {
+                Ok(config) => config,
+                Err(_) => {
+                    titling.store(false, Ordering::SeqCst);
+                    return;
                 }
-            }
+            };
             let Ok(client) = provider::build(&config) else { return };
             let ask = Message::user().with_text(prompt);
             let Ok((reply, _)) = client.provider.complete(&client.model, TITLER, &[ask], &[]).await else {
@@ -1030,7 +1040,11 @@ impl Session {
         let boundary = self.inner.undo.staged_message_id();
         crate::SideRequest::new(
             question,
-            move || Ok((inner.config_with_key()?, inner.client()?.model.clone())),
+            move || {
+                let config = inner.own_config()?;
+                let model = inner.client()?.model.clone();
+                Ok((config, model, inner.redactor()))
+            },
             move || store.snapshot_before(boundary.as_deref()),
         )
     }
@@ -1055,7 +1069,15 @@ impl Session {
         rules.auto_network = false;
         config.rules = rules.shared();
         config.shared_mcp = None;
-        Self::open(id, config, prefix, wake).ok()
+        config.api_key = self.inner.own_config().ok()?.api_key;
+        let fork = Self::open(id, config, prefix, wake).ok()?;
+        fork.keep_out(&self.inner.redactor());
+        Some(fork)
+    }
+
+    /// Keeps every key `other` keeps out of this session too (a subagent's: its parent's keys).
+    pub(crate) fn keep_out(&self, other: &crate::redact::Redactor) {
+        self.inner.used.lock().unwrap().also(other);
     }
 
     /// The conversation as the window shows it.
@@ -1088,28 +1110,6 @@ impl Drop for Session {
 }
 
 impl Inner {
-    fn config_with_key(&self) -> Result<Config, String> {
-        let mut config = self.config.clone();
-        if let Some(load) = &self.key_loader {
-            config.api_key = load()?;
-        }
-        Ok(config)
-    }
-
-    fn client(&self) -> Result<Arc<Client>, String> {
-        let mut slot = self.client.lock().unwrap();
-        if self.key_changed.swap(false, Ordering::AcqRel) {
-            *slot = None;
-        }
-        if let Some(client) = &*slot {
-            return Ok(client.clone());
-        }
-        let config = self.config_with_key()?;
-        let client = Arc::new(provider::build_for_session(&config, &self.id).map_err(|e| e.to_string())?);
-        *slot = Some(client.clone());
-        Ok(client)
-    }
-
     /// Makes the staged undo, if any, final: the undone messages leave the conversation.
     fn commit_staged(&self) -> Result<(), String> {
         let Some(staged) = self.undo.staged() else { return Ok(()) };
@@ -1303,7 +1303,7 @@ impl Inner {
             polled
         }));
         let retried = self.events.clone();
-        let redact_retry = crate::redact::Redactor::new(&self.config.api_key);
+        let redact_retry = self.redactor();
         let retried = Arc::new(move |mut r: crate::retry::Retry| {
             r.error = redact_retry.debug_text(&r.error);
             retried.push([Event::Retry(r)]);
@@ -1555,6 +1555,7 @@ mod tests {
     }
 }
 
+mod keys;
 mod reload;
 
 #[cfg(test)]
@@ -1567,7 +1568,7 @@ mod tab_tests {
         config.system_prompt = "Test".into();
         config.claude_home = None;
         let session = Session::open_tab("tab".into(), config, None, Arc::new(|| {}), None).unwrap();
-        assert!(session.inner.client.lock().unwrap().is_none());
+        assert!(session.inner.keys.lock().unwrap().client.is_none());
     }
 
     #[test]

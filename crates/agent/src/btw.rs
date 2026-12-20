@@ -36,8 +36,9 @@ impl SideCancel {
     }
 }
 
-/// The endpoint with its saved key, and the model with the session's rule for pictures.
-type Settings = (Config, ModelConfig);
+/// The endpoint with its saved key, the model with the session's rule for pictures, and what keeps
+/// every key the session used out of the answer.
+type Settings = (Config, ModelConfig, crate::redact::Redactor);
 
 pub struct SideRequest {
     /// The settings as the turn's own request takes them: the endpoint with its saved key, and
@@ -75,12 +76,8 @@ impl SideRequest {
     }
 }
 
-async fn answer(
-    settings: &(Config, ModelConfig),
-    history: &Conversation,
-    question: &str,
-) -> Result<SideAnswer, String> {
-    let (config, model) = settings;
+async fn answer(settings: &Settings, history: &Conversation, question: &str) -> Result<SideAnswer, String> {
+    let (config, model, redactor) = settings;
     let failed = || "The model could not answer the side question.".to_owned();
     // No conversation header, provider-session state, tool definitions or Session runner.
     let client = crate::provider::build(config).map_err(|_| failed())?;
@@ -104,7 +101,7 @@ async fn answer(
     let text = if text.trim().is_empty() {
         "The model returned no text for the side question.".to_owned()
     } else {
-        crate::redact::Redactor::new(&config.api_key).text(&text).into_owned()
+        redactor.text(&text).into_owned()
     };
     Ok(SideAnswer { text, context_note, usage, cost_nanos })
 }
@@ -331,7 +328,9 @@ mod tests {
         let mut config = Config::new(Format::Anthropic, &model.url, Secret::new(""), "sonnet");
         config.context_window = Some(100_000);
         let settings = crate::provider::build(&config).unwrap().model;
-        let request = SideRequest::new("Cancel this".into(), move || Ok((config, settings)), Conversation::default);
+        let redactor = crate::redact::Redactor::new(&config.api_key);
+        let request =
+            SideRequest::new("Cancel this".into(), move || Ok((config, settings, redactor)), Conversation::default);
         let cancel = request.cancellation();
         let (done, completed) = mpsc::channel();
         std::thread::spawn(move || {
@@ -375,9 +374,10 @@ mod tests {
         ]);
         let settings =
             crate::provider::build(&config).unwrap().model.with_max_tokens(Some(512)).with_vision_support(true);
+        let redactor = crate::redact::Redactor::new(&config.api_key);
         let request = SideRequest::new(
             "Side prompt".into(),
-            move || Ok((config, settings)),
+            move || Ok((config, settings, redactor)),
             move || Conversation::new_unvalidated(messages),
         );
         let reply = request.run().unwrap();

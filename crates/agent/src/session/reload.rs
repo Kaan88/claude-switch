@@ -1,4 +1,5 @@
-//! Select the current saved-key client at each inference request.
+//! Select the current saved-key client at each inference request, so one made for a replaced key
+//! is never used again (`session::keys`).
 
 use std::sync::Arc;
 
@@ -33,7 +34,7 @@ impl Provider for Reloading {
     }
 
     async fn fetch_model_info(&self, name: &str) -> Result<ModelInfo, ProviderError> {
-        let client = self.session.client.lock().unwrap().clone();
+        let client = self.session.keys.lock().unwrap().client.clone();
         let provider = client.as_ref().map_or(&self.original, |c| &c.provider);
         provider.fetch_model_info(name).await
     }
