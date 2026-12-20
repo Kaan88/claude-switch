@@ -32,11 +32,8 @@ impl SideQuestion {
     }
 
     pub fn collect(&mut self) -> bool {
-        let Some(job) = &self.job else { return false };
-        if job.running() {
-            return false;
-        }
-        let result = job.take().unwrap_or_else(|| Err("The side question ended without a reply.".into()));
+        let Some(result) = self.job.as_ref().and_then(SideJob::finished) else { return false };
+        let result = result.unwrap_or_else(|| Err("The side question ended without a reply.".into()));
         self.job = None;
         self.answer = Some(result);
         self.open

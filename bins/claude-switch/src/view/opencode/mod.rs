@@ -265,6 +265,7 @@ pub struct OpenCodePane {
     outgoing_hover: Option<OutgoingHit>,
     outgoing_pressed: Option<OutgoingHit>,
     conv_menu: Option<Menu<u32>>,
+    conv_fork_prompt: Option<String>,
     find_input: FieldInput,
     side_question: btw::SideQuestion,
     find_hits: Vec<(Rect, FindControl)>,
@@ -364,6 +365,7 @@ impl OpenCodePane {
             outgoing_hover: None,
             outgoing_pressed: None,
             conv_menu: None,
+            conv_fork_prompt: None,
             find_input: FieldInput::new().labels(EditLabels::ENGLISH).undo_rows(true),
             side_question: btw::SideQuestion::default(),
             find_hits: Vec::new(),
@@ -944,7 +946,7 @@ impl OpenCodePane {
         if self.model.agent.is_none()
             && let Some(message) = self.composer.limit_notice()
         {
-            lines.push((message.to_owned(), true));
+            lines.extend(message.lines().map(|line| (line.to_owned(), true)));
         } else if self.model.agent.is_none()
             && !self.composer.saved_draft().prompt.pictures.is_empty()
             && crate::opencode_chat::types::image_support(self.status.model.as_ref(), &self.status.models).is_none()
@@ -2212,7 +2214,7 @@ impl OpenCodePane {
         else {
             return None;
         };
-        if !self.native || prompt.is_empty() {
+        if !self.native || self.conv_fork_prompt.as_ref() != Some(prompt) {
             return None;
         }
         let draft = DraftText {
@@ -2672,20 +2674,25 @@ impl OpenCodePane {
             if button == Button::Right {
                 let quote = self.takes_quote();
                 if let Some(mut items) = self.ui.context_menu(x, y, quote) {
-                    let is_user_prompt =
-                        self.ui.menu_item().and_then(|id| self.model.items.get(&id)).is_some_and(|item| {
-                            matches!(
-                                &item.kind,
+                    self.conv_fork_prompt = None;
+                    let current_prompt =
+                        self.ui.menu_item().and_then(|id| self.model.items.get(&id)).and_then(|item| {
+                            match &item.kind {
                                 claude_switch_core::transcript::ItemKind::Prompt {
-                                    uuid: Some(m),
+                                    uuid: Some(id),
                                     synthetic: false,
+                                    queued: false,
                                     ..
-                                } if !m.is_empty()
-                            )
+                                } if !id.is_empty() => Some(id),
+                                _ => None,
+                            }
                         });
-                    if is_user_prompt && self.model.agent.is_none() {
+                    if let Some(prompt) = current_prompt
+                        && self.model.agent.is_none()
+                    {
                         items.push(mdshared_ui::menu::Item::new(MENU_UNDO, "Undo to here…").sep());
                         if self.native {
+                            self.conv_fork_prompt = Some(prompt.clone());
                             items.push(mdshared_ui::menu::Item::new(MENU_FORK, "Fork from this prompt"));
                         }
                     }

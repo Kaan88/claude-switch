@@ -13,8 +13,7 @@ use crate::state::AppState;
 
 pub(crate) type Jobs = Vec<Job<Result<(CreatedWorktree, NativeTab), String>>>;
 
-const SUBMODULE_NOTICE: &str =
-    "Submodule contents were not checked out. In this worktree, run `git submodule update --init --recursive`.";
+const SUBMODULE_NOTICE: &str = "Initialize submodules from this worktree.\ngit submodule update --init --recursive";
 
 fn name_dialog_for(tab: u64, name: &str) -> Dialog {
     name_dialog("New native tab in a worktree", name, NameFor::NativeWorktree(tab))
@@ -92,6 +91,7 @@ impl AppState {
 #[ignore = "writes offscreen native worktree dialog screenshots"]
 fn native_worktree_shots() {
     use crate::view::chat::readme_shots::{Size, settled_at, window};
+    use claude_switch_core::config::{Endpoint, NativeFormat, NativeModel};
 
     let dir = std::env::var_os("OC_PANELS_SHOTS")
         .map(PathBuf::from)
@@ -103,6 +103,31 @@ fn native_worktree_shots() {
             st.dialog = Some(name_dialog_for(1, "native-b4f37a"));
             let bmp = settled_at(&mut st, Instant::now(), Size { w: width, h: 720., scale: 1. });
             bmp.write_png(&dir.join(format!("native-worktree-{theme}-{size}.png"))).unwrap();
+
+            st.dialog = None;
+            st.config.native_agent.endpoints = vec![Endpoint {
+                name: "Fixture".into(),
+                format: NativeFormat::Anthropic,
+                base_url: "http://127.0.0.1:9".into(),
+                key_env: None,
+                chatgpt: false,
+                models: vec![NativeModel { id: "fixture".into(), context_window: None, efforts: Vec::new() }],
+            }];
+            let checkout = tempfile::tempdir().unwrap();
+            st.finish_native_worktree(
+                CreatedWorktree { path: checkout.path().to_owned(), has_submodules: true },
+                NativeTab {
+                    session: "worktree-fixture".into(),
+                    endpoint: "Fixture".into(),
+                    model: "fixture".into(),
+                    effort: None,
+                    edits: false,
+                    auto: false,
+                    network: false,
+                },
+            );
+            let bmp = settled_at(&mut st, Instant::now(), Size { w: width, h: 720., scale: 1. });
+            bmp.write_png(&dir.join(format!("native-submodule-notice-{theme}-{size}.png"))).unwrap();
         }
     }
 }

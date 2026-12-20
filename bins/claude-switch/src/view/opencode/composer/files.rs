@@ -101,13 +101,15 @@ impl FilePicker {
     }
 
     pub fn collect(&mut self) -> bool {
-        if self.job.as_ref().is_some_and(|j| !j.running()) {
-            self.index = self.job.take().and_then(|j| j.take()).map(Arc::new);
+        if let Some(index) = self.job.as_ref().and_then(Job::finished) {
+            self.job = None;
+            self.index = index.map(Arc::new);
             self.rank();
             return true;
         }
-        if self.ranking.as_ref().is_some_and(|j| !j.running()) {
-            self.matches = self.ranking.take().and_then(|j| j.take()).unwrap_or_default();
+        if let Some(matches) = self.ranking.as_ref().and_then(Job::finished) {
+            self.ranking = None;
+            self.matches = matches.unwrap_or_default();
             return true;
         }
         false

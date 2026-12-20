@@ -1360,6 +1360,16 @@ fn a_native_prompt_menu_carries_the_source_id_and_draft_into_the_fork() {
 }
 
 #[test]
+fn a_native_prompt_menu_refuses_a_reused_row_after_the_prompt_changes() {
+    let mut pane = fork_prompt_menu(true, W);
+    let id = pane.ui.menu_item().unwrap();
+    assert!(pane.fork_from_menu().is_some());
+    let ItemKind::Prompt { uuid, .. } = &mut pane.model.items.get_mut(&id).unwrap().kind else { panic!("prompt") };
+    *uuid = Some("different-prompt".into());
+    assert!(pane.fork_from_menu().is_none());
+}
+
+#[test]
 #[ignore = "writes offscreen fork prompt menu screenshots"]
 fn native_fork_shots() {
     let dir = output_dir();

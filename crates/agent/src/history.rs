@@ -23,6 +23,9 @@ const FORK_PREFIX: &str = "fork-prefix";
 
 pub(crate) fn mark_fork_prefix(conversation: &mut Conversation) {
     for message in conversation.messages_mut() {
+        if let Some(inference) = &mut message.metadata.inference {
+            inference.provider_session_id = None;
+        }
         message.metadata.set_operation_note(FORK_PREFIX, "inherited", json!(true));
     }
 }
@@ -464,7 +467,13 @@ mod fork_tests {
         let (source, _) = History::open(&original, "original", &dir, "test").unwrap();
         let mut first = Message::user().with_text("First question");
         first.id = Some("one".into());
-        let reply = Message::assistant().with_text("First answer");
+        let mut reply = Message::assistant().with_text("First answer");
+        reply.metadata.inference = Some(oi_kit_provider_types::conversation::message::InferenceMetadata {
+            provider: "fixture".into(),
+            requested_model: "test".into(),
+            resolved_model: None,
+            provider_session_id: Some("original-provider-process".into()),
+        });
         let mut second = Message::user().with_text("Second question");
         second.id = Some("two".into());
         for message in [&first, &reply, &second] {
@@ -485,6 +494,7 @@ mod fork_tests {
         assert_eq!(prefix.messages()[1].as_concat_text(), "First answer");
         assert!(prefix.messages().iter().all(|m| m.metadata.agent_visible));
         assert!(prefix.messages().iter().all(inherited));
+        assert!(prefix.messages()[1].metadata.inference.as_ref().unwrap().provider_session_id.is_none());
         let (after_fork, prefix) = History::open(&after, "after", &dir, "test").unwrap();
         assert!(prefix.messages().iter().any(|m| m.is_compaction_summary()));
         assert!(prefix.messages().iter().all(|m| m.id.as_deref() != Some("three")));

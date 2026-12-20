@@ -1309,39 +1309,49 @@ fn ime_preedit_blocks_enter_send_until_commit() {
     assert!(matches!(&cmds[0], Command::Send { text, .. } if text.full == "日本"));
 }
 
+fn permission_under_overlay(native: bool) -> (OpenCodePane, FakePort) {
+    let port = FakePort::new();
+    let mut st = ready_status();
+    st.asks = vec![Ask::Permission(PermissionAsk {
+        key: crate::opencode_chat::types::AskKey { session: "ses_01".into(), id: "covered".into(), revision: 1 },
+        subagent: None,
+        action: "edit".into(),
+        resources: vec!["src/main.rs".into()],
+        save: Vec::new(),
+        message: None,
+        incomplete: false,
+    })];
+    port.push_status(st);
+    let mut pane = OpenCodePane::new(Box::new(port.clone()), PathBuf::from("/repo"), String::new());
+    if native {
+        pane.set_native();
+    }
+    (pane, port)
+}
+
+fn open_covering_side_answer(pane: &mut OpenCodePane) {
+    pane.side_question.open = true;
+    pane.side_question.answer = Some(Ok(claude_switch_agent::SideAnswer {
+        text: "An offscreen fixture line.\n".repeat(24),
+        context_note: None,
+    }));
+}
+
 #[test]
 fn a_covering_overlay_disarms_permission_keys_and_clicks() {
     use super::asks::Hit;
     for native in [false, true] {
-        let port = FakePort::new();
-        let mut st = ready_status();
-        st.asks = vec![Ask::Permission(PermissionAsk {
-            key: crate::opencode_chat::types::AskKey { session: "ses_01".into(), id: "covered".into(), revision: 1 },
-            subagent: None,
-            action: "edit".into(),
-            resources: vec!["src/main.rs".into()],
-            save: Vec::new(),
-            message: None,
-            incomplete: false,
-        })];
-        port.push_status(st);
-        let mut pane = OpenCodePane::new(Box::new(port.clone()), PathBuf::from("/repo"), String::new());
-        if native {
-            pane.set_native();
-        }
+        let (mut pane, port) = permission_under_overlay(native);
         let now = Instant::now();
         let ready = now + Duration::from_secs(1);
         draw_frame(&mut pane, &dark_pal(), 900., 760., 1., now);
+        draw_frame(&mut pane, &dark_pal(), 900., 760., 1., ready);
         queue_key(&mut pane, KeyName::Tab, ready);
         assert!(pane.asks.has_focus());
         let button = pane.asks.painted.hits.iter().find(|(_, hit)| *hit == Hit::AllowOnce).unwrap().0;
         pane.pointer_press(button.cx(), button.cy(), Button::Left, 1, Mods::default(), ready);
-        pane.side_question.open = true;
-        pane.side_question.answer = Some(Ok(claude_switch_agent::SideAnswer {
-            text: "An offscreen fixture line.\n".repeat(24),
-            context_note: None,
-        }));
-        draw_frame(&mut pane, &dark_pal(), 900., 760., 1., ready);
+        open_covering_side_answer(&mut pane);
+        draw_frame(&mut pane, &dark_pal(), 900., 760., 1., ready + Duration::from_millis(16));
         assert!(pane.asks_covered());
         pane.pointer_release(button.cx(), button.cy(), Button::Left, Mods::default(), ready);
         queue_key(&mut pane, KeyName::Tab, ready);
@@ -1353,6 +1363,26 @@ fn a_covering_overlay_disarms_permission_keys_and_clicks() {
         queue_key(&mut pane, KeyName::Tab, ready);
         click(&mut pane, button, ready);
         assert!(port.take_commands().is_empty());
+    }
+}
+
+#[test]
+#[ignore = "writes offscreen permission overlay screenshots"]
+fn permission_overlay_shots() {
+    let dir = std::env::var_os("OC_PANELS_SHOTS")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| std::env::temp_dir().join("claude-switch-opencode-panels-shots"));
+    std::fs::create_dir_all(&dir).unwrap();
+    for (theme, pal) in [("dark", dark_pal()), ("light", light_pal())] {
+        for (size, w) in [("wide", 1040.), ("narrow", 520.)] {
+            let (mut pane, _port) = permission_under_overlay(true);
+            let now = Instant::now();
+            draw_frame(&mut pane, &pal, w, 760., 1., now);
+            open_covering_side_answer(&mut pane);
+            let bmp = draw_frame(&mut pane, &pal, w, 760., 1., now + Duration::from_secs(1));
+            assert!(pane.asks_covered());
+            bmp.write_png(&dir.join(format!("permission-overlay-{theme}-{size}.png"))).unwrap();
+        }
     }
 }
 

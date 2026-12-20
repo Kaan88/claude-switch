@@ -3,8 +3,8 @@
 use std::collections::HashSet;
 use std::io::{self, Write};
 
-use oi_kit_provider_types::conversation::Conversation;
 use oi_kit_provider_types::conversation::message::{Message, MessageContent};
+use oi_kit_provider_types::conversation::{Conversation, fix_conversation, merge_consecutive_messages_for_request};
 use rmcp::model::{ContentBlock, Role};
 use tokio_util::sync::CancellationToken;
 
@@ -67,15 +67,13 @@ async fn answer(config: &Config, history: &Conversation, question: &str) -> Resu
     let window = client.provider.get_context_limit(&config.model, config.context_window.map(|w| w as usize)).await;
     let output = (window / 8).clamp(256, 4096);
     let model = client.model.with_max_tokens(Some(output as i32)).with_vision_support(true);
-    let ask = Message::user().with_text(format!(
-        "{INSTRUCTIONS}
-
-{question}"
-    ));
+    let ask = Message::user().with_text(format!("{INSTRUCTIONS}\n\n{question}"));
     let mut messages = model_context(history, client.provider.get_name());
     let budget = window.saturating_sub(output + text_tokens(&config.system_prompt) + message_tokens(&ask) + 32);
     let context_note = fit_context(&mut messages, budget)?;
     messages.push(ask);
+    let (fixed, _) = fix_conversation(Conversation::new_unvalidated(messages));
+    let messages = merge_consecutive_messages_for_request(fixed.messages().clone());
     let (reply, _) =
         client.provider.complete(&model, &config.system_prompt, &messages, &[]).await.map_err(|_| failed())?;
     let text = reply.as_concat_text();
@@ -143,9 +141,9 @@ fn fit_context(messages: &mut Vec<Message>, budget: usize) -> Result<Option<&'st
     messages.drain(summary_end..start);
     Ok(match (omitted, shortened) {
         (true, true) => {
-            Some("Earlier turns were omitted and some tool results were shortened to fit the model's context window.")
+            Some("Some turns were omitted and tool results were shortened to fit the model's context window.")
         }
-        (true, false) => Some("Earlier turns were omitted to fit the model's context window."),
+        (true, false) => Some("Some turns were omitted to fit the model's context window."),
         (false, true) => Some("Some tool results were shortened to fit the model's context window."),
         (false, false) => None,
     })
@@ -197,9 +195,12 @@ fn message_tokens(message: &Message) -> usize {
             MessageContent::Text(text) => text_tokens(&text.text),
             MessageContent::Image(_) => 2048,
             MessageContent::ToolResponse(response) => response.tool_result.as_ref().map_or_else(
-                |error| wire_tokens(error),
+                |error| wire_tokens(|out| serde_json::to_writer(out, error)),
                 |result| {
-                    16 + result.structured_content.as_ref().map_or(0, wire_tokens)
+                    16 + result
+                        .structured_content
+                        .as_ref()
+                        .map_or(0, |json| wire_tokens(|out| serde_json::to_writer(out, json)))
                         + result
                             .content
                             .iter()
@@ -207,26 +208,28 @@ fn message_tokens(message: &Message) -> usize {
                             .sum::<usize>()
                 },
             ),
-            other => wire_tokens(other),
+            other => wire_tokens(|out| serde_json::to_writer(out, other)),
         })
         .sum::<usize>()
 }
 
-fn wire_tokens(value: &impl serde::Serialize) -> usize {
-    #[derive(Default)]
-    struct Bytes(usize);
-    impl Write for Bytes {
-        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-            self.0 += bytes.len();
-            Ok(bytes.len())
-        }
+#[derive(Default)]
+struct Bytes(usize);
 
-        fn flush(&mut self) -> io::Result<()> {
-            Ok(())
-        }
+impl Write for Bytes {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        self.0 += bytes.len();
+        Ok(bytes.len())
     }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+fn wire_tokens(write: impl FnOnce(&mut Bytes) -> serde_json::Result<()>) -> usize {
     let mut bytes = Bytes::default();
-    let _ = serde_json::to_writer(&mut bytes, value);
+    let _ = write(&mut bytes);
     bytes.0.div_ceil(2)
 }
 

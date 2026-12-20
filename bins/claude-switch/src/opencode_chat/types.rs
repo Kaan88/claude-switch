@@ -878,12 +878,8 @@ impl SideJob {
         Self { job, cancel }
     }
 
-    pub fn running(&self) -> bool {
-        self.job.running()
-    }
-
-    pub fn take(&self) -> Option<Result<claude_switch_agent::SideAnswer, String>> {
-        self.job.take()
+    pub fn finished(&self) -> Option<Option<Result<claude_switch_agent::SideAnswer, String>>> {
+        self.job.finished()
     }
 }
 
