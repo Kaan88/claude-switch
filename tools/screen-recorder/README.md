@@ -97,6 +97,10 @@ the timeline, with every bell and title.
     $REC names CLAUDE_EXE [SDK_D_TS]
     $REC stream-check OUTDIR [report.md]
 
+Use the output of the current `recorder stream`. Each recording's `*.transcripts.json` lists the
+transcripts it was expected to copy. A missing manifest, unfinished copy, unreadable transcript or
+incomplete record fails the check.
+
 `names` looks for every name Chat depends on in JSON mode (`crates/stream/used.txt`) in the given
 `claude.exe`, and for the public ones also in `sdk.d.ts` of the `@anthropic-ai/claude-agent-sdk`
 package whose `claudeCodeVersion` is that version. Free, no model call; exit 1 when one is missing.

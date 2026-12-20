@@ -1171,7 +1171,17 @@ fn summary(shared: &Shared) -> serde_json::Value {
 fn wrap_up(setup: &Setup, run: &Run) {
     let mut shared = lock(&run.shared);
     shared.cost = cost(&setup.project);
-    shared.records = crate::records::unclassified(&crate::records::transcripts(&setup.project));
+    match crate::records::transcripts(&setup.project).and_then(|files| crate::records::unclassified(&files)) {
+        Ok(records) => shared.records = records,
+        Err(why) => {
+            shared.lines.push(format!("ERROR     {why}"));
+            if let Some(fatal) = &mut shared.fatal {
+                let _ = write!(fatal, "\n{why}");
+            } else {
+                shared.fatal = Some(why);
+            }
+        }
+    }
     let unknown: Vec<String> =
         shared.records.iter().map(|(name, n)| format!("UNKNOWN   transcript record type {name:?} ({n})")).collect();
     shared.lines.extend(unknown);
