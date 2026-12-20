@@ -90,8 +90,11 @@ impl AppState {
 #[test]
 #[ignore = "writes offscreen native worktree dialog screenshots"]
 fn native_worktree_shots() {
+    use crate::opencode_chat_tab::DrawCtx;
     use crate::view::chat::readme_shots::{Size, settled_at, window};
     use claude_switch_core::config::{Endpoint, NativeFormat, NativeModel};
+    use mdshared_text::Bitmap;
+    use mdshared_ui::gfx::{Gfx, Painter, Rect};
 
     let dir = std::env::var_os("OC_PANELS_SHOTS")
         .map(PathBuf::from)
@@ -126,7 +129,29 @@ fn native_worktree_shots() {
                     network: false,
                 },
             );
-            let bmp = settled_at(&mut st, Instant::now(), Size { w: width, h: 720., scale: 1. });
+            let pal = *st.pal();
+            let scheme = crate::termtheme::scheme("auto", &pal);
+            let tab = st.tabs.shown_mut().expect("the new native tab");
+            assert!(tab.native.is_some());
+            let pane = tab.opencode_chat.as_mut().expect("the native chat pane");
+            let now = Instant::now();
+            pane.drain(now);
+            let ctx = DrawCtx {
+                now,
+                mouse: (-1., -1.),
+                focused: true,
+                usage_open: false,
+                motion: false,
+                blink: None,
+                diff: crate::view::look::Diff::from_ansi(&scheme.ansi),
+                scheme,
+                reading: Default::default(),
+                high_contrast: false,
+            };
+            let mut bmp = Bitmap::new(width as u32, 720);
+            let mut gfx = Gfx::new();
+            let mut painter = Painter::new(&mut bmp, &mut gfx, 1.);
+            pane.draw(&mut painter, &pal, Rect::new(0., 0., width, 720.), ctx);
             bmp.write_png(&dir.join(format!("native-submodule-notice-{theme}-{size}.png"))).unwrap();
         }
     }
