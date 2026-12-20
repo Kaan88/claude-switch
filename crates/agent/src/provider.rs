@@ -113,7 +113,7 @@ fn build_with(config: &Config, session: Option<&str>) -> anyhow::Result<Client> 
             let mut info = ModelInfo::new(&config.model);
             info.context_limit = config.context_window.map(|w| w as usize);
             info.request_params = Some(HashMap::from([("output_config".to_string(), json!({ "effort": effort }))]));
-            model = model.with_max_tokens(Some(answer_limit(config)));
+            model = model.with_max_tokens(Some(if session.is_some() { answer_limit(config) } else { MIN_MAX_TOKENS }));
             Arc::new(
                 AnthropicProviderBuilder::new(client).name("gateway-anthropic").custom_models(Some(vec![info])).build(),
             )

@@ -114,10 +114,23 @@ pub fn test(config: &Config) -> Result<String, String> {
 /// One request with no tools: `system` and `prompt` in, the answer's text out. For the
 /// handover's summary (N8), which the tab's own endpoint and model write.
 pub fn complete(config: &Config, system: &str, prompt: &str) -> Result<String, String> {
+    request(config, system, prompt, false)
+}
+
+/// Only native summaries opt in to the shorter answer budget.
+pub fn summarize(config: &Config, system: &str, prompt: &str) -> Result<String, String> {
+    request(config, system, prompt, true)
+}
+
+fn request(config: &Config, system: &str, prompt: &str, summary: bool) -> Result<String, String> {
     let client = crate::provider::build(config).map_err(|e| clean(config, &e.to_string()))?;
     crate::runtime::get().block_on(async {
         let ask = Message::user().with_text(prompt);
-        let model = client.model.with_max_tokens(Some(crate::provider::answer_limit(config).min(4096)));
+        let model = if summary && config.format == crate::Format::Anthropic {
+            client.model.with_max_tokens(Some(crate::provider::answer_limit(config).min(4096)))
+        } else {
+            client.model
+        };
         let messages = [ask];
         let complete = client.provider.complete(&model, system, &messages, &[]);
         let (reply, usage) = if let Some((_, cancel)) = &config.summary {

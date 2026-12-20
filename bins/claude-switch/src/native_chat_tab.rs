@@ -723,11 +723,11 @@ impl AppState {
                     })?
                     .clone();
                 config.effort = claude_switch_agent::Effort::Medium;
-                data.make(&focus, claude_switch_core::compact::PART_CHARS, |input| {
+                data.make(&focus, claude_switch_agent::compaction::Policy::local_part_chars(&config), |input| {
                     if stopped() {
                         return Err("Stopped.".into());
                     }
-                    claude_switch_agent::probe::complete(&config, SUMMARIZER, input)
+                    claude_switch_agent::probe::summarize(&config, SUMMARIZER, input)
                 })
                 .map_err(|e| {
                     failed.push(format!("the tab's model failed ({e})"));

@@ -9,6 +9,7 @@ use oi_kit_agent::events::AgentEvent;
 use oi_kit_agent::exit_on_error::ExitOnErrorOperation;
 use oi_kit_agent::inference::InferenceRunner;
 use oi_kit_agent::machine::{StateMachine, Step};
+use oi_kit_agent::max_turns::MaxTurnsOperation;
 use oi_kit_agent::operation::Emitter;
 use oi_kit_agent::tool::ToolOperation;
 use oi_kit_agent::tool_approval::{ToolApprovalOperation, confirmation_response_message};
@@ -916,24 +917,25 @@ impl Inner {
 
     async fn run(self: Arc<Self>, mut cancel: CancellationToken) {
         loop {
-            let end = self.turn(cancel.clone()).await;
-            if end.is_none() {
+            let Some(end) = self.turn(cancel.clone()).await else {
                 // Calls wait for an answer: the turn is paused, not over (`turn` set the state).
                 return;
-            }
+            };
             let next = {
                 let mut state = self.state.lock().unwrap();
+                // Stop can arrive after the machine returns but before Idle.
+                let end = if cancel.is_cancelled() { End::Stopped } else { end };
                 // Messages the turn took and could not save: they come back, and the ones behind
                 // them too, so that none overtakes another.
                 let mut unsent: Vec<_> = self.events.steering.lock().unwrap().drain(..).collect();
-                if !unsent.is_empty() || !matches!(end, Some(End::Done)) || cancel.is_cancelled() {
+                if !unsent.is_empty() || !matches!(end, End::Done) {
                     unsent.extend(state.queue.drain(..).map(Submission::unsent));
                     if !unsent.is_empty() {
                         self.events.queue(Event::Unsent(unsent));
                     }
                 }
                 let next = match state.queue.pop_front() {
-                    Some(text) if !cancel.is_cancelled() => {
+                    Some(text) => {
                         cancel = CancellationToken::new();
                         state.cancel = Some(cancel.clone());
                         Some(text)
@@ -947,7 +949,7 @@ impl Inner {
                 // Queued with the state already settled and still held: whoever wakes on Idle sees
                 // the session no longer running (when nothing was queued), and a message sent now
                 // starts its turn after this Idle, not before it. The wake comes once it is let go.
-                self.events.queue(Event::Idle(end.unwrap()));
+                self.events.queue(Event::Idle(end));
                 next
             };
             self.events.wake();
@@ -1027,6 +1029,10 @@ impl Inner {
             Step::Operation(Arc::new(approval)),
             Step::Operation(Arc::new(tools)),
             Step::Operation(Arc::new(UnhandledToolCallsOperation::new())),
+            // Keep oi-kit's boundary for a final tool step that yields
+            // without another inference (for example a reused call id).
+            // The dispatch budget also counts rejected calls and summaries.
+            Step::Operation(Arc::new(MaxTurnsOperation::new(self.config.max_turns))),
             Step::Operation(Arc::new(crate::steer::Steer { take })),
             inference,
         ];
