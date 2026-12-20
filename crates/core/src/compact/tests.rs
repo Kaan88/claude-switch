@@ -139,9 +139,9 @@ fn a_failed_final_merge_can_be_retried_without_rewriting_good_parts() {
             }
             .into())
         });
-        assert_eq!(result.is_ok(), valid);
+        assert_eq!(result.unwrap() != THIN_SUMMARY, valid);
     }
-    assert_eq!(calls, 4);
+    assert_eq!(calls, 5);
 }
 
 fn message(kind: &str, content: Value) -> Value {

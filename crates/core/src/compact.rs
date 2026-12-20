@@ -18,6 +18,9 @@ pub use storage::{
     unopened_left,
 };
 
+/// A native marker whose writer supplied no useful facts even on retry.
+pub const THIN_SUMMARY: &str = "Thin summary. Use the earlier messages and tool outcomes below.";
+
 pub const PART_CHARS: usize = 60_000;
 /// Choose a contiguous suffix of whole transcript units, newest first on
 /// input. Each unit includes any calls and their answers. Use UTF-8 bytes
@@ -426,6 +429,9 @@ impl Handover {
             };
         }
         let summary = summary.expect("at least one part");
+        if self.summary_only && !informative(&summary) {
+            return Ok(THIN_SUMMARY.into());
+        }
         if !summary.iter().any(|field| says_something(field)) {
             return Err("The final summary contains no usable handover fields.".into());
         }
@@ -600,17 +606,47 @@ fn request(focus: &str, kind: &str, evidence: &str, private: Option<usize>) -> S
     }
 }
 
+// Some writers put a count of calls in the status field and explicitly
+// say that the files and progress are unknown.
+fn informative(fields: &[String; FIELDS]) -> bool {
+    fields.iter().enumerate().any(|(i, field)| {
+        if !says_something(field) {
+            return false;
+        }
+        if i != 1 {
+            return true;
+        }
+        let lower = field.to_ascii_lowercase();
+        !(lower.contains("call") && (lower.contains("progress are unknown") || lower.contains("no further status")))
+    })
+}
+
 fn summarize_step(
     step: &str,
     input: &str,
+    native: bool,
     summarize: &mut impl FnMut(&str) -> Result<String, String>,
 ) -> Result<[String; FIELDS], String> {
     for retry in [false, true] {
         let attempt = if retry { " (retry)" } else { "" };
-        let answer = summarize(input).map_err(|why| format!("{step}{attempt} failed: {why}"))?;
-        if let Some(fields) = fields(&answer) {
+        let clearer;
+        let prompt = if native && retry {
+            clearer = format!(
+                "Extract concrete facts from DATA. Give findings, decisions, errors or next steps supported by the evidence, not just counts of calls.\n{input}"
+            );
+            &clearer
+        } else {
+            input
+        };
+        let answer = summarize(prompt).map_err(|why| format!("{step}{attempt} failed: {why}"))?;
+        if let Some(fields) = fields(&answer)
+            && (!native || informative(&fields))
+        {
             return Ok(fields);
         }
+    }
+    if native {
+        return Ok(std::array::from_fn(|_| "unknown".into()));
     }
     Err(format!("{step} returned no readable handover fields after two attempts."))
 }

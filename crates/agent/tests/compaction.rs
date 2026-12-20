@@ -1044,3 +1044,38 @@ fn background_parts_keep_private_findings_out_of_outside_merges() {
     assert!(dir.0.join("long.own.parts").is_file() && dir.0.join("long.parts").is_file());
     assert_eq!(ready.try_iter().count(), 0, "the sealed private prefix was reused");
 }
+
+#[test]
+fn an_empty_summary_gets_one_clearer_request_and_the_turn_continues() {
+    let dir = Dir::new("thin");
+    let model = FakeModel::start(vec![step(1, 210_000), fake::anthropic_turn(&["done"], &[], Tokens::default())]);
+    let tries = Arc::new(AtomicUsize::new(0));
+    let n = tries.clone();
+    let policy = Policy::new(
+        HardPoint::Claude,
+        Arc::new(move |data, own, _| {
+            data.make_for(own.unwrap(), "", |_, input| {
+                let i = n.fetch_add(1, Ordering::Relaxed);
+                assert_eq!(input.contains("Extract concrete facts"), i == 1);
+                assert!(input.contains("*.none"));
+                Ok(if i == 0 {
+                    r#"{"goal":"unknown","stands":"Performed calls but files and progress are unknown."}"#
+                } else {
+                    r#"{"goal":"","stands":"unknown"}"#
+                }
+                .into())
+            })
+        }),
+    );
+    let (s, rx) = long(&model, &dir, policy);
+    s.send("standing order");
+    assert!(matches!(idle(&s, &rx).last(), Some(Event::Idle(End::Done))));
+    assert_eq!(tries.load(Ordering::Relaxed), 2);
+    let wire = model.model_requests()[1].json()["messages"].to_string();
+    assert!(wire.contains("standing order") && wire.contains("*.none"));
+    assert!(
+        s.shown()
+            .iter()
+            .any(|m| matches!(&m.kind,ShownKind::Compacted(t) if t == claude_switch_core::compact::THIN_SUMMARY))
+    );
+}

@@ -26,15 +26,17 @@ impl Handover {
 
 #[derive(Default)]
 pub(super) struct Cache<'a> {
+    native: bool,
     file: Option<(PathBuf, &'a Options, util::Held)>,
     saved: BTreeMap<String, [String; FIELDS]>,
 }
 
 impl<'a> Cache<'a> {
     pub fn open(data: &'a Handover, private: Option<&[String]>) -> Result<Self, String> {
-        let Some(options) = &data.parts else { return Ok(Self::default()) };
+        let empty = Self { native: data.summary_only, ..Default::default() };
+        let Some(options) = &data.parts else { return Ok(empty) };
         if !private.map_or_else(|| data.has_finished_part(), |parts| parts.len() > 1) {
-            return Ok(Self::default());
+            return Ok(empty);
         }
         let path = data.session.file.with_extension(if private.is_some() { "own.parts" } else { "parts" });
         let wait = if options.background { Duration::ZERO } else { Duration::from_secs(180) };
@@ -46,7 +48,7 @@ impl<'a> Cache<'a> {
             .ok()
             .and_then(|(bytes, _)| serde_json::from_slice(&bytes).ok())
             .unwrap_or_default();
-        Ok(Self { file: Some((path, options, lock)), saved })
+        Ok(Self { file: Some((path, options, lock)), saved, ..empty })
     }
 
     pub fn step(
@@ -57,15 +59,17 @@ impl<'a> Cache<'a> {
         input: &str,
         submit: &mut impl FnMut(&str) -> Result<String, String>,
     ) -> Result<[String; FIELDS], String> {
-        let Some((path, options, _)) = &self.file else { return summarize_step(name, input, submit) };
+        let Some((path, options, _)) = &self.file else { return summarize_step(name, input, self.native, submit) };
         // End alone can alias an edit, an undo branch or a change of focus.
         // Include the exact evidence and instructions in the identity.
         let digest = ring::digest::digest(&ring::digest::SHA256, input.as_bytes());
         let key = format!("v2-{end}-{depth}-{digest:?}");
-        if let Some(fields) = self.saved.get(&key) {
+        if let Some(fields) = self.saved.get(&key)
+            && (!self.native || informative(fields))
+        {
             return Ok(fields.clone());
         }
-        let mut fields = summarize_step(name, input, submit)?;
+        let mut fields = summarize_step(name, input, self.native, submit)?;
         for field in &mut fields {
             *field = (options.clean)(field)
         }
