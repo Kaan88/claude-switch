@@ -299,8 +299,11 @@ impl Session {
         // After a restart a missing result cannot tell us whether the tool ran. Preserve the
         // call with an explicit result, as oi-kit's machine does on interruption (Apache-2.0).
         if let Ok(turn) = oi_kit_agent::operation::messages_since_kickoff(&conversation) {
+            let asking = crate::approval::pending(&conversation);
             let mut unknown = Message::user().with_generated_id_if_missing();
-            for request in oi_kit_agent::tool_call_state::pending_tool_requests(turn) {
+            for request in oi_kit_agent::tool_call_state::pending_tool_requests(turn)
+                .filter(|request| !asking.iter().any(|ask| ask.id == request.id))
+            {
                 unknown.add_tool_response_with_metadata(
                     request.id.clone(),
                     Ok(CallToolResult::error(vec![ContentBlock::text(
