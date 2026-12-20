@@ -295,6 +295,10 @@ $lines.Add('OpenAI Codex command checks, copied into the native agent [Apache-2.
 Add-Notice "$codex/LICENSE" (Join-Path $PSScriptRoot 'notice-assets/codex-apache-2.0.txt')
 Add-Notice "$codex/NOTICE" (Join-Path $PSScriptRoot 'notice-assets/codex-notice.txt')
 
+$lines.Add('')
+$lines.Add('OpenCode shell capture and output previews, adapted into the native agent [MIT]')
+Add-Notice 'https://github.com/anomalyco/opencode/blob/c3a0e3dea16b/LICENSE' (Join-Path $PSScriptRoot 'notice-assets/opencode-mit.txt')
+
 $lines.AddRange([string[]]@('', 'Licence and notice texts', '========================'))
 for ($i = 0; $i -lt $texts.Count; $i++) {
     $lines.AddRange([string[]]@('', "----- text $($i + 1) -----", $texts[$i]))

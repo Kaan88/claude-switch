@@ -110,16 +110,42 @@ fn bash_reports_output_and_exit_codes() {
 }
 
 #[test]
-fn bash_cuts_long_output_in_the_middle() {
+fn bash_shows_both_ends_and_read_opens_the_private_full_output() {
     let t = Tree::new("bashcut");
     let cx = Context::new(t.0.clone());
     let cmd =
         if cfg!(windows) { "1..20000 | ForEach-Object { \"line $_\" }" } else { "seq 1 20000 | sed 's/^/line /'" };
-    let out = run(&cx, cmd, 60_000).unwrap();
-    assert!(out.len() < 31_000, "{}", out.len());
+    let model = FakeModel::start(vec![
+        fake::anthropic_turn(&[], &[Call("long", "Bash", json!({"command": cmd}))], Tokens::default()),
+        fake::anthropic_turn(&["done"], &[], Tokens::default()),
+    ]);
+    let (session, wake) = open(&model, &t.0);
+    session.send("run the command");
+    settle(&session, &wake);
+    session.answer("long", Answer::Once);
+    let events = settle(&session, &wake);
+    let out = events
+        .iter()
+        .find_map(|event| match event {
+            Event::ToolResult { output, is_error: false, .. } => Some(output),
+            _ => None,
+        })
+        .expect("successful Bash result");
+    assert!(out.len() < 52_000, "{}", out.len());
     assert!(out.contains("line 1\n") || out.contains("line 1\r\n"), "{}", &out[..50]);
     assert!(out.contains("line 20000"));
-    assert!(out.contains("characters cut"));
+    assert!(!out.contains("line 8000"));
+    let path = out.split_once("full command output saved to ").unwrap().1.split_once(']').unwrap().0;
+    let body = std::fs::read_to_string(path).unwrap();
+    assert_eq!(body.lines().count(), 20_000);
+    assert_eq!(body.lines().nth(7999), Some("line 8000"));
+    let read = Read.call(&cx, &input(json!({"file_path": path, "offset": 8000, "limit": 1}))).unwrap();
+    assert!(read.contains("8000\tline 8000"));
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        assert_eq!(std::fs::metadata(path).unwrap().permissions().mode() & 0o777, 0o600);
+    }
 }
 
 /// A command that starts a child that outlives it, then never ends: the timeout ends both.

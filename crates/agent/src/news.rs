@@ -124,7 +124,7 @@ fn summary(b: &Background) -> String {
 }
 
 /// The end of what the model has not read yet, and what to say of the rest.
-fn result(b: &Background) -> (String, &'static str) {
+fn result(b: &Background) -> (String, String) {
     if matches!(b.ending(), Some(Ending::Lost)) {
         let note = if b.is_call() {
             "No answer will come from it any more. What it waited for may have ended, gone on or been stopped \
@@ -133,19 +133,23 @@ fn result(b: &Background) -> (String, &'static str) {
             "It no longer runs, and its exit code and output are lost. Look at what it left behind, or start it \
              again if you still need it."
         };
-        return (String::new(), note);
+        return (String::new(), note.into());
     }
     let text = b.unread();
     let text = text.trim();
     let max = if b.is_call() { CALL_OUTPUT } else { COMMAND_OUTPUT };
     if text.is_empty() {
-        return (String::new(), "It wrote nothing that you have not read.");
+        return (String::new(), "It wrote nothing that you have not read.".into());
     }
     if text.len() <= max {
-        return (text.to_owned(), "");
+        return (text.to_owned(), String::new());
     }
     let tail = &text[text.ceil_char_boundary(text.len() - max)..];
-    (tail.to_owned(), "Only the end of its output is here. BashOutput gives all of it that you have not read.")
+    let note = b.output_path().map_or_else(
+        || "Only the end of its output is here. BashOutput gives the unread output.".to_owned(),
+        |path| format!("Only the end is here. BashOutput gives the unread output. Full command output: {path}"),
+    );
+    (tail.to_owned(), note)
 }
 
 /// The message about `ended`, for a running turn (`steered`) or to start one.
@@ -163,7 +167,7 @@ pub(crate) fn message(ended: &[Arc<Background>], steered: bool) -> Message {
             text.push_str(&format!("<result>\n{}\n</result>\n", inside(&output)));
         }
         if !note.is_empty() {
-            text.push_str(&format!("<note>{note}</note>\n"));
+            text.push_str(&format!("<note>{}</note>\n", inside(&note)));
         }
         text.push_str("</task-notification>\n\n");
         shown.push(if output.is_empty() { summary } else { format!("{summary}\n{output}") });

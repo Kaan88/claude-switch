@@ -14,6 +14,7 @@ use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
 
 use super::bash::{self, tree};
+use super::capture::Capture;
 use super::{Context, Handler, Output, string};
 
 /// How much of the output of listed work is kept: the newest part.
@@ -71,6 +72,7 @@ pub(crate) struct Background {
     started_ms: i64,
     work: Work,
     out: Mutex<Buffer>,
+    capture: Option<Mutex<Capture>>,
     killed: AtomicBool,
     expired: AtomicBool,
     /// The model knows how it ended.
@@ -95,10 +97,6 @@ impl Buffer {
         let over = self.bytes.len().saturating_sub(keep);
         self.bytes.drain(..over);
         self.dropped += over;
-    }
-
-    fn whole(&self) -> String {
-        String::from_utf8_lossy(&self.bytes).into_owned()
     }
 
     /// What was not read yet, and how many bytes of it were not kept.
@@ -145,7 +143,7 @@ fn now_ms() -> i64 {
 }
 
 impl Background {
-    fn new(title: String, call: &str, work: Work) -> Background {
+    fn new(title: String, call: &str, work: Work, capture: Option<Capture>) -> Background {
         Background {
             id: OnceLock::new(),
             title,
@@ -153,6 +151,7 @@ impl Background {
             started_ms: now_ms(),
             work,
             out: Mutex::default(),
+            capture: capture.map(Mutex::new),
             killed: AtomicBool::new(false),
             expired: AtomicBool::new(false),
             told: AtomicBool::new(false),
@@ -185,12 +184,17 @@ impl Background {
 
     /// The output `BashOutput` has not given yet.
     pub(crate) fn unread(&self) -> String {
-        self.out.lock().unwrap().unread().0
+        self.capture
+            .as_ref()
+            .map_or_else(|| self.out.lock().unwrap().unread().0, |c| c.lock().unwrap().preview(true, false, None))
     }
 
-    /// All the output that is kept.
+    pub(crate) fn output_path(&self) -> Option<String> {
+        self.capture.as_ref().and_then(|c| c.lock().unwrap().output_path())
+    }
+
     pub(crate) fn output(&self) -> String {
-        self.out.lock().unwrap().whole()
+        self.capture.as_ref().map_or_else(String::new, |c| c.lock().unwrap().preview(false, false, None))
     }
 
     pub(crate) fn set_told(&self, told: bool) {
@@ -212,9 +216,11 @@ impl Background {
     }
 
     fn collect(&self, bytes: &[u8]) {
-        // In the foreground all of it is kept: the answer shows its start and its end.
-        let keep = if self.id.get().is_some() { KEEP } else { usize::MAX };
-        self.out.lock().unwrap().push(bytes, keep);
+        if let Some(capture) = &self.capture {
+            capture.lock().unwrap().push(bytes);
+        } else {
+            self.out.lock().unwrap().push(bytes, KEEP);
+        }
     }
 
     fn finish(&self, ending: Ending, shells: &Weak<Shells>) {
@@ -254,13 +260,14 @@ pub(crate) fn spawn(
     sandbox: Option<&crate::sandbox::Sandbox>,
 ) -> Result<Arc<Background>, String> {
     let mut cmd = bash::prepared(cx, command, env_remove, sandbox)?;
+    let capture = Capture::new(cx).map_err(|e| format!("Cannot save command output: {e}"))?;
     let (mut reader, writer) = std::io::pipe().map_err(|e| format!("Cannot start the shell: {e}"))?;
     let writer2 = writer.try_clone().map_err(|e| format!("Cannot start the shell: {e}"))?;
     cmd.stdout(writer).stderr(writer2);
     // Takes the command, and with it the pipe's write ends: only the child holds them now.
     let (tree, _) = tree::Tree::spawn(cmd).map_err(|e| format!("Cannot start the shell: {e}"))?;
     let title = description.map(str::trim).filter(|d| !d.is_empty()).unwrap_or(command).to_owned();
-    let shell = Arc::new(Background::new(title, call, Work::Command(tree)));
+    let shell = Arc::new(Background::new(title, call, Work::Command(tree), Some(capture)));
     let collect = {
         let shell = shell.clone();
         std::thread::spawn(move || {
@@ -347,7 +354,7 @@ impl Shells {
         self.next.fetch_max(last, Ordering::Relaxed);
         let mut list = self.list.lock().unwrap();
         for l in lost {
-            let gone = Background::new(l.title, &l.call, Work::Gone { call: l.is_call });
+            let gone = Background::new(l.title, &l.call, Work::Gone { call: l.is_call }, None);
             let _ = gone.id.set(l.id);
             *gone.end.lock().unwrap() = Some((Ending::Lost, gone.started_ms));
             list.push(Arc::new(gone));
@@ -396,17 +403,9 @@ impl Shells {
     /// Takes over a command that reached its time limit in the foreground.
     pub(crate) fn take_over(self: &Arc<Self>, shell: &Arc<Background>, waited: Duration, limit: Duration) -> String {
         let id = self.add(shell, Some(limit));
-        let so_far = {
-            let mut out = shell.out.lock().unwrap();
-            let text = out.unread().0;
-            out.mark_read();
-            text
-        };
-        let so_far = if so_far.trim().is_empty() {
-            "(no output yet)".to_owned()
-        } else {
-            bash::middle_cut(so_far, bash::MAX_OUTPUT)
-        };
+        let so_far =
+            shell.capture.as_ref().expect("a moved shell has capture").lock().unwrap().preview(true, true, None);
+        let so_far = if so_far.trim().is_empty() { "(no output yet)".to_owned() } else { so_far };
         format!(
             "{so_far}\n\nThe command did not finish in {} seconds and {MOVED}{id}. It goes on there: do not start it \
              again. {WILL_HEAR} BashOutput reads what it writes, KillShell ends it, and it is ended after {}.",
@@ -425,7 +424,7 @@ impl Shells {
         answer: impl Future<Output = (String, bool)> + Send + 'static,
     ) -> String {
         let title = crate::news::call_title(&server, &tool, &input);
-        let work = Arc::new(Background::new(title, call, Work::Call { cancel, server, tool, input }));
+        let work = Arc::new(Background::new(title, call, Work::Call { cancel, server, tool, input }, None));
         let id = self.add(&work, Some(CALL_MOVED_LIMIT));
         let shells = Arc::downgrade(self);
         crate::runtime::get().spawn(async move {
@@ -510,7 +509,7 @@ impl Handler for BashOutput {
     fn description(&self) -> &'static str {
         "Reads the output a background shell (started with Bash and run_in_background) wrote since the last \
          read, with whether it still runs. filter keeps only the lines that match a regular expression; the \
-         others are read all the same."
+         others are read all the same. For long command output the filter applies to the preview and the full file is linked."
     }
     fn schema(&self) -> Value {
         json!({
@@ -534,6 +533,11 @@ impl Handler for BashOutput {
         let mut answer = status_line(&shell);
         if shell.ending().is_some() {
             shell.set_told(true);
+        }
+        if let Some(capture) = &shell.capture {
+            let text = capture.lock().unwrap().preview(true, true, filter.as_ref());
+            let text = if text.trim().is_empty() { "(no new output)" } else { &text };
+            return Ok(format!("{answer}\n\n{text}"));
         }
         let (text, lost) = {
             let mut out = shell.out.lock().unwrap();

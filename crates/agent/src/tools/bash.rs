@@ -46,11 +46,11 @@ pub fn description(wake: bool) -> String {
     let base = if cfg!(windows) {
         "Runs a PowerShell command on Windows in the working folder (the tool keeps the name Bash). \
              Use PowerShell syntax, not bash. timeout is in milliseconds (default 120000, at most 600000). \
-             Output over 30000 characters is cut in the middle. Use Read, Grep and Glob, not commands, to \
+             Output over 50 KiB or 2000 lines is saved to a file. Use Read, Grep and Glob, not commands, to \
              read and search files."
     } else {
         "Runs a bash command in the working folder. timeout is in milliseconds (default 120000, at most \
-             600000). Output over 30000 characters is cut in the middle. Use Read, Grep and Glob, not \
+             600000). Output over 50 KiB or 2000 lines is saved to a file. Use Read, Grep and Glob, not \
              commands, to read and search files."
     };
     // Said where a sandbox exists, the same in and out of auto mode, so the tool list stays
@@ -108,7 +108,7 @@ pub async fn run(
         shell.kill();
         shell.wait().await;
     }
-    let text = middle_cut(shell.output(), MAX_OUTPUT);
+    let text = shell.output();
     match shell.ending() {
         _ if !in_time => {
             Err(format!("{text}\n\nThe command did not finish in {} seconds and was ended.", timeout.as_secs()))

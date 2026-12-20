@@ -1,6 +1,6 @@
 //! Read: a file's lines, numbered as `cat -n` numbers them.
 
-use std::io::Read as _;
+use std::io::{self, BufRead as _, BufReader};
 
 use serde_json::{Value, json};
 
@@ -52,40 +52,48 @@ impl Handler for Read {
         if meta.is_dir() {
             return Err(format!("{} is a folder, not a file. Use Glob to list it.", shown(&path)));
         }
-        let mut bytes = Vec::new();
-        std::fs::File::open(&path)
-            .and_then(|f| f.take(64 * 1024 * 1024).read_to_end(&mut bytes))
-            .map_err(|e| format!("Cannot read {}: {e}", shown(&path)))?;
-        if bytes.iter().take(8 * 1024).any(|b| *b == 0) {
+        if !meta.is_file() {
+            return Err(format!("{} is not a regular file.", shown(&path)));
+        }
+        let read_error = |e| format!("Cannot read {}: {e}", shown(&path));
+        let mut reader = BufReader::new(std::fs::File::open(&path).map_err(read_error)?);
+        if reader.fill_buf().map_err(read_error)?.contains(&0) {
             return Err(format!("{} looks like a binary file; it was not read.", shown(&path)));
         }
-        let text = String::from_utf8_lossy(bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(&bytes)).into_owned();
-        cx.note_read(&path);
-        if text.is_empty() {
-            return Ok(format!("{} is empty.", shown(&path)));
+        if reader.fill_buf().map_err(read_error)?.starts_with(b"\xEF\xBB\xBF") {
+            reader.consume(3);
         }
         let offset = number(input, "offset").unwrap_or(1).max(1);
         let limit = number(input, "limit").unwrap_or(MAX_LINES).clamp(1, MAX_LINES);
-        let total = text.lines().count() as u64;
-        if offset > total {
-            return Err(format!("{} has {total} lines; offset {offset} is past the end.", shown(&path)));
-        }
         let mut out = String::new();
         let mut last = offset - 1;
         let mut cut_by_bytes = false;
-        for (i, line) in text.lines().enumerate().skip((offset - 1) as usize).take(limit as usize) {
-            let line = line.strip_suffix('\r').unwrap_or(line);
+        let mut total = 0;
+        let mut bytes = Vec::new();
+        while let Some(clipped) = line(&mut reader, &mut bytes).map_err(read_error)? {
+            total += 1;
+            if total < offset || total - offset >= limit || cut_by_bytes {
+                continue;
+            }
+            let line = String::from_utf8_lossy(bytes.strip_suffix(b"\r").unwrap_or(&bytes));
             let mut shown_line: String = line.chars().take(MAX_LINE_CHARS).collect();
-            if shown_line.len() < line.len() {
+            if clipped || shown_line.len() < line.len() {
                 shown_line.push_str(" [line cut]");
             }
-            let row = format!("{:>6}\t{shown_line}\n", i + 1);
+            let row = format!("{total:>6}\t{shown_line}\n");
             if out.len() + row.len() > MAX_BYTES {
                 cut_by_bytes = true;
-                break;
+                continue;
             }
             out.push_str(&row);
-            last = i as u64 + 1;
+            last = total;
+        }
+        cx.note_read(&path);
+        if total == 0 {
+            return Ok(format!("{} is empty.", shown(&path)));
+        }
+        if offset > total {
+            return Err(format!("{} has {total} lines; offset {offset} is past the end.", shown(&path)));
         }
         if last < total {
             let why = if cut_by_bytes { format!("{} KiB", MAX_BYTES / 1024) } else { format!("{limit} lines") };
@@ -96,5 +104,27 @@ impl Handler for Read {
             ));
         }
         Ok(out)
+    }
+}
+
+/// Read one line, keeping only the most bytes that can contribute to its preview.
+fn line(reader: &mut impl io::BufRead, bytes: &mut Vec<u8>) -> io::Result<Option<bool>> {
+    const KEEP: usize = MAX_LINE_CHARS * 4 + 4;
+    bytes.clear();
+    let mut clipped = false;
+    loop {
+        let buffer = reader.fill_buf()?;
+        if buffer.is_empty() {
+            return Ok((!bytes.is_empty()).then_some(clipped));
+        }
+        let newline = buffer.iter().position(|&b| b == b'\n');
+        let len = newline.unwrap_or(buffer.len());
+        let keep = len.min(KEEP - bytes.len());
+        bytes.extend_from_slice(&buffer[..keep]);
+        clipped |= keep < len;
+        reader.consume(len + usize::from(newline.is_some()));
+        if newline.is_some() {
+            return Ok(Some(clipped));
+        }
     }
 }
