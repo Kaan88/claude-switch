@@ -53,6 +53,7 @@ pub struct Context {
     undo: Option<Arc<crate::undo::Undo>>,
     /// The prompt whose turn the tools run in (its message id).
     anchor: Mutex<Option<String>>,
+    parent_anchor: Option<String>,
     /// The session's rules: whether the tab is in auto mode, so Bash runs sandboxed.
     rules: Option<crate::rules::SharedRules>,
     /// Bash calls that ran unasked only because of auto mode, by call id: they run in the sandbox
@@ -91,6 +92,7 @@ impl Context {
             shells: Arc::default(),
             undo: None,
             anchor: Mutex::default(),
+            parent_anchor: None,
             rules: None,
             sandboxed_calls: Arc::default(),
             folder_calls: Arc::default(),
@@ -182,8 +184,14 @@ impl Context {
         self
     }
 
+    pub(crate) fn with_parent_undo(mut self, undo: Arc<crate::undo::Undo>, anchor: String) -> Context {
+        self.undo = Some(undo);
+        self.parent_anchor = Some(anchor);
+        self
+    }
+
     pub fn set_anchor(&self, anchor: Option<String>) {
-        *self.anchor.lock().unwrap() = anchor;
+        *self.anchor.lock().unwrap() = self.parent_anchor.clone().or(anchor);
     }
 
     /// Before Write or Edit changes `path`: undo keeps the file as it is.
@@ -405,7 +413,7 @@ impl ToolProvider<Loaded> for Tools {
         session: &Loaded,
         request_id: &str,
         call: CallToolRequestParams,
-        _emit: &Emitter,
+        emit: &Emitter,
     ) -> std::result::Result<CallToolResult, ErrorData> {
         if call.name == bash::NAME
             && let Some(env_remove) = &self.shell
@@ -433,7 +441,8 @@ impl ToolProvider<Loaded> for Tools {
             && let Some(subagents) = &self.subagents
         {
             use oi_kit_agent::machine::MachineSession as _;
-            return Ok(match subagents.run(session.conversation(), request_id).await {
+            let conversation = session.conversation();
+            return Ok(match subagents.run(conversation, request_id, last_prompt(conversation)).await {
                 Ok(text) => CallToolResult::success(vec![ContentBlock::text(text)]),
                 Err(text) => CallToolResult::error(vec![ContentBlock::text(text)]),
             });
@@ -441,13 +450,7 @@ impl ToolProvider<Loaded> for Tools {
         if call.name == "Write" || call.name == "Edit" {
             // The prompt whose turn this is: undo files the change under it.
             use oi_kit_agent::machine::MachineSession as _;
-            let anchor = session.conversation().and_then(|c| {
-                crate::shown::shown(c).into_iter().rev().find_map(|s| match s.kind {
-                    crate::shown::ShownKind::Prompt(_) => s.message_id,
-                    _ => None,
-                })
-            });
-            self.cx.set_anchor(anchor);
+            self.cx.set_anchor(last_prompt(session.conversation()));
         }
         let Some(handler) = self.handlers.iter().find(|h| h.name() == call.name).cloned() else {
             return Ok(CallToolResult::error(vec![ContentBlock::text(format!("No tool named {}.", call.name))]));
@@ -459,14 +462,29 @@ impl ToolProvider<Loaded> for Tools {
         {
             return Ok(CallToolResult::error(vec![ContentBlock::text(why)]));
         }
-        let output = tokio::task::spawn_blocking(move || handler.content(&cx, &input))
-            .await
-            .unwrap_or_else(|e| Err(format!("The tool failed: {e}")));
+        let edit = matches!(call.name.as_ref(), "Write" | "Edit");
+        let cancel = emit.cancel_token().clone();
+        let output = tokio::task::spawn_blocking(move || {
+            let _edit = if edit { cx.undo.as_ref().map(|undo| undo.edits.lock().unwrap()) } else { None };
+            if cancel.is_cancelled() {
+                return Err("The tool was stopped before it ran.".into());
+            }
+            handler.content(&cx, &input)
+        })
+        .await
+        .unwrap_or_else(|e| Err(format!("The tool failed: {e}")));
         Ok(match output {
             Ok(content) => CallToolResult::success(content),
             Err(text) => CallToolResult::error(vec![ContentBlock::text(text)]),
         })
     }
+}
+
+fn last_prompt(conversation: Option<&oi_kit_provider_types::conversation::Conversation>) -> Option<String> {
+    crate::shown::shown(conversation?).into_iter().rev().find_map(|s| match s.kind {
+        crate::shown::ShownKind::Prompt(_) => s.message_id,
+        _ => None,
+    })
 }
 
 /// A string field of the input.

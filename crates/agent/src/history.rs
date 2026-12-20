@@ -8,7 +8,7 @@
 use std::fs::{File, OpenOptions};
 use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use oi_kit_agent::operation::ConversationEffect;
 use oi_kit_provider_types::conversation::Conversation;
@@ -27,6 +27,7 @@ pub struct History {
     model: String,
     state: Mutex<State>,
     title: Mutex<Option<String>>,
+    environment: Option<(String, Option<String>)>,
     /// Takes the endpoint's key out of whatever is written (an error text may repeat it).
     redactor: crate::redact::Redactor,
     /// Writing a record that holds this fails, for tests.
@@ -37,6 +38,15 @@ pub struct History {
 struct State {
     file: File,
     parent: Option<String>,
+    lease: Option<Arc<File>>,
+}
+
+struct LoadedHistory {
+    conversation: Conversation,
+    parent: Option<String>,
+    torn: bool,
+    title: Option<String>,
+    environment: Option<(String, Option<String>)>,
 }
 
 impl History {
@@ -47,7 +57,20 @@ impl History {
             std::fs::create_dir_all(dir)?;
         }
         let mut file = OpenOptions::new().read(true).append(true).create(true).open(path)?;
-        let (conversation, parent, torn, title) = read(&mut file)?;
+        let lease = OpenOptions::new().read(true).write(true).open(path)?;
+        lock_writer(&lease)?;
+        Self::open_locked(path, session_id, cwd, model, &mut file, Arc::new(lease))
+    }
+
+    fn open_locked(
+        path: &Path,
+        session_id: &str,
+        cwd: &Path,
+        model: &str,
+        file: &mut File,
+        lease: Arc<File>,
+    ) -> io::Result<(History, Conversation)> {
+        let LoadedHistory { conversation, parent, torn, title, environment } = read(file)?;
         if torn {
             file.write_all(b"\n")?;
         }
@@ -56,13 +79,49 @@ impl History {
             session_id: session_id.into(),
             cwd: cwd.to_string_lossy().into_owned(),
             model: model.into(),
-            state: Mutex::new(State { file, parent }),
+            state: Mutex::new(State { file: file.try_clone()?, parent, lease: Some(lease) }),
             title: Mutex::new(title),
+            environment,
             redactor: Default::default(),
             #[cfg(test)]
             broken: Default::default(),
         };
         Ok((history, conversation))
+    }
+
+    pub(crate) fn replace_writer<T>(
+        &self,
+        model: &str,
+        cwd: &Path,
+        replace: impl FnOnce(History, Conversation) -> anyhow::Result<T>,
+    ) -> anyhow::Result<T> {
+        let mut old = self.state.lock().unwrap();
+        let lease = old.lease.clone().ok_or_else(|| io::Error::other("This session's writer closed."))?;
+        let mut file = OpenOptions::new().read(true).append(true).open(&self.path)?;
+        let (history, conversation) = Self::open_locked(&self.path, &self.session_id, cwd, model, &mut file, lease)?;
+        let new = replace(history, conversation)?;
+        old.lease = None;
+        Ok(new)
+    }
+
+    pub(crate) fn close_writer(&self) {
+        self.state.lock().unwrap().lease = None;
+    }
+
+    pub(crate) fn remember_environment(&self, env: &mut crate::prompt::Environment) -> io::Result<()> {
+        if let Some((date, branch)) = &self.environment {
+            env.date.clone_from(date);
+            env.branch.clone_from(branch);
+            return Ok(());
+        }
+        let mut branch = json!(env.branch);
+        self.redactor.json(&mut branch);
+        env.branch = branch.as_str().map(str::to_owned);
+        let record = json!({
+            "type": OWN_TYPE, "op": "initial-environment", "date": env.date,
+            "branch": branch, "sessionId": self.session_id,
+        });
+        self.write(&mut self.state.lock().unwrap(), record)
     }
 
     /// Keeps `key` out of every record written from here on.
@@ -71,7 +130,10 @@ impl History {
         self
     }
 
-    fn write(&self, file: &mut File, mut record: Value) -> io::Result<()> {
+    fn write(&self, state: &mut State, mut record: Value) -> io::Result<()> {
+        if state.lease.is_none() {
+            return Err(io::Error::other("This session's writer closed."));
+        }
         #[cfg(test)]
         if self.broken.lock().unwrap().as_ref().is_some_and(|b| record.to_string().contains(b)) {
             return Err(io::Error::other("the disk is full"));
@@ -80,8 +142,8 @@ impl History {
         let mut line = serde_json::to_vec(&record).map_err(io::Error::other)?;
         line.push(b'\n');
         // One write per record: a crash can cut only the last line.
-        file.write_all(&line)?;
-        file.flush()
+        state.file.write_all(&line)?;
+        state.file.flush()
     }
 
     /// The session's title: a rename's (`custom-title`) before the model's (`ai-title`).
@@ -93,7 +155,7 @@ impl History {
     /// shows it, and a rename still comes first.
     pub fn set_title(&self, title: &str) -> io::Result<()> {
         let record = json!({"type": "ai-title", "aiTitle": title, "sessionId": self.session_id});
-        self.write(&mut self.state.lock().unwrap().file, record)?;
+        self.write(&mut self.state.lock().unwrap(), record)?;
         self.title.lock().unwrap().get_or_insert_with(|| title.to_owned());
         Ok(())
     }
@@ -107,7 +169,7 @@ impl History {
         let mut state = self.state.lock().unwrap();
         let uuid = uuid::Uuid::new_v4().to_string();
         let record = self.record(message, usage, &uuid, state.parent.as_deref());
-        self.write(&mut state.file, record)?;
+        self.write(&mut state, record)?;
         state.parent = Some(uuid);
         Ok(())
     }
@@ -130,7 +192,7 @@ impl History {
         let mut state = self.state.lock().unwrap();
         let mut record = json!({"type": OWN_TYPE, "timestamp": now(), "sessionId": self.session_id});
         record.as_object_mut().unwrap().extend(change.as_object().unwrap().clone());
-        self.write(&mut state.file, record)
+        self.write(&mut state, record)
     }
 
     fn record(&self, message: &Message, usage: Option<&ProviderUsage>, uuid: &str, parent: Option<&str>) -> Value {
@@ -186,6 +248,41 @@ impl History {
         }
         record
     }
+}
+
+fn writer_busy() -> io::Error {
+    io::Error::new(io::ErrorKind::WouldBlock, "This session is open for writing elsewhere.")
+}
+
+#[cfg(not(windows))]
+fn lock_writer(file: &File) -> io::Result<()> {
+    match file.try_lock() {
+        Ok(()) => Ok(()),
+        Err(std::fs::TryLockError::WouldBlock) => Err(writer_busy()),
+        Err(std::fs::TryLockError::Error(e)) => Err(e),
+    }
+}
+
+#[cfg(windows)]
+fn lock_writer(file: &File) -> io::Result<()> {
+    use std::os::windows::io::AsRawHandle as _;
+    use windows_sys::Win32::Foundation::ERROR_LOCK_VIOLATION;
+    use windows_sys::Win32::Storage::FileSystem::{LOCKFILE_EXCLUSIVE_LOCK, LOCKFILE_FAIL_IMMEDIATELY, LockFileEx};
+    use windows_sys::Win32::System::IO::{OVERLAPPED, OVERLAPPED_0, OVERLAPPED_0_0};
+    // Lock one byte far beyond EOF, so transcript readers can still read the file.
+    let mut at = OVERLAPPED {
+        Anonymous: OVERLAPPED_0 { Anonymous: OVERLAPPED_0_0 { Offset: 0, OffsetHigh: 0x4000_0000 } },
+        ..OVERLAPPED::default()
+    };
+    // SAFETY: the file handle is live, synchronous, and owns the lock until it closes.
+    if unsafe {
+        LockFileEx(file.as_raw_handle(), LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY, 0, 1, 0, &mut at)
+    } != 0
+    {
+        return Ok(());
+    }
+    let error = io::Error::last_os_error();
+    if error.raw_os_error() == Some(ERROR_LOCK_VIOLATION as i32) { Err(writer_busy()) } else { Err(error) }
 }
 
 fn now() -> String {
@@ -359,13 +456,14 @@ fn parse(record: &Value) -> Option<Line> {
 
 /// Reads every whole record. Returns the conversation, the last record's uuid, and whether the
 /// file ends in a line cut short.
-fn read(file: &mut File) -> io::Result<(Conversation, Option<String>, bool, Option<String>)> {
+fn read(file: &mut File) -> io::Result<LoadedHistory> {
     file.seek(SeekFrom::Start(0))?;
     let mut reader = BufReader::new(&mut *file);
     let mut conversation = Conversation::empty();
     let mut parent = None;
     let mut torn = false;
     let (mut custom, mut ai) = (None, None);
+    let mut environment = None;
     let mut line = Vec::new();
     loop {
         line.clear();
@@ -391,6 +489,10 @@ fn read(file: &mut File) -> io::Result<(Conversation, Option<String>, bool, Opti
             (Some("ai-title"), _, Some(t)) => ai = Some(t.to_owned()),
             _ => {}
         }
+        if record["type"] == OWN_TYPE && record["op"] == "initial-environment" {
+            environment =
+                record["date"].as_str().map(|date| (date.to_owned(), record["branch"].as_str().map(str::to_owned)));
+        }
         match parse(&record) {
             Some(Line::Message(m)) => conversation.push(m),
             Some(Line::Change(effect)) => crate::store::apply(&mut conversation, &effect),
@@ -399,5 +501,5 @@ fn read(file: &mut File) -> io::Result<(Conversation, Option<String>, bool, Opti
     }
     let mut rest = Vec::new();
     reader.read_to_end(&mut rest)?;
-    Ok((conversation, parent, torn, custom.or(ai)))
+    Ok(LoadedHistory { conversation, parent, torn, title: custom.or(ai), environment })
 }

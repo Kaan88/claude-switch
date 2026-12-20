@@ -56,6 +56,16 @@ fn write_asks_for_a_read_first_and_replaces_atomically() {
 }
 
 #[test]
+fn write_keeps_a_files_bom_and_crlf_endings() {
+    let t = Tree::new("write-crlf");
+    let file = t.file("a.txt", b"\xef\xbb\xbfold\r\n");
+    let cx = Context::new(t.0.clone());
+    Read.call(&cx, &input(json!({"file_path": "a.txt"}))).unwrap();
+    Write.call(&cx, &input(json!({"file_path": "a.txt", "content": "new\ntext\r\n"}))).unwrap();
+    assert_eq!(std::fs::read(file).unwrap(), b"\xef\xbb\xbfnew\r\ntext\r\n");
+}
+
+#[test]
 fn edit_matches_once_keeps_line_ends_and_bom_and_refuses_a_changed_file() {
     let t = Tree::new("edit");
     let p = t.file("a.rs", b"\xEF\xBB\xBFfn a() {\r\n    one();\r\n    one();\r\n}\r\n");

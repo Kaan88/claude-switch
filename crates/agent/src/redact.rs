@@ -72,6 +72,7 @@ const WORDS: &[&str] = &[
     "goose.toolSummary.title",
     "hideResponse",
     "inference",
+    "initial-environment",
     "inlineMessage",
     "input_tokens",
     "inputTokens",

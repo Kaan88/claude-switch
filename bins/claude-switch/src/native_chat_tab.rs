@@ -271,7 +271,8 @@ impl AppState {
         let draft = tab.opencode_chat.as_ref().and_then(|p| p.draft());
         let native =
             NativeTab { endpoint: endpoint.name.clone(), model: m.id.clone(), effort: m.variant.clone(), ..old };
-        let (pane, meter, rules) = self.native_pane(&folder, &native, draft, false)?;
+        let previous = self.native_lives.get(&id).and_then(|live| live.meter.session.lock().unwrap().upgrade());
+        let (pane, meter, rules) = self.native_pane(&folder, &native, draft, false, previous.as_deref())?;
         let tab = self.tabs.get_mut(id).ok_or("The tab was closed.")?;
         tab.opencode_chat = Some(pane);
         tab.native = Some(native);
@@ -447,7 +448,7 @@ impl AppState {
                 }
             }
         };
-        let (pane, meter, rules) = self.native_pane(folder, &native, draft, false)?;
+        let (pane, meter, rules) = self.native_pane(folder, &native, draft, false, None)?;
         let id = self.show_native_tab(folder.to_path_buf(), pane, native);
         self.native_lives.insert(id, Live { meter, rules, ..Live::default() });
         Ok(id)
@@ -558,6 +559,7 @@ impl AppState {
         native: &NativeTab,
         draft: Option<DraftText>,
         handover: bool,
+        previous: Option<&claude_switch_agent::Session>,
     ) -> Result<NativeParts, String> {
         let endpoint = self.endpoint(&native.endpoint)?;
         let mut config = config_for(&self.source, &endpoint, &native.model, native.effort.as_deref())?;
@@ -599,6 +601,9 @@ impl AppState {
         let wake = self.opencode_chat_wake();
         let session_wake: claude_switch_agent::Wake = wake.clone();
         let session = match &self.source {
+            crate::source::Source::Real(_) if previous.is_some() => {
+                previous.unwrap().reopen_file(config.clone(), session_wake)
+            }
             crate::source::Source::Real(roots) => {
                 let file = claude_switch_core::config::native_history(roots, folder, &native.session);
                 claude_switch_agent::Session::open_file(native.session.clone(), config.clone(), &file, session_wake)
@@ -871,7 +876,7 @@ impl AppState {
         let tab = self.tabs.get(id).ok_or("The tab was closed.")?;
         let (old, folder) = (tab.native.clone().ok_or("Not a native tab.")?, tab.folder.clone().ok_or("No folder.")?);
         let native = NativeTab { session: crate::opencode_chat::new_session_id(), ..old };
-        let (pane, meter, rules) = self.native_pane(&folder, &native, Some(text.into()), true)?;
+        let (pane, meter, rules) = self.native_pane(&folder, &native, Some(text.into()), true, None)?;
         let tab = self.tabs.get_mut(id).ok_or("The tab was closed.")?;
         tab.opencode_chat = Some(pane);
         tab.native = Some(native);

@@ -103,7 +103,7 @@ work while the conversation still fits.
 - `/model` and the model picker move the tab to another model or effort once its turn is over.
 - `/sessions` lists the folder's native sessions. They also show in the Sessions list and Ctrl+K.
 - `/undo` and `/redo` put back the files Write and Edit changed, from copies kept per turn.
-  Changes made by Bash commands are not undone, and the tab says so.
+  This includes Write and Edit calls made by a subagent in that turn. Bash changes are outside undo.
 - `/subagents N` sets how many subagents run at once, 4 by default. They use the tab's model,
   unless the call or an agent file names another.
 - `/mcp` lists the tab's MCP servers, and `/mcp allow NAME` lets one of the folder's
@@ -168,6 +168,6 @@ it starts that process again.
 ## Where things are kept
 
 - Conversations: `<settings folder>/native/<folder>/<session>.jsonl`, in Claude Code's record
-  shape, so Switch's own session tools read them.
+  shape, so Switch's own session tools read them. Only one session can write each file.
 - Undo copies: beside the conversation, per turn.
 - Keys and sign-ins: the system's credential store.

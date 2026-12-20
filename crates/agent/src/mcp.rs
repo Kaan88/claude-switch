@@ -5,7 +5,7 @@
 //! turn (the gateway keeps a conversation only while it does). A server that fails to start, or
 //! takes longer than the start limit, is left out and says why.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -163,21 +163,28 @@ impl Mcp {
     pub(crate) async fn start(&self) {
         self.started
             .get_or_init(|| async {
-                let starts = self.specs.iter().map(|spec| async move {
-                    let result =
-                        tokio::time::timeout(START_LIMIT, discover(spec, &self.cwd, &self.session, &self.env_remove))
-                            .await;
-                    let result = match result {
-                        Ok(r) => r,
-                        Err(_) => Err(format!("did not start in {} seconds", START_LIMIT.as_secs())),
-                    };
-                    (spec.name.clone(), result)
+                let mut seen = HashSet::new();
+                let starts = self.specs.iter().map(|spec| {
+                    let unique = seen.insert(tool_prefix(&spec.name));
+                    async move {
+                        if !unique {
+                            return Err("Another MCP server has the same tool name prefix.".into());
+                        }
+                        let result = tokio::time::timeout(
+                            START_LIMIT,
+                            discover(spec, &self.cwd, &self.session, &self.env_remove),
+                        )
+                        .await;
+                        match result {
+                            Ok(r) => r,
+                            Err(_) => Err(format!("did not start in {} seconds", START_LIMIT.as_secs())),
+                        }
+                    }
                 });
                 let results = futures::future::join_all(starts).await;
                 {
                     let mut servers = self.servers.lock().unwrap();
-                    for (name, result) in results {
-                        let Some(s) = servers.iter_mut().find(|s| s.spec.name == name) else { continue };
+                    for (s, result) in servers.iter_mut().zip(results) {
                         match result {
                             Ok((connection, tools, instructions)) => {
                                 s.state = ServerState::Ready { tools: tools.len() };
@@ -266,7 +273,12 @@ impl Mcp {
 
     /// The session names of the tools that run without asking.
     pub fn quiet_names(specs: &[ServerSpec]) -> Vec<String> {
-        specs.iter().flat_map(|s| s.quiet.iter().map(move |t| format!("{PREFIX}{}__{t}", clean(&s.name)))).collect()
+        let mut seen = HashSet::new();
+        specs
+            .iter()
+            .filter(|s| seen.insert(tool_prefix(&s.name)))
+            .flat_map(|s| s.quiet.iter().map(move |t| format!("{PREFIX}{}__{t}", clean(&s.name))))
+            .collect()
     }
 
     /// Calls `name` (a session name) with `arguments`. With `shells`, a call that takes long moves

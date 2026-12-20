@@ -128,6 +128,7 @@ pub(crate) struct Read {
     new_search_url: String,
     /// The running read or test: the endpoint's name and its job.
     job: Option<(String, Job<Done>)>,
+    revoking: Vec<Job<Result<(), String>>>,
 }
 
 impl std::fmt::Debug for Read {
@@ -772,9 +773,10 @@ fn sign_out(st: &mut AppState, name: &str) {
     if let Ok(Some(stored)) = crate::chatgpt_login::read(roots, name)
         && let Some(url) = stored.revoke_url.clone()
     {
-        std::thread::spawn(move || {
-            let _ = claude_switch_agent::chatgpt::revoke(&url, &stored.grant);
-        });
+        match Job::start(st.wake_fn(), move |_, _| claude_switch_agent::chatgpt::revoke(&url, &stored.grant)) {
+            Ok(job) => st.native_page.revoking.push(job),
+            Err(_) => st.warn("ChatGPT did not end the sign-in", "The sign-out request could not start.".into()),
+        }
     }
     if let Err(why) = crate::chatgpt_login::remove(roots, name) {
         st.error("The sign-in was not removed", why);
@@ -974,6 +976,8 @@ fn add(st: &mut AppState) {
         Some("Sixteen endpoints is the most.")
     } else if name.chars().any(char::is_control) || name.len() > 64 {
         Some("The name is too long or has a control character.")
+    } else if name.contains(['/', '#']) {
+        Some("The name cannot contain / or #.")
     } else {
         None
     };
@@ -1071,8 +1075,16 @@ fn start(st: &mut AppState, i: usize, models: bool) {
 
 /// Shows what a read or test found. True when one ended.
 pub(crate) fn take_job(st: &mut AppState) -> bool {
+    let mut revoked = false;
+    while let Some(i) = st.native_page.revoking.iter().position(|j| !j.running()) {
+        let result = st.native_page.revoking.swap_remove(i).take();
+        if !matches!(result, Some(Ok(()))) {
+            st.warn("ChatGPT did not end the sign-in", "The remote sign-out request failed.".into());
+        }
+        revoked = true;
+    }
     if !st.native_page.job.as_ref().is_some_and(|(_, job)| !job.running()) {
-        return false;
+        return revoked;
     }
     let Some((name, job)) = st.native_page.job.take() else { return false };
     let mut models = true;

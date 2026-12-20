@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Native Undo and Redo include subagents’ file edits. A session file has one writer, and switching models transfers that writer to the new session.
+- Native Write preserves UTF-8 BOMs and CRLF, and ChatGPT sign-out reports a failed remote revocation.
+
 - When native auto mode needs approval for a Bash command, you can allow it once, allow that exact command for the open session, save an eligible rule, or reject it.
 
 - A dropped MCP server reconnects on the next native tool call. A call interrupted by the disconnect is never replayed.

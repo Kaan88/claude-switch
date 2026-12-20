@@ -183,6 +183,43 @@ fn a_childs_ask_reaches_the_parent_and_its_answer_goes_back() {
 }
 
 #[test]
+fn undo_and_redo_include_a_childs_edits_in_the_parent_turn() {
+    let model = FakeModel::start(vec![
+        fake::anthropic_turn(
+            &[],
+            &[Call("task", "Task", json!({"prompt": "Write an output file"}))],
+            Tokens::default(),
+        ),
+        fake::anthropic_turn(
+            &[],
+            &[Call("write", "Write", json!({"file_path": "child-out.txt", "content": "made"}))],
+            Tokens::default(),
+        ),
+        fake::anthropic_turn(&["Child done."], &[], Tokens::default()),
+        fake::anthropic_turn(&["Parent done."], &[], Tokens::default()),
+    ]);
+    let (s, wake) = open(&model, "undo");
+    let file = s.cwd().join("child-out.txt");
+    s.send("Run a child");
+    until(&s, &wake, "child asks", |_, s| s.children().first().is_some_and(|c| !c.asks.is_empty()));
+    s.answer_child(&s.children()[0].id, "write", Answer::Once);
+    until(&s, &wake, "idle", idle);
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "made");
+    let id = s
+        .shown()
+        .into_iter()
+        .find_map(|row| match row.kind {
+            claude_switch_agent::shown::ShownKind::Prompt(_) => row.message_id,
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(s.stage_undo(&id, true).unwrap().files.len(), 1);
+    assert!(!file.exists());
+    s.redo(true).unwrap();
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "made");
+}
+
+#[test]
 fn stopping_the_parent_stops_its_children() {
     let (_hold, gate) = mpsc::channel::<()>();
     let model = FakeModel::start(vec![

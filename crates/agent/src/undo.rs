@@ -8,7 +8,7 @@
 //! touch and per later write), `staged.json` (a staged undo, so Redo works after a restart) and
 //! `blobs/` (file contents). Nothing here reads or writes the history itself.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -114,6 +114,7 @@ pub struct Staged {
 pub struct Undo {
     dir: PathBuf,
     state: Mutex<State>,
+    pub(crate) edits: Mutex<()>,
 }
 
 #[derive(Default)]
@@ -137,10 +138,18 @@ impl Undo {
     /// undone, nothing else is lost.
     pub fn open(dir: PathBuf) -> Undo {
         let mut state = State::default();
-        if let Ok(text) = std::fs::read_to_string(dir.join("log.jsonl")) {
+        let log = std::fs::read_to_string(dir.join("log.jsonl"));
+        let mut can_prune = log.as_ref().err().is_none_or(|e| e.kind() == std::io::ErrorKind::NotFound);
+        if let Ok(text) = log {
             for line in text.lines() {
-                let Ok(v) = serde_json::from_str::<Value>(line) else { continue };
-                let (Some(anchor), Some(path)) = (v["anchor"].as_str(), v["path"].as_str()) else { continue };
+                let Ok(v) = serde_json::from_str::<Value>(line) else {
+                    can_prune = false;
+                    continue;
+                };
+                let (Some(anchor), Some(path)) = (v["anchor"].as_str(), v["path"].as_str()) else {
+                    can_prune = false;
+                    continue;
+                };
                 let path = PathBuf::from(path);
                 let after = Sum::from_json(&v["after"]);
                 match state.entries.iter_mut().find(|e| e.anchor == anchor && e.path == path) {
@@ -154,7 +163,9 @@ impl Undo {
                 }
             }
         }
-        if let Ok(text) = std::fs::read_to_string(dir.join("staged.json"))
+        let staged = std::fs::read_to_string(dir.join("staged.json"));
+        let no_staged = staged.as_ref().err().is_some_and(|e| e.kind() == std::io::ErrorKind::NotFound);
+        if let Ok(text) = staged
             && let Ok(v) = serde_json::from_str::<Value>(&text)
             && let Some(message_id) = v["message_id"].as_str()
         {
@@ -182,7 +193,10 @@ impl Undo {
             .filter_map(|f| f.file_name().to_str()?.parse::<u64>().ok())
             .max()
             .map_or(0, |n| n + 1);
-        Undo { dir, state: Mutex::new(state) }
+        if can_prune && (no_staged || state.staged.is_some()) {
+            prune_blobs(&dir, &state);
+        }
+        Undo { dir, state: Mutex::new(state), edits: Mutex::default() }
     }
 
     pub fn dir(undo: &Undo) -> &Path {
@@ -261,6 +275,7 @@ impl Undo {
     /// touched, so a failure or a crash part way leaves a staged undo that Redo can take back. A
     /// file that cannot be put back is left as it is and listed as kept.
     pub fn stage(&self, message_id: &str, anchors: &[String], files: bool) -> Result<Staged, String> {
+        let _edit = self.edits.lock().unwrap();
         let mut state = self.state.lock().unwrap();
         if state.staged.is_some() {
             return Err("An undo is already staged: redo it or send a new prompt first.".into());
@@ -402,6 +417,7 @@ impl Undo {
     /// goes back to what it replaced, unless it was changed since. The files left as they are
     /// come back.
     pub fn redo(&self, restore_files: bool) -> Result<Vec<PathBuf>, String> {
+        let _edit = self.edits.lock().unwrap();
         let mut state = self.state.lock().unwrap();
         let Some(staged) = state.staged.clone() else { return Ok(Vec::new()) };
         let mut kept = Vec::new();
@@ -431,21 +447,15 @@ impl Undo {
     /// The next prompt makes the staged undo final: the undone turns' records go, and with them
     /// the files kept for them.
     pub fn commit(&self, undone: &[String]) -> Result<(), String> {
+        let _edit = self.edits.lock().unwrap();
         let mut state = self.state.lock().unwrap();
-        let Some(staged) = state.staged.take() else { return Ok(()) };
-        for f in &staged.files {
-            if let Some(name) = &f.redo {
-                let _ = std::fs::remove_file(self.blob_path(name));
-            }
+        if state.staged.is_none() {
+            return Ok(());
         }
-        let (gone, keep): (Vec<Entry>, Vec<Entry>) = state.entries.drain(..).partition(|e| undone.contains(&e.anchor));
-        for e in &gone {
-            if let Some(name) = &e.before {
-                let _ = std::fs::remove_file(self.blob_path(name));
-            }
-        }
-        let text: String = keep
+        let text: String = state
+            .entries
             .iter()
+            .filter(|e| !undone.contains(&e.anchor))
             .map(|e| {
                 let mut line =
                     json!({"anchor": e.anchor, "path": e.path, "before": e.before, "after": Sum::to_json(e.after)})
@@ -454,12 +464,27 @@ impl Undo {
                 line
             })
             .collect();
-        state.entries = keep;
-        std::fs::create_dir_all(&self.dir).map_err(io)?;
-        let tmp = self.dir.join("log.jsonl.tmp");
-        std::fs::write(&tmp, text).map_err(io)?;
-        std::fs::rename(&tmp, self.dir.join("log.jsonl")).map_err(io)?;
-        self.save_staged(None)
+        crate::tools::write_atomic(&self.dir.join("log.jsonl"), text.as_bytes())?;
+        state.entries.retain(|e| !undone.contains(&e.anchor));
+        self.save_staged(None)?;
+        state.staged = None;
+        prune_blobs(&self.dir, &state);
+        Ok(())
+    }
+}
+
+fn prune_blobs(dir: &Path, state: &State) {
+    let used: HashSet<&str> = state
+        .entries
+        .iter()
+        .filter_map(|e| e.before.as_deref())
+        .chain(state.staged.iter().flat_map(|s| &s.files).filter_map(|f| f.redo.as_deref()))
+        .collect();
+    for entry in std::fs::read_dir(dir.join("blobs")).into_iter().flatten().flatten() {
+        let name = entry.file_name();
+        if name.to_str().is_some_and(|s| s.parse::<u64>().is_ok() && !used.contains(s)) {
+            let _ = std::fs::remove_file(entry.path());
+        }
     }
 }
 

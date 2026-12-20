@@ -309,6 +309,29 @@ impl Session {
         Self::with_store(id, config, conversation, Some(Arc::new(history)), wake)
     }
 
+    /// Reopen the idle tab on another model, transferring its exclusive history writer.
+    pub fn reopen_file(&self, config: Config, wake: Wake) -> anyhow::Result<Session> {
+        let mut state = self.inner.state.lock().unwrap();
+        anyhow::ensure!(!state.running && state.asking.is_empty() && !state.closed, "The session is still busy.");
+        let _edit = self.inner.undo.edits.lock().unwrap();
+        let file = self.inner.file.as_ref().ok_or_else(|| anyhow::anyhow!("The session has no history file."))?;
+        let id = self.inner.id.clone();
+        let cwd = config.cwd.clone();
+        let model = config.model.clone();
+        let session = file.replace_writer(&model, &cwd, |history, conversation| {
+            let history = history.without_key(&config.api_key);
+            Self::with_store(id, config, conversation, Some(Arc::new(history)), wake)
+        })?;
+        state.closed = true;
+        Ok(session)
+    }
+
+    pub(crate) fn close_history(&self) {
+        if let Some(file) = &self.inner.file {
+            file.close_writer();
+        }
+    }
+
     fn with_store(
         id: String,
         mut config: Config,
@@ -318,7 +341,11 @@ impl Session {
     ) -> anyhow::Result<Session> {
         // Assembled once: the same text on every request of the session, for the provider's cache.
         if config.system_prompt.is_empty() {
-            config.system_prompt = crate::prompt::system(&crate::prompt::Environment::here(&config.cwd));
+            let mut env = crate::prompt::Environment::here(&config.cwd);
+            if let Some(file) = &file {
+                file.remember_environment(&mut env)?;
+            }
+            config.system_prompt = crate::prompt::system(&env);
         }
         let client = provider::build_for_session(&config, &id)?;
         let events = Events { queue: Arc::default(), wake, steering: Arc::default() };
@@ -337,12 +364,15 @@ impl Session {
             let conversation = store.snapshot();
             undo.forget_staged_unless(|id| conversation.messages().iter().any(|m| m.id.as_deref() == Some(id)));
         }
-        let cx = Context::new(config.cwd.clone())
+        let mut cx = Context::new(config.cwd.clone())
             .with_read_images(config.read_images())
             .with_undo(undo.clone())
             .with_rules(config.rules.clone())
             .with_wake(config.wake)
             .with_private(&config.private_folders);
+        if let Some((parent_undo, anchor)) = &config.parent_undo {
+            cx = cx.with_parent_undo(parent_undo.clone(), anchor.clone());
+        }
         // MCP servers: a subagent shares its parent's; a session with none has none.
         let own_mcp = config.shared_mcp.is_none() && !config.mcp_servers.is_empty();
         let mcp = config.shared_mcp.clone().or_else(|| {
@@ -365,7 +395,7 @@ impl Session {
         }
         let subagents = (!config.child).then(|| {
             let dir = file.as_ref().map(|f| f.path().with_extension("agents"));
-            Arc::new(crate::subagents::Subagents::new(&id, config.clone(), dir))
+            Arc::new(crate::subagents::Subagents::new(&id, config.clone(), dir, undo.clone()))
         });
         if let Some(s) = &subagents {
             tools = tools.with_subagents(s.clone(), &config.subagent_models, s.agents());
@@ -623,6 +653,9 @@ impl Session {
     pub fn send(&self, prompt: impl Into<Prompt>) {
         let text: Prompt = prompt.into();
         let mut state = self.inner.state.lock().unwrap();
+        if state.closed {
+            return;
+        }
         if state.running {
             state.queue.push_back(text);
             return;

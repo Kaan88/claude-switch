@@ -66,6 +66,22 @@ fn the_network_is_off_unless_allowed() {
     assert!(ok && text.contains("connected"), "{text}");
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn linux_sandbox_refuses_mode_and_owner_changes_even_with_network_allowed() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let work = outside("metadata");
+    let other = outside("metadata-other");
+    let file = other.join("protected.txt");
+    std::fs::write(&file, "keep").unwrap();
+    std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let sb = Sandbox::for_folder(&work, true);
+    assert!(!run(&sb, &work, &format!("chmod 777 '{}'", file.display())).0);
+    assert_eq!(std::fs::metadata(&file).unwrap().permissions().mode() & 0o777, 0o600);
+    // Setting a file's owner to the current owner ordinarily succeeds without privilege.
+    assert!(!run(&sb, &work, &format!("chown \"$(id -u)\" '{}'", file.display())).0);
+}
+
 fn open(model: &FakeModel, cwd: &Path) -> (Session, mpsc::Receiver<()>) {
     let (tx, rx) = mpsc::channel();
     let tx = std::sync::Mutex::new(tx);

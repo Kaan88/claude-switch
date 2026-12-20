@@ -89,8 +89,12 @@ fn a_session_reopens_where_it_was() {
     assert!(text.contains("first answer, in pieces") && text.contains("hello"), "{text}");
 
     // The assistant record carries Claude Code's usage, the cached part apart.
-    let lines: Vec<serde_json::Value> =
-        std::fs::read_to_string(&file).unwrap().lines().map(|l| serde_json::from_str(l).unwrap()).collect();
+    let lines: Vec<serde_json::Value> = std::fs::read_to_string(&file)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str::<serde_json::Value>(l).unwrap())
+        .filter(|record| record["type"] == "user" || record["type"] == "assistant")
+        .collect();
     let first_answer = lines.iter().find(|l| l["type"] == "assistant").unwrap();
     assert_eq!(first_answer["message"]["usage"]["cache_read_input_tokens"], 800);
     assert_eq!(first_answer["message"]["usage"]["input_tokens"], 900, "Claude Code counts input without the cache");
@@ -134,6 +138,7 @@ fn a_last_line_cut_short_is_dropped_not_fatal() {
     assert_eq!(conversation.len(), 2);
     // The next record starts on a line of its own.
     history.message(&Message::user().with_text("after").with_generated_id_if_missing(), None).unwrap();
+    drop(history);
     let (_, again) = History::open(&file, "sess-1", Path::new("/w"), "sonnet").unwrap();
     assert_eq!(again.len(), 3);
 }
@@ -174,11 +179,36 @@ fn tool_calls_and_results_round_trip() {
     let file = dir.0.join("s.jsonl");
     let (history, _) = History::open(&file, "sess-1", Path::new("/w"), "sonnet").unwrap();
     tool_turn(&history);
+    let alias = dir.0.join("alias.jsonl");
+    std::fs::hard_link(&file, &alias).unwrap();
+    let locked = History::open(&alias, "sess-1", Path::new("/w"), "sonnet").err().unwrap();
+    assert_eq!(locked.kind(), std::io::ErrorKind::WouldBlock);
+    drop(history);
     let (_, read) = History::open(&file, "sess-1", Path::new("/w"), "sonnet").unwrap();
     assert_eq!(read.len(), 6);
     let tool_result = &serde_json::to_value(&read.messages()[4]).unwrap();
     assert!(tool_result.to_string().contains("declined"));
     assert!(tool_result.to_string().contains("\"isError\":true"), "{tool_result}");
+}
+
+#[test]
+fn changing_models_transfers_the_file_writer() {
+    let dir = Dir::new("model-writer");
+    let file = dir.0.join("s.jsonl");
+    let model = FakeModel::start(vec![fake::anthropic_turn(&["done"], &[], Tokens::default())]);
+    let (old, _) = session(&model, &file);
+    let config = Config::new(Format::Anthropic, &model.url, Secret::new("k"), "claude-sonnet-4-5");
+    let (tx, rx) = mpsc::channel();
+    let wake = Arc::new(move || {
+        let _ = tx.send(());
+    });
+    let new = old.reopen_file(config, wake).unwrap();
+    old.send("must stay closed");
+    new.send("use the new writer");
+    idle(&new, &rx);
+    assert_eq!(model.model_requests().len(), 1);
+    assert_eq!(model.model_requests()[0].json()["model"], "claude-sonnet-4-5");
+    assert!(!std::fs::read_to_string(&file).unwrap().contains("must stay closed"));
 }
 
 #[test]
@@ -277,8 +307,12 @@ fn a_picture_goes_to_the_model_and_round_trips_in_claude_codes_shape() {
     assert_eq!(content[0]["text"], "What is this?", "{body}");
     assert_eq!(content[1]["type"], "image", "{body}");
     assert_eq!(content[1]["source"]["data"], "iVBORw0KGgo=", "{body}");
-    let first: serde_json::Value =
-        serde_json::from_str(std::fs::read_to_string(&file).unwrap().lines().next().unwrap()).unwrap();
+    let first = std::fs::read_to_string(&file)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str::<serde_json::Value>(l).unwrap())
+        .find(|r| r["type"] == "user")
+        .unwrap();
     assert_eq!(first["message"]["content"][1]["source"]["media_type"], "image/png", "{first}");
     let (s, _) = session(&model, &file);
     assert_eq!(json(&s.conversation()), json(&before));

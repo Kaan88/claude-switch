@@ -39,6 +39,7 @@ pub type Wake = Arc<dyn Fn() + Send + Sync>;
 /// ended, for the handover point (N8).
 #[derive(Default, Debug)]
 pub struct Meter {
+    pub(crate) session: Mutex<std::sync::Weak<Session>>,
     /// Tokens in the context at the newest model call.
     pub tokens: std::sync::atomic::AtomicU64,
     /// The last turn ended because the conversation no longer fits the model.
@@ -135,7 +136,7 @@ pub struct NativePort {
 }
 
 struct Inner {
-    session: Session,
+    session: Arc<Session>,
     status: Status,
     status_changed: bool,
     items: BTreeMap<ItemId, Item>,
@@ -237,6 +238,8 @@ impl NativePort {
         meter: Arc<Meter>,
         wake: Wake,
     ) -> NativePort {
+        let session = Arc::new(session);
+        *meter.session.lock().unwrap() = Arc::downgrade(&session);
         let images = claude_switch_agent::probe::takes_pictures(session.format(), &model.id);
         let mut status = Status {
             link: LinkState::Ready { version: "native".into() },
@@ -1000,7 +1003,7 @@ impl Inner {
                     ));
                 }
                 if files {
-                    notice.push("Changes made by commands or by subagents are not undone.".into());
+                    notice.push("Changes made by shell commands are not undone.".into());
                 }
                 if !notice.is_empty() {
                     self.notice(&notice.join(" "));

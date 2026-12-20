@@ -8,7 +8,7 @@
 //! The tokens are never written here: [`Signed`] hands each new grant to the caller's `save`, which
 //! keeps it in the system's credential store. Nothing here logs a token.
 
-use std::io::{BufRead as _, BufReader, Write as _};
+use std::io::{BufRead as _, BufReader, Read as _, Write as _};
 use std::net::{TcpListener, TcpStream};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -211,12 +211,20 @@ impl Pending {
         let deadline = Instant::now() + limit;
         self.listener.set_nonblocking(true).map_err(|e| e.to_string())?;
         let (code, client_id) = loop {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err("The sign-in was not finished in the browser in time.".into());
+            }
             match self.listener.accept() {
                 Ok((mut stream, _)) => {
                     let _ = stream.set_nonblocking(false);
-                    let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
+                    let _ = stream.set_read_timeout(Some(remaining.min(Duration::from_secs(10))));
                     let mut line = String::new();
-                    if BufReader::new(&stream).read_line(&mut line).is_err() {
+                    const MAX_REQUEST: u64 = 8192;
+                    if BufReader::new((&stream).take(MAX_REQUEST + 1)).read_line(&mut line).is_err()
+                        || line.len() as u64 > MAX_REQUEST
+                        || !line.ends_with('\n')
+                    {
                         continue;
                     }
                     let target = line.split_whitespace().nth(1).unwrap_or_default().to_owned();
@@ -245,10 +253,7 @@ impl Pending {
                     break (code, get("client_id").unwrap_or_else(|| self.client_id.clone()));
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                    if Instant::now() >= deadline {
-                        return Err("The sign-in was not finished in the browser in time.".into());
-                    }
-                    std::thread::sleep(Duration::from_millis(100));
+                    std::thread::sleep(remaining.min(Duration::from_millis(100)));
                 }
                 Err(e) => return Err(e.to_string()),
             }

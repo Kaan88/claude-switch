@@ -120,6 +120,7 @@ struct Child {
     /// Why it cannot start (an agent that does not exist).
     refused: Option<String>,
     started_ms: i64,
+    anchor: Option<String>,
     session: OnceLock<Session>,
     run: Mutex<Run>,
     stop: AtomicBool,
@@ -141,6 +142,7 @@ pub struct Subagents {
     parent: String,
     config: Config,
     dir: Option<PathBuf>,
+    undo: Arc<crate::undo::Undo>,
     limit: Mutex<usize>,
     running: Mutex<usize>,
     place: tokio::sync::Notify,
@@ -160,12 +162,13 @@ fn now_ms() -> i64 {
 
 impl Subagents {
     /// `config` is the parent's, its system prompt assembled; children's files go in `dir`.
-    pub(crate) fn new(parent: &str, config: Config, dir: Option<PathBuf>) -> Subagents {
+    pub(crate) fn new(parent: &str, config: Config, dir: Option<PathBuf>, undo: Arc<crate::undo::Undo>) -> Subagents {
         let agents = crate::agents::load(&config.cwd, config.claude_home.as_deref());
         Subagents {
             parent: parent.to_owned(),
             config,
             dir,
+            undo,
             limit: Mutex::new(DEFAULT_LIMIT),
             running: Mutex::new(0),
             place: tokio::sync::Notify::new(),
@@ -270,10 +273,11 @@ impl Subagents {
         self: &Arc<Self>,
         conversation: Option<&Conversation>,
         call_id: &str,
+        anchor: Option<String>,
     ) -> Result<String, String> {
         if let Some(c) = conversation {
             for (id, input) in task_calls(c) {
-                self.start(&id, &input);
+                self.start(&id, &input, anchor.clone());
             }
         }
         let child = self
@@ -293,7 +297,7 @@ impl Subagents {
         }
     }
 
-    fn start(self: &Arc<Self>, call: &str, input: &serde_json::Map<String, Value>) {
+    fn start(self: &Arc<Self>, call: &str, input: &serde_json::Map<String, Value>, anchor: Option<String>) {
         let mut children = self.children.lock().unwrap();
         if children.iter().any(|c| c.call == call) {
             return;
@@ -323,6 +327,7 @@ impl Subagents {
             agent,
             refused,
             started_ms: now_ms(),
+            anchor,
             session: OnceLock::new(),
             run: Mutex::new(Run { state: ChildState::Waiting, ended_ms: None, asks: Vec::new(), result: None }),
             stop: AtomicBool::new(false),
@@ -333,6 +338,9 @@ impl Subagents {
         let this = self.clone();
         crate::runtime::get().spawn(async move {
             let result = this.drive(&child).await;
+            if let Some(session) = child.session.get() {
+                session.close_history();
+            }
             let mut run = child.run.lock().unwrap();
             run.state = match &result {
                 Ok(_) => ChildState::Done,
@@ -393,6 +401,7 @@ impl Subagents {
         config.subagent_models = Vec::new();
         config.child = true;
         config.wake = false;
+        config.parent_undo = child.anchor.as_ref().map(|anchor| (self.undo.clone(), anchor.clone()));
         let woke = Arc::new(tokio::sync::Notify::new());
         let wake: crate::session::Wake = {
             let woke = woke.clone();

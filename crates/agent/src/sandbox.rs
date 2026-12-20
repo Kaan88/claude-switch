@@ -193,9 +193,9 @@ mod imp {
         Ok(ruleset)
     }
 
-    /// A seccomp filter: `socket` for anything but a Unix socket fails with EACCES, and so does
-    /// `io_uring_setup`, whose rings can open sockets past the filter.
-    fn no_network_filter() -> Vec<libc::sock_filter> {
+    /// Landlock cannot restrict file ownership or mode changes by path. Deny those syscalls
+    /// in the sandbox, and deny io_uring so file and network requests cannot bypass the filters.
+    fn syscall_filter(network: bool) -> Vec<libc::sock_filter> {
         #[cfg(target_arch = "x86_64")]
         const ARCH: u32 = 0xc000_003e;
         #[cfg(target_arch = "aarch64")]
@@ -210,37 +210,55 @@ mod imp {
         const KILL: u32 = 0x8000_0000;
         let refuse = 0x0005_0000 | libc::EACCES as u32;
         let s = |code, jt, jf, k| libc::sock_filter { code, jt, jf, k };
-        vec![
+        let mut filter = vec![
             s(LD_W_ABS, 0, 0, 4), // arch
             s(JEQ_K, 1, 0, ARCH),
             s(RET_K, 0, 0, KILL),
             s(LD_W_ABS, 0, 0, 0),        // syscall number
             s(JGE_K, 0, 1, 0x4000_0000), // x32's numbers, which would slip past the checks below
             s(RET_K, 0, 0, KILL),
-            s(JEQ_K, 0, 1, libc::SYS_io_uring_setup as u32),
-            s(RET_K, 0, 0, refuse),
-            s(JEQ_K, 0, 3, libc::SYS_socket as u32),
-            s(LD_W_ABS, 0, 0, 16), // the first argument's low half: the address family
-            s(JEQ_K, 1, 0, libc::AF_UNIX as u32),
-            s(RET_K, 0, 0, refuse),
-            s(RET_K, 0, 0, ALLOW),
-        ]
+        ];
+        let deny = [
+            libc::SYS_io_uring_setup,
+            libc::SYS_fchmod,
+            libc::SYS_fchmodat,
+            452, // fchmodat2 (both supported architectures)
+            libc::SYS_fchown,
+            libc::SYS_fchownat,
+            #[cfg(target_arch = "x86_64")]
+            libc::SYS_chmod,
+            #[cfg(target_arch = "x86_64")]
+            libc::SYS_chown,
+            #[cfg(target_arch = "x86_64")]
+            libc::SYS_lchown,
+        ];
+        for syscall in deny {
+            filter.extend([s(JEQ_K, 0, 1, syscall as u32), s(RET_K, 0, 0, refuse)]);
+        }
+        if !network {
+            filter.extend([
+                s(JEQ_K, 0, 3, libc::SYS_socket as u32),
+                s(LD_W_ABS, 0, 0, 16), // the first argument's low half: the address family
+                s(JEQ_K, 1, 0, libc::AF_UNIX as u32),
+                s(RET_K, 0, 0, refuse),
+            ]);
+        }
+        filter.push(s(RET_K, 0, 0, ALLOW));
+        filter
     }
 
     pub fn command(sandbox: &Sandbox, mut cmd: Command) -> Result<Command, String> {
         let ruleset = ruleset(sandbox)?;
-        let filter = (!sandbox.network).then(no_network_filter);
+        let filter = syscall_filter(sandbox.network);
         // SAFETY: the closure only makes system calls on memory made before the fork.
         unsafe {
             cmd.pre_exec(move || {
                 if libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0 {
                     return Err(std::io::Error::last_os_error());
                 }
-                if let Some(filter) = &filter {
-                    let prog = libc::sock_fprog { len: filter.len() as u16, filter: filter.as_ptr() as *mut _ };
-                    if libc::prctl(libc::PR_SET_SECCOMP, libc::SECCOMP_MODE_FILTER, &prog as *const _, 0, 0) != 0 {
-                        return Err(std::io::Error::last_os_error());
-                    }
+                let prog = libc::sock_fprog { len: filter.len() as u16, filter: filter.as_ptr() as *mut _ };
+                if libc::prctl(libc::PR_SET_SECCOMP, libc::SECCOMP_MODE_FILTER, &prog as *const _, 0, 0) != 0 {
+                    return Err(std::io::Error::last_os_error());
                 }
                 if libc::syscall(SYS_RESTRICT_SELF, ruleset.as_raw_fd(), 0u32) != 0 {
                     return Err(std::io::Error::last_os_error());
