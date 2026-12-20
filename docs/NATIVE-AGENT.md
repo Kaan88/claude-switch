@@ -110,6 +110,9 @@ the conversation); its token breakdown is of one call too. A session reopened wh
 an answer still averages that way, including calls before a steering message and calls saved with
 all-zero usage by older versions.
 
+The native tab labels catalogue prices as estimates. For summed usage, it prices the average
+call. When the calls fell into different price tiers, the estimate can be high or low.
+
 ## Prompt caching
 
 A provider caches a request from its start, so the start stays the same: the system prompt and the

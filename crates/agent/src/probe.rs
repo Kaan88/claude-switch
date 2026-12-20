@@ -147,8 +147,9 @@ mod picture_tests {
 /// A call's cost in US dollars, estimated from oi-kit's catalogue prices for the model (long
 /// context rates included); `None` when the catalogue has no price for it (decision E9: shown
 /// as an estimate). Counts that are the sum of several calls an endpoint did not count one by one
-/// are priced as calls of equal size: priced as one request, their sum could cross into a
-/// long-context rate that no single call reached, and an estimate may sit low, never high.
+/// are priced as calls of equal size. Pricing the sum as one request could put every token
+/// in a long-context tier that no call reached. If the individual calls crossed different
+/// tiers, pricing the average can land above or below their actual combined cost.
 pub fn estimate_cost(format: Format, model: &str, usage: &crate::Usage) -> Option<f64> {
     use oi_kit_provider_types::canonical::{CanonicalModelRegistry, map_to_canonical_model};
     use oi_kit_provider_types::conversation::token_usage::Usage;
@@ -210,5 +211,16 @@ mod cost_tests {
         assert!((together - 3.0 * one).abs() < 1e-9, "{together} against {}", 3.0 * one);
         let one_request = cost(&crate::Usage { input: 240_000, output: 3_000, calls: 1, ..Default::default() });
         assert!(one_request > together, "{one_request} against {together}: the sum crossed a threshold no call did");
+    }
+
+    #[test]
+    fn an_average_across_price_tiers_can_overestimate_the_cost() {
+        let cost = |input, calls| {
+            estimate_cost(Format::Anthropic, "claude-sonnet-4-5", &crate::Usage { input, calls, ..Default::default() })
+                .unwrap()
+        };
+        let separate = cost(190_000, 1) + cost(230_000, 1);
+        let averaged = cost(420_000, 2);
+        assert!(averaged > separate, "{averaged} against {separate}");
     }
 }
