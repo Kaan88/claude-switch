@@ -121,8 +121,8 @@ Updated 2026-12-14. Read `DESIGN.md` first.
   needs his PC, and the loopback path `/auth/callback` is a guess OpenAI's docs did not name. Not done: the ID token's
   signature is not checked (only its nonce; the token came straight from OpenAI over TLS). M4 is built.
 - **Native agent M5, long sessions, in and out, retirement** (roadmap M5). Done: L1 (compaction, as E2 chose:
-  `/compact` and "Compact this conversation" in the tab's menu, and the automatic point when Settings › Handovers
-  continues in the same session; the summary is written by the handover writer in Settings, with the tab's own model only
+  `/compact` and "Compact this conversation" in the tab's menu, and the automatic point of Settings › Handovers, always
+  a compaction in the same session and a quiet one; the summary is written by the handover writer in Settings, with the tab's own model only
   when no other can, and the session goes on from it in the same file; at the Settings point it lands at once, and on a
   tab whose cache lasts between turns an automatic one may land from half the point once the tab has been idle for the
   wait of its endpoint in Settings › Native agent, each endpoint's own: 55, 28 or 30 minutes by format). L9 (WebSearch, as E8 chose: a list of

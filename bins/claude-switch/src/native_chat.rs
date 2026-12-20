@@ -62,9 +62,10 @@ pub struct Meter {
     pub version: std::sync::atomic::AtomicU64,
     /// Since when the tab is idle, for the cold-cache rule; `None` while a turn runs.
     pub idle_since: Mutex<Option<std::time::Instant>>,
-    /// A summary the window wrote and the version it was written from, or why none was. The
-    /// pane compacts the session with it at its next drain.
-    pub compacted: Mutex<Option<Result<(String, u64), String>>>,
+    /// A summary the window wrote and the version it was written from, or why none was, with
+    /// whether it is an automatic one, said by its muted line alone. The pane compacts the
+    /// session with it at its next drain.
+    pub compacted: Mutex<Option<(bool, Result<(String, u64), String>)>>,
 }
 
 /// The saved sessions a tab's `/sessions` picker offers, newest first. Run off the window thread.
@@ -88,7 +89,8 @@ pub const CLIENT_COMMANDS: &[&str] = &["model", "redo", "sessions", "undo"];
 pub const NOT_HERE: &str = "The native agent does not do that yet.";
 /// Said when `/compact` is taken: the summary is written with the handover writer in Settings.
 pub const COMPACTING: &str = "Writing a summary to compact this conversation, with the handover writer in Settings…";
-/// Said once the conversation is compacted.
+/// Said once a compaction that was asked for (`/compact` or the menu) has landed. An automatic one
+/// is quiet: the muted line alone.
 pub const COMPACTED: &str =
     "Compacted: the model goes on from the summary. The earlier conversation stays above and in its file.";
 
@@ -848,8 +850,19 @@ impl Inner {
     }
 
     /// Compacts the session with the summary the window wrote (M5 L1), or says why it did not.
-    fn compacted(&mut self, result: Result<(String, u64), String>) {
-        let applied = result.and_then(|(summary, basis)| self.session.compact(&summary, basis));
+    /// An automatic one (`quiet`) lands as the muted line alone, and a summary of a conversation
+    /// that moved on meanwhile, or is not at rest, is dropped without a word: the window writes it
+    /// again at the next idle. A failure is said either way.
+    fn compacted(&mut self, result: Result<(String, u64), String>, quiet: bool) {
+        let applied = match result {
+            Ok((summary, basis)) => {
+                if quiet && (self.session.is_running() || self.session.is_asking() || self.session.version() != basis) {
+                    return;
+                }
+                self.session.compact(&summary, basis)
+            }
+            Err(why) => Err(why),
+        };
         match applied {
             Ok(()) => {
                 self.meter.tokens.store(0, std::sync::atomic::Ordering::Relaxed);
@@ -857,7 +870,10 @@ impl Inner {
                 let context = &mut self.status.panels.context;
                 context.tokens = None;
                 context.percent = None;
-                self.notice(COMPACTED);
+                self.status_changed = true;
+                if !quiet {
+                    self.notice(COMPACTED);
+                }
             }
             Err(why) => self.notice(&why),
         }
@@ -892,8 +908,8 @@ impl Inner {
             out.push(items);
         }
         let compacted = self.meter.compacted.lock().unwrap().take();
-        if let Some(result) = compacted {
-            self.compacted(result);
+        if let Some((quiet, result)) = compacted {
+            self.compacted(result, quiet);
             if let Some(items) = self.build() {
                 out.push(items);
             }

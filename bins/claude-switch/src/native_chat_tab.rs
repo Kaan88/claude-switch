@@ -8,7 +8,7 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::Instant;
 
-use claude_switch_core::compact::{AutoHandover, ContinueIn, HardPoint};
+use claude_switch_core::compact::{AutoHandover, HardPoint};
 use claude_switch_core::config::{Endpoint, NativeFormat, NativeRule, NativeRuleKind};
 use mdshared_app::job::Job;
 
@@ -35,6 +35,9 @@ pub(crate) struct Live {
     handover: Option<(Job<Result<String, String>>, u64)>,
     /// The compaction summary being written (M5 L1), and the session's version it is written from.
     compaction: Option<(Job<Result<String, String>>, u64)>,
+    /// Whether that compaction was asked for (`/compact` or the menu), so that its end is said in
+    /// words. An automatic one is quiet.
+    compaction_asked: bool,
     /// Past its point and waiting for its cache to go cold: when it will be.
     cold_at: Option<Instant>,
 }
@@ -761,12 +764,14 @@ impl AppState {
     }
 
     /// Writes the summary that compacts native tab `id` (M5 L1), off the window thread; the pane
-    /// compacts the session with it once written, if the conversation has not moved on.
+    /// compacts the session with it once written, if the conversation has not moved on. Asked for
+    /// by `/compact` or the menu, its end is said in words; automatic, it is quiet.
     pub(crate) fn start_native_compaction(&mut self, id: u64) {
         let Some(live) = self.native_lives.get(&id) else { return };
         if live.writing() {
             return;
         }
+        let asked = live.meter.compact.load(Ordering::Relaxed);
         live.meter.compact.store(false, Ordering::Relaxed);
         let basis = live.meter.version.load(Ordering::Relaxed);
         if self.source.is_demo() {
@@ -774,7 +779,11 @@ impl AppState {
             return;
         }
         match self.native_summary_job(id) {
-            Ok(job) => self.native_lives.entry(id).or_default().compaction = Some((job, basis)),
+            Ok(job) => {
+                let live = self.native_lives.entry(id).or_default();
+                live.compaction = Some((job, basis));
+                live.compaction_asked = asked;
+            }
             Err(why) => self.error("The conversation was not compacted", why),
         }
     }
@@ -803,6 +812,7 @@ impl AppState {
         for (id, written) in &mut compacted {
             let Some(live) = self.native_lives.get_mut(id) else { continue };
             let Some((job, basis)) = live.compaction.take() else { continue };
+            let asked = live.compaction_asked;
             let taken = job.take();
             *written = matches!(taken, Some(Ok(_)));
             let result = match taken {
@@ -810,7 +820,8 @@ impl AppState {
                 Some(Err(why)) => Err(format!("The conversation was not compacted: {why}")),
                 None => Err("The conversation was not compacted: the summary stopped before it ended.".into()),
             };
-            *live.meter.compacted.lock().unwrap() = Some(result);
+            // An automatic one lands as the muted line alone; a failure is said either way.
+            *live.meter.compacted.lock().unwrap() = Some((!asked, result));
         }
         if !compacted.is_empty() {
             // The panes compact their sessions at this drain.
@@ -883,14 +894,14 @@ impl AppState {
     }
 
     /// The handover point (Settings › Handovers: when and whether) for each native tab: offered
-    /// once, or started, when the context passes it or the model says the conversation is full.
+    /// once, or compacted in place, when the context passes it or the model says the conversation
+    /// is full.
     pub(crate) fn check_native_points(&mut self, now: Instant) {
         self.native_lives.retain(|id, _| self.tabs.get(*id).is_some_and(|t| t.native.is_some()));
         self.keep_native_always();
         self.switch_native_models();
         self.allow_native_mcp();
         let prefs = &self.config.compact;
-        let mut start = Vec::new();
         let mut offer = Vec::new();
         let mut compact = Vec::new();
         let mut waiting = Vec::new();
@@ -924,11 +935,8 @@ impl AppState {
             // idle conversation up, so its cache has usually gone by then. At the point itself the
             // summary lands at once.
             let caches = endpoint.as_ref().is_some_and(Endpoint::caches_between_turns);
-            // Early only when it stays in the same session: a handover to a new one is left to
-            // the point.
             let early = !at_point
                 && caches
-                && prefs.continue_in() == ContinueIn::SameSession
                 && prefs.auto == AutoHandover::Automatic
                 && point.is_some_and(|p| tokens >= p / 2 && tokens > 0);
             if !at_point && !early {
@@ -941,10 +949,11 @@ impl AppState {
                 waiting.push((*id, until));
                 continue;
             }
-            let in_place = prefs.continue_in() == ContinueIn::SameSession;
+            // A native tab's automatic summary is always a compaction in the same session, whatever
+            // Settings › Handovers says for Claude tabs: the chat stays on screen, and the summary
+            // lands as one muted line. A new session is the menu's "Hand over to a new session".
             match prefs.auto {
-                AutoHandover::Automatic if in_place => compact.push(*id),
-                AutoHandover::Automatic => start.push(*id),
+                AutoHandover::Automatic => compact.push(*id),
                 AutoHandover::Ask => offer.push(*id),
                 // Off: still said once when the model refuses the conversation as too long.
                 AutoHandover::Off if full => offer.push(*id),
@@ -965,15 +974,14 @@ impl AppState {
                     .into(),
             );
         }
-        for id in start {
-            self.native_lives.get_mut(&id).unwrap().offered = true;
-            self.start_native_handover(id);
-        }
         for id in compact {
-            let live = self.native_lives.get_mut(&id).unwrap();
-            if !live.meter.compact.load(Ordering::Relaxed) {
-                live.offered = true;
+            let asked = self.native_lives.get(&id).is_some_and(|l| l.meter.compact.load(Ordering::Relaxed));
+            if asked {
+                // `/compact` or the menu: said shortly.
                 self.toast("Compacting this conversation…".into(), now);
+            } else if let Some(live) = self.native_lives.get_mut(&id) {
+                // Automatic: quiet, no toast and nothing in the chat but the muted line.
+                live.offered = true;
             }
             self.start_native_compaction(id);
         }

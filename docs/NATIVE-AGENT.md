@@ -78,11 +78,18 @@ search:
 
 ## Long conversations
 
-When the context passes the handover point in Settings › Handovers, the tab offers or starts a
-handover or a compaction, as those settings say. **Compact** keeps the same session: the summary
-is written by the handover writer in Settings (your OpenCode model, then Claude on your account,
-or the tab's own model when neither can), and the model goes on from it. The earlier conversation
-stays on screen and in its file. **Hand over** goes on in a new session in the same tab.
+When the context passes the handover point in Settings › Handovers, the tab is compacted (hand over
+automatically), asked (ask) or left alone (off). **Where it continues** there is for Claude tabs only:
+a native tab's automatic summary is always a compaction in the same session, whatever it says. An
+automatic compaction is quiet: no toast and no sentence in the chat, only the muted **Context
+compacted** line with the summary folded away. The summary is written by the handover writer in
+Settings (your OpenCode model, then Claude on your account, or the tab's own model when neither
+can), and the model goes on from it. The earlier conversation stays on screen and in its file, the
+message box keeps what you typed, and the point can trigger again later in the same session. A
+message sent while the summary is written is kept: that summary is dropped without a word and
+written again once the tab is idle. A failure is said. **Hand over to a new session** in the tab's
+menu goes on in a new session in the same tab; `/compact` and the menu's **Compact** keep their
+short feedback.
 
 At the handover point a summary lands at once. On a tab whose history stays cached between turns
 (Claude and Codex through the claude-workers gateway, or ChatGPT signed in), an automatic summary

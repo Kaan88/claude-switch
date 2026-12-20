@@ -5,7 +5,7 @@ use claude_switch_core::config::{Endpoint, NativeFormat, NativeModel};
 
 use super::*;
 use crate::source::Source;
-use claude_switch_core::compact::{AutoHandover, HardPoint};
+use claude_switch_core::compact::{AutoHandover, ContinueIn, HardPoint};
 
 fn endpoint(url: &str) -> Endpoint {
     Endpoint {
@@ -242,7 +242,11 @@ fn past_the_point_the_handover_is_offered_or_started_by_the_setting() {
     st.native_lives.get_mut(&id).unwrap().offered = false;
     st.config.compact.auto = AutoHandover::Automatic;
     st.check_native_points(Instant::now());
-    assert!(st.native_lives[&id].handover.is_some(), "automatic: started (a full conversation does not wait)");
+    assert!(
+        st.native_lives[&id].compaction.is_some(),
+        "automatic: compacted in place, a full conversation does not wait"
+    );
+    assert!(st.native_lives[&id].handover.is_none(), "never a new session by itself");
 }
 
 #[test]
@@ -529,18 +533,165 @@ fn a_compaction_goes_on_in_the_same_session_from_the_summary() {
     st.native_lives[&id].meter.tokens.store(150_000, Ordering::Relaxed);
     st.ask_native_compaction(id);
     assert!(st.native_lives[&id].compaction.is_some(), "the summary is being written");
+    assert!(st.toasts.find(|t| t.contains("Compacting")).is_some(), "asked for: said shortly");
     wait(&mut st, "compacted", |st| st.native_lives[&id].meter.tokens.load(Ordering::Relaxed) == 0);
     assert_eq!(st.tabs.get(id).unwrap().native.as_ref().unwrap().session, saved.session, "the same session");
+    assert_eq!(notice(&st, id).as_deref(), Some(crate::native_chat::COMPACTED), "asked for: said in a line");
     let summary = model.model_requests()[1].json().to_string();
     assert!(summary.contains("Summarize only.") && summary.contains("the parser is fixed"), "{summary}");
     // Reopened from its file, the session goes on from the summary.
-    let config = agent_config(&endpoint(&model.url), String::new(), "sonnet");
-    let s = claude_switch_agent::Session::open_file(saved.session, config, &file, std::sync::Arc::new(|| {})).unwrap();
-    let shown = s.shown();
+    let shown = reopened(&saved.session, &model, &file);
     assert!(
         shown.iter().any(|x| matches!(&x.kind, claude_switch_agent::shown::ShownKind::Compacted(t) if t.contains("finish the parser"))),
         "{shown:?}"
     );
+}
+
+/// What the tab's pane says in the chat at its newest status.
+fn notice(st: &AppState, id: u64) -> Option<String> {
+    let pane = st.tabs.get(id).unwrap().opencode_chat.as_ref().unwrap();
+    pane.attention_status().and_then(|s| s.notice.clone())
+}
+
+/// The conversation of `session` as its file holds it, read by a session of its own.
+fn reopened(session: &str, model: &FakeModel, file: &Path) -> Vec<claude_switch_agent::shown::Shown> {
+    let config = agent_config(&endpoint(&model.url), String::new(), "sonnet");
+    let s =
+        claude_switch_agent::Session::open_file(session.to_owned(), config, file, std::sync::Arc::new(|| {})).unwrap();
+    s.shown()
+}
+
+/// A native tab whose conversation holds one prompt and its answer, written to its file by a
+/// session of its own (the first reply of the model's script), and which is open on it again.
+fn tab_with_a_turn(name: &str, model: &FakeModel, prompt: &str) -> (AppState, u64, PathBuf, NativeTab, PathBuf) {
+    let (mut st, id, file) = tab_with_history(name, model);
+    let saved = st.tabs.get(id).unwrap().native.clone().unwrap();
+    let dir = st.tabs.get(id).unwrap().folder.clone().unwrap();
+    st.close_tab_now(id);
+    {
+        let mut config = agent_config(&endpoint(&model.url), String::new(), "sonnet");
+        config.cwd = dir.clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let tx = std::sync::Mutex::new(tx);
+        let wake: claude_switch_agent::Wake = std::sync::Arc::new(move || {
+            let _ = tx.lock().unwrap().send(());
+        });
+        let s = claude_switch_agent::Session::open_file(saved.session.clone(), config, &file, wake).unwrap();
+        s.send(prompt);
+        let deadline = Instant::now() + std::time::Duration::from_secs(20);
+        while !s.drain().iter().any(|e| matches!(e, claude_switch_agent::Event::Idle(_))) {
+            assert!(Instant::now() < deadline);
+            let _ = rx.recv_timeout(std::time::Duration::from_millis(50));
+        }
+    }
+    let id = st.open_native_agent_tab(&dir, Some(saved.clone()), None).unwrap();
+    wait(&mut st, "the tab idle", |st| st.native_lives[&id].meter.idle.load(Ordering::Relaxed));
+    (st, id, file, saved, dir)
+}
+
+fn prompts_and_answers(shown: &[claude_switch_agent::shown::Shown]) -> (Vec<String>, Vec<String>) {
+    use claude_switch_agent::shown::ShownKind;
+    let texts = |want_answer: bool| {
+        shown
+            .iter()
+            .filter_map(|s| match &s.kind {
+                ShownKind::Answer(t) if want_answer => Some(t.clone()),
+                ShownKind::Prompt(t) if !want_answer => Some(t.clone()),
+                _ => None,
+            })
+            .collect()
+    };
+    (texts(false), texts(true))
+}
+
+#[test]
+fn an_automatic_compaction_stays_in_the_session_whatever_where_it_continues_says_and_comes_again() {
+    use claude_switch_agent::shown::ShownKind;
+    for continue_in in [ContinueIn::FreshSession, ContinueIn::NewTab] {
+        let model = FakeModel::start(vec![
+            fake::anthropic_turn(&["Done: the parser is fixed."], &[], Tokens::default()),
+            fake::anthropic_turn(&[r#"{"goal":"finish the parser","errors":"none"}"#], &[], Tokens::default()),
+            fake::anthropic_turn(&[r#"{"goal":"ship the parser","errors":"none"}"#], &[], Tokens::default()),
+        ]);
+        let (mut st, id, file, saved, _dir) =
+            tab_with_a_turn(&format!("auto-{continue_in:?}"), &model, "Fix the parser please");
+        st.config.compact.auto_point = HardPoint::Tokens(160_000);
+        st.config.compact.auto = AutoHandover::Automatic;
+        st.config.compact.set_continue_in(continue_in);
+        // Past the point: compacted in the same session, whatever "Where it continues" says, and
+        // quietly: no toast, nothing in the chat but the muted line.
+        st.native_lives[&id].meter.tokens.store(170_000, Ordering::Relaxed);
+        st.check_native_points(Instant::now());
+        assert!(st.native_lives[&id].compaction.is_some(), "{continue_in:?}: the summary is being written");
+        assert!(st.native_lives[&id].handover.is_none(), "{continue_in:?}: not a handover to a new session");
+        assert!(st.toasts.find(|t| t.contains("Compacting")).is_none(), "{continue_in:?}: no toast");
+        wait(&mut st, "compacted", |st| st.native_lives[&id].meter.tokens.load(Ordering::Relaxed) == 0);
+        let native = st.tabs.get(id).unwrap().native.clone().unwrap();
+        assert_eq!(native.session, saved.session, "{continue_in:?}: the same session");
+        assert!(!st.native_lives[&id].offered, "{continue_in:?}: so the point can trigger again");
+        assert!(notice(&st, id).is_none(), "{continue_in:?}: nothing said in the chat");
+        let shown = reopened(&saved.session, &model, &file);
+        let summaries: Vec<String> = shown
+            .iter()
+            .filter_map(|s| match &s.kind {
+                ShownKind::Compacted(t) => Some(t.clone()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(summaries.len(), 1, "{continue_in:?}: one muted line");
+        assert!(summaries[0].contains("finish the parser"), "{summaries:?}");
+        assert_eq!(
+            prompts_and_answers(&shown),
+            (vec!["Fix the parser please".to_owned()], vec!["Done: the parser is fixed.".to_owned()])
+        );
+        // The conversation grows past the point again: a second one, in the same session still.
+        let live = st.native_lives.get(&id).unwrap();
+        live.meter.idle.store(true, Ordering::Relaxed);
+        *live.meter.idle_since.lock().unwrap() = Some(Instant::now());
+        live.meter.tokens.store(170_000, Ordering::Relaxed);
+        st.check_native_points(Instant::now());
+        assert!(st.native_lives[&id].compaction.is_some(), "{continue_in:?}: a second summary is written");
+        wait(&mut st, "compacted again", |st| st.native_lives[&id].meter.tokens.load(Ordering::Relaxed) == 0);
+        assert_eq!(st.tabs.get(id).unwrap().native.as_ref().unwrap().session, saved.session);
+        let shown = reopened(&saved.session, &model, &file);
+        let summaries: Vec<String> = shown
+            .iter()
+            .filter_map(|s| match &s.kind {
+                ShownKind::Compacted(t) => Some(t.clone()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(summaries.len(), 2, "{continue_in:?}: two muted lines");
+        assert!(summaries[1].contains("ship the parser"), "{summaries:?}");
+        assert_eq!(
+            prompts_and_answers(&shown),
+            (vec!["Fix the parser please".to_owned()], vec!["Done: the parser is fixed.".to_owned()]),
+            "{continue_in:?}: the messages above are all still there"
+        );
+    }
+}
+
+#[test]
+fn the_early_compaction_runs_whatever_where_it_continues_says() {
+    let model = FakeModel::start(Vec::new());
+    let (mut st, id, _) = tab_with_history("early-anywhere", &model);
+    st.config.compact.auto_point = HardPoint::Tokens(160_000);
+    st.config.compact.auto = AutoHandover::Automatic;
+    let minutes = |m: u64| std::time::Duration::from_secs(m * 60);
+    for continue_in in [ContinueIn::FreshSession, ContinueIn::NewTab, ContinueIn::SameSession] {
+        st.config.compact.set_continue_in(continue_in);
+        let live = st.native_lives.get(&id).unwrap();
+        live.meter.idle.store(true, Ordering::Relaxed);
+        *live.meter.idle_since.lock().unwrap() = Some(Instant::now() - minutes(55));
+        live.meter.tokens.store(90_000, Ordering::Relaxed);
+        st.check_native_points(Instant::now());
+        assert!(st.native_lives[&id].compaction.is_some(), "{continue_in:?}: past half the point and cold");
+        assert!(st.toasts.find(|t| t.contains("Compacting")).is_none(), "{continue_in:?}: quiet");
+        // Put back, for the next setting.
+        let live = st.native_lives.get_mut(&id).unwrap();
+        live.compaction = None;
+        live.offered = false;
+    }
 }
 
 #[test]

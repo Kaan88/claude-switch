@@ -373,8 +373,8 @@ can use. Items inside a milestone are in order.
 | L9 | Web search: providers in Settings, SearXNG first (E8) | 2 |
 
 - **Ends at the retirement point** (section 5).
-- L1 is built (owner, E2): `/compact` and "Compact this conversation" in the tab's menu, and the
-  automatic point when Settings › Handovers continues in the same session. The summary is the
+- L1 is built (owner, E2): `/compact` and "Compact this conversation" in the tab's menu, and
+  the automatic point of Settings › Handovers, always a compaction in the same session. The summary is the
   handover writer's from Settings (OpenCode's model, then Claude), with the tab's own model only
   when neither can write it. At the point in Settings it lands at once. On a tab whose history is
   cached between turns (Claude and Codex through the gateway, ChatGPT signed in), an automatic one may land

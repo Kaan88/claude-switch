@@ -74,8 +74,8 @@ Each was built and tested on a Linux cloud machine with stand-ins; this PC is th
   single wait saved before was taken over by every endpoint and leaves the file at the first save:
   one that shows 55 or 60 minutes on an OpenAI-compatible endpoint keeps that until you choose
   Default.
-- **Settings › Handovers:** the handover point (400K for the owner) is also the native compaction
-  cap; "continue in the same session" makes native tabs compact rather than hand over.
+- **Settings › Handovers:** the handover point (400K for the owner) is also the native compaction cap. "Where it
+  continues" is for Claude tabs only: a native tab always compacts in the same session, quietly, whatever it says.
 - **SearXNG:** its `settings.yml` must list `json` under `search.formats`, or WebSearch is refused
   with 403. Add it under Settings › Native agent › Web search.
 - **Gateway:** run it with the session header honoured (claude-workers #53, merged). After #55, the

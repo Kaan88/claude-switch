@@ -1042,3 +1042,83 @@ fn a_workers_run_call_shows_its_job_and_a_failed_or_other_call_does_not() {
     assert_eq!(runs[0].started, Some(1_700_000_000_000));
     assert_eq!(worker_runs_of(&shown, Some(5)).len(), 1, "an undone turn's jobs leave the panel");
 }
+
+#[test]
+fn an_automatic_compaction_lands_as_one_muted_line_and_one_of_a_moved_on_conversation_is_dropped() {
+    use claude_switch_core::transcript::NoticeKind;
+    let dir = tempfile_dir("quiet-compaction");
+    let model = FakeModel::start(vec![answer("First answer."), answer("Second answer.")]);
+    let (tx, rx) = mpsc::channel();
+    let tx = Mutex::new(tx);
+    let wake: Wake = Arc::new(move || {
+        let _ = tx.lock().unwrap().send(());
+    });
+    let mut config = Config::new(Format::Anthropic, format!("{}/v1", model.url), Secret::new("k"), "sonnet");
+    config.cwd = dir.clone();
+    config.system_prompt = "Test.".into();
+    let file = dir.join("native-1.jsonl");
+    let session = Session::open_file("native-1", config, &file, wake.clone()).unwrap();
+    let model_ref = ModelRef { provider: "Claude".into(), id: "sonnet".into(), variant: None };
+    let meter = Arc::new(Meter::default());
+    let port = NativePort::new(session, model_ref, Some(200_000), meter.clone(), wake);
+    let mut pane =
+        Pane { port, woke: rx, items: BTreeMap::new(), status: Status::default(), put_back: Vec::new(), resets: 0 };
+    let version = || meter.version.load(std::sync::atomic::Ordering::Relaxed);
+    let tokens = || meter.tokens.load(std::sync::atomic::Ordering::Relaxed);
+    let hand = |summary: &str, basis: u64, quiet: bool| {
+        *meter.compacted.lock().unwrap() = Some((quiet, Ok((summary.to_owned(), basis))));
+    };
+    pane.drain();
+    pane.send(1, "m1", "First question");
+    pane.until("answered", |p| p.status.run == RunState::Idle && p.items.len() >= 2);
+    let then = version();
+
+    // A message is sent and answered while a summary of what came before it is being written.
+    pane.send(2, "m2", "Sent while the summary was written");
+    pane.until("answered again", |p| p.status.run == RunState::Idle && p.items.len() >= 4);
+    assert_ne!(version(), then);
+    let before = pane.items.clone();
+    assert!(tokens() > 0);
+
+    // The summary of what came before that message arrives now: it is dropped without a word,
+    // since it would miss the message, and nothing is lost.
+    let settled = version();
+    hand("A stale summary", then, true);
+    pane.drain();
+    assert_eq!(pane.items, before, "neither a line nor a change");
+    assert!(pane.status.notice.is_none(), "not a word");
+    assert_eq!(version(), settled, "the conversation is not rewritten");
+    assert!(tokens() > 0, "not compacted");
+
+    // An automatic summary of the conversation as it is lands as one muted line: nothing else is
+    // said, the messages above stay, and the context count starts over.
+    let line = ItemKind::Notice { kind: NoticeKind::Compaction, text: "What was asked and answered so far.".into() };
+    hand("What was asked and answered so far.", version(), true);
+    pane.drain();
+    assert_eq!(pane.resets, 1, "the first build alone is a reset");
+    assert_eq!(pane.items.len(), before.len() + 1, "one muted line");
+    assert_eq!(pane.items.values().last().unwrap().kind, line);
+    for (id, item) in &before {
+        assert_eq!(pane.items.get(id), Some(item), "the messages above stay");
+    }
+    assert!(pane.status.notice.is_none(), "quiet: no sentence in the chat");
+    assert_eq!(pane.status.panels.context.tokens, None);
+    assert_eq!(tokens(), 0);
+
+    // Asked for, the session says why it was not compacted; a landing is said in a line, and a
+    // failure is said either way.
+    hand("A stale summary", then, false);
+    pane.drain();
+    assert!(
+        pane.status.notice.as_deref().is_some_and(|n| n.contains("moved on while the summary was written")),
+        "{:?}",
+        pane.status.notice
+    );
+    hand("Twice.", version(), false);
+    pane.drain();
+    assert_eq!(pane.status.notice.as_deref(), Some(COMPACTED));
+    *meter.compacted.lock().unwrap() =
+        Some((true, Err("The conversation was not compacted: the writer failed.".into())));
+    pane.drain();
+    assert_eq!(pane.status.notice.as_deref(), Some("The conversation was not compacted: the writer failed."));
+}
