@@ -90,9 +90,20 @@ fn reset_field(line: &str) -> Option<String> {
     }
     let mut stamp = time.to_ascii_uppercase();
     for word in words.take(2) {
-        let word = word.trim_end_matches(['.', ',']);
-        if !matches!(word, "am" | "pm" | "utc") {
+        let word = word.trim_matches(['(', ')', '.', ',']);
+        if word == "local" {
             break;
+        }
+        if !matches!(word, "am" | "pm" | "utc" | "gmt" | "z")
+            && !(word.contains('/')
+                || word.starts_with(['+', '-'])
+                || word.starts_with("utc")
+                || word.starts_with("gmt"))
+        {
+            return None;
+        }
+        if word.len() > 64 || !word.bytes().all(|c| c.is_ascii_alphanumeric() || b"_+-:/".contains(&c)) {
+            return None;
         }
         stamp.push(' ');
         stamp.push_str(word);
@@ -150,6 +161,13 @@ fn parse(line: &str) -> Option<Retry> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reset_field_keeps_the_zone() {
+        let diagnostic = r#"Provider request failed with status: 402 Payment Required. Payload: {}. Returning error: CreditsExhausted { details: "resets 3pm (UTC)" }"#;
+        assert_eq!(reset_field(diagnostic).as_deref(), Some("3PM utc"));
+        assert_eq!(reset_field(&diagnostic.replace("UTC", "Europe/Istanbul")).as_deref(), Some("3PM europe/istanbul"));
+    }
 
     #[test]
     fn the_log_line_reads_as_a_retry() {

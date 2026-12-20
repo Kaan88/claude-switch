@@ -107,7 +107,7 @@ only if every protection test passes in the VM and the outside review is clean, 
 | `native/long-turns` | **Compaction in the middle of a long turn, which then goes on by itself** (today only between turns: a turn that fills the model's window fails and waits for the user; GPT-6.3 Astra has 272K); about 15,000 recent tokens kept word for word; a read-only tool to search and reread the session's own earlier history; summaries of finished parts written in the background |
 | `native/pane-tools` | `@` file picker, `/btw`, comments on diff lines, fork from an earlier prompt, a tab in a new worktree, running entries at the top of the side panel |
 | `native/tool-upgrades` | Full text of cut command output in a file, no pagers, editors or password prompts, Read for pictures and PDFs, MCP reconnect, "once, this session, always" after an auto mode block, what the Fable review left |
-| `native/goals` | Built. Goals with a separate reviewer, continuing a subagent (also in the background; blocking stays the default), and continuing after a usage limit by choice |
+| `native/goals` | Built. One session writer and a shared call limit for automatic work. Goals with a separate reviewer, continuing a subagent (also in the background; blocking stays the default), and continuing after a usage limit by choice |
 | after the Fable research | the memory round (`OPENCODE-BORROW.md`) |
 
 Not in it: the Settings redesign (with the owner), MXC on Linux and macOS (after Windows is stable).

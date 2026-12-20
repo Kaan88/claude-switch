@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Stop in a native tab pauses its goal and cancels planned continuations. Background results wait for your next message. Goal rounds, reviews and subagents share the tab’s call limit. Reset times show the local date when needed.
+
 - When a native account reaches its usage limit, choose Try again or schedule one continuation for the reported reset time. A restored tab keeps that choice only on the same account.
 
 - Set a goal from a native tab’s menu. A separate reviewer checks each result and the tab continues until the goal is met, blocked, paused or at its limit.
