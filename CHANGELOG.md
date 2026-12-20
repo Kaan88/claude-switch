@@ -2,11 +2,8 @@
 
 ## Unreleased
 
-- Native Bash approvals show and honor tighter sandbox settings as they change. Shell logs and background archives share a private user-cache quota, and Read can extract PDF pages on macOS.
-
-- Native tabs keep background results through model changes, undo, compaction and handover. Long reports stay readable after reopening, and a failed save leaves the current session open.
-
-- Native tabs keep background results through model changes, undo, compaction and handover. Long reports stay readable after reopening. A handover carries pending worker waits and leaves stopped results waiting for your next message.
+- Native Bash approvals retain tighter sandbox settings and ask again when the card changes. Commands still run with a bounded preview if the private output cache is unavailable. Read can extract PDF pages on macOS.
+- Native tabs keep background results through model changes, undo, compaction and handover. A handover carries pending worker waits and leaves stopped results waiting for your next message. The ledger keeps redacted previews of unread command output if the original log is gone.
 - Native tabs keep held prompts through model changes and restart, and ask you to review changes from another window before sending.
 - A native session has one writer across windows and headless jobs. A second tab can read it and continue when the first closes.
 - Native tabs save any waiting tool results before compaction, handover, model changes, or closing.

@@ -58,7 +58,7 @@ impl CommandPreview {
         if let Some(filter) = filter {
             text = text.lines().filter(|line| filter.is_match(line)).collect::<Vec<_>>().join("\n");
         }
-        if self.incomplete || from < self.from || from < self.to {
+        if self.incomplete || from == 0 || from < self.from.max(self.to) {
             if from > self.from && from < self.to {
                 text.push_str("\n[The saved preview may include some output already read.]");
             }

@@ -20,7 +20,7 @@ pub type SharedRules = Arc<LiveRules>;
 
 type ApprovalQueue = Mutex<crate::bash_approval::Approvals>;
 
-#[derive(Default)]
+#[derive(Debug, Default)]
 pub struct LiveRules {
     rules: RwLock<Rules>,
     queues: Mutex<Vec<Weak<ApprovalQueue>>>,

@@ -455,8 +455,9 @@ fn a_reader_refreshes_the_ledger_only_after_taking_the_writer() {
 
 #[test]
 fn command_previews_survive_eviction_memory_only_capture_and_close() {
-    let model = FakeModel::start(vec![]);
-    for (memory_only, finish_before_close) in [(false, true), (true, true), (false, false)] {
+    let cases = [(false, true), (true, true), (false, false)];
+    let model = FakeModel::start(cases.iter().map(|_| fake::anthropic_turn(&["ok"], &[], Tokens::default())).collect());
+    for (index, (memory_only, finish_before_close)) in cases.into_iter().enumerate() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("s.jsonl");
         let key = "sample-fixture-key-with-no-privileges";
@@ -489,13 +490,51 @@ fn command_previews_survive_eviction_memory_only_capture_and_close() {
             std::fs::remove_file(log).unwrap();
         }
         assert!(reader.try_take_writer().unwrap());
-        let report = reader.inner.take_news(false, Delivery::User).unwrap().as_concat_text();
+        reader.send("Continue");
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while reader.is_running() {
+            assert!(Instant::now() < deadline, "the fake model did not settle");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let requests = model.model_requests();
+        let report = requests[index].json()["messages"].to_string();
         assert!(report.contains("full command log is unavailable"), "{report}");
         assert!(report.contains("unread-head") && report.contains("unread-tail"), "{report}");
         assert!(!report.contains(key) && !report.contains("already-read"));
         assert!(!report.contains("wrote nothing"));
         assert!(!std::fs::read_to_string(&path).unwrap().contains(key));
     }
+}
+
+#[test]
+fn a_running_handover_preserves_only_unread_command_output_after_reopen() {
+    let dir = tempfile::tempdir().unwrap();
+    let open = |id: &str| {
+        let mut config = Config::new(Format::Anthropic, "http://127.0.0.1:1", Secret::new("k"), "test");
+        config.cwd = dir.path().into();
+        config.claude_home = None;
+        Session::open_file(id, config, &dir.path().join(format!("{id}.jsonl")), Arc::new(|| ())).unwrap()
+    };
+    let source = open("source");
+    source.inner.store.append(request("launch", "Bash", json!({}))).unwrap();
+    let cx = source.inner.tools.context();
+    let (work, log) = Shells::fixture_command(cx, dir.path(), false);
+    source.inner.store.append(response("launch", work.id())).unwrap();
+    work.collect(b"already-read\n");
+    read(&source, false, &work, "read");
+    work.collect(b"before-handover\n");
+    let target = open("target");
+    source.handover_to(source.version(), &target).unwrap();
+    work.collect(b"after-handover");
+    work.finish(Ending::Exit(0), &Arc::downgrade(&cx.shells));
+    drop(work);
+    drop(source);
+    drop(target);
+    std::fs::remove_file(log).unwrap();
+    let target = open("target");
+    let report = target.conversation().last().unwrap().as_concat_text();
+    assert!(report.contains("before-handover") && report.contains("after-handover"), "{report}");
+    assert!(!report.contains("already-read"), "{report}");
 }
 
 #[test]
@@ -553,8 +592,6 @@ fn a_missing_archive_keeps_the_preview_and_binary_offsets_after_restart() {
     };
     {
         let s = open();
-        std::fs::create_dir_all(path.with_extension("undo")).unwrap();
-        std::fs::write(path.with_extension("undo").join("work"), "blocked").unwrap();
         let store = &s.inner.store;
         store.append(request("launch", "Bash", json!({}))).unwrap();
         let shells = &s.inner.tools.context().shells;
@@ -567,8 +604,14 @@ fn a_missing_archive_keeps_the_preview_and_binary_offsets_after_restart() {
         assert!(!store.has_unsaved_results());
         store.append(Message::assistant().with_text("seen")).unwrap();
     }
+    let records = std::fs::read_to_string(&path).unwrap();
+    let archive = records
+        .lines()
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .find_map(|entry| entry["item"]["file"].as_str().map(str::to_owned))
+        .unwrap();
+    crate::tools::shells::archive::Archive::open(&path, &archive).unwrap().evict_fixture().unwrap();
     let s = open();
-    assert!(s.conversation().messages().iter().any(|m| m.as_concat_text().contains("were not kept")));
     let mut scan = crate::news::scan(&s.conversation());
     let args = json!({"bash_id":"bash_1"});
     let mut parts = String::new();
@@ -579,6 +622,7 @@ fn a_missing_archive_keeps_the_preview_and_binary_offsets_after_restart() {
     }
     assert_eq!(scan.offset("bash_1"), 40_012);
     assert_eq!(parts.matches("REPORT_END").count(), 1);
+    assert!(parts.contains("bytes written since the last read were not kept"), "{parts}");
 }
 
 #[test]

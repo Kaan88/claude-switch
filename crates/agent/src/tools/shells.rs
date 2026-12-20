@@ -11,7 +11,7 @@ pub(crate) mod archive;
 use archive::{Archive, PREVIEW};
 use std::io::Read as _;
 use std::process::Command;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock, Weak};
 use std::time::Duration;
 
@@ -98,6 +98,7 @@ pub(crate) struct Background {
     call: String,
     launch: OnceLock<String>,
     destination: Mutex<Option<Weak<Shells>>>,
+    transferred_read: AtomicUsize,
     /// Number of saved user submissions required to lift Stop for this run.
     resume_at: AtomicU64,
     started_ms: i64,
@@ -290,6 +291,7 @@ impl Background {
             call: call.to_owned(),
             launch: OnceLock::new(),
             destination: Mutex::default(),
+            transferred_read: AtomicUsize::new(0),
             resume_at: AtomicU64::new(0),
             started_ms: now_ms(),
             work,
@@ -399,6 +401,7 @@ impl Background {
     }
 
     fn record(&self, from: usize, checkpoint: bool) -> Record {
+        let from = from.max(self.transferred_read.load(Ordering::Acquire));
         let end = self.end.lock().unwrap().clone();
         let (capture, command_preview) = if let Some(capture) = &self.capture {
             let mut capture = capture.lock().unwrap();
@@ -525,6 +528,7 @@ impl Background {
     }
 
     fn read_command(&self, read: usize, filter: Option<&regex::Regex>) -> Option<(String, usize)> {
+        let read = read.max(self.transferred_read.load(Ordering::Acquire));
         const NOTE: &str = "The full command log is unavailable here. Showing the retained preview.";
         if let Some(capture) = &self.capture {
             let mut capture = capture.lock().unwrap();
@@ -849,9 +853,13 @@ impl Shells {
     /// The source gate is still held. Redirect existing waiters only after the
     /// destination saved every record, so a failed handover leaves them intact.
     pub(crate) fn adopt_running(&self, target: &Arc<Self>, running: Vec<Arc<Background>>) {
+        let answered = self.store.get().map(crate::store::Store::answered);
         let mut source = self.list.lock().unwrap();
         let mut dest = target.list.lock().unwrap();
         for b in running {
+            if let Some(scan) = &answered {
+                b.transferred_read.fetch_max(scan.offset(b.id()), Ordering::AcqRel);
+            }
             let resume = if self.paused(&b) { target.users() + 1 } else { 0 };
             b.resume_at.store(resume, Ordering::Release);
             *b.destination.lock().unwrap() = Some(Arc::downgrade(target));
@@ -1162,7 +1170,7 @@ impl BashOutput {
         } else {
             let out = shell.out.lock().unwrap();
             let (text, lost, more) = out.next_part(from, PART);
-            let text = match filter {
+            let text = match &filter {
                 Some(re) => text.lines().filter(|l| re.is_match(l)).collect::<Vec<_>>().join("\n"),
                 None => text,
             };

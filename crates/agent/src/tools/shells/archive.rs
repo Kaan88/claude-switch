@@ -121,6 +121,12 @@ impl Archive {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn evict_fixture(&self) -> io::Result<()> {
+        let backing = self.0.lock().unwrap();
+        fs::remove_file(backing.path())
+    }
+
     pub(crate) fn save(&self, history: &Path, name: &str, redactor: &Redactor) -> io::Result<()> {
         let id = uuid::Uuid::parse_str(name).map_err(io::Error::other)?;
         let mut backing = self.0.lock().unwrap();
