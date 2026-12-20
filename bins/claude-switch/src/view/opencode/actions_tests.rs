@@ -719,6 +719,28 @@ fn native_held_send_now_confirms_the_same_prompt_without_clearing_the_composer()
 }
 
 #[test]
+fn recovered_drafts_offer_put_back_and_discard_without_a_send_action() {
+    use super::OutgoingHit;
+    use crate::opencode_chat::types::{Outgoing, SendState};
+
+    let port = TestPort::default();
+    let mut status = ready_status_with_commands();
+    let id = "draft_saved".to_owned();
+    status.outgoing = vec![Outgoing { id: id.clone(), text: "Unsaved text".into(), state: SendState::Draft }];
+    port.push(Update::Status(Box::new(status)));
+    let mut pane = OpenCodePane::new(Box::new(port.clone()), PathBuf::from("C:/repo"), "Other draft".into());
+    pane.set_native();
+    let now = Instant::now();
+    paint_at(&mut pane, now);
+    assert!(pane.outgoing_hit_rect(&OutgoingHit::SendNow(id.clone())).is_none());
+    assert!(pane.outgoing_hit_rect(&OutgoingHit::TakeBack(id.clone())).is_some());
+    assert!(pane.outgoing_hit_rect(&OutgoingHit::DiscardDraft(id.clone())).is_some());
+    pane.activate_outgoing(OutgoingHit::DiscardDraft(id.clone()), now);
+    assert_eq!(port.take_commands(), [Command::DiscardDraft { id }]);
+    assert_eq!(pane.draft(), "Other draft");
+}
+
+#[test]
 fn clicking_the_find_field_dismisses_undo_before_typing_a_choice_digit() {
     let port = TestPort::default();
     port.push(Update::Status(Box::new(ready_status_with_commands())));

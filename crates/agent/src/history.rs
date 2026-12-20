@@ -950,7 +950,7 @@ mod writer_tests {
         assert!(torn(b"\"\xff\""));
         let deep = format!("{}0{}", "[".repeat(4096), "]".repeat(4096));
         assert!(!torn(deep.as_bytes()));
-        assert!(torn(deep[..deep.len() - 1].as_bytes()));
+        assert!(torn(&deep.as_bytes()[..deep.len() - 1]));
         assert!(!torn(b"1e10000"));
     }
 
