@@ -588,9 +588,29 @@ impl Capture {
                 .filter(|line| filter.is_match(line))
                 .collect::<Vec<_>>()
                 .join("\n");
+            let mut prefix = (keep < size).then_some(0);
             let mut text = if filtered.len() <= BYTES && line_count(filtered.as_bytes()) <= LINES {
                 filtered
             } else {
+                if prefix.is_none() {
+                    // Map the displayed head back to complete source lines, before
+                    // UTF-8 replacement, CRLF normalization and filtering.
+                    let head = shown_prefix(filtered.as_bytes());
+                    let mut rendered = 0;
+                    let mut consumed = 0;
+                    for raw in bytes.split_inclusive(|b| *b == b'\n') {
+                        let line = String::from_utf8_lossy(raw);
+                        let line = line.lines().next().unwrap_or_default();
+                        if filter.is_match(line) {
+                            if rendered + line.len() > head {
+                                break;
+                            }
+                            rendered += line.len() + 1;
+                        }
+                        consumed += raw.len();
+                    }
+                    prefix = Some(consumed);
+                }
                 let bytes = filtered.as_bytes();
                 retain_ends(
                     bytes,
@@ -606,7 +626,7 @@ impl Capture {
                     if self.dropped == 0 && self.failure.is_none() { "Full command" } else { "Retained command" };
                 text.push_str(&format!("\n[Filter searched the latest 1 MiB. {saved} output saved to {path}]"));
             }
-            return Ok((text, None));
+            return Ok((text, prefix));
         }
         let head = self.bytes(start, size.min(BYTES as u64) as usize)?;
         if size <= BYTES as u64 && line_count(&head) <= LINES {
@@ -1001,6 +1021,19 @@ mod tests {
     }
 
     #[test]
+    fn filtered_receipts_stop_at_the_first_omitted_match() {
+        let dir = TestFolder::new();
+        let mut log = Capture::in_dir(dir.path(), dir.path(), 2_000_000).unwrap();
+        let re = regex::Regex::new("hit").unwrap();
+        log.save(&b"skip\nhit\r\n".repeat(11000)).unwrap();
+        let (_, to) = log.try_preview_at(0, Some(&re), 0).unwrap();
+        assert_eq!(to, 1000 * 10 + 5);
+        assert!(log.try_preview_at(to, None, 0).unwrap().0.starts_with("hit"));
+        log.save(&vec![b'x'; FILTER_BYTES as usize]).unwrap();
+        assert_eq!(log.try_preview_at(0, Some(&re), 0).unwrap().1, 0);
+    }
+
+    #[test]
     fn quota_checks_free_space_and_evicts_oldest_finished_capture() {
         let dir = TestFolder::new();
         let old = dir.path().join(format!("bash-{}.log", uuid::Uuid::new_v4()));
@@ -1051,11 +1084,16 @@ mod tests {
             log.save(b"an output fixture\n").unwrap();
         }
 
-        let archive = child_log.path.with_file_name(format!("ledger-{}.log",uuid::Uuid::new_v4()));
-        fs::write(&archive,b"ledgerfixture").unwrap();
-        assert!(Read.call(&parent,json!({"file_path":archive}).as_object().unwrap()).is_err());
-        assert!(Grep.call(&parent,json!({"path":archive,"pattern":"ledgerfixture"}).as_object().unwrap()).is_err());
-        let hits=Grep.call(&parent,json!({"path":archive.parent(),"pattern":"ledgerfixture","output_mode":"content"}).as_object().unwrap()).unwrap();
+        let archive = child_log.path.with_file_name(format!("ledger-{}.log", uuid::Uuid::new_v4()));
+        fs::write(&archive, b"ledgerfixture").unwrap();
+        assert!(Read.call(&parent, json!({"file_path":archive}).as_object().unwrap()).is_err());
+        assert!(Grep.call(&parent, json!({"path":archive,"pattern":"ledgerfixture"}).as_object().unwrap()).is_err());
+        let hits = Grep
+            .call(
+                &parent,
+                json!({"path":archive.parent(),"pattern":"ledgerfixture","output_mode":"content"}).as_object().unwrap(),
+            )
+            .unwrap();
         assert!(!hits.contains("ledgerfixture"));
         fs::remove_file(archive).unwrap();
         let read = json!({"file_path": child_log.path});
