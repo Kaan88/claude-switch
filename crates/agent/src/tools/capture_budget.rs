@@ -8,7 +8,8 @@ pub(super) const FREE: u64 = 5_000_000_000;
 const RECOUNT_BYTES: u64 = 16 * 1024 * 1024;
 
 pub(super) fn lock(dir: &Path) -> io::Result<File> {
-    let file = OpenOptions::new().read(true).write(true).create(true).truncate(false).open(dir.join(".quota"))?;
+    let shared = super::capture::quota_root(dir);
+    let file = OpenOptions::new().read(true).write(true).create(true).truncate(false).open(shared.join(".quota-v2"))?;
     file.lock()?;
     Ok(file)
 }
@@ -73,14 +74,16 @@ pub(super) fn reserve(root: &Path, growth: u64, free: u64, limit: u64, floor: u6
         return Err(io::Error::other("less than 5 GB of free disk space"));
     }
 
-    recount(root, growth, limit).map(|_| ())
+    recount([root.to_owned()], growth, limit).map(|_| ())
 }
 
-fn recount(root: &Path, growth: u64, limit: u64) -> io::Result<u64> {
+fn recount(roots: impl IntoIterator<Item = PathBuf>, growth: u64, limit: u64) -> io::Result<u64> {
     let mut files = Vec::<(_, PathBuf, u64)>::new();
-    for path in logs(root)? {
-        let meta = fs::metadata(&path)?;
-        files.push((meta.modified()?, path, meta.len()));
+    for root in roots {
+        for path in logs(&root)? {
+            let meta = fs::metadata(&path)?;
+            files.push((meta.modified()?, path, meta.len()));
+        }
     }
     let mut used = files.iter().map(|(_, _, len)| len).sum::<u64>();
     if used.saturating_add(growth) <= limit {
@@ -121,7 +124,15 @@ fn grow_with_free<T>(
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs();
     let (mut used, mut bytes, mut checked) = (count(0), count(8), count(16));
     if !cached || bytes >= RECOUNT_BYTES || now.saturating_sub(checked) >= 60 || used.saturating_add(growth) > FOLDER {
-        used = recount(root, growth, FOLDER)?;
+        let mut roots = vec![root.to_owned()];
+        if root.file_name().and_then(|s| s.to_str()).is_some_and(|name| name.starts_with(super::capture::OUTPUT_DIR)) {
+            for other in super::capture::existing_roots() {
+                if !roots.contains(&other) {
+                    roots.push(other);
+                }
+            }
+        }
+        used = recount(roots, growth, FOLDER)?;
         bytes = 0;
         checked = now;
     }
@@ -178,6 +189,19 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_recount_evicts_across_both_output_roots() {
+        let primary = tempfile::tempdir().unwrap();
+        let fallback = tempfile::tempdir().unwrap();
+        let old = primary.path().join(format!("bash-{}.log", uuid::Uuid::new_v4()));
+        let new = fallback.path().join(format!("ledger-{}.log", uuid::Uuid::new_v4()));
+        fs::write(&old, [0; 8]).unwrap();
+        File::options().write(true).open(&old).unwrap().set_modified(std::time::UNIX_EPOCH).unwrap();
+        fs::write(&new, [0; 8]).unwrap();
+        assert_eq!(recount([primary.path().to_owned(), fallback.path().to_owned()], 1, 16).unwrap(), 8);
+        assert!(!old.exists() && new.exists());
+    }
+
+    #[test]
     fn shared_quota_reuses_its_count_until_recount_is_due() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
@@ -186,7 +210,7 @@ mod tests {
         File::create(&first).unwrap();
         let write = || OpenOptions::new().append(true).open(&first)?.write_all(b"x");
         let count = || {
-            let state = fs::read(root.join(".quota")).unwrap();
+            let state = fs::read(root.join(".quota-v2")).unwrap();
             u64::from_le_bytes(state[..8].try_into().unwrap())
         };
         let free = || Ok(u64::MAX);

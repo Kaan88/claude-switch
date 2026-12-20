@@ -595,27 +595,17 @@ fn fallback_root() -> io::Result<PathBuf> {
     let identity = unsafe { libc::geteuid() }.to_string();
     #[cfg(windows)]
     let identity = windows_directory::identity()?;
-    let parent = fs::canonicalize(std::env::temp_dir())?;
+    #[cfg(unix)]
+    let temp = PathBuf::from("/tmp");
+    #[cfg(windows)]
+    let temp =
+        claude_switch_core::launch::local_app_data().map(|path| path.join("Temp")).unwrap_or_else(std::env::temp_dir);
+    let parent = fs::canonicalize(temp).or_else(|_| fs::canonicalize(std::env::temp_dir()))?;
     Ok(parent.join(format!("{OUTPUT_DIR}-{identity}")))
 }
 
 fn prepare(output: &Path) -> io::Result<PathBuf> {
-    if !output.is_absolute() {
-        return Err(io::Error::other("the user cache folder is unavailable"));
-    }
-    fs::create_dir_all(output.parent().expect("output has a cache parent"))?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::DirBuilderExt as _;
-        match fs::DirBuilder::new().mode(0o700).create(output) {
-            Ok(()) => {}
-            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
-            Err(e) => return Err(e),
-        }
-    }
-    #[cfg(windows)]
-    windows_directory::create(output)?;
-    let dir = fs::canonicalize(check_private_dir(output)?)?;
+    let dir = make_private_dir(output)?;
     drop(budget::lock(&dir)?);
     static ROOTS: std::sync::Mutex<Vec<PathBuf>> = std::sync::Mutex::new(Vec::new());
     let mut roots = ROOTS.lock().unwrap();
@@ -631,6 +621,36 @@ fn prepare(output: &Path) -> io::Result<PathBuf> {
         });
     }
     Ok(dir)
+}
+
+pub(super) fn quota_root(root: &Path) -> PathBuf {
+    static SHARED: OnceLock<Option<PathBuf>> = OnceLock::new();
+    if !root.file_name().and_then(|s| s.to_str()).is_some_and(|name| name.starts_with(OUTPUT_DIR)) {
+        return root.to_owned();
+    }
+    SHARED
+        .get_or_init(|| fallback_root().and_then(|path| make_private_dir(&path)).ok())
+        .clone()
+        .unwrap_or_else(|| root.to_owned())
+}
+
+fn make_private_dir(output: &Path) -> io::Result<PathBuf> {
+    if !output.is_absolute() {
+        return Err(io::Error::other("the user cache folder is unavailable"));
+    }
+    fs::create_dir_all(output.parent().expect("output has a cache parent"))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt as _;
+        match fs::DirBuilder::new().mode(0o700).create(output) {
+            Ok(()) => {}
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(e),
+        }
+    }
+    #[cfg(windows)]
+    windows_directory::create(output)?;
+    fs::canonicalize(check_private_dir(output)?)
 }
 
 fn check_private_dir(dir: &Path) -> io::Result<&Path> {
@@ -949,7 +969,7 @@ mod tests {
         for path in [recent, unrelated] {
             fs::remove_file(path).unwrap();
         }
-        fs::remove_file(dir.join(".quota")).unwrap();
+        fs::remove_file(dir.join(".quota-v2")).unwrap();
         fs::remove_dir(dir).unwrap();
     }
 }
