@@ -16,7 +16,7 @@ const FILTER_BYTES: u64 = 1024 * 1024;
 const RETENTION: Duration = Duration::from_secs(7 * 24 * 3600);
 
 pub(super) struct Capture {
-    file: File,
+    file: Option<File>,
     path: PathBuf,
     root: PathBuf,
     size: u64,
@@ -55,7 +55,7 @@ impl Capture {
         let lease = budget::lease(&path)?;
         let file = private_file(&path)?;
         Ok(Self {
-            file,
+            file: Some(file),
             path,
             root: root.to_path_buf(),
             size: 0,
@@ -102,17 +102,18 @@ impl Capture {
         let overflow = (self.size + bytes.len() as u64).saturating_sub(self.max_bytes);
         if overflow > 0 {
             let discard = overflow.max(tail_limit / 10).min(self.size - head);
+            let file = self.file.as_mut().expect("active capture");
             let mut to = head;
             let mut buf = [0; 64 * 1024];
             while to + discard < self.size {
                 let len = (self.size - to - discard).min(buf.len() as u64) as usize;
-                self.file.seek(SeekFrom::Start(to + discard))?;
-                self.file.read_exact(&mut buf[..len])?;
-                self.file.seek(SeekFrom::Start(to))?;
-                self.file.write_all(&buf[..len])?;
+                file.seek(SeekFrom::Start(to + discard))?;
+                file.read_exact(&mut buf[..len])?;
+                file.seek(SeekFrom::Start(to))?;
+                file.write_all(&buf[..len])?;
                 to += len as u64;
             }
-            self.file.set_len(to)?;
+            file.set_len(to)?;
             self.size = to;
             self.dropped += discard;
         }
@@ -120,14 +121,17 @@ impl Capture {
     }
 
     fn append(&mut self, bytes: &[u8]) -> io::Result<()> {
-        self.file.seek(SeekFrom::Start(self.size))?;
-        self.file.write_all(bytes)?;
+        let file = self.file.as_mut().expect("active capture");
+        file.seek(SeekFrom::Start(self.size))?;
+        file.write_all(bytes)?;
         self.size += bytes.len() as u64;
         Ok(())
     }
 
     pub fn finish(&mut self) {
-        let _ = self.file.set_modified(SystemTime::now());
+        if let Some(file) = self.file.take() {
+            let _ = file.set_modified(SystemTime::now());
+        }
         if let Ok(_quota) = budget::lock(&self.root) {
             drop(self.lease.take());
             let _ = fs::remove_file(self.path.with_extension("active"));
@@ -162,9 +166,17 @@ impl Capture {
     }
 
     fn bytes(&mut self, start: u64, len: usize) -> io::Result<Vec<u8>> {
-        self.file.seek(SeekFrom::Start(start))?;
+        let mut finished;
+        let file = match &mut self.file {
+            Some(file) => file,
+            None => {
+                finished = File::open(&self.path)?;
+                &mut finished
+            }
+        };
+        file.seek(SeekFrom::Start(start))?;
         let mut bytes = vec![0; len];
-        self.file.read_exact(&mut bytes)?;
+        file.read_exact(&mut bytes)?;
         Ok(bytes)
     }
 
@@ -497,12 +509,23 @@ mod tests {
     }
 
     #[test]
+    fn a_finished_capture_closes_its_writer_and_can_still_be_read() {
+        let dir = TestFolder::new();
+        let mut log = Capture::in_dir(dir.path(), dir.path(), 20).unwrap();
+        log.save(b"finished").unwrap();
+        log.finish();
+        assert!(log.file.is_none());
+        assert_eq!(log.preview(false, false, None), "finished");
+        assert!(log.file.is_none());
+    }
+
+    #[test]
     fn sweeper_keeps_a_running_capture_past_its_retention_age() {
         let dir = TestFolder::new();
         let mut log = Capture::in_dir(dir.path(), dir.path(), 20).unwrap();
         log.save(b"active").unwrap();
         let expired = SystemTime::now() - RETENTION - Duration::from_secs(60);
-        log.file.set_modified(expired).unwrap();
+        log.file.as_ref().unwrap().set_modified(expired).unwrap();
         sweep(dir.path());
         assert!(log.path.exists());
         log.finish();
