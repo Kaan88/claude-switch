@@ -298,13 +298,14 @@ impl AppState {
 
     /// Every model of every endpoint, as the model picker lists them: the endpoint is the
     /// provider, effort levels are the variants.
-    pub(crate) fn native_models(&self) -> Vec<(String, crate::opencode_chat::types::ModelInfo)> {
+    pub(crate) fn native_models(&self) -> Vec<crate::native_chat::ModelLookupEntry> {
         let mut out = Vec::new();
         for e in &self.config.native_agent.endpoints {
             let plain = agent_config_at(e, String::new(), "", None);
             for m in &e.models {
                 out.push((
                     plain.catalogue().to_owned(),
+                    plain.provider.is_none(),
                     crate::opencode_chat::types::ModelInfo {
                         provider: e.name.clone(),
                         id: m.id.clone(),

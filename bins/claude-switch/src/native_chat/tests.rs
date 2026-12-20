@@ -31,16 +31,25 @@ fn open(model: &FakeModel, cwd: &std::path::Path) -> Pane {
 
 /// A port that has not been drained yet, as a new tab's pane gets it.
 fn open_port(model: &FakeModel, cwd: &std::path::Path) -> (NativePort, mpsc::Receiver<()>) {
+    open_port_on(model, cwd, Format::Anthropic, "sonnet")
+}
+
+fn open_port_on(
+    model: &FakeModel,
+    cwd: &std::path::Path,
+    format: Format,
+    id: &str,
+) -> (NativePort, mpsc::Receiver<()>) {
     let (tx, rx) = mpsc::channel();
     let tx = Mutex::new(tx);
     let wake: Wake = Arc::new(move || {
         let _ = tx.lock().unwrap().send(());
     });
-    let mut config = Config::new(Format::Anthropic, format!("{}/v1", model.url), Secret::new("k"), "sonnet");
+    let mut config = Config::new(format, format!("{}/v1", model.url), Secret::new("k"), id);
     config.cwd = cwd.to_path_buf();
     config.system_prompt = "Test.".into();
     let session = Session::open("native-1", config, Default::default(), wake.clone()).unwrap();
-    let model_ref = ModelRef { provider: "Claude".into(), id: "sonnet".into(), variant: None };
+    let model_ref = ModelRef { provider: "Claude".into(), id: id.into(), variant: None };
     (NativePort::new(session, model_ref, Some(200_000), Default::default(), wake), rx)
 }
 
@@ -51,6 +60,7 @@ fn a_native_tab_receives_picture_support_from_its_model_lookup() {
     let (port, woke) = open_port(&server, &scratch);
     let port = port.with_models(vec![(
         "anthropic".into(),
+        true,
         ModelInfo {
             provider: "Claude".into(),
             id: "claude-sonnet-4-5".into(),
@@ -910,6 +920,44 @@ fn a_picture_waits_for_model_support_and_stays_unsent_on_timeout() {
     assert_eq!(inner.status.outgoing[0].text.pictures.len(), 1);
     assert!(model.requests().is_empty());
     release.send(()).unwrap();
+}
+
+#[test]
+fn custom_gateway_names_get_pictures_after_lookup_in_both_formats() {
+    let dir = tempfile_dir("gateway-picture");
+    for format in [Format::Anthropic, Format::OpenAi] {
+        for id in ["sonnet[1m]", "gpt-6.2-sol", "gemini-4-neon"] {
+            let reply = if format == Format::Anthropic {
+                answer("Fixture.")
+            } else {
+                fake::openai_turn(&["Fixture."], &[], None)
+            };
+            let server = FakeModel::start(vec![reply]);
+            let (port, woke) = open_port_on(&server, &dir, format, id);
+            let port = port.with_models(vec![]);
+            let mut pane =
+                Pane { port, woke, items: BTreeMap::new(), status: Status::default(), put_back: Vec::new(), resets: 0 };
+            let png = vec![0x89, b'P', b'N', b'G', 1, 2, 3];
+            let text = PromptText {
+                full: "Fixture".into(),
+                pictures: Arc::new(vec![claude_switch_core::transcript::Picture::inline("image/png", png.clone())]),
+                ..Default::default()
+            };
+            assert!(pane.port.send(Command::Send { operation: 1, id: "picture".into(), text }));
+            pane.until("picture sent", |p| {
+                p.kinds().iter().any(|k| matches!(k, ItemKind::Assistant { markdown, .. } if markdown == "Fixture."))
+            });
+            let body = server.model_requests()[0].json();
+            assert_eq!(body["model"], id);
+            let part = &body["messages"][0]["content"][1];
+            let data = STANDARD.encode(&png);
+            if format == Format::Anthropic {
+                assert_eq!(part["source"]["data"], data);
+            } else {
+                assert_eq!(part["image_url"]["url"], format!("data:image/png;base64,{data}"));
+            }
+        }
+    }
 }
 
 #[test]

@@ -58,7 +58,8 @@ goes before you type it. Some entries carry headers oi-kit's makers agreed with 
   If the first key save is interrupted, the provider stays in Settings and asks for the key again
   if the credential store did not receive it.
 - **Pictures** wait up to two seconds for the selected model's capabilities to load. If picture
-  support is unavailable or still unknown, the message and its pictures stay unsent.
+  support is still unknown after lookup, custom endpoints can receive the picture and presets keep
+  it unsent. A model known to take only text keeps the message and its pictures unsent.
 - **Models** are the provider's own list where it has one (its text models that can use tools, 64 at
   most), else oi-kit's. **Models by name** adds any other, and they stay when the list is read again.
   **Read models** refreshes discovered context windows, including the windows of Azure and Databricks

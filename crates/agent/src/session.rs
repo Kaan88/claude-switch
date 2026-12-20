@@ -675,6 +675,10 @@ impl Session {
         }
     }
 
+    pub fn uses_custom_endpoint(&self) -> bool {
+        self.inner.config.provider.is_none()
+    }
+
     /// Where its model's data is looked up ([`Config::catalogue`]).
     pub fn catalogue(&self) -> &str {
         self.inner.config.catalogue()

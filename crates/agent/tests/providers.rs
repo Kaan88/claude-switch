@@ -674,7 +674,11 @@ fn picture_paths_stay_text_across_steps() {
         let first = user(&requests[0]);
         assert_eq!(first, user(&requests[1]));
         assert!(first.to_string().contains(&text));
-        assert_eq!(first.to_string().matches(PNG).count(), 1, "only the attached image travels");
+        let pictures = usize::from(provider.is_none());
+        assert_eq!(first.to_string().matches(PNG).count(), pictures, "only the explicit image may travel");
+        if provider.is_some() {
+            assert!(first.to_string().contains("image omitted"), "an unknown preset model gets no image");
+        }
     }
 }
 

@@ -416,7 +416,7 @@ fn the_picker_moves_the_tab_to_another_model_and_effort_once_idle() {
     let session = st.tabs.get(id).unwrap().native.clone().unwrap().session;
     // The picker lists every endpoint's models with their effort levels.
     let models = st.native_models();
-    assert!(models.iter().any(|(_, m)| m.id == "opus" && m.variants == ["high", "max"]), "{models:?}");
+    assert!(models.iter().any(|(_, _, m)| m.id == "opus" && m.variants == ["high", "max"]), "{models:?}");
     // What the port does on a pick: the window moves the tab once its turn is over.
     let pick = ModelRef { provider: "Claude".into(), id: "opus".into(), variant: Some("max".into()) };
     *st.native_lives[&id].meter.switch.lock().unwrap() = Some(pick.clone());

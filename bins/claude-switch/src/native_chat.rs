@@ -52,6 +52,8 @@ const PICTURES_UNKNOWN: &str =
     "Could not tell if this model can take pictures. Your message and pictures were kept unsent.";
 const PICTURES_UNSUPPORTED: &str = "This model can’t take pictures. Your message and pictures were kept unsent.";
 
+pub(crate) type ModelLookupEntry = (String, bool, ModelInfo);
+
 type ModelLookup = mdshared_app::job::Job<Vec<ModelInfo>>;
 
 /// What the tab reads of its chat without the pane: the context in use and how the last turn
@@ -208,21 +210,28 @@ struct Inner {
 impl NativePort {
     /// A port over `session`. The first drain gives the whole conversation and the status.
     /// The models the picker offers; without it, only the tab's own.
-    pub fn with_models(self, mut models: Vec<(String, ModelInfo)>) -> NativePort {
+    pub fn with_models(self, mut models: Vec<ModelLookupEntry>) -> NativePort {
         {
             let mut inner = self.inner.lock().unwrap();
-            if models.is_empty() {
-                models.extend(inner.status.models.iter().cloned().map(|m| (inner.session.catalogue().to_owned(), m)));
+            // A resumed or manually named model may be absent from the endpoint's saved list.
+            for model in &inner.status.models {
+                if !models.iter().any(|(_, _, m)| m.provider == model.provider && m.id == model.id) {
+                    models.push((
+                        inner.session.catalogue().into(),
+                        inner.session.uses_custom_endpoint(),
+                        model.clone(),
+                    ));
+                }
             }
-            inner.status.models = models.iter().map(|(_, m)| m.clone()).collect();
+            inner.status.models = models.iter().map(|(_, _, m)| m.clone()).collect();
             let wake = self.wake.clone();
             inner.model_lookup = ModelLookup::start(
                 move || wake(),
                 move |_, _| {
                     models
                         .into_iter()
-                        .map(|(catalogue, mut model)| {
-                            model.images = claude_switch_agent::probe::takes_pictures(&catalogue, &model.id);
+                        .map(|(catalogue, custom, mut model)| {
+                            model.images = claude_switch_agent::probe::picture_support(&catalogue, &model.id, custom);
                             model
                         })
                         .collect()

@@ -91,11 +91,11 @@ pub(crate) fn build(config: &Config, choice: &Choice, session: Option<&str>) -> 
     }
     let inner = connect(config, preset, choice, &address, session)?;
     let model = model(config, preset);
-    Ok(Client { provider: redacted(inner, config.api_key.clone(), true), model })
+    Ok(Client { provider: redacted(inner, config.api_key.clone()), model })
 }
 
-pub(crate) fn redacted(inner: Arc<dyn Provider>, key: Secret, mark_images: bool) -> Arc<dyn Provider> {
-    Arc::new(Outside { inner, key, mark_images })
+pub(crate) fn redacted(inner: Arc<dyn Provider>, key: Secret) -> Arc<dyn Provider> {
+    Arc::new(Outside { inner, key })
 }
 
 fn model(config: &Config, preset: &Preset) -> ModelConfig {
@@ -127,7 +127,7 @@ fn model(config: &Config, preset: &Preset) -> ModelConfig {
         Effort::High => ThinkingEffort::High,
         Effort::XHigh | Effort::Max => ThinkingEffort::Max,
     };
-    let pictures = super::takes_pictures(&preset.id, &config.model).unwrap_or(true);
+    let pictures = crate::probe::picture_support(&preset.id, &config.model, false).unwrap_or(false);
     model.with_thinking_effort(effort).with_vision_support(pictures)
 }
 
@@ -330,7 +330,6 @@ fn rerouted(_: &Config) -> Option<RequestBuilderDecorator> {
 struct Outside {
     inner: Arc<dyn Provider>,
     key: Secret,
-    mark_images: bool,
 }
 
 const NO_PICTURE: &str = "[image omitted: this provider takes no pictures]";
@@ -374,7 +373,7 @@ impl Provider for Outside {
         tools: &[Tool],
     ) -> Result<MessageStream, ProviderError> {
         let told;
-        let messages = if self.mark_images && model_config.supports_vision == Some(false) {
+        let messages = if model_config.supports_vision == Some(false) {
             told = without_pictures(messages);
             &told
         } else {

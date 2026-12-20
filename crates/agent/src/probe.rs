@@ -98,6 +98,12 @@ pub fn takes_pictures(catalogue: &str, model: &str) -> Option<bool> {
     crate::providers::takes_pictures(catalogue, model)
 }
 
+/// Picture support for this endpoint after lookup. Custom gateways may expose names the
+/// catalogue has never seen; presets require evidence of vision support.
+pub fn picture_support(catalogue: &str, model: &str, custom: bool) -> Option<bool> {
+    takes_pictures(catalogue, model).or(custom.then_some(true))
+}
+
 /// One short request to `config.model`; its answer's first words on success.
 pub fn test(config: &Config) -> Result<String, String> {
     let client = crate::provider::build(config).map_err(|e| clean(config, &e.to_string()))?;

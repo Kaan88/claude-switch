@@ -73,7 +73,7 @@ fn build_with(config: &Config, session: Option<&str>) -> anyhow::Result<Client> 
     // Without it oi-kit puts a line of text in a picture's place. A model the catalogue does not
     // know gets the picture: the gateway's names often are not there, and its refusal says more
     // than an answer about a picture the model never saw.
-    let pictures = crate::probe::takes_pictures(config.catalogue(), &config.model).unwrap_or(true);
+    let pictures = crate::probe::picture_support(config.catalogue(), &config.model, true).unwrap_or(false);
     let mut model = ModelConfig::new(&config.model)
         .with_context_limit(config.context_window.map(|w| w as usize))
         .with_vision_support(pictures);
@@ -128,7 +128,7 @@ fn build_with(config: &Config, session: Option<&str>) -> anyhow::Result<Client> 
             )
         }
     };
-    Ok(Client { provider: crate::providers::redacted(provider, config.api_key.clone(), false), model })
+    Ok(Client { provider: crate::providers::redacted(provider, config.api_key.clone()), model })
 }
 
 /// The Responses API through oi-kit with the system prompt as `instructions`: ChatGPT sign-in

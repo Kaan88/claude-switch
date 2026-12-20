@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Native agent sends pictures to custom gateway model names once the capability lookup finishes.
+
 - Native agent keeps a new provider when its first key save is interrupted, uses replacement keys in open tabs, and reads reported context windows with the model list. Sends with pictures wait briefly for support to be confirmed and stay unsent if it cannot be confirmed.
 
 - Native agent saves API keys for their current origin and asks for them again when it changes. Settings finishes queued key changes at exit or retries interrupted deletions at the next start. Model refresh checks named models first and keeps earlier context windows when discovery falls back.
