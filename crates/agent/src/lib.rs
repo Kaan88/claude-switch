@@ -35,6 +35,7 @@ mod store;
 pub mod subagents;
 pub mod tools;
 pub mod undo;
+pub mod unsaved;
 
 pub use config::{Config, Effort, Format, Secret};
 pub use event::{End, Event, Failure, Usage};

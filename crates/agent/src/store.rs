@@ -106,6 +106,28 @@ impl Store {
         self.conversation.lock().unwrap().clone()
     }
 
+    /// Whether the conversation holds a message of each of `ids`; nothing asked, nothing missing.
+    pub(crate) fn holds_all(&self, ids: &[String]) -> bool {
+        let conversation = self.conversation.lock().unwrap();
+        ids.iter().all(|id| held(conversation.messages(), id))
+    }
+
+    /// The ids among `ids` the conversation does not hold, in their order.
+    pub(crate) fn missing(&self, ids: &[String]) -> Vec<String> {
+        let conversation = self.conversation.lock().unwrap();
+        ids.iter().filter(|id| !held(conversation.messages(), id)).cloned().collect()
+    }
+
+    /// Whether the conversation holds a message of that id.
+    pub(crate) fn holds(&self, id: &str) -> bool {
+        held(self.conversation.lock().unwrap().messages(), id)
+    }
+
+    /// The id of the conversation's last message, if its last message has one.
+    pub(crate) fn last_id(&self) -> Option<String> {
+        self.conversation.lock().unwrap().messages().last().and_then(|m| m.id.clone())
+    }
+
     pub(crate) fn reload(&self, conversation: Conversation) {
         *self.conversation.lock().unwrap() = conversation;
         self.changed();
@@ -232,6 +254,10 @@ impl EffectHandler<Loaded, Effect> for Store {
         }
         self.write(&mut batch, &mut unsaved)
     }
+}
+
+fn held(messages: &[Message], id: &str) -> bool {
+    messages.iter().any(|m| m.id.as_deref() == Some(id))
 }
 
 pub(crate) fn apply(conversation: &mut Conversation, effect: &ConversationEffect) {

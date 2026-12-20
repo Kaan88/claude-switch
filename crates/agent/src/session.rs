@@ -100,6 +100,11 @@ struct Inner {
     temp_undo: bool,
     /// A title request is out or done: asked once per session.
     titling: AtomicBool,
+    /// Whether everything the turn that ended last streamed is in the stored conversation. Said
+    /// for every end of a turn, Stop included, before the window hears of the end.
+    streamed_saved: AtomicBool,
+    /// What turns streamed and the conversation did not keep (`unsaved.rs`).
+    unsaved: Mutex<crate::unsaved::Kept>,
 }
 
 #[derive(Default)]
@@ -196,12 +201,20 @@ pub fn declined_with(reason: &str) -> String {
 #[derive(Default)]
 struct Stream {
     events: Vec<Event>,
+    /// The messages the running turn streamed, by id: at the turn's end the session says whether
+    /// the conversation holds them all.
+    ids: Vec<String>,
     turn: Option<tokio::sync::mpsc::UnboundedReceiver<AgentEvent>>,
 }
 
 impl Stream {
     fn streamed(&mut self, e: AgentEvent) {
         if let AgentEvent::Message(m) = e {
+            if let Some(id) = &m.id
+                && self.ids.last().is_none_or(|last| last != id)
+            {
+                self.ids.push(id.clone());
+            }
             event::from_message(&m, &mut self.events);
         }
     }
@@ -365,9 +378,14 @@ impl Session {
         let file = self.inner.file.as_ref().ok_or_else(|| anyhow::anyhow!("The session has no history file."))?;
         let cwd = config.cwd.clone();
         let model = config.model.clone();
-        file.replace_writer(&model, &cwd, |history, conversation| {
+        let fresh = file.replace_writer(&model, &cwd, |history, conversation| {
             Self::with_store(self.inner.id.clone(), config, conversation, Some(Arc::new(history)), wake)
-        })
+        })?;
+        // What a turn streamed and the conversation did not keep comes along, with its notice:
+        // a pane opened on the session again shows both.
+        let unsaved = self.inner.unsaved.lock().unwrap().clone();
+        *fresh.inner.unsaved.lock().unwrap() = unsaved;
+        Ok(fresh)
     }
 
     /// The reason this open session is read-only, if any.
@@ -506,6 +524,8 @@ impl Session {
                 undo,
                 temp_undo,
                 titling,
+                streamed_saved: AtomicBool::new(true),
+                unsaved: Mutex::default(),
                 subagents,
             }),
         })
@@ -602,6 +622,59 @@ impl Session {
             return Err("Stop the turn before undoing.".into());
         }
         self.inner.commit_staged()
+    }
+
+    /// Whether everything the turn that ended last streamed is in the stored conversation.
+    /// Said for every end of a turn, Stop included, before the turn's end is told.
+    pub fn streamed_was_saved(&self) -> bool {
+        self.inner.streamed_saved.load(Ordering::Acquire)
+    }
+
+    /// The ids among `ids` of messages the stored conversation does not hold.
+    pub fn unstored(&self, ids: &[String]) -> Vec<String> {
+        self.inner.store.missing(ids)
+    }
+
+    /// The id of the stored conversation's last message, if its last message has one.
+    pub fn last_stored_id(&self) -> Option<String> {
+        self.inner.store.last_id()
+    }
+
+    /// Keeps what a turn streamed and the conversation did not hold, with the notice that goes
+    /// with it: a pane opened on the session later shows both (`unsaved.rs`).
+    pub fn keep_unsaved(&self, pieces: Vec<crate::unsaved::Unsaved>, notice: String) {
+        self.inner.unsaved.lock().unwrap().keep(pieces, notice);
+    }
+
+    /// Whether the session keeps pieces of a turn that the conversation did not hold.
+    pub fn has_unsaved(&self) -> bool {
+        !self.inner.unsaved.lock().unwrap().is_empty()
+    }
+
+    /// The kept pieces that are still to show: those whose message is stored now, or whose
+    /// anchor is gone, are taken out. With the notice that goes with them.
+    pub fn unsaved(&self) -> (Vec<crate::unsaved::Unsaved>, Option<String>) {
+        let store = &self.inner.store;
+        let mut kept = self.inner.unsaved.lock().unwrap();
+        let pieces = kept.prune(&|id| store.holds(id)).to_vec();
+        (pieces, kept.notice().map(str::to_owned))
+    }
+
+    /// The notice that goes with the kept pieces, while there is one.
+    pub fn unsaved_notice(&self) -> Option<String> {
+        self.inner.unsaved.lock().unwrap().notice().map(str::to_owned)
+    }
+
+    /// For the tests: says what the next end of a turn will about its streamed text.
+    #[cfg(feature = "fake")]
+    pub fn say_streamed_saved(&self, saved: bool) {
+        self.inner.streamed_saved.store(saved, Ordering::Release);
+    }
+
+    /// For the tests: forgets what was kept of a turn.
+    #[cfg(feature = "fake")]
+    pub fn forget_unsaved(&self) {
+        self.inner.unsaved.lock().unwrap().clear();
     }
 
     /// Save completed tool results still held in memory.
@@ -1015,6 +1088,8 @@ impl Inner {
     /// Ends the turn without running it. `lost` is the message that should have started it: it
     /// comes back with the ones that waited.
     fn finish(&self, end: End, lost: Option<event::Unsent>) {
+        // No turn ran: nothing was streamed that the conversation could lack.
+        self.streamed_saved.store(true, Ordering::Release);
         let mut state = self.state.lock().unwrap();
         state.running = false;
         state.cancel = None;
@@ -1131,7 +1206,11 @@ impl Inner {
         let machine = StateMachine::new(steps, cancel.clone());
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
         let emit = Emitter::new(tx, cancel.clone());
-        self.events.queue.lock().unwrap().turn = Some(rx);
+        {
+            let mut queue = self.events.queue.lock().unwrap();
+            queue.turn = Some(rx);
+            queue.ids.clear();
+        }
         let events = self.events.clone();
         let forward = tokio::spawn(std::future::poll_fn(move |cx| {
             let (polled, any) = {
@@ -1154,7 +1233,14 @@ impl Inner {
         drop(emit);
         drop(machine);
         let _ = forward.await;
-        if cancel.is_cancelled() && !self.store.has_unsaved_results() {
+        // The queue's lock is let go before the store's is taken: the store's observer queues
+        // events the other way round.
+        let streamed = std::mem::take(&mut self.events.queue.lock().unwrap().ids);
+        let saved = streamed.is_empty() || self.store.holds_all(&streamed);
+        self.streamed_saved.store(saved, Ordering::Release);
+        // Stopped only when nothing is left to want: an answer that could not be saved is a
+        // failure, Stop or not, and the window is told that it is not in the conversation.
+        if cancel.is_cancelled() && result.is_ok() && !self.store.has_unsaved_results() {
             return Some(End::Stopped);
         }
         match result {
@@ -1220,6 +1306,87 @@ mod tests {
             }));
         }
         out
+    }
+
+    fn temp_dir(tag: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("cs-agent-{tag}-{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn config_in(dir: &std::path::Path, model: &FakeModel) -> Config {
+        let mut config = Config::new(Format::Anthropic, &model.url, Secret::new("k"), "sonnet");
+        config.cwd = dir.to_path_buf();
+        config.claude_home = None;
+        config
+    }
+
+    /// Waits for the turn's end and gives it.
+    fn turn_end(s: &Session) -> End {
+        let until = Instant::now() + Duration::from_secs(20);
+        loop {
+            let events = s.drain();
+            if let Some(end) =
+                events.iter().find_map(|e| if let Event::Idle(end) = e { Some(end.clone()) } else { None })
+            {
+                return end;
+            }
+            assert!(Instant::now() < until, "the turn did not end");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    /// Every end of a turn says whether everything the turn streamed is in the stored conversation:
+    /// a whole turn's answer is.
+    #[test]
+    fn a_whole_turn_says_its_answer_is_saved() {
+        let dir = temp_dir("saved");
+        let model = FakeModel::start(vec![fake::anthropic_turn(&["Whole."], &[], Tokens::default())]);
+        let s = Session::open_file("s", config_in(&dir, &model), &dir.join("s.jsonl"), Arc::new(|| ())).unwrap();
+        s.send("Say it whole");
+        assert!(matches!(turn_end(&s), End::Done));
+        assert!(s.streamed_was_saved(), "the answer is in the conversation");
+        assert!(s.unstored(&["msg_01fake".into()]).is_empty(), "the streamed message is stored");
+        assert_eq!(s.unstored(&["msg_none".into()]), ["msg_none"], "an id the conversation never held");
+        assert_eq!(s.last_stored_id().as_deref(), Some("msg_01fake"));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// A turn stopped while its answer cannot be saved: it fails, it does not say Stopped, and the
+    /// window hears that the answer is not in the conversation.
+    #[test]
+    fn a_stopped_turn_whose_answer_cannot_be_saved_fails_and_says_the_answer_is_not_saved() {
+        let dir = temp_dir("stopped-unsaved");
+        // An answer in slow pieces, so that Stop comes while it streams.
+        let Reply::Sse(chunks) = fake::anthropic_turn(&["One ", "two ", "three ", "four"], &[], Tokens::default())
+        else {
+            panic!("a stream")
+        };
+        let slow = chunks
+            .into_iter()
+            .map(|(delay, event)| {
+                (if event.contains("text_delta") { Duration::from_millis(150) } else { delay }, event)
+            })
+            .collect();
+        let model = FakeModel::start(vec![Reply::Sse(slow)]);
+        let s = Session::open_file("s", config_in(&dir, &model), &dir.join("s.jsonl"), Arc::new(|| ())).unwrap();
+        *s.inner.file.as_ref().unwrap().broken.lock().unwrap() = Some("One ".into());
+        s.send("Count");
+        // Stop once a piece is on its way.
+        let until = Instant::now() + Duration::from_secs(20);
+        let mut streamed = Vec::new();
+        while streamed.is_empty() {
+            streamed.extend(s.drain().into_iter().filter(|e| matches!(e, Event::Text { .. })));
+            assert!(Instant::now() < until, "nothing streamed");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        s.stop();
+        let end = turn_end(&s);
+        assert!(matches!(&end, End::Failed { message, .. } if message.contains("the disk is full")), "{end:?}");
+        assert!(!s.streamed_was_saved(), "the answer is not in the conversation");
+        assert_eq!(s.unstored(&["msg_01fake".into()]), ["msg_01fake"]);
+        assert!(!s.is_running());
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     /// Only a message that is saved counts as taken; one that could not be saved comes back, with
