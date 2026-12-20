@@ -14,7 +14,9 @@ use oi_kit_provider_types::model::ModelConfig;
 use oi_kit_provider_types::retry::{ProviderRetry, RetryConfig};
 use oi_kit_providers::api_client::ApiClient;
 use oi_kit_providers::base::Provider;
-use oi_kit_providers::http_status::handle_status;
+use oi_kit_providers::http_status::{
+    extract_request_id, handle_status, map_http_error, read_json_response, sanitize_url,
+};
 use oi_kit_providers::openai_compatible::stream_responses_compat;
 use rmcp::model::Tool;
 use serde_json::{Value, json};
@@ -33,30 +35,41 @@ impl SignedResponses {
         Self { client, instructions, use_instructions: AtomicBool::new(false) }
     }
 
-    async fn send(&self, model: &ModelConfig, body: &Value) -> Result<reqwest::Response, ProviderError> {
+    /// A missing response means the server rejected the leading developer message.
+    async fn send(&self, model: &ModelConfig, body: &Value) -> Result<Option<reqwest::Response>, ProviderError> {
         self.with_retry(|| async {
             let response =
                 self.client.request("responses").model_headers(model)?.streaming(true).response_post(body).await?;
-            handle_status(response).await
+            let status = response.status();
+            if !matches!(status.as_u16(), 400 | 422) {
+                return handle_status(response).await.map(Some);
+            }
+            let request_id = extract_request_id(response.headers());
+            let url = sanitize_url(response.url().as_str());
+            let error = read_json_response::<Value>(response).await.ok();
+            if error.as_ref().is_some_and(refused_developer_role) {
+                return Ok(None);
+            }
+            Err(map_http_error(status, error, &url, request_id.as_deref()))
         })
         .await
     }
 }
 
-/// oi-kit gives us the HTTP failure and OpenAI's message. Retry only a rejection of the role
-/// or a demand for top-level instructions, leaving unrelated bad requests alone.
-fn refused_developer_role(error: &ProviderError) -> bool {
-    let ProviderError::RequestFailed(message) = error else { return false };
-    if !message.starts_with("Bad request (400):") && !message.starts_with("Request failed with status 422 ") {
-        return false;
-    }
-    let message = message.to_ascii_lowercase();
+/// Retry only a rejection of the role or a demand for top-level instructions.
+fn refused_developer_role(payload: &Value) -> bool {
+    let error = payload.get("error").unwrap_or(payload);
+    let param = error["param"].as_str().unwrap_or_default();
+    let message = error["message"].as_str().unwrap_or_default().to_ascii_lowercase();
     let refusal = ["unsupported", "not supported", "invalid", "not allowed", "not permitted", "must be one of"]
         .iter()
         .any(|phrase| message.contains(phrase));
     let developer =
         message.contains("developer") && (message.contains("role") || message.contains("developer message"));
-    (refusal && developer) || (message.contains("instructions") && message.contains("required"))
+    let first_role = matches!(param, "input[0].role" | "input.0.role");
+    (refusal && (first_role || developer))
+        || (param == "instructions" && error["code"] == "missing_required_parameter")
+        || (message.contains("instructions") && message.contains("required"))
 }
 
 #[async_trait]
@@ -86,12 +99,12 @@ impl Provider for SignedResponses {
             }
             result => result,
         };
-        match response {
-            Err(error) if refused_developer_role(&error) => {
+        match response? {
+            None => {
                 self.use_instructions.store(true, Ordering::Relaxed);
                 self.instructions.stream(model, system, messages, tools).await
             }
-            result => stream_responses_compat(result?, None),
+            Some(response) => stream_responses_compat(response, None),
         }
     }
 
@@ -99,8 +112,12 @@ impl Provider for SignedResponses {
         self.instructions.get_context_limit(model, override_limit).await
     }
 
+    async fn refresh_credentials(&self) -> Result<(), ProviderError> {
+        self.client.refresh_credentials().await.map_err(|error| ProviderError::Authentication(error.to_string()))
+    }
+
     fn retry_config(&self) -> RetryConfig {
-        self.instructions.retry_config()
+        Provider::retry_config(&self.instructions)
     }
 
     async fn fetch_supported_models(&self) -> Result<Vec<String>, ProviderError> {

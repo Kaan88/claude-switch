@@ -83,9 +83,9 @@ run tried only this one size, so it does not settle which way is cached.
 
 **What OpenAI's prompt caching guide says:** from GPT-6.2 on, `instructions` are put after `input`,
 beyond what can be cached, and billed in full on every request; a text to be reused belongs in a
-developer message at the start of `input`. The smallest prefix it caches is 1,024 tokens, and
-`prompt_cache_key` is not needed from GPT-5.6 on. The developer message's 0 at 2,600 tokens does not
-fit that.
+developer message at the start of `input`. The minimum eligible prefix varies by model and
+`prompt_cache_key` is generally optional from GPT-5.6 on. The first run did not measure a cache
+read for the developer message at 2,600 tokens.
 
 OpenCode PR #64542 applies the leading developer form to all models on its OpenAI Responses routes,
 including API-key and ChatGPT sign-in, Azure and Cloudflare's OpenAI route. Its OpenAI-compatible

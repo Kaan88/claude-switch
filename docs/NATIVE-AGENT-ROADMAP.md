@@ -56,7 +56,7 @@ Nothing is released or tagged; that is the owner's call after the Fable review.
 | S5 | Background shells and the Shells panel (no Stop button in the panel yet) | merged |
 | S6 | Earlier pages for long conversations | merged |
 
-### M4. Subagents, MCP, workers, browser, ChatGPT sign-in: merged, three need the PC
+### M4. Subagents, MCP, workers, browser, ChatGPT sign-in
 
 | | Item | State |
 |---|---|---|

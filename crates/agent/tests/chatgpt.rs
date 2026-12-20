@@ -169,7 +169,12 @@ fn send_turn(session: &Session, rx: &mpsc::Receiver<()>, text: &str) {
 fn a_developer_role_rejection_falls_back_once_for_this_session() {
     let reply = || fake::responses_turn(&["OK"], &[], Tokens::default());
     let model = FakeModel::start(vec![
-        fake::error(false, 400, "invalid_request_error", "The developer role is not supported by this model."),
+        Reply::status(
+            400,
+            json!({"error": {
+                "code": "unsupported_value", "param": "input[0].role", "message": "Unsupported value: developer"
+            }}),
+        ),
         reply(),
         reply(),
         reply(),
@@ -207,6 +212,16 @@ fn a_developer_role_rejection_falls_back_once_for_this_session() {
     }
     assert_eq!(requests[0]["input"][1], requests[1]["input"][0]);
     assert_eq!(requests[2]["input"][2]["content"][0]["text"], "Second");
+}
+
+#[test]
+fn a_responses_endpoint_with_an_api_key_still_uses_instructions() {
+    let model = FakeModel::start(vec![fake::responses_turn(&["OK"], &[], Tokens::default())]);
+    let config = Config::new(Format::Responses, format!("{}/v1", model.url), Secret::new("test-key"), "gpt-6");
+    claude_switch_agent::probe::complete(&config, "Test.", "Hello").unwrap();
+    let body = model.model_requests()[0].json();
+    assert_eq!(body["instructions"], "Test.");
+    assert_eq!(body["input"][0]["role"], "user");
 }
 
 #[test]
@@ -274,6 +289,13 @@ fn check(scope: &'static str, cache_only: bool, max_input: u64, replies: Vec<Rep
     }
     let sent = server.model_requests();
     let paths = sent.iter().map(|r| format!("{} {}", r.path, r.header("authorization").unwrap_or("-"))).collect();
+    let revoked = sent.iter().find(|r| r.path == "/oauth/revoke").unwrap();
+    let newest = if sent.iter().any(|r| r.header("authorization") == Some("Bearer at-secret-2")) {
+        "rt-secret-2"
+    } else {
+        "rt-secret-1"
+    };
+    assert!(url::form_urlencoded::parse(&revoked.body).any(|(k, v)| k == "token" && v == newest));
     let dead = String::from_utf8(sent.last().unwrap().body.clone()).unwrap();
     assert!(dead.contains("grant_type=refresh_token"), "{dead}");
     for r in sent.iter().filter(|r| r.path == "/v1/responses") {
@@ -366,7 +388,7 @@ fn the_cache_comparison_says_what_is_cached() {
     assert_eq!(failed, 0, "{out}");
     assert!(out.contains("instructions: not cached at 2600, 14000, 26000 tokens"), "{out}");
     assert!(out.contains("developer message: cached at 14000, 26000 tokens; not cached at 2600 tokens"), "{out}");
-    assert!(out.contains("CONCLUSION: only the developer message is cached"), "{out}");
+    assert!(out.trim_end().ends_with("CONCLUSION: only the developer message is cached"), "{out}");
     assert!(out.contains("297600 input tokens reported"), "{out}");
     assert_eq!(sent.len(), 1 + 21 + 2, "no turn and no refresh of the token: {sent:?}");
 
@@ -378,4 +400,14 @@ fn the_cache_comparison_says_what_is_cached() {
     assert_eq!(failed, 0, "{out}");
     assert_eq!(sent.len(), 1 + 12 + 2);
     assert!(out.contains("skipped cache, 26000 tokens"), "{out}");
+}
+
+#[test]
+fn the_cache_comparison_rechecks_the_budget_after_each_request() {
+    let reply = fake::responses_turn(&["OK"], &[], Tokens { input: 6000, ..Tokens::default() });
+    let (failed, out, sent) = check(PLAN, true, 8100, vec![reply, Reply::status(200, json!({})), refused()]);
+    assert_eq!(failed, 0, "{out}");
+    assert!(out.contains("skipped the rest of this case because of the input budget"), "{out}");
+    assert!(out.contains("6000 input tokens reported"), "{out}");
+    assert_eq!(sent.len(), 1 + 1 + 2);
 }

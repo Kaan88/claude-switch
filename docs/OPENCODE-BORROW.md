@@ -24,7 +24,7 @@ at 2.6.5 (2026-12-19), source at commit `c3a0e3dea`. Links below start at
 | Segment heap | https://github.com/anomalyco/opencode-rune/pull/2685 | One line in the manifest. Their gains are over mimalloc, which we do not use; against the normal heap 6 to 9 MB at rest in two suites, almost nothing in others, higher peaks. Try, expect little | small |
 | Smaller picture limits for hidden tabs | `packages/desktop/crates/session-view/src/images/budget.rs` | Idea only | small |
 | Packing old messages of idle tabs | `packages/desktop/crates/opencode-kit/src/model/cold_chunks.rs` | Idea only: tied to their types. Our history is on disk, so unloading and rereading is simpler | medium |
-| System prompt that is cached | PR #64542 | GPT-6.2 does not cache `instructions`; a leading "developer" message is cached. The ChatGPT sign-in check measures it; fixed for the first version if so | small |
+| System prompt eligible for caching | PR #64542 | Built for ChatGPT sign-in with a session fallback. The owner's first live run accepted both forms at about 2,600 tokens. The longer comparison awaits a live run. | small |
 | Shell settings for unattended use | release 2.6.4 | Turn off pagers, editors and git password prompts for commands | small |
 | Read takes pictures and PDFs | docs, tools | Ours refuses binary files | small to medium |
 | Recent messages kept word for word when compacting | docs, compaction | About 15,000 tokens; ours hides everything behind the summary. Touches decision E2: the owner's choice | small to medium |
@@ -94,6 +94,6 @@ test would miss most of this: Linux only, one tiny file read repeatedly, the pan
 
 - How the 40 and 90 MB were measured, on which machine and with what open.
 - Every saving above. Least certain as "missing in Switch": MCP reconnect, the `@` picker.
-- Whether ChatGPT sign-in accepts a developer message from Switch, and whether it is cached.
+- Whether the longer ChatGPT sign-in comparison reads the developer message from cache.
 - Whether the server detaches the same way in the installed 2.6.5 (read in the source only).
 - Rune's fonts and GPU buffers.

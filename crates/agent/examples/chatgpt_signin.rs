@@ -654,11 +654,11 @@ pub fn run(options: &Options, out: &mut dyn Write) -> usize {
         report.failed += 1;
         report.line("failed  the program broke during a check");
     }
+    let failed = report.failed;
+    report.line(&if failed == 0 { "All steps ok.".to_owned() } else { format!("{failed} step(s) failed.") });
     for line in steps.unwrap_or_default() {
         report.line(&format!("result  {line}"));
     }
-    let failed = report.failed;
-    report.line(&if failed == 0 { "All steps ok.".to_owned() } else { format!("{failed} step(s) failed.") });
     failed
 }
 
@@ -741,4 +741,14 @@ fn main() {
         }
     };
     std::process::exit(code);
+}
+
+#[cfg(test)]
+#[test]
+fn cache_flags_are_read_from_the_command_line() {
+    let args = ["--cache-only", "--max-input", "10000", "--pause", "2"];
+    let options = options(args.into_iter().map(str::to_owned)).unwrap();
+    assert!(options.cache_only);
+    assert_eq!(options.max_input, 10_000);
+    assert_eq!(options.pause, Duration::from_secs(2));
 }
