@@ -93,8 +93,7 @@ pub fn models_named(config: &Config, named: &[String]) -> Result<Vec<Listed>, St
 }
 
 /// Whether the model takes pictures, by the provider's data or oi-kit's catalogue
-/// ([`Config::catalogue`] names where to look); `None` when neither knows the model (the gateway's
-/// own names often are not there), so the window lets the user try.
+/// ([`Config::catalogue`] names where to look); `None` when neither knows the model.
 pub fn takes_pictures(catalogue: &str, model: &str) -> Option<bool> {
     crate::providers::takes_pictures(catalogue, model)
 }

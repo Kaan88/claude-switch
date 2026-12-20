@@ -10,6 +10,7 @@
 
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use claude_switch_agent::shown::{Shown, ShownKind};
@@ -45,6 +46,11 @@ pub enum CompactionOutcome {
 }
 pub const ENDPOINT_CHANGED: &str =
     "This tab's endpoint changed. Choose a model again or restore the endpoint in Settings.";
+
+const CHECKING_PICTURES: &str = "Checking whether this model can take pictures.";
+const PICTURES_UNKNOWN: &str =
+    "Could not tell if this model can take pictures. Your message and pictures were kept unsent.";
+const PICTURES_UNSUPPORTED: &str = "This model can’t take pictures. Your message and pictures were kept unsent.";
 
 type ModelLookup = mdshared_app::job::Job<Vec<ModelInfo>>;
 
@@ -148,6 +154,8 @@ pub struct NativePort {
 struct Inner {
     session: Session,
     model_lookup: Option<ModelLookup>,
+    picture_wait: Option<mdshared_app::job::Job<()>>,
+    waiting_for_pictures: Vec<String>,
     status: Status,
     status_changed: bool,
     endpoint_warning: bool,
@@ -286,6 +294,8 @@ impl NativePort {
         let mut inner = Inner {
             session,
             model_lookup: None,
+            picture_wait: None,
+            waiting_for_pictures: Vec::new(),
             status,
             status_changed: true,
             endpoint_warning: false,
@@ -361,6 +371,33 @@ impl Inner {
     }
 
     fn send_text(&mut self, id: String, text: PromptText) {
+        if !text.pictures.is_empty() {
+            if self.waiting_for_pictures.contains(&id) {
+                return;
+            }
+            match self.picture_support() {
+                Some(true) => {}
+                Some(false) => return self.picture_unsent(&id, text, PICTURES_UNSUPPORTED),
+                None if self.model_lookup.is_some() => {
+                    if self.picture_wait.is_none() {
+                        let wake = self.wake.clone();
+                        self.picture_wait = mdshared_app::job::Job::start(
+                            move || wake(),
+                            |_, _| std::thread::sleep(Duration::from_secs(2)),
+                        )
+                        .ok();
+                    }
+                    if self.picture_wait.is_some() {
+                        self.waiting_for_pictures.push(id.clone());
+                        self.set_outgoing(&id, text, SendState::Held);
+                        self.notice(CHECKING_PICTURES);
+                        return;
+                    }
+                    return self.picture_unsent(&id, text, PICTURES_UNKNOWN);
+                }
+                None => return self.picture_unsent(&id, text, PICTURES_UNKNOWN),
+            }
+        }
         let idle = !self.session.is_running();
         let pictures =
             text.pictures.iter().filter_map(|p| Some((p.media_type.clone(), STANDARD.encode(p.bytes()?)))).collect();
@@ -369,6 +406,39 @@ impl Inner {
         self.set_outgoing(&id, text.clone(), state);
         self.waiting.push_back((id, text));
         self.start_turn();
+    }
+
+    fn picture_support(&self) -> Option<bool> {
+        crate::opencode_chat::types::image_support(self.status.model.as_ref(), &self.status.models)
+    }
+
+    fn picture_unsent(&mut self, id: &str, text: PromptText, why: &str) {
+        self.set_outgoing(id, text, SendState::Failed(why.into()));
+        self.notice(why);
+    }
+
+    fn finish_picture_wait(&mut self) {
+        if self.waiting_for_pictures.is_empty() {
+            return;
+        }
+        if self.model_lookup.is_some()
+            && self.picture_wait.as_ref().and_then(mdshared_app::job::Job::finished).is_none()
+        {
+            return;
+        }
+        self.picture_wait = None;
+        if self.status.notice.as_deref() == Some(CHECKING_PICTURES) {
+            self.status.notice = None;
+            self.status_changed = true;
+        }
+        for id in std::mem::take(&mut self.waiting_for_pictures) {
+            let Some(outgoing) = self.status.outgoing.iter().find(|o| o.id == id).cloned() else { continue };
+            match self.picture_support() {
+                Some(true) => self.send_text(id, outgoing.text),
+                Some(false) => self.picture_unsent(&id, outgoing.text, PICTURES_UNSUPPORTED),
+                None => self.picture_unsent(&id, outgoing.text, PICTURES_UNKNOWN),
+            }
+        }
     }
 
     fn set_outgoing(&mut self, id: &str, text: PromptText, state: SendState) {
@@ -572,6 +642,7 @@ impl Inner {
                 }
                 let o = self.status.outgoing.remove(i);
                 self.waiting.retain(|(w, _)| *w != o.id);
+                self.waiting_for_pictures.retain(|w| *w != o.id);
                 self.early.push(Update::PutBack { id: o.id, text: o.text });
                 self.status_changed = true;
             }
@@ -954,6 +1025,7 @@ impl Inner {
                 self.status_changed = true;
             }
         }
+        self.finish_picture_wait();
         for e in self.session.drain() {
             self.event(e);
         }

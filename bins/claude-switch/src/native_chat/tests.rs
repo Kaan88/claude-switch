@@ -875,10 +875,65 @@ fn a_dangerous_command_offers_no_always() {
 }
 
 #[test]
+fn a_picture_waits_for_model_support_and_stays_unsent_on_timeout() {
+    let dir = tempfile_dir("picture-wait");
+    let model = FakeModel::start(vec![]);
+    let pane = open(&model, &dir);
+    let (release, blocked) = mpsc::channel();
+    let mut inner = pane.port.inner.lock().unwrap();
+    inner.model_lookup = Some(
+        ModelLookup::start(
+            || {},
+            move |_, _| {
+                blocked.recv().unwrap();
+                vec![]
+            },
+        )
+        .unwrap(),
+    );
+    let text = PromptText {
+        full: "Fixture".into(),
+        pictures: Arc::new(vec![claude_switch_core::transcript::Picture::inline("image/png", vec![1])]),
+        ..Default::default()
+    };
+    inner.send_text("picture".into(), text);
+    assert_eq!(inner.status.outgoing[0].state, SendState::Held);
+    assert!(!inner.session.is_running());
+    inner.picture_wait = Some(mdshared_app::job::Job::start(|| {}, |_, _| {}).unwrap());
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !inner.waiting_for_pictures.is_empty() {
+        assert!(Instant::now() < deadline);
+        inner.finish_picture_wait();
+        std::thread::yield_now();
+    }
+    assert_eq!(inner.status.outgoing[0].state, SendState::Failed(PICTURES_UNKNOWN.into()));
+    assert_eq!(inner.status.outgoing[0].text.pictures.len(), 1);
+    assert!(model.requests().is_empty());
+    release.send(()).unwrap();
+}
+
+#[test]
 fn a_picture_goes_with_the_prompt_and_shows_on_it() {
     let dir = tempfile_dir("picture");
     let model = FakeModel::start(vec![answer("A red dot.")]);
     let mut pane = open(&model, &dir);
+    let (release, blocked) = mpsc::channel();
+    {
+        let mut inner = pane.port.inner.lock().unwrap();
+        let mut models = inner.status.models.clone();
+        models[0].images = Some(true);
+        let wake = inner.wake.clone();
+        inner.model_lookup = Some(
+            ModelLookup::start(
+                move || wake(),
+                move |_, _| {
+                    blocked.recv().unwrap();
+                    models
+                },
+            )
+            .unwrap(),
+        );
+    }
     let png = vec![0x89, b'P', b'N', b'G', 1, 2, 3];
     let text = PromptText {
         full: "What is this?".into(),
@@ -886,6 +941,8 @@ fn a_picture_goes_with_the_prompt_and_shows_on_it() {
         ..PromptText::default()
     };
     assert!(pane.port.send(Command::Send { operation: 1, id: "msg-1".into(), text }));
+    assert!(model.requests().is_empty());
+    release.send(()).unwrap();
     pane.until("answered", |p| {
         p.status.run == RunState::Idle
             && p.kinds().iter().any(|k| matches!(k, ItemKind::Assistant { markdown, .. } if markdown == "A red dot."))
