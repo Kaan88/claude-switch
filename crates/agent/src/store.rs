@@ -106,10 +106,12 @@ impl Store {
         self.conversation.lock().unwrap().clone()
     }
 
-    pub(crate) fn reload(&self, conversation: Conversation) {
+    pub(crate) fn reload(&self, conversation: Conversation, display_changed: bool) {
         let mut current = self.conversation.lock().unwrap();
         if *current != conversation {
             *current = conversation;
+            self.changed();
+        } else if display_changed {
             self.changed();
         }
     }

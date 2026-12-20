@@ -442,15 +442,18 @@ impl Session {
 
     fn take_writer(&self, state: &mut State) -> anyhow::Result<bool> {
         let Some(file) = &self.inner.file else { return Ok(false) };
+        let old_title = file.title();
         let Some(conversation) = file.take_writer(Self::recover_results)? else {
             return Ok(false);
         };
+        let old_undo = self.staged();
         self.inner.undo.reload();
         self.inner.undo.forget_staged_unless(|id| conversation.messages().iter().any(|m| m.id.as_deref() == Some(id)));
         let asks = crate::approval::pending(&conversation);
         state.asking = asks.iter().map(|a| a.id.clone()).collect();
-        self.inner.store.reload(conversation);
-        self.inner.titling.store(file.title().is_some(), Ordering::SeqCst);
+        let title = file.title();
+        self.inner.store.reload(conversation, old_title != title || old_undo != self.staged());
+        self.inner.titling.store(title.is_some(), Ordering::SeqCst);
         Ok(true)
     }
 
