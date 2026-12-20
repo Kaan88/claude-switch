@@ -278,9 +278,11 @@ impl Inner {
         let mut guard = self.meter.goal.lock().unwrap();
         let mut sent = false;
         let line = guard.as_mut().map(|goal| {
+            goal.text = self.session.mask_text(&goal.text);
             if idle && self.status.revert.is_none() && !self.session.is_running() && !self.session.is_asking() {
                 sent = goal.advance(&self.session, self.wake.clone());
             }
+            goal.note = self.session.mask_text(&goal.note);
             goal.line(!self.status.asks.is_empty())
         });
         drop(guard);

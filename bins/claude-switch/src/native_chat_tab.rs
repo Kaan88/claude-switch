@@ -416,7 +416,7 @@ impl AppState {
             && let Some(mut goal) = live.meter.goal.lock().unwrap().take()
         {
             let reviewer = if self.config.native_agent.goal_reviewer.is_none() {
-                meter.session().map(|s| s.reviewer())
+                meter.opening_session().map(|s| s.reviewer())
             } else {
                 None
             };
@@ -451,12 +451,11 @@ impl AppState {
         self.native_lives.get(&id)?.meter.session()
     }
 
-    /// The meter of the tab whose open session is `session`.
-    fn meter_of(&self, session: &claude_switch_agent::Session) -> Option<&crate::native_chat::Meter> {
-        self.native_lives.values().find_map(|live| {
-            let meter: &crate::native_chat::Meter = &live.meter;
-            meter.session().is_some_and(|s| std::ptr::eq(Arc::as_ptr(&s), session)).then_some(meter)
-        })
+    /// The tab whose open session is `session`.
+    fn live_of(&self, session: &claude_switch_agent::Session) -> Option<&Live> {
+        self.native_lives
+            .values()
+            .find(|live| live.meter.session().is_some_and(|s| std::ptr::eq(Arc::as_ptr(&s), session)))
     }
 
     pub(crate) fn flush_native_history(&self, id: u64) -> Result<(), String> {
@@ -760,18 +759,28 @@ impl AppState {
             .ok_or_else(|| crate::native_chat::ENDPOINT_CHANGED.into())
     }
 
-    pub(crate) fn native_key_saved(&self, name: &str, origin: &str, key: &str) {
+    pub(crate) fn native_key_saved(&mut self, name: &str, origin: &str, key: &str) {
+        let mut save = false;
         for live in self.native_lives.values() {
             if let (Some(endpoint), Some(changed)) = (&live.endpoint, &live.key_changed)
                 && endpoint.secret() == name
                 && claude_switch_agent::providers::origin(&endpoint.base_url).as_deref() == Some(origin)
             {
-                if let Some(session) = live.meter.session() {
-                    session.protect_key(&claude_switch_agent::Secret::new(key));
+                if let Some(session) = live.meter.protect_key(claude_switch_agent::Secret::new(key))
+                    && let Some(text) = self.marks.goal(session.id())
+                {
+                    let masked = session.mask_text(text);
+                    if masked != text {
+                        save |= self.marks.set_native_goal(session.id(), &masked);
+                    }
                 }
                 changed.store(true, Ordering::Release);
             }
         }
+        if save && !self.marks_read_only {
+            self.save_marks();
+        }
+        self.opencode_chat_wake()();
     }
 
     /// The pane of a native chat, on its session's history file, with `draft` in the box; a
@@ -910,22 +919,20 @@ impl AppState {
                 previous,
                 preview,
             )?;
-            // A saved retry must be checked against the current account on
-            // the opening worker. Ordinary opens still defer the key until dispatch.
-            let mut limits = crate::native_chat::limit::Limit::open(&config, &limit_native, &session, demo);
-            if background
-                && limit_native.scheduled.is_some()
-                && let Some(load) = &key_loader
-                && let Ok(key) = load()
-            {
-                session.protect_key(&key);
-                let mut loaded = config.clone();
-                loaded.api_key = key;
-                limits = crate::native_chat::limit::Limit::open(&loaded, &limit_native, &session, demo);
+            session.share_key_change_flag(flag.clone());
+            // Preparing publishes the session only after this opening worker
+            // has registered the credential. Dispatch rechecks the binding.
+            let loaded = if background && key_loader.is_some() { Some(session.prepare_credentials()?) } else { None };
+            let mut limits = crate::native_chat::limit::Limit::open(
+                loaded.as_ref().unwrap_or(&config),
+                &limit_native,
+                &session,
+                demo,
+            );
+            if loaded.is_some() {
                 limits.defer_identity(&limit_native);
             }
             *port_meter.limit.lock().unwrap() = limits;
-            session.share_key_change_flag(flag.clone());
             Ok(crate::native_chat::NativePort::new(
                 session,
                 model.clone(),
@@ -951,10 +958,34 @@ impl AppState {
             let port = make(previous, preview)?;
             // The same conversation on another model: the notices of instruction files the old
             // tab had not shown yet go to the new one, before its pane's first drain reads them.
-            if let Some(previous) = previous.and_then(|previous| self.meter_of(previous)) {
-                meter.inherit_notices(previous);
+            let old = previous.and_then(|previous| self.live_of(previous));
+            if let Some(old) = old {
+                meter.inherit_notices(&old.meter);
             }
-            Box::new(port)
+            // replace_writer shares the existing redactor across model changes.
+            let same_endpoint = old.and_then(|live| live.endpoint.as_ref()).is_some_and(|e| e.fits(&endpoint));
+            if previous.is_some() && saved_key && !same_endpoint {
+                let session = meter.opening_session().unwrap();
+                meter.preparing_key.store(true, Ordering::Release);
+                let ready = meter.clone();
+                let pending = std::sync::Mutex::new(Some(port));
+                Box::new(
+                    preparing::Preparing::start(
+                        wake.clone(),
+                        meter.clone(),
+                        opening_model,
+                        opening_models,
+                        move || {
+                            session.prepare_credentials()?;
+                            ready.preparing_key.store(false, Ordering::Release);
+                            Ok(pending.lock().unwrap().take().unwrap())
+                        },
+                    )
+                    .map_err(|e| e.to_string())?,
+                )
+            } else {
+                Box::new(port)
+            }
         };
         let key_changed = saved_key.then(|| key_flag.clone());
         let attach =

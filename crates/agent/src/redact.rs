@@ -298,6 +298,43 @@ impl Redactor {
         }
     }
 
+    pub(crate) fn revision(&self) -> usize {
+        self.keys.len()
+    }
+
+    pub(crate) fn messages(
+        &self,
+        messages: &mut [oi_kit_provider_types::conversation::message::Message],
+    ) -> Result<(), String> {
+        use oi_kit_provider_types::conversation::message::MessageContent;
+        if self.is_empty() {
+            return Ok(());
+        }
+        for message in messages {
+            for content in &mut message.content {
+                match content {
+                    MessageContent::Text(t) => {
+                        if let Cow::Owned(text) = self.text(&t.text) {
+                            t.text = text;
+                        }
+                    }
+                    MessageContent::Thinking(t) => {
+                        if let Cow::Owned(text) = self.text(&t.thinking) {
+                            t.thinking = text;
+                        }
+                    }
+                    MessageContent::Image(_) => {}
+                    _ => {
+                        let mut value = serde_json::to_value(&*content).map_err(|_| "Could not mask message")?;
+                        self.json(&mut value);
+                        *content = serde_json::from_value(value).map_err(|_| "Could not mask message")?;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
     pub fn hides(&self, key: &Secret) -> bool {
         self.keys.iter().any(|kept| kept == key)
     }

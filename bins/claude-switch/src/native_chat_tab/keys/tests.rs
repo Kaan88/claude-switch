@@ -527,3 +527,14 @@ fn a_result_arriving_after_a_handover_to_a_replaced_key_is_masked_with_every_key
     }
     assert!(saw_mask, "the command's output is kept masked, as long as the key it printed");
 }
+
+#[test]
+fn a_goal_before_the_first_turn_is_masked_on_save_and_replacement() {
+    let mut f = fixture("goal-first", ".", ".");
+    let session = f.st.native_session(f.id).unwrap();
+    f.st.set_native_goal(f.id, &format!("Check {KA} and {KA2}"));
+    assert!(!f.st.marks.goal(session.id()).unwrap().contains(KA));
+    apply(&mut f, Change::ReplacedKey);
+    assert!(!f.st.marks.goal(session.id()).unwrap().contains(KA2));
+    assert!(!f.st.native_goal(f.id).unwrap().contains(KA2));
+}

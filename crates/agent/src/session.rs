@@ -1175,8 +1175,10 @@ impl Session {
             let history = store.snapshot();
             let shown = crate::shown::shown(&history);
             for piece in &mut pieces {
-                if let Some(at)=history.messages().iter().position(|m|m.id.as_ref()==Some(&piece.anchor))
-                    && let Some(id)=shown.iter().rev().find(|item|item.message<=at).and_then(|item|item.message_id.as_ref()) {
+                if let Some(at) = history.messages().iter().position(|m| m.id.as_ref() == Some(&piece.anchor))
+                    && let Some(id) =
+                        shown.iter().rev().find(|item| item.message <= at).and_then(|item| item.message_id.as_ref())
+                {
                     piece.anchor.clone_from(id);
                 }
             }
@@ -1453,7 +1455,7 @@ impl Session {
 
     /// The saved session's title, if it has one.
     pub fn title(&self) -> Option<String> {
-        self.inner.file.as_ref().and_then(|f| f.title())
+        self.inner.file.as_ref().and_then(|f| f.title()).map(|t| self.mask_text(&t))
     }
 
     /// Asks the model, once, for a short title from the first prompt, with no tools, and saves
@@ -1465,13 +1467,13 @@ impl Session {
             return;
         }
         let Some(prompt) = first_prompt(&self.inner.store.snapshot()) else { return };
-        let state=self.inner.state.lock().unwrap();
+        let state = self.inner.state.lock().unwrap();
         if self.inner.admission(&state).is_err() || self.inner.titling.swap(true, Ordering::SeqCst) {
             return;
         }
         // The title takes a model call of the tab's budget too.
         if self.inner.calls.calling(Caller::Title).is_err() {
-            self.inner.titling.store(false,Ordering::Release);
+            self.inner.titling.store(false, Ordering::Release);
             return;
         }
         drop(state);
@@ -1595,8 +1597,24 @@ impl Session {
     pub(crate) fn used_keys(&self) -> crate::redact::Redactor {
         self.inner.redactor()
     }
+    /// Called by the opening worker before publishing a saved-key tab.
+    pub fn prepare_credentials(&self) -> Result<Config, String> {
+        self.inner.prepare()
+    }
+
+    pub fn mask_revision(&self) -> usize {
+        self.inner.used.lock().unwrap().revision()
+    }
+
+    pub fn mask_value(&self, value: &mut serde_json::Value) {
+        self.inner.used.lock().unwrap().json(value);
+    }
+
+    pub fn masked<'a>(&self, text: &'a str) -> std::borrow::Cow<'a, str> {
+        self.inner.used.lock().unwrap().text(text)
+    }
     pub fn mask_text(&self, text: &str) -> String {
-        self.inner.redactor().text(text).into_owned()
+        self.masked(text).into_owned()
     }
 
     fn submit(&self, submission: Submission, confirmed: Option<&UndoBoundary>) -> Result<bool, ActionError> {
@@ -1877,7 +1895,7 @@ impl Session {
         let mut q = self.inner.events.queue.lock().unwrap();
         q.catch_up();
         let mut losses = std::mem::take(&mut q.losses);
-        std::mem::take(&mut q.events).into_iter().enumerate().map(|(i,e)| (e,losses.remove(&i))).collect()
+        std::mem::take(&mut q.events).into_iter().enumerate().map(|(i, e)| (e, losses.remove(&i))).collect()
     }
 
     /// Protect the key already available to Settings without reading the credential store.
@@ -1960,7 +1978,27 @@ impl Session {
 
     /// The conversation as the window shows it.
     pub fn shown(&self) -> Vec<crate::shown::Shown> {
-        crate::shown::shown(&self.conversation())
+        use crate::shown::ShownKind::*;
+        let keys = self.inner.redactor();
+        let mut shown = crate::shown::shown(&self.conversation());
+        for item in &mut shown {
+            let mask = |t: &mut String| {
+                if let std::borrow::Cow::Owned(clean) = keys.text(t) {
+                    *t = clean;
+                }
+            };
+            match &mut item.kind {
+                Prompt(t) | Answer(t) | Thought(t) | Error(t) | Compacted(t) | Background(t) => mask(t),
+                Tool { input, result, name, .. } => {
+                    mask(name);
+                    keys.json(input);
+                    if let Some((t, _)) = result {
+                        mask(t);
+                    }
+                }
+            }
+        }
+        shown
     }
 
     /// Position and creation time of a terminal usage failure, for restoring a scheduled retry.
@@ -1973,7 +2011,7 @@ impl Session {
 
     pub(crate) fn prepare_child(&self) -> Result<(), String> {
         if self.inner.key_loader.is_some() {
-            *self.inner.keys.lock().unwrap()=Default::default();
+            *self.inner.keys.lock().unwrap() = Default::default();
         }
         self.inner.own_config().map(|_| ())
     }
@@ -2065,8 +2103,16 @@ impl Inner {
     async fn enter(&self, submission: Option<Submission>) -> bool {
         // Both a submission and a wake enter on a worker. Register the
         // current key before either can materialize a pending notice.
-        let load_failed = self.key_loader.is_some() && self.config.wake && self.client().is_err();
-        if submission.is_none() && load_failed {
+        if submission.is_some()
+            && self.key_loader.is_some()
+            && let Err(message) = self.own_config()
+        {
+            self.finish(End::Failed { kind: event::Failure::Other, message }, submission.map(Submission::unsent));
+            return false;
+        }
+        let load_failed =
+            submission.is_none() && self.key_loader.is_some() && self.config.wake && self.client().is_err();
+        if load_failed {
             // One more gather interval for a transient credential-store failure.
             // Stop, undo and handover still take precedence over an automatic wake.
             tokio::time::sleep(GATHER).await;
@@ -2098,7 +2144,8 @@ impl Inner {
         // told of before the words of the user, in one write.
         let delivery = if submission.own { Delivery::User } else { Delivery::Automatic };
         let notice = self.take_news(false, delivery);
-        let saved = self.store.submit(notice, submission.message(submission.prompt.text.clone()));
+        let saved =
+            self.store.submit(notice, submission.message(self.redactor().text(&submission.prompt.text).into_owned()));
         // After the user's words: the file still starts with the prompt, and an undo to it takes
         // its note away with it. The prompt is in, so a note that cannot be saved is left out.
         let note = crate::prompt::fresh_note(&self.store.snapshot(), &self.config.cwd);
@@ -2186,7 +2233,7 @@ impl Inner {
     /// ledger keeps undelivered results until the worker knows the key.
     fn notice_key_ready(&self) -> bool {
         self.key_loader.is_none()
-            || self.keys.try_lock().is_ok_and(|keys|keys.now.is_some() && self.calls.credentials.current(&keys))
+            || self.keys.try_lock().is_ok_and(|keys| keys.now.is_some() && self.calls.credentials.current(&keys))
     }
 
     /// The message about what ended in the background and the conversation does not tell of yet.
@@ -2227,11 +2274,14 @@ impl Inner {
         let ids = std::mem::take(&mut self.events.queue.lock().unwrap().ids);
         let missing = self.store.missing(&ids);
         self.streamed_saved.store(missing.is_empty(), Ordering::Release);
-        let loss = (!missing.is_empty()).then(|| TurnLoss { ids: missing, anchor: self.store.last_id().unwrap_or_default() });
+        let loss =
+            (!missing.is_empty()).then(|| TurnLoss { ids: missing, anchor: self.store.last_id().unwrap_or_default() });
         let mut q = self.events.queue.lock().unwrap();
         q.catch_up();
         let index = q.events.len();
-        if let Some(loss) = loss { q.losses.insert(index,loss); }
+        if let Some(loss) = loss {
+            q.losses.insert(index, loss);
+        }
         q.events.push(Event::Idle(end));
     }
 
@@ -2314,11 +2364,12 @@ impl Inner {
             Ok(client) => client,
             Err(message) => return Some(End::Failed { kind: event::Failure::Other, message }),
         };
-        let request_provider: Arc<dyn oi_kit_providers::base::Provider> = if self.key_loader.is_some() {
-            Arc::new(reload::Reloading { session: self.clone(), original: client.provider.clone() })
-        } else {
-            client.provider.clone()
-        };
+        let request_provider: Arc<dyn oi_kit_providers::base::Provider> =
+            if self.key_loader.is_some() || !self.redactor().is_empty() {
+                Arc::new(reload::Reloading { session: self.clone(), original: client.provider.clone() })
+            } else {
+                client.provider.clone()
+            };
         // Set when the call budget, not the provider, refused the request.
         let denied = Arc::new(AtomicBool::new(false));
         let runner: InferenceRunner<'static, Loaded, crate::store::Effect> =
@@ -2361,9 +2412,21 @@ impl Inner {
         }));
         let state = self.state.clone();
         let steering = self.events.steering.clone();
+        let session = self.clone();
         let take: crate::steer::Take = Arc::new(move || {
+            if session.key_loader.is_some() && session.own_config().is_err() {
+                return Vec::new();
+            }
+            let keys = session.redactor();
             let state = &mut *state.lock().unwrap();
-            let prompts: Vec<_> = state.queue.drain(..).collect();
+            let prompts: Vec<_> = state
+                .queue
+                .drain(..)
+                .map(|mut p| {
+                    p.prompt.text = keys.text(&p.prompt.text).into_owned();
+                    p
+                })
+                .collect();
             steering
                 .lock()
                 .unwrap()
@@ -2918,18 +2981,26 @@ mod tab_tests {
 
     #[test]
     fn a_hidden_anchor_stays_at_its_original_visible_boundary() {
-        let mut config=Config::new(crate::Format::OpenAi,"http://localhost",crate::Secret::default(),"model");
-        config.claude_home=None;
-        let mut history=Conversation::empty();
-        for id in ["first","hidden","later"] {
-            let mut m=Message::user().with_text(id);
-            m.id=Some(id.into());
-            m.metadata.user_visible=id!="hidden";
+        let mut config = Config::new(crate::Format::OpenAi, "http://localhost", crate::Secret::default(), "model");
+        config.claude_home = None;
+        let mut history = Conversation::empty();
+        for id in ["first", "hidden", "later"] {
+            let mut m = Message::user().with_text(id);
+            m.id = Some(id.into());
+            m.metadata.user_visible = id != "hidden";
             history.push(m);
         }
-        let s=Session::open("anchor",config,history,Arc::new(||{})).unwrap();
-        s.keep_unsaved(vec![crate::unsaved::Unsaved{id:"lost".into(),anchor:"hidden".into(),text:"piece".into(),thought:false}],"notice".into());
-        assert_eq!(s.unsaved().0[0].anchor,"first");
+        let s = Session::open("anchor", config, history, Arc::new(|| {})).unwrap();
+        s.keep_unsaved(
+            vec![crate::unsaved::Unsaved {
+                id: "lost".into(),
+                anchor: "hidden".into(),
+                text: "piece".into(),
+                thought: false,
+            }],
+            "notice".into(),
+        );
+        assert_eq!(s.unsaved().0[0].anchor, "first");
     }
 
     #[test]
@@ -2964,19 +3035,19 @@ mod tab_tests {
 
     #[test]
     fn child_client_observes_a_change_even_when_parent_consumes_the_flag() {
-        let mut config=Config::new(crate::Format::OpenAi,"http://localhost",crate::Secret::default(),"model");
-        config.claude_home=None;
-        let load:KeyLoader=Arc::new(||Ok(crate::Secret::new("original-fixture")));
-        let parent=Session::open_tab("parent".into(),config,None,Arc::new(||{}),Some(load.clone())).unwrap();
-        let mut child_config=parent.reviewer();
-        child_config.child=true;
-        let child=Session::open_tab("child".into(),child_config,None,Arc::new(||{}),Some(load)).unwrap();
-        let first=child.inner.client().unwrap();
+        let mut config = Config::new(crate::Format::OpenAi, "http://localhost", crate::Secret::default(), "model");
+        config.claude_home = None;
+        let load: KeyLoader = Arc::new(|| Ok(crate::Secret::new("original-fixture")));
+        let parent = Session::open_tab("parent".into(), config, None, Arc::new(|| {}), Some(load.clone())).unwrap();
+        let mut child_config = parent.reviewer();
+        child_config.child = true;
+        let child = Session::open_tab("child".into(), child_config, None, Arc::new(|| {}), Some(load)).unwrap();
+        let first = child.inner.client().unwrap();
         parent.protect_key(&crate::Secret::new("replacement-fixture"));
-        parent.key_change_flag().store(true,Ordering::Release);
+        parent.key_change_flag().store(true, Ordering::Release);
         parent.inner.client().unwrap();
-        assert_eq!(child.mask_text("replacement-fixture"),"[key removed]");
-        assert!(!Arc::ptr_eq(&first,&child.inner.client().unwrap()));
+        assert_eq!(child.mask_text("replacement-fixture"), "[key removed]");
+        assert!(!Arc::ptr_eq(&first, &child.inner.client().unwrap()));
     }
 
     #[test]

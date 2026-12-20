@@ -1393,29 +1393,29 @@ fn takeover_counts_stored_bytes_before_utf8_replacement_and_display_cuts() {
 
 #[test]
 fn two_undrained_idle_events_keep_the_first_missing_ids_and_boundary() {
-    let dir=tempfile::tempdir().unwrap();
-    let model=FakeModel::start(vec![]);
-    let s=opened("loss",&settings(&model,dir.path()));
+    let dir = tempfile::tempdir().unwrap();
+    let model = FakeModel::start(vec![]);
+    let s = opened("loss", &settings(&model, dir.path()));
     s.inner.store.append(Message::user().with_text("first").with_generated_id_if_missing()).unwrap();
-    let anchor=s.last_stored_id().unwrap();
+    let anchor = s.last_stored_id().unwrap();
     s.inner.events.queue.lock().unwrap().ids.push("lost".into());
     s.inner.queue_turn_end(End::Stopped);
     s.inner.store.append(Message::user().with_text("later").with_generated_id_if_missing()).unwrap();
-    s.inner.finish(End::Stopped,None);
-    let ends:Vec<_>=s.drain_turns().into_iter().filter(|(e,_)|matches!(e,Event::Idle(_))).collect();
-    let first=ends[0].1.as_ref().unwrap();
-    assert_eq!(first.ids,["lost"]);
-    assert_eq!(first.anchor,anchor);
+    s.inner.finish(End::Stopped, None);
+    let ends: Vec<_> = s.drain_turns().into_iter().filter(|(e, _)| matches!(e, Event::Idle(_))).collect();
+    let first = ends[0].1.as_ref().unwrap();
+    assert_eq!(first.ids, ["lost"]);
+    assert_eq!(first.anchor, anchor);
     assert!(ends[1].1.is_none());
 }
 
 #[test]
 fn stop_blocks_a_new_title_reservation() {
-    let dir=tempfile::tempdir().unwrap();
-    let model=FakeModel::start(vec![]);
-    let mut config=settings(&model,dir.path());
-    config.max_turns=1;
-    let s=opened("title",&config);
+    let dir = tempfile::tempdir().unwrap();
+    let model = FakeModel::start(vec![]);
+    let mut config = settings(&model, dir.path());
+    config.max_turns = 1;
+    let s = opened("title", &config);
     s.inner.store.append(Message::user().with_text("title")).unwrap();
     s.stop();
     s.name_itself();

@@ -30,7 +30,13 @@ impl Provider for Reloading {
         tools: &[Tool],
     ) -> Result<MessageStream, ProviderError> {
         let client = self.session.client().map_err(ProviderError::Authentication)?;
-        client.provider.stream(model, system, messages, tools).await
+        let keys = self.session.redactor();
+        if keys.is_empty() {
+            return client.provider.stream(model, system, messages, tools).await;
+        }
+        let mut safe = messages.to_vec();
+        keys.messages(&mut safe).map_err(ProviderError::Authentication)?;
+        client.provider.stream(model, &keys.text(system), &safe, tools).await
     }
 
     async fn fetch_model_info(&self, name: &str) -> Result<ModelInfo, ProviderError> {

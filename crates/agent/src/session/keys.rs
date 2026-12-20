@@ -3,34 +3,43 @@
 //! not at all: a key is taken through here and nowhere else, and each one taken is kept out
 //! before the first request can carry it. A key used before stays out after it is replaced.
 
-use std::sync::{Arc,Mutex,Weak,OnceLock,atomic::{AtomicBool,AtomicU64,Ordering}};
+use std::sync::{
+    Arc, Mutex, OnceLock, Weak,
+    atomic::{AtomicBool, Ordering},
+};
 
 /// Shared by a tab and all its Task sessions, including paused runs.
 #[derive(Default)]
 pub(super) struct Family {
     pub(super) changed: OnceLock<Arc<AtomicBool>>,
-    epoch: AtomicU64,
+    epoch: Mutex<u64>,
     members: Mutex<Vec<Weak<Mutex<Redactor>>>>,
 }
 
 impl Family {
-    pub(super) fn join(&self, used:&Arc<Mutex<Redactor>>) {
-        let mut members=self.members.lock().unwrap();
+    pub(super) fn join(&self, used: &Arc<Mutex<Redactor>>) {
+        let mut members = self.members.lock().unwrap();
         for member in members.iter().filter_map(Weak::upgrade) {
-            let earlier=member.lock().unwrap().clone();
+            let earlier = member.lock().unwrap().clone();
             used.lock().unwrap().also(&earlier);
         }
         members.push(Arc::downgrade(used));
     }
 
-    pub(super) fn protect(&self,key:&Secret) {
+    pub(super) fn protect(&self, key: &Secret) {
         self.members.lock().unwrap().retain(|member| {
-            if let Some(used)=member.upgrade() { used.lock().unwrap().add(key); true } else {false}
+            if let Some(used) = member.upgrade() {
+                used.lock().unwrap().add(key);
+                true
+            } else {
+                false
+            }
         });
     }
 
-    pub(super) fn current(&self, keys:&Keys)->bool {
-        !self.changed.get().is_some_and(|f|f.load(Ordering::Acquire)) && keys.epoch==self.epoch.load(Ordering::Acquire)
+    pub(super) fn current(&self, keys: &Keys) -> bool {
+        let epoch = self.epoch.lock().unwrap();
+        !self.changed.get().is_some_and(|f| f.load(Ordering::Acquire)) && keys.epoch == *epoch
     }
 }
 
@@ -41,7 +50,7 @@ use crate::redact::Redactor;
 
 #[derive(Default)]
 pub(super) struct Keys {
-    pub(super) epoch:u64,
+    pub(super) epoch: u64,
     /// The key in use, once taken.
     pub(super) now: Option<Secret>,
     /// The client made for the key in use.
@@ -58,21 +67,25 @@ impl Inner {
         if let Some(client) = &keys.client {
             return Ok(client.clone());
         }
-        let key = self.take(&mut keys)?;
+        let key = self.resolve(&mut keys)?;
         let client =
             Arc::new(crate::provider::build_for_session(&self.config_with(key), &self.id).map_err(|e| e.to_string())?);
         keys.client = Some(client.clone());
         Ok(client)
     }
 
+    /// Opening registers the key before publication. Revalidate the binding at
+    /// dispatch too: Settings can remove and recreate an endpoint in between.
+    pub(super) fn prepare(&self) -> Result<Config, String> {
+        let key = self.resolve(&mut Keys::default())?;
+        Ok(self.config_with(key))
+    }
+
     /// The settings of a request of its own (a title, a side question), with the key in use.
     pub(super) fn own_config(&self) -> Result<Config, String> {
         let mut keys = self.keys.lock().unwrap();
         self.settled(&mut keys);
-        let key = match &keys.now {
-            Some(now) => now.clone(),
-            None => self.take(&mut keys)?,
-        };
+        let key = self.resolve(&mut keys)?;
         Ok(self.config_with(key))
     }
 
@@ -83,13 +96,15 @@ impl Inner {
 
     /// A replaced key is taken as new: nothing made for the old one is used again.
     fn settled(&self, keys: &mut Keys) {
-        let family=&self.calls.credentials;
+        let family = &self.calls.credentials;
+        // Consuming the notification and advancing the generation must be atomic to siblings.
+        let mut generation = family.epoch.lock().unwrap();
         if family.changed.get_or_init(Default::default).swap(false, Ordering::AcqRel) {
-            family.epoch.fetch_add(1,Ordering::AcqRel);
+            *generation += 1;
         }
-        let epoch=family.epoch.load(Ordering::Acquire);
-        if keys.epoch!=epoch {
-            *keys = Keys{epoch,..Default::default()};
+        let epoch = *generation;
+        if keys.epoch != epoch {
+            *keys = Keys { epoch, ..Default::default() };
         }
     }
 
@@ -101,11 +116,17 @@ impl Inner {
 
     /// Reads the key (the saved one through the tab's loader) and keeps it out from here on,
     /// before any request can carry it.
-    fn take(&self, keys: &mut Keys) -> Result<Secret, String> {
+    fn resolve(&self, keys: &mut Keys) -> Result<Secret, String> {
+        if let Some(now) = &keys.now {
+            return Ok(now.clone());
+        }
         let key = match &self.key_loader {
             Some(load) => load()?,
             None => self.config.api_key.clone(),
         };
+        if !Redactor::can_hide(&key) {
+            return Err(crate::redact::RESERVED_KEY.into());
+        }
         self.calls.credentials.protect(&key);
         self.tools.context().command_output.remember_key(&key);
         keys.now = Some(key.clone());

@@ -193,13 +193,14 @@ fn a_tab_opened_during_a_key_save_waits_and_then_keeps_the_key_out() {
     };
     let (wake, told) = woke();
     let s = Session::open_tab("s".into(), config(&model.url, &dir.0), Some(&file), wake, Some(load)).unwrap();
-    s.send("Too soon");
+    s.send(format!("Too soon {key}"));
     let events = until_idle(&s, &told);
     assert!(
         matches!(events.last(), Some(Event::Idle(End::Failed { message, .. })) if message.contains("save is in progress")),
         "{events:?}"
     );
     assert!(model.requests().is_empty(), "nothing is sent without the key");
+    assert!(texts(&dir.0).iter().all(|text| !text.contains(key)));
     ready.store(true, Ordering::SeqCst);
     s.send("Now");
     assert!(matches!(until_idle(&s, &told).last(), Some(Event::Idle(End::Done))));

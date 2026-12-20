@@ -100,6 +100,9 @@ pub struct Meter {
     pub compact: std::sync::atomic::AtomicBool,
     /// Access to the session for history reads and close, while the pane owns it.
     session: Mutex<Weak<Session>>,
+    // A save may finish between the opening worker's read and publication.
+    opening_keys: Mutex<Vec<claude_switch_agent::Secret>>,
+    pub(crate) preparing_key: std::sync::atomic::AtomicBool,
     /// Since when the tab is idle, for the cold-cache rule; `None` while a turn runs.
     pub idle_since: Mutex<Option<std::time::Instant>>,
     /// A summary the window wrote and the version it was written from, or why none was, with
@@ -112,6 +115,23 @@ pub struct Meter {
 
 impl Meter {
     pub(crate) fn session(&self) -> Option<Arc<Session>> {
+        if self.preparing_key.load(std::sync::atomic::Ordering::Acquire) {
+            return None;
+        }
+        self.opening_session()
+    }
+
+    pub(crate) fn protect_key(&self, key: claude_switch_agent::Secret) -> Option<Arc<Session>> {
+        let mut pending = self.opening_keys.lock().unwrap();
+        let Some(session) = self.opening_session() else {
+            pending.push(key);
+            return None;
+        };
+        session.protect_key(&key);
+        Some(session)
+    }
+
+    pub(crate) fn opening_session(&self) -> Option<Arc<Session>> {
         self.session.lock().unwrap().upgrade()
     }
 
@@ -254,6 +274,7 @@ struct Inner {
     child_built: Option<(String, u64)>,
     /// An undo asked for while a turn ran: staged once the turn is over.
     pending_undo: Option<(String, bool)>,
+    mask_revision: usize,
     /// How many pages of prompts are drawn, from the newest (Earlier adds one).
     pages: usize,
     /// Prompts in a page: `PAGE_PROMPTS`, fewer in tests.
@@ -353,7 +374,13 @@ impl NativePort {
         wake: Wake,
     ) -> NativePort {
         let session = Arc::new(session);
-        *meter.session.lock().unwrap() = Arc::downgrade(&session);
+        {
+            let mut pending = meter.opening_keys.lock().unwrap();
+            for key in pending.drain(..) {
+                session.protect_key(&key);
+            }
+            *meter.session.lock().unwrap() = Arc::downgrade(&session);
+        }
         let mut status = Status {
             link: LinkState::Ready { version: "native".into() },
             loaded: true,
@@ -403,6 +430,7 @@ impl NativePort {
             meter,
             pages: 1,
             pending_undo: None,
+            mask_revision: 0,
             mcp_waiting: Vec::new(),
             viewing: None,
             child_built: None,
@@ -454,7 +482,7 @@ impl Inner {
     }
 
     fn notice(&mut self, text: &str) {
-        self.status.notice = Some(text.to_owned());
+        self.status.notice = Some(self.session.mask_text(text));
         self.status_changed = true;
     }
 
@@ -520,7 +548,7 @@ impl Inner {
         let idle = !self.session.is_running();
         let pictures =
             text.pictures.iter().filter_map(|p| Some((p.media_type.clone(), STANDARD.encode(p.bytes()?)))).collect();
-        let prompt = claude_switch_agent::Prompt { text: text.full.clone(), pictures };
+        let prompt = claude_switch_agent::Prompt { text: self.session.mask_text(&text.full), pictures };
         let submission = if let Some(expected) = expected {
             self.session.prepare_action().and_then(|_| {
                 let boundary = self.session.undo_boundary();
@@ -607,6 +635,11 @@ impl Inner {
     }
 
     fn set_outgoing(&mut self, id: &str, text: PromptText, state: SendState) {
+        let mut text = text;
+        if let std::borrow::Cow::Owned(clean) = self.session.masked(&text.full) {
+            text.full = clean;
+            text.pastes.clear();
+        }
         match self.status.outgoing.iter_mut().find(|o| o.id == id) {
             Some(o) => o.state = state,
             None => self.status.outgoing.push(Outgoing { id: id.to_owned(), text, state }),
@@ -634,6 +667,10 @@ impl Inner {
     /// form for questions, else a permission card.
     fn add_ask(&mut self, session: &str, id: String, name: String, input: Value, subagent: Option<String>) {
         self.ask_revision += 1;
+        let mut input = input;
+        let original = input.clone();
+        self.session.mask_value(&mut input);
+        let masked = input != original;
         let key = AskKey { session: session.to_owned(), id: id.clone(), revision: self.ask_revision };
         if name == question::NAME {
             match question::questions(&input) {
@@ -659,7 +696,7 @@ impl Inner {
             }
             return;
         }
-        let save = if subagent.is_some() {
+        let save = if masked || subagent.is_some() {
             // A subagent's card offers no Always: the rule would be the tab's, decided on a
             // call the user may not be reading closely.
             Vec::new()
@@ -676,7 +713,8 @@ impl Inner {
             .find_map(|k| input[*k].as_str())
             .map(|s| vec![s.to_owned()])
             .unwrap_or_default();
-        let for_session = name == claude_switch_agent::tools::bash::NAME
+        let for_session = !masked
+            && name == claude_switch_agent::tools::bash::NAME
             && !resources.is_empty()
             && self.session.rules().read().unwrap().auto;
         self.status.asks.push(Ask::Permission(PermissionAsk {
@@ -709,7 +747,7 @@ impl Inner {
                 id: c.id.clone(),
                 parent: self.session.id().to_owned(),
                 name: c.kind.clone(),
-                title: c.title.clone(),
+                title: self.session.mask_text(&c.title),
                 state: match c.state {
                     SubState::Waiting => ChildState::Waiting,
                     SubState::Running | SubState::Asking => ChildState::Running,
@@ -1140,10 +1178,10 @@ impl Inner {
     #[cfg(test)]
     fn event(&mut self, e: Event) {
         let loss = (!self.session.streamed_was_saved()).then(|| claude_switch_agent::session::TurnLoss {
-            ids:self.session.unstored(&self.live.iter().map(|l|l.0.clone()).collect::<Vec<_>>()),
-            anchor:self.session.last_stored_id().unwrap_or_default()
+            ids: self.session.unstored(&self.live.iter().map(|l| l.0.clone()).collect::<Vec<_>>()),
+            anchor: self.session.last_stored_id().unwrap_or_default(),
         });
-        self.turn_event(e,loss);
+        self.turn_event(e, loss);
     }
 
     fn turn_event(&mut self, e: Event, loss: Option<claude_switch_agent::session::TurnLoss>) {
@@ -1209,7 +1247,7 @@ impl Inner {
             Event::Woke => self.start_turn(),
             Event::Mcp => self.mcp_panel(),
             Event::Title(title) => {
-                self.status.title = Some(title);
+                self.status.title = Some(self.session.mask_text(&title));
                 self.status_changed = true;
             }
             Event::Idle(end) => {
@@ -1240,7 +1278,8 @@ impl Inner {
                 // drain builds the conversation again.
                 let unsaved: Vec<_> = if let Some(loss) = loss {
                     let unstored = loss.ids;
-                    self.live.iter()
+                    self.live
+                        .iter()
                         .filter(|(message, text, _)| unstored.contains(message) && !text.trim().is_empty())
                         .map(|(message, text, thought)| claude_switch_agent::unsaved::Unsaved {
                             id: message.clone(),
@@ -1269,7 +1308,7 @@ impl Inner {
                             self.exhausted(&message);
                             "This account is out of usage for now.".to_owned()
                         }
-                        Failure::Other => message.chars().take(300).collect(),
+                        Failure::Other => self.session.masked(&message).chars().take(300).collect(),
                     }),
                 };
                 if let Some(reason) = &reason {
@@ -1282,8 +1321,8 @@ impl Inner {
                         Some(reason) => format!("{NOT_SAVED} {reason}"),
                         None => NOT_SAVED.to_owned(),
                     };
-                    self.session.keep_unsaved(pieces, notice.clone());
-                    self.notice(&notice);
+                    self.session.keep_unsaved(pieces, notice);
+                    self.status.notice = self.session.unsaved_notice();
                 }
                 if !self.live.is_empty() {
                     self.live.clear();
@@ -1388,6 +1427,47 @@ impl Inner {
     }
 
     fn drain(&mut self) -> Vec<Update> {
+        let revision = self.session.mask_revision();
+        if revision != self.mask_revision {
+            self.mask_revision = revision;
+            self.children();
+            self.shells();
+            self.notices_changed = true;
+            self.child_built = None;
+            self.built = self.built.map(|_| u64::MAX);
+            self.status.notice = self.status.notice.as_deref().map(|text| self.session.mask_text(text));
+            for entry in &mut self.status.outgoing {
+                if let std::borrow::Cow::Owned(clean) = self.session.masked(&entry.text.full) {
+                    entry.text.full = clean;
+                    entry.text.pastes.clear();
+                }
+            }
+            for ask in &mut self.status.asks {
+                if let Ask::Form(form) = ask
+                    && let Some(questions) = self.forms.get_mut(&form.key)
+                {
+                    for q in questions.iter_mut() {
+                        q.header = self.session.mask_text(&q.header);
+                        q.question = self.session.mask_text(&q.question);
+                        for (label, description) in &mut q.options {
+                            *label = self.session.mask_text(label);
+                            *description = self.session.mask_text(description);
+                        }
+                    }
+                    form.fields = form_ask(form.key.clone(), questions).fields;
+                }
+                if let Ask::Permission(card) = ask {
+                    for resource in &mut card.resources {
+                        if let std::borrow::Cow::Owned(clean) = self.session.masked(resource) {
+                            *resource = clean;
+                            card.save.clear();
+                            card.for_session = false;
+                        }
+                    }
+                }
+            }
+            self.status_changed = true;
+        }
         if self.built.is_none() {
             self.meter.notices.lock().unwrap().instructions.get_or_insert_with(|| {
                 self.session.take_instruction_notes().iter().map(|n| Notice::new(n.text())).collect()
@@ -1401,8 +1481,8 @@ impl Inner {
             }
         }
         self.finish_picture_wait();
-        for (e,loss) in self.session.drain_turns() {
-            self.turn_event(e,loss);
+        for (e, loss) in self.session.drain_turns() {
+            self.turn_event(e, loss);
         }
         self.refresh_bash_asks();
         // Another action may have refreshed a reader after taking over the file.
@@ -1774,7 +1854,14 @@ impl Inner {
                     Some((Ending::Killed | Ending::Lost, at)) => (ChildState::Stopped, Some(at)),
                     Some((_, at)) => (ChildState::Failed, Some(at)),
                 };
-                Shell { id: s.id, state, ended, script: false, title: s.title, started: Some(s.started_ms) }
+                Shell {
+                    id: s.id,
+                    state,
+                    ended,
+                    script: false,
+                    title: self.session.mask_text(&s.title),
+                    started: Some(s.started_ms),
+                }
             })
             .collect();
         if shells != self.status.panels.shells {
@@ -1890,12 +1977,13 @@ impl Inner {
         // Streamed pieces of messages the stored conversation does not have yet.
         self.live.retain(|(m, _, _)| !known.contains(m));
         for (k, (message, text, thought)) in self.live.iter().enumerate() {
+            let text = self.session.masked(text);
             let id = ItemId { offset: next as u64 + 1, block: k };
             message_ids.insert(id.offset, message.clone());
             let kind = if *thought {
-                ItemKind::Notice { kind: NoticeKind::Thought, text: text.clone() }
+                ItemKind::Notice { kind: NoticeKind::Thought, text: text.into_owned() }
             } else {
-                ItemKind::Assistant { markdown: text.clone(), thought: false }
+                ItemKind::Assistant { markdown: text.into_owned(), thought: false }
             };
             items.insert(id, Item { timestamp: None, kind });
         }
@@ -1920,7 +2008,10 @@ impl Inner {
             }
             items.insert(
                 ItemId { offset: at, block: usize::MAX - (count - 1 - k) },
-                Item { timestamp: None, kind: ItemKind::Notice { kind: NoticeKind::Info, text: notice.text.clone() } },
+                Item {
+                    timestamp: None,
+                    kind: ItemKind::Notice { kind: NoticeKind::Info, text: self.session.mask_text(&notice.text) },
+                },
             );
         }
         drop(notices);

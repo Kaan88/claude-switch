@@ -133,7 +133,7 @@ impl Kept {
     ) {
         self.known = known;
         self.next = next;
-        self.emitted=live.len();
+        self.emitted = live.len();
         self.running = running;
         self.revert = facing.0;
         self.pages = facing.1;
@@ -185,6 +185,8 @@ impl Inner {
         };
         let mut upsert = Vec::new();
         for (block, (_, text, thought)) in self.live.iter().enumerate() {
+            let clean = self.session.masked(text);
+            let text = clean.as_ref();
             let id = ItemId { offset: next, block };
             // The item of the piece before is appended to, not made again from the whole answer: the
             // one copy of the text a piece costs is the one that goes to the pane.
@@ -194,12 +196,12 @@ impl Inner {
                 .filter(|item| item.timestamp.is_none() && shows_piece(&item.kind, *thought))
                 .and_then(|item| text_of(&mut item.kind, *thought));
             match shown {
-                Some(shown) if shown.as_str() == text.as_str() => continue,
+                Some(shown) if shown.as_str() == text => continue,
                 Some(shown) => {
                     if text.starts_with(shown.as_str()) {
                         shown.push_str(&text[shown.len()..]);
                     } else {
-                        *shown = text.clone();
+                        *shown = text.to_owned();
                     }
                 }
                 None => {
@@ -209,9 +211,9 @@ impl Inner {
             upsert.push((id, self.items[&id].clone()));
         }
         // The streamed pieces of the build before that are gone now.
-        let remove: Vec<ItemId> = (self.live.len()..self.kept.emitted)
-            .map(|block| ItemId { offset: next, block }).collect();
-        self.kept.emitted=self.live.len();
+        let remove: Vec<ItemId> =
+            (self.live.len()..self.kept.emitted).map(|block| ItemId { offset: next, block }).collect();
+        self.kept.emitted = self.live.len();
         for id in &remove {
             self.items.remove(id);
         }

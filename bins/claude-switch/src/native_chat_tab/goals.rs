@@ -5,7 +5,8 @@ use crate::native_chat::goal::{END_ACTIVE, END_PAUSED, FRESH, Goal, PAUSE, RESUM
 impl AppState {
     pub(crate) fn native_goal(&self, id: u64) -> Option<String> {
         let live = self.native_lives.get(&id)?;
-        Some(live.meter.goal.lock().unwrap().as_ref().map(|g| g.text.clone()).unwrap_or_default())
+        let session = live.meter.session()?;
+        Some(live.meter.goal.lock().unwrap().as_ref().map(|g| session.mask_text(&g.text)).unwrap_or_default())
     }
 
     pub(crate) fn native_goal_active(&self, id: u64) -> bool {
@@ -25,7 +26,8 @@ impl AppState {
     fn start_native_goal(&mut self, id: u64, text: &str, fresh: bool) {
         let Some(native) = self.tabs.get(id).and_then(|t| t.native.clone()) else { return };
         let Some(live) = self.native_lives.get(&id) else { return };
-        let changed = if let Some(text) = claude_switch_core::goal::clean(text) {
+        let Some(session) = live.meter.session() else { return };
+        let changed = if let Some(text) = claude_switch_core::goal::clean(&session.mask_text(text)) {
             if live.writing() {
                 self.toast("Wait for the summary to finish.".into(), std::time::Instant::now());
                 return;
@@ -50,7 +52,10 @@ impl AppState {
                     return;
                 }
             };
-            let Some(session) = live.meter.session() else { return };
+            if let Err(why) = session.writer_status() {
+                self.error("Could not start the goal", why);
+                return;
+            }
             let text = session.mask_text(&text);
             if !session.request_goal(fresh) {
                 return;
