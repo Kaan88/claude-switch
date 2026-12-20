@@ -559,6 +559,7 @@ impl AppState {
             Msg::Woke => {
                 use crate::keytrace::time;
                 let changed = time("take_switch_update", || self.take_switch_update(cx.now()))
+                    | time("collect_config", || self.collect_config())
                     | time("take_jobs", || self.take_jobs())
                     | time("take_launch_profiles", || self.take_launch_profiles(cx.now()))
                     | time("take_workers", || self.take_workers())
@@ -571,7 +572,6 @@ impl AppState {
                     | time("take_background_handovers", || self.take_background_handovers())
                     | time("autosave_collect", || self.autosave_collect(cx.now()))
                     | time("collect_marks", || self.collect_marks())
-                    | time("collect_config", || self.collect_config())
                     | time("take_opencode_job", || self.take_opencode_job(cx.now()))
                     | time("take_new_session_job", || self.take_new_session_job(cx.now()))
                     | time("take_codex_openings", || self.take_codex_openings(cx.now()))
@@ -815,6 +815,7 @@ impl AppState {
 
     fn finish_exit(&mut self, cx: &mut Cx<'_, Msg>) {
         // Saves still under way on the writer thread land first, in their order.
+        self.drain_config();
         crate::dialogs::finish_key_jobs(self);
         self.drain_marks();
         self.drain_config();

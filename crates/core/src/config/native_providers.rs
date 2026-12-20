@@ -29,6 +29,8 @@ pub struct Provider {
     pub typed: Vec<String>,
     /// Credential name when it differs from the endpoint's display name.
     pub key_name: Option<String>,
+    /// The first key save has not yet been confirmed.
+    pub key_pending: bool,
 }
 
 const MAX_VALUES: usize = 16;
@@ -97,7 +99,13 @@ impl NativeAgent {
                 chatgpt: false,
                 models: read_models(&e["models"]),
                 cold_minutes: read_cold_minutes(&e["coldMinutes"]),
-                provider: Some(Provider { id, values, typed: typed.collect(), key_name }),
+                provider: Some(Provider {
+                    id,
+                    values,
+                    typed: typed.collect(),
+                    key_name,
+                    key_pending: e["keyPending"] == true,
+                }),
             });
         }
         self
@@ -108,7 +116,7 @@ impl NativeAgent {
             let p = e.provider.as_ref()?;
             let values: serde_json::Map<String, Value> =
                 p.values.iter().map(|(k, v)| (k.clone(), Value::String(v.clone()))).collect();
-            Some(json!({
+            let mut row = json!({
                 "name": e.name,
                 "provider": p.id,
                 "values": values,
@@ -118,7 +126,11 @@ impl NativeAgent {
                 "keyName": p.key_name,
                 "coldMinutes": e.cold_minutes,
                 "models": models_json(&e.models),
-            }))
+            });
+            if p.key_pending {
+                row["keyPending"] = json!(true);
+            }
+            Some(row)
         });
         list.collect()
     }
@@ -147,6 +159,7 @@ mod tests {
                 values: vec![("X_HOST".into(), "http://h".into())],
                 typed: vec!["m".into()],
                 key_name: None,
+                key_pending: false,
             }),
             ..Endpoint::default()
         }

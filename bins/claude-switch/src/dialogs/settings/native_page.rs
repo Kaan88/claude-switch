@@ -256,6 +256,13 @@ pub(super) fn key_rows(st: &AppState, i: usize, e: &Endpoint) -> Vec<Row> {
     let key_state = match (&e.key_env, saved) {
         (Some(var), _) => format!("Key: from {var}"),
         (None, true) => "Key: saved".to_owned(),
+        (None, false) if e.provider.as_ref().is_some_and(|p| p.key_pending) => {
+            if page.key_is_changing(&secret) {
+                "Key: saving".into()
+            } else {
+                "Key: enter the key again".into()
+            }
+        }
         (None, false) => "Key: not set".to_owned(),
     };
     rows.push(Row::action(id(i, SAVE_KEY), key_state, "Save key"));

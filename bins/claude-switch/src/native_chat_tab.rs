@@ -109,6 +109,9 @@ pub(crate) fn key_of(source: &crate::source::Source, e: &Endpoint) -> Result<Str
             &e.secret(),
             &claude_switch_agent::providers::origin(&e.base_url).unwrap_or_default(),
         ) {
+            Ok(None) if e.provider.as_ref().is_some_and(|p| p.key_pending) => {
+                Err("Enter the API key again in Settings.".into())
+            }
             Ok(key) => Ok(key.unwrap_or_default()),
             Err(e) if e.kind() == std::io::ErrorKind::InvalidInput => Err(e.to_string()),
             Err(e) => Err(format!("The saved key could not be read: {e}")),
