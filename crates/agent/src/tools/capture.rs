@@ -75,17 +75,6 @@ impl Capture {
         if cx.is_private(&dir) {
             return Err(io::Error::other("command output folder is inside Switch settings"));
         }
-        static SWEEPER: OnceLock<()> = OnceLock::new();
-        SWEEPER.get_or_init(|| {
-            sweep(&dir);
-            let dir = dir.clone();
-            std::thread::spawn(move || {
-                loop {
-                    std::thread::sleep(Duration::from_secs(3600));
-                    sweep(&dir);
-                }
-            });
-        });
         let session = cx.capture_space.output_dir(&dir)?;
         Self::in_dir(&dir, &session, budget::COMMAND)
     }
@@ -111,11 +100,9 @@ impl Capture {
 
     pub fn push(&mut self, bytes: &[u8]) {
         if self.failure.is_none() {
-            let result = budget::lock(&self.root).and_then(|_quota| {
-                let growth = (bytes.len() as u64).min(self.max_bytes.saturating_sub(self.size));
-                budget::reserve(&self.root, growth, budget::free_space(&self.root)?, budget::FOLDER, budget::FREE)?;
-                self.save(bytes)
-            });
+            let growth = (bytes.len() as u64).min(self.max_bytes.saturating_sub(self.size));
+            let (root, path) = (self.root.clone(), self.path.clone());
+            let result = budget::grow(&root, &path, growth, || self.save(bytes));
             if let Err(error) = result {
                 self.failure = Some(error);
             } else {
@@ -173,11 +160,26 @@ impl Capture {
         if let Some(file) = self.file.take() {
             let _ = file.set_modified(SystemTime::now());
         }
+    }
+
+    pub fn released_summary(&mut self) {
+        if self.file.is_some() || self.lease.is_none() {
+            return;
+        }
+        self.release();
+    }
+
+    fn release(&mut self) {
+        let unlock = |lease: Option<File>| {
+            if let Some(file) = lease {
+                let _ = file.unlock();
+            }
+        };
         if let Ok(_quota) = budget::lock(&self.root) {
-            drop(self.lease.take());
+            unlock(self.lease.take());
             let _ = fs::remove_file(self.path.with_extension("active"));
         } else {
-            drop(self.lease.take());
+            unlock(self.lease.take());
         }
     }
 
@@ -377,20 +379,25 @@ fn continuation(b: u8) -> bool {
     b & 0xc0 == 0x80
 }
 
+pub(super) const OUTPUT_DIR: &str = "claude-switch-output";
+
 pub(super) fn root() -> PathBuf {
-    #[cfg(unix)]
-    {
-        // SAFETY: geteuid has no arguments and reads the current process identity.
-        let uid = unsafe { libc::geteuid() };
-        std::env::temp_dir().join(format!("claude-switch-output-{uid}"))
-    }
+    let home = std::env::home_dir().unwrap_or_default();
+    #[cfg(target_os = "macos")]
+    let cache = home.join("Library/Caches");
+    #[cfg(all(unix, not(target_os = "macos")))]
+    let cache = home.join(".cache");
     #[cfg(windows)]
-    {
-        std::env::temp_dir().join("claude-switch-output")
-    }
+    let cache = std::env::var_os("LOCALAPPDATA").map_or_else(|| home.join("AppData/Local"), PathBuf::from);
+    cache.join(OUTPUT_DIR)
 }
 
-fn directory() -> io::Result<PathBuf> {
+pub(super) fn directory() -> io::Result<PathBuf> {
+    let output = root();
+    if !output.is_absolute() {
+        return Err(io::Error::other("the user cache folder is unavailable"));
+    }
+    fs::create_dir_all(output.parent().expect("output has a cache parent"))?;
     #[cfg(unix)]
     let dir = {
         use std::os::unix::fs::{DirBuilderExt as _, MetadataExt as _};
@@ -414,7 +421,19 @@ fn directory() -> io::Result<PathBuf> {
         fs::create_dir_all(&dir)?;
         dir
     };
-    fs::canonicalize(dir)
+    let dir = fs::canonicalize(dir)?;
+    static SWEEPER: OnceLock<()> = OnceLock::new();
+    SWEEPER.get_or_init(|| {
+        sweep(&dir);
+        let dir = dir.clone();
+        std::thread::spawn(move || {
+            loop {
+                std::thread::sleep(Duration::from_secs(3600));
+                sweep(&dir);
+            }
+        });
+    });
+    Ok(dir)
 }
 
 fn sweep(dir: &Path) {
@@ -432,13 +451,13 @@ fn sweep(dir: &Path) {
 }
 
 #[cfg(unix)]
-fn private_file(path: &Path) -> io::Result<File> {
+pub(super) fn private_file(path: &Path) -> io::Result<File> {
     use std::os::unix::fs::OpenOptionsExt as _;
     fs::OpenOptions::new().create_new(true).read(true).write(true).mode(0o600).open(path)
 }
 
 #[cfg(windows)]
-fn private_file(path: &Path) -> io::Result<File> {
+pub(super) fn private_file(path: &Path) -> io::Result<File> {
     use std::os::windows::{ffi::OsStrExt as _, io::FromRawHandle as _};
     use std::ptr::null_mut;
     use windows_sys::Win32::Foundation::{GENERIC_READ, GENERIC_WRITE, INVALID_HANDLE_VALUE, LocalFree};
@@ -658,9 +677,25 @@ mod tests {
         sweep(dir.path());
         assert!(log.path.exists());
         log.finish();
+        log.released_summary();
         File::options().write(true).open(&log.path).unwrap().set_modified(expired).unwrap();
         sweep(dir.path());
         assert!(!log.path.exists());
+    }
+
+    #[test]
+    fn eviction_waits_for_the_finished_answer() {
+        let dir = TestFolder::new();
+        let mut log = Capture::in_dir(dir.path(), dir.path(), 20).unwrap();
+        log.save(b"answer").unwrap();
+        log.finish();
+        let _quota = budget::lock(dir.path()).unwrap();
+        assert!(!budget::remove_finished(&log.path).unwrap());
+        drop(_quota);
+        assert_eq!(log.preview_at(0, None), "answer");
+        log.released_summary();
+        let _quota = budget::lock(dir.path()).unwrap();
+        assert!(budget::remove_finished(&log.path).unwrap());
     }
 
     #[test]

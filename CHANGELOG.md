@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Native Bash approvals show and honor tighter sandbox settings as they change. Shell logs and background archives share a private user-cache quota, and Read can extract PDF pages on macOS.
+
 - Native tabs keep background results through model changes, undo, compaction and handover. Long reports stay readable after reopening, and a failed save leaves the current session open.
 
 - A native session has one writer across windows and headless jobs. A second tab can read it and continue when the first closes.

@@ -1,10 +1,11 @@
 use std::fs::{self, File, OpenOptions, TryLockError};
-use std::io;
+use std::io::{self, Read as _, Seek as _, Write as _};
 use std::path::{Path, PathBuf};
 
 pub(super) const COMMAND: u64 = 200_000_000;
 pub(super) const FOLDER: u64 = 2_000_000_000;
 pub(super) const FREE: u64 = 5_000_000_000;
+const RECOUNT_BYTES: u64 = 16 * 1024 * 1024;
 
 pub(super) fn lock(dir: &Path) -> io::Result<File> {
     let file = OpenOptions::new().read(true).write(true).create(true).truncate(false).open(dir.join(".quota"))?;
@@ -13,7 +14,10 @@ pub(super) fn lock(dir: &Path) -> io::Result<File> {
 }
 
 pub(super) fn name_is_capture(name: &str) -> bool {
-    name.strip_prefix("bash-").and_then(|s| s.strip_suffix(".log")).is_some_and(|s| uuid::Uuid::parse_str(s).is_ok())
+    name.strip_prefix("bash-")
+        .or_else(|| name.strip_prefix("ledger-"))
+        .and_then(|s| s.strip_suffix(".log"))
+        .is_some_and(|s| uuid::Uuid::parse_str(s).is_ok())
 }
 
 pub(super) fn lease(path: &Path) -> io::Result<File> {
@@ -63,11 +67,16 @@ pub(super) fn logs(root: &Path) -> io::Result<Vec<PathBuf>> {
     Ok(files)
 }
 
+#[cfg(test)]
 pub(super) fn reserve(root: &Path, growth: u64, free: u64, limit: u64, floor: u64) -> io::Result<()> {
     if free.saturating_sub(growth) < floor {
         return Err(io::Error::other("less than 5 GB of free disk space"));
     }
 
+    recount(root, growth, limit).map(|_| ())
+}
+
+fn recount(root: &Path, growth: u64, limit: u64) -> io::Result<u64> {
     let mut files = Vec::<(_, PathBuf, u64)>::new();
     for path in logs(root)? {
         let meta = fs::metadata(&path)?;
@@ -75,18 +84,90 @@ pub(super) fn reserve(root: &Path, growth: u64, free: u64, limit: u64, floor: u6
     }
     let mut used = files.iter().map(|(_, _, len)| len).sum::<u64>();
     if used.saturating_add(growth) <= limit {
-        return Ok(());
+        return Ok(used);
     }
     files.sort_unstable();
     for (_, path, len) in files {
         if remove_finished(&path)? {
             used -= len;
             if used.saturating_add(growth) <= limit {
-                return Ok(());
+                return Ok(used);
             }
         }
     }
     Err(io::Error::other("the command output folder has reached its 2 GB limit"))
+}
+
+/// The locked counter is shared by every process using the cache. Charge growth
+/// before writing so an interrupted writer can only overcount until the next scan.
+pub(super) fn grow<T>(root: &Path, path: &Path, growth: u64, write: impl FnOnce() -> io::Result<T>) -> io::Result<T> {
+    grow_with_free(root, path, growth, free_space(root)?, write)
+}
+
+fn grow_with_free<T>(
+    root: &Path,
+    path: &Path,
+    growth: u64,
+    free: u64,
+    write: impl FnOnce() -> io::Result<T>,
+) -> io::Result<T> {
+    let mut quota = lock(root)?;
+    if free.saturating_sub(growth) < FREE {
+        return Err(io::Error::other("less than 5 GB of free disk space"));
+    }
+    let mut state = [0; 24];
+    let cached = quota.read_exact(&mut state).is_ok();
+    let count = |at| u64::from_le_bytes(state[at..at + 8].try_into().unwrap());
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs();
+    let (mut used, mut bytes, mut checked) = (count(0), count(8), count(16));
+    if !cached || bytes >= RECOUNT_BYTES || now.saturating_sub(checked) >= 60 || used.saturating_add(growth) > FOLDER {
+        used = recount(root, growth, FOLDER)?;
+        bytes = 0;
+        checked = now;
+    }
+    let size_before = fs::metadata(path)?.len();
+    let mut save = |total: u64| -> io::Result<()> {
+        quota.rewind()?;
+        let mut state = [0; 24];
+        for (slot, value) in state.chunks_exact_mut(8).zip([total, bytes.saturating_add(growth), checked]) {
+            slot.copy_from_slice(&value.to_le_bytes());
+        }
+        quota.write_all(&state)
+    };
+    save(used.saturating_add(growth))?;
+    let result = write();
+    let size_after = fs::metadata(path)?.len();
+    save(used.saturating_sub(size_before).saturating_add(size_after))?;
+    result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shared_quota_reuses_its_count_until_recount_is_due() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let first = root.join(format!("bash-{}.log", uuid::Uuid::new_v4()));
+        let external = root.join(format!("ledger-{}.log", uuid::Uuid::new_v4()));
+        File::create(&first).unwrap();
+        let write = || OpenOptions::new().append(true).open(&first)?.write_all(b"x");
+        let count = || {
+            let state = fs::read(root.join(".quota")).unwrap();
+            u64::from_le_bytes(state[..8].try_into().unwrap())
+        };
+        grow_with_free(root, &first, 1, u64::MAX, write).unwrap();
+        fs::write(external, b"abc").unwrap();
+        grow_with_free(root, &first, 1, u64::MAX, write).unwrap();
+        assert_eq!(count(), 2);
+        let mut quota = lock(root).unwrap();
+        quota.seek(io::SeekFrom::Start(8)).unwrap();
+        quota.write_all(&RECOUNT_BYTES.to_le_bytes()).unwrap();
+        drop(quota);
+        grow_with_free(root, &first, 1, u64::MAX, write).unwrap();
+        assert_eq!(count(), 6);
+    }
 }
 
 #[cfg(unix)]

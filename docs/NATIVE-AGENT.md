@@ -68,8 +68,9 @@ skills, and the tools of the tab's MCP servers.
   editor, Git and SSH credential prompts are disabled. Pass required input as arguments or through
   an explicit pipe or redirection.
 - **Long command output** shows the start and end, up to 50 KiB or 2,000 lines. Read can open the user-only
-  temporary log for seven days. At 200 MB per command, the log keeps the first and latest output
-  and reports dropped bytes. The 2 GB output folder evicts the oldest finished logs first.
+  cache log for seven days. At 200 MB per command, the log keeps the first and latest output
+  and reports dropped bytes. Shell logs and background archives share one 2 GB user cache.
+  Cleanup protects command logs until their result can read the output.
   Saving stops if less than 5 GB of disk space would remain. The model still sees a bounded preview.
   Read, Grep and Glob can access a
   session's own command logs and its subagents' logs.
@@ -77,7 +78,7 @@ skills, and the tools of the tab's MCP servers.
 - **Undo** keeps a file if it was changed outside the tools between edits in the same turn.
 - **Pictures and PDFs.** Read sends PNG, JPEG, GIF or WebP files up to 5 MiB to models with
   confirmed picture support. It extracts text from PDFs up to 16 MiB in a separate process
-  with a 384 MiB memory limit and an eight-second deadline. Use `pages` with a page
+  with an eight-second deadline and a 384 MiB memory limit (a cumulative allocation budget on macOS). Use `pages` with a page
   number or range such as `3-8`, up to 20 pages at a time.
   Switching to a known text-only model replaces old pictures with a marker in its requests.
 

@@ -432,10 +432,12 @@ impl History {
     }
 
     pub(crate) fn work(&self, item: &Record) -> io::Result<()> {
-        if let (Some(archive), Some(name)) = (&item.archive, &item.file) {
-            archive.save(&self.path, name, &self.redactor)?;
-        }
         let mut record = json!({"type": OWN_TYPE, "op":"work", "sessionId": self.session_id, "item": item});
+        if let (Some(archive), Some(name)) = (&item.archive, &item.file)
+            && archive.save(&self.path, name, &self.redactor).is_err()
+        {
+            record["item"]["file"] = Value::Null;
+        }
         if let Value::String(output) = &mut record["item"]["output"] {
             self.redactor.output(output);
         }

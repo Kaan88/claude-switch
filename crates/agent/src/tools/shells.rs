@@ -462,14 +462,14 @@ impl Background {
 
     pub(crate) fn command_preview(&self, read: usize) -> Option<(String, usize)> {
         let mut capture = self.capture.as_ref()?.lock().unwrap();
-        Some((capture.preview_at(read, None), capture.total()))
+        let text = capture.preview_at(read, None);
+        capture.released_summary();
+        Some((text, capture.total()))
     }
 
     /// All the output that is kept.
     pub(crate) fn output(&self) -> String {
-        self.capture
-            .as_ref()
-            .map_or_else(|| self.out.lock().unwrap().whole(), |c| c.lock().unwrap().preview(false, false, None))
+        self.capture.as_ref().map_or_else(|| self.out.lock().unwrap().whole(), |_| self.command_preview(0).unwrap().0)
     }
 
     pub(crate) fn total(&self) -> usize {
@@ -1005,6 +1005,7 @@ impl BashOutput {
         let (text, lost, more, to) = if let Some(capture) = &shell.capture {
             let mut capture = capture.lock().unwrap();
             let text = capture.preview_at(from, filter.as_ref());
+            capture.released_summary();
             (text, 0, 0, capture.total())
         } else {
             let out = shell.out.lock().unwrap();
