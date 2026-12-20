@@ -337,6 +337,35 @@ fn ollama_is_asked_for_the_window_the_user_set_and_gets_no_key() {
 }
 
 #[test]
+fn an_ollama_subagent_uses_its_own_context_window() {
+    let show = || Reply::status(200, json!({"capabilities": ["tools"], "model_info": {}}));
+    let task = Call("call_1", "Task", json!({"description": "Child", "prompt": "Reply", "model": "qwen3:8b"}));
+    let server = FakeModel::start(vec![
+        show(),
+        fake::openai_turn(&[], &[task], Some(USAGE)),
+        show(),
+        fake::openai_turn(&["Child done."], &[], Some(USAGE)),
+        fake::openai_turn(&["Done."], &[], Some(USAGE)),
+    ]);
+    let folder = Folder::new("ollama-child");
+    let mut c = config(&server, "ollama", &[], "qwen3:32b");
+    c.cwd = folder.0.clone();
+    c.context_window = Some(32_768);
+    c.subagent_models = vec!["qwen3:8b".into()];
+    c.subagent_windows.insert("qwen3:8b".into(), 8_192);
+    let (session, wake) = open(c);
+    session.send("Ask a child.");
+    let events = until_idle(&session, &wake);
+    assert!(matches!(events.last(), Some(Event::Idle(End::Done))));
+    let requests: Vec<_> = server.model_requests().into_iter().filter(|r| !r.path.ends_with("/api/show")).collect();
+    assert_eq!(requests.len(), 3);
+    assert_eq!(requests[0].json()["options"]["num_ctx"], 32_768);
+    assert_eq!(requests[1].json()["model"], "qwen3:8b");
+    assert_eq!(requests[1].json()["options"]["num_ctx"], 8_192);
+    assert_eq!(requests[2].json()["options"]["num_ctx"], 32_768);
+}
+
+#[test]
 fn openrouter() {
     let server = FakeModel::start(openai_replies());
     let model = "anthropic/claude-sonnet-5.5";
