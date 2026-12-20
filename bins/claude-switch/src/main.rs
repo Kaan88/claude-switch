@@ -119,6 +119,10 @@ use crate::source::Source;
 use crate::state::AppState;
 
 fn main() {
+    #[cfg(windows)]
+    if std::env::args_os().nth(1).is_some_and(|a| a == claude_switch_agent::sandbox::windows::FLAG) {
+        std::process::exit(claude_switch_agent::sandbox::windows::entry());
+    }
     // Before any thread starts: the folders a login shell would have put on the PATH (Finder
     // and desktop-menu launches get a short one), so `claude` from the native installer is found.
     #[cfg(not(windows))]

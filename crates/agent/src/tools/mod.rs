@@ -137,7 +137,13 @@ impl Context {
             return Ok(Some(crate::sandbox::Sandbox::for_folder(&self.cwd, network)));
         }
         let auto = self.rules.as_ref().is_some_and(|r| r.read().unwrap().auto);
-        if !auto || bash::outside(&Value::Object(input.clone())) || crate::sandbox::available().is_err() {
+        if !auto || bash::outside(&Value::Object(input.clone())) {
+            return Ok(None);
+        }
+        #[cfg(windows)]
+        crate::sandbox::available()?;
+        #[cfg(not(windows))]
+        if crate::sandbox::available().is_err() {
             return Ok(None);
         }
         Ok(Some(crate::sandbox::Sandbox::for_folder(&self.cwd, network)))
@@ -499,6 +505,17 @@ pub fn shown(path: &Path) -> String {
 #[cfg(test)]
 mod sandbox_tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_auto_does_not_fall_back_if_unavailable() {
+        if crate::sandbox::available().is_err() {
+            let mut rules = crate::rules::Rules::default();
+            rules.auto = true;
+            let cx = Context::new(std::env::temp_dir()).with_rules(rules.shared());
+            assert!(cx.sandbox_for("unavailable", &serde_json::Map::new()).is_err());
+        }
+    }
 
     /// A call allowed only by auto mode runs in the sandbox even when auto mode was turned off
     /// before it ran (the window replaces the rules when Settings or a switch change).
