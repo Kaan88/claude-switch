@@ -841,7 +841,9 @@ impl AppState {
             return;
         }
         live.meter.compact.store(false, Ordering::Relaxed);
-        if live.history.as_ref().is_some_and(|history| history.is_current().ok() == Some(false)) {
+        if self.native_session(id).is_some_and(|session| session.flush_results().is_ok())
+            && live.history.as_ref().is_some_and(|history| history.is_current().ok() == Some(false))
+        {
             live.meter.history_changed.store(true, Ordering::Relaxed);
             self.opencode_chat_wake()();
             return;

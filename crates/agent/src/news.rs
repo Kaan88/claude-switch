@@ -24,7 +24,8 @@ use serde_json::{Value, json};
 
 use crate::tools::shells::{Background, Ending, MOVED, STARTED};
 
-/// The most of a command's output, from its end, in the message.
+/// A handed-over command carries its short preview and the old log's path.
+const COMMAND_OUTPUT: usize = 50 * 1024 + 1024;
 /// The most of an MCP call's answer (a worker's report).
 const CALL_OUTPUT: usize = 30_000;
 /// The message's note in its metadata, with what the window shows and the IDs told.

@@ -275,7 +275,7 @@ fn native_history_is_saved_before_summarizing_reopening_or_closing() {
     };
     assert!(!result_saved());
 
-    st.start_native_compaction(id);
+    st.start_native_compaction(id, None, Instant::now());
     assert!(!st.native_lives[&id].writing());
     st.start_native_handover(id);
     assert!(!st.native_lives[&id].writing());
@@ -290,7 +290,7 @@ fn native_history_is_saved_before_summarizing_reopening_or_closing() {
     assert_eq!(model.model_requests().len(), 1);
 
     session.fail_history_on(None);
-    st.start_native_compaction(id);
+    st.start_native_compaction(id, None, Instant::now());
     let (_, basis) = st.native_lives[&id].compaction.as_ref().unwrap();
     assert_eq!(*basis, session.version());
     assert!(result_saved());
@@ -713,7 +713,7 @@ fn an_automatic_compaction_stays_in_the_session_whatever_where_it_continues_says
         assert_eq!(native.session, saved.session, "{continue_in:?}: the same session");
         assert!(!st.native_lives[&id].offered, "{continue_in:?}: so the point can trigger again");
         assert!(notice(&st, id).is_none(), "{continue_in:?}: nothing said in the chat");
-        let shown = reopened(&saved.session, &model, &file);
+        let shown = st.native_session(id).unwrap().shown();
         let summaries: Vec<String> = shown
             .iter()
             .filter_map(|s| match &s.kind {
@@ -736,6 +736,7 @@ fn an_automatic_compaction_stays_in_the_session_whatever_where_it_continues_says
         assert!(st.native_lives[&id].compaction.is_some(), "{continue_in:?}: a second summary is written");
         wait(&mut st, "compacted again", |st| st.native_lives[&id].meter.tokens.load(Ordering::Relaxed) == 0);
         assert_eq!(st.tabs.get(id).unwrap().native.as_ref().unwrap().session, saved.session);
+        st.close_tab_now(id);
         let shown = reopened(&saved.session, &model, &file);
         let summaries: Vec<String> = shown
             .iter()

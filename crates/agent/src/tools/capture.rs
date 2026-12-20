@@ -635,6 +635,20 @@ mod tests {
     }
 
     #[test]
+    fn a_saved_capture_resolves_only_in_its_own_session() {
+        let dir = TestFolder::new();
+        let owner = super::super::Context::new(dir.path().to_path_buf());
+        let other = super::super::Context::new(dir.path().to_path_buf());
+        let mut capture = Capture::new(&owner).unwrap();
+        capture.push(b"the saved command output");
+        capture.finish();
+        let mut reopened = Capture::restore(&owner, capture.saved().unwrap()).unwrap();
+        assert_eq!(reopened.preview_at(4, None), "saved command output");
+        assert!(Capture::restore(&other, capture.saved().unwrap()).is_none());
+        fs::remove_file(&capture.path).unwrap();
+    }
+
+    #[test]
     fn sweeper_keeps_a_running_capture_past_its_retention_age() {
         let dir = TestFolder::new();
         let mut log = Capture::in_dir(dir.path(), dir.path(), 20).unwrap();
