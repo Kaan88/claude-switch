@@ -106,7 +106,24 @@ It waits for all tools, permissions and subagents in the step. It reserves at le
 the window for answers and tool results (64K on a 272K model). A rejected context gets one
 retry after compaction. If two attempts to write the summary fail, work stops with the session
 saved. Automatic handovers use the configured writer. Otherwise mid-turn summaries stay on
-the tab's own endpoint, as they do in headless jobs. The model also keeps up to a quarter of the running point in recent
+the tab's own endpoint, as they do in headless jobs.
+
+The tab's own writer sees the user and assistant text, tool arguments, results and failures.
+Switch compares the resolved address, wire format, model and key or live sign-in with the session
+before using this evidence. Pictures are represented by a label. Large results keep both ends,
+with more space for errors and the newest result in each part. On a 32K model each request
+uses at most 16,000 bytes including the handover instructions, leaving room for the answer.
+An outside writer receives only assistant text, focus and tool categories. Background parts
+use the same rule. Private parts have a separate cache beside the transcript. Neither earlier
+summary markers nor the local call list are sources for an outside writer.
+
+When a compaction summary has no useful fields, Switch asks once more for concrete findings.
+If it still gets no facts, the muted line says “Thin summary” and work continues with local history.
+The local list gives one identifying argument per earlier call, such as a file path, up to
+200 command characters, query, URL or the first MCP argument. Repeated reads of the same file
+are grouped by outcome. The oldest entries give way first.
+
+The model also keeps up to a quarter of the running point in recent
 tokens (at most 15,000), including whole tool exchanges. Large results are shortened individually in the model's
 copy. Earlier instructions, answers, rejection reasons and call outcomes are drawn from the
 original history. If a message is too long, the summary gives its SessionHistory range. Pictures
@@ -147,10 +164,10 @@ menu goes on in a new session in the same tab; `/compact` and the menu's **Compa
 short feedback.
 
 For long conversations with automatic handovers, and for headless jobs, the same writer
-starts on finished parts in the background. The session's private `.parts` file holds the
-summaries and intermediate merges. A growing final part waits until compaction. Short
+starts on finished parts in the background. The session’s `.own.parts` file holds summaries and
+intermediate merges from private evidence. The `.parts` file holds the outside writer’s work. A growing final part waits until compaction. Short
 conversations make no background requests. A change to the evidence or summary instructions
-invalidates the affected parts. The tab checks the current writer and consent before sending each part. Only the assistant text, focus and tool categories go to the writer. Local additions stay in the session.
+invalidates the affected parts. The tab checks the current writer and consent before sending each part. The same evidence limits apply as in foreground compaction.
 
 At the handover point a summary lands at once. On a tab whose history stays cached between turns
 (Claude and Codex through the claude-workers gateway, or ChatGPT signed in), an automatic summary
@@ -185,7 +202,8 @@ it starts that process again.
 - Each turn goes to the tab's endpoint.
 - WebFetch fetches the address the model asks for, after you allow it.
 - WebSearch sends the query to your search provider, after you allow it.
-- Summaries for compaction and handovers go to the handover writer in Settings.
+- The handover writer in Settings receives assistant text, focus and tool categories. Only the
+  session’s own model can also receive user text, arguments and results when it writes summaries.
 - Nothing else. Switch has no telemetry.
 
 ## Where things are kept

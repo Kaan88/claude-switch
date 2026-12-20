@@ -371,8 +371,7 @@ impl Handover {
         let mut merge_no = 0;
         let mut merge = |parts: &[[String; FIELDS]], end, depth, summarize: &mut _, cache: &mut parts::Cache<'_>| {
             merge_no += 1;
-            let evidence = serde_json::to_string(parts).expect("strings serialize");
-            let input = request(focus, "partial summaries in chronological order", &evidence, private.map(|_| budget));
+            let input = merge_request(focus, parts, private.map(|_| budget));
             cache.step(end, depth, &format!("Summary merge {merge_no}"), &input, summarize)
         };
         let mut visit = |part: &str, sealed| -> Result<(), String> {
@@ -566,6 +565,23 @@ pub fn find_focus(text: &str) -> Option<&str> {
 
 fn focus_payload(line: &str) -> Option<&str> {
     line.strip_prefix("/compact ").filter(|s| !s.trim().is_empty())
+}
+
+fn merge_request(focus: &str, parts: &[[String; FIELDS]], budget: Option<usize>) -> String {
+    let kind = "partial summaries in chronological order";
+    let mut evidence = serde_json::to_string(parts).expect("strings serialize");
+    // Keep both sides of a merge on small windows. A flat prefix would
+    // lose later corrections whenever the first summary is long.
+    if let Some(limit) = budget {
+        let overhead = request(focus, kind, "", budget).len();
+        let mut cap = FIELD_CUT;
+        while cap > 64 && serde_json::to_string(&evidence).expect("text").len() + overhead > limit {
+            cap /= 2;
+            let shorter: Vec<_> = parts.iter().map(|part| part.each_ref().map(|s| excerpt(s, cap))).collect();
+            evidence = serde_json::to_string(&shorter).expect("strings serialize");
+        }
+    }
+    request(focus, kind, &evidence, budget)
 }
 
 fn request(focus: &str, kind: &str, evidence: &str, private: Option<usize>) -> String {

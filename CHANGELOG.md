@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Native compaction gives the session’s own model file paths, arguments and findings even when it worked silently. Outside writers keep their existing consent limits. If a second request still returns no useful facts, a muted line marks the thin summary and the work continues.
 - Native tabs and headless jobs can compact during a long request and carry on without another prompt. The model keeps recent messages and tool results and can look up earlier work with SessionHistory. Long conversations can prepare summaries in the background. Undo works across summaries. The default limit is 1,000 calls including summaries and rejected requests. Small windows keep a shorter history. Two summaries in a row that leave more than three quarters of the compaction point in use stop the turn and show what takes space.
 - Native sessions keep earlier instructions, rejection reasons and tool screenshots across compaction, including embedded MCP images. Undo no longer copies the conversation. Older Switch versions may show undone turns if you reopen the session there. The context panel includes reported summary writer usage.
 - A native session has one writer across windows and headless jobs. A second tab can read it and continue when the first closes.

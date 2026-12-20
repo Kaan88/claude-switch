@@ -55,7 +55,8 @@ impl Evidence {
         focus: &str,
         mut send: impl FnMut(&Config, &str) -> Result<String, String>,
     ) -> Result<String, String> {
-        let budget = super::Policy::local_part_chars(writer);
+        // Leave room for the more explicit retry request.
+        let budget = super::Policy::local_part_chars(writer).saturating_sub(256);
         let send = |input: &str| send(writer, input);
         if !self.source.matches(writer) {
             return self.public.make(focus, budget, send);
@@ -171,4 +172,34 @@ fn parts(source: &Snapshot, budget: usize) -> Vec<String> {
     }
     out.push(part);
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use oi_kit_provider_types::conversation::message::Message;
+    use rmcp::model::{CallToolResult, ContentBlock};
+
+    #[test]
+    fn old_results_shrink_before_recent_results_and_errors() {
+        let result = |id, letter: &str, failed| {
+            let content = vec![ContentBlock::text(format!("start{}end", letter.repeat(8000)))];
+            let value = if failed { CallToolResult::error(content) } else { CallToolResult::success(content) };
+            Message::user().with_tool_response(id, Ok(value))
+        };
+        let config = Config::new(crate::Format::Anthropic, "", Default::default(), "test");
+        let source = Snapshot::new(
+            &config,
+            Conversation::new_unvalidated([
+                result("old", "x", false),
+                result("failure", "y", true),
+                result("recent", "z", false),
+            ]),
+        );
+        let text = parts(&source, 16_000).join("");
+        assert_eq!(text.matches("start").count(), 3);
+        assert_eq!(text.matches("end").count(), 3);
+        assert!(text.matches('x').count() < 1200);
+        assert!(text.matches('y').count() > 5500 && text.matches('z').count() > 3500);
+    }
 }
