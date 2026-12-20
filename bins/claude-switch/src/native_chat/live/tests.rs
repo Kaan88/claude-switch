@@ -401,15 +401,18 @@ fn streamed_pieces_update_as_a_whole_rebuild_would_over_a_random_sequence() {
     fresh.inner.lock().unwrap().pages = pages;
     let mut again = Shown::default();
     again.take(fresh.drain());
-    // What differs, item by item: the whole screens are too long to read.
-    let differs = |a: &BTreeMap<ItemId, Item>, b: &BTreeMap<ItemId, Item>| {
-        a.iter().filter(|(id, item)| b.get(id) != Some(item)).map(|(id, item)| format!("{id:?}: {item:?}"))
+    // What differs, item by item (the first four each way): the whole screens are too long to read.
+    let differs = |a: &BTreeMap<ItemId, Item>, b: &BTreeMap<ItemId, Item>| -> Vec<String> {
+        a.iter()
+            .filter(|(id, item)| b.get(id) != Some(item))
+            .map(|(id, item)| format!("{id:?}: {item:?}"))
+            .take(4)
+            .collect()
     };
-    let left = differs(&shown.items, &again.items).take(4).collect::<Vec<_>>();
-    let right = differs(&again.items, &shown.items).take(4).collect::<Vec<_>>();
+    let (first, second) = (differs(&shown.items, &again.items), differs(&again.items, &shown.items));
     assert!(
-        left.is_empty() && right.is_empty() && shown.ids == again.ids,
-        "the screen is the one a tab opened on the saved session shows; only the first: {left:?}; only the second: {right:?}; ids {:?} and {:?}",
+        first.is_empty() && second.is_empty() && shown.ids == again.ids,
+        "the screen is the one a tab opened on the saved session shows; only the first: {first:?}; only the second: {second:?}; ids {:?} and {:?}",
         shown.ids,
         again.ids
     );
