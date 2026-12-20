@@ -25,9 +25,15 @@ fn main() {
                 "instructions": "Echo repeats its text."
             }),
             "tools/list" => {
+                // The same schema with its keys in another order, as a server may list it on
+                // another day (the tests of what a request's start depends on).
+                let schema = if std::env::var_os("FAKE_MCP_OTHER_KEY_ORDER").is_some() {
+                    json!({"required": ["text"], "properties": {"text": {"type": "string"}}, "type": "object"})
+                } else {
+                    json!({"type": "object", "properties": {"text": {"type": "string"}}, "required": ["text"]})
+                };
                 let mut tools = vec![
-                    json!({"name": "echo", "description": "Says the text back", "inputSchema": {
-                        "type": "object", "properties": {"text": {"type": "string"}}, "required": ["text"]}}),
+                    json!({"name": "echo", "description": "Says the text back", "inputSchema": schema}),
                     json!({"name": "fail", "description": "Always fails", "inputSchema": {"type": "object", "properties": {}}}),
                 ];
                 if reversed {

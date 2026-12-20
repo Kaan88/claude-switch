@@ -328,6 +328,67 @@ fn mcp_tools_come_in_one_order() {
     assert_eq!(tools, r[1].json()["tools"].to_string());
 }
 
+/// A server's instructions went with the first of its tools as listed, and were lost whenever that
+/// one was held back: by the headless binary's exclusions, or by a subagent's list.
+#[test]
+fn a_servers_instructions_go_with_its_first_offered_tool() {
+    let server =
+        ServerSpec { name: "alpha".into(), command: env!("CARGO_BIN_EXE_fake-mcp").into(), ..ServerSpec::default() };
+    let format = Format::Anthropic;
+    let d = Dir::project("mcp-instructions");
+    let model = FakeModel::start((0..2).map(|_| reply(format, &["Hi."], &[])).collect());
+    for (i, (without, only)) in
+        [(vec!["mcp__alpha__echo".to_owned()], None), (Vec::new(), Some(vec!["mcp__alpha__fail".to_owned()]))]
+            .into_iter()
+            .enumerate()
+    {
+        let mut c = config(&model, format, &d.work());
+        c.mcp_servers = vec![server.clone()];
+        c.tools_without = without;
+        c.tools_only = only;
+        Tab::open(c, &d.0.join(format!("{i}.jsonl"))).turn("Hello");
+    }
+    let r = model.model_requests();
+    for r in &r {
+        let tools = r.json()["tools"].as_array().unwrap();
+        assert!(tools.iter().all(|t| t["name"] != "mcp__alpha__echo"), "held back: {tools:?}");
+        let fail = tools.iter().find(|t| t["name"] == "mcp__alpha__fail").expect("the other tool is offered");
+        assert!(fail["description"].as_str().unwrap().contains("Echo repeats its text."), "{fail}");
+    }
+}
+
+/// A server that lists the same schema with its keys in another order on another day gave other
+/// bytes, and the provider's cache was lost when the session was opened again.
+#[test]
+fn schema_keys_come_in_one_order_whatever_the_server_lists() {
+    let server = |other: bool| ServerSpec {
+        name: "alpha".into(),
+        command: env!("CARGO_BIN_EXE_fake-mcp").into(),
+        env: other
+            .then_some(("FAKE_MCP_OTHER_KEY_ORDER", "1"))
+            .into_iter()
+            .map(|(k, v)| (k.to_owned(), v.to_owned()))
+            .collect(),
+        ..ServerSpec::default()
+    };
+    let format = Format::Anthropic;
+    let d = Dir::project("mcp-keys");
+    let model = FakeModel::start((0..2).map(|_| reply(format, &["Hi."], &[])).collect());
+    for (i, other) in [false, true].into_iter().enumerate() {
+        let mut c = config(&model, format, &d.work());
+        c.mcp_servers = vec![server(other)];
+        Tab::open(c, &d.0.join(format!("{i}.jsonl"))).turn("Hello");
+    }
+    let r = model.model_requests();
+    let tools = r[0].json()["tools"].as_array().unwrap();
+    let echo = tools.iter().find(|t| t["name"] == "mcp__alpha__echo").unwrap();
+    assert_eq!(
+        echo["input_schema"].to_string(),
+        r#"{"properties":{"text":{"type":"string"}},"required":["text"],"type":"object"}"#
+    );
+    assert_eq!(r[0].json()["tools"].to_string(), r[1].json()["tools"].to_string(), "the same bytes");
+}
+
 /// The date and the branch are told once, after the user's words, again only when they changed, and
 /// never shown as something the user wrote.
 #[test]

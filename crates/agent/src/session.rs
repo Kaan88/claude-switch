@@ -541,7 +541,7 @@ impl Session {
         let mut names = self.inner.tools.names();
         if let Some(m) = &self.inner.config.shared_mcp {
             let without = &self.inner.config.tools_without;
-            names.extend(m.tools().into_iter().map(|t| t.name.to_string()).filter(|n| !without.contains(n)));
+            names.extend(m.tools(|name| !without.iter().any(|n| n == name)).into_iter().map(|t| t.name.to_string()));
         }
         names
     }

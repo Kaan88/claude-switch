@@ -178,23 +178,27 @@ impl Mcp {
             .await;
     }
 
-    /// The servers' tools under their session names. A server's own instructions go at the end
-    /// of its first tool's description, so the model reads them and the system prompt stays the
-    /// same.
-    pub(crate) fn tools(&self) -> Vec<Tool> {
+    /// The servers' tools under their session names, those that `offered` keeps. A server's own
+    /// instructions go at the end of the description of its first tool that is offered, so the
+    /// model reads them and the system prompt stays the same: on the first as listed they would
+    /// go with it whenever a subagent's list or the headless binary's exclusions held it back.
+    pub(crate) fn tools(&self, offered: impl Fn(&str) -> bool) -> Vec<Tool> {
         let servers = self.servers.lock().unwrap();
         let mut by_name: Vec<&Server> = servers.iter().collect();
         by_name.sort_by(|a, b| a.spec.name.cmp(&b.spec.name));
         let mut out = Vec::new();
         for s in by_name {
-            for (i, t) in s.tools.iter().enumerate() {
+            let mut told = false;
+            for t in s.tools.iter() {
                 let mut t = t.clone();
                 t.name = format!("{PREFIX}{}__{}", clean(&s.spec.name), t.name).into();
-                if i == 0
-                    && let Some(text) = &s.instructions
-                {
+                if !offered(&t.name) {
+                    continue;
+                }
+                if !told && let Some(text) = &s.instructions {
                     let own = t.description.as_deref().unwrap_or_default();
                     t.description = Some(format!("{own}\n\nHow to use the {} tools:\n{text}", s.spec.name).into());
+                    told = true;
                 }
                 out.push(t);
             }
@@ -303,13 +307,37 @@ async fn connect(
             _ => break,
         }
     }
+    // In order of name, and with the keys of every object in order of name: a server that lists
+    // the same schema with its keys in another order another day sends the same bytes, and the
+    // provider's cache holds across the session's being opened again.
     tools.sort_by(|a, b| a.name.cmp(&b.name));
+    tools.iter_mut().for_each(ordered);
     let instructions = client
         .get_info()
         .and_then(|i| i.instructions.clone())
         .map(|t| t.trim().chars().take(MAX_INSTRUCTIONS).collect::<String>())
         .filter(|t| !t.is_empty());
     Ok((Arc::new(client), process, tools, instructions))
+}
+
+/// The keys of every object of `schema` in order of name, at every level. An array keeps its
+/// order (`required`, `enum`): only the objects in it are ordered.
+fn in_key_order(mut schema: JsonObject) -> JsonObject {
+    let mut whole = serde_json::Value::Object(std::mem::take(&mut schema));
+    whole.sort_all_objects();
+    let serde_json::Value::Object(schema) = whole else { unreachable!() };
+    schema
+}
+
+/// A tool's schemas and metadata with their object keys in order of name ([`in_key_order`]).
+fn ordered(tool: &mut Tool) {
+    tool.input_schema = Arc::new(in_key_order((*tool.input_schema).clone()));
+    if let Some(schema) = &mut tool.output_schema {
+        *schema = Arc::new(in_key_order((**schema).clone()));
+    }
+    if let Some(meta) = &mut tool.meta {
+        meta.0 = in_key_order(std::mem::take(&mut meta.0));
+    }
 }
 
 /// Reads a server's stderr to its end, so that it never waits for a reader, and gives the last of it.
@@ -329,4 +357,29 @@ fn last_words(mut stderr: std::process::ChildStderr) -> std::thread::JoinHandle<
         }
         String::from_utf8_lossy(&kept).into_owned()
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::{Value, json};
+
+    /// Every object's keys come in order of name, at every level; an array keeps its own order.
+    #[test]
+    fn schema_keys_are_ordered_throughout_and_arrays_keep_theirs() {
+        let Value::Object(schema) = json!({
+            "type": "object",
+            "required": ["zeta", "alpha"],
+            "properties": {
+                "b": {"type": "string", "enum": ["two", "one"]},
+                "a": {"anyOf": [{"type": "null", "description": "d"}, {"title": "t", "type": "integer"}]}
+            },
+        }) else {
+            panic!("an object")
+        };
+        assert_eq!(
+            Value::Object(in_key_order(schema)).to_string(),
+            r#"{"properties":{"a":{"anyOf":[{"description":"d","type":"null"},{"title":"t","type":"integer"}]},"b":{"enum":["two","one"],"type":"string"}},"required":["zeta","alpha"],"type":"object"}"#
+        );
+    }
 }
