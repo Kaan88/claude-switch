@@ -331,6 +331,9 @@ impl Capture {
     }
 
     pub(super) fn try_preview_at(&mut self, logical_start: usize, filter: Option<&regex::Regex>) -> Option<String> {
+        if self.file.is_none() && !self.path.as_os_str().is_empty() && !self.path.is_file() {
+            return None;
+        }
         let (start, omitted) = self.retained_start(logical_start);
         let mut text = self.preview_from(start, filter, &self.path.clone()).ok()?;
         if omitted != 0 {
@@ -681,52 +684,8 @@ pub(super) fn private_file(path: &Path) -> io::Result<File> {
 
 #[cfg(windows)]
 pub(super) fn private_file(path: &Path) -> io::Result<File> {
-    use std::os::windows::{ffi::OsStrExt as _, io::FromRawHandle as _};
-    use std::ptr::null_mut;
-    use windows_sys::Win32::Foundation::{GENERIC_READ, GENERIC_WRITE, INVALID_HANDLE_VALUE, LocalFree};
-    use windows_sys::Win32::Security::{
-        Authorization::{ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1},
-        SECURITY_ATTRIBUTES,
-    };
-    use windows_sys::Win32::Storage::FileSystem::{
-        CREATE_NEW, CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
-    };
-
-    let filename: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
-    // Protected DACL giving access only to the owner. Set it at creation, before writing.
-    let sddl: Vec<u16> = "D:P(A;;GA;;;OW)\0".encode_utf16().collect();
-    let mut descriptor = null_mut();
-    // SAFETY: all inputs are live and NUL-terminated; the descriptor is freed once after use.
-    unsafe {
-        if ConvertStringSecurityDescriptorToSecurityDescriptorW(
-            sddl.as_ptr(),
-            SDDL_REVISION_1,
-            &mut descriptor,
-            null_mut(),
-        ) == 0
-        {
-            return Err(io::Error::last_os_error());
-        }
-        let attributes = SECURITY_ATTRIBUTES {
-            nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
-            lpSecurityDescriptor: descriptor,
-            bInheritHandle: 0,
-        };
-        let handle = CreateFileW(
-            filename.as_ptr(),
-            GENERIC_READ | GENERIC_WRITE,
-            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-            &attributes,
-            CREATE_NEW,
-            FILE_ATTRIBUTE_NORMAL,
-            null_mut(),
-        );
-        let error = io::Error::last_os_error();
-        LocalFree(descriptor);
-        if handle == INVALID_HANDLE_VALUE { Err(error) } else { Ok(File::from_raw_handle(handle)) }
-    }
+    windows_directory::private_file(path)
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -744,6 +703,8 @@ mod tests {
         log.finish();
         assert_eq!(check_private_dir(&fallback).unwrap(), fallback);
         assert_eq!(fs::read(&log.path).unwrap(), b"sample output");
+        #[cfg(windows)]
+        windows_directory::check_acl(&log.path, 0).unwrap();
     }
 
     #[test]

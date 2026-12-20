@@ -1,10 +1,12 @@
-use std::io;
-use std::os::windows::ffi::OsStrExt as _;
+use std::os::windows::{ffi::OsStrExt as _, io::FromRawHandle as _};
 use std::path::Path;
 use std::ptr::null_mut;
-use windows_sys::Win32::Foundation::{CloseHandle, ERROR_ALREADY_EXISTS, LocalFree};
+use std::{fs::File, io};
+use windows_sys::Win32::Foundation::{
+    CloseHandle, ERROR_ALREADY_EXISTS, GENERIC_READ, GENERIC_WRITE, INVALID_HANDLE_VALUE, LocalFree,
+};
 use windows_sys::Win32::Security::{
-    ACCESS_ALLOWED_ACE, ACL,
+    ACCESS_ALLOWED_ACE, ACE_HEADER, ACL,
     Authorization::{
         ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW, GetNamedSecurityInfoW,
         SDDL_REVISION_1, SE_FILE_OBJECT,
@@ -12,7 +14,10 @@ use windows_sys::Win32::Security::{
     DACL_SECURITY_INFORMATION, EqualSid, GetAce, GetSecurityDescriptorControl, GetTokenInformation,
     OWNER_SECURITY_INFORMATION, PSID, SE_DACL_PROTECTED, SECURITY_ATTRIBUTES, TOKEN_QUERY, TOKEN_USER, TokenUser,
 };
-use windows_sys::Win32::Storage::FileSystem::CreateDirectoryW;
+use windows_sys::Win32::Storage::FileSystem::{
+    CREATE_NEW, CreateDirectoryW, CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_SHARE_DELETE, FILE_SHARE_READ,
+    FILE_SHARE_WRITE,
+};
 use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 
 fn with_user<T>(use_sid: impl FnOnce(PSID) -> io::Result<T>) -> io::Result<T> {
@@ -52,10 +57,14 @@ pub(super) fn identity() -> io::Result<String> {
     })
 }
 
-pub(super) fn create(path: &Path) -> io::Result<()> {
+fn with_private_attributes<T>(
+    path: &Path,
+    flags: &str,
+    create: impl FnOnce(*const u16, &SECURITY_ATTRIBUTES) -> io::Result<T>,
+) -> io::Result<T> {
     let user = identity()?;
     let name: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
-    let acl: Vec<u16> = format!("O:{user}D:P(A;OICI;FA;;;{user})\0").encode_utf16().collect();
+    let acl: Vec<u16> = format!("O:{user}D:P(A;{flags};FA;;;{user})\0").encode_utf16().collect();
     // SAFETY: API inputs are NUL-terminated, and the descriptor is freed after the call.
     unsafe {
         let mut descriptor = null_mut();
@@ -73,17 +82,51 @@ pub(super) fn create(path: &Path) -> io::Result<()> {
             lpSecurityDescriptor: descriptor,
             bInheritHandle: 0,
         };
-        let ok = CreateDirectoryW(name.as_ptr(), &attributes);
-        let error = io::Error::last_os_error();
+        let result = create(name.as_ptr(), &attributes);
         LocalFree(descriptor);
+        result
+    }
+}
+
+pub(super) fn create(path: &Path) -> io::Result<()> {
+    with_private_attributes(path, "OICI", |name, attributes| {
+        // SAFETY: the callback borrows the path and descriptor through the API call.
+        let ok = unsafe { CreateDirectoryW(name, attributes) };
+        let error = io::Error::last_os_error();
         if ok == 0 && error.raw_os_error() != Some(ERROR_ALREADY_EXISTS as i32) {
             return Err(error);
         }
         Ok(())
-    }
+    })
+}
+
+pub(super) fn private_file(path: &Path) -> io::Result<File> {
+    with_private_attributes(path, "", |name, attributes| {
+        // SAFETY: the callback borrows the path and descriptor, and a successful handle is owned.
+        unsafe {
+            let handle = CreateFileW(
+                name,
+                GENERIC_READ | GENERIC_WRITE,
+                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                attributes,
+                CREATE_NEW,
+                FILE_ATTRIBUTE_NORMAL,
+                null_mut(),
+            );
+            if handle == INVALID_HANDLE_VALUE {
+                Err(io::Error::last_os_error())
+            } else {
+                Ok(File::from_raw_handle(handle))
+            }
+        }
+    })
 }
 
 pub(super) fn check(path: &Path) -> io::Result<()> {
+    check_acl(path, 3)
+}
+
+pub(super) fn check_acl(path: &Path, expected_flags: u8) -> io::Result<()> {
     let name: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
     with_user(|user| {
         // SAFETY: the API keeps owner and ACL inside descriptor. The descriptor stays live
@@ -114,11 +157,13 @@ pub(super) fn check(path: &Path) -> io::Result<()> {
                 && GetAce(acl, 0, &mut ace) != 0
                 && !ace.is_null()
                 && {
-                    let ace = &*ace.cast::<ACCESS_ALLOWED_ACE>();
-                    // ACCESS_ALLOWED_ACE_TYPE, with both file and directory inheritance.
-                    ace.Header.AceType == 0
-                        && ace.Header.AceFlags == 3
-                        && EqualSid((&raw const ace.SidStart).cast_mut().cast(), user) != 0
+                    let header = &*ace.cast::<ACE_HEADER>();
+                    // ACCESS_ALLOWED_ACE_TYPE, with the requested inheritance.
+                    header.AceType == 0
+                        && header.AceFlags == expected_flags
+                        && usize::from(header.AceSize) >= size_of::<ACCESS_ALLOWED_ACE>()
+                        && EqualSid((&raw const (*ace.cast::<ACCESS_ALLOWED_ACE>()).SidStart).cast_mut().cast(), user)
+                            != 0
                 };
             LocalFree(descriptor);
             if !valid {
