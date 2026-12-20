@@ -18,6 +18,7 @@ impl AppState {
             let mut limit = live.meter.limit.lock().unwrap();
             let Some(tab) = self.tabs.get(id) else { continue };
             let Some(native) = &tab.native else { continue };
+            wake |= limit.expire(limit::now());
             if limit.deadline.is_some_and(|at| now >= at)
                 && limit.due(now, limit::now())
                 && !live.writing()

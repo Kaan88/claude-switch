@@ -36,6 +36,7 @@ pub(crate) fn now() -> i64 {
     (crate::list::now_ms() / 1000) as i64
 }
 
+const GRACE: i64 = 30 * 60;
 const MAX_WAIT: i64 = 8 * 86400;
 
 fn label(at: i64, now: i64) -> String {
@@ -142,6 +143,9 @@ impl Limit {
         if let Some(saved) = &native.scheduled {
             this.stop = session.last_usage_stop();
             if saved.at <= now() + MAX_WAIT && this.choice(saved.at).as_ref() == Some(saved) {
+                if now().saturating_sub(saved.at) > GRACE {
+                    return this;
+                }
                 this.at = Some(saved.at);
                 this.scheduled = Some(saved.clone());
                 this.deadline = Some(Instant::now());
@@ -190,7 +194,22 @@ impl Limit {
         }
     }
 
+    // Keep the failed turn for a manual retry, even after suspend or a busy tab.
+    pub fn expire(&mut self, seconds: i64) -> bool {
+        if self.scheduled.as_ref().is_some_and(|s| seconds.saturating_sub(s.at) > GRACE) {
+            self.scheduled = None;
+            self.at = None;
+            self.ready = false;
+            self.deadline = None;
+            return true;
+        }
+        false
+    }
+
     pub fn due(&mut self, now: Instant, seconds: i64) -> bool {
+        if self.expire(seconds) {
+            return false;
+        }
         let Some(s) = &self.scheduled else { return false };
         let wait = s.at.saturating_sub(seconds).clamp(0, 30);
         self.deadline = Some(now + Duration::from_secs(wait.max(1) as u64));
@@ -208,6 +227,7 @@ impl Inner {
 
     pub(super) fn advance_limit(&mut self, idle: bool) {
         let mut l = self.meter.limit.lock().unwrap();
+        l.expire(now());
         let mut started = false;
         if idle && l.ready && self.status.revert.is_none() {
             if self.session.last_usage_stop() == l.stop && l.stop.is_some() {
@@ -239,6 +259,18 @@ impl Inner {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn native_limit_late_choice_becomes_manual() {
+        let mut l = Limit { account: Some([1; 32]), stop: Some((1, 2)), at: Some(10), ..Default::default() };
+        l.scheduled = l.choice(10);
+        assert!(l.due(Instant::now(), 1810));
+        l.ready = true;
+        assert!(!l.due(Instant::now(), 1811));
+        assert!(l.waiting() && l.deadline.is_none() && l.scheduled.is_none() && !l.ready);
+        l.choose(TRY);
+        assert!(l.ready);
+    }
+
     #[test]
     fn native_limit_only_explicit_reset_times() {
         let now = 1800000000;
