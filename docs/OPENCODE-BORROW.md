@@ -1,34 +1,46 @@
 # What to borrow from OpenCode, and the memory work
 
-Two research passes on 2026-12-20, from docs, releases, issues and source only: neither app was run and nothing was
-measured. Sizes in MB are estimates. "Missing in Switch" comes from reading our code at `c46a1f77`.
+Three research passes on 2026-12-20, from docs, releases, issues and source only: neither app was run. Sizes in MB are
+estimates calculated from the code until a table here says measured. "Missing in Switch" comes from reading ours at
+`8fdfb3c6`.
 
 **Order (owner, 2026-12-20):** first an almost feature-complete test build of native tabs. The optimizations here wait
 for the stable version. New features wait for the owner's pick after that.
 
-**Reminder: a Fable research pass first** (owner). Before the stable work starts, have Fable go through OpenCode's source
-and ours again: check what is written here, find what it missed (code worth taking, optimizations, better designs),
-and put it in order. Give it this file and the questions under "Not verified".
+**The third pass** (2026-12-20, night) read OpenCode's desktop source and ours again, as the owner asked. Its corrections
+and finds replace what it contradicted below: the memory work is one ordered list, "Found in the third pass" has what
+the second one missed, and the 40 MB / 90 MB headline is gone, since it is in none of their source.
 
-OpenCode: https://github.com/anomalyco/opencode, MIT (copied code keeps its copyright and licence notice). Features read
-at 2.6.5 (2026-12-19), source at commit `c3a0e3dea`. Links below start at
-`https://github.com/anomalyco/opencode/blob/c3a0e3dea/`.
+OpenCode: https://github.com/anomalyco/opencode, MIT (copied code keeps its copyright and licence notice, "Copyright (c)
+2026 Anomaly", `packages/desktop/LICENSE`). Features read at 2.6.5 (2026-12-19), source at commit `c3a0e3dea`. Links
+below start at `https://github.com/anomalyco/opencode/blob/c3a0e3dea/` (the third pass's paths sit under
+`packages/desktop/`). Rune is a separate repository whose licence was not checked: nothing here takes its code.
 
 ## Code and designs to borrow
 
 | What | Where in OpenCode | For Switch | Size |
 |---|---|---|---|
 | Waking the agent when background work ends | `packages/core/src/tool/plugin/shell.ts` 44-51, 249-300; `packages/core/src/shell/result.ts`; PR #63699 | **In the first version, being built.** A `<background-result>` message enters the session and resumes it, unless the model already has the result; the tool text says not to poll | medium |
-| Long command output in a file | `packages/core/src/tool-output.ts` (307 lines, TypeScript), the local part of `packages/core/src/shell/capture.ts` | Port `keepEnds` and `cutNote` in place of `middle_cut`: straight to disk, the model gets start and end (50 KiB or 2,000 lines) and the path; kept 7 days. Not in Switch's settings folder, which our Read refuses | small to medium |
-| Giving freed memory back on Windows | `packages/desktop/apps/desktop/src/lib.rs` 100-230 | `HeapOptimizeResources`, then `HeapCompact`, on a background thread after a tab closes or a long turn ends. Only `windows-sys` features. Skip their 608-line scheduler | small |
-| Segment heap | https://github.com/anomalyco/opencode-rune/pull/2685 | One line in the manifest. Their gains are over mimalloc, which we do not use; against the normal heap 6 to 9 MB at rest in two suites, almost nothing in others, higher peaks. Try, expect little | small |
-| Smaller picture limits for hidden tabs | `packages/desktop/crates/session-view/src/images/budget.rs` | Idea only | small |
-| Packing old messages of idle tabs | `packages/desktop/crates/opencode-kit/src/model/cold_chunks.rs` | Idea only: tied to their types. Our history is on disk, so unloading and rereading is simpler | medium |
+| Long command output in a file | `packages/core/src/tool-output.ts` (307 lines, TypeScript), the local part of `packages/core/src/shell/capture.ts` | Port `keepEnds` and `cutNote` in place of `middle_cut`: straight to disk, the model gets start and end (50 KiB or 2,000 lines) and the path; kept 7 days. Not in Switch's settings folder, which our Read refuses. Item D below | small to medium |
+| Giving freed memory back on Windows | `apps/desktop/src/lib.rs` 100-230; when, `apps/desktop/src/shell/maintenance.rs` 74-125, `memory_reclaim.rs` | `HeapOptimizeResources`, then `HeapCompact`, on a background thread. Their rule: a 90 s cooldown; only when private commit exceeds live by 48 MiB, or live dropped by 4 MiB (maintenance) or 16 MiB (active); a full rest after 10 s without a redraw, a pass every 5 minutes because streaming starves the rest. Skip their 608-line scheduler. Item L | small |
+| Segment heap | https://github.com/anomalyco/opencode-rune/pull/2685 | One line in the manifest. Their gains are over mimalloc, which we do not use; against the normal heap 6 to 9 MB at rest in two suites, almost nothing in others, higher peaks. They also left mimalloc for the system heap on Windows and macOS, because it pinned memory (`apps/desktop/src/main.rs` 7-36, `lib.rs` 5-37): a reason to add no allocator. Try, expect little | small |
+| Smaller picture limits for hidden tabs | `crates/session-view/src/images/budget.rs`, `cache.rs` 21-105 | Decode at display size (320 to 720 pt times the scale); 12 MiB of decoded pixels active and 1 MiB after a tab switch; an evicted picture keeps its encoded bytes, so handles stay valid. Item J | small |
+| Finished subagent transcripts nobody opened | `apps/desktop/src/shell/tab_hibernate.rs` 1-27 | Dropped after 30 s and read again on a click: item I's design | small |
+| Packing old messages of idle tabs | `crates/opencode-kit/src/model/cold_chunks.rs` | Idea only: tied to their types. Our history is on disk, so unloading and rereading is simpler | medium |
 | System prompt that is cached | PR #64542 | GPT-6.2 does not cache `instructions`; a leading "developer" message is cached. The ChatGPT sign-in check measures it; fixed for the first version if so | small |
 | Shell settings for unattended use | release 2.6.4 | Turn off pagers, editors and git password prompts for commands | small |
 | Read takes pictures and PDFs | docs, tools | Ours refuses binary files | small to medium |
 | Recent messages kept word for word when compacting | docs, compaction | About 15,000 tokens; ours hides everything behind the summary. Touches decision E2: the owner's choice | small to medium |
 | Dropped MCP servers reconnect on the next call | release 2.4.5 | No reconnect seen in `crates/agent/src/mcp.rs` | medium |
+| Joining streamed pieces before the UI drains | `crates/opencode-kit/src/client/hub/coalesce.rs` 10, 118-160, 332 | Design, about 370 lines tied to their event type: text and reasoning pieces of one message are appended, tool progress replaces the last one, only the newest 64 entries are scanned, never across another kind of event. Ours is a few lines (item C) | small |
+| An appended-only part is measured only at its new end | `crates/opencode-kit/src/model/transcript/append_proof.rs` 25, 38-46; `crates/session-view/src/timeline/row_height/text_scan/live.rs` 11-16 | Design, for the pane's layout at every streamed piece | small |
+| Settled strings compressed | `crates/opencode-kit/src/model/tool/cold_str.rs` 1-28, 300 | Tool payloads and reasoning of 512 B or more, zstd level -1 once final, kept only under 7/8 of the size. Near-portable code (the best candidate for copied code); zstd is in our build through oi-kit | small |
+| Freeing big values on a worker thread | `crates/opencode-ui/src/lib.rs` 53-65 | `drop_off_ui`: trivial code | small |
+| Large results in the view | `crates/session-view/src/tools/log.rs` 221-224, `details.rs` 49-51, `console.rs` 267-274 | Over 2 MiB becomes a card with 256 bytes of each end; no line shaped past 4,096 bytes; highlighting only to 64 KiB | small |
+| Opening a session | `crates/opencode-runtime/src/machines/pages.rs` 21-36 | The 12 newest messages first, then 20 per older page. Ours pages by prompts, the wrong unit for a session of many tool calls | small |
+| Size locks at compile time | `docs/memory-and-performance.md` 22-36 | `const _: () = assert!(size_of::<T>() <= N)`, for `Item`, `Shown` and `Status` | small |
+| Measuring | `strobe.json` 17-38, `perf/interactions-headless.bench.ts` 44-85, `perf/streaming.bench.ts` 65-89, `perf/pre-release.ts` | An isolated home folder, a run without a window from a fixture, a frame log, a streaming bench (51,200 bytes in 128-byte pieces every 8 ms), a gate with ship, block and inconclusive. Their runner is not in the repository and wants a bare-metal machine: the design of our harness, not its code | small |
+| Their release profile | their workspace `Cargo.toml` | Fat LTO, one codegen unit (25 to 60 minutes a build) and PGO; ours is `opt-level = 2` without LTO. Thin LTO is worth one timed trial, not more | nothing |
 
 Feature candidates (goals, continuing a subagent, `/btw`, going on after a usage limit, diff comments, `@` files, forks,
 worktree tabs) are in `NATIVE-AGENT-ROADMAP.md`, "Candidates from OpenCode, for later".
@@ -40,28 +52,77 @@ browser, image and video generation, dictation, web and phone access, sharing. O
 without asking; ours stays stricter on purpose. It made background the only way for subagents and its users want the
 blocking way back (#64073): keep blocking as our default.
 
-## Optimizations in Switch, for the stable version
+## Memory and work in native tabs, in order
 
-`B/` is `bins/claude-switch/src/`, `A/` is `crates/agent/src/`. They touch the files of #165, #166 and the wake-up, so they
-start after those are merged. Measure before and after each.
+`B/` is `bins/claude-switch/src/`, `A/` is `crates/agent/src/`, as at `8fdfb3c6`. Gain: C = calculated from the code,
+G = guessed. **Order: the harness, then A, C, B, H, E, D, I, G, K, J, F, L.** A, C and B are small and touch none of the
+files the other branches rewrite; the rest start on top of the wake-up, tool-upgrades and goals stack. F is the largest
+saving for very long sessions and the riskiest: late, with its own review.
 
-1. **Command output has no limit in memory** (`A/tools/bash.rs:113` collects all and cuts at the end): a command printing
-   1 GB takes 1 GB or more. The output file above fixes it.
-2. **Whole-conversation copies.** Each update while text streams clones the conversation and builds a second full copy
-   (`B/native_chat.rs:1204-1211`, `A/session.rs:691`, `A/store.rs:99`), pictures included; each model step loads another
-   (`A/store.rs:139`). Share messages with `Arc` and rebuild only the streamed part.
-3. **Answers are held about six times:** store, port items, pane items (`B/view/model.rs:403`), row text, Markdown source
-   and parsed text (`B/view/ui/rows.rs:641`, `B/view/preview.rs:79`).
-4. **Hidden tabs release nothing.** `shown_changed` (`B/view/opencode/mod.rs:3449`) handles only unread marks; each tab may
-   keep 48 MB of pictures (`B/view/model.rs:1032`).
-5. **Finished subagents keep their whole session** until the tab closes (`A/subagents.rs:323`), though it is on disk too.
-6. **Background shells** keep up to 1 MB each, even after they end (`A/tools/shells.rs:16`).
-7. **The model catalogue**, roughly 10 MB kept and more while loading: the first native tab calls `takes_pictures`
-   (`B/native_chat.rs:233`, `A/probe.rs:87`), which loads oi-kit's 9,945 models (6.7 MB of JSON) for good; prices use it
-   too (`B/native_chat.rs:770`). Check whether oi-kit loads it by itself anyway.
+| # | Item | Gain | Size, risk | Where | Collides with |
+|---|---|---|---|---|---|
+| A | While an answer streams, update only the streamed items when the stored conversation's version is the same (the ids and the next place are remembered from the last full build) | C: no copy of the whole conversation per piece on the window's thread | small; low to medium, the hand-over from streamed to stored must stay exact | `B/native_chat.rs` 1204-1338 | goals, all-providers, long-turns, pane-tools edit the file elsewhere: textual merge only |
+| C | Join wakes: one pending `Msg::OpenCode` at a time (a flag cleared at the drain; the toolkit's `Proxy::send` is winit's `send_event`, which joins nothing), and the text pieces of one message joined in the queue | C: drains from one per piece per tab to one under load | small; low to medium, a lost wake stalls a tab: needs a test | `A/session.rs` 174-203, `B/opencode_chat_tab.rs` 789-798 | wake-on-finish, tool-upgrades, goals (`session.rs`, `event.rs`) |
+| B | `Store::read(\|c\| ...)`: `shown()` and the id lookups under the lock, no snapshot | C: one full copy less per build, per Write or Edit, per answered ask | small; low | `A/store.rs`, `A/session.rs` 340, 376, 604, 714, `A/tools/mod.rs` 397 | the same three rewrite `session.rs` and `tools/mod.rs`: on top of them |
+| H | `turn_diff` on a worker; `Status` without the patches inside it (`Arc` for the diff, models and sessions) | C: no file reads or diffs on the window's thread; a status clone from MBs to bytes | small to medium; low | `B/native_chat.rs` 914, 1099-1135; `B/opencode_chat/types.rs` 654; `panels.rs` | pane-tools, goals |
+| E | Wait for a shell's end without polling (`WaitForSingleObject` on the process handle, a blocking `wait` on Unix); a ring buffer for its output | C: 50 wake-ups a second per running shell to 0; no megabyte moves | small to medium; medium, ending the tree while another thread waits | `A/tools/bash.rs` 245-258, 326-339; `shells.rs` 140-146 | as D |
+| D | Command output to a file; `Read` streaming by lines; `Grep` stopping at its limit | C: a 2 GB peak to under 10 MB for 1 GB of output; Read from 128 MB to the lines asked | medium; medium | `A/tools/bash.rs`, `shells.rs`, `read.rs` 55-62, `grep.rs` 90-107 | **hard**: the three above (`bash.rs` +260, `shells.rs` +486) and windows-sandbox. Read and Grep alone collide only with global-instructions (4 lines in `grep.rs`) and could go first |
+| I | Finished subagents' sessions dropped 30 s after they end if nobody opened them, read again on a click | G: one conversation and one HTTP client per finished child | small to medium; low | `A/subagents.rs`, `B/native_chat.rs` 1138-1180 | the same three (`subagents.rs`) |
+| G | Sessions opened off the window's thread; a restored tab only when it is first shown | C: startup stops growing with the number of native tabs; G: tens to hundreds of ms per large session | medium; medium: asks, attention marks and background news of a tab not opened yet | `B/native_chat_tab.rs` 553-624, `B/resume_tabs.rs` 2631, `A/session.rs` 233-330 | all-providers, goals, cold-wait and windows-sandbox (all edit `native_chat_tab.rs`); the wake-up branch's orphans work needs every session at start: settle with it |
+| K | Pictures downscaled on send to what the model reads; MCP results capped | C: every per-step copy inside oi-kit (five to seven) shrinks with it | small to medium; low to medium (quality) | the composer's send path, `A/tools/mod.rs` 373, `A/mcp.rs` | the same three (`mcp.rs`) |
+| J | Hidden tabs drop row bodies and decoded pictures on `tab_left` after a delay; the port's picture cache gets a limit | G: MBs per hidden tab with a long transcript | medium; medium: scroll position and the unread line on return | `B/view/opencode/mod.rs` 3449, `B/view/ui.rs`, `B/view/model.rs` 1032, `B/native_chat.rs` 1261 | pane-tools |
+| F | Compaction and undo as a small record (ids and the summary), not a whole-conversation line; the messages the model no longer reads archived out of the live `Conversation`, read from the file by pages | C: the store, the snapshots and the per-step copies stop growing past one context; the file stops growing quadratically | large: a format change that must still read old files; high | `A/compaction.rs`, `history.rs`, `store.rs`, `shown.rs`, `B/native_chat.rs` | the same three (`history.rs`, `shown.rs`, `session.rs`); prompt-cache (`history.rs`) |
+| L | Heap compaction with OpenCode's thresholds; a segment heap trial | G: unknown; pays only once A to F stop the churn | small; low | `B/main.rs`, the manifest | windows-sandbox (`main.rs`) |
+| M | The catalogue out of memory | C: about 10 MB, **only** with a patched oi-kit or a cut-down bundled file | medium; medium, a fork to keep | `A/probe.rs`, oi-kit | all-providers owns it, or it is dropped |
+| N | Cache `shell_name()`; one HTTP client for WebFetch; compress settled tool strings (`cold_str.rs`) | G: small each | small; low | `A/tools/bash.rs` 193, `fetch.rs` 53 | as D |
 
-Already good: only 12 Markdown answers keep their drawing data, shared by all tabs (`B/view/preview.rs:1549`). The CI memory
-test would miss most of this: Linux only, one tiny file read repeatedly, the pane never opened.
+## Found in the third pass
+
+What the second pass missed, then what it got wrong.
+
+- **While an answer streams, every wake from any tab makes every streaming tab copy and rebuild the whole conversation on
+  the window's thread.** `NativePort::build` (`B/native_chat.rs` 1204-1338) returns early only when the stored version is
+  the same and nothing is streamed. Otherwise it does `snapshot()` (a deep copy, base64 pictures included), `shown()` (a
+  second copy; tool results twice more inside it, `A/shown.rs` 57, 118), `item()` for every piece above the cutoff (a
+  third copy and JSON work in `ToolCard::from_input`), a compare with the old items, then frees the old map. The store's
+  version does not move during a stream, so all of it finds nothing but the new text. C: 4 to 8 MB copied and tens of
+  thousands of allocations per piece in a 300K-token session, 26 MB more with ten 1 MB pictures, at 20 to 100 pieces a
+  second. The page limit does not help: `PAGE_PROMPTS = 40` counts prompts, and `shown()` is always the whole
+  conversation. Items A, then C.
+- **Compaction keeps everything in memory for good:** every earlier message stays in the live `Conversation`, invisible
+  to the model (`A/compaction.rs` 16-28), so the store, every snapshot and every per-step load carry the whole session.
+  Each compaction and each committed undo writes the whole conversation as one JSONL line (`A/history.rs` 92, op
+  `replace`), and `History::open` parses each such line into a `Value`, clones it and converts it (`:296`, `:353`). Item F.
+- **Per model step, inside oi-kit,** five to seven copies of the conversation are alive together, pictures included
+  (`load`, `messages_for_provider`, `agent_visible_messages`, `fix_conversation`, the request JSON and its bytes). Not
+  ours without patching oi-kit: our levers are K and F.
+- **`Status` is cloned whole on every change and held twice**, port and pane (`B/native_chat.rs` 914). It carries the
+  Files panel's patches (up to 256 files of 512 KiB), the models, the sessions and the outbox, and a `Usage` event sets
+  it at every model call. Item H. **Other whole-conversation copies:** every Write and Edit builds `shown()` to find the
+  last prompt's id (`A/tools/mod.rs` 397-402); two snapshots at open and one per answered ask (`A/session.rs` 258, 309,
+  604). Item B.
+- **On the window's thread:** opening a native tab (`B/native_chat_tab.rs` 553-624, once per restored tab at startup)
+  reads and parses the whole session file, takes two snapshots, reads the skills folder, AGENTS.md and the git branch,
+  scans `PATH` for `pwsh.exe` (not cached), builds an HTTP client, loads the catalogue (the first tab), runs `turn_diff`
+  and the first full build: item G. `turn_diff` reads and diffs each changed file there at every turn's end: item H. The
+  pane's layout walks all rows at every model revision and re-parses the streaming answer whole at every piece
+  (`B/view/ui.rs` 949-1003); `B/view/chat/stream.rs` was not read to the end.
+- **Tool output:** Read loads up to 64 MB and copies it once more as text, also for `offset` and `limit` reads (128 MB a
+  call); Grep in `content` mode collects every matching line of a file before it checks the limit; MCP results have no
+  size limit; WebFetch builds an HTTP client per call. Items D, K, N.
+- **Wake-ups:** every running shell polls 50 times a second for its whole life (`A/tools/bash.rs` 245-258, 326-339) and
+  a foreground command holds one of the runtime's 8 blocking threads; past 1 MB each 8 KiB read of a background shell
+  moves the whole megabyte (`A/tools/shells.rs` 142-146). Item E. Idle tabs are quiet.
+- **The catalogue:** oi-kit loads it by itself on the first model request, on both formats. Taking Switch's two calls
+  out (`B/native_chat.rs` 233, 770) saves no memory, it only moves the 6.7 MB of JSON off the window's thread. Item M.
+
+Wrong in the second pass: the fix it proposed for the copies, "share messages with `Arc`" (`Conversation` is oi-kit's
+`Vec<Message>`, and `Loaded::conversation()` hands out a real one); "answers are held six times" is true of tool inputs
+but not of tool results, which the pane cuts to 10 lines (`B/native_chat.rs` 1450); the 48 MB per hidden tab is
+`MemoryCache::new(48 * 1024 * 1024)`'s cap as named (`B/view/model.rs` 1032), unchecked against its definition. Right, and
+now items D, I and E: command output, finished subagents, background shells. Already good: only 12 Markdown answers keep
+their drawing data, shared by all tabs (`B/view/preview.rs` 1540-1549); pictures in the pane are an `Arc`. The CI memory
+test would miss most of the above: Linux only, no pane, a 40-line file read 150 times (`crates/agent/tests/memory.rs`).
 
 ## How OpenCode's desktop app is made
 
@@ -71,9 +132,11 @@ test would miss most of this: Linux only, one tiny file read repeatedly, the pan
 - Lists are virtual. Idle tabs keep 16 to 24 recent messages plain and compress older ones; collapsed tool calls stay
   unparsed; shell views keep the last 64 KiB; highlighting is capped at 12 MB; pictures have shared limits that shrink on
   a tab switch and at rest.
-- The headline is "as low as 40 MB CPU / 90 MB GPU in Windows Task Manager", without the server: two figures, not a
-  range. Their own target is at most 200 MB active and about 100 MB idle in private working set
-  (`packages/desktop/docs/memory-and-performance.md`).
+- Their only written targets are at most 200 MB active and about 100 MB idle, with no machine named
+  (`packages/desktop/docs/memory-and-performance.md`). The "40 MB CPU / 90 MB GPU in Task Manager" of the second pass is
+  in none of their desktop source at that commit, docs included: compare Switch only with itself, before and after. Their
+  counters are Windows private working set plus `PrivateUsage`, Linux `RssAnon` and macOS `phys_footprint`
+  (`apps/desktop/src/shell/perf/process.rs` 71-75).
 
 ## Measuring Switch against OpenCode 2.6.x on Windows
 
@@ -92,8 +155,11 @@ test would miss most of this: Linux only, one tiny file read repeatedly, the pan
 
 ## Not verified
 
-- How the 40 and 90 MB were measured, on which machine and with what open.
-- Every saving above. Least certain as "missing in Switch": MCP reconnect, the `@` picker.
+- Every saving above until the harness measures it: all are calculated or guessed.
+- `B/view/chat/stream.rs`, the Markdown parser's cost per streamed piece, and `MemoryCache`'s definition.
+- The uncommitted work in the worktrees beyond their committed diffs against `main`; the collisions above are judged
+  from those. Whether the all-providers work in progress already patches oi-kit for the catalogue.
+- The app's older 5 s poll and its cost at rest. macOS and Linux behaviour of every item (read for Windows first).
+- Least certain as "missing in Switch": MCP reconnect, the `@` picker.
 - Whether ChatGPT sign-in accepts a developer message from Switch, and whether it is cached.
-- Whether the server detaches the same way in the installed 2.6.5 (read in the source only).
-- Rune's fonts and GPU buffers.
+- Whether the server detaches the same way in the installed 2.6.5 (read in the source only). Rune's fonts and GPU buffers.
