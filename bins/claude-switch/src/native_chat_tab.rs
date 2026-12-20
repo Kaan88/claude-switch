@@ -622,8 +622,7 @@ impl AppState {
             .ok_or_else(|| crate::native_chat::ENDPOINT_CHANGED.into())
     }
 
-    /// The pane of a native chat, on its session's history file, with `draft` in the box; a
-    /// handover's draft is sent by itself once the pane is ready (`arm_handover`).
+    /// Keep the user's draft in the box. Send or hold the handover separately.
     fn native_pane(
         &mut self,
         folder: &Path,
