@@ -1068,7 +1068,7 @@ fn an_automatic_compaction_lands_as_one_muted_line_and_one_of_a_moved_on_convers
     let port = NativePort::new(session, model_ref, Some(200_000), meter.clone(), wake);
     let mut pane =
         Pane { port, woke: rx, items: BTreeMap::new(), status: Status::default(), put_back: Vec::new(), resets: 0 };
-    let version = || meter.version.load(std::sync::atomic::Ordering::Relaxed);
+    let version = || meter.session().unwrap().version();
     let tokens = || meter.tokens.load(std::sync::atomic::Ordering::Relaxed);
     let hand = |summary: &str, basis: u64, quiet: bool| {
         *meter.compacted.lock().unwrap() = Some((quiet, Ok((summary.to_owned(), basis))));
@@ -1209,7 +1209,7 @@ fn a_summary_in_flight_is_discarded_when_undo_is_staged() {
     pane.send(1, "msg-1", "work");
     pane.until("answered", |p| p.status.run == RunState::Idle && p.items.len() >= 2);
     let meter = pane.port.inner.lock().unwrap().meter.clone();
-    let basis = meter.version.load(std::sync::atomic::Ordering::Relaxed);
+    let basis = meter.session().unwrap().version();
     let message_id = pane
         .items
         .values()

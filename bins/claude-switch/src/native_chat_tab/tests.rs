@@ -219,6 +219,69 @@ fn a_handover_continues_in_a_new_session_in_the_same_tab() {
 }
 
 #[test]
+fn native_history_is_saved_before_summarizing_reopening_or_closing() {
+    let command = if cfg!(windows) {
+        "Write-Output ('result-awaiting-' + 'save'); exit 1"
+    } else {
+        "printf '%s%s\\n' result-awaiting- save; exit 1"
+    };
+    let model = FakeModel::start(vec![
+        fake::anthropic_turn(
+            &[],
+            &[fake::Call("cmd", "Bash", serde_json::json!({"command": command}))],
+            Tokens::default(),
+        ),
+        fake::anthropic_turn(&[r#"{"goal":"review the failed command"}"#], &[], Tokens::default()),
+    ]);
+    let provider = crate::opencode_chat::new_session_id();
+    let (mut st, id, path) = tab_with_endpoint("flush", Endpoint { name: provider.clone(), ..endpoint(&model.url) });
+    let session = st.native_session(id).unwrap();
+    session.send("Run the command.");
+    wait(&mut st, "the permission request", |_| session.is_asking());
+    session.fail_history_on(Some("result-awaiting-save"));
+    session.answer("cmd", claude_switch_agent::Answer::Once);
+    wait(&mut st, "the failed history write", |_| !session.is_running());
+    assert!(session.shown().iter().any(|s| matches!(
+        &s.kind,
+        claude_switch_agent::shown::ShownKind::Tool { result: Some((output, true)), .. }
+            if output.contains("result-awaiting-save")
+    )));
+    let result_saved = || {
+        std::fs::read_to_string(&path).unwrap().lines().any(|line| {
+            serde_json::from_str::<serde_json::Value>(line).is_ok_and(|record| {
+                record["message"]["content"].as_array().is_some_and(|blocks| {
+                    blocks.iter().any(|block| block["type"] == "tool_result" && block["tool_use_id"] == "cmd")
+                })
+            })
+        })
+    };
+    assert!(!result_saved());
+
+    st.start_native_compaction(id);
+    assert!(!st.native_lives[&id].writing());
+    st.start_native_handover(id);
+    assert!(!st.native_lives[&id].writing());
+    let model_ref = ModelRef { provider, id: "sonnet".into(), variant: None };
+    assert!(st.switch_native_model(id, model_ref).is_err());
+    st.close_tab_now(id);
+    assert!(st.tabs.get(id).is_some());
+    let other = st.open_native_agent_tab(&folder("flush-other"), None, None).unwrap();
+    st.close_other_tabs(other);
+    assert!(st.tabs.get(id).is_some());
+    assert!(matches!(st.exit_saves(), Err(crate::app::ExitStop::NativeHistory(_))));
+    assert_eq!(model.model_requests().len(), 1);
+
+    session.fail_history_on(None);
+    st.start_native_compaction(id);
+    let (_, basis) = st.native_lives[&id].compaction.as_ref().unwrap();
+    assert_eq!(*basis, session.version());
+    assert!(result_saved());
+    wait(&mut st, "the summary", |st| !st.native_lives[&id].writing());
+    assert!(model.model_requests()[1].json().to_string().contains("result-awaiting-save"));
+    assert!(session.shown().iter().any(|s| matches!(s.kind, claude_switch_agent::shown::ShownKind::Compacted(_))));
+}
+
+#[test]
 fn past_the_point_the_handover_is_offered_or_started_by_the_setting() {
     let model = FakeModel::start(Vec::new());
     let (mut st, id, _) = tab_with_history("point", &model);

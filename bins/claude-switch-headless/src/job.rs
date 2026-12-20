@@ -127,7 +127,7 @@ pub struct Job<'a> {
     outwaited: bool,
     closed: bool,
     prompted: bool,
-    last: i32,
+    last: Option<i32>,
 }
 
 struct Sent {
@@ -183,7 +183,7 @@ impl<'a> Job<'a> {
             outwaited: false,
             closed: false,
             prompted: false,
-            last: exit::OK,
+            last: None,
         }
     }
 
@@ -285,7 +285,7 @@ impl<'a> Job<'a> {
             return None;
         }
         self.waiting = None;
-        self.closed.then_some(self.last)
+        self.closed.then_some(self.last.unwrap_or(exit::OK))
     }
 
     fn send(&mut self, prompt: claude_switch_agent::Prompt, sent: Sent) {
@@ -493,7 +493,7 @@ impl<'a> Job<'a> {
     /// The turn's result event.
     fn result(&mut self, stop: Option<Stop>, subtype: Option<&str>) {
         let turn = self.turn.take().unwrap_or_else(Turn::new);
-        self.last = stop.as_ref().map_or(exit::OK, |s| s.code);
+        self.last = Some(stop.as_ref().map_or(exit::OK, |s| s.code));
         let u = turn.usage;
         let mut event = json!({
             "subtype": subtype.unwrap_or(if stop.is_some() { "error_during_execution" } else { "success" }),
@@ -529,11 +529,9 @@ impl<'a> Job<'a> {
         self.session.stop();
         self.session.end_shells();
         let until = Instant::now() + WIND_UP;
-        let mut completed = false;
         loop {
             let running = self.session.is_running();
             for event in self.session.drain() {
-                completed |= matches!(event, Event::Idle(ref end) if *end != End::Stopped);
                 self.stopping_event(event);
             }
             let left = until.saturating_duration_since(Instant::now());
@@ -543,7 +541,7 @@ impl<'a> Job<'a> {
             let _ = self.inbox.next(Some(Instant::now() + left.min(Duration::from_millis(50))));
         }
         self.flush();
-        if stop.kind == "cancelled" && completed && self.at_rest() && self.running_shells.is_empty() {
+        if stop.kind == "cancelled" && self.last.is_some() && self.at_rest() && self.running_shells.is_empty() {
             return stop.code;
         }
         if !self.running_shells.is_empty() {
@@ -655,6 +653,20 @@ mod tests {
             assert_eq!(results.len(), 1);
             assert_eq!(results[0]["subtype"], "success");
             assert_eq!(results[0]["user_message_uuids"], json!(["u1"]));
+        });
+    }
+
+    #[test]
+    fn cancellation_while_waiting_for_another_prompt_keeps_the_result_already_emitted() {
+        with_job(|mut job, read| {
+            pending(&mut job, "first", "u1");
+            job.event(Event::Taken("first".into()));
+            job.event(Event::Idle(End::Done));
+            assert_eq!(read().iter().filter(|event| event["type"] == "result").count(), 1);
+
+            let code = job.stop(Stop::new("cancelled", exit::CANCELLED, "cancelled"));
+            assert_eq!(code, exit::CANCELLED);
+            assert!(read().is_empty());
         });
     }
 
