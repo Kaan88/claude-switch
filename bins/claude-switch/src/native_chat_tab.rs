@@ -279,7 +279,7 @@ impl AppState {
         }
         let native =
             NativeTab { endpoint: endpoint.name.clone(), model: m.id.clone(), effort: m.variant.clone(), ..old };
-        let previous = self.native_lives.get(&id).and_then(|live| live.meter.session.lock().unwrap().upgrade());
+        let previous = self.native_session(id);
         let (pane, meter, rules) = self.native_pane(&folder, &native, draft, false, previous.as_deref())?;
         let tab = self.tabs.get_mut(id).ok_or("The tab was closed.")?;
         tab.opencode_chat = Some(pane);

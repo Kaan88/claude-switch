@@ -171,7 +171,7 @@ fn wait(st: &mut AppState, what: &str, done: impl Fn(&mut AppState) -> bool) {
 }
 
 fn live_session(st: &AppState, id: u64) -> Arc<claude_switch_agent::Session> {
-    st.native_lives[&id].meter.session.lock().unwrap().upgrade().expect("the tab owns its session")
+    st.native_lives[&id].meter.session().expect("the tab owns its session")
 }
 
 /// Seed a finished turn through the tab's writer, before the pane asks for a title.
