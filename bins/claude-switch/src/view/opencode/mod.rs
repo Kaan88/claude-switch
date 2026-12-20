@@ -3304,6 +3304,10 @@ impl ChatPane for OpenCodePane {
         self.handover = Some(self.composer.prompt());
     }
 
+    fn handover_armed(&self) -> bool {
+        self.handover.as_ref().is_some_and(|text| text == &self.composer.saved_draft().prompt)
+    }
+
     fn stage_handover(&mut self, _now: Instant) -> bool {
         let Some(text) = self.handover.as_ref() else { return false };
         if text != &self.composer.saved_draft().prompt || self.status.session.is_some() || self.switching_blocked() {

@@ -62,6 +62,8 @@ pub struct Meter {
     pub full: std::sync::atomic::AtomicBool,
     /// No turn runs and nothing waits for an answer.
     pub idle: std::sync::atomic::AtomicBool,
+    /// The opening job has delivered the port, before its first drain.
+    pub opened_for_switch: std::sync::atomic::AtomicBool,
     /// What "Always" saved since the window last looked: command prefixes (`true`) or path
     /// globs, already in the session's rules; the window keeps them in Settings.
     pub always: Mutex<Vec<(bool, Vec<String>)>>,
@@ -83,12 +85,31 @@ pub struct Meter {
     /// session with it at its next drain.
     pub compacted: Mutex<Option<(bool, Summarized)>>,
     pub compaction_outcome: Mutex<Option<CompactionOutcome>>,
+    notices: Mutex<TranscriptNotices>,
 }
 
 impl Meter {
     pub(crate) fn session(&self) -> Option<Arc<Session>> {
         self.session.lock().unwrap().upgrade()
     }
+
+    pub(crate) fn inherit_notices(&self, previous: &Self) {
+        if let (Some(session), Some(old)) = (self.session(), previous.session()) {
+            session.inherit_instruction_notes(&old);
+        }
+        *self.notices.lock().unwrap() = std::mem::take(&mut *previous.notices.lock().unwrap());
+    }
+
+    #[cfg(test)]
+    pub(crate) fn instruction_notices(&self) -> Vec<String> {
+        self.notices.lock().unwrap().instructions.iter().flatten().map(|notice| notice.text.clone()).collect()
+    }
+}
+
+#[derive(Debug, Default)]
+struct TranscriptNotices {
+    instructions: Option<Vec<Notice>>,
+    mcp: Vec<Notice>,
 }
 
 /// The saved sessions a tab's `/sessions` picker offers, newest first. Run off the window thread.
@@ -156,8 +177,6 @@ struct Inner {
     session: Arc<Session>,
     status: Status,
     status_changed: bool,
-    instruction_notices: Vec<Notice>,
-    mcp_notices: Vec<Notice>,
     notices_changed: bool,
     endpoint_warning: bool,
     history_warning: bool,
@@ -283,8 +302,6 @@ impl NativePort {
             session,
             status,
             status_changed: true,
-            instruction_notices: Vec::new(),
-            mcp_notices: Vec::new(),
             notices_changed: false,
             endpoint_warning: false,
             history_warning: false,
@@ -953,9 +970,10 @@ impl Inner {
     }
 
     fn drain(&mut self) -> Vec<Update> {
-        if self.built.is_none() && self.instruction_notices.is_empty() {
-            self.instruction_notices =
-                self.session.take_instruction_notes().iter().map(|n| Notice::new(n.text())).collect();
+        if self.built.is_none() {
+            self.meter.notices.lock().unwrap().instructions.get_or_insert_with(|| {
+                self.session.take_instruction_notes().iter().map(|n| Notice::new(n.text())).collect()
+            });
         }
         for e in self.session.drain() {
             self.event(e);
@@ -1156,7 +1174,7 @@ impl Inner {
         if lines.is_empty() {
             lines.push("No MCP servers. Add them in Settings › Native agent, or in this folder's .mcp.json.".into());
         }
-        self.mcp_notices = lines.into_iter().map(Notice::new).collect();
+        self.meter.notices.lock().unwrap().mcp = lines.into_iter().map(Notice::new).collect();
         self.notices_changed = true;
     }
 
@@ -1396,8 +1414,11 @@ impl Inner {
         // Lists stay in the scrollable transcript, so they never crowd out the composer. A notice
         // keeps the place where it came: after the messages there were then (the first message sits
         // at 1, so one that came before any is at 0), and the messages after it come after it.
-        let count = self.instruction_notices.len() + self.mcp_notices.len();
-        for (k, notice) in self.instruction_notices.iter_mut().chain(&mut self.mcp_notices).enumerate() {
+        let mut notices = self.meter.notices.lock().unwrap();
+        let TranscriptNotices { instructions, mcp } = &mut *notices;
+        let instructions = instructions.as_deref_mut().unwrap_or_default();
+        let count = instructions.len() + mcp.len();
+        for (k, notice) in instructions.iter_mut().chain(mcp).enumerate() {
             let at = *notice.at.get_or_insert(next as u64);
             // Hidden with the message it follows: one before the first message is not, unless
             // even that is hidden.
@@ -1409,6 +1430,7 @@ impl Inner {
                 Item { timestamp: None, kind: ItemKind::Notice { kind: NoticeKind::Info, text: notice.text.clone() } },
             );
         }
+        drop(notices);
         self.notices_changed = false;
         if session != self.status.session {
             self.status.session = session;

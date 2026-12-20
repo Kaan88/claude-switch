@@ -61,9 +61,8 @@ struct Retry {
 }
 
 impl Live {
-    fn can_reopen(&self) -> bool {
-        self.meter.idle.load(Ordering::Relaxed)
-            && self.meter.session().is_some_and(|session| !session.is_running() && !session.is_asking())
+    fn session_at_rest(&self) -> bool {
+        self.meter.session().is_some_and(|session| !session.is_running() && !session.is_asking())
     }
 
     fn writing(&self) -> bool {
@@ -275,18 +274,32 @@ impl AppState {
     fn switch_native_models(&mut self) {
         let mut due = Vec::new();
         for (id, live) in &self.native_lives {
-            if !live.can_reopen() {
+            let mut choice = live.meter.switch.lock().unwrap();
+            if choice.is_none()
+                || !(live.meter.idle.load(Ordering::Relaxed) || live.meter.opened_for_switch.load(Ordering::Relaxed))
+                || !live.session_at_rest()
+                || self.native_switch_blocked(*id)
+            {
                 continue;
             }
-            if let Some(m) = live.meter.switch.lock().unwrap().take() {
+            if let Some(m) = choice.take() {
                 due.push((*id, m));
             }
         }
         for (id, m) in due {
             if let Err(why) = self.switch_native_model(id, m) {
                 self.error("The model was not changed", why);
+                self.opencode_chat_wake()();
             }
         }
+    }
+
+    fn native_switch_blocked(&self, id: u64) -> bool {
+        self.tabs.get(id).and_then(|tab| tab.opencode_chat.as_ref()).is_some_and(|pane| {
+            pane.switching_blocked()
+                || pane.attention_status().is_some_and(|status| !status.outgoing.is_empty())
+                || pane.unsent_count() > 0
+        })
     }
 
     fn switch_native_model(&mut self, id: u64, m: ModelRef) -> Result<(), String> {
@@ -302,9 +315,11 @@ impl AppState {
         let tab = self.tabs.get(id).ok_or("The tab was closed.")?;
         let (old, folder) = (tab.native.clone().ok_or("Not a native tab.")?, tab.folder.clone().ok_or("No folder.")?);
         let draft = tab.opencode_chat.as_ref().and_then(|p| p.draft());
+        let handover = tab.opencode_chat.as_ref().is_some_and(|p| p.handover_armed());
         let native =
             NativeTab { endpoint: endpoint.name.clone(), model: m.id.clone(), effort: m.variant.clone(), ..old };
-        let (pane, live) = self.native_pane(&folder, &native, draft, false, Some(&session))?;
+        let previous = self.native_lives[&id].meter.clone();
+        let (pane, live) = self.native_pane(&folder, &native, draft, handover, Some(&previous))?;
         // The same conversation, reopened on another model or endpoint: what its last turn left in
         // the meter comes along, the token count and since when it is idle. So a summary that
         // waited for the cache to go cold keeps waiting, by the new endpoint's window and wait,
@@ -361,12 +376,13 @@ impl AppState {
     fn allow_native_mcp(&mut self) {
         let mut due = Vec::new();
         for (id, live) in &self.native_lives {
-            if !live.can_reopen() {
-                continue;
-            }
-            let names = std::mem::take(&mut *live.meter.allow_mcp.lock().unwrap());
-            if !names.is_empty() {
-                due.push((*id, names));
+            let mut names = live.meter.allow_mcp.lock().unwrap();
+            if !names.is_empty()
+                && live.meter.idle.load(Ordering::Relaxed)
+                && live.session_at_rest()
+                && !self.native_switch_blocked(*id)
+            {
+                due.push((*id, std::mem::take(&mut *names)));
             }
         }
         for (id, names) in due {
@@ -628,7 +644,7 @@ impl AppState {
         native: &NativeTab,
         draft: Option<DraftText>,
         handover: bool,
-        previous: Option<&claude_switch_agent::Session>,
+        previous: Option<&crate::native_chat::Meter>,
     ) -> Result<NativeParts, String> {
         let endpoint = self.endpoint(&native.endpoint)?;
         let mut config = config_for(&self.source, &endpoint, &native.model, native.effort.as_deref())?;
@@ -643,7 +659,7 @@ impl AppState {
             config.own_folder = Some(claude_switch_core::config::native_folder(roots));
             config.global = crate::dialogs::native_global(&self.config.native_instructions);
         }
-        if let Some(previous) = previous {
+        if let Some(previous) = previous.and_then(crate::native_chat::Meter::session) {
             previous.reuse_prompt(&mut config);
         }
         self.import_native_mcp();
@@ -716,6 +732,10 @@ impl AppState {
         } else {
             Box::new(open()?)
         };
+        if let Some(previous) = previous {
+            // Pane construction drains the port, so move the notices before constructing it.
+            meter.inherit_notices(previous);
+        }
         let attach =
             Attach { folder: folder.to_path_buf(), planned_session: Some(native.session.clone()), ..Attach::default() };
         let mut pane = crate::view::opencode::OpenCodePane::with_attach(port, attach, draft.unwrap_or_default());

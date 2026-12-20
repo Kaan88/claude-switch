@@ -121,6 +121,9 @@ pub trait ChatPane {
         self.awaiting_checkpoint()
     }
     fn arm_handover(&mut self) {}
+    fn handover_armed(&self) -> bool {
+        false
+    }
     fn stage_handover(&mut self, _now: Instant) -> bool {
         false
     }

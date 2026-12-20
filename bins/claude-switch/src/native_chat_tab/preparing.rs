@@ -1,6 +1,6 @@
 //! A native chat's port while its session opens on a worker.
 
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, atomic::Ordering};
 
 use mdshared_app::job::Job;
 
@@ -85,7 +85,10 @@ impl Port for Preparing {
             // drain, and nothing else would ask for another.
             if let Some(result) = job.finished() {
                 match result.unwrap_or_else(|| Err("The startup job stopped early.".into())) {
-                    Ok(port) => *state = State::Ready(Box::new(port)),
+                    Ok(port) => {
+                        self.meter.opened_for_switch.store(true, Ordering::Relaxed);
+                        *state = State::Ready(Box::new(port));
+                    }
                     // What went wrong, for the pane to say with a Try again of its own.
                     Err(why) => {
                         *state = State::Failed;
@@ -95,6 +98,12 @@ impl Port for Preparing {
             }
         }
         if let State::Ready(port) = &*state {
+            // Let the window move the session before its first drain tells notices or stages
+            // the handover. A refusal clears the choice and wakes this pane to finish opening.
+            if self.meter.opened_for_switch.load(Ordering::Relaxed) && self.meter.switch.lock().unwrap().is_some() {
+                return out;
+            }
+            self.meter.opened_for_switch.store(false, Ordering::Relaxed);
             out.extend(port.drain());
         }
         out

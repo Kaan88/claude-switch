@@ -584,6 +584,12 @@ impl Session {
         notes
     }
 
+    /// Carries notices that the old session has yet to tell into a same-session rebuild.
+    pub fn inherit_instruction_notes(&self, previous: &Session) {
+        let notes = std::mem::take(&mut *previous.inner.notes.lock().unwrap());
+        self.inner.notes.lock().unwrap().extend(notes);
+    }
+
     pub fn id(&self) -> &str {
         &self.inner.id
     }
@@ -1470,19 +1476,22 @@ mod instruction_startup_tests {
         let config = tab_config(&work, Global::File(global.clone()));
         let lookups = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let (release, blocked) = std::sync::mpsc::channel();
+        let (entered, worker_entered) = std::sync::mpsc::channel();
         let (cx, loaded) = prepare_with(
             &config,
-            std::time::Duration::ZERO,
+            std::time::Duration::from_millis(20),
             std::time::Duration::from_secs(3),
             counting(&lookups),
             move |_, _, _| {
+                let _ = entered.send(());
                 let _ = blocked.recv();
                 Default::default()
             },
             project,
         );
-        release.send(()).unwrap();
+        worker_entered.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
         assert_eq!(lookups.load(Ordering::SeqCst), 1, "looked up once: what did not answer is not asked again");
+        release.send(()).unwrap();
         assert!(cx.cwd == work, "the session has a context");
         assert_eq!(loaded.notes, [Note { path: global, size: 0, kind: NoteKind::TimedOut }]);
         assert!(loaded.global.is_empty());
