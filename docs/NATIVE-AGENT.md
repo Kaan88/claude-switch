@@ -367,7 +367,9 @@ the tab's own endpoint, as they do in headless jobs.
 Switch checks the endpoint, wire format, model and key or live sign-in before each summary
 request, including retries and consolidation. A changed destination discards the unfinished
 summary and restarts writer selection within a limit of two attempts. Retrying a held handover
-leaves work paused by Stop until you send your own message. Background notices are tracked
+leaves work paused by Stop until you send your own message. A new session checks the saved key
+on its worker before sending the handover. It retries once if the store is unavailable. A changed
+destination or a second failure leaves the handover in the outgoing list for review. Background notices are tracked
 separately and take no space from the text kept for your instructions.
 
 When the tab's own model writes a summary, it reuses the last request's instructions, tools and messages, appends

@@ -21,6 +21,7 @@ pub(super) const PART_FAILED: &str =
     "A summary part returned no usable fields after two attempts. The conversation is saved.";
 
 /// The text may contain material approved only for the session's own destination.
+#[derive(Clone)]
 pub struct Written {
     pub text: String,
     pub(super) archived_findings: Vec<String>,

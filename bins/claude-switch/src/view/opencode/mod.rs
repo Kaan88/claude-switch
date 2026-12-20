@@ -3574,8 +3574,7 @@ impl ChatPane for OpenCodePane {
         self.handover = Some((record, false));
     }
 
-    fn arm_native_handover(&mut self, text: PromptText) {
-        let record = Unsent::handover(text);
+    fn arm_native_handover(&mut self, record: Unsent) {
         self.handover = Some((record, true));
     }
 

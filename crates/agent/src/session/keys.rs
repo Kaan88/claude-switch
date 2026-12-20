@@ -55,14 +55,6 @@ impl Inner {
         Ok((config, capture))
     }
 
-    /// The session's destination as a request of it goes out: its settings with the key in use
-    /// (the one its client was made for, else the one it was opened with). Nothing is read or
-    /// rebuilt for it.
-    pub(super) fn destination(&self) -> Config {
-        let keys = self.keys.lock().unwrap();
-        self.config_with(keys.now.clone().unwrap_or_else(|| self.config.api_key.clone()))
-    }
-
     /// The settings of a request of its own (a title, a side question), with the key in use.
     pub(super) fn own_config(&self) -> Result<Config, String> {
         let mut keys = self.keys.lock().unwrap();

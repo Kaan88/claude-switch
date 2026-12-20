@@ -14,7 +14,22 @@ use claude_switch_core::config::Endpoint;
 /// address.
 pub(crate) fn loader(roots: &Roots, endpoint: &Endpoint) -> KeyLoader {
     let (roots, saved_for) = (roots.clone(), endpoint.clone());
+    #[cfg(test)]
+    let failures = FAIL_NEXT_LOADER.take();
     Arc::new(move || {
+        #[cfg(test)]
+        if let Some(left) = &failures {
+            assert_ne!(left.0, std::thread::current().id());
+            if left
+                .1
+                .try_update(std::sync::atomic::Ordering::Relaxed, std::sync::atomic::Ordering::Relaxed, |n| {
+                    n.checked_sub(1)
+                })
+                .is_ok()
+            {
+                return Err("Fixture key unavailable".into());
+            }
+        }
         claude_switch_agent::keys::for_endpoint(&roots, &saved_for).map_err(|why| {
             // Settings is read only when the key did not fit: whether the endpoint is still there
             // as this tab opened it.
@@ -23,6 +38,11 @@ pub(crate) fn loader(roots: &Roots, endpoint: &Endpoint) -> KeyLoader {
             if still_there { why } else { crate::native_chat::ENDPOINT_CHANGED.to_owned() }
         })
     })
+}
+
+#[cfg(test)]
+thread_local! {
+    static FAIL_NEXT_LOADER: std::cell::Cell<Option<(std::thread::ThreadId, std::sync::atomic::AtomicUsize)>> = const { std::cell::Cell::new(None) };
 }
 
 #[cfg(test)]

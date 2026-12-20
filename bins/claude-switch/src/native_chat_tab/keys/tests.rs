@@ -525,3 +525,102 @@ fn a_result_arriving_after_a_handover_to_a_replaced_key_is_masked_with_every_key
     }
     assert!(saw_mask, "the command's output is kept masked, as long as the key it printed");
 }
+
+#[test]
+fn automatic_handover_checks_the_saved_key_on_the_submission_worker() {
+    use crate::opencode_chat::types::SendState;
+    for case in ["same", "replace", "add", "retry", "unavailable", "endpoint", "after-arm"] {
+        let (release, gate) = std::sync::mpsc::channel();
+        let reply = |text: &str| fake::anthropic_turn(&[text], &[], Tokens::default());
+        let mut f = fixture_with(
+            case,
+            vec![
+                reply("Original answer."),
+                fake::Reply::Gate(gate, Box::new(reply(r#"{"goal":"continue-fixture"}"#))),
+                reply("Continued."),
+                reply("Fixture title"),
+            ],
+            vec![],
+            &|_, _| {},
+        );
+        let id = f.id;
+        if case == "add" {
+            f.keys.queue_remove("Keys fixture A").unwrap();
+            f.keys.remove_queued("Keys fixture A").unwrap();
+        }
+        let source = f.st.native_session(id).unwrap();
+        source.send("Original prompt");
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while source.is_running() {
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        source.drain();
+        f.st.start_native_handover(id);
+        wait(&mut f, "summary request", |f| f.asked() >= 2);
+        if matches!(case, "replace" | "add") {
+            apply(&mut f, Change::ReplacedKey);
+        }
+        let failures = match case {
+            "retry" => 1,
+            "unavailable" => 2,
+            _ => 0,
+        };
+        super::FAIL_NEXT_LOADER.set(Some((std::thread::current().id(), failures.into())));
+        release.send(()).unwrap();
+        // Finish writing and arm, but do not dispatch the checkpoint yet.
+        loop {
+            f.st.take_native_handovers();
+            if f.st.native_session(id).unwrap().id() != source.id() {
+                break;
+            }
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let pane = f.st.tabs.get(id).unwrap().opencode_chat.as_ref().unwrap();
+        let pending = pane.attach().unsent;
+        assert_eq!(pending.len(), 1);
+        assert!(pending[0].text.handover);
+        if case == "after-arm" {
+            apply(&mut f, Change::ReplacedKey);
+        }
+        if case == "endpoint" {
+            f.st.config.native_agent.endpoints[0].base_url = f.b.url.clone();
+            settings::save(&f.roots, &f.st.config).unwrap();
+        }
+        let session = f.st.native_session(id).unwrap();
+        let status = |f: &Fixture| {
+            f.st.tabs.get(id).unwrap().opencode_chat.as_ref().unwrap().attention_status().unwrap().clone()
+        };
+        if matches!(case, "same" | "retry") {
+            if case == "retry" {
+                wait(&mut f, "checking key", |f| status(f).outgoing.iter().any(|o| o.state == SendState::Sending));
+                assert!(crate::resume_tabs::saved_text(&f.st.tabs).contains(&pending[0].id));
+            }
+            wait(&mut f, "automatic handover", |f| f.asked() >= 3 && !session.is_running());
+            f.turn_ends(id);
+            assert!(session.has_submission(&pending[0].id));
+            assert_eq!(
+                f.a.model_requests()[2..]
+                    .iter()
+                    .filter(|r| {
+                        r.header("x-api-key") == Some(KA)
+                            && !r.json()["system"].to_string().contains("You name chat sessions")
+                            && r.json()["messages"].to_string().contains("continue-fixture")
+                    })
+                    .count(),
+                1
+            );
+        } else {
+            wait(&mut f, "handover held", |f| status(f).outgoing.iter().any(|o| o.state == SendState::Held));
+            assert!(!session.has_submission(&pending[0].id));
+            assert_eq!(f.asked(), 2);
+            let notice = status(&f).notice.unwrap_or_default();
+            assert!(
+                notice.contains(if case == "unavailable" { "two attempts" } else { "destination changed" })
+                    || (case == "endpoint" && notice == ENDPOINT_CHANGED),
+                "{case}"
+            );
+        }
+    }
+}

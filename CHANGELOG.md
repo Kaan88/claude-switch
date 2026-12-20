@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Automatic native handovers verify the saved key before sending and wait for review if the destination changed or the key remains unavailable.
+
 - Native summaries keep newer findings when space runs out. Handovers keep pasted headings intact and point to the earlier session for archived findings.
 
 - Native summaries recheck the destination before each request and keep worker notices out of your instructions. Sending a held handover keeps stopped background work paused.

@@ -257,7 +257,14 @@ pub struct Session {
     inner: Arc<Inner>,
 }
 
+struct BoundHandover {
+    id: String,
+    summary: crate::compaction::Written,
+    current: Box<dyn Fn(&Config) -> bool + Send + Sync>,
+}
+
 struct Inner {
+    handover: Mutex<Option<BoundHandover>>,
     id: String,
     config: Config,
     /// The key in use and the client made for it (`keys`).
@@ -925,6 +932,7 @@ impl Session {
                 capture: client.clone().map(|client| Arc::new(crate::compaction::Capture::new(client, used.clone()))),
                 client,
             }),
+            handover: Mutex::default(),
             key_changed: OnceLock::new(),
             key_loader,
             used,
@@ -1129,10 +1137,19 @@ impl Session {
         self.compact_written(&summary.into(), basis)
     }
 
-    /// Whether the summary, bound to the destination it was written for, may go to this session
-    /// as sent: the same address, format, model and key in use, or the same live sign-in.
-    pub fn permits_summary(&self, summary: &crate::compaction::Written) -> bool {
-        summary.permits(&self.inner.destination())
+    /// Only an eager destination can rule out delivery before the submission worker runs.
+    pub fn can_arm_summary(&self, summary: &crate::compaction::Written) -> bool {
+        self.inner.key_loader.is_some() || summary.permits(&self.inner.config)
+    }
+
+    pub fn bind_handover(
+        &self,
+        id: String,
+        summary: &crate::compaction::Written,
+        current: impl Fn(&Config) -> bool + Send + Sync + 'static,
+    ) {
+        *self.inner.handover.lock().unwrap() =
+            Some(BoundHandover { id, summary: summary.clone(), current: Box::new(current) });
     }
 
     pub fn compact_written(&self, summary: &crate::compaction::Written, basis: u64) -> Result<(), String> {
@@ -1819,7 +1836,16 @@ impl Inner {
     async fn enter(&self, submission: Option<Submission>) -> bool {
         // Both a submission and a wake enter on a worker. Register the
         // current key before either can materialize a pending notice.
-        let load_failed = self.key_loader.is_some() && self.config.wake && self.client().is_err();
+        let binding = self.handover.lock().unwrap().take_if(|b| submission.as_ref().is_some_and(|s| s.id == b.id));
+        let mut destination = None;
+        if binding.is_some() {
+            destination = self.own_config().ok();
+            if destination.is_none() {
+                tokio::time::sleep(GATHER).await;
+                destination = self.own_config().ok();
+            }
+        }
+        let load_failed = binding.is_none() && self.key_loader.is_some() && self.config.wake && self.client().is_err();
         if submission.is_none() && load_failed {
             // One more gather interval for a transient credential-store failure.
             // Stop, undo and handover still take precedence over an automatic wake.
@@ -1852,6 +1878,36 @@ impl Inner {
         // told of before the words of the user, in one write.
         let delivery = if submission.own { Delivery::User } else { Delivery::Automatic };
         let notice = self.take_news(false, delivery);
+        // Check after any wait and immediately before the checkpoint becomes
+        // a submission. A refusal returns the same id for explicit review.
+        if let Some(binding) = binding {
+            if self.state.lock().unwrap().cancel.as_ref().is_some_and(|c| c.is_cancelled()) {
+                self.finish(End::Stopped, Some(submission.unsent()));
+                return false;
+            }
+            let reason = match destination {
+                None => Some(
+                    "Handover held. Could not read the saved key after two attempts. Check Settings and send again.",
+                ),
+                Some(config)
+                    if !binding.summary.permits(&config)
+                        || !(binding.current)(&config)
+                        || self.key_changed.get().is_some_and(|flag| flag.load(Ordering::Acquire))
+                        || self.keys.lock().unwrap().now.as_ref() != Some(&config.api_key)
+                        || self.state.lock().unwrap().closed =>
+                {
+                    Some("Handover held because the destination changed. Review it before sending.")
+                }
+                _ => None,
+            };
+            if let Some(reason) = reason {
+                self.finish(
+                    End::Failed { kind: event::Failure::Other, message: reason.into() },
+                    Some(submission.unsent()),
+                );
+                return false;
+            }
+        }
         let saved = self.store.submit(notice, submission.message(submission.prompt.text.clone()));
         // After the user's words: the file still starts with the prompt, and an undo to it takes
         // its note away with it. The prompt is in, so a note that cannot be saved is left out.
@@ -2109,7 +2165,9 @@ impl Inner {
         let steering = self.events.steering.clone();
         let take: crate::steer::Take = Arc::new(move || {
             let state = &mut *state.lock().unwrap();
-            let prompts: Vec<_> = state.queue.drain(..).collect();
+            // A queued handover must pass through enter's destination check.
+            let count = state.queue.iter().take_while(|p| p.own).count();
+            let prompts: Vec<_> = state.queue.drain(..count).collect();
             steering
                 .lock()
                 .unwrap()

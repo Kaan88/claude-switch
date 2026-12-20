@@ -931,9 +931,29 @@ impl AppState {
         if let Some(summary) = summary {
             // A handover goes on by itself only where it was written for: the new session must
             // be the same destination, or it stays in the outgoing list for review.
-            let permits = meter.session().is_some_and(|session| session.permits_summary(summary));
-            if permits {
-                pane.arm_native_handover(summary.text.clone().into());
+            let session = meter.session().ok_or("The new session was closed.")?;
+            if session.can_arm_summary(summary) {
+                let record = crate::opencode_chat::types::Unsent::handover(summary.text.clone());
+                let live = Arc::downgrade(&meter);
+                let opened = endpoint.clone();
+                let roots = match &self.source {
+                    crate::source::Source::Real(roots) => Some(roots.clone()),
+                    _ => None,
+                };
+                session.bind_handover(record.id.clone(), summary, move |config| {
+                    live.upgrade().is_some_and(|m| !m.endpoint_changed.load(Ordering::Acquire))
+                        && roots.as_ref().is_none_or(|roots| {
+                            let (settings, damaged) = claude_switch_core::config::load_checked(roots);
+                            !damaged
+                                && (settings.native_agent.endpoints.iter().any(|e| e.fits(&opened))
+                                    || (cfg!(test) && !roots.config_file().exists()))
+                        })
+                        && opened
+                            .key_env
+                            .as_ref()
+                            .is_none_or(|name| std::env::var(name).is_ok_and(|value| value == config.api_key.expose()))
+                });
+                pane.arm_native_handover(record);
             } else {
                 pane.hold_handover(Some(summary.text.clone()), HANDOVER_DESTINATION);
             }
@@ -1332,7 +1352,14 @@ impl AppState {
     /// Native tab `id` goes on in a new session with the handover `summary` as its first message,
     /// written from the conversation as it was at `basis`.
     fn continue_native_here(&mut self, id: u64, summary: Written, basis: u64) -> Result<(), String> {
-        self.bound_endpoint(self.native_lives.get(&id).ok_or("The native tab was closed.")?)?;
+        if self.bound_endpoint(self.native_lives.get(&id).ok_or("The native tab was closed.")?).is_err() {
+            if let Some(pane) = self.tabs.get_mut(id).and_then(|t| t.opencode_chat.as_mut()) {
+                pane.hold_handover(Some(summary.text), HANDOVER_DESTINATION);
+                self.autosave_soon(Instant::now());
+                return Ok(());
+            }
+            return Err(HANDOVER_DESTINATION.into());
+        }
         let tab = self.tabs.get(id).ok_or("The tab was closed.")?;
         let (old, folder) = (tab.native.clone().ok_or("Not a native tab.")?, tab.folder.clone().ok_or("No folder.")?);
         let native = NativeTab { session: crate::opencode_chat::new_session_id(), ..old };
@@ -1359,7 +1386,7 @@ impl AppState {
         };
         // Sent by itself only in a session that is the destination it was written for; else it
         // waits in the outgoing list for review.
-        let sends = live.meter.session().is_some_and(|session| session.permits_summary(&summary));
+        let sends = live.meter.session().is_some_and(|session| session.can_arm_summary(&summary));
         // Running work and its servers move into the new session now. What could not move holds
         // the handover as well: a written summary is never dropped without a word.
         let next = live.meter.session().ok_or("The new tab was closed.")?;
@@ -1384,7 +1411,7 @@ impl AppState {
         self.autosave_soon(now);
         self.toast(
             if sends {
-                "Handed over to a new session. The earlier conversation stays in its file."
+                "Opened a new session. The earlier conversation stays in its file."
             } else {
                 HANDOVER_DESTINATION
             }
