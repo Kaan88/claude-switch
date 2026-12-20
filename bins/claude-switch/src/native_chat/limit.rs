@@ -53,6 +53,20 @@ fn label(at: i64, now: i64) -> String {
 fn clock_reset(text: &str, now: i64) -> Option<i64> {
     use claude_switch_core::limit::reset_from_text;
     let lower = text.to_ascii_lowercase();
+    // Split an offset attached directly to a wall clock before the shared
+    // parser strips punctuation. ISO timestamps were parsed by reset().
+    if let Some((_, tail)) = lower.split_once("reset") {
+        for token in tail.split_whitespace() {
+            if let Some(i) = token.find(['+', '-'])
+                && token[..i].contains(':')
+                && !token[..i].contains('t')
+            {
+                let mut separated = lower.clone();
+                separated.insert(lower.len() - tail.len() + tail.find(token)? + i, ' ');
+                return clock_reset(&separated, now);
+            }
+        }
+    }
     let mut time = false;
     for word in lower.split_once("reset").map_or("", |(_, s)| s).split_whitespace() {
         let word = word.trim_matches(['(', ')', ',', '.']);
@@ -68,7 +82,12 @@ fn clock_reset(text: &str, now: i64) -> Option<i64> {
         }
         let offset = word.strip_prefix("utc").or_else(|| word.strip_prefix("gmt")).unwrap_or(word);
         if offset.starts_with(['+', '-']) {
-            let (h, m) = offset[1..].split_once(':').unwrap_or((&offset[1..], "0"));
+            let digits = &offset[1..];
+            let (h, m) = if digits.len() == 4 && digits.bytes().all(|b| b.is_ascii_digit()) {
+                digits.split_at(2)
+            } else {
+                digits.split_once(':').unwrap_or((digits, "0"))
+            };
             let (h, m) = (h.parse::<u32>().ok()?, m.parse::<u32>().ok()?);
             if h > 23 || m > 59 {
                 return None;
@@ -281,6 +300,9 @@ mod tests {
         assert_eq!(reset("no reset time, retry after 1800000001", now), None);
         assert_eq!(reset("reset at 1799999999", now), None);
         assert_eq!(reset("limit reached", now), None);
+        assert_eq!(reset("resets 15:00+02:00", now), Some(now + 5 * 3600));
+        assert_eq!(reset("resets 15:00-0230", now), Some(now + 9 * 3600 + 1800));
+        assert_eq!(reset("resets 15:00+25:00", now), None);
         assert_eq!(reset("resets 3pm (UTC)", now), Some(now + 7 * 3600));
         assert_eq!(reset("resets 3pm (Europe/Istanbul)", now), Some(now + 4 * 3600));
         assert_eq!(reset("resets 3pm (UTC+03:00)", now), Some(now + 4 * 3600));
