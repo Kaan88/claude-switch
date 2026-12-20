@@ -8,6 +8,7 @@
 - After an undo, a native tab's context size is measured again instead of staying at the size before the undo, and its token breakdown shows one call's figures rather than a whole turn's beside them. A turn's summed token count is no longer priced at a long-context rate that no single call reached.
 - A native session reopened while a call waits for approval still shares a turn's summed token count over its calls, so it does not look too large and offer a handover too early.
 - An MCP server's instructions are no longer lost when the first of its tools is held back by a subagent's tool list or the headless binary's exclusions. A tool schema's keys are sent in one order whatever order the server lists them, so the provider's cache holds after the session is reopened.
+- The date and the git branch are told to the model again when they change during a running turn and a message goes in mid-turn, not only with the next message.
 - The cache trial (`cache_trial`) sends at most 9 requests and 600,000 input tokens in all, oi-kit's own retries included, and runs no tool: it offers them, and a call is refused before anything happens.
 
 ## 0.1.29 (2026-12-18)

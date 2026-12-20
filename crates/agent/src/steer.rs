@@ -31,8 +31,13 @@ pub fn unwrap(text: &str) -> &str {
 /// Takes the messages waiting behind the turn.
 pub(crate) type Take = Arc<dyn Fn() -> Vec<crate::session::Submission> + Send + Sync>;
 
+/// The note of the date and the git branch, when they changed since the newest one the model
+/// reads ([`crate::prompt::fresh_note`]).
+pub(crate) type Note = Arc<dyn Fn() -> Option<Message> + Send + Sync>;
+
 pub(crate) struct Steer {
     pub take: Take,
+    pub note: Note,
 }
 
 #[async_trait]
@@ -56,8 +61,13 @@ where
         if texts.is_empty() {
             return not_applicable();
         }
-        let messages = texts.iter().map(|p| E::from(emit.message(p.message(wrap(&p.prompt.text)).with_steer())));
-        applied(messages.collect::<Vec<_>>())
+        let mut messages: Vec<E> =
+            texts.iter().map(|p| E::from(emit.message(p.message(wrap(&p.prompt.text)).with_steer()))).collect();
+        // After the user's words, as after a message that starts a turn: the turn may have run
+        // over midnight, or a command may have changed the branch. It goes at the end, so the
+        // start of the request stays as it was.
+        messages.extend((self.note)().map(|note| E::from(emit.message(note))));
+        applied(messages)
     }
 }
 

@@ -433,3 +433,50 @@ fn the_date_and_branch_are_told_when_they_change() {
         assert_eq!((branch(&last, "none"), branch(&last, "main")), (1, 0), "{format:?}");
     }
 }
+
+/// The date and the branch are told again when a message goes in while the turn runs, after it:
+/// a long turn may run over midnight, or one of its commands may change the branch. The request
+/// still starts as the one before it did.
+#[test]
+fn the_date_and_branch_are_told_again_when_a_message_goes_in_mid_turn() {
+    for format in FORMATS {
+        let d = Dir::project(&format!("note-mid-{format:?}"));
+        let file = d.0.join("s.jsonl");
+        let (gate, open) = mpsc::channel();
+        let look = [Call("g1", "Glob", json!({"pattern": "*"}))];
+        let model = FakeModel::start(vec![
+            Reply::Gate(gate, Box::new(reply(format, &["Looking."], &look))),
+            reply(format, &["Seen."], &[]),
+            reply(format, &["Next."], &[]),
+        ]);
+        let tab = Tab::open(config(&model, format, &d.work()), &file);
+        tab.session.send("One");
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while model.model_requests().is_empty() {
+            assert!(Instant::now() < deadline, "the first request");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        tab.session.send("and use tabs");
+        d.file("work/.git/HEAD", "ref: refs/heads/feature\n");
+        open.send(()).unwrap();
+        tab.settle();
+        tab.turn("Three");
+        let r = model.model_requests();
+        assert_eq!(r.len(), 3, "{format:?}");
+        let text = |r: &Recorded| parts(format, r).1.join("\n");
+        let said = |r: &Recorded, branch: &str| {
+            text(r).matches(&format!("Git branch of the working folder: {branch}")).count()
+        };
+        assert_eq!((said(&r[0], "main"), said(&r[0], "feature")), (1, 0), "{format:?}");
+        // After the message that went in mid-turn, in the request that follows it.
+        let (mid, at) = (text(&r[1]), text(&r[1]).find("use tabs").expect("steered"));
+        assert_eq!((said(&r[1], "main"), said(&r[1], "feature")), (1, 1), "{format:?}: {mid}");
+        assert!(
+            mid[at..].contains("Git branch of the working folder: feature"),
+            "{format:?}: the note follows the message"
+        );
+        extends(format, &r[0], &r[1], "the steered turn");
+        // The next turn finds the newest note as of now: not told a third time.
+        assert_eq!((said(&r[2], "main"), said(&r[2], "feature")), (1, 1), "{format:?}");
+    }
+}
