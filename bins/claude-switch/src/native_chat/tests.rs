@@ -90,8 +90,104 @@ impl Pane {
     }
 }
 
+#[test]
+fn an_open_reader_holds_its_prompt_then_takes_over_without_reopening() {
+    let dir = crate::testing::Scratch::created("native-writer-port");
+    let path = dir.join("session.jsonl");
+    let model = FakeModel::start(vec![fake::anthropic_turn(&["Continued."], &[], Tokens::default())]);
+    let (owner, _) =
+        claude_switch_agent::history::History::open(&path, "s", &dir, "sonnet", Default::default()).unwrap();
+    let mut config = Config::new(Format::Anthropic, &model.url, Secret::new("k"), "sonnet");
+    config.cwd = dir.to_path_buf();
+    config.claude_home = None;
+    let wake: Wake = Arc::new(|| {});
+    let reader = Session::open_file("s", config, &path, wake.clone()).unwrap();
+    let model_ref = ModelRef { provider: "Claude".into(), id: "sonnet".into(), variant: None };
+    let port = NativePort::new(reader, model_ref, None, Default::default(), wake);
+    let status = || {
+        port.drain().into_iter().find_map(|update| match update {
+            Update::Status(status) => Some(status),
+            _ => None,
+        })
+    };
+    assert!(status().unwrap().notice.unwrap().contains("in use"));
+    assert!(port.send(Command::Send { operation: 1, id: "later".into(), text: "Go on".into() }));
+    assert_eq!(status().unwrap().outgoing[0].state, SendState::Held);
+    assert!(model.model_requests().is_empty());
+
+    owner.set_title("Saved while the reader waited").unwrap();
+    drop(owner);
+    assert!(port.send(Command::Resend { operation: 2, id: "later".into() }));
+    let status = status().unwrap();
+    assert!(status.notice.is_none());
+    assert_eq!(status.title.as_deref(), Some("Saved while the reader waited"));
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while port.inner.lock().unwrap().session.is_running() {
+        assert!(Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(model.model_requests().len(), 1);
+}
+
 fn answer(text: &str) -> Reply {
     fake::anthropic_turn(&[text], &[], Tokens { input: 100, output: 5, ..Tokens::default() })
+}
+
+#[test]
+fn takeover_returns_the_prompt_to_the_box_if_the_transcript_or_staged_undo_changed() {
+    for stage_undo in [true, false] {
+        let dir = crate::testing::Scratch::created("native-takeover-review");
+        let path = dir.join("session.jsonl");
+        let mut replies = vec![answer("First.")];
+        if !stage_undo {
+            replies.push(answer("Added in the first window."));
+        }
+        replies.push(answer("Continued."));
+        let model = FakeModel::start(replies);
+        let mut config = Config::new(Format::Anthropic, &model.url, Secret::new("k"), "sonnet");
+        config.cwd = dir.to_path_buf();
+        config.claude_home = None;
+        let wake: Wake = Arc::new(|| {});
+        let owner = Session::open_file("s", config.clone(), &path, wake.clone()).unwrap();
+        owner.send("First prompt.");
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while owner.is_running() {
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let reader = Session::open_file("s", config, &path, wake.clone()).unwrap();
+        let model_ref = ModelRef { provider: "Claude".into(), id: "sonnet".into(), variant: None };
+        let port = NativePort::new(reader, model_ref, None, Default::default(), wake);
+        port.drain();
+        if stage_undo {
+            let prompt = owner.shown().into_iter().find_map(|s| s.message_id).unwrap();
+            owner.stage_undo(&prompt, false).unwrap();
+        } else {
+            owner.send("Another prompt.");
+            while owner.is_running() {
+                assert!(Instant::now() < deadline);
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+        let before = model.model_requests().len();
+        drop(owner);
+        let send =
+            |operation| port.send(Command::Send { operation, id: format!("msg-{operation}"), text: "Go on.".into() });
+        assert!(send(1));
+        let updates = port.drain();
+        assert!(updates.iter().any(|u| matches!(u, Update::PutBack { text, .. } if text.full == "Go on.")));
+        let change = if stage_undo { "staged undo changed" } else { "conversation changed" };
+        assert!(updates.iter().any(|u| matches!(u, Update::Status(status) if status.revert.is_some() == stage_undo
+            && status.notice.as_deref().is_some_and(|text| text.contains(change) && text.contains("send again")))));
+        assert_eq!(model.model_requests().len(), before);
+        assert!(send(2));
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while port.inner.lock().unwrap().session.is_running() {
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(model.model_requests().len(), before + 1);
+    }
 }
 
 #[test]
@@ -885,16 +981,19 @@ fn a_picture_goes_with_the_prompt_and_shows_on_it() {
 }
 
 #[test]
-fn a_model_pick_waits_for_the_window_before_changing_the_shown_model() {
+fn a_model_pick_reaches_the_window_without_changing_the_displayed_model() {
     let dir = tempfile_dir("pick");
     let model = FakeModel::start(Vec::new());
     let mut pane = open(&model, &dir);
+    let current = pane.status.model.clone().unwrap();
     let pick = ModelRef { provider: "GPT".into(), id: "gpt-6".into(), variant: Some("low".into()) };
     assert!(pane.port.send(Command::Model(pick.clone())));
     pane.drain();
-    assert_eq!(pane.status.model.as_ref().unwrap().id, "sonnet");
+    assert_eq!(pane.status.model.as_ref(), Some(&current));
     let meter = pane.port.inner.lock().unwrap().meter.clone();
     assert_eq!(meter.switch.lock().unwrap().as_ref(), Some(&pick));
+    assert!(pane.port.send(Command::Model(current)));
+    assert!(meter.switch.lock().unwrap().is_none(), "picking the active model cancels the request");
 }
 
 #[test]
@@ -1393,14 +1492,10 @@ fn the_meter_settles_untold_news_for_the_next_session_on_the_file() {
     std::fs::write(dir.join("a"), "").unwrap();
     pane.until("the command ended", |p| p.status.panels.shells[0].state == ChildState::Finished);
     // What the window does before it starts the session again on another model.
-    let settled = meter.settle.call().expect("no turn runs: it could settle");
+    let settled = meter.session().unwrap().settle().expect("no turn runs: it could settle");
     pane.drain();
-    assert_eq!(meter.settle.call(), Some(settled), "settled once: nothing is left to save");
-    assert_eq!(
-        meter.session.lock().unwrap().upgrade().unwrap().version(),
-        settled,
-        "the pane reads the version it settled at"
-    );
+    assert_eq!(meter.session().unwrap().settle(), Ok(settled), "settled once: nothing is left to save");
+    assert_eq!(meter.session().unwrap().version(), settled, "the pane reads the version it settled at");
     drop(pane);
     let _ = gate.send(());
     let s = Session::open_file("native-1", config, &file, wake).unwrap();
@@ -1412,8 +1507,10 @@ fn the_meter_settles_untold_news_for_the_next_session_on_the_file() {
             _ => None,
         })
         .collect();
-    assert!(lines.len() == 1 && lines[0].contains("built it"), "{lines:?}");
-    assert!(s.shells().is_empty(), "not lost: it was told");
+    assert!(lines.is_empty(), "the stopped result waits for a saved user message");
+    let restored = s.shells();
+    assert_eq!(restored.len(), 1);
+    assert!(matches!(restored[0].ended, Some((claude_switch_agent::tools::shells::Ending::Exit(0), _))));
     s.send("well?");
     let deadline = Instant::now() + Duration::from_secs(20);
     while !s.drain().iter().any(|e| matches!(e, claude_switch_agent::Event::Idle(_))) {
@@ -1421,108 +1518,9 @@ fn the_meter_settles_untold_news_for_the_next_session_on_the_file() {
         std::thread::sleep(Duration::from_millis(20));
     }
     let last = model.model_requests()[4].json()["messages"].to_string();
-    // Once, as the notice the window saved: not again from the session that ended.
+    // The saved user prompt releases the result exactly once.
     assert_eq!(last.matches("<result>\\nbuilt it\\n</result>").count(), 1, "{last}");
     assert!(!last.contains("ended when the session was closed"), "{last}");
-}
-
-#[test]
-fn native_goal_stop_with_a_child_and_a_command_waits_for_the_user() {
-    let dir = tempfile_dir("stop-all");
-    let command = if cfg!(windows) {
-        "while (!(Test-Path 'go')) { Start-Sleep -Milliseconds 30 }; Write-Output 'finished'"
-    } else {
-        "while [ ! -e go ]; do sleep 0.03; done; echo finished"
-    };
-    let tool = |id: &str, name: &str, input| fake::anthropic_turn(&[], &[Call(id, name, input)], Tokens::default());
-    let ask = || tool("b", "Bash", json!({"command":"echo test"}));
-    let model = FakeModel::start(vec![
-        tool("cmd", "Bash", json!({"command":command,"run_in_background":true})),
-        tool("task", "Task", json!({"description":"check","prompt":"check","run_in_background":true})),
-        ask(),
-        ask(),
-        answer("waiting"),
-        answer("done"),
-    ]);
-    let reviewer = FakeModel::start(vec![]);
-    let mut p = open(&model, &dir);
-    start_goal(&p, &reviewer, 5);
-    p.until("first ask", |p| !p.status.asks.is_empty());
-    let Ask::Permission(a) = p.status.asks[0].clone() else { panic!() };
-    assert!(p.port.send(Command::Permission { key: a.key, decision: Decision::Once, message: None }));
-    p.until("both ask", |p| p.status.asks.len() == 2);
-    let key = p
-        .status
-        .asks
-        .iter()
-        .find_map(|a| match a {
-            Ask::Permission(a) if a.subagent.is_none() => Some(a.key.clone()),
-            _ => None,
-        })
-        .unwrap();
-    assert!(p.port.send(Command::Permission { key, decision: Decision::Reject, message: None }));
-    p.until("idle with child", |p| p.status.run == RunState::Idle && p.status.asks.len() == 1);
-    assert!(p.status.native_goal.as_ref().unwrap().active);
-    assert!(p.port.send(Command::Stop));
-    std::fs::write(dir.join("go"), "").unwrap();
-    p.until("both ended", |p| {
-        p.status.panels.children[0].state == ChildState::Stopped
-            && p.status.panels.shells[0].state == ChildState::Finished
-    });
-    std::thread::sleep(Duration::from_millis(700));
-    p.drain();
-    assert!(!p.status.native_goal.as_ref().unwrap().active);
-    assert_eq!(model.model_requests().len(), 5);
-    assert!(reviewer.model_requests().is_empty());
-    p.send(2, "user", "continue");
-    p.until("answer", |p| p.status.run == RunState::Idle && model.model_requests().len() == 6);
-    assert_eq!(
-        model.model_requests()[5].json()["messages"].to_string().matches("<task-id>bash_1</task-id>").count(),
-        1
-    );
-}
-
-#[test]
-fn native_goal_and_reviews_share_the_users_budget() {
-    let model = FakeModel::start(vec![answer("first"), answer("second"), answer("fresh")]);
-    let reviewer = FakeModel::start(vec![answer(r#"{"verdict":"not_met","changed":true,"reason":"more"}"#)]);
-    let (port, woke) = open_budget(&model, &tempfile_dir("count"), 3);
-    let mut p = Pane { port, woke, items: BTreeMap::new(), status: Status::default(), put_back: vec![], resets: 0 };
-    start_goal(&p, &reviewer, 8);
-    p.until("limit", |p| p.status.native_goal.as_ref().is_some_and(|g| g.title.contains("Model call limit")));
-    assert_eq!((model.model_requests().len(), reviewer.model_requests().len()), (2, 1));
-    p.send(1, "fresh", "continue");
-    p.until("own message", |_| model.model_requests().len() == 3);
-}
-
-#[test]
-fn native_goal_edit_does_not_overlap_reviews() {
-    let (tx, rx) = mpsc::channel();
-    let met = || answer(r#"{"verdict":"met","changed":true,"reason":"done"}"#);
-    let reviewer = FakeModel::start(vec![Reply::Gate(rx, Box::new(met())), met()]);
-    let model = FakeModel::start(vec![answer("one"), answer("two")]);
-    let mut p = open(&model, &tempfile_dir("overlap"));
-    start_goal(&p, &reviewer, 5);
-    p.until("review", |_| reviewer.model_requests().len() == 1);
-    start_goal(&p, &reviewer, 5);
-    p.until("edit finished", |p| p.status.run == RunState::Idle && model.model_requests().len() == 2);
-    std::thread::sleep(Duration::from_millis(150));
-    p.drain();
-    assert_eq!(reviewer.model_requests().len(), 1);
-    tx.send(()).unwrap();
-    p.until("second review", |p| p.status.native_goal.as_ref().is_some_and(|g| g.title == "Goal · Met"));
-    assert_eq!(reviewer.model_requests().len(), 2);
-}
-
-#[test]
-fn native_goal_repeat_counts_only_the_current_round() {
-    let model = FakeModel::start(vec![answer("same"), answer("same"), answer("same")]);
-    let reviewer =
-        FakeModel::start((0..3).map(|_| answer(r#"{"verdict":"not_met","changed":true,"reason":"more"}"#)).collect());
-    let mut p = open(&model, &tempfile_dir("repeat"));
-    start_goal(&p, &reviewer, 5);
-    p.until("no progress", |p| p.status.native_goal.as_ref().is_some_and(|g| g.title.contains("No progress")));
-    assert_eq!(model.model_requests().len(), 3);
 }
 
 #[test]

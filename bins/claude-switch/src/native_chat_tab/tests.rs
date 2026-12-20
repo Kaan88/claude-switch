@@ -30,6 +30,72 @@ fn auto_menu_explains_permissions_before_opt_in() {
     }
 }
 
+#[test]
+fn held_native_prompts_survive_model_switch_save_and_restore_and_count_as_unsent() {
+    use crate::opencode_chat::types::Unsent;
+
+    let model = FakeModel::start(Vec::new());
+    let (mut st, id, _) = tab_with_history("native-held", &model);
+    let native = st.tabs.get(id).unwrap().native.clone().unwrap();
+    let folder = st.tabs.get(id).unwrap().folder.clone().unwrap();
+    st.close_tab_now(id);
+    let held = Unsent::new("msg_held", "Hold this prompt");
+    let id = st
+        .open_native_agent_tab_with_unsent(
+            &folder,
+            Some(native.clone()),
+            Some("Draft in the box".into()),
+            vec![held.clone()],
+        )
+        .unwrap();
+    let check = |st: &AppState, id| {
+        let tab = st.tabs.get(id).unwrap();
+        assert_eq!(tab.opencode_work().unsent, 1);
+        let pane = tab.opencode_chat.as_ref().unwrap();
+        assert_eq!(pane.attach().unsent.as_slice(), std::slice::from_ref(&held));
+        assert_eq!(pane.draft().unwrap().prompt.full, "Draft in the box");
+        assert_eq!(pane.attention_status().unwrap().outgoing[0].state, crate::opencode_chat::types::SendState::Held);
+    };
+    check(&st, id);
+    st.switch_native_model(id, ModelRef { provider: native.endpoint, id: native.model, variant: None }).unwrap();
+    check(&st, id);
+    let saved = crate::resume_tabs::saved_text(&st.tabs);
+    st.close_tab_now(id);
+    crate::resume_tabs::restore_native_rows(&mut st, &saved);
+    let restored = st.tabs.list.iter().find(|t| t.native.is_some()).unwrap();
+    check(&st, restored.id);
+    assert!(model.model_requests().is_empty());
+}
+
+#[test]
+fn handover_keeps_the_previous_draft_and_held_prompt() {
+    use crate::opencode_chat::types::Unsent;
+    let model = FakeModel::start(vec![fake::anthropic_turn(&["Continued."], &[], Tokens::default())]);
+    let (mut st, id, _) = tab_with_history("held-handover", &model);
+    let tab = st.tabs.get(id).unwrap();
+    let saved = tab.native.clone().unwrap();
+    let folder = tab.folder.clone().unwrap();
+    st.close_tab_now(id);
+    let id = st
+        .open_native_agent_tab_with_unsent(
+            &folder,
+            Some(saved),
+            Some("Draft for later".into()),
+            vec![Unsent::new("msg_held", "Already held")],
+        )
+        .unwrap();
+    let basis = st.native_session(id).unwrap().prepare_history_read().unwrap();
+    st.continue_native_here(id, "Summary for the new session".into(), basis).unwrap();
+    wait(&mut st, "the handover prompt", |st| {
+        !model.model_requests().is_empty()
+            && st.tabs.get(id).unwrap().opencode_chat.as_ref().unwrap().attach().unsent.len() == 2
+    });
+    let pane = st.tabs.get(id).unwrap().opencode_chat.as_ref().unwrap();
+    let mut texts: Vec<_> = pane.attach().unsent.into_iter().map(|u| u.text.full).collect();
+    texts.sort();
+    assert_eq!(texts, ["Already held", "Draft for later"]);
+}
+
 fn endpoint(url: &str) -> Endpoint {
     Endpoint {
         name: "Claude".into(),
@@ -200,18 +266,6 @@ fn live_session(st: &AppState, id: u64) -> Arc<claude_switch_agent::Session> {
     st.native_lives[&id].meter.session().expect("the tab owns its session")
 }
 
-/// Seed a finished turn through the tab's writer, before the pane asks for a title.
-fn seed_turn(st: &mut AppState, id: u64, prompt: &str) {
-    let session = live_session(st, id);
-    session.send(prompt);
-    let deadline = Instant::now() + std::time::Duration::from_secs(20);
-    while !session.drain().iter().any(|e| matches!(e, claude_switch_agent::Event::Idle(_))) {
-        assert!(Instant::now() < deadline, "the seeded turn did not finish");
-        std::thread::sleep(std::time::Duration::from_millis(20));
-    }
-    st.tabs.get_mut(id).unwrap().opencode_chat.as_mut().unwrap().drain(Instant::now());
-}
-
 #[test]
 fn a_handover_continues_in_a_new_session_in_the_same_tab() {
     let model = FakeModel::start(vec![
@@ -224,7 +278,16 @@ fn a_handover_continues_in_a_new_session_in_the_same_tab() {
     let pane = st.tabs.get_mut(id).unwrap().opencode_chat.as_mut().unwrap();
     assert!(pane.attached());
     let session = st.tabs.get(id).unwrap().native.clone().unwrap().session;
-    seed_turn(&mut st, id, "Fix the parser please");
+    {
+        let s = st.native_session(id).unwrap();
+        s.send("Fix the parser please");
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while s.is_running() {
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        s.drain();
+    }
     st.start_native_handover(id);
     wait(&mut st, "a new session", |st| st.tabs.get(id).unwrap().native.as_ref().unwrap().session != session);
     assert!(file.exists(), "the earlier conversation's file stays");
@@ -239,7 +302,105 @@ fn a_handover_continues_in_a_new_session_in_the_same_tab() {
 }
 
 #[test]
-fn native_history_is_saved_before_summarizing_reopening_or_closing() {
+fn handover_delivers_the_summary_and_each_worker_result_through_the_pane() {
+    for (when, stopped) in [
+        ("before", false),
+        ("read", false),
+        ("during", false),
+        ("after", false),
+        ("before", true),
+        ("during", true),
+        ("after", true),
+    ] {
+        let (send, gate) = std::sync::mpsc::channel();
+        let say = |text: &str| fake::anthropic_turn(&[text], &[], Tokens::default());
+        let model = FakeModel::start(vec![
+            say("Original work."),
+            fake::Reply::Gate(gate, Box::new(say(r#"{"goal":"SUMMARY_READY"}"#))),
+            say("Continuing."),
+            say("Thanks."),
+            say("OK."),
+            say("Done."),
+        ]);
+        let (mut st, id, _) = tab_with_history(&format!("pane-{when}-{stopped}"), &model);
+        let old = st.native_session(id).unwrap();
+        old.send("start");
+        let until = Instant::now() + Duration::from_secs(20);
+        while old.is_running() {
+            assert!(Instant::now() < until);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        old.drain();
+        let mut finish: Option<Box<dyn FnOnce()>> = Some(Box::new(old.fake_worker("first")));
+        let mut second: Option<Box<dyn FnOnce()>> = Some(Box::new(old.fake_worker("second")));
+        if stopped {
+            old.stop();
+        }
+        let complete = |st: &mut AppState, s: &claude_switch_agent::Session, f: &mut Option<_>, g: &mut Option<_>| {
+            let a: Box<dyn FnOnce()> = f.take().unwrap();
+            let b: Box<dyn FnOnce()> = g.take().unwrap();
+            a();
+            b();
+            wait(st, "both completions", |_| s.shells().iter().filter(|s| s.ended.is_some()).count() == 2);
+        };
+        if matches!(when, "before" | "read") {
+            complete(&mut st, &old, &mut finish, &mut second);
+            if when == "read" {
+                old.fake_worker_read("first");
+            }
+        }
+        st.start_native_handover(id);
+        wait(&mut st, "summarizer", |_| model.model_requests().len() >= 2);
+        if when == "during" {
+            complete(&mut st, &old, &mut finish, &mut second);
+        }
+        send.send(()).unwrap();
+        wait(&mut st, "summary at provider", |_| model.model_requests().len() >= 3);
+        let first = model.model_requests()[2].json()["messages"].to_string();
+        assert_eq!(first.matches("SUMMARY_READY").count(), 1, "{when} {stopped}");
+        let next = st.native_session(id).unwrap();
+        assert_ne!(old.id(), next.id());
+        drop(old);
+        let expected = usize::from(!stopped && when != "after");
+        for tag in ["REPORT_first", "REPORT_second"] {
+            assert_eq!(first.matches(tag).count(), expected, "{when} {stopped}");
+        }
+        if when == "after" {
+            let pane = st.tabs.get(id).unwrap().opencode_chat.as_ref().unwrap();
+            let panel = &pane.attention_status().unwrap().panels.shells;
+            assert_eq!(panel.len(), 2);
+            assert!(panel.iter().all(|s| s.ended.is_none()));
+            assert!(st.native_lives[&id].meter.jobs.load(Ordering::Relaxed));
+            complete(&mut st, &next, &mut finish, &mut second);
+            wait(&mut st, "picker released", |st| !st.native_lives[&id].meter.jobs.load(Ordering::Relaxed));
+        }
+        if stopped {
+            // A completion after the summary also has to stay quiet through the wake delay.
+            wait(&mut st, "idle after summary", |_| !next.is_running());
+            if when == "after" {
+                let since = Instant::now();
+                wait(&mut st, "wake delay", |_| since.elapsed() >= Duration::from_secs(1));
+            }
+            assert!(
+                model.model_requests().iter().skip(3).all(|r| !r.json()["messages"].to_string().contains("REPORT_")),
+                "{when} woke a stopped session"
+            );
+            next.send("resume");
+        }
+        if stopped || when == "after" {
+            wait(&mut st, "released results", |_| {
+                model.model_requests().iter().skip(3).any(|r| {
+                    let messages = r.json()["messages"].to_string();
+                    (!stopped || messages.contains("resume"))
+                        && messages.matches("REPORT_first").count() == 1
+                        && messages.matches("REPORT_second").count() == 1
+                })
+            });
+        }
+    }
+}
+
+fn tab_with_unsaved_result() -> (AppState, u64, PathBuf, FakeModel, String) {
     let command = if cfg!(windows) {
         "Write-Output ('result-awaiting-' + 'save'); exit 1"
     } else {
@@ -266,16 +427,24 @@ fn native_history_is_saved_before_summarizing_reopening_or_closing() {
         claude_switch_agent::shown::ShownKind::Tool { result: Some((output, true)), .. }
             if output.contains("result-awaiting-save")
     )));
-    let result_saved = || {
-        std::fs::read_to_string(&path).unwrap().lines().any(|line| {
-            serde_json::from_str::<serde_json::Value>(line).is_ok_and(|record| {
-                record["message"]["content"].as_array().is_some_and(|blocks| {
-                    blocks.iter().any(|block| block["type"] == "tool_result" && block["tool_use_id"] == "cmd")
-                })
+    (st, id, path, model, provider)
+}
+
+fn result_saved(path: &Path) -> bool {
+    std::fs::read_to_string(path).unwrap().lines().any(|line| {
+        serde_json::from_str::<serde_json::Value>(line).is_ok_and(|record| {
+            record["message"]["content"].as_array().is_some_and(|blocks| {
+                blocks.iter().any(|block| block["type"] == "tool_result" && block["tool_use_id"] == "cmd")
             })
         })
-    };
-    assert!(!result_saved());
+    })
+}
+
+#[test]
+fn native_history_is_saved_before_summarizing_reopening_or_closing() {
+    let (mut st, id, path, model, provider) = tab_with_unsaved_result();
+    let session = st.native_session(id).unwrap();
+    assert!(!result_saved(&path));
 
     st.start_native_compaction(id, None, Instant::now());
     assert!(!st.native_lives[&id].writing());
@@ -295,10 +464,55 @@ fn native_history_is_saved_before_summarizing_reopening_or_closing() {
     st.start_native_compaction(id, None, Instant::now());
     let (_, basis) = st.native_lives[&id].compaction.as_ref().unwrap();
     assert_eq!(*basis, session.version());
-    assert!(result_saved());
+    assert!(result_saved(&path));
     wait(&mut st, "the summary", |st| !st.native_lives[&id].writing());
     assert!(model.model_requests()[1].json().to_string().contains("result-awaiting-save"));
     assert!(session.shown().iter().any(|s| matches!(s.kind, claude_switch_agent::shown::ShownKind::Compacted(_))));
+}
+
+#[test]
+fn a_repaired_result_allows_compaction_unless_another_window_wrote_a_message() {
+    use std::io::Write as _;
+
+    for late in [None, Some("custom-title"), Some("user")] {
+        let (mut st, id, path, model, _) = tab_with_unsaved_result();
+        let session = st.native_session(id).unwrap();
+        let torn = std::fs::read_to_string(&path).unwrap();
+        assert!(!torn.ends_with('\n') && !result_saved(&path));
+        let foreign = serde_json::json!({
+            "type": "user", "message": {"role": "user", "content": "A message from another window."}
+        });
+        if let Some(kind) = late {
+            let record = if kind == "user" {
+                foreign.clone()
+            } else {
+                serde_json::json!({"type": kind, "customTitle": "A late title"})
+            };
+            let mut writer = std::fs::OpenOptions::new().append(true).open(&path).unwrap();
+            writeln!(writer, "\n{record}").unwrap();
+        }
+        session.fail_history_on(None);
+        st.start_native_compaction(id, None, Instant::now());
+        assert!(result_saved(&path), "the pending result must be saved before checking for other edits");
+
+        if late == Some("user") {
+            assert!(!st.native_lives[&id].writing());
+            assert!(st.native_lives[&id].meter.history_changed.load(Ordering::Relaxed));
+            assert_eq!(model.model_requests().len(), 1);
+            assert!(session.compact("stale summary", session.version()).unwrap_err().contains("session file changed"));
+            assert!(
+                std::fs::read_to_string(&path).unwrap().lines().any(|line| {
+                    serde_json::from_str::<serde_json::Value>(line).is_ok_and(|record| record == foreign)
+                })
+            );
+        } else {
+            assert!(st.native_lives[&id].compaction.is_some());
+            finish_summary_job(&mut st, id);
+            assert!(
+                session.shown().iter().any(|s| matches!(s.kind, claude_switch_agent::shown::ShownKind::Compacted(_)))
+            );
+        }
+    }
 }
 
 #[test]
@@ -328,13 +542,6 @@ fn past_the_point_the_handover_is_offered_or_started_by_the_setting() {
     assert!(st.info.is_some());
     st.native_lives.get_mut(&id).unwrap().offered = false;
     st.config.compact.auto = AutoHandover::Automatic;
-    // Work in the background would end with the session: the handover waits, until it cannot.
-    st.native_lives[&id].meter.full.store(false, Ordering::Relaxed);
-    st.native_lives[&id].meter.tokens.store(150_000, Ordering::Relaxed);
-    st.native_lives[&id].meter.background.store(true, Ordering::Relaxed);
-    st.check_native_points(Instant::now());
-    assert!(st.native_lives[&id].handover.is_none());
-    st.native_lives[&id].meter.full.store(true, Ordering::Relaxed);
     st.check_native_points(Instant::now());
     assert!(
         st.native_lives[&id].compaction.is_some(),
@@ -354,13 +561,14 @@ fn a_question_marks_the_tab_and_its_seen_mark_is_kept_over_a_restart() {
     let (mut st, id, _) = tab_with_history("asks", &model);
     // A turn that stops at a question, written to the tab's history file.
     {
-        let s = live_session(&st, id);
+        let s = st.native_session(id).unwrap();
         s.send("Build it");
-        let deadline = Instant::now() + std::time::Duration::from_secs(20);
+        let deadline = Instant::now() + Duration::from_secs(20);
         while !(s.is_asking() && !s.is_running()) {
             assert!(Instant::now() < deadline);
-            std::thread::sleep(std::time::Duration::from_millis(20));
+            std::thread::sleep(Duration::from_millis(10));
         }
+        s.drain();
     }
     let saved = st.tabs.get(id).unwrap().native.clone().unwrap();
     let dir = st.tabs.get(id).unwrap().folder.clone().unwrap();
@@ -515,7 +723,16 @@ fn native_sessions_are_listed_searched_and_opened_from_the_list() {
     let (mut st, id, _) = tab_with_history("listed", &model);
     let session = st.tabs.get(id).unwrap().native.clone().unwrap().session;
     let folder = st.tabs.get(id).unwrap().folder.clone().unwrap();
-    seed_turn(&mut st, id, "Fix the parser in the lexer module");
+    {
+        let s = st.native_session(id).unwrap();
+        s.send("Fix the parser in the lexer module");
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while s.is_running() {
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        s.drain();
+    }
     st.close_tab_now(id);
     st.load_native_history();
     wait(&mut st, "the index", |st| {
@@ -563,7 +780,8 @@ fn the_sessions_picker_opens_a_saved_session_or_a_new_one_in_a_tab_of_its_own() 
     let file = claude_switch_core::config::native_history(&roots, &folder, &other);
     std::fs::create_dir_all(file.parent().unwrap()).unwrap();
     {
-        let (h, _) = claude_switch_agent::history::History::open(&file, &other, &folder, "sonnet").unwrap();
+        let (h, _) =
+            claude_switch_agent::history::History::open(&file, &other, &folder, "sonnet", Default::default()).unwrap();
         h.set_title("Earlier work").unwrap();
     }
     let target = crate::opencode_chat::types::SessionTarget { id: other.clone(), project: None };
@@ -839,7 +1057,7 @@ fn native_goal_menu_edit_pause_restore_clear() {
     assert!(!st.native_goal_active(id));
     st.set_goal(Instant::now(), id, "edited goal");
     let native = st.tabs.get(id).unwrap().native.clone().unwrap();
-    let (_, live) = st.native_pane(&dir, &native, None, false).unwrap();
+    let (_, live) = st.native_pane(&dir, &native, None, Vec::new(), false, None).unwrap();
     let g = live.meter.goal.lock().unwrap();
     assert!(!g.as_ref().unwrap().active);
     assert_eq!(g.as_ref().unwrap().text, "edited goal");
@@ -1262,8 +1480,10 @@ fn a_foreign_exchange_blocks_the_writer_until_the_tab_is_reopened() {
     assert_eq!(model.model_requests().len(), 1);
 }
 
+/// Stop discards an automatic summary. A handover the user asked for goes on once its summary is
+/// written (wake-on-finish's rule): the tab is on the new session, which waits for the user.
 #[test]
-fn stop_blocks_automatic_summaries_and_interrupted_handovers() {
+fn stop_blocks_automatic_summaries_and_a_requested_handover_goes_on() {
     for handover in [false, true] {
         let model = FakeModel::start(vec![
             fake::anthropic_turn(&["done"], &[], Tokens::default()),
@@ -1285,7 +1505,15 @@ fn stop_blocks_automatic_summaries_and_interrupted_handovers() {
         st.check_native_points(Instant::now());
         assert!(!st.native_writing(id));
         assert_eq!(session.version(), version);
-        assert_eq!(st.tabs.get(id).unwrap().native.as_ref().unwrap().session, saved.session);
+        let native = st.tabs.get(id).unwrap().native.as_ref().unwrap();
+        if handover {
+            assert_ne!(native.session, saved.session, "the handover that was asked for goes on");
+        } else {
+            assert_eq!(native.session, saved.session, "the automatic summary was discarded");
+        }
+        // Neither session starts anything by itself.
+        assert!(!session.send_if_idle("automatic"), "the old session is closed");
+        assert!(!live_session(&st, id).send_if_idle("automatic"), "a session just opened waits");
     }
 }
 
@@ -1321,4 +1549,107 @@ fn native_goal_setting_and_resuming_lift_stop() {
     assert!(!st.native_goal_active(id));
     st.native_goal_action(id, FRESH);
     assert!(st.native_goal_active(id) && s.automatic().is_ok());
+}
+
+#[test]
+fn a_worker_keeps_its_bridge_through_the_window_handover() {
+    use claude_switch_agent::Answer;
+    use std::fs;
+
+    // Cargo can put the test harness in a separate build-dir. The runnable
+    // bridge still goes into the workspace target directory.
+    let exe = std::env::current_exe().unwrap();
+    let name = format!("fake-mcp{}", std::env::consts::EXE_SUFFIX);
+    let target = std::env::var_os("CARGO_TARGET_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target"));
+    let bridge = [target.join("debug"), exe.parent().unwrap().parent().unwrap().to_path_buf()]
+        .into_iter()
+        .map(|dir| dir.join(&name))
+        .find(|p| p.is_file())
+        .expect("build fake-mcp with the workspace tests")
+        .canonicalize()
+        .unwrap();
+    for (changed, close_early) in [(false, false), (true, false), (true, true)] {
+        let say = |text: &str| fake::anthropic_turn(&[text], &[], Tokens::default());
+        let call = |id, tool, args| fake::anthropic_turn(&[], &[fake::Call(id, tool, args)], Tokens::default());
+        let model = FakeModel::start(vec![
+            call("run", "mcp__cliworkers__run", serde_json::json!({"label":"build","prompt":"build"})),
+            say("Working."),
+            say(r#"{"goal":"continue the build"}"#),
+            call("message", "mcp__cliworkers__message", serde_json::json!({"job":"job_1-build"})),
+            say("Waiting."),
+            say("Done."),
+            say("Done."),
+        ]);
+        let (mut st, id, _) = tab_with_history(&format!("bridge-{changed}-{close_early}"), &model);
+        let dir = st.tabs.get(id).unwrap().folder.clone().unwrap();
+        st.close_tab_now(id);
+        fs::write(dir.join("track"), "").unwrap();
+        st.config.native_agent.mcp.push(claude_switch_core::config::NativeMcpServer {
+            name: "cliworkers".into(),
+            enabled: true,
+            command: bridge.display().to_string(),
+            env: vec![("FAKE_JOBS".into(), dir.display().to_string())],
+            ..Default::default()
+        });
+        let id = st.open_native_agent_tab(&dir, None, None).unwrap();
+        let old = st.native_session(id).unwrap();
+        old.send("Start.");
+        wait(&mut st, "run request", |_| old.is_asking());
+        old.answer("run", Answer::Once);
+        // Drain the session directly so an automatic title cannot consume the summary reply.
+        let until = Instant::now() + Duration::from_secs(30);
+        while old.is_running() {
+            assert!(Instant::now() < until);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        old.drain();
+        assert_eq!(old.shells().len(), 1);
+        if changed {
+            st.config.native_agent.mcp.last_mut().unwrap().env.push(("CHANGED".into(), "1".into()));
+        }
+        drop(old);
+        st.start_native_handover(id);
+        wait(&mut st, "message in new session", |st| st.native_session(id).unwrap().is_asking());
+        let next = st.native_session(id).unwrap();
+        let alive = || {
+            fs::read_dir(&dir)
+                .unwrap()
+                .flatten()
+                .filter(|f| f.file_name().to_string_lossy().starts_with("alive-"))
+                .filter(|f| fs::OpenOptions::new().read(true).write(true).open(f.path()).unwrap().try_lock().is_err())
+                .count()
+        };
+        assert_eq!(alive(), 1 + usize::from(changed));
+        assert_eq!(model.model_requests().len(), 4);
+        next.answer("message", Answer::Once);
+        assert!(!next.is_asking());
+        wait(&mut st, "message answer", |_| !next.is_running());
+        assert!(
+            model.model_requests().len() >= 5,
+            "no model call after message, changed={changed}, asking={}",
+            next.is_asking()
+        );
+        let body = model.model_requests()[4].json()["messages"].to_string();
+        assert!(body.contains(if changed { "bridge has 0 jobs" } else { "bridge has 1 jobs" }));
+        if !close_early {
+            fs::write(dir.join("job_1-build.done"), "UNIQUE_BRIDGE_END").unwrap();
+            wait(&mut st, "worker answer", |_| {
+                model.model_requests().iter().any(|r| r.json()["messages"].to_string().contains("UNIQUE_BRIDGE_END"))
+            });
+            assert_eq!(
+                model
+                    .model_requests()
+                    .iter()
+                    .map(|r| r.json()["messages"].to_string().matches("UNIQUE_BRIDGE_END").count())
+                    .sum::<usize>(),
+                1
+            );
+            wait(&mut st, "idle", |_| !next.is_running());
+        }
+        drop(next);
+        st.close_tab_now(id);
+        wait(&mut st, "last bridge owner closed", |_| alive() == 0);
+    }
 }

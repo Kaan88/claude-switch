@@ -104,24 +104,25 @@ fn a_running_turn_or_an_empty_summary_is_not_compacted() {
 
 #[test]
 fn a_compaction_refuses_the_history_another_window_extended() {
+    use claude_switch_agent::history::History;
+    use oi_kit_provider_types::conversation::message::Message;
     let dir = Dir::new("compact-two-windows");
     let file = dir.0.join("sess-1.jsonl");
-    let model = FakeModel::start(vec![
-        fake::anthropic_turn(&["first answer"], &[], Tokens::default()),
-        fake::anthropic_turn(&["second answer"], &[], Tokens::default()),
-    ]);
+    let model = FakeModel::start(vec![fake::anthropic_turn(&["first answer"], &[], Tokens::default())]);
     let (a, wake) = session(&model, &file);
     a.send("first prompt");
     idle(&a, &wake);
     let basis = a.version();
     {
-        // A second Switch session cannot acquire the writer. Simulate a
-        // foreign program which ignores the advisory lock.
-        use oi_kit_provider_types::conversation::message::Message;
-        let (other, _) =
-            claude_switch_agent::history::History::open(&file, "sess-1", Path::new("/w"), "sonnet").unwrap();
-        other.message(&Message::user().with_text("second prompt"), None).unwrap();
-        other.message(&Message::assistant().with_text("second answer"), None).unwrap();
+        // Older versions of Switch can append without taking the native writer lock.
+        let foreign = dir.0.join("exchange.jsonl");
+        let (history, _) = History::open(&foreign, "sess-1", &dir.0, "sonnet", Default::default()).unwrap();
+        history.message(&Message::user().with_text("second prompt"), None).unwrap();
+        history.message(&Message::assistant().with_text("second answer"), None).unwrap();
+        drop(history);
+        let mut records = std::fs::File::open(foreign).unwrap();
+        let mut transcript = std::fs::OpenOptions::new().append(true).open(&file).unwrap();
+        std::io::copy(&mut records, &mut transcript).unwrap();
     }
     let before = std::fs::read(&file).unwrap();
     assert!(a.compact("first summary", basis).unwrap_err().contains("session file changed"));
@@ -145,10 +146,8 @@ fn a_late_title_and_note_do_not_stale_a_reopened_session() {
     idle(&old, &wake);
     drop(old);
     let (reopened, _) = session(&model, &file);
-    let (older_history, _) =
-        claude_switch_agent::history::History::open(&file, "sess-1", Path::new("/w"), "sonnet").unwrap();
-    older_history.set_title("Title from the old pane").unwrap();
     let mut writer = std::fs::OpenOptions::new().append(true).open(&file).unwrap();
+    writeln!(writer, "{}", serde_json::json!({"type": "ai-title", "aiTitle": "Title from an older program"})).unwrap();
     writeln!(writer, "{}", serde_json::json!({
         "type": "native-agent", "op": "note", "message_id": "fixture", "operation": "test", "key": "status", "value": true
     })).unwrap();

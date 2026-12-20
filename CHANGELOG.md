@@ -12,11 +12,26 @@
 - Set a goal from a native tab’s menu. A separate reviewer checks each result and the tab continues until the goal is met, blocked, paused or at its limit.
 
 - Native tabs can continue a subagent with its earlier conversation and run it in the background. Stop also stops subagents.
+- Native handovers keep the worker bridge alive for pending jobs. Retrying a held summary respects Stop, also when it is sent after a restart from the save made before it left.
+- A native handover starts an MCP server anew when the old one crashed, instead of sharing its dead connection.
+- Closing a native tab no longer leaves an MCP server that stopped reading running for ever.
+- After a handover replaced an MCP server under its name, the same call is made to the new one instead of being refused as already running.
+
+- Native tabs keep background results through model changes, undo, compaction and handover. Long reports stay readable after reopening. A handover carries pending worker waits and leaves stopped results waiting for your next message.
+- Restoring a native session from two windows keeps both drafts and all held prompts. Native actions ask for confirmation again if taking over reveals changed history or a changed undo.
+- Native tabs keep held prompts through model changes and restart, and ask you to review changes from another window before sending.
+- A native session has one writer across windows and headless jobs. A second tab can read it and continue when the first closes.
 - Native tabs save any waiting tool results before compaction, handover, model changes, or closing.
 - The native agent keeps completed tool results in the conversation if a save fails, and retries the save before accepting more work.
 
 - The headless native agent keeps prompt acknowledgements and turn results in order when a save fails or a job is stopped. It reports unsupported pictures before sending a request and keeps the final result after its background shell status.
 - **A native tab wakes its agent when background work ends.** A command started in the background or moved there at its time limit, a long call of an MCP server, and the jobs claude-workers' bridge starts tell the agent when they end, with their output: between two steps of a running turn, or by starting a turn in an idle tab (a small "Task notification" line says why). Each end is told once, also through a compaction, an undo, a model pick or a restart; the news does not start a turn's budget of model calls over, and a turn that only news started stops after 40 model calls and says so. `BashOutput` reads a long report part by part.
+- Switch keeps originals when a handover's first message has no finished answer, when work continues after a skill handover, or when an account copy no longer proves the current original.
+
+- A rewind or a new attachment with conversation content makes an earlier handover summary stale and keeps the original session. Switch also keeps the original when it sees an attachment type it does not recognize.
+
+- Sessions written by newer Claude Code versions (2.1.340 and later) are handled as before again: their new bookkeeping records no longer make a finished handover summary count as out of date, keep a handed-over original from being cleaned up, hide a session from **Clean up duplicates…** or leave an account copy unverified. A tool call that began and never finished still counts as a change.
+
 - Native compaction asks you to reopen a session that continued in another window before it writes
   a summary. Late titles can still arrive, and a typed context window takes effect after a short pause.
 - Native agent compaction refuses a stale session file, waits for staged undo, and retries failed

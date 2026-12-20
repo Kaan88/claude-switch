@@ -61,10 +61,8 @@ impl Calls {
         self.limit != 0 && total(*self.used.lock().unwrap()) >= self.limit
     }
 
-    pub(crate) fn allowed(&self) -> Result<(), &'static str> {
-        if self.stopped.load(Ordering::Acquire) {
-            return Err("Paused");
-        }
+    /// A model call fits when the budget has one left and the file is still the tab's own.
+    fn fit(&self) -> Result<(), &'static str> {
         if self.exhausted() {
             return Err(LIMIT);
         }
@@ -76,10 +74,20 @@ impl Calls {
         Ok(())
     }
 
+    /// Automatic work is admitted: not while Stop holds, within the budget, on the tab's own file.
+    pub(crate) fn allowed(&self) -> Result<(), &'static str> {
+        if self.stopped.load(Ordering::Acquire) {
+            return Err("Paused");
+        }
+        self.fit()
+    }
+
     // Same dispatch boundary as #174's Budget::calling. All clients share this
     // reservation, even when several children reach the provider together.
     pub(crate) fn calling(&self, who: Caller) -> Result<(), &'static str> {
-        self.allowed()?;
+        // A turn that was admitted before Stop goes on with what is left: Stop holds automatic
+        // work (`allowed`), not the calls of a turn that runs or of one the user's message started.
+        self.fit()?;
         let mut used = self.used.lock().unwrap();
         if self.limit != 0 && total(*used) >= self.limit {
             return Err(LIMIT);
@@ -116,7 +124,7 @@ impl Drop for Review {
 
 impl Inner {
     pub(super) fn admission(&self, state: &State) -> Result<(), &'static str> {
-        if state.closed || state.stopped || state.switching {
+        if state.closed || state.switching {
             return Err("Paused");
         }
         if !state.asking.is_empty() || self.subagents.as_ref().is_some_and(|s| s.asking()) {
@@ -125,15 +133,17 @@ impl Inner {
         if self.undo.staged().is_some() {
             return Err("Undo pending");
         }
+        // Also where Stop holds (`Calls::stopped`), until the user's message or `request_goal`.
         self.calls.allowed()
     }
 }
 
 impl Session {
-    /// An explicit goal action may lift Stop. Only the separately labelled
-    /// fresh-budget action can replenish an exhausted allowance.
+    /// Setting or resuming a goal is the user's own act: automatic work may go on after Stop.
+    /// What Stop held back waits for the user's next saved message all the same (`Shells::paused`).
+    /// Only the separately labelled fresh-budget action can replenish an exhausted allowance.
     pub fn request_goal(&self, fresh: bool) -> bool {
-        let mut state = self.inner.state.lock().unwrap();
+        let state = self.inner.state.lock().unwrap();
         if state.closed || self.inner.config.child {
             return false;
         }
@@ -143,7 +153,6 @@ impl Session {
             }
             self.inner.calls.reset();
         }
-        state.stopped = false;
         self.inner.calls.stopped.store(false, Ordering::Release);
         true
     }

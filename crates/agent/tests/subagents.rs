@@ -370,7 +370,11 @@ fn automatic_turns_require_the_only_writer_and_unchanged_history() {
     let file = std::env::temp_dir().join(format!("{}.jsonl", uuid::Uuid::new_v4()));
     let open = || Session::open_file("s", config.clone(), &file, Arc::new(|| {}));
     let s = open().unwrap();
-    assert!(open().is_err());
+    // A second tab reads the file (one writer a session); it starts no automatic work.
+    let reader = open().unwrap();
+    assert!(reader.writer_status().is_err());
+    assert!(!reader.send_if_idle("goal"));
+    drop(reader);
     std::fs::write(&file, b"{}\n").unwrap();
     assert!(!s.send_if_idle("retry"));
     drop(s);
@@ -448,7 +452,7 @@ fn background_child_lifetime_follows_undo_stop_and_owner() {
                 assert!(!s.send_if_idle("automatic"));
                 drop(s);
                 let reopened = open();
-                assert!(reopened.settle());
+                reopened.settle().unwrap();
                 assert!(
                     !reopened
                         .shown()
@@ -515,7 +519,7 @@ fn reviews_and_continuations_keep_the_count_on_reopen() {
     let open = || Session::open_file("s", config.clone(), &file, wake.clone()).unwrap();
     let s = open();
     drop(s.begin_review().unwrap().unwrap());
-    let next = s.reopen(config.clone(), wake.clone()).unwrap();
+    let next = s.reopen_file(config.clone(), wake.clone()).unwrap();
     assert!(!next.send_if_idle("continue"));
     drop(s);
     drop(next);

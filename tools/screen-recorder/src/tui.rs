@@ -205,6 +205,10 @@ fn summary(frame: &mut Frame, area: Rect, shared: &Shared) {
             format!(" Could not run: {}", why.lines().next().unwrap_or_default()),
             Style::new().fg(Color::Red),
         ),
+        (None, 0) if !shared.records.is_empty() => Line::styled(
+            " The transcripts hold record types Switch does not know (see the report).",
+            bold().fg(Color::Red),
+        ),
         (None, 0) => Line::styled(" Every state read as Chat expects.", bold().fg(Color::Green)),
         _ => Line::styled(" Some screens no longer read as Chat expects.", bold().fg(Color::Red)),
     };

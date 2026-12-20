@@ -81,9 +81,19 @@ fn notice_of(record: &Value) -> Option<String> {
 
 /// A native agent `replace` record: the conversation as it now is, read as prompts and answers
 /// the model reads. An earlier summary is kept as work, not as the user's words.
-fn replaced(value: &Value, visit: &mut impl FnMut(Entry), notices: &mut Notices) {
+fn replaced(value: &Value, visit: &mut impl FnMut(Entry), notices: &mut Notices, include: bool) {
     visit(Entry::Reset);
-    notices.flush(visit);
+    // A replacement already containing a reissued notice supersedes the
+    // pre-compaction copy. Older files can have only the original.
+    let reissued =
+        value["conversation"].as_array().into_iter().flatten().any(|m| {
+            m["metadata"]["agentVisible"] == true && m["metadata"]["operations"]["background"]["ids"].is_array()
+        });
+    if include && !reissued {
+        notices.flush(visit);
+    } else {
+        notices.answered();
+    }
     for m in value["conversation"].as_array().into_iter().flatten() {
         let meta = &m["metadata"];
         if meta["agentVisible"] != true {
@@ -95,7 +105,9 @@ fn replaced(value: &Value, visit: &mut impl FnMut(Entry), notices: &mut Notices)
             .join("\n");
         // The native agent's notice of background work: the program's, not the user's.
         if meta["operations"]["background"]["ids"].is_array() {
-            notices.notice(unwrap_notice(&text), visit);
+            if include {
+                notices.notice(unwrap_notice(&text), visit);
+            }
             continue;
         }
         match m["role"].as_str() {
@@ -195,7 +207,7 @@ pub(crate) fn read(
             && value["op"] == "replace"
         {
             if native_record_at(&value, start) {
-                replaced(&value, &mut visit, &mut unread);
+                replaced(&value, &mut visit, &mut unread, notices);
                 native_is_latest = false;
             }
             continue;
@@ -209,8 +221,10 @@ pub(crate) fn read(
             let content = &value["message"]["content"];
             // The native agent's notice of background work, which no answer followed (or none is
             // looked for): the program's, not the user's words.
-            if let Some(text) = notices.then(|| notice_of(&value)).flatten() {
-                unread.notice(&text, &mut visit);
+            if let Some(text) = notice_of(&value) {
+                if notices {
+                    unread.notice(&text, &mut visit);
+                }
             } else {
                 match kind {
                     LineKind::User if value["message"]["role"].as_str().is_none_or(|r| r == "user") => {

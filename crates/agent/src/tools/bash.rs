@@ -88,6 +88,16 @@ pub async fn run(
     input: &serde_json::Map<String, Value>,
     env_remove: &[String],
 ) -> Output {
+    run_in_step(cx, request_id, input, env_remove, None).await
+}
+
+pub(crate) async fn run_in_step(
+    cx: &Context,
+    request_id: &str,
+    input: &serde_json::Map<String, Value>,
+    env_remove: &[String],
+    step: Option<&crate::store::Loaded>,
+) -> Output {
     let command = string(input, "command").ok_or("command is required.")?.to_string();
     let sandbox = cx.sandbox_for(request_id, input)?;
     let about = string(input, "description");
@@ -102,7 +112,7 @@ pub async fn run(
     let in_time = tokio::time::timeout(timeout, shell.wait()).await.is_ok();
     if !in_time && cx.wake {
         end_on_drop.0 = None;
-        return Ok(cx.shells.take_over(&shell, timeout, super::shells::MOVED_LIMIT));
+        return Ok(cx.shells.take_over(&shell, timeout, super::shells::MOVED_LIMIT, step));
     }
     if !in_time {
         shell.kill();
@@ -297,6 +307,11 @@ pub(crate) mod tree {
             self.finish(&mut self.owned.lock().unwrap());
         }
 
+        /// Whether the process still runs, leaving it unreaped.
+        pub fn running(&self) -> bool {
+            self.owned.lock().unwrap().is_some() && self.exited().ok() == Some(false)
+        }
+
         #[cfg(test)]
         pub fn owns(&self) -> bool {
             self.owned.lock().unwrap().is_some()
@@ -413,6 +428,11 @@ pub(crate) mod tree {
                 let _ = child.kill();
                 let _ = child.wait();
             }
+        }
+
+        /// Whether the process still runs.
+        pub fn running(&self) -> bool {
+            self.child.lock().unwrap().as_mut().is_some_and(|c| c.try_wait().is_ok_and(|s| s.is_none()))
         }
     }
 

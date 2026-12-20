@@ -487,6 +487,7 @@ impl Marks {
             covered_bytes,
             digest: digest.to_ascii_lowercase(),
             skill_tail,
+            prompt_digest: obj.get("promptDigest").and_then(Value::as_str).map(str::to_owned),
         })
     }
 
@@ -503,6 +504,7 @@ impl Marks {
                     "coveredBytes": coverage.covered_bytes,
                     "digest": coverage.digest.to_ascii_lowercase(),
                     "skillTail": coverage.skill_tail,
+                    "promptDigest": coverage.prompt_digest,
                 }),
             )
     }

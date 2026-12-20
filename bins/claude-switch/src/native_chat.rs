@@ -63,8 +63,6 @@ pub struct Meter {
     pub full: std::sync::atomic::AtomicBool,
     /// No turn runs and nothing waits for an answer.
     pub idle: std::sync::atomic::AtomicBool,
-    /// Commands or calls of MCP servers run in the background: they end with the session.
-    pub background: std::sync::atomic::AtomicBool,
     /// Calls of MCP servers do (a worker's job): a model pick waits for them.
     pub jobs: std::sync::atomic::AtomicBool,
     /// What "Always" saved since the window last looked: command prefixes (`true`) or path
@@ -88,27 +86,6 @@ pub struct Meter {
     /// session with it at its next drain.
     pub compacted: Mutex<Option<(bool, Summarized)>>,
     pub compaction_outcome: Mutex<Option<CompactionOutcome>>,
-    /// Saves the news of background work that ended, as the next message would
-    /// (`claude_switch_agent::Session::settle`): before the session is started again on another
-    /// model, and before a summary is written of it. Set by the port; gives the session's version
-    /// once it settled, when no turn runs.
-    pub settle: Settle,
-}
-
-/// What `Meter::settle` does; nothing until the port set it.
-#[derive(Default)]
-pub struct Settle(pub std::sync::OnceLock<Arc<dyn Fn() -> Option<u64> + Send + Sync>>);
-
-impl std::fmt::Debug for Settle {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("Settle")
-    }
-}
-
-impl Settle {
-    pub fn call(&self) -> Option<u64> {
-        self.0.get().and_then(|settle| settle())
-    }
 }
 
 impl Meter {
@@ -277,6 +254,16 @@ impl NativePort {
         self
     }
 
+    pub fn with_unsent(self, unsent: Vec<crate::opencode_chat::types::Unsent>) -> Self {
+        {
+            let mut inner = self.inner.lock().unwrap();
+            for prompt in unsent {
+                inner.set_outgoing(&prompt.id, prompt.text, SendState::Held);
+            }
+        }
+        self
+    }
+
     pub fn new(
         session: Session,
         model: ModelRef,
@@ -301,15 +288,10 @@ impl NativePort {
             ..Status::default()
         };
         status.title = session.title();
+        status.notice = session.writer_status().err();
         status.revert = session.staged().map(|s| revert_info(&s, session.cwd(), 0));
         status.client_commands = Some(CLIENT_COMMANDS);
         status.panels.context.limit = context_window;
-        // The window settles the session's news before it starts the session again or writes a summary.
-        let handle = Arc::downgrade(&session);
-        let _ = meter.settle.0.set(Arc::new(move || {
-            let handle = handle.upgrade()?;
-            handle.settle().then_some(handle.version())
-        }));
         let mut inner = Inner {
             session,
             status,
@@ -387,10 +369,29 @@ impl Inner {
 
     fn send_text(&mut self, id: String, text: PromptText) {
         self.meter.limit.lock().unwrap().clear();
+        match self.session.prepare_action() {
+            Ok(true) => {
+                self.status.notice = None;
+                self.status_changed = true;
+            }
+            Ok(false) => {}
+            Err(claude_switch_agent::session::ActionError::Changed(why)) => {
+                self.status.outgoing.retain(|outgoing| outgoing.id != id);
+                self.early.push(Update::PutBack { id, text });
+                self.notice(why);
+                return;
+            }
+            Err(why) => {
+                self.set_outgoing(&id, text, SendState::Held);
+                self.notice(&why.to_string());
+                return;
+            }
+        }
         let idle = !self.session.is_running();
         let pictures =
             text.pictures.iter().filter_map(|p| Some((p.media_type.clone(), STANDARD.encode(p.bytes()?)))).collect();
-        let submission = self.session.send(claude_switch_agent::Prompt { text: text.full.clone(), pictures });
+        let prompt = claude_switch_agent::Prompt { text: text.full.clone(), pictures };
+        let submission = if text.handover { self.session.send_handover(prompt) } else { self.session.send(prompt) };
         let state = if idle { SendState::Sending } else { SendState::Queued };
         self.set_outgoing(&id, text.clone(), state);
         self.waiting.insert(submission, (id, text));
@@ -567,12 +568,15 @@ impl Inner {
     }
 
     fn command(&mut self, command: Command) {
+        let handover = matches!(&command, Command::Handover { .. });
         match command {
             Command::Send { operation, id, text } | Command::Handover { operation, id, text } => {
                 self.ack(operation);
                 if self.status.outgoing.iter().any(|o| o.id == id) {
                     return;
                 }
+                let mut text = text;
+                text.handover |= handover;
                 self.send_text(id, text);
             }
             Command::Resend { operation, id } => {
@@ -728,12 +732,7 @@ impl Inner {
             }
             Command::SendCommitRevert { operation, id, text, expected } => {
                 self.ack(operation);
-                if self.status.revert.as_ref().is_none_or(|r| !r.same_boundary(&expected)) {
-                    self.notice(crate::opencode_chat::types::REVERT_CHANGED);
-                    self.early.push(Update::PutBack { id, text });
-                    return;
-                }
-                match self.session.commit_undo() {
+                match self.session.commit_undo_if(|staged| confirmed_undo(staged, &expected, self.session.cwd())) {
                     Ok(()) => {
                         self.status.revert = None;
                         self.status_changed = true;
@@ -747,11 +746,10 @@ impl Inner {
             }
             Command::RevertStage { message_id, files } => self.stage_undo(message_id, files),
             Command::RevertClear { expected, restore_files } => {
-                if self.status.revert.as_ref().is_none_or(|r| !r.same_boundary(&expected)) {
-                    self.notice(crate::opencode_chat::types::REVERT_CHANGED);
-                    return;
-                }
-                match self.session.redo(restore_files) {
+                match self
+                    .session
+                    .redo_if(restore_files, |staged| confirmed_undo(staged, &expected, self.session.cwd()))
+                {
                     Ok(left) => {
                         self.status.revert = None;
                         self.built = self.built.map(|_| u64::MAX);
@@ -770,18 +768,30 @@ impl Inner {
                 }
             }
             Command::Model(m) => {
-                if self.status.model.as_ref() != Some(&m)
-                    || self.meter.endpoint_changed.load(std::sync::atomic::Ordering::Relaxed)
-                {
+                const WAIT: &str = "The model changes once this turn is over.";
+                let shown = self.status.model.as_ref() == Some(&m);
+                let rebinding = self.meter.endpoint_changed.load(std::sync::atomic::Ordering::Relaxed);
+                let queued = {
+                    let mut pending = self.meter.switch.lock().unwrap();
+                    if shown && (pending.is_some() || !rebinding) {
+                        *pending = None;
+                        false
+                    } else {
+                        *pending = Some(m);
+                        true
+                    }
+                };
+                if queued {
+                    self.meter.limit.lock().unwrap().clear();
+                    self.session.switching(true);
                     if self.session.is_running() || self.session.is_asking() {
-                        self.notice("The model changes once this turn is over.");
+                        self.notice(WAIT);
                     } else if self.meter.jobs.load(std::sync::atomic::Ordering::Relaxed) {
                         self.notice(WAITS_FOR_JOBS);
                     }
-                    self.meter.limit.lock().unwrap().clear();
-                    self.session.switching(true);
+                } else if matches!(self.status.notice.as_deref(), Some(WAIT | WAITS_FOR_JOBS)) {
+                    self.status.notice = None;
                     self.status_changed = true;
-                    *self.meter.switch.lock().unwrap() = Some(m);
                 }
             }
             Command::Earlier => {
@@ -1352,9 +1362,8 @@ impl Inner {
     /// The Shells panel: the session's background shells, as they stand.
     fn shells(&mut self) {
         let all = self.session.shells();
-        let running = |calls: bool| all.iter().any(|s| s.ended.is_none() && (s.is_call || !calls));
-        self.meter.background.store(running(false), std::sync::atomic::Ordering::Relaxed);
-        self.meter.jobs.store(running(true), std::sync::atomic::Ordering::Relaxed);
+        let running = all.iter().any(|s| s.ended.is_none() && s.is_call);
+        self.meter.jobs.store(running, std::sync::atomic::Ordering::Relaxed);
         let shells: Vec<Shell> = all
             .into_iter()
             .map(|s| {
@@ -1379,6 +1388,22 @@ impl Inner {
             return None;
         }
         let first = self.built.is_none();
+        if self.built != Some(version) {
+            let staged = self.session.staged().map(|staged| revert_info(&staged, self.session.cwd(), 0));
+            let same = match (&self.status.revert, &staged) {
+                (Some(old), Some(new)) => old.same_boundary(new),
+                _ => self.status.revert.is_none() && staged.is_none(),
+            };
+            if !same {
+                self.status.revert = staged;
+                self.status_changed = true;
+            }
+            let title = self.session.title();
+            if self.status.title != title {
+                self.status.title = title;
+                self.status_changed = true;
+            }
+        }
         self.built = Some(version);
         let shown = self.session.shown();
         // Only the last pages of a long conversation are drawn; Earlier adds a page.
@@ -1467,7 +1492,11 @@ impl Inner {
             };
             items.insert(id, Item { timestamp: None, kind });
         }
-        let session = (!items.is_empty() || !self.status.outgoing.is_empty()).then(|| self.session.id().to_owned());
+        // Transferred notices can precede the armed handover's first prompt.
+        let session = (shown.iter().any(|s| !matches!(s.kind, ShownKind::Background(_)))
+            || !self.live.is_empty()
+            || self.status.outgoing.iter().any(|o| o.state != SendState::Held))
+        .then(|| self.session.id().to_owned());
         if session != self.status.session {
             self.status.session = session;
             self.status_changed = true;
@@ -1499,6 +1528,14 @@ impl Inner {
 }
 
 /// The pane's view of a staged undo: its prompt and what it did to each file.
+fn confirmed_undo(staged: Option<&Staged>, expected: &RevertInfo, cwd: &Path) -> Result<(), String> {
+    if staged.is_some_and(|staged| revert_info(staged, cwd, 0).same_boundary(expected)) {
+        Ok(())
+    } else {
+        Err(crate::opencode_chat::types::REVERT_CHANGED.into())
+    }
+}
+
 fn revert_info(staged: &Staged, cwd: &Path, hidden: usize) -> RevertInfo {
     RevertInfo {
         message_id: staged.message_id.clone(),

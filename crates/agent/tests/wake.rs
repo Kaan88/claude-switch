@@ -248,7 +248,8 @@ fn what_the_model_ended_or_read_itself_starts_nothing() {
         Reply::Gate(gated, Box::new(own)),
         say("Done."),
     ]);
-    let mut t = open(&model, &folder("own"));
+    let dir = folder("own");
+    let mut t = open(&model, &dir);
     t.s.send("build");
     t.until("the second call", |_| model.model_requests().len() == 2);
     t.go("a");
@@ -260,6 +261,14 @@ fn what_the_model_ended_or_read_itself_starts_nothing() {
     assert_eq!((t.wakes(), model.model_requests().len()), (0, 3));
     let last = sent(&model, 2);
     assert!(last.contains("finished, exit code 0") && !last.contains("<task-notification>"), "{last}");
+    drop(t);
+    let restored = open(&model, &dir);
+    let shells = restored.s.shells();
+    assert_eq!(shells.len(), 2);
+    assert!(matches!(shells[0].ended, Some((Ending::Killed, _))));
+    assert!(matches!(shells[1].ended, Some((Ending::Exit(0), _))));
+    restored.s.settle().unwrap();
+    assert!(restored.background().is_empty());
 }
 
 #[test]
@@ -413,6 +422,53 @@ fn job<'a>(id: &'a str, label: &str) -> Call<'a> {
 }
 
 #[test]
+fn a_failed_wait_does_not_answer_a_later_result_request() {
+    for wait in [0, 30] {
+        let dir = folder(&format!("retry-wait-{wait}"));
+        std::fs::write(dir.join("fail-first"), "").unwrap();
+        std::fs::write(dir.join("job_1-build.done"), "RETRY_REPORT").unwrap();
+        let (tx, gate) = mpsc::channel();
+        let model = FakeModel::start(vec![
+            turn(&[job("r1", "build")]),
+            Reply::Gate(
+                gate,
+                Box::new(turn(&[Call(
+                    "read",
+                    "mcp__cliworkers__result",
+                    json!({"job":"job_1-build","wait_seconds":wait}),
+                )])),
+            ),
+            say("Done."),
+        ]);
+        let mut t = open_with(&model, &dir, |c| c.mcp_servers = vec![bridge(&dir)]);
+        t.s.send("build");
+        t.ended(1);
+        tx.send(()).unwrap();
+        t.turns(1);
+        assert_eq!(sent(&model, 2).matches("RETRY_REPORT").count(), 1);
+    }
+}
+
+#[test]
+fn zero_wait_while_a_job_runs_does_not_start_another_bridge_call() {
+    let dir = folder("jobs-zero");
+    let model = FakeModel::start(vec![
+        turn(&[job("r1", "build")]),
+        turn(&[Call("look", "mcp__cliworkers__result", json!({"job":"job_1-build","wait_seconds":0}))]),
+        say("It runs."),
+        say("Done."),
+    ]);
+    let mut t = open_with(&model, &dir, |c| c.mcp_servers = vec![bridge(&dir)]);
+    t.s.send("start");
+    t.turns(1);
+    assert_eq!(t.s.shells().len(), 1);
+    assert!(sent(&model, 2).contains("already waits for this (call_1)"));
+    std::fs::write(dir.join("job_1-build.done"), "REPORT_END").unwrap();
+    t.turns(2);
+    assert_eq!(sent(&model, 3).matches("REPORT_END").count(), 1);
+}
+
+#[test]
 fn workers_jobs_outlast_the_turn_and_each_answer_comes_back() {
     let dir = folder("jobs");
     let model = FakeModel::start(vec![
@@ -504,9 +560,8 @@ fn a_session_that_is_not_woken_ends_a_command_at_its_limit_as_before() {
     assert!(!tools.contains("moves to the background"), "{tools}");
 }
 
-/// What ended while the session was quiet (after Stop) and nobody told of is saved when the
-/// session ends, as the next message would have brought it: a session opened on the file again
-/// knows the model reads it, with what the work wrote, and does not call the work lost.
+/// Stop holds the result in the ledger across a model change or reopen. Only
+/// the next saved user message releases it into the conversation.
 #[test]
 fn news_nobody_told_before_the_session_ended_is_saved_and_not_lost() {
     for settle in [false, true] {
@@ -533,12 +588,13 @@ fn news_nobody_told_before_the_session_ended_is_saved_and_not_lost() {
         assert!(t.wakes() == 0);
         if settle {
             // What the window does before it starts the session again on another model.
-            assert!(t.s.settle(), "no turn runs: it could");
-            assert_eq!(t.background().len(), 1, "saved as the next message would have brought it");
+            t.s.settle().unwrap();
+            assert!(t.background().is_empty(), "settling must not lift Stop");
         }
         drop(t);
         let mut t = open(&model, &dir);
-        assert_eq!(t.background().len(), 1, "{settle}: it is in the conversation the file holds");
+        assert!(t.background().is_empty(), "{settle}: reopening must not lift Stop");
+        assert!(matches!(t.s.shells()[0].ended, Some((Ending::Exit(0), _))));
         t.s.send("well?");
         t.turns(1);
         let last = sent(&model, 3);
@@ -586,6 +642,20 @@ fn a_notice_an_undo_took_out_is_told_again() {
         "told once more, with the message that replaced it: {last}"
     );
     assert_eq!(t.background().len(), 1, "the first notice went with the undone turn");
+}
+
+#[test]
+fn compaction_during_the_gather_delay_preserves_the_wake() {
+    let model = FakeModel::start(vec![turn(&[start("b1", &after("a", "built it", 0))]), say("It runs."), say("Done.")]);
+    let mut t = open(&model, &folder("gather-compact"));
+    t.s.send("build");
+    t.turns(1);
+    t.go("a");
+    t.ended(1);
+    t.s.compact("The build was started.", t.s.version()).unwrap();
+    t.turns(2);
+    assert_eq!(t.wakes(), 1);
+    assert_eq!(news(&model, 2).matches("built it").count(), 1);
 }
 
 /// A notice whose request failed is told again once the conversation is compacted: the old one

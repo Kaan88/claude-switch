@@ -5,9 +5,14 @@
 //! `job_<n>-<label>`, which is done once `<job>.done` with its answer is in the folder; `result`
 //! waits for it, `cancel` ends it, `list` counts; and `slow`, which waits for a file. With
 //! `FAKE_RUN_GATE`, a file, `run` answers once that file is there.
+//!
+//! For a server that stops: `pid` says which server of its folder it is, `stall` answers and then
+//! reads no more, and with `FAKE_DIE`, a file, it exits once that file is there, as one that
+//! crashes.
 
 use std::io::{BufRead, Write};
 use std::path::PathBuf;
+use std::time::Duration;
 
 use serde_json::{Value, json};
 
@@ -19,9 +24,9 @@ fn text(text: String) -> Value {
 fn when_there(id: Value, file: PathBuf, answer: impl FnOnce(String) -> String + Send + 'static) {
     std::thread::spawn(move || {
         while !file.exists() {
-            std::thread::sleep(std::time::Duration::from_millis(20));
+            std::thread::sleep(Duration::from_millis(20));
         }
-        std::thread::sleep(std::time::Duration::from_millis(20));
+        std::thread::sleep(Duration::from_millis(20));
         let result = text(answer(std::fs::read_to_string(&file).unwrap_or_default()));
         println!("{}", json!({"jsonrpc": "2.0", "id": id, "result": result}));
     });
@@ -29,7 +34,32 @@ fn when_there(id: Value, file: PathBuf, answer: impl FnOnce(String) -> String + 
 
 fn main() {
     let jobs = std::env::var_os("FAKE_JOBS").map(PathBuf::from);
+    // Counts the servers that ran in the folder: the system may give a new one the number of
+    // an old one, so `pid` answers with this instead.
+    let nth = jobs.as_ref().map_or(0, |dir| {
+        let n = std::fs::read_dir(dir)
+            .map(|entries| entries.flatten().filter(|f| f.file_name().to_string_lossy().starts_with("start-")).count())
+            .unwrap_or(0);
+        let _ = std::fs::write(dir.join(format!("start-{}", n + 1)), "");
+        n + 1
+    });
+    // With `FAKE_DIE`, a file: it exits once that is there, as a server that crashes by itself.
+    if let Some(die) = std::env::var_os("FAKE_DIE") {
+        std::thread::spawn(move || {
+            while !std::path::Path::new(&die).exists() {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            std::process::exit(1);
+        });
+    }
+    // An OS lock disappears even when the process tree is killed without unwinding.
+    let _alive = jobs.as_ref().filter(|dir| dir.join("track").exists()).map(|dir| {
+        let lock = std::fs::File::create(dir.join(format!("alive-{}", std::process::id()))).unwrap();
+        lock.lock().unwrap();
+        lock
+    });
     let mut started = 0;
+    let mut failed = false;
     let stdin = std::io::stdin();
     let mut out = std::io::stdout();
     for line in stdin.lock().lines() {
@@ -52,6 +82,12 @@ fn main() {
                     }
                     Some(answer)
                 }
+                "result" if !failed && dir.join("fail-first").exists() => {
+                    failed = true;
+                    let failure = json!({"content":[{"type":"text","text":"wait unavailable"}],"isError":true});
+                    println!("{}", json!({"jsonrpc":"2.0","id":id,"result":failure}));
+                    continue;
+                }
                 "result" => {
                     when_there(id.clone(), done(&args["job"]), |answer| answer);
                     continue;
@@ -60,10 +96,19 @@ fn main() {
                     when_there(id.clone(), dir.join(args["file"].as_str().unwrap()), |_| "slow answer".into());
                     continue;
                 }
+                "stall" => {
+                    // Answers, and then reads no more: as a server that hung with a full pipe.
+                    println!("{}", json!({"jsonrpc":"2.0","id":id,"result":text("stalled".into())}));
+                    loop {
+                        std::thread::sleep(Duration::from_secs(3600));
+                    }
+                }
+                "pid" => Some(format!("server {nth}")),
                 "cancel" => {
                     std::fs::write(done(&args["job"]), "cancelled").unwrap();
                     Some("cancelled".into())
                 }
+                "message" => Some(format!("bridge has {started} jobs")),
                 "list" => Some(format!("{started} jobs run")),
                 _ => None,
             };
@@ -81,7 +126,7 @@ fn main() {
             }),
             "tools/list" if jobs.is_some() => {
                 let tool = |name: &str| json!({"name": name, "description": name, "inputSchema": {"type": "object"}});
-                let tools = ["run", "result", "cancel", "list", "slow"].map(tool);
+                let tools = ["run", "result", "cancel", "list", "slow", "message", "stall", "pid"].map(tool);
                 json!({"tools": tools})
             }
             "tools/list" => json!({"tools": [

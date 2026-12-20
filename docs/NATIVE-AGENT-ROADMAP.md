@@ -91,7 +91,7 @@ Nothing is released or tagged; that is the owner's call after the Fable review.
 |---|---|---|
 | | Sandbox for commands with a per-tab auto mode (E11, owner said start 2026-12-19): Linux (Landlock and seccomp) and macOS (sandbox-exec) | merged |
 | | [Windows sandbox](NATIVE-WINDOWS-SANDBOX.md) with Microsoft MXC ProcessContainer | off pending approval |
-| | Headless binary on `crates/agent`, for claude-workers as an engine: `claude-switch-headless` ([NATIVE-AGENT-HEADLESS.md](NATIVE-AGENT-HEADLESS.md)). The bridge's side is separate work | built, with tests for recovering tool results before continuing |
+| | Headless binary on `crates/agent`, for claude-workers as an engine: `claude-switch-headless` ([NATIVE-AGENT-HEADLESS.md](NATIVE-AGENT-HEADLESS.md)). The bridge's side is separate work | built, with one writer per session and tests for recovering tool results before continuing |
 | | Removing the OpenCode chat backend | owner's word (E7) |
 | | Summarising in the background | parked |
 
@@ -117,9 +117,9 @@ Agreed on 2026-12-20 for the first usable version:
 - **Waking the agent when background work ends** (a command or a worker job). The owner: "crucial,
   must be added in first version." Built (2026-12-20, `docs/NATIVE-AGENT.md`, "Background
   work"), after OpenCode; not yet tried with the real bridge and a real model. Task can also use these notifications.
-  After a review (2026-12-20): whether the model was told of an end is read from the conversation
-  (`news::scan`), never a flag, so it holds through a model pick, a compaction, a handover, an undo,
-  a restart, an explicit `result` or `BashOutput` call and a cancel.
+  Each session saves a ledger of starts and endings. Notices and explicit reads carry the result ID
+  and byte range. Compaction and handover take unanswered results when the summary is applied,
+  including work that ended while it was being written. Running waits keep their bridge and appear in the new tab’s Shells panel; a handover shares a server only while its connection is live, a cancelled call is let go of after five seconds, and a call matches background work of its own connection. A failed save blocks the change.
 - **Global instructions and skills folders of Switch's own**, Claude's as the fallback; 64 KiB of
   project instructions, with a notice when a file is cut or grows long.
 - **The system prompt must be cached** with ChatGPT sign-in: OpenCode found that GPT-6.2 does not cache

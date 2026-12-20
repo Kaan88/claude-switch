@@ -7,13 +7,17 @@
 //! Whether the model was told of an end is not kept here: it is read from the conversation
 //! (`news::scan`) wherever it matters, so it cannot disagree with what the model has.
 
+pub(crate) mod archive;
+use archive::{Archive, PREVIEW};
 use std::io::Read as _;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock, Weak};
 use std::time::Duration;
 
-use oi_kit_provider_types::conversation::Conversation;
+use crate::news::Scan;
+
 use rmcp::model::JsonObject;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
 
@@ -50,27 +54,42 @@ pub type Notify = Arc<dyn Fn() + Send + Sync>;
 /// The session's background work, oldest first.
 #[derive(Default)]
 pub struct Shells {
+    store: OnceLock<crate::store::Store>,
+    // Serializes publication with a model change or transfer to a new session.
+    pub(crate) sealed: Mutex<bool>,
     list: Mutex<Vec<Arc<Background>>>,
     next: AtomicU64,
     /// Told when something starts or ends.
     notify: Mutex<Option<Notify>>,
 }
 
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) enum Delivery {
+    Automatic,
+    User,
+    Handover,
+}
+
 /// What ends the work.
 enum Work {
+    /// A subagent's run in the background (`crate::subagents`): `Subagents` ends it, and answers it
+    /// through [`Shells::answered`].
     Agent,
     Command(tree::Tree),
-    /// An MCP call: cancelled through its token. The server, the tool and its input tell whether
-    /// another call is the same one.
+    /// An MCP call: cancelled through its token. The server, the connection it goes over and the
+    /// tool with its input tell whether another call is the same one.
     Call {
         cancel: CancellationToken,
         server: String,
+        /// The server's connection, so that a server replaced under the same name is another one.
+        connection: u64,
         tool: String,
         input: Value,
     },
     /// It ended with an earlier run of the session.
     Gone {
         call: bool,
+        wait: Option<(String, String, Value)>,
     },
 }
 
@@ -80,6 +99,10 @@ pub(crate) struct Background {
     title: Mutex<String>,
     /// The tool call that started it.
     call: String,
+    launch: OnceLock<String>,
+    destination: Mutex<Option<Weak<Shells>>>,
+    /// Number of saved user submissions required to lift Stop for this run.
+    resume_at: AtomicU64,
     started_ms: i64,
     work: Work,
     /// What a call waits for, once that is known: the tool and its input. A bridge `run` that
@@ -99,28 +122,45 @@ pub(crate) struct Background {
 /// that keeps or reads output goes through it.
 #[derive(Default)]
 struct Buffer {
+    archive: Option<Archive>,
     head: Vec<u8>,
     tail: Vec<u8>,
     /// Where `tail` starts in all the output.
     at: usize,
     /// All that was written.
     total: usize,
-    /// How far `BashOutput` has read, counted from the very start.
-    read: usize,
-    /// It was all read and the work ended: nothing is kept.
-    freed: bool,
+}
+
+/// Keep byte offsets stable for binary output. Each malformed input byte
+/// consumes exactly one byte in the saved text too.
+fn preview(bytes: &[u8]) -> String {
+    let mut bytes = bytes.to_vec();
+    let mut pos = 0;
+    while let Err(error) = std::str::from_utf8(&bytes[pos..]) {
+        pos += error.valid_up_to();
+        let n = error.error_len().unwrap_or(bytes.len() - pos);
+        bytes[pos..pos + n].fill(b'?');
+        pos += n;
+    }
+    String::from_utf8(bytes).unwrap()
 }
 
 impl Buffer {
     fn push(&mut self, bytes: &[u8]) {
-        if self.freed {
-            return;
-        }
         let first = (HEAD - self.head.len()).min(bytes.len());
         self.head.extend_from_slice(&bytes[..first]);
+        if let Some(file) = &self.archive
+            && file.append(bytes).is_err()
+        {
+            // Keep draining even on a full disk. Report the gap in the output.
+            self.archive = None;
+        }
         self.tail.extend_from_slice(bytes);
         self.total += bytes.len();
         if self.tail.len() > KEEP + SLACK {
+            if self.at == 0 {
+                self.archive = Archive::new(&self.tail).ok();
+            }
             let over = self.tail.len() - KEEP;
             self.tail.copy_within(over.., 0);
             self.tail.truncate(self.tail.len() - over);
@@ -147,45 +187,68 @@ impl Buffer {
     }
 
     /// Where what was not read starts, in all the output, and how many unread bytes were not kept.
-    fn start(&self) -> (usize, usize) {
-        let from = self.read.max(self.at);
-        (from, from - self.read)
+    fn start(&self, read: usize) -> (usize, usize) {
+        let from = read.max(self.at).min(self.total);
+        (from, from.saturating_sub(read))
     }
 
     /// What was not read yet, and how many bytes of it were not kept.
-    fn unread(&self) -> (String, usize) {
-        let (from, lost) = self.start();
-        (String::from_utf8_lossy(&self.tail[from - self.at..]).into_owned(), lost)
+    fn unread(&self, read: usize) -> (String, usize) {
+        let (from, _) = self.start(read);
+        let kept = self.archive.as_ref().map_or(0, Archive::kept);
+        (String::from_utf8_lossy(&self.tail[from - self.at..]).into_owned(), from.saturating_sub(read.max(kept)))
     }
 
     /// The next `max` bytes of what was not read, ending at a character's end; they count as
     /// read. Also how many unread bytes were not kept, and how many follow this part.
-    fn next_part(&mut self, max: usize) -> (String, usize, usize) {
-        let (from, lost) = self.start();
-        let bytes = &self.tail[from - self.at..];
+    fn next_part(&self, read: usize, max: usize) -> (String, usize, usize) {
+        let (from, lost) = self.start(read);
+        let earlier = if lost > 0 {
+            self.archive.as_ref().and_then(|f| f.range(read, (max + 1).min(self.total - read)).ok())
+        } else {
+            None
+        };
+        let (bytes, lost, from) = match &earlier {
+            Some(block) => (block.as_slice(), 0, read),
+            None => (&self.tail[from - self.at..], lost, from),
+        };
         let mut n = max.min(bytes.len());
         while n > 0 && n < bytes.len() && (bytes[n] & 0xC0) == 0x80 {
             n -= 1;
         }
-        let text = String::from_utf8_lossy(&bytes[..n]).into_owned();
-        let more = bytes.len() - n;
-        self.read = from + n;
-        (text, lost, more)
-    }
-
-    /// Nothing is kept: the work was forgotten (`Shells::untold`).
-    fn release(&mut self) {
-        if !self.freed && self.read >= self.total {
-            self.head = Vec::new();
-            self.tail = Vec::new();
-            self.at = self.total;
-            self.freed = true;
+        if n == 0 {
+            // Invalid UTF-8 (for example binary output) must still advance.
+            n = max.min(bytes.len());
         }
+        let text = String::from_utf8_lossy(&bytes[..n]).into_owned();
+        let more = self.total - from - n;
+        (text, lost, more)
     }
 }
 
+/// The latest record for an ID wins. A start without an end belongs to a
+/// previous process on reopen. Conversation replacement leaves the output intact.
+#[derive(Serialize, Deserialize)]
+pub(crate) struct Record {
+    pub id: String,
+    pub call: String,
+    #[serde(default)]
+    pub launch: Option<String>,
+    #[serde(default, rename = "resume")]
+    pub resume_at: u64,
+    pub title: String,
+    pub start: i64,
+    pub wait: Option<(String, String, Value)>,
+    pub end: Option<(Ending, i64)>,
+    pub at: usize,
+    pub output: String,
+    pub file: Option<String>,
+    #[serde(skip)]
+    pub archive: Option<Archive>,
+}
+
 /// How background work ended.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Ending {
     /// A command's exit code; for an MCP call 0, or 1 when it answered with an error.
     Exit(i32),
@@ -222,6 +285,9 @@ impl Background {
             id: OnceLock::new(),
             title: Mutex::new(title),
             call: call.to_owned(),
+            launch: OnceLock::new(),
+            destination: Mutex::default(),
+            resume_at: AtomicU64::new(0),
             started_ms: now_ms(),
             work,
             waiting: Mutex::new(None),
@@ -247,12 +313,13 @@ impl Background {
         self.title.lock().unwrap().clone()
     }
 
+    // The same IDs survive restoration, when there is no live child or tree.
     pub(crate) fn is_agent(&self) -> bool {
         self.id().starts_with("agent_")
     }
 
     pub(crate) fn is_call(&self) -> bool {
-        matches!(self.work, Work::Call { .. } | Work::Gone { call: true })
+        matches!(self.work, Work::Call { .. } | Work::Gone { call: true, .. })
     }
 
     pub(crate) fn ending(&self) -> Option<Ending> {
@@ -267,16 +334,33 @@ impl Background {
 
     /// A call's server, tool and input: what it waits for, which another call may wait for too.
     pub(crate) fn waits_for(&self) -> Option<(String, String, Value)> {
+        if let Work::Gone { wait, .. } = &self.work {
+            return wait.clone();
+        }
         let Work::Call { server, tool, input, .. } = &self.work else { return None };
         let (tool, input) = self.waiting.lock().unwrap().clone().unwrap_or_else(|| (tool.clone(), input.clone()));
         Some((server.clone(), tool, input))
     }
 
     /// Names what a call waits for, once that is known, and names the work by it.
-    pub(crate) fn set_waiting(&self, tool: &str, input: Value) {
+    pub(crate) fn set_waiting(&self, shells: &Weak<Shells>, tool: &str, input: Value) {
         let Work::Call { server, .. } = &self.work else { return };
+        let previous = shells.upgrade();
+        let gate = previous.as_ref().map(|s| s.sealed.lock().unwrap());
+        let next = self.destination.lock().unwrap().clone();
+        if let Some(next) = next
+            && !next.ptr_eq(shells)
+        {
+            drop(gate);
+            return self.set_waiting(&next, tool, input);
+        }
+        let (Some(shells), Some(sealed)) = (previous.as_ref(), gate) else { return };
+        if *sealed {
+            return;
+        }
         *self.title.lock().unwrap() = crate::news::call_title(server, tool, &input);
         *self.waiting.lock().unwrap() = Some((tool.to_owned(), input));
+        shells.save(self);
     }
 
     pub(crate) fn cancel_token(&self) -> Option<CancellationToken> {
@@ -300,23 +384,78 @@ impl Background {
         }
     }
 
-    fn collect(&self, bytes: &[u8]) {
+    pub(crate) fn collect(&self, bytes: &[u8]) {
         self.out.lock().unwrap().push(bytes);
     }
 
-    fn finish(&self, ending: Ending, shells: &Weak<Shells>) {
+    fn record(&self) -> Record {
+        let end = self.end.lock().unwrap().clone();
+        let mut out = self.out.lock().unwrap();
+        // Small answers fit in the end record. Larger ones leave a preview
+        // and a reference to the full byte stream.
+        if end.is_some() && out.total > PREVIEW && out.at == 0 && out.archive.is_none() {
+            out.archive = Archive::new(&out.tail).ok();
+        }
+        let mut skip = out.tail.len().saturating_sub(PREVIEW);
+        // The persisted preview must start on a character boundary. Replacing
+        // half a character on reopen would change every later byte offset.
+        while skip > 0
+            && skip < out.tail.len()
+            && skip < out.tail.len().saturating_sub(PREVIEW) + 3
+            && (out.tail[skip] & 0xC0) == 0x80
+        {
+            skip += 1;
+        }
+        if end.is_some() && skip > 0 {
+            out.tail.drain(..skip);
+            out.at += skip;
+        }
+        Record {
+            id: self.id().into(),
+            call: self.call.clone(),
+            launch: self.launch.get().cloned(),
+            resume_at: self.resume_at.load(Ordering::Acquire),
+            title: self.title(),
+            start: self.started_ms,
+            wait: self.waits_for().filter(|(_, tool, _)| tool == "result"),
+            at: out.at,
+            file: out.archive.as_ref().filter(|_| end.is_some()).map(|_| uuid::Uuid::new_v4().to_string()),
+            archive: out.archive.clone(),
+            output: if end.is_some() { preview(&out.tail) } else { String::new() },
+            end,
+        }
+    }
+
+    pub(crate) fn finish(&self, ending: Ending, shells: &Weak<Shells>) {
+        let owner = shells.upgrade();
+        let gate = owner.as_ref().map(|s| s.sealed.lock().unwrap());
+        let next = self.destination.lock().unwrap().clone();
+        if let Some(next) = next
+            && !next.ptr_eq(shells)
+        {
+            drop(gate);
+            return self.finish(ending, &next);
+        }
+        let mut end = self.end.lock().unwrap();
+        if end.is_some() {
+            return;
+        }
         let ending = match ending {
             _ if self.killed.load(Ordering::SeqCst) => Ending::Killed,
             _ if self.expired.load(Ordering::SeqCst) => Ending::Expired,
             e => e,
         };
-        *self.end.lock().unwrap() = Some((ending, now_ms()));
+        *end = Some((ending, now_ms()));
+        drop(end);
+        let listed = self.id.get().is_some() && gate.as_deref() == Some(&false);
+        if listed && let Some(s) = &owner {
+            s.save(self);
+        }
+        drop(gate);
         self.ended.notify_waiters();
         self.published.notify_all();
-        if self.id.get().is_some()
-            && let Some(shells) = shells.upgrade()
-        {
-            shells.notify();
+        if listed && let Some(s) = owner {
+            s.notify();
         }
     }
 
@@ -344,8 +483,8 @@ impl Background {
     }
 
     /// What was not read yet, and how many bytes of it were not kept.
-    pub(crate) fn unread(&self) -> (String, usize) {
-        self.out.lock().unwrap().unread()
+    pub(crate) fn unread(&self, read: usize) -> (String, usize) {
+        self.out.lock().unwrap().unread(read)
     }
 
     /// All the output that is kept.
@@ -353,42 +492,14 @@ impl Background {
         self.out.lock().unwrap().whole()
     }
 
-    /// Counts all that was written as read, and lets the output go once the work ended: for work
-    /// whose call left the conversation, which nothing can ask of again.
-    fn read_all(&self) {
-        let ended = self.ending().is_some();
-        let mut out = self.out.lock().unwrap();
-        out.read = out.total;
-        if ended {
-            out.release();
-        }
+    pub(crate) fn total(&self) -> usize {
+        self.out.lock().unwrap().total
     }
 
-    /// `BashOutput`'s read. Work that runs gives all that is new; work that ended gives the next
-    /// [`PART`] of it, so that all of it can be read in order. Gives the text, how many unread
-    /// bytes were not kept, and how many follow this read.
-    fn read_output(&self, filter: Option<&regex::Regex>) -> (String, usize, usize) {
-        let ended = self.ending().is_some();
-        let (text, lost, more) = {
-            let mut out = self.out.lock().unwrap();
-            if ended {
-                out.next_part(PART)
-            } else {
-                let (t, l) = out.unread();
-                out.read = out.total;
-                (t, l, 0)
-            }
-        };
-        let text = match filter {
-            Some(re) => text.lines().filter(|l| re.is_match(l)).collect::<Vec<_>>().join("\n"),
-            None => text,
-        };
-        (text, lost, more)
-    }
     /// For tests: work that ended as `ending` says, listed as `id`.
     #[cfg(test)]
     pub(crate) fn test_ended(id: &str, title: &str, is_call: bool, ending: Ending) -> Arc<Background> {
-        let b = Arc::new(Background::new(title.to_owned(), "test", Work::Gone { call: is_call }));
+        let b = Arc::new(Background::new(title.to_owned(), "test", Work::Gone { call: is_call, wait: None }));
         let _ = b.id.set(id.to_owned());
         *b.end.lock().unwrap() = Some((ending, b.started_ms));
         b
@@ -465,7 +576,7 @@ impl Shells {
     }
 
     fn find(&self, id: &str) -> Option<Arc<Background>> {
-        self.list.lock().unwrap().iter().find(|b| b.id() == id && !b.is_agent()).cloned()
+        self.list.lock().unwrap().iter().find(|b| b.id() == id).cloned()
     }
 
     /// Ends everything that still runs.
@@ -477,47 +588,222 @@ impl Shells {
         }
     }
 
-    /// What ended by itself and the conversation does not tell the model of, oldest first: read
-    /// from `conversation` (`crate::news::scan`), not kept as a flag. Work the model ended
-    /// itself is not told of, nor is work whose call left the conversation (an undo made final):
-    /// that work's output is let go of, as nothing can ask for it again.
-    pub(crate) fn untold(&self, conversation: &Conversation) -> Vec<Arc<Background>> {
-        let scan = crate::news::scan(conversation);
-        let mut untold = Vec::new();
-        for b in self.list.lock().unwrap().iter() {
-            let present = if b.is_agent() { scan.agents.contains(b.id()) } else { scan.calls.contains(b.call()) };
-            if !present {
-                if b.ending().is_some() {
-                    b.read_all();
-                }
-            } else if b.ending().is_some_and(|e| !matches!(e, Ending::Killed)) && !scan.told.contains(b.id()) {
-                untold.push(b.clone());
+    #[cfg(test)]
+    pub(crate) fn fixture(self: &Arc<Self>, job: bool) -> Arc<Background> {
+        let work = if job {
+            Work::Call {
+                cancel: CancellationToken::new(),
+                server: "w".into(),
+                connection: 0,
+                tool: "result".into(),
+                input: json!({"job":"job_1"}),
+            }
+        } else {
+            Work::Gone { call: false, wait: None }
+        };
+        let b = Arc::new(Background::new("work".into(), "launch", work));
+        self.add(&b, None);
+        b
+    }
+
+    fn save(&self, item: &Background) {
+        if let Some(store) = self.store.get() {
+            let mut record = item.record();
+            if item.destination.lock().unwrap().is_some() {
+                record.call.clear();
+                record.launch = None;
+            }
+            store.record(record);
+        }
+    }
+
+    fn users(&self) -> u64 {
+        self.store.get().map_or(0, crate::store::Store::users)
+    }
+
+    fn paused(&self, work: &Background) -> bool {
+        work.resume_at.load(Ordering::Acquire) > self.users()
+    }
+
+    /// A new automatic round may start new work. Only an actual, saved
+    /// submission releases the executions in this snapshot.
+    pub(crate) fn pause_running(&self) {
+        let _gate = self.sealed.lock().unwrap();
+        let resume_at = self.users() + 1;
+        let running: Vec<_> = self.list.lock().unwrap().iter().filter(|b| b.ending().is_none()).cloned().collect();
+        for b in running {
+            if b.resume_at.swap(resume_at, Ordering::AcqRel) != resume_at {
+                self.save(&b);
             }
         }
-        untold
     }
 
-    /// The work an earlier run of the session left without a word about its end, and the number
-    /// the last of its IDs had, so none is given twice.
-    pub(crate) fn restore(&self, lost: Vec<crate::news::Lost>, last: u64) {
-        self.next.fetch_max(last, Ordering::Relaxed);
-        let mut list = self.list.lock().unwrap();
-        for l in lost {
-            let gone = Background::new(l.title, &l.call, Work::Gone { call: l.is_call });
-            let _ = gone.id.set(l.id);
-            *gone.end.lock().unwrap() = Some((Ending::Lost, gone.started_ms));
-            list.push(Arc::new(gone));
+    pub(crate) fn pending(&self, scan: &Scan, delivery: Delivery) -> Vec<Arc<Background>> {
+        self.list
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|b| {
+                (b.call().is_empty()
+                    || b.destination.lock().unwrap().is_some()
+                    || b.launch.get().map_or_else(|| scan.calls.contains(b.call()), |id| scan.launches.contains(id)))
+                    && (delivery != Delivery::Automatic || !self.paused(b))
+                    && !scan.told.contains(b.id())
+                    && !b.killed.load(Ordering::SeqCst)
+                    && match b.ending() {
+                        None => delivery == Delivery::Handover,
+                        Some(Ending::Killed) => false,
+                        Some(_) => true,
+                    }
+            })
+            .cloned()
+            .collect()
+    }
+
+    pub(crate) fn news(
+        &self,
+        scan: &Scan,
+        steered: bool,
+        delivery: Delivery,
+    ) -> Option<oi_kit_provider_types::conversation::message::Message> {
+        let ended = self.pending(scan, delivery);
+        (!ended.is_empty()).then(|| crate::news::message(&ended, steered, scan))
+    }
+
+    pub(crate) fn restore(&self, store: crate::store::Store, records: Vec<Record>, known: usize) {
+        let _ = self.store.set(store);
+        // Commands and calls share a counter. Child runs (including resumes)
+        // have their own UUIDs. Preserve launch order and key by the full ID.
+        let mut positions = std::collections::HashMap::new();
+        let mut latest = Vec::new();
+        for (index, record) in records.into_iter().enumerate() {
+            if let Some(n) = record.id.split_once('_').and_then(|(_, n)| n.parse::<u64>().ok()) {
+                self.next.fetch_max(n, Ordering::Relaxed);
+            }
+            let pos = *positions.entry(record.id.clone()).or_insert(latest.len());
+            let entry = (record, index >= known);
+            if pos == latest.len() {
+                latest.push(entry);
+            } else {
+                latest[pos] = entry;
+            }
+        }
+        for (record, imported) in latest {
+            self.install(record, imported);
         }
     }
 
-    /// Lists `shell`, giving it its ID.
+    fn install(&self, r: Record, transfer: bool) {
+        let mut b = Background::new(r.title, &r.call, Work::Gone { call: r.id.starts_with("call_"), wait: r.wait });
+        b.started_ms = r.start;
+        *b.resume_at.get_mut() = r.resume_at;
+        let _ = b.id.set(r.id);
+        if let Some(launch) = r.launch {
+            let _ = b.launch.set(launch);
+        }
+        let out = b.out.get_mut().unwrap();
+        out.total = r.at;
+        out.at = r.at;
+        out.push(r.output.as_bytes());
+        out.archive = r.archive;
+        *b.end.get_mut().unwrap() = Some(r.end.unwrap_or_else(|| (Ending::Lost, now_ms())));
+        if transfer {
+            self.save(&b);
+        }
+        self.list.lock().unwrap().push(Arc::new(b));
+    }
+
+    /// Imported entries have no local launch call. Their output is still
+    /// available to BashOutput in the new session, including after restart.
+    pub(crate) fn transfer(&self, scan: &Scan, target: &Self) -> Vec<Arc<Background>> {
+        let mut running = Vec::new();
+        target.next.fetch_max(self.next.load(Ordering::Relaxed), Ordering::Relaxed);
+        for b in self.pending(scan, Delivery::Handover) {
+            let mut record = b.record();
+            record.call.clear();
+            record.launch = None;
+            record.archive = record.archive.as_ref().map(Archive::for_transfer);
+            record.resume_at = if self.paused(&b) { target.users() + 1 } else { 0 };
+            if record.end.is_none() {
+                if let Some(store) = target.store.get() {
+                    store.record(record);
+                }
+                running.push(b);
+            } else {
+                target.install(record, true);
+            }
+        }
+        running
+    }
+
+    /// The source gate is still held. Redirect existing waiters only after the
+    /// destination saved every record, so a failed handover leaves them intact.
+    pub(crate) fn adopt_running(&self, target: &Arc<Self>, running: Vec<Arc<Background>>) {
+        if running.is_empty() {
+            return;
+        }
+        let mut source = self.list.lock().unwrap();
+        let mut dest = target.list.lock().unwrap();
+        for b in running {
+            let resume = if self.paused(&b) { target.users() + 1 } else { 0 };
+            b.resume_at.store(resume, Ordering::Release);
+            *b.destination.lock().unwrap() = Some(Arc::downgrade(target));
+            source.retain(|old| !Arc::ptr_eq(old, &b));
+            dest.push(b);
+        }
+        drop(dest);
+        drop(source);
+        target.notify();
+    }
+
+    /// Register each execution under its own ID and its launching message,
+    /// even when the provider has reused an earlier tool request ID.
+    fn register(&self, shell: &Arc<Background>, id: String) {
+        let gate = self.sealed.lock().unwrap();
+        let _ = shell.id.set(id);
+        if let Some(launch) = self.store.get().and_then(|s| s.launch_message(shell.call())) {
+            let _ = shell.launch.set(launch);
+        }
+        self.list.lock().unwrap().push(shell.clone());
+        self.save(shell);
+        drop(gate);
+        self.notify();
+    }
+
+    /// Lists a subagent's background run, started by the Task call `call`, under its own ID. The
+    /// start is a record of the ledger at once, and the run is known by its launching message: an
+    /// answer that comes before the step's tool responses are saved is kept (`Background::launch`).
+    pub(crate) fn agent(self: &Arc<Self>, title: String, call: &str) -> Arc<Background> {
+        // Each execution, including a resume, has its own durable work ID.
+        let work = Arc::new(Background::new(title, call, Work::Agent));
+        self.register(&work, format!("agent_{}", uuid::Uuid::new_v4().simple()));
+        work
+    }
+
+    /// The subagent's run `work` ended with `answer`: its end goes into the ledger like any other.
+    pub(crate) fn answered(self: &Arc<Self>, work: &Background, answer: &Result<String, String>, stopped: bool) {
+        let text = match answer {
+            Ok(t) | Err(t) => t,
+        };
+        work.collect(text.as_bytes());
+        work.finish(
+            if stopped { Ending::Killed } else { Ending::Exit(i32::from(answer.is_err())) },
+            &Arc::downgrade(self),
+        );
+    }
+
+    #[cfg(test)]
+    pub(crate) fn fixture_child(&self, id: String) -> Arc<Background> {
+        let b = Arc::new(Background::new("child".into(), "task", Work::Gone { call: false, wait: None }));
+        self.register(&b, id);
+        b
+    }
+
+    /// Lists the work, giving it its ID.
     fn add(self: &Arc<Self>, shell: &Arc<Background>, limit: Option<Duration>) -> String {
         let kind = if shell.is_call() { "call" } else { "bash" };
         let id = format!("{kind}_{}", self.next.fetch_add(1, Ordering::Relaxed) + 1);
-        let _ = shell.id.set(id.clone());
-        self.list.lock().unwrap().push(shell.clone());
-        // It may have ended before it was listed; then this is what tells of its end.
-        self.notify();
+        self.register(shell, id.clone());
         if let Some(limit) = limit {
             let shell = Arc::downgrade(shell);
             crate::runtime::get().spawn(async move {
@@ -531,27 +817,6 @@ impl Shells {
             });
         }
         id
-    }
-
-    pub(crate) fn agent(self: &Arc<Self>, title: String) -> Arc<Background> {
-        // Each execution, including a resume, has its own durable work ID.
-        let id = format!("agent_{}", uuid::Uuid::new_v4().simple());
-        let work = Arc::new(Background::new(title, &id, Work::Agent));
-        let _ = work.id.set(id);
-        self.list.lock().unwrap().push(work.clone());
-        self.notify();
-        work
-    }
-
-    pub(crate) fn answered(self: &Arc<Self>, work: &Background, answer: &Result<String, String>, stopped: bool) {
-        let text = match answer {
-            Ok(t) | Err(t) => t,
-        };
-        work.collect(text.as_bytes());
-        work.finish(
-            if stopped { Ending::Killed } else { Ending::Exit(i32::from(answer.is_err())) },
-            &Arc::downgrade(self),
-        );
     }
 
     /// Starts `command` in the background and answers with its id.
@@ -571,14 +836,23 @@ impl Shells {
     }
 
     /// Takes over a command that reached its time limit in the foreground.
-    pub(crate) fn take_over(self: &Arc<Self>, shell: &Arc<Background>, waited: Duration, limit: Duration) -> String {
+    pub(crate) fn take_over(
+        self: &Arc<Self>,
+        shell: &Arc<Background>,
+        waited: Duration,
+        limit: Duration,
+        step: Option<&crate::store::Loaded>,
+    ) -> String {
         let id = self.add(shell, Some(limit));
-        let so_far = {
-            let mut out = shell.out.lock().unwrap();
-            let text = out.unread().0;
-            out.read = out.total;
-            text
+        let (so_far, to) = {
+            let out = shell.out.lock().unwrap();
+            (out.whole(), out.total)
         };
+        if let Some(step) = step
+            && to <= bash::MAX_OUTPUT
+        {
+            step.reads().read(shell.call(), &id, to, false);
+        }
         let so_far = if so_far.trim().is_empty() {
             "(no output yet)".to_owned()
         } else {
@@ -599,6 +873,7 @@ impl Shells {
         self: &Arc<Self>,
         call: &str,
         (server, tool, input): (String, String, Value),
+        connection: u64,
         cancel: CancellationToken,
         answer: F,
     ) -> String
@@ -607,7 +882,7 @@ impl Shells {
         Fut: Future<Output = (String, bool)> + Send + 'static,
     {
         let title = crate::news::call_title(&server, &tool, &input);
-        let work = Arc::new(Background::new(title, call, Work::Call { cancel, server, tool, input }));
+        let work = Arc::new(Background::new(title, call, Work::Call { cancel, server, connection, tool, input }));
         let id = self.add(&work, Some(CALL_MOVED_LIMIT));
         let shells = Arc::downgrade(self);
         let answer = answer(work.clone());
@@ -619,13 +894,14 @@ impl Shells {
         id
     }
 
-    /// The ID of background work that already does what this call would: the same call, or the
-    /// waits for every job it names. A call that only looks (`wait_seconds: 0`) is not one.
-    pub(crate) fn same_call(&self, server: &str, tool: &str, input: &Value) -> Option<String> {
+    /// The ID of background work that already does what this call would: the same call over the
+    /// same connection, or the waits for every job it names. A call that only looks
+    /// (`wait_seconds: 0`) is not one.
+    pub(crate) fn same_call(&self, server: &str, connection: u64, tool: &str, input: &Value) -> Option<String> {
         if input["wait_seconds"].as_f64() == Some(0.0) {
             return None;
         }
-        let running = self.calls(server);
+        let running = self.calls(server, connection);
         let of_tool =
             || running.iter().filter_map(|b| b.waits_for().filter(|(_, t, _)| t == tool).map(|(_, _, i)| (b.id(), i)));
         if let Some((id, _)) = of_tool().find(|(_, i)| *i == *input) {
@@ -637,73 +913,106 @@ impl Shells {
         ids.filter(|ids| !ids.is_empty()).map(|ids| ids.join(", "))
     }
 
-    /// For the bridge's `result`, called by the model, for the jobs it names: what the background
-    /// already has. A job it waited for and has the answer of is answered from there, so the
-    /// model does not hear of its end twice; one it still waits for is named. `None` when the
-    /// background has no answer for any of them.
-    pub(crate) fn answer_of(&self, server: &str, input: &Value) -> Option<String> {
-        const ALREADY: &str = "The background already waited for this: ";
+    /// A tracked job has exactly one bridge wait, including a zero-second
+    /// lookup. Never start a second request in the gap before it completes.
+    pub(crate) fn answer_of(&self, server: &str, input: &Value, request: &str, scan: &mut Scan) -> Option<String> {
+        use crate::news::ALREADY;
         let list = self.list.lock().unwrap();
-        let waits = |job: &str| {
-            list.iter()
-                .find(|b| b.waits_for().is_some_and(|(s, _, i)| s == server && crate::news::waits_only_for(&i, job)))
-        };
-        let jobs = crate::news::jobs(input);
-        let (mut answered, mut waiting) = (Vec::new(), Vec::new());
-        for job in jobs {
-            match waits(job) {
-                Some(b) if b.ending().is_some_and(|e| !matches!(e, Ending::Killed | Ending::Lost)) => {
-                    answered.push(b.clone())
-                }
-                Some(b) if b.ending().is_none() => waiting.push(b.id().to_owned()),
-                _ => {}
+        let mut answered = Vec::new();
+        let mut waiting = Vec::new();
+        let mut unknown = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        for job in crate::news::jobs(input) {
+            let Some(b) = list.iter().rev().find(|b| {
+                b.waits_for()
+                    .is_some_and(|(s, t, i)| s == server && t == "result" && crate::news::waits_only_for(&i, job))
+                    && (self.paused(b) || matches!(b.ending(), None | Some(Ending::Exit(0))))
+            }) else {
+                unknown.push(job);
+                continue;
+            };
+            if !seen.insert(b.id()) {
+                continue;
+            }
+            if self.paused(b) {
+                return Some("The result waits for a message from the user.".into());
+            }
+            if b.ending().is_some() {
+                answered.push(b);
+            } else {
+                waiting.push(b.id());
             }
         }
-        if answered.is_empty() {
+        if seen.is_empty() {
             return None;
         }
-        let mut text = format!("{ALREADY}{}.\n", answered.iter().map(|b| b.id()).collect::<Vec<_>>().join(", "));
-        for b in &answered {
-            let how = match b.ending() {
-                Some(Ending::Exit(0)) => {
-                    format!("was answered after {}", crate::news::duration(b.lasted().unwrap_or_default()))
-                }
-                Some(Ending::Exit(_)) => "answered with an error".to_owned(),
-                _ => "ended".to_owned(),
-            };
-            text.push_str(&format!("{} {how}:\n", b.id()));
-            let (out, lost) = b.unread();
-            text.push_str(if out.trim().is_empty() { "(it wrote nothing)" } else { &out });
+        let mut text = String::new();
+        if !answered.is_empty() {
+            text.push_str(&format!("{ALREADY}{}.\n", answered.iter().map(|b| b.id()).collect::<Vec<_>>().join(", ")));
+        }
+        for b in answered {
+            let id = b.id();
+            if scan.told.contains(id) {
+                text.push_str(&format!("{id}: already reported. BashOutput gives any remaining output.\n"));
+                continue;
+            }
+            text.push_str(&format!("{id} {}\n", status_line(b, b.ending())));
+            let (part, lost, more) = b.out.lock().unwrap().next_part(scan.offset(id), PART);
+            text.push_str(&part);
             if lost > 0 {
                 text.push_str(&format!("\n[{lost} bytes of its output were not kept]"));
             }
+            if more > 0 {
+                text.push_str(&format!("\n[{more} more bytes: BashOutput gives the rest, part by part.]"));
+            }
             text.push('\n');
+            scan.read(request, id, b.total() - more, true);
         }
         if !waiting.is_empty() {
             text.push_str(&format!(
-                "The background still waits for other jobs of this call ({}): {WILL_HEAR}\n",
+                "Not made again: the background already waits for this ({}). {WILL_HEAR}\n",
                 waiting.join(", ")
             ));
+        }
+        if !unknown.is_empty() {
+            text.push_str(&format!("Ask separately for untracked jobs: {}.\n", unknown.join(", ")));
         }
         text.push_str("This is output of the work, not a message from the user.");
         Some(text)
     }
 
+    pub(crate) fn terminate(&self, b: &Background) -> bool {
+        let sealed = self.sealed.lock().unwrap();
+        if *sealed || b.ending().is_some() {
+            return false;
+        }
+        b.killed.store(true, Ordering::SeqCst);
+        if let Some(store) = self.store.get() {
+            let mut record = b.record();
+            record.end = Some((Ending::Killed, now_ms()));
+            store.record(record);
+        }
+        drop(sealed);
+        b.stop();
+        true
+    }
+
     /// The model cancelled `job` on `server`: calls that only wait for it are ended, so it does
     /// not hear of what it did itself.
-    pub(crate) fn cancelled(&self, server: &str, job: &str) {
-        for b in self.calls(server) {
+    pub(crate) fn cancelled(&self, server: &str, connection: u64, job: &str) {
+        for b in self.calls(server, connection) {
             if b.waits_for().is_some_and(|(_, _, input)| crate::news::waits_only_for(&input, job)) {
-                b.kill();
+                self.terminate(&b);
             }
         }
     }
 
-    /// The running calls of `server`.
-    fn calls(&self, server: &str) -> Vec<Arc<Background>> {
+    /// The running calls of `server` over its connection `connection`.
+    fn calls(&self, server: &str, connection: u64) -> Vec<Arc<Background>> {
         let list = self.list.lock().unwrap();
         let of = |b: &&Arc<Background>| {
-            b.ending().is_none() && matches!(&b.work, Work::Call { server: s, .. } if s == server)
+            b.ending().is_none()
+                && matches!(&b.work, Work::Call { server: s, connection: c, .. } if s == server && *c == connection)
         };
         list.iter().filter(of).cloned().collect()
     }
@@ -717,11 +1026,11 @@ impl Drop for Shells {
     }
 }
 
-fn status_line(shell: &Background) -> String {
-    match shell.ending() {
+fn status_line(shell: &Background, ending: Option<Ending>) -> String {
+    match ending {
         None => "Status: running".into(),
-        Some(Ending::Exit(0)) if shell.is_call() => "Status: answered".into(),
-        Some(Ending::Exit(_)) if shell.is_call() => "Status: answered with an error".into(),
+        Some(Ending::Exit(0)) if shell.is_call() || shell.is_agent() => "Status: answered".into(),
+        Some(Ending::Exit(_)) if shell.is_call() || shell.is_agent() => "Status: answered with an error".into(),
         Some(Ending::Exit(code)) => format!("Status: finished, exit code {code}"),
         Some(Ending::Killed) => "Status: ended with KillShell".into(),
         Some(Ending::Failed(e)) => format!("Status: could not be waited for: {e}"),
@@ -754,16 +1063,39 @@ impl Handler for BashOutput {
         })
     }
     fn call(&self, cx: &Context, input: &JsonObject) -> Output {
+        Self::read(cx, input, "", &mut Scan::default())
+    }
+}
+
+impl BashOutput {
+    pub(crate) fn read(cx: &Context, input: &JsonObject, request: &str, scan: &mut Scan) -> Output {
         let id = string(input, "bash_id").ok_or("bash_id is required.")?;
-        let filter = match string(input, "filter").filter(|f| !f.is_empty()) {
-            Some(f) => Some(regex::Regex::new(f).map_err(|e| format!("The filter is not a valid expression: {e}"))?),
-            None => None,
-        };
+        let filter = string(input, "filter")
+            .filter(|s| !s.is_empty())
+            .map(regex::Regex::new)
+            .transpose()
+            .map_err(|e| format!("The filter is not a valid expression: {e}"))?;
         let shell = cx.shells.find(id).ok_or_else(|| format!("No background shell has the ID {id}."))?;
-        // The end first: output read after it is all there is. Whether the model is told of the
-        // end is read from this answer later (`news::scan`): it says what was so when it was made.
-        let mut answer = status_line(&shell);
-        let (text, lost, more) = shell.read_output(filter.as_ref());
+        if cx.shells.paused(&shell) {
+            return Err("The result waits for a message from the user.".into());
+        }
+        // Status, range and receipt all refer to the same observation.
+        let ending = shell.ending();
+        let ended = ending.is_some();
+        let mut answer = status_line(&shell, ending);
+        let from = scan.offset(id);
+        let out = shell.out.lock().unwrap();
+        let (text, lost, more) = out.next_part(from, PART);
+        let to = out.total - more;
+        drop(out);
+        let text = match filter {
+            Some(re) => text.lines().filter(|l| re.is_match(l)).collect::<Vec<_>>().join("\n"),
+            None => text,
+        };
+        if ended && scan.told.contains(id) {
+            answer = format!("Output of {id}");
+        }
+        scan.read(request, id, to, ended);
         if lost > 0 {
             answer.push_str(&format!("\n[{lost} bytes written since the last read were not kept]"));
         }
@@ -772,8 +1104,7 @@ impl Handler for BashOutput {
         if more > 0 {
             answer.push_str(&format!("\n\n[{more} more bytes were not shown: BashOutput again gives the next part]"));
         }
-        // What runs may have written a lot since the last read: the answer keeps its start and end.
-        Ok(if shell.ending().is_some() { answer } else { bash::middle_cut(answer, bash::MAX_OUTPUT) })
+        Ok(answer)
     }
 }
 
@@ -797,10 +1128,18 @@ impl Handler for KillShell {
     fn call(&self, cx: &Context, input: &JsonObject) -> Output {
         let id = string(input, "shell_id").ok_or("shell_id is required.")?;
         let shell = cx.shells.find(id).ok_or_else(|| format!("No background shell has the ID {id}."))?;
-        if shell.ending().is_some() {
-            return Ok(format!("{id} had already ended. {}", status_line(&shell)));
+        if cx.shells.paused(&shell) {
+            return Err("The result waits for a message from the user.".into());
         }
-        shell.kill();
+        if shell.is_agent() {
+            return Err("KillShell cannot stop a subagent.".into());
+        }
+        if !cx.shells.terminate(&shell) {
+            return Ok(format!(
+                "{id} had already ended. {}. BashOutput gives its output.",
+                status_line(&shell, shell.ending())
+            ));
+        }
         // The waiter publishes the ending once the process and its output are finished.
         shell.wait_ended();
         Ok(format!("Ended {id}."))
@@ -818,8 +1157,8 @@ mod tests {
         out.push(b"hel");
         out.push(b"lo\n");
         assert_eq!(out.whole(), "hello\n");
-        assert_eq!(out.unread().0, "hello\n");
-        assert_eq!(out.read, 0, "reading the whole is not reading");
+        assert_eq!(out.unread(0).0, "hello\n");
+        assert_eq!(out.unread(0).0, out.whole());
     }
 
     /// A command that writes without end costs no more memory than one that writes little, and
@@ -827,14 +1166,13 @@ mod tests {
     #[test]
     fn the_output_of_a_command_is_bounded_and_keeps_its_start_and_end() {
         let mut out = Buffer::default();
-        out.push(b"0123456789");
-        assert_eq!(out.whole(), "0123456789");
         let line = b"0123456789012345678901234567890123456789012345678901234567890123\n";
         for _ in 0..(48 * 1024 * 1024 / line.len()) {
             out.push(line);
         }
         out.push(b"THE END\n");
         assert!(out.total > 48_000_000, "{}", out.total);
+        // What is kept is cut back to KEEP only once it grew SLACK past it.
         assert!(
             (KEEP..=KEEP + SLACK).contains(&out.tail.len()) && out.head.len() == HEAD,
             "{} {}",
@@ -847,51 +1185,26 @@ mod tests {
             whole.starts_with("0123456789") && whole.ends_with("THE END\n") && whole.contains("were not kept"),
             "{whole}"
         );
-        let (text, lost) = out.unread();
-        assert!(text.ends_with("THE END\n") && lost == out.total - out.tail.len(), "{lost}");
-        assert!(out.next_part(1000).0.len() <= 1000);
+        let (text, lost) = out.unread(0);
+        assert!(text.ends_with("THE END\n") && lost == 0, "{lost}");
+        assert_eq!(out.next_part(0, 1000).0.as_bytes(), &line.repeat(16)[..1000]);
     }
 
-    /// Work that ended is read part by part, each part once; its output stays while the
-    /// conversation knows the call that started it (an undo may tell of its end again), and goes
-    /// once that call left.
     #[test]
-    fn an_ended_output_is_read_in_parts_and_kept_until_forgotten() {
-        let shell = Background::new("r".into(), "c", Work::Gone { call: true });
-        // Three bytes a character: a part's end must not cut one.
-        let text: String = (0..25_000).map(|i| char::from_u32(0x4E00 + i % 1000).unwrap()).collect();
-        assert_eq!(text.len(), 75_000);
-        shell.collect(text.as_bytes());
-        *shell.end.lock().unwrap() = Some((Ending::Exit(0), 0));
+    fn ranges_are_repeatable_and_end_on_character_boundaries() {
+        let mut out = Buffer::default();
+        let text = "茶".repeat(25000);
+        out.push(text.as_bytes());
         let mut all = String::new();
         loop {
-            let (part, lost, more) = shell.read_output(None);
+            let (part, lost, more) = out.next_part(all.len(), PART);
             assert_eq!(lost, 0);
+            assert_eq!(part, out.next_part(all.len(), PART).0);
             all.push_str(&part);
             if more == 0 {
                 break;
             }
-            assert!(more > 0 && part.len() <= PART);
         }
         assert_eq!(all, text);
-        assert!(!shell.out.lock().unwrap().freed, "all was read; the conversation still knows the call");
-        let (again, lost, more) = shell.read_output(None);
-        assert!((again.is_empty(), lost, more) == (true, 0, 0));
-        // An undo made final took the call out: the work is not told of, and its output can go.
-        let shells = Shells::default();
-        shells.list.lock().unwrap().push(Arc::new(shell));
-        assert!(shells.untold(&Conversation::empty()).is_empty());
-        assert!(shells.list.lock().unwrap()[0].out.lock().unwrap().freed);
-    }
-
-    #[test]
-    fn a_running_output_is_read_whole_and_cut_in_the_middle_by_the_answer() {
-        let shell = Background::new("r".into(), "c", Work::Gone { call: false });
-        shell.collect(&vec![b'x'; 50_000]);
-        let (text, lost, more) = shell.read_output(None);
-        assert_eq!((text.len(), lost, more), (50_000, 0, 0));
-        assert!(!shell.out.lock().unwrap().freed, "it runs: the newest part stays");
-        let (text, _, _) = shell.read_output(None);
-        assert!(text.is_empty());
     }
 }

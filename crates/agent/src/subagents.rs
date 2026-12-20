@@ -289,16 +289,8 @@ impl Subagents {
         self.changed();
     }
 
-    pub(crate) fn stopped_ids(&self) -> Vec<String> {
-        self.children
-            .lock()
-            .unwrap()
-            .iter()
-            .filter(|c| c.run.lock().unwrap().result.is_none())
-            .filter_map(|c| c.background.as_ref().map(|w| w.id().to_owned()))
-            .collect()
-    }
-
+    /// The children the turns from `at` started go: they are stopped and forgotten. A run in the
+    /// background ends in the ledger as killed, so it is not told of.
     pub(crate) fn discard_from(&self, at: usize) {
         *self.step.lock().unwrap() = Step::default();
         self.children.lock().unwrap().retain(|c| {
@@ -415,7 +407,7 @@ impl Subagents {
                 .map(|c| c.id.clone())
                 .unwrap_or_else(|| format!("{}-agent-{}", self.parent, uuid::Uuid::new_v4().simple())),
             background: (self.config.wake && input.get("run_in_background").and_then(Value::as_bool) == Some(true))
-                .then(|| self.shells.agent(text("description"))),
+                .then(|| self.shells.agent(text("description"), call)),
             call: call.to_owned(),
             kind,
             title: text("description"),

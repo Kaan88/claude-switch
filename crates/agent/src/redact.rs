@@ -109,6 +109,7 @@ const WORDS: &[&str] = &[
     "providerSessionId",
     "redacted_thinking",
     "redactedThinking",
+    "replacesAt",
     "requestedModel",
     "resolvedModel",
     "resourceExhausted",
@@ -181,6 +182,49 @@ impl Redactor {
         Cow::Owned(text.replace(self.key.expose(), GONE))
     }
 
+    /// A persisted preview uses the same byte offsets as its archive.
+    pub(crate) fn output(&self, text: &mut String) {
+        let key = self.key.expose();
+        if !key.is_empty() && text.contains(key) {
+            *text = text.replace(key, &"*".repeat(key.len()));
+        }
+    }
+
+    /// Mask in place with enough lookahead to catch a match across chunks.
+    /// Keep the original byte offsets without allocating a second archive.
+    pub(crate) fn archive(&self, file: &mut std::fs::File) -> std::io::Result<()> {
+        use std::io::{Read, Seek, SeekFrom, Write};
+        let key = self.key.expose().as_bytes();
+        if key.is_empty() {
+            return Ok(());
+        }
+        let mut buf = vec![0; 64 * 1024 + key.len()];
+        let len = file.metadata()?.len() as usize;
+        let mut start = 0;
+        while start < len {
+            file.seek(SeekFrom::Start(start as u64))?;
+            let n = (len - start).min(buf.len());
+            file.read_exact(&mut buf[..n])?;
+            let mut pos = 0;
+            let mut dirty = false;
+            while pos < n.min(64 * 1024) {
+                if buf[pos..n].starts_with(key) {
+                    buf[pos..pos + key.len()].fill(b'*');
+                    dirty = true;
+                    pos += key.len();
+                } else {
+                    pos += 1;
+                }
+            }
+            if dirty {
+                file.seek(SeekFrom::Start(start as u64))?;
+                file.write_all(&buf[..pos])?;
+            }
+            start += pos;
+        }
+        Ok(())
+    }
+
     /// A Debug-formatted error may contain the escaped spelling of the key.
     pub(crate) fn debug_text(&self, text: &str) -> String {
         let text = self.text(text);
@@ -219,6 +263,24 @@ mod tests {
     use serde_json::json;
 
     #[test]
+    fn redaction_across_archive_chunks_preserves_ranges() {
+        let r = Redactor::new(&Secret::new("redact-me"));
+        let source = format!("{}redact-meend", "x".repeat(65533));
+        use std::io::{Read, Seek, Write};
+        let mut file = tempfile::tempfile().unwrap();
+        file.write_all(source.as_bytes()).unwrap();
+        r.archive(&mut file).unwrap();
+        file.rewind().unwrap();
+        let mut out = Vec::new();
+        file.read_to_end(&mut out).unwrap();
+        assert_eq!(out.len(), source.len());
+        assert!(out.ends_with(b"*********end"));
+        let mut preview = source;
+        r.output(&mut preview);
+        assert_eq!(preview.as_bytes(), out);
+    }
+
+    #[test]
     fn the_key_goes_and_the_shape_stays() {
         // Characters that JSON writes another way, and a number's look.
         for key in ["sk-\"quoted\\key", "1234567890", "true-false"] {
@@ -236,7 +298,7 @@ mod tests {
 
     #[test]
     fn a_key_that_is_a_word_of_the_records_is_not_one() {
-        for word in ["assistant", "tool_use", "session_"] {
+        for word in ["assistant", "tool_use", "session_", "replacesAt"] {
             assert!(!Redactor::can_hide(&Secret::new(word)), "{word}");
             let mut v = json!({"type": "assistant", "tool_use_id": "x", "session_id": "y"});
             let before = v.clone();

@@ -14,6 +14,20 @@ turn stops and the result stays visible. A new turn, compaction, handover, model
 retries the save first. If saving still fails, the tab stays open and explains why. After reopening
 a session with a missing result, the model is told that the tool's outcome is unknown.
 
+One window or headless job can write a native session at a time. Another window can read the
+saved conversation. It shows who has the session when that information is available. Send
+again after the first window closes to continue in the second. If the conversation or staged
+undo changed, Switch reloads it and asks you to confirm again before sending, undoing,
+redoing, summarizing, or changing models. Prompts return to the box for review. Held prompts
+are saved with the tab and kept when its model changes. Restoring the same session from
+two windows keeps their held prompts and preserves the second draft as a held prompt.
+The operating system releases the
+lock if the writer crashes. If Switch cannot open the lock, it opens the transcript for
+reading and retries when you try to continue. Switch separates partial history lines from
+new records with a line break, preserving the bytes already on disk.
+On filesystems without locking support, Switch still checks for outside changes before
+replacing history.
+
 ## Endpoints
 
 Settings › Native agent lists the endpoints. Each one has:
@@ -88,46 +102,66 @@ data, marked as not coming from you.
 
 Each end reaches the model once. A telling counts only when it is in what the model reads: what a
 compaction hides before the model answered, what an undo takes out, what could not be saved, is told
-again. When you close the tab, pick another model or write a handover, news that was not told of yet
-is saved first, as your next message would have brought it.
+again. Stop holds back results from work running at that moment until your next message is saved.
+Starting other work or switching models does not release them. When you close the tab, pick another
+model or write a handover, the tab saves the results first. If saving fails, the tab stays open so
+you can retry.
 
 Closing the tab or the app ends all of it, the workers' jobs too, since the tab runs their bridge.
 When the conversation is opened again, the agent is told with your next message what ended that way. A
 job's answer is kept under its ID (3 days by default), and the agent can ask for it again. A model
-pick waits for background calls, and an automatic handover to a new session waits for all background
-work while the conversation still fits. A handover's summary carries the ends of background work the
-model never read.
+pick waits for background calls. Automatic compaction keeps the same session and running work.
+When a handover is ready, a separate notice brings the new session the results the model never read.
 
 ### How it works
 
-- `tools/shells.rs` keeps all background work in one list: what runs, its output and how it ended.
-  The output kept is the first 16 KB and the newest MB, so a command that writes without end costs no
-  more memory than one that writes little. Once an undo made final takes the call that started work
-  out of the conversation, its output is let go of.
-  `news.rs` makes the message from what ended and was not told. Nothing of it is in the queue of the
-  user's messages, so Stop cannot give it back as unsent text.
-- Whether the model was told of an end is not kept as a flag: `news::scan` reads it from the
-  conversation wherever it matters. A telling counts when it is in the part of the conversation the
-  model reads, or when a model answer followed it before a compaction. So a notice whose request
-  failed is told again once compaction hides it, a notice an undo took out is told again, and what
-  the model read itself (`BashOutput` that says the command ended, `KillShell` on what ended, the
-  bridge's `result` or `cancel`) counts as told only as the answer says.
-- `session.rs` decides when: `Steer` between two steps, the end of a turn, or `wake_soon` at rest.
-  After an answer in the user's words the news waits one step, so it never stands beside the answer.
-  `Session::settle` saves untold news without a turn, as the next message would have brought it:
-  the window calls it before a model pick or a handover summary, and a session does it when it ends.
-- `session/autonomy.rs` checks automatic work and reserves calls at dispatch. The history records the
-  count. Only one writer can hold a conversation file, and automatic work checks that its contents
-  still match the tab's copy. `budget.rs` also checks the smaller limit on a wake.
+- `tools/shells.rs` is the session's ledger. Each start, change to a worker wait, cancellation and
+  end is a native record in the session file, a subagent's background run included. The same writer
+  and pending queue as for tool results save them in order. Reopening restores completed work even
+  when its notice is still visible. A start with no end is reported as lost. The launching message
+  distinguishes a pending tool response from an undone start, even when a provider reuses a call ID.
+  Each stopped run records how many saved user submissions will release it. Automatic rounds do not
+  advance that count, so a goal that is set or resumed after Stop goes on with new work while what
+  Stop held back waits for the user's message.
+- Output stays available by ID. Memory holds the first 16 KB and a rolling tail of about 1 MB.
+  Results over 32 KiB keep a bounded prefix on disk and the end in the ledger, up to 200 MB
+  together. The writer masks sensitive text in place and moves the file to `<session>.undo/work`.
+  Missing bytes are reported. Opening the session for writing removes archives over seven days old.
+- `news::delivery` caches its result per conversation version. It reads structured IDs, byte ranges and end status from notices and tool responses.
+  The next request includes visible messages and the model has already seen messages it answered
+  before compaction. A failed request is no answer. Undoing a read restores its range. Only the
+  importer for older files needs the old response wording.
+- `session.rs` decides when to send news. After a reply in the user's words it waits one step.
+  A model change saves pending results and notices before opening the file again. Compaction
+  appends a separate notice to the replacement conversation. Handover transfers unanswered
+  results and their running waiters when the summary is applied. The summary does not
+  lift Stop, even if held, restored and retried after a failed save, or sent later from the
+  checkpoint saved before it left. Publication and switching
+  share a lock so no ending can arrive between that last check and the switch.
+- `session/autonomy.rs` admits automatic work (a goal's round, a review, a wake) and counts the
+  tab's model calls at dispatch, shared with the subagents, the reviewer and the title request; the
+  history records the count. Only one writer can hold a conversation file, and automatic work checks
+  that the file still holds what the tab read and wrote: the file's end and time at once, and, when
+  only the time moved, the whole file compared off the thread. `budget.rs` also keeps a turn that
+  only news started to `Config::wake_turns` calls.
 - The message has Claude Code's `<task-notification>` shape and `origin`, which Switch's transcript
   readers know. In a running turn it is wrapped in `<system-reminder>`, as a steered message is.
-- When a session opens, its conversation is read (`news::scan`) for work whose end is not told of. A
-  job the model cancelled itself is not lost.
+- Each call shares ownership of its server process. A handover reuses a running server when
+  its configuration, working folder and environment exclusions match and its connection is
+  alive: one whose process ended, or whose transport is over, is started anew, so a crashed
+  server is not handed over again and again. Otherwise the old server
+  stays alive for its outstanding calls and the new session starts its own. A connection that
+  ends with a transport error, or that does not take a cancellation in time, is dead.
+- A cancelled call has five seconds to end. A server that stopped reading keeps the cancel
+  notice waiting on a full pipe; past the limit the call is let go of and the process ends with
+  its last owner.
+- Background work is the same call only over the same connection, which a shared server keeps:
+  after a handover replaced the server under its name, the same call goes to the new one.
 - A bridge `run` that takes longer than a call may hold the turn moves to the background like any
   call, and waits for its job once its answer names one. The model's own `result` call for a job the
   background waited for is answered from that wait, so the end is not told twice.
-- `BashOutput` on work that ended gives the next 28 KB of what was not read, so a long report is read
-  whole; on work that runs it gives all that is new, cut in the middle.
+- `BashOutput` gives the next 28 KB of what was not read. A long notice previews the end and
+  leaves the whole report available to read in order.
 - Subagents are not woken (`Config::wake` is off): their Task call is over once they answer. A
   command of theirs ends at its time limit, as before.
 - The rules and much of the wording follow OpenCode (MIT): `packages/core/src/tool/plugin/shell.ts`,

@@ -41,9 +41,8 @@ pub(crate) struct Live {
     offered: bool,
     /// The handover summary being written, and the session's version it is written from.
     handover: Option<SummaryJob>,
-    summary_epoch: u64,
     /// The compaction summary being written (M5 L1), and the session's version it is written from.
-    compaction: Option<(Job<Result<String, String>>, u64)>,
+    compaction: Option<SummaryJob>,
     /// Why the automatic compaction started. None for a summary the user asked for.
     compaction_point: Option<CompactionPoint>,
     retry: Option<Retry>,
@@ -307,15 +306,12 @@ impl AppState {
         if !endpoint.models.iter().any(|x| x.id == m.id) {
             return Err(format!("{} has no model {} now.", endpoint.name, m.id));
         }
-        self.native_session(id).ok_or("The tab was closed.")?.prepare_history_read()?;
+        let session = self.native_session(id).ok_or("The tab was closed.")?;
         let tab = self.tabs.get(id).ok_or("The tab was closed.")?;
         let (old, folder) = (tab.native.clone().ok_or("Not a native tab.")?, tab.folder.clone().ok_or("No folder.")?);
-        let draft = tab.opencode_chat.as_ref().and_then(|p| p.draft());
-        // What ended in the background and was not told of yet goes into the conversation first:
-        // the new session is opened on the file, and would know nothing of it.
-        if let Some(live) = self.native_lives.get(&id) {
-            let _ = live.meter.settle.call();
-        }
+        let (draft, unsent) = tab.opencode_chat.as_ref().map(|p| (p.draft(), p.attach().unsent)).unwrap_or_default();
+        // The session saves what ended in the background and was not told of yet before it opens
+        // the file again on the new model (`Session::reopen_file`).
         let native = NativeTab {
             scheduled: None,
             endpoint: endpoint.name.clone(),
@@ -323,8 +319,7 @@ impl AppState {
             effort: m.variant.clone(),
             ..old
         };
-        let previous = self.native_session(id);
-        let (pane, live) = self.native_pane_with(&folder, &native, draft, false, previous.as_deref())?;
+        let (pane, live) = self.native_pane(&folder, &native, draft, unsent, false, Some(&session))?;
         let meter = &live.meter;
         if let Some(live) = self.native_lives.get(&id)
             && let Some(mut goal) = live.meter.goal.lock().unwrap().take()
@@ -506,6 +501,16 @@ impl AppState {
         saved: Option<NativeTab>,
         draft: Option<DraftText>,
     ) -> Result<u64, String> {
+        self.open_native_agent_tab_with_unsent(folder, saved, draft, Vec::new())
+    }
+
+    pub(crate) fn open_native_agent_tab_with_unsent(
+        &mut self,
+        folder: &Path,
+        saved: Option<NativeTab>,
+        draft: Option<DraftText>,
+        unsent: Vec<crate::opencode_chat::types::Unsent>,
+    ) -> Result<u64, String> {
         if let Some(saved) = &saved
             && let Some(tab) =
                 self.tabs.list.iter().find(|t| t.native.as_ref().is_some_and(|n| n.session == saved.session))
@@ -534,7 +539,7 @@ impl AppState {
                 }
             }
         };
-        let (pane, live) = self.native_pane(folder, &native, draft, false)?;
+        let (pane, live) = self.native_pane(folder, &native, draft, unsent, false, None)?;
         let id = self.show_native_tab(folder.to_path_buf(), pane, native);
         self.native_lives.insert(id, live);
         Ok(id)
@@ -660,15 +665,7 @@ impl AppState {
         folder: &Path,
         native: &NativeTab,
         draft: Option<DraftText>,
-        handover: bool,
-    ) -> Result<NativeParts, String> {
-        self.native_pane_with(folder, native, draft, handover, None)
-    }
-    fn native_pane_with(
-        &mut self,
-        folder: &Path,
-        native: &NativeTab,
-        draft: Option<DraftText>,
+        unsent: Vec<crate::opencode_chat::types::Unsent>,
         handover: bool,
         previous: Option<&claude_switch_agent::Session>,
     ) -> Result<NativeParts, String> {
@@ -712,8 +709,8 @@ impl AppState {
         let wake = self.opencode_chat_wake();
         let session_wake: claude_switch_agent::Wake = wake.clone();
         let session = match (&self.source, previous) {
-            (crate::source::Source::Real(_), Some(old)) => old.reopen(config.clone(), session_wake),
-            (crate::source::Source::Real(roots), _) => {
+            (crate::source::Source::Real(_), Some(previous)) => previous.reopen_file(config.clone(), session_wake),
+            (crate::source::Source::Real(roots), None) => {
                 let file = claude_switch_core::config::native_history(roots, folder, &native.session);
                 claude_switch_agent::Session::open_file(native.session.clone(), config.clone(), &file, session_wake)
             }
@@ -734,6 +731,7 @@ impl AppState {
         let history = session.history_file();
         let port =
             crate::native_chat::NativePort::new(session, model, config.context_window, meter.clone(), wake.clone())
+                .with_unsent(unsent)
                 .with_models(self.native_models())
                 .with_sessions(self.native_lister(folder))
                 .with_mcp_waiting(waiting.into_iter().map(|s| (s.name.clone(), s.shown(), s.fingerprint())).collect());
@@ -786,10 +784,7 @@ impl AppState {
     /// handover writer in Settings, as Claude tabs' handovers: the chosen OpenCode model, then
     /// Claude (Haiku) on the current account. When neither writes it (no Claude account in Switch,
     /// no Claude Code), the tab's own model does; its endpoint already has the conversation.
-    /// With `notices`, the summary carries the ends of background work the model never read: a
-    /// handover needs that, a compaction tells of them again itself. With `settle`, news that was
-    /// not told of yet is saved first, so the file holds it.
-    fn native_summary_job(&self, id: u64, notices: bool, settle: bool) -> Result<SummaryJob, String> {
+    fn native_summary_job(&self, id: u64) -> Result<Option<SummaryJob>, String> {
         use claude_switch_core::helpers::Writer;
         let tab = self.tabs.get(id).ok_or("The tab was closed.")?;
         let native = tab.native.clone().ok_or("Not a native tab.")?;
@@ -797,12 +792,13 @@ impl AppState {
         let crate::source::Source::Real(roots) = &self.source else {
             return Err("The demo writes no summary.".into());
         };
-        // What ended in the background and was not told of yet goes into the conversation first,
-        // so the summary is written from a file that holds it.
-        if settle && let Some(live) = self.native_lives.get(&id) {
-            let _ = live.meter.settle.call();
-        }
         let basis = self.native_session(id).ok_or("The tab was closed.")?.prepare_history_read()?;
+        let live = self.native_lives.get(&id).ok_or("The native tab was closed.")?;
+        if live.history.as_ref().is_some_and(|history| !history.is_current().unwrap_or(false)) {
+            live.meter.history_changed.store(true, Ordering::Relaxed);
+            self.opencode_chat_wake()();
+            return Ok(None);
+        }
         let file = claude_switch_core::config::native_history(roots, &folder, &native.session);
         let roots = roots.clone();
         let prefs = self.config.compact.clone();
@@ -819,7 +815,6 @@ impl AppState {
                 .cloned()
                 .collect()
         };
-        let live = self.native_lives.get(&id).ok_or("The native tab was closed.")?;
         let own = self.bound_endpoint(live).and_then(|e| config_for(&self.source, e, &native.model, None)).map(
             |mut config| {
                 config.effort = claude_switch_agent::Effort::Medium;
@@ -830,11 +825,7 @@ impl AppState {
             let session = claude_switch_core::sessions::read_transcript(&file)
                 .ok_or("The conversation's file could not be read.")?;
             let cancelled = || cancel.cancelled();
-            let read = if notices {
-                claude_switch_core::compact::Handover::read_cancel(session, "native".into(), cancelled)
-            } else {
-                claude_switch_core::compact::Handover::read_for_compaction(session, "native".into(), cancelled)
-            };
+            let read = claude_switch_core::compact::Handover::read_for_compaction(session, "native".into(), cancelled);
             let data = read.map_err(|e| format!("The conversation's file could not be read: {e}"))?;
             let focus = data.chosen_focus(&prefs).1;
             let mut failed = Vec::new();
@@ -873,7 +864,7 @@ impl AppState {
             })
         })
         .map_err(|e| e.to_string())?;
-        Ok((job, basis))
+        Ok(Some((job, basis)))
     }
 
     /// Writes the handover of native tab `id` with the handover writer in Settings, off the window
@@ -886,11 +877,13 @@ impl AppState {
             self.toast("The demo writes no handover.".into(), Instant::now());
             return;
         }
-        match self.native_summary_job(id, true, true) {
-            Ok(summary) => {
-                let live = self.native_lives.entry(id).or_default();
-                live.summary_epoch = live.meter.session().map_or(0, |s| s.interruptions());
-                live.handover = Some(summary);
+        match self.native_summary_job(id) {
+            Ok(None) => {}
+            Ok(Some(summary)) => {
+                if let Some(s) = self.native_session(id) {
+                    s.handing_over(true);
+                }
+                self.native_lives.entry(id).or_default().handover = Some(summary);
                 self.toast("Writing the handover…".into(), Instant::now());
             }
             Err(why) => self.error("The handover was not written", why),
@@ -906,28 +899,32 @@ impl AppState {
             return;
         }
         live.meter.compact.store(false, Ordering::Relaxed);
-        let Some(session) = live.meter.session() else { return };
-        // Flush this writer's partial tool result before checking for a foreign append.
-        if let Err(why) = session.flush_results() {
-            self.error("The conversation was not compacted", why);
-            return;
-        }
-        if live.history.as_ref().is_some_and(|history| history.is_current().ok() == Some(false)) {
-            live.meter.history_changed.store(true, Ordering::Relaxed);
-            self.opencode_chat_wake()();
-            return;
-        }
         if self.source.is_demo() {
             self.toast("The demo compacts nothing.".into(), Instant::now());
             return;
         }
+        let Some(session) = live.meter.session() else { return };
+        let history = live.history.clone();
+        // This writer's pending results go into the file before it is compared with another
+        // program's: a write of ours that was cut short is completed first.
+        if let Err(why) = session.flush_results() {
+            self.error("The conversation was not compacted", why);
+            return;
+        }
+        // Another program changed the session file: the tab says so, and nothing is compacted.
+        if history.as_ref().is_some_and(|history| history.is_current().ok() == Some(false)) {
+            self.native_lives[&id].meter.history_changed.store(true, Ordering::Relaxed);
+            self.opencode_chat_wake()();
+            return;
+        }
+        // An automatic compaction is automatic work: it starts only while that is admitted.
         if point.is_some() && session.automatic().is_err() {
             return;
         }
-        match self.native_summary_job(id, false, false) {
-            Ok(summary) => {
+        match self.native_summary_job(id) {
+            Ok(None) => {}
+            Ok(Some(summary)) => {
                 let live = self.native_lives.entry(id).or_default();
-                live.summary_epoch = session.interruptions();
                 live.compaction = Some(summary);
                 live.compaction_point = point;
                 if point.is_none() {
@@ -986,9 +983,7 @@ impl AppState {
                 None => Err("The conversation was not compacted: the summary stopped before it ended.".into()),
             };
             // An automatic one lands as the muted line alone; a failure is said either way.
-            if live.meter.session().is_some_and(|s| s.interruptions() == live.summary_epoch) {
-                *live.meter.compacted.lock().unwrap() = Some((live.compaction_point.is_some(), result));
-            }
+            *live.meter.compacted.lock().unwrap() = Some((live.compaction_point.is_some(), result));
         }
         if !compacted.is_empty() {
             // The panes compact their sessions at this drain.
@@ -1022,16 +1017,17 @@ impl AppState {
             .collect();
         for id in &done {
             let Some((job, basis)) = self.native_lives.get_mut(id).and_then(|l| l.handover.take()) else { continue };
+            let source = self.native_session(*id);
             // The conversation must be as it was when the summary was started, and at rest: a
             // message sent meanwhile would be in neither the summary nor the new session.
             let still_current = self.native_session(*id).is_some_and(|session| {
-                session.interruptions() == self.native_lives[id].summary_epoch
-                    && session.staged().is_none()
-                    && !session.is_running()
-                    && !session.is_asking()
-                    && session.version() == basis
+                session.prepare_history_read().ok() == Some(basis)
+                    && session.history_file().is_some_and(|history| history.is_current().unwrap_or(false))
             });
             if !still_current {
+                if let Some(s) = source {
+                    s.handing_over(false);
+                }
                 if let Some(live) = self.native_lives.get_mut(id) {
                     live.offered = false;
                 }
@@ -1043,24 +1039,36 @@ impl AppState {
             }
             match job.take() {
                 Some(Ok(text)) => {
-                    if let Err(why) = self.continue_native_here(*id, text) {
+                    if let Err(why) = self.continue_native_here(*id, text, basis) {
                         self.error("The handover was not continued", why);
                     }
                 }
                 Some(Err(why)) => self.error("The handover was not written", why),
                 None => self.error("The handover was not written", "It stopped before it ended.".into()),
             }
+            if let Some(s) = source {
+                s.handing_over(false);
+            }
         }
         !done.is_empty()
     }
 
     /// Native tab `id` goes on in a new session with `text` as its first message.
-    fn continue_native_here(&mut self, id: u64, text: String) -> Result<(), String> {
+    fn continue_native_here(&mut self, id: u64, text: String, basis: u64) -> Result<(), String> {
         self.bound_endpoint(self.native_lives.get(&id).ok_or("The native tab was closed.")?)?;
         let tab = self.tabs.get(id).ok_or("The tab was closed.")?;
         let (old, folder) = (tab.native.clone().ok_or("Not a native tab.")?, tab.folder.clone().ok_or("No folder.")?);
         let native = NativeTab { scheduled: None, session: crate::opencode_chat::new_session_id(), ..old };
-        let (pane, live) = self.native_pane(&folder, &native, Some(text.into()), true)?;
+        let mut unsent = tab.opencode_chat.as_ref().map(|pane| pane.attach().unsent).unwrap_or_default();
+        if let Some(draft) = tab.opencode_chat.as_ref().and_then(|pane| pane.draft()) {
+            unsent.push(crate::opencode_chat::types::Unsent::new(
+                format!("draft_{}", crate::opencode_chat::new_session_id()),
+                draft.prompt,
+            ));
+        }
+        let (pane, live) = self.native_pane(&folder, &native, Some(text.into()), unsent, true, None)?;
+        let next = live.meter.session().ok_or("The new tab was closed.")?;
+        self.native_session(id).ok_or("The tab was closed.")?.handover_to(basis, &next)?;
         let tab = self.tabs.get_mut(id).ok_or("The tab was closed.")?;
         tab.opencode_chat = Some(pane);
         tab.native = Some(native);

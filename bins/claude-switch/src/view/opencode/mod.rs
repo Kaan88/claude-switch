@@ -572,7 +572,7 @@ impl OpenCodePane {
                         | SendState::CancelUnconfirmed
                         | SendState::Uncertain
                         | SendState::Failed(_)
-                )
+                ) || (self.native && o.state == SendState::Held)
             })
             .map(|o| Unsent { id: o.id.clone(), text: o.text.clone(), cancelling: o.state.is_cancelling() })
             .collect();
@@ -2014,10 +2014,13 @@ impl OpenCodePane {
         }
     }
 
-    fn stage_prompt(&mut self, text: PromptText, handover: bool) {
+    fn stage_prompt(&mut self, mut text: PromptText, handover: bool) {
         if self.status.session.is_none() && self.planned_session.is_none() {
             self.planned_session = Some(crate::opencode_chat::new_session_id());
         }
+        // The checkpoint saves this record before the send leaves. Reopened from it, the summary
+        // must still go as a handover, not as a message of the user's that lifts Stop.
+        text.handover = handover;
         let record = Unsent::new(crate::opencode_chat::new_message_id(), text);
         self.stage_send(if handover { StagedOpKind::Handover(record) } else { StagedOpKind::Send(record) });
     }
@@ -3526,6 +3529,14 @@ impl ChatPane for OpenCodePane {
 
     fn attach(&self) -> Attach {
         OpenCodePane::attach(self)
+    }
+
+    fn adopt_native_work(&mut self, draft: Option<DraftText>, unsent: Vec<Unsent>) {
+        if let Some(draft) = draft {
+            self.composer.put_back(&draft.prompt);
+        }
+        self.unadopted_unsent.extend(unsent);
+        self.drain();
     }
 
     fn running(&self) -> bool {

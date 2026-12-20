@@ -54,6 +54,24 @@ Updated 2026-12-14. Read `DESIGN.md` first.
 
 ## Open
 
+- **An automatic handover never lands in a chat that keeps being woken** (owner, 2026-12-20: "handover failed on this chat
+  overnight. context is at 774k"). Claude tab, session `9c43a701`, point 400K. `handover-starts.log` has automatic starts at
+  04:44 (370K) and 04:54 (396K), then none until 11:56, though the agent ended nearly every turn with `ROLLOVER: READY`. Worker
+  reports started a new turn every few minutes. At 12:02 a summary was finished and saved (180 KB), but the chat did not
+  continue from it. Probable cause, not proven (the log gives no reason): a turn that starts while the summary is written makes
+  it count as out of date, and after two tries Switch stops trying. To do:
+  - Log why a start was dropped, and say it in the tab: today nothing shows that the handover gave up.
+  - Keep trying after a drop, with growing pauses, for as long as the chat is past its point.
+  - Let it land: hold back reports of background jobs while the summary is written and deliver them to the continued session,
+    or add what came in since to the finished summary instead of throwing it away.
+  - At the hard limit, hand over with the last finished summary plus the newest turns rather than letting the chat grow.
+  - The summary repeats every rollover note of the last turns (126 KB of 180 KB here): keep only the newest note.
+
+- **Claude tabs' handovers: recent messages word for word, summaries in the background** (owner, 2026-12-20: "yes"). Right after
+  the native tabs release, together with the entry above. The shared parts come with #174: keep the newest part of the chat, tool
+  results included, as it was (growing with the model's window), and write the summary ahead of time, so that a handover is quick
+  and a retry does not start over.
+
 - **A save that ends can undo another window's endpoint change** (found 2026-12-20 in the review of #166; older than it).
   `crates/core/src/config.rs`, `carry_edits`, from `config_applied` in `bins/claude-switch/src/state/recovery.rs`: a save that did
   not touch `nativeAgent` brings another window's endpoint change into its result; an endpoint edited here meanwhile is carried by
@@ -78,10 +96,8 @@ Updated 2026-12-14. Read `DESIGN.md` first.
 
 - **Claude Code 2.1.332 to 2.1.353 against Switch** (read 2026-12-20: changelog, docs, strings in the installed program, our
   code; nothing was seen in the running app, though 2.1.353 passed the compatibility check). Most urgent first:
-  1. **Unknown transcript record types count as "the conversation changed"** (being fixed, branch
-     `fix/transcript-record-types`): `api-request-route`, `call-started`, `repl-mode`, `file-history-delta` are missing at
-     `auto_handover.rs:385`, `handed_over.rs:104`, `duplicates.rs:70`. Expected: finished summaries judged stale, originals not
-     cleaned up, duplicates skipped, account copies not verified.
+  1. Done (2026-12-20, see "Completed follow-ups"): transcript record types Switch did not know counted as "the
+     conversation changed".
   2. **"Blocked by auto mode: Run anyway?" has no card in Chat** (since 2.1.347; since 2.1.353 only when auto mode gives a
      reason). `question/screens.rs:80` and `screen_permission_prompt` in `attention.rs` know only "Do you want to…" and
      "Would you like to…", so the "needs you" mark may be missing too. Record a block with a reason first. Offer once,
@@ -671,6 +687,14 @@ Memory, CPU, sessions, first checks:
 
 ## Completed follow-ups
 
+- **Claude Code's newer transcript records** (2026-12-20, `crates/core/src/records.rs`, item 1 of "Claude Code 2.1.332 to
+  2.1.353 against Switch"). One list instead of four says what each record type is. `api-request-route`, `repl-mode`,
+  `denial-counts` and `history-suppression` are bookkeeping; `call-started` and `file-history-delta` announce a running
+  call, so they are ignored only once the call's own message (for a skill's tail: its result) is there; `continued-in`
+  and any type nobody has classified keep the session. A successor counts as started only by a real turn. The
+  compatibility check fails on an unclassified type, and `recorder records <folder>` looks for them in real sessions.
+  Checked with invented transcripts and by type names over this PC's sessions; not seen in the running app, and no
+  compatibility run was made with it.
 - **Settings › Native agent refreshes its endpoints after a save** (#166). The open page rebuilds
   when a save brings in another window's endpoint changes, and its controls follow each endpoint.
 

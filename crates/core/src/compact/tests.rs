@@ -1125,6 +1125,13 @@ fn an_unanswered_notice_of_background_work_reaches_a_handover_summary() {
     ]}));
     let body = read(&records, true);
     assert!(body.contains("BACKGROUND_RESULT_ONE") && body.contains("SUMMARY_TEXT"), "{body}");
+    let mut repeated = records.clone();
+    repeated.last_mut().unwrap()["conversation"].as_array_mut().unwrap().push(json!({
+        "role":"user", "metadata":{"agentVisible":true,"userVisible":true,"operations":{"background":{"ids":["bash_1"]}}},
+        "content":[{"type":"text","text":"BACKGROUND_RESULT_ONE"}]
+    }));
+    assert_eq!(read(&repeated, true).matches("BACKGROUND_RESULT_ONE").count(), 1);
+    assert!(!read(&repeated, false).contains("BACKGROUND_RESULT_ONE"));
     // A notice the model answered after was read: nothing to carry.
     let mut records = base.to_vec();
     records.push(notice("BACKGROUND_RESULT_TWO"));

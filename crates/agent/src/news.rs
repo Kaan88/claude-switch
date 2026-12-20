@@ -144,7 +144,7 @@ fn summary(b: &Background) -> String {
 
 /// The end of what the model has not read yet, and what to say of the rest. Output that fits is
 /// all the message gives, so it counts as read; what does not fit is left for `BashOutput`.
-fn result(b: &Background) -> (String, String) {
+fn result(b: &Background, read: usize) -> (String, String, usize) {
     if matches!(b.ending(), Some(Ending::Lost)) {
         let note = if b.is_agent() {
             "Start a new subagent if you still need the result."
@@ -155,34 +155,42 @@ fn result(b: &Background) -> (String, String) {
             "It no longer runs, and its exit code and output are lost. Look at what it left behind, or start it \
              again if you still need it."
         };
-        return (String::new(), note.to_owned());
+        return (String::new(), note.to_owned(), read);
     }
-    let (text, lost) = b.unread();
+    let (text, lost) = b.unread(read);
     let text = text.trim();
     let max = if b.is_call() || b.is_agent() { CALL_OUTPUT } else { COMMAND_OUTPUT };
     let mut note = String::new();
     if lost > 0 {
         note.push_str(&format!("[{lost} bytes of its output that you have not read were not kept.] "));
     }
-    if text.is_empty() {
-        return (String::new(), note + "It wrote nothing that you have not read.");
+    let preview = text.len() > max || (lost == 0 && b.total().saturating_sub(read) > max);
+    if !preview {
+        if text.is_empty() {
+            note.push_str("It wrote nothing that you have not read.");
+        }
+        return (text.to_owned(), note, b.total());
     }
-    if text.len() <= max {
-        return (text.to_owned(), note);
-    }
-    let tail = &text[text.ceil_char_boundary(text.len() - max)..];
+    let tail = &text[text.ceil_char_boundary(text.len().saturating_sub(max))..];
     if b.is_agent() {
-        return (tail.to_owned(), note + "Only the end of the reply is here. Resume the subagent for more detail.");
+        return (
+            tail.to_owned(),
+            note + "Only the end of the reply is here. Resume the subagent for more detail.",
+            read,
+        );
     }
-    (tail.to_owned(), note + "Only the end of its output is here. BashOutput gives the rest, part by part.")
+    (tail.to_owned(), note + "Only the end of its output is here. BashOutput gives the rest, part by part.", read)
 }
 
 /// The message about `ended`, for a running turn (`steered`) or to start one.
-pub(crate) fn message(ended: &[Arc<Background>], steered: bool) -> Message {
+pub(crate) fn message(ended: &[Arc<Background>], steered: bool, scan: &Scan) -> Message {
+    let mut ranges = Vec::new();
     let (mut text, mut shown) = (String::new(), Vec::new());
     for b in ended {
         let summary = summary(b);
-        let (output, note) = result(b);
+        let from = scan.offset(b.id());
+        let (output, note, to) = result(b, from);
+        ranges.push(Read { id: b.id().to_owned(), from, to, end: true });
         let status = if matches!(b.ending(), Some(Ending::Exit(0))) { "completed" } else { "failed" };
         text.push_str(&format!(
             "<task-notification>\n<task-id>{}</task-id>\n<status>{status}</status>\n<summary>{summary}</summary>\n",
@@ -204,6 +212,7 @@ pub(crate) fn message(ended: &[Arc<Background>], steered: bool) -> Message {
     }
     let mut message = Message::user().with_text(text).with_generated_id_if_missing();
     let ids: Vec<&str> = ended.iter().map(|b| b.id()).collect();
+    message.metadata.set_operation_note(NOTE, "reads", json!(ranges));
     if steered {
         message.metadata.set_operation_note(NOTE, "steered", json!(true));
     }
@@ -227,192 +236,298 @@ pub(crate) fn is_news(message: &Message) -> bool {
     message.metadata.operation_note(NOTE, "ids").is_some()
 }
 
-/// Only an idle wake starts a new notice budget. A notice between steps stays in that turn.
+/// Only saved submissions written by the user lift Stop for existing work.
+pub(crate) fn own(message: &Message) -> bool {
+    message.metadata.operation_note(NOTE, "own").and_then(Value::as_bool) == Some(true)
+}
+
+/// Only an idle wake starts a new notice budget.
 pub(crate) fn steered(message: &Message) -> bool {
     message.metadata.operation_note(NOTE, "steered").and_then(Value::as_bool) == Some(true)
 }
 
-/// Work an earlier run of the session started, whose end is not in the conversation.
-pub(crate) struct Lost {
-    pub id: String,
-    pub title: String,
-    /// The tool call that started it.
-    pub call: String,
-    pub is_call: bool,
+/// Byte range and status returned by one tool result or notice. Only Switch
+/// produces these notes. Output supplied by a command or server cannot set them.
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
+struct Read {
+    id: String,
+    from: usize,
+    to: usize,
+    end: bool,
 }
 
-/// What the conversation says of background work.
-#[derive(Default)]
+/// Request IDs and even assistant message IDs can repeat after an undo.
+/// Stamp the assembled request once, before persisting or publishing it.
+pub(crate) fn mark_launch(m: &mut Message) {
+    if m.content.iter().any(|c| matches!(c, MessageContent::ToolRequest(_))) {
+        m.metadata.set_operation_note(NOTE, "launch", json!(uuid::Uuid::new_v4().to_string()));
+    }
+}
+
+pub(crate) fn launch(m: &Message) -> Option<String> {
+    m.metadata.operation_note(NOTE, "launch").and_then(Value::as_str).map(str::to_owned).or_else(|| m.id.clone())
+}
+
+#[derive(Default, Clone)]
 pub(crate) struct Scan {
-    /// Work whose end the model has read, or reads with its next call.
+    pub last_notice: bool,
     pub told: HashSet<String>,
-    /// The tool calls in the conversation, by id.
     pub calls: HashSet<String>,
-    pub agents: HashSet<String>,
-    /// Work started in it whose end is not told: what a session reopened on it lists as lost.
-    pub open: Vec<Lost>,
-    /// The number of the newest ID in it, so none is given twice.
-    pub last: u64,
+    pub launches: HashSet<String>,
+    offsets: HashMap<String, usize>,
+    // Only used during a tool step, to assemble a single response for parallel reads.
+    batch: HashMap<String, Vec<Read>>,
 }
 
-/// A piece of work as its start in the conversation names it.
-struct Start {
-    title: String,
-    call: String,
-    is_call: bool,
-    at: usize,
-    /// A call's server, and what it waits for.
-    waits_for: Option<(String, Value)>,
+impl Scan {
+    pub fn offset(&self, id: &str) -> usize {
+        self.offsets.get(id).copied().unwrap_or_default()
+    }
+
+    fn apply(&mut self, r: &Read) {
+        if r.end {
+            self.told.insert(r.id.clone());
+        }
+        let offset = self.offsets.entry(r.id.clone()).or_default();
+        if r.from <= *offset {
+            *offset = (*offset).max(r.to);
+        }
+    }
+
+    pub fn read(&mut self, request: &str, id: &str, to: usize, end: bool) {
+        let r = Read { id: id.into(), from: self.offset(id), to, end };
+        self.apply(&r);
+        self.batch.entry(request.into()).or_default().push(r);
+    }
+
+    pub fn annotate(&self, message: &mut Message) {
+        let mut reads: Vec<&Read> = Vec::new();
+        for c in &message.content {
+            if let MessageContent::ToolResponse(r) = c
+                && let Some(parts) = self.batch.get(&r.id)
+            {
+                reads.extend(parts);
+            }
+        }
+        reads.sort_by_key(|r| r.from);
+        message.metadata.set_operation_note(NOTE, "reads", json!(reads));
+    }
 }
 
-/// Reads `conversation` for what it says of background work: what started, and whether the model
-/// was told of its end.
-///
-/// The model reads a message when it is in the part of the conversation it is given now (after
-/// the last compaction), or when a model answer follows it before that: then it was read when it
-/// mattered. So a notice a failed request never delivered, which a compaction then hid, is not
-/// told; one the model answered after is, also once it is hidden.
-pub(crate) fn scan(conversation: &Conversation) -> Scan {
-    let messages = conversation.messages();
-    let mut reads = vec![false; messages.len()];
-    let (mut live, mut answered) = (true, false);
-    for (i, m) in messages.iter().enumerate().rev() {
-        reads[i] = answered || (live && m.is_agent_visible());
+pub(crate) fn scan(c: &Conversation) -> Scan {
+    delivery(c, true)
+}
+
+/// A different session will not send the visible messages again.
+pub(crate) fn answered(c: &Conversation) -> Scan {
+    delivery(c, false)
+}
+
+fn delivery(c: &Conversation, mut visible: bool) -> Scan {
+    let mut scan = Scan { last_notice: c.last().is_some_and(is_news), ..Scan::default() };
+    let mut answered = false;
+    let mut evidence = Vec::new();
+    for m in c.messages().iter().rev() {
+        for content in &m.content {
+            if let MessageContent::ToolRequest(r) = content {
+                scan.calls.insert(r.id.clone());
+                scan.launches.extend(launch(m));
+            }
+        }
+        if answered || (visible && m.is_agent_visible()) {
+            evidence.push(m);
+        }
         if m.is_compaction_summary() {
-            live = false;
+            visible = false;
             answered = false;
-        } else if m.role == Role::Assistant
-            && m.error_kind().is_none()
-            && !m.content.is_empty()
-            && (m.is_user_visible() || m.is_agent_visible())
+        } else if m.role == Role::Assistant && m.is_user_visible() && m.error_kind().is_none() && !m.content.is_empty()
         {
             answered = true;
         }
     }
-
-    let mut scan = Scan::default();
-    let mut requests: HashMap<String, (String, Value)> = HashMap::new();
-    let mut starts: Vec<(String, Start)> = Vec::new();
-    let mut cancels: Vec<(usize, String, String)> = Vec::new();
-    let mut notified: HashMap<String, usize> = HashMap::new();
-    for (i, m) in messages.iter().enumerate() {
-        for id in note(m, "ids").unwrap_or_default() {
-            if reads[i] {
-                scan.told.insert(id.clone());
-                notified.entry(id).or_insert(i);
-            }
-        }
-        for c in &m.content {
-            match c {
-                MessageContent::ToolRequest(r) => {
-                    scan.calls.insert(r.id.clone());
-                    if let Ok(call) = &r.tool_call {
-                        requests.insert(
-                            r.id.clone(),
-                            (call.name.to_string(), Value::Object(call.arguments.clone().unwrap_or_default())),
-                        );
-                    }
+    for m in evidence.into_iter().rev() {
+        scan.told.extend(note(m, "ids").unwrap_or_default());
+        if let Some(reads) = m.metadata.operation_note(NOTE, "reads").and_then(Value::as_array) {
+            for value in reads {
+                if let Ok(read) = serde_json::from_value::<Read>(value.clone()) {
+                    scan.apply(&read);
                 }
-                MessageContent::ToolResponse(r) => {
-                    let Some((name, input)) = requests.get(&r.id) else { continue };
-                    let Ok(result) = &r.tool_result else { continue };
-                    let text = answer_text(result).0;
-                    let failed = result.is_error.unwrap_or(false);
-                    let mcp = name.strip_prefix(crate::mcp::PREFIX).and_then(|t| t.split_once("__"));
-                    let named = |key: &str| input[key].as_str().unwrap_or_default().to_owned();
-                    // Only the first line is ours; the rest may be output that poses as anything.
-                    let first = text.lines().next().unwrap_or_default();
-                    if reads[i] {
-                        let told = match name.as_str() {
-                            "BashOutput" if first.starts_with("Status: ") && !first.starts_with("Status: running") => {
-                                Some(named("bash_id"))
-                            }
-                            "KillShell" if !failed && first.contains(" had already ended.") => {
-                                first.split_whitespace().next().map(str::to_owned)
-                            }
-                            _ if !failed && first.starts_with(ALREADY) => {
-                                Some(first[ALREADY.len()..].trim_end_matches('.').to_owned())
-                            }
-                            _ => None,
-                        };
-                        if let Some(told) = told {
-                            scan.told.extend(told.split(", ").map(str::to_owned));
-                        }
-                    }
-                    if let Some((server, "cancel")) = mcp
-                        && !failed
-                        && let Some(job) = input["job"].as_str()
-                    {
-                        cancels.push((i, server.to_owned(), job.to_owned()));
-                    }
-                    let moved = || text.rsplit_once(MOVED).map(|(_, rest)| rest);
-                    let after = match name.as_str() {
-                        "Task" => text.strip_prefix(crate::subagents::STARTED),
-                        "Bash" => text.strip_prefix(STARTED).or_else(moved),
-                        _ if mcp.is_some() => moved(),
-                        _ => None,
-                    };
-                    let Some(id) = after.and_then(|t| t.split('.').next()) else { continue };
-                    if name == "Task" {
-                        let Some(suffix) = id.strip_prefix("agent_") else { continue };
-                        if suffix.parse::<u64>().is_err() && uuid::Uuid::parse_str(suffix).is_err() {
-                            continue;
-                        }
-                        scan.agents.insert(id.to_owned());
-                    } else {
-                        let Some(n) = id.split_once('_').and_then(|(_, n)| n.parse::<u64>().ok()) else { continue };
-                        scan.last = scan.last.max(n);
-                    }
-                    let started = started_job(&text);
-                    let title = match mcp {
-                        // The wait for a job that `run` started.
-                        Some((server, "run")) if started.is_some() => {
-                            call_title(server, "result", &json!({"job": started}))
-                        }
-                        Some((server, tool)) => call_title(server, tool, input),
-                        None if named("description").trim().is_empty() => named("command"),
-                        None => named("description"),
-                    };
-                    let waits_for = match mcp {
-                        Some((server, "run")) if started.is_some() => {
-                            Some((server.to_owned(), json!({"job": started})))
-                        }
-                        Some((server, _)) => Some((server.to_owned(), input.clone())),
-                        None => None,
-                    };
-                    starts.retain(|(have, _)| have != id);
-                    starts.push((
-                        id.to_owned(),
-                        Start { title, call: r.id.clone(), is_call: mcp.is_some(), at: i, waits_for },
-                    ));
-                }
-                _ => {}
             }
-        }
-    }
-    for (id, s) in starts {
-        if scan.told.contains(&id) {
-            continue;
-        }
-        // The model cancelled the job itself: it does not hear of what it did, unless the job
-        // had ended and was told of before that.
-        let cancelled = s.waits_for.as_ref().is_some_and(|(server, input)| {
-            cancels.iter().any(|(at, of, job)| {
-                *at > s.at && of == server && waits_only_for(input, job) && notified.get(&id).is_none_or(|p| *p <= *at)
-            })
-        });
-        if cancelled {
-            scan.told.insert(id);
-        } else {
-            scan.open.push(Lost { id, title: s.title, call: s.call, is_call: s.is_call });
         }
     }
     scan
 }
 
+/// Import pre-ledger histories once when opening them. New responses are
+/// explicitly marked even when they carry no reads. Only this adapter knows
+/// the old English tool prefixes.
+pub(crate) fn legacy(c: &mut Conversation, records: &mut Vec<crate::tools::shells::Record>) {
+    use crate::tools::shells::Record;
+    let known: HashSet<_> = records.iter().map(|r| r.id.clone()).collect();
+    let mut requests = HashMap::new();
+    let mut old: Vec<Record> = Vec::new();
+    for m in c.messages_mut() {
+        if m.metadata.operation_note(NOTE, "reads").is_some() {
+            continue;
+        }
+        if let Some(ids) = note(m, "ids") {
+            let mut ranges = Vec::new();
+            for (id, text) in ids.iter().zip(shown(m).unwrap_or_default()) {
+                if let Some(r) = old.iter_mut().find(|r| r.id == *id) {
+                    let (status, output) = text.split_once('\n').unwrap_or((&text, ""));
+                    let from = r.output.len();
+                    r.output.push_str(output);
+                    ranges.push(Read { id: id.clone(), from, to: r.output.len(), end: true });
+                    r.end = Some((legacy_end(status), m.created * 1000));
+                }
+            }
+            m.metadata.set_operation_note(NOTE, "reads", json!(ranges));
+            continue;
+        }
+        let mut reads = Scan::default();
+        for content in &m.content {
+            match content {
+                MessageContent::ToolRequest(r) => {
+                    if let Ok(call) = &r.tool_call {
+                        requests.insert(
+                            r.id.clone(),
+                            (
+                                call.name.to_string(),
+                                Value::Object(call.arguments.clone().unwrap_or_default()),
+                                launch(m),
+                            ),
+                        );
+                    }
+                }
+                MessageContent::ToolResponse(r) => {
+                    let Some((name, input, launch)) = requests.get(&r.id) else { continue };
+                    let Ok(answer) = &r.tool_result else { continue };
+                    let (text, failed) = answer_text(answer);
+                    if failed {
+                        continue;
+                    }
+                    let first = text.lines().next().unwrap_or_default();
+                    let mcp = name.strip_prefix(crate::mcp::PREFIX).and_then(|t| t.split_once("__"));
+                    let key = |k: &str| input[k].as_str().unwrap_or_default();
+                    let mut ends = Vec::new();
+                    match name.as_str() {
+                        "BashOutput" if first.starts_with("Status: ") => ends.push(key("bash_id")),
+                        "KillShell" if first.contains(" had already ended.") || first.starts_with("Ended ") => {
+                            ends.push(key("shell_id"))
+                        }
+                        _ if matches!(mcp, Some((_, "result"))) && first.starts_with(ALREADY) => {
+                            ends.extend(first[ALREADY.len()..].trim_end_matches('.').split(", "))
+                        }
+                        _ => {}
+                    }
+                    for (index, &id) in ends.iter().enumerate() {
+                        let ended = !first.starts_with("Status: running");
+                        let mut to = 0;
+                        if let Some(entry) = old.iter_mut().find(|v| v.id == id) {
+                            let mut status = first;
+                            let output = if name == "BashOutput" {
+                                text.split_once('\n').map_or("", |(_, s)| s.strip_prefix('\n').unwrap_or(s))
+                            } else if first.starts_with(ALREADY) {
+                                // Old multi-job replies have a status header per ID.
+                                let mut section = text.split_once(&format!("\n{id} ")).map_or("", |(_, s)| s);
+                                if let Some(next) = ends.get(index + 1)
+                                    && let Some((part, _)) = section.split_once(&format!("\n{next} "))
+                                {
+                                    section = part;
+                                }
+                                let (header, body) = section.split_once('\n').unwrap_or((section, ""));
+                                status = header;
+                                body.strip_suffix('\n').unwrap_or(body)
+                            } else {
+                                ""
+                            };
+                            if ended {
+                                let how = if first.starts_with("Ended ") { Ending::Killed } else { legacy_end(status) };
+                                entry.end = Some((how, m.created * 1000));
+                            }
+                            let from = entry.output.len();
+                            if !matches!(output, "(no new output)" | "(it wrote nothing)") {
+                                entry.output.push_str(output);
+                            }
+                            to = entry.output.len();
+                            reads.offsets.insert(id.into(), from);
+                        }
+                        reads.read(&r.id, id, to, ended);
+                    }
+                    if let Some((server, "cancel")) = mcp {
+                        for entry in &mut old {
+                            if entry.end.is_none()
+                                && entry
+                                    .wait
+                                    .as_ref()
+                                    .is_some_and(|(s, _, i)| s == server && waits_only_for(i, key("job")))
+                            {
+                                entry.end = Some((Ending::Killed, m.created * 1000));
+                            }
+                        }
+                    }
+                    let moved = || text.rsplit_once(MOVED).map(|(_, id)| id);
+                    let (after, prefix) = match name.as_str() {
+                        "Bash" => (text.strip_prefix(STARTED).or_else(moved), "bash_"),
+                        "Task" => (text.strip_prefix("Subagent running in the background with ID: "), "agent_"),
+                        _ if mcp.is_some() => (moved(), "call_"),
+                        _ => continue,
+                    };
+                    let Some(id) = after.and_then(|s| s.split('.').next()) else { continue };
+                    let Some(suffix) = id.strip_prefix(prefix) else { continue };
+                    if suffix.parse::<u64>().is_err() && !(prefix == "agent_" && uuid::Uuid::parse_str(suffix).is_ok())
+                    {
+                        continue;
+                    }
+                    let wait = mcp.map(|(server, tool)| match (tool, started_job(&text)) {
+                        ("run", Some(job)) => (server.to_owned(), "result".to_owned(), json!({"job":job})),
+                        _ => (server.into(), tool.into(), input.clone()),
+                    });
+                    let title = match &wait {
+                        Some((s, t, i)) => call_title(s, t, i),
+                        None if key("description").is_empty() => key("command").into(),
+                        None => key("description").into(),
+                    };
+                    old.push(Record {
+                        id: id.into(),
+                        call: r.id.clone(),
+                        launch: launch.clone(),
+                        resume_at: 0,
+                        title,
+                        start: m.created * 1000,
+                        wait,
+                        end: None,
+                        at: 0,
+                        output: String::new(),
+                        file: None,
+                        archive: None,
+                    });
+                }
+                _ => {}
+            }
+        }
+        if m.is_tool_response() {
+            reads.annotate(m);
+        }
+    }
+    records.extend(old.into_iter().filter(|r| !known.contains(&r.id)));
+}
+
+fn legacy_end(status: &str) -> Ending {
+    if status.contains("session was closed") {
+        return Ending::Lost;
+    }
+    if status.contains("ended with KillShell") {
+        return Ending::Killed;
+    }
+    let code = status.split_once("exit code ").and_then(|(_, s)| s.split_whitespace().next()?.parse().ok());
+    Ending::Exit(code.unwrap_or_else(|| i32::from(status.contains("with an error"))))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::tools::shells::Background;
     use oi_kit_provider_types::conversation::message::MessageErrorKind;
 
     #[test]
@@ -457,120 +572,40 @@ mod tests {
         c.push(response(call, &format!("{STARTED}{id}. Read it.")));
     }
 
-    #[test]
-    fn reusing_a_provider_id_does_not_restore_an_undone_child_result() {
-        let shells = Arc::new(crate::tools::shells::Shells::default());
-        let old = shells.agent("first".into());
-        let new = shells.agent("second".into());
-        let start = |id: &str| {
-            let mut c = Conversation::empty();
-            c.push(request("same", "Task", json!({"run_in_background":true})));
-            c.push(response("same", &format!("{}{id}.", crate::subagents::STARTED)));
-            c
-        };
-        shells.answered(&old, &Ok("finished".into()), false);
-        assert_eq!(shells.untold(&start(old.id())).len(), 1);
-        assert!(shells.untold(&start(new.id())).is_empty());
-        assert!(scan(&start("agent_1")).agents.contains("agent_1"));
-    }
-
     fn notice(id: &str) -> Message {
-        message(&[Background::test_ended(id, "work", false, Ending::Exit(0))], false)
+        message(&[Background::test_ended(id, "work", false, Ending::Exit(0))], false, &Scan::default())
     }
 
-    /// A `BashOutput` that says the command still runs does not tell of its end, whenever the
-    /// end came; one that says it ended does.
     #[test]
-    fn a_read_that_said_running_does_not_count_as_told() {
-        let mut c = Conversation::empty();
-        started(&mut c, "a", "x", "bash_1");
-        c.push(request("b", "BashOutput", json!({"bash_id": "bash_1"})));
-        c.push(response("b", "Status: running\n\nhalfway"));
-        let found = scan(&c);
-        assert!(!found.told.contains("bash_1") && found.open.len() == 1, "{:?}", found.told);
-        c.push(answer("Still running."));
-        c.push(request("d", "BashOutput", json!({"bash_id": "bash_1"})));
-        c.push(response("d", "Status: finished, exit code 0\n\nthe end"));
-        assert!(scan(&c).told.contains("bash_1") && scan(&c).open.is_empty());
-    }
-
-    /// A notice the model never answered (its request failed) is told again once a compaction hid
-    /// it; one it answered after is told once, also once it is hidden.
-    #[test]
-    fn a_notice_nobody_answered_is_told_again_once_compacted_and_one_answered_is_not() {
+    fn old_answers_and_kills_survive_import() {
         let mut c = Conversation::empty();
         started(&mut c, "a", "x", "bash_1");
         started(&mut c, "b", "y", "bash_2");
-        c.push(notice("bash_1"));
-        // The request with it failed: an error is no answer.
+        c.push(request("r", "BashOutput", json!({"bash_id":"bash_1"})));
+        c.push(response("r", "Status: finished, exit code 0\n\nread"));
+        c.push(request("k", "KillShell", json!({"shell_id":"bash_2"})));
+        c.push(response("k", "Ended bash_2."));
+        let mut work = Vec::new();
+        legacy(&mut c, &mut work);
+        assert!(scan(&c).told.contains("bash_1"));
+        assert_eq!(work[1].end.as_ref().unwrap().0, Ending::Killed);
         c.push(Message::assistant().with_error(MessageErrorKind::ContextLengthExceeded, "full"));
-        // Still in what the model reads: it is told with the next call, not twice.
-        let before = scan(&c);
-        assert!(before.told.contains("bash_1"));
-        assert_eq!(before.open.iter().map(|l| l.id.as_str()).collect::<Vec<_>>(), ["bash_2"]);
-        let mut compacted = crate::compaction::compacted(c.messages(), "Summary.");
-        compacted.push(notice("bash_2"));
-        compacted.push(answer("Seen it."));
-        let found = scan(&compacted);
-        assert!(!found.told.contains("bash_1") && found.told.contains("bash_2"), "{:?}", found.told);
-        assert_eq!(found.open.iter().map(|l| l.id.as_str()).collect::<Vec<_>>(), ["bash_1"]);
-        assert!(found.calls.contains("a") && found.calls.contains("b"));
-    }
-
-    /// A notice an undo took out of the conversation is told again; work whose start was taken
-    /// out with it is not told of.
-    #[test]
-    fn what_an_undo_took_out_is_told_again_unless_its_start_went_too() {
-        let mut c = Conversation::empty();
-        started(&mut c, "a", "x", "bash_1");
-        started(&mut c, "b", "y", "bash_2");
-        c.push(message(
-            &[
-                Background::test_ended("bash_1", "x", false, Ending::Exit(0)),
-                Background::test_ended("bash_2", "y", false, Ending::Exit(1)),
-            ],
-            false,
-        ));
-        c.push(answer("Seen."));
-        let found = scan(&c);
-        assert!(found.told.contains("bash_1") && found.told.contains("bash_2") && found.open.is_empty());
-        // Undone to the second prompt: its start and what follows go.
-        let kept = Conversation::new_unvalidated(c.messages()[..2].iter().cloned());
-        let found = scan(&kept);
-        assert!(found.calls.contains("a") && !found.calls.contains("b"));
-        assert_eq!(
-            found.open.iter().map(|l| l.id.as_str()).collect::<Vec<_>>(),
-            ["bash_1"],
-            "told again with the next message"
-        );
-    }
-
-    /// A job the model cancelled itself does not come back as lost in a reopened session, and a
-    /// job whose end was told does not either.
-    #[test]
-    fn a_cancelled_job_is_not_lost_and_a_told_one_is_not_either() {
-        let mut c = Conversation::empty();
-        for (call, label) in [("r1", "build"), ("r2", "review")] {
-            c.push(request(call, "mcp__w__run", json!({"label": label, "prompt": "Do it."})));
-        }
-        c.push(response("r1", "started job_1-build on worker w.\nthat was moved to the background with ID: call_1."));
-        c.push(response("r2", "started job_2-review on worker w.\nthat was moved to the background with ID: call_2."));
-        c.push(request("c", "mcp__w__cancel", json!({"job": "job_1-build"})));
-        c.push(response("c", "cancelled"));
-        let found = scan(&c);
-        assert_eq!(found.open.iter().map(|l| l.id.as_str()).collect::<Vec<_>>(), ["call_2"], "{:?}", found.told);
-        assert!(found.told.contains("call_1") && found.last == 2);
-        // An explicit `result` answered from the background tells of the wait's end.
-        c.push(request("w", "mcp__w__result", json!({"job": "job_2-review"})));
-        c.push(response("w", &format!("{ALREADY}call_2.\ncall_2 was answered after 3 min:\nAll tests pass.")));
-        let found = scan(&c);
-        assert!(found.open.is_empty() && found.told.contains("call_2"), "{:?}", found.told);
+        assert!(answered(&c).told.contains("bash_1"), "the subsequent kill request acknowledged the read");
+        assert!(!answered(&c).told.contains("bash_2"));
+        c.push(answer("seen"));
+        assert!(answered(&c).told.contains("bash_2"));
+        c.push(notice("bash_3"));
+        assert!(scan(&c).told.contains("bash_3"));
     }
 
     /// A notice is marked as the program's, not the user's, and tells its IDs.
     #[test]
     fn a_notice_is_not_the_users_words_and_names_what_it_tells() {
-        let m = message(&[Background::test_ended("call_1", "w result job_1", true, Ending::Exit(0))], true);
+        let m = message(
+            &[Background::test_ended("call_1", "w result job_1", true, Ending::Exit(0))],
+            true,
+            &Scan::default(),
+        );
         assert!(is_news(&m) && !is_news(&Message::user().with_text("hi")));
         assert_eq!(note(&m, "ids"), Some(vec!["call_1".to_owned()]));
         assert!(m.as_concat_text().starts_with("<system-reminder>\n<task-notification>"));

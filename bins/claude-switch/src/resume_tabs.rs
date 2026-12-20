@@ -67,6 +67,48 @@ struct OpenCodeChatRow {
     unsent: Vec<crate::opencode_chat::types::Unsent>,
 }
 
+/// Combine native window snapshots before dropping any duplicate session rows.
+fn merge_native_work(kept: &mut Entry, other: &mut Entry) {
+    kept.active |= other.active;
+    for (key, seen) in std::mem::take(&mut other.native_requests) {
+        kept.native_requests.entry(key).and_modify(|old| *old |= seen).or_insert(seen);
+    }
+    let Some(mut incoming) = other.opencode_chat.take() else { return };
+    let Some(work) = &mut kept.opencode_chat else {
+        kept.opencode_chat = Some(incoming);
+        return;
+    };
+    for mut message in incoming.unsent.drain(..) {
+        if let Some(existing) = work.unsent.iter_mut().find(|u| u.id == message.id) {
+            if existing.text == message.text {
+                existing.cancelling |= message.cancelling;
+                continue;
+            }
+            // Preserve differing copies of a message without reusing its submission id.
+            let copy = format!("draft_copy_{}_", message.id);
+            let named = copy.len() + 32 <= crate::opencode_chat_tab::MAX_ID_LEN;
+            if named && work.unsent.iter().any(|u| u.id.starts_with(&copy) && u.text == message.text) {
+                continue;
+            }
+            let prefix = if named { &copy } else { "draft_copy_" };
+            message.id = format!("{prefix}{}", crate::opencode_chat::new_session_id());
+            message.cancelling = false;
+        }
+        work.unsent.push(message);
+    }
+    if work.draft.is_none() {
+        work.draft = incoming.draft;
+    } else if let Some(draft) = incoming.draft
+        && work.draft.as_ref().is_none_or(|kept| kept.prompt != draft.prompt)
+        && !work.unsent.iter().any(|u| u.id.starts_with("draft_") && u.text == draft.prompt)
+    {
+        work.unsent.push(crate::opencode_chat::types::Unsent::new(
+            format!("draft_{}", crate::opencode_chat::new_session_id()),
+            draft.prompt,
+        ));
+    }
+}
+
 /// Preserve OpenCode unsent messages in full without clipping text or dropping entries beyond a
 /// count cap (limits are enforced before accepting new text or sends in the composer).
 fn clean_oc_unsent(items: &[crate::opencode_chat::types::Unsent]) -> Vec<crate::opencode_chat::types::Unsent> {
@@ -92,6 +134,7 @@ fn decode_oc_unsent(v: &Value, files: &pictures::Files) -> Vec<crate::opencode_c
     for item in v.as_array().into_iter().flatten() {
         let Some(id) = item["id"].as_str().filter(|s| crate::opencode_chat_tab::valid_id(s)) else { continue };
         let mut text = PromptText::from_parts(item["text"].as_str().unwrap_or_default(), &item["metadata"]);
+        text.handover = item["nativeHandover"] == true;
         pictures::resolve(&mut text, &item["files"], files);
         text.unavailable |= item["picturesUnavailable"] == true;
         if text.is_empty() {
@@ -761,6 +804,9 @@ fn write_chat(obj: &mut Value, oc: &OpenCodeChatRow, files: &mut pictures::Files
                 .into_iter()
                 .map(|u| {
                     let mut item = json!({"id":u.id,"text":u.text.full});
+                    if u.text.handover {
+                        item["nativeHandover"] = json!(true);
+                    }
                     if u.text.unavailable {
                         item["picturesUnavailable"] = json!(true);
                     }
@@ -812,10 +858,13 @@ fn decode_with(text: &str, files: &pictures::Files) -> VecDeque<Entry> {
     let mut out: VecDeque<Entry> = VecDeque::new();
     for row in rows {
         if row["kind"] == "native" {
-            if let Some(entry) = native_of(&row)
-                && oc_sessions.insert(offer::key(&entry))
-            {
-                out.push_back(entry);
+            if let Some(mut entry) = native_of(&row, files) {
+                let key = offer::key(&entry);
+                if let Some(kept) = out.iter_mut().find(|row| row.native.is_some() && offer::key(row) == key) {
+                    merge_native_work(kept, &mut entry);
+                } else {
+                    out.push_back(entry);
+                }
             }
             continue;
         }
@@ -925,7 +974,7 @@ fn decode_with(text: &str, files: &pictures::Files) -> VecDeque<Entry> {
 
 /// A native tab's row: `{"kind": "native", "folder", "active", "session", "endpoint", "model"}`.
 /// It has no `id`, so a Switch from before native tabs skips it and keeps the other rows.
-fn native_of(row: &Value) -> Option<Entry> {
+fn native_of(row: &Value, files: &pictures::Files) -> Option<Entry> {
     let cwd = PathBuf::from(row["folder"].as_str()?);
     let active = row["active"].as_bool()?;
     let session = row["session"].as_str().filter(|s| crate::opencode_chat_tab::valid_id(s))?;
@@ -945,7 +994,15 @@ fn native_of(row: &Value) -> Option<Entry> {
             .filter(|e| claude_switch_core::config::NATIVE_EFFORTS.contains(e))
             .map(str::to_owned),
     };
-    cwd.is_absolute().then(|| Entry::native(cwd, active, native, read_requests(row), offered_of(row)))
+    if !cwd.is_absolute() {
+        return None;
+    }
+    let mut entry = Entry::native(cwd, active, native, read_requests(row), offered_of(row));
+    let chat = read_chat(row, files);
+    if chat.draft.is_some() || !chat.unsent.is_empty() {
+        entry.opencode_chat = Some(chat);
+    }
+    Some(entry)
 }
 
 /// The saved tabs' text. Storage chooses inline or staged rows after encoding.
@@ -981,6 +1038,9 @@ fn encode_with(rows: impl IntoIterator<Item = Entry>, files: &mut pictures::File
                     }
                     if let Some(effort) = &native.effort {
                         obj["effort"] = json!(effort);
+                    }
+                    if let Some(chat) = &row.opencode_chat {
+                        write_chat(&mut obj, chat, files);
                     }
                     write_requests(&mut obj, &row.native_requests);
                     obj
@@ -1211,7 +1271,22 @@ fn rows(tabs: &Tabs, launched: bool) -> Vec<Entry> {
             if let Some(native) = &t.native {
                 let folder = t.folder.clone()?;
                 let requests = t.attention.request_marks();
-                return Some(Entry::native(folder, tabs.active == Some(t.id), native.clone(), requests, 0));
+                let mut row = Entry::native(folder, tabs.active == Some(t.id), native.clone(), requests, 0);
+                if let Some(pane) = &t.opencode_chat {
+                    let unsent = clean_oc_unsent(&pane.attach().unsent);
+                    let draft = pane.draft().filter(|draft| !draft.is_empty());
+                    if draft.is_some() || !unsent.is_empty() {
+                        row.opencode_chat = Some(OpenCodeChatRow {
+                            requests: Default::default(),
+                            session: None,
+                            planned_session: None,
+                            project: None,
+                            draft,
+                            unsent,
+                        });
+                    }
+                }
+                return Some(row);
             }
             if let Some(pane) = &t.opencode_chat
                 && t.flipping.is_none()
@@ -2634,7 +2709,37 @@ impl AppState {
 
     /// Reopens a native tab from its history file, with the endpoint and model it ran on.
     fn restore_native(&mut self, item: Entry, native: crate::native_chat_tab::NativeTab) {
-        match self.open_native_agent_tab(&item.cwd, Some(native), None) {
+        if let Some(tab) =
+            self.tabs.list.iter_mut().find(|tab| tab.native.as_ref().is_some_and(|open| open.session == native.session))
+            && let Some(pane) = tab.opencode_chat.as_mut()
+        {
+            let attach = pane.attach();
+            let draft = pane.draft();
+            let mut merged = item.clone();
+            merged.native_requests = tab.attention.request_marks();
+            merged.opencode_chat = Some(OpenCodeChatRow {
+                requests: Default::default(),
+                session: None,
+                planned_session: None,
+                project: None,
+                draft: draft.clone(),
+                unsent: attach.unsent.clone(),
+            });
+            let mut incoming = item.clone();
+            merge_native_work(&mut merged, &mut incoming);
+            if let Some(work) = merged.opencode_chat {
+                let new = work.unsent.into_iter().filter(|u| !attach.unsent.iter().any(|old| old.id == u.id)).collect();
+                pane.adopt_native_work(work.draft.filter(|_| draft.is_none()), new);
+            }
+            tab.attention.restore_requests(merged.native_requests);
+            if item.active {
+                self.restore.active = Some(tab.id);
+            }
+            return;
+        }
+        let (draft, unsent) =
+            item.opencode_chat.as_ref().map(|chat| (chat.draft.clone(), chat.unsent.clone())).unwrap_or_default();
+        match self.open_native_agent_tab_with_unsent(&item.cwd, Some(native), draft, unsent) {
             Ok(id) => {
                 self.tabs.get_mut(id).unwrap().attention.restore_requests(item.native_requests.clone());
                 if item.active {
@@ -3157,6 +3262,184 @@ impl Restore {
 mod tests {
     use super::*;
 
+    #[test]
+    fn retrying_a_held_handover_does_not_release_stopped_jobs() {
+        use crate::native_chat::{Meter, NativePort};
+        use crate::opencode_chat::types::{Command, ModelRef, Port, SendState, Unsent, Update};
+        use claude_switch_agent::{
+            Config, Format, Secret, Session,
+            fake::{self, FakeModel, Tokens},
+        };
+        use std::sync::Arc;
+        use std::time::{Duration, Instant};
+
+        for reopen in [false, true] {
+            let dir = crate::testing::Scratch::created("retry-stopped-handover");
+            let model =
+                FakeModel::start((0..2).map(|_| fake::anthropic_turn(&["Done."], &[], Tokens::default())).collect());
+            let open = |name: &str| {
+                let mut config = Config::new(Format::Anthropic, &model.url, Secret::new("k"), "sonnet");
+                config.cwd = dir.to_path_buf();
+                config.claude_home = None;
+                Session::open_file(name, config, &dir.join(format!("{name}.jsonl")), Arc::new(|| {})).unwrap()
+            };
+            let wait = |done: &dyn Fn() -> bool| {
+                let deadline = Instant::now() + Duration::from_secs(20);
+                while !done() {
+                    assert!(Instant::now() < deadline);
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+            };
+            let old = open("old");
+            let finish = old.fake_worker("paused");
+            old.stop();
+            finish();
+            wait(&|| old.shells()[0].ended.is_some());
+            let next = open("next");
+            old.handover_to(old.version(), &next).unwrap();
+            drop(old);
+            let meter = Arc::new(Meter::default());
+            let port = |s| {
+                NativePort::new(
+                    s,
+                    ModelRef { provider: "Claude".into(), id: "sonnet".into(), variant: None },
+                    None,
+                    meter.clone(),
+                    Arc::new(|| {}),
+                )
+            };
+            next.fail_history_on(Some("SUMMARY_RETRY"));
+            let mut pane = port(next);
+            let id = "msg_summary".to_owned();
+            assert!(pane.send(Command::Handover { operation: 1, id: id.clone(), text: "SUMMARY_RETRY".into() }));
+            wait(&|| !meter.session().unwrap().is_running());
+            let held = pane
+                .drain()
+                .into_iter()
+                .find_map(|u| match u {
+                    Update::Status(s) => s.outgoing.iter().find(|o| o.state == SendState::Held).cloned(),
+                    _ => None,
+                })
+                .unwrap();
+            assert!(model.model_requests().is_empty());
+            meter.session().unwrap().fail_history_on(None);
+            if reopen {
+                let mut row = json!({});
+                let mut files = pictures::Files::new();
+                write_chat(
+                    &mut row,
+                    &OpenCodeChatRow {
+                        requests: Default::default(),
+                        session: None,
+                        planned_session: None,
+                        project: None,
+                        draft: None,
+                        unsent: vec![Unsent::new(held.id, held.text)],
+                    },
+                    &mut files,
+                );
+                drop(pane);
+                pane = port(open("next")).with_unsent(decode_oc_unsent(&row["unsent"], &files));
+            }
+            assert!(pane.send(Command::SendNow { id }));
+            wait(&|| !meter.session().unwrap().is_running());
+            let first = model.model_requests()[0].json()["messages"].to_string();
+            assert!(first.contains("SUMMARY_RETRY") && !first.contains("REPORT_paused"));
+            assert!(pane.send(Command::Send { operation: 2, id: "msg_user".into(), text: "Continue".into() }));
+            wait(&|| !meter.session().unwrap().is_running());
+            assert_eq!(model.model_requests()[1].json()["messages"].to_string().matches("REPORT_paused").count(), 1);
+        }
+    }
+
+    /// The checkpoint that lets a handover leave already holds the summary. Switch exits between
+    /// that save and the send: reopened, "Send now" must still send a handover, which lifts no Stop.
+    #[test]
+    fn a_handover_reopened_from_its_checkpoint_still_lifts_no_stop() {
+        use crate::native_chat::{Meter, NativePort};
+        use crate::opencode_chat::types::{Command, ModelRef, Port};
+        use crate::opencode_chat_tab::ChatPane;
+        use crate::view::opencode::OpenCodePane;
+        use claude_switch_agent::{
+            Config, Format, Secret, Session,
+            fake::{self, FakeModel, Tokens},
+        };
+        use std::sync::Arc;
+        use std::time::{Duration, Instant};
+
+        let dir = crate::testing::Scratch::created("checkpoint-stopped-handover");
+        let model =
+            FakeModel::start((0..2).map(|_| fake::anthropic_turn(&["Done."], &[], Tokens::default())).collect());
+        let open = |name: &str| {
+            let mut config = Config::new(Format::Anthropic, &model.url, Secret::new("k"), "sonnet");
+            config.cwd = dir.to_path_buf();
+            config.claude_home = None;
+            Session::open_file(name, config, &dir.join(format!("{name}.jsonl")), Arc::new(|| {})).unwrap()
+        };
+        let wait = |done: &dyn Fn() -> bool| {
+            let deadline = Instant::now() + Duration::from_secs(20);
+            while !done() {
+                assert!(Instant::now() < deadline);
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        };
+        let old = open("old");
+        let finish = old.fake_worker("paused");
+        old.stop();
+        finish();
+        wait(&|| old.shells()[0].ended.is_some());
+        let next = open("next");
+        old.handover_to(old.version(), &next).unwrap();
+        drop(old);
+        let meter = Arc::new(Meter::default());
+        let port = |s| {
+            NativePort::new(
+                s,
+                ModelRef { provider: "Claude".into(), id: "sonnet".into(), variant: None },
+                None,
+                meter.clone(),
+                Arc::new(|| {}),
+            )
+        };
+        // The pane that goes on in `next`, with the summary armed as a handover. It stages the
+        // send, and the checkpoint saves it before the send leaves.
+        let mut pane = OpenCodePane::new(Box::new(port(next)), dir.to_path_buf(), "SUMMARY_CHECKPOINT".into());
+        pane.set_native();
+        pane.arm_handover();
+        pane.drain();
+        assert!(pane.stage_handover(Instant::now()));
+        let staged = pane.attach().unsent;
+        assert_eq!(staged.len(), 1);
+        assert!(model.model_requests().is_empty(), "nothing was sent yet");
+        drop(pane);
+        let mut row = json!({});
+        let mut files = pictures::Files::new();
+        write_chat(
+            &mut row,
+            &OpenCodeChatRow {
+                requests: Default::default(),
+                session: None,
+                planned_session: None,
+                project: None,
+                draft: None,
+                unsent: staged,
+            },
+            &mut files,
+        );
+        assert_eq!(row["unsent"][0]["nativeHandover"], json!(true), "{row}");
+        // Switch exited between the checkpoint and the send: the tab is reopened from the row.
+        let unsent = decode_oc_unsent(&row["unsent"], &files);
+        assert_eq!(unsent.len(), 1);
+        let id = unsent[0].id.clone();
+        let pane = port(open("next")).with_unsent(unsent);
+        assert!(pane.send(Command::SendNow { id }));
+        wait(&|| !meter.session().unwrap().is_running());
+        let first = model.model_requests()[0].json()["messages"].to_string();
+        assert!(first.contains("SUMMARY_CHECKPOINT") && !first.contains("REPORT_paused"), "{first}");
+        assert!(pane.send(Command::Send { operation: 2, id: "msg_user".into(), text: "Continue".into() }));
+        wait(&|| !meter.session().unwrap().is_running());
+        assert_eq!(model.model_requests()[1].json()["messages"].to_string().matches("REPORT_paused").count(), 1);
+    }
+
     const A: &str = "11111111-0000-0000-0000-000000000000";
     const B: &str = "22222222-0000-0000-0000-000000000000";
 
@@ -3167,7 +3450,7 @@ mod tests {
             "folder": r"C:\project", "active": true, "session": A, "endpoint": "test",
             "model": "model", "auto": true, "network": true, "edits": true
         });
-        let tab = native_of(&row).unwrap().native.unwrap();
+        let tab = native_of(&row, &pictures::Files::new()).unwrap().native.unwrap();
         assert!(tab.edits && !tab.auto && !tab.network);
     }
 
