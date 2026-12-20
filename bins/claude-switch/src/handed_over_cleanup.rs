@@ -292,7 +292,7 @@ mod tests {
             "type": kind,
             "uuid": uuid,
             "timestamp": ts,
-            "message": { "role": kind, "content": "hi" }
+            "message": { "role": kind, "content": "hi", "stop_reason": (kind == "assistant").then_some("end_turn") }
         })
         .to_string()
     }

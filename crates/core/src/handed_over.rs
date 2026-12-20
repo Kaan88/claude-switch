@@ -367,13 +367,14 @@ fn answered_prompt(file: &Path) -> Option<String> {
                 if prompt.is_some()
                     && v["isApiErrorMessage"] != true
                     && v["isCompactSummary"] != true
-                    && v["message"]["stop_reason"].as_str().is_none_or(|reason| reason == "end_turn") =>
+                    && v["message"]["stop_reason"] == "end_turn" =>
             {
                 answered |= content.as_str().is_some_and(|text| !text.trim().is_empty())
                     || content.as_array().is_some_and(|blocks| {
-                        blocks.iter().any(|block| {
-                            block["type"] == "text" && block["text"].as_str().is_some_and(|t| !t.trim().is_empty())
-                        })
+                        !blocks.iter().any(|block| block["type"] == "tool_use")
+                            && blocks.iter().any(|block| {
+                                block["type"] == "text" && block["text"].as_str().is_some_and(|t| !t.trim().is_empty())
+                            })
                     });
             }
             _ => {}

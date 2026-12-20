@@ -2,7 +2,7 @@
 
 ## Unreleased
 
-- Switch keeps originals when a handover's first message has no answer, when work continues after a skill handover, or when an account copy no longer proves the current original.
+- Switch keeps originals when a handover's first message has no finished answer, when work continues after a skill handover, or when an account copy no longer proves the current original.
 
 - A rewind or a new attachment with conversation content makes an earlier handover summary stale and keeps the original session. Switch also keeps the original when it sees an attachment type it does not recognize.
 

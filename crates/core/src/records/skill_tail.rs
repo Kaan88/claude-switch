@@ -82,10 +82,11 @@ impl Tail {
             "call-started" => self.call(record["toolUseId"].as_str()?, record, true, tail, session)?,
             "assistant" => {
                 if let Some(blocks) = content.as_array() {
-                    if tail && blocks.len() != 1 {
+                    let steps = blocks.iter().filter(|block| block["type"] != "thinking");
+                    if tail && (blocks.is_empty() || steps.clone().take(2).count() > 1) {
                         return None;
                     }
-                    for block in blocks {
+                    for block in steps {
                         if block["type"] == "tool_use" {
                             self.call(block["id"].as_str()?, block, false, tail, session)?;
                             if let Some(uuid) = record["uuid"].as_str() {
@@ -200,9 +201,7 @@ impl Tail {
                 if self.launch.is_none()
                     && id.eq_ignore_ascii_case(session)
                     && crate::launch::validate_session_id(id).is_ok()
-                    && (matches!(*program, "claude-switch" | "claude-switch.exe")
-                        || (absolute(program) && program.ends_with("/claude-switch"))
-                        || (absolute(program) && program.ends_with("\\claude-switch.exe")))
+                    && switch_program(program)
                     && absolute(focus)
                     && (options.is_empty()
                         || matches!(options, ["--agent", name] if crate::launch::session_agent_args(name).is_ok())) =>
@@ -236,6 +235,12 @@ fn absolute(path: &str) -> bool {
     path.starts_with('/') || matches!(path.as_bytes(), [drive, b':', b'\\' | b'/', ..] if drive.is_ascii_alphabetic())
 }
 
+fn switch_program(program: &str) -> bool {
+    let name = program.rsplit(['/', '\\']).next().unwrap_or_default();
+    (program == name || absolute(program))
+        && (name.eq_ignore_ascii_case("claude-switch") || name.eq_ignore_ascii_case("claude-switch.exe"))
+}
+
 /// Only literal words and simple quoted paths are evidence. Compound commands and expansions
 /// cannot establish which file was touched.
 fn literal_args(mut rest: &str) -> Option<Vec<&str>> {
@@ -256,4 +261,73 @@ fn literal_args(mut rest: &str) -> Option<Vec<&str>> {
         rest = after.trim_start_matches(' ');
     }
     Some(args)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    const SESSION: &str = "11111111-1111-4111-8111-111111111111";
+
+    #[test]
+    fn a_skill_tail_can_think_between_and_inside_its_steps() {
+        let launch = format!("claude-switch compact --session {SESSION} --open --background --focus-file /tmp/focus");
+        let receipt = skill_handover_receipt("Work");
+        let thinking = |text| json!({"type":"thinking","thinking":text,"signature":"s"});
+        let mut records = [
+            json!({"type":"assistant","message":{"content":[thinking("")]}}),
+            json!({"type":"assistant","message":{"content":[thinking("prepare"), {
+                "type":"tool_use","id":"launch","name":"Bash","input":{"command":launch}
+            }]}}),
+            json!({"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"launch","content":receipt}]}}),
+            json!({"type":"assistant","message":{"content":[thinking("finish"), {"type":"text","text":receipt}]}}),
+        ];
+        let covered = |records: &[Value]| {
+            let bytes = records.iter().map(|record| format!("{record}\n")).collect::<String>();
+            skill_tail_covered(bytes.as_bytes(), 0, SESSION)
+        };
+        assert!(covered(&records));
+        records[3]["message"]["content"].as_array_mut().unwrap().push(json!({"type":"text","text":"Other work"}));
+        assert!(!covered(&records));
+    }
+
+    #[test]
+    fn the_documented_skill_commands_are_recognized() {
+        let skill = include_str!("../../../../plugin/skills/switch-compact/SKILL.md");
+        let snippet = |start: &str| skill.split('`').skip(1).step_by(2).find(|code| code.starts_with(start)).unwrap();
+        let launch = snippet("<program> compact ");
+        let powershell = snippet("& $program ");
+        let on_path = snippet("claude-switch");
+        let bash_fallback = snippet("$LOCALAPPDATA/").replace("$LOCALAPPDATA", "C:/Users/test/AppData/Local");
+        let windows_fallback = snippet("%LOCALAPPDATA%\\").replace("%LOCALAPPDATA%", "C:\\Users\\test\\AppData\\Local");
+        let agent_flag = snippet("--agent");
+        for (program, focus, wrapper) in [
+            (on_path.to_owned(), "/tmp/focus", None),
+            (format!("\"{bash_fallback}\""), "/tmp/focus", None),
+            (on_path.to_owned(), "C:/Temp/focus", Some(powershell)),
+            (format!("'{}'", windows_fallback.to_ascii_uppercase()), "C:/Temp/focus", Some(powershell)),
+        ] {
+            for agent in ["", &format!(" {agent_flag} review")] {
+                let plain =
+                    launch.replace("<program>", &program).replace("<id>", SESSION).replace("<temp-file>", focus);
+                let mut command = plain + agent;
+                if let Some(wrapper) = wrapper {
+                    command = wrapper.replace("$program compact ...", &command);
+                }
+                assert!(
+                    matches!(Tail::default().step(&command, SESSION), Some(Step::Launch(path)) if path == focus),
+                    "{command}"
+                );
+                let done = Tail {
+                    launch: Some(focus.into()),
+                    receipt: Some(skill_handover_receipt("Work")),
+                    ..Tail::default()
+                };
+                let cleanup =
+                    snippet(if wrapper.is_some() { "Remove-Item " } else { "rm " }).replace("<temp-file>", focus);
+                assert!(matches!(done.step(&cleanup, SESSION), Some(Step::RemoveFocus)));
+            }
+        }
+    }
 }

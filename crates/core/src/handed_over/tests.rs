@@ -17,7 +17,7 @@ fn turn(kind: &str, uuid: &str, ts: &str) -> String {
         "type": kind,
         "uuid": uuid,
         "timestamp": ts,
-        "message": { "role": kind, "content": "hello" }
+        "message": { "role": kind, "content": "hello", "stop_reason": (kind == "assistant").then_some("end_turn") }
     })
     .to_string()
 }
@@ -256,6 +256,10 @@ fn a_cleared_successor_must_answer_the_handover_before_cleanup() {
     let command = json!({"type":"user","message":{"content":"<command-name>/review</command-name>"}});
     let preamble =
         json!({"type":"assistant","message":{"content":"I will read the handover.","stop_reason":"tool_use"}});
+    let unfinished = json!({"type":"assistant","message":{"content":[{"type":"text","text":"An opening line"}],
+        "stop_reason":null}});
+    let mixed = json!({"type":"assistant","message":{"content":[{"type":"text","text":"An opening line"},
+        {"type":"tool_use","id":"read","name":"Read","input":{}}],"stop_reason":"end_turn"}});
     let prompt = turn("user", "u2", at);
     let answer = turn("assistant", "a2", at);
     let mut marks = Marks::default();
@@ -264,6 +268,8 @@ fn a_cleared_successor_must_answer_the_handover_before_cleanup() {
         (vec![clear.to_string()], false),
         (vec![clear.to_string(), prompt.clone()], false),
         (vec![clear.to_string(), prompt.clone(), preamble.to_string()], false),
+        (vec![clear.to_string(), prompt.clone(), unfinished.to_string()], false),
+        (vec![clear.to_string(), prompt.clone(), mixed.to_string()], false),
         (vec![clear.to_string(), prompt.clone(), command.to_string(), answer.clone()], false),
         (vec![clear.to_string(), wrong.to_string(), answer.clone()], false),
         (vec![clear.to_string(), prompt, answer], true),
