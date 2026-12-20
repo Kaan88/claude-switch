@@ -67,7 +67,7 @@ impl MachineSession for Loaded {
 pub trait Observer: Send + Sync {
     fn usage(&self, usage: &ProviderUsage);
     /// A message sent while the turn ran is in the conversation.
-    fn steered(&self);
+    fn steered(&self, message: &Message);
 }
 
 #[derive(Clone)]
@@ -134,8 +134,10 @@ impl Store {
             if let Some(h) = &self.history {
                 h.message(m, usage.as_ref())?;
             }
+            self.conversation.lock().unwrap().push(m.clone());
+            self.changed();
             if m.metadata.steer {
-                self.observer.steered();
+                self.observer.steered(m);
             }
         }
         batch.clear();
@@ -163,21 +165,17 @@ impl EffectHandler<Loaded, Effect> for Store {
                     self.observer.usage(u);
                     usage = Some((**u).clone());
                 }
-                Effect::Conversation(ConversationEffect::AppendMessage(m)) => {
-                    self.conversation.lock().unwrap().push(m.clone());
-                    self.changed();
-                    match batch.last_mut() {
-                        Some((last, _)) if last.id.is_some() && last.id == m.id => {
-                            let mut one = Conversation::new_unvalidated([last.clone()]);
-                            one.push(m.clone());
-                            *last = one.messages()[0].clone();
-                        }
-                        _ => {
-                            let u = if m.role == rmcp::model::Role::Assistant { usage.take() } else { None };
-                            batch.push((m.clone(), u));
-                        }
+                Effect::Conversation(ConversationEffect::AppendMessage(m)) => match batch.last_mut() {
+                    Some((last, _)) if last.id.is_some() && last.id == m.id => {
+                        let mut one = Conversation::new_unvalidated([last.clone()]);
+                        one.push(m.clone());
+                        *last = one.messages()[0].clone();
                     }
-                }
+                    _ => {
+                        let u = if m.role == rmcp::model::Role::Assistant { usage.take() } else { None };
+                        batch.push((m.clone(), u));
+                    }
+                },
                 Effect::Conversation(effect) => {
                     self.write(&mut batch)?;
                     if let Some(h) = &self.history {

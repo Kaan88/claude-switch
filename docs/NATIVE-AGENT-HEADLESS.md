@@ -28,7 +28,8 @@ The job's folder is the folder it is started in. Then, on stdin:
 {"type":"user","uuid":"1b0e…","message":{"role":"user","content":"Fix the failing test."}}
 ```
 
-`content` is text, or a list of `text` and base64 `image` blocks. Other fields are ignored.
+`content` is text or a list of `text` blocks. A message with a picture is refused when the
+selected model does not support pictures. Other fields are ignored.
 
 - A line that comes while a turn runs **steers** it: the model reads it between two steps. One that
   comes too late for that starts the next turn.

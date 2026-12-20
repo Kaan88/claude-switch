@@ -3,6 +3,7 @@
 ## Unreleased
 
 - Native tabs and headless jobs can compact during a long request and carry on without another prompt. The model keeps recent messages and tool results and can look up earlier work with SessionHistory. Long conversations can prepare summaries in the background. The default call limit is now 2,000.
+- The headless native agent keeps prompt acknowledgements and turn results in order when a save fails or a job is stopped. It reports unsupported pictures before sending a request and keeps the final result after its background shell status.
 
 ## 0.1.29 (2026-12-18)
 
