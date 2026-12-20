@@ -229,8 +229,7 @@ struct Touched {
     status: Status,
     items: BTreeMap<ItemId, Item>,
     live: Vec<(String, String, bool)>,
-    waiting: VecDeque<(String, PromptText)>,
-    prompts: usize,
+    waiting: BTreeMap<String, (String, PromptText)>,
     built: Option<u64>,
     status_changed: bool,
 }
@@ -243,7 +242,6 @@ impl Touched {
             items: inner.items.clone(),
             live: inner.live.clone(),
             waiting: inner.waiting.clone(),
-            prompts: inner.prompts,
             built: inner.built,
             status_changed: inner.status_changed,
         }
@@ -257,12 +255,11 @@ impl Touched {
 #[cfg(test)]
 fn checked(inner: &mut Inner, before: Touched, kept: Kept, fast: Option<Update>, still: (u64, bool)) -> Option<Update> {
     let after = Touched::of(inner);
-    let Touched { status, items, live, waiting, prompts, built, status_changed } = before;
+    let Touched { status, items, live, waiting, built, status_changed } = before;
     inner.status = status;
     inner.items = items;
     inner.live = live;
     inner.waiting = waiting;
-    inner.prompts = prompts;
     inner.built = built;
     inner.status_changed = status_changed;
     inner.kept = kept;
