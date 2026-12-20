@@ -12,6 +12,7 @@ use std::time::Instant;
 use claude_switch_core::transcript::{Item, ItemId, ItemKind};
 use mdshared_text::Bitmap;
 use mdshared_ui::gfx::{Gfx, Painter, Rect};
+use mdshared_ui::keys::{KeyName, Mods};
 use mdshared_ui::theme::{DARK, LIGHT};
 
 use super::{Button, PanelEvent, PanelHit, Section, Side};
@@ -1058,6 +1059,53 @@ fn opencode_panel_order_shots() {
                 render_size(&mut pane, dark, width, 850., 1.).write_png(&path).unwrap();
                 assert!(pane.panel.cards.viewport.h > 0.);
             }
+        }
+    }
+}
+
+fn native_with_file_picker() -> (tempfile::TempDir, OpenCodePane) {
+    let root = tempfile::tempdir().unwrap();
+    for path in ["src/main.rs", "docs/Quick start.md", "docs/Reference.md"] {
+        let file = root.path().join(path);
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(file, "").unwrap();
+    }
+    let mut pane = sample_pane(false);
+    pane.drain();
+    pane.set_panel_open(false);
+    pane.folder = root.path().to_owned();
+    pane.set_native();
+    pane.enable_files(Vec::new());
+    let (tx, rx) = std::sync::mpsc::channel();
+    pane.set_picture_wake(Arc::new(move || {
+        let _ = tx.send(());
+    }));
+    render_at(&mut pane, true, 800., 1.);
+    pane.text("See @Quick", Instant::now());
+    rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
+    pane.drain();
+    (root, pane)
+}
+
+#[test]
+fn native_at_completion_inserts_the_quoted_relative_path() {
+    let (_root, mut pane) = native_with_file_picker();
+    pane.key(Some(&KeyName::Tab), Mods::default(), None, false, Instant::now());
+    assert_eq!(pane.composer.text(), "See @\"docs/Quick start.md\" ");
+    assert!(!pane.composer.popup_open());
+}
+
+#[test]
+#[ignore = "writes offscreen native file picker screenshots"]
+fn native_file_picker_shots() {
+    let dir = output_dir();
+    std::fs::create_dir_all(&dir).unwrap();
+    for (theme, dark) in [("dark", true), ("light", false)] {
+        for (size, width) in [("wide", W), ("narrow", 550.)] {
+            let (_root, mut pane) = native_with_file_picker();
+            assert!(pane.composer.popup_open());
+            let path = dir.join(format!("native-file-picker-{theme}-{size}.png"));
+            render_size(&mut pane, dark, width, 750., 1.).write_png(&path).unwrap();
         }
     }
 }

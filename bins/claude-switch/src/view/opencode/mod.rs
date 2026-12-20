@@ -401,6 +401,10 @@ impl OpenCodePane {
         self.composer.wake = Some(wake);
     }
 
+    pub(crate) fn enable_files(&mut self, private: Vec<PathBuf>) {
+        self.composer.enable_files(self.folder.clone(), private);
+    }
+
     /// Drains updates from the port into the in-memory model and status.
     /// Safe to call for hidden tabs without ever calling [`draw`](Self::draw).
     pub fn drain(&mut self) -> bool {
@@ -408,7 +412,7 @@ impl OpenCodePane {
             let batch = std::mem::take(&mut self.unadopted_unsent);
             self.unadopted_unsent = self.submit_adoptions(batch);
         }
-        let mut changed = self.composer.collect_pictures() | self.model.collect();
+        let mut changed = self.composer.collect_pictures() | self.composer.collect_files() | self.model.collect();
         if self.workers.collect(Instant::now()) {
             changed |= self.workers.fill(&mut self.status.panels.workers);
         }

@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Type `@` in a native tab’s message box to find files and folders in its working folder. The picker skips ignored paths.
 - The Agents and Shells panels in native and OpenCode chats show running entries first, newest first. Worker jobs and subagents share one list, and new entries above the visible cards keep the reader’s place.
 
 ## 0.1.29 (2026-12-18)

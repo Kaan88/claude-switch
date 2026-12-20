@@ -157,7 +157,7 @@ and issues of OpenCode 2.6.5 (CLI and desktop), not by running it. "Missing" is 
 | 4 | `/btw`: a side question that is not added to the conversation | Only in Claude tabs. Check that it does not restart the gateway's kept process | [docs](https://opencode.ai/docs/cli/tui) |
 | 5 | Continue after a usage limit | The tab says the account is out of usage. Needs the reset time from the gateway | [#43126](https://github.com/anomalyco/opencode/issues/43126) |
 | 6 | Comment on lines of a diff | The turn's diff is shown, without comments | [#64410](https://github.com/anomalyco/opencode/pull/64410) |
-| 7 | `@` file picker in the message box | Only in Claude tabs | [docs](https://opencode.ai/docs/cli/tui) |
+| 7 | `@` file picker in the message box | Native tabs complete relative paths, with ignore rules applied | [docs](https://opencode.ai/docs/cli/tui) |
 | 8 | Fork from an earlier prompt | Undo only | [2.6.0](https://github.com/anomalyco/opencode/releases/tag/v2.6.0) |
 | 9 | Start a tab in a new worktree | Worktrees are recognised and cleaned up, not created | [docs](https://opencode.ai/docs/tools) |
 | | Show running entries at the top of the side panel | Agents combines subagents and workers, and Agents and Shells show active entries first in both native and OpenCode chats | Owner, 2026-12-20 |

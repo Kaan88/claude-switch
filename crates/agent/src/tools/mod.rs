@@ -20,6 +20,7 @@ pub mod bash;
 mod edit;
 pub mod fetch;
 mod glob;
+pub use glob::walker_for;
 mod grep;
 pub mod question;
 mod read;

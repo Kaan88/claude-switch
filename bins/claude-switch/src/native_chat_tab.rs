@@ -617,6 +617,7 @@ impl AppState {
             crate::view::opencode::OpenCodePane::with_attach(Box::new(port), attach, draft.unwrap_or_default());
         pane.set_picture_wake(wake);
         pane.set_native();
+        pane.enable_files(config.private_folders.clone());
         let mut pane: Box<dyn ChatPane> = Box::new(pane);
         if handover {
             pane.arm_handover();
