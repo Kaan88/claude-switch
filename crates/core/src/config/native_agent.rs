@@ -107,6 +107,25 @@ pub struct Endpoint {
 }
 
 impl Endpoint {
+    /// Whether `self` and `other` are the same endpoint for a tab that opened on one of them: the
+    /// name, the address, the format, the sign-in, the key's variable and the provider with what
+    /// the user typed for it are equal. Its models and its cold wait may have changed. A tab's
+    /// key is read for the endpoint it opened on, and nothing is sent once Settings has no
+    /// endpoint that fits it.
+    pub fn fits(&self, other: &Endpoint) -> bool {
+        let providers = match (&self.provider, &other.provider) {
+            (Some(a), Some(b)) => a.id == b.id && a.values == b.values && a.key_name == b.key_name,
+            (None, None) => true,
+            _ => false,
+        };
+        self.name == other.name
+            && self.base_url == other.base_url
+            && self.format == other.format
+            && self.chatgpt == other.chatgpt
+            && self.key_env == other.key_env
+            && providers
+    }
+
     /// The endpoint's cold wait in minutes: its own, else its format's default.
     pub fn cold_wait_minutes(&self) -> u32 {
         self.cold_minutes.unwrap_or_else(|| self.format.cold_minutes())

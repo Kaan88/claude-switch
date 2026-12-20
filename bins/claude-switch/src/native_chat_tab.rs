@@ -639,18 +639,15 @@ impl AppState {
             .ok_or_else(|| format!("The endpoint {name} is no longer in Settings › Native agent."))
     }
 
+    /// The endpoint a tab opened on, as Settings has it now; an error when it is gone or another
+    /// one stands in its place ([`Endpoint::fits`]).
     fn bound_endpoint(&self, live: &Live) -> Result<&Endpoint, String> {
         let opened = live.endpoint.as_ref().ok_or(crate::native_chat::ENDPOINT_CHANGED)?;
         self.config
             .native_agent
             .endpoints
             .iter()
-            .find(|e| {
-                e.name == opened.name
-                    && e.base_url == opened.base_url
-                    && e.format == opened.format
-                    && e.chatgpt == opened.chatgpt
-            })
+            .find(|e| e.fits(opened))
             .ok_or_else(|| crate::native_chat::ENDPOINT_CHANGED.into())
     }
 

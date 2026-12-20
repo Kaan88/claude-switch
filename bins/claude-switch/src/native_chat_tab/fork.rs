@@ -4,7 +4,7 @@ use std::path::PathBuf;
 use std::time::Instant;
 
 use claude_switch_agent::history::History;
-use claude_switch_core::config::native_history;
+use claude_switch_core::config::{Endpoint, native_history};
 use mdshared_app::job::Job;
 
 use super::NativeTab;
@@ -18,6 +18,8 @@ pub(crate) struct Fork {
     folder: PathBuf,
     native: NativeTab,
     draft: DraftText,
+    /// The endpoint the tab opened on: the fork opens on it, or not at all.
+    source: Endpoint,
 }
 
 pub(super) const NOTICE: &str = "Forked conversation. Project files preserved.";
@@ -26,6 +28,7 @@ impl AppState {
     pub(crate) fn start_native_fork(&mut self, tab: u64, prompt: &str, draft: DraftText) {
         let Some(from) = self.tabs.get(tab) else { return };
         let (Some(folder), Some(old)) = (from.folder.clone(), from.native.clone()) else { return };
+        let Some(source) = self.native_lives.get(&tab).and_then(|live| live.endpoint.clone()) else { return };
         let native = fork_tab(&old);
         let Source::Real(roots) = &self.source else {
             let Some(session) =
@@ -48,7 +51,7 @@ impl AppState {
         let prompt = prompt.to_owned();
         match Job::start(self.wake_fn(), move |_, _| {
             History::fork_before(&source, &target, &native.session, &prompt).map_err(|e| e.to_string())?;
-            Ok(Fork { folder, native, draft })
+            Ok(Fork { folder, native, draft, source })
         }) {
             Ok(job) => self.native_forks.push(job),
             Err(e) => self.error("Could not fork the conversation", e.to_string()),
@@ -74,6 +77,16 @@ impl AppState {
     }
 
     fn finish_native_fork(&mut self, fork: Fork) {
+        // The copy took a moment: the endpoint is the one the tab opened on, or the fork stays
+        // closed. A replacement under the same name must not take the conversation elsewhere.
+        let fits = self.endpoint(&fork.native.endpoint).is_ok_and(|now| now.fits(&fork.source));
+        if !fits {
+            self.error(
+                "Could not open the fork",
+                format!("{} changed in Settings while the conversation was copied. The fork is saved: open it from the sessions list once the endpoint is as you want it.", fork.native.endpoint),
+            );
+            return;
+        }
         match self.open_native_agent_tab(&fork.folder, Some(fork.native), Some(fork.draft)) {
             Ok(id) => {
                 if let Some(pane) = self.tabs.get_mut(id).and_then(|tab| tab.opencode_chat.as_mut()) {
