@@ -423,6 +423,7 @@ impl Subagents {
         config.subagent_models = Vec::new();
         config.subagent_windows.clear();
         config.child = true;
+        config.wake = false;
         let woke = Arc::new(tokio::sync::Notify::new());
         let wake: crate::session::Wake = {
             let woke = woke.clone();

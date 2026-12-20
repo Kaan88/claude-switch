@@ -134,7 +134,7 @@ skills, and the tools of the tab's MCP servers.
   A command that the safety checks call dangerous, or can't read, always asks. Settings ›
   Native agent lists the saved rules, each with Remove. The tab's menu also has
   **Allow edits in this folder without asking**, for Write and Edit only.
-- **Background commands** show in the Shells panel. Agents combines subagents and worker jobs.
+- **Background commands** show in the Shells panel (see "Background work"). Agents combines subagents and worker jobs.
   Both panels put active entries first and sort by recency. New entries above the visible cards
   keep the reader's place.
 - **CLI sign-in:** Commands run without provider key variables. If a CLI uses one of those variables
@@ -145,6 +145,97 @@ skills, and the tools of the tab's MCP servers.
   shared temporary folders (such as `/tmp`). If you allow network access, commands can send what they read and accept
   incoming connections. [Windows auto mode](NATIVE-WINDOWS-SANDBOX.md) is unavailable
   in this release.
+
+## Background work
+
+The agent need not wait for a long command, a long call of an MCP server or a worker's job. It goes
+on, or ends its turn, and is told when the work ends.
+
+- **Commands:** started in the background, or moved there when they reach their time limit (2
+  minutes unless the call says otherwise, 10 at most). A moved command is ended after 4 hours; one
+  started in the background may be a server and has no limit.
+- **MCP calls** move there after 2 minutes, and are ended after 12 hours.
+- **Workers' jobs:** for each job that `run` starts, the tab waits in the background. The agent can
+  list, message and cancel jobs meanwhile.
+
+While a turn runs, the news goes in after the current step. When the tab is idle, it starts a turn,
+and a small "Task notification" line in the chat says why. Endings close together make one message.
+Text in the message box is not touched. You are notified at the end of that turn as of any other.
+
+The news is not your message, so it does not start a turn's budget of model calls over: the budget
+counts from the last message you wrote. A turn that only news starts may make 40 model calls of its
+own. You are told when a turn stops at either limit, and nothing starts by itself after that.
+
+Nothing starts by itself after **Stop**, after a failed turn (an error, a used-up limit, the limit of
+model calls), while a question or permission waits for you, while an undo is staged, or in a tab just
+opened. The news then comes with your next message, or once the question is answered or the undo
+redone. Work the agent ended, or whose end it has read, is not told of.
+
+Such a turn may do no more than any other: the same rules and questions apply. Output is passed on as
+data, marked as not coming from you.
+
+Each end reaches the model once. A telling counts only when it is in what the model reads: what a
+compaction hides before the model answered, what an undo takes out, what could not be saved, is told
+again. Stop holds back results from work running at that moment until your next message is saved.
+Starting other work or switching models does not release them. When you close the tab, pick another
+model or write a handover, the tab saves the results first. If saving fails, the tab stays open so
+you can retry.
+
+Closing the tab or the app ends all of it, the workers' jobs too, since the tab runs their bridge.
+When the conversation is opened again, the agent is told with your next message what ended that way. A
+job's answer is kept under its ID (3 days by default), and the agent can ask for it again. A model
+pick waits for background calls. Automatic compaction keeps the same session and running work.
+When a handover is ready, a separate notice brings the new session the results the model never read.
+
+### How it works
+
+- `tools/shells.rs` is the session's ledger. Each start, change to a worker wait, cancellation and
+  end is a native record in the session file. The same writer and pending queue as for tool results
+  save them in order. Reopening restores completed work even when its notice is still visible.
+  A start with no end is reported as lost. The launching message distinguishes a pending tool
+  response from an undone start, even when a provider reuses a call ID. Each stopped run records
+  how many saved user submissions will release it. Automatic rounds do not advance that count.
+- Output stays available by ID. Memory holds the first 16 KB and a rolling tail of about 1 MB.
+  Results over 32 KiB keep a bounded prefix on disk and the end in the ledger, up to 200 MB
+  together. The writer masks sensitive text in place and moves the file to `<session>.undo/work`.
+  Missing bytes are reported. Opening the session for writing removes archives over seven days old.
+- `news::delivery` caches its result per conversation version. It reads structured IDs, byte ranges and end status from notices and tool responses.
+  The next request includes visible messages and the model has already seen messages it answered
+  before compaction. A failed request is no answer. Undoing a read restores its range. Only the
+  importer for older files needs the old response wording.
+- `session.rs` decides when to send news. After a reply in the user's words it waits one step.
+  A model change saves pending results and notices before opening the file again. Compaction
+  appends a separate notice to the replacement conversation. Handover transfers unanswered
+  results and their running waiters when the summary is applied. The summary does not
+  lift Stop, even if held, restored and retried after a failed save, or sent later from the
+  checkpoint saved before it left. Publication and switching
+  share a lock so no ending can arrive between that last check and the switch.
+- `budget.rs` counts the model calls of a turn from the last message the user wrote (after oi-kit's
+  `max_turns`, Apache-2.0); a notice is not the user's message. `Config::wake_turns` is what a turn
+  that only a notice started may do.
+- The message has Claude Code's `<task-notification>` shape and `origin`, which Switch's transcript
+  readers know. In a running turn it is wrapped in `<system-reminder>`, as a steered message is.
+- Each call shares ownership of its server process. A handover reuses a running server when
+  its configuration, working folder and environment exclusions match and its connection is
+  alive: one whose process ended, or whose transport is over, is started anew, so a crashed
+  server is not handed over again and again. Otherwise the old server
+  stays alive for its outstanding calls and the new session starts its own. A connection that
+  ends with a transport error, or that does not take a cancellation in time, is dead.
+- A cancelled call has five seconds to end. A server that stopped reading keeps the cancel
+  notice waiting on a full pipe; past the limit the call is let go of and the process ends with
+  its last owner.
+- Background work is the same call only over the same connection, which a shared server keeps:
+  after a handover replaced the server under its name, the same call goes to the new one.
+- A bridge `run` that takes longer than a call may hold the turn moves to the background like any
+  call, and waits for its job once its answer names one. The model's own `result` call for a job the
+  background waited for is answered from that wait, so the end is not told twice.
+- `BashOutput` gives the next 28 KB of what was not read. A long notice previews the end and
+  leaves the whole report available to read in order.
+- Subagents are not woken (`Config::wake` is off): their Task call is over once they answer. A
+  command of theirs ends at its time limit, as before.
+- The rules and much of the wording follow OpenCode (MIT): `packages/core/src/tool/plugin/shell.ts`,
+  `shell/result.ts` and PR #63699, read at `c3a0e3dea16b`. Its issue #55981 (a report beside the
+  answer to a question confused the model) is why answers come first.
 
 ## In the tab
 

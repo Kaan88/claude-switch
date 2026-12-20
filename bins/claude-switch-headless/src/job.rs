@@ -265,7 +265,7 @@ impl<'a> Job<'a> {
                         "was ended: it still ran {} seconds after your turn",
                         self.args.background_wait.as_secs()
                     ),
-                    Ending::Killed => "was ended".to_owned(),
+                    Ending::Killed | Ending::Expired | Ending::Lost => "was ended".to_owned(),
                     Ending::Failed(why) => format!("could not be waited for: {why}"),
                 };
                 ended.push(format!("The background command {} ({}) {how}.", s.id, s.title));
@@ -421,8 +421,8 @@ impl<'a> Job<'a> {
                 }
                 self.turn().denied.push(denial);
             }
-            // Nothing asks here (`setup::config`), and nobody names the session.
-            Event::Ask { .. } | Event::Children | Event::Title(_) => {}
+            // Nothing asks or wakes here (`setup::config`), and nobody names the session.
+            Event::Ask { .. } | Event::Children | Event::Title(_) | Event::Woke => {}
             Event::Idle(end) => {
                 self.flush();
                 // A background command's start or end that came with the turn's last step.

@@ -80,13 +80,23 @@ fn script(echo: &str) -> Vec<fake::Reply> {
 
 /// Settings with endpoints A and B, each with its saved key at its own address; a native tab on A.
 fn fixture(name: &str, echo_a: &str, echo_b: &str) -> Fixture {
+    fixture_with(name, script(echo_a), script(echo_b), &|_, _| {})
+}
+
+/// `fixture` with what each server answers, after `setup` had the folder and the settings.
+fn fixture_with(
+    name: &str,
+    replies_a: Vec<fake::Reply>,
+    replies_b: Vec<fake::Reply>,
+    setup: &dyn Fn(&Path, &mut AppState),
+) -> Fixture {
     let scratch = crate::testing::Scratch::created(&format!("cs-native-keys-{name}"));
     let roots = Roots { home: scratch.join("home"), appdata: scratch.join("appdata") };
     std::fs::create_dir_all(roots.config_file().parent().unwrap()).unwrap();
     let dir = scratch.join("work");
     std::fs::create_dir_all(&dir).unwrap();
-    let a = FakeModel::start(script(echo_a));
-    let b = FakeModel::start(script(echo_b));
+    let a = FakeModel::start(replies_a);
+    let b = FakeModel::start(replies_b);
     let origin = |url: &str| claude_switch_agent::providers::origin(url).unwrap();
     let (origin_a, origin_b) = (origin(&a.url), origin(&b.url));
     let mut file = settings::load(&roots);
@@ -95,6 +105,7 @@ fn fixture(name: &str, echo_a: &str, echo_b: &str) -> Fixture {
     secret::save_at(&roots, A, Some(&origin_a), KA).unwrap();
     secret::save_at(&roots, B, Some(&origin_b), KB).unwrap();
     let mut st = AppState::new(Source::Real(roots.clone()), None, Default::default());
+    setup(&dir, &mut st);
     let tab = NativeTab {
         session: format!("ses_keys_{}", name.replace('-', "_")),
         endpoint: A.into(),
@@ -370,4 +381,124 @@ fn a_fork_made_while_its_endpoint_is_replaced_is_not_opened() {
     check(&f, f.id, "a fork during a change", (0, 0), Some(KA), None);
     assert_eq!(keys(&f.a), [KA, KA], "nothing more was asked");
     assert!(f.st.info.is_some(), "the window says why the fork stayed closed");
+}
+
+/// A command started in the background on A with A's first key; then the key is replaced and the
+/// tab hands over in place. The running command and the tab's MCP server go along into the new
+/// session, which is on A's new key. When the command ends, printing the key it was started
+/// with, what it wrote is kept masked with every key the tab used, the old one as the new: no
+/// file of either session holds a key, and nothing goes to B.
+#[test]
+fn a_result_arriving_after_a_handover_to_a_replaced_key_is_masked_with_every_key() {
+    use claude_switch_agent::mcp::ServerState;
+
+    // Says A's first key once the file `go` is there, as a command may print one it was given.
+    let held = if cfg!(windows) {
+        "while (!(Test-Path 'go')) { Start-Sleep -Milliseconds 50 }; Write-Output '".to_owned() + KA + "'"
+    } else {
+        "while [ ! -e 'go' ]; do sleep 0.05; done; echo '".to_owned() + KA + "'"
+    };
+    let said = |text: &str| fake::anthropic_turn(&[text], &[], Tokens::default());
+    let start = fake::anthropic_turn(
+        &[],
+        &[fake::Call(
+            "bg",
+            "Bash",
+            serde_json::json!({"command": held, "run_in_background": true, "description": "prints a key"}),
+        )],
+        Tokens::default(),
+    );
+    // A answers the turn that starts the command and its title, the handover's turn and its
+    // title, then the turn that hears of the end.
+    let replies_a =
+        vec![start, said("Started."), said("Title one."), said("Continued."), said("Title two."), said("Heard of it.")];
+    let bridge = super::super::tests::bridge_exe();
+    let mut f = fixture_with("handover", replies_a, Vec::new(), &|dir, st| {
+        std::fs::write(dir.join("track"), "").unwrap();
+        st.config.native_agent.mcp.push(claude_switch_core::config::NativeMcpServer {
+            name: "fixture".into(),
+            enabled: true,
+            command: bridge.display().to_string(),
+            env: vec![("FAKE_JOBS".into(), dir.display().to_string())],
+            ..Default::default()
+        });
+    });
+    // The servers the stand-in keeps running, each while it holds its lock.
+    let alive = |dir: &Path| {
+        std::fs::read_dir(dir)
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().starts_with("alive-"))
+            .filter(|e| std::fs::OpenOptions::new().read(true).write(true).open(e.path()).unwrap().try_lock().is_err())
+            .count()
+    };
+    let id = f.id;
+    let first = f.st.tabs.get(id).unwrap().native.clone().unwrap().session;
+    f.say(id, "Start the work.");
+    wait(&mut f, "the permission request", |f| f.st.native_session(id).is_some_and(|s| s.is_asking()));
+    f.st.native_session(id).unwrap().answer("bg", claude_switch_agent::Answer::Once);
+    f.turn_ends(id);
+    assert_eq!(f.st.native_session(id).unwrap().shells().len(), 1, "the command runs in the background");
+    assert_eq!(alive(&f.dir), 1, "the tab's MCP server runs");
+
+    // The key is replaced meanwhile; the handover in place takes the running command and the
+    // server along, into a session on the new key.
+    apply(&mut f, Change::ReplacedKey);
+    let basis = f.st.native_session(id).unwrap().prepare_history_read().unwrap();
+    f.st.continue_native_here(id, "Summary for the new session".into(), basis).unwrap();
+    let handed = f.a.model_requests().len();
+    wait(&mut f, "the handover's turn answered", |f| {
+        f.a.model_requests()[handed..].iter().any(|r| r.json().to_string().contains("Summary for the new session"))
+    });
+    f.turn_ends(id);
+    let second = f.st.tabs.get(id).unwrap().native.clone().unwrap().session;
+    assert_ne!(first, second);
+    assert_eq!(alive(&f.dir), 1, "the server is shared, not started again");
+    assert_eq!(f.st.native_session(id).unwrap().shells().len(), 1, "the command went along");
+    assert!(
+        f.a.model_requests()[handed..].iter().all(|r| r.header("x-api-key") == Some(KA2)),
+        "the new session is on the replaced key"
+    );
+
+    // The command ends, printing the key it was started with.
+    let asked = f.a.model_requests().len();
+    std::fs::write(f.dir.join("go"), "").unwrap();
+    wait(&mut f, "the model heard of the end", |f| {
+        f.a.model_requests()[asked..].iter().any(|r| r.json().to_string().contains("task-notification"))
+    });
+    f.turn_ends(id);
+    let told: Vec<_> = f.a.model_requests()[asked..].iter().map(|r| r.json().to_string()).collect();
+    assert!(told.iter().any(|body| body.contains("task-notification") && body.contains("prints a key")), "{told:?}");
+    // Every request went to A's server under a key of A's; B has nothing.
+    assert!(keys(&f.b).is_empty(), "nothing is sent on B");
+    assert!(keys(&f.a).iter().all(|key| OF_A.contains(&key.as_str())), "{:?}", keys(&f.a));
+    // The tab's server stands in the new session.
+    assert!(
+        matches!(f.st.native_session(id).unwrap().mcp().as_slice(), [server] if matches!(server.state, ServerState::Ready { .. })),
+        "the server stands in the new session"
+    );
+
+    // No file of the tab's folder, and none beside either session's file (what they archive,
+    // and their ledgers), holds a key.
+    fn walk(dir: &Path, files: &mut Vec<PathBuf>) {
+        for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+            let path = entry.path();
+            if path.is_dir() { walk(&path, files) } else { files.push(path) }
+        }
+    }
+    let mut files = Vec::new();
+    walk(&f.dir, &mut files);
+    let history = native_history(&f.roots, &f.dir, &first);
+    assert!(history.is_file() && native_history(&f.roots, &f.dir, &second).is_file(), "both sessions are kept");
+    walk(history.parent().unwrap(), &mut files);
+    let masked = "*".repeat(KA.len());
+    let mut saw_mask = false;
+    for file in &files {
+        let Ok(bytes) = std::fs::read(file) else { continue };
+        for key in ALL {
+            assert!(!bytes.windows(key.len()).any(|w| w == key.as_bytes()), "{} holds {key}", file.display());
+        }
+        saw_mask |= bytes.windows(masked.len()).any(|w| w == masked.as_bytes());
+    }
+    assert!(saw_mask, "the command's output is kept masked, as long as the key it printed");
 }

@@ -45,6 +45,7 @@ mod versions;
 mod workers;
 
 pub use install::Outcome;
+pub(crate) use workers::is_bridge;
 
 /// How long the lookup may take; it covers only the lookup, not the version or the download.
 pub const LOOKUP_LIMIT: Duration = Duration::from_secs(5);

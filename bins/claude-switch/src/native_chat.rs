@@ -74,6 +74,8 @@ pub struct Meter {
     pub idle: std::sync::atomic::AtomicBool,
     /// The opening job has delivered the port, before its first drain.
     pub opened_for_switch: std::sync::atomic::AtomicBool,
+    /// Calls of MCP servers do (a worker's job): a model pick waits for them.
+    pub jobs: std::sync::atomic::AtomicBool,
     /// What "Always" saved since the window last looked: command prefixes (`true`) or path
     /// globs, already in the session's rules; the window keeps them in Settings.
     pub always: Mutex<Vec<(bool, Vec<String>)>>,
@@ -148,6 +150,9 @@ pub const BTW: &str = "btw";
 pub const NOT_HERE: &str = "The native agent does not do that yet.";
 /// Said when `/compact` is taken: the summary is written with the handover writer in Settings.
 pub const COMPACTING: &str = "Writing a summary to compact this conversation, with the handover writer in Settings…";
+/// Said when a model is picked while calls of MCP servers run in the background.
+pub const WAITS_FOR_JOBS: &str =
+    "The model changes once the background calls in the Shells panel have ended: they would end with this session.";
 /// Said once a compaction that was asked for (`/compact` or the menu) has landed. An automatic one
 /// is quiet: the muted line alone.
 pub const COMPACTED: &str =
@@ -487,10 +492,10 @@ impl Inner {
                 let boundary = self.session.undo_boundary();
                 confirmed_undo(boundary.as_ref().map(|b| &b.staged), expected, &self.session)
                     .map_err(ActionError::Undo)?;
-                self.session.try_send_with_id(id.clone(), prompt, boundary.as_ref())
+                self.send_as(&id, prompt, boundary.as_ref(), text.handover)
             })
         } else {
-            self.session.try_send_with_id(id.clone(), prompt, None)
+            self.send_as(&id, prompt, None, text.handover)
         };
         // A preflight for undo can reload the file before the send is attempted.
         if matches!(submission, Ok(false)) || (submission.is_err() && self.session.has_submission(&id)) {
@@ -730,12 +735,15 @@ impl Inner {
     }
 
     fn command(&mut self, command: Command) {
+        let handover = matches!(&command, Command::Handover { .. });
         match command {
             Command::Send { operation, id, text } | Command::Handover { operation, id, text } => {
                 self.ack(operation);
                 if self.status.outgoing.iter().any(|o| o.id == id) {
                     return;
                 }
+                let mut text = text;
+                text.handover |= handover;
                 self.send_text(id, text, None);
             }
             Command::Resend { operation, id } => {
@@ -946,7 +954,9 @@ impl Inner {
                 };
                 if queued && (self.session.is_running() || self.session.is_asking()) {
                     self.notice(WAIT);
-                } else if !queued && self.status.notice.as_deref() == Some(WAIT) {
+                } else if queued && self.meter.jobs.load(std::sync::atomic::Ordering::Relaxed) {
+                    self.notice(WAITS_FOR_JOBS);
+                } else if !queued && matches!(self.status.notice.as_deref(), Some(WAIT | WAITS_FOR_JOBS)) {
                     self.status.notice = None;
                     self.status_changed = true;
                 }
@@ -974,6 +984,22 @@ impl Inner {
             Command::RefreshDiff => self.turn_diff(),
             // Nothing to retry, start or refresh.
             _ => {}
+        }
+    }
+
+    /// A handover's first message goes in as one: its words release what a handover may, and it
+    /// keeps the pane's id like any message.
+    fn send_as(
+        &self,
+        id: &str,
+        prompt: claude_switch_agent::Prompt,
+        confirmed: Option<&claude_switch_agent::session::UndoBoundary>,
+        handover: bool,
+    ) -> Result<bool, claude_switch_agent::session::ActionError> {
+        if handover {
+            self.session.try_send_handover_with_id(id.to_owned(), prompt, confirmed)
+        } else {
+            self.session.try_send_with_id(id.to_owned(), prompt, confirmed)
         }
     }
 
@@ -1086,6 +1112,7 @@ impl Inner {
                 }
             }
             Event::Shells => self.shells(),
+            Event::Woke => self.start_turn(),
             Event::Mcp => self.mcp_panel(),
             Event::Title(title) => {
                 self.status.title = Some(title);
@@ -1541,15 +1568,16 @@ impl Inner {
 
     /// The Shells panel: the session's background shells, as they stand.
     fn shells(&mut self) {
-        let shells: Vec<Shell> = self
-            .session
-            .shells()
+        let all = self.session.shells();
+        let running = all.iter().any(|s| s.ended.is_none() && s.is_call);
+        self.meter.jobs.store(running, std::sync::atomic::Ordering::Relaxed);
+        let shells: Vec<Shell> = all
             .into_iter()
             .map(|s| {
                 let (state, ended) = match s.ended {
                     None => (ChildState::Running, None),
                     Some((Ending::Exit(0), at)) => (ChildState::Finished, Some(at)),
-                    Some((Ending::Killed, at)) => (ChildState::Stopped, Some(at)),
+                    Some((Ending::Killed | Ending::Lost, at)) => (ChildState::Stopped, Some(at)),
                     Some((_, at)) => (ChildState::Failed, Some(at)),
                 };
                 Shell { id: s.id, state, ended, script: false, title: s.title, started: Some(s.started_ms) }
@@ -1669,7 +1697,9 @@ impl Inner {
             };
             items.insert(id, Item { timestamp: None, kind });
         }
-        let session = (!items.is_empty()
+        // Transferred notices can precede the armed handover's first prompt.
+        let session = (shown.iter().any(|s| !matches!(s.kind, ShownKind::Background(_)))
+            || !self.live.is_empty()
             || self.status.outgoing.iter().any(|o| !matches!(o.state, SendState::Held | SendState::Draft)))
         .then(|| self.session.id().to_owned());
         // Lists stay in the scrollable transcript, so they never crowd out the composer. A notice
@@ -1837,6 +1867,7 @@ fn item(s: &Shown, running: bool) -> Item {
         ShownKind::Answer(text) => ItemKind::Assistant { markdown: text.clone(), thought: false },
         ShownKind::Thought(text) => ItemKind::Notice { kind: NoticeKind::Thought, text: text.clone() },
         ShownKind::Error(text) => ItemKind::Notice { kind: NoticeKind::ApiError, text: text.clone() },
+        ShownKind::Background(text) => ItemKind::Notice { kind: NoticeKind::TaskNotification, text: text.clone() },
         ShownKind::Compacted(text) => ItemKind::Notice { kind: NoticeKind::Compaction, text: text.clone() },
         ShownKind::Tool { id, name, input, result } => {
             let summary = claude_switch_core::transcript::tool_summary(name, input);

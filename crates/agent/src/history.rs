@@ -35,7 +35,11 @@ pub(crate) fn inherited(message: &Message) -> bool {
     message.metadata.operation_note(FORK_PREFIX, "inherited").and_then(Value::as_bool) == Some(true)
 }
 
+use crate::tools::shells::Record;
+
 pub struct History {
+    pub(crate) work: Mutex<Vec<Record>>,
+    pub(crate) users: std::sync::atomic::AtomicU64,
     path: PathBuf,
     session_id: String,
     cwd: String,
@@ -253,11 +257,14 @@ impl FileEnd {
                 }
                 Err(_) => return Ok(None),
             };
+            // A record that changes no message of the conversation: a title, a note on one, which
+            // instruction notices were told, or background work of the ledger.
+            let bookkeeping = (matches!(record["op"].as_str(), Some("note" | "told" | "untold"))
+                && parse(&record).is_some())
+                || (record["op"] == "work" && record["item"].is_object());
             let harmless = matches!(record["type"].as_str(), Some("ai-title" | "custom-title"))
                 || (record["type"] == OWN_TYPE
-                    && (!claude_switch_core::transcript::native_record_at(&record, end.len)
-                        || (matches!(record["op"].as_str(), Some("note" | "told" | "untold"))
-                            && parse(&record).is_some())));
+                    && (!claude_switch_core::transcript::native_record_at(&record, end.len) || bookkeeping));
             if !harmless {
                 return Ok(None);
             }
@@ -423,6 +430,9 @@ impl History {
         redactor: crate::redact::Redactor,
     ) -> io::Result<(History, Conversation)> {
         let active = matches!(writer, Writer::Active(_));
+        if active {
+            crate::tools::shells::archive::prune(path);
+        }
         let mut file = if active {
             // Older writers can still append without the lock. The OS must choose EOF at write time.
             OpenOptions::new().read(true).append(true).create(true).open(path)?
@@ -430,8 +440,10 @@ impl History {
             File::open(path)?
         };
         let end = FileEnd::read(&mut file)?;
+        let mut work = Vec::new();
+        let mut users = 0;
         let LoadedHistory { conversation, parent, submissions, title, complete, uncounted, told } =
-            read(&mut file, active)?;
+            read(&mut file, &mut work, &mut users, path, active)?;
         let mut state =
             State { writer, file, parent, submissions, end: complete.then(|| end.clone()), separated: None, uncounted };
         if active {
@@ -441,6 +453,8 @@ impl History {
             }
         }
         let history = History {
+            work: Mutex::new(work),
+            users: users.into(),
             path: path.to_path_buf(),
             session_id: session_id.into(),
             cwd: cwd.to_string_lossy().into_owned(),
@@ -459,7 +473,7 @@ impl History {
         self.state.lock().unwrap().writer.check()
     }
 
-    pub(crate) fn has_submission(&self, id: &str) -> bool {
+    pub fn has_submission(&self, id: &str) -> bool {
         self.state.lock().unwrap().submissions.contains(id)
     }
 
@@ -473,7 +487,8 @@ impl History {
             {
                 return Ok(());
             }
-            state.submissions.extend(read(&mut file, false)?.submissions);
+            let (mut work, mut users) = (Vec::new(), 0);
+            state.submissions.extend(read(&mut file, &mut work, &mut users, &self.path, false)?.submissions);
         }
         Ok(())
     }
@@ -500,6 +515,8 @@ impl History {
         // The keys used before stay out: the file keeps the redactor it shares with its session.
         let history = history.keeping_out(self.redactor.clone());
         recover(&history, &mut conversation)?;
+        self.users.store(history.users.into_inner(), std::sync::atomic::Ordering::Release);
+        *self.work.lock().unwrap() = history.work.into_inner().unwrap();
         *old = history.state.into_inner().unwrap();
         *self.title.lock().unwrap() = history.title.into_inner().unwrap();
         *self.told.lock().unwrap() = history.told.into_inner().unwrap();
@@ -586,7 +603,33 @@ impl History {
         self
     }
 
-    fn write(&self, state: &mut State, mut record: Value, replacing: bool) -> io::Result<()> {
+    pub(crate) fn work(&self, item: &Record) -> io::Result<()> {
+        let mut state = self.state.lock().unwrap();
+        state.writer.check()?;
+        let mut record = json!({"type": OWN_TYPE, "op":"work", "sessionId": self.session_id, "item": item});
+        // Masked with every key the session has used: the redactor is the one it shares.
+        let redactor = self.redactor.lock().unwrap().clone();
+        if let (Some(archive), Some(name)) = (&item.archive, &item.file)
+            && !archive.save(&self.path, name, &redactor)
+        {
+            record["item"]["file"] = Value::Null;
+        }
+        if let Value::String(output) = &mut record["item"]["output"] {
+            redactor.output(output);
+        }
+        self.write(&mut state, record, false)
+    }
+
+    fn write(&self, state: &mut State, record: Value, replacing: bool) -> io::Result<()> {
+        self.write_prefixed(state, None, record, replacing)
+    }
+    fn write_prefixed(
+        &self,
+        state: &mut State,
+        mut prefix: Option<Value>,
+        mut record: Value,
+        replacing: bool,
+    ) -> io::Result<()> {
         state.writer.check()?;
         state.separate_tail()?;
         if replacing {
@@ -600,11 +643,22 @@ impl History {
             state.end = Some(end);
         }
         #[cfg(any(test, feature = "fake"))]
-        let broken = self.broken.lock().unwrap().as_ref().is_some_and(|b| record.to_string().contains(b));
+        let broken = self.broken.lock().unwrap().as_ref().is_some_and(|b| {
+            record.to_string().contains(b) || prefix.as_ref().is_some_and(|p| p.to_string().contains(b))
+        });
         #[cfg(not(any(test, feature = "fake")))]
         let broken = false;
-        self.redactor.lock().unwrap().json(&mut record);
-        let mut line = serde_json::to_vec(&record).map_err(io::Error::other)?;
+        let mut line = Vec::new();
+        {
+            let redactor = self.redactor.lock().unwrap();
+            redactor.json(&mut record);
+            if let Some(first) = &mut prefix {
+                redactor.json(first);
+                serde_json::to_writer(&mut line, first).map_err(io::Error::other)?;
+                line.push(b'\n');
+            }
+        }
+        serde_json::to_writer(&mut line, &record).map_err(io::Error::other)?;
         line.push(b'\n');
         state.append(&line, replacing, broken)
     }
@@ -651,10 +705,27 @@ impl History {
 
     /// One whole message, with the usage of the model call that wrote it, if any.
     pub fn message(&self, message: &Message, usage: Option<&ProviderUsage>) -> io::Result<()> {
+        self.prefixed(None, message, usage)
+    }
+
+    /// A notice released by a user prompt and that prompt share a single
+    /// append and retry boundary. Never publish the notice alone on failure.
+    pub(crate) fn prefixed(
+        &self,
+        notice: Option<&Message>,
+        message: &Message,
+        usage: Option<&ProviderUsage>,
+    ) -> io::Result<()> {
         let mut state = self.state.lock().unwrap();
+        let first = notice.map(|_| uuid::Uuid::new_v4().to_string());
         let uuid = uuid::Uuid::new_v4().to_string();
-        let record = self.record(message, usage, &uuid, state.parent.as_deref());
-        self.write(&mut state, record, false)?;
+        let prefix = notice.zip(first.as_deref()).map(|(m, id)| {
+            let mut record = self.record(m, None, id, state.parent.as_deref());
+            record["before"] = json!(uuid);
+            record
+        });
+        let record = self.record(message, usage, &uuid, first.as_deref().or(state.parent.as_deref()));
+        self.write_prefixed(&mut state, prefix, record, false)?;
         state.parent = Some(uuid);
         if let Some(id) = submission_id(message) {
             state.submissions.insert(id.to_owned());
@@ -728,6 +799,10 @@ impl History {
             "sessionId": self.session_id, "cwd": self.cwd, "isSidechain": false, "userType": "external",
             "version": "claude-switch-native", "message": body, "native": native,
         });
+        if crate::news::shown(message).is_some() {
+            // As Claude Code marks one: Switch's readers do not take it for the user's words.
+            record["origin"] = json!({"kind": "task-notification"});
+        }
         if error {
             record["isApiErrorMessage"] = json!(true);
         }
@@ -929,7 +1004,12 @@ struct LoadedHistory {
 }
 
 pub(crate) fn submission_id(message: &Message) -> Option<&str> {
-    if message.role == Role::User && !message.is_tool_response() { message.id.as_deref() } else { None }
+    // The program's notice of background work is not a submission of the user's.
+    if message.role == Role::User && !message.is_tool_response() && !crate::news::is_news(message) {
+        message.id.as_deref()
+    } else {
+        None
+    }
 }
 
 fn torn(line: &[u8]) -> bool {
@@ -939,13 +1019,22 @@ fn torn(line: &[u8]) -> bool {
 }
 
 /// Reads the visible conversation and records whether replay omitted any unreadable work.
-fn read(file: &mut File, writer: bool) -> io::Result<LoadedHistory> {
+fn read(
+    file: &mut File,
+    work: &mut Vec<Record>,
+    users: &mut u64,
+    path: &Path,
+    writer: bool,
+) -> io::Result<LoadedHistory> {
     file.seek(SeekFrom::Start(0))?;
     let mut reader = BufReader::new(&mut *file);
     let mut conversation = Conversation::empty();
     let mut parent = None;
     // Replacements (including a committed undo) can remove prompts from the visible history.
     let mut submissions = HashSet::new();
+    // A notice of background work written before the message that releases it, to pair on a
+    // short write.
+    let mut prefix: Option<(String, Message)> = None;
     let (mut custom, mut ai) = (None, None);
     // Whether each message's answer kept a count, as the conversation grows.
     let mut counted: Vec<bool> = Vec::new();
@@ -967,7 +1056,7 @@ fn read(file: &mut File, writer: bool) -> io::Result<LoadedHistory> {
         if line.iter().all(u8::is_ascii_whitespace) {
             continue;
         }
-        let record = match serde_json::from_slice::<Value>(&line) {
+        let mut record = match serde_json::from_slice::<Value>(&line) {
             Ok(record) if record.is_object() => record,
             Err(_) if torn(&line) => continue,
             _ => {
@@ -986,6 +1075,14 @@ fn read(file: &mut File, writer: bool) -> io::Result<LoadedHistory> {
             (Some("ai-title"), _, Some(t)) => ai = Some(t.to_owned()),
             _ => {}
         }
+        if record["type"] == OWN_TYPE && record["op"] == "work" {
+            let mut item: Record = serde_json::from_value(record["item"].take()).map_err(io::Error::other)?;
+            if let Some(name) = &item.file {
+                item.archive = crate::tools::shells::archive::Archive::open(path, name).ok();
+            }
+            work.push(item);
+            continue;
+        }
         if record["type"] == OWN_TYPE && record["op"] == "told" {
             told.extend(record["keys"].as_array().into_iter().flatten().filter_map(|k| Some(k.as_str()?.to_owned())));
         }
@@ -996,9 +1093,24 @@ fn read(file: &mut File, writer: bool) -> io::Result<LoadedHistory> {
         }
         match parse(&record) {
             Some(Line::Message(m)) => {
+                // A short write can leave a whole notice and only half of the submission that
+                // releases it. Ignore that prefix.
+                if let Some((id, notice)) = prefix.take()
+                    && record["uuid"].as_str() == Some(&id)
+                {
+                    conversation.push(notice);
+                    counted.push(false);
+                }
+                if let Some(id) = record["before"].as_str()
+                    && crate::news::is_news(&m)
+                {
+                    prefix = Some((id.to_owned(), m));
+                    continue;
+                }
                 if let Some(id) = submission_id(&m) {
                     submissions.insert(id.to_owned());
                 }
+                *users += u64::from(crate::news::own(&m));
                 conversation.push(m);
                 let usage = &record["message"]["usage"];
                 counted.push(

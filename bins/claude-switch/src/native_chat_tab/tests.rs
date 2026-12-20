@@ -99,7 +99,8 @@ fn handover_keeps_the_previous_draft_and_held_prompt() {
         std::thread::sleep(std::time::Duration::from_millis(10));
     }
     drop(session);
-    st.continue_native_here(id, "Summary for the new session".into()).unwrap();
+    let basis = st.native_session(id).unwrap().prepare_history_read().unwrap();
+    st.continue_native_here(id, "Summary for the new session".into(), basis).unwrap();
     wait(&mut st, "the handover prompt", |st| {
         model.model_requests().len() >= 2
             && st.tabs.get(id).unwrap().opencode_chat.as_ref().unwrap().attach().unsent.len() == 2
@@ -472,6 +473,105 @@ fn a_handover_continues_in_a_new_session_in_the_same_tab() {
     wait(&mut st, "the handover sent", |_| model.model_requests().len() >= 3);
     let first = model.model_requests()[2].json()["messages"].to_string();
     assert!(first.contains("finish the parser") && first.contains("Fix the parser please"), "{first}");
+}
+
+#[test]
+fn handover_delivers_the_summary_and_each_worker_result_through_the_pane() {
+    for (when, stopped) in [
+        ("before", false),
+        ("read", false),
+        ("during", false),
+        ("after", false),
+        ("before", true),
+        ("during", true),
+        ("after", true),
+    ] {
+        let (send, gate) = std::sync::mpsc::channel();
+        let say = |text: &str| fake::anthropic_turn(&[text], &[], Tokens::default());
+        let model = FakeModel::start(vec![
+            say("Original work."),
+            fake::Reply::Gate(gate, Box::new(say(r#"{"goal":"SUMMARY_READY"}"#))),
+            say("Continuing."),
+            say("Thanks."),
+            say("OK."),
+            say("Done."),
+        ]);
+        let (mut st, id, _) = tab_with_history(&format!("pane-{when}-{stopped}"), &model);
+        let old = st.native_session(id).unwrap();
+        old.send("start");
+        let until = Instant::now() + Duration::from_secs(20);
+        while old.is_running() {
+            assert!(Instant::now() < until);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        old.drain();
+        let mut finish: Option<Box<dyn FnOnce()>> = Some(Box::new(old.fake_worker("first")));
+        let mut second: Option<Box<dyn FnOnce()>> = Some(Box::new(old.fake_worker("second")));
+        if stopped {
+            old.stop();
+        }
+        let complete = |st: &mut AppState, s: &claude_switch_agent::Session, f: &mut Option<_>, g: &mut Option<_>| {
+            let a: Box<dyn FnOnce()> = f.take().unwrap();
+            let b: Box<dyn FnOnce()> = g.take().unwrap();
+            a();
+            b();
+            wait(st, "both completions", |_| s.shells().iter().filter(|s| s.ended.is_some()).count() == 2);
+        };
+        if matches!(when, "before" | "read") {
+            complete(&mut st, &old, &mut finish, &mut second);
+            if when == "read" {
+                old.fake_worker_read("first");
+            }
+        }
+        st.start_native_handover(id);
+        wait(&mut st, "summarizer", |_| model.model_requests().len() >= 2);
+        if when == "during" {
+            complete(&mut st, &old, &mut finish, &mut second);
+        }
+        send.send(()).unwrap();
+        wait(&mut st, "summary at provider", |_| model.model_requests().len() >= 3);
+        let first = model.model_requests()[2].json()["messages"].to_string();
+        assert_eq!(first.matches("SUMMARY_READY").count(), 1, "{when} {stopped}");
+        let next = st.native_session(id).unwrap();
+        assert_ne!(old.id(), next.id());
+        drop(old);
+        let expected = usize::from(!stopped && when != "after");
+        for tag in ["REPORT_first", "REPORT_second"] {
+            assert_eq!(first.matches(tag).count(), expected, "{when} {stopped}");
+        }
+        if when == "after" {
+            let pane = st.tabs.get(id).unwrap().opencode_chat.as_ref().unwrap();
+            let panel = &pane.attention_status().unwrap().panels.shells;
+            assert_eq!(panel.len(), 2);
+            assert!(panel.iter().all(|s| s.ended.is_none()));
+            assert!(st.native_lives[&id].meter.jobs.load(Ordering::Relaxed));
+            complete(&mut st, &next, &mut finish, &mut second);
+            wait(&mut st, "picker released", |st| !st.native_lives[&id].meter.jobs.load(Ordering::Relaxed));
+        }
+        if stopped {
+            // A completion after the summary also has to stay quiet through the wake delay.
+            wait(&mut st, "idle after summary", |_| !next.is_running());
+            if when == "after" {
+                let since = Instant::now();
+                wait(&mut st, "wake delay", |_| since.elapsed() >= Duration::from_secs(1));
+            }
+            assert!(
+                model.model_requests().iter().skip(3).all(|r| !r.json()["messages"].to_string().contains("REPORT_")),
+                "{when} woke a stopped session"
+            );
+            next.send("resume");
+        }
+        if stopped || when == "after" {
+            wait(&mut st, "released results", |_| {
+                model.model_requests().iter().skip(3).any(|r| {
+                    let messages = r.json()["messages"].to_string();
+                    (!stopped || messages.contains("resume"))
+                        && messages.matches("REPORT_first").count() == 1
+                        && messages.matches("REPORT_second").count() == 1
+                })
+            });
+        }
+    }
 }
 
 fn tab_with_unsaved_result() -> (AppState, u64, PathBuf, FakeModel, String) {
@@ -1405,6 +1505,12 @@ fn the_picker_moves_the_tab_to_another_model_and_effort_once_idle() {
     // What the port does on a pick: the window moves the tab once its turn is over.
     let pick = ModelRef { provider: "Claude".into(), id: "opus".into(), variant: Some("max".into()) };
     *st.native_lives[&id].meter.switch.lock().unwrap() = Some(pick.clone());
+    // Not while a worker's job runs in the background: it would end with the session.
+    st.native_lives[&id].meter.idle.store(true, Ordering::Relaxed);
+    st.native_lives[&id].meter.jobs.store(true, Ordering::Relaxed);
+    st.check_native_points(Instant::now());
+    assert_eq!(st.tabs.get(id).unwrap().native.as_ref().unwrap().model, "sonnet");
+    st.native_lives[&id].meter.jobs.store(false, Ordering::Relaxed);
     wait(&mut st, "switched", |st| st.tabs.get(id).unwrap().native.as_ref().unwrap().model == "opus");
     let native = st.tabs.get(id).unwrap().native.clone().unwrap();
     assert_eq!((native.effort.as_deref(), native.session.as_str()), (Some("max"), session.as_str()), "same session");
@@ -1868,6 +1974,18 @@ fn effort_and_mcp_rebuilds_keep_the_original_prompt_and_a_new_open_reads_again()
 }
 
 #[test]
+fn the_workers_bridge_waits_as_long_as_a_job_may_take() {
+    let wait = |value: Option<&str>| {
+        let env = value.map(|v| ("WORKERS_WAIT_SECONDS".to_owned(), v.to_owned())).into_iter().collect();
+        let mut spec = claude_switch_agent::mcp::ServerSpec { env, ..Default::default() };
+        wait_in_background(&mut spec);
+        assert!(spec.jobs && spec.env.len() == 1);
+        spec.env[0].1.clone()
+    };
+    assert_eq!((wait(None), wait(Some("50")), wait(Some("90000"))), ("21600".into(), "21600".into(), "90000".into()));
+}
+
+#[test]
 fn a_chat_completions_tab_lands_early_once_its_gateway_lets_the_conversation_go() {
     let model = FakeModel::start(Vec::new());
     let set = |st: &mut AppState, id: u64, since: Instant| {
@@ -2206,5 +2324,114 @@ fn completing_a_key_save_invalidates_only_tabs_with_that_credential_and_origin()
     st.native_key_saved("Fixture", "https://fixture.invalid");
     for (id, live) in &st.native_lives {
         assert_eq!(live.key_changed.as_ref().unwrap().load(Ordering::Acquire), *id == 1);
+    }
+}
+
+/// The scripted MCP stand-in (`fake-mcp`), built with the workspace's tests.
+pub(super) fn bridge_exe() -> PathBuf {
+    // Cargo can put the test harness in a separate build-dir. The runnable
+    // bridge still goes into the workspace target directory.
+    let exe = std::env::current_exe().unwrap();
+    let name = format!("fake-mcp{}", std::env::consts::EXE_SUFFIX);
+    let target = std::env::var_os("CARGO_TARGET_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target"));
+    [target.join("debug"), exe.parent().unwrap().parent().unwrap().to_path_buf()]
+        .into_iter()
+        .map(|dir| dir.join(&name))
+        .find(|p| p.is_file())
+        .expect("build fake-mcp with the workspace tests")
+        .canonicalize()
+        .unwrap()
+}
+
+#[test]
+fn a_worker_keeps_its_bridge_through_the_window_handover() {
+    use claude_switch_agent::Answer;
+    use std::fs;
+
+    let bridge = bridge_exe();
+    for (changed, close_early) in [(false, false), (true, false), (true, true)] {
+        let say = |text: &str| fake::anthropic_turn(&[text], &[], Tokens::default());
+        let call = |id, tool, args| fake::anthropic_turn(&[], &[fake::Call(id, tool, args)], Tokens::default());
+        let model = FakeModel::start(vec![
+            call("run", "mcp__cliworkers__run", serde_json::json!({"label":"build","prompt":"build"})),
+            say("Working."),
+            say(r#"{"goal":"continue the build"}"#),
+            call("message", "mcp__cliworkers__message", serde_json::json!({"job":"job_1-build"})),
+            say("Waiting."),
+            say("Done."),
+            say("Done."),
+        ]);
+        let (mut st, id, _) = tab_with_history(&format!("bridge-{changed}-{close_early}"), &model);
+        let dir = st.tabs.get(id).unwrap().folder.clone().unwrap();
+        st.close_tab_now(id);
+        fs::write(dir.join("track"), "").unwrap();
+        st.config.native_agent.mcp.push(claude_switch_core::config::NativeMcpServer {
+            name: "cliworkers".into(),
+            enabled: true,
+            command: bridge.display().to_string(),
+            env: vec![("FAKE_JOBS".into(), dir.display().to_string())],
+            ..Default::default()
+        });
+        let id = st.open_native_agent_tab(&dir, None, None).unwrap();
+        opened(&mut st, id);
+        let old = st.native_session(id).unwrap();
+        old.send("Start.");
+        wait(&mut st, "run request", |_| old.is_asking());
+        old.answer("run", Answer::Once);
+        // Drain the session directly so an automatic title cannot consume the summary reply.
+        let until = Instant::now() + Duration::from_secs(30);
+        while old.is_running() {
+            assert!(Instant::now() < until);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        old.drain();
+        assert_eq!(old.shells().len(), 1);
+        if changed {
+            st.config.native_agent.mcp.last_mut().unwrap().env.push(("CHANGED".into(), "1".into()));
+        }
+        drop(old);
+        st.start_native_handover(id);
+        wait(&mut st, "message in new session", |st| st.native_session(id).unwrap().is_asking());
+        let next = st.native_session(id).unwrap();
+        let alive = || {
+            fs::read_dir(&dir)
+                .unwrap()
+                .flatten()
+                .filter(|f| f.file_name().to_string_lossy().starts_with("alive-"))
+                .filter(|f| fs::OpenOptions::new().read(true).write(true).open(f.path()).unwrap().try_lock().is_err())
+                .count()
+        };
+        assert_eq!(alive(), 1 + usize::from(changed));
+        assert_eq!(model.model_requests().len(), 4);
+        next.answer("message", Answer::Once);
+        assert!(!next.is_asking());
+        wait(&mut st, "message answer", |_| !next.is_running());
+        assert!(
+            model.model_requests().len() >= 5,
+            "no model call after message, changed={changed}, asking={}",
+            next.is_asking()
+        );
+        let body = model.model_requests()[4].json()["messages"].to_string();
+        assert!(body.contains(if changed { "bridge has 0 jobs" } else { "bridge has 1 jobs" }));
+        if !close_early {
+            fs::write(dir.join("job_1-build.done"), "UNIQUE_BRIDGE_END").unwrap();
+            wait(&mut st, "worker answer", |_| {
+                model.model_requests().iter().any(|r| r.json()["messages"].to_string().contains("UNIQUE_BRIDGE_END"))
+            });
+            assert_eq!(
+                model
+                    .model_requests()
+                    .iter()
+                    .map(|r| r.json()["messages"].to_string().matches("UNIQUE_BRIDGE_END").count())
+                    .sum::<usize>(),
+                1
+            );
+            wait(&mut st, "idle", |_| !next.is_running());
+        }
+        drop(next);
+        st.close_tab_now(id);
+        wait(&mut st, "last bridge owner closed", |_| alive() == 0);
     }
 }

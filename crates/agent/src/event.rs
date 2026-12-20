@@ -38,6 +38,8 @@ pub enum Event {
     Children,
     /// A background shell started or ended (`Session::shells`).
     Shells,
+    /// The session started a turn by itself, to tell the model of background work that ended.
+    Woke,
     /// The session's title, once the model has named it (`Session::name_itself`).
     Title(String),
 }

@@ -217,6 +217,8 @@ pub fn config(
         rules.tools.push(rule.clone());
     }
     c.rules = rules.shared();
+    // The job itself tells the model of commands that ended, between turns (`Job::rest`).
+    c.wake = false;
     c.tools_without = args.disallowed.clone();
     c.tools_without.push(claude_switch_agent::tools::question::NAME.to_owned());
     c.unattended = Some(Unattended(Arc::new({
@@ -338,7 +340,7 @@ fn mcp_servers(file: &Path) -> Result<Vec<ServerSpec>, Stop> {
         if out.iter().any(|s| tool_prefix(&s.name) == prefix) {
             return Err(bad(format!("{name} has the same tool names as another server.")));
         }
-        out.push(ServerSpec { name: name.clone(), command, args, env, quiet: Vec::new() });
+        out.push(ServerSpec { name: name.clone(), command, args, env, ..ServerSpec::default() });
     }
     Ok(out)
 }

@@ -347,7 +347,9 @@ impl AppState {
         let mut due = Vec::new();
         for (id, live) in &self.native_lives {
             let mut choice = live.meter.switch.lock().unwrap();
+            // A worker's job would end with the session.
             if choice.is_none()
+                || live.meter.jobs.load(Ordering::Relaxed)
                 || !(live.meter.idle.load(Ordering::Relaxed) || live.meter.opened_for_switch.load(Ordering::Relaxed))
                 || !live.meter.session_at_rest()
                 || self.native_switch_blocked(*id)
@@ -460,8 +462,10 @@ impl AppState {
         let mut due = Vec::new();
         for (id, live) in &self.native_lives {
             let mut names = live.meter.allow_mcp.lock().unwrap();
+            // A worker's job would end with the session.
             if !names.is_empty()
                 && live.meter.idle.load(Ordering::Relaxed)
+                && !live.meter.jobs.load(Ordering::Relaxed)
                 && live.meter.session_at_rest()
                 && !self.native_switch_blocked(*id)
             {
@@ -802,28 +806,35 @@ impl AppState {
                 } else {
                     Vec::new()
                 };
-                claude_switch_agent::mcp::ServerSpec {
+                let mut spec = claude_switch_agent::mcp::ServerSpec {
                     name: s.name,
                     command: s.command,
                     args: s.args,
                     env: s.env,
                     quiet,
+                    patience: None,
+                    jobs: false,
+                };
+                if crate::cc_update::is_bridge(&spec.name, &spec.command) {
+                    wait_in_background(&mut spec);
                 }
+                spec
             })
             .collect();
         config.search = search_provider(&self.source, &self.config.native_agent);
         let wake = self.opencode_chat_wake();
         let session_wake: claude_switch_agent::Wake = wake.clone();
         // A saved session opens on a worker: the pane says it connects meanwhile, and Try again
-        // opens it once more after a failed opening. A session reopened on another model, or a
-        // demo's fork, is made here.
+        // opens it once more after a failed opening. A session reopened on another model, a
+        // demo's fork, or a handover's (running work and servers move into it at once) is made
+        // here.
         let file = match &self.source {
             crate::source::Source::Real(roots) => {
                 Some(claude_switch_core::config::native_history(roots, folder, &native.session))
             }
             crate::source::Source::Demo => None,
         };
-        let background = file.is_some() && previous.is_none() && preview.is_none();
+        let background = file.is_some() && previous.is_none() && preview.is_none() && !handover;
         let opening_model =
             ModelRef { provider: endpoint.name.clone(), id: native.model.clone(), variant: native.effort.clone() };
         let meter = Arc::new(crate::native_chat::Meter::default());
@@ -984,9 +995,9 @@ impl AppState {
         let job = Job::start(self.wake_fn(), move |cancel, _| {
             let session = claude_switch_core::sessions::read_transcript(&file)
                 .ok_or("The conversation's file could not be read.")?;
-            let data =
-                claude_switch_core::compact::Handover::read_cancel(session, "native".into(), || cancel.cancelled())
-                    .map_err(|e| format!("The conversation's file could not be read: {e}"))?;
+            let cancelled = || cancel.cancelled();
+            let read = claude_switch_core::compact::Handover::read_for_compaction(session, "native".into(), cancelled);
+            let data = read.map_err(|e| format!("The conversation's file could not be read: {e}"))?;
             let focus = data.chosen_focus(&prefs).1;
             let mut failed = Vec::new();
             let opencode =
@@ -1040,6 +1051,9 @@ impl AppState {
         match self.native_summary_job(id) {
             Ok(None) => {}
             Ok(Some(summary)) => {
+                if let Some(s) = self.native_session(id) {
+                    s.handing_over(true);
+                }
                 self.native_lives.entry(id).or_default().handover = Some(summary);
                 self.toast("Writing the handover…".into(), Instant::now());
             }
@@ -1159,6 +1173,7 @@ impl AppState {
             .collect();
         for id in &done {
             let Some((job, basis)) = self.native_lives.get_mut(id).and_then(|l| l.handover.take()) else { continue };
+            let source = self.native_session(*id);
             // The conversation must be as it was when the summary was started, and at rest: a
             // message sent meanwhile would be in neither the summary nor the new session.
             let still_current = self.native_session(*id).is_some_and(|session| {
@@ -1166,6 +1181,9 @@ impl AppState {
                     && session.history_file().is_some_and(|history| history.is_current().unwrap_or(false))
             });
             if !still_current {
+                if let Some(s) = source {
+                    s.handing_over(false);
+                }
                 if let Some(live) = self.native_lives.get_mut(id) {
                     live.offered = false;
                 }
@@ -1177,19 +1195,22 @@ impl AppState {
             }
             match job.take() {
                 Some(Ok(text)) => {
-                    if let Err(why) = self.continue_native_here(*id, text) {
+                    if let Err(why) = self.continue_native_here(*id, text, basis) {
                         self.error("The handover was not continued", why);
                     }
                 }
                 Some(Err(why)) => self.error("The handover was not written", why),
                 None => self.error("The handover was not written", "It stopped before it ended.".into()),
             }
+            if let Some(s) = source {
+                s.handing_over(false);
+            }
         }
         !done.is_empty()
     }
 
     /// Native tab `id` goes on in a new session with `text` as its first message.
-    fn continue_native_here(&mut self, id: u64, text: String) -> Result<(), String> {
+    fn continue_native_here(&mut self, id: u64, text: String, basis: u64) -> Result<(), String> {
         self.bound_endpoint(self.native_lives.get(&id).ok_or("The native tab was closed.")?)?;
         let tab = self.tabs.get(id).ok_or("The tab was closed.")?;
         let (old, folder) = (tab.native.clone().ok_or("Not a native tab.")?, tab.folder.clone().ok_or("No folder.")?);
@@ -1202,6 +1223,8 @@ impl AppState {
             unsent.push(crate::opencode_chat::types::Unsent::draft(draft.prompt));
         }
         let (pane, live) = self.native_pane(&folder, &native, Some(text.into()), unsent, true, None)?;
+        let next = live.meter.session().ok_or("The new tab was closed.")?;
+        self.native_session(id).ok_or("The tab was closed.")?.handover_to(basis, &next)?;
         let tab = self.tabs.get_mut(id).ok_or("The tab was closed.")?;
         tab.opencode_chat = Some(pane);
         tab.native = Some(native);
@@ -1371,6 +1394,19 @@ impl AppState {
         self.see_shown();
         id
     }
+}
+
+/// The session waits for the workers bridge's jobs in the background and tells the agent when one
+/// ends. The bridge's `result` gives up after 50 seconds unless told otherwise; here it waits as
+/// long as a job may take.
+fn wait_in_background(bridge: &mut claude_switch_agent::mcp::ServerSpec) {
+    const WAIT: &str = "WORKERS_WAIT_SECONDS";
+    const AT_LEAST: f64 = 6.0 * 3600.0;
+    if !bridge.env.iter().any(|(k, v)| k == WAIT && v.trim().parse::<f64>().is_ok_and(|s| s >= AT_LEAST)) {
+        bridge.env.retain(|(k, _)| k != WAIT);
+        bridge.env.push((WAIT.into(), AT_LEAST.to_string()));
+    }
+    bridge.jobs = true;
 }
 
 /// "Hand over to a new session" in a native tab's menu.

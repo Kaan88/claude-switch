@@ -5,6 +5,7 @@
 pub mod agents;
 mod approval;
 mod btw;
+mod budget;
 pub mod chatgpt;
 pub mod command_safety;
 pub mod commands;
@@ -19,6 +20,7 @@ pub mod instructions;
 pub mod keys;
 mod machine;
 pub mod mcp;
+mod news;
 pub mod orphans;
 pub mod probe;
 pub mod prompt;

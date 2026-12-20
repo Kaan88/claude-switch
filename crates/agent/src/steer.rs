@@ -36,8 +36,12 @@ pub(crate) type Take = Arc<dyn Fn() -> Vec<crate::session::Submission> + Send + 
 /// reads ([`crate::prompt::fresh_note`]).
 pub(crate) type Note = Arc<dyn Fn() -> Option<Message> + Send + Sync>;
 
+/// Takes the message about background work that ended, when there is any (`crate::news`).
+pub(crate) type News = Arc<dyn Fn() -> Option<Message> + Send + Sync>;
+
 pub(crate) struct Steer {
     pub take: Take,
+    pub news: News,
     pub note: Note,
     /// The gateway may be behind the endpoint: the message goes in wrapped.
     pub wrapped: bool,
@@ -60,15 +64,19 @@ where
         if messages.is_empty() || last_effective_role(messages)? != EffectiveRole::Tool {
             return not_applicable();
         }
+        // The user's own words last: they are what the model should follow.
+        let news = (self.news)().map(|m| E::from(emit.message(m)));
         let texts = (self.take)();
-        if texts.is_empty() {
+        if news.is_none() && texts.is_empty() {
             return not_applicable();
         }
         let words = |p: &crate::session::Submission| {
             if self.wrapped { wrap(&p.prompt.text) } else { p.prompt.text.clone() }
         };
-        let mut messages: Vec<E> =
-            texts.iter().map(|p| E::from(emit.message(p.message(words(p)).with_steer()))).collect();
+        let mut messages: Vec<E> = news
+            .into_iter()
+            .chain(texts.iter().map(|p| E::from(emit.message(p.message(words(p)).with_steer()))))
+            .collect();
         // After the user's words, as after a message that starts a turn: the turn may have run
         // over midnight, or a command may have changed the branch. It goes at the end, so the
         // start of the request stays as it was.

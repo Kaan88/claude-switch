@@ -121,6 +121,7 @@ const WORDS: &[&str] = &[
     "structuredContent",
     "subagent_type",
     "systemNotification",
+    "task-notification",
     "task_type",
     "thinking",
     "thinkingMessage",
@@ -216,6 +217,58 @@ impl Redactor {
         Cow::Owned(out)
     }
 
+    /// A persisted preview uses the same byte offsets as its archive.
+    pub(crate) fn output(&self, text: &mut String) {
+        // Every key the session used: one replaced before may come back in a later result.
+        for key in &self.keys {
+            let key = key.expose();
+            if !key.is_empty() && text.contains(key) {
+                *text = text.replace(key, &"*".repeat(key.len()));
+            }
+        }
+    }
+
+    /// Mask in place with enough lookahead to catch a match across chunks.
+    /// Keep the original byte offsets without allocating a second archive.
+    pub(crate) fn archive(&self, file: &mut std::fs::File) -> std::io::Result<()> {
+        for key in &self.keys {
+            self.archive_key(file, key.expose().as_bytes())?;
+        }
+        Ok(())
+    }
+
+    fn archive_key(&self, file: &mut std::fs::File, key: &[u8]) -> std::io::Result<()> {
+        use std::io::{Read, Seek, SeekFrom, Write};
+        if key.is_empty() {
+            return Ok(());
+        }
+        let mut buf = vec![0; 64 * 1024 + key.len()];
+        let len = file.metadata()?.len() as usize;
+        let mut start = 0;
+        while start < len {
+            file.seek(SeekFrom::Start(start as u64))?;
+            let n = (len - start).min(buf.len());
+            file.read_exact(&mut buf[..n])?;
+            let mut pos = 0;
+            let mut dirty = false;
+            while pos < n.min(64 * 1024) {
+                if buf[pos..n].starts_with(key) {
+                    buf[pos..pos + key.len()].fill(b'*');
+                    dirty = true;
+                    pos += key.len();
+                } else {
+                    pos += 1;
+                }
+            }
+            if dirty {
+                file.seek(SeekFrom::Start(start as u64))?;
+                file.write_all(&buf[..pos])?;
+            }
+            start += pos;
+        }
+        Ok(())
+    }
+
     /// A Debug-formatted error may contain the escaped spelling of the key.
     pub(crate) fn debug_text(&self, text: &str) -> String {
         let mut text = self.text(text).into_owned();
@@ -257,6 +310,24 @@ impl Redactor {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn redaction_across_archive_chunks_preserves_ranges() {
+        let r = Redactor::new(&Secret::new("redact-me"));
+        let source = format!("{}redact-meend", "x".repeat(65533));
+        use std::io::{Read, Seek, Write};
+        let mut file = tempfile::tempfile().unwrap();
+        file.write_all(source.as_bytes()).unwrap();
+        r.archive(&mut file).unwrap();
+        file.rewind().unwrap();
+        let mut out = Vec::new();
+        file.read_to_end(&mut out).unwrap();
+        assert_eq!(out.len(), source.len());
+        assert!(out.ends_with(b"*********end"));
+        let mut preview = source;
+        r.output(&mut preview);
+        assert_eq!(preview.as_bytes(), out);
+    }
 
     #[test]
     fn the_key_goes_and_the_shape_stays() {

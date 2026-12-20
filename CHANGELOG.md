@@ -6,6 +6,12 @@
 
 - Native chats can switch models, compact and hand over after recovering a partial history write.
 - Native sends ask before committing a staged undo. Recovered drafts stay in the message box or in a separate draft row until you send them.
+- Native handovers keep the worker bridge alive for pending jobs. Retrying a held summary respects Stop, also when it is sent after a restart from the save made before it left.
+- A native handover starts an MCP server anew when the old one crashed, instead of sharing its dead connection.
+- Closing a native tab no longer leaves an MCP server that stopped reading running for ever.
+- After a handover replaced an MCP server under its name, the same call is made to the new one instead of being refused as already running.
+
+- Native tabs keep background results through model changes, undo, compaction and handover. Long reports stay readable after reopening. A handover carries pending worker waits and leaves stopped results waiting for your next message.
 - Restoring a native session from two windows keeps both drafts and all held prompts. Native actions ask for confirmation again if taking over reveals changed history or a changed undo.
 - Native tabs signed in with ChatGPT send stable cache routing with their Responses requests. The sign-in check reports input and cached tokens across tool steps, later turns and a reopened session, and attempts sign-out on interruption.
 - API-key Responses sessions identify the endpoint independently of the key. If the endpoint rejects saved encrypted reasoning, Switch retries once without it and omits it for the rest of the session.
@@ -65,6 +71,7 @@
 - Native agent: a picture pasted into a chat on an OpenAI-compatible or Responses endpoint reaches the model. It was replaced by a line saying the image was omitted, on every model. Models known to take no pictures still get that line.
 - Native agent: **Read models** refreshes context windows from the provider and keeps manual limits. Picture attachments are sent as image parts, and paths typed in a prompt stay text. Settings checks and saves provider keys in the background.
 
+- **A native tab wakes its agent when background work ends.** A command started in the background or moved there at its time limit, a long call of an MCP server, and the jobs claude-workers' bridge starts tell the agent when they end, with their output: between two steps of a running turn, or by starting a turn in an idle tab (a small "Task notification" line says why). Each end is told once, also through a compaction, an undo, a model pick or a restart; the news does not start a turn's budget of model calls over, and a turn that only news started stops after 40 model calls and says so. `BashOutput` reads a long report part by part.
 - Switch keeps originals when a handover's first message has no finished answer, when work continues after a skill handover, or when an account copy no longer proves the current original.
 
 - A rewind or a new attachment with conversation content makes an earlier handover summary stale and keeps the original session. Switch also keeps the original when it sees an attachment type it does not recognize.

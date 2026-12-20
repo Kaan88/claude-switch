@@ -135,6 +135,7 @@ fn decode_oc_unsent(v: &Value, files: &pictures::Files) -> Vec<crate::opencode_c
     for item in v.as_array().into_iter().flatten() {
         let Some(id) = item["id"].as_str().filter(|s| crate::opencode_chat_tab::valid_id(s)) else { continue };
         let mut text = PromptText::from_parts(item["text"].as_str().unwrap_or_default(), &item["metadata"]);
+        text.handover = item["nativeHandover"] == true;
         pictures::resolve(&mut text, &item["files"], files);
         text.unavailable |= item["picturesUnavailable"] == true;
         if text.is_empty() {
@@ -804,6 +805,9 @@ fn write_chat(obj: &mut Value, oc: &OpenCodeChatRow, files: &mut pictures::Files
                 .into_iter()
                 .map(|u| {
                     let mut item = json!({"id":u.id,"text":u.text.full});
+                    if u.text.handover {
+                        item["nativeHandover"] = json!(true);
+                    }
                     if u.text.unavailable {
                         item["picturesUnavailable"] = json!(true);
                     }
@@ -3254,6 +3258,184 @@ impl Restore {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn retrying_a_held_handover_does_not_release_stopped_jobs() {
+        use crate::native_chat::{Meter, NativePort};
+        use crate::opencode_chat::types::{Command, ModelRef, Port, SendState, Unsent, Update};
+        use claude_switch_agent::{
+            Config, Format, Secret, Session,
+            fake::{self, FakeModel, Tokens},
+        };
+        use std::sync::Arc;
+        use std::time::{Duration, Instant};
+
+        for reopen in [false, true] {
+            let dir = crate::testing::Scratch::created("retry-stopped-handover");
+            let model =
+                FakeModel::start((0..2).map(|_| fake::anthropic_turn(&["Done."], &[], Tokens::default())).collect());
+            let open = |name: &str| {
+                let mut config = Config::new(Format::Anthropic, &model.url, Secret::new("k"), "sonnet");
+                config.cwd = dir.to_path_buf();
+                config.claude_home = None;
+                Session::open_file(name, config, &dir.join(format!("{name}.jsonl")), Arc::new(|| {})).unwrap()
+            };
+            let wait = |done: &dyn Fn() -> bool| {
+                let deadline = Instant::now() + Duration::from_secs(20);
+                while !done() {
+                    assert!(Instant::now() < deadline);
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+            };
+            let old = open("old");
+            let finish = old.fake_worker("paused");
+            old.stop();
+            finish();
+            wait(&|| old.shells()[0].ended.is_some());
+            let next = open("next");
+            old.handover_to(old.version(), &next).unwrap();
+            drop(old);
+            let meter = Arc::new(Meter::default());
+            let port = |s| {
+                NativePort::new(
+                    s,
+                    ModelRef { provider: "Claude".into(), id: "sonnet".into(), variant: None },
+                    None,
+                    meter.clone(),
+                    Arc::new(|| {}),
+                )
+            };
+            next.fail_history_on(Some("SUMMARY_RETRY"));
+            let mut pane = port(next);
+            let id = "msg_summary".to_owned();
+            assert!(pane.send(Command::Handover { operation: 1, id: id.clone(), text: "SUMMARY_RETRY".into() }));
+            wait(&|| !meter.session().unwrap().is_running());
+            let held = pane
+                .drain()
+                .into_iter()
+                .find_map(|u| match u {
+                    Update::Status(s) => s.outgoing.iter().find(|o| o.state == SendState::Held).cloned(),
+                    _ => None,
+                })
+                .unwrap();
+            assert!(model.model_requests().is_empty());
+            meter.session().unwrap().fail_history_on(None);
+            if reopen {
+                let mut row = json!({});
+                let mut files = pictures::Files::new();
+                write_chat(
+                    &mut row,
+                    &OpenCodeChatRow {
+                        requests: Default::default(),
+                        session: None,
+                        planned_session: None,
+                        project: None,
+                        draft: None,
+                        unsent: vec![Unsent::new(held.id, held.text)],
+                    },
+                    &mut files,
+                );
+                drop(pane);
+                pane = port(open("next")).with_unsent(decode_oc_unsent(&row["unsent"], &files));
+            }
+            assert!(pane.send(Command::SendNow { id }));
+            wait(&|| !meter.session().unwrap().is_running());
+            let first = model.model_requests()[0].json()["messages"].to_string();
+            assert!(first.contains("SUMMARY_RETRY") && !first.contains("REPORT_paused"));
+            assert!(pane.send(Command::Send { operation: 2, id: "msg_user".into(), text: "Continue".into() }));
+            wait(&|| !meter.session().unwrap().is_running());
+            assert_eq!(model.model_requests()[1].json()["messages"].to_string().matches("REPORT_paused").count(), 1);
+        }
+    }
+
+    /// The checkpoint that lets a handover leave already holds the summary. Switch exits between
+    /// that save and the send: reopened, "Send now" must still send a handover, which lifts no Stop.
+    #[test]
+    fn a_handover_reopened_from_its_checkpoint_still_lifts_no_stop() {
+        use crate::native_chat::{Meter, NativePort};
+        use crate::opencode_chat::types::{Command, ModelRef, Port};
+        use crate::opencode_chat_tab::ChatPane;
+        use crate::view::opencode::OpenCodePane;
+        use claude_switch_agent::{
+            Config, Format, Secret, Session,
+            fake::{self, FakeModel, Tokens},
+        };
+        use std::sync::Arc;
+        use std::time::{Duration, Instant};
+
+        let dir = crate::testing::Scratch::created("checkpoint-stopped-handover");
+        let model =
+            FakeModel::start((0..2).map(|_| fake::anthropic_turn(&["Done."], &[], Tokens::default())).collect());
+        let open = |name: &str| {
+            let mut config = Config::new(Format::Anthropic, &model.url, Secret::new("k"), "sonnet");
+            config.cwd = dir.to_path_buf();
+            config.claude_home = None;
+            Session::open_file(name, config, &dir.join(format!("{name}.jsonl")), Arc::new(|| {})).unwrap()
+        };
+        let wait = |done: &dyn Fn() -> bool| {
+            let deadline = Instant::now() + Duration::from_secs(20);
+            while !done() {
+                assert!(Instant::now() < deadline);
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        };
+        let old = open("old");
+        let finish = old.fake_worker("paused");
+        old.stop();
+        finish();
+        wait(&|| old.shells()[0].ended.is_some());
+        let next = open("next");
+        old.handover_to(old.version(), &next).unwrap();
+        drop(old);
+        let meter = Arc::new(Meter::default());
+        let port = |s| {
+            NativePort::new(
+                s,
+                ModelRef { provider: "Claude".into(), id: "sonnet".into(), variant: None },
+                None,
+                meter.clone(),
+                Arc::new(|| {}),
+            )
+        };
+        // The pane that goes on in `next`, with the summary armed as a handover. It stages the
+        // send, and the checkpoint saves it before the send leaves.
+        let mut pane = OpenCodePane::new(Box::new(port(next)), dir.to_path_buf(), "SUMMARY_CHECKPOINT".into());
+        pane.set_native();
+        pane.arm_handover();
+        pane.drain();
+        assert!(pane.stage_handover(Instant::now()));
+        let staged = pane.attach().unsent;
+        assert_eq!(staged.len(), 1);
+        assert!(model.model_requests().is_empty(), "nothing was sent yet");
+        drop(pane);
+        let mut row = json!({});
+        let mut files = pictures::Files::new();
+        write_chat(
+            &mut row,
+            &OpenCodeChatRow {
+                requests: Default::default(),
+                session: None,
+                planned_session: None,
+                project: None,
+                draft: None,
+                unsent: staged,
+            },
+            &mut files,
+        );
+        assert_eq!(row["unsent"][0]["nativeHandover"], json!(true), "{row}");
+        // Switch exited between the checkpoint and the send: the tab is reopened from the row.
+        let unsent = decode_oc_unsent(&row["unsent"], &files);
+        assert_eq!(unsent.len(), 1);
+        let id = unsent[0].id.clone();
+        let pane = port(open("next")).with_unsent(unsent);
+        assert!(pane.send(Command::SendNow { id }));
+        wait(&|| !meter.session().unwrap().is_running());
+        let first = model.model_requests()[0].json()["messages"].to_string();
+        assert!(first.contains("SUMMARY_CHECKPOINT") && !first.contains("REPORT_paused"), "{first}");
+        assert!(pane.send(Command::Send { operation: 2, id: "msg_user".into(), text: "Continue".into() }));
+        wait(&|| !meter.session().unwrap().is_running());
+        assert_eq!(model.model_requests()[1].json()["messages"].to_string().matches("REPORT_paused").count(), 1);
+    }
 
     const A: &str = "11111111-0000-0000-0000-000000000000";
     const B: &str = "22222222-0000-0000-0000-000000000000";

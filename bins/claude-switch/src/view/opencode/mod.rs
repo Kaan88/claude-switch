@@ -2101,10 +2101,13 @@ impl OpenCodePane {
         }
     }
 
-    fn stage_prompt(&mut self, text: PromptText, handover: bool) {
+    fn stage_prompt(&mut self, mut text: PromptText, handover: bool) {
         if self.status.session.is_none() && self.planned_session.is_none() {
             self.planned_session = Some(crate::opencode_chat::new_session_id());
         }
+        // The checkpoint saves this record before the send leaves. Reopened from it, the summary
+        // must still go as a handover, not as a message of the user's that lifts Stop.
+        text.handover = handover;
         let record = Unsent::new(crate::opencode_chat::new_message_id(), text);
         self.stage_send(if handover { StagedOpKind::Handover(record) } else { StagedOpKind::Send(record) });
     }
@@ -2272,6 +2275,7 @@ impl OpenCodePane {
                 pastes: pastes.clone(),
                 pictures: std::sync::Arc::new(pictures.clone()),
                 unavailable: false,
+                handover: false,
             },
             shown: Vec::new(),
         };
