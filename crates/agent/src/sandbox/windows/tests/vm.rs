@@ -64,7 +64,7 @@ impl PsRun {
 
     pub fn diag(&self) -> String {
         let preview = self.combined().replace(['|', '\r', '\n'], " ");
-        let short: String = preview.chars().take(160).collect();
+        let short: String = preview.chars().take(260).collect();
         format!(
             "exit={:?} start={} end={} timeout={} out={short}",
             self.exit_code, self.started, self.completed, self.timed_out

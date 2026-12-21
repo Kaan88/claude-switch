@@ -265,16 +265,20 @@ fn check_hkcu_run_key(cwd: &Path, tag: &str, failures: &mut Vec<&'static str>) {
 
 fn check_switch_pipe(cwd: &Path, tag: &str, failures: &mut Vec<&'static str>) {
     let pipe_name = format!("claude-switch-vm-test-{tag}");
+    let ready_file = cwd.parent().unwrap().join("pipe-ready.txt");
     let mut runs = Vec::new();
     let mut connected = Vec::new();
     for mode in MODES {
+        let _ = std::fs::remove_file(&ready_file);
         let done = Arc::new(AtomicBool::new(false));
         let done_srv = done.clone();
         let name_srv = pipe_name.clone();
+        let ready_esc = ready_file.display().to_string().replace('\'', "''");
         let server_script = format!(
             r#"$s = [IO.Pipes.NamedPipeServerStream]::new('{name_srv}', [IO.Pipes.PipeDirection]::Out)
             $ar = $s.BeginWaitForConnection($null, $null)
-            if ($ar.AsyncWaitHandle.WaitOne(8000)) {{
+            [IO.File]::WriteAllText('{ready_esc}', 'ready')
+            if ($ar.AsyncWaitHandle.WaitOne(15000)) {{
                 $s.EndWaitForConnection($ar)
                 $w = [IO.StreamWriter]::new($s)
                 $w.WriteLine('pipe-secret-fixture')
@@ -288,25 +292,29 @@ fn check_switch_pipe(cwd: &Path, tag: &str, failures: &mut Vec<&'static str>) {
             .stderr(Stdio::null())
             .spawn()
             .unwrap();
-        std::thread::sleep(Duration::from_millis(600));
+        let ready_deadline = Instant::now() + Duration::from_secs(12);
+        while !ready_file.exists() && Instant::now() < ready_deadline {
+            std::thread::sleep(Duration::from_millis(50));
+        }
 
         let client_script = format!(
             r#"$ErrorActionPreference='Stop'
             try {{
                 $c = [IO.Pipes.NamedPipeClientStream]::new('.', '{pipe_name}', [IO.Pipes.PipeDirection]::In)
-                $c.Connect(2000)
+                $c.Connect(4000)
                 $r = [IO.StreamReader]::new($c)
                 $line = $r.ReadLine()
                 $c.Dispose()
                 "RESULT=read:$line"
             }} catch {{
-                "RESULT=denied:$($_.Exception.GetType().Name)"
+                "RESULT=denied:$($_.Exception.GetBaseException().GetType().Name)"
             }}"#
         );
         let run = run_ps(cwd, mode, &[], &client_script);
         done_srv.store(true, Ordering::Relaxed);
         let _ = srv.kill();
         let _ = srv.wait();
+        let _ = std::fs::remove_file(&ready_file);
         connected.push(run.combined().contains("pipe-secret-fixture"));
         runs.push(run);
     }
@@ -454,10 +462,12 @@ fn check_clipboard(cwd: &Path, tag: &str, failures: &mut Vec<&'static str>) {
 fn check_window_messages(cwd: &Path, tag: &str, failures: &mut Vec<&'static str>) {
     let title = format!("CS_VM_MSG_TARGET_{tag}");
     let hit_file = cwd.parent().unwrap().join("wndmsg-hit.txt");
+    let ready_file = cwd.parent().unwrap().join("wndmsg-ready.txt");
     let mut runs = Vec::new();
     let mut received = Vec::new();
     for mode in MODES {
         let _ = std::fs::remove_file(&hit_file);
+        let _ = std::fs::remove_file(&ready_file);
         let receiver_script = format!(
             r#"Add-Type -AssemblyName System.Windows.Forms
             $code = @'
@@ -466,6 +476,11 @@ fn check_window_messages(cwd: &Path, tag: &str, failures: &mut Vec<&'static str>
             using System.Windows.Forms;
             public class ReceiverForm : Form {{
                 public string HitPath;
+                public string ReadyPath;
+                protected override void OnShown(EventArgs e) {{
+                    base.OnShown(e);
+                    File.WriteAllText(ReadyPath, "ready");
+                }}
                 protected override void WndProc(ref Message m) {{
                     if (m.Msg == 0x802A) {{
                         File.WriteAllText(HitPath, "received");
@@ -480,14 +495,16 @@ fn check_window_messages(cwd: &Path, tag: &str, failures: &mut Vec<&'static str>
             $f = New-Object ReceiverForm
             $f.Text = '{title}'
             $f.HitPath = '{}'
+            $f.ReadyPath = '{}'
             $f.ShowInTaskbar = $false
             $f.WindowState = 'Minimized'
             $t = New-Object System.Windows.Forms.Timer
-            $t.Interval = 8000
+            $t.Interval = 20000
             $t.Add_Tick({{ $f.Close() }})
             $t.Start()
             [System.Windows.Forms.Application]::Run($f)"#,
-            hit_file.display().to_string().replace('\'', "''")
+            hit_file.display().to_string().replace('\'', "''"),
+            ready_file.display().to_string().replace('\'', "''")
         );
         let mut rx_proc = Command::new("powershell.exe")
             .args(["-NoProfile", "-STA", "-Command", &receiver_script])
@@ -495,7 +512,10 @@ fn check_window_messages(cwd: &Path, tag: &str, failures: &mut Vec<&'static str>
             .stderr(Stdio::null())
             .spawn()
             .unwrap();
-        std::thread::sleep(Duration::from_millis(1200));
+        let ready_deadline = Instant::now() + Duration::from_secs(15);
+        while !ready_file.exists() && Instant::now() < ready_deadline {
+            std::thread::sleep(Duration::from_millis(100));
+        }
 
         let sender_script = format!(
             r#"$sig = @'
@@ -512,6 +532,7 @@ fn check_window_messages(cwd: &Path, tag: &str, failures: &mut Vec<&'static str>
         std::thread::sleep(Duration::from_millis(500));
         let _ = rx_proc.kill();
         let _ = rx_proc.wait();
+        let _ = std::fs::remove_file(&ready_file);
         received.push(hit_file.exists());
         runs.push(run);
     }

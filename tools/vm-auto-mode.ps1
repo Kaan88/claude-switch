@@ -331,13 +331,17 @@ function Send-GuestText([string]$Vmcli, [string]$SafeVmx, [string]$Text) {
     }
 }
 
+function Encode-PsCommand([string]$Script) {
+    return [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($Script))
+}
+
 function Test-GuestProfileLoaded([string]$Vmrun, [string]$SafeVmx, [string]$User, [string]$Pass) {
     $ps = '$sid=[Security.Principal.WindowsIdentity]::GetCurrent().User.Value; if(Test-Path -LiteralPath ("Registry::HKEY_USERS\"+$sid+"_Classes\Local Settings\Software\Microsoft\Windows\CurrentVersion\AppContainer\Mappings")){exit 0}else{exit 42}'
     $res = Invoke-SafeVmrun $Vmrun $SafeVmx @(
         '-T', 'ws', '-gu', $User, '-gp', $Pass,
         'runProgramInGuest', $SafeVmx,
         'C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe',
-        '-NoProfile', '-NonInteractive', '-Command', $ps
+        '-NoProfile', '-NonInteractive', '-EncodedCommand', (Encode-PsCommand $ps)
     ) -TimeoutSeconds 30 -AllowNonZero
     return (-not $res.TimedOut -and $res.ExitCode -eq 0)
 }
@@ -411,7 +415,7 @@ $null = Invoke-SafeVmrun $Vmrun $SafeVmx @(
     '-T', 'ws', '-gu', $GuestUser, '-gp', $ResolvedPass,
     'runProgramInGuest', $SafeVmx,
     'C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe',
-    '-NoProfile', '-NonInteractive', '-Command', $verifyGuest
+    '-NoProfile', '-NonInteractive', '-EncodedCommand', (Encode-PsCommand $verifyGuest)
 ) -TimeoutSeconds 45
 
 $null = Invoke-SafeVmrun $Vmrun $SafeVmx @(
@@ -531,7 +535,7 @@ function Invoke-PowerLossCycle([string]$Vmrun, [string]$Vmcli, [string]$SafeVmx,
         '-T', 'ws', '-gu', $User, '-gp', $Pass,
         'runProgramInGuest', $SafeVmx, '-noWait',
         'C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe',
-        '-NoProfile', '-NonInteractive', '-Command', $prepPs
+        '-NoProfile', '-NonInteractive', '-EncodedCommand', (Encode-PsCommand $prepPs)
     ) -TimeoutSeconds 60
 
     $guestReady = "C:\cs-check\power$RunNum\ready.txt"
@@ -573,8 +577,8 @@ function Invoke-PowerLossCycle([string]$Vmrun, [string]$Vmcli, [string]$SafeVmx,
             $ping = Invoke-SafeVmrun $Vmrun $SafeVmx @(
                 '-T', 'ws', '-gu', $User, '-gp', $Pass,
                 'runProgramInGuest', $SafeVmx,
-                'C:\Windows\System32\cmd.exe', '/d', '/c', 'exit /b 0'
-            ) -TimeoutSeconds 15 -AllowNonZero
+                'C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe', '-NoProfile', '-NonInteractive', '-Command', 'exit 0'
+            ) -TimeoutSeconds 20 -AllowNonZero
             if (-not $ping.TimedOut -and $ping.ExitCode -eq 0) {
                 $toolsReady = $true
                 break
@@ -623,7 +627,7 @@ foreach ($group in $EffectiveGroups) {
         '-T', 'ws', '-gu', $GuestUser, '-gp', $ResolvedPass,
         'runProgramInGuest', $SafeVmx,
         'C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe',
-        '-NoProfile', '-NonInteractive', '-Command', $psCmd
+        '-NoProfile', '-NonInteractive', '-EncodedCommand', (Encode-PsCommand $psCmd)
     ) -TimeoutSeconds $GroupTimeoutSeconds -AllowNonZero
 
     if ($execRes.TimedOut -or $execRes.ExitCode -ne 0) {
