@@ -72,6 +72,11 @@ pub struct Snapshot {
     /// Every key the session used when the summary began ([`crate::session::keys`]): hidden in
     /// the captured request, in the parts and in what the summary lists of the earlier messages.
     redact: Redactor,
+    /// Whether individual transient (non-overflow) provider failures may retry once in place (B7).
+    retry_transient: bool,
+    /// Flipped true as soon as `Evidence::own` sends its first provider request so `Running::summarize`
+    /// never restarts part-wise compaction from scratch (B7).
+    parts_started: Option<Arc<std::sync::atomic::AtomicBool>>,
 }
 
 impl Snapshot {
@@ -85,11 +90,29 @@ impl Snapshot {
     }
 
     pub(crate) fn new(owner: &Config, history: Conversation, capture: Option<Arc<Capture>>, redact: Redactor) -> Self {
-        Self { owner: owner.clone(), history, capture, redact, current: None }
+        Self {
+            owner: owner.clone(),
+            history,
+            capture,
+            redact,
+            current: None,
+            retry_transient: false,
+            parts_started: None,
+        }
     }
 
     pub(crate) fn track(mut self, current: Arc<super::running::Current>) -> Self {
         self.current = Some(current);
+        self
+    }
+
+    pub(crate) fn retry_transient(mut self, allow: bool) -> Self {
+        self.retry_transient = allow;
+        self
+    }
+
+    pub(crate) fn parts_started(mut self, flag: Arc<std::sync::atomic::AtomicBool>) -> Self {
+        self.parts_started = Some(flag);
         self
     }
 
@@ -218,40 +241,50 @@ Focus for this summary: {focus}"
         let reserve = (window / 4).clamp(1, 4096) as i32;
         // Single request budget shared across cached-prefix attempt, splitting, retries and consolidation.
         let recovery_calls = std::cell::Cell::new(0u32);
-        let ask =
-            |model: &ModelConfig, system: &str, messages: &[Message], tools: &[Tool], text: &str, retry_thin: bool| {
-                if stopped() {
-                    return Err(ProviderError::RequestFailed("Stopped.".into()));
-                }
+        let ask = |model: &ModelConfig,
+                   system: &str,
+                   messages: &[Message],
+                   tools: &[Tool],
+                   text: &str,
+                   retry_thin: bool| {
+            if stopped() {
+                return Err(ProviderError::RequestFailed("Stopped.".into()));
+            }
 
-                let mut messages = clean(&redact, messages)?;
-                let system = redact.text(system);
-                let tools = clean(&redact, tools)?;
-                let model = if writer.format == crate::Format::Anthropic {
-                    model.clone().with_max_tokens(Some(reserve))
+            let mut messages = clean(&redact, messages)?;
+            let system = redact.text(system);
+            let tools = clean(&redact, tools)?;
+            let model = if writer.format == crate::Format::Anthropic {
+                model.clone().with_max_tokens(Some(reserve))
+            } else {
+                model.clone()
+            };
+            for retry in [false, true] {
+                let text = if retry {
+                    format!(
+                        "{RETRY}
+{text}"
+                    )
                 } else {
-                    model.clone()
+                    text.to_owned()
                 };
-                for retry in [false, true] {
+                messages.push(Message::user().with_text(text));
+                let max_transient = if self.source.retry_transient { 1u8 } else { 0u8 };
+                let mut transient = 0u8;
+                let answer = loop {
                     let used = recovery_calls.get();
                     if used >= MAX_RECOVERY_REQUESTS {
                         return Err(ProviderError::RequestFailed(TOO_LARGE.into()));
                     }
                     recovery_calls.set(used + 1);
-                    let text = if retry {
-                        format!(
-                            "{RETRY}
-{text}"
-                        )
-                    } else {
-                        text.to_owned()
-                    };
-                    messages.push(Message::user().with_text(text));
+                    if let Some(flag) = &self.source.parts_started {
+                        flag.store(true, std::sync::atomic::Ordering::Release);
+                    }
                     if stopped() || writer.summary_cancel.as_ref().is_some_and(|c| c.is_cancelled()) {
                         return Err(ProviderError::RequestFailed("Stopped.".into()));
                     }
                     self.public.check_request().map_err(ProviderError::RequestFailed)?;
-                    let answer = crate::runtime::get().block_on(async {
+                    let attempt = crate::runtime::get().block_on(async {
                         let complete = capture.client.provider.complete(&model, &system, &messages, &tools);
                         let (reply, usage) = if let Some(cancel) = &writer.summary_cancel {
                             tokio::select! {
@@ -266,22 +299,52 @@ Focus for this summary: {focus}"
                             budget.usage(&usage);
                         }
                         Ok(reply)
-                    })?;
-                    if answer.get_tool_request_ids().is_empty()
-                        && let Some(summary) = own_summary(&redact.debug_text(&answer.as_concat_text()))
-                    {
-                        return Ok(Some(summary));
+                    });
+                    match attempt {
+                        Ok(reply) => break reply,
+                        Err(e)
+                            if transient < max_transient
+                                && !stopped()
+                                && !writer.summary_cancel.as_ref().is_some_and(|c| c.is_cancelled())
+                                && !super::overflow::is_provider_context_too_long(&e) =>
+                        {
+                            transient += 1;
+                            // Retry only this single outstanding request under the shared budget (B7).
+                            let cancelled = crate::runtime::get().block_on(async {
+                                let wait = tokio::time::sleep(std::time::Duration::from_millis(500));
+                                if let Some(cancel) = &writer.summary_cancel {
+                                    tokio::select! {
+                                        biased;
+                                        _ = cancel.cancelled() => true,
+                                        () = wait => false,
+                                    }
+                                } else {
+                                    wait.await;
+                                    false
+                                }
+                            });
+                            if cancelled || stopped() {
+                                return Err(ProviderError::RequestFailed("Stopped.".into()));
+                            }
+                        }
+                        Err(e) => return Err(e),
                     }
-                    messages.pop();
-                    if retry || !retry_thin {
-                        break;
-                    }
-                    if stopped() {
-                        return Err(ProviderError::RequestFailed("Stopped.".into()));
-                    }
+                };
+                if answer.get_tool_request_ids().is_empty()
+                    && let Some(summary) = own_summary(&redact.debug_text(&answer.as_concat_text()))
+                {
+                    return Ok(Some(summary));
                 }
-                Ok(None)
-            };
+                messages.pop();
+                if retry || !retry_thin {
+                    break;
+                }
+                if stopped() {
+                    return Err(ProviderError::RequestFailed("Stopped.".into()));
+                }
+            }
+            Ok(None)
+        };
         let fits = |body: &str| message_tokens(&Message::user().with_text(body)) <= limit;
         let finish = |mut summary: Option<String>| {
             if let Some(text) = &summary {
@@ -349,7 +412,10 @@ Conversation excerpt:
             match ask(&capture.client.model, system, &[], &[], &text, true) {
                 Ok(Some(summary)) => summaries.push(summary),
                 Ok(None) => return Err(PART_FAILED.into()),
-                Err(e) if depth < MAX_SPLIT_DEPTH && super::overflow::is_provider_context_too_long(&e) => {
+                Err(e) if super::overflow::is_provider_context_too_long(&e) => {
+                    if depth >= MAX_SPLIT_DEPTH {
+                        return Err(TOO_LARGE.into());
+                    }
                     let Some((left, right)) = split_chunk(&part) else {
                         return Err(TOO_LARGE.into());
                     };
@@ -366,19 +432,23 @@ Conversation excerpt:
 }
 
 /// Splits an oversized excerpt into two non-empty UTF-8 chunks near its midpoint (preferring a
-/// line break so evidence lines stay intact). Returns `None` if too small to split further.
+/// line break so evidence lines stay intact). Searches raw bytes so slice bounds can never panic
+/// inside a multibyte UTF-8 character (B6). Returns `None` if too small to split further.
 fn split_chunk(text: &str) -> Option<(String, String)> {
     if text.len() < MIN_SPLIT_CHARS {
         return None;
     }
-    let mid = text.floor_char_boundary(text.len() / 2);
-    let quarter = text.len() / 4;
-    let at = text[quarter..=mid]
-        .rfind('\n')
+    let bytes = text.as_bytes();
+    let mid = text.floor_char_boundary(bytes.len() / 2);
+    let quarter = bytes.len() / 4;
+    let three_quarters = bytes.len() - quarter;
+    let at = bytes[quarter..mid]
+        .iter()
+        .rposition(|&b| b == b'\n')
         .map(|i| quarter + i + 1)
-        .or_else(|| text[mid..text.len() - quarter].find('\n').map(|i| mid + i + 1))
+        .or_else(|| bytes[mid..three_quarters].iter().position(|&b| b == b'\n').map(|i| mid + i + 1))
         .unwrap_or(mid);
-    if at == 0 || at >= text.len() || !text.is_char_boundary(at) {
+    if at == 0 || at >= bytes.len() || !text.is_char_boundary(at) {
         return None;
     }
     let (left, right) = (&text[..at], &text[at..]);
@@ -586,5 +656,24 @@ mod tests {
         assert!(text.contains("the key is [key removed]"), "{text}");
         assert!(text.contains("echo [key removed]") && text.contains("declined for [key removed]"), "{text}");
         assert!(!text.contains(key) && text.contains("it said [key removed]"), "{text}");
+    }
+
+    #[test]
+    fn split_chunk_handles_turkish_and_multibyte_utf8_without_newlines_or_panic() {
+        // B6: Turkish multibyte text (no newlines nearby) at every byte offset across MIN_SPLIT_CHARS.
+        let unit = "öğrenci çalışmalarında güzel şehirlerden özel çözümler üretiyor ";
+        for extra in 0..32 {
+            let mut s = "ğ".repeat(extra);
+            while s.len() < MIN_SPLIT_CHARS + 128 {
+                s.push_str(unit);
+            }
+            let (left, right) = split_chunk(&s).expect("must split multibyte Turkish excerpt cleanly");
+            assert!(!left.trim().is_empty() && !right.trim().is_empty());
+            assert_eq!(format!("{left}{right}"), s, "split must preserve exact UTF-8 bytes");
+        }
+        // Also test 4-byte emoji + Turkish characters with an awkward newline near quarter/mid.
+        let emoji = format!("{}🎯{}\n{}", "ş".repeat(140), "ü".repeat(140), "ı".repeat(140));
+        let (left, right) = split_chunk(&emoji).expect("must split mixed 2-byte/4-byte excerpt cleanly");
+        assert_eq!(format!("{left}{right}"), emoji);
     }
 }

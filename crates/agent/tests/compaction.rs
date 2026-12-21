@@ -1769,3 +1769,109 @@ fn non_anthropic_context_refusal_wording_triggers_lower_compact_and_retry() {
     assert!((1_024..=128_000).contains(&lowered), "lowered={lowered}");
     assert!(events.iter().any(|e| matches!(e, Event::ContextWindowLowered { window, .. } if *window == lowered)));
 }
+
+#[test]
+fn b7_automatic_partwise_compaction_retries_only_failed_part_and_never_restarts_paid_parts() {
+    // 1. Transient error on Part 2 during automatic threshold compaction retries ONLY Part 2
+    //    (Part 1 is paid once and NEVER re-sent!).
+    let dir = Dir::new("b7-partwise-transient");
+    let part1_marker = "B7_TURKISH_PART_ONE_ÖĞRENCİ_ÇALIŞMA";
+    let part2_marker = "B7_TURKISH_PART_TWO_ŞEHİR_ÇÖZÜM";
+    let mut seed = Vec::new();
+    let pad = "öğrenci çalışmaları ".repeat(90);
+    for i in 0..10 {
+        let marker = if i == 0 {
+            part1_marker
+        } else if i == 9 {
+            part2_marker
+        } else {
+            "mid"
+        };
+        seed.push(format!(
+            "{{\"type\":\"user\",\"uuid\":\"u{i}\",\"message\":{{\"role\":\"user\",\"content\":\"{marker} {pad}\"}}}}"
+        ));
+        seed.push(format!(
+            "{{\"type\":\"assistant\",\"uuid\":\"a{i}\",\"message\":{{\"role\":\"assistant\",\"content\":[{{\"type\":\"text\",\"text\":\"ok {i}\"}}]}}}}"
+        ));
+    }
+    let file = dir.0.join("b7.jsonl");
+    std::fs::write(&file, seed.join("\n") + "\n").unwrap();
+
+    let model = FakeModel::start(vec![
+        // 1. Step 1 reports high token usage above threshold -> triggers automatic compaction (`allow_retry = true`).
+        step(1, 20_000),
+        // 2. Cached-prefix attempt overflows -> enters part-wise compaction.
+        fake::error(true, 400, "invalid_request_error", "prompt is too long: input exceeds limit"),
+        // 3. Part 1 succeeds (PAID!).
+        summary_reply("b7-paid-part-1"),
+        // 4. Part 2 hits a transient 502 error -> must retry ONLY Part 2, NOT Part 1!
+        fake::error(true, 502, "api_error", "temporary upstream gateway error"),
+        // 5. Part 2 retry succeeds.
+        summary_reply("b7-paid-part-2"),
+        // 6. Post-compaction turn finishes cleanly.
+        fake::anthropic_turn(&["b7-done"], &[], Tokens { input: 2_000, output: 50, ..Default::default() }),
+    ]);
+    let (tx, rx) = mpsc::channel();
+    let mut c = Config::new(Format::Anthropic, &model.url, Secret::new("k"), "sonnet");
+    c.cwd = dir.0.clone();
+    c.context_window = Some(32_000);
+    c.compaction = Some(Policy::local(claude_switch_core::compact::Preferences {
+        auto_point: HardPoint::Tokens(12_000),
+        ..Default::default()
+    }));
+    let s = Session::open_file(
+        "b7-transient-ok",
+        c,
+        &file,
+        Arc::new(move || {
+            let _ = tx.send(());
+        }),
+    )
+    .unwrap();
+    s.send("go");
+    let events = idle(&s, &rx);
+    assert!(matches!(events.last(), Some(Event::Idle(End::Done))), "{events:?}");
+    let reqs = model.model_requests();
+    assert_eq!(reqs.len(), 6, "expected 6 requests total (no full restart); got {}", reqs.len());
+    let part1_hits = reqs.iter().skip(2).take(3).filter(|r| r.json().to_string().contains(part1_marker)).count();
+    assert_eq!(part1_hits, 1, "Part 1 must be sent EXACTLY ONCE even when Part 2 retries");
+    let part2_hits = reqs.iter().skip(2).take(3).filter(|r| r.json().to_string().contains(part2_marker)).count();
+    assert_eq!(part2_hits, 2, "Part 2 should be tried once and retried once in place");
+
+    // 2. If Part 2 fails BOTH its initial try and its single in-place retry, the outer summarizer
+    //    MUST NOT restart from scratch and re-send Part 1.
+    let dir2 = Dir::new("b7-partwise-fail");
+    let file2 = dir2.0.join("b7-fail.jsonl");
+    std::fs::write(&file2, seed.join("\n") + "\n").unwrap();
+    let model2 = FakeModel::start(vec![
+        step(1, 20_000),
+        fake::error(true, 400, "invalid_request_error", "prompt is too long: input exceeds limit"),
+        summary_reply("b7-paid-part-1"),
+        fake::error(true, 502, "api_error", "temporary upstream gateway error"),
+        fake::error(true, 502, "api_error", "temporary upstream gateway error"),
+    ]);
+    let (tx2, rx2) = mpsc::channel();
+    let mut c2 = Config::new(Format::Anthropic, &model2.url, Secret::new("k"), "sonnet");
+    c2.cwd = dir2.0.clone();
+    c2.context_window = Some(32_000);
+    c2.compaction = Some(Policy::local(claude_switch_core::compact::Preferences {
+        auto_point: HardPoint::Tokens(12_000),
+        ..Default::default()
+    }));
+    let s2 = Session::open_file(
+        "b7-transient-fail",
+        c2,
+        &file2,
+        Arc::new(move || {
+            let _ = tx2.send(());
+        }),
+    )
+    .unwrap();
+    s2.send("go");
+    let events2 = idle(&s2, &rx2);
+    assert!(matches!(events2.last(), Some(Event::Idle(End::Failed { .. }))), "{events2:?}");
+    let reqs2 = model2.model_requests();
+    assert_eq!(reqs2.len(), 5, "failing Part 2 twice must stop without restarting compaction; got {}", reqs2.len());
+    let part1_hits2 = reqs2.iter().skip(2).filter(|r| r.json().to_string().contains(part1_marker)).count();
+    assert_eq!(part1_hits2, 1, "Part 1 must NEVER be re-sent on Part 2 failure");
+}
