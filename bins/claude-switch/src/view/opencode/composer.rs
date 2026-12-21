@@ -66,6 +66,20 @@ const MENU_COPY: u32 = 1;
 const MENU_CUT: u32 = 2;
 const MENU_PASTE: u32 = 3;
 const MENU_PASTE_PLAIN: u32 = 4;
+const MENU_GOAL: u32 = 5;
+
+fn editor_context_menu(native: bool, has_goal: bool) -> ContextMenu {
+    let mut sections = vec![
+        ContextSection::new().item(Item::new(MENU_PASTE_PLAIN, "Paste as plain text").hint("Ctrl+Shift+V")),
+    ];
+    if native {
+        sections.push(ContextSection::new().item(Item::new(MENU_GOAL, if has_goal { "Edit goal…" } else { "Set goal…" })));
+    }
+    ContextMenu::new(Vec::new(), sections)
+        .report_edit(MenuAction::Copy, MENU_COPY, None)
+        .report_edit(MenuAction::Cut, MENU_CUT, None)
+        .report_edit(MenuAction::Paste, MENU_PASTE, None)
+}
 
 /// InfoBar action IDs for state banners inside the composer.
 const ACT_START_SERVER: u32 = 1;
@@ -100,6 +114,7 @@ pub(super) enum ToolbarHit {
     Terminal,
     Send,
     Stop,
+    NextPrompt,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -237,6 +252,8 @@ pub(super) struct Composer {
     files: files::FilePicker,
     recall: PromptRecall,
     history: HistoryPopup,
+    dismissed_next_prompt: Option<String>,
+    context_menu_goal: Option<bool>,
     limit_notice: Option<String>,
     caret: Option<Rect>,
     scale: f32,
@@ -253,14 +270,7 @@ impl Composer {
             .tab_key(TabKey::MoveFocus)
             .labels(EditLabels::ENGLISH)
             .undo_labels("Undo", "Redo");
-        let menu = ContextMenu::new(
-            Vec::new(),
-            vec![ContextSection::new().item(Item::new(MENU_PASTE_PLAIN, "Paste as plain text").hint("Ctrl+Shift+V"))],
-        )
-        .report_edit(MenuAction::Copy, MENU_COPY, None)
-        .report_edit(MenuAction::Cut, MENU_CUT, None)
-        .report_edit(MenuAction::Paste, MENU_PASTE, None);
-        editor.set_context_menu(Some(menu));
+        editor.set_context_menu(Some(editor_context_menu(false, false)));
         let cards = Cards::restore(&mut editor, &draft);
         let mut pictures: Vec<_> = draft.prompt.pictures.iter().map(pictures::Chip::restored).collect();
         if draft.prompt.unavailable {
@@ -291,6 +301,8 @@ impl Composer {
             files: files::FilePicker::default(),
             recall: PromptRecall::default(),
             history: HistoryPopup::default(),
+            dismissed_next_prompt: None,
+            context_menu_goal: None,
             limit_notice: None,
             caret: None,
             scale: 1.0,
@@ -318,6 +330,58 @@ impl Composer {
         self.history.close();
         self.editor.set_text("");
         self.cards = Cards::default();
+    }
+
+    fn sync_context_menu(&mut self, status: &Status) {
+        let want = self.native.then_some(status.native_goal.is_some());
+        if self.context_menu_goal != want {
+            self.context_menu_goal = want;
+            self.editor.set_context_menu(Some(editor_context_menu(self.native, want.unwrap_or(false))));
+        }
+    }
+
+    /// Suggested next prompt currently shown inside an empty native composer box.
+    pub(super) fn visible_next_prompt<'a>(&self, status: &'a Status) -> Option<&'a str> {
+        if !self.native
+            || !self.native_prefs.prompt_suggestions
+            || matches!(status.run, RunState::Running | RunState::Stopping)
+            || !self.editor.text().is_empty()
+            || !self.pictures.is_empty()
+            || !self.attached_files.is_empty()
+        {
+            return None;
+        }
+        let next = status.next_prompt.as_deref().map(str::trim).filter(|s| !s.is_empty())?;
+        if self.dismissed_next_prompt.as_deref() == Some(next) {
+            return None;
+        }
+        Some(next)
+    }
+
+    /// Accepts a next-prompt suggestion into the editor without sending it.
+    fn accept_next_prompt(&mut self, text: &str) -> ComposerAction {
+        self.dismissed_next_prompt = Some(text.to_owned());
+        self.recall.end();
+        self.history.close();
+        self.slash.close();
+        self.files.close();
+        self.limit_notice = None;
+        self.cards = Cards::default();
+        self.editor.set_text(text);
+        self.inserted()
+    }
+
+    /// Fills a welcome starter `/command ` into the editor without sending it.
+    pub(super) fn fill_starter_command(&mut self, name: &str) -> ComposerAction {
+        let line = format!("/{name} ");
+        self.recall.end();
+        self.history.close();
+        self.files.close();
+        self.limit_notice = None;
+        self.cards = Cards::default();
+        self.editor.set_text(&line);
+        self.sync_completions();
+        self.inserted()
     }
 
     fn would_exceed_draft_limit(&self, added_bytes: usize) -> bool {
@@ -678,6 +742,20 @@ impl Composer {
         let caret_on = self.editor.blink_caret(anim, "opencode-composer-caret", blink, focused);
         let highlight = mdshared_ui::tokens::highlight_pair(pal, self.high_contrast);
         self.caret = self.editor.draw_highlighted(p, area, &colors, highlight, focused, caret_on);
+        if let Some(next) = self.visible_next_prompt(status)
+            && text_rect.h >= LINE + 22.0
+        {
+            let r = crate::view::chat::composer::draw_next_prompt_chip(
+                p,
+                pal,
+                text_rect.x - 2.0,
+                text_rect.y + LINE + 2.0,
+                text_rect.w,
+                next,
+                self.hover == Some(ToolbarHit::NextPrompt),
+            );
+            self.hits.push((r, ToolbarHit::NextPrompt));
+        }
         self.editor.draw_bars(p, pal, area, layout.editor.contains(bg_mouse.0, bg_mouse.1));
 
         // State notice InfoBar (connecting, no server, starting, lost, unsupported, broken turn).
@@ -1105,6 +1183,9 @@ impl Composer {
         if self.editor.menu_open() {
             return Some(Cursor::Default);
         }
+        if self.hit_toolbar(x, y) == Some(ToolbarHit::NextPrompt) {
+            return Some(Cursor::Hand);
+        }
         if self.layout.editor.contains(x, y) {
             return Some(Cursor::Text);
         }
@@ -1269,13 +1350,20 @@ impl Composer {
             if self.editor.menu_open() {
                 let o = match button {
                     Button::Left => self.edit(|editor| with_gfx(|gfx| editor.press(gfx, area, (x, y), mods, now))),
-                    Button::Right => with_gfx(|gfx| self.editor.secondary_press(gfx, area, (x, y))),
+                    Button::Right => {
+                        self.sync_context_menu(status);
+                        with_gfx(|gfx| self.editor.secondary_press(gfx, area, (x, y)))
+                    }
                     _ => {
                         self.editor.close_menu();
                         Outcome::Redraw
                     }
                 };
                 return self.map_editor_outcome(o);
+            }
+            if button == Button::Left && self.hit_toolbar(x, y) == Some(ToolbarHit::NextPrompt) {
+                self.pressed = Some((ToolbarHit::NextPrompt, None));
+                return ComposerAction::Redraw;
             }
             if self.layout.editor.contains(x, y) {
                 // Clamp a press in the editor's padding into the text area so edge clicks place the caret.
@@ -1285,7 +1373,10 @@ impl Composer {
                 );
                 let o = match button {
                     Button::Left => self.edit(|editor| with_gfx(|gfx| editor.press(gfx, area, clamped, mods, now))),
-                    Button::Right => with_gfx(|gfx| self.editor.secondary_press(gfx, area, clamped)),
+                    Button::Right => {
+                        self.sync_context_menu(status);
+                        with_gfx(|gfx| self.editor.secondary_press(gfx, area, clamped))
+                    }
                     _ => Outcome::Unused,
                 };
                 return self.map_editor_outcome(o);
@@ -1521,6 +1612,13 @@ impl Composer {
                         .cloned()
                         .map_or(ComposerAction::Redraw, ComposerAction::RunOwn),
                     ToolbarHit::Terminal => ComposerAction::OpenTerminal,
+                    ToolbarHit::NextPrompt => {
+                        if let Some(next) = self.visible_next_prompt(status).map(str::to_owned) {
+                            self.accept_next_prompt(&next)
+                        } else {
+                            ComposerAction::Redraw
+                        }
+                    }
                     ToolbarHit::Model
                     | ToolbarHit::Effort
                     | ToolbarHit::Mode
@@ -1649,6 +1747,15 @@ impl Composer {
                 if !self.slash.is_open() && !self.files.is_open() && self.recall_key(model, name, mods) {
                     return ComposerAction::Redraw;
                 }
+                if *name == KeyName::Tab
+                    && mods.none()
+                    && !self.slash.is_open()
+                    && !self.files.is_open()
+                    && !self.history.is_open()
+                    && let Some(next) = self.visible_next_prompt(status).map(str::to_owned)
+                {
+                    return if repeat { ComposerAction::Taken } else { self.accept_next_prompt(&next) };
+                }
                 match name {
                     KeyName::Enter if !mods.shift && !mods.ctrl && !mods.alt => {
                         return if repeat { ComposerAction::Taken } else { self.try_send(status, outgoing_count) };
@@ -1709,6 +1816,9 @@ impl Composer {
                 }
             }
         }
+        if *name == KeyName::F(10) && mods.shift && !mods.ctrl && !mods.alt {
+            self.sync_context_menu(status);
+        }
         let area = self.editor_area_or_default();
         let o = self.edit(|editor| with_gfx(|gfx| editor.key_with_repeat(gfx, area, name, mods, text, repeat)));
         if matches!(o, Outcome::Edited)
@@ -1728,6 +1838,7 @@ impl Composer {
         if self.picker.is_some() {
             return self.picker_key(Some(&KeyName::F(10)), shift, None, false, status);
         }
+        self.sync_context_menu(status);
         let area = self.editor_area_or_default();
         let o =
             self.edit(|editor| with_gfx(|gfx| editor.key_with_repeat(gfx, area, &KeyName::F(10), shift, None, false)));
@@ -1901,6 +2012,7 @@ impl Composer {
             }
             Outcome::AppMenu(MENU_PASTE) => self.paste_clipboard(false),
             Outcome::AppMenu(MENU_PASTE_PLAIN) => self.paste_clipboard(true),
+            Outcome::AppMenu(MENU_GOAL) => ComposerAction::OpenGoal(None),
             Outcome::Edited => {
                 self.limit_notice = None;
                 self.end_recall();

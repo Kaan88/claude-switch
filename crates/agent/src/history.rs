@@ -22,6 +22,47 @@ use serde_json::{Value, json};
 /// Our own record type: hidden messages and changes to earlier messages.
 pub const OWN_TYPE: &str = "native-agent";
 const FORK_PREFIX: &str = "fork-prefix";
+const PASTES: &str = "switch-pastes";
+
+pub(crate) fn set_pastes(message: &mut Message, text_len: usize, pastes: &[std::ops::Range<usize>]) {
+    let mut valid: Vec<[usize; 2]> = Vec::new();
+    let mut prev_end = 0;
+    for r in pastes {
+        if r.start >= prev_end && r.start < r.end && r.end <= text_len {
+            valid.push([r.start, r.end]);
+            prev_end = r.end;
+        }
+    }
+    if !valid.is_empty() {
+        message.metadata.set_operation_note(PASTES, "ranges", json!(valid));
+    }
+}
+
+pub(crate) fn pastes(message: &Message, text: &str) -> Vec<std::ops::Range<usize>> {
+    let Some(list) = message.metadata.operation_note(PASTES, "ranges").and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    let mut out = Vec::with_capacity(list.len());
+    let mut prev_end = 0;
+    for pair in list {
+        let Some(arr) = pair.as_array() else { continue };
+        let (Some(start), Some(end)) = (arr.first().and_then(Value::as_u64), arr.get(1).and_then(Value::as_u64))
+        else {
+            continue;
+        };
+        let (start, end) = (start as usize, end as usize);
+        if start >= prev_end
+            && start < end
+            && end <= text.len()
+            && text.is_char_boundary(start)
+            && text.is_char_boundary(end)
+        {
+            out.push(start..end);
+            prev_end = end;
+        }
+    }
+    out
+}
 
 pub(crate) fn mark_fork_prefix(conversation: &mut Conversation) {
     for message in conversation.messages_mut() {

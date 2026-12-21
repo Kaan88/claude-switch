@@ -590,12 +590,16 @@ impl Draw<'_> {
             };
             p.text(editor::FACE, editor::TEXT_SIZE, x, e.y + FIRST_ROW, hint, ink, width);
             if let Some(next) = next_chip.as_deref() {
-                let label = format!("↳ {}  ·  Tab", short(next, 80));
-                let w = (p.measure(Face::Ui, PILL_FONT, &label) + 18.0).min(width);
-                let r = Rect::new(x - 2.0, e.y + FIRST_ROW + editor::LINE - 10.0, w, 20.0);
                 let target = Target::Chat(Control::NextPrompt);
-                p.rbox(r, 10.0, if self.hover == Some(target) { self.pal.hover } else { self.pal.bar });
-                p.text(Face::Ui, PILL_FONT, r.x + 9.0, r.cy(), &label, self.pal.text, r.w - 14.0);
+                let r = draw_next_prompt_chip(
+                    p,
+                    self.pal,
+                    x - 2.0,
+                    e.y + FIRST_ROW + editor::LINE - 10.0,
+                    width,
+                    next,
+                    self.hover == Some(target),
+                );
                 self.hits.push((r, target));
             }
         }
@@ -1067,6 +1071,24 @@ pub(in crate::view) fn draw_file_chip(p: &mut Painter, pal: &Palette, chip: Rect
     });
     p.text(Face::Ui, 11.5, chip.x + 7.0, chip.cy(), name, pal.text, (chip.w - 26.0).max(0.0));
     Rect::new(chip.right() - 19.0, chip.y, 19.0, chip.h)
+}
+
+/// Draws the suggested next-prompt pill (`↳ …  ·  Tab`) inside an empty composer box.
+pub(in crate::view) fn draw_next_prompt_chip(
+    p: &mut Painter,
+    pal: &Palette,
+    x: f32,
+    y: f32,
+    max_w: f32,
+    next: &str,
+    hot: bool,
+) -> Rect {
+    let label = format!("↳ {}  ·  Tab", short(next, 80));
+    let w = (p.measure(Face::Ui, PILL_FONT, &label) + 18.0).min(max_w.max(0.0));
+    let r = Rect::new(x, y, w, 20.0);
+    p.rbox(r, 10.0, if hot { pal.hover } else { pal.bar });
+    p.text(Face::Ui, PILL_FONT, r.x + 9.0, r.cy(), &label, pal.text, (r.w - 14.0).max(0.0));
+    r
 }
 
 /// Measures an own-command chip label and width (trying the full line, then the command name).

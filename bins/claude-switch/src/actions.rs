@@ -137,7 +137,7 @@ pub const OPEN_JSON_AS: u32 = 35;
 pub const OPEN_JSON_CLI: u32 = 36;
 const CHAT_LAYOUT: u32 = 30;
 const SET_TOPIC: u32 = 31;
-const SET_GOAL: u32 = 249;
+pub(crate) const SET_GOAL: u32 = 249;
 const TAB_HANDOVER_POINT: u32 = 254;
 const MEANING_INDEX: u32 = 240;
 const MEANING_ASK: u32 = 241;
@@ -1979,6 +1979,14 @@ impl AppState {
             if !self.chat_active() {
                 entries.push(Entry::new(SESSION_VIEW, "Toggle session view · Ctrl+Shift+E").group(0));
             }
+        }
+        if let Some(tab) = self.tabs.shown().filter(|tab| tab.native.is_some()) {
+            let label = if self.native_goal(tab.id).is_some_and(|g| !g.is_empty()) {
+                "Edit goal…"
+            } else {
+                "Set goal…"
+            };
+            entries.push(Entry::new(SET_GOAL, label).group(0));
         }
         for (k, a) in self.config.accounts.iter().enumerate() {
             entries.push(Entry::new(ACCOUNT_BASE + k as u32, format!("Switch to account {}", a.name)).group(1));

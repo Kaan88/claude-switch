@@ -3701,6 +3701,7 @@ impl Chat {
             commands: self.actions.commands.clone(),
             native_limit: None,
             native_goal: None,
+            next_prompt: None,
             client_commands: None,
             sessions: self.sessions.clone(),
             session_check: self.session_check.clone(),

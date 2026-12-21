@@ -756,3 +756,313 @@ fn native_composer_ctrl_shift_c_copies_transcript_selection() {
     let ev = pane.key(Some(&KeyName::Char('C')), ctrl_shift, None, false, now);
     assert_eq!(ev, Some(PaneEvent::Copy("draft copy".into())));
 }
+
+#[test]
+fn native_welcome_shows_starter_actions_and_fills_without_sending() {
+    let mut status = native_status();
+    status.session = None;
+    let (mut pane, port) = make_native_pane(status.clone());
+
+    // Default starters appear under the composer on an empty native welcome page.
+    draw_at(&mut pane, 1100, 640, true);
+    let labels: Vec<&str> = pane.welcome_starts.iter().map(|(l, _)| l.as_str()).collect();
+    assert_eq!(labels, vec!["/sessions", "/compact", "/context", "Paste a picture"]);
+    assert_eq!(pane.welcome_hits.len(), 4);
+
+    // Pinned commands come first in their pin order.
+    let mut prefs = NativeComposerPrefs::default();
+    prefs.pins = vec!["goal".into(), "effort".into()];
+    pane.composer.native_prefs = prefs;
+    draw_at(&mut pane, 1100, 640, true);
+    let labels: Vec<&str> = pane.welcome_starts.iter().map(|(l, _)| l.as_str()).collect();
+    assert_eq!(labels, vec!["/goal", "/effort", "Paste a picture"]);
+
+    // Clicking a command starter fills `/cmd ` in the editor and sends nothing.
+    let goal_rect = pane.welcome_hits[0].0;
+    click(&mut pane, goal_rect);
+    assert_eq!(pane.composer.text(), "/goal ");
+    assert!(port.take_commands().is_empty(), "starter action must never send");
+
+    // Non-native (OpenCode) welcome keeps no starter pills.
+    let oc_port = FakePort::new();
+    let mut oc_status = ready_status();
+    oc_status.session = None;
+    oc_port.push_status(oc_status);
+    let mut oc = OpenCodePane::new(Box::new(oc_port), PathBuf::from("C:\\work\\demo"), String::new());
+    oc.drain();
+    draw_at(&mut oc, 1100, 640, true);
+    assert!(oc.welcome_hits.is_empty(), "OpenCode welcome stays unchanged");
+}
+
+#[test]
+fn native_goal_commands_in_composer_context_menu_and_command_palette() {
+    use claude_switch_core::config::{Endpoint, NativeFormat, NativeModel};
+
+    // 1. Composer context menu has Set goal… (and Edit goal… when a goal exists).
+    let mut status = native_status();
+    let (mut pane, port) = make_native_pane(status.clone());
+    let now = Instant::now();
+    draw_at(&mut pane, 1100, 640, true);
+
+    pane.menu_key(now);
+    assert!(pane.composer.popup_open());
+    // Up wraps to the last item ("Set goal…") and Enter chooses it.
+    pane.key(Some(&KeyName::Up), Mods::default(), None, false, now);
+    let ev = pane.key(Some(&KeyName::Enter), Mods::default(), None, false, now);
+    assert_eq!(ev, Some(PaneEvent::OpenGoal(None)));
+
+    // With an active native goal, the context menu item still dispatches OpenGoal(None).
+    status.native_goal = Some(crate::native_chat::goal::Line {
+        title: "Goal · Running".into(),
+        detail: "Ship composer".into(),
+        active: true,
+        exhausted: false,
+    });
+    port.push_status(status);
+    pane.drain();
+    draw_at(&mut pane, 1100, 640, true);
+    pane.menu_key(now);
+    pane.key(Some(&KeyName::Up), Mods::default(), None, false, now);
+    let ev = pane.key(Some(&KeyName::Enter), Mods::default(), None, false, now);
+    assert_eq!(ev, Some(PaneEvent::OpenGoal(None)));
+
+    // 2. Command palette includes Set goal… / Edit goal… on native tabs and opens the goal dialog.
+    let mut st = crate::state::AppState::new(crate::source::Source::Demo, None, Default::default());
+    st.config.native_agent.endpoints = vec![Endpoint {
+        name: "Test".into(),
+        format: NativeFormat::Anthropic,
+        base_url: "http://127.0.0.1:1".into(),
+        models: vec![NativeModel {
+            id: "claude-sonnet-5-5".into(),
+            context_window: Some(200_000),
+            manual_window: false,
+            efforts: vec!["low".into(), "medium".into(), "high".into()],
+        }],
+        ..Default::default()
+    }];
+    let id = st.open_native_agent_tab(&PathBuf::from("C:\\work\\demo"), None, None).unwrap();
+    st.show_tab(id);
+    st.open_palette();
+    let palette = st.palette.take().unwrap();
+    assert_eq!(palette.label_of(crate::actions::SET_GOAL), Some("Set goal…"));
+    st.command(now, crate::actions::SET_GOAL, None);
+    assert!(matches!(
+        st.dialog,
+        Some(crate::dialogs::Dialog::Name { then: crate::dialogs::NameFor::Goal(gid), .. }) if gid == id
+    ));
+}
+
+#[test]
+fn native_pasted_text_cards_survive_sending_and_reopen() {
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    use claude_switch_agent::fake::{self, FakeModel, Tokens};
+    use claude_switch_agent::{Config, Format, Secret, Session};
+    use crate::native_chat::{Meter, NativePort};
+    use crate::opencode_chat::types::{Port, PromptText};
+
+    let server = FakeModel::start(vec![fake::anthropic_turn(&["Got your pasted log."], &[], Tokens::default())]);
+    let scratch = crate::testing::Scratch::created("cs-native-paste-persist");
+    let history_file = scratch.join("session.jsonl");
+    let make_config = || {
+        let mut config = Config::new(Format::Anthropic, format!("{}/v1", server.url), Secret::new("k"), "sonnet");
+        config.cwd = scratch.to_path_buf();
+        config.claude_home = None;
+        config.system_prompt = "Test.".into();
+        config
+    };
+
+    let pasted_block = "line 1\nline 2\nline 3\nline 4\nline 5\nline 6\n";
+    let prefix = "Check this log:\n";
+    let suffix = "\nWhat failed?";
+    let full = format!("{prefix}{pasted_block}{suffix}");
+    let expected_range = prefix.len()..(prefix.len() + pasted_block.len());
+
+    // 1. Send prompt with a paste card through NativePort backed by a JSONL file.
+    {
+        let (tx, rx) = mpsc::channel();
+        let tx = std::sync::Mutex::new(tx);
+        let wake: crate::opencode_chat_tab::Wake = Arc::new(move || {
+            let _ = tx.lock().unwrap().send(());
+        });
+        let session = Session::open_file("native-paste-1", make_config(), &history_file, wake.clone()).unwrap();
+        let model_ref = ModelRef { provider: "Claude".into(), id: "sonnet".into(), variant: None };
+        let port = NativePort::new(session, model_ref, Some(200_000), Arc::new(Meter::default()), wake);
+        let _ = port.drain();
+        assert!(port.send(Command::Send {
+            operation: 1,
+            id: "msg-paste-1".into(),
+            text: PromptText { full: full.clone(), pastes: vec![expected_range.clone()], ..Default::default() },
+        }));
+
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut items: BTreeMap<ItemId, Item> = BTreeMap::new();
+        let mut idle = false;
+        while Instant::now() < deadline {
+            for u in port.drain() {
+                match u {
+                    Update::Items { reset, upsert, remove, .. } => {
+                        if reset {
+                            items.clear();
+                        }
+                        for (id, item) in upsert {
+                            items.insert(id, item);
+                        }
+                        for id in remove {
+                            items.remove(&id);
+                        }
+                    }
+                    Update::Status(st) => {
+                        if st.run == RunState::Idle
+                            && items.values().any(|i| matches!(i.kind, ItemKind::Assistant { .. }))
+                        {
+                            idle = true;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            if idle {
+                break;
+            }
+            let _ = rx.recv_timeout(Duration::from_millis(50));
+        }
+        assert!(idle, "turn should finish");
+        let sent_pastes = items
+            .values()
+            .find_map(|i| match &i.kind {
+                ItemKind::Prompt { text, pastes, .. } if text == &full => Some(pastes.clone()),
+                _ => None,
+            })
+            .expect("sent prompt item should be present");
+        assert_eq!(sent_pastes, vec![expected_range.clone()], "paste card survives sending");
+    }
+
+    // 2. Reopen the session from the JSONL file and verify the paste card survives reopen.
+    let wake: crate::opencode_chat_tab::Wake = Arc::new(|| {});
+    let reopened = Session::open_file("native-paste-1", make_config(), &history_file, wake.clone()).unwrap();
+    let shown = reopened.shown();
+    let reopened_prompt = shown
+        .iter()
+        .find(|s| matches!(&s.kind, claude_switch_agent::shown::ShownKind::Prompt(t) if t == &full))
+        .expect("reopened prompt must exist in history");
+    assert_eq!(reopened_prompt.pastes, vec![expected_range.clone()], "paste card survives reopen");
+
+    let model_ref = ModelRef { provider: "Claude".into(), id: "sonnet".into(), variant: None };
+    let port2 = NativePort::new(reopened, model_ref, Some(200_000), Arc::new(Meter::default()), wake);
+    let mut reopened_pastes = None;
+    for u in port2.drain() {
+        if let Update::Items { upsert, .. } = u {
+            for (_, item) in upsert {
+                if let ItemKind::Prompt { text, pastes, .. } = item.kind
+                    && text == full
+                {
+                    reopened_pastes = Some(pastes);
+                }
+            }
+        }
+    }
+    assert_eq!(reopened_pastes, Some(vec![expected_range]), "reopened NativePort emits prompt paste ranges");
+}
+
+#[test]
+fn native_next_prompt_suggestion_follows_setting_and_tab_accepts_without_sending() {
+    use std::sync::mpsc;
+    use std::sync::atomic::Ordering;
+    use std::time::Duration;
+
+    use claude_switch_agent::fake::{self, FakeModel, Tokens};
+    use claude_switch_agent::{Config, Format, Secret, Session};
+    use crate::native_chat::{Meter, NativePort};
+    use crate::opencode_chat::types::{Port, PromptText};
+
+    // 1. Composer UI: hidden when setting is off, shown and accepted via Tab (or click) when on.
+    let mut status = native_status();
+    status.next_prompt = Some("Run the unit tests next".into());
+    let (mut pane, port) = make_native_pane(status.clone());
+    let now = Instant::now();
+
+    // Setting off (default): chip is not shown and Tab does not fill it.
+    draw_at(&mut pane, 1100, 640, true);
+    assert!(pane.composer.hit_rect(ToolbarHit::NextPrompt).is_none());
+    pane.key(Some(&KeyName::Tab), Mods::default(), None, false, now);
+    assert_eq!(pane.composer.text(), "");
+
+    // Turn setting on: chip appears and Tab accepts it into the editor without sending.
+    let mut prefs = NativeComposerPrefs::default();
+    prefs.prompt_suggestions = true;
+    pane.composer.native_prefs = prefs;
+    draw_at(&mut pane, 1100, 640, true);
+    assert!(pane.composer.hit_rect(ToolbarHit::NextPrompt).is_some(), "suggestion chip shown when enabled");
+    pane.key(Some(&KeyName::Tab), Mods::default(), None, false, now);
+    assert_eq!(pane.composer.text(), "Run the unit tests next");
+    assert!(port.take_commands().is_empty(), "Tab acceptance must never send");
+
+    // Clicking a new suggestion chip also fills without sending.
+    pane.composer.clear_draft();
+    status.next_prompt = Some("Add a changelog note".into());
+    port.push_status(status.clone());
+    pane.drain();
+    draw_at(&mut pane, 1100, 640, true);
+    let chip = pane.composer.hit_rect(ToolbarHit::NextPrompt).expect("new suggestion chip");
+    click(&mut pane, chip);
+    assert_eq!(pane.composer.text(), "Add a changelog note");
+    assert!(port.take_commands().is_empty());
+
+    // 2. End-to-end stand-in model generation gated by `Meter::prompt_suggestions`.
+    let server = FakeModel::start(vec![
+        fake::anthropic_turn(&["All checks pass."], &[], Tokens::default()),
+        fake::anthropic_turn(&["Inspect the diff before committing"], &[], Tokens::default()),
+    ]);
+    let scratch = crate::testing::Scratch::created("cs-native-next-prompt");
+    let (tx, rx) = mpsc::channel();
+    let tx = std::sync::Mutex::new(tx);
+    let wake: crate::opencode_chat_tab::Wake = Arc::new(move || {
+        let _ = tx.lock().unwrap().send(());
+    });
+    let mut config = Config::new(Format::Anthropic, format!("{}/v1", server.url), Secret::new("k"), "sonnet");
+    config.cwd = scratch.to_path_buf();
+    config.claude_home = None;
+    config.system_prompt = "Test.".into();
+    let session = Session::open("native-suggest-1", config, Default::default(), wake.clone()).unwrap();
+    let meter = Arc::new(Meter::default());
+    meter.prompt_suggestions.store(true, Ordering::Relaxed);
+    let model_ref = ModelRef { provider: "Claude".into(), id: "sonnet".into(), variant: None };
+    let port = NativePort::new(session, model_ref, Some(200_000), meter.clone(), wake);
+    let _ = port.drain();
+    assert!(port.send(Command::Send {
+        operation: 1,
+        id: "msg-suggest-1".into(),
+        text: PromptText { full: "Run the checks".into(), ..Default::default() },
+    }));
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut suggested = None;
+    while Instant::now() < deadline {
+        for u in port.drain() {
+            if let Update::Status(st) = u
+                && st.next_prompt.is_some()
+            {
+                suggested = st.next_prompt;
+            }
+        }
+        if suggested.is_some() {
+            break;
+        }
+        let _ = rx.recv_timeout(Duration::from_millis(50));
+    }
+    assert_eq!(suggested.as_deref(), Some("Inspect the diff before committing"));
+
+    // Turning the setting off clears the suggestion on the next drain.
+    meter.prompt_suggestions.store(false, Ordering::Relaxed);
+    let mut cleared = false;
+    for u in port.drain() {
+        if let Update::Status(st) = u
+            && st.next_prompt.is_none()
+        {
+            cleared = true;
+        }
+    }
+    assert!(cleared, "turning prompt_suggestions off clears status.next_prompt");
+}

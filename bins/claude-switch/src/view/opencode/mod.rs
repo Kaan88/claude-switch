@@ -170,6 +170,12 @@ struct SendNowGate {
     on_its_way: bool,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum WelcomeStart {
+    Command(String),
+    Paste,
+}
+
 #[derive(Clone, Copy, Debug, Default)]
 struct PaneLayout {
     conv: Rect,
@@ -283,6 +289,10 @@ pub struct OpenCodePane {
     tip: Tooltip<usize>,
     outgoing_hover: Option<OutgoingHit>,
     outgoing_pressed: Option<OutgoingHit>,
+    welcome_starts: Vec<(String, WelcomeStart)>,
+    welcome_hits: Vec<(Rect, usize)>,
+    welcome_hover: Option<usize>,
+    welcome_pressed: Option<usize>,
     conv_menu: Option<Menu<u32>>,
     conv_fork_prompt: Option<String>,
     find_input: FieldInput,
@@ -392,6 +402,10 @@ impl OpenCodePane {
             tip: Tooltip::new(),
             outgoing_hover: None,
             outgoing_pressed: None,
+            welcome_starts: Vec::new(),
+            welcome_hits: Vec::new(),
+            welcome_hover: None,
+            welcome_pressed: None,
             conv_menu: None,
             conv_fork_prompt: None,
             find_input: FieldInput::new().labels(EditLabels::ENGLISH).undo_rows(true),
@@ -972,7 +986,9 @@ impl OpenCodePane {
 
     /// Cancels every held drag or button press across the pane without firing actions.
     pub fn lost_press(&mut self) -> bool {
-        let mut changed = self.outgoing_pressed.take().is_some() || self.find_pressed.take().is_some();
+        let mut changed = self.outgoing_pressed.take().is_some()
+            || self.find_pressed.take().is_some()
+            || self.welcome_pressed.take().is_some();
         changed |= self.composer.cancel();
         changed |= self.side_question.cancel();
         changed |= self.find_input.cancel();
@@ -986,6 +1002,7 @@ impl OpenCodePane {
     pub fn pointer_left(&mut self) -> bool {
         self.mouse = (-1.0, -1.0);
         self.outgoing_hover = None;
+        self.welcome_hover = None;
         self.tip.hide();
         self.find_hover = None;
         self.composer.pointer_left();
@@ -1091,68 +1108,93 @@ impl OpenCodePane {
         let asks_gap = if asks_h > 0.0 { 6.0 } else { 0.0 };
 
         let empty_welcome = self.is_welcome();
+        let welcome_starts_h = if empty_welcome
+            && self.native
+            && self.model.agent.is_none()
+            && matches!(self.status.link, LinkState::Ready { .. })
+        {
+            crate::view::chat::welcome::STARTS
+        } else {
+            0.0
+        };
         let bottom_fixed = composer_layout.total_h + notice_line_h + asks_h + asks_gap + revert_h + revert_gap;
         let max_outgoing_h = (main_area.h - bottom_fixed - MIN_CONV_FOR_OUTGOING).max(0.0);
         let outgoing_h = if raw_outgoing_h <= max_outgoing_h { raw_outgoing_h } else { reserve };
 
-        let (conv_rect, welcome_rect, outgoing_rect, asks_rect, revert_rect, composer_top, notice_line_rect) =
-            if empty_welcome {
-                let group_h = WELCOME_H + composer_layout.total_h + notice_line_h;
-                let top = if main_area.h >= group_h + 24.0 {
-                    main_area.y + ((main_area.h - group_h) * 0.44).round()
-                } else {
-                    main_area.y + (main_area.h - composer_layout.total_h - notice_line_h).max(0.0) - WELCOME_H
-                };
-                let welcome = Rect::new(
-                    column.0,
-                    top.max(main_area.y),
-                    column.1,
-                    WELCOME_H.min((top.max(main_area.y) - main_area.y) + WELCOME_H),
-                );
-                let comp_top = (welcome.bottom())
-                    .min(main_area.bottom() - composer_layout.total_h - notice_line_h)
-                    .max(main_area.y);
-                let notice_r = Rect::new(
-                    composer_layout.box_frame.x + 8.0,
-                    comp_top + composer_layout.total_h - 6.0,
-                    (composer_layout.box_frame.w - 16.0).max(0.0),
-                    notice_line_h,
-                );
-                (
-                    Rect::new(main_area.x, main_area.y, main_area.w, 0.0),
-                    welcome,
-                    Rect::default(),
-                    Rect::default(),
-                    Rect::default(),
-                    comp_top,
-                    notice_r,
-                )
+        let (
+            conv_rect,
+            welcome_rect,
+            welcome_starts_rect,
+            outgoing_rect,
+            asks_rect,
+            revert_rect,
+            composer_top,
+            notice_line_rect,
+        ) = if empty_welcome {
+            let group_h = WELCOME_H + composer_layout.total_h + notice_line_h + welcome_starts_h;
+            let top = if main_area.h >= group_h + 24.0 {
+                main_area.y + ((main_area.h - group_h) * 0.44).round()
             } else {
-                let notice_y = main_area.bottom() - notice_line_h;
-                let comp_top = (notice_y - composer_layout.total_h).max(main_area.y);
-                let (bx, bw) = Composer::column_box(main_area, column);
-                let asks_r = if asks_h > 0.0 {
-                    Rect::new(bx, (comp_top - asks_gap - asks_h).max(main_area.y), bw, asks_h)
-                } else {
-                    Rect::default()
-                };
-                let above_asks = if asks_h > 0.0 { asks_r.y } else { comp_top };
-                let rev_r = if revert_h > 0.0 {
-                    Rect::new(bx, (above_asks - revert_gap - revert_h).max(main_area.y), bw, revert_h)
-                } else {
-                    Rect::default()
-                };
-                let above_cards = if revert_h > 0.0 { rev_r.y } else { above_asks };
-                let out_r = if outgoing_h > 0.0 {
-                    Rect::new(column.0, (above_cards - outgoing_h).max(main_area.y), column.1, outgoing_h)
-                } else {
-                    Rect::default()
-                };
-                let conv_bottom = if outgoing_h > 0.0 { out_r.y } else { above_cards };
-                let conv_r = Rect::new(main_area.x, main_area.y, main_area.w, (conv_bottom - main_area.y).max(0.0));
-                let notice_r = Rect::new(bx + 8.0, notice_y - 2.0, (bw - 16.0).max(0.0), notice_line_h);
-                (conv_r, Rect::default(), out_r, asks_r, rev_r, comp_top, notice_r)
+                main_area.y + (main_area.h - composer_layout.total_h - notice_line_h - welcome_starts_h).max(0.0)
+                    - WELCOME_H
             };
+            let welcome = Rect::new(
+                column.0,
+                top.max(main_area.y),
+                column.1,
+                WELCOME_H.min((top.max(main_area.y) - main_area.y) + WELCOME_H),
+            );
+            let comp_top = (welcome.bottom())
+                .min(main_area.bottom() - composer_layout.total_h - notice_line_h - welcome_starts_h)
+                .max(main_area.y);
+            let notice_r = Rect::new(
+                composer_layout.box_frame.x + 8.0,
+                comp_top + composer_layout.total_h - 6.0,
+                (composer_layout.box_frame.w - 16.0).max(0.0),
+                notice_line_h,
+            );
+            let starts_y = comp_top + composer_layout.total_h + notice_line_h;
+            let starts_r = if welcome_starts_h > 0.0 && starts_y + welcome_starts_h <= main_area.bottom() + 2.0 {
+                Rect::new(column.0, starts_y, column.1, welcome_starts_h)
+            } else {
+                Rect::default()
+            };
+            (
+                Rect::new(main_area.x, main_area.y, main_area.w, 0.0),
+                welcome,
+                starts_r,
+                Rect::default(),
+                Rect::default(),
+                Rect::default(),
+                comp_top,
+                notice_r,
+            )
+        } else {
+            let notice_y = main_area.bottom() - notice_line_h;
+            let comp_top = (notice_y - composer_layout.total_h).max(main_area.y);
+            let (bx, bw) = Composer::column_box(main_area, column);
+            let asks_r = if asks_h > 0.0 {
+                Rect::new(bx, (comp_top - asks_gap - asks_h).max(main_area.y), bw, asks_h)
+            } else {
+                Rect::default()
+            };
+            let above_asks = if asks_h > 0.0 { asks_r.y } else { comp_top };
+            let rev_r = if revert_h > 0.0 {
+                Rect::new(bx, (above_asks - revert_gap - revert_h).max(main_area.y), bw, revert_h)
+            } else {
+                Rect::default()
+            };
+            let above_cards = if revert_h > 0.0 { rev_r.y } else { above_asks };
+            let out_r = if outgoing_h > 0.0 {
+                Rect::new(column.0, (above_cards - outgoing_h).max(main_area.y), column.1, outgoing_h)
+            } else {
+                Rect::default()
+            };
+            let conv_bottom = if outgoing_h > 0.0 { out_r.y } else { above_cards };
+            let conv_r = Rect::new(main_area.x, main_area.y, main_area.w, (conv_bottom - main_area.y).max(0.0));
+            let notice_r = Rect::new(bx + 8.0, notice_y - 2.0, (bw - 16.0).max(0.0), notice_line_h);
+            (conv_r, Rect::default(), Rect::default(), out_r, asks_r, rev_r, comp_top, notice_r)
+        };
 
         self.layout = PaneLayout { conv: conv_rect, outgoing: outgoing_rect, asks: asks_rect, revert: revert_rect };
 
@@ -1255,6 +1297,15 @@ impl OpenCodePane {
                 let y = notice_line_rect.y + (i as f32 + 0.5) * NOTICE_LINE_H;
                 p.text(Face::Ui, 11.5, notice_line_rect.x, y, notice, ink, notice_line_rect.w);
             }
+        }
+        // 4b. Starter action pills under the composer on an empty native welcome page.
+        self.welcome_hits.clear();
+        self.welcome_starts.clear();
+        if welcome_starts_rect.h > 0.0 {
+            self.draw_welcome_starts(p, pal, welcome_starts_rect, popup);
+        } else {
+            self.welcome_hover = None;
+            self.welcome_pressed = None;
         }
 
         let composer_box = Rect::new(
@@ -2528,6 +2579,36 @@ impl OpenCodePane {
         self.find_hits.iter().rev().find(|(r, _)| r.contains(x, y)).map(|(_, c)| *c)
     }
 
+    fn hit_welcome(&self, x: f32, y: f32) -> Option<usize> {
+        self.welcome_hits.iter().rev().find(|(r, _)| r.contains(x, y)).map(|(_, i)| *i)
+    }
+
+    fn draw_welcome_starts(&mut self, p: &mut Painter, pal: &Palette, row: Rect, popup: bool) {
+        let has_command = |name: &str| {
+            self.status.client_commands.is_some_and(|list| list.iter().any(|c| c.eq_ignore_ascii_case(name)))
+                || self.status.commands.iter().any(|c| c.name.eq_ignore_ascii_case(name))
+        };
+        let defaults: Vec<&str> = ["init", "review", "sessions", "compact", "context"]
+            .into_iter()
+            .filter(|name| has_command(name))
+            .take(3)
+            .collect();
+        let mut starts: Vec<(String, WelcomeStart)> = crate::view::chat::welcome::select_command_starts(
+            &self.composer.native_prefs.pins,
+            &defaults,
+            has_command,
+        )
+        .into_iter()
+        .map(|name| (format!("/{name}"), WelcomeStart::Command(name)))
+        .collect();
+        starts.push(("Paste a picture".into(), WelcomeStart::Paste));
+        let indexed: Vec<(String, usize)> =
+            starts.iter().enumerate().map(|(i, (label, _))| (label.clone(), i)).collect();
+        let hover = if popup { None } else { self.welcome_hover };
+        crate::view::chat::welcome::draw_start_pills(p, pal, row, &indexed, hover, &mut self.welcome_hits);
+        self.welcome_starts = starts;
+    }
+
     pub fn cursor(&self, x: f32, y: f32) -> Cursor {
         if self.side_question.rect.contains(x, y) && !self.popup_open() {
             return self.side_question.cursor(x, y);
@@ -2562,7 +2643,7 @@ impl OpenCodePane {
                 _ => Cursor::Hand,
             };
         }
-        if self.hit_outgoing(x, y).is_some() {
+        if self.hit_outgoing(x, y).is_some() || self.hit_welcome(x, y).is_some() {
             return Cursor::Hand;
         }
         if let Some(c) = self.ui.pointer_cursor(x, y) {
@@ -2629,6 +2710,11 @@ impl OpenCodePane {
         let prev_out = self.outgoing_hover.clone();
         self.outgoing_hover = self.hit_outgoing(x, y);
         if self.outgoing_hover != prev_out {
+            redraw = true;
+        }
+        let prev_welcome = self.welcome_hover;
+        self.welcome_hover = self.hit_welcome(x, y);
+        if self.welcome_hover != prev_welcome {
             redraw = true;
         }
 
@@ -2847,6 +2933,12 @@ impl OpenCodePane {
             self.outgoing_pressed = Some(hit);
             return Some(PaneEvent::Redraw);
         }
+        if button == Button::Left
+            && let Some(idx) = self.hit_welcome(x, y)
+        {
+            self.welcome_pressed = Some(idx);
+            return Some(PaneEvent::Redraw);
+        }
 
         // 7. Composer box.
         if self.model.agent.is_none() && self.composer.contains(x, y) {
@@ -2947,6 +3039,20 @@ impl OpenCodePane {
         {
             if self.hit_outgoing(x, y).as_ref() == Some(&hit) {
                 return Some(self.activate_outgoing(hit, now));
+            }
+            return Some(PaneEvent::Redraw);
+        }
+        if button == Button::Left
+            && let Some(idx) = self.welcome_pressed.take()
+        {
+            if self.hit_welcome(x, y) == Some(idx)
+                && let Some((_, start)) = self.welcome_starts.get(idx).cloned()
+            {
+                let act = match start {
+                    WelcomeStart::Command(name) => self.composer.fill_starter_command(&name),
+                    WelcomeStart::Paste => self.composer.paste_picture(true),
+                };
+                return self.handle_composer_action(act, now).or(Some(PaneEvent::Redraw));
             }
             return Some(PaneEvent::Redraw);
         }
@@ -3198,7 +3304,11 @@ impl OpenCodePane {
             return Some(PaneEvent::Redraw);
         }
 
-        if tab && (!mods.shift || self.asks.is_empty()) && !self.outgoing_hits.is_empty() {
+        let takes_next_prompt = tab
+            && !mods.shift
+            && self.model.agent.is_none()
+            && self.composer.visible_next_prompt(&self.status).is_some();
+        if tab && !takes_next_prompt && (!mods.shift || self.asks.is_empty()) && !self.outgoing_hits.is_empty() {
             self.outgoing_focus =
                 if mods.shift { self.outgoing_hits.last() } else { self.outgoing_hits.first() }.map(|(_, h)| h.clone());
             self.ui.pointer_lost();
@@ -3209,7 +3319,12 @@ impl OpenCodePane {
             && !self.asks.is_empty()
             && let Some(name) = name
         {
-            if *name == KeyName::Tab && !mods.ctrl && !mods.alt && self.asks.enter_focus(!mods.shift) {
+            if *name == KeyName::Tab
+                && !mods.ctrl
+                && !mods.alt
+                && !takes_next_prompt
+                && self.asks.enter_focus(!mods.shift)
+            {
                 self.ui.pointer_lost();
                 return Some(PaneEvent::Redraw);
             }

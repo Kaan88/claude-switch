@@ -214,6 +214,7 @@ fn each_ending_in_the_provider_request_once() {
                                 id: "user_retry".into(),
                                 prompt: "retry".repeat(4096).into(),
                                 own: true,
+                                pastes: Vec::new(),
                             }))));
                             broken(None);
                             s.settle().unwrap();
@@ -235,6 +236,7 @@ fn each_ending_in_the_provider_request_once() {
                             id: "goal".into(),
                             prompt: "automatic".into(),
                             own: false,
+                            pastes: Vec::new(),
                         }))));
                         if moment == Running && job {
                             // Finish while the automatic round is underway. Even a

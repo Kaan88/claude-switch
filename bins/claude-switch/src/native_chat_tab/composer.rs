@@ -48,6 +48,12 @@ impl AppState {
         }
     }
 
+    pub(crate) fn set_native_prompt_suggestions(&self, on: bool) {
+        for live in self.native_lives.values() {
+            live.meter.prompt_suggestions.store(on, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
     pub(crate) fn set_native_mode(&mut self, id: u64, mode: NativeMode) {
         let Some(folder) = self.tabs.get(id).and_then(|t| t.folder.clone()) else { return };
         if mode == NativeMode::Auto

@@ -425,6 +425,7 @@ impl<'a> Job<'a> {
             Event::Ask { .. }
             | Event::Children
             | Event::Title(_)
+            | Event::NextPrompt(_)
             | Event::Woke
             | Event::ContextWindowLowered { .. } => {}
             Event::Idle(end) => {

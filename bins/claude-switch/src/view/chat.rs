@@ -37,7 +37,7 @@ pub(crate) mod stream;
 pub(super) mod submission;
 mod terminal_card;
 mod undo;
-mod welcome;
+pub(in crate::view) mod welcome;
 
 pub(in crate::view) use super::pasted::{line_breaks, paste_summary};
 pub(crate) use clipboard::copy_text;

@@ -44,6 +44,8 @@ pub enum Event {
     Woke,
     /// The session's title, once the model has named it (`Session::name_itself`).
     Title(String),
+    /// One suggested next prompt after a completed turn (`Session::suggest_next_prompt`).
+    NextPrompt(String),
     /// The endpoint rejected a request as longer than the model's context window, so Switch
     /// lowered the effective window for this model and compacted before retrying.
     ContextWindowLowered { window: u64, previous: Option<u64> },

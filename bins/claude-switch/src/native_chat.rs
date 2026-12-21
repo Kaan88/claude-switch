@@ -75,6 +75,10 @@ pub struct Meter {
     pub(crate) goal: Mutex<Option<goal::Goal>>,
     /// Carry a finished turn's deferred title through a model switch.
     pub(crate) title_waits: std::sync::atomic::AtomicBool,
+    /// Whether next-prompt suggestions are enabled for this native tab (`Settings › Chat`).
+    pub prompt_suggestions: std::sync::atomic::AtomicBool,
+    /// A finished turn waits for an idle next-prompt suggestion request.
+    pub(crate) suggest_waits: std::sync::atomic::AtomicBool,
     pub writer: Mutex<crate::compact_runner::WriterUsage>,
     pub endpoint_changed: std::sync::atomic::AtomicBool,
     pub history_changed: std::sync::atomic::AtomicBool,
@@ -662,16 +666,20 @@ impl Inner {
         let idle = !self.session.is_running();
         let pictures =
             text.pictures.iter().filter_map(|p| Some((p.media_type.clone(), STANDARD.encode(p.bytes()?)))).collect();
-        let prompt = claude_switch_agent::Prompt { text: self.session.mask_text(&text.full), pictures };
+        let (masked_text, pastes) = match self.session.masked(&text.full) {
+            std::borrow::Cow::Borrowed(_) => (text.full.clone(), text.pastes.clone()),
+            std::borrow::Cow::Owned(clean) => (clean, Vec::new()),
+        };
+        let prompt = claude_switch_agent::Prompt { text: masked_text, pictures };
         let submission = if let Some(expected) = expected {
             self.session.prepare_action().and_then(|_| {
                 let boundary = self.session.undo_boundary();
                 confirmed_undo(boundary.as_ref().map(|b| &b.staged), expected, &self.session)
                     .map_err(ActionError::Undo)?;
-                self.send_as(&id, prompt, boundary.as_ref(), text.handover)
+                self.send_as(&id, prompt, pastes, boundary.as_ref(), text.handover)
             })
         } else {
-            self.send_as(&id, prompt, None, text.handover)
+            self.send_as(&id, prompt, pastes, None, text.handover)
         };
         // A preflight for undo can reload the file before the send is attempted.
         if matches!(submission, Ok(false)) || (submission.is_err() && self.session.has_submission(&id)) {
@@ -1258,13 +1266,14 @@ impl Inner {
         &self,
         id: &str,
         prompt: claude_switch_agent::Prompt,
+        pastes: Vec<std::ops::Range<usize>>,
         confirmed: Option<&claude_switch_agent::session::UndoBoundary>,
         handover: bool,
     ) -> Result<bool, claude_switch_agent::session::ActionError> {
         if handover {
-            self.session.try_send_handover_with_id(id.to_owned(), prompt, confirmed)
+            self.session.try_send_handover_with_id_and_pastes(id.to_owned(), prompt, pastes, confirmed)
         } else {
-            self.session.try_send_with_id(id.to_owned(), prompt, confirmed)
+            self.session.try_send_with_id_and_pastes(id.to_owned(), prompt, pastes, confirmed)
         }
     }
 
@@ -1315,6 +1324,10 @@ impl Inner {
         self.meter.limit.lock().unwrap().clear();
         if let Some(goal) = self.meter.goal.lock().unwrap().as_mut() {
             goal.pause("Paused");
+        }
+        self.meter.suggest_waits.store(false, std::sync::atomic::Ordering::Relaxed);
+        if self.status.next_prompt.take().is_some() {
+            self.status_changed = true;
         }
         let active = self.session.is_running() || self.session.is_asking();
         self.session.stop();
@@ -1367,7 +1380,13 @@ impl Inner {
                     self.status_changed = true;
                 }
             }
-            Event::Calling | Event::Declined { .. } => {}
+            Event::Calling => {
+                self.meter.suggest_waits.store(false, std::sync::atomic::Ordering::Relaxed);
+                if self.status.next_prompt.take().is_some() {
+                    self.status_changed = true;
+                }
+            }
+            Event::Declined { .. } => {}
             Event::Usage(u) | Event::OtherUsage(u) => {
                 if matches!(e, Event::Usage(_)) && self.status.retry.take().is_some() {
                     self.status_changed = true;
@@ -1436,6 +1455,17 @@ impl Inner {
                 self.status.title = Some(self.session.mask_text(&title));
                 self.status_changed = true;
             }
+            Event::NextPrompt(text) => {
+                if self.meter.prompt_suggestions.load(std::sync::atomic::Ordering::Relaxed)
+                    && self.status.run == RunState::Idle
+                {
+                    let next = Some(self.session.mask_text(&text));
+                    if self.status.next_prompt != next {
+                        self.status.next_prompt = next;
+                        self.status_changed = true;
+                    }
+                }
+            }
             Event::ContextWindowLowered { window, .. } => {
                 self.apply_window(Some(window));
                 self.meter.lowered_window.store(window, std::sync::atomic::Ordering::Release);
@@ -1495,6 +1525,9 @@ impl Inner {
                 let reason = match end {
                     End::Done => {
                         self.meter.title_waits.store(true, std::sync::atomic::Ordering::Release);
+                        if self.meter.prompt_suggestions.load(std::sync::atomic::Ordering::Relaxed) {
+                            self.meter.suggest_waits.store(true, std::sync::atomic::Ordering::Release);
+                        }
                         None
                     }
                     End::Stopped => None,
@@ -1794,11 +1827,26 @@ impl Inner {
         self.advance_goal(
             !switching && !invalid && idle && self.status.run == RunState::Idle && self.status.native_limit.is_none(),
         );
+        if !self.meter.prompt_suggestions.load(std::sync::atomic::Ordering::Relaxed) {
+            self.meter.suggest_waits.store(false, std::sync::atomic::Ordering::Relaxed);
+            if self.status.next_prompt.take().is_some() {
+                self.status_changed = true;
+            }
+        }
         if !switching
             && !self.goal_may_call()
             && self.meter.title_waits.swap(false, std::sync::atomic::Ordering::AcqRel)
         {
             self.session.name_itself();
+        }
+        if !switching
+            && !invalid
+            && idle
+            && !self.goal_may_call()
+            && self.meter.prompt_suggestions.load(std::sync::atomic::Ordering::Relaxed)
+            && self.meter.suggest_waits.swap(false, std::sync::atomic::Ordering::AcqRel)
+        {
+            self.session.suggest_next_prompt();
         }
         let idle = idle
             && self.status.run == RunState::Idle
@@ -2439,7 +2487,7 @@ fn item(s: &Shown, running: bool) -> Item {
             text: text.clone(),
             // Undo goes to a prompt by its message id.
             uuid: s.message_id.clone(),
-            pastes: Vec::new(),
+            pastes: s.pastes.clone(),
             pictures: Vec::new(),
             synthetic: false,
             queued: false,

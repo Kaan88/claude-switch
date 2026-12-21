@@ -101,6 +101,10 @@ const TITLER: &str = "You name chat sessions. Reply with a title for the convers
 user's message below: at most eight words, in the language of the message, no quotes, no full stop, \
 nothing else.";
 
+const NEXT_PROMPT: &str = "You suggest one short follow-up prompt the user might send next after this \
+conversation turn. Reply with a single plain-text prompt under 100 characters, in the user's \
+language, no quotes, no bullet, no prefix, nothing else. Reply with NONE if no clear follow-up fits.";
+
 /// Makes the context of a session's tools. With `resolved` the user's folders are looked up where
 /// they are, each as the system resolves it too; otherwise they are taken as the configuration
 /// names them, and nothing is touched.
@@ -265,6 +269,50 @@ pub(crate) fn clean_title(answer: &str) -> Option<String> {
     Some(out)
 }
 
+/// The last user prompt and the assistant answer that followed it, clipped for a suggestion call.
+fn last_exchange(conversation: &Conversation) -> Option<(String, String)> {
+    let messages = conversation.messages();
+    let user_idx = messages.iter().rposition(|m| {
+        m.role == rmcp::model::Role::User && m.is_user_visible() && !m.is_tool_response() && !crate::news::is_news(m)
+    })?;
+    let user_text = messages[user_idx]
+        .content
+        .iter()
+        .filter_map(|c| match c {
+            MessageContent::Text(t) => Some(crate::steer::unwrap(&t.text)),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    let answer_text = messages[user_idx + 1..]
+        .iter()
+        .filter(|m| m.role == rmcp::model::Role::Assistant && m.is_user_visible())
+        .flat_map(|m| m.content.iter())
+        .filter_map(|c| match c {
+            MessageContent::Text(t) => Some(t.text.as_str()),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    let user_text = user_text.trim();
+    let answer_text = answer_text.trim();
+    (!user_text.is_empty() && !answer_text.is_empty())
+        .then(|| (user_text.chars().take(2000).collect(), answer_text.chars().take(2000).collect()))
+}
+
+/// One short follow-up prompt line: no quotes, bullets or "NONE", at most 120 characters.
+pub(crate) fn clean_suggestion(answer: &str) -> Option<String> {
+    let line = answer.lines().map(str::trim).find(|l| !l.is_empty())?;
+    let line = line
+        .trim_start_matches(['-', '*', '•', '>', ' '])
+        .trim_matches(|c: char| matches!(c, '"' | '\'' | '`' | '“' | '”') || c.is_whitespace());
+    if line.is_empty() || line.eq_ignore_ascii_case("none") || line.eq_ignore_ascii_case("none.") {
+        return None;
+    }
+    let out: String = line.chars().take(120).collect();
+    Some(out.trim().to_owned()).filter(|s| !s.is_empty())
+}
+
 pub struct Session {
     owner: bool,
     inner: Arc<Inner>,
@@ -308,6 +356,8 @@ struct Inner {
     temp_undo: bool,
     /// A title request is out or done: asked once per session.
     titling: Arc<AtomicBool>,
+    /// Conversation version for which a next-prompt suggestion was already requested.
+    suggested_version: Mutex<Option<u64>>,
     /// What the tab should say about the instruction files, until it takes them.
     notes: Mutex<Vec<crate::instructions::Note>>,
     /// Whether everything the turn that ended last streamed is in the stored conversation. Said
@@ -376,6 +426,7 @@ pub(crate) struct Submission {
     own: bool,
     id: String,
     pub(crate) prompt: Prompt,
+    pub(crate) pastes: Vec<std::ops::Range<usize>>,
 }
 
 impl Submission {
@@ -384,6 +435,17 @@ impl Submission {
         message.id = Some(self.id.clone());
         if self.own {
             message.metadata.set_operation_note("background", "own", serde_json::json!(true));
+        }
+        if !self.pastes.is_empty() {
+            let text_len = message
+                .content
+                .iter()
+                .filter_map(|c| match c {
+                    MessageContent::Text(t) if !t.text.is_empty() => Some(crate::steer::unwrap(&t.text).len()),
+                    _ => None,
+                })
+                .sum();
+            crate::history::set_pastes(&mut message, text_len, &self.pastes);
         }
         message
     }
@@ -1084,6 +1146,7 @@ impl Session {
             undo,
             temp_undo,
             titling,
+            suggested_version: Mutex::new(None),
             streamed_saved: AtomicBool::new(true),
             unsaved: Mutex::default(),
             subagents,
@@ -1699,6 +1762,56 @@ impl Session {
         });
     }
 
+    /// Asks the model, once per idle conversation version, for a short next-prompt suggestion with
+    /// no tools (`Event::NextPrompt` when it comes). Respects Stop, call budget and spare capacity.
+    pub fn suggest_next_prompt(&self) {
+        let version = self.inner.store.version();
+        let Some((user, answer)) = last_exchange(&self.inner.store.snapshot()) else { return };
+        let state = self.inner.state.lock().unwrap();
+        if state.closed || state.running || !state.asking.is_empty() || self.inner.admission(&state).is_err() {
+            return;
+        }
+        if !self.inner.calls.spare() {
+            return;
+        }
+        {
+            let mut last = self.inner.suggested_version.lock().unwrap();
+            if *last == Some(version) {
+                return;
+            }
+            *last = Some(version);
+        }
+        if self.inner.calls.calling(Caller::Title).is_err() {
+            return;
+        }
+        drop(state);
+        let inner = self.inner.clone();
+        let weak = Arc::downgrade(&inner);
+        crate::runtime::get().spawn(async move {
+            let Ok(config) = inner.own_config() else { return };
+            let Ok(client) = provider::build(&config) else { return };
+            let redactor = inner.redactor();
+            let ask = Message::user().with_text(format!(
+                "User: {}\n\nAssistant: {}",
+                redactor.text(&user),
+                redactor.text(&answer),
+            ));
+            drop(inner);
+            let Ok((reply, _)) = client.provider.complete(&client.model, NEXT_PROMPT, &[ask], &[]).await else {
+                return;
+            };
+            let Some(inner) = weak.upgrade() else { return };
+            let Some(suggestion) = clean_suggestion(&inner.redactor().text(&reply.as_concat_text())) else {
+                return;
+            };
+            let state = inner.state.lock().unwrap();
+            if !state.closed && !state.running && state.asking.is_empty() && inner.store.version() == version {
+                drop(state);
+                inner.events.push([Event::NextPrompt(suggestion)]);
+            }
+        });
+    }
+
     /// Sends a message. While a turn runs it waits and goes when the turn ends. While calls wait
     /// for an answer, they are left unrun and the message starts the next turn. Returns its id.
     pub fn send(&self, prompt: impl Into<Prompt>) -> String {
@@ -1716,12 +1829,12 @@ impl Session {
 
     /// Submit with a caller's id. Returns false if the prompt was already recorded.
     pub fn send_with_id(&self, id: String, prompt: impl Into<Prompt>) -> bool {
-        self.sent(Submission { own: self.inner.caller == Caller::Parent, id, prompt: prompt.into() })
+        self.sent(Submission { own: self.inner.caller == Caller::Parent, id, prompt: prompt.into(), pastes: Vec::new() })
     }
 
     /// A handover's first message with a caller's id. Returns false if it was already recorded.
     pub fn send_handover_with_id(&self, id: String, prompt: impl Into<Prompt>) -> bool {
-        self.sent(Submission { own: false, id, prompt: prompt.into() })
+        self.sent(Submission { own: false, id, prompt: prompt.into(), pastes: Vec::new() })
     }
 
     /// `send_with_id` and `send_handover_with_id`: what could not be given to the session comes
@@ -1755,7 +1868,18 @@ impl Session {
         prompt: impl Into<Prompt>,
         confirmed: Option<&UndoBoundary>,
     ) -> Result<bool, ActionError> {
-        self.submit(Submission { own: self.inner.caller == Caller::Parent, id, prompt: prompt.into() }, confirmed)
+        self.try_send_with_id_and_pastes(id, prompt, Vec::new(), confirmed)
+    }
+
+    /// Submit with the pane's checkpoint id and pasted-text byte ranges to keep as cards.
+    pub fn try_send_with_id_and_pastes(
+        &self,
+        id: String,
+        prompt: impl Into<Prompt>,
+        pastes: Vec<std::ops::Range<usize>>,
+        confirmed: Option<&UndoBoundary>,
+    ) -> Result<bool, ActionError> {
+        self.submit(Submission { own: self.inner.caller == Caller::Parent, id, prompt: prompt.into(), pastes }, confirmed)
     }
 
     /// A handover's first message with the pane's checkpoint id, as `try_send_with_id`: the user's
@@ -1766,7 +1890,18 @@ impl Session {
         prompt: impl Into<Prompt>,
         confirmed: Option<&UndoBoundary>,
     ) -> Result<bool, ActionError> {
-        self.submit(Submission { own: false, id, prompt: prompt.into() }, confirmed)
+        self.try_send_handover_with_id_and_pastes(id, prompt, Vec::new(), confirmed)
+    }
+
+    /// A handover's first message with the pane's checkpoint id and pasted-text byte ranges.
+    pub fn try_send_handover_with_id_and_pastes(
+        &self,
+        id: String,
+        prompt: impl Into<Prompt>,
+        pastes: Vec<std::ops::Range<usize>>,
+        confirmed: Option<&UndoBoundary>,
+    ) -> Result<bool, ActionError> {
+        self.submit(Submission { own: false, id, prompt: prompt.into(), pastes }, confirmed)
     }
 
     /// Whether this prompt id was recorded, even if its turn failed or was undone.
@@ -1778,7 +1913,7 @@ impl Session {
         let id = format!("msg_{}", uuid::Uuid::new_v4());
         let mut prompt = prompt.into();
         prompt.text = self.mask_text(&prompt.text);
-        self.submit_inner(Submission { id, prompt, own: false }, None, true).unwrap_or(false)
+        self.submit_inner(Submission { id, prompt, own: false, pastes: Vec::new() }, None, true).unwrap_or(false)
     }
 
     pub(crate) fn used_keys(&self) -> crate::redact::Redactor {
@@ -2197,13 +2332,23 @@ impl Session {
         let keys = self.inner.redactor();
         let mut shown = crate::shown::shown(&self.conversation());
         for item in &mut shown {
-            let mask = |t: &mut String| {
+            let mask = |t: &mut String| -> bool {
                 if let std::borrow::Cow::Owned(clean) = keys.text(t) {
                     *t = clean;
+                    true
+                } else {
+                    false
                 }
             };
             match &mut item.kind {
-                Prompt(t) | Answer(t) | Thought(t) | Error(t) | Compacted(t) | Background(t) => mask(t),
+                Prompt(t) => {
+                    if mask(t) {
+                        item.pastes.clear();
+                    }
+                }
+                Answer(t) | Thought(t) | Error(t) | Compacted(t) | Background(t) => {
+                    mask(t);
+                }
                 Tool { input, result, name, .. } => {
                     mask(name);
                     keys.json(input);

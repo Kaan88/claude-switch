@@ -691,6 +691,8 @@ pub struct RetryStatus {
 pub struct Status {
     pub(crate) native_limit: Option<crate::native_chat::limit::Line>,
     pub(crate) native_goal: Option<crate::native_chat::goal::Line>,
+    /// One suggested follow-up prompt after a completed native turn (accepted with Tab).
+    pub next_prompt: Option<String>,
     /// Unfinished answer and reasoning parts in the visible transcript.
     pub streaming: Vec<ItemId>,
     pub link: LinkState,
