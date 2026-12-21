@@ -737,6 +737,43 @@ pub(crate) mod tree {
                 .clone()
         }
 
+        /// Requests termination without blocking and hands reaping to a shared background
+        /// reaper thread so owners without a waiter thread (such as MCP servers) never leave
+        /// zombie processes on failed connect, replacement, or final drop (B2).
+        pub(crate) fn reap_async(self) {
+            let _ = self.request_end();
+            let Some(owned) = self.state.lock().unwrap().owned.take() else {
+                return;
+            };
+            static REAPER: OnceLock<std::sync::mpsc::Sender<(Child, Registration)>> = OnceLock::new();
+            let tx = REAPER.get_or_init(|| {
+                let (tx, rx) = std::sync::mpsc::channel::<(Child, Registration)>();
+                let _ = std::thread::Builder::new().name("unix-tree-reaper".into()).spawn(move || {
+                    let mut pending: Vec<(Child, Registration)> = Vec::new();
+                    loop {
+                        if pending.is_empty() {
+                            match rx.recv() {
+                                Ok(item) => pending.push(item),
+                                Err(_) => break,
+                            }
+                        }
+                        while let Ok(item) = rx.try_recv() {
+                            pending.push(item);
+                        }
+                        pending.retain_mut(|(child, _)| matches!(child.try_wait(), Ok(None)));
+                        if !pending.is_empty() {
+                            std::thread::sleep(Duration::from_millis(10));
+                        }
+                    }
+                });
+                tx
+            });
+            if let Err(std::sync::mpsc::SendError((mut child, registration))) = tx.send(owned) {
+                drop(registration);
+                let _ = child.try_wait();
+            }
+        }
+
         /// Ends the process and waits for it in tests.
         #[cfg(test)]
         pub fn end(&self) {
@@ -1056,6 +1093,23 @@ pub(crate) mod tree {
                     )
                 })
                 .clone()
+        }
+
+        /// Requests termination without blocking and hands draining to a shared background
+        /// reaper thread so owners without a waiter thread never block the UI thread (B2).
+        pub(crate) fn reap_async(self) {
+            let _ = self.request_end();
+            static REAPER: OnceLock<std::sync::mpsc::Sender<Tree>> = OnceLock::new();
+            let tx = REAPER.get_or_init(|| {
+                let (tx, rx) = std::sync::mpsc::channel::<Tree>();
+                let _ = std::thread::Builder::new().name("win-tree-reaper".into()).spawn(move || {
+                    while let Ok(tree) = rx.recv() {
+                        let _ = tree.drain_end(Duration::from_secs(2));
+                    }
+                });
+                tx
+            });
+            let _ = tx.send(self);
         }
 
         /// Terminates and drains the tree in tests that drive `Tree` directly without a waiter thread.
