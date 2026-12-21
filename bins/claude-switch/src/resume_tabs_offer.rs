@@ -127,6 +127,18 @@ impl AppState {
             && self.win_file.restore_tabs == RestoreTabs::Ask
     }
 
+    /// Rows owned by this window's live tabs, with native-opening placeholders supplied by their
+    /// `NativeOpenJob` (with live draft, pictures, and active state) plus any waiting native
+    /// endpoint pickers owned by this window (review-6 point 1).
+    pub(super) fn own_tab_rows(&self, launched: bool) -> Vec<Entry> {
+        let extra = self
+            .native_open_jobs
+            .iter()
+            .filter_map(|j| self.native_open_job_save_entry(j))
+            .chain(self.pending_native_endpoints.iter().filter_map(|p| p.save_entry()));
+        super::autosave::union(super::rows(&self.tabs, launched), extra)
+    }
+
     /// The rows to write: the open tabs (`own`), then what is kept beside them (the offer not
     /// yet answered, a tab waiting for its question, a crashed first window's tabs). An offer
     /// that waits while this window has tabs of its own is being ignored in this run: its rows

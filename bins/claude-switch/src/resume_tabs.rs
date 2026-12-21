@@ -687,6 +687,13 @@ impl Entry {
         )
     }
 
+    /// True when any saved draft or held message on this row had a picture that failed or timed out.
+    pub(crate) fn has_unavailable_picture(&self) -> bool {
+        self.opencode_chat.as_ref().is_some_and(|c| {
+            c.draft.as_ref().is_some_and(|d| d.prompt.unavailable) || c.unsent.iter().any(|u| u.text.unavailable)
+        })
+    }
+
     fn saved_opencode_id(&self) -> Option<&str> {
         self.opencode_chat
             .as_ref()
@@ -938,17 +945,20 @@ pub(crate) fn native_resume_snapshot(tabs: &Tabs) -> impl FnOnce(&mut AppState) 
 }
 
 /// Captures `rows_to_save` through the real encoder (including picture files) and returns
-/// `(encoded_json, restore_fn)` that decodes and restores native rows into a fresh `AppState`.
+/// `(encoded_json, restore_fn)` that decodes and restores ALL saved row kinds (native, OpenCode,
+/// Claude) into a fresh `AppState` without hiding non-native rows.
 #[cfg(test)]
 pub(crate) fn save_and_restore_all_native_rows(st: &AppState) -> (String, impl FnOnce(&mut AppState) + use<>) {
     let mut files = pictures::Files::new();
-    let all_rows = st.rows_to_save(rows(&st.tabs, false));
+    let all_rows = st.rows_to_save(st.own_tab_rows(false));
     let text = encode_with(all_rows, &mut files);
     let text_for_restore = text.clone();
     let restore = move |next: &mut AppState| {
         for entry in decode_with(&text_for_restore, &files) {
             if let Some(native) = entry.native.clone() {
                 next.restore_native(entry, native);
+            } else if entry.opencode {
+                next.restore_opencode(entry);
             }
         }
         next.drain_native_open_jobs();
@@ -959,6 +969,23 @@ pub(crate) fn save_and_restore_all_native_rows(st: &AppState) -> (String, impl F
 #[cfg(test)]
 pub(crate) fn decode_native_count(text: &str) -> usize {
     decode(text).into_iter().filter(|e| e.native.is_some()).count()
+}
+
+#[cfg(test)]
+pub(crate) fn saved_tabs_path_for_test(source: &Source) -> Option<PathBuf> {
+    path(source)
+}
+
+#[cfg(test)]
+pub(crate) fn private_tabs_path_for_test(st: &AppState) -> Option<PathBuf> {
+    st.private_side_path()
+}
+
+#[cfg(test)]
+pub(crate) fn restore_from_saved_file(st: &mut AppState) {
+    st.load_tab_restore();
+    st.begin_tab_restore(Instant::now());
+    st.drain_native_open_jobs();
 }
 
 #[cfg(test)]
@@ -1304,6 +1331,7 @@ fn path(source: &Source) -> Option<PathBuf> {
     source.window_file().map(|p| p.with_file_name("terminal-tabs.json"))
 }
 
+#[cfg(test)]
 fn snapshot(tabs: &Tabs) -> Vec<Entry> {
     rows(tabs, false)
 }
@@ -1462,6 +1490,11 @@ fn rows(tabs: &Tabs, launched: bool) -> Vec<Entry> {
                     }
                 }
                 return Some(row);
+            }
+            if t.native_opening.is_some() {
+                // Native-opening placeholders are serialized solely by their `NativeOpenJob`
+                // (`native_open_job_save_entry`), never as OpenCode chat rows.
+                return None;
             }
             if let Some(pane) = &t.opencode_chat
                 && t.flipping.is_none()
@@ -2170,7 +2203,7 @@ impl AppState {
         // (closing with new tabs open does not answer it) and the tabs of a first window that
         // ended without closing. Each stays until it is reopened or dismissed, or was offered and
         // ignored in too many runs (`offer`).
-        let mut rows = self.rows_to_save(snapshot(&self.tabs));
+        let mut rows = self.rows_to_save(self.own_tab_rows(false));
         if restarting && self.win_file.restore_tabs == RestoreTabs::Never {
             for row in &mut rows {
                 if row.opencode_companion.is_some() {
@@ -2287,7 +2320,7 @@ impl AppState {
             let own = if self.win_file.restore_tabs == RestoreTabs::Never {
                 self.update_retry_rows()
             } else {
-                self.rows_to_save(rows(&self.tabs, true))
+                self.rows_to_save(self.own_tab_rows(true))
             };
             if let Err(e) = self.commit_tab_rows(&file, own) {
                 self.error("Could not clear the saved tabs", e.to_string());
@@ -2336,7 +2369,7 @@ impl AppState {
                         let own = if self.win_file.restore_tabs == RestoreTabs::Never {
                             self.update_retry_rows()
                         } else {
-                            self.rows_to_save(rows(&self.tabs, true))
+                            self.rows_to_save(self.own_tab_rows(true))
                         };
                         if let Err(e) = self.commit_tab_rows(&file, own) {
                             self.restore.pending.extend(self.restore.deferred.drain(deferred_before..));
@@ -2360,7 +2393,7 @@ impl AppState {
                 for row in &mut self.restore.pending {
                     row.offered = offered;
                 }
-                let snapshot = self.rows_to_save(rows(&self.tabs, true));
+                let snapshot = self.rows_to_save(self.own_tab_rows(true));
                 if let Err(e) = self.commit_tab_rows(&file, snapshot) {
                     self.restore.deferred.append(&mut self.restore.pending);
                     self.error("Could not prepare automatic reopen", e.to_string());
@@ -3303,7 +3336,15 @@ impl AppState {
             let folder = claude_switch_core::sessions::folder_name(&item.cwd);
             let sid = item.native.as_ref().map(|n| n.session.as_str()).unwrap_or(&item.id);
             let draft_note = if item.has_saved_draft() { " Its draft was kept for recovery." } else { "" };
-            self.warn("Saved native tab was not reopened", format!("{folder} · {sid}: {reason}.{draft_note}"));
+            let picture_note = if item.has_unavailable_picture() {
+                " A picture could not be kept and must be pasted again."
+            } else {
+                ""
+            };
+            self.warn(
+                "Saved native tab was not reopened",
+                format!("{folder} · {sid}: {reason}.{draft_note}{picture_note}"),
+            );
         }
     }
 
