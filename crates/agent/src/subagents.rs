@@ -314,9 +314,12 @@ impl Subagents {
     }
 
     pub(crate) fn answer_card(&self, child: &str, call: &str, policy: Option<&str>, answer: Answer) -> bool {
+        self.finish_card(child, call, |session| session.answer_card(call, policy, answer, || {}))
+    }
+    pub(crate) fn finish_card(&self, child: &str, call: &str, answer: impl FnOnce(&crate::Session) -> bool) -> bool {
         let Some(c) = self.find(child) else { return false };
         let Some(session) = c.session.get() else { return false };
-        if !session.answer_card(call, policy, answer, || {}) {
+        if !answer(session) {
             return false;
         }
         {

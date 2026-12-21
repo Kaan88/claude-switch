@@ -166,6 +166,7 @@ impl AppState {
         if anim.animates()
             && !anim.group_due(WINDOW, now)
             && !self.tabs.activity.paused
+            && self.tabs.activity.surface_scouts.is_empty()
             && self.tabs.activity.repaint(p, self.pal(), damage, |p| windowlook::draw_tip(self, p, window))
         {
             anim.keep_group(WINDOW);
@@ -425,6 +426,9 @@ impl AppState {
                 if time("autosave_tick", || self.autosave_tick(now)) {
                     cx.request_redraw_all();
                 }
+                if time("take_native_open_jobs", || self.take_native_open_jobs(now)) {
+                    cx.request_redraw_all();
+                }
                 if self.marks_flush_at.is_some_and(|at| at <= now) {
                     time("save_marks", || self.save_marks_soon());
                     if self.info.is_some() {
@@ -579,6 +583,7 @@ impl AppState {
                     | time("take_delete_jobs", || self.take_delete_jobs(cx.now()))
                     | time("take_claude_code_jobs", || crate::dialogs::take_claude_code_jobs(self))
                     | time("take_native_handovers", || self.take_native_handovers())
+                    | time("take_native_open_jobs", || self.take_native_open_jobs(cx.now()))
                     | time("cc_update_tick", || self.cc_update_tick(cx.now()))
                     | time("cc_after_event", || self.cc_after_event(cx.now()))
                     | time("shell_open_failures", || self.shell_open_failures());

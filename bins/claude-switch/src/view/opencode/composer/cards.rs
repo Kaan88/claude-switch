@@ -204,7 +204,7 @@ impl Composer {
     fn expand_draft(&self) -> DraftText {
         let text = self.editor.text();
         let mut draft = self.cards.current.expand(text, 0..text.len());
-        draft.prompt.unavailable = self.pictures.iter().any(super::pictures::Chip::is_unavailable);
+        draft.prompt.unavailable = self.pictures.iter().any(|p| p.is_unavailable() || p.is_failed());
         draft.prompt.pictures = self
             .pictures
             .iter()

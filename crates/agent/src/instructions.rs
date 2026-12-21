@@ -13,6 +13,7 @@ use crate::tools::{Context, Open};
 
 /// The most project instructions sent, in bytes, all files together.
 pub const PROJECT_LIMIT: usize = 64 * 1024;
+const MEMORY_LIMIT: usize = 25 * 1024;
 /// The most of the global file sent, in bytes.
 pub const GLOBAL_LIMIT: usize = 32 * 1024;
 /// A file over this many bytes is long: the agent and the user are told.
@@ -96,6 +97,7 @@ pub struct Note {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NoteKind {
+    Memory,
     /// Only its first part is sent; the allowance it went over.
     Cut(usize),
     /// Nothing of it is sent; the allowance that was used up.
@@ -119,6 +121,7 @@ impl Note {
         let name = self.path.file_name().unwrap_or_default().to_string_lossy();
         let (size, place) = (kib(self.size), self.path.display());
         match self.kind {
+            NoteKind::Memory => format!("Loaded project memory from {place}"),
             NoteKind::Cut(limit) => {
                 format!("{name} is {size}: only its start is sent, the limit is {}. {place}", kib(limit as u64))
             }
@@ -152,6 +155,7 @@ impl Note {
     /// state passes for one that can ([`key_comes_and_goes`]).
     pub fn key(&self) -> String {
         let kind = match self.kind {
+            NoteKind::Memory => "memory",
             NoteKind::Cut(_) => "cut",
             NoteKind::LeftOut(_) => "left-out",
             NoteKind::Long => "long",
@@ -285,7 +289,158 @@ struct File {
     more: bool,
 }
 
+fn memory_key(folder: &Path) -> Option<String> {
+    Some(folder.to_str()?.chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '-' }).collect())
+}
+
+/// Verifies that `project_dir` unambiguously belongs to `folder` using complete evidence (B21,
+/// Blocker 15): checks `sessions-index.json` (if present, must be readable valid JSON) AND scans
+/// EVERY `.jsonl` transcript in `project_dir` completely (no line cutoff, no early stop).
+/// Any directory/file read error, malformed record, unresolvable `cwd`, or conflicting `cwd`
+/// fails closed (`false`). Folder equality uses real filesystem identity (`permission_folder_key`).
+fn project_dir_matches_folder(project_dir: &Path, folder: &Path) -> bool {
+    let Some(expected_key) = claude_switch_core::config::permission_folder_key(folder) else {
+        return false;
+    };
+    let mut matched = false;
+    let check_candidate = |raw: &str, matched: &mut bool| -> bool {
+        let Some(cand_key) = claude_switch_core::config::permission_folder_key(Path::new(raw)) else {
+            return false;
+        };
+        if cand_key == expected_key {
+            *matched = true;
+            true
+        } else {
+            false
+        }
+    };
+
+    // 1. Check `sessions-index.json` if it exists (any error reading/parsing it fails closed).
+    let index_path = project_dir.join("sessions-index.json");
+    match std::fs::symlink_metadata(&index_path) {
+        Ok(_) => {
+            let Ok(bytes) = std::fs::read(&index_path) else {
+                return false;
+            };
+            let Ok(v) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
+                return false;
+            };
+            if let Some(orig) = v.get("originalPath")
+                && !orig.is_null()
+            {
+                let Some(p) = orig.as_str().filter(|s| !s.is_empty()) else {
+                    return false;
+                };
+                if !check_candidate(p, &mut matched) {
+                    return false;
+                }
+            }
+            if let Some(entries) = v["entries"].as_array() {
+                for e in entries {
+                    // Section 5: an index entry without a usable projectPath is incomplete
+                    // evidence -> fail closed rather than assuming it belongs to `folder`.
+                    let Some(p) = e["projectPath"].as_str().filter(|s| !s.is_empty()) else {
+                        return false;
+                    };
+                    if !check_candidate(p, &mut matched) {
+                        return false;
+                    }
+                }
+            }
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(_) => return false,
+    }
+
+    // 2. Scan EVERY `.jsonl` transcript in `project_dir` completely; fail closed on any I/O or
+    //    parse error, any unresolvable `cwd`, or any conflicting `cwd` anywhere in any file.
+    let Ok(rd) = std::fs::read_dir(project_dir) else {
+        return false;
+    };
+    for entry in rd {
+        let Ok(entry) = entry else {
+            return false;
+        };
+        let path = entry.path();
+        if path.extension().and_then(|e| e.to_str()) != Some("jsonl") {
+            continue;
+        }
+        let Ok(meta) = std::fs::symlink_metadata(&path) else {
+            return false;
+        };
+        if !meta.is_file() {
+            continue;
+        }
+        let Ok(file) = std::fs::File::open(&path) else {
+            return false;
+        };
+        let reader = std::io::BufReader::new(file);
+        use std::io::BufRead as _;
+        let mut file_has_cwd = false;
+        for line_res in reader.lines() {
+            let Ok(line) = line_res else {
+                return false;
+            };
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let Ok(v) = serde_json::from_str::<serde_json::Value>(trimmed) else {
+                return false;
+            };
+            if let Some(cwd) = v.get("cwd").and_then(serde_json::Value::as_str).filter(|s| !s.is_empty()) {
+                if !check_candidate(cwd, &mut matched) {
+                    return false;
+                }
+                file_has_cwd = true;
+            }
+        }
+        // Section 5: a valid `.jsonl` transcript with no usable `cwd` record leaves ownership
+        // incomplete -> fail closed.
+        if !file_has_cwd {
+            return false;
+        }
+    }
+    matched
+}
+
 impl Loaded {
+    /// Read only the index. Linked notes stay on disk until requested through Read.
+    pub(crate) fn load_memory(&mut self, cx: &Context, folder: &Path, home: &Path) {
+        let Some(key) = memory_key(folder) else { return };
+        let project_dir = home.join(".claude/projects").join(key);
+        // Only attach project memory when the Claude project directory is positively and
+        // unambiguously identified as belonging to `folder` (B21).
+        if !project_dir_matches_folder(&project_dir, folder) {
+            return;
+        }
+        let dir = project_dir.join("memory");
+        let path = dir.join("MEMORY.md");
+        let opened = match open(cx, &path, Some(&dir)) {
+            Ok(file) if file.real.parent() == std::fs::canonicalize(&dir).ok().as_deref() => file,
+            Err(NoteKind::Missing) => return,
+            Ok(_) => {
+                self.notes.push(Note { path, size: 0, kind: NoteKind::Outside });
+                return;
+            }
+            Err(kind) => {
+                self.notes.push(Note { path, size: 0, kind });
+                return;
+            }
+        };
+        let Some(file) = self.read(&path, &opened, MEMORY_LIMIT) else { return };
+        let mut left = MEMORY_LIMIT;
+        let text = self.add(&path, &file, &mut left, MEMORY_LIMIT);
+        if text.is_empty() {
+            return;
+        }
+        self.project.push_str(&text);
+        self.project.push_str("\nUse Read for details in the linked .md files in the same folder as MEMORY.md.\n");
+        if file.size <= LONG {
+            self.notes.push(Note { path, size: file.size, kind: NoteKind::Memory });
+        }
+    }
+
     /// The opened file's text for `limit`; [`NoteKind::Unreadable`] when it could not be read.
     fn read(&mut self, path: &Path, open: &Open, limit: usize) -> Option<File> {
         // Enough past the limit that a character cut here is never sent.
@@ -370,6 +525,40 @@ mod tests {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.0);
         }
+    }
+
+    #[test]
+    fn project_memory_uses_the_claude_folder_key_and_caps_the_index() {
+        assert_eq!(
+            memory_key(Path::new(r"C:\Users\kaank\Desktop\claude-switch")).as_deref(),
+            Some("C--Users-kaank-Desktop-claude-switch")
+        );
+        let tree = Tree::new("memory");
+        let folder = tree.0.join("claude-switch");
+        std::fs::create_dir_all(&folder).unwrap();
+        let key = memory_key(&folder).unwrap();
+        let read = || {
+            let mut loaded = Loaded::default();
+            loaded.load_memory(&tree.cx(), &folder, &tree.0);
+            loaded
+        };
+        assert_eq!(read(), Loaded::default());
+        let rel = format!(".claude/projects/{key}/memory/MEMORY.md");
+        tree.file(&rel, "[Note](detail.md)");
+        tree.file(&format!(".claude/projects/{key}/memory/detail.md"), "detail body");
+        tree.file(
+            &format!(".claude/projects/{key}/11111111-0000-4000-8000-000000000001.jsonl"),
+            &format!("{}\n", serde_json::json!({"type": "user", "cwd": folder})),
+        );
+        let short = read();
+        assert!(short.project.contains("[Note](detail.md)") && short.project.contains("Use Read"));
+        assert!(!short.project.contains("detail body"));
+        assert_eq!(short.notes[0].kind, NoteKind::Memory);
+        tree.file(&rel, &format!("begin{}end-marker", "界".repeat(MEMORY_LIMIT)));
+        let long = read();
+        assert!(long.project.contains("begin") && !long.project.contains("end-marker"));
+        assert!(long.project.matches('界').count() * 3 <= MEMORY_LIMIT);
+        assert_eq!(long.notes[0].kind, NoteKind::Cut(MEMORY_LIMIT));
     }
 
     #[test]
@@ -520,6 +709,152 @@ mod tests {
             loaded.global.contains("日\n\n[") && !loaded.global.contains('\u{fffd}'),
             "{}",
             &loaded.global[loaded.global.len() - 80..]
+        );
+    }
+
+    #[test]
+    fn b21_project_memory_never_loads_from_colliding_or_unverified_project_key() {
+        let t = Tree::new("b21-memory-collision");
+        let home = t.0.join("home");
+        let client_hyphen = t.0.join("client-a");
+        let client_under = t.0.join("client_a");
+        std::fs::create_dir_all(&client_hyphen).unwrap();
+        std::fs::create_dir_all(&client_under).unwrap();
+
+        // Both `client-a` and `client_a` collapse to the exact same lossy Claude project key!
+        let key_hyphen = memory_key(&client_hyphen).unwrap();
+        let key_under = memory_key(&client_under).unwrap();
+        assert_eq!(key_hyphen, key_under, "setup must collide on lossy memory_key");
+
+        let proj_dir = home.join(".claude/projects").join(&key_hyphen);
+        let mem_file = proj_dir.join("memory/MEMORY.md");
+        std::fs::create_dir_all(mem_file.parent().unwrap()).unwrap();
+        std::fs::write(&mem_file, "SECRET_MEMORY_OF_CLIENT_HYPHEN").unwrap();
+
+        // 1. Unverified/empty project dir (no transcript or sessions-index identifying cwd):
+        //    NEITHER project loads MEMORY.md (fail closed!).
+        let mut loaded = Loaded::default();
+        loaded.load_memory(&t.cx(), &client_hyphen, &home);
+        assert!(
+            !loaded.project.contains("SECRET_MEMORY_OF_CLIENT_HYPHEN"),
+            "unattributed project directory must not load memory"
+        );
+
+        // 2. Attribute the project dir to `client-a` via a transcript's recorded `cwd`:
+        //    `client-a` loads it, while `client_a` MUST NOT!
+        std::fs::write(
+            proj_dir.join("11111111-0000-4000-8000-000000000001.jsonl"),
+            format!("{}\n", serde_json::json!({"type": "user", "cwd": client_hyphen})),
+        )
+        .unwrap();
+        let mut loaded_hyphen = Loaded::default();
+        loaded_hyphen.load_memory(&t.cx(), &client_hyphen, &home);
+        assert!(
+            loaded_hyphen.project.contains("SECRET_MEMORY_OF_CLIENT_HYPHEN"),
+            "verified owner `client-a` must load its own MEMORY.md"
+        );
+        let mut loaded_under = Loaded::default();
+        loaded_under.load_memory(&t.cx(), &client_under, &home);
+        assert!(
+            !loaded_under.project.contains("SECRET_MEMORY_OF_CLIENT_HYPHEN"),
+            "colliding sibling `client_a` must NOT load `client-a`'s MEMORY.md"
+        );
+
+        // 3. If transcripts from BOTH projects exist in the same colliding dir, it is ambiguous -> SKIP BOTH!
+        std::fs::write(
+            proj_dir.join("22222222-0000-4000-8000-000000000002.jsonl"),
+            format!("{}\n", serde_json::json!({"type": "user", "cwd": client_under})),
+        )
+        .unwrap();
+        let mut loaded_ambig = Loaded::default();
+        loaded_ambig.load_memory(&t.cx(), &client_hyphen, &home);
+        assert!(
+            !loaded_ambig.project.contains("SECRET_MEMORY_OF_CLIENT_HYPHEN"),
+            "ambiguous colliding directory must not load memory for either project"
+        );
+    }
+
+    #[test]
+    fn cause_d_blocker15_project_memory_fails_closed_on_late_conflict_or_corrupt_evidence() {
+        let t = Tree::new("blocker15-complete-evidence");
+        let home = t.0.join("home");
+        let proj_a = t.0.join("client-a");
+        let proj_b = t.0.join("client_a");
+        std::fs::create_dir_all(&proj_a).unwrap();
+        std::fs::create_dir_all(&proj_b).unwrap();
+        let key = memory_key(&proj_a).unwrap();
+        let proj_dir = home.join(".claude/projects").join(&key);
+        let mem_file = proj_dir.join("memory/MEMORY.md");
+        std::fs::create_dir_all(mem_file.parent().unwrap()).unwrap();
+        std::fs::write(&mem_file, "SECRET_MEMORY_B15").unwrap();
+
+        // 1. Conflicting `cwd` past line 20 (line 35) MUST STILL be caught and reject memory!
+        let mut lines = String::new();
+        lines.push_str(&format!("{}\n", serde_json::json!({"type": "user", "cwd": proj_a})));
+        for i in 0..30 {
+            lines.push_str(&format!("{}\n", serde_json::json!({"type": "assistant", "seq": i})));
+        }
+        lines.push_str(&format!("{}\n", serde_json::json!({"type": "user", "cwd": proj_b})));
+        let transcript = proj_dir.join("11111111-0000-4000-8000-000000000015.jsonl");
+        std::fs::write(&transcript, &lines).unwrap();
+        let mut loaded = Loaded::default();
+        loaded.load_memory(&t.cx(), &proj_a, &home);
+        assert!(
+            !loaded.project.contains("SECRET_MEMORY_B15"),
+            "conflicting cwd past line 20 must reject project memory"
+        );
+
+        // 2. Clean single-owner transcript loads memory, UNLESS another transcript is corrupt JSON!
+        std::fs::write(&transcript, format!("{}\n", serde_json::json!({"type": "user", "cwd": proj_a}))).unwrap();
+        let corrupt = proj_dir.join("22222222-0000-4000-8000-000000000015.jsonl");
+        std::fs::write(&corrupt, "{not valid json\n").unwrap();
+        let mut loaded2 = Loaded::default();
+        loaded2.load_memory(&t.cx(), &proj_a, &home);
+        assert!(
+            !loaded2.project.contains("SECRET_MEMORY_B15"),
+            "corrupt/unreadable transcript in candidate project dir must fail closed"
+        );
+        std::fs::remove_file(&corrupt).unwrap();
+
+        // 3. Corrupt `sessions-index.json` also fails closed!
+        let idx = proj_dir.join("sessions-index.json");
+        std::fs::write(&idx, "{broken").unwrap();
+        let mut loaded3 = Loaded::default();
+        loaded3.load_memory(&t.cx(), &proj_a, &home);
+        assert!(!loaded3.project.contains("SECRET_MEMORY_B15"), "corrupt sessions-index.json must fail closed");
+        std::fs::remove_file(&idx).unwrap();
+
+        // 4. With complete clean evidence, `proj_a` loads memory cleanly.
+        let mut loaded_ok = Loaded::default();
+        loaded_ok.load_memory(&t.cx(), &proj_a, &home);
+        assert!(loaded_ok.project.contains("SECRET_MEMORY_B15"));
+
+        // 5. Section 5: Incomplete evidence — a valid `.jsonl` with NO `cwd` fails closed!
+        let no_cwd = proj_dir.join("33333333-0000-4000-8000-000000000015.jsonl");
+        std::fs::write(&no_cwd, format!("{}\n", serde_json::json!({"type": "assistant", "text": "orphan"}))).unwrap();
+        let mut loaded_incomplete_jsonl = Loaded::default();
+        loaded_incomplete_jsonl.load_memory(&t.cx(), &proj_a, &home);
+        assert!(
+            !loaded_incomplete_jsonl.project.contains("SECRET_MEMORY_B15"),
+            "valid transcript with no usable cwd must fail closed"
+        );
+        std::fs::remove_file(&no_cwd).unwrap();
+
+        // 6. Section 5: Incomplete evidence — a `sessions-index.json` entry with no `projectPath` fails closed!
+        std::fs::write(
+            &idx,
+            serde_json::json!({
+                "originalPath": proj_a,
+                "entries": [{"sessionId": "11111111-0000-4000-8000-000000000015"}]
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let mut loaded_incomplete_idx = Loaded::default();
+        loaded_incomplete_idx.load_memory(&t.cx(), &proj_a, &home);
+        assert!(
+            !loaded_incomplete_idx.project.contains("SECRET_MEMORY_B15"),
+            "sessions-index entry missing projectPath must fail closed"
         );
     }
 }

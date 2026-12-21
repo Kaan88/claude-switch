@@ -115,7 +115,12 @@ fn the_running_poll_reads_the_process_list_only_when_asked() {
     assert_eq!(lists_read(), reads);
     // What the poll read is what the window decides on next.
     let mut app = AppState::new(Source::Demo, None, Default::default());
-    app.apply_activity(crate::source::ActivityScan { running: Vec::new(), updates: Vec::new(), processes: Some(list) });
+    app.apply_activity(crate::source::ActivityScan {
+        running: Vec::new(),
+        updates: Vec::new(),
+        native_locked: Default::default(),
+        processes: Some(list),
+    });
     assert!(app.restore.processes.as_ref().is_some_and(|s| s.processes.read()));
 }
 
@@ -196,7 +201,12 @@ fn an_unchanged_poll_dates_only_a_tab_whose_own_record_names_its_session() {
     app.tabs.get_mut(tab).unwrap().pane = Some(pane);
     let named = |app: &AppState| app.tabs.get(tab).unwrap().pane.as_ref().unwrap().named_ms();
     let poll = |app: &mut AppState, running: Vec<Running>| {
-        app.apply_activity(crate::source::ActivityScan { running, updates: Vec::new(), processes: None })
+        app.apply_activity(crate::source::ActivityScan {
+            running,
+            updates: Vec::new(),
+            native_locked: Default::default(),
+            processes: None,
+        })
     };
     let other = Running { pid: pid + 100_000, ..record(pid, &cwd) };
     app.running = vec![other.clone()];

@@ -33,6 +33,8 @@ pub struct Suggestion {
 
 struct Hit {
     id: String,
+    native: bool,
+    working: bool,
     title: String,
     hint: String,
 }
@@ -56,14 +58,11 @@ impl Picker {
         .into_iter()
         .map(|i| {
             let s = &st.sessions[i];
-            let hint = if s.last_prompt.is_empty() {
-                labels[i].clone()
-            } else {
-                format!("{}  ·  {}", labels[i], s.last_prompt)
-            };
+            let where_ = if s.is_native() { format!("Native  ·  {}", labels[i]) } else { labels[i].clone() };
+            let hint = if s.last_prompt.is_empty() { where_ } else { format!("{where_}  ·  {}", s.last_prompt) };
             let title =
                 if st.is_archived(s) { format!("{} · Archived", st.title_of(s)) } else { st.title_of(s).to_string() };
-            Hit { id: s.id.clone(), title, hint }
+            Hit { id: s.id.clone(), native: s.is_native(), working: st.row_flags(s).working, title, hint }
         })
         .collect();
         self.selected = 0;
@@ -399,7 +398,7 @@ impl Panel {
                     st.select(&hit.id);
                     st.show_sessions();
                     st.reveal_selected();
-                    st.command(now, if other { OPEN_AS } else { OPEN_LAST }, anchor);
+                    st.command(now, if other && !hit.native { OPEN_AS } else { OPEN_LAST }, anchor);
                 }
             }
             Mode::Rename { id: session, .. } if id == OK => {
@@ -453,7 +452,13 @@ impl Panel {
                 st.searchable(s, true).then_some(())?;
                 let about = st.meaning.cache.digests.get(id).map_or("", |d| d.summary.as_str());
                 let hint = format!("{}  ·  {about}", labels[id]);
-                Some(Hit { id: id.clone(), title: st.title_of(s).to_string(), hint })
+                Some(Hit {
+                    id: id.clone(),
+                    native: s.is_native(),
+                    working: st.row_flags(s).working,
+                    title: st.title_of(s).to_string(),
+                    hint,
+                })
             })
             .collect();
         let picker = Picker { hits, selected: 0, first: 0 };
@@ -466,6 +471,18 @@ impl Panel {
 
     fn has_field(&self) -> bool {
         !matches!(self.mode, Mode::Working | Mode::MeaningWorking { .. } | Mode::Answer { .. })
+    }
+
+    /// Refreshes live working state on picker hits so Quick Switcher's Scout icon reacts
+    /// immediately when a native turn starts or finishes while the picker stays open (L12).
+    pub(crate) fn refresh_working(&mut self, st: &AppState) {
+        let Some(picker) = self.picker() else { return };
+        for hit in &mut picker.hits {
+            if hit.native {
+                hit.working =
+                    st.by_id.get(&hit.id).and_then(|&i| st.sessions.get(i)).is_some_and(|s| st.row_flags(s).working);
+            }
+        }
     }
 
     fn picker(&mut self) -> Option<&mut Picker> {
@@ -481,11 +498,27 @@ fn draw_hits(d: &mut Draw<'_>, p: &mut Painter, s: &Picker, x: f32, top: f32, w:
     for (i, hit) in s.hits.iter().enumerate().skip(s.first).take(VISIBLE) {
         let r = Rect::new(x, top + (i - s.first) as f32 * 40.0, w, 39.0);
         let target = Target::Dialog(RESULT + i as u32);
+        let under = if s.selected == i {
+            pal.on
+        } else if d.hover == Some(target) {
+            pal.hover
+        } else {
+            pal.bar
+        };
         if s.selected == i || d.hover == Some(target) {
-            p.rbox(r, 5.0, if s.selected == i { pal.on } else { pal.hover });
+            p.rbox(r, 5.0, under);
         }
-        p.text(Face::Semibold, 13.0, r.x + 9.0, r.y + 11.0, &hit.title, pal.text, r.w - 18.0);
-        p.text(Face::Ui, 11.5, r.x + 9.0, r.y + 28.0, &hit.hint, pal.muted, r.w - 18.0);
+        let text_x = if hit.native {
+            let icon_rect = Rect::new(r.x + 8.0, r.cy() - 8.0, 16.0, 16.0);
+            let frame = d.scout_frame(hit.working, icon_rect);
+            crate::scout_icon::draw(p, icon_rect, under, frame);
+            r.x + 30.0
+        } else {
+            r.x + 9.0
+        };
+        let text_w = (r.right() - 9.0 - text_x).max(0.0);
+        p.text(Face::Semibold, 13.0, text_x, r.y + 11.0, &hit.title, pal.text, text_w);
+        p.text(Face::Ui, 11.5, text_x, r.y + 28.0, &hit.hint, pal.muted, text_w);
         d.hits.push((r, target));
     }
 }

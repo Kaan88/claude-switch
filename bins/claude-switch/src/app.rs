@@ -109,6 +109,7 @@ impl AppState {
             self.typing.due(),
             self.cc_update_deadline(cx.now()),
             self.native_cold_deadline(),
+            self.native_open_deadline(),
         ]
         .into_iter()
         .flatten()
@@ -206,8 +207,17 @@ impl AppState {
                     self.toggle_archive_pick(i);
                 }
             }
+            Target::ArchiveSelected => self.archive_action(now, crate::archive::ARCHIVE_ROW),
+            Target::ArchiveHandover(entry) => {
+                if let Some(i) = self.session_at(entry) {
+                    let id = self.sessions[i].id.clone();
+                    self.select(&id);
+                    self.archive_action(now, crate::archive::ARCHIVE_ROW);
+                }
+            }
             Target::OpenAs => self.command(now, actions::OPEN_AS, self.rect_of(t)),
             Target::OpenCopy => self.command(now, actions::OPEN_COPY, None),
+            Target::HandoverSession => self.command(now, crate::compact_dialog::COMMAND, None),
             Target::Handovers => self.ask_compact(true),
             Target::ListMode(mode) if self.list_mode() != mode => {
                 self.config.sessions_mode = mode;
@@ -376,6 +386,10 @@ impl AppState {
                     dialogs::click(self, now, id, 0.0);
                     return MouseAction::Done;
                 }
+                MenuKind::NativeEndpoint => {
+                    self.choose_native_endpoint(id);
+                    return MouseAction::Done;
+                }
             };
             self.command(now, id, anchor);
         }
@@ -452,7 +466,13 @@ impl AppState {
                         self.host_menu(cx, kind, id);
                     }
                 }
-                KeyName::Escape | KeyName::Tab => self.menu = None,
+                KeyName::Escape | KeyName::Tab => {
+                    let was_native_endpoint = matches!(self.menu, Some((MenuKind::NativeEndpoint, _)));
+                    self.menu = None;
+                    if was_native_endpoint {
+                        self.cancel_native_endpoint_picker();
+                    }
+                }
                 _ => {}
             }
             return;
@@ -618,7 +638,9 @@ impl AppState {
         if self.focus != Focus::List || !self.nothing_over() || self.terminal_shown() || self.tabs.workers_shown() {
             return false;
         }
-        let Some(entry) = self.selected.as_deref().and_then(|id| self.entry_of(id)) else { return false };
+        let Some(entry) = self.selected.as_deref().and_then(|id| self.entry_of(id)) else {
+            return false;
+        };
         let Some(row) = self.rect_of(Target::Entry(entry)) else { return false };
         let anchor = Rect::new(row.x + 12.0, row.bottom(), 0.0, 0.0);
         self.row_menu(entry, anchor);
@@ -663,6 +685,16 @@ impl AppState {
                 let p = self.palette.as_mut().unwrap();
                 let o = crate::fieldmouse::with_gfx(|gfx| p.secondary_press((x, y), cx.now, gfx));
                 self.palette_outcome(cx.now, o);
+            }
+            Event::Press { x, y, button: Button::Right, .. }
+                if self.nothing_over()
+                    && !self.picture_overlay()
+                    && let Some(Target::Tab(id) | Target::TabClose(id)) = self.hit(x, y)
+                    && self.tabs.get(id).is_some_and(|t| t.native.is_some()) =>
+            {
+                self.field_mouse.cancel();
+                self.mouse = (x, y);
+                self.tab_menu(id, Rect::new(x, y, 0., 0.));
             }
             Event::Press { x, y, button: Button::Right, .. } if self.field_menu(x, y, cx.now) => {}
             Event::Press { x, y, button, clicks } => {
@@ -736,7 +768,11 @@ impl AppState {
         }
         if let Some((kind, menu)) = &self.menu {
             if !menu.contains(x, y) {
+                let was_native_endpoint = *kind == MenuKind::NativeEndpoint;
                 self.menu = None;
+                if was_native_endpoint {
+                    self.cancel_native_endpoint_picker();
+                }
             } else {
                 self.capture(Button::Left, PressOwner::Menu(*kind));
             }

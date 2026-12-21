@@ -291,7 +291,7 @@ fn make_consented(
     budget: usize,
     mut submit: impl FnMut(&str) -> Result<String, String>,
 ) -> Result<String, String> {
-    data.make(focus, budget, |request| {
+    data.make_consented(focus, budget, |request| {
         let (config, damaged) = claude_switch_core::config::load_checked(roots);
         if damaged || !config.compact.consents.contains(provider) {
             return Err("Provider consent is no longer recorded. No further handover requests were sent.".into());

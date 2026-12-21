@@ -78,6 +78,34 @@ impl KeepReason {
     }
 }
 
+/// Unbound cryptographic digest of the exact source transcript prefix read when preparing a
+/// handover, captured from the same stable read before any launch or successor exists (Blocker 2).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SourceDigest {
+    pub file: PathBuf,
+    pub covered_bytes: u64,
+    pub digest: String,
+}
+
+impl SourceDigest {
+    /// Binds this pre-captured source snapshot to `successor` and `skill_tail` without re-hashing.
+    pub fn bind(&self, successor: &str, skill_tail: bool) -> Coverage {
+        let successor_norm = if crate::launch::validate_session_id(successor).is_ok() {
+            successor.to_ascii_lowercase()
+        } else {
+            successor.to_owned()
+        };
+        Coverage {
+            successor: successor_norm,
+            file: self.file.clone(),
+            covered_bytes: self.covered_bytes,
+            digest: self.digest.clone(),
+            skill_tail,
+            prompt_digest: None,
+        }
+    }
+}
+
 /// The exact source transcript boundary a handover summary covered, persisted with the
 /// `handedOverTo` link so periodic cleanup only removes originals whose coverage can be shown.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -129,7 +157,9 @@ fn sha256_prefix(file: &mut File, len: u64) -> Option<String> {
 impl Coverage {
     /// Captures the covered boundary of `file` up to `covered_bytes` for handover to `successor`.
     pub fn capture(file: &Path, covered_bytes: u64, successor: &str, skill_tail: bool) -> Option<Self> {
-        crate::launch::validate_session_id(successor).ok()?;
+        if crate::launch::validate_session_id(successor).is_err() && !crate::native_lock::valid_native_id(successor) {
+            return None;
+        }
         if covered_bytes > MAX_TRANSCRIPT {
             return None;
         }
@@ -149,8 +179,13 @@ impl Coverage {
         if after.size() < covered_bytes {
             return None;
         }
+        let successor_norm = if crate::launch::validate_session_id(successor).is_ok() {
+            successor.to_ascii_lowercase()
+        } else {
+            successor.to_owned()
+        };
         Some(Self {
-            successor: successor.to_ascii_lowercase(),
+            successor: successor_norm,
             file: canonical,
             covered_bytes,
             digest,
@@ -340,8 +375,16 @@ pub struct Report {
     pub failed: Vec<Failed>,
 }
 
-fn prompt_digest(text: &str) -> String {
+pub fn prompt_digest(text: &str) -> String {
     hex_lower(&crate::duplicates::value_digest(&Value::String(text.replace("\r\n", "\n"))))
+}
+
+/// True when `file` is a regular, non-symlink transcript whose first effective user prompt matches
+/// `expected_digest` (computed via [`prompt_digest`]) and has received a non-error assistant reply.
+/// Understands both Claude Code transcripts and native agent transcripts (replaying native `cut`
+/// and `replace` operations).
+pub fn prompt_delivered(file: &Path, expected_digest: &str) -> bool {
+    answered_prompt(file).is_some_and(|digest| digest.eq_ignore_ascii_case(expected_digest))
 }
 
 fn message_text(content: &Value) -> Option<String> {
@@ -356,8 +399,6 @@ fn message_text(content: &Value) -> Option<String> {
         .map(|texts| texts.join("\n"))
 }
 
-/// The first actual prompt, once Claude has answered it. A local-command envelope can appear
-/// before the handover. The first prompt after that must be the one sent with the handover.
 fn answered_prompt(file: &Path) -> Option<String> {
     let meta = std::fs::symlink_metadata(file).ok()?;
     if !meta.is_file() || is_link(&meta) {
@@ -371,15 +412,15 @@ fn answered_prompt(file: &Path) -> Option<String> {
     let mut reader = BufReader::new((&f).take(MAX_TRANSCRIPT.saturating_add(1)));
     let mut line = Vec::new();
     let mut total = 0u64;
-    let mut prompt = None;
-    let mut answered = false;
-    let mut skipped_clear = false;
+    let mut claude_records: Vec<Value> = Vec::new();
+    let mut native_acc: Option<crate::native_history::Accumulator> = None;
     loop {
         line.clear();
         let n = reader.read_until(b'\n', &mut line).ok()?;
         if n == 0 {
             break;
         }
+        let line_start = total;
         total = total.saturating_add(n as u64);
         if total > MAX_TRANSCRIPT {
             return None;
@@ -394,12 +435,46 @@ fn answered_prompt(file: &Path) -> Option<String> {
         if !v.is_object() {
             return None;
         }
-        if v["isSidechain"] == true || v["isMeta"] == true {
+        if native_acc.is_none() && crate::native_history::is_native_value(&v) {
+            let mut acc = crate::native_history::Accumulator::new();
+            for prev in claude_records.drain(..) {
+                acc.feed_value(prev, 0);
+            }
+            native_acc = Some(acc);
+        }
+        if let Some(acc) = &mut native_acc {
+            acc.feed_value(v, line_start);
+        } else {
+            claude_records.push(v);
+        }
+    }
+    let same_handle = Stamp::of_file(&f) == Some(before);
+    let path_meta = std::fs::symlink_metadata(file).ok()?;
+    if !path_meta.is_file() || is_link(&path_meta) {
+        return None;
+    }
+    let reopened = File::open(file).ok()?;
+    let same_path = Stamp::of_file(&reopened) == Some(before);
+    if !same_handle || !same_path || total != before.size() {
+        return None;
+    }
+
+    if let Some(acc) = native_acc {
+        return acc.finish().first_delivered_prompt();
+    }
+
+    let mut prompt = None;
+    let mut answered = false;
+    let mut saw_error_since_prompt = false;
+    let mut skipped_clear = false;
+    for v in &claude_records {
+        if v["isSidechain"] == true || v["isMeta"] == true || v["origin"]["kind"] == "task-notification" {
             continue;
         }
         let content = &v["message"]["content"];
-        match v["type"].as_str()? {
-            "last-prompt" if crate::records::kind(&v) == crate::records::Kind::Conversation => return None,
+        let kind = v["type"].as_str()?;
+        match kind {
+            "last-prompt" if crate::records::kind(v) == crate::records::Kind::Conversation => return None,
             "user" if !answered => {
                 if content.as_array().is_some_and(|blocks| {
                     !blocks.is_empty() && blocks.iter().all(|block| block["type"] == "tool_result")
@@ -418,40 +493,38 @@ fn answered_prompt(file: &Path) -> Option<String> {
                 if leading.is_empty() || crate::prompt_clean::internal_prefix(leading) {
                     continue;
                 }
-                if leading.starts_with("[Request interrupted by user") || prompt.is_some() {
+                if prompt.is_none() {
+                    if leading.starts_with("[Request interrupted by user") {
+                        return None;
+                    }
+                    prompt = Some(prompt_digest(&crate::transcript::unwrap_pastes(
+                        &text,
+                        crate::transcript::PasteEnvelope::User,
+                    )));
+                } else if saw_error_since_prompt {
+                    continue;
+                } else {
                     return None;
                 }
-                prompt = Some(prompt_digest(&crate::transcript::unwrap_pastes(
-                    &text,
-                    crate::transcript::PasteEnvelope::User,
-                )));
             }
-            "assistant"
-                if prompt.is_some()
-                    && v["isApiErrorMessage"] != true
-                    && v["isCompactSummary"] != true
-                    && v["message"]["stop_reason"] == "end_turn" =>
-            {
-                answered |= content.as_str().is_some_and(|text| !text.trim().is_empty())
-                    || content.as_array().is_some_and(|blocks| {
-                        !blocks.iter().any(|block| block["type"] == "tool_use")
-                            && blocks.iter().any(|block| {
-                                block["type"] == "text" && block["text"].as_str().is_some_and(|t| !t.trim().is_empty())
-                            })
-                    });
+            "assistant" if prompt.is_some() && v["isCompactSummary"] != true => {
+                if v["isApiErrorMessage"] == true {
+                    saw_error_since_prompt = true;
+                    continue;
+                }
+                if matches!(v["message"]["stop_reason"].as_str(), Some("end_turn" | "stop_sequence")) {
+                    answered |= content.as_str().is_some_and(|text| !text.trim().is_empty())
+                        || content.as_array().is_some_and(|blocks| {
+                            !blocks.iter().any(|block| block["type"] == "tool_use")
+                                && blocks.iter().any(|block| {
+                                    block["type"] == "text"
+                                        && block["text"].as_str().is_some_and(|t| !t.trim().is_empty())
+                                })
+                        });
+                }
             }
             _ => {}
         }
-    }
-    let same_handle = Stamp::of_file(&f) == Some(before);
-    let path_meta = std::fs::symlink_metadata(file).ok()?;
-    if !path_meta.is_file() || is_link(&path_meta) {
-        return None;
-    }
-    let reopened = File::open(file).ok()?;
-    let same_path = Stamp::of_file(&reopened) == Some(before);
-    if !same_handle || !same_path || total != before.size() {
-        return None;
     }
     prompt.filter(|_| answered)
 }
@@ -487,8 +560,8 @@ fn successor_started(
     digest.as_ref().is_some_and(|digest| coverage.is_none_or(|c| c.prompt_digest.as_ref() == Some(digest)))
 }
 
-/// Evaluates all handed-over sessions in `entries` and classifies each as ready to recycle or
-/// kept (with the reason).
+/// Evaluates all handed-over Claude sessions in `entries` and classifies each as ready to recycle
+/// or kept (with the reason). Native sessions are NEVER automatically deleted after handover (`Cause B`).
 pub fn plan(
     config: &Config,
     entries: &[Entry],
@@ -512,7 +585,14 @@ pub fn plan(
 
     let mut out = Plan::default();
     for entry in entries {
+        // Native sessions are never automatically deleted after handover (only Claude-to-Claude).
+        if crate::native_lock::valid_native_id(&entry.id) {
+            continue;
+        }
         let Some(successor_id) = marks.handed_over_to(&entry.id) else { continue };
+        if crate::native_lock::valid_native_id(successor_id) {
+            continue;
+        }
         let o_key = entry.id.to_ascii_lowercase();
         let s_key = successor_id.to_ascii_lowercase();
 
@@ -555,7 +635,7 @@ pub fn plan(
                 })
         });
 
-        // Condition 1: the successor's tab has ended (not running and not open/sleeping in a tab).
+        // Condition 1: the successor's tab has ended (not running and not open).
         let reason = if successor_handed_over {
             ReadyReason::SuccessorHandedOver
         } else if !running.contains(&s_key) && !open_tabs.contains(&s_key) {
@@ -593,9 +673,9 @@ pub fn plan(
     out
 }
 
-/// Runs one handed-over cleanup pass off the window thread: evaluates candidates against fresh
-/// `marks.json`, recycles each eligible session through [`delete_unattended`], and cleans up its
-/// marks and kept summary.
+/// Runs one handed-over cleanup pass off the window thread for Claude-to-Claude handovers:
+/// evaluates candidates against fresh `marks.json`, re-verifies original AND successor delivery
+/// inside the final guard (Blocker 3), recycles via [`delete_unattended`], and cleans up marks.
 #[allow(clippy::too_many_arguments)]
 pub fn cleanup(
     roots: &Roots,
@@ -613,6 +693,7 @@ pub fn cleanup(
     };
     let planned = plan(config, entries, &marks, running_ids, open_tab_ids, ambiguous_ids);
     let projects_roots = account_projects_roots(config);
+    let by_id: HashMap<String, &Entry> = entries.iter().map(|e| (e.id.to_ascii_lowercase(), e)).collect();
     let mut report = Report { kept: planned.kept, ..Report::default() };
 
     for item in planned.ready {
@@ -641,6 +722,19 @@ pub fn cleanup(
             {
                 return Err("transcript is outside configured account folders".into());
             }
+            // Blocker 3: re-verify the successor's existence, location, and effective delivered
+            // prompt inside the final cleanup guard so a removed or replaced successor stops cleanup.
+            if !file_in_account_projects(&item.successor_file, &projects_roots)
+                || !file_in_account_projects(&item.successor_file, &saved_roots)
+            {
+                return Err("its successor transcript is missing or outside configured account folders".into());
+            }
+            let Some(expected_prompt) = item.coverage.prompt_digest.as_deref() else {
+                return Err("its handover coverage has no prompt digest".into());
+            };
+            if !prompt_delivered(&item.successor_file, expected_prompt) {
+                return Err("its successor no longer proves delivery of the handover prompt".into());
+            }
             let saved = Marks::load_for_inventory(roots).map_err(|e| e.to_string())?;
             if saved.pinned(&item.id) {
                 return Err("it is pinned".into());
@@ -650,6 +744,28 @@ pub fn cleanup(
             }
             if saved.handed_over_coverage(&item.id).as_ref() != Some(&item.coverage) {
                 return Err("its handover coverage boundary changed".into());
+            }
+            if item.reason == ReadyReason::SuccessorHandedOver {
+                let Some(next_id) = saved.handed_over_to(&item.successor_id) else {
+                    return Err("its successor's handover chain link is gone".into());
+                };
+                if next_id.eq_ignore_ascii_case(&item.id) || next_id.eq_ignore_ascii_case(&item.successor_id) {
+                    return Err("its successor's handover chain link is cyclic".into());
+                }
+                let Some(next_cov) = saved.handed_over_coverage(&item.successor_id) else {
+                    return Err("its successor's handover coverage is missing".into());
+                };
+                let Some(next_prompt) = next_cov.prompt_digest.as_deref() else {
+                    return Err("its successor's handover prompt digest is missing".into());
+                };
+                let Some(next_entry) = by_id.get(&next_id.to_ascii_lowercase()) else {
+                    return Err("the next session in the handover chain is missing".into());
+                };
+                if !file_in_account_projects(&next_entry.file, &saved_roots)
+                    || !prompt_delivered(&next_entry.file, next_prompt)
+                {
+                    return Err("the next session in the handover chain no longer proves delivery".into());
+                }
             }
             if item.reason == ReadyReason::SuccessorEnded {
                 let (running, gap) = crate::running::scan_explained(roots, config);

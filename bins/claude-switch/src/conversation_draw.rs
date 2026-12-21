@@ -106,7 +106,20 @@ pub fn size(st: &AppState, p: &mut Painter, x: f32, y: f32, w: f32) -> f32 {
         }
         None => "— after compact".to_owned(),
     };
-    let tokens = format!("Context now  {context}     ·     Output so far  {}", token_label(stats.output));
+    let mut tokens = format!("Context now  {context}     ·     Output so far  {}", token_label(stats.output));
+    if let Some(s) = st.selected_session().filter(|s| s.is_native())
+        && let Some(ctx) = st
+            .native_tab_of(&s.id)
+            .and_then(|t| t.opencode_chat.as_ref())
+            .and_then(|c| c.attention_status())
+            .map(|st| &st.panels.context)
+        && (ctx.total_cost_nanos > 0 || ctx.side_cost_nanos.is_some())
+        && ctx.estimated != Some(false)
+    {
+        let usd = ctx.total_cost_usd();
+        let prefix = if ctx.estimated == Some(true) || ctx.side_cost_nanos.is_some() { "~" } else { "" };
+        tokens.push_str(&format!("     ·     Cost  {prefix}${usd:.2}"));
+    }
     next += p.paragraph_wrapped(Face::Semibold, 12.0, x, next + 2.0, w, &tokens, pal.text, Wrap::Words);
     next + 14.0
 }

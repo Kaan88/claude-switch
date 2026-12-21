@@ -194,6 +194,7 @@ fn permission_shell_ask() -> Vec<Ask> {
             resources: vec!["cargo bench -p tiles --bench eviction".into()],
             save: vec!["cargo bench *".into()],
             message: Some("Run the eviction benchmark".into()),
+            native_scope: None,
             for_session: false,
             incomplete: false,
         }),
@@ -204,6 +205,7 @@ fn permission_shell_ask() -> Vec<Ask> {
             resources: vec!["src/lib.rs".into()],
             save: vec![],
             message: None,
+            native_scope: None,
             for_session: false,
             incomplete: false,
         }),
@@ -226,6 +228,7 @@ fn permission_200_resources() -> Ask {
         resources: (1..=200).map(|i| format!("crates/core/src/module_{i:03}/handler.rs")).collect(),
         save: vec!["crates/core/src/**/*.rs".into()],
         message: Some("Update module headers across the workspace.".into()),
+        native_scope: None,
         for_session: false,
         incomplete: false,
     })
@@ -243,6 +246,7 @@ fn permission_no_save_long_cmd() -> Ask {
         ],
         save: vec![],
         message: None,
+        native_scope: None,
         for_session: false,
         incomplete: false,
     })

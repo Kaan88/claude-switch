@@ -308,15 +308,54 @@ fn without_pictures(source: &mut File, count: u64, line: &mut Vec<u8>) -> io::Re
     Ok(line.len() <= MAX_LINE)
 }
 
+/// Wraps a `Take<File>` and hashes every byte read in the same pass so the unbound source digest
+/// covers the exact bytes the handover summary was built from (Blocker 2).
+struct HashingRead {
+    inner: std::io::Take<File>,
+    ctx: ring::digest::Context,
+    bytes: u64,
+}
+
+impl HashingRead {
+    fn new(file: File, limit: u64) -> Self {
+        Self { inner: file.take(limit), ctx: ring::digest::Context::new(&ring::digest::SHA256), bytes: 0 }
+    }
+
+    fn finish(self) -> (u64, String) {
+        const HEX: &[u8; 16] = b"0123456789abcdef";
+        let digest = self.ctx.finish();
+        let mut hex = String::with_capacity(64);
+        for &b in digest.as_ref() {
+            hex.push(HEX[(b >> 4) as usize] as char);
+            hex.push(HEX[(b & 0x0f) as usize] as char);
+        }
+        (self.bytes, hex)
+    }
+}
+
+impl Read for HashingRead {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let n = self.inner.read(buf)?;
+        if n > 0 {
+            self.ctx.update(&buf[..n]);
+            self.bytes = self.bytes.saturating_add(n as u64);
+        }
+        Ok(n)
+    }
+}
+
 pub(crate) fn read(
     path: &Path,
     cancelled: impl Fn() -> bool,
     notices: bool,
     mut visit: impl FnMut(Entry),
-) -> io::Result<Vec<Task>> {
+) -> io::Result<(Vec<Task>, u64, Option<crate::handed_over::SourceDigest>)> {
     if path.parent().and_then(Path::file_name).is_some_and(|n| n == "subagents") {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, "Expected a main transcript"));
     }
+    let symlink_meta = std::fs::symlink_metadata(path).ok();
+    let plain_file = symlink_meta.as_ref().is_some_and(|m| m.is_file() && !m.file_type().is_symlink());
+    let canonical = plain_file.then(|| std::fs::canonicalize(path).ok()).flatten();
     // Bound the snapshot to the initial file length; a simultaneous append is for the next handover.
     let file = File::open(path)?;
     let size = file.metadata()?.len();
@@ -325,7 +364,7 @@ pub(crate) fn read(
     if size > 2 * 1024 * 1024 * 1024 {
         return Err(io::Error::new(io::ErrorKind::InvalidData, "Handover transcript exceeds 2 GiB"));
     }
-    let mut reader = BufReader::new(file.take(size));
+    let mut reader = BufReader::new(HashingRead::new(file, size));
     let mut line = Vec::new();
     let mut records = Vec::new();
     let mut replay: Option<std::vec::IntoIter<(LineKind, Value)>> = None;
@@ -415,6 +454,13 @@ pub(crate) fn read(
                             && let Some(i) = records.iter().position(|(_, r)| r["native"]["id"] == id)
                         {
                             records.truncate(i);
+                        }
+                    }
+                    Some("visibility") => {
+                        if let Some(id) = value["message_id"].as_str()
+                            && value["user_visible"] == false
+                        {
+                            records.retain(|(_, r)| r["native"]["id"].as_str() != Some(id));
                         }
                     }
                     _ => {}
@@ -536,7 +582,13 @@ pub(crate) fn read(
         line.clear();
     }
     unread.flush(&mut visit);
-    Ok(if native_is_latest { native.finish() } else { tasks })
+    let (hashed_bytes, digest) = reader.into_inner().finish();
+    let source_digest = canonical.filter(|_| hashed_bytes == size).map(|file| crate::handed_over::SourceDigest {
+        file,
+        covered_bytes: size,
+        digest,
+    });
+    Ok((if native_is_latest { native.finish() } else { tasks }, size, source_digest))
 }
 
 /// A tool call that hands work to an agent or worker: Claude Code's Agent (formerly Task),

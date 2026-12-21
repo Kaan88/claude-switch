@@ -36,6 +36,9 @@ impl Filter {
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Flags {
     pub running: bool,
+    /// True when a session is actively executing a turn or background work (distinct from an open
+    /// idle tab, so Scout shows Idle when resting and animated/reduced only while working; L12).
+    pub working: bool,
     pub waiting: bool,
     pub pinned: bool,
     pub unseen: bool,

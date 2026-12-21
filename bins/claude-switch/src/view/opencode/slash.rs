@@ -249,6 +249,7 @@ impl SlashMenu {
         self.moved = true;
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn draw(
         &mut self,
         p: &mut Painter,
@@ -257,6 +258,7 @@ impl SlashMenu {
         window: Rect,
         draft: &str,
         status: &Status,
+        native: bool,
     ) {
         self.row_hits.clear();
         self.bounds = Rect::default();
@@ -281,7 +283,7 @@ impl SlashMenu {
         p.rbox(r.inset(1.0), 7.0, pal.popup);
         let clip = p.clip(r);
         let heading = if matches!(status.link, LinkState::Connecting | LinkState::Starting) {
-            "Commands · loading from OpenCode…"
+            if native { "Commands · loading…" } else { "Commands · loading from OpenCode…" }
         } else {
             "Commands · ↑↓ choose · Tab/Enter completes · Enter on exact name runs"
         };

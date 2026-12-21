@@ -358,7 +358,30 @@ pub(super) fn permission_choice_rows(perm: &PermissionAsk, inner_w: f32, scale: 
         rows.push((label.into(), String::new(), measure_choice(label, "", text_w, scale)));
     }
     let mut scope_complete = true;
-    if !perm.save.is_empty() {
+    if let Some(native) = &perm.native_scope {
+        use crate::opencode_chat::types::NativeScope;
+        let (narrow, wide) = match native {
+            NativeScope::Shell => (
+                "Always allow commands starting with".to_owned(),
+                "Always allow shell commands in this folder".to_owned(),
+            ),
+            NativeScope::Mcp { server, tool } => {
+                let server = scope_literal(server);
+                let tool = scope_literal(tool);
+                (format!("Always allow {tool} from {server}"), format!("Always allow every tool from {server}"))
+            }
+        };
+        let (scope, complete) = if matches!(native, NativeScope::Shell) {
+            save_scope_text(&perm.save, text_w, scale)
+        } else {
+            (String::new(), true)
+        };
+        scope_complete = complete;
+        for (label, desc) in [(narrow, scope), (wide, String::new())] {
+            let metrics = measure_choice(&label, &desc, text_w, scale);
+            rows.push((label, desc, metrics));
+        }
+    } else if !perm.save.is_empty() {
         let title = if perm.for_session && perm.message.as_deref().is_some_and(|m| m.contains("outside the sandbox")) {
             "Always run outside the sandbox"
         } else {

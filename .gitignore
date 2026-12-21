@@ -3,6 +3,7 @@ dist/
 *.png
 !/docs/**/*.png
 !/assets/logo-256.png
+!/bins/claude-switch/assets/scout/**/*.png
 !/tools/screen-recorder/stream/files/picture/dot.png
 .idea/
 .vscode/

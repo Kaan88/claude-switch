@@ -206,7 +206,7 @@ fn how_rows(mut n: u32) -> Vec<Row> {
     ]);
     rows.push(Row::header("Workers and agents"));
     rows.extend([
-        note(&mut n, "Agents are Claude Code's own helpers inside a session (Agents panel)."),
+        note(&mut n, "Agents are helpers running inside a session (Agents panel)."),
         note(&mut n, "Workers run background jobs a session hands them, through claude-workers."),
         note(&mut n, "A worker is another Claude account, the Codex CLI or an OpenCode agent."),
         note(&mut n, "Their jobs show in the Workers tab; Settings › Workers lists them."),

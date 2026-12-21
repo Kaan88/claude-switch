@@ -3,7 +3,9 @@ use std::path::Path;
 use std::time::{Duration, Instant};
 
 pub(super) fn words(id: &str, account: &str, file: &str, agent: Option<&str>) -> Result<String, String> {
-    claude_switch_core::launch::validate_session_id(id).map_err(|e| e.to_string())?;
+    if !claude_switch_core::native_lock::valid_native_id(id) {
+        claude_switch_core::launch::validate_session_id(id).map_err(|e| e.to_string())?;
+    }
     let word = |s: &str| {
         !s.is_empty()
             && s.len() <= 160

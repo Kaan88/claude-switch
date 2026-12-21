@@ -23,6 +23,8 @@ pub struct Policy {
     pub refuse: bool,
     /// MCP tools that only read and run without asking, by session name.
     pub quiet: Vec<String>,
+    /// `(server_name, server_fingerprint)` pairs of MCP servers configured for this session (B20).
+    pub servers: Vec<(String, String)>,
     pub(crate) bash: std::sync::Arc<std::sync::Mutex<crate::bash_approval::Approvals>>,
     /// Where a Write or Edit a rule allowed is noted, so its path is checked again before it writes.
     pub folder_calls: std::sync::Arc<std::sync::Mutex<HashSet<String>>>,
@@ -58,7 +60,6 @@ impl ToolApproval<Loaded> for Policy {
                 Ok(call) if self.quiet.iter().any(|q| *q == call.name) => ApprovalDecision::Allow,
                 Ok(call) if ASKING.contains(&call.name.as_ref()) || call.name.starts_with(crate::mcp::PREFIX) => {
                     let input = serde_json::Value::Object(call.arguments.clone().unwrap_or_default());
-                    let shell = crate::command_safety::Shell::here();
                     // B7: snapshot rules briefly and drop the shared lock BEFORE any filesystem walk.
                     let (rules, rev) = {
                         let guard = self.rules.read().unwrap();
@@ -72,7 +73,13 @@ impl ToolApproval<Loaded> for Policy {
                     } else {
                         true
                     };
-                    let allowed = rules.allows_with_project_ready(&self.cwd, shell, &call.name, &input, project_ready);
+                    let allowed = rules.allows_call_with_project_ready(
+                        &self.cwd,
+                        &call.name,
+                        &input,
+                        self.servers.iter().map(|(s, fp)| (s.as_str(), fp.as_str())),
+                        project_ready,
+                    );
                     if call.name == bash::NAME {
                         let scope = match crate::bash_approval::Scope::new_at(&self.cwd, &rules, rev, &input) {
                             Ok(scope) => scope,
@@ -188,6 +195,7 @@ mod tests {
                 rules: rules.clone(),
                 bash: Arc::default(),
                 folder_calls: Arc::default(),
+                servers: Vec::new(),
                 quiet: Vec::new(),
                 refuse: false,
                 unattended: None,

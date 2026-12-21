@@ -8,6 +8,14 @@ use std::path::Path;
 
 const RETAIN_MS: u64 = 90 * 86_400_000;
 
+fn valid_link_id(id: &str) -> bool {
+    crate::launch::validate_session_id(id).is_ok() || crate::native_lock::valid_native_id(id)
+}
+
+fn normalise_link_id(id: &str) -> String {
+    if crate::launch::validate_session_id(id).is_ok() { id.to_ascii_lowercase() } else { id.to_owned() }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum HandoverRename<'a> {
     Terminal(RenameConfirmation<'a>),
@@ -327,22 +335,23 @@ impl Marks {
     pub fn parent(&self, id: &str) -> Option<&str> {
         self.data["sessions"][id]["parentSessionId"]
             .as_str()
-            .filter(|p| crate::launch::validate_session_id(p).is_ok() && !p.eq_ignore_ascii_case(id))
+            .filter(|p| valid_link_id(p) && !p.eq_ignore_ascii_case(id))
     }
 
-    /// Every recorded `(session_id, parent_session_id)` pair, validated and lowercased. Entries
-    /// whose keys collide case-insensitively with conflicting parents are dropped as ambiguous.
+    /// Every recorded `(session_id, parent_session_id)` pair, validated and normalised (UUIDs
+    /// lowercased, native ids kept exact). Entries whose keys collide with conflicting parents
+    /// are dropped as ambiguous.
     pub fn parent_links(&self) -> std::collections::BTreeMap<String, String> {
         let mut map: std::collections::BTreeMap<String, Option<String>> = std::collections::BTreeMap::new();
         for (id, entry) in self.data["sessions"].as_object().into_iter().flatten() {
-            if crate::launch::validate_session_id(id).is_err() {
+            if !valid_link_id(id) {
                 continue;
             }
             let parent = entry["parentSessionId"]
                 .as_str()
-                .filter(|p| crate::launch::validate_session_id(p).is_ok() && !p.eq_ignore_ascii_case(id))
-                .map(str::to_ascii_lowercase);
-            map.entry(id.to_ascii_lowercase())
+                .filter(|p| valid_link_id(p) && !p.eq_ignore_ascii_case(id))
+                .map(normalise_link_id);
+            map.entry(normalise_link_id(id))
                 .and_modify(|existing| {
                     if *existing != parent {
                         *existing = None;
@@ -354,11 +363,11 @@ impl Marks {
     }
 
     pub fn set_parent(&mut self, id: &str, parent: &str) -> bool {
-        crate::launch::validate_session_id(id).is_ok()
-            && crate::launch::validate_session_id(parent).is_ok()
+        valid_link_id(id)
+            && valid_link_id(parent)
             && !id.eq_ignore_ascii_case(parent)
             && self.parent(id).is_none()
-            && self.set("sessions", id, "parentSessionId", json!(parent.to_ascii_lowercase()))
+            && self.set("sessions", id, "parentSessionId", json!(normalise_link_id(parent)))
     }
 
     pub fn clear_parent(&mut self, id: &str) {
@@ -370,6 +379,39 @@ impl Marks {
     /// from its first records, so the move is kept here.
     pub fn folder(&self, id: &str) -> Option<&str> {
         self.data["sessions"][id]["folder"].as_str().filter(|s| !s.is_empty())
+    }
+
+    /// Native transcripts stay under the first working folder, even after repeated moves.
+    pub fn native_origin(&self, id: &str) -> Option<&Path> {
+        self.data["sessions"][id]["nativeOrigin"].as_str().map(Path::new)
+    }
+    pub fn move_native(&mut self, id: &str, file: &Path, origin: &Path, folder: &Path) -> bool {
+        self.session(id, file, "nativeOrigin", json!(origin));
+        self.set_folder(id, file, folder)
+    }
+
+    /// Reverts a persisted [`Self::move_native`] mark change explicitly (recording dirty edits
+    /// so `Marks::save` overwrites the moved values on disk instead of merging them back).
+    pub fn revert_native_move(
+        &mut self,
+        id: &str,
+        file: &Path,
+        prev_folder: Option<&str>,
+        prev_origin: Option<&Path>,
+    ) -> bool {
+        match prev_folder {
+            Some(folder) => {
+                self.session(id, file, "folder", json!(folder));
+            }
+            None => self.clear_session_key(id, "folder"),
+        }
+        match prev_origin {
+            Some(origin) => {
+                self.session(id, file, "nativeOrigin", json!(origin));
+            }
+            None => self.clear_session_key(id, "nativeOrigin"),
+        }
+        true
     }
 
     pub fn set_folder(&mut self, id: &str, file: &Path, folder: &Path) -> bool {
@@ -457,14 +499,14 @@ impl Marks {
     pub fn handed_over_to(&self, id: &str) -> Option<&str> {
         self.data["sessions"][id]["handedOverTo"]
             .as_str()
-            .filter(|to| crate::launch::validate_session_id(to).is_ok() && !to.eq_ignore_ascii_case(id))
+            .filter(|to| valid_link_id(to) && !to.eq_ignore_ascii_case(id))
     }
 
     pub fn set_handed_over_to(&mut self, id: &str, to: &str) -> bool {
-        crate::launch::validate_session_id(id).is_ok()
-            && crate::launch::validate_session_id(to).is_ok()
+        valid_link_id(id)
+            && valid_link_id(to)
             && !id.eq_ignore_ascii_case(to)
-            && self.set("sessions", id, "handedOverTo", json!(to.to_ascii_lowercase()))
+            && self.set("sessions", id, "handedOverTo", json!(normalise_link_id(to)))
     }
 
     pub fn clear_handed_over_to(&mut self, id: &str) {
@@ -476,13 +518,15 @@ impl Marks {
     pub fn handed_over_coverage(&self, id: &str) -> Option<crate::handed_over::Coverage> {
         let obj = self.data["sessions"][id]["handedOverCoverage"].as_object()?;
         let successor = obj.get("successor")?.as_str()?;
-        crate::launch::validate_session_id(successor).ok()?;
+        if !valid_link_id(successor) {
+            return None;
+        }
         let file = obj.get("file")?.as_str().filter(|s| !s.is_empty())?;
         let covered_bytes = obj.get("coveredBytes")?.as_u64()?;
         let digest = obj.get("digest")?.as_str().filter(|d| d.len() == 64)?;
         let skill_tail = obj.get("skillTail").and_then(Value::as_bool).unwrap_or(false);
         Some(crate::handed_over::Coverage {
-            successor: successor.to_ascii_lowercase(),
+            successor: normalise_link_id(successor),
             file: std::path::PathBuf::from(file),
             covered_bytes,
             digest: digest.to_ascii_lowercase(),
@@ -492,14 +536,14 @@ impl Marks {
     }
 
     pub fn set_handed_over_coverage(&mut self, id: &str, coverage: &crate::handed_over::Coverage) -> bool {
-        crate::launch::validate_session_id(id).is_ok()
-            && crate::launch::validate_session_id(&coverage.successor).is_ok()
+        valid_link_id(id)
+            && valid_link_id(&coverage.successor)
             && self.set(
                 "sessions",
                 id,
                 "handedOverCoverage",
                 json!({
-                    "successor": coverage.successor.to_ascii_lowercase(),
+                    "successor": normalise_link_id(&coverage.successor),
                     "file": coverage.file.to_string_lossy(),
                     "coveredBytes": coverage.covered_bytes,
                     "digest": coverage.digest.to_ascii_lowercase(),
@@ -523,7 +567,7 @@ impl Marks {
     }
 
     pub fn set_handover_launch_name(&mut self, id: &str, name: &str, now_ms: u64) -> bool {
-        crate::launch::validate_session_id(id).is_ok()
+        valid_link_id(id)
             && self.data["sessions"][id].get("handoverLaunchName").is_none()
             && self.set("sessions", id, "handoverLaunchName", json!({"name": name, "at": now_ms}))
     }
@@ -738,6 +782,23 @@ impl Marks {
             let percent = self.data["sessions"][id]["launchPercent"].as_u64().and_then(|p| u8::try_from(p).ok());
             next.complete_handover(id, parent, percent);
         }
+        next.clear_session_key(id, "launchPercent");
+        next.clear_session_key(id, "pendingPinFile");
+        next.write_locked(&path)?;
+        *self = next;
+        Ok(())
+    }
+
+    /// Clears a legacy `pendingPinFile` reservation on a native-involved handover without moving
+    /// the original session's pin (Item 7).
+    pub fn clear_handover_pin(&mut self, roots: &Roots, id: &str) -> Result<(), Refusal> {
+        let path = path(roots);
+        let _lock = lock_beside(&path)?;
+        self.take_disk(&path)?;
+        if !self.has_pending_handover_pin(id) {
+            return Ok(());
+        }
+        let mut next = self.clone();
         next.clear_session_key(id, "launchPercent");
         next.clear_session_key(id, "pendingPinFile");
         next.write_locked(&path)?;
@@ -1208,5 +1269,46 @@ ew"
         assert!(w1.forget_recycled(&roots, c).unwrap());
         let disk = Marks::load(&roots).unwrap();
         assert!(disk.data["sessions"].get(c).is_none());
+    }
+
+    #[test]
+    fn legacy_handover_receipt_entries_in_marks_load_without_error_and_are_ignored() {
+        let t = TempDir::new("marks-legacy-receipt");
+        let roots = t.roots();
+        let marks_file = path(&roots);
+        put(
+            &marks_file,
+            &json!({
+                "sessions": {
+                    "ses_dest_legacy": {
+                        "name": "Kept title",
+                        "parentSessionId": "ses_src_legacy",
+                        "handoverFrom": "Source title",
+                        "handoverReceipt": {
+                            "state": "sent",
+                            "sourceId": "ses_src_legacy",
+                            "sourceFile": "src.jsonl",
+                            "destinationId": "ses_dest_legacy",
+                            "destinationFile": "dst.jsonl",
+                            "destinationIsNative": true,
+                            "expectedPromptDigest": "abc",
+                            "goalSnapshot": { "kind": "present", "text": "Finish task", "active": true },
+                            "hadPin": true,
+                            "archiveOriginal": true
+                        }
+                    }
+                }
+            })
+            .to_string(),
+        );
+        let mut loaded = Marks::load(&roots).expect("marks.json with legacy handoverReceipt must load cleanly");
+        assert_eq!(loaded.name("ses_dest_legacy"), Some("Kept title"));
+        assert_eq!(loaded.parent("ses_dest_legacy"), Some("ses_src_legacy"));
+        assert_eq!(loaded.handover_from("ses_dest_legacy"), Some("Source title"));
+        // Subsequent edits and saves succeed cleanly alongside the ignored legacy field.
+        loaded.set_handed_over_to("ses_src_legacy", "ses_dest_legacy");
+        loaded.save(&roots).unwrap();
+        let reloaded = Marks::load(&roots).unwrap();
+        assert_eq!(reloaded.handed_over_to("ses_src_legacy"), Some("ses_dest_legacy"));
     }
 }

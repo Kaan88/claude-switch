@@ -21,7 +21,7 @@ pub struct Grouping {
     pub transcript_stamps: HashMap<String, Stamp>,
     pub transcript_tails: HashMap<String, TailCheck>,
     pub related_index: Arc<RelatedIndex>,
-    roots: Vec<usize>,
+    pub(crate) roots: Vec<usize>,
     threads: HashMap<usize, Vec<usize>>,
     pub expanded: HashSet<String>,
     pub earlier: HashMap<usize, usize>,
@@ -80,10 +80,22 @@ impl AppState {
             .sessions
             .iter()
             .map(|s| {
-                self.marks
-                    .parent(&s.id)
-                    .or(s.grouping.parent.as_deref())
-                    .and_then(|p| ids.get(&p.to_ascii_lowercase()).copied().flatten())
+                // Walk retained parent links across deleted intermediate sessions (A -> B -> C
+                // with B recycled still groups C under A), with cycle protection (L8).
+                let mut seen = HashSet::new();
+                seen.insert(s.id.to_ascii_lowercase());
+                let mut cur = self.marks.parent(&s.id).or(s.grouping.parent.as_deref());
+                while let Some(p) = cur {
+                    let key = p.to_ascii_lowercase();
+                    if !seen.insert(key.clone()) {
+                        return None;
+                    }
+                    if let Some(idx) = ids.get(&key).copied().flatten() {
+                        return Some(idx);
+                    }
+                    cur = self.marks.parent(p);
+                }
+                None
             })
             .collect();
         self.grouping.roots = grouping::thread_roots(&parents);

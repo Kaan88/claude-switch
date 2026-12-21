@@ -137,7 +137,13 @@ fn prepare_instructions(config: &Config) -> (Context, crate::instructions::Loade
         PROJECT_WAIT,
         Arc::new(instruction_context),
         |_, cx, path| crate::instructions::read_global(cx, path),
-        |config, cx, read| crate::instructions::load_project(cx, &config.cwd, read.as_ref()),
+        |config, cx, read| {
+            let mut loaded = crate::instructions::load_project(cx, &config.cwd, read.as_ref());
+            if let Some(home) = &config.claude_home {
+                loaded.load_memory(cx, &config.cwd, home);
+            }
+            loaded
+        },
     )
 }
 
@@ -290,6 +296,8 @@ struct Inner {
     handover: Mutex<Option<BoundHandover>>,
     id: String,
     config: Config,
+    /// Filesystem directory identity of `config.cwd` captured when this session opened (Blocker 7).
+    cwd_id: Option<String>,
     /// The key in use and the client made for it (`keys`).
     keys: Mutex<crate::session::keys::Keys>,
     key_loader: Option<KeyLoader>,
@@ -677,6 +685,7 @@ impl Session {
         let id = id.into();
         let (history, conversation) =
             History::open(file, &id, &config.cwd, &config.model, crate::redact::Redactor::new(&config.api_key))?;
+        let history = history.with_endpoint(config.endpoint_name.clone(), config.endpoint_id.clone());
         Self::with_history(id, config, history, conversation, wake, false, None)
     }
 
@@ -698,6 +707,7 @@ impl Session {
             writer,
             crate::redact::Redactor::new(&config.api_key),
         )?;
+        let history = history.with_endpoint(config.endpoint_name.clone(), config.endpoint_id.clone());
         Self::with_history(id, config, history, conversation, wake, false, None)
     }
 
@@ -709,11 +719,43 @@ impl Session {
         wake: Wake,
         key_loader: Option<KeyLoader>,
     ) -> anyhow::Result<Session> {
+        Self::open_tab_mode(id, config, file, wake, key_loader, true, false)
+    }
+
+    /// Opens an existing history file for a tab without ever creating a blank file if missing,
+    /// optionally requiring a real OS exclusive lock (`strict_lock`, used by folder moves).
+    pub fn open_tab_existing(
+        id: String,
+        config: Config,
+        file: &std::path::Path,
+        wake: Wake,
+        key_loader: Option<KeyLoader>,
+        strict_lock: bool,
+    ) -> anyhow::Result<Session> {
+        Self::open_tab_mode(id, config, Some(file), wake, key_loader, false, strict_lock)
+    }
+
+    fn open_tab_mode(
+        id: String,
+        config: Config,
+        file: Option<&std::path::Path>,
+        wake: Wake,
+        key_loader: Option<KeyLoader>,
+        create: bool,
+        strict_lock: bool,
+    ) -> anyhow::Result<Session> {
         anyhow::ensure!(crate::redact::Redactor::can_hide(&config.api_key), crate::redact::RESERVED_KEY);
         match file {
             Some(file) => {
                 let redactor = crate::redact::Redactor::new(&config.api_key);
-                let (history, conversation) = History::open(file, &id, &config.cwd, &config.model, redactor)?;
+                let (history, conversation) = if strict_lock {
+                    History::open_existing_strict(file, &id, &config.cwd, &config.model, redactor)?
+                } else if create {
+                    History::open(file, &id, &config.cwd, &config.model, redactor)?
+                } else {
+                    History::open_existing(file, &id, &config.cwd, &config.model, redactor)?
+                };
+                let history = history.with_endpoint(config.endpoint_name.clone(), config.endpoint_id.clone());
                 Self::with_history(id, config, history, conversation, wake, true, key_loader)
             }
             None => Self::with_store(
@@ -794,6 +836,7 @@ impl Session {
             handover: _,        // dropped: bound handover belongs to the old session's destination
             id,                 // carried: same session id
             config: old_config, // carried below: capture_scope, command_output, refused_reasoning
+            cwd_id: old_cwd_id, // compared against new folder's identity before carrying bash approvals
             keys: _,            // dropped: rebuilt for the new endpoint/key
             key_loader: _,      // dropped: replaced by incoming key_loader
             used: _,            // carried via file.replace_writer's merged redactor
@@ -829,6 +872,8 @@ impl Session {
                 file.replace_writer(
                     &model,
                     &cwd,
+                    config.endpoint_name.clone(),
+                    config.endpoint_id.clone(),
                     crate::redact::Redactor::new(&config.api_key),
                     |history, conversation| {
                         Self::with_store(
@@ -846,9 +891,27 @@ impl Session {
                 .map_err(|e| e.to_string())
             })
             .map_err(anyhow::Error::msg)?;
-        session.inner.bash_approvals().lock().unwrap().remembered =
-            old_tools.cx.bash_approvals.as_ref().unwrap().lock().unwrap().remembered.clone();
+        // Blocker 7: carry in-memory remembered bash approvals ONLY when BOTH path AND the stored
+        // filesystem directory identity captured when the old session opened match the new folder
+        // (fail closed if identity is unavailable or if the directory at that path was replaced).
+        let same_folder = cwd == old_config.cwd
+            && old_cwd_id
+                .as_deref()
+                .zip(claude_switch_core::config::permission_folder_key(&cwd).as_deref())
+                .is_some_and(|(a, b)| a == b);
+        if same_folder {
+            session.inner.bash_approvals().lock().unwrap().remembered =
+                old_tools.cx.bash_approvals.as_ref().unwrap().lock().unwrap().remembered.clone();
+        }
         *session.inner.unsaved.lock().unwrap() = unsaved.lock().unwrap().clone();
+        // Section 5: persist explicit endpoint/model selection on switch so reopening after an
+        // API error or undo stays on the selected service.
+        let endpoint_changed = session.inner.config.model != old_config.model
+            || session.inner.config.endpoint_name != old_config.endpoint_name
+            || session.inner.config.endpoint_id != old_config.endpoint_id;
+        if endpoint_changed && let Some(file) = &session.inner.file {
+            let _ = file.record_endpoint_selection();
+        }
         Ok(session)
     }
 
@@ -1135,9 +1198,11 @@ impl Session {
         }
         let state = Arc::new(Mutex::new(state));
         let titling = Arc::new(AtomicBool::new(file.as_ref().is_some_and(|f| f.title().is_some())));
+        let cwd_id = claude_switch_core::config::permission_folder_key(&config.cwd);
         let inner = Arc::new(Inner {
             id,
             config,
+            cwd_id,
             keys: Mutex::new(crate::session::keys::Keys {
                 capture: client.clone().map(|client| Arc::new(crate::compaction::Capture::new(client, used.clone()))),
                 client,
@@ -1555,6 +1620,31 @@ impl Session {
         self.inner.file.clone()
     }
 
+    /// The exact path of the history file owned by this session (never rebuilt from folder marks).
+    pub fn history_path(&self) -> Option<std::path::PathBuf> {
+        self.inner.file.as_ref().map(|h| h.path().to_path_buf())
+    }
+
+    /// True when this session owns a real OS exclusive writer lock on its history file.
+    pub fn has_exclusive_lock(&self) -> bool {
+        self.inner.file.as_ref().is_some_and(|h| h.has_exclusive_lock())
+    }
+
+    /// Simulates an unsupported-lock filesystem (`Writer::Active` without an OS lock) for tests.
+    #[cfg(any(test, feature = "fake"))]
+    pub fn drop_lock_for_test(&self) {
+        if let Some(h) = &self.inner.file {
+            h.drop_lock_for_test();
+        }
+    }
+
+    #[cfg(any(test, feature = "fake"))]
+    pub fn fail_reopen_for_test(&self, fail: bool) {
+        if let Some(h) = &self.inner.file {
+            h.fail_reopen_for_test(fail);
+        }
+    }
+
     /// The session's background shells, oldest first. A subagent sees only its own entries;
     /// the parent (and user panel) sees all.
     pub fn shells(&self) -> Vec<crate::tools::shells::ShellInfo> {
@@ -1564,6 +1654,12 @@ impl Session {
     /// Ends every background shell that still runs (for a child, only its own entries).
     pub fn end_shells(&self) {
         self.inner.tools.context().shells.end_all_for(self.inner.shell_owner_filter());
+    }
+
+    /// The active fingerprint of configured MCP server `name`, used to bind persisted "Always"
+    /// MCP grants to the exact server definition (B20).
+    pub fn server_fingerprint(&self, name: &str) -> Option<String> {
+        self.inner.config.mcp_servers.iter().find(|s| s.name == name).map(crate::mcp::ServerSpec::fingerprint)
     }
 
     /// The tools offered to the model, by name; the MCP servers' are known once they started.
@@ -1747,6 +1843,13 @@ impl Session {
 
     pub fn answer_child_card(&self, child: &str, call: &str, policy: Option<&str>, answer: Answer) -> bool {
         self.inner.subagents.as_ref().is_some_and(|s| s.answer_card(child, call, policy, answer))
+    }
+
+    pub fn allow_child_by_rule(&self, child: &str, call: &str) -> bool {
+        self.inner
+            .subagents
+            .as_ref()
+            .is_some_and(|s| s.finish_card(child, call, |session| session.allow_pending_by_rule(call)))
     }
 
     /// How many subagents may run at once.
@@ -2024,11 +2127,55 @@ impl Session {
 
     /// Answers the card only if its displayed policy still matches the pending decision.
     pub fn answer_card(&self, id: &str, policy: Option<&str>, answer: Answer, on_answer: impl FnOnce()) -> bool {
+        self.finish_card(id, policy, answer, false, on_answer)
+    }
+
+    /// A rule changed while the approval step was paused. Recheck the original
+    /// request under the same state lock as a click, never the displayed text.
+    pub fn allow_pending_by_rule(&self, id: &str) -> bool {
+        self.finish_card(id, self.bash_approval_label(id), Answer::Once, true, || {})
+    }
+
+    fn finish_card(
+        &self,
+        id: &str,
+        policy: Option<&str>,
+        answer: Answer,
+        by_rule: bool,
+        on_answer: impl FnOnce(),
+    ) -> bool {
         let mut state = self.inner.state.lock().unwrap();
         let Some(at) = state.asking.iter().position(|a| a == id) else { return false };
         let scope = {
-            let _rules = self.inner.config.rules.read().unwrap();
-            let rev = self.inner.config.rules.revision();
+            let config = &self.inner.config;
+            let rules = config.rules.read().unwrap();
+            let rev = config.rules.revision();
+            if by_rule {
+                if config.refuse_tools || config.unattended.is_some() {
+                    return false;
+                }
+                let Some(call) =
+                    crate::approval::pending(&self.inner.store.snapshot()).into_iter().find(|a| a.id == id)
+                else {
+                    return false;
+                };
+                let server_fps: Vec<(&str, String)> =
+                    config.mcp_servers.iter().map(|s| (s.name.as_str(), s.fingerprint())).collect();
+                if !rules.allows_call(
+                    &config.cwd,
+                    &call.name,
+                    &call.input,
+                    server_fps.iter().map(|(s, fp)| (*s, fp.as_str())),
+                ) {
+                    return false;
+                }
+                if call.name == crate::tools::bash::NAME && policy.is_none() {
+                    return false;
+                }
+                if matches!(call.name.as_str(), "Write" | "Edit") {
+                    self.inner.tools.cx.folder_calls().lock().unwrap().insert(id.into());
+                }
+            }
             let mut approvals = self.inner.bash_approvals().lock().unwrap();
             let scope = approvals.waiting.get(id);
             if scope.map(crate::bash_approval::Scope::label) != policy
@@ -2082,7 +2229,8 @@ impl Session {
             if answer == Answer::ForSession {
                 approvals.remember(scope.clone());
             }
-            approvals.ready.insert(id.to_owned(), crate::bash_approval::Ready::ByAnswer(scope));
+            use crate::bash_approval::Ready;
+            approvals.ready.insert(id.to_owned(), if by_rule { Ready::ByRule(scope) } else { Ready::ByAnswer(scope) });
         } else if matches!(answer, Answer::Reject | Answer::RejectWith(_))
             && let Some(scope) = scope
             && scope.is_outside_in_auto()
@@ -3150,6 +3298,7 @@ impl Inner {
             cwd: self.config.cwd.clone(),
             refuse: self.config.refuse_tools,
             quiet: crate::mcp::Mcp::quiet_names(&self.config.mcp_servers),
+            servers: self.config.mcp_servers.iter().map(|s| (s.name.clone(), s.fingerprint())).collect(),
             bash: self.bash_approvals().clone(),
             folder_calls: self.tools.cx.folder_calls(),
             unattended: self.config.unattended.clone(),

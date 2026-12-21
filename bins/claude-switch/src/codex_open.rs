@@ -383,7 +383,7 @@ impl AppState {
             }
         }
         if let Some(session_id) = beside_session
-            && let Some(source) = self.tabs.by_session(session_id, |t| t.id != id).map(|t| t.id)
+            && let Some(source) = self.tabs.by_any_session(session_id, |t| t.id != id).map(|t| t.id)
         {
             self.tabs.place_after(id, source);
         }

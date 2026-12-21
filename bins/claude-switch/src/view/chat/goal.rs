@@ -1825,7 +1825,7 @@ impl AppState {
         tab.goal_sending = None;
     }
 
-    /// Switch's own handover took the session on as `new`: in the tab `to`, the goal goes on
+    /// Switch's own handover took a Claude session on as `new`: in the tab `to`, the goal goes on
     /// there with its counter at nought, and the old session no longer has it.
     /// `handover` is what the handover told the new session: only a goal whose text its document
     /// names may take a status from that session's first turn.
@@ -1858,6 +1858,104 @@ impl AppState {
         let cleared = self.marks.clear_goal(old);
         if (text.is_some_and(|text| self.marks.set_goal(new, &text)) | cleared) && !self.marks_read_only {
             self.save_marks();
+        }
+    }
+
+    /// Handover with a native session on either side: called when the destination's first prompt
+    /// is accepted by its send gate. If the destination already has a goal, neither session is
+    /// touched. Otherwise, if the original has an active goal, the destination gets a copy and in
+    /// the same step the original's goal is paused (never cleared) with a note.
+    pub(crate) fn copy_active_goal_on_handover(
+        &mut self,
+        source_id: &str,
+        dest_id: &str,
+        dest_tab: Option<u64>,
+        handover: Option<&goal::Handover>,
+    ) {
+        let dest_has_goal = self.marks.goal(dest_id).is_some_and(|g| !g.is_empty())
+            || dest_tab.is_some_and(|tid| {
+                self.tabs.get(tid).is_some_and(|t| t.goal.is_some())
+                    || self.native_goal(tid).is_some_and(|g| !g.is_empty())
+            });
+        if dest_has_goal {
+            return;
+        }
+
+        // Source must currently have an ACTIVE goal.
+        let src_native_tab = self.native_tab_of(source_id).map(|t| t.id);
+        let src_claude_tab = self
+            .tabs
+            .list
+            .iter()
+            .find(|t| t.goal.as_ref().is_some_and(|g| g.session.eq_ignore_ascii_case(source_id)))
+            .map(|t| t.id);
+
+        let active_text = if let Some(tid) = src_native_tab {
+            self.native_goal_active(tid).then(|| self.native_goal(tid)).flatten().filter(|g| !g.is_empty())
+        } else if let Some(tid) = src_claude_tab {
+            self.tabs
+                .get(tid)
+                .and_then(|t| t.goal.as_ref())
+                .filter(|g| g.active() && !g.text.is_empty())
+                .map(|g| g.text.clone())
+        } else {
+            None
+        };
+        let Some(goal_text) = active_text else {
+            return;
+        };
+
+        // Install a copy onto the destination first; only pause the original if that succeeds.
+        let dest_is_native = claude_switch_core::native_lock::valid_native_id(dest_id)
+            || dest_tab.is_some_and(|tid| self.tabs.get(tid).is_some_and(|t| t.native.is_some()));
+        let copied = if dest_is_native {
+            match dest_tab {
+                Some(tid) => self.copy_active_goal_to_native_tab(tid, &goal_text),
+                None => {
+                    let changed = self.marks.set_native_goal(dest_id, &goal_text);
+                    if changed && !self.marks_read_only {
+                        self.save_marks();
+                    }
+                    changed
+                }
+            }
+        } else {
+            let carried = Goal::new(&goal_text, dest_id, 0, 0).and_then(|g| g.carried(dest_id, handover));
+            if let Some(carried_goal) = carried {
+                if let Some(tid) = dest_tab
+                    && let Some(tab) = self.tabs.get_mut(tid)
+                    && tab.goal.is_none()
+                {
+                    tab.goal = Some(carried_goal);
+                    tab.goal_over = Over::None;
+                    tab.goal_sending = None;
+                }
+                if self.marks.set_goal(dest_id, &goal_text) && !self.marks_read_only {
+                    self.save_marks();
+                }
+                true
+            } else {
+                false
+            }
+        };
+        if !copied {
+            return;
+        }
+
+        // In the same step, pause the original's goal with a note (NEVER clear it).
+        self.goal_next = None;
+        if let Some(tid) = src_native_tab {
+            self.pause_native_tab_goal(tid, "Copied to the handover session");
+        } else if let Some(tid) = src_claude_tab
+            && let Some(tab) = self.tabs.get_mut(tid)
+        {
+            if let Some(goal) = tab.goal.as_mut() {
+                goal.pause_handed_over();
+            }
+            if let Some(pane) = tab.pane.as_mut() {
+                pane.chat.cancel_goal_echo(Instant::now());
+            }
+            tab.goal_sending = None;
         }
     }
 

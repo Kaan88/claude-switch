@@ -23,14 +23,15 @@ use crate::opencode_chat::panels::{
 };
 use crate::opencode_chat::types::{
     Activity, Ask, AskKey, Choice, Command, CommandInfo, Decision, Field, FieldKind, FormAsk, LinkState, ModelInfo,
-    ModelRef, Outgoing, PermissionAsk, Port, PromptText, RevertBusy, RevertFile, RevertInfo, RunState, SendState,
-    SessionCheck, SessionList, SessionSummary, SessionTarget, Status, Step, StepKind, Unsent, Update,
+    ModelRef, NativeScope, Outgoing, PermissionAsk, Port, PromptText, RevertBusy, RevertFile, RevertInfo, RunState,
+    SendState, SessionCheck, SessionList, SessionSummary, SessionTarget, Status, Step, StepKind, Unsent, Update,
 };
 use claude_switch_agent::commands::CustomCommand;
 use claude_switch_agent::subagents::ChildState as SubState;
 use claude_switch_agent::tools::question::{self, Question};
 use claude_switch_agent::tools::shells::Ending;
 use claude_switch_agent::undo::{FileChange, Staged};
+use claude_switch_core::config::{NativeCommandMatch, NativeRuleKind};
 use serde_json::Value;
 use std::path::{Path, PathBuf};
 
@@ -69,6 +70,10 @@ type ModelLookup = mdshared_app::job::Job<Vec<ModelInfo>>;
 
 /// What the tab reads of its chat without the pane: the context in use and how the last turn
 /// ended, for the handover point (N8).
+/// A saved "Always" approval queued from the agent thread:
+/// `(kind, patterns with explicit match kind, optional server fingerprint)`.
+pub type PendingRule = (NativeRuleKind, Vec<(String, NativeCommandMatch)>, Option<String>);
+
 #[derive(Default)]
 pub struct Meter {
     pub(crate) limit: Mutex<limit::Limit>,
@@ -92,11 +97,15 @@ pub struct Meter {
     pub(crate) writing: std::sync::atomic::AtomicBool,
     /// A requested handover is waiting for active subagents to finish.
     pub(crate) handover_waiting: std::sync::atomic::AtomicBool,
-    /// What "Always" saved since the window last looked: command prefixes (`true`) or path
-    /// globs, already in the session's rules; the window keeps them in Settings.
-    pub always: Mutex<Vec<(bool, Vec<String>)>>,
+    /// Submission IDs accepted by the send gate (used to settle a handover only when its own
+    /// submission id is accepted; survives in-place ModelSwitch/McpRestart/FolderMove replacements).
+    pub(crate) accepted_sends: Mutex<Vec<String>>,
+    /// Rules saved by "Always" in this tab: `(kind, patterns, optional_mcp_fingerprint)` (B20).
+    pub always: Mutex<Vec<PendingRule>>,
     /// Separate "always run outside the sandbox" command prefixes saved from refusal cards (C2).
     pub always_outside: Mutex<Vec<String>>,
+    /// Revisit the next batch even if a switch changed between approval and event delivery.
+    pub rules_changed: std::sync::atomic::AtomicBool,
     /// The model and effort the picker chose; the window moves the tab to it once its turn is
     /// over.
     pub switch: Mutex<Option<ModelRef>>,
@@ -134,6 +143,8 @@ pub(crate) enum ReplaceKind {
     ModelSwitch { reviewer: Option<Box<claude_switch_agent::Config>> },
     /// Same-endpoint, same-model restart after `/mcp allow`.
     McpRestart,
+    /// Moving an open native tab to another working folder (drops folder-scoped pending grants).
+    FolderMove { folder: std::path::PathBuf },
     /// Handover into a new session on the same tab.
     Handover,
 }
@@ -164,8 +175,10 @@ impl Meter {
             jobs: _,               // waited for: replacements wait while meter.jobs is true
             writing: _,            // waited for: replacements wait while live.writing() is true
             handover_waiting: _,   // waited for: replacements wait while live.writing() is true
+            accepted_sends,        // carried on ModelSwitch/McpRestart/FolderMove; dropped on Handover
             always,                // carried defensively (keep_native_always drains beforehand)
             always_outside,        // carried defensively (keep_native_always drains beforehand)
+            rules_changed: _,      // dropped: recomputed for the replacement tab's folder & rules
             switch,                // carried and synced onto next.session()
             selection_invalid,     // carried and synced onto next.session()
             opened: _,             // dropped: next holds the destination endpoint
@@ -208,9 +221,16 @@ impl Meter {
             }
         }
 
-        next.always.lock().unwrap().append(&mut *always.lock().unwrap());
-        next.always_outside.lock().unwrap().append(&mut *always_outside.lock().unwrap());
-        *next.allow_mcp.lock().unwrap() = std::mem::take(&mut *allow_mcp.lock().unwrap());
+        if !matches!(kind, ReplaceKind::FolderMove { .. }) {
+            next.always.lock().unwrap().append(&mut *always.lock().unwrap());
+            next.always_outside.lock().unwrap().append(&mut *always_outside.lock().unwrap());
+            *next.allow_mcp.lock().unwrap() = std::mem::take(&mut *allow_mcp.lock().unwrap());
+        } else {
+            // Folder-scoped pending approvals never travel into a different working folder.
+            always.lock().unwrap().clear();
+            always_outside.lock().unwrap().clear();
+            allow_mcp.lock().unwrap().clear();
+        }
 
         let allowed_sends = next.submission_endpoint(true);
         match kind {
@@ -223,6 +243,7 @@ impl Meter {
                     .into_iter()
                     .filter(|(_, target)| allowed_sends.as_ref().is_some_and(|ep| target.fits(ep)))
                     .collect();
+                next.accepted_sends.lock().unwrap().append(&mut *accepted_sends.lock().unwrap());
                 next.title_waits.store(title_waits.swap(false, Ordering::AcqRel), Ordering::Release);
                 let usage = std::mem::take(&mut *writer.lock().unwrap());
                 if usage != Default::default() {
@@ -232,7 +253,7 @@ impl Meter {
                 *next.idle_since.lock().unwrap() = *idle_since.lock().unwrap();
                 next.compact.store(compact.load(Ordering::Relaxed), Ordering::Relaxed);
             }
-            ReplaceKind::McpRestart => {
+            ReplaceKind::McpRestart | ReplaceKind::FolderMove { .. } => {
                 *next.limit.lock().unwrap() = std::mem::take(&mut *limit.lock().unwrap());
                 if let Some(mut g) = goal.lock().unwrap().take() {
                     g.switched(None);
@@ -242,6 +263,7 @@ impl Meter {
                     .into_iter()
                     .filter(|(_, target)| allowed_sends.as_ref().is_some_and(|ep| target.fits(ep)))
                     .collect();
+                next.accepted_sends.lock().unwrap().append(&mut *accepted_sends.lock().unwrap());
                 next.title_waits.store(title_waits.swap(false, Ordering::AcqRel), Ordering::Release);
                 let usage = std::mem::take(&mut *writer.lock().unwrap());
                 if usage != Default::default() {
@@ -470,6 +492,9 @@ struct Inner {
     forms: std::collections::HashMap<AskKey, Vec<Question>>,
     /// Call IDs of active refusal cards whose "Always" saves an outside-sandbox prefix rule (C2).
     outside_asks: std::collections::HashSet<String>,
+    /// Explicit `(pattern, match_kind)` computed for each pending bash permission card, keyed by
+    /// `(session, call_id)` so `ask_revision` bumps in `refresh_bash_asks` never lose it (Step 4).
+    ask_command_kinds: std::collections::HashMap<(String, String), Vec<(String, NativeCommandMatch)>>,
     ask_revision: u64,
     /// The custom commands of `~/.claude/commands` and the folder's `.claude/commands`, read when
     /// the tab opens and after each turn.
@@ -643,6 +668,7 @@ impl NativePort {
             running: Vec::new(),
             forms: Default::default(),
             outside_asks: Default::default(),
+            ask_command_kinds: Default::default(),
             ask_revision: 0,
             pictures: BTreeMap::new(),
             early: Vec::new(),
@@ -885,6 +911,7 @@ impl Inner {
                 self.status_changed = true;
             }
         }
+        self.meter.accepted_sends.lock().unwrap().push(id);
         self.start_turn();
         true
     }
@@ -943,12 +970,14 @@ impl Inner {
 
     /// "Always" for call `id`: what its card offered to save goes into the session's rules now and
     /// to the window, which keeps it in Settings. Outside-sandbox refusal cards save strictly to
-    /// the separate outside-sandbox rule list, never to ordinary allow rules (C2).
-    fn always(&mut self, ask: PermissionAsk) {
+    /// the separate outside-sandbox rule list, never to ordinary allow rules (C2). MCP grants are
+    /// bound to the active server's fingerprint (B20), and unconstrained runner prefixes are
+    /// rejected (B18).
+    fn always(&self, ask: PermissionAsk, wide: bool, outside: bool) {
         if ask.save.is_empty() {
             return;
         }
-        if self.outside_asks.remove(&ask.key.id) {
+        if outside {
             let mut saved = Vec::new();
             {
                 let mut rules = self.session.rules().write().unwrap();
@@ -960,17 +989,65 @@ impl Inner {
             }
             if !saved.is_empty() {
                 self.meter.always_outside.lock().unwrap().extend(saved);
+                self.meter.rules_changed.store(true, std::sync::atomic::Ordering::Release);
             }
             return;
         }
-        let command = ask.action == "bash";
-        {
-            let mut rules = self.session.rules().write().unwrap();
-            for pattern in &ask.save {
-                if command { rules.add_command(pattern) } else { rules.add_path(pattern) }
+        let mut rules = self.session.rules().write().unwrap();
+        let (kind, patterns, fingerprint) = match ask.native_scope {
+            Some(NativeScope::Mcp { server, .. }) if wide => {
+                let Some(fp) = self.session.server_fingerprint(&server) else { return };
+                rules.mcp_servers.push((server.clone(), fp.clone()));
+                (NativeRuleKind::McpServer, vec![(server, NativeCommandMatch::Prefix)], Some(fp))
             }
-        }
-        self.meter.always.lock().unwrap().push((command, ask.save));
+            Some(NativeScope::Mcp { server, .. }) => {
+                let Some(fp) = self.session.server_fingerprint(&server) else { return };
+                let items: Vec<_> = ask
+                    .save
+                    .into_iter()
+                    .map(|p| {
+                        rules.mcp_tools.push((p.clone(), fp.clone()));
+                        (p, NativeCommandMatch::Prefix)
+                    })
+                    .collect();
+                (NativeRuleKind::McpTool, items, Some(fp))
+            }
+            Some(NativeScope::Shell) if wide => {
+                rules.shell = true;
+                (NativeRuleKind::Shell, vec![("*".into(), NativeCommandMatch::Prefix)], None)
+            }
+            _ if ask.action == "bash" => {
+                let pairs: Vec<(String, NativeCommandMatch)> = self
+                    .ask_command_kinds
+                    .get(&(ask.key.session.clone(), ask.key.id.clone()))
+                    .cloned()
+                    .unwrap_or_else(|| ask.save.into_iter().map(|p| (p, NativeCommandMatch::Exact)).collect());
+                let mut kept = Vec::new();
+                for (p, mk) in pairs {
+                    if rules.add_command_with_kind(&p, mk) {
+                        kept.push((p, mk));
+                    }
+                }
+                if kept.is_empty() {
+                    return;
+                }
+                (NativeRuleKind::Command, kept, None)
+            }
+            _ => {
+                let items: Vec<_> = ask
+                    .save
+                    .into_iter()
+                    .map(|p| {
+                        rules.add_path(&p);
+                        (p, NativeCommandMatch::Prefix)
+                    })
+                    .collect();
+                (NativeRuleKind::Path, items, None)
+            }
+        };
+        drop(rules);
+        self.meter.always.lock().unwrap().push((kind, patterns, fingerprint));
+        self.meter.rules_changed.store(true, std::sync::atomic::Ordering::Release);
     }
 
     /// A call that waits for the user, the session's own (`subagent` none) or a subagent's: a
@@ -1010,7 +1087,7 @@ impl Inner {
         let auto_outside = name == claude_switch_agent::tools::bash::NAME
             && claude_switch_agent::tools::bash::outside(&input)
             && self.session.rules().read().unwrap().auto;
-        let save = if masked || subagent.is_some() {
+        let save_with_kind: Vec<(String, NativeCommandMatch)> = if masked || subagent.is_some() {
             // A subagent's card offers no Always: the rule would be the tab's, decided on a
             // call the user may not be reading closely.
             Vec::new()
@@ -1024,14 +1101,33 @@ impl Inner {
             if !prefixes.is_empty() {
                 self.outside_asks.insert(id.clone());
             }
-            prefixes
+            prefixes.into_iter().map(|p| (p, NativeCommandMatch::Prefix)).collect()
         } else {
-            claude_switch_agent::rules::Rules::would_save(
+            claude_switch_agent::rules::Rules::would_save_with_kind(
                 self.session.cwd(),
                 claude_switch_agent::command_safety::Shell::here(),
                 &name,
                 &input,
             )
+        };
+        let mut save: Vec<String> = save_with_kind.iter().map(|(p, _)| p.clone()).collect();
+        if name == claude_switch_agent::tools::bash::NAME && !save_with_kind.is_empty() {
+            self.ask_command_kinds.insert((key.session.clone(), key.id.clone()), save_with_kind);
+        }
+        let native_scope = if !masked && subagent.is_none() && name.starts_with(claude_switch_agent::mcp::PREFIX) {
+            claude_switch_agent::rules::mcp_call(&name, self.session.mcp().iter().map(|s| s.name.as_str())).map(
+                |(server, tool)| {
+                    save = vec![format!("{server}/{tool}")];
+                    NativeScope::Mcp { server: server.into(), tool: tool.into() }
+                },
+            )
+        } else if name == claude_switch_agent::tools::bash::NAME
+            && !save.is_empty()
+            && !claude_switch_agent::tools::bash::outside(&input)
+        {
+            Some(NativeScope::Shell)
+        } else {
+            None
         };
         let resources = ["command", "file_path", "path"]
             .iter()
@@ -1045,7 +1141,8 @@ impl Inner {
         self.status.asks.push(Ask::Permission(PermissionAsk {
             key,
             subagent,
-            action: name.to_lowercase(),
+            native_scope,
+            action: if name.starts_with(claude_switch_agent::mcp::PREFIX) { name } else { name.to_lowercase() },
             resources,
             save,
             for_session,
@@ -1138,10 +1235,15 @@ impl Inner {
         while self.status.answers.succeeded.len() > 64 {
             self.status.answers.succeeded.pop_front();
         }
+        self.drop_card(session, id);
+    }
+
+    fn drop_card(&mut self, session: &str, id: &str) {
         self.status.asks.retain(|a| match a {
             Ask::Permission(p) => p.key.id != id || p.key.session != session,
             Ask::Form(f) => f.key.id != id || f.key.session != session,
         });
+        self.ask_command_kinds.retain(|(s, i), _| i != id || s != session);
         if session == self.session.id() && !self.session.is_asking() {
             self.start_turn();
         }
@@ -1234,20 +1336,18 @@ impl Inner {
                     None => Answer::Reject,
                 };
                 let policy = (card.action == "bash").then_some(card.message.as_deref()).flatten();
-                let mut save_always = false;
+                let is_outside = self.outside_asks.contains(&key.id);
                 let accepted = if key.session == self.session.id() {
                     self.session.answer_card(&key.id, policy, answer, || {
-                        save_always = decision == Decision::Always;
+                        if matches!(decision, Decision::Always | Decision::AlwaysWide) {
+                            self.always(card.clone(), decision == Decision::AlwaysWide, is_outside);
+                        }
                     })
                 } else {
                     self.session.answer_child_card(&key.session, &key.id, policy, answer)
                 };
-                if save_always {
-                    self.always(card.clone());
-                } else if accepted {
-                    self.outside_asks.remove(&key.id);
-                }
                 if accepted {
+                    self.outside_asks.remove(&key.id);
                     self.remove_answered(&key.session, &key.id);
                 } else {
                     self.refresh_bash_asks();
@@ -1854,6 +1954,7 @@ impl Inner {
                         if let std::borrow::Cow::Owned(clean) = self.session.masked(resource) {
                             *resource = clean;
                             card.save.clear();
+                            card.native_scope = None;
                             card.for_session = false;
                         }
                     }
@@ -1891,6 +1992,27 @@ impl Inner {
         self.finish_picture_wait();
         for (e, loss) in self.session.drain_turns() {
             self.turn_event(e, loss);
+        }
+        if !self.status.asks.is_empty() && self.meter.rules_changed.swap(false, std::sync::atomic::Ordering::AcqRel) {
+            let keys: Vec<_> = self
+                .status
+                .asks
+                .iter()
+                .filter_map(|a| match a {
+                    Ask::Permission(p) => Some(p.key.clone()),
+                    _ => None,
+                })
+                .collect();
+            for key in keys {
+                let accepted = if key.session == self.session.id() {
+                    self.session.allow_pending_by_rule(&key.id)
+                } else {
+                    self.session.allow_child_by_rule(&key.session, &key.id)
+                };
+                if accepted {
+                    self.drop_card(&key.session, &key.id);
+                }
+            }
         }
         self.refresh_bash_asks();
         let writer = std::mem::take(&mut *self.meter.writer.lock().unwrap());

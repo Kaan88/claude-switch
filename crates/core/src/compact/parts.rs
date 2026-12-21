@@ -16,7 +16,10 @@ impl Handover {
     pub fn with_parts(mut self, background: bool, clean: impl Fn(&str) -> String + Send + Sync + 'static) -> Self {
         // Mask whole fields before a part boundary can split a key.
         for work in self.turns.iter_mut().flat_map(|turn| &mut turn.work) {
-            let (super::Work::Answer(text) | super::Work::Tool(text) | super::Work::Failure(text)) = work;
+            let (super::Work::Answer(text)
+            | super::Work::Tool(text)
+            | super::Work::Notice(text)
+            | super::Work::Failure(text)) = work;
             *text = clean(text);
         }
         self.parts = Some(Options { background, clean: Box::new(clean) });
@@ -25,7 +28,7 @@ impl Handover {
 
     /// A still-growing last part is never eligible, even if it is long.
     pub fn has_finished_part(&self) -> bool {
-        self.visit_parts(PART_CHARS, |_, sealed| if sealed { Err(()) } else { Ok(()) }).is_err()
+        self.visit_parts(PART_CHARS, false, |_, sealed| if sealed { Err(()) } else { Ok(()) }).is_err()
     }
 }
 

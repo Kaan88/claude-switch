@@ -99,7 +99,7 @@ impl fmt::Debug for RequestGuard {
 /// characters a token (docs/NATIVE-AGENT-PLAN.md, "The owner's gateway").
 pub const MIN_MAX_TOKENS: i32 = 32_000;
 
-pub(crate) fn effective_window(window: Option<u64>) -> u64 {
+pub fn effective_window(window: Option<u64>) -> u64 {
     window.unwrap_or(64_000)
 }
 
@@ -118,8 +118,11 @@ pub struct Config {
     pub provider: Option<crate::providers::Choice>,
     /// The gateway's address, with or without `/v1` (both are accepted).
     pub base_url: String,
-    /// Local endpoint label, used only as part of the opaque reasoning identity.
+    /// Local endpoint label, recorded in native history and used for reasoning identity.
     pub endpoint_name: Option<String>,
+    /// Stable fingerprint of the configured endpoint service, recorded in native history so
+    /// reopening detects if an endpoint name was repointed to a different service (B17).
+    pub endpoint_id: Option<String>,
     pub api_key: Secret,
     /// The model id as the gateway lists it (`sonnet[1m]`, `gpt-6.2-sol`, ...).
     pub model: String,
@@ -243,6 +246,7 @@ impl Config {
             summary_cancel: None,
             summary_budget: None,
             endpoint_name: None,
+            endpoint_id: None,
             effort: Effort::High,
             max_turns: DEFAULT_MAX_TURNS,
             wake_turns: DEFAULT_WAKE_TURNS,

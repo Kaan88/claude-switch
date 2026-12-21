@@ -52,11 +52,29 @@ impl AppState {
     }
 
     pub fn row_flags(&self, s: &Session) -> Flags {
-        let running =
-            self.running_ids.contains(&s.id) || self.tabs.by_session(&s.id, |tab| tab.term.running()).is_some();
+        let (running, working, waiting) = if s.is_native() {
+            if let Some(tab) = self.native_tab_of(&s.id) {
+                let working =
+                    tab.opencode_chat.as_ref().is_some_and(|chat| chat.running() || chat.background_running())
+                        || self.native_lives.get(&tab.id).is_some_and(crate::native_chat_tab::Live::writing);
+                let waiting = tab.opencode_chat.as_ref().is_some_and(|chat| {
+                    chat.attention_status().is_some_and(|st| !st.asks.is_empty())
+                        || (!chat.running() && !chat.background_running() && s.turn_ended)
+                });
+                (true, working, waiting)
+            } else {
+                let locked = self.native_locked.contains_key(&s.id);
+                (locked, locked && !s.turn_ended, locked && s.turn_ended)
+            }
+        } else {
+            let running =
+                self.running_ids.contains(&s.id) || self.tabs.by_session(&s.id, |tab| tab.term.running()).is_some();
+            (running, running && !s.turn_ended, running && s.turn_ended)
+        };
         Flags {
             running,
-            waiting: running && s.turn_ended,
+            working,
+            waiting,
             pinned: self.marks.pinned(&s.id),
             unseen: self.marks.unseen(&s.id, s.transcript_ms),
             hidden: self.hidden_session(s),
@@ -119,6 +137,10 @@ impl AppState {
             self.restore.processes = Some(processes);
         }
         let mut changed = self.update_running(activity.running, |tab| tab.term.running(), Self::identify_tabs);
+        if self.native_locked != activity.native_locked {
+            self.native_locked = activity.native_locked;
+            changed = true;
+        }
         if !changed {
             changed |= self.verify_external_owners();
         }
@@ -357,7 +379,15 @@ impl AppState {
             return;
         }
         let id = if self.terminal_shown() {
-            self.tabs.shown().filter(|tab| !tab.needs_identity()).and_then(|tab| tab.session.as_deref())
+            self.tabs.shown().and_then(|tab| {
+                if let Some(native) = &tab.native {
+                    Some(native.session.as_str())
+                } else if !tab.needs_identity() {
+                    tab.session.as_deref()
+                } else {
+                    None
+                }
+            })
         } else {
             self.selected.as_deref()
         };
@@ -374,7 +404,15 @@ impl AppState {
 
     /// Whether the session's mark now carries `name` (blank: no custom name).
     pub fn rename_session(&mut self, id: &str, name: &str) -> bool {
-        let Some(&i) = self.by_id.get(id) else { return false };
+        let Some(&i) = self.by_id.get(id) else {
+            if let Some(file) = self.native_transcript(id) {
+                if self.edit_marks(|st| st.marks.rename(id, &file, name)) {
+                    self.rebuild_view();
+                }
+                return self.marks.name(id).unwrap_or_default() == name.trim();
+            }
+            return false;
+        };
         if self.edit_marks(|st| st.marks.rename(id, &st.sessions[i].file, name)) {
             self.rebuild_view();
         }
@@ -408,7 +446,7 @@ impl AppState {
         }
     }
 
-    fn edit_marks(&mut self, edit: impl FnOnce(&mut Self) -> bool) -> bool {
+    pub(crate) fn edit_marks(&mut self, edit: impl FnOnce(&mut Self) -> bool) -> bool {
         self.drain_marks();
         let previous = self.marks.clone();
         let flush = self.marks_flush_at;
@@ -446,7 +484,7 @@ impl AppState {
         self.set_hidden(now, &key, true, hide);
     }
 
-    fn set_hidden(&mut self, now: Instant, key: &str, folder: bool, hide: bool) -> bool {
+    pub(crate) fn set_hidden(&mut self, now: Instant, key: &str, folder: bool, hide: bool) -> bool {
         let saved = self.edit_marks(|st| {
             if folder {
                 st.marks.hide_folder(key, hide)
