@@ -26,12 +26,218 @@ pub struct Sandbox {
     pub network: bool,
 }
 
+/// Platform whose sandbox policy is active.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum SandboxPlatform {
+    Windows,
+    Linux,
+    MacOs,
+    Other,
+}
+
+impl SandboxPlatform {
+    pub const fn current() -> Self {
+        if cfg!(windows) {
+            Self::Windows
+        } else if cfg!(target_os = "linux") {
+            Self::Linux
+        } else if cfg!(target_os = "macos") {
+            Self::MacOs
+        } else {
+            Self::Other
+        }
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Windows => "Windows",
+            Self::Linux => "Linux",
+            Self::MacOs => "macOS",
+            Self::Other => "system",
+        }
+    }
+}
+
+/// Uncertain diagnostic category inferred from a sandboxed command's nonzero output.
+/// Text printed by a command never proves sandbox provenance or recommends widening permissions.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum SandboxHint {
+    ProtectedMetadata,
+    NetworkOff,
+    FilesystemAccess { folder: Option<String> },
+}
+
+/// Structured sandbox refusal or careful diagnostic hint shared across foreground,
+/// background, timeout hand-over, preparation errors, and trusted launcher failures.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum SandboxRefusal {
+    /// Trusted: sandbox setup or policy validation refused to start the command.
+    Preparation { reason: String },
+    /// Trusted: sandbox launcher reported a failure over its parent-owned status channel.
+    Launcher { reason: String },
+    /// Uncertain: command ran in the sandbox and exited nonzero with matching diagnostic text.
+    PossibleHint { category: SandboxHint },
+}
+
+impl SandboxRefusal {
+    /// Formats this structured outcome using the exact policy text of `platform`.
+    /// Untrusted command output (`PossibleHint`) never recommends widening permissions.
+    pub fn render(&self, platform: SandboxPlatform, network: bool, unattended: bool, repeated: bool) -> String {
+        let sys = platform.label();
+        match self {
+            Self::Preparation { reason } => {
+                let tail = if unattended {
+                    " This session is unattended and cannot ask to run outside the sandbox; do not retry this command."
+                } else if repeated {
+                    " This refusal was already reported for this command; do not retry it."
+                } else {
+                    " Do not retry it unchanged."
+                };
+                format!("The {sys} sandbox refused to prepare this command: {reason}.{tail}").replace("..", ".")
+            }
+            Self::Launcher { reason } => {
+                let tail = if unattended {
+                    " This session is unattended and cannot ask to run outside the sandbox; do not retry this command."
+                } else if repeated {
+                    " This refusal was already reported for this command; do not retry it."
+                } else {
+                    " Do not retry it unchanged."
+                };
+                format!("The {sys} sandbox launcher could not run this command: {reason}.{tail}").replace("..", ".")
+            }
+            Self::PossibleHint { category } => {
+                let body = match (platform, category) {
+                    (SandboxPlatform::Windows, SandboxHint::ProtectedMetadata) => {
+                        "Note: this command ran in the Windows sandbox, where project metadata and config files \
+                         (such as .git, .claude, .mcp.json, .vscode, .cargo) are read-only. The output mentions an \
+                         access error near such a path, which may come from the sandbox or from the command itself."
+                    }
+                    (SandboxPlatform::Windows, SandboxHint::NetworkOff) if !network => {
+                        "Note: this command ran in the Windows sandbox with network access off. The output mentions \
+                         a network error, which may come from the sandbox or from the command itself."
+                    }
+                    (SandboxPlatform::Windows, SandboxHint::FilesystemAccess { folder: Some(folder) }) => {
+                        return format!(
+                            "Note: this command ran in the Windows sandbox, where only the working folder, its \
+                             container temporary folder, and any extra folders allowed in Settings are writable. \
+                             The output mentions an access error for \"{folder}\", which may come from the sandbox \
+                             or from the command itself.{}",
+                            if unattended {
+                                " This session is unattended and cannot approve running outside the sandbox."
+                            } else if repeated {
+                                " Do not retry this command in a loop."
+                            } else {
+                                " If this is a trusted build cache folder, the user can allow it under Settings › \
+                                 Native agent › Folders that commands may also write to in auto mode."
+                            }
+                        );
+                    }
+                    (SandboxPlatform::Windows, _) => {
+                        "Note: this command ran in the Windows sandbox, where only the working folder, its \
+                         container temporary folder, and any extra folders allowed in Settings are writable, and \
+                         listed private locations are blocked. The output mentions an access error, which may come \
+                         from the sandbox or from the command itself."
+                    }
+                    (SandboxPlatform::Linux, SandboxHint::NetworkOff) if !network => {
+                        "Note: this command ran in the Linux sandbox with IP network access off. The output mentions \
+                         a network error, which may come from the sandbox or from the command itself."
+                    }
+                    (SandboxPlatform::Linux, SandboxHint::FilesystemAccess { folder: Some(folder) }) => {
+                        return format!(
+                            "Note: this command ran in the Linux sandbox, where only the working folder, temporary \
+                             folders, and any extra folders allowed in Settings are writable. The output mentions a \
+                             permission error for \"{folder}\", which may come from the sandbox or from the command \
+                             itself.{}",
+                            if unattended {
+                                " This session is unattended and cannot approve running outside the sandbox."
+                            } else if repeated {
+                                " Do not retry this command in a loop."
+                            } else {
+                                ""
+                            }
+                        );
+                    }
+                    (SandboxPlatform::Linux, _) => {
+                        "Note: this command ran in the Linux sandbox, where only the working folder and temporary \
+                         folders are writable. The output mentions a permission error, which may come from the \
+                         sandbox or from the command itself."
+                    }
+                    (SandboxPlatform::MacOs, SandboxHint::NetworkOff) if !network => {
+                        "Note: this command ran in the macOS sandbox with IP network access off. The output mentions \
+                         a network error, which may come from the sandbox or from the command itself."
+                    }
+                    (SandboxPlatform::MacOs, SandboxHint::FilesystemAccess { folder: Some(folder) }) => {
+                        return format!(
+                            "Note: this command ran in the macOS sandbox, where only the working folder, temporary \
+                             folders, and any extra folders allowed in Settings are writable. The output mentions a \
+                             permission error for \"{folder}\", which may come from the sandbox or from the command \
+                             itself.{}",
+                            if unattended {
+                                " This session is unattended and cannot approve running outside the sandbox."
+                            } else if repeated {
+                                " Do not retry this command in a loop."
+                            } else {
+                                ""
+                            }
+                        );
+                    }
+                    (SandboxPlatform::MacOs, _) => {
+                        "Note: this command ran in the macOS sandbox, where only the working folder and temporary \
+                         folders are writable. The output mentions a permission error, which may come from the \
+                         sandbox or from the command itself."
+                    }
+                    (SandboxPlatform::Other, SandboxHint::NetworkOff) if !network => {
+                        "Note: this command ran in the sandbox with network access off. The output mentions a \
+                         network error, which may come from the sandbox or from the command itself."
+                    }
+                    (SandboxPlatform::Other, _) => {
+                        "Note: this command ran in the sandbox. The output mentions a permission error, which may \
+                         come from the sandbox or from the command itself."
+                    }
+                };
+                if unattended {
+                    format!("{body} This session is unattended and cannot approve running outside the sandbox.")
+                } else if repeated {
+                    format!("{body} Do not retry this command in a loop.")
+                } else {
+                    body.to_owned()
+                }
+            }
+        }
+    }
+}
+
+/// A sandboxed command ready to spawn, together with any trusted launcher sideband channel.
+pub struct PreparedCommand {
+    pub command: Command,
+    pub launcher_status: Option<PathBuf>,
+    /// Parent-allocated container ledger record path on Windows, settled only after the job
+    /// is confirmed ended and the container is confirmed gone.
+    pub container_record: Option<PathBuf>,
+}
+
+/// Settles a Windows container tracking record after the outer job is confirmed ended.
+/// Removes the record only when the container is confirmed gone; otherwise leaves it for recovery.
+pub(crate) fn settle_container_record(path: &Path) {
+    #[cfg(windows)]
+    windows::settle_container_record(path);
+    #[cfg(not(windows))]
+    let _ = path;
+}
+
 impl Sandbox {
     /// The tab's folder and the temporary folders writable.
     pub fn for_folder(cwd: &Path, network: bool) -> Sandbox {
+        Self::for_folder_with_extra(cwd, network, &[])
+    }
+
+    /// The tab's folder, any validated user-chosen extra writable folders, and (on Unix/macOS)
+    /// the temporary folders writable. `writable[0]` is always the tab's project folder.
+    pub fn for_folder_with_extra(cwd: &Path, network: bool, extra_writable: &[PathBuf]) -> Sandbox {
         let mut writable = vec![cwd.to_path_buf()];
-        // MXC creates one private temporary folder in the launcher. Never
-        // substitute the user's temp folder when the project cannot be resolved.
+        writable.extend(extra_writable.iter().cloned());
+        // Windows PSEC provides a single per-container AC\Temp directory automatically.
+        // Never grant write access to the user's host temp folder.
         if !cfg!(windows) {
             writable.push(std::env::temp_dir());
         }
@@ -51,17 +257,271 @@ impl Sandbox {
     }
 }
 
-/// Whether commands can be sandboxed on this system; the reason when they cannot. Checked once.
+/// Validates a user-chosen folder for "Folders that commands may also write to in auto mode" (C1).
+/// Never allows a drive/filesystem root, a private folder, or a parent of a private folder.
+pub fn validate_extra_writable_folder(path: &Path) -> Result<PathBuf, String> {
+    if !path.is_absolute() || !path.is_dir() {
+        return Err("Choose an existing folder.".into());
+    }
+    #[cfg(windows)]
+    {
+        windows::validate_extra_writable(path)
+    }
+    #[cfg(not(windows))]
+    {
+        let real = std::fs::canonicalize(path).map_err(|_| "Cannot resolve that folder.".to_owned())?;
+        if real.parent().is_none() {
+            return Err("A drive or filesystem root cannot be added.".into());
+        }
+        if let Some(home) = std::env::var_os("HOME").map(PathBuf::from).and_then(|h| std::fs::canonicalize(h).ok()) {
+            if home.starts_with(&real) {
+                return Err(
+                    "Your home folder or a parent of it cannot be added because it contains private files.".into()
+                );
+            }
+            for rel in
+                [".ssh", ".gnupg", ".aws", ".azure", ".kube", ".docker", ".claude", ".codex", ".config/claude-switch"]
+            {
+                let priv_path = home.join(rel);
+                if real.starts_with(&priv_path) || priv_path.starts_with(&real) {
+                    return Err("A private folder or a parent of one cannot be added.".into());
+                }
+            }
+        }
+        Ok(real)
+    }
+}
+
+/// Non-blocking view of whether the sandbox is ready, not yet checked, or unavailable.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Availability {
+    /// Verified and ready to run sandboxed commands.
+    Ready,
+    /// Supported on this platform, but the runtime probe/launch check has not run yet
+    /// (Windows defers it until the user first enables auto mode).
+    Unchecked,
+    /// Unavailable on this system, with a plain-English reason for the UI.
+    Unavailable(String),
+}
+
+static AVAILABLE: std::sync::RwLock<Option<Result<(), String>>> = std::sync::RwLock::new(None);
+
+/// True when an availability error represents a transient or environment block (slow startup
+/// timeout, restricted Windows PowerShell, or unloaded user profile) that the user may retry
+/// without restarting Switch. Permanent unsupported-OS or real sandbox policy failures return
+/// `false` and stay final.
+pub fn is_retryable_availability_error(reason: &str) -> bool {
+    reason.contains("click Retry")
+        || reason.contains("slow start")
+        || reason.contains("Windows PowerShell is restricted")
+        || reason.contains("Sign in to Windows to load your user profile")
+}
+
+/// Clears a cached retryable availability failure so the next check re-runs on a worker.
+/// Never clears a ready state or a permanent policy/unsupported failure.
+pub fn clear_retryable_availability() -> bool {
+    let mut guard = AVAILABLE.write().unwrap_or_else(|e| e.into_inner());
+    if let Some(Err(why)) = guard.as_ref()
+        && is_retryable_availability_error(why)
+    {
+        *guard = None;
+        return true;
+    }
+    false
+}
+
+#[cfg(any(test, feature = "fake"))]
+pub mod testing {
+    use std::process::Command;
+    use std::sync::{Arc, Mutex, RwLock};
+
+    use super::{Availability, PreparedCommand, Sandbox, SandboxRefusal};
+
+    type LauncherFn = Arc<dyn Fn(&Sandbox, Command) -> Result<PreparedCommand, SandboxRefusal> + Send + Sync>;
+
+    #[derive(Clone)]
+    pub(super) struct Override {
+        pub(super) availability: Availability,
+        pub(super) launcher: Option<LauncherFn>,
+    }
+
+    static OVERRIDE: RwLock<Option<Override>> = RwLock::new(None);
+    static SERIAL: Mutex<()> = Mutex::new(());
+
+    pub(super) fn current() -> Option<Override> {
+        OVERRIDE.read().unwrap().clone()
+    }
+
+    /// RAII guard that injects sandbox availability and optional launcher behavior for ordinary
+    /// tests, so flipping release gates never starts real Windows MXC containers during tests.
+    pub struct SandboxOverride {
+        _serial: std::sync::MutexGuard<'static, ()>,
+        previous: Option<Override>,
+    }
+
+    impl SandboxOverride {
+        /// Serializes a test that asserts real un-overridden availability against other tests that
+        /// install a `SandboxOverride`.
+        pub fn none() -> Self {
+            let serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+            let previous = OVERRIDE.write().unwrap().take();
+            Self { _serial: serial, previous }
+        }
+
+        pub fn availability(availability: Availability) -> Self {
+            Self::with_launcher(availability, None)
+        }
+
+        pub fn unavailable(reason: impl Into<String>) -> Self {
+            Self::availability(Availability::Unavailable(reason.into()))
+        }
+
+        pub fn ready_with_launcher<F>(launcher: F) -> Self
+        where
+            F: Fn(&Sandbox, Command) -> Result<PreparedCommand, SandboxRefusal> + Send + Sync + 'static,
+        {
+            Self::with_launcher(Availability::Ready, Some(Arc::new(launcher)))
+        }
+
+        fn with_launcher(availability: Availability, launcher: Option<LauncherFn>) -> Self {
+            let serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+            let previous = OVERRIDE.write().unwrap().replace(Override { availability, launcher });
+            Self { _serial: serial, previous }
+        }
+    }
+
+    impl Drop for SandboxOverride {
+        fn drop(&mut self) {
+            *OVERRIDE.write().unwrap() = self.previous.take();
+        }
+    }
+}
+
+/// Whether commands can be sandboxed on this system; the reason when they cannot. Checked once
+/// (unless a retryable startup error is explicitly cleared via [`clear_retryable_availability`]).
 pub fn available() -> Result<(), String> {
-    static AVAILABLE: std::sync::OnceLock<Result<(), String>> = std::sync::OnceLock::new();
-    AVAILABLE.get_or_init(imp::available).clone()
+    #[cfg(any(test, feature = "fake"))]
+    if let Some(ov) = testing::current() {
+        return match ov.availability {
+            Availability::Ready => Ok(()),
+            Availability::Unavailable(why) => Err(why),
+            Availability::Unchecked => Err("Sandbox availability has not been checked in this test.".into()),
+        };
+    }
+    if let Some(cached) = AVAILABLE.read().unwrap_or_else(|e| e.into_inner()).clone() {
+        return cached;
+    }
+    let result = imp::available();
+    let mut guard = AVAILABLE.write().unwrap_or_else(|e| e.into_inner());
+    guard.get_or_insert(result).clone()
+}
+
+/// Non-blocking availability state for UI surfaces (tab menu and Settings).
+/// On Windows this never runs the MXC probe or launch check; it returns [`Availability::Unchecked`]
+/// until [`available`] has been called on a worker thread.
+pub fn cached_availability() -> Availability {
+    #[cfg(any(test, feature = "fake"))]
+    if let Some(ov) = testing::current() {
+        return ov.availability;
+    }
+    #[cfg(windows)]
+    {
+        if !windows::approved() {
+            return Availability::Unavailable(windows::UNAPPROVED_REASON.into());
+        }
+        match AVAILABLE.read().unwrap_or_else(|e| e.into_inner()).as_ref() {
+            Some(Ok(())) => Availability::Ready,
+            Some(Err(why)) => Availability::Unavailable(why.clone()),
+            None => Availability::Unchecked,
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        match available() {
+            Ok(()) => Availability::Ready,
+            Err(why) => Availability::Unavailable(why),
+        }
+    }
+}
+
+/// Validates whether `cwd` is eligible for auto mode without launching any container
+/// (F24 folder preflight check when the user switches auto mode on for a tab).
+pub fn check_folder(cwd: &Path) -> Result<(), String> {
+    if !cwd.is_dir() {
+        return Err("The tab's working folder does not exist.".into());
+    }
+    #[cfg(windows)]
+    {
+        windows::check_folder(cwd)
+    }
+    #[cfg(not(windows))]
+    {
+        Ok(())
+    }
+}
+
+/// Whether the Bash tool description should include the static sandbox note.
+/// Constant for the lifetime of the process so prompt caching stays byte-for-byte stable
+/// without triggering a Windows MXC check at startup.
+pub fn note_included() -> bool {
+    #[cfg(windows)]
+    {
+        windows::approved()
+    }
+    #[cfg(not(windows))]
+    {
+        available().is_ok()
+    }
 }
 
 /// `cmd` made to run inside `sandbox`. Fails when the sandbox cannot be set up, so a command
 /// never runs unsandboxed by mistake.
 pub fn command(sandbox: &Sandbox, cmd: Command) -> Result<Command, String> {
+    #[cfg(any(test, feature = "fake"))]
+    if let Some(ov) = testing::current() {
+        return match (ov.availability, ov.launcher) {
+            (Availability::Ready, Some(launcher)) => launcher(sandbox, cmd).map(|p| p.command).map_err(|r| match r {
+                SandboxRefusal::Preparation { reason } | SandboxRefusal::Launcher { reason } => reason,
+                SandboxRefusal::PossibleHint { .. } => "Sandbox launcher refused.".into(),
+            }),
+            (Availability::Ready, None) => {
+                Err("No test sandbox launcher injected; refusing to invoke host sandbox.".into())
+            }
+            (Availability::Unavailable(why), _) => Err(why),
+            (Availability::Unchecked, _) => Err("Sandbox availability has not been checked in this test.".into()),
+        };
+    }
     available()?;
     imp::command(sandbox, cmd)
+}
+
+/// Like [`command`], returning a structured [`SandboxRefusal::Preparation`] on failure and
+/// attaching any trusted launcher status channel (Windows).
+pub fn prepare_command(sandbox: &Sandbox, cmd: Command) -> Result<PreparedCommand, SandboxRefusal> {
+    #[cfg(any(test, feature = "fake"))]
+    if let Some(ov) = testing::current() {
+        return match (ov.availability, ov.launcher) {
+            (Availability::Ready, Some(launcher)) => launcher(sandbox, cmd),
+            (Availability::Ready, None) => Err(SandboxRefusal::Preparation {
+                reason: "No test sandbox launcher injected; refusing to invoke host sandbox.".into(),
+            }),
+            (Availability::Unavailable(reason), _) => Err(SandboxRefusal::Preparation { reason }),
+            (Availability::Unchecked, _) => Err(SandboxRefusal::Preparation {
+                reason: "Sandbox availability has not been checked in this test.".into(),
+            }),
+        };
+    }
+    available().map_err(|reason| SandboxRefusal::Preparation { reason })?;
+    #[cfg(windows)]
+    {
+        windows::prepare_command(sandbox, cmd).map_err(|reason| SandboxRefusal::Preparation { reason })
+    }
+    #[cfg(not(windows))]
+    {
+        imp::command(sandbox, cmd)
+            .map(|command| PreparedCommand { command, launcher_status: None, container_record: None })
+            .map_err(|reason| SandboxRefusal::Preparation { reason })
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -338,5 +798,41 @@ mod imp {
 
     pub fn command(_sandbox: &Sandbox, _cmd: Command) -> Result<Command, String> {
         Err(available().unwrap_err())
+    }
+}
+
+#[cfg(test)]
+mod override_tests {
+    use super::*;
+
+    #[test]
+    fn injected_override_controls_availability_and_launcher_without_touching_host() {
+        {
+            let _guard = testing::SandboxOverride::unavailable("injected unavailable");
+            assert_eq!(available().unwrap_err(), "injected unavailable");
+            assert_eq!(cached_availability(), Availability::Unavailable("injected unavailable".into()));
+            let sb = Sandbox::for_folder(&std::env::temp_dir(), false);
+            assert!(command(&sb, Command::new("echo")).is_err());
+            assert_eq!(
+                prepare_command(&sb, Command::new("echo")).err(),
+                Some(SandboxRefusal::Preparation { reason: "injected unavailable".into() })
+            );
+        }
+        {
+            // Ready without an injected launcher still refuses to invoke the host sandbox.
+            let _guard = testing::SandboxOverride::availability(Availability::Ready);
+            assert!(available().is_ok());
+            assert_eq!(cached_availability(), Availability::Ready);
+            let sb = Sandbox::for_folder(&std::env::temp_dir(), false);
+            assert!(prepare_command(&sb, Command::new("echo")).is_err());
+        }
+        {
+            let _guard = testing::SandboxOverride::ready_with_launcher(|_sb, cmd| {
+                Ok(PreparedCommand { command: cmd, launcher_status: None, container_record: None })
+            });
+            assert!(available().is_ok());
+            let sb = Sandbox::for_folder(&std::env::temp_dir(), true);
+            assert!(prepare_command(&sb, Command::new("echo")).is_ok());
+        }
     }
 }

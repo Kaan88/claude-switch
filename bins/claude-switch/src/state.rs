@@ -92,6 +92,8 @@ pub enum Msg {
     AttachPictures(u64, Vec<std::path::PathBuf>, bool),
     /// The folder chosen in the New session dialog's folder picker.
     FolderPicked(std::path::PathBuf),
+    /// The extra writable folder chosen in Settings › Native agent › Auto mode.
+    AutoWritableFolderPicked(std::path::PathBuf),
     /// The folder chosen to continue a session in: its id and the folder.
     SessionFolderPicked(String, std::path::PathBuf, Option<crate::dialogs::Pending>),
     /// The running check settled off the window's thread: try this opening again.

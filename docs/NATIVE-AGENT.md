@@ -134,9 +134,18 @@ skills, and the tools of the tab's MCP servers.
   or a whole MCP server for the tab's working folder. A `cd` in a command does not change
   which folder's rules apply. Remove saved rules in Settings › Native agent.
 - **Allow edits in this folder without asking** covers Write and Edit in this tab.
-  **Allow all tools in this folder without asking** also lets commands run outside a sandbox.
-  Changing a switch or saving a rule immediately releases matching calls already waiting for
-  approval. Dangerous commands and scripts the safety checks cannot read still ask.
+  **Allow all tools in this folder without asking** (off by default, per folder) runs commands
+  with your rights and without a sandbox — including redirections, variables, substitutions, loops,
+  heredocs, here-strings and multi-line scripts. The check of the command text is a help, not a
+  wall. Changing a switch or saving a rule immediately releases matching calls already waiting for
+  approval (including in subagents). Calls still ask — with a one-line reason on the permission
+  card — when they contain a dangerous command anywhere in the script, touch a private location
+  (`~/.ssh`, `~/.aws`, `~/.gnupg`, browser profiles, or Switch's settings folder), write or
+  redirect into a protected project file (`.git`, `.mcp.json`, `.claude` outside
+  `.claude/worktrees/<name>`, `.agents`, `.vscode`, `.cargo`, etc.) or outside the working folder
+  and allowed folders, read a `.env` file (not `.env.example`), or cannot be analyzed (`eval`,
+  `iex`, a command name from a variable, or malformed syntax). **Always allow** and saved command
+  prefixes stay as strict plain-command rules.
 - **Auto mode approval.** When a Bash command needs approval, you can allow it once, allow the
   exact command in the open session, save a rule if the existing safety checks allow it, or reject
   it. Approval keeps the command, folder, sandbox and network access shown when it asked. The
@@ -149,12 +158,19 @@ skills, and the tools of the tab's MCP servers.
   keep the reader's place.
 - **CLI sign-in:** Commands run without provider key variables. If a CLI uses one of those variables
   to sign in, set up that CLI's own sign-in or credential mechanism before using it from a native tab.
-- **Auto mode** runs commands in a sandbox on supported Linux and macOS systems.
-  Commands can read almost all your files, including browser profiles, SSH files and
-  Switch's own settings and sessions. They can write in the project and in the system's
-  shared temporary folders (such as `/tmp`). If you allow network access, commands can send what they read and accept
-  incoming connections. [Windows auto mode](NATIVE-WINDOWS-SANDBOX.md) is unavailable
-  in this release.
+- **Auto mode** runs commands in a sandbox on supported Linux and macOS systems, switched on per
+  tab in the tab's `⋯` menu or in Settings › Native agent (off by default and off after restore on
+  Windows). On Linux and macOS, commands can read almost all your files, including browser profiles,
+  SSH files and Switch's own settings and sessions, and can write in the project and shared
+  temporary folders (such as `/tmp`), plus any extra build-cache folders you explicitly allow in
+  Settings › Native agent. If you allow network access, commands can send what they read and accept
+  incoming connections; turning auto mode off resets network access to off. Refusals report a
+  structured platform-accurate explanation across foreground, background, timeout hand-over, and
+  preparation errors without repeating the same refusal card in a loop; clicking **Always** on a
+  refusal card can save a separate "always run outside the sandbox" rule for one non-shell command
+  prefix (shown and removable in Settings). [Windows auto mode](NATIVE-WINDOWS-SANDBOX.md) remains
+  unavailable pending disposable-VM verification and owner approval; its availability check runs
+  off the window thread only when a user first switches it on.
 - **Background commands** show in the Shells panel (see "Background work").
 - **Commands run unattended.** Input is closed, PowerShell is noninteractive, and common pager,
   editor, Git and SSH credential prompts are disabled. Pass required input as arguments or through

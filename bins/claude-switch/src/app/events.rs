@@ -670,6 +670,11 @@ impl AppState {
                 self.import_folder_picked(&folder);
                 cx.request_redraw_all();
             }
+            Msg::AutoWritableFolderPicked(folder) => {
+                self.add_auto_writable_folder(&folder);
+                crate::dialogs::refresh_native_page(self);
+                cx.request_redraw_all();
+            }
             Msg::SessionFolderPicked(id, folder, then) => {
                 self.session_folder_picked(cx.now(), id, folder, then);
                 cx.request_redraw_all();

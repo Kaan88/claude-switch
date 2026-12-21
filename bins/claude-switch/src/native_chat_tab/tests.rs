@@ -9,24 +9,48 @@ use claude_switch_core::compact::{AutoHandover, ContinueIn, HardPoint};
 
 #[test]
 fn auto_menu_explains_permissions_before_opt_in() {
-    let off = auto_menu(Err("Auto mode is not available on Windows yet".into()), true, true);
-    assert_eq!(off.len(), 1);
-    assert!(!off[0].enabled && !off[0].checked);
-    if cfg!(windows) {
-        assert_eq!(off[0].label, "Auto mode is not available on Windows yet");
+    use claude_switch_agent::sandbox::Availability;
+    for reason in [
+        "Auto mode is not available on Windows yet",
+        "Windows is too old for auto mode (ProcessContainer unavailable)",
+        "Sign in to Windows to load your user profile",
+        "Windows sandbox file check failed",
+    ] {
+        let off = auto_menu(Availability::Unavailable(reason.into()), false, true, true);
+        assert_eq!(off.len(), 1);
+        assert!(!off[0].enabled && !off[0].checked);
+        assert_eq!(off[0].label, reason);
     }
-    for auto in [false, true] {
-        let rows = auto_menu(Ok(()), auto, false);
-        let text = rows.iter().map(|row| row.label.as_str()).collect::<Vec<_>>().join(" ");
-        for warning in [
-            "read almost all your files",
-            "browser profiles, SSH files, Switch settings and sessions",
-            "write in the project and shared temporary folders",
-            "send what they read and accept connections",
-        ] {
-            assert!(text.contains(warning));
+    let checking = auto_menu(Availability::Unchecked, true, false, false);
+    assert_eq!(checking.len(), 1);
+    assert!(!checking[0].enabled && checking[0].label.contains("Checking"));
+
+    for state in [Availability::Unchecked, Availability::Ready] {
+        for auto in [false, true] {
+            let rows = auto_menu(state.clone(), false, auto, false);
+            let text = rows.iter().map(|row| row.label.as_str()).collect::<Vec<_>>().join(" ");
+            if cfg!(windows) {
+                for warning in [
+                    "project, container temp, and allowed cache folders",
+                    "Other local files stay readable, except listed credentials, browsers, SSH and Switch",
+                    ".git, .claude, .mcp.json, .vscode, .cargo",
+                    "Existing hard links in the project or extra writable folders pointing outside are not blocked",
+                    "send what they read and accept connections",
+                ] {
+                    assert!(text.contains(warning), "{text}");
+                }
+            } else {
+                for warning in [
+                    "read almost all your files",
+                    "browser profiles, SSH files, Switch settings and sessions",
+                    "write in the project and shared temporary folders",
+                    "send what they read and accept connections",
+                ] {
+                    assert!(text.contains(warning), "{text}");
+                }
+            }
+            assert_eq!(rows.iter().find(|row| row.id == NATIVE_NETWORK).unwrap().enabled, auto);
         }
-        assert_eq!(rows.iter().find(|row| row.id == NATIVE_NETWORK).unwrap().enabled, auto);
     }
 }
 
@@ -1030,6 +1054,64 @@ fn a_question_marks_the_tab_and_its_seen_mark_is_kept_over_a_restart() {
 }
 
 #[test]
+fn all_tools_menu_starts_off_and_explains_unsandboxed_rights() {
+    let model = FakeModel::start(Vec::new());
+    let mut st = AppState::new(Source::Demo, None, Default::default());
+    st.config.native_agent.endpoints = vec![endpoint(&model.url)];
+    let dir = folder("all-tools-menu");
+    let id = st.open_native_agent_tab(&dir, None, None).unwrap();
+    let items = st.native_tab_menu_items(id);
+    let switch = items.iter().find(|i| i.id == NATIVE_ALL_TOOLS).expect("all-tools menu switch");
+    assert!(!switch.checked, "Allow all tools switch must start off by default");
+    let text = items.iter().map(|i| i.label.as_str()).collect::<Vec<_>>().join(" ");
+    assert!(text.contains("with your rights and without a sandbox"), "missing rights/sandbox warning: {text}");
+    assert!(text.contains("a help, not a wall"), "missing command-check disclaimer: {text}");
+}
+
+#[test]
+fn auto_mode_menu_updates_all_tools_wording_and_uses_unique_note_ids() {
+    let _sb = claude_switch_agent::sandbox::testing::SandboxOverride::availability(
+        claude_switch_agent::sandbox::Availability::Ready,
+    );
+    let model = FakeModel::start(Vec::new());
+    let mut st = AppState::new(Source::Demo, None, Default::default());
+    st.config.native_agent.endpoints = vec![endpoint(&model.url)];
+    let dir = folder("auto-mode-menu-wording");
+    let id = st.open_native_agent_tab(&dir, None, None).unwrap();
+
+    let assert_unique_ids = |items: &[mdshared_ui::menu::Item<u32>]| {
+        let mut seen = std::collections::HashSet::new();
+        for item in items {
+            assert!(seen.insert(item.id), "duplicate native tab menu item id {} ({:?})", item.id, item.label);
+        }
+        let move_rows: Vec<_> = items.iter().filter(|i| i.id == NATIVE_MOVE_FOLDER).collect();
+        assert_eq!(move_rows.len(), 1, "NATIVE_MOVE_FOLDER must belong only to the Move Folder row");
+        assert!(move_rows[0].enabled && move_rows[0].label.contains("another folder"));
+    };
+
+    // With auto mode off, the "without a sandbox" note is shown and every ID is unique.
+    let off_items = st.native_tab_menu_items(id);
+    assert_unique_ids(&off_items);
+    let off_text = off_items.iter().map(|i| i.label.as_str()).collect::<Vec<_>>().join(" ");
+    assert!(off_text.contains("without a sandbox"), "expected unsandboxed note while auto mode is off: {off_text}");
+
+    // With auto mode on, the "without a sandbox" explanation must not appear, and every ID stays unique.
+    st.toggle_native_auto(id);
+    finish_auto_check(&mut st);
+    let on_items = st.native_tab_menu_items(id);
+    assert_unique_ids(&on_items);
+    let on_text = on_items.iter().map(|i| i.label.as_str()).collect::<Vec<_>>().join(" ");
+    assert!(
+        !on_text.contains("without a sandbox"),
+        "must not claim 'without a sandbox' while auto mode is on: {on_text}"
+    );
+    assert!(
+        on_text.contains("While auto mode is on, commands still run inside the sandbox."),
+        "expected sandboxed explanation while auto mode is on: {on_text}"
+    );
+}
+
+#[test]
 fn native_switch_resumes_the_waiting_call_and_covers_the_next_call() {
     let call = |id, command: &str| {
         fake::anthropic_turn(&[], &[fake::Call(id, "Bash", serde_json::json!({"command":command}))], Tokens::default())
@@ -1121,10 +1203,14 @@ fn always_is_kept_for_the_folder_and_reaches_its_other_tabs() {
     assert!(allows(&st, a, "Write", &edit), "the switch stays");
 
     // Auto mode survives a Settings change. Windows asks again on restore.
-    if claude_switch_agent::sandbox::available().is_ok() {
+    {
+        let _sb = claude_switch_agent::sandbox::testing::SandboxOverride::availability(
+            claude_switch_agent::sandbox::Availability::Ready,
+        );
         let anything = serde_json::json!({"command": "make test"});
         assert!(!allows(&st, b, "Bash", &anything));
         st.toggle_native_auto(b);
+        finish_auto_check(&mut st);
         st.toggle_native_network(b);
         assert!(allows(&st, b, "Bash", &anything) && !allows(&st, a, "Bash", &anything));
         st.sync_native_rules();
@@ -3119,6 +3205,175 @@ fn a_changed_endpoint_blocks_the_thin_retry_and_bounds_writer_reselection() {
     }
     assert_eq!(job.take().unwrap().unwrap_err(), claude_switch_agent::compaction::SUMMARY_FAILED);
     assert_eq!(model.model_requests().len(), 2);
+}
+
+#[test]
+fn disabling_auto_mode_resets_network_permission_and_demo_fork_shares_rules() {
+    let _sb = claude_switch_agent::sandbox::testing::SandboxOverride::availability(
+        claude_switch_agent::sandbox::Availability::Ready,
+    );
+    let model = FakeModel::start(vec![fake::anthropic_turn(&["Hello from demo."], &[], Tokens::default())]);
+    let mut st = AppState::new(Source::Demo, None, Default::default());
+    st.config.native_agent.endpoints = vec![endpoint(&model.url)];
+    let dir = folder("auto-network-and-fork");
+    let id = st.open_native_agent_tab(&dir, None, None).unwrap();
+
+    // F08: turning auto off must also turn network off, and re-enabling auto starts with network off.
+    st.toggle_native_auto(id);
+    finish_auto_check(&mut st);
+    st.toggle_native_network(id);
+    assert!(st.tabs.get(id).unwrap().native.as_ref().unwrap().auto);
+    assert!(st.tabs.get(id).unwrap().native.as_ref().unwrap().network);
+    assert!(st.native_lives[&id].rules.read().unwrap().auto_network);
+
+    st.toggle_native_auto(id);
+    let native = st.tabs.get(id).unwrap().native.as_ref().unwrap();
+    assert!(!native.auto && !native.network, "disabling auto must reset network");
+    assert!(!st.native_lives[&id].rules.read().unwrap().auto_network);
+
+    // Network cannot be toggled on while auto mode is off.
+    st.toggle_native_network(id);
+    assert!(!st.tabs.get(id).unwrap().native.as_ref().unwrap().network);
+
+    // Re-enabling auto starts with network off.
+    st.toggle_native_auto(id);
+    finish_auto_check(&mut st);
+    assert!(st.tabs.get(id).unwrap().native.as_ref().unwrap().auto);
+    assert!(!st.tabs.get(id).unwrap().native.as_ref().unwrap().network);
+
+    // F09: demo fork shares the exact same LiveRules Arc with its installed session.
+    let session = st.native_session(id).unwrap();
+    session.send("First prompt");
+    wait(&mut st, "demo answer", |_| !session.is_running());
+    let prompt_id = session.conversation().messages().iter().find_map(|m| m.id.clone()).expect("saved user prompt id");
+    let before_count = st.tabs.list.len();
+    st.start_native_fork(id, &prompt_id, crate::opencode_chat::types::DraftText::default());
+    assert_eq!(st.tabs.list.len(), before_count + 1);
+    let forked_id = st.tabs.active.unwrap();
+    let forked_session = st.native_session(forked_id).unwrap();
+    assert!(
+        Arc::ptr_eq(&st.native_lives[&forked_id].rules, forked_session.rules()),
+        "demo fork Live.rules must point to the installed session's rules"
+    );
+    st.toggle_native_edits(forked_id);
+    assert!(forked_session.rules().read().unwrap().folder_edits);
+}
+
+#[test]
+fn extra_writable_folders_default_empty_validate_and_sync_to_live_tabs() {
+    let _sb = claude_switch_agent::sandbox::testing::SandboxOverride::availability(
+        claude_switch_agent::sandbox::Availability::Ready,
+    );
+    let model = FakeModel::start(Vec::new());
+    let mut st = AppState::new(Source::Demo, None, Default::default());
+    st.config.native_agent.endpoints = vec![endpoint(&model.url)];
+    assert!(st.config.native_agent.auto_writable.is_empty(), "extra writable folders must start empty");
+
+    let dir = folder("extra-writable-tab");
+    let cache = folder("extra-writable-cache");
+    let id = st.open_native_agent_tab(&dir, None, None).unwrap();
+
+    // Reject drive root and user profile.
+    #[cfg(windows)]
+    {
+        assert!(!st.add_auto_writable_folder(Path::new(r"C:\")));
+        if let Some(profile) = std::env::var_os("USERPROFILE") {
+            assert!(!st.add_auto_writable_folder(Path::new(&profile)));
+        }
+    }
+    assert!(st.config.native_agent.auto_writable.is_empty());
+
+    // Accept a normal cache folder and propagate to live tab rules.
+    assert!(st.add_auto_writable_folder(&cache));
+    assert_eq!(st.config.native_agent.auto_writable.len(), 1);
+    assert_eq!(st.native_lives[&id].rules.read().unwrap().auto_writable.len(), 1);
+
+    // Removing removes it from live rules too.
+    st.remove_auto_writable_folder(0);
+    assert!(st.config.native_agent.auto_writable.is_empty());
+    assert!(st.native_lives[&id].rules.read().unwrap().auto_writable.is_empty());
+}
+
+#[test]
+fn outside_sandbox_rules_save_separately_sync_across_tabs_and_remove_cleanly() {
+    use claude_switch_agent::command_safety::Shell;
+    let _sb = claude_switch_agent::sandbox::testing::SandboxOverride::availability(
+        claude_switch_agent::sandbox::Availability::Ready,
+    );
+    let model = FakeModel::start(Vec::new());
+    let mut st = AppState::new(Source::Demo, None, Default::default());
+    st.config.native_agent.endpoints = vec![endpoint(&model.url)];
+    let dir = folder("outside-rules-tab");
+    let a = st.open_native_agent_tab(&dir, None, None).unwrap();
+    let b = st.open_native_agent_tab(&dir, None, None).unwrap();
+    st.toggle_native_auto(a);
+    finish_auto_check(&mut st);
+    st.toggle_native_auto(b);
+    finish_auto_check(&mut st);
+
+    let win_ci = serde_json::json!({"command": "windows-ci --wait test", "outside_sandbox": true});
+    assert!(!st.native_lives[&b].rules.read().unwrap().allows(&dir, Shell::here(), "Bash", &win_ci));
+
+    // Clicking Always on a refusal card pushes to meter.always_outside (never meter.always).
+    st.native_lives[&a].meter.always_outside.lock().unwrap().push("windows-ci".into());
+    st.native_lives[&a].meter.always_outside.lock().unwrap().push("powershell".into());
+    st.check_native_points(Instant::now());
+
+    // Stored separately from ordinary allow rules, and shells/interpreters are filtered out.
+    assert!(st.config.native_agent.rules.is_empty(), "ordinary rules must stay empty");
+    assert_eq!(st.config.native_agent.outside_sandbox_rules.len(), 1);
+    assert_eq!(st.config.native_agent.outside_sandbox_rules[0].pattern, "windows-ci");
+    assert!(st.native_lives[&b].rules.read().unwrap().allows(&dir, Shell::here(), "Bash", &win_ci));
+
+    // Removing the rule in Settings revokes it across open tabs at once.
+    st.config.native_agent.outside_sandbox_rules.clear();
+    st.sync_native_rules();
+    assert!(!st.native_lives[&b].rules.read().unwrap().allows(&dir, Shell::here(), "Bash", &win_ci));
+}
+
+fn finish_auto_check(st: &mut AppState) {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while st.native_page.auto_check.is_some() {
+        if crate::dialogs::take_claude_code_jobs(st) {
+            break;
+        }
+        assert!(Instant::now() < deadline, "auto_check worker did not finish in 5s");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// B7: project preflight runs on a background worker tied to `(tab_id, folder, generation)`
+/// and discards stale results if the tab's folder changes before completion.
+#[test]
+fn auto_mode_folder_preflight_runs_on_worker_and_discards_stale_folder_result() {
+    let _sb = claude_switch_agent::sandbox::testing::SandboxOverride::availability(
+        claude_switch_agent::sandbox::Availability::Ready,
+    );
+    let model = FakeModel::start(Vec::new());
+    let mut st = AppState::new(Source::Demo, None, Default::default());
+    st.config.native_agent.endpoints = vec![endpoint(&model.url)];
+    let dir1 = folder("b7-folder-1");
+    let dir2 = folder("b7-folder-2");
+    let id = st.open_native_agent_tab(&dir1, None, None).unwrap();
+
+    // Toggling auto ON starts a worker job rather than flipping synchronously on the UI thread.
+    st.toggle_native_auto(id);
+    assert!(st.native_page.auto_check.is_some(), "auto_check must run asynchronously on a worker (B7)");
+    assert!(!st.tabs.get(id).unwrap().native.as_ref().unwrap().auto, "must not flip before worker finishes");
+
+    // Mutate the tab's folder while the worker is in flight -> stale result must be discarded!
+    st.tabs.get_mut(id).unwrap().folder = Some(dir2.clone());
+    finish_auto_check(&mut st);
+    assert!(
+        !st.tabs.get(id).unwrap().native.as_ref().unwrap().auto,
+        "stale preflight result for old folder must not enable auto mode on new folder (B7)"
+    );
+
+    // Re-toggling on the current folder enables auto mode once the worker finishes.
+    st.toggle_native_auto(id);
+    assert!(st.native_page.auto_check.is_some());
+    finish_auto_check(&mut st);
+    assert!(st.tabs.get(id).unwrap().native.as_ref().unwrap().auto);
 }
 
 #[test]

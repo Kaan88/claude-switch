@@ -108,6 +108,37 @@ enum Work {
     },
 }
 
+/// Sandboxed execution metadata carried by a [`Background`] command across foreground,
+/// explicit background, and timeout hand-over so every completion mode produces the exact
+/// same structured refusal or careful diagnostic hint.
+pub(crate) struct SandboxRun {
+    pub platform: crate::sandbox::SandboxPlatform,
+    pub network: bool,
+    pub launcher_status: Option<std::path::PathBuf>,
+    pub container_record: Option<std::path::PathBuf>,
+    pub unattended: bool,
+    pub cwd: std::path::PathBuf,
+    pub command: String,
+    pub budget_lease: Option<super::sandbox_budget::BudgetLease>,
+}
+
+impl SandboxRun {
+    fn take_launcher_error(&mut self) -> Option<String> {
+        let path = self.launcher_status.take()?;
+        let text = std::fs::read_to_string(&path).ok();
+        let _ = std::fs::remove_file(&path);
+        text.map(|s| s.trim().to_owned()).filter(|s| !s.is_empty())
+    }
+}
+
+impl Drop for SandboxRun {
+    fn drop(&mut self) {
+        if let Some(path) = self.launcher_status.take() {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
 pub(crate) struct Background {
     /// Given when it is listed; a command that still runs in the foreground has none.
     id: OnceLock<String>,
@@ -140,6 +171,8 @@ pub(crate) struct Background {
     restored_log: Option<SavedCapture>,
     /// Bound before the first write, including for foreground commands.
     hide: Mutex<Option<Arc<Mutex<crate::redact::Redactor>>>>,
+    sandbox_run: Mutex<Option<SandboxRun>>,
+    sandbox_refusal: Mutex<Option<(crate::sandbox::SandboxRefusal, String)>>,
     killed: AtomicBool,
     interrupted: AtomicBool,
     expired: AtomicBool,
@@ -375,6 +408,8 @@ impl Background {
             saved_preview: Mutex::default(),
             restored_log: None,
             hide: Mutex::new(None),
+            sandbox_run: Mutex::default(),
+            sandbox_refusal: Mutex::default(),
             killed: AtomicBool::new(false),
             interrupted: AtomicBool::new(false),
             expired: AtomicBool::new(false),
@@ -419,6 +454,27 @@ impl Background {
 
     pub(crate) fn ending(&self) -> Option<Ending> {
         self.end.lock().unwrap().as_ref().map(|(e, _)| e.clone())
+    }
+
+    pub(crate) fn sandbox_refusal_note(&self) -> Option<String> {
+        self.sandbox_refusal.lock().unwrap().as_ref().map(|(_, note)| note.clone())
+    }
+
+    fn record_sandbox_outcome(&self, code: i32, approvals: Option<&Weak<Mutex<crate::bash_approval::Approvals>>>) {
+        let mut run = self.sandbox_run.lock().unwrap();
+        let Some(run) = run.as_mut() else { return };
+        let launcher_err = run.take_launcher_error();
+        if code == 0 {
+            return;
+        }
+        let text = self.output();
+        if let Some(refusal) = bash::classify_sandbox_exit(run.platform, run.network, code, &text, launcher_err) {
+            let repeated = approvals
+                .and_then(Weak::upgrade)
+                .is_some_and(|a| a.lock().unwrap().record_refusal(&run.cwd, &run.command));
+            let rendered = refusal.render(run.platform, run.network, run.unattended, repeated);
+            *self.sandbox_refusal.lock().unwrap() = Some((refusal, rendered));
+        }
     }
 
     /// How long it ran; `None` while it runs.
@@ -487,7 +543,9 @@ impl Background {
 
     fn stop(&self) {
         match &self.work {
-            Work::Command(tree) => tree.end(),
+            Work::Command(tree) => {
+                let _ = tree.request_end();
+            }
             Work::Call { cancel, .. } => cancel.cancel(),
             Work::Agent | Work::Gone { .. } => {}
         }
@@ -592,6 +650,14 @@ impl Background {
     }
 
     pub(crate) fn finish(&self, ending: Ending, shells: &Weak<Shells>) {
+        self.finish_inner(ending, false, shells);
+    }
+
+    pub(crate) fn finish_failed(&self, error: String, shells: &Weak<Shells>) {
+        self.finish_inner(Ending::Failed(error), true, shells);
+    }
+
+    fn finish_inner(&self, ending: Ending, preserve_failure: bool, shells: &Weak<Shells>) {
         if self.end.lock().unwrap().is_some() || self.finishing.swap(true, Ordering::AcqRel) {
             return;
         }
@@ -650,6 +716,7 @@ impl Background {
                 continue;
             }
             let final_ending = match ending {
+                Ending::Failed(e) if preserve_failure => Ending::Failed(e),
                 _ if self.killed.load(Ordering::SeqCst) => Ending::Killed,
                 _ if self.expired.load(Ordering::SeqCst) => Ending::Expired,
                 _ if self.interrupted.load(Ordering::SeqCst) => Ending::Lost,
@@ -666,7 +733,11 @@ impl Background {
             break (owner, listed, killed);
         };
 
-        // Step 3: release killed capture lease and wake waiters/UI outside `Shells::sealed`.
+        // Step 3: release sandbox budget lease and killed capture lease, then wake waiters/UI
+        // outside `Shells::sealed`.
+        if let Some(run) = self.sandbox_run.lock().unwrap().as_mut() {
+            run.budget_lease = None;
+        }
         if killed {
             self.release_capture();
         }
@@ -809,6 +880,66 @@ impl Background {
     }
 }
 
+/// Maximum time the waiter thread waits for a terminated process tree to drain.
+const END_DRAIN_LIMIT: Duration = Duration::from_secs(2);
+/// Maximum time the waiter thread waits for the output collector pipe to close after tree drain.
+const PIPE_DRAIN_LIMIT: Duration = Duration::from_secs(2);
+
+/// Unified pre-launch gate checked right before process creation (`Tree::spawn`) with nothing
+/// blocking in between: enforces session close/seal, Stop cancellation and stop-epoch changes,
+/// staged-undone child launches, and B6 effective-policy revalidation in one place.
+pub(crate) struct LaunchGate<'a> {
+    cx: &'a Context,
+    spawn_epoch: u64,
+    cancel: Option<&'a CancellationToken>,
+    grant: Option<(&'a super::BashExecutionGrant, &'a JsonObject)>,
+    undone_launch: Option<&'a str>,
+}
+
+impl<'a> LaunchGate<'a> {
+    pub(crate) fn new(
+        cx: &'a Context,
+        spawn_epoch: u64,
+        cancel: Option<&'a CancellationToken>,
+        grant: Option<(&'a super::BashExecutionGrant, &'a JsonObject)>,
+        undone_launch: Option<&'a str>,
+    ) -> Self {
+        Self { cx, spawn_epoch, cancel, grant, undone_launch }
+    }
+
+    fn with_undone_launch<'b>(&'b self, undone_launch: Option<&'b str>) -> LaunchGate<'b> {
+        LaunchGate { cx: self.cx, spawn_epoch: self.spawn_epoch, cancel: self.cancel, grant: self.grant, undone_launch }
+    }
+
+    fn check_lifecycle(&self) -> Result<(), String> {
+        if self.cx.shells.is_closing() || *self.cx.shells.sealed.lock().unwrap() {
+            return Err("The session is closed.".into());
+        }
+        if self.cancel.is_some_and(CancellationToken::is_cancelled)
+            || self.cx.shells.stop_epoch.load(Ordering::Acquire) != self.spawn_epoch
+        {
+            return Err("The command was stopped.".into());
+        }
+        if let Some(launch) = self.undone_launch
+            && self.cx.shells.undone_launches.lock().unwrap().contains(launch)
+        {
+            return Err("The command was stopped.".into());
+        }
+        Ok(())
+    }
+
+    pub(crate) fn check(&self) -> Result<(), String> {
+        self.check_lifecycle()?;
+        if let Some((grant, input)) = self.grant {
+            self.cx.recheck_bash_execution(grant, input)?;
+            // Re-check pure-memory lifecycle state after policy validation so nothing blocking
+            // sits between this check and `Tree::spawn`.
+            self.check_lifecycle()?;
+        }
+        Ok(())
+    }
+}
+
 /// Starts `command`, not listed yet. `call` is the tool call's id.
 pub(crate) fn spawn(
     cx: &Context,
@@ -816,39 +947,50 @@ pub(crate) fn spawn(
     command: &str,
     description: Option<&str>,
     mut cmd: Command,
-    sandboxed: bool,
-    cancel: Option<&CancellationToken>,
+    sandbox_run: Option<SandboxRun>,
+    gate: &LaunchGate<'_>,
 ) -> Result<Arc<Background>, String> {
-    let stopped = |spawn_epoch: u64| -> Option<&'static str> {
-        if cx.shells.is_closing() || *cx.shells.sealed.lock().unwrap() {
-            return Some("The session is closed.");
-        }
-        if cancel.is_some_and(CancellationToken::is_cancelled)
-            || cx.shells.stop_epoch.load(Ordering::Acquire) != spawn_epoch
-        {
-            return Some("The command was stopped.");
-        }
-        None
-    };
-    let spawn_epoch = cx.shells.stop_epoch.load(Ordering::Acquire);
-    if let Some(reason) = stopped(spawn_epoch) {
-        return Err(reason.into());
-    }
+    let sandboxed = sandbox_run.is_some();
+    gate.check()?;
     let capture = Capture::new(cx);
-    if let Some(reason) = stopped(spawn_epoch) {
-        capture.discard();
-        return Err(reason.into());
-    }
-    let (mut reader, writer) = std::io::pipe().map_err(|e| format!("Cannot start the shell: {e}"))?;
-    let writer2 = writer.try_clone().map_err(|e| format!("Cannot start the shell: {e}"))?;
+    let (mut reader, writer) = match std::io::pipe() {
+        Ok(pipe) => pipe,
+        Err(e) => {
+            capture.discard();
+            return Err(format!("Cannot start the shell: {e}"));
+        }
+    };
+    let writer2 = match writer.try_clone() {
+        Ok(w) => w,
+        Err(e) => {
+            capture.discard();
+            return Err(format!("Cannot start the shell: {e}"));
+        }
+    };
     cmd.stdout(writer).stderr(writer2);
+    // Single unified pre-launch check right before `Tree::spawn` (after `Capture::new` and pipes):
+    // nothing between this check and process creation can block.
+    if let Err(err) = gate.check() {
+        capture.discard();
+        drop(sandbox_run);
+        return Err(err);
+    }
     // Takes the command, and with it the pipe's write ends: only the child holds them now.
-    let (tree, _) = tree::Tree::spawn(cmd, sandboxed).map_err(|e| format!("Cannot start the shell: {e}"))?;
+    let (tree, _) = match tree::Tree::spawn(cmd, sandboxed) {
+        Ok(spawned) => spawned,
+        Err(e) => {
+            capture.discard();
+            return Err(format!("Cannot start the shell: {e}"));
+        }
+    };
     let title = description.map(str::trim).filter(|d| !d.is_empty()).unwrap_or(command).to_owned();
     let mut bg = Background::new(title, call, cx.session_id().to_owned(), Work::Command(tree), Some(capture));
-    bg.spawn_epoch = spawn_epoch;
+    bg.spawn_epoch = gate.spawn_epoch;
     let shell = Arc::new(bg);
     *shell.hide.lock().unwrap() = cx.shells.keeps_out();
+    *shell.sandbox_run.lock().unwrap() = sandbox_run;
+    let approvals = cx.bash_approvals.as_ref().map(Arc::downgrade);
+    let (pipe_done_tx, pipe_done_rx) = std::sync::mpsc::channel();
     let collect = {
         let shell = shell.clone();
         std::thread::spawn(move || {
@@ -864,15 +1006,40 @@ pub(crate) fn spawn(
                     }
                 }
             }
+            let _ = pipe_done_tx.send(());
         })
     };
     let (waiting, shells) = (shell.clone(), Arc::downgrade(&cx.shells));
     std::thread::spawn(move || {
         let Work::Command(tree) = &waiting.work else { return };
         let waited = tree.wait();
-        // What it left running ends with it, so the output pipe closes.
-        tree.end();
-        let _ = collect.join();
+        // What it left running ends with it, so the output pipe closes. Drained once here.
+        let end_result = tree.drain_end(END_DRAIN_LIMIT);
+        if end_result == super::bash::EndResult::Ended
+            && let Some(record) = waiting.sandbox_run.lock().unwrap().as_mut().and_then(|r| r.container_record.take())
+        {
+            crate::sandbox::settle_container_record(&record);
+        }
+        let pipe_drained = pipe_done_rx.recv_timeout(PIPE_DRAIN_LIMIT).is_ok();
+        if pipe_drained {
+            let _ = collect.join();
+        } else if let Some(capture) = &waiting.capture {
+            capture.lock().unwrap().mark_incomplete();
+        }
+        if let Some(err) = end_result.error_message() {
+            waiting.finish_failed(err, &shells);
+            return;
+        }
+        if !pipe_drained {
+            waiting.finish_failed(
+                format!("output pipe did not close within {} seconds", PIPE_DRAIN_LIMIT.as_secs()),
+                &shells,
+            );
+            return;
+        }
+        if let Ok(code) = &waited {
+            waiting.record_sandbox_outcome(*code, approvals.as_ref());
+        }
         waiting.finish(waited.map_or_else(|e| Ending::Failed(e.to_string()), Ending::Exit), &shells);
     });
     Ok(shell)
@@ -1386,6 +1553,10 @@ impl Shells {
         self.closing.store(true, Ordering::Release);
     }
 
+    pub(crate) fn stop_epoch(&self) -> u64 {
+        self.stop_epoch.load(Ordering::Acquire)
+    }
+
     pub(crate) fn is_closing(&self) -> bool {
         self.closing.load(Ordering::Acquire)
     }
@@ -1509,29 +1680,21 @@ impl Shells {
         command: &str,
         description: Option<&str>,
         cmd: Command,
-        sandboxed: bool,
-        cancel: Option<&CancellationToken>,
+        sandbox_run: Option<SandboxRun>,
+        gate: &LaunchGate<'_>,
     ) -> Output {
-        if self.is_closing() || *self.sealed.lock().unwrap() {
-            return Err("The session is closed.".into());
-        }
-        if cancel.is_some_and(CancellationToken::is_cancelled) {
-            return Err("The command was stopped.".into());
-        }
         let child_info = cx.child_call();
         let (effective_call, explicit_launch, from_child) = match &child_info {
             Some((task_call, launch)) => (task_call.as_str(), launch.clone(), true),
             None => (call, None, false),
         };
-        if from_child && explicit_launch.as_ref().is_some_and(|l| self.undone_launches.lock().unwrap().contains(l)) {
-            return Err("The command was stopped.".into());
-        }
-        let shell = spawn(cx, effective_call, command, description, cmd, sandboxed, cancel)?;
+        let start_gate = gate.with_undone_launch(explicit_launch.as_deref().or(gate.undone_launch));
+        let shell = spawn(cx, effective_call, command, description, cmd, sandbox_run, &start_gate)?;
         if from_child {
             shell.from_child.store(true, Ordering::Release);
         }
-        let Some(id) = self.add_with_launch(&shell, None, explicit_launch, cancel) else {
-            return Err(if cancel.is_some_and(CancellationToken::is_cancelled) {
+        let Some(id) = self.add_with_launch(&shell, None, explicit_launch, gate.cancel) else {
+            return Err(if gate.cancel.is_some_and(CancellationToken::is_cancelled) {
                 "The command was stopped.".into()
             } else {
                 "The session is closed.".into()
@@ -1995,6 +2158,9 @@ impl BashOutput {
         if more > 0 {
             answer.push_str(&format!("\n\n[{more} more bytes were not shown: BashOutput again gives the next part]"));
         }
+        if ended && let Some(refusal) = shell.sandbox_refusal_note() {
+            answer.push_str(&format!("\n\n{refusal}"));
+        }
         Ok(answer)
     }
 }
@@ -2415,6 +2581,73 @@ mod tests {
         keys.lock().unwrap().add(&crate::Secret::new("newly-known"));
         let notice = crate::news::message(&[b], false, &Scan::default());
         assert!(notice.as_concat_text().contains("***********..."));
+    }
+
+    #[test]
+    fn finish_failed_is_preserved_even_when_killed_or_expired() {
+        let (shells, b, _) = running();
+        b.killed.store(true, Ordering::SeqCst);
+        b.finish_failed("timed out waiting for process tree to end".into(), &Arc::downgrade(&shells));
+        assert_eq!(b.ending(), Some(Ending::Failed("timed out waiting for process tree to end".into())));
+
+        let (shells2, b2, _) = running();
+        b2.expired.store(true, Ordering::SeqCst);
+        b2.finish_failed("output pipe did not close within 2 seconds".into(), &Arc::downgrade(&shells2));
+        assert_eq!(b2.ending(), Some(Ending::Failed("output pipe did not close within 2 seconds".into())));
+    }
+
+    #[test]
+    fn end_all_requests_termination_without_blocking_the_caller() {
+        let dir = tempfile::tempdir().unwrap();
+        let cx = Context::new(dir.path().to_path_buf());
+        let sleep_cmd = if cfg!(windows) { "Start-Sleep -Seconds 60" } else { "sleep 60" };
+        let gate = LaunchGate::new(&cx, cx.shells.stop_epoch(), None, None, None);
+        let mut started = Vec::new();
+        for i in 0..3 {
+            let mut cmd = bash::shell(sleep_cmd);
+            cmd.current_dir(dir.path());
+            let sh = spawn(&cx, &format!("c{i}"), sleep_cmd, None, cmd, None, &gate).unwrap();
+            let id = cx.shells.add(&sh, None);
+            started.push((id, sh));
+        }
+        let t0 = Instant::now();
+        cx.shells.end_all();
+        assert!(t0.elapsed() < Duration::from_secs(1), "end_all blocked caller for {:?}", t0.elapsed());
+        for (_, sh) in &started {
+            assert!(sh.wait_ended_within(Duration::from_secs(5)), "waiter thread did not publish end");
+            assert_eq!(sh.ending(), Some(Ending::Killed));
+        }
+    }
+
+    #[test]
+    fn background_and_timeout_handover_preserve_structured_sandbox_refusal() {
+        let dir = tempfile::tempdir().unwrap();
+        let status = dir.path().join("launcher-status.txt");
+        std::fs::write(&status, "ProcessContainer could not start").unwrap();
+        let (shells, b, _) = running();
+        *b.sandbox_run.lock().unwrap() = Some(SandboxRun {
+            platform: crate::sandbox::SandboxPlatform::Windows,
+            network: false,
+            launcher_status: Some(status.clone()),
+            container_record: None,
+            unattended: false,
+            cwd: dir.path().to_path_buf(),
+            command: "git commit -m test".into(),
+            budget_lease: None,
+        });
+        b.record_sandbox_outcome(125, None);
+        b.finish(Ending::Exit(125), &Arc::downgrade(&shells));
+        assert!(!status.exists(), "launcher status file must be consumed and deleted");
+        let note = b.sandbox_refusal_note().expect("trusted launcher refusal recorded");
+        assert!(note.contains("Windows sandbox launcher") && note.contains("ProcessContainer could not start"));
+        let notice = crate::news::message(std::slice::from_ref(&b), false, &Scan::default());
+        assert!(notice.as_concat_text().contains("Windows sandbox launcher"), "{}", notice.as_concat_text());
+        // Unsandboxed commands never attach a sandbox refusal note.
+        let (shells2, plain, _) = running();
+        plain.collect(b"Permission denied on .git/index.lock");
+        plain.record_sandbox_outcome(128, None);
+        plain.finish(Ending::Exit(128), &Arc::downgrade(&shells2));
+        assert!(plain.sandbox_refusal_note().is_none());
     }
 
     #[test]

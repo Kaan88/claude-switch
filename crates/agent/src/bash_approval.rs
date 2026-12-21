@@ -1,35 +1,66 @@
 //! The exact command and restrictions decided before a Bash call runs.
+//!
+//! **Commit point:** permission for a Bash call becomes final only inside
+//! [`crate::tools::Context::bash_execution`] immediately before process launch
+//! (covering foreground, background, queued, batched, and subagent calls alike).
+//! Every [`Scope`] carries the [`crate::rules::LiveRules::revision`] observed when
+//! it was authorized or answered; if settings changed before launch in a way that
+//! alters the effective decision, execution is refused and fresh approval is required.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use serde_json::Value;
 
+use crate::command_safety::Shell;
 use crate::rules::Rules;
 use crate::sandbox::Sandbox;
 use crate::tools::bash;
 
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Scope {
     command: String,
     cwd: PathBuf,
     sandbox: Option<Sandbox>,
     was_auto: bool,
     asked_with_network: bool,
+    policy_revision: u64,
 }
 
 impl Scope {
+    #[cfg(test)]
     pub fn new(cwd: &Path, rules: &Rules, input: &Value) -> Result<Self, String> {
+        Self::new_at(cwd, rules, 0, input)
+    }
+
+    pub fn new_at(cwd: &Path, rules: &Rules, policy_revision: u64, input: &Value) -> Result<Self, String> {
         let command = input["command"].as_str().ok_or("command is required.")?.to_owned();
         let cwd = cwd.canonicalize().map_err(|_| "The working folder is unavailable.")?;
-        let sandbox = (rules.auto && !bash::outside(input)).then(|| Sandbox::for_folder(&cwd, rules.auto_network));
-        Ok(Self { command, cwd, sandbox, was_auto: rules.auto, asked_with_network: rules.auto_network })
+        let sandbox = (rules.auto && !bash::outside(input))
+            .then(|| Sandbox::for_folder_with_extra(&cwd, rules.auto_network, &rules.auto_writable));
+        Ok(Self {
+            command,
+            cwd,
+            sandbox,
+            was_auto: rules.auto,
+            asked_with_network: rules.auto_network,
+            policy_revision,
+        })
+    }
+
+    pub fn with_revision(mut self, policy_revision: u64) -> Self {
+        self.policy_revision = policy_revision;
+        self
     }
 
     pub fn tighten(mut self, rules: &Rules) -> Self {
         let network_tightened = self.asked_with_network && !rules.auto_network;
         if self.sandbox.is_some() || (rules.auto && !self.was_auto) || network_tightened {
-            self.sandbox = Some(Sandbox::for_folder(&self.cwd, self.asked_with_network && rules.auto_network));
+            self.sandbox = Some(Sandbox::for_folder_with_extra(
+                &self.cwd,
+                self.asked_with_network && rules.auto_network,
+                &rules.auto_writable,
+            ));
         }
         self.was_auto = rules.auto;
         self.asked_with_network &= rules.auto_network;
@@ -44,9 +75,45 @@ impl Scope {
         }
     }
 
-    pub fn execution(self, cwd: &Path, input: &Value) -> Result<(PathBuf, Option<Sandbox>), String> {
+    fn same_decision(&self, other: &Self) -> bool {
+        self.sandbox == other.sandbox
+    }
+
+    /// Launch-time commit point: verifies the command, working folder, sandbox availability,
+    /// and that no policy change since authorization altered the effective decision.
+    pub fn execution_checked(
+        self,
+        cwd: &Path,
+        input: &Value,
+        current: Option<(&Rules, u64)>,
+        by_rule: bool,
+    ) -> Result<(PathBuf, Option<Sandbox>), String> {
         if input["command"].as_str() != Some(&self.command) || cwd.canonicalize().ok().as_ref() != Some(&self.cwd) {
             return Err("The command or working folder changed after approval.".into());
+        }
+        if let Some((rules, current_rev)) = current
+            && current_rev != self.policy_revision
+        {
+            if by_rule {
+                let still_allowed = rules.allows(&self.cwd, Shell::here(), bash::NAME, input);
+                let fresh = Self::new_at(&self.cwd, rules, current_rev, input)?;
+                if !still_allowed || !self.same_decision(&fresh) {
+                    return Err(
+                        "Settings changed before this command started and its effective permissions now differ; \
+                         request approval again."
+                            .into(),
+                    );
+                }
+            } else {
+                let tightened = self.clone().tighten(rules);
+                if !self.same_decision(&tightened) {
+                    return Err(
+                        "Settings changed after this command was approved and its effective permissions now differ; \
+                         request approval again."
+                            .into(),
+                    );
+                }
+            }
         }
         if self.sandbox.is_some() {
             crate::sandbox::available()
@@ -54,11 +121,83 @@ impl Scope {
         }
         Ok((self.cwd, self.sandbox))
     }
+
+    pub fn key(&self) -> (PathBuf, String) {
+        (self.cwd.clone(), self.command.clone())
+    }
+
+    pub fn is_outside_in_auto(&self) -> bool {
+        self.was_auto && self.sandbox.is_none()
+    }
+
+    fn matches_remembered(&self, other: &Self) -> bool {
+        self.command == other.command
+            && self.cwd == other.cwd
+            && self.sandbox == other.sandbox
+            && self.was_auto == other.was_auto
+            && self.asked_with_network == other.asked_with_network
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct Approvals {
+    pub waiting: HashMap<String, Scope>,
+    pub ready: HashMap<String, Ready>,
+    pub remembered: Vec<Scope>,
+    /// Commands the user already declined to run outside the sandbox in the current turn.
+    pub declined_outside: HashSet<(PathBuf, String)>,
+    /// Sandboxed commands whose refusal was already reported in the current turn.
+    pub seen_refusals: HashSet<(PathBuf, String)>,
+}
+
+pub(crate) enum Ready {
+    ByRule(Scope),
+    ByAnswer(Scope),
+}
+
+impl Approvals {
+    /// Updates pending UI cards and prunes remembered session approvals when settings change.
+    /// Ready entries retain their original `policy_revision` so launch-time revalidation detects
+    /// any effective decision change right before process start.
+    pub fn on_rules_changed(&mut self, rules: &Rules, revision: u64) {
+        for scope in self.waiting.values_mut() {
+            *scope = scope.clone().tighten(rules).with_revision(revision);
+        }
+        self.remembered.retain(|scope| {
+            let tightened = scope.clone().tighten(rules);
+            tightened.same_decision(scope) && rules.auto == scope.was_auto
+        });
+    }
+
+    pub fn is_remembered(&self, scope: &Scope) -> bool {
+        self.remembered.iter().any(|r| r.matches_remembered(scope))
+    }
+
+    pub fn remember(&mut self, scope: Scope) {
+        if !self.is_remembered(&scope) {
+            self.remembered.push(scope);
+        }
+    }
+
+    /// Clears per-turn duplicate refusal tracking when a new user turn begins.
+    pub fn clear_turn_refusals(&mut self) {
+        self.declined_outside.clear();
+        self.seen_refusals.clear();
+    }
+
+    /// Records a sandbox refusal for `(cwd, command)` and returns `true` if it was already seen.
+    pub fn record_refusal(&mut self, cwd: &Path, command: &str) -> bool {
+        let key = (cwd.canonicalize().unwrap_or_else(|_| cwd.to_path_buf()), command.to_owned());
+        !self.seen_refusals.insert(key)
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::sandbox::Availability;
+    use crate::sandbox::testing::SandboxOverride;
+    use crate::tools::Context;
 
     #[test]
     fn an_approval_can_tighten_but_never_expand() {
@@ -86,29 +225,158 @@ mod tests {
         let updated = pending.tighten(&narrow).tighten(&wide);
         assert_eq!(updated.label(), "Runs in the sandbox with network access off.");
     }
-}
 
-#[derive(Default)]
-pub(crate) struct Approvals {
-    pub waiting: HashMap<String, Scope>,
-    pub ready: HashMap<String, Ready>,
-    pub remembered: Vec<Scope>,
-}
+    #[test]
+    fn duplicate_refusal_is_offered_once_per_turn_and_cleared_on_new_turn() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut rules = Rules::default();
+        rules.auto = true;
+        let outside = serde_json::json!({"command": "git commit -m hi", "outside_sandbox": true});
+        let scope = Scope::new(dir.path(), &rules, &outside).unwrap();
+        assert!(scope.is_outside_in_auto());
 
-pub(crate) enum Ready {
-    ByRule(Scope),
-    ByAnswer(Scope),
-}
+        let mut approvals = Approvals::default();
+        assert!(!approvals.record_refusal(dir.path(), "git commit -m hi"));
+        assert!(approvals.record_refusal(dir.path(), "git commit -m hi"));
+        approvals.declined_outside.insert(scope.key());
+        assert!(approvals.declined_outside.contains(&scope.key()));
 
-impl Approvals {
-    pub fn tighten(&mut self, rules: &Rules) {
-        for scope in self.waiting.values_mut() {
-            *scope = scope.clone().tighten(rules);
+        approvals.clear_turn_refusals();
+        assert!(!approvals.declined_outside.contains(&scope.key()));
+        assert!(!approvals.record_refusal(dir.path(), "git commit -m hi"));
+    }
+
+    /// F05 consistency matrix: queued, batched, subagent, and background calls across
+    /// settings changes between authorization and launch.
+    #[test]
+    fn policy_revision_matrix_revalidates_queued_batched_subagent_and_background_calls() {
+        let _sb = SandboxOverride::availability(Availability::Ready);
+        let dir = tempfile::tempdir().unwrap();
+
+        let mut initial = Rules::default();
+        initial.auto = true;
+        initial.auto_network = true;
+        let shared_rules = initial.clone().shared();
+
+        let make_cx = |rules: crate::rules::SharedRules| {
+            let mut cx = Context::new(dir.path().to_path_buf()).require_bash_approval();
+            cx.bash_rules = Some(rules.clone());
+            rules.track(cx.bash_approvals.as_ref().unwrap());
+            cx
+        };
+
+        // 1. Queued ByRule call: auto_network flipped off before launch -> decision differs -> must re-ask.
+        let parent = make_cx(shared_rules.clone());
+        let rev1 = shared_rules.revision();
+        let queued_input = serde_json::json!({"command": "echo queued"});
+        let queued_scope = Scope::new_at(dir.path(), &shared_rules.read().unwrap(), rev1, &queued_input).unwrap();
+        parent
+            .bash_approvals
+            .as_ref()
+            .unwrap()
+            .lock()
+            .unwrap()
+            .ready
+            .insert("queued-1".into(), Ready::ByRule(queued_scope));
+
+        // 2. Batched calls (b1 answered, b2 answered in same batch) + 3. Subagent sharing SharedRules + 4. Background call.
+        let subagent = make_cx(shared_rules.clone());
+        let batch_1 = serde_json::json!({"command": "echo batch-1"});
+        let batch_2 = serde_json::json!({"command": "echo batch-2"});
+        let sub_input = serde_json::json!({"command": "echo subagent"});
+        let bg_input = serde_json::json!({"command": "echo bg", "run_in_background": true});
+
+        {
+            let rules = shared_rules.read().unwrap();
+            let mut p_app = parent.bash_approvals.as_ref().unwrap().lock().unwrap();
+            p_app
+                .ready
+                .insert("batch-1".into(), Ready::ByAnswer(Scope::new_at(dir.path(), &rules, rev1, &batch_1).unwrap()));
+            p_app
+                .ready
+                .insert("batch-2".into(), Ready::ByAnswer(Scope::new_at(dir.path(), &rules, rev1, &batch_2).unwrap()));
+            p_app
+                .ready
+                .insert("bg-1".into(), Ready::ByRule(Scope::new_at(dir.path(), &rules, rev1, &bg_input).unwrap()));
+            subagent
+                .bash_approvals
+                .as_ref()
+                .unwrap()
+                .lock()
+                .unwrap()
+                .ready
+                .insert("sub-1".into(), Ready::ByRule(Scope::new_at(dir.path(), &rules, rev1, &sub_input).unwrap()));
         }
-        for ready in self.ready.values_mut() {
-            if let Ready::ByRule(scope) = ready {
-                *scope = scope.clone().tighten(rules);
-            }
+
+        // First call in the batch launches BEFORE settings change -> succeeds at rev1.
+        let sb1 = parent.bash_execution("batch-1", batch_1.as_object().unwrap()).unwrap().sandbox;
+        assert_eq!(sb1.as_ref().map(|s| s.network), Some(true));
+
+        // An unrelated settings change (adding a path rule) bumps revision, does NOT change Bash decision -> still allowed.
+        {
+            shared_rules.write().unwrap().add_path("docs/**");
         }
+        let rev2 = shared_rules.revision();
+        assert!(rev2 > rev1);
+        let unrelated_input = serde_json::json!({"command": "echo still-ok"});
+        let unrelated_scope = Scope::new_at(dir.path(), &shared_rules.read().unwrap(), rev1, &unrelated_input).unwrap();
+        parent
+            .bash_approvals
+            .as_ref()
+            .unwrap()
+            .lock()
+            .unwrap()
+            .ready
+            .insert("unrelated".into(), Ready::ByRule(unrelated_scope));
+        assert!(parent.bash_execution("unrelated", unrelated_input.as_object().unwrap()).is_ok());
+
+        // Now turn off auto_network before queued-1, batch-2, bg-1, and sub-1 launch!
+        {
+            shared_rules.write().unwrap().auto_network = false;
+        }
+        assert!(shared_rules.revision() > rev2);
+
+        // Every remaining call (queued, second batched call, background start, subagent) MUST be rejected to re-ask!
+        for (label, cx_ref, id, input) in [
+            ("queued", &parent, "queued-1", &queued_input),
+            ("batched-2", &parent, "batch-2", &batch_2),
+            ("background", &parent, "bg-1", &bg_input),
+            ("subagent", &subagent, "sub-1", &sub_input),
+        ] {
+            let err = cx_ref
+                .bash_execution(id, input.as_object().unwrap())
+                .expect_err(&format!("{label} must require fresh approval after settings change"));
+            assert!(err.contains("Settings changed"), "{label}: {err}");
+        }
+
+        // 5. Turning auto mode ON after an unsandboxed ByAnswer also forces re-ask!
+        let mut off_rules = Rules::default();
+        off_rules.auto = false;
+        let off_shared = off_rules.shared();
+        let cx_off = make_cx(off_shared.clone());
+        let plain_cmd = serde_json::json!({"command": "echo plain"});
+        let plain_rev = off_shared.revision();
+        let plain_scope = Scope::new_at(dir.path(), &off_shared.read().unwrap(), plain_rev, &plain_cmd).unwrap();
+        cx_off
+            .bash_approvals
+            .as_ref()
+            .unwrap()
+            .lock()
+            .unwrap()
+            .ready
+            .insert("plain-1".into(), Ready::ByAnswer(plain_scope));
+        off_shared.write().unwrap().auto = true;
+        let err = cx_off.bash_execution("plain-1", plain_cmd.as_object().unwrap()).unwrap_err();
+        assert!(err.contains("Settings changed"), "{err}");
+
+        // 6. Remembered session approval is pruned when settings tighten.
+        let mut app = Approvals::default();
+        let rem_scope = Scope::new_at(dir.path(), &initial, 1, &queued_input).unwrap();
+        app.remember(rem_scope.clone());
+        assert!(app.is_remembered(&rem_scope));
+        let mut tightened_rules = initial.clone();
+        tightened_rules.auto_network = false;
+        app.on_rules_changed(&tightened_rules, 2);
+        assert!(!app.is_remembered(&rem_scope), "stale remembered approval must be dropped on policy change");
     }
 }
