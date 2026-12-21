@@ -1872,7 +1872,7 @@ fn auto_menu(
     if cfg!(windows) {
         items.extend([
             Item::new(100_040, "Commands can write only in the project and container temp folder.").enabled(false),
-            Item::new(100_041, "Private user folders, browser profiles, SSH and Switch files are blocked.")
+            Item::new(100_041, "Other local files stay readable, except listed credentials, browsers, SSH and Switch.")
                 .enabled(false),
             Item::new(100_042, "Project metadata (.git, .claude, .mcp.json, .vscode, .cargo) stays read-only.")
                 .enabled(false),

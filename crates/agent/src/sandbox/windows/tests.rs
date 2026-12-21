@@ -50,6 +50,7 @@ fn synthetic_roots() -> private::KnownRoots {
         ("CODEX_HOME".into(), r"C:\custom\codex".into()),
         ("OPENCODE_CONFIG_DIR".into(), r"C:\custom\opencode".into()),
     ])
+    .unwrap()
 }
 
 #[test]
@@ -243,7 +244,8 @@ fn redirected_private_folder_junction_denies_both_logical_and_real_target() {
         ("USERPROFILE".into(), home.to_str().unwrap().into()),
         ("APPDATA".into(), home.join("AppData\\Roaming").to_str().unwrap().into()),
         ("LOCALAPPDATA".into(), home.join("AppData\\Local").to_str().unwrap().into()),
-    ]);
+    ])
+    .unwrap();
     let denied = private::denied_paths_for(&project, &roots, &[]).unwrap();
     let logical = private::normalize_plain_path(&link).unwrap();
     let canonical = private::normalize_plain_path(&std::fs::canonicalize(&real_ssh).unwrap()).unwrap();
@@ -605,8 +607,9 @@ fn sandbox_command_injects_temp_alignment_only_for_powershell() {
         .get_envs()
         .find_map(|(k, v)| (k == REQUEST).then(|| v.unwrap().to_string_lossy().into_owned()))
         .expect("encoded MXC request");
-    let (_, _, argv): (String, bool, Vec<String>) = serde_json::from_str(&req).unwrap();
-    let script = argv.last().unwrap();
+    let parsed: LauncherRequest = serde_json::from_str(&req).unwrap();
+    assert!(!parsed.parent_denied.is_empty(), "parent snapshot must carry explicit denied paths");
+    let script = parsed.argv.last().unwrap();
     assert!(script.contains(PS_SANDBOX_TEMP_ALIGN), "sandboxed PowerShell must align TMP/TMPDIR: {script}");
 
     let mut plain_cmd = Command::new("cmd.exe");
@@ -616,8 +619,129 @@ fn sandbox_command_injects_temp_alignment_only_for_powershell() {
         .get_envs()
         .find_map(|(k, v)| (k == REQUEST).then(|| v.unwrap().to_string_lossy().into_owned()))
         .expect("encoded MXC request");
-    let (_, _, argv_cmd): (String, bool, Vec<String>) = serde_json::from_str(&req_cmd).unwrap();
-    assert!(!argv_cmd.join(" ").contains("Packages\\sandbox."), "non-PowerShell argv must stay untouched");
+    let parsed_cmd: LauncherRequest = serde_json::from_str(&req_cmd).unwrap();
+    assert!(!parsed_cmd.argv.join(" ").contains("Packages\\sandbox."), "non-PowerShell argv must stay untouched");
+}
+
+#[test]
+fn parent_denied_snapshot_survives_env_filtering_and_launcher_only_tightens() {
+    let cwd = Path::new(r"C:\work\app");
+    // Parent sees CLAUDE_CONFIG_DIR and CLAUDE_SWITCH_CONFIG_DIR before production env_remove strips them.
+    let parent_env = vec![
+        ("USERPROFILE".into(), r"C:\Users\sample".into()),
+        ("APPDATA".into(), r"C:\Users\sample\AppData\Roaming".into()),
+        ("LOCALAPPDATA".into(), r"C:\Users\sample\AppData\Local".into()),
+        ("CLAUDE_CONFIG_DIR".into(), r"C:\secret-claude-cfg".into()),
+        ("CLAUDE_SWITCH_CONFIG_DIR".into(), r"C:\secret-switch-cfg".into()),
+    ];
+    let parent_roots = private::KnownRoots::from_env_only(&parent_env).unwrap();
+    let parent_denied = private::denied_paths_for(cwd, &parent_roots, &[]).unwrap();
+    assert!(parent_denied.iter().any(|p| p.eq_ignore_ascii_case(r"C:\secret-claude-cfg")));
+    assert!(parent_denied.iter().any(|p| p.eq_ignore_ascii_case(r"C:\secret-switch-cfg")));
+
+    // Launcher receives a filtered environment without CLAUDE_* variables, plus an extra custom root.
+    let launcher_env = vec![
+        ("USERPROFILE".into(), r"C:\Users\sample".into()),
+        ("APPDATA".into(), r"C:\Users\sample\AppData\Roaming".into()),
+        ("LOCALAPPDATA".into(), r"C:\Users\sample\AppData\Local".into()),
+        ("CODEX_HOME".into(), r"C:\extra-codex".into()),
+    ];
+    let launcher_roots = private::KnownRoots::from_env_only(&launcher_env).unwrap();
+    let launcher_denied = private::denied_paths_for(cwd, &launcher_roots, &[]).unwrap();
+    let merged = private::merge_tightened_denied(cwd, &launcher_roots, &parent_denied, &launcher_denied).unwrap();
+    // Both parent-resolved paths AND launcher-tightened paths must be present.
+    assert!(merged.iter().any(|p| p.eq_ignore_ascii_case(r"C:\secret-claude-cfg")));
+    assert!(merged.iter().any(|p| p.eq_ignore_ascii_case(r"C:\secret-switch-cfg")));
+    assert!(merged.iter().any(|p| p.eq_ignore_ascii_case(r"C:\extra-codex")));
+
+    // Empty parent snapshot is refused (launcher cannot fabricate from scratch without parent).
+    assert!(private::merge_tightened_denied(cwd, &launcher_roots, &[], &launcher_denied).is_err());
+}
+
+#[test]
+fn missing_mandatory_profile_category_or_invalid_custom_env_is_refused() {
+    // Missing any ONE of the three mandatory categories must refuse (F10).
+    let no_local = vec![
+        ("USERPROFILE".into(), r"C:\Users\sample".into()),
+        ("APPDATA".into(), r"C:\Users\sample\AppData\Roaming".into()),
+    ];
+    assert!(private::KnownRoots::from_env_only(&no_local).is_err());
+
+    let no_roaming = vec![
+        ("USERPROFILE".into(), r"C:\Users\sample".into()),
+        ("LOCALAPPDATA".into(), r"C:\Users\sample\AppData\Local".into()),
+    ];
+    assert!(private::KnownRoots::from_env_only(&no_roaming).is_err());
+
+    let no_home = vec![
+        ("APPDATA".into(), r"C:\Users\sample\AppData\Roaming".into()),
+        ("LOCALAPPDATA".into(), r"C:\Users\sample\AppData\Local".into()),
+    ];
+    assert!(private::KnownRoots::from_env_only(&no_home).is_err());
+
+    // Relative custom credential env var is a failed discovery, not "absent".
+    let bad_custom = vec![
+        ("USERPROFILE".into(), r"C:\Users\sample".into()),
+        ("APPDATA".into(), r"C:\Users\sample\AppData\Roaming".into()),
+        ("LOCALAPPDATA".into(), r"C:\Users\sample\AppData\Local".into()),
+        ("GNUPGHOME".into(), r"relative\gpg".into()),
+    ];
+    assert!(private::KnownRoots::from_env_only(&bad_custom).is_err());
+
+    // Custom credential path on a UNC share cannot be denied by PSEC -> must refuse.
+    let unc_custom = vec![
+        ("USERPROFILE".into(), r"C:\Users\sample".into()),
+        ("APPDATA".into(), r"C:\Users\sample\AppData\Roaming".into()),
+        ("LOCALAPPDATA".into(), r"C:\Users\sample\AppData\Local".into()),
+        ("DOCKER_CONFIG".into(), r"\\server\share\docker".into()),
+    ];
+    let unc_roots = private::KnownRoots::from_env_only(&unc_custom).unwrap();
+    assert!(private::denied_paths_for(Path::new(r"C:\work\app"), &unc_roots, &[]).is_err());
+}
+
+#[test]
+fn fallback_output_storage_is_denied_and_workload_env_strips_secrets() {
+    // Production capture privacy roots must include both primary and fallback output directories.
+    let output_roots = crate::tools::capture::privacy_roots();
+    assert!(
+        output_roots.iter().any(|p| p.to_string_lossy().to_ascii_lowercase().contains("claude-switch-output")),
+        "missing primary output root: {output_roots:?}"
+    );
+    assert!(
+        output_roots.len() >= 2,
+        "expected both primary and fallback output storage roots: {output_roots:?}"
+    );
+    let env = [
+        ("SystemRoot", r"C:\Windows"),
+        ("SystemDrive", "C:"),
+        ("LOCALAPPDATA", r"C:\Users\u\AppData\Local"),
+        ("PATH", r"C:\Windows\System32"),
+        ("CARGO_HOME", r"D:\cargo"),
+        ("OPENAI_API_KEY", "sk-secret"),
+        ("ANTHROPIC_API_KEY", "sk-ant-secret"),
+        ("GITHUB_TOKEN", "ghp_secret"),
+        ("AWS_SECRET_ACCESS_KEY", "aws-secret"),
+        ("NPM_TOKEN", "npm-secret"),
+        ("CUSTOM_DB_PASSWORD", "pw"),
+        ("MY_SERVICE_API_KEY", "key"),
+        ("CLAUDE_CODE_OAUTH_TOKEN", "oauth"),
+    ];
+    let os_env = env.into_iter().map(|(k, v)| (std::ffi::OsString::from(k), std::ffi::OsString::from(v))).collect();
+    let filtered = environment_from(os_env, Path::new(r"C:\Users\u\AppData\Local\Temp")).unwrap();
+    let has = |name: &str| filtered.iter().any(|(k, _)| k.eq_ignore_ascii_case(name));
+    assert!(has("SystemRoot") && has("LOCALAPPDATA") && has("PATH") && has("CARGO_HOME"));
+    for secret in [
+        "OPENAI_API_KEY",
+        "ANTHROPIC_API_KEY",
+        "GITHUB_TOKEN",
+        "AWS_SECRET_ACCESS_KEY",
+        "NPM_TOKEN",
+        "CUSTOM_DB_PASSWORD",
+        "MY_SERVICE_API_KEY",
+        "CLAUDE_CODE_OAUTH_TOKEN",
+    ] {
+        assert!(!has(secret), "secret variable {secret} leaked into sandbox environment");
+    }
 }
 
 fn cancellation(cwd: &Path) {

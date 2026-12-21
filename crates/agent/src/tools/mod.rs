@@ -17,7 +17,7 @@ use serde_json::Value;
 use crate::store::Loaded;
 
 pub mod bash;
-mod capture;
+pub(crate) mod capture;
 mod capture_budget;
 pub(crate) mod capture_space;
 mod edit;

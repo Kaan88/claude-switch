@@ -787,6 +787,24 @@ pub(super) fn existing_roots() -> impl Iterator<Item = PathBuf> {
         .filter_map(|root| fs::canonicalize(check_private_dir(&root).ok()?).ok())
 }
 
+/// Every output-storage root Switch may use (primary and fallback), from the exact production
+/// path functions, so the Windows sandbox deny list covers both even before creation.
+#[cfg(windows)]
+pub(crate) fn privacy_roots() -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    let primary = root();
+    if primary.is_absolute() {
+        out.push(primary);
+    }
+    if let Ok(fallback) = fallback_root()
+        && fallback.is_absolute()
+        && !out.contains(&fallback)
+    {
+        out.push(fallback);
+    }
+    out
+}
+
 fn fallback_root() -> io::Result<PathBuf> {
     #[cfg(unix)]
     // SAFETY: geteuid has no arguments and reads the process identity.

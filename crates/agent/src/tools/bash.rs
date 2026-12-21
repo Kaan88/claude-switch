@@ -40,10 +40,10 @@ const SANDBOX_NOTE: &str = " When the user has the tab in auto mode, commands ru
 #[cfg(windows)]
 const SANDBOX_NOTE: &str = " When the user has the tab in auto mode, commands run in a sandbox without asking: \
      only the working folder and its temporary folder are writable, project metadata and config files (such as \
-     .git, .claude, .mcp.json, .vscode, .cargo) are read-only, private user folders are blocked, and the network \
-     is off unless the user allowed it. If a command fails because of the sandbox (for example git commit, a write \
-     outside the folder, or network off), do not retry it unchanged: run it again with outside_sandbox set to true \
-     and say why in description; the user is asked first.";
+     .git, .claude, .mcp.json, .vscode, .cargo) are read-only, listed credential, browser and Switch folders are \
+     blocked, and the network is off unless the user allowed it. If a command fails because of the sandbox (for \
+     example git commit, a write outside the folder, or network off), do not retry it unchanged: run it again with \
+     outside_sandbox set to true and say why in description; the user is asked first.";
 
 /// Added where the model hears of the end of background work.
 const WAKE_NOTE: &str = " A command still running at its timeout is not ended: it moves to the background. You are told \

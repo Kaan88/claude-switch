@@ -17,6 +17,7 @@ use mxc_sdk::v1::{
     self, ContainerRequest, Containment, FilesystemPolicy, NetworkAction, NetworkEgressPolicy, NetworkIngressPolicy,
     NetworkPolicy, UiPolicy,
 };
+use serde::{Deserialize, Serialize};
 use windows_sys::Win32::Storage::FileSystem::{GetDriveTypeW, GetLogicalDrives};
 use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
 use windows_sys::Win32::System::WindowsProgramming::DRIVE_FIXED;
@@ -34,6 +35,16 @@ pub const FLAG: &str = "--native-mxc";
 const REQUEST: &str = "CLAUDE_SWITCH_MXC_REQUEST";
 const STATUS_FILE: &str = "CLAUDE_SWITCH_MXC_STATUS";
 type Result<T> = std::result::Result<T, String>;
+
+/// Explicit sandbox launch snapshot passed from Switch (before environment filtering) to the
+/// launcher. The launcher must preserve every path in `parent_denied` and may only tighten it.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct LauncherRequest {
+    cwd: String,
+    network: bool,
+    argv: Vec<String>,
+    parent_denied: Vec<String>,
+}
 
 pub(super) const fn approved() -> bool {
     WINDOWS_AUTO_MODE_APPROVED
@@ -122,7 +133,7 @@ fn verify_installation() -> Result<()> {
         .into(),
     ];
     let env = environment()?;
-    let roots = private::KnownRoots::discover(&env);
+    let roots = private::KnownRoots::discover(&env)?;
     let mut request = policy_with_roots(&cwd, false, &argv, env, &roots, &[denied_fixture])?;
     request.timeout_ms = Some(5000);
     let _ = recovery::recover_abandoned();
@@ -301,15 +312,20 @@ fn prepare_command_inner(sandbox: &Sandbox, cmd: Command, status_path: Option<&P
     }
     let env_snapshot: Vec<(String, String)> =
         std::env::vars_os().filter_map(|(k, v)| Some((k.into_string().ok()?, v.into_string().ok()?))).collect();
-    let roots = private::KnownRoots::discover(&env_snapshot);
-    let _ = private::denied_paths_for(&cwd, &roots, &[])?;
+    let roots = private::KnownRoots::discover(&env_snapshot)?;
+    let parent_denied = private::denied_paths_for(&cwd, &roots, &[])?;
     let mut argv: Vec<String> = std::iter::once(cmd.get_program())
         .chain(cmd.get_args())
         .map(|s| unicode(s).map(str::to_owned))
         .collect::<Result<Vec<_>>>()?;
     align_sandbox_powershell_temp(&mut argv);
-    let request = serde_json::to_string(&(unicode(cwd.as_os_str())?, sandbox.network, argv))
-        .map_err(|_| "Cannot encode the MXC request.")?;
+    let request = serde_json::to_string(&LauncherRequest {
+        cwd: unicode(cwd.as_os_str())?.to_owned(),
+        network: sandbox.network,
+        argv,
+        parent_denied,
+    })
+    .map_err(|_| "Cannot encode the MXC request.")?;
     if request.encode_utf16().count() > 32_000 {
         return Err("The MXC command is too long.".into());
     }
@@ -374,14 +390,13 @@ fn run() -> Result<i32> {
         return Err("The launcher job was not confirmed.".into());
     }
     let encoded = std::env::var(REQUEST).map_err(|_| "Missing MXC request.")?;
-    let (expected, network, argv): (String, bool, Vec<String>) =
-        serde_json::from_str(&encoded).map_err(|_| "Invalid MXC request.")?;
+    let req: LauncherRequest = serde_json::from_str(&encoded).map_err(|_| "Invalid MXC request.")?;
     let cwd = local_dir(&std::env::current_dir().map_err(|_| "Cannot read the working folder.")?)?;
-    if cwd != Path::new(&expected) || is_protected_dir(&cwd) {
+    if cwd != Path::new(&req.cwd) || is_protected_dir(&cwd) {
         return Err("The sandbox's working folder changed.".into());
     }
     let _ = recovery::recover_abandoned();
-    let request = policy(&cwd, network, &argv, environment()?)?;
+    let request = policy_with_parent_snapshot(&cwd, req.network, &req.argv, environment()?, &req.parent_denied)?;
     let mut options = v1::SpawnExtendedOptions::default();
     options.stdio = v1::SpawnStdio::Inherit;
     // MXC assigns the suspended child to a kill-on-close job before resuming.
@@ -413,21 +428,23 @@ fn environment() -> Result<Vec<(String, String)>> {
     environment_from(vars, &fallback_temp)
 }
 
-/// Filters the environment for the contained child. Drops the internal request
-/// variable and `TMPDIR` (which Windows PSEC does not rewrite; PowerShell aligns
-/// `TMP` and `TMPDIR` to the container's `AC\Temp` on entry). Keeps `TEMP` and
-/// `TMP` present so PSEC redirects both to the container's own `AC\Temp`; the
-/// host temp folder receives no write grant.
+/// Filters the environment for the contained child. Drops internal request/status
+/// variables, `TMPDIR` (which Windows PSEC does not rewrite), and secret-bearing
+/// credentials/tokens so contained workloads cannot harvest host environment secrets.
+/// Keeps `TEMP` and `TMP` present so PSEC redirects both to the container's `AC\Temp`.
 fn environment_from(
     vars: Vec<(std::ffi::OsString, std::ffi::OsString)>,
     fallback_temp: &Path,
 ) -> Result<Vec<(String, String)>> {
     let mut out = Vec::new();
     for (k, v) in vars {
-        if [REQUEST, STATUS_FILE, "TMPDIR"].iter().any(|name| k.eq_ignore_ascii_case(name)) {
+        let key = unicode(&k)?;
+        if [REQUEST, STATUS_FILE, "TMPDIR"].iter().any(|name| key.eq_ignore_ascii_case(name))
+            || is_secret_env_var(key)
+        {
             continue;
         }
-        out.push((unicode(&k)?.to_owned(), unicode(&v)?.to_owned()));
+        out.push((key.to_owned(), unicode(&v)?.to_owned()));
     }
     for key in ["SystemRoot", "SystemDrive", "LOCALAPPDATA"] {
         if !out.iter().any(|(k, v)| k.eq_ignore_ascii_case(key) && !v.is_empty()) {
@@ -444,9 +461,88 @@ fn environment_from(
     Ok(out)
 }
 
-fn policy(cwd: &Path, network: bool, argv: &[String], env: Vec<(String, String)>) -> Result<ContainerRequest> {
-    let roots = private::KnownRoots::discover(&env);
-    policy_with_roots(cwd, network, argv, env, &roots, &[])
+/// True when an environment variable name carries provider keys, cloud/registry tokens,
+/// passwords, SSH/GPG agent sockets, or session credentials that a sandboxed command
+/// must not inherit.
+pub(crate) fn is_secret_env_var(name: &str) -> bool {
+    let upper = name.to_ascii_uppercase();
+    const PREFIXES: &[&str] = &[
+        "ANTHROPIC_",
+        "CLAUDE_",
+        "OPENAI_",
+        "GEMINI_",
+        "GOOGLE_API_",
+        "COHERE_",
+        "MISTRAL_",
+        "GROQ_",
+        "XAI_",
+        "DEEPSEEK_",
+        "OPENROUTER_",
+        "AWS_SECRET",
+        "AWS_SESSION",
+        "AWS_ACCESS_KEY",
+        "AZURE_CLIENT_SECRET",
+        "GH_TOKEN",
+        "GITHUB_TOKEN",
+        "GITLAB_TOKEN",
+        "NPM_TOKEN",
+        "NODE_AUTH_TOKEN",
+        "CARGO_REGISTRY_TOKEN",
+        "CARGO_REGISTRIES_",
+        "PYPI_",
+        "TWINE_",
+        "DOCKER_AUTH",
+        "DOCKER_PASSWORD",
+        "SSH_AUTH_SOCK",
+        "GPG_AGENT_INFO",
+    ];
+    if PREFIXES.iter().any(|p| upper.starts_with(p)) {
+        return true;
+    }
+    const EXACT: &[&str] = &[
+        "CLAUDECODE",
+        "KUBECONFIG",
+        "API_KEY",
+        "SECRET_KEY",
+        "AUTH_TOKEN",
+        "ACCESS_TOKEN",
+        "PRIVATE_KEY",
+        "PASSWORD",
+        "TOKEN",
+        "GITHUB_PAT",
+        "GH_ENTERPRISE_TOKEN",
+    ];
+    if EXACT.contains(&upper.as_str()) {
+        return true;
+    }
+    const CONTAINS: &[&str] = &[
+        "_API_KEY",
+        "_APIKEY",
+        "_SECRET",
+        "_ACCESS_TOKEN",
+        "_AUTH_TOKEN",
+        "_REFRESH_TOKEN",
+        "_PRIVATE_KEY",
+        "_PASSWORD",
+        "_PASSWD",
+        "_CREDENTIAL",
+        "_CREDENTIALS",
+        "_BEARER",
+    ];
+    CONTAINS.iter().any(|needle| upper.contains(needle)) || upper.ends_with("_TOKEN") || upper.ends_with("_PAT")
+}
+
+fn policy_with_parent_snapshot(
+    cwd: &Path,
+    network: bool,
+    argv: &[String],
+    env: Vec<(String, String)>,
+    parent_denied: &[String],
+) -> Result<ContainerRequest> {
+    let roots = private::KnownRoots::discover(&env)?;
+    let launcher_denied = private::denied_paths_for(cwd, &roots, &[])?;
+    let merged = private::merge_tightened_denied(cwd, &roots, parent_denied, &launcher_denied)?;
+    build_container_request(cwd, network, argv, env, merged)
 }
 
 fn policy_with_roots(
@@ -457,12 +553,22 @@ fn policy_with_roots(
     roots: &private::KnownRoots,
     extra_denied: &[PathBuf],
 ) -> Result<ContainerRequest> {
+    let denied = private::denied_paths_for(cwd, roots, extra_denied)?;
+    build_container_request(cwd, network, argv, env, denied)
+}
+
+fn build_container_request(
+    cwd: &Path,
+    network: bool,
+    argv: &[String],
+    env: Vec<(String, String)>,
+    denied: Vec<String>,
+) -> Result<ContainerRequest> {
     if argv.first().is_none_or(String::is_empty) {
         return Err("Missing MXC command.".into());
     }
     let command = cmdline_from_argv_for_context(argv, CommandLineContext::WindowsCreateProcess)
         .map_err(|_| "Cannot quote the MXC command.")?;
-    let denied = private::denied_paths_for(cwd, roots, extra_denied)?;
     // SAFETY: no parameters. An unavailable drive gets no grant.
     let mask = unsafe { GetLogicalDrives() };
     if mask == 0 {
