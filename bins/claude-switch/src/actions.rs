@@ -2415,66 +2415,7 @@ impl AppState {
         if let Some(&i) = self.by_id.get(id)
             && self.sessions[i].is_native()
         {
-            if self.ambiguous_ids.contains(&id.to_ascii_lowercase()) {
-                return self.warn(
-                    "Duplicate session id",
-                    "Multiple native transcripts share this session id. Nothing was moved.".into(),
-                );
-            }
-            if let crate::source::Source::Real(roots) = &self.source {
-                let (ambiguous, partial) = claude_switch_core::sessions::ambiguous_native_ids(roots);
-                if partial || ambiguous.contains(&id.to_ascii_lowercase()) {
-                    return self.warn(
-                        "Duplicate session id",
-                        "Multiple native transcripts share this session id (or native folders could not be read). Nothing was moved."
-                            .into(),
-                    );
-                }
-            }
-            if !folder.is_dir() {
-                return self.warn("Folder not found", folder.display().to_string());
-            }
-            let file = self.sessions[i].file.clone();
-            if !file.is_file() {
-                return self.warn("Transcript not found", file.display().to_string());
-            }
-            let lock = match claude_switch_core::native_lock::try_lock(&file) {
-                Ok(lock) => lock,
-                Err(why) => return self.warn("Session in use", why),
-            };
-            let current = self.sessions[i].cwd.clone();
-            let model = self.sessions[i].model.clone();
-            // Validate endpoint/config BEFORE mutating marks or releasing the lock (B7, B17).
-            if let Err(why) = self.validate_native_session_open(folder, id, model.as_deref()) {
-                drop(lock);
-                return self.error("The session was not moved", why);
-            }
-            let old_marks = self.marks.clone();
-            let moved = current != folder;
-            if moved {
-                let origin = self.marks.native_origin(id).unwrap_or(&current).to_owned();
-                if !self.edit_marks(|st| st.marks.move_native(id, &file, &origin, folder)) {
-                    return;
-                }
-                self.sessions[i].cwd = folder.to_path_buf();
-                self.all_groups = claude_switch_core::sessions::group_by_folder(&self.sessions);
-                self.rebuild_view();
-            }
-            drop(lock);
-            if let Err(why) = self.open_native_session_sync(folder, id.into(), model) {
-                if moved {
-                    self.marks = old_marks;
-                    if !self.marks_read_only {
-                        self.save_marks();
-                    }
-                    if let Some(&idx) = self.by_id.get(id) {
-                        self.sessions[idx].cwd = current;
-                        self.all_groups = claude_switch_core::sessions::group_by_folder(&self.sessions);
-                        self.rebuild_view();
-                    }
-                }
-                self.error("The session was not opened", why);
-            }
+            self.move_closed_native_session(now, id, folder);
             return;
         }
         let Some(&i) = self.by_id.get(id) else { return };

@@ -2889,3 +2889,249 @@ fn cause_b_b12_staged_undo_after_preview_blocks_final_dispatch() {
     );
     st.close_tab_now(tab_id);
 }
+
+/// Cause C (Blocker 7): Deleting a moved native session clears `marks.native_origin`; after
+/// restoring its transcript from the Recycle Bin, reopening MUST open the exact restored file
+/// in its original bucket without creating a blank duplicate under the moved folder's bucket.
+#[test]
+fn cause_c_blocker7_recycle_bin_restore_of_moved_session_reopens_exact_file_without_blank_duplicate() {
+    use claude_switch_agent::fake::{self, FakeModel, Tokens};
+
+    let (scratch, roots, mut st) = real_app("cs-cause-c-b7-restore-bin");
+    let dir_a = scratch.join("folder-a");
+    let dir_b = scratch.join("folder-b");
+    std::fs::create_dir_all(&dir_a).unwrap();
+    std::fs::create_dir_all(&dir_b).unwrap();
+    let fake = FakeModel::start(vec![fake::anthropic_turn(&["Turn in A."], &[], Tokens::default())]);
+    st.config.native_agent.endpoints.push(config::Endpoint {
+        name: "GW".into(),
+        base_url: format!("{}/v1", fake.url),
+        format: config::NativeFormat::Anthropic,
+        models: vec![config::NativeModel { id: "test-model".into(), ..Default::default() }],
+        ..Default::default()
+    });
+    let id = "ses_cause_c_b7";
+    let file_in_a = write_production_native_transcript(&roots, &dir_a, id, &[("Remember A", "Reply A")], "test-model");
+    let expected_dup_in_b = config::native_history(&roots, &dir_b, id);
+    rescan(&mut st);
+
+    // Move A -> B, then simulate manual delete + `forget_recycled` (which drops `native_origin`),
+    // then user restores the transcript file from Recycle Bin (back in bucket A) while `dir_b`
+    // may or may not be remembered.
+    assert!(st.marks.move_native(id, &file_in_a, &dir_a, &dir_b));
+    st.marks.save(&roots).unwrap();
+    let backup = std::fs::read(&file_in_a).unwrap();
+    std::fs::remove_file(&file_in_a).unwrap();
+    st.marks.forget_recycled(&roots, id).unwrap();
+    assert_eq!(st.marks.native_origin(id), None);
+
+    // Restore from Recycle Bin into bucket A, and re-remember moved folder B without native_origin!
+    std::fs::write(&file_in_a, &backup).unwrap();
+    st.marks.set_folder(id, &file_in_a, &dir_b);
+    st.marks.save(&roots).unwrap();
+    rescan(&mut st);
+
+    // Reopen through single resolver: MUST open `file_in_a`, NEVER create blank `expected_dup_in_b`!
+    let tab_id = st.open_native_session_sync(&dir_b, id.into(), Some("test-model".into())).unwrap();
+    let session = st.native_session(tab_id).expect("reopened session");
+    let shown = format!("{:?}", session.shown());
+    assert!(shown.contains("Remember A"), "must reopen the exact restored transcript with its real history: {shown}");
+    assert!(
+        !expected_dup_in_b.exists(),
+        "must NEVER reconstruct path from moved cwd and create a blank duplicate at {}",
+        expected_dup_in_b.display()
+    );
+    st.close_tab_now(tab_id);
+}
+
+/// Cause C (Blocker 9): Immediate handover from a moved open native tab (BEFORE any turn is sent
+/// in folder B) AND `compact_cli::load` MUST both use folder B, never stale folder A.
+#[test]
+fn cause_c_blocker9_immediate_handover_from_moved_tab_and_compact_cli_load_use_moved_folder() {
+    use claude_switch_agent::fake::{self, FakeModel, Tokens};
+
+    let (scratch, roots, mut st) = real_app("cs-cause-c-b9-moved-ho");
+    let dir_a = scratch.join("folder-a");
+    let dir_b = scratch.join("folder-b");
+    std::fs::create_dir_all(&dir_a).unwrap();
+    std::fs::create_dir_all(&dir_b).unwrap();
+    let fake = FakeModel::start(vec![fake::anthropic_turn(&["Continuing in B."], &[], Tokens::default())]);
+    st.config.native_agent.endpoints.push(config::Endpoint {
+        name: "GW".into(),
+        base_url: format!("{}/v1", fake.url),
+        format: config::NativeFormat::Anthropic,
+        models: vec![config::NativeModel { id: "test-model".into(), ..Default::default() }],
+        ..Default::default()
+    });
+    let id = "ses_cause_c_b9";
+    write_production_native_transcript(&roots, &dir_a, id, &[("Work in A", "Done in A")], "test-model");
+    rescan(&mut st);
+
+    let tab_id = st.open_native_session_sync(&dir_a, id.into(), Some("test-model".into())).unwrap();
+    st.move_open_native_tab(Instant::now(), tab_id, &dir_b);
+    assert_eq!(st.tabs.get(tab_id).unwrap().folder.as_deref(), Some(dir_b.as_path()));
+
+    // 1. Immediate `prepare_native_handover_source` BEFORE any turn is sent in B MUST report dir_b!
+    let (prepared, _, _) = st.prepare_native_handover_source(id, Some(tab_id), None).unwrap();
+    assert_eq!(prepared.cwd, dir_b, "immediate handover source must carry moved folder B");
+
+    // 2. `continue_in_native_target` opens successor in folder B!
+    let succ_tab = st
+        .continue_in_native_target(
+            &prepared,
+            "## Goal\n\nContinue in B.",
+            Some(("GW".into(), "test-model".into())),
+            None,
+            None,
+            false,
+            None,
+        )
+        .unwrap();
+    assert_eq!(st.tabs.get(succ_tab).unwrap().folder.as_deref(), Some(dir_b.as_path()));
+
+    // 3. `compact_cli::load` ALSO applies `marks.folder(id)` so CLI handover uses folder B!
+    let saved = claude_switch_core::compact::save_unopened(&roots, id, "## Goal\n\nCLI B9.").unwrap();
+    let file_name = saved.file_name().unwrap().to_string_lossy().into_owned();
+    let (handoff_args, _) = crate::compact_cli::window_args(
+        [id.to_owned(), st.config.current.clone(), file_name, "cs-handover-1-1".to_owned()].into_iter(),
+    )
+    .unwrap();
+    let loaded = crate::compact_cli::load(&roots, handoff_args).unwrap();
+    assert_eq!(loaded.session.cwd, dir_b, "compact_cli::load must resolve moved folder B");
+
+    st.close_tab_now(succ_tab);
+    st.close_tab_now(tab_id);
+}
+
+/// Cause C (Required test — Blockers 10 & 12):
+/// 1. Restoring an old saved tab after the session was moved A -> B opens in folder B and resets
+///    folder-scoped tab permissions (`edits`, `auto`, `network`).
+/// 2. `Endpoint::identity_fingerprint` preserves URL path case (`/v1/Prod` != `/v1/prod`), and
+///    repointing an endpoint's path case routes restore, open, AND closed-session move to the same
+///    `MenuKind::NativeEndpoint` picker.
+#[test]
+fn cause_c_blocker10_blocker12_restore_old_saved_tab_after_move_and_url_path_case_repoint() {
+    use claude_switch_agent::fake::{self, FakeModel, Tokens};
+
+    // 1. Verify fingerprint preserves URL path case while normalizing scheme/host case.
+    let ep_upper = config::Endpoint {
+        name: "Svc".into(),
+        base_url: "HTTPS://API.EXAMPLE.TEST/v1/Prod/".into(),
+        format: config::NativeFormat::Anthropic,
+        models: vec![config::NativeModel { id: "test-model".into(), ..Default::default() }],
+        ..Default::default()
+    };
+    let ep_same = config::Endpoint {
+        name: "Svc".into(),
+        base_url: "https://api.example.test/v1/Prod".into(),
+        format: config::NativeFormat::Anthropic,
+        models: vec![config::NativeModel { id: "test-model".into(), ..Default::default() }],
+        ..Default::default()
+    };
+    let ep_lower_path = config::Endpoint {
+        name: "Svc".into(),
+        base_url: "https://api.example.test/v1/prod".into(),
+        format: config::NativeFormat::Anthropic,
+        models: vec![config::NativeModel { id: "test-model".into(), ..Default::default() }],
+        ..Default::default()
+    };
+    assert_eq!(ep_upper.identity_fingerprint(), ep_same.identity_fingerprint());
+    assert_ne!(
+        ep_same.identity_fingerprint(),
+        ep_lower_path.identity_fingerprint(),
+        "URL path case difference MUST produce a distinct endpoint fingerprint (Blocker 12)"
+    );
+
+    // 2. Real session in folder A -> enable `edits` -> save tabs -> close -> move A -> B -> restore!
+    let (scratch, roots, mut st) = real_app("cs-cause-c-b10-b12");
+    let dir_a = scratch.join("folder-a");
+    let dir_b = scratch.join("folder-b");
+    std::fs::create_dir_all(&dir_a).unwrap();
+    std::fs::create_dir_all(&dir_b).unwrap();
+    let fake = FakeModel::start(vec![fake::anthropic_turn(&["Reply in A."], &[], Tokens::default())]);
+    let ep_url = format!("{}/v1/Prod", fake.url);
+    let ep = config::Endpoint {
+        name: "ProdGW".into(),
+        base_url: ep_url.clone(),
+        format: config::NativeFormat::Anthropic,
+        models: vec![config::NativeModel { id: "test-model".into(), ..Default::default() }],
+        ..Default::default()
+    };
+    st.config.native_agent.endpoints.push(ep.clone());
+    let id = "ses_cause_c_restore_move";
+    let file = config::native_history(&roots, &dir_a, id);
+    std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+    let mut cfg = claude_switch_agent::Config::new(
+        claude_switch_agent::Format::Anthropic,
+        ep_url,
+        claude_switch_agent::Secret::new("k"),
+        "test-model",
+    );
+    cfg.cwd = dir_a.clone();
+    cfg.claude_home = None;
+    cfg.endpoint_name = Some(ep.name.clone());
+    cfg.endpoint_id = Some(ep.identity_fingerprint());
+    let sess = claude_switch_agent::Session::open_file(id, cfg, &file, Arc::new(|| {})).unwrap();
+    let _ = sess.send(claude_switch_agent::Prompt::from("Hello from A"));
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !sess.drain().iter().any(|e| matches!(e, claude_switch_agent::Event::Idle(_))) {
+        assert!(Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    sess.flush_results().unwrap();
+    drop(sess);
+    rescan(&mut st);
+
+    let tab_id = st.open_native_session_sync(&dir_a, id.into(), Some("test-model".into())).unwrap();
+    st.tabs.get_mut(tab_id).unwrap().native.as_mut().unwrap().edits = true;
+    let saved_tabs = crate::resume_tabs::saved_text(&st.tabs);
+    st.close_tab_now(tab_id);
+
+    // Move the session A -> B AFTER tabs were saved!
+    assert!(st.marks.move_native(id, &file, &dir_a, &dir_b));
+    st.marks.save(&roots).unwrap();
+    rescan(&mut st);
+
+    // Restore the old saved tab row (which still says folder A and edits = true):
+    crate::resume_tabs::restore_native_rows(&mut st, &saved_tabs);
+    let restored_tab = st.native_tab_of(id).expect("restored native tab");
+    assert_eq!(restored_tab.folder.as_deref(), Some(dir_b.as_path()), "restored tab must open in moved folder B");
+    let restored_native = restored_tab.native.as_ref().unwrap();
+    assert!(!restored_native.edits, "Blocker 10: edits grant from folder A must NOT travel into folder B on restore");
+    assert!(!restored_native.auto);
+    assert!(!restored_native.network);
+    let restored_id = restored_tab.id;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while st.native_session(restored_id).is_none() && Instant::now() < deadline {
+        st.drain_opencode_chats(Instant::now());
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    st.close_tab_now(restored_id);
+
+    // 3. Repoint endpoint URL path case ONLY (`/v1/Prod` -> `/v1/prod`) -> restore, open, AND
+    //    closed-session move MUST ALL open `MenuKind::NativeEndpoint`!
+    st.config.native_agent.endpoints[0].base_url = format!("{}/v1/prod", fake.url);
+    st.menu = None;
+    crate::resume_tabs::restore_native_rows(&mut st, &saved_tabs);
+    assert!(st.native_tab_of(id).is_none(), "repointed path-case endpoint must NOT silently restore");
+    assert!(
+        st.menu.as_ref().is_some_and(|(k, _)| *k == crate::state::MenuKind::NativeEndpoint),
+        "repointed path-case endpoint on restore must open NativeEndpoint picker"
+    );
+
+    st.menu = None;
+    st.pending_native_endpoint = None;
+    st.continue_in_folder(Instant::now(), id, &dir_a);
+    assert!(st.native_tab_of(id).is_none(), "repointed path-case endpoint must NOT silently move");
+    assert!(
+        st.menu.as_ref().is_some_and(|(k, _)| *k == crate::state::MenuKind::NativeEndpoint),
+        "repointed path-case endpoint on closed move must open NativeEndpoint picker"
+    );
+    // Picking the endpoint completes the closed move!
+    st.choose_native_endpoint(crate::native_chat_tab::NATIVE_ENDPOINT_BASE);
+    let moved_tab =
+        st.native_tab_of(id).unwrap_or_else(|| panic!("picking endpoint completes closed move; info={:?}", st.info));
+    assert_eq!(moved_tab.folder.as_deref(), Some(dir_a.as_path()));
+    let moved_id = moved_tab.id;
+    st.close_tab_now(moved_id);
+}

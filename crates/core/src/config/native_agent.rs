@@ -128,7 +128,10 @@ impl Endpoint {
 
     /// Stable fingerprint of the service this endpoint points to (format, normalized address,
     /// ChatGPT flag, and provider choice), recorded alongside the endpoint name in native history
-    /// so reopening detects if an endpoint name was repointed to a different service (B17).
+    /// so reopening detects if an endpoint name was repointed to a different service (B17, Blocker 12).
+    ///
+    /// Scheme and host are normalized case-insensitively (RFC 3986), while path, query and
+    /// fragment keep their exact case so `/v1/Prod` and `/v1/prod` are distinct services.
     pub fn identity_fingerprint(&self) -> String {
         let mut ctx = ring::digest::Context::new(&ring::digest::SHA256);
         let mut eat = |kind: u8, s: &str| {
@@ -145,7 +148,7 @@ impl Endpoint {
                 Format::Provider => "provider",
             },
         );
-        let url = self.base_url.trim().trim_end_matches('/').to_ascii_lowercase();
+        let url = normalize_endpoint_url(&self.base_url);
         eat(b'u', &url);
         eat(b'c', if self.chatgpt { "chatgpt" } else { "key" });
         if let Some(p) = &self.provider {
@@ -176,6 +179,24 @@ impl Endpoint {
     /// ChatGPT signed in. A Responses endpoint with a key is not kept between turns.
     pub fn caches_between_turns(&self) -> bool {
         self.chatgpt || matches!(self.format, Format::Anthropic | Format::OpenAi)
+    }
+}
+
+/// Normalizes an endpoint base URL for fingerprinting: ASCII-lowercases ONLY the scheme and
+/// authority (host[:port]) and strips trailing slashes, preserving exact case in the path,
+/// query, and fragment (Blocker 12).
+fn normalize_endpoint_url(raw: &str) -> String {
+    let trimmed = raw.trim().trim_end_matches('/');
+    if let Some(scheme_end) = trimmed.find("://") {
+        let authority_start = scheme_end + 3;
+        let path_start =
+            trimmed[authority_start..].find(['/', '?', '#']).map(|i| authority_start + i).unwrap_or(trimmed.len());
+        let mut out = String::with_capacity(trimmed.len());
+        out.push_str(&trimmed[..path_start].to_ascii_lowercase());
+        out.push_str(&trimmed[path_start..]);
+        out
+    } else {
+        trimmed.to_owned()
     }
 }
 

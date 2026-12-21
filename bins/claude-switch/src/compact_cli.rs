@@ -714,14 +714,25 @@ pub fn load(roots: &Roots, args: Handoff) -> Result<Loaded, String> {
         .find(|p| p.file_name().is_some_and(|n| n == file.as_str()))
         .ok_or("The saved handover was not found.")?;
     let sessions = sessions::scan(roots, &config);
-    let session = sessions.iter().find(|s| s.id == id).ok_or("The original session was not found.")?;
+    let mut session = sessions.iter().find(|s| s.id == id).ok_or("The original session was not found.")?.clone();
+    if session.is_native() {
+        let (ambiguous, partial) = sessions::ambiguous_native_ids(roots);
+        if partial || ambiguous.contains(&id.to_ascii_lowercase()) {
+            return Err(
+                "Multiple native transcripts share this session id (or native folders could not be read).".into()
+            );
+        }
+    }
     let marks = Marks::load(roots).map_err(|e| e.to_string())?;
-    let from = names::displayed(&marks, session).to_owned();
+    if let Some(moved) = marks.folder(&session.id) {
+        session.cwd = std::path::PathBuf::from(moved);
+    }
+    let from = names::displayed(&marks, &session).to_owned();
     let automatic = name.is_none();
     let name = name.unwrap_or_else(|| names::suggest(&from));
     let text = std::fs::read_to_string(&file).map_err(|_| "Could not read the saved handover.")?;
     Ok(Loaded {
-        session: session.clone(),
+        session,
         from,
         name,
         text,

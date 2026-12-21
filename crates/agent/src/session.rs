@@ -786,8 +786,10 @@ impl Session {
                 .map_err(|e| e.to_string())
             })
             .map_err(anyhow::Error::msg)?;
-        session.inner.bash_approvals().lock().unwrap().remembered =
-            self.inner.bash_approvals().lock().unwrap().remembered.clone();
+        if cwd == self.inner.config.cwd {
+            session.inner.bash_approvals().lock().unwrap().remembered =
+                self.inner.bash_approvals().lock().unwrap().remembered.clone();
+        }
         *session.inner.unsaved.lock().unwrap() = self.inner.unsaved.lock().unwrap().clone();
         Ok(session)
     }

@@ -491,7 +491,7 @@ pub struct Restore {
     /// Exact orphan rows already handled while the main snapshot was unreadable.
     answered_unread: HashSet<String>,
     failures: Vec<String>,
-    active: Option<u64>,
+    pub(crate) active: Option<u64>,
     initial: Option<u64>,
     started: bool,
     verified_owners: HashSet<(u64, String)>,
@@ -2753,17 +2753,15 @@ impl AppState {
         }
         let (draft, unsent) =
             item.opencode_chat.as_ref().map(|chat| (chat.draft.clone(), chat.unsent.clone())).unwrap_or_default();
-        // Always restore under the session's current effective folder if it moved since autosave (B10).
-        let effective_cwd =
-            self.marks.folder(&native.session).map(std::path::PathBuf::from).unwrap_or_else(|| item.cwd.clone());
-        match self.open_native_agent_tab_with_unsent(&effective_cwd, Some(native), draft, unsent) {
-            Ok(id) => {
-                self.tabs.get_mut(id).unwrap().attention.restore_requests(item.native_requests.clone());
-                if item.active {
-                    self.restore.active = Some(id);
-                }
-            }
-            Err(reason) => self.restore_failed(&item, &reason),
+        if let Err(reason) = self.restore_native_via_resolver(
+            &item.cwd,
+            native,
+            draft,
+            unsent,
+            item.native_requests.clone(),
+            item.active,
+        ) {
+            self.restore_failed(&item, &reason);
         }
     }
 
