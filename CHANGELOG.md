@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- Native agent sessions now appear alongside Claude Code sessions across the Sessions list, details pane, filters (All, Running, Waiting, Pinned, Unseen, Hidden, Archived), grouping, conversation search, Quick Switcher, and command palette, independently of the OpenCode toggle. They support pinning, hiding with undo, archiving, multi-select archive, and lock-safe deletion to the Recycle Bin.
+- Native tabs now have matching right-click menus (including Hand over as…, Hand over at…, Continue in another folder… reopening in-place as a native tab, Open working folder, Find…, Goal controls, persistent Rename tab…, Close, and Close others), goal rings on the tab strip, and native agent wording instead of leftover OpenCode text.
+- Native sessions (open or closed, from the row menu, tab menu, or details pane) can hand over to Claude Code CLI (with account choice), Claude Desktop (copied to clipboard), Codex CLI, ChatGPT app, OpenCode, or another native endpoint and model, with confirmed lock-safe original deletion. Clicking "Open in… ▾" now only opens the destination menu instead of starting a native tab immediately.
+- Native agent tabs, list rows, details headers, and Quick Switcher hits now display the pixel-exact Scout icon (16/24/32 px per DPI in light and dark themes, with an 8-frame 1.5 s working loop that repaints only the icon square while visible and a static reduced frame when Animations are off).
+- Native tabs apply new folder permissions to matching calls already waiting for approval. On Windows, a literal Git merge revision starting with a digit can now match a saved rule.
+
 - On Windows, a successful key save refreshes open native tabs even if Credential Manager cannot immediately read the new key. Search keys follow the same save rule.
 
 - Automatic native handovers build and keep the verified client for the first turn and wait for review if the destination changed or the key remains unavailable. After a refusal, the next prompt or retry reads the saved key again.

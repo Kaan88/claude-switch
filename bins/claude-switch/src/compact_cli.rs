@@ -150,9 +150,22 @@ fn find<'a>(sessions: &'a [Session], id: &str, cwd: Option<&Path>) -> Option<&'a
     let by_folder = |s: &&Session| cwd.as_ref().is_none_or(|key| *key == sessions::folder_key(&s.cwd));
     let mut all = sessions.iter().filter(by_folder);
     if id == "latest" {
-        all.max_by(|a, b| a.transcript_ms.cmp(&b.transcript_ms).then_with(|| b.id.cmp(&a.id)))
+        // Preserve Claude-only selection for implicit `--session latest`; native sessions require
+        // an explicit session id (B22).
+        all.filter(|s| !s.is_native())
+            .max_by(|a, b| a.transcript_ms.cmp(&b.transcript_ms).then_with(|| b.id.cmp(&a.id)))
     } else {
         all.find(|s| s.id == id)
+    }
+}
+
+/// Applies current moved folders from `marks` so explicitly selected native sessions resolve
+/// under their effective working directory (B22).
+fn apply_effective_folders(sessions: &mut [Session], marks: &Marks) {
+    for s in sessions {
+        if let Some(moved) = marks.folder(&s.id) {
+            s.cwd = std::path::PathBuf::from(moved);
+        }
     }
 }
 
@@ -199,7 +212,10 @@ fn ready_session(options: &Options) -> Result<SessionReady, String> {
         }
         None => None,
     };
-    let sessions = sessions::scan(&roots, &config);
+    let mut sessions = sessions::scan(&roots, &config);
+    if let Ok(marks) = Marks::load(&roots) {
+        apply_effective_folders(&mut sessions, &marks);
+    }
     let session = find(&sessions, &options.session, cwd.as_deref()).ok_or("No matching transcript was found.")?.clone();
     let account = options.account.clone().unwrap_or_else(|| config.current.clone());
     if options.open || options.account.is_some() {
@@ -698,14 +714,24 @@ pub fn load(roots: &Roots, args: Handoff) -> Result<Loaded, String> {
         .find(|p| p.file_name().is_some_and(|n| n == file.as_str()))
         .ok_or("The saved handover was not found.")?;
     let sessions = sessions::scan(roots, &config);
-    let session = sessions.iter().find(|s| s.id == id).ok_or("The original session was not found.")?;
+    let mut session = sessions.iter().find(|s| s.id == id).ok_or("The original session was not found.")?.clone();
+    if session.is_native() {
+        let (file, folder) = crate::native_chat_tab::resolve_native_file_and_folder(roots, &id, &session.cwd)?;
+        session.file = file;
+        session.cwd = folder;
+    }
     let marks = Marks::load(roots).map_err(|e| e.to_string())?;
-    let from = names::displayed(&marks, session).to_owned();
+    if !session.is_native()
+        && let Some(moved) = marks.folder(&session.id)
+    {
+        session.cwd = std::path::PathBuf::from(moved);
+    }
+    let from = names::displayed(&marks, &session).to_owned();
     let automatic = name.is_none();
     let name = name.unwrap_or_else(|| names::suggest(&from));
     let text = std::fs::read_to_string(&file).map_err(|_| "Could not read the saved handover.")?;
     Ok(Loaded {
-        session: session.clone(),
+        session,
         from,
         name,
         text,
@@ -977,6 +1003,7 @@ mod tests {
     fn latest_uses_transcript_time_not_desktop_activity_and_honors_folder() {
         let make = |id: &str, cwd: &str, transcript_ms, last_active_ms| Session {
             id: id.into(),
+            kind: claude_switch_core::SessionKind::Claude,
             cwd: PathBuf::from(cwd),
             transcript_ms,
             last_active_ms,
@@ -984,6 +1011,7 @@ mod tests {
             last_prompt: String::new(),
             grouping: Default::default(),
             turn_ended: false,
+            answered: false,
             branch: None,
             bytes: 0,
             last_app: claude_switch_core::App::Cli,
@@ -993,10 +1021,42 @@ mod tests {
             worker: false,
             file: PathBuf::new(),
             owner_uuid: None,
+            model: None,
+            endpoint: None,
+            endpoint_id: None,
         };
         let all = [make("a", "C:/Work", 3, 100), make("b", "c:/work/", 4, 4), make("c", "C:/Other", 10, 10)];
         assert_eq!(find(&all, "latest", Some(Path::new("C:\\Work"))).unwrap().id, "b");
         assert!(find(&all, "c", Some(Path::new("C:\\Work"))).is_none());
+
+        // B22: implicit `--session latest` stays Claude-only even when a newer native session
+        // exists in the same folder; explicit native ID selection works and honors moved folders.
+        let mut native = make("ses_newer_native", "C:/Work", 999, 999);
+        native.kind = claude_switch_core::SessionKind::Native;
+        let mut mixed = vec![make("claude_old", "C:/Work", 50, 50), native];
+        assert_eq!(
+            find(&mixed, "latest", Some(Path::new("C:\\Work"))).unwrap().id,
+            "claude_old",
+            "implicit latest must never select a native session"
+        );
+        assert_eq!(
+            find(&mixed, "ses_newer_native", Some(Path::new("C:\\Work"))).unwrap().id,
+            "ses_newer_native",
+            "explicit native session id is still selectable"
+        );
+        let mut marks = Marks::default();
+        assert!(marks.move_native(
+            "ses_newer_native",
+            Path::new("C:/Work/ses_newer_native.jsonl"),
+            Path::new("C:/Work"),
+            Path::new("C:/Moved")
+        ));
+        apply_effective_folders(&mut mixed, &marks);
+        assert!(find(&mixed, "ses_newer_native", Some(Path::new("C:\\Work"))).is_none());
+        assert_eq!(
+            find(&mixed, "ses_newer_native", Some(Path::new("C:\\Moved"))).unwrap().cwd,
+            PathBuf::from("C:/Moved")
+        );
     }
 
     #[test]

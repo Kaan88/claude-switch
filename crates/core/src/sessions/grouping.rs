@@ -27,8 +27,12 @@ pub(super) fn head(bytes: &[u8], id: &str) -> Transcript {
         }
         if ancestry && str_field(&v, "sessionId").is_none_or(|s| s.eq_ignore_ascii_case(id)) {
             for parent in [str_field(&v, "parentSessionId"), fork_parent(&v)].into_iter().flatten() {
-                if crate::launch::validate_session_id(parent).is_ok() && !parent.eq_ignore_ascii_case(id) {
-                    parents.insert(parent.to_ascii_lowercase());
+                if !parent.eq_ignore_ascii_case(id) {
+                    if crate::launch::validate_session_id(parent).is_ok() {
+                        parents.insert(parent.to_ascii_lowercase());
+                    } else if crate::native_lock::valid_native_id(parent) {
+                        parents.insert(parent.to_owned());
+                    }
                 }
             }
         }

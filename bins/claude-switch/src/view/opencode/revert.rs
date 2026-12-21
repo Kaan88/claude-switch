@@ -164,6 +164,7 @@ impl ConfirmState {
 /// Undo / commit-revert confirmation card shown above the composer.
 #[derive(Default)]
 pub(super) struct RevertCard {
+    pub(super) native: bool,
     state: Option<ConfirmState>,
 }
 
@@ -241,7 +242,8 @@ impl RevertCard {
                 h += p.paragraph_height(Face::Ui, 12.5, inner_w, BODY_CONVERSATION).ceil() + 4.0;
                 h += p.paragraph_height(Face::Semibold, 12.0, inner_w, BODY_FILES_WARNING).ceil() + 4.0;
                 if *running {
-                    h += p.paragraph_height(Face::Ui, 12.0, inner_w, BODY_RUNNING_NOTE).ceil() + 4.0;
+                    let note = if self.native { BODY_RUNNING_NOTE_NATIVE } else { BODY_RUNNING_NOTE };
+                    h += p.paragraph_height(Face::Ui, 12.0, inner_w, note).ceil() + 4.0;
                 }
             }
             CardKind::CommitSend { expected, .. } => {
@@ -331,8 +333,9 @@ impl RevertCard {
                 y += warn_h + 4.0;
 
                 if *running {
-                    let run_h = p.paragraph_height(Face::Ui, 12.0, w, BODY_RUNNING_NOTE).ceil();
-                    p.paragraph(Face::Ui, 12.0, x, y, w, BODY_RUNNING_NOTE, pal.muted);
+                    let note = if self.native { BODY_RUNNING_NOTE_NATIVE } else { BODY_RUNNING_NOTE };
+                    let run_h = p.paragraph_height(Face::Ui, 12.0, w, note).ceil();
+                    p.paragraph(Face::Ui, 12.0, x, y, w, note, pal.muted);
                     y += run_h + 4.0;
                 }
             }
@@ -621,6 +624,8 @@ const BODY_CONVERSATION: &str =
     "The conversation goes back to before this message, and its text is restored into the message box.";
 const BODY_FILES_WARNING: &str = "⚠ Files changed from this turn onward will be restored to before this message (later edits on disk can be overwritten).";
 const BODY_RUNNING_NOTE: &str = "A turn is running — OpenCode will interrupt it and wait for idle before undoing.";
+const BODY_RUNNING_NOTE_NATIVE: &str =
+    "A turn is running — the native agent will interrupt it and wait for idle before undoing.";
 const BODY_COMMIT_WARNING: &str =
     "⚠ Sending now permanently commits this undo — Redo will no longer be available for the hidden turns.";
 const COOLING_HINT: &str = "Just appeared — wait a moment.";

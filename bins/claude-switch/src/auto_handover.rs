@@ -313,6 +313,11 @@ impl Stamp {
     pub(crate) fn allows_skill_tail(self) -> bool {
         self.0 == std::time::UNIX_EPOCH + SKILL_MARK
     }
+
+    #[cfg(test)]
+    pub(crate) fn covered_bytes(self) -> u64 {
+        self.1
+    }
 }
 
 /// Tells [`Stamp::skill_tail`] from [`Stamp::covered_to`]; no real file has this time (a whole
@@ -3330,6 +3335,7 @@ impl AppState {
                 delete_original: None,
                 expected_marks: None,
                 coverage_basis: Some((basis, false)),
+                source_digest: None,
             },
         )?;
         // Automatic handovers keep the original at handover time so the successor can read its

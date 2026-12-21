@@ -42,6 +42,7 @@ pub fn draw(st: &mut AppState, cx: &mut Cx<'_, Msg>, p: &mut Painter) {
     let window = Rect::new(0.0, 0.0, w, h);
     st.hits.clear();
     st.animation.reset();
+    st.tabs.activity.begin_frame(cx.anim().animates());
     p.fill(window, pal.page);
 
     let search_focus = cx.focused()

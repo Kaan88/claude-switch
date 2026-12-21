@@ -340,7 +340,16 @@ pub(crate) fn name_dialog(title: &str, text: &str, then: NameFor) -> Dialog {
 #[cfg(test)]
 impl<'a> Draw<'a> {
     pub(crate) fn for_test(hits: &'a mut Vec<(Rect, Target)>, pal: Palette) -> Self {
-        Draw { hits, hover: None, pressed: None, pal, radius: 9.0, shadow: 0.0 }
+        Draw {
+            hits,
+            hover: None,
+            pressed: None,
+            pal,
+            radius: 9.0,
+            shadow: 0.0,
+            scout_phase: None,
+            scout_rects: Vec::new(),
+        }
     }
 }
 
@@ -351,9 +360,23 @@ pub(crate) struct Draw<'a> {
     pub pal: Palette,
     radius: f32,
     shadow: f32,
+    pub(crate) scout_phase: Option<f32>,
+    pub(crate) scout_rects: Vec<Rect>,
 }
 
 impl Draw<'_> {
+    /// Chooses Scout's frame for a dialog surface (Quick Switcher) and records working icons so
+    /// the 1.5 s timer stays active only while visible and working (L12).
+    pub(crate) fn scout_frame(&mut self, working: bool, rect: Rect) -> crate::scout_icon::Frame {
+        if !working {
+            crate::scout_icon::Frame::Idle
+        } else if let Some(phase) = self.scout_phase {
+            self.scout_rects.push(rect);
+            crate::scout_icon::Frame::working(phase)
+        } else {
+            crate::scout_icon::Frame::Reduced
+        }
+    }
     pub fn card(&self, p: &mut Painter, r: Rect) -> Rect {
         draw_dialog_card_with(p, &self.pal, r, self.radius, Some(self.shadow))
     }
@@ -552,6 +575,10 @@ pub fn draw_with(
     } else {
         Vec::new()
     };
+    if let Dialog::Session(panel) = &mut dialog {
+        panel.refresh_working(st);
+    }
+    let scout_phase = anim.animates().then(|| st.tabs.activity.native_phase());
     let mut d = Draw {
         hits: &mut st.hits,
         hover: st.hover,
@@ -559,6 +586,8 @@ pub fn draw_with(
         pal,
         radius: cards.decoration(look.radius),
         shadow,
+        scout_phase,
+        scout_rects: Vec::new(),
     };
     match &mut dialog {
         Dialog::Confirm { title, text, ok, then } => {
@@ -703,6 +732,8 @@ pub fn draw_with(
             return moving;
         }
     }
+    let scout_rects = d.scout_rects;
+    st.tabs.activity.surface_scouts.extend(scout_rects);
     st.dialog = Some(dialog);
     false
 }

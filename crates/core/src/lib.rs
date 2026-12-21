@@ -41,6 +41,8 @@ pub mod mcp_servers;
 pub mod meaning;
 mod merge;
 pub mod naming;
+pub mod native_history;
+pub mod native_lock;
 pub mod pastes;
 pub mod pieces;
 #[cfg(unix)]
@@ -195,11 +197,23 @@ pub enum App {
     Desktop,
 }
 
+/// Which kind of session a [`Session`] represents.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum SessionKind {
+    /// A Claude Code CLI or Desktop session.
+    #[default]
+    Claude,
+    /// A native agent session stored under `<settings>/native/`.
+    Native,
+}
+
 /// One session found on disk: a transcript, joined with the desktop app's record of it when there is one.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Session {
     /// The transcript's id: the `.jsonl` file's stem. What `claude --resume` takes.
     pub id: String,
+    /// Claude Code session or native agent session.
+    pub kind: SessionKind,
     /// The best title there is: the custom title, else the generated one, else the desktop record's,
     /// else the first prompt cut to 80 characters, else the id's first eight characters.
     pub title: String,
@@ -209,6 +223,8 @@ pub struct Session {
     pub grouping: grouping::Transcript,
     /// The last meaningful transcript record appears to end an assistant turn.
     pub turn_ended: bool,
+    /// True when the transcript contains at least one effective non-error assistant answer.
+    pub answered: bool,
     /// Transcript modification time, independent of Desktop activity.
     pub transcript_ms: u64,
     /// The working folder the session ran in. Empty when no line of the transcript named one.
@@ -235,6 +251,19 @@ pub struct Session {
     pub file: PathBuf,
     /// The account (`session-owner.accountUuid`) last recorded in the transcript, when found.
     pub owner_uuid: Option<String>,
+    /// The newest assistant model recorded in the transcript, when found.
+    pub model: Option<String>,
+    /// The native endpoint name recorded in the transcript, when found.
+    pub endpoint: Option<String>,
+    /// The stable native endpoint identity fingerprint recorded in the transcript, when found.
+    pub endpoint_id: Option<String>,
+}
+
+impl Session {
+    /// True for a native agent session.
+    pub fn is_native(&self) -> bool {
+        self.kind == SessionKind::Native
+    }
 }
 
 /// A session that is running now.

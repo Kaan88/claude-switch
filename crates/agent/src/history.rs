@@ -58,6 +58,8 @@ pub struct History {
     session_id: String,
     cwd: String,
     model: String,
+    endpoint_name: Option<String>,
+    endpoint_id: Option<String>,
     state: Mutex<State>,
     title: Mutex<Option<String>>,
     /// The notices about instruction files already shown in this session, by their keys.
@@ -156,12 +158,32 @@ impl Drop for WriterFile {
 }
 
 impl LockedWriter {
-    /// Acquires ownership before the transcript is opened or modified.
-    pub fn acquire(path: &Path) -> io::Result<Self> {
-        Self::acquire_with(path, lock_writer)
+    /// True when this handle owns a real OS exclusive lock (not the unsupported-FS fallback).
+    pub fn has_lock(&self) -> bool {
+        self._lock.is_some()
     }
 
+    /// Acquires ownership before the transcript is opened or modified.
+    pub fn acquire(path: &Path) -> io::Result<Self> {
+        Self::acquire_mode(path, lock_writer, true)
+    }
+
+    /// Like [`Self::acquire`], but refuses filesystems where exclusive locking is unsupported
+    /// instead of falling back to an unlocked handle (L4).
+    pub fn acquire_strict(path: &Path) -> io::Result<Self> {
+        Self::acquire_mode(path, lock_writer, false)
+    }
+
+    #[cfg(test)]
     fn acquire_with(path: &Path, lock: impl FnOnce(&File) -> io::Result<()>) -> io::Result<Self> {
+        Self::acquire_mode(path, lock, true)
+    }
+
+    fn acquire_mode(
+        path: &Path,
+        lock: impl FnOnce(&File) -> io::Result<()>,
+        allow_unsupported: bool,
+    ) -> io::Result<Self> {
         if let Some(dir) = path.parent() {
             std::fs::create_dir_all(dir)?;
         }
@@ -193,7 +215,11 @@ impl LockedWriter {
                     format!("This session is in use by another writer{detail}. Try again after it closes."),
                 ))
             }
-            Err(e) if locking_unsupported(&e) => Ok(Self { path: path.into(), _lock: None }),
+            Err(e) if allow_unsupported && locking_unsupported(&e) => Ok(Self { path: path.into(), _lock: None }),
+            Err(e) if locking_unsupported(&e) => Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "This folder does not support exclusive session file locks.",
+            )),
             Err(e) => Err(e),
         }
     }
@@ -549,6 +575,137 @@ fn wait_for_close(path: &Path, limit: Duration) {
 }
 
 impl History {
+    /// Copies a native transcript's effective conversation history (replaying any `cut` and
+    /// `replace` operations, omitting live work ledgers and undone turns) into a new session file
+    /// under its own exclusive writer lock. Refuses to overwrite an existing destination (L4).
+    pub fn copy_effective(
+        source: &Path,
+        target: &Path,
+        session_id: &str,
+        parent_session_id: &str,
+        cwd: &Path,
+        fallback_model: Option<&str>,
+    ) -> io::Result<()> {
+        let dir = target.parent().ok_or_else(|| io::Error::other("The copy has no history folder."))?;
+        std::fs::create_dir_all(dir)?;
+        // Acquire a real exclusive destination lock before touching the destination path;
+        // refuse unsupported-lock filesystems instead of falling back to an unlocked writer (L4).
+        let _writer_lock = LockedWriter::acquire_strict(target)?;
+        if target.exists() {
+            return Err(io::Error::new(io::ErrorKind::AlreadyExists, "The copy destination already exists."));
+        }
+        // Read source ONCE into a single stable snapshot so conversation replay and endpoint/usage
+        // metadata come from the exact same bytes (Section 5: copy consistency).
+        let meta = std::fs::symlink_metadata(source)?;
+        if !meta.is_file() || meta.file_type().is_symlink() {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "The source transcript is not a regular file."));
+        }
+        let snapshot = std::fs::read(source)?;
+        let mut work = Vec::new();
+        let mut users = 0;
+        let mut calls = [0; 4];
+        let mut digest = ring::digest::Context::new(&ring::digest::SHA256);
+        let mut cursor = std::io::Cursor::new(snapshot.as_slice());
+        let loaded = read(&mut cursor, &mut work, &mut users, &mut calls, &mut digest, source, false)?;
+
+        // Read coherent `(model, endpoint, endpoint_id)` and per-message usage from the SAME snapshot.
+        let eff = claude_switch_core::native_history::read(std::io::Cursor::new(snapshot.as_slice()), || false)?;
+        let model = eff.latest_endpoint.model.clone().unwrap_or_else(|| fallback_model.unwrap_or_default().to_owned());
+        let endpoint_name = eff.latest_endpoint.endpoint.clone();
+        let endpoint_id = eff.latest_endpoint.endpoint_id.clone();
+        let usage_by_id: std::collections::HashMap<String, Value> = eff
+            .messages
+            .iter()
+            .filter_map(|m| {
+                let id = m.id.as_ref()?;
+                let u = m.message.get("usage").filter(|u| u.is_object())?;
+                Some((id.clone(), u.clone()))
+            })
+            .collect();
+
+        let temporary = dir.join(format!(".copy-{}.tmp", uuid::Uuid::new_v4()));
+        let mut output = OpenOptions::new().write(true).create_new(true).open(&temporary)?;
+        let cwd_str = cwd.to_string_lossy().into_owned();
+        let result = (|| {
+            if let Some((date, branch)) = &loaded.environment {
+                let mut env_rec = json!({
+                    "type": OWN_TYPE,
+                    "op": "initial-environment",
+                    "date": date,
+                    "branch": branch,
+                    "sessionId": session_id,
+                    "parentSessionId": parent_session_id,
+                });
+                if let Some(name) = &endpoint_name {
+                    env_rec["nativeEndpoint"] = json!(name);
+                }
+                if let Some(id) = &endpoint_id {
+                    env_rec["nativeEndpointId"] = json!(id);
+                }
+                serde_json::to_writer(&mut output, &env_rec).map_err(io::Error::other)?;
+                output.write_all(b"\n")?;
+            } else if endpoint_name.is_some() || endpoint_id.is_some() {
+                let mut env_rec = json!({
+                    "type": OWN_TYPE,
+                    "op": "initial-environment",
+                    "date": now().split('T').next().unwrap_or_default(),
+                    "branch": Value::Null,
+                    "sessionId": session_id,
+                    "parentSessionId": parent_session_id,
+                });
+                if let Some(name) = &endpoint_name {
+                    env_rec["nativeEndpoint"] = json!(name);
+                }
+                if let Some(id) = &endpoint_id {
+                    env_rec["nativeEndpointId"] = json!(id);
+                }
+                serde_json::to_writer(&mut output, &env_rec).map_err(io::Error::other)?;
+                output.write_all(b"\n")?;
+            }
+            let mut parent_uuid: Option<String> = None;
+            for msg in loaded.conversation.messages() {
+                let uuid = uuid::Uuid::new_v4().to_string();
+                let mut rec = format_record(
+                    session_id,
+                    &cwd_str,
+                    &model,
+                    endpoint_name.as_deref(),
+                    endpoint_id.as_deref(),
+                    msg,
+                    None,
+                    &uuid,
+                    parent_uuid.as_deref(),
+                );
+                if rec["type"] == "assistant"
+                    && rec["message"]["usage"].is_null()
+                    && let Some(id) = msg.id.as_deref()
+                    && let Some(u) = usage_by_id.get(id)
+                {
+                    rec["message"]["usage"] = u.clone();
+                }
+                serde_json::to_writer(&mut output, &rec).map_err(io::Error::other)?;
+                output.write_all(b"\n")?;
+                parent_uuid = Some(uuid);
+            }
+            serde_json::to_writer(
+                &mut output,
+                &json!({
+                    "type": OWN_TYPE,
+                    "op": FORK_PREFIX,
+                    "sessionId": session_id,
+                    "parentSessionId": parent_session_id,
+                }),
+            )
+            .map_err(io::Error::other)?;
+            output.write_all(b"\n")?;
+            output.sync_all()
+        })();
+        drop(output);
+        let result = result.and_then(|()| publish_new_file(&temporary, target, |a, b| std::fs::hard_link(a, b)));
+        let _ = std::fs::remove_file(temporary);
+        result
+    }
+
     /// Copies the journal up to the selected prompt, using the history as it was when that
     /// prompt arrived. A later compaction or undo must not rewrite the new session's prefix.
     pub fn fork_before(source: &Path, target: &Path, session: &str, prompt: &str) -> io::Result<()> {
@@ -605,6 +762,26 @@ impl History {
         result
     }
 
+    /// The exact file path owned by this `History`.
+    /// True when this `History` holds a real OS exclusive writer lock (not read-only, closed,
+    /// or the unsupported-filesystem fallback).
+    pub fn has_exclusive_lock(&self) -> bool {
+        matches!(&self.state.lock().unwrap().writer, Writer::Active(w) if w.has_lock())
+    }
+
+    /// Simulates an unsupported-lock filesystem (`Writer::Active` with `_lock: None`) for tests.
+    #[cfg(any(test, feature = "fake"))]
+    pub fn drop_lock_for_test(&self) {
+        if let Writer::Active(w) = &mut self.state.lock().unwrap().writer {
+            w._lock = None;
+        }
+    }
+
+    #[cfg(any(test, feature = "fake"))]
+    pub fn fail_reopen_for_test(&self, fail: bool) {
+        *self.broken.lock().unwrap() = fail.then(|| "reopen".into());
+    }
+
     /// Reads the conversation, opening read-only if another writer owns the file. Only the
     /// writer may create the file or separate a line cut short by a crash from the next record.
     pub fn open(
@@ -614,11 +791,57 @@ impl History {
         model: &str,
         redactor: crate::redact::Redactor,
     ) -> io::Result<(History, Conversation)> {
+        Self::open_mode(path, session_id, cwd, model, redactor, true, false)
+    }
+
+    /// Opens an existing history file without ever creating a new file on disk if it is missing
+    /// (Blocker 3).
+    pub fn open_existing(
+        path: &Path,
+        session_id: &str,
+        cwd: &Path,
+        model: &str,
+        redactor: crate::redact::Redactor,
+    ) -> io::Result<(History, Conversation)> {
+        Self::open_mode(path, session_id, cwd, model, redactor, false, false)
+    }
+
+    /// Opens an existing history file requiring a real OS exclusive writer lock (Blocker 6).
+    pub fn open_existing_strict(
+        path: &Path,
+        session_id: &str,
+        cwd: &Path,
+        model: &str,
+        redactor: crate::redact::Redactor,
+    ) -> io::Result<(History, Conversation)> {
+        Self::open_mode(path, session_id, cwd, model, redactor, false, true)
+    }
+
+    fn open_mode(
+        path: &Path,
+        session_id: &str,
+        cwd: &Path,
+        model: &str,
+        redactor: crate::redact::Redactor,
+        create: bool,
+        strict_lock: bool,
+    ) -> io::Result<(History, Conversation)> {
+        if !create && !path.is_file() {
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                format!("The session's history file is no longer on disk: {}", path.display()),
+            ));
+        }
         wait_for_close(path, CLOSE_WAIT);
+        if strict_lock {
+            let writer = LockedWriter::acquire_strict(path)?;
+            return Self::open_locked(path, session_id, cwd, model, Writer::Active(writer), redactor, create);
+        }
         match LockedWriter::acquire(path) {
-            Ok(writer) => Self::with_writer(path, session_id, cwd, model, writer, redactor),
+            Ok(writer) => Self::open_locked(path, session_id, cwd, model, Writer::Active(writer), redactor, create),
             Err(error) => {
-                match Self::open_locked(path, session_id, cwd, model, Writer::Busy(error.to_string()), redactor) {
+                match Self::open_locked(path, session_id, cwd, model, Writer::Busy(error.to_string()), redactor, false)
+                {
                     Err(read) if read.kind() == io::ErrorKind::NotFound => Err(error),
                     other => other,
                 }
@@ -637,7 +860,7 @@ impl History {
         if path != writer.path {
             return Err(io::Error::other("The writer belongs to a different session file."));
         }
-        Self::open_locked(path, session_id, cwd, model, Writer::Active(writer), redactor)
+        Self::open_locked(path, session_id, cwd, model, Writer::Active(writer), redactor, true)
     }
 
     fn open_locked(
@@ -647,11 +870,12 @@ impl History {
         model: &str,
         writer: Writer,
         redactor: crate::redact::Redactor,
+        create: bool,
     ) -> io::Result<(History, Conversation)> {
         let active = matches!(writer, Writer::Active(_));
         let mut file = if active {
             // Older writers can still append without the lock. The OS must choose EOF at write time.
-            OpenOptions::new().read(true).append(true).create(true).open(path)?
+            OpenOptions::new().read(true).append(true).create(create).open(path)?
         } else {
             File::open(path)?
         };
@@ -692,6 +916,8 @@ impl History {
             session_id: session_id.into(),
             cwd: cwd.to_string_lossy().into_owned(),
             model: model.into(),
+            endpoint_name: None,
+            endpoint_id: None,
             state: Mutex::new(state),
             title: Mutex::new(title),
             told: Mutex::new(told),
@@ -777,11 +1003,17 @@ impl History {
         &self,
         model: &str,
         cwd: &Path,
+        endpoint_name: Option<String>,
+        endpoint_id: Option<String>,
         redactor: crate::redact::Redactor,
         replace: impl FnOnce(History, Conversation) -> anyhow::Result<T>,
     ) -> anyhow::Result<T> {
         let mut old = self.state.lock().unwrap();
         old.writer.check()?;
+        #[cfg(any(test, feature = "fake"))]
+        if self.broken.lock().unwrap().as_deref() == Some("reopen") {
+            return Err(anyhow::anyhow!("simulated reopen failure"));
+        }
         let Writer::Active(writer) = &old.writer else { unreachable!() };
         let expected =
             old.end.as_ref().ok_or_else(moved)?.with_metadata(&mut File::open(&self.path)?)?.ok_or_else(moved)?;
@@ -792,7 +1024,7 @@ impl History {
         }
         // The keys used before stay out under the new model, and the one given now from here on.
         self.redactor.lock().unwrap().also(&redactor);
-        let history = history.keeping_out(self.redactor.clone());
+        let history = history.keeping_out(self.redactor.clone()).with_endpoint(endpoint_name, endpoint_id);
         let new = replace(history, conversation)?;
         old.writer = Writer::Closed;
         Ok(new)
@@ -800,6 +1032,33 @@ impl History {
 
     pub(crate) fn close_writer(&self) {
         self.state.lock().unwrap().writer = Writer::Closed;
+    }
+
+    pub(crate) fn with_endpoint(mut self, name: Option<String>, id: Option<String>) -> Self {
+        self.endpoint_name = name;
+        self.endpoint_id = id;
+        self
+    }
+
+    /// Persists an explicit service/model selection independently of whether the next turn
+    /// succeeds, fails with an API error, or is undone (Section 5).
+    pub(crate) fn record_endpoint_selection(&self) -> io::Result<()> {
+        if self.writer_status().is_err() {
+            return Ok(());
+        }
+        let mut record = json!({
+            "type": OWN_TYPE,
+            "op": "endpoint-selected",
+            "sessionId": self.session_id,
+            "model": self.model,
+        });
+        if let Some(name) = &self.endpoint_name {
+            record["nativeEndpoint"] = json!(name);
+        }
+        if let Some(id) = &self.endpoint_id {
+            record["nativeEndpointId"] = json!(id);
+        }
+        self.write(&mut self.state.lock().unwrap(), record, false)
     }
 
     /// Whether the notice `key` was shown in this session before.
@@ -815,10 +1074,16 @@ impl History {
         if self.writer_status().is_err() {
             return Ok(());
         }
-        let record = json!({
+        let mut record = json!({
             "type": OWN_TYPE, "op": "initial-environment", "date": env.date,
             "branch": branch, "sessionId": self.session_id,
         });
+        if let Some(name) = &self.endpoint_name {
+            record["nativeEndpoint"] = json!(name);
+        }
+        if let Some(id) = &self.endpoint_id {
+            record["nativeEndpointId"] = json!(id);
+        }
         self.write(&mut self.state.lock().unwrap(), record, false)
     }
 
@@ -1069,58 +1334,91 @@ impl History {
     }
 
     fn record(&self, message: &Message, usage: Option<&ProviderUsage>, uuid: &str, parent: Option<&str>) -> Value {
-        let mut native = serde_json::to_value(message).expect("a message serializes");
-        let native_obj = native.as_object_mut().unwrap();
-        let timestamp = timestamp(message.created);
-        let hidden = !message.metadata.user_visible || !message.metadata.agent_visible;
-        let error = message.content.iter().any(|c| matches!(c, MessageContent::Error(_)));
-        if hidden {
-            return json!({"type": OWN_TYPE, "uuid": uuid, "parentUuid": parent, "timestamp": timestamp,
-                          "sessionId": self.session_id, "native": native});
-        }
-        let mut blocks = Vec::new();
-        let mut kept = Vec::new();
-        for content in &message.content {
-            match claude_block(content) {
-                Some(block) => {
-                    kept.push(json!({"cc": blocks.len()}));
-                    blocks.push(block);
-                }
-                None => kept.push(serde_json::to_value(content).expect("content serializes")),
-            }
-        }
-        native_obj.insert("content".into(), Value::Array(kept));
-        let role = if message.role == Role::Assistant { "assistant" } else { "user" };
-        let mut body = json!({"role": role, "content": blocks});
-        if error {
-            // Claude Code's own shape for a failed call, which its readers skip as an answer.
-            let text: Vec<String> =
-                message.content.iter().filter_map(|c| c.as_error().map(|e| e.message.clone())).collect();
-            body["content"] = json!([{"type": "text", "text": format!("API Error: {}", text.join("\n"))}]);
-        }
-        if role == "assistant" {
-            body["model"] = json!(self.model);
-            if let Some(id) = &message.id {
-                body["id"] = json!(id);
-            }
-            if let Some(u) = usage.filter(|u| crate::event::counted(u)) {
-                body["usage"] = claude_usage(u);
-            }
-        }
-        let mut record = json!({
-            "type": role, "uuid": uuid, "parentUuid": parent, "timestamp": timestamp,
-            "sessionId": self.session_id, "cwd": self.cwd, "isSidechain": false, "userType": "external",
-            "version": "claude-switch-native", "message": body, "native": native,
-        });
-        if crate::news::is_news(message) {
-            // As Claude Code marks one: Switch's readers do not take it for the user's words.
-            record["origin"] = json!({"kind": "task-notification"});
-        }
-        if error {
-            record["isApiErrorMessage"] = json!(true);
-        }
-        record
+        format_record(
+            &self.session_id,
+            &self.cwd,
+            &self.model,
+            self.endpoint_name.as_deref(),
+            self.endpoint_id.as_deref(),
+            message,
+            usage,
+            uuid,
+            parent,
+        )
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn format_record(
+    session_id: &str,
+    cwd: &str,
+    model: &str,
+    endpoint_name: Option<&str>,
+    endpoint_id: Option<&str>,
+    message: &Message,
+    usage: Option<&ProviderUsage>,
+    uuid: &str,
+    parent: Option<&str>,
+) -> Value {
+    let mut native = serde_json::to_value(message).expect("a message serializes");
+    let native_obj = native.as_object_mut().unwrap();
+    let timestamp = timestamp(message.created);
+    let hidden = !message.metadata.user_visible || !message.metadata.agent_visible;
+    let error = message.content.iter().any(|c| matches!(c, MessageContent::Error(_)));
+    if hidden {
+        return json!({"type": OWN_TYPE, "uuid": uuid, "parentUuid": parent, "timestamp": timestamp,
+                      "sessionId": session_id, "native": native});
+    }
+    let mut blocks = Vec::new();
+    let mut kept = Vec::new();
+    for content in &message.content {
+        match claude_block(content) {
+            Some(block) => {
+                kept.push(json!({"cc": blocks.len()}));
+                blocks.push(block);
+            }
+            None => kept.push(serde_json::to_value(content).expect("content serializes")),
+        }
+    }
+    native_obj.insert("content".into(), Value::Array(kept));
+    let role = if message.role == Role::Assistant { "assistant" } else { "user" };
+    let mut body = json!({"role": role, "content": blocks});
+    if error {
+        // Claude Code's own shape for a failed call, which its readers skip as an answer.
+        let text: Vec<String> =
+            message.content.iter().filter_map(|c| c.as_error().map(|e| e.message.clone())).collect();
+        body["content"] = json!([{"type": "text", "text": format!("API Error: {}", text.join("\n"))}]);
+    }
+    if role == "assistant" {
+        body["model"] = json!(model);
+        if let Some(id) = &message.id {
+            body["id"] = json!(id);
+        }
+        if let Some(u) = usage.filter(|u| crate::event::counted(u)) {
+            body["usage"] = claude_usage(u);
+        }
+    }
+    let mut record = json!({
+        "type": role, "uuid": uuid, "parentUuid": parent, "timestamp": timestamp,
+        "sessionId": session_id, "cwd": cwd, "isSidechain": false, "userType": "external",
+        "version": "claude-switch-native", "message": body, "native": native,
+    });
+    if role == "assistant" {
+        if let Some(name) = endpoint_name {
+            record["nativeEndpoint"] = json!(name);
+        }
+        if let Some(id) = endpoint_id {
+            record["nativeEndpointId"] = json!(id);
+        }
+    }
+    if crate::news::is_news(message) {
+        // As Claude Code marks one: Switch's readers do not take it for the user's words.
+        record["origin"] = json!({"kind": "task-notification"});
+    }
+    if error {
+        record["isApiErrorMessage"] = json!(true);
+    }
+    record
 }
 
 fn now() -> String {
@@ -1336,10 +1634,55 @@ fn torn(line: &[u8]) -> bool {
     !std::str::from_utf8(line).is_ok_and(|text| serde_json::from_str::<serde::de::IgnoredAny>(text).is_ok())
 }
 
+fn hard_link_unsupported(err: &io::Error) -> bool {
+    if matches!(err.kind(), io::ErrorKind::Unsupported | io::ErrorKind::PermissionDenied) {
+        return true;
+    }
+    #[cfg(unix)]
+    if matches!(err.raw_os_error(), Some(libc::EXDEV | libc::EOPNOTSUPP | libc::ENOSYS | libc::EPERM | libc::EMLINK)) {
+        return true;
+    }
+    #[cfg(windows)]
+    if matches!(err.raw_os_error(), Some(1 | 17 | 50)) {
+        // ERROR_INVALID_FUNCTION (1), ERROR_NOT_SAME_DEVICE (17), ERROR_NOT_SUPPORTED (50)
+        return true;
+    }
+    false
+}
+
+/// Publishes `temporary` to `target` without ever overwriting an existing file: prefers
+/// `hard_link`, falling back to exclusive creation (`create_new(true)`) + copy + `sync_all` when
+/// the filesystem lacks hard-link support (Section 5: copy publication).
+fn publish_new_file(
+    temporary: &Path,
+    target: &Path,
+    link: impl FnOnce(&Path, &Path) -> io::Result<()>,
+) -> io::Result<()> {
+    match link(temporary, target) {
+        Ok(()) => Ok(()),
+        Err(err) if err.kind() == io::ErrorKind::AlreadyExists => Err(err),
+        Err(err) if hard_link_unsupported(&err) => {
+            let mut dst = OpenOptions::new().write(true).create_new(true).open(target)?;
+            let copied = (|| -> io::Result<()> {
+                let mut src = File::open(temporary)?;
+                io::copy(&mut src, &mut dst)?;
+                dst.sync_all()
+            })();
+            if let Err(copy_err) = copied {
+                drop(dst);
+                let _ = std::fs::remove_file(target);
+                return Err(copy_err);
+            }
+            Ok(())
+        }
+        Err(err) => Err(err),
+    }
+}
+
 /// Reads the visible conversation and records whether replay omitted any unreadable work. Sums
 /// all it read into `digest` and takes the call budget from the file's newest record of it.
-fn read(
-    file: &mut File,
+fn read<R: Read + Seek>(
+    file: &mut R,
     work: &mut Vec<Record>,
     users: &mut u64,
     calls: &mut [u32; 4],
@@ -1401,6 +1744,9 @@ fn read(
         if record["type"] == OWN_TYPE && record["op"] == "initial-environment" {
             environment =
                 record["date"].as_str().map(|date| (date.to_owned(), record["branch"].as_str().map(str::to_owned)));
+            continue;
+        }
+        if record["type"] == OWN_TYPE && record["op"] == "endpoint-selected" {
             continue;
         }
         if record["type"] == "native-budget"
@@ -2101,6 +2447,164 @@ mod admission_tests {
         assert_eq!(history.current(), Current::Same, "the confirmed time is ours: nothing is compared again");
         assert!(history.state.lock().unwrap().verification.is_none());
         drop(history);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// L4: `History::copy_effective` copies only effective conversation history (excluding undone
+    /// `cut` turns and live `work` ledgers), preserves `initial-environment` and endpoint identity,
+    /// writes under a fresh session ID and its own lock, and refuses to overwrite an existing file.
+    #[test]
+    fn l4_copy_effective_excludes_undone_turns_preserves_metadata_and_refuses_existing() {
+        let dir = std::env::temp_dir().join(format!("cs-history-copy-{}", uuid::Uuid::new_v4()));
+        let src = dir.join("ses_orig.jsonl");
+        let dst = dir.join("ses_copy.jsonl");
+        let (history, _) = History::open(&src, "ses_orig", &dir, "claude-sonnet-4-6", Default::default()).unwrap();
+        let history = history.with_endpoint(Some("MyGateway".into()), Some("ep_fp_123".into()));
+        let mut env = crate::prompt::Environment {
+            date: "2026-12-21".into(),
+            branch: Some("feat/copy-test".into()),
+            ..crate::prompt::Environment::here(&dir)
+        };
+        history.remember_environment(&mut env).unwrap();
+
+        let kept_u = Message::user().with_id("u_keep").with_text("Keep this prompt");
+        let kept_a = Message::assistant().with_id("a_keep").with_text("Keep this reply");
+        let undone_u = Message::user().with_id("u_drop").with_text("Secret undone prompt");
+        let undone_a = Message::assistant().with_id("a_drop").with_text("Secret undone reply");
+        history.message(&kept_u, None).unwrap();
+        history.message(&kept_a, None).unwrap();
+        history.message(&undone_u, None).unwrap();
+        history.message(&undone_a, None).unwrap();
+        history.cut("u_drop").unwrap();
+        drop(history);
+
+        History::copy_effective(&src, &dst, "ses_copy", "ses_orig", &dir, Some("claude-sonnet-4-6")).unwrap();
+        // Refuses overwriting an existing destination.
+        assert!(History::copy_effective(&src, &dst, "ses_copy", "ses_orig", &dir, Some("claude-sonnet-4-6")).is_err());
+
+        let raw = std::fs::read_to_string(&dst).unwrap();
+        assert!(raw.contains("Keep this prompt"));
+        assert!(raw.contains("Keep this reply"));
+        assert!(!raw.contains("Secret undone prompt"), "undone turns must not be copied");
+        assert!(!raw.contains("Secret undone reply"), "undone replies must not be copied");
+        assert!(raw.contains("feat/copy-test"), "branch metadata must survive copy");
+        assert!(raw.contains("MyGateway"), "endpoint name must survive copy");
+        assert!(raw.contains("ep_fp_123"), "endpoint id must survive copy");
+        assert!(raw.contains("\"parentSessionId\":\"ses_orig\""), "parent link must be recorded");
+
+        // The copy opens cleanly with its own independent writer lock and exact effective turns.
+        let (copy_hist, conv) = History::open(&dst, "ses_copy", &dir, "claude-sonnet-4-6", Default::default()).unwrap();
+        assert_eq!(conv.messages().len(), 2);
+        drop(copy_hist);
+        // L4: strict lock acquisition refuses unsupported locking instead of falling back.
+        let err = LockedWriter::acquire_mode(&dst, |_| Err(io::ErrorKind::Unsupported.into()), false);
+        assert!(err.is_err(), "strict lock acquisition must refuse unsupported locking");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn step5_publish_new_file_falls_back_safely_when_hard_links_unsupported() {
+        let dir = std::env::temp_dir().join(format!("cs-publish-fallback-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let tmp = dir.join(".copy.tmp");
+        let target = dir.join("copy.jsonl");
+        std::fs::write(&tmp, "{\"ok\":true}\n").unwrap();
+
+        // Simulate filesystem where `hard_link` returns `Unsupported`: exclusive-create fallback succeeds!
+        publish_new_file(&tmp, &target, |_, _| Err(io::Error::new(io::ErrorKind::Unsupported, "no hard links")))
+            .expect("exclusive-create fallback should succeed when hard links are missing");
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "{\"ok\":true}\n");
+
+        // Refuses to overwrite an existing destination even on the fallback path!
+        let err =
+            publish_new_file(&tmp, &target, |_, _| Err(io::Error::new(io::ErrorKind::Unsupported, "no hard links")))
+                .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::AlreadyExists);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn step5_endpoint_survives_api_error_and_recomputes_or_persists_across_undo() {
+        let dir = std::env::temp_dir().join(format!("cs-ep-undo-err-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("ses_ep.jsonl");
+
+        // 1. Turn 1 on EP1 (`model-1`), then explicit switch to EP2 (`model-2`) + API error ->
+        //    reopening MUST select EP2, NOT old EP1!
+        let (h1, _) = History::open(&path, "ses_ep", &dir, "model-1", Default::default()).unwrap();
+        let h1 = h1.with_endpoint(Some("EP1".into()), Some("fp-1".into()));
+        h1.message(&Message::user().with_id("u1").with_text("First"), None).unwrap();
+        h1.message(&Message::assistant().with_id("a1").with_text("Reply 1"), None).unwrap();
+        let h2 = h1
+            .replace_writer("model-2", &dir, Some("EP2".into()), Some("fp-2".into()), Default::default(), |h, _| Ok(h))
+            .unwrap();
+        h2.record_endpoint_selection().unwrap();
+        h2.message(&Message::user().with_id("u2").with_text("Second"), None).unwrap();
+        // Simulate an API error record on EP2:
+        let err_msg = Message::assistant().with_id("a2").with_text("Service unavailable");
+        h2.message(&err_msg, None).unwrap();
+        // Also verify undo of u2 keeps explicit selected EP2!
+        h2.cut("u2").unwrap();
+        drop(h2);
+
+        let eff = claude_switch_core::native_history::read_file(&path).unwrap();
+        assert_eq!(eff.latest_endpoint.endpoint.as_deref(), Some("EP2"));
+        assert_eq!(eff.latest_endpoint.endpoint_id.as_deref(), Some("fp-2"));
+        assert_eq!(eff.latest_endpoint.model.as_deref(), Some("model-2"));
+
+        // 2. Without an explicit `endpoint-selected` op (e.g. older file with EP1 then EP2, then
+        //    EP2 undone via `cut`), `latest_endpoint` recomputes back to surviving EP1!
+        let path2 = dir.join("ses_ep_legacy_cut.jsonl");
+        let (hl1, _) = History::open(&path2, "ses_ep2", &dir, "model-1", Default::default()).unwrap();
+        let hl1 = hl1.with_endpoint(Some("EP1".into()), Some("fp-1".into()));
+        hl1.message(&Message::user().with_id("u1").with_text("First"), None).unwrap();
+        hl1.message(&Message::assistant().with_id("a1").with_text("Reply 1"), None).unwrap();
+        let hl2 = hl1
+            .replace_writer("model-2", &dir, Some("EP2".into()), Some("fp-2".into()), Default::default(), |h, _| Ok(h))
+            .unwrap();
+        // Deliberately do NOT call record_endpoint_selection: simulate pre-Step-5 file where EP2 turn is undone.
+        hl2.message(&Message::user().with_id("u2").with_text("Second"), None).unwrap();
+        hl2.message(&Message::assistant().with_id("a2").with_text("Reply 2"), None).unwrap();
+        hl2.cut("u2").unwrap();
+        drop(hl2);
+
+        let eff2 = claude_switch_core::native_history::read_file(&path2).unwrap();
+        assert_eq!(
+            eff2.latest_endpoint.endpoint.as_deref(),
+            Some("EP1"),
+            "cut without explicit switch rolls back to surviving EP1"
+        );
+        assert_eq!(eff2.latest_endpoint.endpoint_id.as_deref(), Some("fp-1"));
+        assert_eq!(eff2.latest_endpoint.model.as_deref(), Some("model-1"));
+
+        // 3. Even an `isApiErrorMessage: true` assistant record updates `latest_endpoint` on read!
+        let path3 = dir.join("ses_ep_err_only.jsonl");
+        let (he1, _) = History::open(&path3, "ses_ep3", &dir, "model-1", Default::default()).unwrap();
+        let he1 = he1.with_endpoint(Some("EP1".into()), Some("fp-1".into()));
+        he1.message(&Message::user().with_id("u1").with_text("First"), None).unwrap();
+        he1.message(&Message::assistant().with_id("a1").with_text("Reply 1"), None).unwrap();
+        drop(he1);
+        // Append an API error assistant record for EP2 (matching production error record shape):
+        let mut f = OpenOptions::new().append(true).open(&path3).unwrap();
+        writeln!(
+            f,
+            "{}",
+            json!({
+                "type": "assistant",
+                "sessionId": "ses_ep3",
+                "isApiErrorMessage": true,
+                "nativeEndpoint": "EP2",
+                "nativeEndpointId": "fp-2",
+                "message": {"role": "assistant", "model": "model-2", "content": [{"type": "text", "text": "429"}]}
+            })
+        )
+        .unwrap();
+        drop(f);
+        let eff3 = claude_switch_core::native_history::read_file(&path3).unwrap();
+        assert_eq!(eff3.latest_endpoint.endpoint.as_deref(), Some("EP2"));
+        assert_eq!(eff3.latest_endpoint.endpoint_id.as_deref(), Some("fp-2"));
+        assert_eq!(eff3.latest_endpoint.model.as_deref(), Some("model-2"));
+
         std::fs::remove_dir_all(dir).unwrap();
     }
 }

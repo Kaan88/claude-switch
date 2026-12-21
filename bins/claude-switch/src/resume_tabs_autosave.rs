@@ -33,8 +33,10 @@ use mdshared_ui::infobar::{InfoBar, Severity};
 
 #[cfg(test)]
 use super::encode;
+#[cfg(test)]
+use super::rows;
 use super::side::{Left, Side};
-use super::{Entry, RestoreTabs, UNREAD_TITLE, encode_with, path, pictures::Files, rows, saved_id};
+use super::{Entry, RestoreTabs, UNREAD_TITLE, encode_with, path, pictures::Files, saved_id};
 use crate::save_queue::{self, Poll, Ticket};
 use crate::state::AppState;
 
@@ -687,7 +689,7 @@ impl AppState {
         }
         // Offered and not yet answered, or being reopened: what is still to come stays saved
         // beside the tabs open now, so neither the offer nor a new tab is lost.
-        Some(encode_with(self.rows_to_save(rows(&self.tabs, true)), pictures))
+        Some(encode_with(self.rows_to_save(self.own_tab_rows(true)), pictures))
     }
 
     fn tabs_plan(&mut self, now: Instant) -> Option<Planned> {
@@ -768,7 +770,7 @@ impl AppState {
     /// Include everything a receipt claims this private file has replaced.
     fn side_text(&self, file: &std::path::Path, pictures: &mut Files) -> String {
         // A conflict leaves the shared snapshot to its new owner; the local tabs are ours.
-        let own = rows(&self.tabs, true);
+        let own = self.own_tab_rows(true);
         let rows = if self.autosave.unread || self.autosave.blocked { self.rows_to_save(own) } else { own };
         self.autosave.stamp(encode_with(rows, pictures), file, None)
     }
@@ -778,7 +780,7 @@ impl AppState {
         let Some(file) = path(&self.source) else { return Ok(()) };
         let mut pictures = Files::new();
         let text = if self.restore.second_window {
-            encode_with(rows(&self.tabs, true).into_iter().filter(Entry::has_saved_draft), &mut pictures)
+            encode_with(self.own_tab_rows(true).into_iter().filter(Entry::has_saved_draft), &mut pictures)
         } else {
             self.side_text(&file, &mut pictures)
         };
@@ -838,6 +840,11 @@ impl AppState {
         let out = outcome(&done.tabs);
         self.autosave_apply(done, now);
         out
+    }
+
+    #[cfg(test)]
+    pub(super) fn private_side_path(&self) -> Option<std::path::PathBuf> {
+        self.autosave.side.as_ref().map(|s| s.file.clone())
     }
 
     /// Plans and writes window.ini now, on this thread. True when written.

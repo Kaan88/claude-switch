@@ -50,7 +50,7 @@ pub struct ArchiveDialog {
     scope: Scope,
     folders: Vec<(String, String)>,
     folder: usize,
-    ids: Vec<String>,
+    pub(crate) ids: Vec<String>,
     bytes: u64,
 }
 
@@ -73,6 +73,40 @@ impl AppState {
     pub fn can_archive(&self, s: &Session) -> bool {
         let flags = self.row_flags(s);
         eligible(flags.pinned, flags.running, self.is_archived(s))
+    }
+
+    /// True when `original` was handed over with a native session on either side, the destination
+    /// has really answered, and `original` is eligible for ordinary archive.
+    pub fn handover_archive_ready(&self, original: &Session) -> bool {
+        if !self.can_archive(original) {
+            return false;
+        }
+        let Some(dest_id) = self.marks.handed_over_to(&original.id) else {
+            return false;
+        };
+        if !original.is_native() && !claude_switch_core::native_lock::valid_native_id(dest_id) {
+            return false;
+        }
+        self.handover_destination_answered(dest_id)
+    }
+
+    /// True when destination `dest_id` has produced a real non-error assistant answer (checked
+    /// from the scanned session or a live native tab in this window, with zero disk I/O).
+    pub fn handover_destination_answered(&self, dest_id: &str) -> bool {
+        if let Some(&i) = self.by_id.get(dest_id)
+            && self.sessions[i].answered
+        {
+            return true;
+        }
+        if let Some(tab) = self.native_tab_of(dest_id)
+            && let Some(session) = self.native_session(tab.id)
+        {
+            return session
+                .shown()
+                .iter()
+                .any(|s| matches!(&s.kind, claude_switch_agent::shown::ShownKind::Answer(t) if !t.trim().is_empty()));
+        }
+        false
     }
 
     pub fn toggle_archive_pick(&mut self, i: usize) -> bool {
@@ -172,9 +206,19 @@ impl AppState {
         let now = now_ms();
         let before = self.marks.clone();
         let mut n = 0;
+        let mut newly_locked = Vec::new();
         for id in &d.ids {
             let Some(s) = self.by_id.get(id).map(|&i| &self.sessions[i]) else { continue };
             if busy.contains(&id.to_ascii_lowercase()) || !self.can_archive(s) {
+                continue;
+            }
+            // Recheck native writer lock live at archive commit so sessions opened elsewhere
+            // after the preview was built are skipped (L1).
+            if !self.source.is_demo()
+                && s.is_native()
+                && let Some(owner) = claude_switch_core::native_lock::lock_owner(&s.file)
+            {
+                newly_locked.push((s.id.clone(), owner));
                 continue;
             }
             let modified =
@@ -182,6 +226,9 @@ impl AppState {
             if modified != 0 && d.scope.matches(s, now, modified) && self.marks.archive(id, &s.file, Some(now)) {
                 n += 1;
             }
+        }
+        for (id, owner) in newly_locked {
+            self.native_locked.insert(id, owner);
         }
         if n == 0 {
             self.warn("Nothing archived", "No previewed session is still eligible.".into());
@@ -223,7 +270,7 @@ impl AppState {
         self.toast(format!("Unarchived {n} session(s)"), now);
     }
 
-    fn after_archive_change(&mut self) {
+    pub(crate) fn after_archive_change(&mut self) {
         self.rebuild_view();
         if self.selected.as_deref().is_none_or(|id| self.entry_of(id).is_none()) {
             self.select_first();

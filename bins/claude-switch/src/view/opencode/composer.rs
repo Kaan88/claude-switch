@@ -654,7 +654,7 @@ impl Composer {
             self.files.draw(p, pal, self.layout.box_frame, window);
         }
         if self.slash.is_open() {
-            self.slash.draw(p, pal, self.layout.box_frame, window, self.editor.text(), status);
+            self.slash.draw(p, pal, self.layout.box_frame, window, self.editor.text(), status, self.native);
         }
         if let Some(picker) = &mut self.picker {
             picker.cascade.draw_in(p, pal, window);

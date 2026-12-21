@@ -241,7 +241,7 @@ stands in. Order is the item id in section 4.
 |---|---|---|---|
 | Once, Reject | M1 (N4). | | |
 | Reject with a reason | **Build.** The reason becomes the tool result's text. | 0.5 | P3 |
-| Always, saved rules | **Build.** Rules per folder and global: command prefix for Bash, path glob for Write and Edit, server and tool for MCP. `PermissionAsk::save` names what Always would save. A Settings list to remove them. | 3 | P1 |
+| Always, saved rules | **Built.** Saved folder rules and switches take effect during a turn, including for pending calls. The same safety checks apply to pending and new requests. Settings lists saved rules for removal. | 3 | P1 |
 | Knowing a dangerous command | **Borrow** Codex `command_safety` and `parse_command.rs` (Apache-2.0, copied with headers as in the plan). A saved rule never covers a command these call dangerous, or one they cannot parse. Brings tree-sitter (C). | 3 | P2 |
 | Asks from subagents | **Build** with subagents: the ask carries `subagent`, the answer goes to the child. | in A1 | A1 |
 | Questions and forms | **Build.** A tool named `AskUserQuestion` mapped to `FormAsk` (Text, One, Many, YesNo). | 2 | P5 |

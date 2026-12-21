@@ -37,6 +37,7 @@ struct Stamp {
     len: u64,
     modified: SystemTime,
     agents: Option<SystemTime>,
+    native_agents: Option<SystemTime>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -46,11 +47,12 @@ pub struct Cached {
 }
 
 impl Stamp {
-    fn at(file: &Metadata, agents: &Path) -> io::Result<Self> {
+    fn at(file: &Metadata, agents: &Path, native_agents: &Path) -> io::Result<Self> {
         Ok(Self {
             len: file.len(),
             modified: file.modified()?,
             agents: fs::metadata(agents).ok().and_then(|m| m.modified().ok()),
+            native_agents: fs::metadata(native_agents).ok().and_then(|m| m.modified().ok()),
         })
     }
 }
@@ -62,13 +64,14 @@ pub fn read(path: &Path, cached: Option<Cached>, cancelled: impl Fn() -> bool) -
         return Ok(None);
     }
     let agents = path.with_extension("").join("subagents");
+    let native_agents = path.with_extension("agents");
     let file = File::open(path)?;
-    let stamp = Stamp::at(&file.metadata()?, &agents)?;
+    let stamp = Stamp::at(&file.metadata()?, &agents, &native_agents)?;
     if cached.is_some_and(|c| c.stamp == stamp) {
         return Ok(cached);
     }
     let mut stats = collect(file.take(stamp.len), &cancelled)?;
-    if cancelled() || Stamp::at(&fs::metadata(path)?, &agents)? != stamp {
+    if cancelled() || Stamp::at(&fs::metadata(path)?, &agents, &native_agents)? != stamp {
         return Ok(None);
     }
     let entries = match fs::read_dir(&agents) {
@@ -89,7 +92,24 @@ pub fn read(path: &Path, cached: Option<Cached>, cancelled: impl Fn() -> bool) -
             stats.subagents += 1;
         }
     }
-    Ok((Stamp::at(&fs::metadata(path)?, &agents)? == stamp).then_some(Cached { stamp, stats }))
+    // Count native agent subagent transcripts under `<session>.agents/*.jsonl` (L6).
+    let native_entries = match fs::read_dir(&native_agents) {
+        Ok(entries) => Some(entries),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => None,
+        Err(err) => return Err(err),
+    };
+    for entry in native_entries.into_iter().flatten() {
+        if cancelled() {
+            return Ok(None);
+        }
+        let entry = entry?;
+        if entry.file_type()?.is_file()
+            && entry.file_name().to_str().is_some_and(|n| n.ends_with(".jsonl") && n.len() > ".jsonl".len())
+        {
+            stats.subagents += 1;
+        }
+    }
+    Ok((Stamp::at(&fs::metadata(path)?, &agents, &native_agents)? == stamp).then_some(Cached { stamp, stats }))
 }
 
 #[derive(Default)]

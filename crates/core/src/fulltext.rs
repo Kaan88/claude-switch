@@ -12,6 +12,9 @@ const CHUNK: usize = 64 * 1024;
 
 /// A scan can be interrupted between chunks, even inside an oversized record.
 /// Like the live reader, ignore unterminated lines (the writer may still be appending).
+/// Replays native `native-agent` operations (`cut`, `replace`, `visibility`) via the single typed
+/// [`crate::native_history`] reader so undone, superseded, or hidden turns never leak into
+/// conversation search or details statistics (Cause A, L5, L6).
 pub(crate) fn records(
     input: impl io::Read,
     cancelled: impl Fn() -> bool,
@@ -21,7 +24,43 @@ pub(crate) fn records(
     let mut line = Vec::new();
     let mut over = false;
     let mut unreadable = None;
-    let mut visit_line = |bytes: &[u8]| {
+    let mut native_acc: Option<crate::native_history::Accumulator> = None;
+    let mut byte_offset: u64 = 0;
+    let mut visit_line = |bytes: &[u8], line_offset: u64| {
+        if let Some(acc) = &mut native_acc {
+            if let Err(err) = acc.feed_line(bytes, line_offset) {
+                unreadable = Some(err);
+            }
+            return;
+        }
+        // Typed JSON inspection (no raw marker-byte scanning) to detect native transcripts cleanly.
+        if !bytes.iter().all(u8::is_ascii_whitespace) {
+            if !bounded_structure(bytes, 65_536) {
+                // Allow oversized native `replace` snapshots to be parsed by `native_history`,
+                // while still rejecting pathological non-native JSON width.
+                if let Ok(value) = serde_json::from_slice::<Value>(bytes)
+                    && crate::native_history::is_native_value(&value)
+                {
+                    let mut acc = crate::native_history::Accumulator::new();
+                    acc.feed_value(value, line_offset);
+                    native_acc = Some(acc);
+                    return;
+                }
+                unreadable = Some(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "Conversation record exceeds the JSON structure budget",
+                ));
+                return;
+            }
+            if let Ok(value) = serde_json::from_slice::<Value>(bytes)
+                && crate::native_history::is_native_value(&value)
+            {
+                let mut acc = crate::native_history::Accumulator::new();
+                acc.feed_value(value, line_offset);
+                native_acc = Some(acc);
+                return;
+            }
+        }
         if let Err(err) = record(bytes, &mut visit) {
             unreadable = Some(err);
         }
@@ -40,12 +79,14 @@ pub(crate) fn records(
             if end.is_some() {
                 if !over {
                     if line.is_empty() {
-                        visit_line(part);
+                        visit_line(part, byte_offset);
                     } else {
+                        let start = byte_offset.saturating_sub(line.len() as u64);
                         line.extend_from_slice(part);
-                        visit_line(&line);
+                        visit_line(&line, start);
                     }
                 }
+                byte_offset += (len + 1) as u64;
                 line.clear();
                 over = false;
                 rest = &rest[len + 1..];
@@ -53,11 +94,24 @@ pub(crate) fn records(
                 if !over {
                     line.extend_from_slice(part);
                 }
+                byte_offset += len as u64;
                 break;
             }
         }
         let len = chunk.len();
         reader.consume(len);
+    }
+    if unreadable.is_none()
+        && let Some(acc) = native_acc
+        && !cancelled()
+    {
+        let eff = acc.finish();
+        for (kind, msg) in eff.visible_records() {
+            if cancelled() {
+                break;
+            }
+            visit(kind, &msg);
+        }
     }
     unreadable.map_or(Ok(()), Err)
 }

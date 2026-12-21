@@ -1,6 +1,6 @@
 // Copied from OpenAI Codex, codex-rs/shell-command/src/command_safety/powershell_tree_sitter.rs at commit 8aedba0c.
 // Copyright 2025 OpenAI. Licensed under the Apache License, Version 2.0 (tools/notice-assets/codex-*).
-// Changed: module paths. Reformatted by this repository's rustfmt.
+// Changed: module paths and literal Git merge revisions. Reformatted by this repository's rustfmt.
 
 use tree_sitter::Node;
 use tree_sitter::Parser;
@@ -310,7 +310,15 @@ fn lower_command_text(command_text: &str) -> Result<Vec<String>, String> {
         if word.is_empty() {
             return Err("empty word".to_string());
         }
-        if is_bare {
+        // A revision such as 0513851e starts with a digit but is a literal Git
+        // argument. Keep binary, scientific and decimal conversions opaque.
+        let merge_revision = matches!(words.as_slice(), [git, sub, ..] if git == "git" && sub == "merge")
+            && (7..=64).contains(&word.len())
+            && word.bytes().all(|b| b.is_ascii_hexdigit())
+            && !word.starts_with("0b")
+            && !word.starts_with("0B")
+            && word.strip_suffix(['d', 'D']).unwrap_or(&word).parse::<f64>().is_err();
+        if is_bare && !merge_revision {
             reject_unsupported_bare_word(&word)?;
         }
         words.push(word);

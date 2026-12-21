@@ -1,6 +1,5 @@
-//! Read-only history for the two session pickers. Never part of the transcript scan. The rows are
-//! OpenCode's sessions and the native agent's (`super::native`), newest first; a native row opens
-//! its native tab.
+//! Read-only history for OpenCode sessions. Never part of the transcript scan. Native agent
+//! sessions live directly in `AppState.sessions` (`SessionKind::Native`).
 use super::{
     model::{BUCKETS, Calendar, Filter},
     search::{Fields, Query},
@@ -36,16 +35,10 @@ type Row = (SessionSummary, PathBuf);
 pub struct Choice {
     target: SessionTarget,
     folder: PathBuf,
-    /// A native agent session, with the model it last ran on.
-    native: Option<Option<String>>,
 }
 impl Choice {
     pub(super) fn new((s, folder): &Row) -> Self {
-        Self {
-            target: SessionTarget { id: s.id.clone(), project: s.project.clone() },
-            folder: folder.clone(),
-            native: None,
-        }
+        Self { target: SessionTarget { id: s.id.clone(), project: s.project.clone() }, folder: folder.clone() }
     }
 }
 
@@ -78,11 +71,6 @@ pub struct History {
     pub failed: bool,
     pub snapshot: Option<(Vec<Entry>, Vec<u64>)>,
     pub loading: Option<Lookup<Vec<Row>>>,
-    /// OpenCode's own rows as last listed; `rows` is these and the native ones.
-    opencode_rows: Vec<Row>,
-    /// The native sessions as last indexed, and the running index.
-    native_rows: Vec<super::native::NativeRow>,
-    native_loading: Option<Job<Vec<super::native::NativeRow>>>,
     opening: Option<Opening>,
     physical: Option<PhysicalKey>,
     suppressed: HashSet<PhysicalKey>,
@@ -91,23 +79,9 @@ pub struct History {
 }
 
 impl History {
-    /// Whether the row with this id is a native agent session.
-    pub fn is_native(&self, id: &str) -> bool {
-        self.native_rows.iter().any(|n| n.summary.id == id)
-    }
-
     /// What pressing `row` opens.
     pub fn choice(&self, row: &Row) -> Choice {
-        let native = self.native_rows.iter().find(|n| n.summary.id == row.0.id).map(|n| n.model.clone());
-        Choice { native, ..Choice::new(row) }
-    }
-
-    /// The rows from both lists, newest first.
-    fn combined(&self) -> Vec<Row> {
-        let mut rows = self.opencode_rows.clone();
-        rows.extend(self.native_rows.iter().map(|n| (n.summary.clone(), n.folder.clone())));
-        rows.sort_by_key(|b| std::cmp::Reverse(b.0.updated));
-        rows
+        Choice::new(row)
     }
 
     pub fn deadline(&self) -> Option<Instant> {
@@ -194,12 +168,11 @@ impl History {
             .map(|(i, (row, choice))| {
                 let (s, folder) = row;
                 let key = u32::MAX - 1 - i as u32;
-                let kind = if choice.native.is_some() { "Native" } else { "OpenCode" };
                 self.palette.insert(key, choice);
                 (
                     s.updated,
                     Entry::new(key, format!("Open {}", s.title))
-                        .text_hint(format!("{kind} · {}", folder_name(folder)))
+                        .text_hint(format!("OpenCode · {}", folder_name(folder)))
                         .group(2),
                 )
             })
@@ -231,7 +204,6 @@ impl AppState {
         }
     }
     pub fn load_opencode_history(&mut self) {
-        self.load_native_history();
         if cfg!(test)
             || self.source.is_demo()
             || !self.config.show_opencode_sessions
@@ -245,36 +217,18 @@ impl AppState {
             .map(|job| Lookup::new(job, started));
         self.oc_history.failed = self.oc_history.loading.is_none();
     }
-    /// Indexes the native sessions off the window thread.
-    pub fn load_native_history(&mut self) {
-        let crate::source::Source::Real(roots) = &self.source else { return };
-        if !self.config.show_opencode_sessions || self.oc_history.native_loading.is_some() {
-            return;
-        }
-        let roots = roots.clone();
-        self.oc_history.native_loading = Job::start(self.wake_fn(), move |_, _| super::native::index(&roots)).ok();
-    }
 
     pub fn collect_opencode_history(&mut self) -> bool {
         self.collect_history_at(Instant::now())
     }
     fn collect_history_at(&mut self, now: Instant) -> bool {
         let mut changed = false;
-        if let Some(rows) = self.oc_history.native_loading.as_ref().and_then(|j| j.take()) {
-            self.oc_history.native_loading = None;
-            if rows != self.oc_history.native_rows {
-                self.oc_history.native_rows = rows;
-                let combined = self.oc_history.combined();
-                self.replace_history(combined);
-                changed = true;
-            }
-        }
         if let Some(result) = self.oc_history.loading.as_ref().and_then(|l| l.take(now)) {
             self.oc_history.loading = None;
             let result = result.ok();
             self.oc_history.failed = result.is_none();
-            self.oc_history.opencode_rows = result.unwrap_or_default();
-            let rows = self.oc_history.combined();
+            let mut rows = result.unwrap_or_default();
+            rows.sort_by_key(|b| std::cmp::Reverse(b.0.updated));
             if rows != self.oc_history.rows {
                 self.replace_history(rows);
             }
@@ -338,9 +292,6 @@ impl AppState {
 
     pub fn open_history(&mut self, choice: Choice) {
         self.oc_history.suppress_repeats();
-        if let Some(model) = choice.native.clone() {
-            return self.open_native_history(choice, model);
-        }
         let chat = self.config.opencode_chat;
         if !chat && !self.opencode_terminal_warned && !self.has_history_chat(&choice.target.id) {
             self.confirm_history(choice);
@@ -384,7 +335,7 @@ impl AppState {
         self.oc_history.opening = Job::start(self.wake_fn(), move |_, _| {
             let config = link::LinkConfig { registration_path, ..Default::default() };
             let target = link::verify_listed(config, choice.folder.clone(), choice.target, BUDGET)?;
-            Ok(Choice { target, folder: choice.folder, native: None })
+            Ok(Choice { target, folder: choice.folder })
         })
         .ok()
         .map(|job| Opening { selection, chat, lookup: Lookup::new(job, started) });
@@ -425,14 +376,6 @@ impl AppState {
     // displayed location at activation, then keep it fixed for verification.
     pub fn selected_history(&self) -> Option<Choice> {
         self.history_at(self.history_cursor()?).map(|r| self.oc_history.choice(r))
-    }
-
-    /// A native session from the list: its tab, reopened on the endpoint that has its model (else
-    /// the first with a model), with its conversation from the file.
-    fn open_native_history(&mut self, choice: Choice, model: Option<String>) {
-        if let Err(why) = self.open_native_session(&choice.folder, choice.target.id, model) {
-            self.error("The session was not opened", why);
-        }
     }
     pub fn history_cursor(&self) -> Option<usize> {
         let id = self.oc_history.selected.as_ref()?;
@@ -487,27 +430,31 @@ impl AppState {
                 })
             };
             ranks.push((score.unwrap_or_default(), s.updated));
-            if score.is_none() {
+            if score.is_none() || (!self.config.show_hidden && self.marks.hidden(&s.id)) {
                 continue;
             }
-            let (key, name) = match self.list_mode() {
-                Mode::Recent => {
-                    let b = calendar.bucket(s.updated);
-                    (format!("recent:{b}"), BUCKETS[b].into())
-                }
-                Mode::Projects if self.config.group_by_folder => (format!("folder:{}", folder_key(path)), folder),
-                Mode::Projects => {
-                    let key = folder_key(path);
-                    match self.grouping.projects.get(&key) {
-                        Some(p) => (format!("project:{}", p.key), p.name.clone()),
-                        None => (format!("project:{key}"), folder),
+            let (key, name) = if self.marks.pinned(&s.id) {
+                ("pinned".into(), "Pinned".into())
+            } else {
+                match self.list_mode() {
+                    Mode::Recent => {
+                        let b = calendar.bucket(s.updated);
+                        (format!("recent:{b}"), BUCKETS[b].into())
                     }
+                    Mode::Projects if self.config.group_by_folder => (format!("folder:{}", folder_key(path)), folder),
+                    Mode::Projects => {
+                        let key = folder_key(path);
+                        match self.grouping.projects.get(&key) {
+                            Some(p) => (format!("project:{}", p.key), p.name.clone()),
+                            None => (format!("project:{key}"), folder),
+                        }
+                    }
+                    Mode::Threads => (format!("thread:opencode:{}", s.id), String::new()),
+                    Mode::Topics if self.config.meaning.on() && self.config.meaning.group_topics => {
+                        ("subject-none".into(), "Not summarized".into())
+                    }
+                    Mode::Topics => ("topic-none".into(), "No topic".into()),
                 }
-                Mode::Threads => (format!("thread:opencode:{}", s.id), String::new()),
-                Mode::Topics if self.config.meaning.on() && self.config.meaning.group_topics => {
-                    ("subject-none".into(), "Not summarized".into())
-                }
-                Mode::Topics => ("topic-none".into(), "No topic".into()),
             };
             additions.entry(key.clone()).or_insert_with(|| ViewGroup { key, name, rows: vec![] }).rows.push(index);
         }
@@ -538,6 +485,9 @@ impl AppState {
             if recent { a.key.cmp(&b.key) } else { ranks[b.rows[0]].cmp(&ranks[a.rows[0]]) }
         };
         extra.sort_by(|a, b| order(a, b).then_with(|| a.key.cmp(&b.key)));
+        if let Some(index) = extra.iter().position(|g| g.key == "pinned") {
+            groups.insert(0, extra.remove(index));
+        }
         let mut extra = extra.into_iter().peekable();
         let mut merged = Vec::new();
         for g in groups.drain(..) {

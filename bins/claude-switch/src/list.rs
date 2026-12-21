@@ -414,8 +414,7 @@ fn row(
         let x = area.x + 12.;
         let badge = Rect::new(x, area.cy() + 1., 67., 18.);
         p.frame(badge, 5., pal.on, pal.line);
-        let kind = if st.oc_history.is_native(&s.id) { "Native" } else { "OpenCode" };
-        p.text_center(Face::Semibold, 11., badge, kind, pal.text);
+        p.text_center(Face::Semibold, 11., badge, "OpenCode", pal.text);
         let age = ago_at(clock.0, s.updated, clock.1);
         let ax = area.right() - 10. - p.measure(Face::Ui, 11.5, &age);
         p.text(Face::Ui, 11.5, ax, area.cy() - 10., &age, pal.muted, area.right() - ax);
@@ -472,15 +471,29 @@ fn row(
         }
     }
     let line3 = if snippets.is_some() { rr.bottom() - 10.0 } else { rr.y + 48.0 };
-    // The account's dot always, for a stopped session the account it last ran as (owner,
-    // 2026-12-02); a running session has a ring around it (the row's state says Running too).
-    let account = row_account(st, s);
-    let c = account.as_deref().map_or(pal.accent, |acct| st.account_color(acct));
-    if account.is_some() {
-        p.rbox(Rect::new(rr.x + 9.0, line1 - 4.0, 8.0, 8.0), 4.0, c);
-    }
-    if flags.running {
-        p.ring(rr.x + 13.0, line1, 6.5, 1.5, c, 1.0);
+    // The account's dot for Claude sessions (with a running ring); for native sessions, Scout
+    // (idle when resting, animated 1.5 s loop while working and visible, reduced when animations off; L12).
+    if s.is_native() {
+        let under = if selected {
+            pal.on
+        } else if hovered {
+            pal.hover
+        } else {
+            pal.pane
+        };
+        let icon_rect = Rect::new(rr.x + 5.0, line1 - 8.0, 16.0, 16.0);
+        let visible = st.dialog.is_none() && st.palette.is_none();
+        let frame = st.tabs.activity.scout_frame(flags.working, visible, icon_rect);
+        crate::scout_icon::draw(p, icon_rect, under, frame);
+    } else {
+        let account = row_account(st, s);
+        let c = account.as_deref().map_or(pal.accent, |acct| st.account_color(acct));
+        if account.is_some() {
+            p.rbox(Rect::new(rr.x + 9.0, line1 - 4.0, 8.0, 8.0), 4.0, c);
+        }
+        if flags.running {
+            p.ring(rr.x + 13.0, line1, 6.5, 1.5, c, 1.0);
+        }
     }
     let star = Rect::new(right - 23.0, line1 - 10.0, 24.0, 22.0);
     let when = ago_at(clock.0, s.last_active_ms, clock.1);
@@ -552,12 +565,37 @@ fn row(
     let label = st.marks.handover_from(&s.id).map_or(location.clone(), |from| {
         if location.is_empty() { format!("From {from}") } else { format!("From {from} · {location}") }
     });
-    let label = if st.marks.handed_over_to(&s.id).is_some() {
-        if label.is_empty() { "Handed over".to_owned() } else { format!("Handed over · {label}") }
+    let label = if let Some(to_id) = st.marks.handed_over_to(&s.id) {
+        let to_name = st
+            .by_id
+            .get(to_id)
+            .and_then(|&j| st.sessions.get(j))
+            .map(|dest| st.title_of(dest).to_owned())
+            .or_else(|| st.marks.name(to_id).map(str::to_owned));
+        let prefix = match to_name {
+            Some(name) if !name.is_empty() => format!("Handed over to {name}"),
+            _ => "Handed over".to_owned(),
+        };
+        if label.is_empty() { prefix } else { format!("{prefix} · {label}") }
     } else {
         label
     };
-    p.text(Face::Ui, 11.0, x, line3, &label, pal.muted, (right - status_w - x).max(0.0));
+    let archive_w = if st.handover_archive_ready(s) {
+        let target = Target::ArchiveHandover(i);
+        let tw = p.measure(Face::Semibold, 11.0, "Archive");
+        let bw = tw + 14.0;
+        let bx = (right - status_w - bw).max(x);
+        let br = Rect::new(bx, line3 - 9.0, bw, 18.0);
+        if st.hover == Some(target) {
+            p.rbox(br, 4.0, pal.hover);
+        }
+        p.text_center(Face::Semibold, 11.0, br, "Archive", fg);
+        st.hits.push((br, target));
+        bw + 10.0
+    } else {
+        0.0
+    };
+    p.text(Face::Ui, 11.0, x, line3, &label, pal.muted, (right - status_w - archive_w - x).max(0.0));
     if archived && st.filter == Filter::Archived {
         let target = Target::ArchivePick(i);
         let checked = st.archive_picks.contains(&s.id);
@@ -642,7 +680,13 @@ pub(crate) fn press_entry(st: &mut AppState, entry: usize, clicks: u32, shift: b
         return None;
     }
     match row? {
-        RowPress::Claude(_) => Some(crate::actions::row_double_click(shift)),
+        RowPress::Claude(id) => {
+            if st.by_id.get(&id).and_then(|&i| st.sessions.get(i)).is_some_and(claude_switch_core::Session::is_native) {
+                Some(crate::actions::OPEN_LAST)
+            } else {
+                Some(crate::actions::row_double_click(shift))
+            }
+        }
         RowPress::OpenCode(_) => Some(crate::actions::OPEN_LAST),
     }
 }

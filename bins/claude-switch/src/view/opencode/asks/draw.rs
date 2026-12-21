@@ -275,6 +275,9 @@ impl Asks {
                 i if has_always && i == 1 + usize::from(perm.for_session) => {
                     (Hit::AlwaysAllow, FocusTarget::AlwaysAllow)
                 }
+                i if has_always && perm.native_scope.is_some() && i == 2 + usize::from(perm.for_session) => {
+                    (Hit::AlwaysWide, FocusTarget::AlwaysWide)
+                }
                 _ => (Hit::Reject, FocusTarget::Reject),
             };
             let label_fits = layout::text_layout(label, pal, pal.text, scale, choice_w, CHOICE_SIZE, true).width()
@@ -291,7 +294,7 @@ impl Asks {
             // The saved patterns are painted inside Always allow. Requiring
             // the complete row keeps every pattern visible together with its
             // action. They do not extend the scope of Allow once.
-            let scope_ready = reviewed && (hit != Hit::AlwaysAllow || scope_fits);
+            let scope_ready = reviewed && (!matches!(hit, Hit::AlwaysAllow | Hit::AlwaysWide) || scope_fits);
             let row_enabled =
                 enabled && contains_rect(viewport, row) && label_fits && (scope_ready || hit == Hit::Reject);
             let focused = row_enabled && self.focus == Some(focus_id);
@@ -349,8 +352,10 @@ impl Asks {
         }
 
         // Quiet footer hint ("Esc to reject").
-        let has_approval =
-            painted.hits.iter().any(|(_, hit)| matches!(hit, Hit::AllowOnce | Hit::AllowForSession | Hit::AlwaysAllow));
+        let has_approval = painted
+            .hits
+            .iter()
+            .any(|(_, hit)| matches!(hit, Hit::AllowOnce | Hit::AllowForSession | Hit::AlwaysAllow | Hit::AlwaysWide));
         let hint = if has_approval {
             "Esc to reject"
         } else if painted.permission_scope_complete {
@@ -514,7 +519,7 @@ impl Asks {
             p,
             pal,
             Rect::new(x, head_y, w, HEAD_H),
-            "OpenCode asks",
+            if self.native { "Agent asks" } else { "OpenCode asks" },
             ("", ""),
             total_asks,
             enabled,

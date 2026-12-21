@@ -412,6 +412,8 @@ impl OpenCodePane {
         self.native = true;
         self.composer.native = true;
         self.asks.native = true;
+        self.panel.native = true;
+        self.revert.native = true;
         self.panel.enable_diff_comments();
         self.ui.set_memory_rewind(false);
     }
@@ -1003,7 +1005,12 @@ impl OpenCodePane {
             && !self.composer.saved_draft().prompt.pictures.is_empty()
             && crate::opencode_chat::types::image_support(self.status.model.as_ref(), &self.status.models).is_none()
         {
-            lines.push(("OpenCode hasn’t confirmed picture support for this model.".into(), false));
+            let msg = if self.native {
+                "Picture support is not confirmed for this model."
+            } else {
+                "OpenCode hasn’t confirmed picture support for this model."
+            };
+            lines.push((msg.into(), false));
         }
         // Without a live request the recovery notice has its own card.
         if !self.asks.is_empty()
@@ -1344,6 +1351,8 @@ impl OpenCodePane {
             return None;
         }
         match self.status.link {
+            LinkState::Connecting if self.native => Some("Opening the native agent…"),
+            LinkState::Starting if self.native => Some("Starting the native agent…"),
             LinkState::Connecting => Some("Connecting to OpenCode…"),
             LinkState::Starting => Some("Starting OpenCode…"),
             _ if self.status.session.is_some() => None,
@@ -1525,7 +1534,11 @@ impl OpenCodePane {
                     vec![(OutgoingHit::TakeBack(item.id.clone()), "Take back")],
                 ),
                 SendState::Uncertain => (
-                    "OpenCode may not have received this.".to_owned(),
+                    if self.native {
+                        "The native agent may not have received this.".to_owned()
+                    } else {
+                        "OpenCode may not have received this.".to_owned()
+                    },
                     true,
                     vec![
                         (OutgoingHit::Resend(item.id.clone()), "Send again"),
@@ -2015,12 +2028,12 @@ impl OpenCodePane {
             if self.status.history_failed || (self.status.session.is_some() && !self.status.loaded) {
                 return Some(PaneEvent::Redraw);
             }
-            self.composer.set_notice(
-                self.status
-                    .notice
-                    .as_deref()
-                    .unwrap_or("Waiting for OpenCode to synchronize the session and staged undo."),
-            );
+            let fallback = if self.native {
+                "Waiting for the native agent to synchronize the session and staged undo."
+            } else {
+                "Waiting for OpenCode to synchronize the session and staged undo."
+            };
+            self.composer.set_notice(self.status.notice.as_deref().unwrap_or(fallback));
             return Some(PaneEvent::Redraw);
         }
         match action {
@@ -2091,7 +2104,11 @@ impl OpenCodePane {
             ComposerAction::ReviewWork => Some(PaneEvent::ReviewWork),
             ComposerAction::RetryHistory => {
                 if !self.port.send(Command::RetryHistory) {
-                    self.composer.set_notice("OpenCode is busy. Try again.");
+                    self.composer.set_notice(if self.native {
+                        "The native agent is busy. Try again."
+                    } else {
+                        "OpenCode is busy. Try again."
+                    });
                 }
                 Some(PaneEvent::Redraw)
             }
@@ -2106,7 +2123,11 @@ impl OpenCodePane {
                 if !self.port.send(Command::ListSessions { request }) {
                     let list = crate::opencode_chat::types::SessionList {
                         request,
-                        rows: Err("OpenCode is busy. Try /sessions again."),
+                        rows: Err(if self.native {
+                            "The native agent is busy. Try /sessions again."
+                        } else {
+                            "OpenCode is busy. Try /sessions again."
+                        }),
                     };
                     self.composer.session_results(&self.status, &list);
                 }
@@ -2141,14 +2162,18 @@ impl OpenCodePane {
         }
     }
 
-    fn stage_prompt(&mut self, mut text: PromptText, handover: bool) {
+    fn stage_prompt(&mut self, text: PromptText, handover: bool) {
+        self.stage_prompt_with_id(crate::opencode_chat::new_message_id(), text, handover);
+    }
+
+    fn stage_prompt_with_id(&mut self, id: String, mut text: PromptText, handover: bool) {
         if self.status.session.is_none() && self.planned_session.is_none() {
             self.planned_session = Some(crate::opencode_chat::new_session_id());
         }
         // The checkpoint saves this record before the send leaves. Reopened from it, the summary
         // must still go as a handover, not as a message of the user's that lifts Stop.
         text.handover |= handover;
-        let record = Unsent::new(crate::opencode_chat::new_message_id(), text);
+        let record = Unsent::new(id, text);
         self.stage_send(if handover {
             StagedOpKind::Handover { record, separate: false }
         } else {
@@ -2246,7 +2271,11 @@ impl OpenCodePane {
                     return Some(PaneEvent::Redraw);
                 }
                 if !matches!(self.status.link, LinkState::Ready { .. }) {
-                    self.composer.set_notice("OpenCode is not connected — the message is still in the box.");
+                    self.composer.set_notice(if self.native {
+                        "The native agent is not ready — the message is still in the box."
+                    } else {
+                        "OpenCode is not connected — the message is still in the box."
+                    });
                     return Some(PaneEvent::Redraw);
                 }
                 if self.status.revert_busy.is_some() {
@@ -2273,11 +2302,19 @@ impl OpenCodePane {
             return;
         }
         if self.status.session_sync_pending {
-            self.composer.set_notice("Waiting for OpenCode to synchronize the session and staged undo.");
+            self.composer.set_notice(if self.native {
+                "Waiting for the native agent to synchronize the session and staged undo."
+            } else {
+                "Waiting for OpenCode to synchronize the session and staged undo."
+            });
             return;
         }
         if !matches!(self.status.link, LinkState::Ready { .. }) {
-            self.composer.set_notice("Cannot undo while disconnected from OpenCode.");
+            self.composer.set_notice(if self.native {
+                "Cannot undo while the native agent is not ready."
+            } else {
+                "Cannot undo while disconnected from OpenCode."
+            });
             return;
         }
         if self.status.revert_busy.is_some() {
@@ -3514,6 +3551,28 @@ impl ChatPane for OpenCodePane {
     fn pick_native_model(&mut self, model: crate::opencode_chat::types::ModelRef) {
         self.handle_composer_action(ComposerAction::PickModel(model), Instant::now());
     }
+    fn native_compaction(
+        &mut self,
+        settings: &claude_switch_core::Config,
+        point: claude_switch_core::compact::HardPoint,
+    ) {
+        let prefs = &settings.compact;
+        self.panel.compaction = Some(panel::compaction_note(
+            prefs.auto,
+            point,
+            self.status.panels.context.limit,
+            settings.helpers.handover_writer(prefs),
+        ));
+    }
+    fn open_find(&mut self) {
+        if !self.is_welcome() {
+            self.revert.close();
+            self.asks.clear_focus();
+            self.outgoing_focus = None;
+            self.ui.find_open();
+            self.ui.pointer_lost();
+        }
+    }
     #[cfg(test)]
     fn send_stop(&mut self) {
         let _ = self.port.send(Command::Stop);
@@ -3628,9 +3687,18 @@ impl ChatPane for OpenCodePane {
             })
     }
 
-    fn arm_handover(&mut self) {
+    fn arm_handover(&mut self) -> Option<String> {
         let record = Unsent::new(crate::opencode_chat::new_message_id(), self.composer.prompt());
+        let id = record.id.clone();
         self.handover = Some((record, false));
+        Some(id)
+    }
+
+    fn handover_id(&self) -> Option<String> {
+        self.handover
+            .as_ref()
+            .map(|(record, _)| record.id.clone())
+            .or_else(|| self.attach().unsent.into_iter().rfind(|u| u.text.handover).map(|u| u.id))
     }
 
     fn arm_native_handover(&mut self, record: Unsent) {
@@ -3693,7 +3761,7 @@ impl ChatPane for OpenCodePane {
         if separate {
             self.stage_send(StagedOpKind::Handover { record, separate });
         } else if let ComposerAction::Send(text) = self.composer.try_send(&self.status, self.outgoing_count()) {
-            self.stage_prompt(text, true);
+            self.stage_prompt_with_id(record.id, text, true);
         }
         self.defer_checkpoint = false;
         self.has_untagged_staged_ops()
@@ -3894,19 +3962,59 @@ impl ChatPane for OpenCodePane {
         self.composer.unsaved_pictures()
     }
 
+    fn composer_notice(&self) -> Option<String> {
+        self.composer.limit_notice().map(str::to_owned)
+    }
+
+    fn set_composer_notice(&mut self, notice: &str) {
+        self.composer.set_notice(notice);
+    }
+
+    fn fail_pending_pictures(&mut self, reason: &str) -> bool {
+        self.composer.fail_pending_pictures(reason)
+    }
+
+    #[cfg(test)]
+    fn inject_pending_picture(
+        &mut self,
+        bytes: usize,
+    ) -> std::sync::mpsc::Sender<Result<claude_switch_core::transcript::Picture, &'static str>> {
+        self.composer.inject_pending_picture(bytes)
+    }
+
     fn attach(&self) -> Attach {
         OpenCodePane::attach(self)
     }
 
     fn adopt_native_work(&mut self, draft: Option<DraftText>, mut unsent: Vec<Unsent>) {
+        let live_prompt = self.composer.saved_draft().prompt.clone();
         let can_fill = !self.composer.saved_draft().has_content();
+        let existing_unsent = self.attach().unsent;
+        let has_held_draft = |prompt: &PromptText, extra: &[Unsent]| {
+            existing_unsent.iter().any(|u| u.is_draft() && u.text == *prompt)
+                || self.unadopted_unsent.iter().any(|u| u.is_draft() && u.text == *prompt)
+                || extra.iter().any(|u| u.is_draft() && u.text == *prompt)
+        };
+        // Drop duplicate incoming unsent records (same id, or draft matching live composer / held draft).
+        unsent.retain(|u| {
+            if existing_unsent.iter().any(|e| e.id == u.id) || self.unadopted_unsent.iter().any(|e| e.id == u.id) {
+                return false;
+            }
+            if u.is_draft() && ((!can_fill && u.text == live_prompt) || has_held_draft(&u.text, &[])) {
+                return false;
+            }
+            true
+        });
         let draft = draft
             .filter(DraftText::has_content)
             .or_else(|| if can_fill { Unsent::take_draft(&mut unsent) } else { None });
         if let Some(draft) = draft
             && (!can_fill || !self.composer.put_back(&draft.prompt))
         {
-            unsent.push(Unsent::draft(draft.prompt));
+            let same_as_live = !can_fill && draft.prompt == live_prompt;
+            if !same_as_live && !has_held_draft(&draft.prompt, &unsent) {
+                unsent.push(Unsent::draft(draft.prompt));
+            }
         }
         self.unadopted_unsent.extend(unsent);
         self.drain();
