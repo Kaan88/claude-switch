@@ -2055,17 +2055,9 @@ boom",
 
         // 2. BackgroundWatch carries the verified cliworkers launch with its original launch time.
         let mut watch = BackgroundWatch::new(&orig, 0).unwrap();
-        loop {
-            match watch.poll(|| false).unwrap() {
-                BackgroundProgress::Ready(w) => {
-                    assert!(w.is_some(), "expected running carried cliworkers job");
-                    break;
-                }
-                BackgroundProgress::Scanning => continue,
-                BackgroundProgress::Partial => panic!("unexpected partial"),
-            }
-        }
-        let carry = watch.carry();
+        while watch.poll(|| false).unwrap() == BackgroundProgress::Scanning {}
+        let carry = watch.carry_at(chat::clock_ms("2026-12-21T10:01:00Z").unwrap());
+        assert_eq!(carry.open(), Some(BackgroundWork::Mcp), "expected running carried cliworkers job");
         let carried_entry = carry.monitors().mcp().get("k_cw1").expect("carried cliworkers task");
         assert!(carried_entry.worker_launch, "carried mcp__cliworkers__run must retain worker_launch");
         assert_eq!(carried_entry.start_ms, Some(expected_start_ms), "carried task must preserve launch timestamp");
