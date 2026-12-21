@@ -7,7 +7,7 @@ use mdshared_ui::host::Button;
 use mdshared_ui::keys::{KeyName, Mods};
 use mdshared_ui::theme::Palette;
 
-use crate::opencode_chat::types::{LinkState, Status};
+use crate::opencode_chat::types::{LinkState, ModelRef, Status};
 use crate::view::chat::commands;
 
 const PICKER_HEADER: f32 = 22.0;
@@ -59,6 +59,7 @@ pub(super) enum SlashDispatch {
     Undo,
     Redo,
     Model(Option<String>),
+    ModelPicked(ModelRef),
     OpenAgentPicker,
     OpenSessions,
     OpenTerminal,
@@ -279,6 +280,12 @@ fn edit_distance(a: &str, b: &str) -> usize {
     prev[b.len()]
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum ArgValue {
+    Text(String),
+    Model(ModelRef),
+}
+
 #[derive(Default)]
 pub(super) struct SlashMenu {
     pub open: bool,
@@ -294,7 +301,7 @@ pub(super) struct SlashMenu {
     bounds: Rect,
     row_hits: Vec<(Rect, usize)>,
     star_hits: Vec<(Rect, usize)>,
-    arg_hits: Vec<(Rect, usize, usize, ClientAction, String)>,
+    arg_hits: Vec<(Rect, usize, usize, ClientAction, ArgValue)>,
 }
 
 impl SlashMenu {
@@ -603,7 +610,10 @@ impl SlashMenu {
                     self.arg_hits.iter().find(|(_, n, k, _, _)| *n == rn && *k == rk).cloned()
             {
                 self.close();
-                return SlashOutcome::Dispatch(client_dispatch(action, Some(value)));
+                return SlashOutcome::Dispatch(match value {
+                    ArgValue::Text(arg) => client_dispatch(action, Some(arg)),
+                    ArgValue::Model(model) => SlashDispatch::ModelPicked(model),
+                });
             }
             return SlashOutcome::Redraw;
         }
@@ -783,30 +793,48 @@ impl SlashMenu {
     }
 }
 
-fn native_arg_choices(action: ClientAction, status: &Status, auto_available: bool) -> Vec<(String, String)> {
+fn native_arg_choices(action: ClientAction, status: &Status, auto_available: bool) -> Vec<(String, ArgValue)> {
     match action {
-        ClientAction::Effort => {
-            super::composer::current_model_variants(status).iter().take(5).map(|v| (v.clone(), v.clone())).collect()
-        }
-        ClientAction::Model => status
-            .models
+        ClientAction::Effort => super::composer::current_model_variants(status)
             .iter()
-            .take(4)
-            .map(|m| {
+            .take(5)
+            .map(|v| (v.clone(), ArgValue::Text(v.clone())))
+            .collect(),
+        ClientAction::Model => {
+            let cur_variant = status.model.as_ref().and_then(|m| m.variant.as_deref());
+            let short_of = |m: &crate::opencode_chat::types::ModelInfo| {
                 let raw = if m.name.is_empty() { m.id.as_str() } else { m.name.as_str() };
-                let label = if raw.starts_with("claude-") || raw.starts_with("Demo ") {
+                if raw.starts_with("claude-") || raw.starts_with("Demo ") {
                     crate::view::chat::composer::compact_model(raw)
                 } else {
                     raw.to_owned()
-                };
-                (label, m.id.clone())
-            })
-            .collect(),
+                }
+            };
+            status
+                .models
+                .iter()
+                .take(4)
+                .map(|m| {
+                    let short = short_of(m);
+                    let duplicate = status.models.iter().any(|other| {
+                        other.provider != m.provider
+                            && (other.id.eq_ignore_ascii_case(&m.id) || short_of(other).eq_ignore_ascii_case(&short))
+                    });
+                    let label = if duplicate { format!("{} · {short}", m.provider) } else { short };
+                    let variant = cur_variant.filter(|v| m.variants.iter().any(|x| x == v)).map(str::to_owned);
+                    let picked = ModelRef { provider: m.provider.clone(), id: m.id.clone(), variant };
+                    (label, ArgValue::Model(picked))
+                })
+                .collect()
+        }
         ClientAction::Permissions => {
-            let mut list =
-                vec![("ask".into(), "ask".into()), ("edits".into(), "edits".into()), ("all".into(), "all".into())];
+            let mut list = vec![
+                ("ask".into(), ArgValue::Text("ask".into())),
+                ("edits".into(), ArgValue::Text("edits".into())),
+                ("all".into(), ArgValue::Text("all".into())),
+            ];
             if auto_available {
-                list.push(("auto".into(), "auto".into()));
+                list.push(("auto".into(), ArgValue::Text("auto".into())));
             }
             list
         }

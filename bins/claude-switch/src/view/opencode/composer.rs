@@ -2269,6 +2269,12 @@ impl Composer {
                 self.open_picker(PickerKind::Model, status);
                 ComposerAction::Redraw
             }
+            SlashDispatch::ModelPicked(model) => {
+                if from_editor {
+                    self.clear_if_slash_command("model");
+                }
+                ComposerAction::PickModel(model)
+            }
             SlashDispatch::Model(Some(arg)) => match resolve_model_arg(&arg, status) {
                 Ok(model) => {
                     if from_editor {
@@ -2276,7 +2282,13 @@ impl Composer {
                     }
                     ComposerAction::PickModel(model)
                 }
-                Err(msg) => {
+                Err(ModelArgError::Ambiguous(msg)) => {
+                    self.slash.close();
+                    self.set_notice(msg);
+                    self.open_picker(PickerKind::Model, status);
+                    ComposerAction::Redraw
+                }
+                Err(ModelArgError::NotFound(msg)) => {
                     self.slash.close();
                     self.set_notice(msg);
                     ComposerAction::Redraw
@@ -2515,9 +2527,14 @@ fn resolve_effort_arg(arg: &str, status: &Status) -> Result<ModelRef, String> {
     Err(format!("Unsupported effort \"{q}\". Choose: {}.", variants.join(", ")))
 }
 
-fn resolve_model_arg(arg: &str, status: &Status) -> Result<ModelRef, String> {
+enum ModelArgError {
+    NotFound(String),
+    Ambiguous(String),
+}
+
+fn resolve_model_arg(arg: &str, status: &Status) -> Result<ModelRef, ModelArgError> {
     if status.models.is_empty() {
-        return Err("No models available.".into());
+        return Err(ModelArgError::NotFound("No models available.".into()));
     }
     let q = arg.trim();
     let lower = q.to_ascii_lowercase();
@@ -2527,25 +2544,53 @@ fn resolve_model_arg(arg: &str, status: &Status) -> Result<ModelRef, String> {
         id: m.id.clone(),
         variant: cur_variant.filter(|v| m.variants.iter().any(|x| x == v)).map(str::to_owned),
     };
-    if let Some(exact) = status.models.iter().find(|m| {
-        m.id.eq_ignore_ascii_case(q)
-            || m.name.eq_ignore_ascii_case(q)
-            || format!("{}/{}", m.provider, m.id).eq_ignore_ascii_case(q)
-    }) {
-        return Ok(build(exact));
+    let qualified = |m: &crate::opencode_chat::types::ModelInfo| format!("{}/{}", m.provider, m.id);
+    let ambiguous_msg = |many: &[&crate::opencode_chat::types::ModelInfo]| {
+        let names: Vec<String> = many.iter().take(4).map(|m| qualified(m)).collect();
+        ModelArgError::Ambiguous(format!(
+            "Multiple models match \"{q}\": {}. Include the endpoint name or choose from the list.",
+            names.join(", ")
+        ))
+    };
+
+    // 1. Exact endpoint/model match (unambiguous across endpoints sharing a model ID).
+    let exact_qualified: Vec<_> = status
+        .models
+        .iter()
+        .filter(|m| {
+            format!("{}/{}", m.provider, m.id).eq_ignore_ascii_case(q)
+                || format!("{}/{}", m.provider, m.name).eq_ignore_ascii_case(q)
+        })
+        .collect();
+    match exact_qualified.as_slice() {
+        [only] => return Ok(build(only)),
+        many if many.len() > 1 => return Err(ambiguous_msg(many)),
+        _ => {}
     }
+
+    // 2. Exact unqualified model id or name: must be unique across endpoints; never silently pick the first.
+    let exact_unqualified: Vec<_> =
+        status.models.iter().filter(|m| m.id.eq_ignore_ascii_case(q) || m.name.eq_ignore_ascii_case(q)).collect();
+    match exact_unqualified.as_slice() {
+        [only] => return Ok(build(only)),
+        many if many.len() > 1 => return Err(ambiguous_msg(many)),
+        _ => {}
+    }
+
+    // 3. Substring match across model id, display name, or endpoint/model.
     let matches: Vec<_> = status
         .models
         .iter()
-        .filter(|m| m.id.to_ascii_lowercase().contains(&lower) || m.name.to_ascii_lowercase().contains(&lower))
+        .filter(|m| {
+            m.id.to_ascii_lowercase().contains(&lower)
+                || m.name.to_ascii_lowercase().contains(&lower)
+                || qualified(m).to_ascii_lowercase().contains(&lower)
+        })
         .collect();
     match matches.as_slice() {
         [only] => Ok(build(only)),
-        [] => Err(format!("No model matches \"{q}\". Type /model to pick from the list.")),
-        many => {
-            let names: Vec<&str> = many.iter().take(4).map(|m| m.id.as_str()).collect();
-            Err(format!("Multiple models match \"{q}\": {}.", names.join(", ")))
-        }
+        [] => Err(ModelArgError::NotFound(format!("No model matches \"{q}\". Type /model to pick from the list."))),
+        many => Err(ambiguous_msg(many)),
     }
 }
 

@@ -1182,3 +1182,71 @@ fn native_composer_offscreen_screenshots() {
         bmp_narrow_light.write_png(&d.join("native-composer-narrow-light.png")).unwrap();
     }
 }
+
+#[test]
+fn duplicate_model_ids_across_endpoints_require_disambiguation_and_chips_carry_endpoint() {
+    let mut status = native_status();
+    status.model = Some(ModelRef { provider: "Primary".into(), id: "shared-sonnet".into(), variant: Some("high".into()) });
+    status.models = vec![
+        ModelInfo {
+            provider: "Primary".into(),
+            id: "shared-sonnet".into(),
+            name: "shared-sonnet".into(),
+            variants: vec!["low".into(), "high".into()],
+            images: Some(true),
+        },
+        ModelInfo {
+            provider: "Backup".into(),
+            id: "shared-sonnet".into(),
+            name: "shared-sonnet".into(),
+            variants: vec!["high".into()],
+            images: Some(true),
+        },
+    ];
+    let (mut pane, port) = make_native_pane(status);
+    let now = Instant::now();
+    let send_line = |pane: &mut OpenCodePane, line: &str| {
+        pane.composer.clear_draft();
+        pane.text(line, now);
+        pane.key(Some(&KeyName::Enter), Mods::default(), None, false, now)
+    };
+
+    // 1. Typing an ambiguous unqualified `/model shared-sonnet` asks instead of picking Primary.
+    let _ = send_line(&mut pane, "/model shared-sonnet");
+    assert!(port.take_commands().is_empty(), "ambiguous /model must not silently switch");
+    assert_eq!(pane.composer.picker_kind(), Some(PickerKind::Model), "ambiguous /model opens the picker to ask");
+    let notice = pane.composer.limit_notice().unwrap_or_default().to_owned();
+    assert!(
+        notice.contains("Primary/shared-sonnet") && notice.contains("Backup/shared-sonnet"),
+        "notice must list qualified endpoint/model options: {notice}"
+    );
+    assert_eq!(pane.composer.text(), "/model shared-sonnet", "ambiguous command text stays in editor");
+
+    // 2. Typing qualified `/model Backup/shared-sonnet` selects Backup unambiguously.
+    let _ = pane.key(Some(&KeyName::Escape), Mods::default(), None, false, now);
+    pane.composer.clear_draft();
+    let _ = send_line(&mut pane, "/model Backup/shared-sonnet");
+    let cmds = port.take_commands();
+    assert!(
+        cmds.iter().any(|c| matches!(
+            c,
+            Command::Model(m) if m.provider == "Backup" && m.id == "shared-sonnet" && m.variant.as_deref() == Some("high")
+        )),
+        "qualified /model must pick exact endpoint and model: {cmds:?}"
+    );
+
+    // 3. Clicking the second endpoint's inline `/model` chip in the slash menu selects Backup directly.
+    pane.composer.clear_draft();
+    pane.text("/model", now);
+    draw_at(&mut pane, 1100, 640, true);
+    let chip = pane.composer.slash_arg_rect(0, 1).expect("second endpoint model chip must render");
+    let _ = click(&mut pane, chip);
+    let cmds = port.take_commands();
+    assert!(
+        cmds.iter().any(|c| matches!(
+            c,
+            Command::Model(m) if m.provider == "Backup" && m.id == "shared-sonnet"
+        )),
+        "clicking Backup's /model chip must carry endpoint Backup: {cmds:?}"
+    );
+}
