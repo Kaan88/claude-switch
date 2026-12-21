@@ -1395,6 +1395,9 @@ impl AppState {
                         }
                     }
                 }
+                HostAction::NativeAction(item) if item == crate::native_chat::CANCEL_SWITCH => {
+                    self.cancel_native_switch(tab_id);
+                }
                 HostAction::NativeAction(item) if !matches!(item, 3..=5) => self.goal_chosen(tab_id, item),
                 HostAction::NativeAction(item) => self.choose_native_limit(tab_id, item, now),
                 HostAction::ReviewWork => {

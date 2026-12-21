@@ -518,7 +518,7 @@ impl AppState {
             crate::native_chat::ReplaceKind::McpRestart
         } else {
             let reviewer = if self.config.native_agent.goal_reviewer.is_none() {
-                live.meter.session().map(|s| s.reviewer())
+                live.meter.session().map(|s| Box::new(s.reviewer()))
             } else {
                 None
             };
@@ -589,6 +589,32 @@ impl AppState {
             session.flush_results()?;
         }
         Ok(())
+    }
+
+    /// Explicitly closes a native tab's session before dropping its tab so a slow summary worker
+    /// still holding an `Arc<Session>` cannot let it wake.
+    pub(crate) fn close_native_tab(&mut self, id: u64) {
+        if let Some(live) = self.native_lives.remove(&id)
+            && let Some(session) = live.meter.session()
+        {
+            session.close();
+        }
+    }
+
+    /// Cancels a pending model switch (for example from the composer's waiting-on-summary bar).
+    pub(crate) fn cancel_native_switch(&mut self, id: u64) {
+        let Some(live) = self.native_lives.get(&id) else { return };
+        let session = {
+            let mut switch = live.meter.switch.lock().unwrap();
+            *switch = None;
+            live.meter.switch_key.lock().unwrap().take();
+            live.meter.switch_sends.lock().unwrap().clear();
+            live.meter.session()
+        };
+        if let Some(session) = session {
+            session.switching(false);
+        }
+        self.opencode_chat_wake()();
     }
 
     /// Settings' MCP list starts as a copy of OpenCode's local servers, once (E5); after that
@@ -1396,6 +1422,7 @@ impl AppState {
                 let live = self.native_lives.entry(id).or_default();
                 live.handover_changed = Some(Arc::default());
                 live.handover = Some(summary);
+                live.meter.writing.store(true, Ordering::Release);
                 self.toast("Writing the handover…".into(), Instant::now());
             }
             Err(why) => self.error("The handover was not written", why),
@@ -1450,6 +1477,7 @@ impl AppState {
                 let live = self.native_lives.entry(id).or_default();
                 live.compaction = Some(summary);
                 live.compaction_point = point;
+                live.meter.writing.store(true, Ordering::Release);
                 if point.is_none() {
                     self.toast("Compacting this conversation…".into(), now);
                 }
@@ -1500,6 +1528,7 @@ impl AppState {
         for id in &compacted {
             let Some(live) = self.native_lives.get_mut(id) else { continue };
             let Some((job, basis)) = live.compaction.take() else { continue };
+            live.meter.writing.store(live.writing(), Ordering::Release);
             let result = match job.take() {
                 Some(Ok(text)) => Ok((text, basis)),
                 Some(Err(why)) => Err(format!("The conversation was not compacted: {why}")),
@@ -1553,7 +1582,13 @@ impl AppState {
             .map(|(id, _)| *id)
             .collect();
         for id in &done {
-            let Some((job, basis)) = self.native_lives.get_mut(id).and_then(|l| l.handover.take()) else { continue };
+            let Some((job, basis)) = self.native_lives.get_mut(id).and_then(|l| {
+                let taken = l.handover.take();
+                l.meter.writing.store(l.writing(), Ordering::Release);
+                taken
+            }) else {
+                continue;
+            };
             let source = self.native_session(*id);
             if self.handover_waits_for_undo(*id) {
                 if let Some(s) = source {
@@ -1694,6 +1729,9 @@ impl AppState {
     pub(crate) fn check_native_points(&mut self, now: Instant) {
         self.apply_native_window_edits(now);
         self.native_lives.retain(|id, _| self.tabs.get(*id).is_some_and(|t| t.native.is_some()));
+        for live in self.native_lives.values() {
+            live.meter.writing.store(live.writing(), Ordering::Release);
+        }
         self.keep_native_always();
         self.switch_native_models();
         self.mask_native_goals();

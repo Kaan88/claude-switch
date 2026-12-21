@@ -975,9 +975,15 @@ impl Shells {
         (!ended.is_empty()).then(|| crate::news::message(&ended, steered, scan))
     }
 
-    /// Running commands currently owned by this session.
-    pub(crate) fn running(&self) -> Vec<Arc<Background>> {
-        self.list.lock().unwrap().iter().filter(|b| b.ending().is_none()).cloned().collect()
+    /// Running shell commands currently owned by this session (not MCP calls or subagents).
+    pub(crate) fn running_commands(&self) -> Vec<Arc<Background>> {
+        self.list
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|b| b.ending().is_none() && !b.is_call() && !matches!(b.work, Work::Agent))
+            .cloned()
+            .collect()
     }
 
     pub(crate) fn restore(

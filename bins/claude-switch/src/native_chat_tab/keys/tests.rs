@@ -1673,6 +1673,133 @@ fn running_background_shell_survives_model_switch_and_mcp_restart() {
 }
 
 #[test]
+fn switch_waiting_for_summary_shows_composer_bar_and_cancels() {
+    let (release, gate) = std::sync::mpsc::channel();
+    let say = |text: &str| fake::anthropic_turn(&[text], &[], Tokens::default());
+    let a_replies = vec![
+        say("Initial."),
+        say("Title"),
+        fake::Reply::Gate(gate, Box::new(say(r#"{"goal":"Summary done"}"#))),
+        say("Continued on A."),
+        say("Title 2"),
+    ];
+    let mut f = fixture_with("switch-summary-cancel", a_replies, script("B"), &|_, _| {});
+    let id = f.id;
+    let b = f.b_name.clone();
+    f.say(id, "Start");
+    f.turn_ends(id);
+    wait(&mut f, "title settled", |f| f.st.native_session(id).is_some_and(|s| s.title().is_some()));
+
+    f.st.start_native_handover(id);
+    wait(&mut f, "summary in flight", |f| f.a.model_requests().len() >= 3);
+    f.st.tabs.get_mut(id).unwrap().opencode_chat.as_mut().unwrap().pick_native_model(ModelRef {
+        provider: b,
+        id: "sonnet".into(),
+        variant: None,
+    });
+    f.st.drain_opencode_chats(Instant::now());
+    let status = f.st.tabs.get(id).unwrap().opencode_chat.as_ref().unwrap().attention_status().unwrap();
+    assert!(status.native_switch_waiting, "composer must show that the model switch is waiting for the summary");
+    assert_eq!(status.notice.as_deref(), Some(crate::native_chat::WAITS_FOR_SUMMARY));
+
+    // Cancel from the composer action: pending switch is cleared and tab stays on A after handover.
+    f.st.cancel_native_switch(id);
+    f.st.drain_opencode_chats(Instant::now());
+    let status = f.st.tabs.get(id).unwrap().opencode_chat.as_ref().unwrap().attention_status().unwrap();
+    assert!(!status.native_switch_waiting);
+    assert!(f.st.native_meter(id).unwrap().switch.lock().unwrap().is_none());
+
+    release.send(()).unwrap();
+    wait(&mut f, "handover finished", |f| !f.st.native_writing(id));
+    assert_eq!(f.st.tabs.get(id).unwrap().native.as_ref().unwrap().endpoint, f.a_name);
+    assert!(f.b.model_requests().is_empty());
+}
+
+#[test]
+fn closed_tab_explicitly_closes_session_while_slow_summary_worker_runs() {
+    let (release, gate) = std::sync::mpsc::channel();
+    let say = |text: &str| fake::anthropic_turn(&[text], &[], Tokens::default());
+    let a_replies = vec![
+        say("Initial."),
+        say("Title"),
+        fake::Reply::Gate(gate, Box::new(say(r#"{"goal":"Slow summary"}"#))),
+        say("Unexpected wake on closed tab"),
+    ];
+    let mut f = fixture_with("close-slow-summary", a_replies, script("B"), &|_, _| {});
+    let id = f.id;
+    f.say(id, "Work");
+    f.turn_ends(id);
+    wait(&mut f, "title settled", |f| f.st.native_session(id).is_some_and(|s| s.title().is_some()));
+
+    let session = f.st.native_session(id).unwrap();
+    let finish = session.fake_worker("late-job");
+    f.st.start_native_handover(id);
+    wait(&mut f, "slow summary worker in flight", |f| f.a.model_requests().len() >= 3);
+    let before_close = f.a.model_requests().len();
+
+    // Close the tab while the slow summary worker still holds Arc<Session> (so Drop hasn't run).
+    f.st.close_tab_now(id);
+    assert!(session.automatic().is_err(), "closed tab must explicitly close its session");
+    finish();
+    let since = Instant::now();
+    while since.elapsed() < Duration::from_millis(900) {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(
+        f.a.model_requests().len(),
+        before_close,
+        "closed tab's session must not wake while a slow summary worker still holds Arc<Session>"
+    );
+    let _ = release.send(());
+}
+
+#[test]
+fn mcp_only_restart_keeps_armed_usage_limit_continuation() {
+    use crate::native_chat::limit;
+    let later = limit::now() + 3600;
+    let exhausted = fake::Reply::status(
+        402,
+        serde_json::json!({"error":{"type":"billing_error","message":format!("Usage limit reached |{later}"),"resets_at":later}}),
+    );
+    let a_replies = vec![exhausted, fake::anthropic_turn(&["Continued."], &[], Tokens::default())];
+    let mut f = fixture_with("mcp-keeps-limit", a_replies, script("B"), &|_, _| {});
+    let id = f.id;
+    f.say(id, "Hit limit");
+    f.turn_ends(id);
+    wait(&mut f, "limit offer shown", |f| {
+        f.st.tabs
+            .get(id)
+            .and_then(|t| t.opencode_chat.as_ref())
+            .and_then(|p| p.attention_status())
+            .is_some_and(|s| s.native_limit.is_some())
+    });
+    f.st.choose_native_limit(id, limit::ARM, Instant::now());
+    f.st.drain_opencode_chats(Instant::now());
+    assert!(f.st.tabs.get(id).unwrap().native.as_ref().unwrap().scheduled.is_some());
+
+    let old = f.st.native_session(id).unwrap();
+    std::fs::write(f.dir.join(".mcp.json"), r#"{"mcpServers":{"fixture":{"command":"stand-in"}}}"#).unwrap();
+    let server = claude_switch_core::config::project_mcp(&f.dir).pop().unwrap();
+    let mark = server.fingerprint();
+    f.st.native_meter(id).unwrap().allow_mcp.lock().unwrap().push((server.name, mark));
+    wait(&mut f, "MCP restart completed", |f| {
+        f.st.native_session(id)
+            .is_some_and(|s| !std::sync::Arc::ptr_eq(&old, &s) && s.mcp().iter().any(|m| m.name == "fixture"))
+    });
+    f.st.drain_opencode_chats(Instant::now());
+    assert!(
+        f.st.tabs.get(id).unwrap().native.as_ref().unwrap().scheduled.is_some(),
+        "MCP-only restart must keep native.scheduled"
+    );
+    let status = f.st.tabs.get(id).unwrap().opencode_chat.as_ref().unwrap().attention_status().unwrap();
+    assert!(
+        status.native_limit.as_ref().is_some_and(|l| l.armed),
+        "MCP-only restart must keep the armed usage-limit continuation: {:?}",
+        status.native_limit
+    );
+}
+
+#[test]
 fn same_name_replacement_holds_checkpointed_prompts_and_generated_handovers() {
     use super::super::tests::{dispatch_send, stage_send};
     use crate::opencode_chat::types::{SendState, Unsent};

@@ -684,6 +684,8 @@ pub struct RequestList {
 pub struct Status {
     pub(crate) native_limit: Option<crate::native_chat::limit::Line>,
     pub(crate) native_goal: Option<crate::native_chat::goal::Line>,
+    /// A pending model switch is waiting for an in-flight summary to finish.
+    pub(crate) native_switch_waiting: bool,
     /// Unfinished answer and reasoning parts in the visible transcript.
     pub streaming: Vec<ItemId>,
     pub link: LinkState,

@@ -2043,6 +2043,14 @@ pub(super) fn state_infobar(status: &Status, native: bool) -> Option<InfoBar> {
                     ActionKind::Accent,
                 ));
             }
+            if status.native_switch_waiting {
+                return Some(
+                    InfoBar::new(Severity::Info, "Model switch waiting", crate::native_chat::WAITS_FOR_SUMMARY)
+                        .closable(false)
+                        .side_actions(true)
+                        .action_with(NATIVE + crate::native_chat::CANCEL_SWITCH, "Cancel", ActionKind::Secondary),
+                );
+            }
             if let Some(line) = &status.native_limit {
                 use crate::native_chat::limit::{ARM, CANCEL, TRY};
                 let bar = InfoBar::new(Severity::Warning, "Usage limit", "").closable(false).side_actions(true);

@@ -88,6 +88,8 @@ pub struct Meter {
     pub opened_for_switch: std::sync::atomic::AtomicBool,
     /// Calls of MCP servers do (a worker's job): a model pick waits for them.
     pub jobs: std::sync::atomic::AtomicBool,
+    /// A handover or compaction summary is being written: a model pick waits for it.
+    pub(crate) writing: std::sync::atomic::AtomicBool,
     /// What "Always" saved since the window last looked: command prefixes (`true`) or path
     /// globs, already in the session's rules; the window keeps them in Settings.
     pub always: Mutex<Vec<(bool, Vec<String>)>>,
@@ -125,7 +127,7 @@ pub struct Meter {
 /// How a live native tab is being replaced in place.
 pub(crate) enum ReplaceKind {
     /// Model or endpoint switch (including startup switch and credential rebind).
-    ModelSwitch { reviewer: Option<claude_switch_agent::Config> },
+    ModelSwitch { reviewer: Option<Box<claude_switch_agent::Config>> },
     /// Same-endpoint, same-model restart after `/mcp allow`.
     McpRestart,
     /// Handover into a new session on the same tab.
@@ -156,6 +158,7 @@ impl Meter {
             idle: _,               // dropped: recomputed on the new pane's first drain
             opened_for_switch: _,  // dropped: startup deferral flag for the replaced Preparing port
             jobs: _,               // waited for: replacements wait while meter.jobs is true
+            writing: _,            // waited for: replacements wait while live.writing() is true
             always,                // carried defensively (keep_native_always drains beforehand)
             switch,                // carried and synced onto next.session()
             selection_invalid,     // carried and synced onto next.session()
@@ -201,7 +204,7 @@ impl Meter {
         match kind {
             ReplaceKind::ModelSwitch { reviewer } => {
                 if let Some(mut g) = goal.lock().unwrap().take() {
-                    g.switched(reviewer);
+                    g.switched(reviewer.map(|c| *c));
                     *next.goal.lock().unwrap() = Some(g);
                 }
                 *next.switch_sends.lock().unwrap() = std::mem::take(&mut *switch_sends.lock().unwrap());
@@ -348,6 +351,10 @@ pub const COMPACTING: &str = "Writing a summary to compact this conversation, wi
 /// Said when a model is picked while calls of MCP servers run in the background.
 pub const WAITS_FOR_JOBS: &str =
     "The model changes once the background calls in the Shells panel have ended: they would end with this session.";
+/// Said when a model is picked while a handover or compaction summary is being written.
+pub const WAITS_FOR_SUMMARY: &str = "The model changes once the summary finishes.";
+/// Composer `NativeAction` id for cancelling a pending model switch waiting on a summary.
+pub(crate) const CANCEL_SWITCH: u32 = 9;
 /// Said once a compaction that was asked for (`/compact` or the menu) has landed. An automatic one
 /// is quiet: the muted line alone.
 pub const COMPACTED: &str =
@@ -1312,6 +1319,8 @@ impl Inner {
                         self.notice(WAIT);
                     } else if self.meter.jobs.load(std::sync::atomic::Ordering::Relaxed) {
                         self.notice(WAITS_FOR_JOBS);
+                    } else if self.meter.writing.load(std::sync::atomic::Ordering::Acquire) {
+                        self.notice(WAITS_FOR_SUMMARY);
                     }
                 } else {
                     self.meter.switch_key.lock().unwrap().take();
@@ -1319,7 +1328,7 @@ impl Inner {
                     self.meter.selection_invalid.store(false, std::sync::atomic::Ordering::Release);
                     self.session.switching(false);
                     self.session.selection_invalid(false);
-                    if matches!(self.status.notice.as_deref(), Some(WAIT | WAITS_FOR_JOBS)) {
+                    if matches!(self.status.notice.as_deref(), Some(WAIT | WAITS_FOR_JOBS | WAITS_FOR_SUMMARY)) {
                         self.status.notice = None;
                         self.status_changed = true;
                     }
@@ -1831,6 +1840,14 @@ impl Inner {
             && self.status.asks.is_empty()
             && !self.status.panels.children.iter().any(|c| c.state.active());
         let switching = self.meter.switch.lock().unwrap().is_some();
+        let switch_waiting = switching && self.meter.writing.load(std::sync::atomic::Ordering::Acquire);
+        if self.status.native_switch_waiting != switch_waiting {
+            self.status.native_switch_waiting = switch_waiting;
+            if !switch_waiting && self.status.notice.as_deref() == Some(WAITS_FOR_SUMMARY) {
+                self.status.notice = None;
+            }
+            self.status_changed = true;
+        }
         let suspended = switching || self.session.is_suspended();
         self.advance_limit(idle && !suspended);
         self.advance_goal(

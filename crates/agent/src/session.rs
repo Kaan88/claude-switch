@@ -1560,7 +1560,7 @@ impl Session {
         if !deferred {
             self.inner.save_news()?;
         }
-        let running_shells = shells.running();
+        let running_shells = shells.running_commands();
         let skip_live: std::collections::HashSet<String> = running_shells.iter().map(|b| b.id().to_owned()).collect();
         let _edit = self.inner.undo.edits.lock().unwrap();
         let next = match open(&skip_live) {
@@ -2306,22 +2306,29 @@ impl Session {
     pub fn version(&self) -> u64 {
         self.inner.store.version()
     }
-}
 
-impl Drop for Session {
-    fn drop(&mut self) {
+    /// Explicitly closes this session so a background worker still holding an `Arc<Session>`
+    /// cannot wake or run it after its tab is closed.
+    pub fn close(&self) {
         if !self.owner {
             return;
         }
+        self.close_owned();
+    }
+
+    fn close_owned(&self) {
         let mut state = self.inner.state.lock().unwrap();
+        let was_closed = state.closed;
         state.closed = true;
+        std::mem::take(&mut state.idle_summary).cancel();
         if let Some(cancel) = &state.cancel {
             cancel.cancel();
         }
         if let Some(s) = &self.inner.subagents {
             s.stop_all();
         }
-        if !state.running
+        if !was_closed
+            && !state.running
             && let Some(file) = &self.inner.file
         {
             // An idle turn may still be waking the window. It has finished writing, so a
@@ -2342,6 +2349,15 @@ impl Drop for Session {
             *sealed = true;
             file.close_writer();
         }
+    }
+}
+
+impl Drop for Session {
+    fn drop(&mut self) {
+        if !self.owner {
+            return;
+        }
+        self.close_owned();
     }
 }
 
