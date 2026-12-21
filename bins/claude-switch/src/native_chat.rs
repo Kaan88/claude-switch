@@ -552,6 +552,27 @@ impl Port for NativePort {
     fn fork_preview(&self, id: String, prompt: &str) -> Option<Session> {
         self.inner.lock().unwrap().session.fork_preview(id, prompt, self.wake.clone())
     }
+
+    fn native_unsent(&self) -> Vec<Unsent> {
+        self.inner
+            .lock()
+            .unwrap()
+            .status
+            .outgoing
+            .iter()
+            .map(|o| Unsent { id: o.id.clone(), text: o.text.clone(), cancelling: o.state.is_cancelling() })
+            .collect()
+    }
+
+    fn native_is_held(&self, id: &str) -> bool {
+        self.inner
+            .lock()
+            .unwrap()
+            .status
+            .outgoing
+            .iter()
+            .any(|o| o.id == id && matches!(o.state, SendState::Held | SendState::Draft))
+    }
 }
 
 impl Inner {

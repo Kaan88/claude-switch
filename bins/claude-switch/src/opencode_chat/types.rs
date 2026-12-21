@@ -950,6 +950,17 @@ pub trait Port: Send {
     fn drain_with_switch_blocked(&self, _blocked: &dyn Fn() -> bool) -> Vec<Update> {
         self.drain()
     }
+
+    /// Unsent messages held inside the port itself (including restored prompts not yet drained to
+    /// the pane during a deferred startup switch).
+    fn native_unsent(&self) -> Vec<Unsent> {
+        Vec::new()
+    }
+
+    /// Whether `id` is already held (or a draft) inside the port itself.
+    fn native_is_held(&self, _id: &str) -> bool {
+        false
+    }
 }
 
 // ---- a chat's state and the connection ------------------------------------------------------

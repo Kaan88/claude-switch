@@ -158,6 +158,9 @@ pub trait ChatPane {
             || self.attention_status().is_some_and(|status| !status.outgoing.is_empty())
             || self.unsent_count() > 0
     }
+    fn port_is_held(&self, _id: &str) -> bool {
+        false
+    }
     fn arm_handover(&mut self) {}
     fn arm_native_handover(&mut self, _record: Unsent) {}
     #[cfg(test)]

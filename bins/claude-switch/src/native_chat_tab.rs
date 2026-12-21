@@ -435,7 +435,7 @@ impl AppState {
                         .outgoing
                         .iter()
                         .any(|o| o.id == id && o.state == crate::opencode_chat::types::SendState::Held)
-                })
+                }) || pane.port_is_held(id)
             };
             sends.iter().any(|id| !held(id)) || pane.attach().unsent.iter().any(|u| !held(&u.id))
         })
@@ -1070,6 +1070,7 @@ impl AppState {
         // key, the client and what keeps the key out change together from the first request.
         let key_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let flag = key_flag.clone();
+        let opening_unsent = unsent.clone();
         // Callable more than once.
         let make = move |previous: Option<&claude_switch_agent::Session>,
                          preview: Option<claude_switch_agent::Session>|
@@ -1111,11 +1112,15 @@ impl AppState {
         };
         let port: Box<dyn Port> = if background {
             let again = make.clone();
-            let port =
-                preparing::Preparing::start(wake.clone(), meter.clone(), opening_model, opening_models, move || {
-                    again(None, None)
-                })
-                .map_err(|e| e.to_string())?;
+            let port = preparing::Preparing::start(
+                wake.clone(),
+                meter.clone(),
+                opening_model,
+                opening_models,
+                opening_unsent,
+                move || again(None, None),
+            )
+            .map_err(|e| e.to_string())?;
             wake();
             Box::new(port)
         } else {
