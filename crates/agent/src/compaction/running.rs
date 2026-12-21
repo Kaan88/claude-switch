@@ -194,11 +194,34 @@ pub(crate) struct Running {
     pub usage: Arc<AtomicU64>,
     pub cancel: CancellationToken,
     pub retried: AtomicBool,
+    pub overflow_recoveries: std::sync::atomic::AtomicU32,
+    pub effective_window: Arc<AtomicU64>,
     pub budget: Arc<crate::session::Budget>,
     pub check_point: AtomicU64,
 }
 
 impl Running {
+    fn current_window(&self) -> Option<u64> {
+        match self.effective_window.load(Ordering::Acquire) {
+            0 => self.config.context_window,
+            w => Some(w),
+        }
+    }
+
+    fn lower_window(&self, next: u64) {
+        let mut cur = self.effective_window.load(Ordering::Acquire);
+        loop {
+            let target = if cur == 0 { next } else { cur.min(next) };
+            if target == cur {
+                break;
+            }
+            match self.effective_window.compare_exchange_weak(cur, target, Ordering::AcqRel, Ordering::Acquire) {
+                Ok(_) => break,
+                Err(actual) => cur = actual,
+            }
+        }
+    }
+
     fn writer_config(&self) -> Result<(Config, Arc<Capture>), String> {
         let (mut config, capture) = (self.current)()?;
         config.summary_budget = Some(self.budget.clone());
@@ -414,8 +437,11 @@ impl Inference<Loaded, Effect> for Running {
                 if after > limit - limit.div_ceil(4) {
                     let continues = step.effects.iter().any(|effect| {
                         matches!(effect, Effect::Conversation(ConversationEffect::AppendMessage(m))
-                            if !m.get_tool_request_ids().is_empty()
-                                || m.error_kind() == Some(MessageErrorKind::ContextLengthExceeded))
+                        if !m.get_tool_request_ids().is_empty()
+                            || super::overflow::is_context_too_long(
+                                m.error_kind(),
+                                &super::overflow::message_error_text(m),
+                            ))
                     });
                     if self.budget.weak.swap(1, Ordering::AcqRel) > 0 && continues {
                         if let Some(u) = usage {
@@ -443,15 +469,25 @@ impl Inference<Loaded, Effect> for Running {
             });
             if let Some(m) = appended.next()
                 && appended.next().is_none()
-                && m.error_kind() == Some(MessageErrorKind::ContextLengthExceeded)
             {
-                if !self.retried.swap(true, Ordering::Relaxed) {
-                    if let Some(u) = usage {
-                        self.budget.usage(&u);
+                let err_text = super::overflow::message_error_text(m);
+                if super::overflow::is_context_too_long(m.error_kind(), &err_text) {
+                    if !self.retried.swap(true, Ordering::Relaxed)
+                        && self.overflow_recoveries.fetch_add(1, Ordering::AcqRel) < 2
+                    {
+                        if let Some(u) = usage {
+                            self.budget.usage(&u);
+                        }
+                        let prev = self.current_window();
+                        let rejected = size.max(estimate());
+                        let next = super::overflow::lowered_window(prev, rejected, &err_text);
+                        self.lower_window(next);
+                        self.budget.window_lowered(next, prev);
+                        let next_point = super::running_point(self.policy.point(), Some(next)).unwrap_or(next / 2);
+                        return self.summarize(c, next_point).await;
                     }
-                    return self.summarize(c, point.unwrap_or_default()).await;
+                    *m = Message::assistant().with_error(MessageErrorKind::ContextLengthExceeded, TOO_LARGE);
                 }
-                *m = Message::assistant().with_error(MessageErrorKind::ContextLengthExceeded, TOO_LARGE);
             }
         }
         if let Some(mut rx) = held {

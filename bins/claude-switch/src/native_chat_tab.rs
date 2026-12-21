@@ -943,6 +943,7 @@ impl AppState {
         } else {
             config_for(&self.source, &endpoint, &native.model, native.effort.as_deref())?
         };
+        config.context_window = self.effective_window_for(&endpoint, &native.model);
         config.cwd = folder.to_path_buf();
         config.rules = self.native_rules(folder, native).shared();
         config.shell_env_remove = self.native_env_remove();
@@ -1629,6 +1630,7 @@ impl AppState {
     pub(crate) fn check_native_points(&mut self, now: Instant) {
         self.apply_native_window_edits(now);
         self.native_lives.retain(|id, _| self.tabs.get(*id).is_some_and(|t| t.native.is_some()));
+        self.record_lowered_windows();
         self.keep_native_always();
         self.switch_native_models();
         self.mask_native_goals();
@@ -1666,9 +1668,7 @@ impl AppState {
             let Some(native) = &tab.native else { continue };
             // The wait of the endpoint the tab is on now: moved to another, it waits that one's.
             let cold = endpoint.map(Endpoint::cold_wait).unwrap_or_default();
-            let window = endpoint
-                .or(live.endpoint.as_ref())
-                .and_then(|e| e.models.iter().find(|m| m.id == native.model).and_then(|m| m.context_window));
+            let window = endpoint.or(live.endpoint.as_ref()).and_then(|e| self.effective_window_for(e, &native.model));
             let tokens = live.meter.tokens.load(Ordering::Relaxed);
             let full = live.meter.full.load(Ordering::Relaxed);
             let point = threshold(prefs.auto_point, window);
@@ -1753,6 +1753,74 @@ impl AppState {
     pub(crate) fn native_endpoints_changed(&mut self, before: &[Endpoint]) {
         if self.config.native_agent.endpoints != before {
             self.check_native_points(Instant::now());
+        }
+    }
+
+    /// Effective context window for `model` on `endpoint`: the configured window capped by any
+    /// lower real limit learned from a provider refusal in this session.
+    pub(crate) fn effective_window_for(&self, endpoint: &Endpoint, model: &str) -> Option<u64> {
+        let configured = endpoint.models.iter().find(|m| m.id == model).and_then(|m| m.context_window);
+        let learned = self.native_effective_windows.get(&(endpoint.name.clone(), model.to_owned())).copied();
+        match (configured, learned) {
+            (Some(c), Some(l)) => Some(c.min(l)),
+            (Some(c), None) => Some(c),
+            (None, Some(l)) => Some(l),
+            (None, None) => None,
+        }
+    }
+
+    /// Applies an updated context window for `(endpoint_name, model)` to every open native tab on
+    /// that model.
+    pub(crate) fn sync_native_model_window(&self, endpoint_name: &str, model: &str, window: Option<u64>) {
+        for (id, live) in &self.native_lives {
+            let Some(native) = self.tabs.get(*id).and_then(|t| t.native.as_ref()) else { continue };
+            if native.endpoint == endpoint_name && native.model == model {
+                if let Some(session) = live.meter.session() {
+                    session.set_context_window(window);
+                }
+                *live.meter.window_override.lock().unwrap() = Some(window);
+            }
+        }
+        self.opencode_chat_wake()();
+    }
+
+    /// Remembers any lower effective context window learned from a provider context-too-long
+    /// refusal for that endpoint and model, updating non-manual saved config and open tabs.
+    fn record_lowered_windows(&mut self) {
+        let mut lowered = Vec::new();
+        for (id, live) in &self.native_lives {
+            let w = live.meter.lowered_window.swap(0, Ordering::AcqRel);
+            if w > 0
+                && let Some(native) = self.tabs.get(*id).and_then(|t| t.native.as_ref())
+            {
+                lowered.push((native.endpoint.clone(), native.model.clone(), w));
+            }
+        }
+        if lowered.is_empty() {
+            return;
+        }
+        let mut config_changed = false;
+        for (endpoint_name, model_id, window) in lowered {
+            let key = (endpoint_name.clone(), model_id.clone());
+            let next = self.native_effective_windows.get(&key).map_or(window, |&old| old.min(window));
+            self.native_effective_windows.insert(key, next);
+            if let Some(m) = self
+                .config
+                .native_agent
+                .endpoints
+                .iter_mut()
+                .find(|e| e.name == endpoint_name)
+                .and_then(|e| e.models.iter_mut().find(|m| m.id == model_id))
+                && !m.manual_window
+                && m.context_window.is_none_or(|w| w > next)
+            {
+                m.context_window = Some(next);
+                config_changed = true;
+            }
+            self.sync_native_model_window(&endpoint_name, &model_id, Some(next));
+        }
+        if config_changed && !self.config_damaged {
+            self.save_config();
         }
     }
 

@@ -154,9 +154,17 @@ impl Inner {
         }
     }
 
+    pub(super) fn effective_window(&self) -> Option<u64> {
+        match self.effective_window.load(Ordering::Acquire) {
+            0 => self.config.context_window,
+            w => Some(w),
+        }
+    }
+
     fn config_with(&self, key: Secret) -> Config {
         let mut config = self.config.clone();
         config.api_key = key;
+        config.context_window = self.effective_window();
         config
     }
 

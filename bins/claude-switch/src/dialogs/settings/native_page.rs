@@ -335,6 +335,13 @@ pub(super) fn model_rows(st: &AppState, i: usize, e: &Endpoint) -> Vec<Row> {
     };
     rows.push(Row::action(id(i, READ_MODELS), models, "Read models"));
     for (k, m) in e.models.iter().enumerate().take(64) {
+        let help = if m.manual_window {
+            "Context window in tokens (manual; clear to use provider value)."
+        } else if m.context_window.is_some() {
+            "Context window in tokens (from provider; type to override)."
+        } else {
+            "Context window in tokens."
+        };
         rows.push(
             Row::text(
                 id(i, MODEL + k as u32),
@@ -342,7 +349,7 @@ pub(super) fn model_rows(st: &AppState, i: usize, e: &Endpoint) -> Vec<Row> {
                 m.context_window.map(|w| w.to_string()).unwrap_or_default(),
             )
             .placeholder("from the catalogue")
-            .help("Context window in tokens."),
+            .help(help),
         );
     }
     let test = page.notes.get(&e.name).cloned().unwrap_or_else(|| match e.models.first() {
@@ -1117,22 +1124,37 @@ impl AppState {
 
     pub(crate) fn apply_native_window_edits(&mut self, now: Instant) {
         let mut changed = false;
+        let mut updated = Vec::new();
         for ((slot, model), (_, window)) in self.native_page.window_edits.extract_if(|_, (at, _)| *at <= now) {
-            let target = self
+            let Some(endpoint) = self
                 .config
                 .native_agent
                 .endpoints
                 .iter_mut()
                 .find(|e| self.native_page.endpoint_slots.get(&e.name) == Some(&slot))
-                .and_then(|e| e.models.iter_mut().find(|m| m.id == model));
-            if let Some(m) = target {
+            else {
+                continue;
+            };
+            let endpoint_name = endpoint.name.clone();
+            if let Some(m) = endpoint.models.iter_mut().find(|m| m.id == model) {
                 changed |= m.context_window != window || m.manual_window != window.is_some();
                 m.context_window = window;
                 m.manual_window = window.is_some();
+                updated.push((endpoint_name, model, window));
             }
+        }
+        for (endpoint_name, model, window) in updated {
+            self.native_effective_windows.remove(&(endpoint_name.clone(), model.clone()));
+            self.sync_native_model_window(&endpoint_name, &model, window);
         }
         if changed {
             save(self);
+        }
+    }
+
+    pub(crate) fn flush_native_window_edits(&mut self) {
+        if let Some(latest) = self.native_page.window_edits.values().map(|(at, _)| *at).max() {
+            self.apply_native_window_edits(latest);
         }
     }
 }
@@ -1347,11 +1369,17 @@ fn refresh(st: &mut AppState) {
 fn parse_window(text: &str) -> Option<Option<u64>> {
     let text = text.trim().replace(['_', ',', '.', ' '], "");
     if text.is_empty() {
-        Some(None)
-    } else {
-        let window = text.parse::<u64>().ok()?;
-        (1_000..=10_000_000).contains(&window).then_some(Some(window))
+        return Some(None);
     }
+    let (digits, scale) = if let Some(n) = text.strip_suffix(['k', 'K']) {
+        (n, 1_000u64)
+    } else if let Some(n) = text.strip_suffix(['m', 'M']) {
+        (n, 1_000_000u64)
+    } else {
+        (text.as_str(), 1u64)
+    };
+    let window = digits.parse::<u64>().ok()?.checked_mul(scale)?;
+    (1_000..=10_000_000).contains(&window).then_some(Some(window))
 }
 
 fn keep_window_text(rows: &mut [Row], old: &[Row], focused: Option<u32>, edits: &WindowEdits) {
@@ -1916,5 +1944,34 @@ mod tests {
         apply(&mut st, id(0, TEST), None);
         wait(&mut st);
         assert_eq!(st.native_page.notes["Claude"], "Test: answered");
+    }
+
+    #[test]
+    fn provider_read_context_window_is_editable_and_flushes_on_settings_close() {
+        let model = claude_switch_agent::fake::FakeModel::start(Vec::new());
+        let (mut st, dir) = real_state("provider-window-edit", &model);
+        // Provider reported 1,000,000 (manual_window: false), and a refusal lowered it in memory.
+        st.config.native_agent.endpoints[0].models[0].context_window = Some(1_000_000);
+        st.config.native_agent.endpoints[0].models[0].manual_window = false;
+        let endpoint_name = st.config.native_agent.endpoints[0].name.clone();
+        let model_id = st.config.native_agent.endpoints[0].models[0].id.clone();
+        st.native_effective_windows.insert((endpoint_name.clone(), model_id.clone()), 160_000);
+        let tab = st.open_native_agent_tab(&dir, None, None).unwrap();
+        opened(&mut st, &[tab]);
+        assert_eq!(st.native_meter(tab).unwrap().session().unwrap().effective_window(), Some(160_000));
+
+        // The row for a provider-read model is editable and says it can be overridden.
+        let model_row = rows(&st).into_iter().find(|r| r.id() == Some(id(0, MODEL))).unwrap();
+        assert!(matches!(model_row, Row::Text { value, help, .. } if value == "1000000" && help.contains("override")));
+
+        // Typing a shorthand override and closing Settings immediately flushes the edit,
+        // marks manual_window = true, clears the learned cap and updates the open tab.
+        apply(&mut st, id(0, MODEL), Some(Value::Text("200k".into())));
+        st.flush_native_window_edits();
+        let m = &st.config.native_agent.endpoints[0].models[0];
+        assert_eq!(m.context_window, Some(200_000));
+        assert!(m.manual_window);
+        assert!(!st.native_effective_windows.contains_key(&(endpoint_name, model_id)));
+        assert_eq!(st.native_meter(tab).unwrap().session().unwrap().effective_window(), Some(200_000));
     }
 }

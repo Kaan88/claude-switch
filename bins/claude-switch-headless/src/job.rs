@@ -422,7 +422,11 @@ impl<'a> Job<'a> {
                 self.turn().denied.push(denial);
             }
             // Nothing asks or wakes here (`setup::config`), and nobody names the session.
-            Event::Ask { .. } | Event::Children | Event::Title(_) | Event::Woke => {}
+            Event::Ask { .. }
+            | Event::Children
+            | Event::Title(_)
+            | Event::Woke
+            | Event::ContextWindowLowered { .. } => {}
             Event::Idle(end) => {
                 self.flush();
                 // A background command's start or end that came with the turn's last step.

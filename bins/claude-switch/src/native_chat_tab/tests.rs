@@ -2928,3 +2928,62 @@ fn a_changed_endpoint_blocks_the_thin_retry_and_bounds_writer_reselection() {
     assert_eq!(job.take().unwrap().unwrap_err(), claude_switch_agent::compaction::SUMMARY_FAILED);
     assert_eq!(model.model_requests().len(), 2);
 }
+
+#[test]
+fn prompt_too_long_refusal_remembers_lower_window_for_endpoint_and_model_and_notifies_user() {
+    let model = FakeModel::start(vec![
+        fake::anthropic_turn(
+            &[],
+            &[fake::Call("g1", "Glob", serde_json::json!({"pattern":"*.none"}))],
+            Tokens { input: 180_000, output: 50, ..Default::default() },
+        ),
+        fake::error(
+            true,
+            400,
+            "invalid_request_error",
+            "prompt is too long: the conversation is longer than the model's context window",
+        ),
+        fake::anthropic_turn(
+            &[r#"{"goal":"keep going","stands":"step 1 done","findings":"path=a.rs"}"#],
+            &[],
+            Tokens { input: 5_000, output: 100, ..Default::default() },
+        ),
+        fake::anthropic_turn(
+            &["All done after compaction."],
+            &[],
+            Tokens { input: 8_000, output: 40, ..Default::default() },
+        ),
+    ]);
+    let mut ep = endpoint(&model.url);
+    ep.models[0].context_window = Some(1_000_000);
+    ep.models[0].manual_window = false;
+    let (mut st, id, _) = tab_with_endpoint("bug20-overflow", ep);
+    let folder = st.tabs.get(id).unwrap().folder.clone().unwrap();
+    let session = st.native_session(id).unwrap();
+    session.send("Run the check.");
+    wait(&mut st, "overflow compaction and retry", |st| {
+        st.drain_opencode_chats(Instant::now());
+        st.check_native_points(Instant::now());
+        !st.native_session(id).unwrap().is_running() && model.model_requests().len() >= 4
+    });
+    st.drain_opencode_chats(Instant::now());
+    st.check_native_points(Instant::now());
+    let ep_name = st.config.native_agent.endpoints[0].name.clone();
+    let model_id = st.config.native_agent.endpoints[0].models[0].id.clone();
+    let learned = st
+        .native_effective_windows
+        .get(&(ep_name.clone(), model_id.clone()))
+        .copied()
+        .expect("lowered effective window remembered for endpoint and model");
+    assert!(learned < 180_000 && learned >= 1_024, "learned={learned}");
+    assert_eq!(st.config.native_agent.endpoints[0].models[0].context_window, Some(learned));
+    let notice = st.tabs.get(id).unwrap().opencode_chat.as_ref().unwrap().attention_status().unwrap().notice.clone();
+    assert!(
+        notice.as_deref().is_some_and(|n| n.contains("lowered the effective window") && n.contains("retried")),
+        "expected one-line notice, got {notice:?}"
+    );
+    // A second tab opened on the same endpoint and model inherits the lowered effective window.
+    let second = st.open_native_agent_tab(&folder, None, None).unwrap();
+    opened(&mut st, second);
+    assert_eq!(st.native_session(second).unwrap().effective_window(), Some(learned));
+}

@@ -1650,3 +1650,88 @@ fn private_findings_survive_an_outside_checkpoint_without_leaving_the_tab() {
     assert!(notes[1].contains("outside-checkpoint") && notes[1].contains("first-private-fact"));
     assert!(notes[2].contains("later-private-fact") && notes[2].contains("first-private-fact"));
 }
+
+#[test]
+fn overflow_lowers_claimed_million_window_splits_oversized_summary_and_retries_once() {
+    let dir = Dir::new("million-overflow");
+    let model = FakeModel::start(vec![
+        // Turn step 1 reports usage well below the 400K point.
+        step(1, 180_000),
+        // Step 2 is refused by the backend even though the endpoint claimed 1,000,000 tokens.
+        full(),
+        // The first summary part is also refused as too long, forcing a split into smaller parts.
+        fake::error(true, 400, "invalid_request_error", "prompt is too long: input exceeds limit"),
+        // Split parts succeed.
+        summary_reply("fact-part-1"),
+        summary_reply("fact-part-2"),
+        summary_reply("fact-part-3"),
+        summary_reply("fact-part-4"),
+        // The single retry after compaction succeeds.
+        fake::anthropic_turn(&["recovered"], &[], Tokens { input: 12_000, output: 100, ..Default::default() }),
+    ]);
+    let (tx, rx) = mpsc::channel();
+    let mut c = Config::new(Format::Anthropic, &model.url, Secret::new("k"), "sonnet[1m]");
+    c.cwd = dir.0.clone();
+    c.context_window = Some(1_000_000);
+    c.compaction = Some(Policy::local(claude_switch_core::compact::Preferences {
+        auto_point: HardPoint::Tokens(400_000),
+        ..Default::default()
+    }));
+    let s = Session::open_file(
+        "million",
+        c,
+        &dir.0.join("million.jsonl"),
+        Arc::new(move || {
+            let _ = tx.send(());
+        }),
+    )
+    .unwrap();
+    // Large enough prompt so the lowered window forces a split when the summary request overflows.
+    s.send(format!("Work on this task:\n{}", "detail-line-0123456789\n".repeat(400)));
+    let events = idle(&s, &rx);
+    assert!(matches!(events.last(), Some(Event::Idle(End::Done))), "{events:?}");
+    let lowered = events.iter().find_map(|e| match e {
+        Event::ContextWindowLowered { window, previous } => Some((*window, *previous)),
+        _ => None,
+    });
+    let (window, previous) = lowered.expect("must emit ContextWindowLowered");
+    assert_eq!(previous, Some(1_000_000));
+    assert!(window < 180_000 && window >= 1_024, "lowered window={window}");
+    assert_eq!(s.effective_window(), Some(window));
+    assert!(s.shown().iter().any(|x| matches!(x.kind, ShownKind::Compacted(_))), "compaction summary must be recorded");
+}
+
+#[test]
+fn non_anthropic_context_refusal_wording_triggers_lower_compact_and_retry() {
+    let dir = Dir::new("openai-overflow-wording");
+    let model = FakeModel::start(vec![
+        fake::openai_turn(
+            &[],
+            &[fake::Call("c1", "Glob", serde_json::json!({"pattern":"*.none"}))],
+            Some(Tokens { input: 150_000, output: 50, ..Default::default() }),
+        ),
+        // Wording that oi-kit does not map to ContextLengthExceeded (comes back as Other/RequestFailed).
+        fake::error(false, 400, "invalid_request_error", "Request too large: maximum context length is 128000 tokens."),
+        fake::openai_turn(&["recovered-openai"], &[], Some(Tokens { input: 9_000, output: 20, ..Default::default() })),
+    ]);
+    let (tx, rx) = mpsc::channel();
+    let mut c = Config::new(Format::OpenAi, &model.url, Secret::new("k"), "gpt-test");
+    c.cwd = dir.0.clone();
+    c.context_window = Some(1_000_000);
+    c.compaction = Some(counted(Default::default()));
+    let s = Session::open_file(
+        "openai-overflow",
+        c,
+        &dir.0.join("openai.jsonl"),
+        Arc::new(move || {
+            let _ = tx.send(());
+        }),
+    )
+    .unwrap();
+    s.send("go");
+    let events = idle(&s, &rx);
+    assert!(matches!(events.last(), Some(Event::Idle(End::Done))), "{events:?}");
+    let lowered = s.effective_window().expect("effective window lowered");
+    assert!(lowered <= 128_000 && lowered >= 1_024, "lowered={lowered}");
+    assert!(events.iter().any(|e| matches!(e, Event::ContextWindowLowered { window, .. } if *window == lowered)));
+}

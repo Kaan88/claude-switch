@@ -82,6 +82,10 @@ pub struct Meter {
     pub tokens: std::sync::atomic::AtomicU64,
     /// The last turn ended because the conversation no longer fits the model.
     pub full: std::sync::atomic::AtomicBool,
+    /// A lower effective context window learned from a provider refusal (0 = none).
+    pub lowered_window: std::sync::atomic::AtomicU64,
+    /// A new window pushed from Settings or another tab on the same model.
+    pub window_override: Mutex<Option<Option<u64>>>,
     /// No turn runs and nothing waits for an answer.
     pub idle: std::sync::atomic::AtomicBool,
     /// The opening job has delivered the port, before its first drain.
@@ -514,6 +518,17 @@ impl Inner {
 
     fn notice(&mut self, text: &str) {
         self.status.notice = Some(self.session.mask_text(text));
+        self.status_changed = true;
+    }
+
+    fn apply_window(&mut self, window: Option<u64>) {
+        self.context_window = window;
+        let context = &mut self.status.panels.context;
+        context.limit = window;
+        context.percent = match (context.tokens, window.filter(|w| *w > 0)) {
+            (Some(tokens), Some(w)) => Some(((100 * tokens) as f64 / w as f64).round() as u32),
+            _ => None,
+        };
         self.status_changed = true;
     }
 
@@ -1324,6 +1339,14 @@ impl Inner {
                 self.status.title = Some(self.session.mask_text(&title));
                 self.status_changed = true;
             }
+            Event::ContextWindowLowered { window, .. } => {
+                self.apply_window(Some(window));
+                self.meter.lowered_window.store(window, std::sync::atomic::Ordering::Release);
+                self.notice(&format!(
+                    "Prompt exceeded the model's context limit: lowered the effective window to {} tokens, compacted, and retried.",
+                    comma_u64(window)
+                ));
+            }
             Event::Idle(end) => {
                 if let Some(goal) = self.meter.goal.lock().unwrap().as_mut() {
                     if end == End::TurnLimit && goal.active {
@@ -1612,6 +1635,10 @@ impl Inner {
             context.root_cost_nanos = context.root_cost_nanos.saturating_add(extra);
             context.estimated = Some(true);
             self.status_changed = true;
+        }
+        let window_override = self.meter.window_override.lock().unwrap().take();
+        if let Some(window) = window_override {
+            self.apply_window(window);
         }
         let mut out = std::mem::take(&mut self.early);
         let compacted = self.meter.compacted.lock().unwrap().take();
@@ -2345,6 +2372,18 @@ fn item(s: &Shown, running: bool) -> Item {
         }
     };
     Item { timestamp, kind }
+}
+
+fn comma_u64(n: u64) -> String {
+    let s = n.to_string();
+    let mut out = String::with_capacity(s.len() + s.len() / 3);
+    for (i, ch) in s.chars().enumerate() {
+        if i > 0 && (s.len() - i).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(ch);
+    }
+    out
 }
 
 #[cfg(test)]

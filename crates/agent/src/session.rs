@@ -317,6 +317,8 @@ struct Inner {
     unsaved: Mutex<crate::unsaved::Kept>,
     /// The model calls since the user's last message, shared with the children and the reviewer.
     calls: Arc<Calls>,
+    /// Effective context window for this session (0 means unset / fall back to `config.context_window`).
+    effective_window: Arc<std::sync::atomic::AtomicU64>,
 }
 
 #[derive(Default)]
@@ -596,6 +598,10 @@ impl Budget {
 
     pub(crate) fn usage(&self, usage: &ProviderUsage) {
         self.events.push([Event::OtherUsage(Usage::from_provider(usage, 1))]);
+    }
+
+    pub(crate) fn window_lowered(&self, window: u64, previous: Option<u64>) {
+        self.events.push([Event::ContextWindowLowered { window, previous }]);
     }
 }
 
@@ -930,8 +936,14 @@ impl Session {
             crate::news::legacy(&mut history, &mut records);
         }
         let policy = config.compaction.clone();
-        let window = config.context_window;
+        let effective_window = Arc::new(std::sync::atomic::AtomicU64::new(config.context_window.unwrap_or(0)));
+        let store_window = effective_window.clone();
+        let fallback_window = config.context_window;
         let store = Store::new(id.clone(), history, Arc::new(events.clone()), file.clone(), move || {
+            let window = match store_window.load(Ordering::Acquire) {
+                0 => fallback_window,
+                w => Some(w),
+            };
             crate::compaction::running_point(policy.as_ref().map(|p| p.point()).unwrap_or_default(), window)
         });
         let temp_undo = file.is_none();
@@ -1074,6 +1086,7 @@ impl Session {
             notes: Mutex::new(notes),
             calls,
             caller,
+            effective_window,
         });
         let this = Arc::downgrade(&inner);
         inner.tools.context().shells.set_notify(Arc::new(move || {
@@ -1407,6 +1420,16 @@ impl Session {
         let inner = self.inner.clone();
         Ok(crate::compaction::Snapshot::new(&config, self.conversation(), Some(capture), self.redactor())
             .track(Arc::new(move || inner.summary_client())))
+    }
+
+    /// The effective context window currently in use for this session.
+    pub fn effective_window(&self) -> Option<u64> {
+        self.inner.effective_window()
+    }
+
+    /// Updates this open session's effective context window (for example after editing Settings).
+    pub fn set_context_window(&self, window: Option<u64>) {
+        self.inner.effective_window.store(window.unwrap_or(0), Ordering::Release);
     }
 
     /// The history owned by this session, for checking the basis of a summary.
@@ -2609,6 +2632,8 @@ impl Inner {
                 progress: self.events.parts.clone(),
                 cancel: cancel.clone(),
                 retried: AtomicBool::new(false),
+                overflow_recoveries: Default::default(),
+                effective_window: self.effective_window.clone(),
             })),
             _ => Step::Inference(Arc::new(runner)),
         };
