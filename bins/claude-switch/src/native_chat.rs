@@ -90,6 +90,8 @@ pub struct Meter {
     pub jobs: std::sync::atomic::AtomicBool,
     /// A handover or compaction summary is being written: a model pick waits for it.
     pub(crate) writing: std::sync::atomic::AtomicBool,
+    /// A requested handover is waiting for active subagents to finish.
+    pub(crate) handover_waiting: std::sync::atomic::AtomicBool,
     /// What "Always" saved since the window last looked: command prefixes (`true`) or path
     /// globs, already in the session's rules; the window keeps them in Settings.
     pub always: Mutex<Vec<(bool, Vec<String>)>>,
@@ -159,6 +161,7 @@ impl Meter {
             opened_for_switch: _,  // dropped: startup deferral flag for the replaced Preparing port
             jobs: _,               // waited for: replacements wait while meter.jobs is true
             writing: _,            // waited for: replacements wait while live.writing() is true
+            handover_waiting: _,   // waited for: replacements wait while live.writing() is true
             always,                // carried defensively (keep_native_always drains beforehand)
             switch,                // carried and synced onto next.session()
             selection_invalid,     // carried and synced onto next.session()
@@ -353,8 +356,14 @@ pub const WAITS_FOR_JOBS: &str =
     "The model changes once the background calls in the Shells panel have ended: they would end with this session.";
 /// Said when a model is picked while a handover or compaction summary is being written.
 pub const WAITS_FOR_SUMMARY: &str = "The model changes once the summary finishes.";
+/// Said when a handover is requested while background subagents are still running.
+pub const HANDOVER_WAITS_FOR_CHILDREN: &str = "The handover starts once running subagents finish.";
 /// Composer `NativeAction` id for cancelling a pending model switch waiting on a summary.
 pub(crate) const CANCEL_SWITCH: u32 = 9;
+/// Composer `NativeAction` id for stopping active subagents while a handover waits on them.
+pub(crate) const STOP_HANDOVER_CHILDREN: u32 = 10;
+/// Composer `NativeAction` id for cancelling a handover waiting on active subagents.
+pub(crate) const CANCEL_HANDOVER: u32 = 11;
 /// Said once a compaction that was asked for (`/compact` or the menu) has landed. An automatic one
 /// is quiet: the muted line alone.
 pub const COMPACTED: &str =
@@ -1846,6 +1855,11 @@ impl Inner {
             if !switch_waiting && self.status.notice.as_deref() == Some(WAITS_FOR_SUMMARY) {
                 self.status.notice = None;
             }
+            self.status_changed = true;
+        }
+        let handover_waiting = self.meter.handover_waiting.load(std::sync::atomic::Ordering::Acquire);
+        if self.status.native_handover_waiting != handover_waiting {
+            self.status.native_handover_waiting = handover_waiting;
             self.status_changed = true;
         }
         let suspended = switching || self.session.is_suspended();

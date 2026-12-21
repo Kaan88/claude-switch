@@ -2043,6 +2043,19 @@ pub(super) fn state_infobar(status: &Status, native: bool) -> Option<InfoBar> {
                     ActionKind::Accent,
                 ));
             }
+            if status.native_handover_waiting {
+                return Some(
+                    InfoBar::new(Severity::Info, "Handover waiting", crate::native_chat::HANDOVER_WAITS_FOR_CHILDREN)
+                        .closable(false)
+                        .side_actions(true)
+                        .action_with(
+                            NATIVE + crate::native_chat::STOP_HANDOVER_CHILDREN,
+                            "Stop subagents",
+                            ActionKind::Secondary,
+                        )
+                        .action_with(NATIVE + crate::native_chat::CANCEL_HANDOVER, "Cancel", ActionKind::Secondary),
+                );
+            }
             if status.native_switch_waiting {
                 return Some(
                     InfoBar::new(Severity::Info, "Model switch waiting", crate::native_chat::WAITS_FOR_SUMMARY)

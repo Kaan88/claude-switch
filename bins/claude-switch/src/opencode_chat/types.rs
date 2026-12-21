@@ -686,6 +686,8 @@ pub struct Status {
     pub(crate) native_goal: Option<crate::native_chat::goal::Line>,
     /// A pending model switch is waiting for an in-flight summary to finish.
     pub(crate) native_switch_waiting: bool,
+    /// A requested handover is waiting for running subagents to finish.
+    pub(crate) native_handover_waiting: bool,
     /// Unfinished answer and reasoning parts in the visible transcript.
     pub streaming: Vec<ItemId>,
     pub link: LinkState,

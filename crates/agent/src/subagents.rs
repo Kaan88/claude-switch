@@ -262,6 +262,12 @@ impl Subagents {
         self.children.lock().unwrap().iter().any(|c| !c.run.lock().unwrap().asks.is_empty())
     }
 
+    pub fn has_active(&self) -> bool {
+        self.children.lock().unwrap().iter().any(|c| {
+            matches!(c.run.lock().unwrap().state, ChildState::Waiting | ChildState::Running | ChildState::Asking)
+        })
+    }
+
     pub fn list(&self) -> Vec<ChildInfo> {
         self.children
             .lock()

@@ -84,6 +84,8 @@ pub(crate) struct Live {
     offered: bool,
     /// The handover summary being written, and the session's version it is written from.
     handover: Option<SummaryJob>,
+    /// True when a requested handover is waiting for active subagents to finish.
+    handover_waiting: bool,
     /// The compaction summary being written (M5 L1), and the session's version it is written from.
     compaction: Option<SummaryJob>,
     /// Why the automatic compaction started. None for a summary the user asked for.
@@ -107,8 +109,12 @@ struct Retry {
 }
 
 impl Live {
-    fn writing(&self) -> bool {
+    fn writing_summary(&self) -> bool {
         self.handover.is_some() || self.compaction.is_some()
+    }
+
+    fn writing(&self) -> bool {
+        self.writing_summary() || self.handover_waiting
     }
 
     fn compaction_failed(&mut self, point: CompactionPoint, now: Instant) {
@@ -549,12 +555,13 @@ impl AppState {
                 rules: _,            // dropped: new Live builds fresh SharedRules from Settings
                 offered: _,          // dropped: handover point re-evaluated for the new model/session
                 handover,            // waited for: replacements wait while live.writing()
+                handover_waiting,    // waited for: replacements wait while live.writing()
                 compaction,          // waited for: replacements wait while live.writing()
                 compaction_point: _, // waited for: only Some while compaction is writing
                 retry: _,            // dropped: compaction backoff belongs to the old model/endpoint
                 cold_at: _,          // dropped: recomputed from carried tokens and idle_since
             } = old_live;
-            debug_assert!(handover.is_none() && compaction.is_none());
+            debug_assert!(handover.is_none() && compaction.is_none() && !handover_waiting);
             old_meter.transfer_to(&live.meter, kind);
         }
         let tab = self.tabs.get_mut(id).ok_or("The tab was closed.")?;
@@ -613,6 +620,26 @@ impl AppState {
         };
         if let Some(session) = session {
             session.switching(false);
+        }
+        self.opencode_chat_wake()();
+    }
+
+    /// Stops all active subagents on a native tab (for example from the handover-waiting bar).
+    pub(crate) fn stop_native_children(&mut self, id: u64) {
+        if let Some(session) = self.native_session(id) {
+            session.stop_children();
+        }
+        self.opencode_chat_wake()();
+    }
+
+    /// Cancels a requested handover that is waiting for active subagents to finish.
+    pub(crate) fn cancel_native_handover(&mut self, id: u64) {
+        if let Some(live) = self.native_lives.get_mut(&id) {
+            live.handover_waiting = false;
+            live.meter.handover_waiting.store(false, Ordering::Release);
+        }
+        if let Some(session) = self.native_session(id) {
+            session.handing_over(false);
         }
         self.opencode_chat_wake()();
     }
@@ -1404,6 +1431,9 @@ impl AppState {
     /// thread; it continues in the same tab once written ([`Self::take_native_handovers`]).
     pub(crate) fn start_native_handover(&mut self, id: u64) {
         if self.handover_waits_for_undo(id) {
+            if let Some(s) = self.native_session(id) {
+                s.handing_over(false);
+            }
             return;
         }
         if self.native_lives.get(&id).is_some_and(Live::writing) {
@@ -1413,8 +1443,23 @@ impl AppState {
             self.toast("The demo writes no handover.".into(), Instant::now());
             return;
         }
+        if let Some(s) = self.native_session(id)
+            && s.has_active_children()
+        {
+            s.handing_over(true);
+            let live = self.native_lives.entry(id).or_default();
+            live.handover_waiting = true;
+            live.meter.handover_waiting.store(true, Ordering::Release);
+            self.toast(crate::native_chat::HANDOVER_WAITS_FOR_CHILDREN.into(), Instant::now());
+            self.opencode_chat_wake()();
+            return;
+        }
         match self.native_summary_job(id, false, false) {
-            Ok(None) => {}
+            Ok(None) => {
+                if let Some(s) = self.native_session(id) {
+                    s.handing_over(false);
+                }
+            }
             Ok(Some(summary)) => {
                 if let Some(s) = self.native_session(id) {
                     s.handing_over(true);
@@ -1425,7 +1470,12 @@ impl AppState {
                 live.meter.writing.store(true, Ordering::Release);
                 self.toast("Writing the handover…".into(), Instant::now());
             }
-            Err(why) => self.error("The handover was not written", why),
+            Err(why) => {
+                if let Some(s) = self.native_session(id) {
+                    s.handing_over(false);
+                }
+                self.error("The handover was not written", why);
+            }
         }
     }
 
@@ -1467,8 +1517,8 @@ impl AppState {
             self.opencode_chat_wake()();
             return;
         }
-        // An automatic compaction is automatic work: it starts only while that is admitted.
-        if point.is_some() && session.automatic().is_err() {
+        // An automatic compaction is automatic work: it starts only while that is admitted and no subagents run.
+        if point.is_some() && (session.automatic().is_err() || session.has_active_children()) {
             return;
         }
         match self.native_summary_job(id, true, point.is_some()) {
@@ -1528,7 +1578,7 @@ impl AppState {
         for id in &compacted {
             let Some(live) = self.native_lives.get_mut(id) else { continue };
             let Some((job, basis)) = live.compaction.take() else { continue };
-            live.meter.writing.store(live.writing(), Ordering::Release);
+            live.meter.writing.store(live.writing_summary(), Ordering::Release);
             let result = match job.take() {
                 Some(Ok(text)) => Ok((text, basis)),
                 Some(Err(why)) => Err(format!("The conversation was not compacted: {why}")),
@@ -1584,7 +1634,7 @@ impl AppState {
         for id in &done {
             let Some((job, basis)) = self.native_lives.get_mut(id).and_then(|l| {
                 let taken = l.handover.take();
-                l.meter.writing.store(l.writing(), Ordering::Release);
+                l.meter.writing.store(l.writing_summary(), Ordering::Release);
                 taken
             }) else {
                 continue;
@@ -1729,8 +1779,20 @@ impl AppState {
     pub(crate) fn check_native_points(&mut self, now: Instant) {
         self.apply_native_window_edits(now);
         self.native_lives.retain(|id, _| self.tabs.get(*id).is_some_and(|t| t.native.is_some()));
-        for live in self.native_lives.values() {
-            live.meter.writing.store(live.writing(), Ordering::Release);
+        let mut ready_handovers = Vec::new();
+        for (id, live) in &self.native_lives {
+            live.meter.writing.store(live.writing_summary(), Ordering::Release);
+            live.meter.handover_waiting.store(live.handover_waiting, Ordering::Release);
+            if live.handover_waiting && live.meter.session().is_some_and(|s| !s.has_active_children()) {
+                ready_handovers.push(*id);
+            }
+        }
+        for id in ready_handovers {
+            if let Some(live) = self.native_lives.get_mut(&id) {
+                live.handover_waiting = false;
+                live.meter.handover_waiting.store(false, Ordering::Release);
+            }
+            self.start_native_handover(id);
         }
         self.keep_native_always();
         self.switch_native_models();
@@ -1746,7 +1808,10 @@ impl AppState {
             if live.meter.endpoint_changed.swap(endpoint.is_none(), Ordering::AcqRel) != endpoint.is_none() {
                 self.opencode_chat_wake()();
             }
-            if live.writing() || !live.meter.idle.load(Ordering::Relaxed) || live.meter.session().is_none() {
+            if live.writing()
+                || !live.meter.idle.load(Ordering::Relaxed)
+                || live.meter.session().is_none_or(|s| s.has_active_children())
+            {
                 continue;
             }
             if live.meter.history_changed.load(Ordering::Relaxed) {

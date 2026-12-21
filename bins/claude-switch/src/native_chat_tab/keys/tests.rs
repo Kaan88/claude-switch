@@ -1800,6 +1800,196 @@ fn mcp_only_restart_keeps_armed_usage_limit_continuation() {
 }
 
 #[test]
+fn handover_waits_for_running_subagent_and_includes_its_result() {
+    use claude_switch_agent::Answer;
+    use claude_switch_agent::subagents::ChildState;
+    use claude_switch_core::compact::AutoHandover;
+
+    for mode in ["finish", "cancel", "stop", "automatic"] {
+        let (release_child, child_gate) = std::sync::mpsc::channel();
+        let say = |text: &str| fake::anthropic_turn(&[text], &[], Tokens::default());
+        let start_child = fake::anthropic_turn(
+            &[],
+            &[Call(
+                "task_bg",
+                "Task",
+                serde_json::json!({"description": "bg child", "prompt": "Check details", "run_in_background": true}),
+            )],
+            Tokens::default(),
+        );
+        let ask_bash = || {
+            fake::anthropic_turn(
+                &[],
+                &[Call("child_bash", "Bash", serde_json::json!({"command": "echo CHILD_HELPER"}))],
+                Tokens::default(),
+            )
+        };
+        let a_replies = match mode {
+            "finish" => vec![
+                start_child,
+                ask_bash(),
+                ask_bash(),
+                say("Started child."),
+                fake::Reply::Gate(child_gate, Box::new(say("SUBAGENT_FINAL_RESULT_42"))),
+                say(r#"{"goal":"Handover summary text"}"#),
+                say("Continued in new session."),
+                say("New title"),
+                say("Extra"),
+            ],
+            "cancel" => vec![
+                start_child,
+                ask_bash(),
+                ask_bash(),
+                say("Started child."),
+                fake::Reply::Gate(child_gate, Box::new(say("SUBAGENT_CANCEL_RESULT"))),
+                say("Parent heard child after cancel."),
+                say("Title"),
+                say("Extra"),
+            ],
+            "stop" => vec![
+                start_child,
+                ask_bash(),
+                ask_bash(),
+                say("Started child."),
+                fake::Reply::Gate(child_gate, Box::new(say("NEVER_REACHED"))),
+                say(r#"{"goal":"Handover after stop"}"#),
+                say("Continued after stop."),
+                say("New title"),
+                say("Extra"),
+            ],
+            _ => vec![
+                start_child,
+                ask_bash(),
+                ask_bash(),
+                say("Started child."),
+                fake::Reply::Gate(child_gate, Box::new(say("SUBAGENT_AUTO_RESULT"))),
+                say("Parent heard child."),
+                say("Title"),
+                say("Auto compacted summary."),
+                say("Extra"),
+            ],
+        };
+        let mut f = fixture_with(&format!("handover-subagent-{mode}"), a_replies, script("B"), &|_, _| {});
+        let id = f.id;
+        let old_session_id = f.st.tabs.get(id).unwrap().native.as_ref().unwrap().session.clone();
+        f.say(id, "Start background helper");
+        wait(&mut f, "parent and child both ask Bash", |f| {
+            f.st.native_session(id)
+                .is_some_and(|s| s.is_asking() && s.children().iter().any(|c| c.state == ChildState::Asking))
+        });
+        f.st.native_session(id).unwrap().answer("child_bash", Answer::Reject);
+        wait(&mut f, "parent idle and child still asking", |f| {
+            f.st.native_session(id).is_some_and(|s| {
+                !s.is_running() && !s.is_asking() && s.children().iter().any(|c| c.state == ChildState::Asking)
+            })
+        });
+        let child_id = f.st.native_session(id).unwrap().children()[0].id.clone();
+        f.st.native_session(id).unwrap().answer_child(&child_id, "child_bash", Answer::Reject);
+        wait(&mut f, "child running and blocked on gate", |f| {
+            f.a.model_requests().len() >= 5
+                && f.st.native_session(id).is_some_and(|s| s.children().iter().any(|c| c.state == ChildState::Running))
+        });
+        let old = f.st.native_session(id).unwrap();
+
+        if mode == "automatic" {
+            f.st.config.compact.auto = AutoHandover::Automatic;
+            f.st.native_meter(id).unwrap().full.store(true, std::sync::atomic::Ordering::Relaxed);
+            f.st.check_native_points(Instant::now());
+            let since = Instant::now();
+            wait(&mut f, "automatic summary waits while child runs", |_| since.elapsed() >= Duration::from_millis(400));
+            assert!(!f.st.native_writing(id), "automatic summary must not start while a background subagent is active");
+            release_child.send(()).unwrap();
+            wait(&mut f, "child finished and automatic summary started/completed", |f| {
+                !f.st.native_session(id).unwrap().has_active_children()
+                    && !f.st.native_meter(id).unwrap().full.load(std::sync::atomic::Ordering::Relaxed)
+            });
+            continue;
+        }
+
+        // Ask to hand over while the background subagent is running.
+        f.st.start_native_handover(id);
+        f.st.drain_opencode_chats(Instant::now());
+        let since = Instant::now();
+        wait(&mut f, "handover waits while child runs", |_| since.elapsed() >= Duration::from_millis(500));
+        assert_eq!(
+            f.st.tabs.get(id).unwrap().native.as_ref().unwrap().session,
+            old_session_id,
+            "{mode}: handover must wait while a background subagent is active"
+        );
+        assert!(
+            old.children().iter().any(|c| c.state == ChildState::Running),
+            "{mode}: running subagent must not be stopped by handover: {:?}",
+            old.children()
+        );
+        let status = f.st.tabs.get(id).unwrap().opencode_chat.as_ref().unwrap().attention_status().unwrap();
+        assert!(status.native_handover_waiting, "{mode}: composer must visibly show handover waiting on subagents");
+        assert!(
+            f.st.native_tab_menu_items(id)
+                .iter()
+                .any(|item| item.id == crate::native_chat_tab::NATIVE_HANDOVER && !item.enabled),
+            "{mode}: handover menu item must be disabled while waiting"
+        );
+        // Direct Session::handover_to must also refuse while children are active.
+        assert!(
+            old.handover_to(old.version(), &old).is_err(),
+            "{mode}: direct Session::handover_to must refuse while subagents are active"
+        );
+
+        match mode {
+            "finish" => {
+                let reqs_before_release = f.a.model_requests().len();
+                release_child.send(()).unwrap();
+                wait(&mut f, "handover completed into new session after child finished", |f| {
+                    f.st.tabs.get(id).unwrap().native.as_ref().unwrap().session != old_session_id
+                        && f.a.model_requests().len() > reqs_before_release + 1
+                });
+                f.turn_ends(id);
+                let later: Vec<String> = f.a.model_requests()[reqs_before_release..]
+                    .iter()
+                    .map(|r| r.json()["messages"].to_string())
+                    .collect();
+                assert!(
+                    later.iter().any(|m| m.contains("SUBAGENT_FINAL_RESULT_42")),
+                    "new session's handover turn must include the finished subagent's result: {later:?}"
+                );
+            }
+            "cancel" => {
+                f.st.cancel_native_handover(id);
+                f.st.drain_opencode_chats(Instant::now());
+                let status = f.st.tabs.get(id).unwrap().opencode_chat.as_ref().unwrap().attention_status().unwrap();
+                assert!(!status.native_handover_waiting, "Cancel must clear the waiting handover bar");
+                assert!(old.children().iter().any(|c| c.state == ChildState::Running));
+                release_child.send(()).unwrap();
+                wait(&mut f, "child finished and woke same session after cancel", |f| {
+                    f.a.model_requests()
+                        .iter()
+                        .any(|r| r.json()["messages"].to_string().contains("SUBAGENT_CANCEL_RESULT"))
+                });
+                assert_eq!(
+                    f.st.tabs.get(id).unwrap().native.as_ref().unwrap().session,
+                    old_session_id,
+                    "cancelling handover keeps the original session"
+                );
+            }
+            "stop" => {
+                f.st.stop_native_children(id);
+                let _ = release_child.send(());
+                wait(&mut f, "handover completed after stopping subagent", |f| {
+                    f.st.tabs.get(id).unwrap().native.as_ref().unwrap().session != old_session_id
+                        && !f.st.native_writing(id)
+                });
+                assert!(
+                    old.children().iter().any(|c| c.state == ChildState::Stopped),
+                    "Stop subagents must stop the running child: {:?}",
+                    old.children()
+                );
+            }
+            _ => unreachable!(),
+        }
+    }
+}
+
+#[test]
 fn same_name_replacement_holds_checkpointed_prompts_and_generated_handovers() {
     use super::super::tests::{dispatch_send, stage_send};
     use crate::opencode_chat::types::{SendState, Unsent};

@@ -1595,6 +1595,9 @@ impl Session {
     /// notice before its first prompt, with its own copy of the output.
     pub fn handover_to(&self, basis: u64, next: &Session) -> Result<(), String> {
         let mut state = self.inner.at_rest().ok_or("Wait for the turn to finish.")?;
+        if self.has_active_children() {
+            return Err("Wait for the subagents to finish.".into());
+        }
         self.writer_status()?;
         next.writer_status()?;
         if self.version() != basis || self.inner.undo.staged().is_some() {
@@ -1629,6 +1632,18 @@ impl Session {
     /// The session's subagents, oldest first.
     pub fn children(&self) -> Vec<crate::subagents::ChildInfo> {
         self.inner.subagents.as_ref().map(|s| s.list()).unwrap_or_default()
+    }
+
+    /// Whether any subagent of this session is waiting, running, or asking.
+    pub fn has_active_children(&self) -> bool {
+        self.inner.subagents.as_ref().is_some_and(|s| s.has_active())
+    }
+
+    /// Stops all active subagents of this session without pausing or stopping the parent turn.
+    pub fn stop_children(&self) {
+        if let Some(s) = &self.inner.subagents {
+            s.stop_all();
+        }
     }
 
     /// A subagent's session, to show its conversation.
