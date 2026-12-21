@@ -849,12 +849,13 @@ impl Session {
         );
         self.inner.titling.store(title.is_some(), Ordering::SeqCst);
         let rules = self.inner.config.rules.read().unwrap();
+        let rev = self.inner.config.rules.revision();
         let mut approvals = self.inner.bash_approvals().lock().unwrap();
         approvals.waiting = asks
             .iter()
             .filter(|ask| ask.name == crate::tools::bash::NAME)
             .filter_map(|ask| {
-                crate::bash_approval::Scope::new(&self.inner.config.cwd, &rules, &ask.input)
+                crate::bash_approval::Scope::new_at(&self.inner.config.cwd, &rules, rev, &ask.input)
                     .ok()
                     .map(|scope| (ask.id.clone(), scope))
             })
@@ -1029,9 +1030,10 @@ impl Session {
         config.rules.track(tools.cx.bash_approvals.as_ref().unwrap());
         {
             let rules = config.rules.read().unwrap();
+            let rev = config.rules.revision();
             let mut approvals = tools.cx.bash_approvals.as_ref().unwrap().lock().unwrap();
             for ask in asks.iter().filter(|ask| ask.name == crate::tools::bash::NAME) {
-                if let Ok(scope) = crate::bash_approval::Scope::new(&config.cwd, &rules, &ask.input) {
+                if let Ok(scope) = crate::bash_approval::Scope::new_at(&config.cwd, &rules, rev, &ask.input) {
                     approvals.waiting.insert(ask.id.clone(), scope);
                 }
             }
@@ -1802,6 +1804,7 @@ impl Session {
         let Some(at) = state.asking.iter().position(|a| a == id) else { return false };
         let scope = {
             let _rules = self.inner.config.rules.read().unwrap();
+            let rev = self.inner.config.rules.revision();
             let mut approvals = self.inner.bash_approvals().lock().unwrap();
             let scope = approvals.waiting.get(id);
             if scope.map(crate::bash_approval::Scope::label) != policy
@@ -1809,7 +1812,7 @@ impl Session {
             {
                 return false;
             }
-            approvals.waiting.remove(id)
+            approvals.waiting.remove(id).map(|s| s.with_revision(rev))
         };
         state.asking.remove(at);
         state.answered |= !matches!(answer, Answer::Once | Answer::ForSession | Answer::Reject);
@@ -1852,8 +1855,8 @@ impl Session {
             && let Some(scope) = scope
         {
             let mut approvals = self.inner.bash_approvals().lock().unwrap();
-            if answer == Answer::ForSession && !approvals.remembered.contains(&scope) {
-                approvals.remembered.push(scope.clone());
+            if answer == Answer::ForSession {
+                approvals.remember(scope.clone());
             }
             approvals.ready.insert(id.to_owned(), crate::bash_approval::Ready::ByAnswer(scope));
         } else if matches!(answer, Answer::Reject | Answer::RejectWith(_))

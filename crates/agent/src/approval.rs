@@ -60,9 +60,10 @@ impl ToolApproval<Loaded> for Policy {
                     let input = serde_json::Value::Object(call.arguments.clone().unwrap_or_default());
                     let shell = crate::command_safety::Shell::here();
                     let rules = self.rules.read().unwrap();
+                    let rev = self.rules.revision();
                     let allowed = rules.allows(&self.cwd, shell, &call.name, &input);
                     if call.name == bash::NAME {
-                        let scope = match crate::bash_approval::Scope::new(&self.cwd, &rules, &input) {
+                        let scope = match crate::bash_approval::Scope::new_at(&self.cwd, &rules, rev, &input) {
                             Ok(scope) => scope,
                             Err(reason) => return ApprovalDecision::Deny { reason },
                         };
@@ -77,7 +78,7 @@ impl ToolApproval<Loaded> for Policy {
                                     .to_owned(),
                             };
                         }
-                        if allowed || (rules.auto && self.unattended.is_none() && approvals.remembered.contains(&scope))
+                        if allowed || (rules.auto && self.unattended.is_none() && approvals.is_remembered(&scope))
                         {
                             approvals.ready.insert(r.id.clone(), crate::bash_approval::Ready::ByRule(scope));
                             return ApprovalDecision::Allow;

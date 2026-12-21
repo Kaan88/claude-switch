@@ -6,6 +6,7 @@
 
 use std::ops::{Deref, DerefMut};
 use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, LockResult, Mutex, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard, Weak};
 
 use globset::GlobMatcher;
@@ -20,10 +21,17 @@ pub type SharedRules = Arc<LiveRules>;
 
 type ApprovalQueue = Mutex<crate::bash_approval::Approvals>;
 
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct LiveRules {
     rules: RwLock<Rules>,
+    revision: AtomicU64,
     queues: Mutex<Vec<Weak<ApprovalQueue>>>,
+}
+
+impl Default for LiveRules {
+    fn default() -> Self {
+        Self { rules: RwLock::default(), revision: AtomicU64::new(1), queues: Mutex::default() }
+    }
 }
 
 impl LiveRules {
@@ -31,8 +39,13 @@ impl LiveRules {
         self.rules.read()
     }
 
+    /// Monotonic policy revision incremented on every mutable write to the rules.
+    pub fn revision(&self) -> u64 {
+        self.revision.load(Ordering::Acquire)
+    }
+
     pub fn write(&self) -> LockResult<RulesWrite<'_>> {
-        let guard = |rules| RulesWrite { rules, queues: &self.queues };
+        let guard = |rules| RulesWrite { rules, revision: &self.revision, queues: &self.queues };
         self.rules.write().map(guard).map_err(|e| PoisonError::new(guard(e.into_inner())))
     }
 
@@ -43,6 +56,7 @@ impl LiveRules {
 
 pub struct RulesWrite<'a> {
     rules: RwLockWriteGuard<'a, Rules>,
+    revision: &'a AtomicU64,
     queues: &'a Mutex<Vec<Weak<ApprovalQueue>>>,
 }
 
@@ -62,9 +76,10 @@ impl DerefMut for RulesWrite<'_> {
 
 impl Drop for RulesWrite<'_> {
     fn drop(&mut self) {
+        let rev = self.revision.fetch_add(1, Ordering::AcqRel) + 1;
         self.queues.lock().unwrap().retain(|queue| {
             let Some(queue) = queue.upgrade() else { return false };
-            queue.lock().unwrap().tighten(&self.rules);
+            queue.lock().unwrap().on_rules_changed(&self.rules, rev);
             true
         });
     }

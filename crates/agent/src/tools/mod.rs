@@ -202,16 +202,14 @@ impl Context {
         input: &JsonObject,
     ) -> std::result::Result<(PathBuf, Option<crate::sandbox::Sandbox>), String> {
         let Some(approvals) = &self.bash_approvals else { return Ok((self.cwd.clone(), None)) };
-        let rules = self.bash_rules.as_ref().map(|rules| rules.read().unwrap());
-        let scope = approvals.lock().unwrap().ready.remove(request_id).ok_or("This command needs a fresh approval.")?;
-        let scope = match scope {
-            crate::bash_approval::Ready::ByAnswer(scope) => scope,
-            crate::bash_approval::Ready::ByRule(scope) => match &rules {
-                Some(rules) => scope.tighten(rules),
-                None => scope,
-            },
+        let rules_guard = self.bash_rules.as_ref().map(|rules| (rules.read().unwrap(), rules.revision()));
+        let ready = approvals.lock().unwrap().ready.remove(request_id).ok_or("This command needs a fresh approval.")?;
+        let (scope, by_rule) = match ready {
+            crate::bash_approval::Ready::ByAnswer(scope) => (scope, false),
+            crate::bash_approval::Ready::ByRule(scope) => (scope, true),
         };
-        scope.execution(&self.cwd, &Value::Object(input.clone()))
+        let current = rules_guard.as_ref().map(|(r, rev)| (&**r, *rev));
+        scope.execution_checked(&self.cwd, &Value::Object(input.clone()), current, by_rule)
     }
 
     pub(crate) fn folder_calls(&self) -> Arc<Mutex<std::collections::HashSet<String>>> {
