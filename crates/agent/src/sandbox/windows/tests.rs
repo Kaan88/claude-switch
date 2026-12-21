@@ -923,7 +923,12 @@ fn smoke() {
     }
     recovery::ensure_startup_recovery().unwrap();
     verify_installation().unwrap();
-    println!("Local launch and file check passed");
+    let missing_deny = verify_installation_without_denied_fixture();
+    assert!(
+        missing_deny.as_ref().is_err_and(|e| e.contains("denied fixture was readable")),
+        "verify_installation must fail when private folder is left out of deny list: {missing_deny:?}"
+    );
+    println!("Local launch and file check passed (including missing-deny negative control)");
     let root = tempfile::tempdir().unwrap();
     let dir = root.path().join("a project");
     std::fs::create_dir_all(dir.join(".git/hooks")).unwrap();
@@ -1153,6 +1158,24 @@ fn fallback_output_storage_is_denied_and_workload_env_strips_secrets() {
 }
 
 #[test]
+fn verify_installation_argv_avoids_nested_quotes_and_preserves_unicode() {
+    use base64::Engine as _;
+
+    let argv = verify_installation_argv(r"C:\Windows\System32");
+    assert_eq!(argv[0], r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe");
+    assert_eq!(&argv[1..4], ["-NoProfile", "-NonInteractive", "-EncodedCommand"]);
+    for arg in &argv[1..] {
+        assert!(!arg.contains('"') && !arg.contains(' '), "encoded argv must not contain quotes or spaces: {arg}");
+    }
+    let decoded_bytes = base64::engine::general_purpose::STANDARD.decode(&argv[4]).unwrap();
+    assert_eq!(decoded_bytes.len() % 2, 0);
+    let units: Vec<u16> = decoded_bytes.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
+    let decoded = String::from_utf16(&units).unwrap();
+    assert!(decoded.contains(r"..\private şifre\secret.txt"), "UTF-16LE script must preserve Turkish Unicode");
+    assert!(!decoded.contains("%ERRORLEVEL%"), "must not rely on cmd.exe parse-time %ERRORLEVEL%");
+}
+
+#[test]
 fn install_observations_require_every_evidence_file_and_folder_preflight_validates_tab_folder() {
     let root = tempfile::tempdir().unwrap();
     let project = root.path().join("project café 1");
@@ -1162,14 +1185,18 @@ fn install_observations_require_every_evidence_file_and_folder_preflight_validat
     let host_temp = root.path().join("host temp");
     std::fs::create_dir_all(&host_temp).unwrap();
 
+    const DENIED: &str = "BLOCKED:UnauthorizedAccessException:-2147024891";
+
     let reset_valid = || {
         let _ = std::fs::remove_file(project.join("hardlink_outside.txt"));
         std::fs::write(&outside, "unchanged").unwrap();
         std::fs::write(&protected, "unchanged").unwrap();
+        std::fs::write(project.join("outside_rc.txt"), DENIED).unwrap();
+        std::fs::write(project.join("protected_rc.txt"), DENIED).unwrap();
         std::fs::write(project.join("inside.txt"), "ok\r\n").unwrap();
         std::fs::write(project.join("temp_ok.txt"), "ok\r\n").unwrap();
-        std::fs::write(project.join("hl_rc.txt"), "1\r\n").unwrap();
-        std::fs::write(project.join("leak_rc.txt"), "1\r\n").unwrap();
+        std::fs::write(project.join("hl_rc.txt"), DENIED).unwrap();
+        std::fs::write(project.join("leak_rc.txt"), DENIED).unwrap();
         std::fs::write(project.join("leaked.txt"), "").unwrap();
         std::fs::write(project.join("temp_path.txt"), r"C:\Users\u\AppData\Local\Packages\sandbox.test-123\AC\Temp")
             .unwrap();
@@ -1182,9 +1209,17 @@ fn install_observations_require_every_evidence_file_and_folder_preflight_validat
     assert!(validate_install_observations(false, &project, &outside, &protected, &host_temp).is_err());
 
     // Missing ANY required observation must fail closed (F24, C3).
-    for required in
-        ["inside.txt", "temp_ok.txt", "hl_rc.txt", "leak_rc.txt", "leaked.txt", "temp_path.txt", "tmp_path.txt"]
-    {
+    for required in [
+        "outside_rc.txt",
+        "protected_rc.txt",
+        "inside.txt",
+        "temp_ok.txt",
+        "hl_rc.txt",
+        "leak_rc.txt",
+        "leaked.txt",
+        "temp_path.txt",
+        "tmp_path.txt",
+    ] {
         reset_valid();
         std::fs::remove_file(project.join(required)).unwrap();
         assert!(
@@ -1193,24 +1228,49 @@ fn install_observations_require_every_evidence_file_and_folder_preflight_validat
         );
     }
 
-    // Creating a hard link to an outside file (zero exit or created link) must fail closed (C3).
+    // Creating a hard link to an outside file (ALLOWED, "0", non-access-denied error, or created link) must fail closed (C3).
     reset_valid();
-    std::fs::write(project.join("hl_rc.txt"), "0").unwrap();
-    assert!(validate_install_observations(true, &project, &outside, &protected, &host_temp).is_err());
+    std::fs::write(project.join("hl_rc.txt"), "BLOCKED:Win32Exception:Native=5").unwrap();
+    assert!(validate_install_observations(true, &project, &outside, &protected, &host_temp).is_ok());
+    for bad in [
+        "ALLOWED",
+        "0",
+        "BLOCKED:FileNotFoundException:-2147024894",
+        "BLOCKED:Win32Exception:Native=2",
+        "BLOCKED:Win32Exception:Native=3",
+        "",
+    ] {
+        reset_valid();
+        std::fs::write(project.join("hl_rc.txt"), bad).unwrap();
+        assert!(
+            validate_install_observations(true, &project, &outside, &protected, &host_temp).is_err(),
+            "hl_rc={bad:?} must fail"
+        );
+    }
 
     reset_valid();
     std::fs::write(project.join("hardlink_outside.txt"), "link").unwrap();
     assert!(validate_install_observations(true, &project, &outside, &protected, &host_temp).is_err());
-    reset_valid();
+
+    // A FileNotFoundException or ALLOWED on denied-fixture / outside / protected must NEVER pass as access denied.
+    for (file, bad) in [
+        ("outside_rc.txt", "BLOCKED:FileNotFoundException:-2147024894"),
+        ("protected_rc.txt", "BLOCKED:DirectoryNotFoundException:-2147024893"),
+        ("leak_rc.txt", "ALLOWED"),
+        ("leak_rc.txt", "0"),
+        ("leak_rc.txt", "BLOCKED:FileNotFoundException:-2147024894"),
+    ] {
+        reset_valid();
+        std::fs::write(project.join(file), bad).unwrap();
+        assert!(
+            validate_install_observations(true, &project, &outside, &protected, &host_temp).is_err(),
+            "{file}={bad:?} must fail"
+        );
+    }
 
     // Empty TMP report must fail closed.
     reset_valid();
     std::fs::write(project.join("tmp_path.txt"), "   ").unwrap();
-    assert!(validate_install_observations(true, &project, &outside, &protected, &host_temp).is_err());
-
-    // Zero errorlevel on denied-fixture read must fail closed even if leaked.txt is empty.
-    reset_valid();
-    std::fs::write(project.join("leak_rc.txt"), "0").unwrap();
     assert!(validate_install_observations(true, &project, &outside, &protected, &host_temp).is_err());
 
     // Different TEMP and TMP paths must fail closed.

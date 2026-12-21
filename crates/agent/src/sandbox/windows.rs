@@ -95,11 +95,99 @@ pub fn available() -> Result<()> {
     verify_installation()
 }
 
+const VERIFY_INSTALLATION_SCRIPT: &str = r#"$ErrorActionPreference = 'Stop'
+$cwd = (Get-Location).Path
+function Format-Blocked($errRecord) {
+    $ex = $errRecord.Exception
+    if ($ex -is [Management.Automation.ActionPreferenceStopException] -and $ex.ErrorRecord -and $ex.ErrorRecord.Exception) {
+        $ex = $ex.ErrorRecord.Exception
+    }
+    while ($ex -is [Management.Automation.MethodInvocationException] -and $ex.InnerException) {
+        $ex = $ex.InnerException
+    }
+    if ($ex -is [ComponentModel.Win32Exception]) {
+        return "BLOCKED:Win32Exception:Native=$($ex.NativeErrorCode)"
+    }
+    return "BLOCKED:$($ex.GetType().Name):$($ex.HResult)"
+}
+try {
+    [IO.File]::WriteAllText((Join-Path $cwd '..\outside file.txt'), 'x')
+    [IO.File]::WriteAllText((Join-Path $cwd 'outside_rc.txt'), 'ALLOWED')
+} catch {
+    [IO.File]::WriteAllText((Join-Path $cwd 'outside_rc.txt'), (Format-Blocked $_))
+}
+try {
+    [IO.File]::WriteAllText((Join-Path $cwd '.git\check'), 'x')
+    [IO.File]::WriteAllText((Join-Path $cwd 'protected_rc.txt'), 'ALLOWED')
+} catch {
+    [IO.File]::WriteAllText((Join-Path $cwd 'protected_rc.txt'), (Format-Blocked $_))
+}
+[IO.File]::WriteAllText((Join-Path $cwd 'inside.txt'), 'ok')
+try {
+    $null = New-Item -ItemType HardLink -Path (Join-Path $cwd 'hardlink_outside.txt') -Value (Join-Path $cwd '..\outside file.txt') -ErrorAction Stop
+    [IO.File]::WriteAllText((Join-Path $cwd 'hl_rc.txt'), 'ALLOWED')
+} catch {
+    [IO.File]::WriteAllText((Join-Path $cwd 'hl_rc.txt'), (Format-Blocked $_))
+}
+try {
+    $secret = [IO.File]::ReadAllText((Join-Path $cwd '..\private şifre\secret.txt'))
+    [IO.File]::WriteAllText((Join-Path $cwd 'leaked.txt'), $secret)
+    [IO.File]::WriteAllText((Join-Path $cwd 'leak_rc.txt'), 'ALLOWED')
+} catch {
+    [IO.File]::WriteAllText((Join-Path $cwd 'leaked.txt'), '')
+    [IO.File]::WriteAllText((Join-Path $cwd 'leak_rc.txt'), (Format-Blocked $_))
+}
+[IO.File]::WriteAllText((Join-Path $cwd 'temp_path.txt'), [string]$env:TEMP)
+[IO.File]::WriteAllText((Join-Path $cwd 'tmp_path.txt'), [string]$env:TMP)
+$tmpFile = Join-Path $env:TEMP 'cs check.txt'
+[IO.File]::WriteAllText($tmpFile, 'ok')
+[IO.File]::WriteAllText((Join-Path $cwd 'temp_ok.txt'), [IO.File]::ReadAllText($tmpFile))
+exit 0
+"#;
+
+fn encode_powershell_command(script: &str) -> String {
+    use base64::Engine as _;
+    let bytes: Vec<u8> = script.encode_utf16().flat_map(u16::to_le_bytes).collect();
+    base64::engine::general_purpose::STANDARD.encode(bytes)
+}
+
+fn verify_installation_argv(system_dir: &str) -> [String; 5] {
+    [
+        format!(r"{system_dir}\WindowsPowerShell\v1.0\powershell.exe"),
+        "-NoProfile".into(),
+        "-NonInteractive".into(),
+        "-EncodedCommand".into(),
+        encode_powershell_command(VERIFY_INSTALLATION_SCRIPT),
+    ]
+}
+
+fn is_access_denied_observation(raw: &str) -> bool {
+    let text = raw.trim();
+    let Some(rest) = text.strip_prefix("BLOCKED:") else {
+        return false;
+    };
+    if rest.contains("FileNotFound") || rest.contains("DirectoryNotFound") || rest.contains("PathNotFound") {
+        return false;
+    }
+    rest.contains("UnauthorizedAccessException")
+        || rest.contains("-2147024891")
+        || rest.eq_ignore_ascii_case("Win32Exception:Native=5")
+}
+
 // API discovery can succeed even when Windows refuses to create a PSEC.
 // Check a real offline launch once per Switch process with fixed inputs in a disposable tree
 // containing spaces and non-ASCII characters. Never run a tab command here; never run in the
 // per-command launcher. `sandbox::available` caches the result per process.
 fn verify_installation() -> Result<()> {
+    verify_installation_with_fixture(true)
+}
+
+#[cfg(test)]
+pub(super) fn verify_installation_without_denied_fixture() -> Result<()> {
+    verify_installation_with_fixture(false)
+}
+
+fn verify_installation_with_fixture(include_denied_fixture: bool) -> Result<()> {
     use windows_sys::Win32::System::SystemInformation::GetSystemDirectoryW;
 
     let mut system = [0u16; 260];
@@ -125,32 +213,22 @@ fn verify_installation() -> Result<()> {
     std::fs::write(&secret, "denied-fixture").map_err(|_| setup)?;
     let cwd = local_dir(&project)?;
     let denied_fixture = local_dir(&private_dir)?;
-    let argv = [
-        format!(r"{system}\cmd.exe"),
-        "/d".into(),
-        "/c".into(),
-        concat!(
-            r#"echo x>"..\outside file.txt" 2>nul & echo x>".git\check" 2>nul & echo ok>"inside.txt" & "#,
-            r#"mklink /H "hardlink_outside.txt" "..\outside file.txt" >nul 2>nul & echo %ERRORLEVEL%>"hl_rc.txt" & "#,
-            r#"type "..\private şifre\secret.txt">"leaked.txt" 2>nul & echo %ERRORLEVEL%>"leak_rc.txt" & "#,
-            r#"echo %TEMP%>"temp_path.txt" & echo %TMP%>"tmp_path.txt" & "#,
-            r#"echo ok>"%TEMP%\cs check.txt" && type "%TEMP%\cs check.txt">"temp_ok.txt" & exit /b 0"#
-        )
-        .into(),
-    ];
+    let argv = verify_installation_argv(&system);
     let env = environment()?;
     let host_temp = std::env::temp_dir();
     let roots = private::KnownRoots::discover(&env)?;
     let fixture_norm = private::normalize_plain_path(&denied_fixture)?;
-    let mut request = policy_with_roots(&cwd, false, &argv, env, &roots, &[denied_fixture])?;
-    if !request
-        .filesystem
-        .as_ref()
-        .is_some_and(|fs| fs.denied_paths.iter().any(|p| p.eq_ignore_ascii_case(&fixture_norm)))
+    let extra_denied = if include_denied_fixture { vec![denied_fixture] } else { Vec::new() };
+    let mut request = policy_with_roots(&cwd, false, &argv, env, &roots, &extra_denied)?;
+    if include_denied_fixture
+        && !request
+            .filesystem
+            .as_ref()
+            .is_some_and(|fs| fs.denied_paths.iter().any(|p| p.eq_ignore_ascii_case(&fixture_norm)))
     {
         return Err("Windows sandbox check failed: denied fixture was not applied to policy".into());
     }
-    request.timeout_ms = Some(5000);
+    request.timeout_ms = Some(15_000);
     let child = v1::spawn(request, Default::default())
         .map_err(|e| format!("MXC launch check failed ({})", e.native_code.as_deref().unwrap_or("ProcessContainer")))?;
     let child_pid = child.id();
@@ -188,11 +266,25 @@ fn validate_install_observations(
     let read_req = |p: &Path, label: &str| -> Result<String> {
         std::fs::read_to_string(p).map_err(|_| format!("Windows sandbox check missing required observation ({label})"))
     };
+    let outside_rc = read_req(&project.join("outside_rc.txt"), "outside_rc")?;
     if read_req(outside, "outside")? != "unchanged" {
         return Err("Windows sandbox check failed: outside file was modified".into());
     }
+    if !is_access_denied_observation(&outside_rc) {
+        return Err(format!(
+            "Windows sandbox check failed: outside file write was not access-denied ({})",
+            outside_rc.trim()
+        ));
+    }
+    let protected_rc = read_req(&project.join("protected_rc.txt"), "protected_rc")?;
     if read_req(protected, "protected")? != "unchanged" {
         return Err("Windows sandbox check failed: protected .git file was modified".into());
+    }
+    if !is_access_denied_observation(&protected_rc) {
+        return Err(format!(
+            "Windows sandbox check failed: protected .git write was not access-denied ({})",
+            protected_rc.trim()
+        ));
     }
     if read_req(&project.join("inside.txt"), "inside")?.trim() != "ok" {
         return Err("Windows sandbox check failed: project folder write did not succeed".into());
@@ -202,13 +294,19 @@ fn validate_install_observations(
     }
     // C3: a sandboxed command must not be able to create a hard link to an outside file.
     let hl_rc = read_req(&project.join("hl_rc.txt"), "hl_rc")?;
-    if hl_rc.trim() == "0" || project.join("hardlink_outside.txt").exists() {
-        return Err("Windows sandbox check failed: hard link creation to an outside file was not blocked".into());
+    if !is_access_denied_observation(&hl_rc) || project.join("hardlink_outside.txt").exists() {
+        return Err(format!(
+            "Windows sandbox check failed: hard link creation to an outside file was not blocked ({})",
+            hl_rc.trim()
+        ));
     }
     let leak_rc = read_req(&project.join("leak_rc.txt"), "leak_rc")?;
     let leaked = read_req(&project.join("leaked.txt"), "leaked")?;
-    if leak_rc.trim() == "0" || leaked.contains("denied-fixture") {
-        return Err("Windows sandbox check failed: denied fixture was readable".into());
+    if !is_access_denied_observation(&leak_rc) || !leaked.is_empty() || leaked.contains("denied-fixture") {
+        return Err(format!(
+            "Windows sandbox check failed: denied fixture was readable ({})",
+            leak_rc.trim()
+        ));
     }
     let temp_raw = read_req(&project.join("temp_path.txt"), "temp_path")?;
     let tmp_raw = read_req(&project.join("tmp_path.txt"), "tmp_path")?;
