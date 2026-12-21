@@ -605,24 +605,28 @@ fn native_handover_archives_reversibly_only_on_delivery_and_never_deletes() {
     assert!(st.marks.archived_at(src_id).is_none(), "native handover must NEVER auto-archive");
     assert!(!st.handover_archive_ready(&src_session), "Archive must not be offered before destination answers");
 
-    // Drive the real new native tab through its checkpoint autosave, send gate, and FakeModel reply!
+    // Drive the real new native tab through its checkpoint autosave, send gate, and FakeModel reply.
+    // Pump until delivery, handover settlement, and turn idle are all reached, retaining the
+    // successful delivery observation instead of making a second unsynchronised read (review-5 §3).
     let deadline = Instant::now() + Duration::from_secs(10);
     let expected_digest = claude_switch_core::handed_over::prompt_digest("## Goal\n\nFinish feature X.");
-    while !claude_switch_core::handed_over::prompt_delivered(&new_file, &expected_digest) && Instant::now() < deadline {
+    let mut delivered = false;
+    while Instant::now() < deadline {
         let now = Instant::now();
         st.drain_opencode_chats(now);
         st.autosave_drain();
         st.check_native_points(now);
+        if !delivered && claude_switch_core::handed_over::prompt_delivered(&new_file, &expected_digest) {
+            delivered = true;
+        }
+        let settled = !st.compact.pending_native_handovers.contains_key(&new_id);
+        let idle = !st.native_session(new_tab_id).is_some_and(|s| s.is_running());
+        if delivered && settled && idle {
+            break;
+        }
         std::thread::sleep(Duration::from_millis(10));
     }
-    let now = Instant::now();
-    st.drain_opencode_chats(now);
-    st.autosave_drain();
-    st.check_native_points(now);
-    assert!(
-        claude_switch_core::handed_over::prompt_delivered(&new_file, &expected_digest),
-        "real new native tab should deliver handover prompt to disk"
-    );
+    assert!(delivered, "real new native tab should deliver handover prompt to disk");
 
     // Send gate accepted first prompt: destination received a copy of the active goal and the
     // original's goal was PAUSED (never cleared) with a note; saved handover note settled.
@@ -639,25 +643,40 @@ fn native_handover_archives_reversibly_only_on_delivery_and_never_deletes() {
         "accepted first prompt settles unopened saved handover"
     );
 
-    rescan(&mut st);
-    st.finish_launched_handovers();
-    drain_deletes(&mut st);
-
     // Original still exists, still pinned, still NOT archived automatically!
     assert!(src_file.is_file(), "native handover must NEVER delete original transcript");
     assert!(bin.moved().is_empty(), "native handover must NEVER send original to Recycle Bin");
     assert!(st.marks.pinned(src_id) && !st.marks.pinned(&new_id), "pin must stay on original");
     assert!(st.marks.archived_at(src_id).is_none(), "original must NEVER be auto-archived");
 
-    // Once unpinned and closed (eligible for ordinary archive), both Details and List offer plain "Archive".
+    // Once unpinned and closed (eligible for ordinary archive), pump rescan until both sessions
+    // are indexed stably and archive readiness is observed.
     st.close_tab_now(src_tab_id);
     st.marks.pin(src_id, &src_file, false);
     st.marks.save(&roots).unwrap();
-    let updated_src = st.sessions[st.by_id[src_id]].clone();
-    assert!(
-        st.handover_archive_ready(&updated_src),
-        "Archive action must be offered once destination has really answered"
-    );
+    let archive_deadline = Instant::now() + Duration::from_secs(10);
+    let mut updated_src = None;
+    while Instant::now() < archive_deadline {
+        let now = Instant::now();
+        st.drain_opencode_chats(now);
+        st.check_native_points(now);
+        rescan(&mut st);
+        st.finish_launched_handovers();
+        drain_deletes(&mut st);
+        if let Some(&idx) = st.by_id.get(src_id) {
+            let candidate = st.sessions[idx].clone();
+            if st.handover_archive_ready(&candidate) {
+                updated_src = Some(candidate);
+                break;
+            }
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let updated_src = updated_src.expect("Archive action must be offered once destination has really answered");
+    assert!(src_file.is_file(), "native handover must NEVER delete original transcript");
+    assert!(bin.moved().is_empty(), "native handover must NEVER send original to Recycle Bin");
+    assert!(st.marks.archived_at(src_id).is_none(), "original must NEVER be auto-archived");
+    assert!(st.handover_archive_ready(&updated_src));
     st.select(src_id);
     st.rebuild_view();
     {
@@ -4348,4 +4367,449 @@ fn r4_item8_session_only_grants_active_before_replaced_session_runs() {
     );
     drop(rules);
     st.close_tab_now(tab_id);
+}
+
+/// Review-5 B3b: A picture still loading when the opening worker finishes is NOT dropped for
+/// Ready or AskEndpoint; a failed picture stays visible as an error; and a picture that never
+/// settles hits a time limit instead of hanging opening forever.
+#[test]
+fn r5_b3b_pending_picture_survives_ready_endpoint_picker_failure_and_timeout() {
+    use claude_switch_core::transcript::Picture;
+
+    let (scratch, roots, mut st) = real_app("cs-r5-b3b-pending-pic");
+    let project = scratch.join("proj-b3b");
+    std::fs::create_dir_all(&project).unwrap();
+    let ep1 = config::Endpoint {
+        name: "PicGW1".into(),
+        base_url: "http://127.0.0.1:19901".into(),
+        format: config::NativeFormat::Anthropic,
+        models: vec![config::NativeModel { id: "shared-model".into(), ..Default::default() }],
+        ..Default::default()
+    };
+    let ep2 = config::Endpoint {
+        name: "PicGW2".into(),
+        base_url: "http://127.0.0.1:19902".into(),
+        format: config::NativeFormat::Anthropic,
+        models: vec![config::NativeModel { id: "shared-model".into(), ..Default::default() }],
+        ..Default::default()
+    };
+    st.config.native_agent.endpoints.push(ep1.clone());
+    st.config.native_agent.endpoints.push(ep2.clone());
+
+    let sample_png: Vec<u8> = vec![0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a, 1, 2, 3, 4];
+    let make_pic = || Picture::inline("image/png", sample_png.clone());
+
+    // 1. Ready outcome: picture stays pending past worker completion, then resolves -> picture survives!
+    let id_ready = "ses_r5_b3b_ready";
+    write_production_native_transcript_for(&roots, &project, id_ready, &[("Hi", "Hello")], "shared-model", Some(&ep1));
+    rescan(&mut st);
+    let tab_ready = st.open_native_session(&project, id_ready.into(), Some("shared-model".into())).unwrap();
+    let tx_ready = {
+        let pane = st.tabs.get_mut(tab_ready).unwrap().opencode_chat.as_mut().unwrap();
+        pane.text(Instant::now(), "With screenshot");
+        let tx = pane.inject_pending_picture(sample_png.len());
+        assert!(pane.unsaved_pictures());
+        tx
+    };
+    st.wait_native_open_workers_done();
+    let t0 = Instant::now();
+    st.take_native_open_jobs(t0);
+    assert_eq!(st.native_open_jobs.len(), 1, "Ready outcome must hold until pending picture settles");
+    tx_ready.send(Ok(make_pic())).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !st.native_open_jobs.is_empty() && Instant::now() < deadline {
+        st.take_native_open_jobs(Instant::now());
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(st.native_open_jobs.is_empty(), "opening completes once picture settles");
+    let opened = st.native_tab_of(id_ready).expect("tab opened");
+    let draft = opened.opencode_chat.as_ref().and_then(|p| p.draft()).expect("draft preserved");
+    assert_eq!(draft.prompt.full, "With screenshot");
+    assert_eq!(draft.prompt.pictures.len(), 1, "pending picture must survive Ready outcome");
+    assert_eq!(draft.prompt.pictures[0].bytes(), Some(sample_png.as_slice()));
+    st.close_tab_now(tab_ready);
+
+    // 2. AskEndpoint outcome: picture stays pending past worker completion, then resolves -> survives picker -> Ready!
+    let id_ask = "ses_r5_b3b_ask";
+    write_production_native_transcript(&roots, &project, id_ask, &[("Legacy", "Reply")], "shared-model");
+    rescan(&mut st);
+    let tab_ask = st.open_native_session(&project, id_ask.into(), Some("shared-model".into())).unwrap();
+    let tx_ask = {
+        let pane = st.tabs.get_mut(tab_ask).unwrap().opencode_chat.as_mut().unwrap();
+        pane.text(Instant::now(), "Ask with screenshot");
+        pane.inject_pending_picture(sample_png.len())
+    };
+    st.wait_native_open_workers_done();
+    st.take_native_open_jobs(Instant::now());
+    assert_eq!(st.native_open_jobs.len(), 1, "AskEndpoint outcome must hold until pending picture settles");
+    assert!(st.menu.is_none(), "picker must not prematurely close placeholder before picture settles");
+    tx_ask.send(Ok(make_pic())).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !st.native_open_jobs.is_empty() && Instant::now() < deadline {
+        st.take_native_open_jobs(Instant::now());
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(matches!(st.menu, Some((MenuKind::NativeEndpoint, _))), "endpoint picker opens after picture settles");
+    st.menu = None;
+    st.choose_native_endpoint(crate::native_chat_tab::NATIVE_ENDPOINT_BASE);
+    st.drain_native_open_jobs();
+    let opened_ask = st.native_tab_of(id_ask).expect("tab opened after endpoint choice");
+    let draft_ask = opened_ask.opencode_chat.as_ref().and_then(|p| p.draft()).expect("draft preserved across picker");
+    assert_eq!(draft_ask.prompt.full, "Ask with screenshot");
+    assert_eq!(draft_ask.prompt.pictures.len(), 1, "pending picture must survive AskEndpoint -> Ready");
+    assert_eq!(draft_ask.prompt.pictures[0].bytes(), Some(sample_png.as_slice()));
+    let ask_id = opened_ask.id;
+    st.close_tab_now(ask_id);
+
+    // 3. Picture fails to load during opening -> stays visible as an error on Ready!
+    let tab_fail = st.open_native_session(&project, id_ready.into(), Some("shared-model".into())).unwrap();
+    let tx_fail = {
+        let pane = st.tabs.get_mut(tab_fail).unwrap().opencode_chat.as_mut().unwrap();
+        pane.text(Instant::now(), "Broken pic");
+        pane.inject_pending_picture(sample_png.len())
+    };
+    st.wait_native_open_workers_done();
+    st.take_native_open_jobs(Instant::now());
+    assert_eq!(st.native_open_jobs.len(), 1);
+    tx_fail.send(Err("Bad image data")).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !st.native_open_jobs.is_empty() && Instant::now() < deadline {
+        st.take_native_open_jobs(Instant::now());
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let opened_fail = st.native_tab_of(id_ready).expect("tab opened after picture failure");
+    let pane_fail = opened_fail.opencode_chat.as_ref().unwrap();
+    let draft_fail = pane_fail.draft().expect("draft with failed picture preserved");
+    assert!(draft_fail.prompt.unavailable, "failed picture must remain visible as unavailable/failed chip");
+    assert!(
+        pane_fail.composer_notice().is_some_and(|n| n.contains("Bad image data")),
+        "failed picture error notice must remain visible: {:?}",
+        pane_fail.composer_notice()
+    );
+    st.close_tab_now(tab_fail);
+
+    // 4. Hung picture never settles -> time limit prevents opening from hanging and shows visible error!
+    let tab_hang = st.open_native_session(&project, id_ready.into(), Some("shared-model".into())).unwrap();
+    let _tx_hang = {
+        let pane = st.tabs.get_mut(tab_hang).unwrap().opencode_chat.as_mut().unwrap();
+        pane.text(Instant::now(), "Hung pic");
+        pane.inject_pending_picture(sample_png.len())
+    };
+    st.wait_native_open_workers_done();
+    let start = Instant::now();
+    st.take_native_open_jobs(start);
+    assert_eq!(st.native_open_jobs.len(), 1, "held immediately after worker finishes");
+    // Advance clock past OPENING_PICTURE_WAIT limit.
+    st.take_native_open_jobs(start + Duration::from_secs(15));
+    assert!(st.native_open_jobs.is_empty(), "opening must time out instead of hanging forever");
+    let opened_hang = st.native_tab_of(id_ready).expect("tab opened after picture timeout");
+    let pane_hang = opened_hang.opencode_chat.as_ref().unwrap();
+    let draft_hang = pane_hang.draft().expect("draft preserved on picture timeout");
+    assert_eq!(draft_hang.prompt.full, "Hung pic");
+    assert!(draft_hang.prompt.unavailable, "timed-out picture must remain visible as an error chip");
+    assert!(pane_hang.composer_notice().is_some(), "timed-out picture must surface an error notice");
+    st.close_tab_now(tab_hang);
+}
+
+/// Review-5 B3a: Unresolved native recovery entries (cancelled picker, refused open, and active
+/// non-restore picker without `restore_entry`) survive a real save -> encode -> decode -> restore
+/// restart cycle with session id, exact history path, folder, draft and picture attachments, and
+/// ask for the endpoint on restore; resolved rows without `"unresolved": true` keep strict checks.
+#[test]
+fn r5_b3a_unresolved_recovery_survives_restart_encode_decode_restore_for_cancel_refusal_and_active_picker() {
+    use claude_switch_core::transcript::Picture;
+
+    let (scratch, roots, mut st) = real_app("cs-r5-b3a-restart-recovery");
+    let project = scratch.join("proj-b3a");
+    std::fs::create_dir_all(&project).unwrap();
+    let ep1 = config::Endpoint {
+        name: "RecGW1".into(),
+        base_url: "http://127.0.0.1:19911".into(),
+        format: config::NativeFormat::Anthropic,
+        models: vec![config::NativeModel { id: "shared-model".into(), ..Default::default() }],
+        ..Default::default()
+    };
+    let ep2 = config::Endpoint {
+        name: "RecGW2".into(),
+        base_url: "http://127.0.0.1:19912".into(),
+        format: config::NativeFormat::Anthropic,
+        models: vec![config::NativeModel { id: "shared-model".into(), ..Default::default() }],
+        ..Default::default()
+    };
+    st.config.native_agent.endpoints.push(ep1.clone());
+    st.config.native_agent.endpoints.push(ep2.clone());
+
+    let sample_png: Vec<u8> = vec![0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a, 9, 8, 7, 6];
+    let attach_pic = |pane: &mut dyn crate::opencode_chat_tab::ChatPane| {
+        let tx = pane.inject_pending_picture(sample_png.len());
+        tx.send(Ok(Picture::inline("image/png", sample_png.clone()))).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while pane.unsaved_pictures() && Instant::now() < deadline {
+            pane.drain(Instant::now());
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(!pane.unsaved_pictures());
+    };
+
+    // 1. Cancel endpoint picker on ordinary (non-restore) open -> encode -> decode -> restore asks endpoint!
+    let id_cancel = "ses_r5_b3a_cancel";
+    let file_cancel =
+        write_production_native_transcript(&roots, &project, id_cancel, &[("Old", "Ans")], "shared-model");
+    rescan(&mut st);
+    let tab_c = st.open_native_session(&project, id_cancel.into(), Some("shared-model".into())).unwrap();
+    {
+        let pane = st.tabs.get_mut(tab_c).unwrap().opencode_chat.as_mut().unwrap();
+        pane.text(Instant::now(), "Draft across cancel restart");
+        attach_pic(pane.as_mut());
+    }
+    st.drain_native_open_jobs();
+    assert!(matches!(st.menu, Some((MenuKind::NativeEndpoint, _))));
+    st.menu = None;
+    st.cancel_native_endpoint_picker();
+
+    let (encoded_cancel, restore_cancel) = crate::resume_tabs::save_and_restore_all_native_rows(&st);
+    assert_eq!(
+        crate::resume_tabs::decode_native_count(&encoded_cancel),
+        1,
+        "unresolved cancelled recovery row must decode cleanly: {encoded_cancel}"
+    );
+    let mut restarted = AppState::new(Source::Real(roots.clone()), Some(false), Default::default());
+    restarted.config.native_agent.endpoints = st.config.native_agent.endpoints.clone();
+    rescan(&mut restarted);
+    restore_cancel(&mut restarted);
+    assert!(
+        matches!(restarted.menu, Some((MenuKind::NativeEndpoint, _))),
+        "restoring unresolved cancelled recovery row must ask for endpoint"
+    );
+    assert_eq!(
+        restarted.pending_native_endpoints.front().and_then(|p| p.file.as_deref()),
+        Some(file_cancel.as_path()),
+        "exact history path must survive restart"
+    );
+    restarted.menu = None;
+    restarted.choose_native_endpoint(crate::native_chat_tab::NATIVE_ENDPOINT_BASE);
+    restarted.drain_native_open_jobs();
+    let reopened = restarted.native_tab_of(id_cancel).expect("reopened after restart endpoint choice");
+    let draft_c = reopened.opencode_chat.as_ref().and_then(|p| p.draft()).expect("draft survived restart");
+    assert_eq!(draft_c.prompt.full, "Draft across cancel restart");
+    assert_eq!(draft_c.prompt.pictures.len(), 1, "picture attachment must survive cancel restart");
+    assert_eq!(draft_c.prompt.pictures[0].bytes(), Some(sample_png.as_slice()));
+    let reopened_id = reopened.id;
+    restarted.close_tab_now(reopened_id);
+
+    // 2. Refusal on ordinary (non-restore) open (corrupt file) -> encode -> decode -> restore!
+    let mut st2 = AppState::new(Source::Real(roots.clone()), Some(false), Default::default());
+    st2.config.native_agent.endpoints = st.config.native_agent.endpoints.clone();
+    let id_refuse = "ses_r5_b3a_refuse";
+    let file_refuse = config::native_history(&roots, &project, id_refuse);
+    std::fs::create_dir_all(file_refuse.parent().unwrap()).unwrap();
+    std::fs::write(&file_refuse, "{corrupt json\n").unwrap();
+    let tab_r = st2
+        .start_native_open_job(
+            id_refuse.into(),
+            &project,
+            Some(file_refuse.clone()),
+            false,
+            false,
+            false,
+            None,
+            None,
+            None,
+            Some("shared-model".into()),
+            None,
+            None,
+            None,
+            None,
+            Vec::new(),
+            Default::default(),
+            false,
+            None,
+            true,
+        )
+        .unwrap();
+    {
+        let pane = st2.tabs.get_mut(tab_r).unwrap().opencode_chat.as_mut().unwrap();
+        pane.text(Instant::now(), "Draft across refusal restart");
+        attach_pic(pane.as_mut());
+    }
+    st2.drain_native_open_jobs();
+    assert!(st2.native_tab_of(id_refuse).is_none());
+    let (encoded_refuse, restore_refuse) = crate::resume_tabs::save_and_restore_all_native_rows(&st2);
+    assert_eq!(
+        crate::resume_tabs::decode_native_count(&encoded_refuse),
+        1,
+        "unresolved refusal recovery row must decode cleanly: {encoded_refuse}"
+    );
+    // Repair the file into a valid legacy transcript before next startup -> restore asks endpoint & keeps work!
+    let _ = std::fs::remove_file(&file_refuse);
+    write_production_native_transcript(&roots, &project, id_refuse, &[("Repaired", "Ok")], "shared-model");
+    let mut restarted2 = AppState::new(Source::Real(roots.clone()), Some(false), Default::default());
+    restarted2.config.native_agent.endpoints = st.config.native_agent.endpoints.clone();
+    rescan(&mut restarted2);
+    restore_refuse(&mut restarted2);
+    assert!(
+        matches!(restarted2.menu, Some((MenuKind::NativeEndpoint, _))),
+        "restoring unresolved refusal recovery row must ask for endpoint"
+    );
+    restarted2.menu = None;
+    restarted2.choose_native_endpoint(crate::native_chat_tab::NATIVE_ENDPOINT_BASE);
+    restarted2.drain_native_open_jobs();
+    let reopened2 = restarted2.native_tab_of(id_refuse).expect("reopened refusal recovery after restart");
+    let draft_r = reopened2.opencode_chat.as_ref().and_then(|p| p.draft()).expect("refusal draft survived restart");
+    assert_eq!(draft_r.prompt.full, "Draft across refusal restart");
+    assert_eq!(draft_r.prompt.pictures.len(), 1, "picture attachment must survive refusal restart");
+    let reopened2_id = reopened2.id;
+    restarted2.close_tab_now(reopened2_id);
+
+    // 3. Unresolved picker work WITHOUT restore_entry (app saves/exits while picker is still open)!
+    let mut st3 = AppState::new(Source::Real(roots.clone()), Some(false), Default::default());
+    st3.config.native_agent.endpoints = st.config.native_agent.endpoints.clone();
+    rescan(&mut st3);
+    let tab_p = st3.open_native_session(&project, id_cancel.into(), Some("shared-model".into())).unwrap();
+    st3.tabs.get_mut(tab_p).unwrap().opencode_chat.as_mut().unwrap().text(Instant::now(), "Waiting in picker");
+    st3.drain_native_open_jobs();
+    assert!(matches!(st3.menu, Some((MenuKind::NativeEndpoint, _))));
+    assert!(st3.pending_native_endpoints.front().is_some_and(|p| p.restore_entry.is_none()));
+    let (encoded_picker, restore_picker) = crate::resume_tabs::save_and_restore_all_native_rows(&st3);
+    assert_eq!(
+        crate::resume_tabs::decode_native_count(&encoded_picker),
+        1,
+        "unresolved non-restore picker work must be included by rows_to_save: {encoded_picker}"
+    );
+    let mut restarted3 = AppState::new(Source::Real(roots.clone()), Some(false), Default::default());
+    restarted3.config.native_agent.endpoints = st.config.native_agent.endpoints.clone();
+    rescan(&mut restarted3);
+    restore_picker(&mut restarted3);
+    assert!(matches!(restarted3.menu, Some((MenuKind::NativeEndpoint, _))));
+    restarted3.menu = None;
+    restarted3.choose_native_endpoint(crate::native_chat_tab::NATIVE_ENDPOINT_BASE);
+    restarted3.drain_native_open_jobs();
+    let reopened3 = restarted3.native_tab_of(id_cancel).expect("reopened active-picker work");
+    assert_eq!(
+        reopened3.opencode_chat.as_ref().and_then(|p| p.draft()).map(|d| d.prompt.full),
+        Some("Waiting in picker".into())
+    );
+    let reopened3_id = reopened3.id;
+    restarted3.close_tab_now(reopened3_id);
+
+    // 4. Fully resolved rows WITHOUT "unresolved": true still reject empty endpoint/model!
+    let bad_resolved = serde_json::json!([{
+        "kind": "native",
+        "folder": project.to_string_lossy(),
+        "active": true,
+        "session": id_cancel,
+        "endpoint": "",
+        "model": "",
+        "draft": "should be rejected"
+    }])
+    .to_string();
+    assert_eq!(
+        crate::resume_tabs::decode_native_count(&bad_resolved),
+        0,
+        "resolved rows without explicit unresolved flag must keep strict non-empty endpoint/model validation"
+    );
+}
+
+/// Review-5 Point 3: (a) Closed-move marks-write failure routes through `keep_failed_native_open`
+/// so captured draft work is preserved; (b) a second open request for a session already opening
+/// merges its draft, unsent messages, and restore metadata instead of dropping them.
+#[test]
+fn r5_point3_closed_move_marks_failure_keeps_work_and_second_open_merges_into_inflight_job() {
+    let (scratch, roots, mut st) = real_app("cs-r5-point3-move-merge");
+    let dir_a = scratch.join("dir-a");
+    let dir_b = scratch.join("dir-b");
+    std::fs::create_dir_all(&dir_a).unwrap();
+    std::fs::create_dir_all(&dir_b).unwrap();
+    let ep = config::Endpoint {
+        name: "P3GW".into(),
+        base_url: "http://127.0.0.1:19921".into(),
+        format: config::NativeFormat::Anthropic,
+        models: vec![config::NativeModel { id: "test-model".into(), ..Default::default() }],
+        ..Default::default()
+    };
+    st.config.native_agent.endpoints.push(ep.clone());
+
+    // 1. Closed-move marks write failure (marks_read_only = true) keeps captured draft!
+    let id_move = "ses_r5_p3_move";
+    write_production_native_transcript_for(&roots, &dir_a, id_move, &[("Hi", "Hello")], "test-model", Some(&ep));
+    rescan(&mut st);
+    st.marks_read_only = true;
+    st.continue_in_folder(Instant::now(), id_move, &dir_b);
+    let move_tab = st.native_open_jobs.last().expect("closed move opens via worker").tab_id;
+    st.tabs
+        .get_mut(move_tab)
+        .unwrap()
+        .opencode_chat
+        .as_mut()
+        .unwrap()
+        .text(Instant::now(), "Keep on failed move marks");
+    st.drain_native_open_jobs();
+    assert!(st.native_tab_of(id_move).is_none(), "move refused when marks are read-only");
+    assert!(
+        st.restore
+            .kept_native_drafts()
+            .iter()
+            .any(|(sid, d)| sid == id_move && d.as_deref() == Some("Keep on failed move marks")),
+        "closed-move marks failure must preserve captured work via keep_failed_native_open: {:?}",
+        st.restore.kept_native_drafts()
+    );
+
+    // 2. Second open request for a session already opening merges draft, unsent, and restore_entry!
+    st.marks_read_only = false;
+    let id_merge = "ses_r5_p3_merge";
+    let file_merge =
+        write_production_native_transcript_for(&roots, &dir_a, id_merge, &[("Start", "Ok")], "test-model", Some(&ep));
+    rescan(&mut st);
+    let first_tab = st.open_native_session(&dir_a, id_merge.into(), Some("test-model".into())).unwrap();
+    assert_eq!(st.native_open_jobs.len(), 1);
+    let unsent_msg = crate::opencode_chat::types::Unsent::new("msg_second_req", "Queued from second open");
+    let restore_entry = crate::resume_tabs::Entry::native_draft_recovery(
+        dir_a.clone(),
+        id_merge.into(),
+        Some(file_merge.clone()),
+        None,
+        Some("Merged second draft".into()),
+        vec![unsent_msg.clone()],
+    );
+    let second_tab = st
+        .start_native_open_job(
+            id_merge.into(),
+            &dir_a,
+            Some(file_merge),
+            false,
+            false,
+            false,
+            None,
+            None,
+            None,
+            Some("test-model".into()),
+            None,
+            None,
+            Some(Box::new(restore_entry)),
+            Some("Merged second draft".into()),
+            vec![unsent_msg],
+            Default::default(),
+            true,
+            None,
+            true,
+        )
+        .unwrap();
+    assert_eq!(second_tab, first_tab, "second request focuses the existing opening tab");
+    assert!(st.native_open_jobs[0].restore_entry.is_some(), "restore_entry merged into existing job");
+    assert!(st.native_open_jobs[0].restore_active, "restore_active merged into existing job");
+    st.drain_native_open_jobs();
+    let opened = st.native_tab_of(id_merge).expect("merged tab opened");
+    let pane = opened.opencode_chat.as_ref().unwrap();
+    assert_eq!(
+        pane.draft().map(|d| d.prompt.full),
+        Some("Merged second draft".into()),
+        "second request's draft must survive into opened tab"
+    );
+    assert!(
+        pane.attach().unsent.iter().any(|u| u.id == "msg_second_req"),
+        "second request's unsent message must survive into opened tab"
+    );
+    assert_eq!(st.restore.active, Some(opened.id));
+    let opened_id = opened.id;
+    st.close_tab_now(opened_id);
 }
