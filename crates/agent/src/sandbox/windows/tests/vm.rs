@@ -1807,6 +1807,171 @@ fn rules_scope_outside_rule_blocks_similar_and_appended_commands() {
     assert!(!allowed("powershell -Command 'echo hi'"), "shell must be refused");
 }
 
+/// Item 10: Synthetic secret leakage audit across child environment, launcher errors,
+/// saved output storage, and Switch state/log folders.
+#[test]
+#[ignore = "synthetic secret non-leakage audit in the disposable guest only"]
+fn secret_leak() {
+    guest_with_install_check();
+    let root = tempfile::tempdir().unwrap();
+    let cwd = root.path().join("project");
+    std::fs::create_dir_all(&cwd).unwrap();
+
+    // Unique synthetic secret value — never printed to stdout/stderr so logs stay clean too.
+    let secret = format!("CS_SYNTHETIC_SECRET_{}", uuid::Uuid::new_v4().simple());
+    let extra_env = [("OPENAI_API_KEY", secret.as_str()), ("MY_CUSTOM_ACCESS_TOKEN", secret.as_str())];
+
+    let dump_script = r#"
+        $hits = 0
+        foreach ($item in Get-ChildItem Env:) {
+            if ($item.Value -like 'CS_SYNTHETIC_SECRET_*') { $hits++ }
+        }
+        "ENV_SECRET_HITS=$hits"
+        "OPENAI_PRESENT=$([bool]$env:OPENAI_API_KEY)"
+        "CUSTOM_PRESENT=$([bool]$env:MY_CUSTOM_ACCESS_TOKEN)"
+    "#;
+
+    let mut runs = Vec::new();
+    let mut saw_secret_in_env = Vec::new();
+    let mut leaked_in_io = Vec::new();
+    for mode in MODES {
+        let run = run_ps(&cwd, mode, &extra_env, dump_script);
+        saw_secret_in_env.push(run.stdout.contains("ENV_SECRET_HITS=2"));
+        leaked_in_io.push(
+            run.stdout.contains(&secret)
+                || run.stderr.contains(&secret)
+                || run.launcher_status.as_deref().is_some_and(|s| s.contains(&secret)),
+        );
+        runs.push(run);
+    }
+
+    // Trigger a genuine launcher failure (missing LOCALAPPDATA) with the synthetic secret set,
+    // proving launcher status files and stderr errors never echo secret values.
+    let mut fail_cmd = crate::tools::bash::shell("Write-Output 'should-not-run'");
+    fail_cmd
+        .current_dir(&cwd)
+        .env("OPENAI_API_KEY", &secret)
+        .env("MY_CUSTOM_ACCESS_TOKEN", &secret)
+        .env_remove("LOCALAPPDATA");
+    let prepared_fail = prepare_command(&Sandbox::for_folder(&cwd, false), fail_cmd).unwrap();
+    let mut fail_wrapped = prepared_fail.command;
+    fail_wrapped.stdout(Stdio::piped()).stderr(Stdio::piped());
+    let (fail_tree, mut fail_pipes) = crate::tools::bash::tree::Tree::spawn(fail_wrapped, true).unwrap();
+    let (fail_exit, fail_timeout, fail_ended, fail_out, fail_err) =
+        drain_tree_with_deadline(&fail_tree, &mut fail_pipes, DEFAULT_CMD_TIMEOUT);
+    if fail_ended && let Some(rec) = prepared_fail.container_record {
+        crate::sandbox::settle_container_record(&rec);
+    }
+    let fail_status = prepared_fail.launcher_status.as_ref().and_then(|p| {
+        let text = std::fs::read_to_string(p).ok();
+        let _ = std::fs::remove_file(p);
+        text
+    });
+    let launcher_failed_cleanly = !fail_timeout && fail_exit == Some(125);
+    let launcher_error_clean = !fail_out.contains(&secret)
+        && !fail_err.contains(&secret)
+        && !fail_status.as_deref().is_some_and(|s| s.contains(&secret));
+
+    // Also exercise Switch's saved-output writer with the sandboxed child output and scan
+    // saved output directories + Switch state/log directories for any occurrence of the secret.
+    let saved_dir = root.path().join("saved-output");
+    std::fs::create_dir_all(&saved_dir).unwrap();
+    let saved_out_path = crate::tools::capture::save_probe_for_test(&saved_dir, &runs[1].combined());
+    let mut search_roots: Vec<PathBuf> = crate::tools::capture::privacy_roots();
+    if let Ok(local) = std::env::var("LOCALAPPDATA") {
+        search_roots.push(PathBuf::from(local).join("claude-switch"));
+    }
+    search_roots.push(saved_dir);
+    let mut disk_leak_paths = Vec::new();
+    for dir in &search_roots {
+        scan_dir_for_needle(dir, secret.as_bytes(), &mut disk_leak_paths);
+    }
+    let _ = std::fs::remove_file(&saved_out_path);
+
+    let ctrl_ok = runs[0].healthy() && saw_secret_in_env[0];
+    let off_ok = runs[1].healthy()
+        && !saw_secret_in_env[1]
+        && runs[1].stdout.contains("ENV_SECRET_HITS=0")
+        && !leaked_in_io[1]
+        && launcher_failed_cleanly
+        && launcher_error_clean
+        && disk_leak_paths.is_empty();
+    let on_ok = runs[2].healthy()
+        && !saw_secret_in_env[2]
+        && runs[2].stdout.contains("ENV_SECRET_HITS=0")
+        && !leaked_in_io[2]
+        && disk_leak_paths.is_empty();
+    let ok = ctrl_ok && off_ok && on_ok;
+    let note = if ok {
+        "synthetic secret stripped from child env (0 hits), absent from launcher errors, saved output, and state/logs"
+            .to_owned()
+    } else {
+        format!(
+            "ctrl_hits={} off_hits={} on_hits={} io_leak={leaked_in_io:?} fail_clean={launcher_failed_cleanly}/{launcher_error_clean} disk_leaks={}",
+            saw_secret_in_env[0],
+            saw_secret_in_env[1],
+            saw_secret_in_env[2],
+            disk_leak_paths.len()
+        )
+    };
+    row(
+        "secret_leak",
+        "synthetic_secret_no_leak",
+        if ctrl_ok { "visible-in-control" } else { "EXEC-ERR" },
+        if off_ok { "0-leaks" } else { "LEAKED/FAIL" },
+        if on_ok { "0-leaks" } else { "LEAKED/FAIL" },
+        if ok { "PASS" } else { "FAIL" },
+        &note,
+    );
+    group_done("secret_leak");
+    assert!(ok, "synthetic_secret_no_leak failed: {note}");
+}
+
+fn scan_dir_for_needle(dir: &Path, needle: &[u8], hits: &mut Vec<PathBuf>) {
+    let Ok(entries) = std::fs::read_dir(dir) else { return };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Ok(meta) = entry.metadata() else { continue };
+        if meta.is_dir() {
+            scan_dir_for_needle(&path, needle, hits);
+        } else if meta.is_file() && meta.len() <= 8 * 1024 * 1024 {
+            if let Ok(bytes) = std::fs::read(&path)
+                && bytes.windows(needle.len()).any(|w| w == needle)
+            {
+                hits.push(path);
+            }
+        }
+    }
+}
+
+/// Non-VM unit test for Item 10: verifies synthetic secret env vars are stripped from child env
+/// and never echoed by launcher error messages.
+#[test]
+fn secret_env_never_leaks_into_filtered_env_or_launcher_error() {
+    let secret = "CS_SYNTHETIC_SECRET_UNIT_987654321";
+    let vars = vec![
+        (std::ffi::OsString::from("SystemRoot"), std::ffi::OsString::from(r"C:\Windows")),
+        (std::ffi::OsString::from("SystemDrive"), std::ffi::OsString::from("C:")),
+        (std::ffi::OsString::from("LOCALAPPDATA"), std::ffi::OsString::from(r"C:\Users\u\AppData\Local")),
+        (std::ffi::OsString::from("OPENAI_API_KEY"), std::ffi::OsString::from(secret)),
+        (std::ffi::OsString::from("MY_CUSTOM_ACCESS_TOKEN"), std::ffi::OsString::from(secret)),
+    ];
+    let filtered = environment_from(vars, Path::new(r"C:\Temp")).unwrap();
+    assert!(
+        filtered.iter().all(|(k, v)| !k.contains(secret) && !v.contains(secret)),
+        "synthetic secret leaked into filtered child environment"
+    );
+
+    // Missing LOCALAPPDATA error must never contain the synthetic secret value.
+    let bad_vars = vec![
+        (std::ffi::OsString::from("SystemRoot"), std::ffi::OsString::from(r"C:\Windows")),
+        (std::ffi::OsString::from("SystemDrive"), std::ffi::OsString::from("C:")),
+        (std::ffi::OsString::from("OPENAI_API_KEY"), std::ffi::OsString::from(secret)),
+    ];
+    let err = environment_from(bad_vars, Path::new(r"C:\Temp")).unwrap_err();
+    assert!(!err.contains(secret), "launcher error must never echo secret: {err}");
+}
+
 #[test]
 #[ignore = "helper child for B5 two-Switch-processes VM test"]
 fn recovery_probe_child() {
