@@ -616,18 +616,19 @@ mod tests {
             fake::anthropic_turn(&["Finished.\n\nGOAL STATUS: MET"], &[], Tokens::default()),
             fake::anthropic_turn(&[r#"{"verdict":"met","reason":"done","changed":true}"#], &[], Tokens::default()),
         ]);
-        let dir = std::env::temp_dir().join(format!("cs-goal-late-idle-{}", uuid::Uuid::new_v4()));
+        let dir = std::env::temp_dir().join(format!("goal-late-idle-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        let config = Config {
-            endpoint_name: "Fake".into(),
-            base_url: model.url.clone(),
-            model: "fake".into(),
-            api_key: "test".into(),
-            cwd: dir.clone(),
-            ..Config::default()
-        };
-        let session = Session::start(config.clone()).unwrap();
+        let mut config = claude_switch_agent::Config::new(
+            claude_switch_agent::Format::Anthropic,
+            &model.url,
+            claude_switch_agent::Secret::new("k"),
+            "claude-sonnet-4-5",
+        );
+        config.cwd = dir.clone();
+        config.system_prompt = "Test.".into();
         let wake: Wake = Arc::new(|| {});
+        let session = Session::open("goal-late-idle", config.clone(), Default::default(), wake.clone()).unwrap();
         let mut goal = Goal::start("Ship it", 3, config);
         let bg = BackgroundWork::default();
 
