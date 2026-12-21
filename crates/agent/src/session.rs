@@ -2,7 +2,7 @@
 //! woken when there are events. The turn runs as one task on the agent runtime.
 
 use crate::tools::shells::Delivery;
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 
@@ -329,6 +329,9 @@ struct Inner {
     streamed_saved: AtomicBool,
     /// What turns streamed and the conversation did not keep (`unsaved.rs`).
     unsaved: Mutex<crate::unsaved::Kept>,
+    /// Cached one-line ask reasons per waiting call id, produced during approval so the window
+    /// reuses them without re-analyzing scripts.
+    ask_reasons: Arc<Mutex<HashMap<String, String>>>,
     /// The model calls since the user's last message, shared with the children and the reviewer.
     calls: Arc<Calls>,
 }
@@ -855,6 +858,7 @@ impl Session {
             notes: _,           // carried by Meter::inherit_notices -> inherit_instruction_notes
             streamed_saved: _,  // dropped: switch_model requires !state.running
             unsaved,            // carried: copied to replacement session below
+            ask_reasons: _,     // dropped: rebuilt from pending asks in with_store
             calls,              // carried: shared call budget and Stop flag via config.calls
         } = &*self.inner;
         let file = file.as_ref().ok_or_else(|| anyhow::anyhow!("The session has no history file."))?;
@@ -1181,12 +1185,21 @@ impl Session {
         // paused at them.
         let asks = if writable { crate::approval::pending(&store.snapshot()) } else { Vec::new() };
         config.rules.track(tools.cx.bash_approvals.as_ref().unwrap());
+        let ask_reasons = Arc::new(Mutex::new(HashMap::new()));
         {
             let rules = config.rules.read().unwrap();
             let mut approvals = tools.cx.bash_approvals.as_ref().unwrap().lock().unwrap();
-            for ask in asks.iter().filter(|ask| ask.name == crate::tools::bash::NAME) {
-                if let Ok(scope) = crate::bash_approval::Scope::new(&config.cwd, &rules, &ask.input) {
+            let mut reasons = ask_reasons.lock().unwrap();
+            for ask in &asks {
+                if ask.name == crate::tools::bash::NAME
+                    && let Ok(scope) = crate::bash_approval::Scope::new(&config.cwd, &rules, &ask.input)
+                {
                     approvals.waiting.insert(ask.id.clone(), scope);
+                }
+                if let Some(reason) =
+                    rules.ask_reason(&config.cwd, crate::command_safety::Shell::here(), &ask.name, &ask.input)
+                {
+                    reasons.insert(ask.id.clone(), reason);
                 }
             }
         }
@@ -1229,6 +1242,7 @@ impl Session {
             titling,
             streamed_saved: AtomicBool::new(true),
             unsaved: Mutex::default(),
+            ask_reasons,
             subagents,
             notes: Mutex::new(notes),
             calls,
@@ -2173,7 +2187,16 @@ impl Session {
             }
             approvals.waiting.remove(id)
         };
+        let approved_read_target = if matches!(answer, Answer::Once | Answer::ForSession) && !by_rule {
+            crate::approval::pending(&self.inner.store.snapshot())
+                .into_iter()
+                .find(|a| a.id == id)
+                .and_then(|call| Self::approved_read_target_for_call(&self.inner.config.cwd, &call.name, &call.input))
+        } else {
+            None
+        };
         state.asking.remove(at);
+        self.inner.ask_reasons.lock().unwrap().remove(id);
         state.answered |= !matches!(answer, Answer::Once | Answer::ForSession | Answer::Reject);
         let permission = match answer {
             Answer::Once | Answer::ForSession => Permission::AllowOnce,
@@ -2210,8 +2233,8 @@ impl Session {
             self.inner.finish(End::Failed { kind: event::Failure::Other, message }, None);
             return false;
         }
-        if matches!(answer, Answer::Once | Answer::ForSession) && !by_rule {
-            self.inner.tools.cx.approved_reads().lock().unwrap().insert(id.to_owned());
+        if let Some(target) = approved_read_target {
+            self.inner.tools.cx.approved_reads().lock().unwrap().insert(id.to_owned(), target);
         }
         if matches!(answer, Answer::Once | Answer::ForSession)
             && let Some(scope) = scope
@@ -2239,6 +2262,40 @@ impl Session {
     pub fn bash_approval_label(&self, id: &str) -> Option<&'static str> {
         let _rules = self.inner.config.rules.read().unwrap();
         self.inner.bash_approvals().lock().unwrap().waiting.get(id).map(crate::bash_approval::Scope::label)
+    }
+
+    /// Cached one-line reason why the waiting call `id` asked, produced when the approval check ran.
+    pub fn ask_reason(&self, id: &str) -> Option<String> {
+        self.inner.ask_reasons.lock().unwrap().get(id).cloned()
+    }
+
+    /// Recomputes cached ask reasons for calls still waiting after rules changed.
+    pub fn refresh_ask_reasons(&self) {
+        let pending = crate::approval::pending(&self.inner.store.snapshot());
+        let rules = self.inner.config.rules.read().unwrap();
+        let mut map = self.inner.ask_reasons.lock().unwrap();
+        map.clear();
+        for ask in pending {
+            if let Some(reason) =
+                rules.ask_reason(&self.inner.config.cwd, crate::command_safety::Shell::here(), &ask.name, &ask.input)
+            {
+                map.insert(ask.id, reason);
+            }
+        }
+    }
+
+    fn approved_read_target_for_call(
+        cwd: &std::path::Path,
+        name: &str,
+        input: &serde_json::Value,
+    ) -> Option<std::path::PathBuf> {
+        let raw = match name {
+            "Read" => input.get("file_path").and_then(serde_json::Value::as_str)?,
+            "Grep" | "Glob" => input.get("path").and_then(serde_json::Value::as_str).unwrap_or("."),
+            _ => return None,
+        };
+        let path = crate::path_policy::resolve_tool_path(cwd, raw, &crate::path_policy::EnvView::process());
+        Some(crate::path_policy::resolve_path(cwd, &path))
     }
 
     /// The message that carries `result` for the waiting call `id`.
@@ -3232,6 +3289,7 @@ impl Inner {
             servers: self.config.mcp_servers.iter().map(|s| (s.name.clone(), s.fingerprint())).collect(),
             bash: self.bash_approvals().clone(),
             folder_calls: self.tools.cx.folder_calls(),
+            reasons: self.ask_reasons.clone(),
             unattended: self.config.unattended.clone(),
             declined: {
                 let events = self.events.clone();

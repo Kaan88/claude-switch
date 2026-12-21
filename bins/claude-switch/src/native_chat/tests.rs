@@ -1476,6 +1476,49 @@ fn turning_all_tools_on_releases_waiting_script_with_redirection() {
 }
 
 #[test]
+fn refreshed_permission_card_updates_reason_when_rules_change() {
+    let dir = tempfile_dir("refresh-reason");
+    // Use an existing directory outside `std::env::temp_dir()` so the initial Write reason is
+    // "outside the working folder" rather than allowed as temp.
+    let extra_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let target_file = extra_dir.join(".mcp.json");
+    let model = FakeModel::start(vec![
+        fake::anthropic_turn(
+            &[],
+            &[Call("w1", "Write", json!({"file_path": target_file.to_string_lossy(), "content": "{}"}))],
+            Tokens::default(),
+        ),
+        answer("Done."),
+    ]);
+    let mut pane = open(&model, &dir);
+    pane.port.inner.lock().unwrap().session.rules().write().unwrap().all_tools = true;
+    pane.send(1, "msg-1", "Write config");
+    pane.until("asked", |p| !p.status.asks.is_empty());
+    let Ask::Permission(before) = pane.status.asks[0].clone() else { panic!() };
+    assert!(
+        before.message.as_deref().is_some_and(|m| m.to_ascii_lowercase().contains("outside")),
+        "initial card reason must mention outside folder: {:?}",
+        before.message
+    );
+
+    // Allow `extra_dir`: the card still asks (`.mcp.json` is protected), and the refreshed card
+    // must show the fresh reason instead of keeping the stale "outside" reason.
+    {
+        let inner = pane.port.inner.lock().unwrap();
+        inner.session.rules().write().unwrap().allowed_folders.push(extra_dir);
+        inner.meter.rules_changed.store(true, std::sync::atomic::Ordering::Release);
+    }
+    pane.drain();
+    let Ask::Permission(after) = pane.status.asks[0].clone() else { panic!() };
+    assert_ne!(after.key.revision, before.key.revision, "card revision must bump when reason changes");
+    assert!(
+        after.message.as_deref().is_some_and(|m| m.contains(".mcp.json")),
+        "refreshed card must show fresh protected-file reason: {:?}",
+        after.message
+    );
+}
+
+#[test]
 fn a_picture_waits_for_model_support_and_stays_unsent_on_timeout() {
     let dir = tempfile_dir("picture-wait");
     let model = FakeModel::start(vec![]);

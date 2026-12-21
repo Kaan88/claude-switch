@@ -43,21 +43,26 @@ impl Handler for Grep {
     }
 
     fn call(&self, cx: &Context, input: &serde_json::Map<String, Value>) -> Output {
-        self.search(cx, input, false)
+        self.search(cx, input, None)
     }
 
     fn content_approved(
         &self,
         cx: &Context,
         input: &serde_json::Map<String, Value>,
-        approved: bool,
+        approved_target: Option<&std::path::Path>,
     ) -> Result<Vec<rmcp::model::ContentBlock>, String> {
-        self.search(cx, input, approved).map(|text| vec![rmcp::model::ContentBlock::text(text)])
+        self.search(cx, input, approved_target).map(|text| vec![rmcp::model::ContentBlock::text(text)])
     }
 }
 
 impl Grep {
-    fn search(&self, cx: &Context, input: &serde_json::Map<String, Value>, approved: bool) -> Output {
+    fn search(
+        &self,
+        cx: &Context,
+        input: &serde_json::Map<String, Value>,
+        approved_target: Option<&std::path::Path>,
+    ) -> Output {
         let pattern = string(input, "pattern").ok_or("pattern is required.")?;
         let raw = string(input, "path").unwrap_or(".");
         let root = cx.resolve(raw);
@@ -78,15 +83,20 @@ impl Grep {
         if root.is_file() && cx.is_settings_private(&root) {
             return Err(format!("{} is in Claude Switch's settings folder; it is not searched.", shown(&root)));
         }
-        if !approved
-            && root.is_file()
-            && let Some(label) =
+        let resolved = crate::path_policy::resolve_path(&cx.cwd, &root);
+        let approved = approved_target.is_some_and(|t| crate::path_policy::paths_equal(t, &resolved));
+        if !approved && root.is_file() {
+            if let Some(label) =
                 cx.private_location_label(&root).or_else(|| cx.private_location_label(std::path::Path::new(raw)))
-        {
-            return Err(format!(
-                "{} is in a private location ({label}); it is not searched without approval.",
-                shown(&root)
-            ));
+            {
+                return Err(format!(
+                    "{} is in a private location ({label}); it is not searched without approval.",
+                    shown(&root)
+                ));
+            }
+            if crate::path_policy::is_dotenv_path(&cx.cwd, &root) {
+                return Err(format!("{} is a .env file; it is not searched without approval.", shown(&root)));
+            }
         }
         let mode = string(input, "output_mode").unwrap_or("files_with_matches");
         if !matches!(mode, "content" | "files_with_matches" | "count") {

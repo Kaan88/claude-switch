@@ -6,14 +6,15 @@
 
 use std::ops::{Deref, DerefMut};
 use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, LockResult, Mutex, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard, Weak};
 
 use claude_switch_core::config::NativeCommandMatch as CommandMatch;
 use globset::GlobMatcher;
 use serde_json::Value;
 
-use crate::command_safety::{self, CwdHint, RedirectTarget, Shell};
-use crate::path_policy::{self, EnvView};
+use crate::command_safety::{self, RedirectTarget, Shell};
+use crate::path_policy::{self, EnvView, ExpandedPath, PrivateMatcher};
 use crate::tools::bash;
 
 /// One session's rules, shared with the window, which adds to them on "Always" and when Settings
@@ -26,6 +27,7 @@ type ApprovalQueue = Mutex<crate::bash_approval::Approvals>;
 pub struct LiveRules {
     rules: RwLock<Rules>,
     queues: Mutex<Vec<Weak<ApprovalQueue>>>,
+    version: AtomicU64,
 }
 
 impl LiveRules {
@@ -34,8 +36,13 @@ impl LiveRules {
     }
 
     pub fn write(&self) -> LockResult<RulesWrite<'_>> {
-        let guard = |rules| RulesWrite { rules, queues: &self.queues };
+        let guard = |rules| RulesWrite { rules, queues: &self.queues, version: &self.version };
         self.rules.write().map(guard).map_err(|e| PoisonError::new(guard(e.into_inner())))
+    }
+
+    /// Monotonic counter incremented whenever a write guard on these rules drops.
+    pub fn version(&self) -> u64 {
+        self.version.load(Ordering::Acquire)
     }
 
     pub(crate) fn track(&self, queue: &Arc<ApprovalQueue>) {
@@ -46,6 +53,7 @@ impl LiveRules {
 pub struct RulesWrite<'a> {
     rules: RwLockWriteGuard<'a, Rules>,
     queues: &'a Mutex<Vec<Weak<ApprovalQueue>>>,
+    version: &'a AtomicU64,
 }
 
 impl Deref for RulesWrite<'_> {
@@ -64,6 +72,7 @@ impl DerefMut for RulesWrite<'_> {
 
 impl Drop for RulesWrite<'_> {
     fn drop(&mut self) {
+        self.version.fetch_add(1, Ordering::AcqRel);
         self.queues.lock().unwrap().retain(|queue| {
             let Some(queue) = queue.upgrade() else { return false };
             queue.lock().unwrap().tighten(&self.rules);
@@ -480,13 +489,30 @@ impl Rules {
         input: &Value,
         servers: impl IntoIterator<Item = (&'a str, &'a str)>,
     ) -> bool {
-        if self.allows(cwd, Shell::here(), name, input) {
-            return true;
+        self.decide_call(cwd, Shell::here(), name, input, servers).0
+    }
+
+    /// Evaluates a tool call once, returning `(allowed, ask_reason)` so callers (like
+    /// `approval::Policy`) can both decide and cache the one-line reason without running script
+    /// analysis twice.
+    pub(crate) fn decide_call<'a>(
+        &self,
+        cwd: &Path,
+        shell: Shell,
+        name: &'a str,
+        input: &Value,
+        servers: impl IntoIterator<Item = (&'a str, &'a str)>,
+    ) -> (bool, Option<String>) {
+        let env = EnvView::process();
+        let reason = self.ask_reason_with_env(cwd, shell, name, input, &env);
+        if self.allows_with_reason(cwd, shell, name, input, reason.as_deref()) {
+            return (true, None);
         }
         let server_list: Vec<(&'a str, &'a str)> = servers.into_iter().collect();
-        mcp_call(name, server_list.iter().map(|(s, _)| *s)).is_some_and(|(s, t)| {
+        let mcp_allowed = mcp_call(name, server_list.iter().map(|(s, _)| *s)).is_some_and(|(s, t)| {
             server_list.iter().find(|(sn, _)| *sn == s).is_some_and(|(_, fp)| self.allows_mcp(s, t, fp))
-        })
+        });
+        if mcp_allowed { (true, None) } else { (false, reason) }
     }
 
     pub fn allows_mcp(&self, server: &str, tool: &str, fingerprint: &str) -> bool {
@@ -604,7 +630,47 @@ impl Rules {
                     return Some("Auto mode requires approval to run outside the sandbox.".into());
                 }
 
-                let analysis = command_safety::analyze(shell, script);
+                // Auto mode without broad grants ("Allow all tools" / shell-only off) keeps its
+                // exact earlier behavior: the OS sandbox contains complex/outside scripts, and
+                // non-plain scripts fall back to the word-level `LEAVE_SANDBOX` check.
+                if self.auto && !(self.all_tools || self.shell) {
+                    let checked = command_safety::check(shell, script);
+                    if checked.dangerous {
+                        return Some("Contains a dangerous command.".into());
+                    }
+                    let leaves = match &checked.commands {
+                        Some(commands) => commands.iter().any(|words| leaves_sandbox(words)),
+                        None => script
+                            .split(|c: char| !(c.is_alphanumeric() || matches!(c, '-' | '_' | '.' | '/' | '\\')))
+                            .any(|w| LEAVE_SANDBOX.contains(&program_name(w).as_str())),
+                    };
+                    if leaves {
+                        return Some("Can reach outside the sandbox.".into());
+                    }
+                    if script.contains("native-agent-keys")
+                        || self.private.iter().any(|p| !p.is_empty() && script_mentions_path(script, p))
+                    {
+                        return Some("Touches a private location (Claude Switch settings).".into());
+                    }
+                    let private_matcher = PrivateMatcher::new(&extra_private, &[], env);
+                    if let Some(commands) = &checked.commands {
+                        for words in commands {
+                            for word in words {
+                                for candidate in path_candidates(word, word) {
+                                    if let ExpandedPath::Exact(expanded) | ExpandedPath::Prefix(expanded) =
+                                        path_policy::expand_shell_path_partial(&candidate, shell, cwd, env)
+                                        && let Some(label) = private_matcher.match_path(cwd, &expanded)
+                                    {
+                                        return Some(format!("Touches a private location ({label})."));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    return None;
+                }
+
+                let analysis = command_safety::analyze_with_context(shell, script, cwd, env);
                 if let Some(why) = analysis.dangerous {
                     return Some(why);
                 }
@@ -618,91 +684,142 @@ impl Rules {
                     return Some("Touches a private location (Claude Switch settings).".into());
                 }
 
+                // Resolve private roots once for the whole script analysis and deduplicate
+                // repeated `(base_dir, arg)` checks so repeated commands stay O(unique args).
+                let private_matcher = PrivateMatcher::new(&extra_private, &[], env);
+                let mut seen_args: std::collections::HashSet<(&Path, &str, &str, bool)> =
+                    std::collections::HashSet::new();
+                let mut seen_private: std::collections::HashSet<(PathBuf, PathBuf)> = std::collections::HashSet::new();
+                let mut seen_dotenv: std::collections::HashSet<(PathBuf, PathBuf)> = std::collections::HashSet::new();
+
                 for cmd in &analysis.commands {
-                    let eff_cwd = effective_cwd(cwd, &cmd.cwd_hint, shell, env);
-                    let base_dir = eff_cwd.as_deref().unwrap_or(cwd);
-                    for (word, raw) in cmd.words.iter().zip(cmd.raw_words.iter()) {
+                    let base_dir = cmd.cwd.as_path().unwrap_or(cwd);
+                    let pattern_indices = search_pattern_indices(&cmd.words);
+                    for (arg_idx, (word, raw)) in cmd.words.iter().zip(cmd.raw_words.iter()).enumerate() {
+                        let skip_dotenv = arg_idx == 0 || pattern_indices.contains(&arg_idx);
+                        if !seen_args.insert((base_dir, word.as_str(), raw.as_str(), skip_dotenv)) {
+                            continue;
+                        }
                         for candidate in path_candidates(word, raw) {
-                            let Some(expanded) = path_policy::expand_shell_path(&candidate, shell, base_dir, env)
-                            else {
-                                continue;
-                            };
-                            if let Some(label) =
-                                path_policy::match_private(base_dir, &expanded, &extra_private, &[], env)
-                            {
-                                return Some(format!("Touches a private location ({label})."));
-                            }
-                            if path_policy::is_dotenv_path(base_dir, &expanded) {
-                                return Some("Reads a .env file.".into());
+                            match path_policy::expand_shell_path_partial(&candidate, shell, base_dir, env) {
+                                ExpandedPath::Exact(expanded) => {
+                                    if seen_private.insert((base_dir.to_path_buf(), expanded.clone()))
+                                        && let Some(label) = private_matcher.match_path(base_dir, &expanded)
+                                    {
+                                        return Some(format!("Touches a private location ({label})."));
+                                    }
+                                    if !skip_dotenv
+                                        && seen_dotenv.insert((base_dir.to_path_buf(), expanded.clone()))
+                                        && path_policy::is_dotenv_path(base_dir, &expanded)
+                                    {
+                                        return Some("Reads a .env file.".into());
+                                    }
+                                }
+                                ExpandedPath::Prefix(prefix) => {
+                                    if seen_private.insert((base_dir.to_path_buf(), prefix.clone()))
+                                        && let Some(label) = private_matcher.match_path(base_dir, &prefix)
+                                    {
+                                        return Some(format!("Touches a private location ({label})."));
+                                    }
+                                }
+                                ExpandedPath::Unknown => {}
                             }
                         }
                     }
                 }
 
                 for target in &analysis.read_redirects {
-                    if let RedirectTarget::Path { text, cwd_hint } = target {
-                        let eff_cwd = effective_cwd(cwd, cwd_hint, shell, env);
-                        let base_dir = eff_cwd.as_deref().unwrap_or(cwd);
-                        if let Some(expanded) = path_policy::expand_shell_path(text, shell, base_dir, env) {
-                            if let Some(label) =
-                                path_policy::match_private(base_dir, &expanded, &extra_private, &[], env)
-                            {
-                                return Some(format!("Touches a private location ({label})."));
+                    if let RedirectTarget::Path { text, cwd: redir_cwd } = target {
+                        let base_dir = redir_cwd.as_path().unwrap_or(cwd);
+                        match path_policy::expand_shell_path_partial(text, shell, base_dir, env) {
+                            ExpandedPath::Exact(expanded) => {
+                                if let Some(label) = private_matcher.match_path(base_dir, &expanded) {
+                                    return Some(format!("Touches a private location ({label})."));
+                                }
+                                if path_policy::is_dotenv_path(base_dir, &expanded) {
+                                    return Some("Reads a .env file.".into());
+                                }
                             }
-                            if path_policy::is_dotenv_path(base_dir, &expanded) {
-                                return Some("Reads a .env file.".into());
+                            ExpandedPath::Prefix(prefix) => {
+                                if let Some(label) = private_matcher.match_path(base_dir, &prefix) {
+                                    return Some(format!("Touches a private location ({label})."));
+                                }
                             }
+                            ExpandedPath::Unknown => {}
                         }
                     }
                 }
 
-                for target in &analysis.write_redirects {
-                    match target {
-                        RedirectTarget::Discard => {}
-                        RedirectTarget::Dynamic(_) => {
-                            if !self.auto {
-                                return Some("Redirects output to an unresolved path.".into());
-                            }
-                        }
-                        RedirectTarget::Path { text, cwd_hint } => {
-                            let eff_cwd = effective_cwd(cwd, cwd_hint, shell, env);
-                            let base_dir = match eff_cwd.as_deref() {
-                                Some(dir) => dir,
-                                None if !Path::new(text).is_absolute() && !text.starts_with('~') => {
-                                    if !self.auto {
-                                        return Some("Redirects output to an unresolved path.".into());
+                if !analysis.write_redirects.is_empty() {
+                    let temp_dirs = path_policy::temp_roots(env);
+                    for target in &analysis.write_redirects {
+                        match target {
+                            RedirectTarget::Discard | RedirectTarget::Dynamic(_) => {}
+                            RedirectTarget::Path { text, cwd: redir_cwd } => {
+                                // Relative redirect after an unknown `cd`: script does not show destination.
+                                let base_dir = match redir_cwd.as_path() {
+                                    Some(dir) => dir,
+                                    None if !Path::new(text).is_absolute() && !text.starts_with('~') => continue,
+                                    None => cwd,
+                                };
+                                match path_policy::expand_shell_path_partial(text, shell, base_dir, env) {
+                                    ExpandedPath::Unknown => {}
+                                    ExpandedPath::Exact(expanded) => {
+                                        if let Some(label) = private_matcher.match_path(base_dir, &expanded) {
+                                            return Some(format!("Redirects output to a private location ({label})."));
+                                        }
+                                        let full =
+                                            if expanded.is_absolute() { expanded } else { base_dir.join(&expanded) };
+                                        let full_str = full.to_string_lossy();
+                                        let Some((root, rel)) = path_policy::inside_allowed_with_temps(
+                                            cwd,
+                                            &self.allowed_folders,
+                                            &temp_dirs,
+                                            &full_str,
+                                        ) else {
+                                            if !self.auto {
+                                                return Some("Redirects output outside the working folder.".into());
+                                            }
+                                            continue;
+                                        };
+                                        if let Some(prot) = path_policy::match_protected_relative(&rel) {
+                                            return Some(format!("Redirects output to a protected file ({prot})."));
+                                        }
+                                        if path_policy::matches_git_pointer_target(
+                                            &root,
+                                            &path_policy::resolve_path(&root, &rel),
+                                        ) {
+                                            return Some("Redirects output to a protected file (.git).".into());
+                                        }
                                     }
-                                    continue;
+                                    ExpandedPath::Prefix(prefix) => {
+                                        if let Some(label) = private_matcher.match_path(base_dir, &prefix) {
+                                            return Some(format!("Redirects output to a private location ({label})."));
+                                        }
+                                        let full = if prefix.is_absolute() { prefix } else { base_dir.join(&prefix) };
+                                        let full_str = full.to_string_lossy();
+                                        let Some((root, rel)) = path_policy::prefix_inside_allowed_with_temps(
+                                            cwd,
+                                            &self.allowed_folders,
+                                            &temp_dirs,
+                                            &full_str,
+                                        ) else {
+                                            if !self.auto {
+                                                return Some("Redirects output outside the working folder.".into());
+                                            }
+                                            continue;
+                                        };
+                                        if let Some(prot) = path_policy::match_protected_relative(&rel) {
+                                            return Some(format!("Redirects output to a protected file ({prot})."));
+                                        }
+                                        if path_policy::matches_git_pointer_target(
+                                            &root,
+                                            &path_policy::resolve_path(&root, &rel),
+                                        ) {
+                                            return Some("Redirects output to a protected file (.git).".into());
+                                        }
+                                    }
                                 }
-                                None => cwd,
-                            };
-                            let Some(expanded) = path_policy::expand_shell_path(text, shell, base_dir, env) else {
-                                if !self.auto {
-                                    return Some("Redirects output to an unresolved path.".into());
-                                }
-                                continue;
-                            };
-                            if let Some(label) =
-                                path_policy::match_private(base_dir, &expanded, &extra_private, &[], env)
-                            {
-                                return Some(format!("Redirects output to a private location ({label})."));
-                            }
-                            let full = if expanded.is_absolute() { expanded } else { base_dir.join(&expanded) };
-                            let full_str = full.to_string_lossy();
-                            let Some((root, rel)) = path_policy::inside_allowed(cwd, &self.allowed_folders, &full_str)
-                            else {
-                                // In auto mode the OS sandbox enforces outside write confinement;
-                                // outside auto mode (e.g. Allow all tools) an outside redirect asks.
-                                if !self.auto {
-                                    return Some("Redirects output outside the working folder.".into());
-                                }
-                                continue;
-                            };
-                            if let Some(prot) = path_policy::match_protected_relative(&rel) {
-                                return Some(format!("Redirects output to a protected file ({prot})."));
-                            }
-                            if path_policy::matches_git_pointer_target(&root, &path_policy::resolve_path(&root, &rel)) {
-                                return Some("Redirects output to a protected file (.git).".into());
                             }
                         }
                     }
@@ -718,10 +835,18 @@ impl Rules {
                 let Some(path) = input["file_path"].as_str() else {
                     return Some("File path is missing.".into());
                 };
-                if let Some(label) = path_policy::match_private_str(cwd, path, &extra_private, &[], env) {
+                let private_matcher = PrivateMatcher::new(&extra_private, &[], env);
+                if let Some(label) = private_matcher.match_str(cwd, path, env) {
                     return Some(format!("Touches a private location ({label})."));
                 }
-                let Some((root, rel)) = path_policy::inside_allowed(cwd, &self.allowed_folders, path) else {
+                let tool_path = path_policy::resolve_tool_path(cwd, path, env);
+                let temp_dirs = if self.all_tools || self.auto { path_policy::temp_roots(env) } else { Vec::new() };
+                let Some((root, rel)) = path_policy::inside_allowed_with_temps(
+                    cwd,
+                    &self.allowed_folders,
+                    &temp_dirs,
+                    &tool_path.to_string_lossy(),
+                ) else {
                     return Some("Writes outside the working folder.".into());
                 };
                 if let Some(prot) = path_policy::match_protected_relative(&rel) {
@@ -738,16 +863,13 @@ impl Rules {
                     _ => input["path"].as_str().or(Some(".")),
                 };
                 let raw = raw?;
-                if let Some(label) = path_policy::match_private_str(cwd, raw, &extra_private, &self.readable, env) {
+                let private_matcher = PrivateMatcher::new(&extra_private, &self.readable, env);
+                if let Some(label) = private_matcher.match_str(cwd, raw, env) {
                     return Some(format!("Touches a private location ({label})."));
                 }
                 if matches!(name, "Read" | "Grep") {
-                    if path_policy::is_dotenv_path(cwd, Path::new(raw)) {
-                        return Some("Reads a .env file.".into());
-                    }
-                    if let Some(expanded) = path_policy::expand_tilde_str(raw, env)
-                        && path_policy::is_dotenv_path(cwd, &expanded)
-                    {
+                    let tool_path = path_policy::resolve_tool_path(cwd, raw, env);
+                    if path_policy::is_dotenv_path(cwd, &tool_path) {
                         return Some("Reads a .env file.".into());
                     }
                 }
@@ -764,9 +886,14 @@ impl Rules {
 
     /// Like [`Self::allows`], with an explicit [`EnvView`] for deterministic tests.
     pub fn allows_with_env(&self, cwd: &Path, shell: Shell, name: &str, input: &Value, env: &EnvView) -> bool {
+        let reason = self.ask_reason_with_env(cwd, shell, name, input, env);
+        self.allows_with_reason(cwd, shell, name, input, reason.as_deref())
+    }
+
+    fn allows_with_reason(&self, cwd: &Path, shell: Shell, name: &str, input: &Value, reason: Option<&str>) -> bool {
         match name {
             bash::NAME => {
-                if self.ask_reason_with_env(cwd, shell, name, input, env).is_some() {
+                if reason.is_some() {
                     return false;
                 }
                 if self.auto && crate::sandbox::available().is_ok() {
@@ -785,7 +912,7 @@ impl Rules {
                 commands.iter().all(|words| self.commands.iter().any(|rule| matches_command(shell, words, rule)))
             }
             "Write" | "Edit" => {
-                if self.ask_reason_with_env(cwd, shell, name, input, env).is_some() {
+                if reason.is_some() {
                     return false;
                 }
                 if self.all_tools || self.folder_edits || self.auto {
@@ -794,7 +921,7 @@ impl Rules {
                 let Some(rel) = input["file_path"].as_str().and_then(|p| inside(cwd, p)) else { return false };
                 self.paths.iter().any(|(_, m)| m.is_match(&rel))
             }
-            "Read" | "Grep" | "Glob" => self.ask_reason_with_env(cwd, shell, name, input, env).is_none(),
+            "Read" | "Grep" | "Glob" => reason.is_none(),
             _ if self.all_tools
                 && (name.starts_with(crate::mcp::PREFIX) || matches!(name, "WebFetch" | "WebSearch")) =>
             {
@@ -1087,23 +1214,118 @@ fn script_mentions_path(script: &str, path: &str) -> bool {
     }
 }
 
-fn effective_cwd(cwd: &Path, hint: &CwdHint, shell: Shell, env: &EnvView) -> Option<PathBuf> {
-    match hint {
-        CwdHint::Original => Some(cwd.to_path_buf()),
-        CwdHint::Unknown => None,
-        CwdHint::Known(steps) => {
-            let mut cur = cwd.to_path_buf();
-            for step in steps {
-                let expanded = path_policy::expand_shell_path(step, shell, &cur, env)?;
-                if expanded.is_absolute() {
-                    cur = expanded;
-                } else {
-                    cur = cur.join(expanded);
-                }
+/// Returns indices in `words` that are search-pattern arguments of common search commands
+/// (`rg`, `grep`, `egrep`, `fgrep`, `ag`, `ack`, `git grep`, `Select-String`, `sls`, `findstr`),
+/// so search patterns like `rg '.env' src` or `grep -r "\.env\." docs` are not treated as files.
+fn search_pattern_indices(words: &[String]) -> Vec<usize> {
+    let Some(first) = words.first() else { return Vec::new() };
+    let prog = program_name(first);
+    let start = if matches!(
+        prog.as_str(),
+        "rg" | "grep" | "egrep" | "fgrep" | "ag" | "ack" | "select-string" | "sls" | "findstr"
+    ) {
+        1
+    } else if prog == "git" {
+        let mut i = 1;
+        while i < words.len() {
+            let w = &words[i];
+            if w == "grep" {
+                break;
             }
-            Some(cur)
+            if matches!(w.as_str(), "-C" | "-c" | "--git-dir" | "--work-tree") {
+                i += 2;
+            } else if w.starts_with('-') {
+                i += 1;
+            } else {
+                return Vec::new();
+            }
         }
+        if words.get(i).is_some_and(|w| w == "grep") {
+            i + 1
+        } else {
+            return Vec::new();
+        }
+    } else {
+        return Vec::new();
+    };
+
+    const POSIX_VALUE_OPTS: &[&str] = &[
+        "-g",
+        "--glob",
+        "--iglob",
+        "-t",
+        "--type",
+        "-T",
+        "--type-not",
+        "-A",
+        "-B",
+        "-C",
+        "-m",
+        "--max-count",
+        "--max-depth",
+        "-j",
+        "--threads",
+        "--color",
+        "--encoding",
+        "--include",
+        "--exclude",
+        "--exclude-dir",
+    ];
+    const PS_VALUE_OPTS: &[&str] = &["-context", "-include", "-exclude", "-encoding"];
+
+    let is_ps_cmd = matches!(prog.as_str(), "select-string" | "sls");
+    let mut out = Vec::new();
+    let mut saw_pattern = false;
+    let mut after_double_dash = false;
+    let mut i = start;
+    while i < words.len() {
+        let w = &words[i];
+        let low = w.to_ascii_lowercase();
+        if !after_double_dash && w == "--" {
+            after_double_dash = true;
+            i += 1;
+            continue;
+        }
+        if !after_double_dash {
+            let is_pattern_opt = matches!(w.as_str(), "-e" | "--regexp")
+                || (is_ps_cmd && low == "-pattern")
+                || (prog == "findstr" && low == "/c");
+            if is_pattern_opt {
+                saw_pattern = true;
+                if i + 1 < words.len() {
+                    out.push(i + 1);
+                }
+                i += 2;
+                continue;
+            }
+            if w.starts_with("--regexp=") || w.starts_with("-e=") || (is_ps_cmd && low.starts_with("-pattern:")) {
+                saw_pattern = true;
+                out.push(i);
+                i += 1;
+                continue;
+            }
+            if matches!(w.as_str(), "-f" | "--file") {
+                // `-f FILE` supplies patterns from a file: do NOT skip `i + 1`!
+                saw_pattern = true;
+                i += 2;
+                continue;
+            }
+            if POSIX_VALUE_OPTS.contains(&w.as_str()) || (is_ps_cmd && PS_VALUE_OPTS.contains(&low.as_str())) {
+                i += 2;
+                continue;
+            }
+            if w.starts_with('-') || (prog == "findstr" && w.starts_with('/')) {
+                i += 1;
+                continue;
+            }
+        }
+        if !saw_pattern {
+            out.push(i);
+            saw_pattern = true;
+        }
+        i += 1;
     }
+    out
 }
 
 /// Extracts path-like candidates from a single command argument `(word, raw_word)`:

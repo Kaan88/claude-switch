@@ -52,6 +52,10 @@ impl EnvView {
         Self { overrides: Some(map) }
     }
 
+    pub fn is_isolated(&self) -> bool {
+        self.overrides.is_some()
+    }
+
     pub fn get(&self, key: &str) -> Option<String> {
         if let Some(map) = &self.overrides {
             if let Some(v) = map.get(key) {
@@ -224,6 +228,51 @@ fn push_unique_path(out: &mut Vec<PathBuf>, path: PathBuf) {
     }
 }
 
+/// Precomputed private-location matcher so `private_roots` is resolved once per analysis
+/// rather than once per argument token.
+#[derive(Debug, Clone)]
+pub struct PrivateMatcher {
+    roots: Vec<PrivateRoot>,
+    readable: Vec<PathBuf>,
+}
+
+impl PrivateMatcher {
+    pub fn new(extra_private: &[PathBuf], readable: &[PathBuf], env: &EnvView) -> Self {
+        Self { roots: private_roots(extra_private, env), readable: readable.to_vec() }
+    }
+
+    pub fn match_path(&self, cwd: &Path, path: &Path) -> Option<&'static str> {
+        let joined = if path.is_absolute() { path.to_path_buf() } else { cwd.join(path) };
+        let lexical = normalize_lexical(&joined);
+        let resolved = resolve_path(cwd, path);
+
+        let has_parent_dir = path.components().any(|c| c == Component::ParentDir);
+        if !has_parent_dir && is_under_any(&resolved, &self.readable) && is_under_any(&lexical, &self.readable) {
+            return None;
+        }
+
+        for candidate in [&resolved, &lexical] {
+            for root in &self.roots {
+                if path_contains(&root.path, candidate) {
+                    return Some(root.label);
+                }
+            }
+        }
+        None
+    }
+
+    pub fn match_str(&self, cwd: &Path, raw: &str, env: &EnvView) -> Option<&'static str> {
+        let tool_path = resolve_tool_path(cwd, raw, env);
+        if let Some(label) = self.match_path(cwd, &tool_path) {
+            return Some(label);
+        }
+        if tool_path != Path::new(raw) {
+            return self.match_path(cwd, Path::new(raw));
+        }
+        None
+    }
+}
+
 /// Checks if `path` (raw or resolved through symlinks and `..`) falls inside any private root,
 /// skipping Switch's explicitly `readable` paths (such as `own/AGENTS.md` and `own/skills`) when
 /// the resolved path stays inside `readable`.
@@ -234,24 +283,7 @@ pub fn match_private(
     readable: &[PathBuf],
     env: &EnvView,
 ) -> Option<&'static str> {
-    let joined = if path.is_absolute() { path.to_path_buf() } else { cwd.join(path) };
-    let lexical = normalize_lexical(&joined);
-    let resolved = resolve_path(cwd, path);
-
-    let has_parent_dir = path.components().any(|c| c == Component::ParentDir);
-    if !has_parent_dir && is_under_any(&resolved, readable) && is_under_any(&lexical, readable) {
-        return None;
-    }
-
-    let roots = private_roots(extra_private, env);
-    for candidate in [&resolved, &lexical] {
-        for root in &roots {
-            if path_contains(&root.path, candidate) {
-                return Some(root.label);
-            }
-        }
-    }
-    None
+    PrivateMatcher::new(extra_private, readable, env).match_path(cwd, path)
 }
 
 /// Like [`match_private`], for a raw path string that may begin with `~` (e.g. from Read/Grep/Glob/Write/Edit).
@@ -262,34 +294,87 @@ pub fn match_private_str(
     readable: &[PathBuf],
     env: &EnvView,
 ) -> Option<&'static str> {
-    if let Some(label) = match_private(cwd, Path::new(raw), extra_private, readable, env) {
-        return Some(label);
-    }
-    if let Some(expanded) = expand_tilde_str(raw, env)
-        && let Some(label) = match_private(cwd, &expanded, extra_private, readable, env)
-    {
-        return Some(label);
-    }
-    None
+    PrivateMatcher::new(extra_private, readable, env).match_str(cwd, raw, env)
 }
 
-/// Whether `path` (or its resolved target) is a `.env` file, excluding `.env.example` / `*.env.example`.
+/// Resolves a native tool path (`Read`, `Grep`, `Glob`, `Write`, `Edit`) uniformly for both
+/// permission checks and tool execution: expands leading `~` against `env`, otherwise joins
+/// relative paths onto `cwd`.
+pub fn resolve_tool_path(cwd: &Path, raw: &str, env: &EnvView) -> PathBuf {
+    if let Some(expanded) = expand_tilde_str(raw, env) {
+        return expanded;
+    }
+    let p = Path::new(raw);
+    if p.is_absolute() { p.to_path_buf() } else { cwd.join(p) }
+}
+
+/// System temporary directories (`GetTempPath` / `std::env::temp_dir`, `$TMPDIR`, `$TEMP`,
+/// `$TMP`, and `/tmp`, `/var/tmp` on Unix), canonicalized and deduplicated.
+pub fn temp_roots(env: &EnvView) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    let mut push_dir = |p: PathBuf| {
+        if p.as_os_str().is_empty() {
+            return;
+        }
+        if let Some(canon) = canonical_dir(&p) {
+            push_unique_path(&mut out, canon);
+        } else {
+            push_unique_path(&mut out, normalize_lexical(&p));
+        }
+    };
+    if !env.is_isolated() {
+        push_dir(std::env::temp_dir());
+    }
+    for var in ["TMPDIR", "TEMP", "TMP"] {
+        if let Some(v) = env.get(var)
+            && !v.trim().is_empty()
+        {
+            push_dir(PathBuf::from(v));
+        }
+    }
+    #[cfg(unix)]
+    if !env.is_isolated() {
+        push_dir(PathBuf::from("/tmp"));
+        push_dir(PathBuf::from("/var/tmp"));
+    }
+    out
+}
+
+/// Whether `path` (or its resolved target) is a `.env` file, excluding `.example`, `.sample`,
+/// and `.template` variants.
 pub fn is_dotenv_path(cwd: &Path, path: &Path) -> bool {
     let joined = if path.is_absolute() { path.to_path_buf() } else { cwd.join(path) };
     let resolved = resolve_path(cwd, path);
     is_dotenv_name(path) || is_dotenv_name(&joined) || is_dotenv_name(&resolved)
 }
 
+/// Recognizes only `.env`, `.env.<name>`, and `<name>.env` filenames, excluding `.example`,
+/// `.sample`, and `.template` variants and code identifiers like `process.env.NODE_ENV`.
 pub fn is_dotenv_name(path: &Path) -> bool {
     let Some(name) = path.file_name().and_then(|n| n.to_str()) else { return false };
     let lower = name.to_ascii_lowercase();
-    if lower == ".env.example" || lower.ends_with(".env.example") {
+    if lower.contains(' ') {
         return false;
     }
-    lower == ".env"
-        || lower.starts_with(".env.")
-        || (lower.ends_with(".env") && !lower.contains(' '))
-        || (lower.contains(".env.") && !lower.contains(' '))
+    if lower == ".env" {
+        return true;
+    }
+    if let Some(suffix) = lower.strip_prefix(".env.") {
+        return !suffix.is_empty()
+            && !matches!(suffix, "example" | "sample" | "template")
+            && !suffix.ends_with(".example")
+            && !suffix.ends_with(".sample")
+            && !suffix.ends_with(".template");
+    }
+    if let Some(prefix) = lower.strip_suffix(".env") {
+        return !prefix.is_empty()
+            && !matches!(prefix, "example" | "sample" | "template")
+            && !prefix.ends_with(".example")
+            && !prefix.ends_with(".sample")
+            && !prefix.ends_with(".template")
+            && !prefix.contains('.');
+    }
+    false
 }
 
 /// Checks whether writing to `path` touches a protected project file/folder (e.g. `.git`,
@@ -342,23 +427,57 @@ pub fn matches_git_pointer_target(cwd: &Path, resolved: &Path) -> bool {
     false
 }
 
-/// Checks whether `path` is inside `cwd` or any of `allowed_folders`, returning `(root, rel_path)`
-/// when inside. Links (including dangling links) and `..` are resolved before comparing.
+/// Checks whether `path` is inside `cwd` or any of `allowed_folders` (or `temp_dirs` when
+/// provided), returning `(root, rel_path)` when inside. Links (including dangling links) and
+/// `..` are resolved before comparing.
 pub fn inside_allowed(cwd: &Path, allowed_folders: &[PathBuf], path: &str) -> Option<(PathBuf, PathBuf)> {
+    inside_allowed_with_temps(cwd, allowed_folders, &[], path)
+}
+
+/// Like [`inside_allowed`], also permitting resolved destinations inside `temp_dirs`.
+/// When `allow_dir_itself` is true (for checking a visible directory prefix such as `../reports`
+/// from `../reports/$name.log`), matching a root directory itself (`rel` empty) also counts as
+/// inside that root.
+pub fn inside_allowed_with_temps(
+    cwd: &Path,
+    allowed_folders: &[PathBuf],
+    temp_dirs: &[PathBuf],
+    path: &str,
+) -> Option<(PathBuf, PathBuf)> {
+    inside_roots(cwd, allowed_folders, temp_dirs, path, false)
+}
+
+/// Like [`inside_allowed_with_temps`], permitting a directory prefix that equals a root itself.
+pub fn prefix_inside_allowed_with_temps(
+    cwd: &Path,
+    allowed_folders: &[PathBuf],
+    temp_dirs: &[PathBuf],
+    path: &str,
+) -> Option<(PathBuf, PathBuf)> {
+    inside_roots(cwd, allowed_folders, temp_dirs, path, true)
+}
+
+fn inside_roots(
+    cwd: &Path,
+    allowed_folders: &[PathBuf],
+    temp_dirs: &[PathBuf],
+    path: &str,
+    allow_root_itself: bool,
+) -> Option<(PathBuf, PathBuf)> {
     let cwd_real = canonical_dir(cwd)?;
     let full = if Path::new(path).is_absolute() { PathBuf::from(path) } else { cwd_real.join(path) };
     let resolved = resolve_strict_for_write(&full)?;
 
     if let Some(rel) = strip_prefix_platform(&resolved, &cwd_real)
-        && !rel.as_os_str().is_empty()
+        && (allow_root_itself || !rel.as_os_str().is_empty())
     {
         return Some((cwd_real, rel));
     }
 
-    for folder in allowed_folders {
-        let Some(root_real) = canonical_dir(folder) else { continue };
+    for folder in allowed_folders.iter().chain(temp_dirs.iter()) {
+        let root_real = canonical_dir(folder).unwrap_or_else(|| normalize_lexical(folder));
         if let Some(rel) = strip_prefix_platform(&resolved, &root_real)
-            && !rel.as_os_str().is_empty()
+            && (allow_root_itself || !rel.as_os_str().is_empty())
         {
             return Some((root_real, rel));
         }
@@ -540,14 +659,35 @@ fn component_eq(a: Component<'_>, b: Component<'_>) -> bool {
     if cfg!(windows) { a.as_os_str().eq_ignore_ascii_case(b.as_os_str()) } else { a == b }
 }
 
+/// Result of expanding a shell path token with known home and environment variables.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ExpandedPath {
+    /// Every variable in the path resolved cleanly.
+    Exact(PathBuf),
+    /// An unknown variable appeared partway through, leaving a visible directory prefix before it
+    /// (e.g. `../reports/$name.log` -> `../reports`, `$HOME/.ssh/$key` -> `<home>/.ssh`).
+    Prefix(PathBuf),
+    /// No visible path prefix precedes the unknown variable (e.g. `$out` or `$name.log`).
+    Unknown,
+}
+
 /// Expands `~`, `$VAR`, `${VAR}`, `$env:VAR`, `${env:VAR}`, and `%VAR%` inside a shell path token.
 /// Returns `None` if an unknown variable expansion remains in the path.
 pub fn expand_shell_path(raw: &str, shell: Shell, cwd: &Path, env: &EnvView) -> Option<PathBuf> {
+    match expand_shell_path_partial(raw, shell, cwd, env) {
+        ExpandedPath::Exact(p) => Some(p),
+        ExpandedPath::Prefix(_) | ExpandedPath::Unknown => None,
+    }
+}
+
+/// Like [`expand_shell_path`], preserving the visible directory prefix before the first
+/// unresolved variable (e.g. `../reports/$name.log` -> `Prefix("../reports")`).
+pub fn expand_shell_path_partial(raw: &str, shell: Shell, cwd: &Path, env: &EnvView) -> ExpandedPath {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
-        return None;
+        return ExpandedPath::Unknown;
     }
-    let mut expanded = expand_env_vars(trimmed, shell, cwd, env)?;
+    let (mut expanded, partial) = expand_env_vars_partial(trimmed, shell, cwd, env);
     if shell == Shell::PowerShell {
         // PowerShell allows quotes around individual path segments (e.g. `...\Chrome\"User Data"`)
         // and uses `\` as a path separator even when analyzed on Unix.
@@ -558,14 +698,54 @@ pub fn expand_shell_path(raw: &str, shell: Shell, cwd: &Path, env: &EnvView) -> 
             expanded = expanded.replace('\\', "/");
         }
     }
+    if (cfg!(windows) || env.is_isolated()) && shell == Shell::Bash {
+        // Git Bash / MSYS2 (and isolated tests) map `/tmp` to the configured temporary directory.
+        let rest = if expanded == "/tmp" { Some("") } else { expanded.strip_prefix("/tmp/") };
+        if let Some(rest) = rest {
+            let base = env
+                .get("TMPDIR")
+                .or_else(|| env.get("TEMP"))
+                .or_else(|| env.get("TMP"))
+                .filter(|s| !s.trim().is_empty())
+                .map(PathBuf::from)
+                .or_else(|| (!env.is_isolated()).then(std::env::temp_dir));
+            if let Some(base) = base {
+                expanded = if rest.is_empty() && expanded.ends_with('/') {
+                    format!("{}/", base.to_string_lossy())
+                } else if rest.is_empty() {
+                    base.to_string_lossy().into_owned()
+                } else {
+                    base.join(rest).to_string_lossy().into_owned()
+                };
+            }
+        }
+    }
+    if partial {
+        // Keep only complete directory components before the unknown expansion.
+        let Some(last_sep) = expanded.rfind(['/', '\\']) else {
+            return ExpandedPath::Unknown;
+        };
+        let dir_part = if last_sep == 0 { &expanded[..1] } else { &expanded[..last_sep] };
+        if dir_part.is_empty() {
+            return ExpandedPath::Unknown;
+        }
+        if let Some(tilde) = expand_tilde_str(dir_part, env) {
+            return ExpandedPath::Prefix(tilde);
+        }
+        if dir_part.starts_with('~')
+            && (dir_part.len() == 1 || dir_part.starts_with("~/") || dir_part.starts_with("~\\"))
+        {
+            return ExpandedPath::Unknown;
+        }
+        return ExpandedPath::Prefix(PathBuf::from(dir_part));
+    }
     if let Some(tilde) = expand_tilde_str(&expanded, env) {
-        return Some(tilde);
+        return ExpandedPath::Exact(tilde);
     }
-    // Unresolved tilde (no home env) or unresolved command substitution.
     if expanded.starts_with('~') && (expanded.len() == 1 || expanded.starts_with("~/") || expanded.starts_with("~\\")) {
-        return None;
+        return ExpandedPath::Unknown;
     }
-    Some(PathBuf::from(expanded))
+    ExpandedPath::Exact(PathBuf::from(expanded))
 }
 
 /// Expands leading `~`, `~/...`, or `~\...` against `env`'s home directory.
@@ -579,7 +759,7 @@ pub fn expand_tilde_str(raw: &str, env: &EnvView) -> Option<PathBuf> {
     None
 }
 
-fn expand_env_vars(input: &str, shell: Shell, cwd: &Path, env: &EnvView) -> Option<String> {
+fn expand_env_vars_partial(input: &str, shell: Shell, cwd: &Path, env: &EnvView) -> (String, bool) {
     let mut out = String::with_capacity(input.len());
     let bytes = input.as_bytes();
     let mut i = 0;
@@ -602,7 +782,9 @@ fn expand_env_vars(input: &str, shell: Shell, cwd: &Path, env: &EnvView) -> Opti
                 continue;
             }
             if bytes[i + 1] == b'{' {
-                let close = input[i + 2..].find('}')?;
+                let Some(close) = input[i + 2..].find('}') else {
+                    return (out, true);
+                };
                 let inner = &input[i + 2..i + 2 + close];
                 let var = inner
                     .strip_prefix("env:")
@@ -610,15 +792,17 @@ fn expand_env_vars(input: &str, shell: Shell, cwd: &Path, env: &EnvView) -> Opti
                     .or_else(|| inner.strip_prefix("Env:"))
                     .unwrap_or(inner);
                 if !is_simple_var_name(var) {
-                    return None;
+                    return (out, true);
                 }
-                let val = lookup(var)?;
+                let Some(val) = lookup(var) else {
+                    return (out, true);
+                };
                 out.push_str(&val);
                 i = i + 2 + close + 1;
                 continue;
             }
             if bytes[i + 1] == b'(' {
-                return None;
+                return (out, true);
             }
             // PowerShell `$env:NAME`
             if shell == Shell::PowerShell && input[i + 1..].get(..4).is_some_and(|p| p.eq_ignore_ascii_case("env:")) {
@@ -628,9 +812,11 @@ fn expand_env_vars(input: &str, shell: Shell, cwd: &Path, env: &EnvView) -> Opti
                     end += 1;
                 }
                 if end == start {
-                    return None;
+                    return (out, true);
                 }
-                let val = lookup(&input[start..end])?;
+                let Some(val) = lookup(&input[start..end]) else {
+                    return (out, true);
+                };
                 out.push_str(&val);
                 i = end;
                 continue;
@@ -641,7 +827,9 @@ fn expand_env_vars(input: &str, shell: Shell, cwd: &Path, env: &EnvView) -> Opti
                 while end < bytes.len() && is_var_char(bytes[end]) {
                     end += 1;
                 }
-                let val = lookup(&input[start..end])?;
+                let Some(val) = lookup(&input[start..end]) else {
+                    return (out, true);
+                };
                 out.push_str(&val);
                 i = end;
                 continue;
@@ -664,11 +852,13 @@ fn expand_env_vars(input: &str, shell: Shell, cwd: &Path, env: &EnvView) -> Opti
                 continue;
             }
         }
-        let ch = input[i..].chars().next()?;
+        let Some(ch) = input[i..].chars().next() else {
+            return (out, true);
+        };
         out.push(ch);
         i += ch.len_utf8();
     }
-    Some(out)
+    (out, false)
 }
 
 fn is_var_start(b: u8) -> bool {

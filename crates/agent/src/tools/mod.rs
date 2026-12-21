@@ -69,8 +69,9 @@ pub struct Context {
     /// Write and Edit calls a rule let run unasked, by call id: checked again just before they
     /// write, since a link made after the decision could lead out of the folder.
     folder_calls: Arc<Mutex<std::collections::HashSet<String>>>,
-    /// Read/Grep/Glob calls explicitly approved by the user after a private/.env prompt.
-    approved_reads: Arc<Mutex<std::collections::HashSet<String>>>,
+    /// Read/Grep/Glob calls explicitly approved by the user after a private/.env prompt,
+    /// bound to the resolved path that was approved.
+    approved_reads: Arc<Mutex<HashMap<String, PathBuf>>>,
     /// Folders the tools never read: Switch's settings folder, which holds the keys on Linux.
     pub private: Vec<PathBuf>,
     capture_space: capture_space::CaptureSpace,
@@ -257,11 +258,11 @@ impl Context {
         self.folder_calls.clone()
     }
 
-    pub(crate) fn approved_reads(&self) -> Arc<Mutex<std::collections::HashSet<String>>> {
+    pub(crate) fn approved_reads(&self) -> Arc<Mutex<HashMap<String, PathBuf>>> {
         self.approved_reads.clone()
     }
 
-    pub(crate) fn take_approved_read(&self, request_id: &str) -> bool {
+    pub(crate) fn take_approved_read(&self, request_id: &str) -> Option<PathBuf> {
         self.approved_reads.lock().unwrap().remove(request_id)
     }
 
@@ -272,15 +273,26 @@ impl Context {
             return Ok(String::new());
         }
         let path = string(input, "file_path").unwrap_or_default();
-        let allowed_folders =
-            self.bash_rules.as_ref().map(|r| r.read().unwrap().allowed_folders.clone()).unwrap_or_default();
+        let (allowed_folders, allow_temp) = self
+            .bash_rules
+            .as_ref()
+            .map(|r| {
+                let g = r.read().unwrap();
+                (g.allowed_folders.clone(), g.all_tools || g.auto)
+            })
+            .unwrap_or_default();
         let env = crate::path_policy::EnvView::process();
-        if crate::path_policy::match_private_str(&self.cwd, path, &self.private, &[], &env).is_some() {
+        let expanded = crate::path_policy::resolve_tool_path(&self.cwd, path, &env);
+        let expanded_str = expanded.to_string_lossy();
+        if crate::path_policy::match_private_str(&self.cwd, &expanded_str, &self.private, &[], &env).is_some() {
             return Err(format!(
                 "{path} now leads to a private location (a link changed after it was allowed), so it was not written."
             ));
         }
-        let Some((root, rel)) = crate::path_policy::inside_allowed(&self.cwd, &allowed_folders, path) else {
+        let temps = if allow_temp { crate::path_policy::temp_roots(&env) } else { Vec::new() };
+        let Some((root, rel)) =
+            crate::path_policy::inside_allowed_with_temps(&self.cwd, &allowed_folders, &temps, &expanded_str)
+        else {
             return Err(format!(
                 "{path} now leads outside the working folder (a link changed after it was allowed), so it was \
                  not written. Ask again with a path inside the folder."
@@ -332,10 +344,9 @@ impl Context {
         }
     }
 
-    /// An absolute path, or one taken from the tab's folder.
+    /// An absolute path, `~`-prefixed home path, or one taken from the tab's folder.
     pub fn resolve(&self, path: &str) -> PathBuf {
-        let p = Path::new(path);
-        if p.is_absolute() { p.to_path_buf() } else { self.cwd.join(p) }
+        crate::path_policy::resolve_tool_path(&self.cwd, path, &crate::path_policy::EnvView::process())
     }
 
     pub fn note_read(&self, path: &Path) {
@@ -366,7 +377,7 @@ pub trait Handler: Send + Sync {
         &self,
         cx: &Context,
         input: &JsonObject,
-        _approved: bool,
+        _approved_target: Option<&Path>,
     ) -> std::result::Result<Vec<ContentBlock>, String> {
         self.content(cx, input)
     }
@@ -632,14 +643,18 @@ impl ToolProvider<Loaded> for Tools {
         }
         let killed = if call.name == "KillShell" { string(&input, "shell_id").map(str::to_owned) } else { None };
         let edit = matches!(call.name.as_ref(), "Write" | "Edit");
-        let approved = matches!(call.name.as_ref(), "Read" | "Grep" | "Glob") && cx.take_approved_read(request_id);
+        let approved_target = if matches!(call.name.as_ref(), "Read" | "Grep" | "Glob") {
+            cx.take_approved_read(request_id)
+        } else {
+            None
+        };
         let cancel = emit.cancel_token().clone();
         let output = tokio::task::spawn_blocking(move || {
             let _edit = if edit { cx.undo.as_ref().map(|undo| undo.edits.lock().unwrap()) } else { None };
             if cancel.is_cancelled() {
                 return Err("The tool was stopped before it ran.".into());
             }
-            handler.content_approved(&cx, &input, approved)
+            handler.content_approved(&cx, &input, approved_target.as_deref())
         })
         .await
         .unwrap_or_else(|e| Err(format!("The tool failed: {e}")));

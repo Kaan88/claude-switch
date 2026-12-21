@@ -35,21 +35,26 @@ impl Handler for Glob {
     }
 
     fn call(&self, cx: &Context, input: &serde_json::Map<String, Value>) -> Output {
-        self.find(cx, input, false)
+        self.find(cx, input, None)
     }
 
     fn content_approved(
         &self,
         cx: &Context,
         input: &serde_json::Map<String, Value>,
-        approved: bool,
+        approved_target: Option<&std::path::Path>,
     ) -> Result<Vec<rmcp::model::ContentBlock>, String> {
-        self.find(cx, input, approved).map(|text| vec![rmcp::model::ContentBlock::text(text)])
+        self.find(cx, input, approved_target).map(|text| vec![rmcp::model::ContentBlock::text(text)])
     }
 }
 
 impl Glob {
-    fn find(&self, cx: &Context, input: &serde_json::Map<String, Value>, approved: bool) -> Output {
+    fn find(
+        &self,
+        cx: &Context,
+        input: &serde_json::Map<String, Value>,
+        approved_target: Option<&std::path::Path>,
+    ) -> Output {
         let pattern = string(input, "pattern").ok_or("pattern is required.")?;
         let root = cx.resolve(string(input, "path").unwrap_or("."));
         if !visible_root(cx, &root) {
@@ -66,6 +71,8 @@ impl Glob {
             .map_err(|e| format!("Not a valid pattern: {e}"))?
             .compile_matcher();
         let mut found: Vec<(SystemTime, std::path::PathBuf)> = Vec::new();
+        let resolved = crate::path_policy::resolve_path(&cx.cwd, &root);
+        let approved = approved_target.is_some_and(|t| crate::path_policy::paths_equal(t, &resolved));
         let walker = if approved { walker_approved(cx, &root) } else { walker_for(cx, &root) };
         for entry in walker.build().flatten() {
             if !entry.file_type().is_some_and(|t| t.is_file()) {

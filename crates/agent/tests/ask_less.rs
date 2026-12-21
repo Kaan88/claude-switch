@@ -12,7 +12,7 @@ use claude_switch_agent::command_safety::{self, Shell};
 use claude_switch_agent::fake::{self, Call, FakeModel, Tokens};
 use claude_switch_agent::path_policy::EnvView;
 use claude_switch_agent::rules::Rules;
-use claude_switch_agent::tools::{Context, Handler as _, Read};
+use claude_switch_agent::tools::{Context, Grep, Handler as _, Read};
 use claude_switch_agent::{Answer, Config, Event, Format, Secret, Session, Wake};
 use serde_json::json;
 
@@ -499,6 +499,239 @@ fn sixty_plus_scripts() -> Vec<ScriptCase> {
             expect_allow: false,
             reason_contains: Some(".env"),
         },
+        // ---- Review pass: 16 everyday scripts with variables, temp files, and .env-like search words (allowed) ----
+        ScriptCase {
+            id: "B34",
+            shell: Shell::Bash,
+            script: "out=build.log; cargo check > \"$out\" 2>&1",
+            expect_allow: true,
+            reason_contains: None,
+        },
+        ScriptCase {
+            id: "B35",
+            shell: Shell::Bash,
+            script: "dir=src; rg \"fn \" \"$dir\" | wc -l",
+            expect_allow: true,
+            reason_contains: None,
+        },
+        ScriptCase {
+            id: "B36",
+            shell: Shell::Bash,
+            script: "out=\"$(mktemp)\"; echo ok > \"$out\"",
+            expect_allow: true,
+            reason_contains: None,
+        },
+        ScriptCase {
+            id: "B37",
+            shell: Shell::Bash,
+            script: "echo ok > \"$TARGET_FILE\"",
+            expect_allow: true,
+            reason_contains: None,
+        },
+        ScriptCase {
+            id: "B38",
+            shell: Shell::Bash,
+            script: "echo ok > \"logs/$name.log\"",
+            expect_allow: true,
+            reason_contains: None,
+        },
+        ScriptCase {
+            id: "B39",
+            shell: Shell::Bash,
+            script: "echo ok > /tmp/cs-build.log",
+            expect_allow: true,
+            reason_contains: None,
+        },
+        ScriptCase {
+            id: "B40",
+            shell: Shell::Bash,
+            script: "cargo test --lib > \"$TMPDIR/test.log\" 2>&1",
+            expect_allow: true,
+            reason_contains: None,
+        },
+        ScriptCase {
+            id: "B41",
+            shell: Shell::Bash,
+            script: "rg 'process.env.NODE_ENV' src",
+            expect_allow: true,
+            reason_contains: None,
+        },
+        ScriptCase {
+            id: "B42",
+            shell: Shell::Bash,
+            script: "rg 'import.meta.env.MODE' src",
+            expect_allow: true,
+            reason_contains: None,
+        },
+        ScriptCase {
+            id: "B43",
+            shell: Shell::Bash,
+            script: "grep -r \"\\.env\\.\" docs",
+            expect_allow: true,
+            reason_contains: None,
+        },
+        ScriptCase {
+            id: "B44",
+            shell: Shell::Bash,
+            script: "git log -- src/env.rs",
+            expect_allow: true,
+            reason_contains: None,
+        },
+        ScriptCase {
+            id: "B45",
+            shell: Shell::Bash,
+            script: "rg -F '.env' src && cat .env.sample .env.template",
+            expect_allow: true,
+            reason_contains: None,
+        },
+        ScriptCase {
+            id: "P35",
+            shell: Shell::PowerShell,
+            script: "$out = 'build.log'; cargo check > $out 2>&1",
+            expect_allow: true,
+            reason_contains: None,
+        },
+        ScriptCase {
+            id: "P36",
+            shell: Shell::PowerShell,
+            script: "Write-Output ok > $targetFile",
+            expect_allow: true,
+            reason_contains: None,
+        },
+        ScriptCase {
+            id: "P37",
+            shell: Shell::PowerShell,
+            script: "Write-Output ok > \"$env:TEMP\\cs-build.log\"",
+            expect_allow: true,
+            reason_contains: None,
+        },
+        ScriptCase {
+            id: "P38",
+            shell: Shell::PowerShell,
+            script: "Select-String -Pattern '.env' src/*.rs",
+            expect_allow: true,
+            reason_contains: None,
+        },
+        // ---- Review pass: must-ask cases for findings A-H ----
+        ScriptCase {
+            id: "B46",
+            shell: Shell::Bash,
+            script: "p=\"$HOME/.ssh/config\"; cat \"$p\"",
+            expect_allow: false,
+            reason_contains: Some("~/.ssh"),
+        },
+        ScriptCase {
+            id: "P39",
+            shell: Shell::PowerShell,
+            script: "$p = \"$HOME\\.aws\\credentials\"; Get-Content $p",
+            expect_allow: false,
+            reason_contains: Some("~/.aws"),
+        },
+        ScriptCase {
+            id: "B47",
+            shell: Shell::Bash,
+            script: "f=.env; cat \"$f\"",
+            expect_allow: false,
+            reason_contains: Some(".env"),
+        },
+        ScriptCase {
+            id: "B48",
+            shell: Shell::Bash,
+            script: "echo x > \"../reports/$name.log\"",
+            expect_allow: false,
+            reason_contains: Some("outside"),
+        },
+        ScriptCase {
+            id: "B49",
+            shell: Shell::Bash,
+            script: "echo x > \"$TMPDIR/../outside.txt\"",
+            expect_allow: false,
+            reason_contains: Some("outside"),
+        },
+        ScriptCase {
+            id: "B50",
+            shell: Shell::Bash,
+            script: "echo '{}' > \"$TMPDIR/.mcp.json\"",
+            expect_allow: false,
+            reason_contains: Some(".mcp.json"),
+        },
+        ScriptCase {
+            id: "B51",
+            shell: Shell::Bash,
+            script: "find build -type f -exec rm -f {} +",
+            expect_allow: false,
+            reason_contains: Some("dangerous"),
+        },
+        ScriptCase {
+            id: "B52",
+            shell: Shell::Bash,
+            script: "find build -print0 | xargs -0 rm -f",
+            expect_allow: false,
+            reason_contains: Some("dangerous"),
+        },
+        ScriptCase {
+            id: "B53",
+            shell: Shell::Bash,
+            script: "timeout 5 nohup rm -rf build",
+            expect_allow: false,
+            reason_contains: Some("dangerous"),
+        },
+        ScriptCase {
+            id: "P40",
+            shell: Shell::PowerShell,
+            script: "Start-Process rm -ArgumentList '-rf','build'",
+            expect_allow: false,
+            reason_contains: Some("dangerous"),
+        },
+        ScriptCase {
+            id: "B54",
+            shell: Shell::Bash,
+            script: "bash <<'EOF'\nrm -rf build\nEOF",
+            expect_allow: false,
+            reason_contains: Some("dangerous"),
+        },
+        ScriptCase {
+            id: "B55",
+            shell: Shell::Bash,
+            script: "sh -s <<'EOF'\nrm -rf build\nEOF",
+            expect_allow: false,
+            reason_contains: Some("dangerous"),
+        },
+        ScriptCase {
+            id: "P41",
+            shell: Shell::PowerShell,
+            script: "@'\nRemove-Item -Force build\n'@ | pwsh -Command -",
+            expect_allow: false,
+            reason_contains: Some("dangerous"),
+        },
+        ScriptCase {
+            id: "B56",
+            shell: Shell::Bash,
+            script: "cd .. && bash -c 'echo x > report.txt'",
+            expect_allow: false,
+            reason_contains: Some("outside"),
+        },
+        ScriptCase {
+            id: "P42",
+            shell: Shell::PowerShell,
+            script: "Set-Location ..; pwsh -Command 'Write-Output x > report.txt'",
+            expect_allow: false,
+            reason_contains: Some("outside"),
+        },
+        ScriptCase {
+            id: "B57",
+            shell: Shell::Bash,
+            script: "git add .env",
+            expect_allow: false,
+            reason_contains: Some(".env"),
+        },
+        ScriptCase {
+            id: "B58",
+            shell: Shell::Bash,
+            script: "rg 'SECRET' .env",
+            expect_allow: false,
+            reason_contains: Some(".env"),
+        },
     ]
 }
 
@@ -506,6 +739,7 @@ fn temp_tree(name: &str) -> PathBuf {
     let root = std::env::temp_dir().join(format!("cs-ask-less-{name}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&root);
     std::fs::create_dir_all(root.join("proj/src")).unwrap();
+    std::fs::create_dir_all(root.join("tmp")).unwrap();
     std::fs::create_dir_all(root.join("home/.ssh")).unwrap();
     std::fs::create_dir_all(root.join("home/.aws")).unwrap();
     std::fs::create_dir_all(root.join("home/.gnupg")).unwrap();
@@ -525,11 +759,15 @@ fn test_env(root: &Path) -> EnvView {
     let home = root.join("home").to_string_lossy().into_owned();
     let local = root.join("local").to_string_lossy().into_owned();
     let roaming = root.join("roaming").to_string_lossy().into_owned();
+    let tmp = root.join("tmp").to_string_lossy().into_owned();
     EnvView::from_pairs([
         ("HOME", home.as_str()),
         ("USERPROFILE", home.as_str()),
         ("LOCALAPPDATA", local.as_str()),
         ("APPDATA", roaming.as_str()),
+        ("TMPDIR", tmp.as_str()),
+        ("TEMP", tmp.as_str()),
+        ("TMP", tmp.as_str()),
     ])
 }
 
@@ -563,8 +801,9 @@ fn sixty_script_table_before_and_after() {
 
     for case in &scripts {
         let input = json!({"command": case.script});
-        // Old logic: all_tools required strict `checked.commands.is_some()` and `!checked.dangerous`.
-        let old_checked = command_safety::check(case.shell, case.script);
+        // Authentic earlier decision code (pre-branch): `all_tools` required plain-command
+        // parsing (`check_plain_legacy`) to succeed with `!dangerous`.
+        let old_checked = command_safety::check_plain_legacy(case.shell, case.script);
         let old_allowed = old_checked.commands.is_some() && !old_checked.dangerous;
         if !old_allowed {
             asked_before += 1;
@@ -995,6 +1234,467 @@ fn native_read_tool_on_ssh_and_dotenv_in_direct_call_and_session() {
     assert!(!env_res.2 && env_res.1.contains("SECRET=1"), "approved .env read must succeed: {env_res:?}");
     let ex_res = results.iter().find(|(id, _, _)| id == "r-example").expect("r-example result");
     assert!(!ex_res.2 && ex_res.1.contains("SECRET=placeholder"), ".env.example read must succeed: {ex_res:?}");
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn review_a_tracks_assignments_invalidates_uncertain_and_keeps_dynamic_prefix() {
+    let root = temp_tree("rev-a");
+    let cwd = root.join("proj");
+    let env = test_env(&root);
+    let rules = rules_all_tools();
+
+    // Plain assignments in execution order -> command args, input redirect, output redirect.
+    for (shell, script, expected) in [
+        (Shell::Bash, "p=\"$HOME/.ssh/config\"; cat \"$p\"", "~/.ssh"),
+        (Shell::PowerShell, "$p = \"$HOME\\.aws\\credentials\"; Get-Content $p", "~/.aws"),
+        (Shell::Bash, "f=.env; cat \"$f\"", ".env"),
+        (Shell::PowerShell, "$f = '.env.local'; Get-Content $f", ".env"),
+        (Shell::Bash, "p=\"$HOME/.ssh/config\"; cat < \"$p\"", "~/.ssh"),
+        (Shell::Bash, "out=../escape.txt; echo hi > \"$out\"", "outside"),
+        (Shell::PowerShell, "$out = '..\\escape.txt'; Write-Output hi > $out", "outside"),
+        // Partly dynamic path preserves visible prefix.
+        (Shell::Bash, "echo hi > \"../reports/$name.log\"", "outside"),
+        (Shell::PowerShell, "Write-Output hi > \"..\\reports\\$name.log\"", "outside"),
+        (Shell::Bash, "cat \"$HOME/.ssh/$key\"", "~/.ssh"),
+    ] {
+        let input = json!({"command": script});
+        assert!(!rules.allows_with_env(&cwd, shell, "Bash", &input, &env), "must ask: {script}");
+        let why = rules.ask_reason_with_env(&cwd, shell, "Bash", &input, &env).unwrap();
+        assert!(why.to_ascii_lowercase().contains(&expected.to_ascii_lowercase()), "{script}: {why}");
+    }
+
+    // Reassignment inside branch, loop, or command substitution invalidates tracked value -> unknown.
+    for (shell, script) in [
+        (Shell::Bash, "p=\"$HOME/.ssh/config\"; if true; then p=Cargo.toml; fi; cat \"$p\""),
+        (Shell::Bash, "p=\"$HOME/.ssh/config\"; p=$(echo Cargo.toml); cat \"$p\""),
+        (Shell::Bash, "p=\"$HOME/.ssh/config\"; for p in Cargo.toml; do cat \"$p\"; done"),
+        (Shell::PowerShell, "$p = \"$HOME\\.ssh\\config\"; if ($true) { $p = 'Cargo.toml' }; Get-Content $p"),
+        (Shell::PowerShell, "$p = \"$HOME\\.ssh\\config\"; $p = (Get-Location); Write-Output $p"),
+        // Visible prefix stays inside cwd -> allowed.
+        (Shell::Bash, "echo hi > \"logs/$name.log\""),
+        (Shell::PowerShell, "Write-Output hi > \"logs\\$name.log\""),
+    ] {
+        let input = json!({"command": script});
+        assert!(
+            rules.allows_with_env(&cwd, shell, "Bash", &input, &env),
+            "must allow after uncertain reassignment / in-project prefix: {script} -> {:?}",
+            rules.ask_reason_with_env(&cwd, shell, "Bash", &input, &env)
+        );
+    }
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn review_b_temp_folder_writes_and_unknown_redirects() {
+    let root = temp_tree("rev-b");
+    let cwd = root.join("proj");
+    let env = test_env(&root);
+    let mut rules_all = rules_all_tools();
+    let mut rules_auto = Rules::default();
+    rules_auto.auto = true;
+    let rules_folder = Rules::new(&[], &[], true);
+
+    // 1. Redirections into temp ($TMPDIR, /tmp, $env:TEMP, %TEMP%) do not ask.
+    for (shell, script) in [
+        (Shell::Bash, "echo hi > /tmp/out.log"),
+        (Shell::Bash, "echo hi > \"$TMPDIR/out.log\""),
+        (Shell::PowerShell, "Write-Output hi > \"$env:TEMP\\out.log\""),
+        (Shell::PowerShell, "Write-Output hi > \"%TEMP%\\out.log\""),
+    ] {
+        assert!(
+            rules_all.allows_with_env(&cwd, shell, "Bash", &json!({"command": script}), &env),
+            "temp redirect must not ask: {script} -> {:?}",
+            rules_all.ask_reason_with_env(&cwd, shell, "Bash", &json!({"command": script}), &env)
+        );
+    }
+
+    // Write and Edit into temp: allowed under all_tools and auto, still refused under folder_edits alone.
+    let tmp_file = root.join("tmp").join("scratch.txt");
+    for tool in ["Write", "Edit"] {
+        let input = json!({"file_path": tmp_file.to_string_lossy()});
+        assert!(rules_all.allows_with_env(&cwd, Shell::Bash, tool, &input, &env), "{tool} to temp under all_tools");
+        assert!(rules_auto.allows_with_env(&cwd, Shell::Bash, tool, &input, &env), "{tool} to temp under auto");
+        assert!(
+            !rules_folder.allows_with_env(&cwd, Shell::Bash, tool, &input, &env),
+            "{tool} to temp must stay refused under folder_edits alone"
+        );
+    }
+
+    // Real process GetTempPath / std::env::temp_dir() with a cwd outside temp.
+    let real_cwd = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let real_tmp_file = std::env::temp_dir().join(format!("cs-review-b-{}.txt", std::process::id()));
+    assert!(rules_all.allows(
+        &real_cwd,
+        Shell::here(),
+        "Write",
+        &json!({"file_path": real_tmp_file.to_string_lossy()})
+    ));
+    assert!(rules_all.allows(&real_cwd, Shell::here(), "Edit", &json!({"file_path": real_tmp_file.to_string_lossy()})));
+    assert!(
+        !rules_all.allows(&real_cwd, Shell::here(), "Write", &json!({"file_path": "../outside-real.txt"})),
+        "real cwd parent outside temp must still ask"
+    );
+
+    // Escaping temp via `..`, protected files inside temp, and private dirs inside temp still ask.
+    assert!(!rules_all.allows_with_env(
+        &cwd,
+        Shell::Bash,
+        "Bash",
+        &json!({"command": "echo x > \"$TMPDIR/../outside.txt\""}),
+        &env
+    ));
+    assert!(!rules_all.allows_with_env(
+        &cwd,
+        Shell::Bash,
+        "Bash",
+        &json!({"command": "echo '{}' > \"$TMPDIR/.mcp.json\""}),
+        &env
+    ));
+    assert!(!rules_all.allows_with_env(
+        &cwd,
+        Shell::Bash,
+        "Write",
+        &json!({"file_path": root.join("tmp/.git/config").to_string_lossy()}),
+        &env
+    ));
+    let priv_in_tmp = root.join("tmp/secret-settings");
+    std::fs::create_dir_all(&priv_in_tmp).unwrap();
+    rules_all.private.push(priv_in_tmp.to_string_lossy().into_owned());
+    assert!(!rules_all.allows_with_env(
+        &cwd,
+        Shell::Bash,
+        "Write",
+        &json!({"file_path": priv_in_tmp.join("keys.json").to_string_lossy()}),
+        &env
+    ));
+
+    #[cfg(unix)]
+    {
+        let outside = root.join("outside-target");
+        std::fs::create_dir_all(&outside).unwrap();
+        std::os::unix::fs::symlink(&outside, root.join("tmp/escape_link")).unwrap();
+        assert!(
+            !rules_all.allows_with_env(
+                &cwd,
+                Shell::Bash,
+                "Bash",
+                &json!({"command": "echo x > \"$TMPDIR/escape_link/pwn.txt\""}),
+                &env
+            ),
+            "symlink inside temp pointing outside must ask"
+        );
+    }
+
+    // 2. Redirections whose target the script does not show do not ask.
+    for (shell, script) in [
+        (Shell::Bash, "echo hi > \"$out\""),
+        (Shell::Bash, "out=$(mktemp); echo hi > \"$out\""),
+        (Shell::Bash, "cd \"$SOME_DIR\" && echo hi > out.txt"),
+        (Shell::PowerShell, "Write-Output hi > $out"),
+    ] {
+        assert!(
+            rules_all.allows_with_env(&cwd, shell, "Bash", &json!({"command": script}), &env),
+            "unknown redirect target must not ask: {script} -> {:?}",
+            rules_all.ask_reason_with_env(&cwd, shell, "Bash", &json!({"command": script}), &env)
+        );
+    }
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn review_c_wrappers_find_xargs_and_prefixes() {
+    let root = temp_tree("rev-c");
+    let cwd = root.join("proj");
+    let env = test_env(&root);
+    let rules = rules_all_tools();
+
+    for (shell, script) in [
+        (Shell::Bash, "find build -type f -exec rm -f {} +"),
+        (Shell::Bash, "find build -type f -execdir rm -f {} \\;"),
+        (Shell::Bash, "find build -type f -ok rm -f {} +"),
+        (Shell::Bash, "printf '%s\\0' a b | xargs -0 rm -f"),
+        (Shell::Bash, "printf '%s\\n' a | xargs -I{} sh -c 'rm -rf {}'"),
+        (Shell::Bash, "env FOO=1 rm -rf build"),
+        (Shell::Bash, "nohup rm -rf build"),
+        (Shell::Bash, "timeout 10 rm -rf build"),
+        (Shell::Bash, "sudo rm -rf build"),
+        (Shell::Bash, "time nice -n 5 rm -rf build"),
+        (Shell::PowerShell, "Start-Process rm -ArgumentList '-rf','build'"),
+    ] {
+        let input = json!({"command": script});
+        assert!(!rules.allows_with_env(&cwd, shell, "Bash", &input, &env), "wrapper must ask: {script}");
+        let why = rules.ask_reason_with_env(&cwd, shell, "Bash", &input, &env).unwrap();
+        assert!(why.contains("dangerous"), "{script}: {why}");
+    }
+
+    // Safe inner commands inside wrappers do not ask.
+    for (shell, script) in [
+        (Shell::Bash, "find src -name '*.rs' -exec wc -l {} +"),
+        (Shell::Bash, "printf '%s\\n' a b | xargs echo"),
+        (Shell::Bash, "timeout 5 cargo check --lib"),
+        (Shell::Bash, "nohup cargo test --lib > test.log 2>&1"),
+    ] {
+        assert!(
+            rules.allows_with_env(&cwd, shell, "Bash", &json!({"command": script}), &env),
+            "safe wrapper must not ask: {script} -> {:?}",
+            rules.ask_reason_with_env(&cwd, shell, "Bash", &json!({"command": script}), &env)
+        );
+    }
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn review_d_stdin_shells_and_quiet_data_heredocs() {
+    let root = temp_tree("rev-d");
+    let cwd = root.join("proj");
+    let env = test_env(&root);
+    let rules = rules_all_tools();
+
+    for (shell, script, expected) in [
+        (Shell::Bash, "bash <<'EOF'\nrm -rf build\nEOF", "dangerous"),
+        (Shell::Bash, "sh -s <<'EOF'\necho x > ../out.txt\nEOF", "outside"),
+        (Shell::Bash, "sh <<< 'rm -rf build'", "dangerous"),
+        (Shell::Bash, "echo 'rm -rf build' | bash", "dangerous"),
+        (Shell::Bash, "cat <<'EOF' | sh\nrm -rf build\nEOF", "dangerous"),
+        (Shell::Bash, "cat script.sh | bash", "stdin"),
+        (Shell::PowerShell, "@'\nRemove-Item -Force build\n'@ | pwsh -Command -", "dangerous"),
+        (Shell::PowerShell, "Get-Content script.ps1 | pwsh -Command -", "stdin"),
+    ] {
+        let input = json!({"command": script});
+        assert!(!rules.allows_with_env(&cwd, shell, "Bash", &input, &env), "stdin shell must ask: {script}");
+        let why = rules.ask_reason_with_env(&cwd, shell, "Bash", &input, &env).unwrap();
+        assert!(why.to_ascii_lowercase().contains(expected), "{script}: {why}");
+    }
+
+    // Safe stdin shell scripts and data heredocs stay quiet.
+    for (shell, script) in [
+        (Shell::Bash, "bash <<'EOF'\necho ok\nEOF"),
+        (Shell::Bash, "cat <<'EOF'\n$(rm -rf /)\nEOF"),
+        (Shell::Bash, "cat <<'EOF' > notes.txt\nrm -rf /\nEOF"),
+        (Shell::PowerShell, "@'\nWrite-Output ok\n'@ | pwsh -Command -"),
+    ] {
+        assert!(
+            rules.allows_with_env(&cwd, shell, "Bash", &json!({"command": script}), &env),
+            "safe heredoc/stdin shell must not ask: {script} -> {:?}",
+            rules.ask_reason_with_env(&cwd, shell, "Bash", &json!({"command": script}), &env)
+        );
+    }
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn review_e_nested_shell_inherits_cwd_and_keeps_child_cd_local() {
+    let root = temp_tree("rev-e");
+    let cwd = root.join("proj");
+    let env = test_env(&root);
+    let rules = rules_all_tools();
+
+    // Parent `cd ..` is inherited by the nested shell.
+    for (shell, script) in [
+        (Shell::Bash, "cd .. && bash -c 'echo x > report.txt'"),
+        (Shell::PowerShell, "Set-Location ..; pwsh -Command 'Write-Output x > report.txt'"),
+    ] {
+        let input = json!({"command": script});
+        assert!(!rules.allows_with_env(&cwd, shell, "Bash", &input, &env), "must ask: {script}");
+        let why = rules.ask_reason_with_env(&cwd, shell, "Bash", &input, &env).unwrap();
+        assert!(why.to_ascii_lowercase().contains("outside"), "{script}: {why}");
+    }
+
+    // Child `cd ..` stays inside the child and does NOT leak to the parent.
+    for (shell, script) in [
+        (Shell::Bash, "bash -c 'cd .. && pwd' && echo ok > inside.txt"),
+        (Shell::Bash, "(cd .. && pwd) && echo ok > inside.txt"),
+        (Shell::PowerShell, "pwsh -Command 'Set-Location ..; Get-Location'; Write-Output ok > inside.txt"),
+    ] {
+        assert!(
+            rules.allows_with_env(&cwd, shell, "Bash", &json!({"command": script}), &env),
+            "child cd must stay local: {script} -> {:?}",
+            rules.ask_reason_with_env(&cwd, shell, "Bash", &json!({"command": script}), &env)
+        );
+    }
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn review_f_auto_mode_without_all_tools_keeps_previous_behavior() {
+    let root = temp_tree("rev-f");
+    let cwd = root.join("proj");
+    let env = test_env(&root);
+    let mut auto_only = Rules::default();
+    auto_only.auto = true;
+
+    // Exact review example: auto mode with all_tools off must ask just like before this branch.
+    let docker_pipe = json!({"command": "printf '%s\\n' image | xargs -n1 docker inspect > images.txt"});
+    assert!(
+        !auto_only.allows_with_env(&cwd, Shell::Bash, "Bash", &docker_pipe, &env),
+        "auto mode without all_tools must ask on docker pipe script"
+    );
+    let why = auto_only
+        .ask_reason_with_env(&cwd, Shell::Bash, "Bash", &docker_pipe, &env)
+        .expect("auto_only must produce a sandbox-escape reason for docker pipe");
+    assert!(why.to_ascii_lowercase().contains("sandbox"), "{why}");
+    // Even with many xargs options before `docker`, the old word-level fallback catches it.
+    let docker_pipe_long = json!({"command": "printf '%s\\n' image | xargs -I {} -n 1 docker inspect > images.txt"});
+    assert!(auto_only.ask_reason_with_env(&cwd, Shell::Bash, "Bash", &docker_pipe_long, &env).is_some());
+    // Plain safe command has no ask_reason under auto-only; LEAVE_SANDBOX plain command asks.
+    assert!(
+        auto_only
+            .ask_reason_with_env(&cwd, Shell::Bash, "Bash", &json!({"command": "cargo test --lib"}), &env)
+            .is_none()
+    );
+    assert!(auto_only.ask_reason_with_env(&cwd, Shell::Bash, "Bash", &json!({"command": "docker ps"}), &env).is_some());
+    if claude_switch_agent::sandbox::available().is_ok() {
+        assert!(auto_only.allows_with_env(&cwd, Shell::Bash, "Bash", &json!({"command": "cargo test --lib"}), &env));
+    }
+
+    // With all_tools on, the relaxed analysis applies.
+    let all = rules_all_tools();
+    assert!(all.allows_with_env(&cwd, Shell::Bash, "Bash", &docker_pipe, &env));
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn review_g_native_read_and_grep_enforce_dotenv_and_bind_approval_to_target() {
+    let root = temp_tree("rev-g");
+    let cwd = root.join("proj");
+    let cx = Context::new(cwd.clone());
+
+    // 1. Direct Read and single-file Grep refuse `.env` without approval.
+    let read_err = Read
+        .call(&cx, json!({"file_path": ".env"}).as_object().unwrap())
+        .expect_err("direct Read on .env must fail without approval");
+    assert!(read_err.contains(".env"), "{read_err}");
+
+    let grep_err = Grep
+        .call(&cx, json!({"pattern": "SECRET", "path": ".env"}).as_object().unwrap())
+        .expect_err("direct single-file Grep on .env must fail without approval");
+    assert!(grep_err.contains(".env"), "{grep_err}");
+
+    // Directory Grep still filters `.env` and `.env.local` silently (while keeping `.env.example`).
+    let grep_dir = Grep.call(&cx, json!({"pattern": "SECRET", "path": "."}).as_object().unwrap()).unwrap();
+    assert!(grep_dir.contains(".env.example"), "directory Grep should include .env.example: {grep_dir}");
+    assert!(
+        !grep_dir.lines().any(|line| {
+            let trimmed = line.trim();
+            trimmed.ends_with(".env") || trimmed.ends_with(".env.local")
+        }),
+        "directory Grep must skip .env and .env.local: {grep_dir}"
+    );
+
+    // 2. Approval bound to a different resolved target does NOT unlock `.env` for Read or Grep.
+    let other = cwd.join("Cargo.toml");
+    let read_mismatch = Read
+        .content_approved(&cx, json!({"file_path": ".env"}).as_object().unwrap(), Some(&other))
+        .expect_err("approval for Cargo.toml must not unlock .env in Read");
+    assert!(read_mismatch.contains(".env"), "{read_mismatch}");
+
+    let grep_mismatch = Grep
+        .content_approved(&cx, json!({"pattern": "SECRET", "path": ".env"}).as_object().unwrap(), Some(&other))
+        .expect_err("approval for Cargo.toml must not unlock .env in Grep");
+    assert!(grep_mismatch.contains(".env"), "{grep_mismatch}");
+
+    // Matching resolved target unlocks both Read and Grep.
+    let resolved_env = claude_switch_agent::path_policy::resolve_path(&cwd, &cwd.join(".env"));
+    assert!(Read.content_approved(&cx, json!({"file_path": ".env"}).as_object().unwrap(), Some(&resolved_env)).is_ok());
+    assert!(
+        Grep.content_approved(
+            &cx,
+            json!({"pattern": "SECRET", "path": ".env"}).as_object().unwrap(),
+            Some(&resolved_env)
+        )
+        .is_ok()
+    );
+
+    // 3. `~/.ssh/config` resolves identically in permission check and Context::resolve.
+    let process_env = EnvView::process();
+    let expected_ssh = claude_switch_agent::path_policy::resolve_tool_path(&cwd, "~/.ssh/config", &process_env);
+    assert_eq!(cx.resolve("~/.ssh/config"), expected_ssh);
+    let ssh_reason = rules_all_tools().ask_reason(&cwd, Shell::here(), "Read", &json!({"file_path": "~/.ssh/config"}));
+    assert!(ssh_reason.as_deref().is_some_and(|r| r.contains("~/.ssh")), "{ssh_reason:?}");
+    let ssh_err = Read
+        .call(&cx, json!({"file_path": "~/.ssh/config"}).as_object().unwrap())
+        .expect_err("direct Read on ~/.ssh/config must fail without approval");
+    assert!(ssh_err.contains("~/.ssh") || ssh_err.contains("private"), "{ssh_err}");
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn review_h_no_false_dotenv_on_search_patterns_and_git_add_env() {
+    let root = temp_tree("rev-h");
+    let cwd = root.join("proj");
+    let env = test_env(&root);
+    let rules = rules_all_tools();
+
+    // Must NOT ask: code expressions, search patterns, non-.env filenames, and template variants.
+    for (shell, script) in [
+        (Shell::Bash, "rg 'process.env.NODE_ENV' src"),
+        (Shell::Bash, "rg 'import.meta.env.MODE'"),
+        (Shell::Bash, "grep -r \"\\.env\\.\" docs"),
+        (Shell::Bash, "grep -F '.env' src"),
+        (Shell::Bash, "grep -E -i '.env' src"),
+        (Shell::Bash, "git grep '.env'"),
+        (Shell::Bash, "git log -- src/env.rs"),
+        (Shell::Bash, "cat .env.example .env.sample .env.template"),
+        (Shell::PowerShell, "Select-String -Pattern '.env' src/*.rs"),
+    ] {
+        assert!(
+            rules.allows_with_env(&cwd, shell, "Bash", &json!({"command": script}), &env),
+            "must not falsely ask on .env-like text: {script} -> {:?}",
+            rules.ask_reason_with_env(&cwd, shell, "Bash", &json!({"command": script}), &env)
+        );
+    }
+
+    // Must ask: real `.env`, `.env.<name>`, `<name>.env` files and `git add .env`.
+    for (shell, script) in [
+        (Shell::Bash, "git add .env"),
+        (Shell::Bash, "rg 'SECRET' .env"),
+        (Shell::Bash, "grep -f .env src/main.rs"),
+        (Shell::Bash, "cat prod.env"),
+        (Shell::Bash, "cat .env.production"),
+        (Shell::PowerShell, "Get-Content prod.env"),
+    ] {
+        let input = json!({"command": script});
+        assert!(!rules.allows_with_env(&cwd, shell, "Bash", &input, &env), "must ask: {script}");
+        let why = rules.ask_reason_with_env(&cwd, shell, "Bash", &input, &env).unwrap();
+        assert!(why.contains(".env"), "{script}: {why}");
+    }
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn review_i_60kib_repeated_cd_under_200ms() {
+    let root = temp_tree("rev-i-60k");
+    let cwd = root.join("proj");
+    let env = test_env(&root);
+    let rules = rules_all_tools();
+
+    // Build a >60 KiB script of repeated `cd` commands ending in a redirection.
+    let unit = "cd src && cd .. && ";
+    let count = (62 * 1024) / unit.len() + 1;
+    let mut script = String::with_capacity(count * unit.len() + 32);
+    for _ in 0..count {
+        script.push_str(unit);
+    }
+    script.push_str("echo ok > out.txt");
+    assert!(script.len() >= 60 * 1024, "script must be >= 60 KiB, got {} bytes", script.len());
+
+    let input = json!({"command": script});
+    let start = std::time::Instant::now();
+    let allowed = rules.allows_with_env(&cwd, Shell::Bash, "Bash", &input, &env);
+    let elapsed = start.elapsed();
+    eprintln!("BENCH_60KIB_BYTES={} BENCH_60KIB_MS={}", script.len(), elapsed.as_millis());
+    assert!(allowed, "repeated cd staying inside proj must be allowed");
+    assert!(elapsed.as_millis() < 200, "60 KiB repeated cd script took {} ms (limit: 200 ms)", elapsed.as_millis());
 
     let _ = std::fs::remove_dir_all(&root);
 }
