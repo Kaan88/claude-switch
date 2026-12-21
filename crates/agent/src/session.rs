@@ -2885,11 +2885,7 @@ impl Inner {
             rules: self.config.rules.clone(),
             cwd: self.config.cwd.clone(),
             refuse: self.config.refuse_tools,
-            quiet: self
-                .config
-                .shared_mcp
-                .as_ref()
-                .map_or_else(|| crate::mcp::Mcp::quiet_names(&self.config.mcp_servers), |m| m.quiet_names_now()),
+            tools: self.tools.clone(),
             bash: self.bash_approvals().clone(),
             folder_calls: self.tools.cx.folder_calls(),
             unattended: self.config.unattended.clone(),

@@ -125,6 +125,10 @@ pub struct Meter {
     session: Mutex<Weak<Session>>,
     // A save may finish between the opening worker's read and publication.
     opening_keys: Mutex<Vec<claude_switch_agent::Secret>>,
+    /// Latest MCP tool configuration pushed while the tab was still opening on a worker.
+    pending_mcp: Mutex<Option<(Vec<claude_switch_agent::mcp::ServerSpec>, Vec<(String, String, String)>)>>,
+    /// Latest WebSearch provider pushed while the tab was still opening on a worker.
+    pending_search: Mutex<Option<Option<claude_switch_agent::tools::SearchProvider>>>,
     /// Since when the tab is idle, for the cold-cache rule; `None` while a turn runs.
     pub idle_since: Mutex<Option<std::time::Instant>>,
     /// A summary the window wrote and the version it was written from, or why none was, with
@@ -165,6 +169,36 @@ impl Meter {
         };
         session.protect_key(&key);
         Some(session)
+    }
+
+    /// Applies updated MCP servers to an open session, or queues them for a tab still opening so
+    /// its first request picks them up without losing the Settings edit.
+    pub(crate) fn update_mcp(
+        &self,
+        specs: Vec<claude_switch_agent::mcp::ServerSpec>,
+        waiting: Vec<(String, String, String)>,
+    ) -> bool {
+        let mut pending = self.pending_mcp.lock().unwrap();
+        let Some(session) = self.session() else {
+            *pending = Some((specs, waiting));
+            return false;
+        };
+        drop(pending);
+        let changed = session.update_mcp(specs);
+        *self.mcp_waiting.lock().unwrap() = Some(waiting);
+        changed
+    }
+
+    /// Applies an updated WebSearch provider to an open session, or queues it for a tab still
+    /// opening so its first request picks it up.
+    pub(crate) fn update_search(&self, search: Option<claude_switch_agent::tools::SearchProvider>) -> bool {
+        let mut pending = self.pending_search.lock().unwrap();
+        let Some(session) = self.session() else {
+            *pending = Some(search);
+            return false;
+        };
+        drop(pending);
+        session.update_search(search)
     }
 
     pub(crate) fn session_at_rest(&self) -> bool {
@@ -446,9 +480,18 @@ impl NativePort {
     ) -> NativePort {
         let session = Arc::new(session);
         {
-            let mut pending = meter.opening_keys.lock().unwrap();
-            for key in pending.drain(..) {
+            let mut pending_keys = meter.opening_keys.lock().unwrap();
+            let mut pending_mcp = meter.pending_mcp.lock().unwrap();
+            let mut pending_search = meter.pending_search.lock().unwrap();
+            for key in pending_keys.drain(..) {
                 session.protect_key(&key);
+            }
+            if let Some((specs, waiting)) = pending_mcp.take() {
+                session.update_mcp(specs);
+                *meter.mcp_waiting.lock().unwrap() = Some(waiting);
+            }
+            if let Some(search) = pending_search.take() {
+                session.update_search(search);
             }
             *meter.session.lock().unwrap() = Arc::downgrade(&session);
         }

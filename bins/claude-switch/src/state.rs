@@ -416,6 +416,9 @@ pub struct AppState {
     pub native_page: crate::dialogs::NativeRead,
     /// The open native agent tabs' meters and handovers (`native_chat_tab`).
     pub(crate) native_lives: crate::native_chat_tab::Lives,
+    /// Cached search provider key `(provider_name, key_env, key)` so editing URLs or unrelated
+    /// settings does not repeatedly read the OS credential store on the UI thread.
+    pub(crate) search_key_cache: Option<(String, Option<String>, Option<String>)>,
     /// Pane UI state (composer undo history, scroll, find, panel choice) kept across closing and
     /// reopening a native session in the same Switch run.
     pub(crate) native_ui_memory: HashMap<String, crate::view::opencode::PaneUiState>,
@@ -643,6 +646,7 @@ impl AppState {
             mcp_servers: Default::default(),
             native_page: Default::default(),
             native_lives: Default::default(),
+            search_key_cache: None,
             native_ui_memory: Default::default(),
             native_forks: Default::default(),
             native_worktrees: Default::default(),

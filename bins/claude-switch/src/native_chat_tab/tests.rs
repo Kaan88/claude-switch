@@ -3110,6 +3110,7 @@ fn settings_search_and_mcp_changes_apply_to_open_native_tab_on_next_request() {
     ]);
     let (mut st, id, _) = tab_with_endpoint("live-tools", endpoint(&model.url));
     st.native_session(id).unwrap().history_file().unwrap().set_title("Live tools").unwrap();
+    st.native_lives[&id].meter.prompt_suggestions.store(false, Ordering::Relaxed);
 
     // Turn 1: neither WebSearch nor MCP configured yet.
     seed_turn(&mut st, id, "one");
@@ -3118,13 +3119,7 @@ fn settings_search_and_mcp_changes_apply_to_open_native_tab_on_next_request() {
     assert!(!r0.contains("\"WebSearch\""), "{r0}");
     assert!(st.native_session(id).unwrap().mcp().is_empty());
 
-    // Change Settings while the tab stays open: add SearXNG and an MCP server, then sync.
-    st.config.native_agent.search.push(SearchProvider {
-        name: "Home".into(),
-        kind: SearchKind::SearXng,
-        base_url: "http://127.0.0.1:9".into(),
-        key_env: None,
-    });
+    // MCP-only sync must not touch the search key cache (K14).
     st.config.native_agent.mcp.push(NativeMcpServer {
         name: "demo".into(),
         command: "nonexistent-mcp-binary".into(),
@@ -3132,22 +3127,287 @@ fn settings_search_and_mcp_changes_apply_to_open_native_tab_on_next_request() {
         env: Vec::new(),
         enabled: true,
     });
-    st.sync_native_tools();
+    st.sync_native_mcp();
+    assert!(st.search_key_cache.is_none(), "MCP-only sync must not read search credentials");
     assert_eq!(st.native_session(id).unwrap().mcp().len(), 1);
     assert_eq!(st.native_session(id).unwrap().mcp()[0].name, "demo");
+
+    // Search-only sync applies WebSearch and caches the credential lookup.
+    st.config.native_agent.search.push(SearchProvider {
+        name: "Home".into(),
+        kind: SearchKind::SearXng,
+        base_url: "http://127.0.0.1:9".into(),
+        key_env: None,
+    });
+    st.sync_native_search();
+    assert!(st.search_key_cache.is_some());
 
     // Turn 2 on the same open tab picks up WebSearch without reopening.
     seed_turn(&mut st, id, "two");
     assert_eq!(model.model_requests().len(), 2);
-    let r1 = model.model_requests()[1].json()["tools"].to_string();
+    let j1 = model.model_requests()[1].json();
+    let r1 = j1["tools"].to_string();
+    let s1 = j1["system"].to_string();
     assert!(r1.contains("\"WebSearch\""), "open tab should see newly configured WebSearch: {r1}");
 
-    // Turn 3 with unchanged settings keeps the tool list byte-for-byte identical.
+    // Turn 3 with unchanged settings keeps both system prompt and tool definitions byte-for-byte identical.
     st.sync_native_tools();
     seed_turn(&mut st, id, "three");
     assert_eq!(model.model_requests().len(), 3);
-    let r2 = model.model_requests()[2].json()["tools"].to_string();
-    assert_eq!(r2, r1, "unchanged settings must keep the tool list identical");
+    let j2 = model.model_requests()[2].json();
+    assert_eq!(j2["tools"].to_string(), r1, "unchanged settings must keep the tool list identical");
+    assert_eq!(j2["system"].to_string(), s1, "unchanged settings must keep the system prompt identical");
+}
+
+#[test]
+fn changed_mcp_server_loses_quiet_approval_and_pending_search_keeps_offered_provider() {
+    use claude_switch_agent::tools::{SearchKind, SearchProvider};
+    use claude_switch_agent::{Answer, Config, Format, Secret, Session};
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::sync::atomic::AtomicUsize;
+
+    let spawn_search = |tag: &'static str| {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_bg = hits.clone();
+        std::thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                let mut stream = stream;
+                let mut buf = [0u8; 2048];
+                let _ = stream.read(&mut buf);
+                hits_bg.fetch_add(1, Ordering::SeqCst);
+                let body = format!(
+                    r#"{{"results":[{{"title":"{tag}","url":"https://example.com/{tag}","content":"{tag}"}}]}}"#
+                );
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = stream.write_all(resp.as_bytes());
+            }
+        });
+        (format!("http://{addr}"), hits)
+    };
+
+    let (url_a, hits_a) = spawn_search("FROM_A");
+    let (url_b, hits_b) = spawn_search("FROM_B");
+    let bridge = bridge_exe();
+    let dir = std::env::temp_dir().join(format!("live-tools-bind-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let model = FakeModel::start(vec![
+        // Turn 1 Step 1: quiet MCP tool runs without asking on original spec.
+        fake::anthropic_turn(
+            &[],
+            &[fake::Call("m1", "mcp__demo__message", serde_json::json!({"job": "none"}))],
+            Tokens::default(),
+        ),
+        // Turn 1 Step 2: Bash asks so we pause inside the SAME turn while replacing the MCP server.
+        fake::anthropic_turn(
+            &[],
+            &[fake::Call("b1", "Bash", serde_json::json!({"command": "echo hi"}))],
+            Tokens::default(),
+        ),
+        // Turn 1 Step 3: calling the same tool name on the replaced server MUST now ask!
+        fake::anthropic_turn(
+            &[],
+            &[fake::Call("m2", "mcp__demo__message", serde_json::json!({"job": "none"}))],
+            Tokens::default(),
+        ),
+        fake::anthropic_turn(&["MCP done."], &[], Tokens::default()),
+        // Turn 2: WebSearch offered with Provider A; settings switch to Provider B while asking.
+        fake::anthropic_turn(
+            &[],
+            &[fake::Call("ws1", "WebSearch", serde_json::json!({"query": "rust"}))],
+            Tokens::default(),
+        ),
+        fake::anthropic_turn(&["Search 1 done."], &[], Tokens::default()),
+        // Turn 3: next WebSearch request picks up Provider B.
+        fake::anthropic_turn(
+            &[],
+            &[fake::Call("ws2", "WebSearch", serde_json::json!({"query": "rust"}))],
+            Tokens::default(),
+        ),
+        fake::anthropic_turn(&["Search 2 done."], &[], Tokens::default()),
+    ]);
+
+    let make_spec = |quiet: Vec<String>, extra_env: Option<(&str, &str)>| {
+        let mut env = vec![("FAKE_JOBS".into(), dir.display().to_string())];
+        if let Some((k, v)) = extra_env {
+            env.push((k.into(), v.into()));
+        }
+        claude_switch_agent::mcp::ServerSpec {
+            name: "demo".into(),
+            command: bridge.display().to_string(),
+            args: Vec::new(),
+            env,
+            quiet,
+            patience: None,
+            jobs: false,
+        }
+    };
+    let mut cfg = Config::new(Format::Anthropic, &model.url, Secret::new("k"), "claude-sonnet-4-5");
+    cfg.cwd = dir.clone();
+    cfg.system_prompt = "Test.".into();
+    cfg.mcp_servers = vec![make_spec(vec!["message".into()], None)];
+    cfg.search = Some(SearchProvider { name: "A".into(), kind: SearchKind::SearXng, base_url: url_a, key: None });
+    let session = Session::open("k7-bind", cfg, Default::default(), Arc::new(|| {})).unwrap();
+
+    let wait_until = |what: &str, cond: &dyn Fn() -> bool| {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while !cond() {
+            assert!(Instant::now() < deadline, "timed out waiting for {what}");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    };
+
+    // Part A: m1 runs quietly, b1 pauses inside the turn, demo is replaced without quiet -> m2 must ask!
+    session.send("run mcp sequence");
+    wait_until("b1 bash ask (m1 must have run quietly)", &|| {
+        session.is_asking() && model.model_requests().len() >= 2
+    });
+    assert_eq!(model.model_requests().len(), 2, "m1 must have executed without asking");
+    assert!(session.update_mcp(vec![make_spec(Vec::new(), Some(("CHANGED", "1")))]));
+    session.answer("b1", Answer::Once);
+    wait_until("m2 ask on changed server", &|| session.is_asking() && model.model_requests().len() >= 3);
+    assert!(
+        session.is_asking(),
+        "replaced MCP server with same name must lose old quiet approval and ask"
+    );
+    session.answer("m2", Answer::Once);
+    wait_until("turn 1 ends", &|| !session.is_running() && model.model_requests().len() >= 4);
+
+    // Part B: WebSearch ws1 offered with Provider A; swap to Provider B while ws1 is asking.
+    session.send("search 1");
+    wait_until("ws1 ask", &|| session.is_asking() && model.model_requests().len() >= 5);
+    assert!(session.update_search(Some(SearchProvider {
+        name: "B".into(),
+        kind: SearchKind::SearXng,
+        base_url: url_b,
+        key: None,
+    })));
+    session.answer("ws1", Answer::Once);
+    wait_until("turn 2 ends", &|| !session.is_running() && model.model_requests().len() >= 6);
+    assert_eq!(hits_a.load(Ordering::SeqCst), 1, "ws1 must run on offered Provider A");
+    assert_eq!(hits_b.load(Ordering::SeqCst), 0, "ws1 must NOT jump to Provider B swapped in during approval");
+    let req5 = model.model_requests()[5].json()["messages"].to_string();
+    assert!(req5.contains("FROM_A") && !req5.contains("FROM_B"), "{req5}");
+
+    // Turn 3: next WebSearch request uses Provider B.
+    session.send("search 2");
+    wait_until("ws2 ask", &|| session.is_asking() && model.model_requests().len() >= 7);
+    session.answer("ws2", Answer::Once);
+    wait_until("turn 3 ends", &|| !session.is_running() && model.model_requests().len() >= 8);
+    assert_eq!(hits_b.load(Ordering::SeqCst), 1, "ws2 on next request must use Provider B");
+    let req7 = model.model_requests()[7].json()["messages"].to_string();
+    assert!(req7.contains("FROM_B"), "{req7}");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn opening_tab_and_running_subagent_take_live_tool_changes_on_next_request() {
+    use crate::native_chat::{Meter, NativePort};
+    use crate::opencode_chat::types::ModelRef;
+    use claude_switch_agent::tools::{SearchKind, SearchProvider};
+    use claude_switch_agent::{Answer, Config, Format, Secret, Session};
+
+    // Part A: Settings change arriving while a tab is still opening (meter has no session yet)
+    // is applied when NativePort publishes the session before the first request.
+    let model_open = FakeModel::start(vec![fake::anthropic_turn(&["ok"], &[], Tokens::default())]);
+    let meter = Arc::new(Meter::default());
+    let searx = SearchProvider {
+        name: "Home".into(),
+        kind: SearchKind::SearXng,
+        base_url: "http://127.0.0.1:9".into(),
+        key: None,
+    };
+    let spec = claude_switch_agent::mcp::ServerSpec {
+        name: "pending_demo".into(),
+        command: "nonexistent-mcp-binary".into(),
+        ..Default::default()
+    };
+    assert!(meter.session().is_none());
+    meter.update_mcp(vec![spec], Vec::new());
+    meter.update_search(Some(searx.clone()));
+
+    let mut cfg = Config::new(Format::Anthropic, &model_open.url, Secret::new("k"), "claude-sonnet-4-5");
+    cfg.system_prompt = "Test.".into();
+    let session_open = Session::open("k8-opening", cfg, Default::default(), Arc::new(|| {})).unwrap();
+    let _port = NativePort::new(
+        session_open,
+        ModelRef { provider: "Claude".into(), id: "claude-sonnet-4-5".into(), variant: None },
+        None,
+        meter.clone(),
+        Arc::new(|| {}),
+    );
+    let published = meter.session().expect("NativePort must publish session");
+    assert_eq!(published.mcp().len(), 1);
+    assert_eq!(published.mcp()[0].name, "pending_demo");
+    published.send("hello");
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while published.is_running() || model_open.model_requests().is_empty() {
+        assert!(Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let tools_json = model_open.model_requests()[0].json()["tools"].to_string();
+    assert!(tools_json.contains("\"WebSearch\""), "opening tab must get WebSearch queued during startup: {tools_json}");
+
+    // Part B: An already-running subagent picks up a live WebSearch change on its next request.
+    let model_sub = FakeModel::start(vec![
+        // Parent launches a subagent.
+        fake::anthropic_turn(
+            &[],
+            &[fake::Call(
+                "t1",
+                "Task",
+                serde_json::json!({"description": "check", "prompt": "run bash then finish"}),
+            )],
+            Tokens::default(),
+        ),
+        // Subagent Step 1: calls Bash so it pauses asking while parent updates search settings.
+        fake::anthropic_turn(
+            &[],
+            &[fake::Call("cb1", "Bash", serde_json::json!({"command": "echo sub"}))],
+            Tokens::default(),
+        ),
+        // Subagent Step 2: should now have WebSearch in its tools list!
+        fake::anthropic_turn(&["Subagent done."], &[], Tokens::default()),
+        // Parent finishes.
+        fake::anthropic_turn(&["Parent done."], &[], Tokens::default()),
+    ]);
+    let mut parent_cfg = Config::new(Format::Anthropic, &model_sub.url, Secret::new("k"), "claude-sonnet-4-5");
+    parent_cfg.system_prompt = "Test.".into();
+    parent_cfg.subagent_models = vec!["claude-sonnet-4-5".into()];
+    let parent = Session::open("k8-subagent", parent_cfg, Default::default(), Arc::new(|| {})).unwrap();
+    parent.send("delegate");
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let child_id = loop {
+        assert!(Instant::now() < deadline, "waiting for child ask");
+        if let Some(child) = parent.children().into_iter().find(|c| !c.asks.is_empty()) {
+            break child.id;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    let reqs_before = model_sub.model_requests();
+    assert!(!reqs_before[1].json()["tools"].to_string().contains("\"WebSearch\""));
+
+    // Update WebSearch on parent while the subagent is mid-run, then answer its Bash ask.
+    assert!(parent.update_search(Some(searx)));
+    parent.answer_child(&child_id, "cb1", Answer::Once);
+    while parent.is_running() || model_sub.model_requests().len() < 4 {
+        assert!(Instant::now() < deadline, "waiting for parent and subagent to finish");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let sub_step2_tools = model_sub.model_requests()[2].json()["tools"].to_string();
+    assert!(
+        sub_step2_tools.contains("\"WebSearch\""),
+        "running subagent must pick up live WebSearch change on its next request: {sub_step2_tools}"
+    );
 }
 
 #[test]

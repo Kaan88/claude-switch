@@ -232,7 +232,17 @@ impl Subagents {
     }
 
     pub(crate) fn set_search(&self, provider: Option<crate::tools::SearchProvider>) {
-        *self.search.lock().unwrap() = provider;
+        *self.search.lock().unwrap() = provider.clone();
+        let sessions: Vec<Arc<Session>> = self
+            .children
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(|c| c.session.get().cloned())
+            .collect();
+        for session in sessions {
+            session.update_search(provider.clone());
+        }
     }
 
     pub(crate) fn agents(&self) -> &[AgentFile] {
@@ -581,6 +591,8 @@ impl Subagents {
             let _ = child.session.set(Arc::new(session));
         }
         let session = child.session.get().unwrap();
+        // Ensure a resumed or freshly created child sees the latest search configuration.
+        session.update_search(self.search.lock().unwrap().clone());
         // Resuming reuses the writer and conversation, but the saved key may have changed.
         session.prepare_child()?;
         let child_keys = session.used_keys();

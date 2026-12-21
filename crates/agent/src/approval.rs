@@ -21,8 +21,9 @@ pub struct Policy {
     /// No call runs ([`crate::Config::refuse_tools`]): each is refused here, before the tool step
     /// and without asking, so nothing pauses and nothing is read, written or started.
     pub refuse: bool,
-    /// MCP tools that only read and run without asking, by session name.
-    pub quiet: Vec<String>,
+    /// Live tool provider, consulted per call to bind execution to the offered server/search
+    /// snapshot and verify that quiet MCP approval still belongs to the unchanged server.
+    pub tools: std::sync::Arc<crate::tools::Tools>,
     pub(crate) bash: std::sync::Arc<std::sync::Mutex<crate::bash_approval::Approvals>>,
     /// Where a Write or Edit a rule allowed is noted, so its path is checked again before it writes.
     pub folder_calls: std::sync::Arc<std::sync::Mutex<HashSet<String>>>,
@@ -55,7 +56,7 @@ impl ToolApproval<Loaded> for Policy {
         Ok(requests
             .iter()
             .map(|r| match &r.tool_call {
-                Ok(call) if self.quiet.iter().any(|q| *q == call.name) => ApprovalDecision::Allow,
+                Ok(call) if self.tools.bind_and_check_quiet(&r.id, &call.name) => ApprovalDecision::Allow,
                 Ok(call) if ASKING.contains(&call.name.as_ref()) || call.name.starts_with(crate::mcp::PREFIX) => {
                     let input = serde_json::Value::Object(call.arguments.clone().unwrap_or_default());
                     let shell = crate::command_safety::Shell::here();

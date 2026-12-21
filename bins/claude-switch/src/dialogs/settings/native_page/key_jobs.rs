@@ -218,11 +218,13 @@ fn take_with(st: &mut AppState, refresh_page: bool) -> bool {
                     confirm_saved(st, &name, &origin);
                     st.native_key_saved(&name, &origin, typed.trim());
                 } else {
-                    st.sync_native_tools();
+                    st.invalidate_search_key_cache();
+                    st.sync_native_search();
                 }
                 st.toast("The key is saved.".into(), Instant::now());
             } else if origin.is_none() {
-                st.sync_native_tools();
+                st.invalidate_search_key_cache();
+                st.sync_native_search();
             }
             if let Some(endpoint) = then {
                 let i = st.config.native_agent.endpoints.iter().position(|e| e == endpoint.as_ref());

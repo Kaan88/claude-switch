@@ -347,26 +347,95 @@ impl AppState {
         (specs, waiting)
     }
 
-    /// Applies changed WebSearch and MCP settings to every open native tab from its next request.
-    /// Unchanged settings leave the session's tool list and live MCP connections untouched so the
-    /// prompt cache holds.
-    pub(crate) fn sync_native_tools(&mut self) {
-        let search = search_provider(&self.source, &self.config.native_agent);
+    /// Resolves the active WebSearch provider using a cached credential read when the active
+    /// provider name and `key_env` have not changed, avoiding repeated UI-thread credential reads.
+    fn search_provider_cached(&mut self) -> Option<claude_switch_agent::tools::SearchProvider> {
+        use claude_switch_agent::tools::SearchKind as Kind;
+        use claude_switch_core::config::SearchKind;
+        let p = self.config.native_agent.search_provider()?.clone();
+        let key = match &self.search_key_cache {
+            Some((name, key_env, cached)) if *name == p.name && *key_env == p.key_env => cached.clone(),
+            _ => {
+                let loaded = match (&p.key_env, &self.source) {
+                    (Some(var), _) => std::env::var(var).ok(),
+                    (None, crate::source::Source::Real(roots)) => {
+                        claude_switch_core::secret::read_unbound(
+                            roots,
+                            &claude_switch_core::config::search_secret(&p.name),
+                        )
+                        .ok()
+                        .flatten()
+                    }
+                    (None, crate::source::Source::Demo) => None,
+                };
+                self.search_key_cache = Some((p.name.clone(), p.key_env.clone(), loaded.clone()));
+                loaded
+            }
+        };
+        let kind = match p.kind {
+            SearchKind::SearXng => Kind::SearXng,
+            SearchKind::Brave => Kind::Brave,
+            SearchKind::Tavily => Kind::Tavily,
+            SearchKind::Exa => Kind::Exa,
+        };
+        Some(claude_switch_agent::tools::SearchProvider {
+            name: p.name,
+            kind,
+            base_url: p.base_url,
+            key: key.map(claude_switch_agent::Secret::new),
+        })
+    }
+
+    pub(crate) fn invalidate_search_key_cache(&mut self) {
+        self.search_key_cache = None;
+    }
+
+    /// Applies changed MCP settings to every open or opening native tab from its next request
+    /// without touching search credentials. Unchanged settings leave live connections and tool
+    /// definitions identical (prompt cache).
+    pub(crate) fn sync_native_mcp(&mut self) {
+        if self.native_lives.is_empty() {
+            return;
+        }
         let mut woke = false;
-        for (id, live) in &self.native_lives {
-            let Some(session) = live.meter.session() else { continue };
-            let Some(folder) = self.tabs.get(*id).and_then(|t| t.folder.as_ref()) else { continue };
-            let (specs, waiting) = self.native_mcp_for(folder);
-            let mcp_changed = session.update_mcp(specs);
-            let search_changed = session.update_search(search.clone());
-            *live.meter.mcp_waiting.lock().unwrap() = Some(waiting);
-            if mcp_changed || search_changed {
+        let ids: Vec<u64> = self.native_lives.keys().copied().collect();
+        for id in ids {
+            let Some(folder) = self.tabs.get(id).and_then(|t| t.folder.clone()) else { continue };
+            let (specs, waiting) = self.native_mcp_for(&folder);
+            if let Some(live) = self.native_lives.get(&id)
+                && live.meter.update_mcp(specs, waiting)
+            {
                 woke = true;
             }
         }
         if woke {
             self.opencode_chat_wake()();
         }
+    }
+
+    /// Applies changed WebSearch settings to every open or opening native tab from its next
+    /// request without reading project `.mcp.json` files from disk.
+    pub(crate) fn sync_native_search(&mut self) {
+        if self.native_lives.is_empty() {
+            return;
+        }
+        let search = self.search_provider_cached();
+        let mut woke = false;
+        for live in self.native_lives.values() {
+            if live.meter.update_search(search.clone()) {
+                woke = true;
+            }
+        }
+        if woke {
+            self.opencode_chat_wake()();
+        }
+    }
+
+    /// Applies changed WebSearch and MCP settings to every open or opening native tab from its
+    /// next request. Unchanged settings leave the tool list and live MCP connections untouched.
+    pub(crate) fn sync_native_tools(&mut self) {
+        self.sync_native_mcp();
+        self.sync_native_search();
     }
 
     /// Keeps in Settings what "Always" saved in the native tabs, for their folders, and gives the
@@ -696,7 +765,7 @@ impl AppState {
                 self.error("The MCP server was not started", why);
                 continue;
             }
-            self.sync_native_tools();
+            self.sync_native_mcp();
         }
     }
 
