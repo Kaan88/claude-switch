@@ -12,12 +12,13 @@ use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 
 use claude_switch_agent::command_safety::{self, Shell};
-use claude_switch_agent::fake::{FakeModel, Reply};
+use claude_switch_agent::fake::{self, Call, FakeModel, Tokens};
 use claude_switch_agent::path_policy::EnvView;
 use claude_switch_agent::rules::Rules;
 use claude_switch_agent::sandbox::testing::SandboxOverride;
 use claude_switch_agent::sandbox::{Availability, PreparedCommand};
 use claude_switch_agent::{Config, Event, Format, Secret, Session};
+use oi_kit_provider_types::conversation::Conversation;
 use serde_json::json;
 
 fn temp_tree(name: &str) -> PathBuf {
@@ -59,21 +60,25 @@ fn rules_for(auto: bool, all_tools: bool) -> Rules {
 
 fn open_session(model: &FakeModel, cwd: &Path, auto: bool, all_tools: bool) -> (Session, mpsc::Receiver<()>) {
     let (tx, rx) = mpsc::channel();
-    let mut cfg = Config::new(Format::Anthropic, model.url(), Secret::new("test-key"), "claude-sonnet-4-5");
+    let tx = std::sync::Mutex::new(tx);
+    let mut cfg = Config::new(Format::Anthropic, &model.url, Secret::new("test-key"), "claude-sonnet-4-5");
     cfg.cwd = cwd.to_path_buf();
     cfg.claude_home = None;
     let rules = rules_for(auto, all_tools);
     cfg.rules = rules.shared();
-    let s = Session::new("auto-join", cfg, Arc::new(move || drop(tx.send(())))).unwrap();
+    let wake = Arc::new(move || {
+        let _ = tx.lock().unwrap().send(());
+    });
+    let s = Session::open("auto-join", cfg, Conversation::empty(), wake).unwrap();
     (s, rx)
 }
 
 fn settle(s: &Session, wake: &mpsc::Receiver<()>) -> Vec<Event> {
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let deadline = Instant::now() + Duration::from_secs(20);
     let mut out = Vec::new();
     loop {
         out.extend(s.drain());
-        if !s.is_running() || out.iter().any(|e| matches!(e, Event::Ask { .. } | Event::End(_))) {
+        if out.iter().any(|e| matches!(e, Event::Idle(_))) || (s.is_asking() && !s.is_running()) {
             out.extend(s.drain());
             return out;
         }
@@ -242,11 +247,14 @@ fn both_switches_on_keeps_commands_in_sandbox_and_questions_have_one_true_reason
 
     // 1. Both switches ON: plain command runs unasked INSIDE the sandbox.
     let plain_cmd = if cfg!(windows) { "Write-Output sandboxed-ok" } else { "echo sandboxed-ok" };
-    let model = FakeModel::start(vec![Reply::Call("c1", "Bash", json!({"command": plain_cmd})), Reply::Text("done")]);
+    let model = FakeModel::start(vec![
+        fake::anthropic_turn(&[], &[Call("c1", "Bash", json!({"command": plain_cmd}))], Tokens::default()),
+        fake::anthropic_turn(&["done"], &[], Tokens::default()),
+    ]);
     let (s, wake) = open_session(&model, &cwd, true, true);
     s.send("run plain");
     let events = settle(&s, &wake);
-    assert!(events.iter().any(|e| matches!(e, Event::End(_))), "plain command should complete unasked: {events:?}");
+    assert!(events.iter().any(|e| matches!(e, Event::Idle(_))), "plain command should complete unasked: {events:?}");
     assert!(!events.iter().any(|e| matches!(e, Event::Ask { .. })), "plain command must not ask");
     assert_eq!(
         sandbox_launches.load(Ordering::SeqCst),
@@ -257,12 +265,14 @@ fn both_switches_on_keeps_commands_in_sandbox_and_questions_have_one_true_reason
 
     // 2. Auto OFF, all_tools ON: plain command runs unasked OUTSIDE the sandbox.
     sandbox_launches.store(0, Ordering::SeqCst);
-    let model_off =
-        FakeModel::start(vec![Reply::Call("c2", "Bash", json!({"command": plain_cmd})), Reply::Text("done")]);
+    let model_off = FakeModel::start(vec![
+        fake::anthropic_turn(&[], &[Call("c2", "Bash", json!({"command": plain_cmd}))], Tokens::default()),
+        fake::anthropic_turn(&["done"], &[], Tokens::default()),
+    ]);
     let (s_off, wake_off) = open_session(&model_off, &cwd, false, true);
     s_off.send("run plain unsandboxed");
     let events_off = settle(&s_off, &wake_off);
-    assert!(events_off.iter().any(|e| matches!(e, Event::End(_))), "{events_off:?}");
+    assert!(events_off.iter().any(|e| matches!(e, Event::Idle(_))), "{events_off:?}");
     assert_eq!(sandbox_launches.load(Ordering::SeqCst), 0, "with auto=off, sandbox launcher must not run");
     s_off.close();
 
@@ -275,7 +285,10 @@ fn both_switches_on_keeps_commands_in_sandbox_and_questions_have_one_true_reason
         ("ask_write", "Write", json!({"file_path": "../outside.txt", "content": "x"}), "outside"),
     ] {
         sandbox_launches.store(0, Ordering::SeqCst);
-        let m = FakeModel::start(vec![Reply::Call(id, tool, input), Reply::Text("after")]);
+        let m = FakeModel::start(vec![
+            fake::anthropic_turn(&[], &[Call(id, tool, input)], Tokens::default()),
+            fake::anthropic_turn(&["after"], &[], Tokens::default()),
+        ]);
         let (sess, w) = open_session(&m, &cwd, true, true);
         sess.send("try guarded call");
         let ev = settle(&sess, &w);
