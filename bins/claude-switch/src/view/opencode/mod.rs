@@ -3234,7 +3234,7 @@ impl OpenCodePane {
             if matches!(name, KeyName::Char('c' | 'C'))
                 && mods.ctrl
                 && !mods.alt
-                && !mods.shift
+                && (!mods.shift || self.native)
                 && (self.model.agent.is_some() || !self.composer.has_selection())
                 && let Some(sel) = self.ui.selected_text()
             {

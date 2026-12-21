@@ -1,9 +1,12 @@
 //! Tests for native agent composer parity (bar slots/order, Mode, Effort, Context, Handover,
 //! Clear, Details, pinned slash commands, narrow-width folding, and subsequent composer items).
 
+use std::collections::BTreeMap;
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::Instant;
 
+use claude_switch_core::transcript::{Item, ItemId, ItemKind};
 use mdshared_text::Bitmap;
 use mdshared_ui::gfx::{Gfx, Painter, Rect};
 use mdshared_ui::host::Button;
@@ -12,7 +15,7 @@ use mdshared_ui::keys::{KeyName, Mods};
 use super::super::composer::{NativeComposerPrefs, NativeMode, PickerKind, ToolbarHit};
 use super::super::{OpenCodePane, PaneEvent};
 use super::{FakePort, dark_pal, light_pal, ready_status};
-use crate::opencode_chat::types::{Command, LinkState, ModelInfo, ModelRef, RunState, Status};
+use crate::opencode_chat::types::{Command, LinkState, ModelInfo, ModelRef, RunState, Status, Update};
 use crate::view::chat::Control;
 
 fn native_status() -> Status {
@@ -695,4 +698,61 @@ fn native_composer_send_stays_in_place_and_stop_has_its_own_slot() {
     draw_at(&mut pane, 1100, 640, true);
     assert_eq!(pane.composer.hit_rect(ToolbarHit::Send), Some(send_rect));
     assert!(pane.composer.hit_rect(ToolbarHit::Stop).is_none());
+}
+
+#[test]
+fn native_composer_ctrl_shift_c_copies_transcript_selection() {
+    let mut status = native_status();
+    status.session = Some("sess-copy".into());
+    let (mut pane, port) = make_native_pane(status);
+    let now = Instant::now();
+    port.push(Update::Items {
+        message_ids: Arc::new(BTreeMap::from([(1, "m1".into()), (2, "m2".into())])),
+        reset: true,
+        upsert: vec![
+            (
+                ItemId { offset: 1, block: 0 },
+                Item {
+                    timestamp: None,
+                    kind: ItemKind::Prompt {
+                        text: "hello transcript".into(),
+                        uuid: Some("m1".into()),
+                        pastes: Vec::new(),
+                        pictures: Vec::new(),
+                        synthetic: false,
+                        queued: false,
+                    },
+                },
+            ),
+            (
+                ItemId { offset: 2, block: 0 },
+                Item {
+                    timestamp: None,
+                    kind: ItemKind::Assistant { markdown: "copied answer text".into(), thought: false },
+                },
+            ),
+        ],
+        remove: Vec::new(),
+    });
+    pane.drain();
+    draw_at(&mut pane, 1100, 640, true);
+    assert!(pane.ui.select_everything(), "select transcript text");
+
+    // Ctrl+Shift+C with no composer selection copies the transcript selection.
+    let ctrl_shift = Mods { ctrl: true, shift: true, ..Mods::default() };
+    let ev = pane.key(Some(&KeyName::Char('C')), ctrl_shift, None, false, now);
+    match ev {
+        Some(PaneEvent::Copy(text)) => {
+            assert!(text.contains("copied answer text"), "expected transcript selection, got {text:?}");
+        }
+        other => panic!("expected PaneEvent::Copy from Ctrl+Shift+C, got {other:?}"),
+    }
+
+    // With text selected in the composer, Ctrl+Shift+C copies the composer selection first.
+    pane.text("draft copy", now);
+    let ctrl = Mods { ctrl: true, ..Mods::default() };
+    pane.key(Some(&KeyName::Char('a')), ctrl, None, false, now);
+    assert!(pane.composer.has_selection());
+    let ev = pane.key(Some(&KeyName::Char('C')), ctrl_shift, None, false, now);
+    assert_eq!(ev, Some(PaneEvent::Copy("draft copy".into())));
 }
