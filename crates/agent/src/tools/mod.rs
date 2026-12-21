@@ -214,13 +214,14 @@ impl Context {
         let Some(approvals) = &self.bash_approvals else {
             return Ok(BashExecutionGrant { cwd: self.cwd.clone(), sandbox: None, scope: None });
         };
-        let rules_guard = self.bash_rules.as_ref().map(|rules| (rules.read().unwrap(), rules.revision()));
+        // B7: clone snapshot and drop shared rules lock before running execution_checked.
+        let rules_snapshot = self.bash_rules.as_ref().map(|rules| (rules.read().unwrap().clone(), rules.revision()));
         let ready = approvals.lock().unwrap().ready.remove(request_id).ok_or("This command needs a fresh approval.")?;
         let (scope, by_rule) = match ready {
             crate::bash_approval::Ready::ByAnswer(scope) => (scope, false),
             crate::bash_approval::Ready::ByRule(scope) => (scope, true),
         };
-        let current = rules_guard.as_ref().map(|(r, rev)| (&**r, *rev));
+        let current = rules_snapshot.as_ref().map(|(r, rev)| (r, *rev));
         let (cwd, sandbox) =
             scope.clone().execution_checked(&self.cwd, &Value::Object(input.clone()), current, by_rule)?;
         Ok(BashExecutionGrant { cwd, sandbox, scope: Some((scope, by_rule)) })
@@ -236,8 +237,8 @@ impl Context {
         let Some((scope, by_rule)) = &grant.scope else {
             return Ok(());
         };
-        let rules_guard = self.bash_rules.as_ref().map(|rules| (rules.read().unwrap(), rules.revision()));
-        let current = rules_guard.as_ref().map(|(r, rev)| (&**r, *rev));
+        let rules_snapshot = self.bash_rules.as_ref().map(|rules| (rules.read().unwrap().clone(), rules.revision()));
+        let current = rules_snapshot.as_ref().map(|(r, rev)| (r, *rev));
         let (cwd, sandbox) =
             scope.clone().execution_checked(&self.cwd, &Value::Object(input.clone()), current, *by_rule)?;
         if cwd != grant.cwd || sandbox != grant.sandbox {

@@ -710,10 +710,13 @@ impl AppState {
     }
 
     /// The tab's auto mode: commands run unasked in the sandbox (decision E11).
-    /// On Windows, the first opt-in runs the availability check off the window thread.
+    /// Both the one-time availability check and the project folder preflight run on a worker
+    /// thread tied to `(tab_id, folder, generation)` so the window never blocks (B7).
     pub(crate) fn toggle_native_auto(&mut self, id: u64) {
         let already_on = self.tabs.get(id).and_then(|t| t.native.as_ref()).is_some_and(|n| n.auto);
         if already_on {
+            self.native_page.auto_check_generation = self.native_page.auto_check_generation.wrapping_add(1);
+            self.native_page.auto_check = None;
             if let Some(native) = self.tabs.get_mut(id).and_then(|t| t.native.as_mut()) {
                 native.auto = false;
                 native.network = false;
@@ -723,40 +726,39 @@ impl AppState {
             self.autosave_soon(Instant::now());
             return;
         }
-        match claude_switch_agent::sandbox::cached_availability() {
-            claude_switch_agent::sandbox::Availability::Ready => {
-                if let Some(folder) = self.tabs.get(id).and_then(|t| t.folder.as_ref())
-                    && let Err(why) = claude_switch_agent::sandbox::check_folder(folder)
-                {
-                    self.note("Auto mode cannot run in this folder", why);
-                    return;
-                }
-                let Some(native) = self.tabs.get_mut(id).and_then(|t| t.native.as_mut()) else { return };
-                native.auto = true;
-                self.sync_native_rules();
-                self.opencode_chat_wake()();
-                self.autosave_soon(Instant::now());
-            }
-            claude_switch_agent::sandbox::Availability::Unavailable(why) => {
-                self.note("Auto mode is not available", why);
-            }
-            claude_switch_agent::sandbox::Availability::Unchecked => {
-                self.start_native_auto_check(Some(id));
-            }
-        }
-    }
-
-    /// Runs the one-time sandbox availability check on a background thread so the window never blocks.
-    pub(crate) fn start_native_auto_check(&mut self, tab_id: Option<u64>) {
-        if let Some((pending, _)) = &mut self.native_page.auto_check {
-            if tab_id.is_some() {
-                *pending = tab_id;
-            }
+        if let claude_switch_agent::sandbox::Availability::Unavailable(why) =
+            claude_switch_agent::sandbox::cached_availability()
+        {
+            self.note("Auto mode is not available", why);
             return;
         }
-        match mdshared_app::job::Job::start(self.wake_fn(), |_, _| claude_switch_agent::sandbox::available()) {
+        self.start_native_auto_check(Some(id));
+    }
+
+    /// Runs the sandbox availability check and per-folder preflight on a background worker so
+    /// the window thread never walks the project tree (B7).
+    pub(crate) fn start_native_auto_check(&mut self, tab_id: Option<u64>) {
+        use crate::dialogs::{AutoCheckError, AutoCheckRequest};
+
+        let folder = tab_id.and_then(|id| self.tabs.get(id).and_then(|t| t.folder.clone()));
+        if let Some((req, _)) = &self.native_page.auto_check
+            && req.tab_id == tab_id
+            && req.folder == folder
+        {
+            return;
+        }
+        self.native_page.auto_check_generation = self.native_page.auto_check_generation.wrapping_add(1);
+        let generation = self.native_page.auto_check_generation;
+        let folder_for_job = folder.clone();
+        match mdshared_app::job::Job::start(self.wake_fn(), move |_, _| {
+            claude_switch_agent::sandbox::available().map_err(AutoCheckError::Unavailable)?;
+            if let Some(ref dir) = folder_for_job {
+                claude_switch_agent::sandbox::check_folder(dir).map_err(AutoCheckError::Folder)?;
+            }
+            Ok(())
+        }) {
             Ok(job) => {
-                self.native_page.auto_check = Some((tab_id, job));
+                self.native_page.auto_check = Some((AutoCheckRequest { tab_id, folder, generation }, job));
             }
             Err(e) => {
                 self.note("Auto mode is not available", format!("Could not start the sandbox check: {e}"));

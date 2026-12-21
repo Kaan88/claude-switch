@@ -1105,6 +1105,7 @@ fn always_is_kept_for_the_folder_and_reaches_its_other_tabs() {
         let anything = serde_json::json!({"command": "make test"});
         assert!(!allows(&st, b, "Bash", &anything));
         st.toggle_native_auto(b);
+        finish_auto_check(&mut st);
         st.toggle_native_network(b);
         assert!(allows(&st, b, "Bash", &anything) && !allows(&st, a, "Bash", &anything));
         st.sync_native_rules();
@@ -2969,6 +2970,7 @@ fn disabling_auto_mode_resets_network_permission_and_demo_fork_shares_rules() {
 
     // F08: turning auto off must also turn network off, and re-enabling auto starts with network off.
     st.toggle_native_auto(id);
+    finish_auto_check(&mut st);
     st.toggle_native_network(id);
     assert!(st.tabs.get(id).unwrap().native.as_ref().unwrap().auto);
     assert!(st.tabs.get(id).unwrap().native.as_ref().unwrap().network);
@@ -2985,6 +2987,7 @@ fn disabling_auto_mode_resets_network_permission_and_demo_fork_shares_rules() {
 
     // Re-enabling auto starts with network off.
     st.toggle_native_auto(id);
+    finish_auto_check(&mut st);
     assert!(st.tabs.get(id).unwrap().native.as_ref().unwrap().auto);
     assert!(!st.tabs.get(id).unwrap().native.as_ref().unwrap().network);
 
@@ -3054,7 +3057,9 @@ fn outside_sandbox_rules_save_separately_sync_across_tabs_and_remove_cleanly() {
     let a = st.open_native_agent_tab(&dir, None, None).unwrap();
     let b = st.open_native_agent_tab(&dir, None, None).unwrap();
     st.toggle_native_auto(a);
+    finish_auto_check(&mut st);
     st.toggle_native_auto(b);
+    finish_auto_check(&mut st);
 
     let win_ci = serde_json::json!({"command": "windows-ci --wait test", "outside_sandbox": true});
     assert!(!st.native_lives[&b].rules.read().unwrap().allows(&dir, Shell::here(), "Bash", &win_ci));
@@ -3074,4 +3079,49 @@ fn outside_sandbox_rules_save_separately_sync_across_tabs_and_remove_cleanly() {
     st.config.native_agent.outside_sandbox_rules.clear();
     st.sync_native_rules();
     assert!(!st.native_lives[&b].rules.read().unwrap().allows(&dir, Shell::here(), "Bash", &win_ci));
+}
+
+fn finish_auto_check(st: &mut AppState) {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while st.native_page.auto_check.is_some() {
+        if crate::dialogs::take_claude_code_jobs(st) {
+            break;
+        }
+        assert!(Instant::now() < deadline, "auto_check worker did not finish in 5s");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// B7: project preflight runs on a background worker tied to `(tab_id, folder, generation)`
+/// and discards stale results if the tab's folder changes before completion.
+#[test]
+fn auto_mode_folder_preflight_runs_on_worker_and_discards_stale_folder_result() {
+    let _sb = claude_switch_agent::sandbox::testing::SandboxOverride::availability(
+        claude_switch_agent::sandbox::Availability::Ready,
+    );
+    let model = FakeModel::start(Vec::new());
+    let mut st = AppState::new(Source::Demo, None, Default::default());
+    st.config.native_agent.endpoints = vec![endpoint(&model.url)];
+    let dir1 = folder("b7-folder-1");
+    let dir2 = folder("b7-folder-2");
+    let id = st.open_native_agent_tab(&dir1, None, None).unwrap();
+
+    // Toggling auto ON starts a worker job rather than flipping synchronously on the UI thread.
+    st.toggle_native_auto(id);
+    assert!(st.native_page.auto_check.is_some(), "auto_check must run asynchronously on a worker (B7)");
+    assert!(!st.tabs.get(id).unwrap().native.as_ref().unwrap().auto, "must not flip before worker finishes");
+
+    // Mutate the tab's folder while the worker is in flight -> stale result must be discarded!
+    st.tabs.get_mut(id).unwrap().folder = Some(dir2.clone());
+    finish_auto_check(&mut st);
+    assert!(
+        !st.tabs.get(id).unwrap().native.as_ref().unwrap().auto,
+        "stale preflight result for old folder must not enable auto mode on new folder (B7)"
+    );
+
+    // Re-toggling on the current folder enables auto mode once the worker finishes.
+    st.toggle_native_auto(id);
+    assert!(st.native_page.auto_check.is_some());
+    finish_auto_check(&mut st);
+    assert!(st.tabs.get(id).unwrap().native.as_ref().unwrap().auto);
 }

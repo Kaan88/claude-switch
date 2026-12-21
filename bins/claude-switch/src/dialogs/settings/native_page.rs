@@ -113,8 +113,19 @@ pub(super) enum Done {
 /// How long the browser has to finish a ChatGPT sign-in.
 const SIGN_IN_LIMIT: std::time::Duration = std::time::Duration::from_secs(300);
 
+pub(crate) enum AutoCheckError {
+    Unavailable(String),
+    Folder(String),
+}
+
+pub(crate) struct AutoCheckRequest {
+    pub(crate) tab_id: Option<u64>,
+    pub(crate) folder: Option<std::path::PathBuf>,
+    pub(crate) generation: u64,
+}
+
 type WindowEdits = HashMap<(usize, String), (Instant, Option<u64>)>;
-type AutoCheckJob = (Option<u64>, Job<Result<(), String>>);
+type AutoCheckJob = (AutoCheckRequest, Job<Result<(), AutoCheckError>>);
 
 /// The page's state that is not a setting.
 #[derive(Default)]
@@ -158,8 +169,9 @@ pub(crate) struct Read {
     pub(super) files: native_instructions::Files,
     /// The running read or test: the endpoint's name and its job.
     pub(super) job: Option<(String, Job<Done>)>,
-    /// Background auto-mode availability check (tab ID to enable once ready, if any).
+    /// Background auto-mode availability and folder preflight check (tied to tab + folder; B7).
     pub(crate) auto_check: Option<AutoCheckJob>,
+    pub(crate) auto_check_generation: u64,
     revoking: Vec<Job<Result<(), String>>>,
     model_job_endpoint: Option<(Endpoint, usize)>,
     credentials: key_jobs::Queue,
@@ -1416,23 +1428,34 @@ fn take_auto_check_job(st: &mut AppState) -> bool {
     let Some(result) = st.native_page.auto_check.as_ref().and_then(|(_, job)| job.finished()) else {
         return false;
     };
-    let (tab_id, _) = st.native_page.auto_check.take().unwrap();
+    let (req, _) = st.native_page.auto_check.take().unwrap();
+    // B7: apply result ONLY if the generation, tab, and tab's folder are still current.
+    if req.generation != st.native_page.auto_check_generation {
+        refresh(st);
+        return true;
+    }
+    if let Some(id) = req.tab_id {
+        let still_current = st.tabs.get(id).is_some_and(|t| t.native.is_some() && t.folder == req.folder);
+        if !still_current {
+            refresh(st);
+            return true;
+        }
+    }
     match result {
         Some(Ok(())) => {
-            if let Some(id) = tab_id {
-                if let Some(folder) = st.tabs.get(id).and_then(|t| t.folder.as_ref())
-                    && let Err(why) = claude_switch_agent::sandbox::check_folder(folder)
-                {
-                    st.note("Auto mode cannot run in this folder", why);
-                } else if let Some(native) = st.tabs.get_mut(id).and_then(|t| t.native.as_mut()) {
-                    native.auto = true;
-                    st.sync_native_rules();
-                    st.opencode_chat_wake()();
-                    st.autosave_soon(Instant::now());
-                }
+            if let Some(id) = req.tab_id
+                && let Some(native) = st.tabs.get_mut(id).and_then(|t| t.native.as_mut())
+            {
+                native.auto = true;
+                st.sync_native_rules();
+                st.opencode_chat_wake()();
+                st.autosave_soon(Instant::now());
             }
         }
-        Some(Err(why)) => {
+        Some(Err(AutoCheckError::Folder(why))) => {
+            st.note("Auto mode cannot run in this folder", why);
+        }
+        Some(Err(AutoCheckError::Unavailable(why))) => {
             st.note("Auto mode is not available", why);
         }
         None => {

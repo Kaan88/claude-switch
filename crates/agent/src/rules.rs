@@ -255,6 +255,36 @@ fn leaves_sandbox(words: &[String]) -> bool {
     })
 }
 
+#[cfg(test)]
+static PROJECT_READY_HOOK: std::sync::Mutex<Option<Arc<dyn Fn() + Send + Sync>>> = std::sync::Mutex::new(None);
+
+#[cfg(test)]
+pub(crate) fn set_project_ready_hook(hook: Option<Arc<dyn Fn() + Send + Sync>>) {
+    *PROJECT_READY_HOOK.lock().unwrap_or_else(|e| e.into_inner()) = hook;
+}
+
+/// Checks whether `cwd` is eligible for automatic Windows sandboxed execution (complete
+/// protected-path scan, no disqualifying project error). Must NEVER be called while holding
+/// a shared [`LiveRules`] lock (B7).
+pub(crate) fn project_ready_for_auto(cwd: &Path) -> bool {
+    #[cfg(test)]
+    if let Some(hook) = PROJECT_READY_HOOK.lock().unwrap_or_else(|e| e.into_inner()).clone() {
+        hook();
+    }
+    #[cfg(windows)]
+    {
+        !matches!(
+            crate::sandbox::windows::protected::collect_protected_paths_cached(cwd),
+            crate::sandbox::windows::protected::ProtectedCollection::Incomplete(_)
+        )
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = cwd;
+        true
+    }
+}
+
 impl Rules {
     /// Rules from their saved text: command prefixes and path globs. Ones that do not read are
     /// left out.
@@ -317,6 +347,20 @@ impl Rules {
 
     /// Whether a call that would ask may run without asking.
     pub fn allows(&self, cwd: &Path, shell: Shell, name: &str, input: &Value) -> bool {
+        let project_ready = !(self.auto && name == bash::NAME && !bash::outside(input)) || project_ready_for_auto(cwd);
+        self.allows_with_project_ready(cwd, shell, name, input, project_ready)
+    }
+
+    /// Pure in-memory rule evaluation with precomputed `project_ready` so callers never perform
+    /// filesystem traversal while holding a shared [`LiveRules`] lock (B7).
+    pub(crate) fn allows_with_project_ready(
+        &self,
+        cwd: &Path,
+        shell: Shell,
+        name: &str,
+        input: &Value,
+        project_ready: bool,
+    ) -> bool {
         match name {
             bash::NAME => {
                 let Some(script) = input["command"].as_str() else { return false };
@@ -357,14 +401,7 @@ impl Rules {
                     && !bash::outside(input)
                     && crate::sandbox::available().is_ok()
                 {
-                    #[cfg(windows)]
-                    if matches!(
-                        crate::sandbox::windows::protected::collect_protected_paths_cached(cwd),
-                        crate::sandbox::windows::protected::ProtectedCollection::Incomplete(_)
-                    ) {
-                        return false;
-                    }
-                    return true;
+                    return project_ready;
                 }
                 let Some(commands) = checked.commands else { return false };
                 commands.iter().all(|words| self.commands.iter().any(|prefix| starts_with(shell, words, prefix)))
