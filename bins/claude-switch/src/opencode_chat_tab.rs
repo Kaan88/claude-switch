@@ -122,7 +122,13 @@ pub trait ChatPane {
     fn pick_native_model(&mut self, _model: crate::opencode_chat::types::ModelRef) {
         unreachable!()
     }
-    fn native_compaction(&mut self, _settings: &claude_switch_core::Config) {}
+    fn native_compaction(
+        &mut self,
+        _settings: &claude_switch_core::Config,
+        _point: claude_switch_core::compact::HardPoint,
+    ) {
+    }
+    fn open_find(&mut self) {}
     fn take_side_question(&mut self) -> Option<crate::view::opencode::btw::SideQuestion> {
         None
     }
@@ -582,8 +588,9 @@ impl AppState {
             text.insert_str(0, "[Pictures unavailable]\n");
         }
         self.confirm_scroll = 0.0;
+        let title = if tab.native.is_some() { "Unfinished native agent work" } else { "Unfinished OpenCode work" };
         self.dialog = Some(Dialog::Confirm {
-            title: "Unfinished OpenCode work".into(),
+            title: title.into(),
             text,
             ok: "Copy".into(),
             then: Pending::ReviewOpenCode {
@@ -1051,7 +1058,8 @@ impl AppState {
             let Some(tab) = self.tabs.shown_mut() else { return (None, None) };
             let Some(pane) = tab.opencode_chat.as_mut() else { return (None, None) };
             if tab.native.is_some() {
-                pane.native_compaction(&self.config);
+                let point = tab.auto.effective_point(self.config.compact.auto_point);
+                pane.native_compaction(&self.config, point);
             }
             let moving = pane.draw(p, pal, area, ctx);
             (pane.deadline(), (motion && moving).then_some(area))

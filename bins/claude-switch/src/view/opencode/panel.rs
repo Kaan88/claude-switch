@@ -142,6 +142,7 @@ impl RailScroll {
 
 #[derive(Default)]
 pub(super) struct SidePanel {
+    pub(super) native: bool,
     pub(super) compaction: Option<(String, Option<f32>)>,
     /// `None` = auto (open on wide screens when panel has content); `Some(bool)` = user choice.
     choice: Option<bool>,
@@ -172,7 +173,7 @@ pub(super) struct SidePanel {
     magic_popup: MagicContextPopup,
 }
 
-fn status(s: ChildState, finished: &'static str) -> agent_status::Status {
+fn status(s: ChildState, finished: &'static str, native: bool) -> agent_status::Status {
     use agent_status::State;
     let (state, word) = match s {
         ChildState::Running => (State::Running, "Running"),
@@ -182,7 +183,8 @@ fn status(s: ChildState, finished: &'static str) -> agent_status::Status {
         ChildState::Stopped => (State::Stopped, "Stopped"),
         ChildState::Unknown => (State::Unknown, "Unknown"),
     };
-    agent_status::Status { state, word, why: "OpenCode session activity" }
+    let why = if native { "Native agent activity" } else { "OpenCode session activity" };
+    agent_status::Status { state, word, why }
 }
 /// A worker job's state, from the bridge's file as last read.
 fn worker_status(run: &WorkerRun) -> agent_status::Status {
@@ -883,7 +885,7 @@ impl SidePanel {
                     let card = Card::from_session(
                         "Subagent".into(),
                         detail,
-                        status(c.state, "Completed"),
+                        status(c.state, "Completed", self.native),
                         (c.started > 0).then_some(c.started),
                         c.ended,
                     );
@@ -899,7 +901,7 @@ impl SidePanel {
                     let card = Card::from_session(
                         if shell.script { "Script" } else { "Shell" }.into(),
                         shell.title.clone(),
-                        status(shell.state, "Finished"),
+                        status(shell.state, "Finished", self.native),
                         shell.started,
                         shell.ended,
                     );

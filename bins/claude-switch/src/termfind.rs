@@ -470,7 +470,8 @@ impl AppState {
     pub fn open_find(&mut self) {
         let chat = self.chat_find_mode();
         let Some(tab) = self.tabs.shown_mut() else { return };
-        if tab.is_opencode_chat() {
+        if let Some(chat) = tab.opencode_chat.as_mut() {
+            chat.open_find();
             return;
         }
         if chat && let Some(pane) = &mut tab.pane {

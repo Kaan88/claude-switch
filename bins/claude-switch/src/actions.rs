@@ -344,7 +344,7 @@ impl AppState {
                 }
             }
             TAB_HANDOVER_POINT => {
-                if let Some(id) = self.tabs.shown().filter(|t| t.pane.is_some()).map(|t| t.id) {
+                if let Some(id) = self.tabs.shown().filter(|t| t.pane.is_some() || t.native.is_some()).map(|t| t.id) {
                     let anchor = self
                         .rect_of(crate::state::Target::Chat(crate::view::chat::Control::Context))
                         .or_else(|| self.rect_of(crate::state::Target::Tab(id)))
@@ -1979,6 +1979,19 @@ impl AppState {
                 entries.push(Entry::new(NEXT_PANE, "Next pane").group(0));
             }
         }
+        if let Some(tab) = self.tabs.shown().filter(|tab| tab.native.is_some()) {
+            let point_hint = match tab.auto.point {
+                Some(p) => format!("tab: {}", crate::auto_handover::point_short_label(p)),
+                None => format!("setting: {}", crate::auto_handover::point_short_label(self.config.compact.auto_point)),
+            };
+            entries.push(Entry::new(TAB_HANDOVER_POINT, "Hand over at…").text_hint(point_hint).group(0));
+            let label = if self.native_goal(tab.id).is_some_and(|g| !g.is_empty()) {
+                "Edit goal…"
+            } else {
+                "Set goal…"
+            };
+            entries.push(Entry::new(SET_GOAL, label).group(0));
+        }
         if let Some(tab) = self.tabs.shown().filter(|tab| tab.pane.is_some()) {
             entries.push(Entry::new(CHAT_LAYOUT, "Switch Chat / Terminal (F6 works while this list is open)").group(0));
             let point_hint = match tab.auto.point {
@@ -2149,7 +2162,7 @@ impl AppState {
 impl AppState {
     /// "Continue in another folder…": the system's folder picker, starting at the session's. With
     /// `then`, the folder is for that opening of a session whose folder is gone.
-    fn pick_session_folder(&mut self, now: Instant, id: &str, then: Option<Pending>) {
+    pub(crate) fn pick_session_folder(&mut self, now: Instant, id: &str, then: Option<Pending>) {
         if self.source.is_demo() {
             self.toast("Demo: the folder picker was not opened".into(), now);
             return;
@@ -2278,17 +2291,15 @@ impl AppState {
     /// group and the next Open follow it. Only a session that is not open anywhere: it moves when
     /// it starts again.
     pub(crate) fn continue_in_folder(&mut self, now: Instant, id: &str, folder: &std::path::Path) {
+        if let Some(tab_id) = self.native_tab_of(id).map(|t| t.id) {
+            self.move_open_native_tab(now, tab_id, folder);
+            return;
+        }
         if let Some(&i) = self.by_id.get(id)
             && self.sessions[i].is_native()
         {
             if !folder.is_dir() {
                 return self.warn("Folder not found", folder.display().to_string());
-            }
-            if self.native_tab_of(id).is_some() {
-                return self.warn(
-                    "Close the session first",
-                    "Close the native tab before changing its working folder.".into(),
-                );
             }
             let file = self.sessions[i].file.clone();
             if !file.is_file() {

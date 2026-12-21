@@ -13,11 +13,11 @@ use crate::state::{AppState, MenuKind, Target};
 pub(crate) const RENAME: u32 = 0;
 pub(crate) const CLOSE: u32 = 1;
 pub(crate) const CLOSE_OTHERS: u32 = 2;
-const COMPACT: u32 = 3;
+pub(crate) const COMPACT: u32 = 3;
 const COPY_BASE: u32 = 4;
 /// Above every `COPY_BASE + account` id.
 pub(crate) const OPEN_FOLDER: u32 = 100_000;
-const FIND: u32 = 100_001;
+pub(crate) const FIND: u32 = 100_001;
 const SPLIT_RIGHT: u32 = 100_002;
 const SPLIT_DOWN: u32 = 100_003;
 const CLOSE_PANE: u32 = 100_004;
@@ -27,7 +27,7 @@ const GOAL_END: u32 = GOAL + 8;
 /// A JSON-mode tab's protocol log (`stream_tab`).
 const COPY_PROTOCOL: u32 = 100_020;
 /// Per-tab automatic handover point override (`tab_handover_point_menu`).
-const HANDOVER_POINT: u32 = 100_021;
+pub(crate) const HANDOVER_POINT: u32 = 100_021;
 /// Open an OpenCode chat tab's session in a companion terminal tab (`opencode --session`).
 const OPEN_IN_TERMINAL: u32 = 100_022;
 const OPEN_IN_CHAT: u32 = 100_023;
@@ -245,11 +245,21 @@ impl AppState {
             crate::native_chat_tab::NATIVE_AUTO => self.toggle_native_auto(id),
             crate::native_chat_tab::NATIVE_NETWORK => self.toggle_native_network(id),
             crate::native_chat_tab::NATIVE_WORKTREE => self.ask_native_worktree(id),
+            crate::native_chat_tab::NATIVE_MOVE_FOLDER => {
+                if let Some(session) = tab.native.as_ref().map(|n| n.session.clone()) {
+                    self.pick_session_folder(now, &session, None);
+                }
+            }
             RENAME => {
                 let title = tab
                     .rename
                     .as_deref()
-                    .or_else(|| tab.session.as_deref().and_then(|id| self.marks.name(id)))
+                    .or_else(|| {
+                        tab.session
+                            .as_deref()
+                            .or_else(|| tab.native.as_ref().map(|n| n.session.as_str()))
+                            .and_then(|id| self.marks.name(id))
+                    })
                     .or_else(|| {
                         tab.opencode_chat.as_ref().and_then(|c| c.title()).map(str::trim).filter(|t| !t.is_empty())
                     })
@@ -351,6 +361,16 @@ impl AppState {
     pub fn rename_tab(&mut self, now: Instant, id: u64, name: &str) {
         let name = name.trim();
         let Some(tab) = self.tabs.get(id) else { return };
+        if let Some(native) = tab.native.clone() {
+            if self.rename_session(&native.session, name) {
+                if let Some(tab) = self.tabs.get_mut(id) {
+                    tab.rename = None;
+                }
+            } else if let Some(tab) = self.tabs.get_mut(id) {
+                tab.rename = (!name.is_empty()).then(|| name.to_owned());
+            }
+            return;
+        }
         let session = tab.pane.as_ref().and(tab.resume_id.clone().or_else(|| tab.session.clone()));
         let Some(session) = session.filter(|session| self.by_id.contains_key(session)) else {
             if let Some(tab) = self.tabs.get_mut(id) {
@@ -383,24 +403,52 @@ impl AppState {
     /// handover points and the per-tab "Where it continues" override.
     pub fn tab_handover_point_menu(&mut self, id: u64, anchor: Rect) {
         use claude_switch_core::compact::{ContinueIn, HardPoint};
-        let Some(tab) = self.tabs.get(id).filter(|t| t.pane.is_some()) else { return };
+        let Some(tab) = self.tabs.get(id).filter(|t| t.pane.is_some() || t.native.is_some()) else { return };
+        let is_native = tab.native.is_some();
         let current = tab.auto.point;
         let current_continue = tab.auto.continue_in;
         let global = self.config.compact.auto_point;
         let global_continue = self.config.compact.continue_in();
         let chat_info = tab.pane.as_ref().map(|p| p.chat_info());
-        let model = chat_info.and_then(|c| c.model.as_deref());
-        let used = chat_info.and_then(|c| c.effective_context());
+        let model = tab
+            .native
+            .as_ref()
+            .map(|n| n.model.as_str())
+            .or_else(|| chat_info.and_then(|c| c.model.as_deref()));
+        let used = if is_native {
+            tab.opencode_chat
+                .as_ref()
+                .and_then(|p| p.attention_status())
+                .and_then(|s| s.panels.context.tokens)
+        } else {
+            chat_info.and_then(|c| c.effective_context())
+        };
         let context = used.unwrap_or(0);
-        let limits = tab
-            .account
-            .as_deref()
-            .and_then(|slug| claude_switch_core::account(&self.config, slug).ok())
-            .map(|a| crate::auto_handover::account_limits(&a.cli_dir, model))
-            .unwrap_or_default();
-        let window = crate::auto_handover::model_window(model, context, &limits);
+        let limits = if is_native {
+            Default::default()
+        } else {
+            tab.account
+                .as_deref()
+                .and_then(|slug| claude_switch_core::account(&self.config, slug).ok())
+                .map(|a| crate::auto_handover::account_limits(&a.cli_dir, model))
+                .unwrap_or_default()
+        };
+        let window = if is_native {
+            let native_window = tab
+                .opencode_chat
+                .as_ref()
+                .and_then(|p| p.attention_status())
+                .and_then(|s| s.panels.context.limit);
+            claude_switch_agent::config::effective_window(native_window)
+        } else {
+            crate::auto_handover::model_window(model, context, &limits)
+        };
         let window_label = crate::auto_handover::tokens_label(window);
-        let model_name = model.map(crate::auto_handover::model_label);
+        let model_name = if is_native {
+            model.map(str::to_owned)
+        } else {
+            model.map(crate::auto_handover::model_label)
+        };
         let model_possessive = model_name.as_deref().map_or_else(|| "the model's".to_owned(), |m| format!("{m}'s"));
         let tab_header = match (&model_name, used) {
             (Some(name), Some(used)) => {
@@ -484,31 +532,35 @@ impl AppState {
             }
         }
         let is_stream = tab.is_stream_tab();
-        let effective_global = if is_stream && global_continue == ContinueIn::SameSession {
-            format!("{} (JSON tab)", ContinueIn::FreshSession.label())
-        } else {
-            global_continue.label().to_owned()
-        };
-        items.push(Item::new(HANDOVER_MENU_HEADING, "Where it continues").sep().heading());
-        items.push(
-            Item::new(CONTINUE_IN_USE_SETTING, "Use Settings › Handovers")
-                .text_hint(effective_global)
-                .checked(current_continue.is_none())
-                .into(),
-        );
-        for (i, &(mode, _, label)) in ContinueIn::OPTIONS.iter().enumerate() {
-            let item = if is_stream && mode == ContinueIn::SameSession {
-                Item::new(CONTINUE_IN_BASE + i as u32, label)
-                    .text_hint("terminal tabs only")
-                    .enabled(false)
-                    .checked(false)
+        if !is_native {
+            let effective_global = if is_stream && global_continue == ContinueIn::SameSession {
+                format!("{} (JSON tab)", ContinueIn::FreshSession.label())
             } else {
-                Item::new(CONTINUE_IN_BASE + i as u32, label).checked(current_continue == Some(mode))
+                global_continue.label().to_owned()
             };
-            items.push(item.into());
+            items.push(Item::new(HANDOVER_MENU_HEADING, "Where it continues").sep().heading());
+            items.push(
+                Item::new(CONTINUE_IN_USE_SETTING, "Use Settings › Handovers")
+                    .text_hint(effective_global)
+                    .checked(current_continue.is_none())
+                    .into(),
+            );
+            for (i, &(mode, _, label)) in ContinueIn::OPTIONS.iter().enumerate() {
+                let item = if is_stream && mode == ContinueIn::SameSession {
+                    Item::new(CONTINUE_IN_BASE + i as u32, label)
+                        .text_hint("terminal tabs only")
+                        .enabled(false)
+                        .checked(false)
+                } else {
+                    Item::new(CONTINUE_IN_BASE + i as u32, label).checked(current_continue == Some(mode))
+                };
+                items.push(item.into());
+            }
+            let tips = continue_in_tips(global_continue, is_stream);
+            self.menu_tips = Some((MenuKind::TabHandoverPoint(id), tips));
+        } else {
+            self.menu_tips = None;
         }
-        let tips = continue_in_tips(global_continue, is_stream);
-        self.menu_tips = Some((MenuKind::TabHandoverPoint(id), tips));
         self.menu = Some((MenuKind::TabHandoverPoint(id), Menu::new_marked(items, 0.0, 0.0, false).around(anchor)));
     }
 
@@ -536,7 +588,7 @@ impl AppState {
         id: u64,
         point: Option<claude_switch_core::compact::HardPoint>,
     ) {
-        let Some(tab) = self.tabs.get_mut(id).filter(|t| t.pane.is_some()) else { return };
+        let Some(tab) = self.tabs.get_mut(id).filter(|t| t.pane.is_some() || t.native.is_some()) else { return };
         tab.auto.set_point(point);
         self.autosave_soon(now);
     }

@@ -60,6 +60,8 @@ pub struct Tab {
     pub(crate) delete_after: Option<crate::handover_in_place::DeleteAfter>,
     /// The goal Switch keeps for the session this tab runs (`view::chat::goal`).
     pub goal: Option<claude_switch_core::goal::Goal>,
+    /// Goal state mirrored from a native tab's live meter (`Some(true)` active, `Some(false)` paused/met).
+    pub(crate) native_goal_ring: Option<bool>,
     /// A reminder for the goal is on the CLI's input, waiting to be seen there before Enter:
     /// where the transcript ended when it was typed, and the transcript's generation.
     pub(crate) goal_sending: Option<(u64, u64)>,
@@ -152,6 +154,8 @@ pub(crate) struct OpenCodeWork {
     pub unsaved_drafts: usize,
     pub answers: bool,
     pub parked: bool,
+    pub opencode_tabs: usize,
+    pub native_tabs: usize,
 }
 
 impl OpenCodeWork {
@@ -167,24 +171,48 @@ impl OpenCodeWork {
             total.unsaved_drafts += work.unsaved_drafts;
             total.answers |= work.answers;
             total.parked |= work.parked;
+            if work.any() {
+                if tab.native.is_some() {
+                    total.native_tabs += 1;
+                } else {
+                    total.opencode_tabs += 1;
+                }
+            }
             total
         })
     }
 
     pub fn close_warning(&self) -> String {
+        let native_only = self.native_tabs > 0 && self.opencode_tabs == 0;
         let mut parts = Vec::new();
         match self.unsent {
             0 => {}
+            1 if native_only => {
+                parts.push("This message has not been sent yet. Closing its tab discards it.".to_string());
+            }
             1 => parts.push("This message may not have reached OpenCode. Closing its tab discards it.".to_string()),
+            n if native_only => {
+                parts.push(format!("These {n} messages have not been sent yet. Closing their tabs discards them."));
+            }
             n => parts
                 .push(format!("These {n} messages may not have reached OpenCode. Closing their tabs discards them.")),
         }
         if self.answers {
-            parts.push("Closing discards unfinished OpenCode answers or rejection reasons.".into());
+            if native_only {
+                parts.push("Closing discards unfinished answers or rejection reasons.".into());
+            } else {
+                parts.push("Closing discards unfinished OpenCode answers or rejection reasons.".into());
+            }
         }
         match self.drafts {
             0 => {}
+            1 if native_only => {
+                parts.push("A native agent tab holds an unsent draft. Closing its tab discards it.".into());
+            }
             1 => parts.push("An OpenCode tab holds an unsent draft. Closing its tab discards it.".into()),
+            n if native_only => {
+                parts.push(format!("{n} native agent tabs hold unsent drafts. Closing their tabs discards them."));
+            }
             n => parts.push(format!("{n} OpenCode tabs hold unsent drafts. Closing their tabs discards them.")),
         }
         parts.join(" ")
@@ -286,7 +314,7 @@ impl Tab {
         let parked_draft = parked.and_then(|(_, d)| d.as_ref()).is_some_and(|d| d.has_content());
         let unsaved = live.is_some_and(|p| p.unsaved_pictures());
         let parked_answers = self.parked_answers.as_ref().is_some_and(|a| a.has_drafts());
-        OpenCodeWork {
+        let work = OpenCodeWork {
             unsent: live.map_or(0, |p| p.unsent_count()) + parked_unsent,
             drafts: usize::from(
                 unsaved || parked_draft || live.and_then(|p| p.draft()).is_some_and(|d| d.has_content()),
@@ -294,6 +322,17 @@ impl Tab {
             unsaved_drafts: usize::from(unsaved),
             answers: parked_answers || live.and_then(|p| p.answers()).is_some_and(|a| a.has_drafts()),
             parked: parked_unsent > 0 || parked_draft || parked_answers,
+            opencode_tabs: 0,
+            native_tabs: 0,
+        };
+        if work.any() {
+            OpenCodeWork {
+                native_tabs: usize::from(self.native.is_some()),
+                opencode_tabs: usize::from(self.native.is_none()),
+                ..work
+            }
+        } else {
+            work
         }
     }
 
@@ -548,6 +587,7 @@ impl Tabs {
             handover_offer: None,
             delete_after: None,
             goal: None,
+            native_goal_ring: None,
             goal_sending: None,
             goal_over: Default::default(),
             goal_over_tried: None,
@@ -785,12 +825,13 @@ pub fn draw(
     }
     labels.extend(tabs.list.iter().map(|t| {
         let ended = t.term.ended.is_some();
-        let title = match t.rename.as_deref().or_else(|| t.session.as_deref().and_then(|id| marks.name(id))) {
+        let sid = t.session.as_deref().or_else(|| t.native.as_ref().map(|n| n.session.as_str()));
+        let title = match t.rename.as_deref().or_else(|| sid.and_then(|id| marks.name(id))) {
             Some(name) if ended => format!("{name}{ENDED_SUFFIX}").into(),
             Some(name) => Cow::Borrowed(name),
             None => t.title(),
         };
-        let handed = t.session.as_deref().is_some_and(|id| marks.handed_over_to(id).is_some());
+        let handed = sid.is_some_and(|id| marks.handed_over_to(id).is_some());
         let title = if handed { format!("{title}{HANDED_OVER}").into() } else { title };
         let title = if t.memory.asleep().is_some() { format!("{title}{ASLEEP}").into() } else { title };
         (t.id, title, ended)
@@ -879,15 +920,17 @@ pub fn draw(
         // A goal Switch keeps for the tab's session: a ring while it runs, a faint one while it
         // is paused or met (the tooltip has the counter and the goal).
         if tw >= 36.0
-            && let Some(goal) = tabs.get(*id).and_then(|t| t.goal.as_ref())
+            && let Some(active) = tabs
+                .get(*id)
+                .and_then(|t| t.goal.as_ref().map(|g| g.active()).or(t.native_goal_ring))
         {
-            let ink = if goal.active() { pal.accent } else { pal.muted };
+            let ink = if active { pal.accent } else { pal.muted };
             let ink = mdshared_ui::tokens::legible(ink, under, 3.0);
             // Keep a gap between the goal and the upper-right waiting badge.
             let ring = goal_ring(gx, x + tw, waiting);
             p.rbox(ring, 4.0, ink);
             p.rbox(ring.inset(1.5), 2.5, under);
-            if goal.active() {
+            if active {
                 p.rbox(ring.inset(3.0), 1.0, ink);
             }
         }

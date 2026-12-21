@@ -947,10 +947,15 @@ impl AppState {
         self.opencode_chat_wake()();
     }
 
-    /// Reconcile marks on the window thread after publication or a key change.
+    /// Reconcile marks on the window thread after publication or a key change, and mirror the
+    /// native goal ring state onto each tab for the tab strip.
     fn mask_native_goals(&mut self) {
         let mut save = false;
-        for live in self.native_lives.values_mut() {
+        for (&id, live) in &mut self.native_lives {
+            let ring = live.meter.goal.lock().unwrap().as_ref().map(|g| g.active);
+            if let Some(tab) = self.tabs.get_mut(id) {
+                tab.native_goal_ring = ring;
+            }
             let Some(session) = live.meter.session() else { continue };
             let revision = session.mask_revision();
             if live.goal_revision == Some(revision) {
@@ -1213,20 +1218,38 @@ impl AppState {
         Ok((pane, Live { meter, endpoint: Some(endpoint), key_changed, handover_changed, rules, ..Live::default() }))
     }
 
-    /// The native tab's menu: no terminal, picker or flip, as OpenCode's has.
+    /// The native tab's menu: matches Claude Code tabs where applicable, plus native controls.
     pub(crate) fn native_tab_menu_items(&self, id: u64) -> Vec<mdshared_ui::menu::Item<u32>> {
         use crate::text_hint::TextHint as _;
         use mdshared_ui::menu::Item;
         let writing = self.native_lives.get(&id).is_some_and(Live::writing);
-        let native = self.tabs.get(id).and_then(|t| t.native.as_ref());
-        let folder = self.tabs.get(id).and_then(|t| t.folder.as_deref());
-        let mut items = self.goal_tab_items(id, crate::tabcontrols::GOAL);
-        items.extend([
-            Item::new(NATIVE_WORKTREE, "New native tab in a worktree…").enabled(self.tab_folder(id).is_some()),
+        let tab = self.tabs.get(id);
+        let native = tab.and_then(|t| t.native.as_ref());
+        let folder = tab.and_then(|t| t.folder.as_deref());
+        let point_hint = tab
+            .and_then(|t| t.auto.point)
+            .map_or_else(|| "setting".to_owned(), crate::auto_handover::point_short_label);
+        let mut items = vec![
+            Item::new(crate::tabcontrols::COMPACT, "Hand over as…").enabled(!writing),
+            Item::new(crate::tabcontrols::HANDOVER_POINT, "Hand over at…").text_hint(point_hint),
             Item::new(NATIVE_COMPACT, "Compact this conversation").enabled(!writing && !self.source.is_demo()),
             Item::new(NATIVE_HANDOVER, "Hand over to a new session").enabled(!writing && !self.source.is_demo()),
+            Item::new(NATIVE_MOVE_FOLDER, "Continue in another folder…").enabled(folder.is_some() && !writing),
+            Item::new(crate::tabcontrols::OPEN_FOLDER, "Open working folder")
+                .enabled(self.tab_folder(id).is_some())
+                .sep(),
+            Item::new(crate::tabcontrols::FIND, "Find…").hint("Ctrl+Shift+F"),
+        ];
+        let mut goal = self.goal_tab_items(id, crate::tabcontrols::GOAL);
+        if let Some(first) = goal.first_mut() {
+            first.separator_before = true;
+        }
+        items.extend(goal);
+        items.extend([
+            Item::new(NATIVE_WORKTREE, "New native tab in a worktree…").enabled(self.tab_folder(id).is_some()).sep(),
             Item::new(NATIVE_EDITS, "Allow edits in this folder without asking")
-                .checked(native.is_some_and(|n| n.edits)),
+                .checked(native.is_some_and(|n| n.edits))
+                .sep(),
             Item::new(NATIVE_ALL_TOOLS, "Allow all tools in this folder without asking")
                 .enabled(folder.and_then(Path::to_str).is_some())
                 .checked(folder.is_some_and(|f| {
@@ -1244,14 +1267,88 @@ impl AppState {
             native.is_some_and(|n| n.network),
         ));
         items.extend([
-            Item::new(crate::tabcontrols::OPEN_FOLDER, "Open working folder")
-                .enabled(self.tab_folder(id).is_some())
-                .sep(),
             Item::new(crate::tabcontrols::RENAME, "Rename tab…").sep(),
             Item::new(crate::tabcontrols::CLOSE, "Close").text_hint("ends its turn"),
             Item::new(crate::tabcontrols::CLOSE_OTHERS, "Close others").enabled(self.tabs.list.len() > 1),
         ]);
         items
+    }
+
+    /// Moves an open native tab to `folder`, keeping its conversation history and always staying
+    /// a native tab (bug 5). Refuses while a turn, background work or summary is running.
+    pub(crate) fn move_open_native_tab(&mut self, now: Instant, tab_id: u64, folder: &Path) {
+        if !self.source.is_demo() && !folder.is_dir() {
+            return self.warn("Folder not found", folder.display().to_string());
+        }
+        let Some(live) = self.native_lives.get(&tab_id) else { return };
+        if live.writing()
+            || !live.meter.idle.load(Ordering::Relaxed)
+            || live.meter.jobs.load(Ordering::Relaxed)
+            || self.native_switch_blocked(tab_id)
+        {
+            return self.warn(
+                "Wait for the tab to be idle",
+                "Finish the current turn and background work before changing the working folder.".into(),
+            );
+        }
+        let Some(tab) = self.tabs.get(tab_id) else { return };
+        let (Some(native), Some(old_folder)) = (tab.native.clone(), tab.folder.clone()) else { return };
+        if old_folder == folder {
+            return;
+        }
+        if let Err(why) = self.endpoint(&native.endpoint) {
+            return self.error("Could not change folder", why);
+        }
+        if let Some(session) = self.native_session(tab_id)
+            && let Err(why) = session.prepare_history_read()
+        {
+            return self.error("Could not change folder", why);
+        }
+        if let crate::source::Source::Real(roots) = &self.source {
+            let origin = self.marks.native_origin(&native.session).unwrap_or(&old_folder).to_owned();
+            let file = claude_switch_core::config::native_history(roots, &origin, &native.session);
+            if !self.edit_marks(|st| st.marks.move_native(&native.session, &file, &origin, folder)) {
+                return;
+            }
+        }
+        let (draft, unsent, handover, side) = {
+            let tab = self.tabs.get_mut(tab_id).unwrap();
+            let draft = tab.opencode_chat.as_ref().and_then(|p| p.draft());
+            let unsent = tab.opencode_chat.as_ref().map(|p| p.attach().unsent).unwrap_or_default();
+            let handover = tab.opencode_chat.as_ref().is_some_and(|p| p.handover_armed());
+            let side = tab.opencode_chat.as_mut().and_then(|p| p.take_side_question());
+            // Drop the old pane & session first so this tab releases its own .lock before reopening.
+            tab.opencode_chat = None;
+            (draft, unsent, handover, side)
+        };
+        self.native_lives.remove(&tab_id);
+        match self.native_pane(folder, &native, draft, unsent, handover, None, None) {
+            Ok((mut pane, live)) => {
+                if let Some(side) = side {
+                    pane.restore_side_question(side);
+                }
+                if let Some(tab) = self.tabs.get_mut(tab_id) {
+                    tab.folder = Some(folder.to_path_buf());
+                    tab.label = crate::opencode_tab::label(folder);
+                    tab.opencode_chat = Some(pane);
+                }
+                self.native_lives.insert(tab_id, live);
+                if let Some(&i) = self.by_id.get(&native.session) {
+                    self.sessions[i].cwd = folder.to_path_buf();
+                    self.all_groups = claude_switch_core::sessions::group_by_folder(&self.sessions);
+                    self.rebuild_view();
+                }
+                self.autosave_soon(now);
+                self.opencode_chat_wake()();
+                self.toast(
+                    format!("Continued in {}", claude_switch_core::sessions::folder_name(folder)),
+                    now,
+                );
+            }
+            Err(why) => {
+                self.error("Could not reopen in the new folder", why);
+            }
+        }
     }
 
     fn native_writer(
@@ -1759,7 +1856,7 @@ impl AppState {
                 .and_then(|e| e.models.iter().find(|m| m.id == native.model).and_then(|m| m.context_window));
             let tokens = live.meter.tokens.load(Ordering::Relaxed);
             let full = live.meter.full.load(Ordering::Relaxed);
-            let point = threshold(prefs.auto_point, window);
+            let point = threshold(tab.auto.effective_point(prefs.auto_point), window);
             let at_point = full || tokens > 0 && point.is_some_and(|p| tokens >= p);
             // The cold-cache rule (the Magic Context research): on a tab whose history is cached
             // between turns, an automatic summary may land early, from half the point, once the
@@ -1902,6 +1999,7 @@ pub(crate) const NATIVE_EDITS: u32 = 100_031;
 pub(crate) const NATIVE_AUTO: u32 = 100_033;
 pub(crate) const NATIVE_NETWORK: u32 = 100_034;
 pub(crate) const NATIVE_WORKTREE: u32 = 100_035;
+pub(crate) const NATIVE_MOVE_FOLDER: u32 = 100_041;
 
 fn auto_menu(availability: Result<(), String>, auto: bool, network: bool) -> Vec<mdshared_ui::menu::Item<u32>> {
     use mdshared_ui::menu::Item;

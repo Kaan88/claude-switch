@@ -171,6 +171,38 @@ impl AppState {
                                 let Target::Tab(id) = key else { return None };
                                 let tab = self.tabs.get(id)?;
                                 if let Some(chat) = &tab.opencode_chat {
+                                    if let Some(native) = &tab.native {
+                                        let who = if native.model.is_empty() {
+                                            "Native agent"
+                                        } else {
+                                            native.model.as_str()
+                                        };
+                                        let base = if chat.running() {
+                                            format!("{who} is working · closing this tab ends its turn")
+                                        } else if chat.background_running() {
+                                            format!("Background work runs ({who}) · closing this tab ends it")
+                                        } else if chat.unsent_count() > 0 {
+                                            "Unsent message waiting · closing asks first".to_owned()
+                                        } else {
+                                            format!("{who} · native agent")
+                                        };
+                                        let goal = self.native_goal(id).filter(|g| !g.is_empty()).map(|g| {
+                                            if self.native_goal_active(id) {
+                                                format!("Goal: {g}")
+                                            } else {
+                                                format!("Goal (paused): {g}")
+                                            }
+                                        });
+                                        let handover = tab.auto.point.map(|p| {
+                                            format!(
+                                                "Hand over at {} (tab override)",
+                                                crate::auto_handover::point_short_label(p)
+                                            )
+                                        });
+                                        let parts: Vec<String> =
+                                            [Some(base), goal, handover].into_iter().flatten().collect();
+                                        return Some(parts.join(" · "));
+                                    }
                                     let tip = if chat.running() {
                                         "OpenCode is working · closing this tab leaves it running"
                                     } else if chat.background_running() {

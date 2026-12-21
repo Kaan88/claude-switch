@@ -289,3 +289,127 @@ fn native_row_menu_and_details_pane_match_claude_parity() {
     assert!(st.hits.iter().any(|(_, t)| *t == Target::Handovers), "Handovers… history button");
     assert!(!st.hits.iter().any(|(_, t)| *t == Target::OpenAs), "no Open as… account button");
 }
+
+#[test]
+fn native_tab_menu_has_full_parity_and_no_opencode_wording() {
+    let mut st = AppState::new(Source::Demo, Some(false), Default::default());
+    st.apply_scan(crate::demo::scan(&st.config));
+    let native = st.sessions.iter().find(|s| s.is_native()).expect("demo native session").clone();
+    st.open_native_session(&native.cwd, native.id.clone(), native.model.clone()).unwrap();
+    let tab_id = st.native_tab_of(&native.id).expect("native tab opened").id;
+
+    let items = st.native_tab_menu_items(tab_id);
+    let labels: Vec<&str> = items.iter().map(|i| i.label.as_str()).collect();
+    for expected in [
+        "Hand over as…",
+        "Hand over at…",
+        "Continue in another folder…",
+        "Open working folder",
+        "Find…",
+        "Set goal…",
+        "Rename tab…",
+        "Close",
+        "Close others",
+    ] {
+        assert!(labels.contains(&expected), "missing native tab menu item {expected:?} in {labels:?}");
+    }
+    for label in &labels {
+        assert!(!label.to_ascii_lowercase().contains("opencode"), "native tab menu must not say OpenCode: {label:?}");
+    }
+
+    // Rename on a native tab persists to marks and clears the transient tab override so marks is
+    // the single source of truth for both the tab strip and the Sessions list.
+    st.rename_tab(Instant::now(), tab_id, "Renamed Native Tab");
+    assert_eq!(st.marks.name(&native.id), Some("Renamed Native Tab"));
+    assert_eq!(st.tabs.get(tab_id).and_then(|t| t.rename.as_deref()), None);
+
+    // Tab handover point override applies cleanly to native tabs and omits Claude-only "Where it continues".
+    st.tab_handover_point_menu(tab_id, Rect::default());
+    let (MenuKind::TabHandoverPoint(_), menu) = st.menu.take().expect("handover point menu") else { panic!() };
+    let hp_labels: Vec<&str> = menu.items.iter().map(|i| i.label.as_str()).collect();
+    assert!(!hp_labels.contains(&"Where it continues"), "Claude-only setting must not show on native tab");
+    st.set_tab_handover_point(
+        Instant::now(),
+        tab_id,
+        Some(claude_switch_core::compact::HardPoint::Percent(80)),
+    );
+    assert_eq!(
+        st.tabs.get(tab_id).unwrap().auto.point,
+        Some(claude_switch_core::compact::HardPoint::Percent(80))
+    );
+}
+
+#[test]
+fn bug5_continue_in_folder_on_open_native_tab_stays_native() {
+    use claude_switch_core::config::{Endpoint, NativeFormat, NativeModel};
+    use std::sync::atomic::Ordering;
+
+    let (scratch, roots, mut st) = real_app("cs-bug5-open-native");
+    let project = scratch.join("proj-a");
+    let next = scratch.join("proj-b");
+    std::fs::create_dir_all(&project).unwrap();
+    std::fs::create_dir_all(&next).unwrap();
+    let id = "ses_bug5_open_1";
+    let old_file = write_native_transcript(&roots, &project, id, "Work in A", "Done in A.", "test-model");
+    st.config.native_agent.endpoints.push(Endpoint {
+        name: "TestGW".into(),
+        base_url: "http://127.0.0.1:9".into(),
+        format: NativeFormat::Anthropic,
+        models: vec![NativeModel { id: "test-model".into(), context_window: Some(128_000), ..Default::default() }],
+        ..Default::default()
+    });
+    rescan(&mut st);
+
+    st.open_native_session(&project, id.into(), Some("test-model".into())).unwrap();
+    let tab_id = st.native_tab_of(id).expect("native tab opened").id;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !st.native_meter(tab_id).is_some_and(|m| m.idle.load(Ordering::Relaxed)) {
+        st.drain_opencode_chats(Instant::now());
+        assert!(Instant::now() < deadline, "native session did not finish opening");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+
+    // Bug 5: Continue in another folder from an open native tab moves the tab in-place and stays native.
+    st.continue_in_folder(Instant::now(), id, &next);
+    let new_tab_id = st.native_tab_of(id).expect("reopened tab must still be a native tab").id;
+    let tab = st.tabs.get(new_tab_id).expect("tab exists");
+    assert!(tab.native.is_some(), "must reopen as a native tab, never CLI");
+    assert!(tab.session.is_none(), "must not become a Claude CLI tab");
+    assert_eq!(tab.folder.as_deref(), Some(next.as_path()));
+    assert_eq!(st.marks.folder(id), Some(next.to_string_lossy().as_ref()));
+    assert_eq!(st.marks.native_origin(id), Some(project.as_path()));
+    let new_file = st.native_transcript(id).expect("transcript path");
+    assert_eq!(new_file, old_file, "native transcript stays under its origin folder");
+    assert!(new_file.exists(), "transcript preserved");
+    let text = std::fs::read_to_string(&new_file).unwrap();
+    assert!(text.contains("Work in A"), "conversation history preserved after move");
+    st.close_tab_now(new_tab_id);
+}
+
+#[test]
+fn bug21_native_close_warning_and_strings_never_mention_opencode() {
+    let work = crate::tabs::OpenCodeWork {
+        native_tabs: 1,
+        opencode_tabs: 0,
+        unsent: 1,
+        answers: true,
+        drafts: 1,
+        ..Default::default()
+    };
+    let warning = work.close_warning();
+    assert!(
+        !warning.to_ascii_lowercase().contains("opencode"),
+        "native close warning must not mention OpenCode: {warning}"
+    );
+    assert!(warning.contains("native agent"));
+
+    // Mixed native + OpenCode tabs still work cleanly.
+    let mixed = crate::tabs::OpenCodeWork {
+        native_tabs: 1,
+        opencode_tabs: 1,
+        drafts: 2,
+        ..Default::default()
+    };
+    let mixed_warn = mixed.close_warning();
+    assert!(mixed_warn.contains("unsent drafts"));
+}

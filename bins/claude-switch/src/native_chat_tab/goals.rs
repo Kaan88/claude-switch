@@ -62,9 +62,15 @@ impl AppState {
             }
             live.meter.limit.lock().unwrap().clear();
             *live.meter.goal.lock().unwrap() = Some(Goal::start(&text, self.config.chat.goal_nudges, reviewer));
+            if let Some(tab) = self.tabs.get_mut(id) {
+                tab.native_goal_ring = Some(true);
+            }
             self.marks.set_native_goal(&native.session, &text)
         } else {
             *live.meter.goal.lock().unwrap() = None;
+            if let Some(tab) = self.tabs.get_mut(id) {
+                tab.native_goal_ring = None;
+            }
             self.marks.clear_goal(&native.session)
         };
         if changed && !self.marks_read_only {
@@ -91,6 +97,9 @@ impl AppState {
         if goal.active {
             goal.pause("Paused");
             drop(guard);
+            if let Some(tab) = self.tabs.get_mut(id) {
+                tab.native_goal_ring = Some(false);
+            }
             self.opencode_chat_wake()();
         } else {
             let text = goal.text.clone();

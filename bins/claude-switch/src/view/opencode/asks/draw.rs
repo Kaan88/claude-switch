@@ -519,7 +519,7 @@ impl Asks {
             p,
             pal,
             Rect::new(x, head_y, w, HEAD_H),
-            "OpenCode asks",
+            if self.native { "Agent asks" } else { "OpenCode asks" },
             ("", ""),
             total_asks,
             enabled,
