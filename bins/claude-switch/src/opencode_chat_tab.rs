@@ -277,6 +277,20 @@ pub trait ChatPane {
     fn unsaved_pictures(&self) -> bool {
         false
     }
+    fn composer_notice(&self) -> Option<String> {
+        None
+    }
+    fn set_composer_notice(&mut self, _notice: &str) {}
+    fn fail_pending_pictures(&mut self, _reason: &str) -> bool {
+        false
+    }
+    #[cfg(test)]
+    fn inject_pending_picture(
+        &mut self,
+        _bytes: usize,
+    ) -> std::sync::mpsc::Sender<Result<claude_switch_core::transcript::Picture, &'static str>> {
+        unreachable!()
+    }
 
     /// Session identity and unsent/uncertain messages kept in the saved tab row.
     fn attach(&self) -> Attach;
@@ -1258,10 +1272,14 @@ impl AppState {
     pub fn opencode_chat_woke(&mut self, cx: &mut Cx<'_, Msg>) {
         let now = cx.now();
         let (shown_changed, strip_changed) = self.drain_opencode_chats(now);
+        let open_changed = self.take_native_open_jobs(now);
         if self.tabs.list.iter().any(|tab| tab.is_opencode_chat() && tab.attention.pending_signal()) {
             self.attention_tick(cx);
         }
-        if shown_changed || matches!(self.dialog, Some(Dialog::Confirm { then: Pending::ReviewOpenCode { .. }, .. })) {
+        if shown_changed
+            || open_changed
+            || matches!(self.dialog, Some(Dialog::Confirm { then: Pending::ReviewOpenCode { .. }, .. }))
+        {
             cx.request_redraw_all();
         } else if strip_changed {
             cx.request_redraw(crate::tabs::strip_rect(TITLE_H, cx.size().0));

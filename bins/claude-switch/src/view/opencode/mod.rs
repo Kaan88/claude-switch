@@ -3958,6 +3958,26 @@ impl ChatPane for OpenCodePane {
         self.composer.unsaved_pictures()
     }
 
+    fn composer_notice(&self) -> Option<String> {
+        self.composer.limit_notice().map(str::to_owned)
+    }
+
+    fn set_composer_notice(&mut self, notice: &str) {
+        self.composer.set_notice(notice);
+    }
+
+    fn fail_pending_pictures(&mut self, reason: &str) -> bool {
+        self.composer.fail_pending_pictures(reason)
+    }
+
+    #[cfg(test)]
+    fn inject_pending_picture(
+        &mut self,
+        bytes: usize,
+    ) -> std::sync::mpsc::Sender<Result<claude_switch_core::transcript::Picture, &'static str>> {
+        self.composer.inject_pending_picture(bytes)
+    }
+
     fn attach(&self) -> Attach {
         OpenCodePane::attach(self)
     }
