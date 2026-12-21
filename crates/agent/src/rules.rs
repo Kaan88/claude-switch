@@ -92,9 +92,19 @@ impl Drop for RulesWrite<'_> {
     }
 }
 
+/// Origin of a command rule: saved by the user / offered by "Always" in Settings (subject to
+/// strict unknown-command and prefix-narrowing checks), or explicitly granted by the caller
+/// starting a job (e.g. `claude-switch-headless --allowedTools`), where any non-runner command
+/// matches as a whole-word prefix.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CommandRuleKind {
+    Saved(CommandMatch),
+    ExplicitPrefix,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct Rules {
-    commands: Vec<(Vec<String>, CommandMatch)>,
+    commands: Vec<(Vec<String>, CommandRuleKind)>,
     /// Separate saved prefixes that may run outside auto mode's sandbox (never shells/interpreters).
     outside_commands: Vec<Vec<String>>,
     paths: Vec<(String, GlobMatcher)>,
@@ -382,12 +392,22 @@ const POWERSHELL_CMDLETS: &[&str] = &[
     "invoke-webrequest",
 ];
 
-/// Whether a command prefix would let anything run: a runner program (`python`, `bash -c`,
-/// `powershell -NoProfile -Command`) or runner subcommand (`uv run`, `pnpm dlx`, `docker exec`)
-/// with nothing pinned after it, while still permitting safe exact info invocations (`python --version`)
-/// and pinned scripts (`python script.py --fast`) (B18, Blocker 13).
+/// Whether a command prefix would let anything run: a program that runs whatever it is given,
+/// with nothing after it that says what (`python`, `bash -c`). Matches `origin/main` for
+/// explicit `--allowedTools` rules; saved rules use [`runs_anything_saved`] /
+/// [`is_uncertain_rule_with_kind`].
 pub fn runs_anything(prefix: &str) -> bool {
-    let Some(words) = split_strict(prefix) else { return true };
+    let words = split_explicit(prefix);
+    let Some(program) = words.first() else { return true };
+    RUNNERS.contains(&program_name(program).as_str())
+        && (words.len() == 1 || words.last().is_some_and(|w| w.starts_with('-')))
+}
+
+/// Legacy saved-rule runner check for `CommandMatch::Prefix`: saved runner rules never match as
+/// prefixes (`allows_prefix_match` returns `false`), so exact legacy forms like `python --version`
+/// and `python script.py --fast` stay valid while unconstrained runners are switched off (B18,
+/// Blocker 13).
+fn runs_anything_saved(words: &[String]) -> bool {
     let Some(program) = words.first() else { return true };
     let prog = program_name(program);
     if RUNNERS.contains(&prog.as_str()) {
@@ -495,7 +515,7 @@ pub fn is_uncertain_rule_with_kind(pattern: &str, kind: CommandMatch) -> bool {
         }
         return false;
     }
-    if runs_anything(pattern) {
+    if runs_anything_saved(&words) {
         return true;
     }
     words.len() == 1 && !SAFE_ONE_WORD.contains(&prog.as_str()) && !is_powershell_cmdlet(&words[0])
@@ -641,11 +661,44 @@ impl Rules {
         (rules, uncertain)
     }
 
+    /// Rules from an explicit caller grant (such as `claude-switch-headless --allowedTools`):
+    /// command rules match as whole-word prefixes, refusing empty, unparseable, or unconstrained
+    /// runner prefixes ([`runs_anything`]). Dangerous-command, redirection, substitution,
+    /// private-file, and leave-sandbox checks still apply in [`Self::allows`].
+    pub fn new_explicit(commands: &[String], paths: &[String], folder_edits: bool) -> Rules {
+        let mut rules = Rules { folder_edits, ..Rules::default() };
+        for c in commands {
+            rules.add_explicit_command(c);
+        }
+        for p in paths {
+            rules.add_path(p);
+        }
+        rules
+    }
+
     pub fn shared(self) -> SharedRules {
         Arc::new(LiveRules { rules: RwLock::new(self), ..Default::default() })
     }
 
-    /// Adds a command rule with an explicit [`CommandMatch`]. Returns `false` if empty,
+    /// Adds a caller-granted command prefix rule (e.g. from `--allowedTools`), matching
+    /// `origin/main`'s parsing and runner check. Returns `false` if empty or an unconstrained
+    /// runner ([`runs_anything`]).
+    pub fn add_explicit_command(&mut self, prefix: &str) -> bool {
+        if runs_anything(prefix) {
+            return false;
+        }
+        let words = split_explicit(prefix);
+        if words.is_empty() {
+            return false;
+        }
+        let entry = (words, CommandRuleKind::ExplicitPrefix);
+        if !self.commands.contains(&entry) {
+            self.commands.push(entry);
+        }
+        true
+    }
+
+    /// Adds a saved command rule with an explicit [`CommandMatch`]. Returns `false` if empty,
     /// unparseable, or rejected by [`is_uncertain_rule_with_kind`].
     pub fn add_command_with_kind(&mut self, prefix: &str, kind: CommandMatch) -> bool {
         if is_uncertain_rule_with_kind(prefix, kind) {
@@ -657,7 +710,7 @@ impl Rules {
         if words.is_empty() {
             return false;
         }
-        let entry = (words, kind);
+        let entry = (words, CommandRuleKind::Saved(kind));
         if !self.commands.contains(&entry) {
             self.commands.push(entry);
         }
@@ -1043,11 +1096,13 @@ impl Rules {
                             return false;
                         }
                         // On Unix, ordinary saved plain-command rules may still match outside_sandbox
-                        // (never broad `all_tools` / `shell` grants).
+                        // (never broad `all_tools` / `shell` grants or explicit headless rules).
                         let Some(commands) = checked.commands else { return false };
-                        return commands
-                            .iter()
-                            .all(|words| self.commands.iter().any(|rule| matches_command(shell, words, rule)));
+                        return commands.iter().all(|words| {
+                            self.commands.iter().any(|rule| {
+                                matches!(rule.1, CommandRuleKind::Saved(_)) && matches_command(shell, words, rule)
+                            })
+                        });
                     }
                     if !project_ready {
                         return false;
@@ -1056,7 +1111,8 @@ impl Rules {
                         return true;
                     }
                     // Saved exact/prefix rules and outside-sandbox rules still match plain commands
-                    // in auto mode; broad `all_tools` / `shell` grants NEVER bypass sandbox guards.
+                    // in auto mode; broad `all_tools` / `shell` grants and explicit headless rules
+                    // NEVER bypass auto-mode sandbox guards.
                     let checked = if !(self.all_tools || self.shell) {
                         command_safety::check_plain_legacy(shell, script)
                     } else {
@@ -1069,9 +1125,11 @@ impl Rules {
                         return false;
                     }
                     let Some(commands) = checked.commands else { return false };
-                    return commands
-                        .iter()
-                        .all(|words| self.commands.iter().any(|rule| matches_command(shell, words, rule)));
+                    return commands.iter().all(|words| {
+                        self.commands.iter().any(|rule| {
+                            matches!(rule.1, CommandRuleKind::Saved(_)) && matches_command(shell, words, rule)
+                        })
+                    });
                 }
                 if reason.is_some() {
                     return false;
@@ -1343,14 +1401,38 @@ fn same_program(shell: Shell, w: &str, p: &str) -> bool {
     }
 }
 
-fn matches_command(shell: Shell, words: &[String], (rule, kind): &(Vec<String>, CommandMatch)) -> bool {
+fn matches_command(shell: Shell, words: &[String], (rule, kind): &(Vec<String>, CommandRuleKind)) -> bool {
     match kind {
-        CommandMatch::Exact => words.len() == rule.len() && starts_with(shell, words, rule),
-        CommandMatch::Prefix if allows_prefix_match(rule) => starts_with(shell, words, rule),
+        CommandRuleKind::ExplicitPrefix => starts_with_explicit(shell, words, rule),
+        CommandRuleKind::Saved(CommandMatch::Exact) => words.len() == rule.len() && starts_with(shell, words, rule),
+        CommandRuleKind::Saved(CommandMatch::Prefix) if allows_prefix_match(rule) => starts_with(shell, words, rule),
         // Legacy saved rules without an explicit `"match"` field that are multi-word exact forms
         // (e.g. `python --version`, `git-lfs -X fetch`) only ever match verbatim.
-        CommandMatch::Prefix => words.len() == rule.len() && starts_with(shell, words, rule),
+        CommandRuleKind::Saved(CommandMatch::Prefix) => words.len() == rule.len() && starts_with(shell, words, rule),
     }
+}
+
+/// Whole-word prefix comparison for explicit caller-granted rules (`--allowedTools`), matching
+/// `origin/main`'s `starts_with` exactly. Saved rules use the stricter [`starts_with`].
+fn starts_with_explicit(shell: Shell, words: &[String], prefix: &[String]) -> bool {
+    if prefix.len() > words.len() {
+        return false;
+    }
+    words.iter().zip(prefix).enumerate().all(|(i, (w, p))| match (i, shell) {
+        // A bare name matches a bare name only: `./git` or `C:\tools\git.cmd` runs another
+        // program than the `git` a rule names, and needs a rule that names that path.
+        (0, _) if has_folder(w) || has_folder(p) => {
+            if cfg!(windows) {
+                w.eq_ignore_ascii_case(p)
+            } else {
+                w == p
+            }
+        }
+        (0, _) => program_name(w) == program_name(p),
+        // PowerShell's own names are case-insensitive; arguments are compared as written.
+        (_, Shell::PowerShell) if p.starts_with('-') => w.eq_ignore_ascii_case(p),
+        _ => w == p,
+    })
 }
 
 fn starts_with(shell: Shell, words: &[String], prefix: &[String]) -> bool {
@@ -1369,6 +1451,10 @@ fn starts_with(shell: Shell, words: &[String], prefix: &[String]) -> bool {
 
 fn has_folder(word: &str) -> bool {
     word.contains(['/', '\\'])
+}
+
+fn split_explicit(text: &str) -> Vec<String> {
+    shlex::split(text).unwrap_or_else(|| text.split_whitespace().map(str::to_owned).collect())
 }
 
 fn split_strict(text: &str) -> Option<Vec<String>> {
@@ -1999,5 +2085,94 @@ mod tests {
             !loaded.allows(&cwd, Shell::Bash, "Bash", &bash_call("python -VV -c 'import os'")),
             "exact flag-only runner rule must NEVER allow extra flags"
         );
+    }
+
+    #[test]
+    fn saved_one_word_unknown_rule_is_still_switched_off() {
+        let cwd = dir("saved-one-word-unknown");
+        let saved = vec!["Start-Sleep".into(), "cargo".into(), "git".into(), "my-custom-tool".into()];
+        let (loaded, uncertain) = Rules::new_checked(&saved, &[], false);
+        assert_eq!(uncertain, saved, "saved 1-word unknown and subcommand-tool prefix rules must be switched off");
+        assert!(!loaded.allows(&cwd, Shell::PowerShell, "Bash", &bash_call("Start-Sleep -Seconds 2")));
+        assert!(!loaded.allows(&cwd, Shell::Bash, "Bash", &bash_call("cargo test")));
+        assert!(!loaded.allows(&cwd, Shell::Bash, "Bash", &bash_call("git status")));
+        assert!(!loaded.allows(&cwd, Shell::Bash, "Bash", &bash_call("my-custom-tool --run")));
+        assert_eq!(
+            Rules::would_save_with_kind(&cwd, Shell::PowerShell, "Bash", &bash_call("Start-Sleep -Seconds 2")),
+            vec![("Start-Sleep -Seconds 2".into(), CommandMatch::Exact)],
+            "Always must still offer unknown commands only as Exact full commands"
+        );
+    }
+
+    #[test]
+    fn explicit_rules_match_whole_word_prefixes_and_keep_safety_checks() {
+        let cwd = dir("explicit-rules");
+        let mut rules = Rules::new_explicit(
+            &[
+                "Start-Sleep".into(),
+                "cargo".into(),
+                "cargo run".into(),
+                "uv run".into(),
+                "git".into(),
+                "git -C sub".into(),
+                "my-tool check".into(),
+                "python script.py".into(),
+                "cmd /c".into(),
+                "rm".into(),
+            ],
+            &[],
+            false,
+        );
+        // Unconstrained runners (matching origin/main) are refused.
+        for bad in ["python", "bash", "bash -c", "python -v", "python --version", "python script.py -c", ""] {
+            assert!(!rules.add_explicit_command(bad), "explicit rule must refuse {bad:?}");
+        }
+
+        let ps = |c: &str| rules.allows(&cwd, Shell::PowerShell, "Bash", &bash_call(c));
+        let sh = |c: &str| rules.allows(&cwd, Shell::Bash, "Bash", &bash_call(c));
+        assert!(ps("Start-Sleep -Seconds 2"));
+        assert!(sh("cargo test --lib"));
+        assert!(sh("cargo run --bin app"));
+        assert!(sh("cargo.cmd run --bin app"));
+        assert!(sh("Cargo test --lib"));
+        assert!(sh("uv run pytest"));
+        assert!(sh("git status -s"));
+        assert!(ps("git -c sub status"));
+        assert!(sh("my-tool check src/main.rs"));
+        assert!(sh("python script.py --fast"));
+        assert!(ps("cmd /c set"));
+
+        // Whole-word prefix boundary and outside rules.
+        assert!(!sh("cargo-clippy"));
+        assert!(!sh("./cargo test"));
+        assert!(!sh("my-tool deploy"));
+        assert!(!sh("python other.py"));
+        assert!(!sh("python -v evil.py"));
+        assert!(!sh("curl https://example.com"));
+        assert!(!sh("cargo test && curl https://example.com"));
+
+        // Dangerous-command, redirection, and substitution checks stay in force.
+        assert!(sh("rm old.txt"));
+        assert!(!sh("rm -rf build"));
+        assert!(!ps("rm -rf build"));
+        assert!(!sh("cargo test > log.txt"));
+        assert!(!sh("cargo test $(evil)"));
+
+        // Auto-mode private-file, leave-sandbox, and outside_sandbox checks stay in force even
+        // when explicit headless rules name those commands.
+        let mut auto_rules =
+            Rules::new_explicit(&["cat".into(), "docker".into(), "echo".into(), "cargo".into()], &[], false);
+        auto_rules.auto = true;
+        auto_rules.private.push("/secret/settings".into());
+        assert!(!auto_rules.allows(&cwd, Shell::Bash, "Bash", &bash_call("cat /secret/settings/keys")));
+        assert!(!auto_rules.allows(&cwd, Shell::Bash, "Bash", &bash_call("cat native-agent-keys.json")));
+        assert!(!auto_rules.allows(&cwd, Shell::Bash, "Bash", &bash_call("docker ps")));
+        assert!(!auto_rules.allows(&cwd, Shell::Bash, "Bash", &json!({"command": "echo hi", "outside_sandbox": true})));
+        assert!(!auto_rules.allows(
+            &cwd,
+            Shell::Bash,
+            "Bash",
+            &json!({"command": "cargo test", "outside_sandbox": true})
+        ));
     }
 }

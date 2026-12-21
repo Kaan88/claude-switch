@@ -4129,6 +4129,7 @@ impl AppState {
             first.separator_before = true;
         }
         items.extend(goal);
+        let auto_on = native.is_some_and(|n| n.auto);
         items.extend([
             Item::new(NATIVE_WORKTREE, "New native tab in a worktree…")
                 .enabled(ready && self.tab_folder(id).is_some())
@@ -4147,13 +4148,24 @@ impl AppState {
                             })
                         }),
                 ),
-            Item::new(100_040, "Commands run with your rights and without a sandbox.").enabled(false),
-            Item::new(100_041, "The check of the command text is a help, not a wall.").enabled(false),
         ]);
+        if auto_on {
+            items.push(
+                Item::new(NATIVE_NOTE_ALL_TOOLS_1, "While auto mode is on, commands still run inside the sandbox.")
+                    .enabled(false),
+            );
+        } else {
+            items.extend([
+                Item::new(NATIVE_NOTE_ALL_TOOLS_1, "Commands run with your rights and without a sandbox.")
+                    .enabled(false),
+                Item::new(NATIVE_NOTE_ALL_TOOLS_2, "The check of the command text is a help, not a wall.")
+                    .enabled(false),
+            ]);
+        }
         items.extend(auto_menu(
             claude_switch_agent::sandbox::cached_availability(),
             self.native_page.auto_check.is_some(),
-            native.is_some_and(|n| n.auto),
+            auto_on,
             native.is_some_and(|n| n.network),
         ));
         items.extend([
@@ -5255,6 +5267,15 @@ pub(crate) const NATIVE_AUTO: u32 = 100_033;
 pub(crate) const NATIVE_NETWORK: u32 = 100_034;
 pub(crate) const NATIVE_WORKTREE: u32 = 100_035;
 pub(crate) const NATIVE_MOVE_FOLDER: u32 = 100_041;
+/// Disabled explanatory rows in a native tab's menu (distinct from action IDs such as
+/// [`NATIVE_MOVE_FOLDER`]).
+const NATIVE_NOTE_ALL_TOOLS_1: u32 = 100_050;
+const NATIVE_NOTE_ALL_TOOLS_2: u32 = 100_051;
+const NATIVE_NOTE_AUTO_1: u32 = 100_052;
+const NATIVE_NOTE_AUTO_2: u32 = 100_053;
+const NATIVE_NOTE_AUTO_3: u32 = 100_054;
+const NATIVE_NOTE_AUTO_4: u32 = 100_055;
+const NATIVE_NOTE_NETWORK: u32 = 100_056;
 
 fn auto_menu(
     availability: claude_switch_agent::sandbox::Availability,
@@ -5274,28 +5295,37 @@ fn auto_menu(
         vec![Item::new(NATIVE_AUTO, "Auto mode runs sandboxed commands without asking").checked(auto).sep()];
     if cfg!(windows) {
         items.extend([
-            Item::new(100_040, "Commands can write only in the project, container temp, and allowed cache folders.")
-                .enabled(false),
-            Item::new(100_041, "Other local files stay readable, except listed credentials, browsers, SSH and Switch.")
-                .enabled(false),
-            Item::new(100_042, "Project metadata (.git, .claude, .mcp.json, .vscode, .cargo) stays read-only.")
-                .enabled(false),
             Item::new(
-                100_044,
+                NATIVE_NOTE_AUTO_1,
+                "Commands can write only in the project, container temp, and allowed cache folders.",
+            )
+            .enabled(false),
+            Item::new(
+                NATIVE_NOTE_AUTO_2,
+                "Other local files stay readable, except listed credentials, browsers, SSH and Switch.",
+            )
+            .enabled(false),
+            Item::new(
+                NATIVE_NOTE_AUTO_3,
+                "Project metadata (.git, .claude, .mcp.json, .vscode, .cargo) stays read-only.",
+            )
+            .enabled(false),
+            Item::new(
+                NATIVE_NOTE_AUTO_4,
                 "Existing hard links in the project or extra writable folders pointing outside are not blocked.",
             )
             .enabled(false),
         ]);
     } else {
         items.extend([
-            Item::new(100_040, "Commands can read almost all your files, including").enabled(false),
-            Item::new(100_041, "browser profiles, SSH files, Switch settings and sessions.").enabled(false),
-            Item::new(100_042, "They can write in the project and shared temporary folders.").enabled(false),
+            Item::new(NATIVE_NOTE_AUTO_1, "Commands can read almost all your files, including").enabled(false),
+            Item::new(NATIVE_NOTE_AUTO_2, "browser profiles, SSH files, Switch settings and sessions.").enabled(false),
+            Item::new(NATIVE_NOTE_AUTO_3, "They can write in the project and shared temporary folders.").enabled(false),
         ]);
     }
     items.extend([
         Item::new(NATIVE_NETWORK, "Allow network access").checked(network).enabled(auto).sep(),
-        Item::new(100_043, "Commands can then send what they read and accept connections.").enabled(false),
+        Item::new(NATIVE_NOTE_NETWORK, "Commands can then send what they read and accept connections.").enabled(false),
     ]);
     items
 }

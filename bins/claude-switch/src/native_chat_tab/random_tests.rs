@@ -276,7 +276,11 @@ fn collect_tool_results(json: &serde_json::Value) -> Vec<(String, String)> {
 }
 
 fn make_handler(shared: Arc<Mutex<DynamicState>>) -> impl Fn(&Recorded) -> Reply + Send + Sync {
+    let delay_ms = std::env::var("CS_RANDOM_FAKE_DELAY_MS").ok().and_then(|v| v.parse::<u64>().ok()).unwrap_or(0);
     move |rec: &Recorded| {
+        if delay_ms > 0 {
+            std::thread::sleep(Duration::from_millis(delay_ms));
+        }
         let json = rec.json();
         let sys = request_system(&json);
         let (last_text, has_tool_result) = last_message_text_and_tool_result(&json);
@@ -594,6 +598,22 @@ impl WorkerPool {
         ];
         settings::save(&self.roots, &cfg).unwrap();
         dir
+    }
+
+    fn request_counts(&self) -> [usize; 3] {
+        [self.a.model_requests().len(), self.b.model_requests().len(), self.c.model_requests().len()]
+    }
+
+    fn requests_since(&self, before: [usize; 3]) -> Vec<(String, Recorded)> {
+        let mut out = Vec::new();
+        for ((url, m), start) in
+            [(&self.a.url, &self.a), (&self.b.url, &self.b), (&self.c.url, &self.c)].into_iter().zip(before)
+        {
+            for r in m.model_requests().into_iter().skip(start) {
+                out.push((url.clone(), r));
+            }
+        }
+        out
     }
 
     fn all_requests(&self) -> Vec<(String, Recorded)> {
@@ -1667,28 +1687,29 @@ fn run_sequence_inner(
                         std::thread::sleep(Duration::from_millis(10));
                     }
                     if st.native_session(id).is_some_and(|s| !s.is_running() && !s.has_active_children()) {
-                        std::thread::sleep(Duration::from_millis(20));
-                        let before = pool.all_requests().len();
+                        let invalid_session = st.native_session(id);
+                        let before_admitted = invalid_session.as_ref().map_or(0, |s| s.admitted_calls().len());
+                        let before_counts = pool.request_counts();
                         let obs_until = Instant::now() + SILENCE_OBSERVE;
                         while Instant::now() < obs_until {
                             tick(&mut st);
                             std::thread::sleep(Duration::from_millis(10));
                         }
-                        let after_reqs = pool.all_requests();
-                        if after_reqs.len() > before {
-                            let extras: Vec<String> = after_reqs[before..]
-                                .iter()
+                        let after_admitted = invalid_session.as_ref().map(|s| s.admitted_calls()).unwrap_or_default();
+                        if after_admitted.len() > before_admitted {
+                            let new_admitted = &after_admitted[before_admitted..];
+                            let extras: Vec<String> = pool
+                                .requests_since(before_counts)
+                                .into_iter()
                                 .filter(|(_, r)| !is_side_question_request(&r.json()))
                                 .map(|(u, r)| format!("url={u} sys={:?}", request_system(&r.json())))
                                 .collect();
-                            if !extras.is_empty() {
-                                fail(
-                                    &format!(
-                                        "Rule 4: automatic request started while selection was invalid: {extras:?}"
-                                    ),
-                                    &trace,
-                                );
-                            }
+                            fail(
+                                &format!(
+                                    "Rule 4: automatic request started while selection was invalid: admitted={new_admitted:?} reqs={extras:?}"
+                                ),
+                                &trace,
+                            );
                         }
                     }
                 }
@@ -1876,12 +1897,16 @@ fn run_sequence_inner(
                         &trace,
                     );
                 }
-                // Rule 4: observe > 2x gather_delay after Stop; nothing automatic may start.
-                std::thread::sleep(Duration::from_millis(20));
-                let before = pool.all_requests().len();
+                // Rule 4: observe > 2x gather_delay after Stop; nothing automatic may be admitted.
+                // Count by client-side admission on the session Stop was actually sent to (captured
+                // above before settle_until, never a fresh session opened by a requested manual
+                // handover during settle_until) and compare fake-server requests per server.
+                let stop_session = stop_session.or_else(|| st.native_session(id));
+                let before_admitted = stop_session.as_ref().map_or(0, |s| s.admitted_calls().len());
+                let before_counts = pool.request_counts();
                 if fault == Some(Fault::Rule4WakeAfterStop) {
                     // Deliberate Rule 4 fault: fire an unrequested model turn right after Stop.
-                    if let Some(session) = st.native_session(id) {
+                    if let Some(session) = &stop_session {
                         session.send("ILLEGAL_POST_STOP_WAKE");
                     }
                 }
@@ -1894,10 +1919,16 @@ fn run_sequence_inner(
                 }
                 let handover_opened_new_session = pending_manual_handover
                     && st.tabs.get(id).and_then(|t| t.native.as_ref()).is_some_and(|n| n.session != sid_before_obs);
-                let after_reqs = pool.all_requests();
-                if after_reqs.len() > before {
-                    let extras: Vec<String> = after_reqs[before..]
-                        .iter()
+                let after_admitted = stop_session.as_ref().map(|s| s.admitted_calls()).unwrap_or_default();
+                let new_admitted: Vec<_> = after_admitted[before_admitted..]
+                    .iter()
+                    .copied()
+                    .filter(|c| *c != claude_switch_agent::session::AdmittedCall::Title)
+                    .collect();
+                if !new_admitted.is_empty() {
+                    let extras: Vec<String> = pool
+                        .requests_since(before_counts)
+                        .into_iter()
                         .filter(|(_, r)| {
                             let j = r.json();
                             let (txt, _) = last_message_text_and_tool_result(&j);
@@ -1919,9 +1950,12 @@ fn run_sequence_inner(
                             )
                         })
                         .collect();
-                    if !extras.is_empty() {
-                        fail(&format!("Rule 4: automatic request started after Stop: {extras:?}"), &trace);
-                    }
+                    fail(
+                        &format!(
+                            "Rule 4: automatic request started after Stop: admitted={new_admitted:?} reqs={extras:?}"
+                        ),
+                        &trace,
+                    );
                 }
             }
             EventKind::TabCloseImmediateReopen | EventKind::AppExitAndRestart => {

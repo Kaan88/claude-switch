@@ -1069,6 +1069,49 @@ fn all_tools_menu_starts_off_and_explains_unsandboxed_rights() {
 }
 
 #[test]
+fn auto_mode_menu_updates_all_tools_wording_and_uses_unique_note_ids() {
+    let _sb = claude_switch_agent::sandbox::testing::SandboxOverride::availability(
+        claude_switch_agent::sandbox::Availability::Ready,
+    );
+    let model = FakeModel::start(Vec::new());
+    let mut st = AppState::new(Source::Demo, None, Default::default());
+    st.config.native_agent.endpoints = vec![endpoint(&model.url)];
+    let dir = folder("auto-mode-menu-wording");
+    let id = st.open_native_agent_tab(&dir, None, None).unwrap();
+
+    let assert_unique_ids = |items: &[mdshared_ui::menu::Item<u32>]| {
+        let mut seen = std::collections::HashSet::new();
+        for item in items {
+            assert!(seen.insert(item.id), "duplicate native tab menu item id {} ({:?})", item.id, item.label);
+        }
+        let move_rows: Vec<_> = items.iter().filter(|i| i.id == NATIVE_MOVE_FOLDER).collect();
+        assert_eq!(move_rows.len(), 1, "NATIVE_MOVE_FOLDER must belong only to the Move Folder row");
+        assert!(move_rows[0].enabled && move_rows[0].label.contains("another folder"));
+    };
+
+    // With auto mode off, the "without a sandbox" note is shown and every ID is unique.
+    let off_items = st.native_tab_menu_items(id);
+    assert_unique_ids(&off_items);
+    let off_text = off_items.iter().map(|i| i.label.as_str()).collect::<Vec<_>>().join(" ");
+    assert!(off_text.contains("without a sandbox"), "expected unsandboxed note while auto mode is off: {off_text}");
+
+    // With auto mode on, the "without a sandbox" explanation must not appear, and every ID stays unique.
+    st.toggle_native_auto(id);
+    finish_auto_check(&mut st);
+    let on_items = st.native_tab_menu_items(id);
+    assert_unique_ids(&on_items);
+    let on_text = on_items.iter().map(|i| i.label.as_str()).collect::<Vec<_>>().join(" ");
+    assert!(
+        !on_text.contains("without a sandbox"),
+        "must not claim 'without a sandbox' while auto mode is on: {on_text}"
+    );
+    assert!(
+        on_text.contains("While auto mode is on, commands still run inside the sandbox."),
+        "expected sandboxed explanation while auto mode is on: {on_text}"
+    );
+}
+
+#[test]
 fn native_switch_resumes_the_waiting_call_and_covers_the_next_call() {
     let call = |id, command: &str| {
         fake::anthropic_turn(&[], &[fake::Call(id, "Bash", serde_json::json!({"command":command}))], Tokens::default())

@@ -30,6 +30,8 @@ use crate::store::{Loaded, Observer, Store};
 use crate::tools::{Context, Tools};
 
 mod autonomy;
+#[cfg(any(test, feature = "fake"))]
+pub use autonomy::AdmittedCall;
 pub use autonomy::Review;
 pub(crate) use autonomy::{Caller, Calls, RESERVED};
 
@@ -125,45 +127,49 @@ fn instruction_context(config: &Config, global: Option<&std::path::Path>, resolv
 
 type ContextOf = Arc<dyn Fn(&Config, Option<&std::path::Path>, bool) -> Context + Send + Sync>;
 
-/// How long a session waits for the global file, and then for the project's own files. A slow or
-/// offline place costs its own part only, and is said on its own.
+/// How long a session waits for the global file, the project's own files, and then project memory.
+/// A slow or offline place costs its own part only, and is said on its own.
 const GLOBAL_WAIT: std::time::Duration = std::time::Duration::from_secs(3);
 const PROJECT_WAIT: std::time::Duration = std::time::Duration::from_secs(3);
+const MEMORY_WAIT: std::time::Duration = std::time::Duration::from_secs(3);
 
 fn prepare_instructions(config: &Config) -> (Context, crate::instructions::Loaded) {
     prepare_with(
         config,
         GLOBAL_WAIT,
         PROJECT_WAIT,
+        MEMORY_WAIT,
         Arc::new(instruction_context),
         |_, cx, path| crate::instructions::read_global(cx, path),
-        |config, cx, read| {
-            let mut loaded = crate::instructions::load_project(cx, &config.cwd, read.as_ref());
-            if let Some(home) = &config.claude_home {
-                loaded.load_memory(cx, &config.cwd, home);
-            }
+        |config, cx, read| crate::instructions::load_project(cx, &config.cwd, read.as_ref()),
+        |config, cx, home| {
+            let mut loaded = crate::instructions::Loaded::default();
+            loaded.load_memory(cx, &config.cwd, home);
             loaded
         },
     )
 }
 
-/// The instructions in two parts, each read on a thread of its own within its wait: first the
-/// global file, then the project's own files, which are compared with it. A part that does not
-/// end in time is abandoned: what it brings later is dropped, nothing of it is sent, and a notice
-/// says so. The other part is kept whatever the first one did.
+/// The instructions in three parts, each read on a thread of its own within its wait: first the
+/// global file, then the project's own files (compared with it), and finally project memory. A
+/// part that does not end in time is abandoned: what it brings later is dropped, nothing of it is
+/// sent, and a notice says so. The other parts are kept whatever one of them did.
 ///
 /// Which file is the global one, and the user's folders, are looked up once, in the first part and
-/// on its time: a path that does not answer there is not touched again in this opening. The second
-/// part, and a session left without either, go on with what was resolved.
+/// on its time: a path that does not answer there is not touched again in this opening. The later
+/// parts, and a session left without any of them, go on with what was resolved.
+#[allow(clippy::too_many_arguments)]
 fn prepare_with(
     config: &Config,
     global_wait: std::time::Duration,
     project_wait: std::time::Duration,
+    memory_wait: std::time::Duration,
     context: ContextOf,
     read_global: impl FnOnce(&Config, &Context, &std::path::Path) -> crate::instructions::GlobalRead + Send + 'static,
     load_project: impl FnOnce(&Config, &Context, Option<crate::instructions::GlobalRead>) -> crate::instructions::Loaded
     + Send
     + 'static,
+    load_memory: impl FnOnce(&Config, &Context, &std::path::Path) -> crate::instructions::Loaded + Send + 'static,
 ) -> (Context, crate::instructions::Loaded) {
     use crate::instructions::{Loaded, Note, NoteKind};
 
@@ -220,6 +226,22 @@ fn prepare_with(
     loaded.project = project.project;
     loaded.notes.extend(project.notes);
     loaded.long.extend(project.long);
+    if let Some(home) = config.claude_home.clone() {
+        let chosen = config.clone();
+        let mem_cx = context_of(config);
+        let mem_home = home.clone();
+        match within(memory_wait, move || load_memory(&chosen, &mem_cx, &mem_home)) {
+            Some(memory) => {
+                loaded.project.push_str(&memory.project);
+                loaded.notes.extend(memory.notes);
+                loaded.long.extend(memory.long);
+            }
+            None => {
+                let path = crate::instructions::memory_file(&config.cwd, &home).unwrap_or_else(|| config.cwd.clone());
+                loaded.notes.push(Note { path, size: 0, kind: NoteKind::MemoryTimedOut });
+            }
+        }
+    }
     (cx, loaded)
 }
 
@@ -4145,12 +4167,14 @@ mod instruction_startup_tests {
             &config,
             std::time::Duration::ZERO,
             std::time::Duration::from_secs(3),
+            std::time::Duration::from_secs(3),
             Arc::new(instruction_context),
             move |_, _, _| {
                 let _ = blocked.recv();
                 Default::default()
             },
             project,
+            |_, _, _| Default::default(),
         );
         release.send(()).unwrap();
         assert_eq!(loaded.notes, [Note { path: global, size: 0, kind: NoteKind::TimedOut }]);
@@ -4177,6 +4201,7 @@ mod instruction_startup_tests {
             &config,
             std::time::Duration::from_millis(20),
             std::time::Duration::from_secs(3),
+            std::time::Duration::from_secs(3),
             counting(&lookups),
             move |_, _, _| {
                 let _ = entered.send(());
@@ -4184,6 +4209,7 @@ mod instruction_startup_tests {
                 Default::default()
             },
             project,
+            |_, _, _| Default::default(),
         );
         worker_entered.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
         assert_eq!(lookups.load(Ordering::SeqCst), 1, "looked up once: what did not answer is not asked again");
@@ -4212,12 +4238,14 @@ mod instruction_startup_tests {
             &config,
             std::time::Duration::from_secs(3),
             std::time::Duration::ZERO,
+            std::time::Duration::from_secs(3),
             counting(&lookups),
             read_global,
             move |_, _, _| {
                 let _ = blocked.recv();
                 unreachable!("abandoned")
             },
+            |_, _, _| Default::default(),
         );
         release.send(()).unwrap();
         assert_eq!(
@@ -4251,16 +4279,62 @@ mod instruction_startup_tests {
             &config,
             std::time::Duration::from_secs(3),
             std::time::Duration::ZERO,
+            std::time::Duration::from_secs(3),
             Arc::new(instruction_context),
             read_global,
             move |_, _, _| {
                 let _ = blocked.recv();
                 unreachable!("abandoned")
             },
+            |_, _, _| Default::default(),
         );
         release.send(()).unwrap();
         assert_eq!(loaded.notes, [Note { path: work.clone(), size: 0, kind: NoteKind::ProjectTimedOut }]);
         std::fs::remove_dir_all(work).unwrap();
+    }
+
+    /// Project memory has its own time limit after project instructions finish: a stalled or slow
+    /// memory check omits only memory and preserves both global and project instructions.
+    #[test]
+    fn a_slow_memory_read_keeps_global_and_project_instructions() {
+        let root = std::env::temp_dir().join(format!("cs-preparing-memory-{}", uuid::Uuid::new_v4()));
+        let work = root.join("work");
+        let home = root.join("home");
+        std::fs::create_dir_all(&work).unwrap();
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::write(work.join("AGENTS.md"), "Project fixture.").unwrap();
+        let global = work.join("global.md");
+        std::fs::write(&global, "Global fixture.").unwrap();
+        let mut config = tab_config(&work, Global::File(global));
+        config.claude_home = Some(home.clone());
+        let (release, blocked) = std::sync::mpsc::channel();
+        let (_, loaded) = prepare_with(
+            &config,
+            std::time::Duration::from_secs(3),
+            std::time::Duration::from_secs(3),
+            std::time::Duration::ZERO,
+            Arc::new(instruction_context),
+            read_global,
+            project,
+            move |_, _, _| {
+                let _ = blocked.recv();
+                unreachable!("abandoned")
+            },
+        );
+        release.send(()).unwrap();
+        let expected_path = instructions::memory_file(&work, &home).unwrap();
+        assert!(loaded.global.contains("Global fixture."), "global instructions must survive memory timeout");
+        assert!(loaded.project.contains("Project fixture."), "project instructions must survive memory timeout");
+        assert_eq!(loaded.notes, [Note { path: expected_path.clone(), size: 0, kind: NoteKind::MemoryTimedOut }]);
+        assert_eq!(
+            loaded.notes[0].text(),
+            format!(
+                "Project memory took too long to read. This session continues without it. {}",
+                expected_path.display()
+            )
+        );
+        assert!(instructions::key_comes_and_goes(&loaded.notes[0].key()));
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     /// A file left out, then read, then left out again: said again, as it was the first time.
