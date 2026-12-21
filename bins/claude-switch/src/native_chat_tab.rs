@@ -443,7 +443,7 @@ impl AppState {
                         .any(|o| o.id == id && o.state == crate::opencode_chat::types::SendState::Held)
                 }) || pane.port_is_held(id)
             };
-            sends.iter().any(|id| !held(id)) || pane.attach().unsent.iter().any(|u| !held(&u.id))
+            sends.iter().any(|(id, _)| !held(id)) || pane.attach().unsent.iter().any(|u| !held(&u.id))
         })
     }
 

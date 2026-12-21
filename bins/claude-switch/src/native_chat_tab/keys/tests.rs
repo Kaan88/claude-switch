@@ -3304,15 +3304,17 @@ fn repicking_current_model_after_switch_does_not_strand_switch_sends() {
 #[test]
 fn switch_sends_wait_across_staged_undo_and_resume_after_redo() {
     use super::super::tests::{dispatch_send, stage_send};
+    use crate::opencode_chat::types::SendState;
 
     let say = |text: &str| fake::anthropic_turn(&[text], &[], Tokens::default());
     let mut f = fixture_with(
         "switch-sends-staged-undo",
-        vec![say("Ready on A."), say("Title")],
-        vec![say("Answered on B."), say("Title B")],
+        vec![say("Ready on A."), say("Title"), say("Unexpected on A.")],
+        vec![say("Answered on B."), say("Title B"), say("Unexpected on B.")],
         &|_, _| {},
     );
     let id = f.id;
+    let a = f.a_name.clone();
     let b = f.b_name.clone();
     f.say(id, "Prime A");
     f.turn_ends(id);
@@ -3365,5 +3367,67 @@ fn switch_sends_wait_across_staged_undo_and_resume_after_redo() {
     assert!(
         f.st.tabs.get(id).unwrap().opencode_chat.as_ref().unwrap().attention_status().unwrap().outgoing.is_empty(),
         "prompt must not remain stranded in outgoing after Redo"
+    );
+
+    // Second scenario: an MCP call delays switching from B to A, a prompt meant for A is
+    // submitted, an undo is staged, the switch to A completes, and then the user switches again
+    // to B before pressing Redo. Redo must NOT send the prompt meant for A to B; it stays Held.
+    let b_session = f.st.native_session(id).unwrap();
+    let (_call_id2, finish2) = b_session.fake_worker_cancellable("job_undo_switch_2");
+    f.st.tabs.get_mut(id).unwrap().opencode_chat.as_mut().unwrap().pick_native_model(ModelRef {
+        provider: a.clone(),
+        id: "sonnet".into(),
+        variant: None,
+    });
+    f.st.drain_opencode_chats(Instant::now());
+    stage_send(&mut f.st, id, "Prompt meant only for A");
+    dispatch_send(&mut f.st, id);
+    let undo_id2 = b_session
+        .shown()
+        .into_iter()
+        .find_map(|s| {
+            matches!(s.kind, claude_switch_agent::shown::ShownKind::Prompt(_)).then_some(s.message_id).flatten()
+        })
+        .expect("prompt message id for second staged undo");
+    b_session.stage_undo(&undo_id2, false).expect("stage undo 2");
+    finish2();
+    wait(&mut f, "switch to A completed", |f| f.st.tabs.get(id).unwrap().native.as_ref().unwrap().endpoint == a);
+    for _ in 0..5 {
+        f.st.drain_opencode_chats(Instant::now());
+        f.st.check_native_points(Instant::now());
+        std::thread::sleep(Duration::from_millis(15));
+    }
+    assert!(f.st.native_session(id).unwrap().staged().is_some(), "undo must stay staged on A");
+
+    // Switch again from A back to B before pressing Redo.
+    f.st.tabs.get_mut(id).unwrap().opencode_chat.as_mut().unwrap().pick_native_model(ModelRef {
+        provider: b.clone(),
+        id: "sonnet".into(),
+        variant: None,
+    });
+    f.st.drain_opencode_chats(Instant::now());
+    wait(&mut f, "second switch back to B completed", |f| {
+        f.st.tabs.get(id).unwrap().native.as_ref().unwrap().endpoint == b
+    });
+
+    // Redo on B must not send the prompt that was meant for A; it must stay Held.
+    f.st.native_session(id).unwrap().redo(false).expect("redo after second switch");
+    for _ in 0..10 {
+        f.st.drain_opencode_chats(Instant::now());
+        f.st.check_native_points(Instant::now());
+        std::thread::sleep(Duration::from_millis(15));
+    }
+    assert!(
+        !f.b.model_requests().iter().any(|r| r.json()["messages"].to_string().contains("Prompt meant only for A")),
+        "Redo must not send a prompt meant for A to B after a second switch"
+    );
+    assert!(
+        !f.a.model_requests().iter().any(|r| r.json()["messages"].to_string().contains("Prompt meant only for A")),
+        "prompt meant for A must not have been sent while undo was staged"
+    );
+    let outgoing = &f.st.tabs.get(id).unwrap().opencode_chat.as_ref().unwrap().attention_status().unwrap().outgoing;
+    assert!(
+        outgoing.iter().any(|o| o.text.full == "Prompt meant only for A" && o.state == SendState::Held),
+        "prompt meant for A must remain Held after switching to B and Redo, got {outgoing:?}"
     );
 }

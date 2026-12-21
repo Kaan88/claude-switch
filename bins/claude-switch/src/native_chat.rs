@@ -103,9 +103,9 @@ pub struct Meter {
     opened: Option<claude_switch_core::config::Endpoint>,
     pub(crate) destinations: Mutex<Vec<claude_switch_core::config::Endpoint>>,
     pub(crate) switch_key: Mutex<Option<crate::native_chat_tab::SwitchKey>>,
-    /// Only explicit submissions for the pending destination travel with it.
-    /// The pane's normal held records own the text and pictures.
-    pub(crate) switch_sends: Mutex<Vec<String>>,
+    /// Only explicit submissions for the pending destination travel with it, bound to the
+    /// endpoint identity they were meant for. The pane's normal held records own the text/pictures.
+    pub(crate) switch_sends: Mutex<Vec<(String, claude_switch_core::config::Endpoint)>>,
     /// Servers of the folder's `.mcp.json` that `/mcp allow` let run; the window saves them in
     /// Settings and starts the tab's session again once its turn is over.
     /// Project servers allowed with `/mcp allow`: name and the mark of the entry as shown.
@@ -208,13 +208,17 @@ impl Meter {
         next.always.lock().unwrap().append(&mut *always.lock().unwrap());
         *next.allow_mcp.lock().unwrap() = std::mem::take(&mut *allow_mcp.lock().unwrap());
 
+        let allowed_sends = next.submission_endpoint(true);
         match kind {
             ReplaceKind::ModelSwitch { reviewer } => {
                 if let Some(mut g) = goal.lock().unwrap().take() {
                     g.switched(reviewer.map(|c| *c));
                     *next.goal.lock().unwrap() = Some(g);
                 }
-                *next.switch_sends.lock().unwrap() = std::mem::take(&mut *switch_sends.lock().unwrap());
+                *next.switch_sends.lock().unwrap() = std::mem::take(&mut *switch_sends.lock().unwrap())
+                    .into_iter()
+                    .filter(|(_, target)| allowed_sends.as_ref().is_some_and(|ep| target.fits(ep)))
+                    .collect();
                 next.title_waits.store(title_waits.swap(false, Ordering::AcqRel), Ordering::Release);
                 let usage = std::mem::take(&mut *writer.lock().unwrap());
                 if usage != Default::default() {
@@ -230,7 +234,10 @@ impl Meter {
                     g.switched(None);
                     *next.goal.lock().unwrap() = Some(g);
                 }
-                *next.switch_sends.lock().unwrap() = std::mem::take(&mut *switch_sends.lock().unwrap());
+                *next.switch_sends.lock().unwrap() = std::mem::take(&mut *switch_sends.lock().unwrap())
+                    .into_iter()
+                    .filter(|(_, target)| allowed_sends.as_ref().is_some_and(|ep| target.fits(ep)))
+                    .collect();
                 next.title_waits.store(title_waits.swap(false, Ordering::AcqRel), Ordering::Release);
                 let usage = std::mem::take(&mut *writer.lock().unwrap());
                 if usage != Default::default() {
@@ -765,9 +772,11 @@ impl Inner {
             if generated || self.session.is_selection_invalid() {
                 return true;
             }
-            let mut sends = self.meter.switch_sends.lock().unwrap();
-            if !sends.contains(&id) {
-                sends.push(id);
+            if let Some(target) = self.meter.submission_endpoint(true) {
+                let mut sends = self.meter.switch_sends.lock().unwrap();
+                if !sends.iter().any(|(sent, _)| sent == &id) {
+                    sends.push((id, target));
+                }
             }
             return true;
         }
@@ -1150,7 +1159,7 @@ impl Inner {
                     self.notice("That message already went in, so it can't be taken back.");
                     return;
                 }
-                self.meter.switch_sends.lock().unwrap().retain(|sent| sent != &id);
+                self.meter.switch_sends.lock().unwrap().retain(|(sent, _)| sent != &id);
                 let o = self.status.outgoing.remove(i);
                 self.waiting_for_pictures.retain(|(waiting, _)| *waiting != o.id);
                 self.early.push(Update::PutBack { id: o.id, text: o.text });
@@ -1333,12 +1342,18 @@ impl Inner {
                 const WAIT: &str = "The model changes once this turn is over.";
                 let shown = self.status.model.as_ref() == Some(&m);
                 let rebinding = self.meter.endpoint_changed.load(std::sync::atomic::Ordering::Relaxed);
+                let picked_endpoint =
+                    self.meter.destinations.lock().unwrap().iter().find(|e| e.name == m.provider).cloned();
                 let (queued, cancelled_switch) = {
                     let mut pending = self.meter.switch.lock().unwrap();
                     if pending.as_ref().is_some_and(|old| old.provider != m.provider) {
                         self.meter.switch_key.lock().unwrap().take();
-                        self.meter.switch_sends.lock().unwrap().clear();
                     }
+                    self.meter
+                        .switch_sends
+                        .lock()
+                        .unwrap()
+                        .retain(|(_, target)| picked_endpoint.as_ref().is_some_and(|ep| target.fits(ep)));
                     if shown && (pending.is_some() || !rebinding) {
                         let had_pending = pending.take().is_some();
                         (false, had_pending)
@@ -1821,9 +1836,12 @@ impl Inner {
             && self.meter.switch.lock().unwrap().is_none()
             && self.session.staged().is_none()
         {
+            let endpoint_changed = self.meter.endpoint_changed.load(std::sync::atomic::Ordering::Relaxed);
             let sends = std::mem::take(&mut *self.meter.switch_sends.lock().unwrap());
-            for id in sends {
-                self.send_held(&id);
+            for (id, target) in sends {
+                if !endpoint_changed && self.meter.opened.as_ref().is_some_and(|opened| target.fits(opened)) {
+                    self.send_held(&id);
+                }
             }
         }
         self.finish_picture_wait();
