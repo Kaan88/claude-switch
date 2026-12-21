@@ -358,6 +358,18 @@ impl Subagents {
         self.place.notify_waiters();
     }
 
+    /// Closes every retained child session (running and finished) using the same unified close
+    /// sequence, ending any background shells or work owned by the children.
+    pub fn close_all(&self, background: bool) {
+        for c in self.children.lock().unwrap().iter() {
+            c.stop.store(true, Ordering::SeqCst);
+            if let Some(s) = c.session.get() {
+                s.close_child(background);
+            }
+        }
+        self.place.notify_waiters();
+    }
+
     /// The Task call `call_id` of the newest step: starts every Task call of that step that has
     /// not started, then waits for this one's child and gives its last message.
     pub(crate) async fn run(
@@ -650,7 +662,7 @@ impl Subagents {
 
 impl Drop for Subagents {
     fn drop(&mut self) {
-        self.stop_all();
+        self.close_all(true);
     }
 }
 

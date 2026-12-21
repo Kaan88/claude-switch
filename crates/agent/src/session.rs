@@ -86,7 +86,7 @@ impl Drop for Inner {
             }
         }
         if let Some(s) = &self.subagents {
-            s.stop_all();
+            s.close_all(true);
         }
         if self.temp_undo {
             let _ = std::fs::remove_dir_all(crate::undo::Undo::dir(&self.undo));
@@ -1583,6 +1583,11 @@ impl Session {
         next.inner.state.lock().unwrap().quiet = quiet;
         *sealed = true;
         state.closed = true;
+        drop(sealed);
+        drop(state);
+        if let Some(s) = &self.inner.subagents {
+            s.close_all(true);
+        }
         Ok(next)
     }
 
@@ -1624,6 +1629,11 @@ impl Session {
         shells.adopt_running(next.inner.tools.context(), running);
         *sealed = true;
         state.closed = true;
+        drop(sealed);
+        drop(state);
+        if let Some(s) = &self.inner.subagents {
+            s.close_all(true);
+        }
         Ok(())
     }
 
@@ -2312,10 +2322,14 @@ impl Session {
         self.inner.tools.context().resume_on(anchor);
     }
 
-    /// A subagent the undo made final is over. Its turn stops and it shows no conversation.
+    /// A subagent the undo made final is over. Its turn stops and its own background work ends.
     pub(crate) fn discard_child(&self) {
         self.stop();
-        self.inner.state.lock().unwrap().closed = true;
+        self.close_owned(true);
+    }
+
+    pub(crate) fn close_child(&self, background: bool) {
+        self.close_owned(background);
     }
 
     /// A number that changes whenever the conversation does, so the window rebuilds its view
@@ -2352,15 +2366,21 @@ impl Session {
             let mut state = self.inner.state.lock().unwrap();
             let was_closed = state.closed;
             let was_running = state.running;
-            let had_asks = !state.asking.is_empty();
+            let had_asks = !std::mem::take(&mut state.asking).is_empty();
             state.closed = true;
-            // Step 2: cancel requests in progress (summary, active turn, title sees state.closed).
+            // Step 2: cancel requests in progress (summary, active turn, open asks, title sees state.closed).
             std::mem::take(&mut state.idle_summary).cancel();
             if let Some(cancel) = &state.cancel {
                 cancel.cancel();
             }
             (was_closed, was_running, had_asks)
         };
+        if had_asks {
+            let inner = self.inner.clone();
+            crate::runtime::get().spawn(async move {
+                inner.close_asks().await;
+            });
+        }
         if was_closed {
             // Successful replacements (switch_model / handover_to) already moved live work
             // and sealed/closed this session; repeated close()/Drop is a no-op.
@@ -2368,9 +2388,9 @@ impl Session {
         }
         // Step 1: stop accepting new work before ending children or draining.
         self.inner.tools.context().shells.begin_close();
-        // Step 3: end children.
+        // Step 3: end children (running and finished) with the same unified close sequence.
         if let Some(s) = &self.inner.subagents {
-            s.stop_all();
+            s.close_all(background);
         }
         let inner = self.inner.clone();
         let finish = move || inner.finish_close(was_running, had_asks);

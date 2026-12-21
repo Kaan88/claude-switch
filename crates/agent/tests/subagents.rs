@@ -692,3 +692,83 @@ fn resumed_child_refreshes_the_key_and_masks_both_keys_in_its_result() {
     assert!(!std::fs::read_to_string(file).unwrap().contains("fixture-"));
     let _ = std::fs::remove_dir_all(dir);
 }
+
+#[test]
+fn child_background_shell_ends_on_parent_close_handover_and_undo() {
+    for mode in ["close", "handover", "undo"] {
+        let dir = std::env::temp_dir().join(format!("cs-child-shell-{mode}-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cmd = if cfg!(windows) {
+            "Set-Content -Path 'started' -Value '1'; Start-Sleep -Milliseconds 1500; Set-Content -Path 'escaped_marker' -Value '1'"
+        } else {
+            "touch started; sleep 1.5; touch escaped_marker"
+        };
+        let model = FakeModel::start(vec![
+            fake::anthropic_turn(
+                &[],
+                &[Call("t1", "Task", json!({"description": "bg child", "prompt": "Start bg shell"}))],
+                Tokens::default(),
+            ),
+            fake::anthropic_turn(
+                &[],
+                &[Call("cb1", "Bash", json!({"command": cmd, "run_in_background": true, "description": "child bg"}))],
+                Tokens::default(),
+            ),
+            fake::anthropic_turn(&["Child finished."], &[], Tokens::default()),
+            fake::anthropic_turn(&["Parent finished."], &[], Tokens::default()),
+        ]);
+        let mut config = Config::new(Format::Anthropic, &model.url, Secret::new("k"), "sonnet");
+        config.cwd = dir.clone();
+        config.claude_home = None;
+        let (tx, rx) = mpsc::channel();
+        let wake = Arc::new({
+            let tx = tx.clone();
+            move || {
+                let _ = tx.send(());
+            }
+        });
+        let file = dir.join("parent.jsonl");
+        let s = Arc::new(Session::open_file("parent", config.clone(), &file, wake.clone()).unwrap());
+        let prompt_id = s.send("launch child with bg shell");
+        until(&s, &rx, "parent and finished child idle with child shell running", |events, s| {
+            for c in s.children() {
+                for ask in &c.asks {
+                    s.answer_child(&c.id, &ask.id, Answer::Once);
+                }
+            }
+            idle(events, s) && dir.join("started").exists() && s.children().iter().any(|c| c.state == ChildState::Done)
+        });
+        // Hold Arc handles to both parent and finished child (simulating slow summary / child view)
+        // so Drop cannot run until after we assert the child's background shell ended.
+        let child_id = s.children()[0].id.clone();
+        let held_child = s.child(&child_id).expect("retained finished child session");
+        assert!(
+            held_child.shells().iter().any(|sh| sh.id == "bash_1" && sh.ended.is_none()),
+            "{mode}: child's own background shell must be running before {mode}: {:?}",
+            held_child.shells()
+        );
+
+        match mode {
+            "close" => s.close(),
+            "handover" => {
+                let next_file = dir.join("next.jsonl");
+                let next = Session::open_file("next", config.clone(), &next_file, wake.clone()).unwrap();
+                s.handover_to(s.version(), &next).unwrap();
+                drop(next);
+            }
+            "undo" => {
+                s.stage_undo(&prompt_id, false).unwrap();
+            }
+            _ => unreachable!(),
+        }
+        claude_switch_agent::tools::shells::wait_closing(Duration::from_secs(5));
+        std::thread::sleep(Duration::from_millis(1800));
+        assert!(
+            !dir.join("escaped_marker").exists(),
+            "{mode}: a finished child's own background shell must not survive parent {mode}"
+        );
+        drop(held_child);
+        drop(s);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
