@@ -361,7 +361,7 @@ mod tests {
         let (tx, task) = Task::controlled();
         c.read_picture(false, |_| Ok(Some(LoadingPicture { bytes: 128, task })));
         assert!(c.unsaved_pictures(), "in-flight clipboard picture is unsaved");
-        tx.send(Err("Bad image".into())).unwrap();
+        tx.send(Err("Bad image")).unwrap();
         let deadline = Instant::now() + Duration::from_secs(5);
         while !c.collect_pictures() {
             assert!(Instant::now() < deadline);

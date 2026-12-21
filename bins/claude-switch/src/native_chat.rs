@@ -166,7 +166,7 @@ impl Meter {
             switch,                // carried and synced onto next.session()
             selection_invalid,     // carried and synced onto next.session()
             opened: _,             // dropped: next holds the destination endpoint
-            destinations: _,       // dropped: next holds the current endpoint list
+            destinations,          // carried when pending_switch is Some so Settings replacements invalidate it
             switch_key,            // carried: any pending credential lookup travels with switch
             switch_sends,          // carried on ModelSwitch/McpRestart; dropped on Handover
             allow_mcp,             // carried (any valid switch/handover already applied them before opening)
@@ -182,12 +182,16 @@ impl Meter {
         // Carry pending selection and invalid-selection gate under the unified switch -> session lock order.
         let pending_switch = switch.lock().unwrap().take();
         let pending_key = switch_key.lock().unwrap().take();
+        let old_destinations = pending_switch.as_ref().map(|_| destinations.lock().unwrap().clone());
         let invalid = self.is_selection_invalid();
         selection_invalid.store(false, Ordering::Release);
         let next_session = {
             let mut next_switch = next.switch.lock().unwrap();
             let slot = next.session.lock().unwrap();
             *next_switch = pending_switch.clone();
+            if let Some(old_dests) = old_destinations {
+                *next.destinations.lock().unwrap() = old_dests;
+            }
             *next.switch_key.lock().unwrap() = pending_key;
             next.selection_invalid.store(invalid, Ordering::Release);
             slot.upgrade()
@@ -640,6 +644,7 @@ impl NativePort {
         };
         inner.turn_diff();
         inner.mcp_panel();
+        inner.shells();
         inner.load_commands();
         NativePort { inner: Mutex::new(inner), wake }
     }
@@ -844,6 +849,17 @@ impl Inner {
         }
         let state = if idle { SendState::Sending } else { SendState::Queued };
         self.set_outgoing(&id, text, state);
+        if idle && (!self.status.asks.is_empty() || !self.forms.is_empty()) {
+            // Sending a new prompt while paused on unanswered parent asks interrupts them
+            // (`Session::send_with_id` calls `close_asks()` without emitting `Event::Idle`),
+            // so clear stale parent ask cards immediately while keeping active child asks.
+            self.status.asks.retain(|a| match a {
+                Ask::Permission(p) => p.subagent.is_some(),
+                Ask::Form(_) => false,
+            });
+            self.forms.clear();
+            self.status_changed = true;
+        }
         self.start_turn();
         true
     }
@@ -1464,7 +1480,18 @@ impl Inner {
         match e {
             Event::Text { message, text } => self.stream(message, text, false),
             Event::Reasoning { message, text } => self.stream(message, text, true),
-            Event::ToolCall { .. } | Event::ToolResult { .. } => {}
+            Event::ToolCall { .. } => {}
+            Event::ToolResult { id, .. } => {
+                let before = self.status.asks.len();
+                self.status.asks.retain(|a| match a {
+                    Ask::Permission(p) => p.subagent.is_some() || p.key.id != id,
+                    Ask::Form(f) => f.key.id != id,
+                });
+                self.forms.retain(|k, _| k.id != id);
+                if self.status.asks.len() != before {
+                    self.status_changed = true;
+                }
+            }
             Event::Taken(id) => {
                 self.status.outgoing.retain(|o| o.id != id);
                 self.status_changed = true;

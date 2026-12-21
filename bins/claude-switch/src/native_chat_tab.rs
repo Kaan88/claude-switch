@@ -491,7 +491,7 @@ impl AppState {
             }
             prepared = Some(key);
         }
-        session.prepare_history_read()?;
+        session.prepare_switch()?;
         let tab = self.tabs.get(id).ok_or("The tab was closed.")?;
         let (old, folder) = (tab.native.clone().ok_or("Not a native tab.")?, tab.folder.clone().ok_or("No folder.")?);
         let (draft, unsent) = tab.opencode_chat.as_ref().map(|p| (p.draft(), p.attach().unsent)).unwrap_or_default();
@@ -1400,6 +1400,9 @@ impl AppState {
         let writer = Self::native_writer(roots, automatic, live.meter.clone());
         let owner = self.native_session(id).ok_or("The tab was closed.")?;
         let variable = self.bound_endpoint(live)?.key_env.clone();
+        // Automatic summaries cancel on both Stop and Session::close; manual requested handovers
+        // survive Stop (`stop_blocks_automatic_summaries_and_a_requested_handover_goes_on`) and
+        // cancel on close.
         let signal = if automatic { owner.idle_summary_cancel() } else { owner.close_cancel() };
         let guard = signal.clone();
         // Policy checks this immediately before each request, including retries.
@@ -1457,6 +1460,10 @@ impl AppState {
             self.toast("The demo writes no handover.".into(), Instant::now());
             return;
         }
+        if self.native_lives.get(&id).is_some_and(|l| l.meter.is_selection_invalid()) {
+            self.toast(HANDOVER_DESTINATION.into(), Instant::now());
+            return;
+        }
         let not_at_rest = !self.native_lives.get(&id).is_some_and(|l| l.meter.session_at_rest());
         if not_at_rest && let Some(s) = self.native_session(id) {
             s.handing_over(true);
@@ -1478,6 +1485,9 @@ impl AppState {
 
     fn try_start_handover_now(&mut self, id: u64, from_waiting: bool) {
         if self.native_lives.get(&id).is_some_and(Live::writing_summary) {
+            return;
+        }
+        if self.native_lives.get(&id).is_some_and(|l| l.meter.is_selection_invalid()) {
             return;
         }
         if !self.native_lives.get(&id).is_some_and(|l| l.meter.session_at_rest()) {
@@ -1844,6 +1854,7 @@ impl AppState {
             live.meter.handover_waiting.store(live.handover_waiting, Ordering::Release);
             if live.handover_waiting
                 && !live.writing_summary()
+                && !live.meter.is_selection_invalid()
                 && live.meter.session_at_rest()
                 && !live.meter.session().is_some_and(|s| s.staged().is_some())
             {
@@ -2074,5 +2085,7 @@ fn past(point: HardPoint, tokens: u64, window: Option<u64>) -> bool {
     threshold(point, window).is_some_and(|t| tokens >= t)
 }
 
+#[cfg(test)]
+mod random_tests;
 #[cfg(test)]
 mod tests;

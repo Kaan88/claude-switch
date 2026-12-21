@@ -1396,6 +1396,16 @@ impl Session {
         Ok(self.version())
     }
 
+    /// Preflight for an in-place same-file replacement (model switch or MCP restart), which
+    /// preserves any staged undo across the rebuild.
+    pub fn prepare_switch(&self) -> Result<(), String> {
+        let (state, _) = self.action_state().map_err(|e| e.to_string())?;
+        if state.running || !state.asking.is_empty() {
+            return Err("Wait for the turn to finish.".into());
+        }
+        self.flush_results()
+    }
+
     /// A deterministic worker wait for the offscreen handover tests.
     #[cfg(feature = "fake")]
     pub fn fake_worker(&self, job: &str) -> impl FnOnce() + use<> {
@@ -1414,6 +1424,33 @@ impl Session {
         move || {
             tx.send(()).unwrap();
         }
+    }
+
+    /// A deterministic, cancellable worker wait for randomised and lifecycle tests.
+    #[cfg(feature = "fake")]
+    pub fn fake_worker_cancellable(&self, job: &str) -> (String, Box<dyn FnOnce() + Send>) {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let cancel = CancellationToken::new();
+        let wait_cancel = cancel.clone();
+        let report = format!("REPORT_{job}");
+        let id = self.inner.tools.context().shells.add_call(
+            "",
+            ("w".into(), "result".into(), serde_json::json!({"job":job})),
+            0,
+            cancel,
+            move |_| async move {
+                tokio::select! {
+                    _ = wait_cancel.cancelled() => ("cancelled".into(), true),
+                    _ = rx => (report, false),
+                }
+            },
+        );
+        (
+            id,
+            Box::new(move || {
+                let _ = tx.send(());
+            }),
+        )
     }
 
     #[cfg(feature = "fake")]
@@ -1731,12 +1768,20 @@ impl Session {
             self.inner.titling.store(false, Ordering::Release);
             return;
         }
+        let stop_cancel = state.idle_summary.clone();
         drop(state);
         let inner = self.inner.clone();
         let titling = self.inner.titling.clone();
         let close_cancel = self.inner.close_cancel.clone();
         let weak = Arc::downgrade(&inner);
         crate::runtime::get().spawn(async move {
+            if close_cancel.is_cancelled() {
+                return;
+            }
+            if stop_cancel.is_cancelled() {
+                titling.store(false, Ordering::SeqCst);
+                return;
+            }
             // Its own client, outside the conversation's: under the session's name, this one-off
             // history would end the gateway's kept process and its cache. With the key in use,
             // as the turn's own request has it; a key not there yet is tried again later.
@@ -1747,12 +1792,23 @@ impl Session {
                     return;
                 }
             };
+            if close_cancel.is_cancelled() {
+                return;
+            }
+            if stop_cancel.is_cancelled() {
+                titling.store(false, Ordering::SeqCst);
+                return;
+            }
             let Ok(client) = provider::build(&config) else { return };
             let asks = [Message::user().with_text(inner.redactor().text(&prompt).into_owned())];
             drop(inner);
             let reply = tokio::select! {
                 biased;
                 _ = close_cancel.cancelled() => return,
+                _ = stop_cancel.cancelled() => {
+                    titling.store(false, Ordering::SeqCst);
+                    return;
+                }
                 res = client.provider.complete(&client.model, TITLER, &asks, &[]) => match res {
                     Ok((reply, _)) => reply,
                     Err(_) => return,
@@ -1765,6 +1821,7 @@ impl Session {
             let state = inner.state.lock().unwrap();
             let file = inner.file.as_ref();
             if !state.closed
+                && !stop_cancel.is_cancelled()
                 && file.is_some_and(|file| file.is_current().unwrap_or(false) && file.set_title(&title).is_ok())
             {
                 drop(state);

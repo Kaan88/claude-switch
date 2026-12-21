@@ -1400,3 +1400,28 @@ fn title_consumes_a_call_and_cannot_exceed_the_limit() {
         assert_eq!(model.model_requests().len(), limit as usize);
     }
 }
+
+#[test]
+fn stop_cancels_in_flight_title_request() {
+    let (release_title, title_gate) = std::sync::mpsc::channel();
+    let model = FakeModel::start(vec![
+        say("ok"),
+        fake::Reply::Gate(title_gate, Box::new(say("Late title"))),
+        say("second"),
+        say("Real title"),
+    ]);
+    let mut t = open(&model, &folder("stop-title"));
+    t.s.send("first");
+    t.turns(1);
+    t.s.name_itself();
+    t.until("title request reached model", |_| model.model_requests().len() >= 2);
+    t.s.stop();
+    let _ = release_title.send(());
+    t.calm();
+    assert!(t.s.title().is_none(), "in-flight title cancelled by Stop must not land");
+    // A later user turn lifts Stop and can still title the conversation.
+    t.s.send("second");
+    t.turns(2);
+    t.s.name_itself();
+    t.until("title landed after next prompt", |t| t.s.title().as_deref() == Some("Real title"));
+}
