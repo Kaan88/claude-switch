@@ -76,6 +76,8 @@ impl Format {
 
 #[derive(Clone, Debug, PartialEq, Eq, Default)]
 pub struct Model {
+    /// Gateway backend and image input support for this exact route.
+    pub gateway: Option<(String, bool)>,
     /// The id as the gateway lists it.
     pub id: String,
     /// The context window as read from the provider, catalogue, or entered by the user.
@@ -84,6 +86,19 @@ pub struct Model {
     /// The effort levels the endpoint lists for it (`low` ... `max`), in its order; empty: the
     /// model picker offers none.
     pub efforts: Vec<String>,
+}
+
+impl Model {
+    pub fn gateway_alias(&self) -> bool {
+        self.gateway.as_ref().is_some_and(|(p, _)| p == "Claude")
+            && matches!(self.id.as_str(), "default" | "opus" | "sonnet" | "haiku" | "fable")
+    }
+
+    pub fn picker_label(&self) -> String {
+        let Some((provider, images)) = &self.gateway else { return self.id.clone() };
+        let input = if *images { "images" } else { "text only" };
+        format!("{provider} · {} · {input}", self.id)
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Default)]
@@ -599,7 +614,12 @@ pub(super) fn read_models(v: &Value) -> Vec<Model> {
             .collect();
         // Older settings did not distinguish the two sources. Keep any existing cap.
         let manual_window = context_window.is_some() && m["manualWindow"].as_bool().unwrap_or(true);
-        models.push(Model { id: id.to_owned(), context_window, manual_window, efforts });
+        let gateway = m["gatewayProvider"]
+            .as_str()
+            .filter(|p| matches!(*p, "Claude" | "Codex" | "Antigravity"))
+            .zip(m["imageInput"].as_bool())
+            .map(|(p, b)| (p.to_owned(), b));
+        models.push(Model { id: id.to_owned(), context_window, manual_window, efforts, gateway });
     }
     models
 }
@@ -608,9 +628,14 @@ pub(super) fn models_json(models: &[Model]) -> Value {
     models
         .iter()
         .map(|m| {
-            json!({
+            let mut row = json!({
                 "id": m.id, "contextWindow": m.context_window, "manualWindow": m.manual_window, "efforts": m.efforts
-            })
+            });
+            if let Some((provider, images)) = &m.gateway {
+                row["gatewayProvider"] = json!(provider);
+                row["imageInput"] = json!(images);
+            }
+            row
         })
         .collect()
 }
@@ -1008,6 +1033,7 @@ mod tests {
                         context_window: Some(1_000_000),
                         manual_window: true,
                         efforts: vec!["low".into(), "max".into()],
+                        gateway: Some(("Antigravity".into(), false)),
                     }],
                     cold_minutes: Some(55),
                     provider: None,
@@ -1023,6 +1049,7 @@ mod tests {
                         context_window: None,
                         manual_window: false,
                         efforts: Vec::new(),
+                        gateway: None,
                     }],
                     cold_minutes: None,
                     provider: None,
@@ -1061,10 +1088,7 @@ mod tests {
         assert_eq!(read.endpoints.len(), 1);
         assert_eq!(read.endpoints[0].key_env, None);
         assert_eq!(read.endpoints[0].cold_minutes, None, "outside 1 to 240 is unset");
-        assert_eq!(
-            read.endpoints[0].models,
-            vec![Model { id: "m".into(), context_window: None, manual_window: false, efforts: Vec::new() }]
-        );
+        assert_eq!(read.endpoints[0].models, vec![Model { id: "m".into(), ..Default::default() }]);
     }
 
     #[test]

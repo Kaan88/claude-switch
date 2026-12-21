@@ -33,6 +33,8 @@ impl ModelRef {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ModelInfo {
+    /// Still resolvable for saved tabs, but omitted from the model menu.
+    pub hidden_alias: bool,
     pub provider: String,
     pub id: String,
     pub name: String,

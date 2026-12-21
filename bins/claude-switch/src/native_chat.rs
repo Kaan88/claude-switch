@@ -555,7 +555,10 @@ impl NativePort {
                     models
                         .into_iter()
                         .map(|(catalogue, custom, mut model)| {
-                            model.images = claude_switch_agent::probe::picture_support(&catalogue, &model.id, custom);
+                            if model.images.is_none() {
+                                model.images =
+                                    claude_switch_agent::probe::picture_support(&catalogue, &model.id, custom);
+                            }
                             model
                         })
                         .collect()
@@ -641,6 +644,7 @@ impl NativePort {
                 provider: model.provider.clone(),
                 id: model.id.clone(),
                 name: model.id.clone(),
+                hidden_alias: false,
                 variants: Vec::new(),
                 images: None,
             }],

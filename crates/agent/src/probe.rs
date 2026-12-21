@@ -14,6 +14,8 @@ use crate::config::{Config, Format};
 /// else oi-kit's catalogue (when it knows the id).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Listed {
+    /// Gateway backend and whether this route accepts images.
+    pub gateway: Option<(String, bool)>,
     pub id: String,
     pub window: Option<u64>,
     /// The endpoint confirmed the value for this model.
@@ -21,6 +23,15 @@ pub struct Listed {
     /// The effort levels it lists as supported (the Models API's `capabilities.effort`), in the
     /// order low to max.
     pub efforts: Vec<String>,
+}
+
+pub(crate) fn gateway_route(entry: &Value) -> Option<(String, bool)> {
+    if entry["owned_by"] != "model-gateway" {
+        return None;
+    }
+    let provider = entry["gateway_provider"].as_str()?;
+    let images = entry["capabilities"]["image_input"]["supported"].as_bool()?;
+    matches!(provider, "Claude" | "Antigravity" | "Codex").then(|| (provider.to_owned(), images))
 }
 
 /// The models the endpoint lists at `/v1/models`, in its order. `config.model` is not used.
@@ -40,7 +51,9 @@ pub fn models_named(config: &Config, named: &[String]) -> Result<Vec<Listed>, St
 
 pub async fn models_async(config: &Config) -> Result<Vec<Listed>, String> {
     crate::runtime::install_crypto();
-    let url = format!("{}/v1/models", crate::provider::root(&config.base_url));
+    // Anthropic otherwise returns only the first 20 routes.
+    let query = if config.format == Format::Anthropic { "?limit=1000" } else { "" };
+    let url = format!("{}/v1/models{query}", crate::provider::root(&config.base_url));
     // A ChatGPT sign-in's token, refreshed first when it ends soon.
     let signed = match &config.signed {
         Some(s) => Some(s.access().await.map_err(|e| clean(config, &e))?),
@@ -98,7 +111,13 @@ pub async fn models_async(config: &Config) -> Result<Vec<Listed>, String> {
             .filter(|level| m["capabilities"]["effort"][**level]["supported"] == true)
             .map(|level| (*level).to_owned())
             .collect();
-        out.push(Listed { id: id.to_owned(), window, live_window: given.is_some(), efforts });
+        out.push(Listed {
+            id: id.to_owned(),
+            window,
+            live_window: given.is_some(),
+            efforts,
+            gateway: gateway_route(m),
+        });
     }
     Ok(out)
 }

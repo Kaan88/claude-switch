@@ -177,6 +177,7 @@ fn restoring_private_and_owner_native_rows_keeps_both_drafts_and_each_held_messa
             context_window: None,
             manual_window: false,
             efforts: Vec::new(),
+            gateway: None,
         }],
     }];
     app.load_tab_restore();

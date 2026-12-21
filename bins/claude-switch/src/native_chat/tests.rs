@@ -76,6 +76,7 @@ fn a_native_tab_receives_picture_support_from_its_model_lookup() {
         "anthropic".into(),
         true,
         ModelInfo {
+            hidden_alias: false,
             provider: "Claude".into(),
             id: "claude-sonnet-4-5".into(),
             name: "Claude Sonnet".into(),

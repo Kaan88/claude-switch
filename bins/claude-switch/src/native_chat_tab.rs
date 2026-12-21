@@ -351,6 +351,7 @@ pub(crate) fn agent_config_at(
     c.endpoint_name = Some(e.name.clone());
     c.endpoint_id = Some(e.identity_fingerprint());
     c.context_window = e.models.iter().find(|m| m.id == model).and_then(|m| m.context_window);
+    c.gateway_images = e.models.iter().filter_map(|m| Some((m.id.clone(), m.gateway.as_ref()?.1))).collect();
     // A subagent may run on another model of the same endpoint (E10).
     c.subagent_models = e.models.iter().map(|m| m.id.clone()).filter(|m| m != model).collect();
     c.subagent_windows =
@@ -708,9 +709,10 @@ impl AppState {
                     crate::opencode_chat::types::ModelInfo {
                         provider: e.name.clone(),
                         id: m.id.clone(),
-                        name: m.id.clone(),
+                        name: m.picker_label(),
                         variants: m.efforts.clone(),
-                        images: None,
+                        images: m.gateway.as_ref().map(|g| g.1),
+                        hidden_alias: m.gateway_alias() && e.models.iter().any(|other| !other.gateway_alias()),
                     },
                 ));
             }

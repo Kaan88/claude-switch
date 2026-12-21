@@ -25,7 +25,11 @@ fn the_model_list_is_read_in_both_formats() {
         assert!(ids.contains(&"sonnet[1m]") && ids.contains(&"claude-opus-4-5"), "{format:?}: {models:?}");
         let request = &model.requests()[0];
         assert_eq!(request.method, "GET");
-        assert!(request.path.ends_with("/models"), "{}", request.path);
+        assert!(
+            request.path.ends_with(if format == Format::Anthropic { "/models?limit=1000" } else { "/models" }),
+            "{}",
+            request.path
+        );
         match format {
             Format::Anthropic => assert_eq!(request.header("x-api-key"), Some(KEY)),
             Format::OpenAi | Format::Responses => {
@@ -46,7 +50,13 @@ fn a_model_the_catalogue_knows_gets_its_window() {
     let unknown = models.iter().find(|m| m.id == "gateway-only-name").unwrap();
     assert_eq!(
         unknown,
-        &Listed { id: "gateway-only-name".into(), window: None, live_window: false, efforts: Vec::new() }
+        &Listed {
+            id: "gateway-only-name".into(),
+            window: None,
+            live_window: false,
+            efforts: Vec::new(),
+            gateway: None
+        }
     );
     let known = models.iter().find(|m| m.id == "claude-opus-4-5").unwrap();
     assert!(known.window.is_some_and(|w| w >= 100_000), "{known:?}");
@@ -71,9 +81,30 @@ fn a_window_the_endpoint_gives_wins() {
     let models = probe::models(&config(Format::OpenAi, &model.url)).unwrap();
     assert_eq!(
         models[0],
-        Listed { id: "sonnet[1m]".into(), window: Some(1_000_000), live_window: true, efforts: Vec::new() }
+        Listed {
+            id: "sonnet[1m]".into(),
+            window: Some(1_000_000),
+            live_window: true,
+            efforts: Vec::new(),
+            gateway: None
+        }
     );
-    assert_eq!(models[1], Listed { id: "gpt-6".into(), window: Some(400_000), live_window: true, efforts: Vec::new() });
+    assert_eq!(
+        models[1],
+        Listed { id: "gpt-6".into(), window: Some(400_000), live_window: true, efforts: Vec::new(), gateway: None }
+    );
+}
+
+#[test]
+fn gateway_routes_override_catalogue_assumptions() {
+    let server = FakeModel::start(vec![]);
+    server.set_models(200, json!({"data":[
+        {"id":"claude-opus-5-5","owned_by":"model-gateway","gateway_provider":"Antigravity","capabilities":{"image_input":{"supported":false}}},
+        {"id":"claude:claude-opus-5-5","owned_by":"model-gateway","gateway_provider":"Claude","capabilities":{"image_input":{"supported":true}}}
+    ]}));
+    let rows = probe::models(&config(Format::Anthropic, &server.url)).unwrap();
+    assert_eq!(rows[0].gateway, Some(("Antigravity".into(), false)));
+    assert_eq!(rows[1].gateway, Some(("Claude".into(), true)));
 }
 
 #[test]

@@ -2253,7 +2253,7 @@ fn build_model_cascade(status: &Status, anchor: Rect) -> Cascade<PickerChoice> {
     }
 
     let mut providers: Vec<&str> = Vec::new();
-    for m in &status.models {
+    for m in status.models.iter().filter(|m| !m.hidden_alias) {
         if !providers.contains(&m.provider.as_str()) {
             providers.push(&m.provider);
         }
@@ -2268,7 +2268,7 @@ fn build_model_cascade(status: &Status, anchor: Rect) -> Cascade<PickerChoice> {
             }
             nodes.push(MarkedNode::new(h.heading()));
         }
-        for info in status.models.iter().filter(|m| m.provider == *provider) {
+        for info in status.models.iter().filter(|m| !m.hidden_alias && m.provider == *provider) {
             let is_cur = status.model.as_ref().is_some_and(|m| m.provider == info.provider && m.id == info.id);
             let label = if info.name.is_empty() { info.id.clone() } else { info.name.clone() };
             if info.variants.is_empty() {

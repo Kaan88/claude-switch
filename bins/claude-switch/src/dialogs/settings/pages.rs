@@ -1380,6 +1380,7 @@ mod tests {
                 context_window: w,
                 manual_window: false,
                 efforts: Vec::new(),
+                gateway: None,
             };
             st.config.native_agent.endpoints = vec![
                 Endpoint {
@@ -1483,6 +1484,7 @@ mod tests {
                         context_window: Some(200_000),
                         manual_window: true,
                         efforts: Vec::new(),
+                        gateway: None,
                     }],
                     provider: Some(Provider { id: id.into(), ..Provider::default() }),
                     ..Endpoint::default()

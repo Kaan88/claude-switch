@@ -192,6 +192,7 @@ fn endpoint(url: &str) -> Endpoint {
             context_window: Some(200_000),
             manual_window: true,
             efforts: Vec::new(),
+            gateway: None,
         }],
         cold_minutes: None,
         provider: None,
@@ -704,6 +705,7 @@ fn a_repaired_tool_result_allows_switching_compacting_and_handover_even_after_re
             context_window: Some(200_000),
             manual_window: false,
             efforts: Vec::new(),
+            gateway: None,
         });
         st.switch_native_model(id, ModelRef { provider, id: "haiku".into(), variant: None }).unwrap();
         assert_eq!(st.tabs.get(id).unwrap().native.as_ref().unwrap().model, "haiku");
@@ -1328,6 +1330,7 @@ fn held_open_with(fake: FakeModel, fail_first: bool, handover: bool, restore: Op
         context_window: None,
         manual_window: false,
         efforts: Vec::new(),
+        gateway: None,
     });
     st.config.native_agent.endpoints = vec![endpoint.clone()];
     let native = NativeTab {
@@ -1661,7 +1664,7 @@ fn restored_held_messages_survive_model_pick_while_reopened_tab_connects() {
     let mut st = AppState::new(Source::Real(roots.clone()), None, Default::default());
     st.win_file.restore_tabs = crate::winfile::RestoreTabs::Always;
     let mut ep = endpoint(&fake.url);
-    ep.models.push(NativeModel { id: "opus".into(), context_window: None, manual_window: false, efforts: Vec::new() });
+    ep.models.push(NativeModel { id: "opus".into(), ..Default::default() });
     st.config.native_agent.endpoints = vec![ep.clone()];
     st.save_config();
 
@@ -1762,6 +1765,7 @@ fn a_model_picked_while_a_handover_tab_opens_takes_its_first_message_with_its_ow
             context_window: None,
             manual_window: false,
             efforts: Vec::new(),
+            gateway: None,
         }],
         cold_minutes: None,
     };
@@ -1937,6 +1941,33 @@ fn an_mcp_approval_queued_with_a_model_choice_survives_opening() {
 }
 
 #[test]
+fn gateway_routes_preserve_exact_ids_and_hide_only_gateway_aliases() {
+    let model = FakeModel::start(Vec::new());
+    let (mut st, _, _) = tab_with_history("gateway-routes", &model);
+    let ep = &mut st.config.native_agent.endpoints[0];
+    let raw = "claude-opus-5-5";
+    let qualified = "claude:claude-opus-5-5";
+    for (id, name, images) in [
+        ("opus", "Claude", true),
+        ("default", "Claude", true),
+        (raw, "Antigravity", false),
+        (qualified, "Claude", true),
+    ] {
+        ep.models.push(NativeModel { id: id.into(), gateway: Some((name.into(), images)), ..Default::default() });
+    }
+    assert!(!agent_config_at(ep, String::new(), raw, None).supports_pictures());
+    assert!(agent_config_at(ep, String::new(), qualified, None).supports_pictures());
+    let models = st.native_models();
+    let find = |id: &str| &models.iter().find(|(_, _, m)| m.id == id).unwrap().2;
+    assert!(find("opus").hidden_alias && find("default").hidden_alias);
+    assert!(!find("sonnet").hidden_alias);
+    assert_eq!(find(raw).images, Some(false));
+    assert_eq!(find(qualified).images, Some(true));
+    assert_eq!(find(raw).name, "Antigravity · claude-opus-5-5 · text only");
+    assert_eq!(find(qualified).name, "Claude · claude:claude-opus-5-5 · images");
+}
+
+#[test]
 fn the_picker_moves_the_tab_to_another_model_and_effort_once_idle() {
     use crate::opencode_chat::types::ModelRef;
     let model = FakeModel::start(Vec::new());
@@ -1946,6 +1977,7 @@ fn the_picker_moves_the_tab_to_another_model_and_effort_once_idle() {
         context_window: None,
         manual_window: false,
         efforts: vec!["high".into(), "max".into()],
+        gateway: None,
     });
     let session = st.tabs.get(id).unwrap().native.clone().unwrap().session;
     // The picker lists every endpoint's models with their effort levels.
@@ -1994,6 +2026,7 @@ fn a_side_question_survives_a_native_tab_model_switch() {
         context_window: Some(200_000),
         manual_window: false,
         efforts: Vec::new(),
+        gateway: None,
     });
     let pane = st.tabs.get_mut(id).unwrap().opencode_chat.as_mut().unwrap();
     let now = Instant::now();
@@ -2573,6 +2606,7 @@ fn native_goal_switch_precedes_the_next_round() {
         context_window: None,
         manual_window: false,
         efforts: vec![],
+        gateway: None,
     });
     st.set_goal(Instant::now(), id, "work");
     *st.native_lives[&id].meter.switch.lock().unwrap() =

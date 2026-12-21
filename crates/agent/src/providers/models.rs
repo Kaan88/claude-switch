@@ -98,7 +98,7 @@ pub(crate) fn listed(preset: &Preset, id: String) -> Listed {
     // Ollama runs a model with a window of its own choosing, not the model's largest: left for
     // the user to set (it is then asked for).
     let window = if preset.family == Family::Ollama { None } else { window(preset, &id) };
-    Listed { window, live_window: false, efforts: efforts(preset, &id), id }
+    Listed { window, live_window: false, efforts: efforts(preset, &id), id, gateway: None }
 }
 
 /// The provider's models, newest first where dates are known: its own list (text models that can
@@ -164,7 +164,13 @@ pub(crate) async fn list(
     let mut out: Vec<Listed> = Vec::new();
     for id in names {
         if !id.is_empty() && !out.iter().any(|l| l.id == id) {
-            out.push(listed(preset, id));
+            let mut item = listed(preset, id);
+            if own_server {
+                item.gateway = models
+                    .and_then(|rows| rows.iter().find(|m| m["id"] == item.id))
+                    .and_then(crate::probe::gateway_route);
+            }
+            out.push(item);
         }
     }
     if preset.family == Family::OpenRouter {

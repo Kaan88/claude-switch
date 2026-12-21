@@ -93,6 +93,7 @@ fn ready_status() -> Status {
         ],
         models: vec![
             ModelInfo {
+                hidden_alias: false,
                 images: Some(true),
                 provider: "anthropic".into(),
                 id: "claude-sonnet-4".into(),
@@ -100,6 +101,7 @@ fn ready_status() -> Status {
                 variants: vec!["low".into(), "high".into()],
             },
             ModelInfo {
+                hidden_alias: false,
                 images: Some(true),
                 provider: "openai".into(),
                 id: "gpt-5".into(),
@@ -119,6 +121,7 @@ fn ready_status() -> Status {
 fn many_models() -> Vec<ModelInfo> {
     let mut out = vec![
         ModelInfo {
+            hidden_alias: false,
             images: Some(true),
             provider: "anthropic".into(),
             id: "claude-sonnet-4".into(),
@@ -126,6 +129,7 @@ fn many_models() -> Vec<ModelInfo> {
             variants: vec!["low".into(), "high".into(), "max".into()],
         },
         ModelInfo {
+            hidden_alias: false,
             images: Some(true),
             provider: "anthropic".into(),
             id: "claude-opus-4".into(),
@@ -133,6 +137,7 @@ fn many_models() -> Vec<ModelInfo> {
             variants: vec!["medium".into(), "high".into()],
         },
         ModelInfo {
+            hidden_alias: false,
             images: Some(true),
             provider: "anthropic".into(),
             id: "claude-haiku-4".into(),
@@ -140,6 +145,7 @@ fn many_models() -> Vec<ModelInfo> {
             variants: Vec::new(),
         },
         ModelInfo {
+            hidden_alias: false,
             images: Some(true),
             provider: "openai".into(),
             id: "gpt-5".into(),
@@ -147,6 +153,7 @@ fn many_models() -> Vec<ModelInfo> {
             variants: vec!["medium".into(), "high".into()],
         },
         ModelInfo {
+            hidden_alias: false,
             images: Some(true),
             provider: "openai".into(),
             id: "gpt-5-mini".into(),
@@ -154,6 +161,7 @@ fn many_models() -> Vec<ModelInfo> {
             variants: Vec::new(),
         },
         ModelInfo {
+            hidden_alias: false,
             images: Some(true),
             provider: "openai".into(),
             id: "o3".into(),
@@ -161,6 +169,7 @@ fn many_models() -> Vec<ModelInfo> {
             variants: vec!["low".into(), "high".into()],
         },
         ModelInfo {
+            hidden_alias: false,
             images: Some(true),
             provider: "google".into(),
             id: "gemini-2.5-pro".into(),
@@ -168,6 +177,7 @@ fn many_models() -> Vec<ModelInfo> {
             variants: Vec::new(),
         },
         ModelInfo {
+            hidden_alias: false,
             images: Some(true),
             provider: "google".into(),
             id: "gemini-2.5-flash".into(),
@@ -175,6 +185,7 @@ fn many_models() -> Vec<ModelInfo> {
             variants: Vec::new(),
         },
         ModelInfo {
+            hidden_alias: false,
             images: Some(true),
             provider: "deepseek".into(),
             id: "deepseek-r1".into(),
@@ -182,6 +193,7 @@ fn many_models() -> Vec<ModelInfo> {
             variants: Vec::new(),
         },
         ModelInfo {
+            hidden_alias: false,
             images: Some(true),
             provider: "deepseek".into(),
             id: "deepseek-v3".into(),

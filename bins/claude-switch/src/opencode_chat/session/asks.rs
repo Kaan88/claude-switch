@@ -837,7 +837,7 @@ pub(super) fn parse_models(body: &Value) -> Vec<ModelInfo> {
                 .as_array()
                 .filter(|a| !a.is_empty() && a.iter().all(Value::is_string))
                 .map(|a| a.iter().any(|t| t == "image"));
-            Some(ModelInfo { provider, id, name, variants, images })
+            Some(ModelInfo { provider, id, name, variants, images, hidden_alias: false })
         })
         .collect()
 }

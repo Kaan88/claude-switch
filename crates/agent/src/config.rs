@@ -166,6 +166,8 @@ pub struct Config {
     pub subagent_models: Vec<String>,
     /// Known windows for those other models.
     pub subagent_windows: std::collections::HashMap<String, u64>,
+    /// Explicit gateway input capabilities, keyed by the exact public model ID.
+    pub gateway_images: std::collections::HashMap<String, bool>,
     /// A subagent's session: it has no Task tool of its own.
     pub child: bool,
     /// The model hears of the end of background work: a turn that runs reads it between two steps,
@@ -225,6 +227,9 @@ pub struct Config {
 
 impl Config {
     pub fn supports_pictures(&self) -> bool {
+        if let Some(&supported) = self.gateway_images.get(&self.model) {
+            return supported;
+        }
         crate::probe::picture_support(
             self.catalogue_provider.as_deref().unwrap_or_else(|| self.catalogue()),
             &self.model,
@@ -261,6 +266,7 @@ impl Config {
             rules: crate::rules::Rules::default().shared(),
             subagent_models: Vec::new(),
             subagent_windows: Default::default(),
+            gateway_images: Default::default(),
             child: false,
             wake: true,
             tools_only: None,

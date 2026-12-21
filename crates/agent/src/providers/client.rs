@@ -133,7 +133,12 @@ fn model(config: &Config, preset: &Preset) -> ModelConfig {
         Effort::High => ThinkingEffort::High,
         Effort::XHigh | Effort::Max => ThinkingEffort::Max,
     };
-    let pictures = crate::probe::picture_support(&preset.id, &config.model, false).unwrap_or(false);
+    let pictures = config
+        .gateway_images
+        .get(&config.model)
+        .copied()
+        .or_else(|| crate::probe::picture_support(&preset.id, &config.model, false))
+        .unwrap_or(false);
     model.with_thinking_effort(effort).with_vision_support(pictures)
 }
 

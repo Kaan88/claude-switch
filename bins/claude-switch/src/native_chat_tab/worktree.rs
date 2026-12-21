@@ -122,6 +122,7 @@ fn native_worktree_shots() {
                     context_window: None,
                     manual_window: false,
                     efforts: Vec::new(),
+                    gateway: None,
                 }],
             }];
             let checkout = tempfile::tempdir().unwrap();

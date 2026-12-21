@@ -492,6 +492,7 @@ mod tests {
             link: LinkState::Ready { version: "2.5.1".into() },
             model: Some(ModelRef { provider: "stub".into(), id: "a".into(), variant: None }),
             models: vec![ModelInfo {
+                hidden_alias: false,
                 provider: "stub".into(),
                 id: "a".into(),
                 name: "A".into(),

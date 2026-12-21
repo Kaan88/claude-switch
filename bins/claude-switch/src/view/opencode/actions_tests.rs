@@ -62,6 +62,7 @@ fn ready_status_with_commands() -> Status {
         model: Some(ModelRef { provider: "stub".into(), id: "stub-alpha".into(), variant: None }),
         agents: vec![AgentInfo { id: "build".into(), name: "Build".into() }],
         models: vec![ModelInfo {
+            hidden_alias: false,
             images: Some(true),
             provider: "stub".into(),
             id: "stub-alpha".into(),

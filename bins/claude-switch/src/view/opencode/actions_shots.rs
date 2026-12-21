@@ -80,6 +80,7 @@ fn base_status() -> Status {
             AgentInfo { id: "plan".into(), name: "Plan".into() },
         ],
         models: vec![ModelInfo {
+            hidden_alias: false,
             images: Some(true),
             provider: "anthropic".into(),
             id: "claude-sonnet-4".into(),

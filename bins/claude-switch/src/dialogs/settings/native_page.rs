@@ -379,7 +379,7 @@ pub(super) fn model_rows(st: &AppState, i: usize, e: &Endpoint) -> Vec<Row> {
         rows.push(
             Row::text(
                 id(i, MODEL + k as u32),
-                m.id.clone(),
+                m.picker_label(),
                 m.context_window.map(|w| w.to_string()).unwrap_or_default(),
             )
             .placeholder("from the catalogue")
@@ -1699,6 +1699,7 @@ mod tests {
                 window: Some(8192),
                 live_window: true,
                 efforts: Vec::new(),
+                gateway: None,
             }]))
         })
         .unwrap();
@@ -1840,6 +1841,7 @@ mod tests {
                 context_window: Some(200_000),
                 manual_window: true,
                 efforts: Vec::new(),
+                gateway: None,
             }],
             cold_minutes: None,
             provider: None,
@@ -2093,8 +2095,7 @@ mod tests {
     fn native_goal_reviewer_follows_the_tab_or_a_named_endpoint_and_model() {
         let mut st = demo();
         add_one(&mut st, "Review", "http://example.invalid", 1);
-        st.config.native_agent.endpoints[0].models =
-            vec![NativeModel { id: "small".into(), context_window: None, manual_window: false, efforts: Vec::new() }];
+        st.config.native_agent.endpoints[0].models = vec![NativeModel { id: "small".into(), ..Default::default() }];
         assert!(owns(GOAL_REVIEWER));
         assert!(st.config.native_agent.goal_reviewer.is_none());
         apply(&mut st, GOAL_REVIEWER, Some(Value::Choice(1)));
@@ -2112,6 +2113,7 @@ mod tests {
             context_window: None,
             manual_window: false,
             efforts: Vec::new(),
+            gateway: None,
         }];
         apply(&mut st, id(0, MODEL), Some(Value::Text("1,000,000".into())));
         st.check_native_points(st.native_window_edit_deadline().unwrap());
@@ -2181,7 +2183,8 @@ mod tests {
                 id: "sonnet[1m]".into(),
                 context_window: Some(900_000),
                 manual_window: true,
-                efforts: Vec::new()
+                efforts: Vec::new(),
+                gateway: None,
             }],
             "typed wins"
         );
