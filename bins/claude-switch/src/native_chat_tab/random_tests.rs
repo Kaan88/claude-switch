@@ -1920,7 +1920,11 @@ fn run_sequence_inner(
                 let handover_opened_new_session = pending_manual_handover
                     && st.tabs.get(id).and_then(|t| t.native.as_ref()).is_some_and(|n| n.session != sid_before_obs);
                 let after_admitted = stop_session.as_ref().map(|s| s.admitted_calls()).unwrap_or_default();
-                let new_admitted = &after_admitted[before_admitted..];
+                let new_admitted: Vec<_> = after_admitted[before_admitted..]
+                    .iter()
+                    .copied()
+                    .filter(|c| *c != claude_switch_agent::session::AdmittedCall::Title)
+                    .collect();
                 if !new_admitted.is_empty() {
                     let extras: Vec<String> = pool
                         .requests_since(before_counts)
