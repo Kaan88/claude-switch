@@ -2973,3 +2973,179 @@ fn handover_completion_does_not_bypass_pending_switch_invalidation() {
     );
     assert!(c.model_requests().is_empty(), "replaced server C must receive zero requests");
 }
+
+#[test]
+fn followup_and_parent_tool_result_keep_background_child_question_form() {
+    use crate::opencode_chat::types::{Ask, Command};
+
+    let (release_followup, followup_gate) = std::sync::mpsc::channel();
+    let followup_gate = std::sync::Mutex::new(Some(followup_gate));
+    let parent_step = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let child_step = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let ps = parent_step.clone();
+    let cs = child_step.clone();
+
+    let mut f = fixture_with("child-form-followup", Vec::new(), script("B"), &|_, _| {});
+    let id = f.id;
+    f.a.set_handler(move |rec| {
+        let j = rec.json();
+        let sys = j["system"].to_string();
+        if sys.contains("short title") {
+            return fake::anthropic_turn(&["Tab title"], &[], Tokens::default());
+        }
+        if sys.contains("subagent") {
+            match cs.fetch_add(1, std::sync::atomic::Ordering::SeqCst) {
+                0 => fake::anthropic_turn(
+                    &[],
+                    &[Call(
+                        "q_shared",
+                        "AskUserQuestion",
+                        serde_json::json!({
+                            "questions": [{
+                                "header": "Mode",
+                                "question": "Which mode should the child use?",
+                                "options": [
+                                    {"label": "Fast", "description": "Quick run"},
+                                    {"label": "Full", "description": "Thorough run"}
+                                ],
+                                "multiSelect": false
+                            }]
+                        }),
+                    )],
+                    Tokens::default(),
+                ),
+                _ => fake::anthropic_turn(&["Child received form answer."], &[], Tokens::default()),
+            }
+        } else {
+            match ps.fetch_add(1, std::sync::atomic::Ordering::SeqCst) {
+                0 => fake::anthropic_turn(
+                    &[],
+                    &[Call(
+                        "task_q",
+                        "Task",
+                        serde_json::json!({
+                            "description": "question child",
+                            "prompt": "Ask user via form",
+                            "run_in_background": true
+                        }),
+                    )],
+                    Tokens::default(),
+                ),
+                1 => fake::anthropic_turn(&["Started background child."], &[], Tokens::default()),
+                // Follow-up turn emits a parent ToolResult with the SAME call id "q_shared",
+                // then pauses at followup_gate so we can inspect asks mid-turn.
+                2 => fake::anthropic_turn(
+                    &[],
+                    &[Call("q_shared", "Glob", serde_json::json!({"pattern": "*.none"}))],
+                    Tokens::default(),
+                ),
+                3 => {
+                    if let Some(gate) = followup_gate.lock().unwrap().take() {
+                        fake::Reply::Gate(
+                            gate,
+                            Box::new(fake::anthropic_turn(&["Follow-up done."], &[], Tokens::default())),
+                        )
+                    } else {
+                        fake::anthropic_turn(&["Follow-up done."], &[], Tokens::default())
+                    }
+                }
+                _ => fake::anthropic_turn(&["Noted."], &[], Tokens::default()),
+            }
+        }
+    });
+
+    // 1. Start the background child; wait until parent is idle and the child's Ask::Form is open.
+    f.say(id, "Launch background child");
+    wait(&mut f, "parent idle and child question form open", |f| {
+        let parent_idle = f.st.native_session(id).is_some_and(|s| !s.is_running() && !s.is_asking());
+        let has_form =
+            f.st.tabs.get(id).and_then(|t| t.opencode_chat.as_ref()).and_then(|p| p.attention_status()).is_some_and(
+                |s| {
+                    s.asks
+                        .iter()
+                        .any(|a| matches!(a, Ask::Form(form) if form.subagent.is_some() && form.key.id == "q_shared"))
+                },
+            );
+        parent_idle && has_form
+    });
+    let child_form_key =
+        f.st.tabs
+            .get(id)
+            .unwrap()
+            .opencode_chat
+            .as_ref()
+            .unwrap()
+            .attention_status()
+            .unwrap()
+            .asks
+            .iter()
+            .find_map(|a| match a {
+                Ask::Form(form) if form.subagent.is_some() && form.key.id == "q_shared" => Some(form.key.clone()),
+                _ => None,
+            })
+            .unwrap();
+
+    // 2. Send a follow-up prompt on the parent while the background child's question form is open.
+    f.say(id, "Follow-up on parent");
+    f.st.drain_opencode_chats(Instant::now());
+    let has_child_form = |st: &AppState| {
+        st.tabs
+            .get(id)
+            .and_then(|t| t.opencode_chat.as_ref())
+            .and_then(|p| p.attention_status())
+            .is_some_and(|s| {
+                s.asks
+                    .iter()
+                    .any(|a| matches!(a, Ask::Form(form) if form.key.session == child_form_key.session && form.key.id == "q_shared"))
+            })
+    };
+    assert!(
+        has_child_form(&f.st),
+        "sending a follow-up message must NOT hide an open question form of a background child"
+    );
+
+    // 3. Wait until the parent's follow-up turn runs its Glob tool (emitting Event::ToolResult with id "q_shared").
+    wait(&mut f, "parent follow-up ran Glob with same id", |_| {
+        parent_step.load(std::sync::atomic::Ordering::SeqCst) >= 4
+    });
+    assert!(
+        has_child_form(&f.st),
+        "a parent ToolResult with the same call id must NOT hide a background child's open question form"
+    );
+
+    // 4. Release the follow-up turn and submit FormReply through NativePort; self.forms must still
+    //    hold the child's questions so the answer reaches the child and completes it.
+    let _ = release_followup.send(());
+    let live_key =
+        f.st.tabs
+            .get(id)
+            .unwrap()
+            .opencode_chat
+            .as_ref()
+            .unwrap()
+            .attention_status()
+            .unwrap()
+            .asks
+            .iter()
+            .find_map(|a| match a {
+                Ask::Form(form) if form.key.session == child_form_key.session && form.key.id == "q_shared" => {
+                    Some(form.key.clone())
+                }
+                _ => None,
+            })
+            .expect("child form must still be present");
+    let mut answer = serde_json::Map::new();
+    answer.insert("q0".into(), serde_json::json!("Fast"));
+    assert!(
+        f.st.tabs
+            .get_mut(id)
+            .unwrap()
+            .opencode_chat
+            .as_mut()
+            .unwrap()
+            .send_port_command(Command::FormReply { key: live_key, answer })
+    );
+    wait(&mut f, "child finished after answering preserved form", |f| {
+        f.st.native_session(id).is_some_and(|s| !s.is_running() && !s.has_active_children())
+    });
+}

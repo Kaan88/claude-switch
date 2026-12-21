@@ -852,13 +852,15 @@ impl Inner {
         if idle && (!self.status.asks.is_empty() || !self.forms.is_empty()) {
             // Sending a new prompt while paused on unanswered parent asks interrupts them
             // (`Session::send_with_id` calls `close_asks()` without emitting `Event::Idle`),
-            // so clear stale parent ask cards immediately while keeping active child asks.
-            self.status.asks.retain(|a| match a {
-                Ask::Permission(p) => p.subagent.is_some(),
-                Ask::Form(_) => false,
-            });
-            self.forms.clear();
-            self.status_changed = true;
+            // so clear only stale parent ask cards/forms while keeping active child asks/forms.
+            let parent = self.session.id();
+            let before_asks = self.status.asks.len();
+            let before_forms = self.forms.len();
+            self.status.asks.retain(|a| a.key().session != parent);
+            self.forms.retain(|k, _| k.session != parent);
+            if self.status.asks.len() != before_asks || self.forms.len() != before_forms {
+                self.status_changed = true;
+            }
         }
         self.start_turn();
         true
@@ -1045,12 +1047,10 @@ impl Inner {
             list.iter().flat_map(|c| c.asks.iter().map(|a| (c.id.clone(), a.id.clone()))).collect();
         let before = self.status.asks.len();
         self.status.asks.retain(|a| {
-            let k = match a {
-                Ask::Permission(p) => &p.key,
-                Ask::Form(f) => &f.key,
-            };
+            let k = a.key();
             k.session == own || waiting.contains(&(k.session.clone(), k.id.clone()))
         });
+        self.forms.retain(|k, _| k.session == own || waiting.contains(&(k.session.clone(), k.id.clone())));
         if self.status.asks.len() != before {
             self.status_changed = true;
         }
@@ -1482,13 +1482,15 @@ impl Inner {
             Event::Reasoning { message, text } => self.stream(message, text, true),
             Event::ToolCall { .. } => {}
             Event::ToolResult { id, .. } => {
-                let before = self.status.asks.len();
-                self.status.asks.retain(|a| match a {
-                    Ask::Permission(p) => p.subagent.is_some() || p.key.id != id,
-                    Ask::Form(f) => f.key.id != id,
+                let parent = self.session.id();
+                let before_asks = self.status.asks.len();
+                let before_forms = self.forms.len();
+                self.status.asks.retain(|a| {
+                    let k = a.key();
+                    k.session != parent || k.id != id
                 });
-                self.forms.retain(|k, _| k.id != id);
-                if self.status.asks.len() != before {
+                self.forms.retain(|k, _| k.session != parent || k.id != id);
+                if self.status.asks.len() != before_asks || self.forms.len() != before_forms {
                     self.status_changed = true;
                 }
             }
@@ -1577,8 +1579,9 @@ impl Inner {
                     self.meter.tokens.store(0, std::sync::atomic::Ordering::Relaxed);
                 }
                 self.meter.full.store(false, std::sync::atomic::Ordering::Relaxed);
-                self.status.asks.clear();
-                self.forms.clear();
+                let parent = self.session.id();
+                self.status.asks.retain(|a| a.key().session != parent);
+                self.forms.retain(|k, _| k.session != parent);
                 self.children();
                 // What the turn streamed and the conversation does not hold is the model's text only
                 // here. The session says whether all of it is stored; an id stored after all is taken
