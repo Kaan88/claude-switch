@@ -2987,3 +2987,106 @@ fn prompt_too_long_refusal_remembers_lower_window_for_endpoint_and_model_and_not
     opened(&mut st, second);
     assert_eq!(st.native_session(second).unwrap().effective_window(), Some(learned));
 }
+
+#[test]
+fn native_goal_asks_for_status_line_and_waits_quietly_without_spending_calls() {
+    let model = FakeModel::start(vec![
+        // Round 1: model says it is waiting on external work -> must stay quiet (0 review calls).
+        fake::anthropic_turn(
+            &["Started the job and waiting.\n\nGOAL STATUS: WAITING - for worker job"],
+            &[],
+            Tokens::default(),
+        ),
+        // User writes -> model finishes -> reviewer says met.
+        fake::anthropic_turn(&["All checks green.\n\nGOAL STATUS: MET"], &[], Tokens::default()),
+        fake::anthropic_turn(&[r#"{"verdict":"met","reason":"verified","changed":true}"#], &[], Tokens::default()),
+    ]);
+    let (mut st, id, _) = tab_with_endpoint("goal-waiting-quiet", endpoint(&model.url));
+    st.set_goal(Instant::now(), id, "Finish the release");
+    wait(&mut st, "round 1 completes", |st| {
+        st.drain_opencode_chats(Instant::now());
+        !st.native_session(id).unwrap().is_running() && !model.model_requests().is_empty()
+    });
+    // Drain repeatedly to prove the goal does not spend review or follow-up calls while waiting.
+    for _ in 0..5 {
+        st.drain_opencode_chats(Instant::now());
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    let reqs = model.model_requests();
+    assert_eq!(reqs.len(), 1, "goal must not spend review or follow-up calls while WAITING");
+    let first_prompt = reqs[0].json()["messages"].to_string();
+    assert!(
+        first_prompt.contains("GOAL STATUS: MET")
+            && first_prompt.contains("GOAL STATUS: BLOCKED - ")
+            && first_prompt.contains("GOAL STATUS: WAITING - "),
+        "goal prompt must ask for the GOAL STATUS line: {first_prompt}"
+    );
+    assert!(st.native_goal_active(id), "goal stays active while waiting");
+    let goal_bar =
+        st.tabs.get(id).unwrap().opencode_chat.as_ref().unwrap().attention_status().unwrap().native_goal.clone();
+    assert!(
+        goal_bar.as_ref().is_some_and(|g| g.title.contains("waiting") && g.title.contains("for worker job")),
+        "{goal_bar:?}"
+    );
+
+    // Once the user writes, the goal wakes up, runs the review and completes as Met.
+    st.native_session(id).unwrap().send("The worker finished.");
+    wait(&mut st, "goal met after user message", |st| {
+        st.drain_opencode_chats(Instant::now());
+        !st.native_goal_active(id)
+    });
+    assert_eq!(model.model_requests().len(), 3);
+    let goal_bar =
+        st.tabs.get(id).unwrap().opencode_chat.as_ref().unwrap().attention_status().unwrap().native_goal.clone();
+    assert!(goal_bar.as_ref().is_some_and(|g| g.title.contains("Met")), "{goal_bar:?}");
+}
+
+#[test]
+fn native_goal_stays_quiet_while_background_shell_runs_and_handles_blocked_without_review() {
+    // Part A: background shell running holds the goal without spending review/continuation calls
+    // and without counting as "no concrete progress".
+    let sleep_cmd = if cfg!(windows) { "ping -n 3 127.0.0.1" } else { "sleep 1" };
+    let model = FakeModel::start(vec![
+        // Round 1 starts a background shell and answers without any GOAL STATUS line.
+        fake::anthropic_turn(
+            &[],
+            &[fake::Call("sh1", "Bash", serde_json::json!({"command": sleep_cmd, "run_in_background": true}))],
+            Tokens::default(),
+        ),
+        fake::anthropic_turn(&["Command launched in background."], &[], Tokens::default()),
+        // After the background shell finishes, the wake turn reports blocked -> pauses without review.
+        fake::anthropic_turn(
+            &["Saw the output, need user input.\n\nGOAL STATUS: BLOCKED - missing key"],
+            &[],
+            Tokens::default(),
+        ),
+    ]);
+    let (mut st, id, _) = tab_with_endpoint("goal-bg-quiet", endpoint(&model.url));
+    st.set_goal(Instant::now(), id, "Run the background command");
+    wait(&mut st, "round 1 asks to run shell", |st| {
+        st.drain_opencode_chats(Instant::now());
+        st.native_session(id).unwrap().is_asking()
+    });
+    st.native_session(id).unwrap().answer("sh1", claude_switch_agent::Answer::Once);
+    wait(&mut st, "round 1 launches background shell", |st| {
+        st.drain_opencode_chats(Instant::now());
+        !st.native_session(id).unwrap().is_running() && model.model_requests().len() >= 2
+    });
+    // While the shell runs, no review or continuation request may be sent (still exactly 2 requests).
+    if st.native_session(id).unwrap().shells().iter().any(|s| s.ended.is_none()) {
+        st.drain_opencode_chats(Instant::now());
+        assert_eq!(model.model_requests().len(), 2, "no goal calls while background shell runs");
+    }
+    // Wait for the background shell to finish, wake the session, and pause on BLOCKED without review.
+    wait(&mut st, "goal pauses on BLOCKED after background wake", |st| {
+        st.drain_opencode_chats(Instant::now());
+        !st.native_goal_active(id)
+    });
+    assert_eq!(model.model_requests().len(), 3, "BLOCKED pauses without spending a review call");
+    let goal_bar =
+        st.tabs.get(id).unwrap().opencode_chat.as_ref().unwrap().attention_status().unwrap().native_goal.clone();
+    assert!(
+        goal_bar.as_ref().is_some_and(|g| g.title.contains("Blocked") && g.title.contains("missing key")),
+        "{goal_bar:?}"
+    );
+}

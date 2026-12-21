@@ -5,6 +5,7 @@
 - Closing a native tab, Close others, closing the window and restarting for an update now count running turns, subagents, background shells, worker and MCP calls and running goals as unfinished work, ask first and say what will end.
 - Native tabs treat provider context-window refusals (across provider wordings) as the model's true limit: they remember a lower effective window for that endpoint and model, compact at once (splitting if the summary request itself is too long), retry once and show a one-line notice. Per-model context windows in Settings › Native agent can override provider-read values and apply immediately on save or close.
 - Delivered background task notifications now appear visibly in compact transcripts. When a Claude Code session with a goal waits on an open worker task whose bridge state file is already finished (no notification arrived), Switch notices and nudges the session through the existing goal nudge without waiting 20 minutes.
+- Native goals now ask for the `GOAL STATUS: MET | BLOCKED - ... | WAITING - ...` last line and stay quiet without spending model or review calls while waiting for background work or the user.
 
 - On Windows, a successful key save refreshes open native tabs even if Credential Manager cannot immediately read the new key. Search keys follow the same save rule.
 

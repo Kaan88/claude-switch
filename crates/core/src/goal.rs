@@ -41,6 +41,7 @@ pub const WITHDRAWN_MAX: u8 = 5;
 const NUDGE_HEAD: &str = "Continue toward the goal: ";
 /// The status protocol, as the reminder and the handover's goal section state it. One line: the
 /// reminder is typed on the CLI's input.
+pub const STATUS_INSTRUCTION: &str = STATUS_TAIL;
 const STATUS_TAIL: &str = "When the goal is met, you are blocked or need me, or you are only waiting for background \
      work or someone else, end this reply, and only this reply, with exactly one status line, alone and as the \
      very last line: GOAL STATUS: MET, or GOAL STATUS: BLOCKED - <why>, or GOAL STATUS: WAITING - <what for>. \

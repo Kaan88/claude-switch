@@ -1442,6 +1442,12 @@ impl Session {
         self.inner.tools.context().shells.list()
     }
 
+    /// True when finished background work still waits to be delivered to the model (for example
+    /// during the brief gather delay before an automatic wake turn starts).
+    pub fn has_pending_news(&self) -> bool {
+        self.inner.has_news()
+    }
+
     /// Ends every background shell that still runs.
     pub fn end_shells(&self) {
         self.inner.tools.context().shells.end_all();
