@@ -51,7 +51,7 @@ function Compare-Snapshot($then, $now) {
 function Report-After {
     Write-Output 'Recovery results'
     $then = Get-Content -LiteralPath .\before.json -Raw | ConvertFrom-Json
-    $workers = @(Get-Content -LiteralPath .\workers.json -Raw | ConvertFrom-Json)
+    $workers = Get-Content -LiteralPath .\workers.json -Raw | ConvertFrom-Json
     if ($workers.Count -ne 3) { throw 'Incomplete process records' }
     foreach ($w in $workers) {
         $item = Get-Process -Id $w.Id -ErrorAction SilentlyContinue

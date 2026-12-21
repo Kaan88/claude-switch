@@ -591,6 +591,8 @@ function Invoke-PowerLossCycle([string]$Vmrun, [string]$Vmcli, [string]$SafeVmx,
         return [pscustomobject]@{ Ok = $false; Reason = 'VMware Tools did not become ready within 90s after hard power-off reboot' }
     }
 
+    # Wait briefly for Windows desktop auto-logon before sending Win+L via MKS
+    Start-Sleep -Seconds 12
     # Interactive console sign-in so csTestAdmin Classes hive is loaded for recovery & probe
     $signedIn = Ensure-GuestInteractiveSignIn $Vmrun $Vmcli $SafeVmx $User $Pass $OutDir
     if (-not $signedIn) {
