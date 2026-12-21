@@ -3352,7 +3352,7 @@ fn switch_sends_wait_across_staged_undo_and_resume_after_redo() {
     )
     .unwrap();
     f.st.native_lives.get_mut(&id).unwrap().compaction = Some((summary_job, u64::MAX));
-    f.st.native_lives[&id].meter.writing.store(true, Ordering::Release);
+    f.st.native_lives[&id].meter.writing.store(true, std::sync::atomic::Ordering::Release);
     let target = ModelRef { provider: b.clone(), id: "sonnet".into(), variant: None };
     f.st.tabs.get_mut(id).unwrap().opencode_chat.as_mut().unwrap().pick_native_model(target);
     f.st.drain_opencode_chats(Instant::now());
@@ -3373,7 +3373,7 @@ fn switch_sends_wait_across_staged_undo_and_resume_after_redo() {
     // Finish the summary and let the switch to B complete while undo is still staged.
     let _ = release_summary.send(());
     wait(&mut f, "summary settled", |f| f.st.native_lives[&id].compaction.is_none());
-    f.st.native_lives[&id].meter.writing.store(false, Ordering::Release);
+    f.st.native_lives[&id].meter.writing.store(false, std::sync::atomic::Ordering::Release);
     wait(&mut f, "switch to B completed", |f| f.st.tabs.get(id).unwrap().native.as_ref().unwrap().endpoint == b);
     for _ in 0..5 {
         f.st.drain_opencode_chats(Instant::now());
