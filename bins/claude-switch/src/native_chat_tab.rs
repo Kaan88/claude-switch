@@ -4,6 +4,7 @@
 
 pub(crate) mod fork;
 mod keys;
+pub(crate) mod work;
 pub(crate) mod worktree;
 
 mod goals;

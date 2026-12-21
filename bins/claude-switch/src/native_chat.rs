@@ -1973,6 +1973,7 @@ impl Inner {
                     state,
                     ended,
                     script: false,
+                    is_call: s.is_call,
                     title: self.session.mask_text(&s.title),
                     started: Some(s.started_ms),
                 }

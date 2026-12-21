@@ -395,6 +395,31 @@ impl AppState {
     /// them, and the question says so rather than losing them unseen (review 2, 2026-12-03).
     pub fn ask_close_tab(&mut self, id: u64) {
         let Some(tab) = self.tabs.get(id) else { return };
+        if tab.native.is_some() {
+            let live = self.native_work(tab);
+            let work = tab.opencode_work();
+            if live.any() || work.any() || tab.any_running() {
+                let mut parts = Vec::new();
+                if live.any() {
+                    parts.push(live.close_tab_warning());
+                }
+                if work.any() {
+                    parts.push(work.native_close_warning());
+                }
+                if tab.any_running() {
+                    parts.push("The terminal and its split shells will close.".into());
+                }
+                self.dialog = Some(Dialog::Confirm {
+                    title: "Close this tab?".into(),
+                    text: parts.join(" "),
+                    ok: "Close".into(),
+                    then: Pending::CloseTab(id),
+                });
+            } else {
+                self.close_tab_now(id);
+            }
+            return;
+        }
         let work = tab.opencode_work();
         if tab.is_opencode_chat() || work.any() {
             if work.any() || tab.any_running() {
@@ -499,14 +524,17 @@ impl AppState {
             return false;
         }
         let n = self.tabs.running();
-        let mut work = crate::tabs::OpenCodeWork::total(self.tabs.list.iter());
+        let (native_live, native_active_tabs) = self.native_work_total(self.tabs.list.iter());
+        let mut work = crate::tabs::OpenCodeWork::total(self.tabs.list.iter().filter(|t| t.native.is_none()));
+        let mut native_work = crate::tabs::OpenCodeWork::total(self.tabs.list.iter().filter(|t| t.native.is_some()));
         let saved = self.win_file.restore_tabs != crate::winfile::RestoreTabs::Never;
         if saved {
             // Still-loading pictures are absent from the saved tab row.
             work.drafts = work.unsaved_drafts;
+            native_work.drafts = native_work.unsaved_drafts;
         }
         let handovers = self.handover_close_note();
-        if n == 0 && !work.any() && handovers.is_none() {
+        if n == 0 && !work.any() && !native_live.any() && !native_work.any() && handovers.is_none() {
             return true;
         }
         // The confirmation replaces the dialog: an open review waits in the strip if you stay.
@@ -516,6 +544,9 @@ impl AppState {
             0 => {}
             1 => parts.push("A terminal tab is still running. Its program ends.".to_string()),
             n => parts.push(format!("{n} terminal tabs are still running. Their programs end.")),
+        }
+        if native_live.any() {
+            parts.push(native_live.quit_warning(native_active_tabs));
         }
         match (work.unsent, saved) {
             (0, _) => {}
@@ -534,6 +565,7 @@ impl AppState {
             1 => parts.push("An OpenCode chat tab holds an unsent draft. Closing the window discards it.".into()),
             m => parts.push(format!("{m} OpenCode chat tabs hold unsent drafts. Closing the window discards them.")),
         }
+        parts.extend(native_work.native_quit_warning(saved));
         if let Some(note) = handovers {
             parts.push(note);
         }

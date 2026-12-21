@@ -3906,6 +3906,10 @@ impl ChatPane for OpenCodePane {
 
 #[cfg(test)]
 impl OpenCodePane {
+    pub(crate) fn set_workers_for_test(&mut self, workers: Vec<crate::opencode_chat::panels::WorkerRun>) {
+        self.status.panels.workers = workers;
+    }
+
     pub fn model_items(&self) -> Vec<&claude_switch_core::transcript::Item> {
         self.model.items.values().collect()
     }

@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Closing a native tab, Close others, closing the window and restarting for an update now count running turns, subagents, background shells, worker and MCP calls and running goals as unfinished work, ask first and say what will end.
+
 - On Windows, a successful key save refreshes open native tabs even if Credential Manager cannot immediately read the new key. Search keys follow the same save rule.
 
 - Automatic native handovers build and keep the verified client for the first turn and wait for review if the destination changed or the key remains unavailable. After a refusal, the next prompt or retry reads the saved key again.

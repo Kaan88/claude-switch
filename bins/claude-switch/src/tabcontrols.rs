@@ -300,14 +300,27 @@ impl AppState {
             }
             CLOSE_OTHERS => {
                 let running = self.tabs.list.iter().any(|tab| tab.id != id && tab.any_running());
-                let work = crate::tabs::OpenCodeWork::total(self.tabs.list.iter().filter(|t| t.id != id));
-                if running || work.any() {
+                let (native_live, native_active_tabs) =
+                    self.native_work_total(self.tabs.list.iter().filter(|t| t.id != id));
+                let work = crate::tabs::OpenCodeWork::total(
+                    self.tabs.list.iter().filter(|t| t.id != id && t.native.is_none()),
+                );
+                let native_work = crate::tabs::OpenCodeWork::total(
+                    self.tabs.list.iter().filter(|t| t.id != id && t.native.is_some()),
+                );
+                if running || native_live.any() || work.any() || native_work.any() {
                     let mut parts = Vec::new();
                     if running {
                         parts.push("Their running programs will end.".to_owned());
                     }
+                    if native_live.any() {
+                        parts.push(native_live.close_others_warning(native_active_tabs));
+                    }
                     if work.any() {
                         parts.push(work.close_warning());
+                    }
+                    if native_work.any() {
+                        parts.push(native_work.native_close_warning());
                     }
                     self.dialog = Some(Dialog::Confirm {
                         title: "Close the other tabs?".into(),

@@ -546,6 +546,7 @@ fn tab_activity_keeps_the_ball_lit_while_a_shell_or_script_runs_on() {
         state,
         ended: None,
         script: false,
+        is_call: false,
         title: "npm run dev".into(),
         started: Some(1),
     };
