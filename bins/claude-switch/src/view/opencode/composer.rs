@@ -2044,17 +2044,26 @@ pub(super) fn state_infobar(status: &Status, native: bool) -> Option<InfoBar> {
                 ));
             }
             if status.native_handover_waiting {
-                return Some(
-                    InfoBar::new(Severity::Info, "Handover waiting", crate::native_chat::HANDOVER_WAITS_FOR_CHILDREN)
-                        .closable(false)
-                        .side_actions(true)
-                        .action_with(
-                            NATIVE + crate::native_chat::STOP_HANDOVER_CHILDREN,
-                            "Stop subagents",
-                            ActionKind::Secondary,
-                        )
-                        .action_with(NATIVE + crate::native_chat::CANCEL_HANDOVER, "Cancel", ActionKind::Secondary),
-                );
+                let has_children = status.panels.children.iter().any(|c| c.state.active());
+                let detail = if has_children {
+                    crate::native_chat::HANDOVER_WAITS_FOR_CHILDREN
+                } else {
+                    crate::native_chat::HANDOVER_WAITS_FOR_TURN
+                };
+                let mut bar =
+                    InfoBar::new(Severity::Info, "Handover waiting", detail).closable(false).side_actions(true);
+                if has_children {
+                    bar = bar.action_with(
+                        NATIVE + crate::native_chat::STOP_HANDOVER_CHILDREN,
+                        "Stop subagents",
+                        ActionKind::Secondary,
+                    );
+                }
+                return Some(bar.action_with(
+                    NATIVE + crate::native_chat::CANCEL_HANDOVER,
+                    "Cancel",
+                    ActionKind::Secondary,
+                ));
             }
             if status.native_switch_waiting {
                 return Some(

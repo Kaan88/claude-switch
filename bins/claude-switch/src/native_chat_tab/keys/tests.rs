@@ -2206,6 +2206,115 @@ fn closing_busy_tab_and_app_exit_preserve_background_output() {
 }
 
 #[test]
+fn requested_handover_survives_child_ending_before_parent_and_beats_goal() {
+    use claude_switch_agent::Answer;
+    use claude_switch_agent::subagents::ChildState;
+
+    let say = |text: &str| fake::anthropic_turn(&[text], &[], Tokens::default());
+    let start_child = fake::anthropic_turn(
+        &[],
+        &[Call(
+            "task_bg",
+            "Task",
+            serde_json::json!({"description": "bg child", "prompt": "Check details", "run_in_background": true}),
+        )],
+        Tokens::default(),
+    );
+    let ask_bash = || {
+        fake::anthropic_turn(
+            &[],
+            &[Call("both_bash", "Bash", serde_json::json!({"command": "echo BOTH_ASK"}))],
+            Tokens::default(),
+        )
+    };
+    let a_replies = vec![
+        start_child,
+        ask_bash(),
+        ask_bash(),
+        say("CHILD_FINISHED_FIRST"),
+        say("Parent done after ask."),
+        say(r#"{"goal":"Handover won before goal"}"#),
+        say("Continued in new session."),
+        say("New title"),
+        say("Unexpected extra"),
+    ];
+    let mut f = fixture_with("handover-child-first", a_replies, script("B"), &|_, _| {});
+    let id = f.id;
+    let old_session_id = f.st.tabs.get(id).unwrap().native.as_ref().unwrap().session.clone();
+
+    // Set an active goal so we also prove the requested handover goes before automatic goal review/continuation.
+    f.st.set_native_goal(id, "Keep going until finished");
+    f.say(id, "Start child and parent ask");
+    wait(&mut f, "parent and child both asking Bash", |f| {
+        f.st.native_session(id)
+            .is_some_and(|s| s.is_asking() && s.children().iter().any(|c| c.state == ChildState::Asking))
+    });
+
+    // Request handover twice while BOTH the parent permission question and the child are active.
+    f.st.start_native_handover(id);
+    f.st.start_native_handover(id);
+    f.st.drain_opencode_chats(Instant::now());
+    assert!(
+        f.st.tabs
+            .get(id)
+            .unwrap()
+            .opencode_chat
+            .as_ref()
+            .unwrap()
+            .attention_status()
+            .is_some_and(|s| s.native_handover_waiting),
+        "requested handover must enter waiting state"
+    );
+
+    // Let the child finish FIRST while the parent's permission ask is still open.
+    let child_id = f.st.native_session(id).unwrap().children()[0].id.clone();
+    f.st.native_session(id).unwrap().answer_child(&child_id, "both_bash", Answer::Reject);
+    wait(&mut f, "child ended while parent still asking", |f| {
+        f.st.native_session(id).is_some_and(|s| !s.has_active_children() && s.is_asking())
+    });
+    f.st.check_native_points(Instant::now());
+    f.st.drain_opencode_chats(Instant::now());
+    assert!(
+        f.st.tabs
+            .get(id)
+            .unwrap()
+            .opencode_chat
+            .as_ref()
+            .unwrap()
+            .attention_status()
+            .is_some_and(|s| s.native_handover_waiting),
+        "requested handover must remain pending after child ends while parent permission ask is still open"
+    );
+
+    // Now answer the parent's permission ask: parent finishes, and the handover must start once
+    // BEFORE any automatic goal review/continuation.
+    f.st.native_session(id).unwrap().answer("both_bash", Answer::Reject);
+    wait(&mut f, "handover completed into new session", |f| {
+        f.st.tabs.get(id).unwrap().native.as_ref().unwrap().session != old_session_id && !f.st.native_writing(id)
+    });
+    f.turn_ends(id);
+    let reqs = f.a.model_requests();
+    assert!(
+        !reqs.iter().any(|r| r.json()["system"].to_string().contains("Review progress only")),
+        "requested handover must go before automatic goal review/continuation"
+    );
+    let summary_calls = reqs
+        .iter()
+        .filter(|r| {
+            let j = r.json();
+            j["tools"].as_array().is_none_or(|t| t.is_empty())
+                && !j["system"].to_string().contains("short title")
+                && j["messages"].to_string().contains("Start child and parent ask")
+        })
+        .count();
+    assert_eq!(summary_calls, 1, "requested handover must start exactly once, got {summary_calls}");
+    assert!(
+        reqs.iter().any(|r| r.json()["messages"].to_string().contains("CHILD_FINISHED_FIRST")),
+        "new session's handover turn must include the finished child's result"
+    );
+}
+
+#[test]
 fn held_draft_does_not_delay_mcp_restart() {
     use crate::opencode_chat::types::{SendState, Unsent};
 

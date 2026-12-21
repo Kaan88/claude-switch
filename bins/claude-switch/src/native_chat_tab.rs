@@ -1444,33 +1444,57 @@ impl AppState {
 
     /// Writes the handover of native tab `id` with the handover writer in Settings, off the window
     /// thread; it continues in the same tab once written ([`Self::take_native_handovers`]).
+    /// If the session is not yet at rest (parent running, permission ask open, or subagent active),
+    /// queues `handover_waiting` until `session_at_rest()` really succeeds or the user cancels.
     pub(crate) fn start_native_handover(&mut self, id: u64) {
-        if self.handover_waits_for_undo(id) {
-            if let Some(s) = self.native_session(id) {
-                s.handing_over(false);
-            }
+        if self.native_lives.get(&id).is_some_and(Live::writing) {
             return;
         }
-        if self.native_lives.get(&id).is_some_and(Live::writing) {
+        if self.handover_waits_for_undo(id) {
             return;
         }
         if self.source.is_demo() {
             self.toast("The demo writes no handover.".into(), Instant::now());
             return;
         }
-        if let Some(s) = self.native_session(id)
-            && s.has_active_children()
-        {
+        let not_at_rest = !self.native_lives.get(&id).is_some_and(|l| l.meter.session_at_rest());
+        if not_at_rest && let Some(s) = self.native_session(id) {
             s.handing_over(true);
+            let has_children = s.has_active_children();
             let live = self.native_lives.entry(id).or_default();
             live.handover_waiting = true;
             live.meter.handover_waiting.store(true, Ordering::Release);
-            self.toast(crate::native_chat::HANDOVER_WAITS_FOR_CHILDREN.into(), Instant::now());
+            let msg = if has_children {
+                crate::native_chat::HANDOVER_WAITS_FOR_CHILDREN
+            } else {
+                crate::native_chat::HANDOVER_WAITS_FOR_TURN
+            };
+            self.toast(msg.into(), Instant::now());
             self.opencode_chat_wake()();
+            return;
+        }
+        self.try_start_handover_now(id, false);
+    }
+
+    fn try_start_handover_now(&mut self, id: u64, from_waiting: bool) {
+        if self.native_lives.get(&id).is_some_and(Live::writing_summary) {
+            return;
+        }
+        if !self.native_lives.get(&id).is_some_and(|l| l.meter.session_at_rest()) {
+            return;
+        }
+        if self.native_session(id).is_some_and(|s| s.staged().is_some()) {
+            if !from_waiting {
+                self.handover_waits_for_undo(id);
+            }
             return;
         }
         match self.native_summary_job(id, false, false) {
             Ok(None) => {
+                if let Some(live) = self.native_lives.get_mut(&id) {
+                    live.handover_waiting = false;
+                    live.meter.handover_waiting.store(false, Ordering::Release);
+                }
                 if let Some(s) = self.native_session(id) {
                     s.handing_over(false);
                 }
@@ -1480,12 +1504,32 @@ impl AppState {
                     s.handing_over(true);
                 }
                 let live = self.native_lives.entry(id).or_default();
+                live.handover_waiting = false;
+                live.meter.handover_waiting.store(false, Ordering::Release);
                 live.handover_changed = Some(Arc::default());
                 live.handover = Some(summary);
                 live.meter.writing.store(true, Ordering::Release);
                 self.toast("Writing the handover…".into(), Instant::now());
             }
             Err(why) => {
+                // If a turn, ask, child, or staged undo raced with our check, keep the requested
+                // handover pending rather than dropping it.
+                let transient = !self.native_lives.get(&id).is_some_and(|l| l.meter.session_at_rest())
+                    || self.native_session(id).is_some_and(|s| s.staged().is_some())
+                    || why == "Wait for the turn to finish."
+                    || why == "A staged undo waits for Redo or the next message.";
+                if transient && let Some(s) = self.native_session(id) {
+                    s.handing_over(true);
+                    let live = self.native_lives.entry(id).or_default();
+                    live.handover_waiting = true;
+                    live.meter.handover_waiting.store(true, Ordering::Release);
+                    self.opencode_chat_wake()();
+                    return;
+                }
+                if let Some(live) = self.native_lives.get_mut(&id) {
+                    live.handover_waiting = false;
+                    live.meter.handover_waiting.store(false, Ordering::Release);
+                }
                 if let Some(s) = self.native_session(id) {
                     s.handing_over(false);
                 }
@@ -1798,16 +1842,16 @@ impl AppState {
         for (id, live) in &self.native_lives {
             live.meter.writing.store(live.writing_summary(), Ordering::Release);
             live.meter.handover_waiting.store(live.handover_waiting, Ordering::Release);
-            if live.handover_waiting && live.meter.session().is_some_and(|s| !s.has_active_children()) {
+            if live.handover_waiting
+                && !live.writing_summary()
+                && live.meter.session_at_rest()
+                && !live.meter.session().is_some_and(|s| s.staged().is_some())
+            {
                 ready_handovers.push(*id);
             }
         }
         for id in ready_handovers {
-            if let Some(live) = self.native_lives.get_mut(&id) {
-                live.handover_waiting = false;
-                live.meter.handover_waiting.store(false, Ordering::Release);
-            }
-            self.start_native_handover(id);
+            self.try_start_handover_now(id, true);
         }
         self.keep_native_always();
         self.switch_native_models();

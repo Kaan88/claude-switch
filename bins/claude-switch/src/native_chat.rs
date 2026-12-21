@@ -359,6 +359,8 @@ pub const WAITS_FOR_JOBS: &str =
 pub const WAITS_FOR_SUMMARY: &str = "The model changes once the summary finishes.";
 /// Said when a handover is requested while background subagents are still running.
 pub const HANDOVER_WAITS_FOR_CHILDREN: &str = "The handover starts once running subagents finish.";
+/// Said when a handover is requested while the current turn or permission question is still open.
+pub const HANDOVER_WAITS_FOR_TURN: &str = "The handover starts once the current turn finishes.";
 /// Composer `NativeAction` id for cancelling a pending model switch waiting on a summary.
 pub(crate) const CANCEL_SWITCH: u32 = 9;
 /// Composer `NativeAction` id for stopping active subagents while a handover waits on them.
@@ -1863,7 +1865,10 @@ impl Inner {
             self.status.native_handover_waiting = handover_waiting;
             self.status_changed = true;
         }
-        let suspended = switching || self.session.is_suspended();
+        let suspended = switching
+            || handover_waiting
+            || self.meter.writing.load(std::sync::atomic::Ordering::Acquire)
+            || self.session.is_suspended();
         self.advance_limit(idle && !suspended);
         self.advance_goal(
             !suspended && idle && self.status.run == RunState::Idle && self.status.native_limit.is_none(),
