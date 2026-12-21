@@ -655,6 +655,9 @@ impl Subagents {
                     End::Failed { message, .. } => Err(format!("The subagent failed: {message}")),
                 };
             }
+            if session.is_closed() && !session.is_running() {
+                return Err("The subagent was stopped.".into());
+            }
             notified.await;
         }
     }

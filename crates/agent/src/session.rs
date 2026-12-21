@@ -2338,6 +2338,10 @@ impl Session {
         self.inner.store.version()
     }
 
+    pub(crate) fn is_closed(&self) -> bool {
+        self.inner.state.lock().unwrap().closed
+    }
+
     /// Explicitly closes this session so a background worker still holding an `Arc<Session>`
     /// cannot wake it or keep its background commands, calls, or subagents alive after its tab
     /// is closed. Runs the unified close sequence with blocking work off the caller thread.
@@ -2369,18 +2373,22 @@ impl Session {
             let was_running = state.running;
             let had_asks = !std::mem::take(&mut state.asking).is_empty();
             state.closed = true;
-            // Step 2: cancel requests in progress (summary, active turn, open asks, title sees state.closed).
+            // Step 2: cancel requests in progress (summary, active turn, title sees state.closed).
+            // Never call close_asks() here: ordinary close preserves unanswered parent permission
+            // questions in history for reopen (only explicit Stop writes interrupted results).
             std::mem::take(&mut state.idle_summary).cancel();
             if let Some(cancel) = &state.cancel {
                 cancel.cancel();
             }
+            // A closing child parked without a running turn (e.g. waiting on an ask) must still
+            // deliver a final Idle event so its driver task in Subagents::run_child always exits.
+            if self.inner.config.child && !was_running && !was_closed {
+                self.inner.events.queue(Event::Idle(End::Stopped));
+            }
             (was_closed, was_running, had_asks)
         };
-        if had_asks {
-            let inner = self.inner.clone();
-            crate::runtime::get().spawn(async move {
-                inner.close_asks().await;
-            });
+        if self.inner.config.child && !was_running && !was_closed {
+            self.inner.events.wake();
         }
         if was_closed {
             // Successful replacements (switch_model / handover_to) already moved live work
@@ -2734,7 +2742,10 @@ impl Inner {
                 // Calls wait for an answer: the turn is paused, not over (`turn` set the state).
                 return;
             };
-            if end == End::Stopped && !crate::approval::pending(&self.store.snapshot()).is_empty() {
+            if end == End::Stopped
+                && !self.state.lock().unwrap().closed
+                && !crate::approval::pending(&self.store.snapshot()).is_empty()
+            {
                 self.close_asks().await;
             }
 

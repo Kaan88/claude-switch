@@ -326,6 +326,47 @@ fn a_session_closed_while_asking_asks_again_when_reopened() {
 }
 
 #[test]
+fn explicit_close_keeps_unanswered_permission_question_for_reopen() {
+    for round in 0..5 {
+        let dir = Dir::new(&format!("explicit-close-ask-{round}"));
+        let file = dir.0.join("s.jsonl");
+        let call = fake::Call("w1", "Bash", serde_json::json!({"command": "echo hi"}));
+        let model = FakeModel::start(vec![
+            fake::anthropic_turn(&[], &[call], Tokens::default()),
+            fake::anthropic_turn(&["ran it"], &[], Tokens::default()),
+        ]);
+        let (s, wake) = session(&model, &file);
+        s.send("run it");
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while !(s.is_asking() && !s.is_running()) {
+            assert!(Instant::now() < deadline);
+            let _ = wake.recv_timeout(Duration::from_millis(50));
+        }
+        // Hold `s` across explicit close() (just like a slow summary worker holding Arc<Session>).
+        s.close();
+        claude_switch_agent::tools::shells::wait_closing(Duration::from_secs(5));
+        std::thread::sleep(Duration::from_millis(100));
+
+        let (reopened, wake2) = session(&model, &file);
+        assert!(
+            reopened.is_asking() && !reopened.is_running(),
+            "round {round}: explicit close must keep unanswered permission ask for reopen"
+        );
+        let asks: Vec<_> = reopened.drain().into_iter().filter(|e| matches!(e, Event::Ask { .. })).collect();
+        assert!(matches!(&asks[..], [Event::Ask { id, name, .. }] if id == "w1" && name == "Bash"), "{asks:?}");
+        reopened.answer("w1", claude_switch_agent::Answer::Once);
+        let events = idle(&reopened, &wake2);
+        assert!(
+            events.iter().any(|e| matches!(e, Event::ToolResult { output, .. } if output.contains("hi"))),
+            "{events:?}"
+        );
+        assert_eq!(model.model_requests().len(), 2);
+        drop(reopened);
+        drop(s);
+    }
+}
+
+#[test]
 fn a_picture_goes_to_the_model_and_round_trips_in_claude_codes_shape() {
     let dir = Dir::new("picture");
     let file = dir.0.join("s.jsonl");

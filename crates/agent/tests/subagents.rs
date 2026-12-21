@@ -572,6 +572,16 @@ fn background_child_lifetime_follows_undo_stop_and_owner() {
                 let retained = s.handle();
                 drop(s);
                 assert!(!child.is_asking());
+                // The closed child's driver task must see its final Idle and transition to Stopped.
+                let deadline = Instant::now() + Duration::from_secs(5);
+                while !retained.children().iter().any(|c| c.state == ChildState::Stopped) {
+                    assert!(
+                        Instant::now() < deadline,
+                        "closing child driver task stayed behind: {:?}",
+                        retained.children()
+                    );
+                    std::thread::sleep(Duration::from_millis(10));
+                }
                 drop(retained);
             }
         }
