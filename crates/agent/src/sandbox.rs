@@ -26,6 +26,148 @@ pub struct Sandbox {
     pub network: bool,
 }
 
+/// Platform whose sandbox policy is active.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum SandboxPlatform {
+    Windows,
+    Linux,
+    MacOs,
+    Other,
+}
+
+impl SandboxPlatform {
+    pub const fn current() -> Self {
+        if cfg!(windows) {
+            Self::Windows
+        } else if cfg!(target_os = "linux") {
+            Self::Linux
+        } else if cfg!(target_os = "macos") {
+            Self::MacOs
+        } else {
+            Self::Other
+        }
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Windows => "Windows",
+            Self::Linux => "Linux",
+            Self::MacOs => "macOS",
+            Self::Other => "system",
+        }
+    }
+}
+
+/// Uncertain diagnostic category inferred from a sandboxed command's nonzero output.
+/// Text printed by a command never proves sandbox provenance or recommends widening permissions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum SandboxHint {
+    ProtectedMetadata,
+    NetworkOff,
+    FilesystemAccess,
+}
+
+/// Structured sandbox refusal or careful diagnostic hint shared across foreground,
+/// background, timeout hand-over, preparation errors, and trusted launcher failures.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum SandboxRefusal {
+    /// Trusted: sandbox setup or policy validation refused to start the command.
+    Preparation { reason: String },
+    /// Trusted: sandbox launcher reported a failure over its parent-owned status channel.
+    Launcher { reason: String },
+    /// Uncertain: command ran in the sandbox and exited nonzero with matching diagnostic text.
+    PossibleHint { category: SandboxHint },
+}
+
+impl SandboxRefusal {
+    /// Formats this structured outcome using the exact policy text of `platform`.
+    /// Untrusted command output (`PossibleHint`) never recommends widening permissions.
+    pub fn render(&self, platform: SandboxPlatform, network: bool, unattended: bool, repeated: bool) -> String {
+        let sys = platform.label();
+        match self {
+            Self::Preparation { reason } => {
+                let tail = if unattended {
+                    " This session is unattended and cannot ask to run outside the sandbox; do not retry this command."
+                } else if repeated {
+                    " This refusal was already reported for this command; do not retry it."
+                } else {
+                    " Do not retry it unchanged."
+                };
+                format!("The {sys} sandbox refused to prepare this command: {reason}.{tail}")
+                    .replace("..", ".")
+            }
+            Self::Launcher { reason } => {
+                let tail = if unattended {
+                    " This session is unattended and cannot ask to run outside the sandbox; do not retry this command."
+                } else if repeated {
+                    " This refusal was already reported for this command; do not retry it."
+                } else {
+                    " Do not retry it unchanged."
+                };
+                format!("The {sys} sandbox launcher could not run this command: {reason}.{tail}")
+                    .replace("..", ".")
+            }
+            Self::PossibleHint { category } => {
+                let body = match (platform, category) {
+                    (SandboxPlatform::Windows, SandboxHint::ProtectedMetadata) => {
+                        "Note: this command ran in the Windows sandbox, where project metadata and config files \
+                         (such as .git, .claude, .mcp.json, .vscode, .cargo) are read-only. The output mentions an \
+                         access error near such a path, which may come from the sandbox or from the command itself."
+                    }
+                    (SandboxPlatform::Windows, SandboxHint::NetworkOff) if !network => {
+                        "Note: this command ran in the Windows sandbox with network access off. The output mentions \
+                         a network error, which may come from the sandbox or from the command itself."
+                    }
+                    (SandboxPlatform::Windows, _) => {
+                        "Note: this command ran in the Windows sandbox, where only the working folder and its \
+                         container temporary folder are writable and selected private locations are blocked. The \
+                         output mentions an access error, which may come from the sandbox or from the command itself."
+                    }
+                    (SandboxPlatform::Linux, SandboxHint::NetworkOff) if !network => {
+                        "Note: this command ran in the Linux sandbox with IP network access off. The output mentions \
+                         a network error, which may come from the sandbox or from the command itself."
+                    }
+                    (SandboxPlatform::Linux, _) => {
+                        "Note: this command ran in the Linux sandbox, where only the working folder and temporary \
+                         folders are writable. The output mentions a permission error, which may come from the \
+                         sandbox or from the command itself."
+                    }
+                    (SandboxPlatform::MacOs, SandboxHint::NetworkOff) if !network => {
+                        "Note: this command ran in the macOS sandbox with IP network access off. The output mentions \
+                         a network error, which may come from the sandbox or from the command itself."
+                    }
+                    (SandboxPlatform::MacOs, _) => {
+                        "Note: this command ran in the macOS sandbox, where only the working folder and temporary \
+                         folders are writable. The output mentions a permission error, which may come from the \
+                         sandbox or from the command itself."
+                    }
+                    (SandboxPlatform::Other, SandboxHint::NetworkOff) if !network => {
+                        "Note: this command ran in the sandbox with network access off. The output mentions a \
+                         network error, which may come from the sandbox or from the command itself."
+                    }
+                    (SandboxPlatform::Other, _) => {
+                        "Note: this command ran in the sandbox. The output mentions a permission error, which may \
+                         come from the sandbox or from the command itself."
+                    }
+                };
+                if unattended {
+                    format!("{body} This session is unattended and cannot approve running outside the sandbox.")
+                } else if repeated {
+                    format!("{body} Do not retry this command in a loop.")
+                } else {
+                    body.to_owned()
+                }
+            }
+        }
+    }
+}
+
+/// A sandboxed command ready to spawn, together with any trusted launcher sideband channel.
+pub struct PreparedCommand {
+    pub command: Command,
+    pub launcher_status: Option<PathBuf>,
+}
+
 impl Sandbox {
     /// The tab's folder and the temporary folders writable.
     pub fn for_folder(cwd: &Path, network: bool) -> Sandbox {
@@ -113,6 +255,22 @@ pub fn note_included() -> bool {
 pub fn command(sandbox: &Sandbox, cmd: Command) -> Result<Command, String> {
     available()?;
     imp::command(sandbox, cmd)
+}
+
+/// Like [`command`], returning a structured [`SandboxRefusal::Preparation`] on failure and
+/// attaching any trusted launcher status channel (Windows).
+pub fn prepare_command(sandbox: &Sandbox, cmd: Command) -> Result<PreparedCommand, SandboxRefusal> {
+    available().map_err(|reason| SandboxRefusal::Preparation { reason })?;
+    #[cfg(windows)]
+    {
+        windows::prepare_command(sandbox, cmd).map_err(|reason| SandboxRefusal::Preparation { reason })
+    }
+    #[cfg(not(windows))]
+    {
+        imp::command(sandbox, cmd)
+            .map(|command| PreparedCommand { command, launcher_status: None })
+            .map_err(|reason| SandboxRefusal::Preparation { reason })
+    }
 }
 
 #[cfg(target_os = "linux")]

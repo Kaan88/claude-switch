@@ -220,7 +220,13 @@ pub(crate) fn message(ended: &[Arc<Background>], steered: bool, scan: &Scan) -> 
     for b in ended {
         let summary = summary(b);
         let from = scan.offset(b.id());
-        let (output, note, to) = result(b, from);
+        let (output, mut note, to) = result(b, from);
+        if let Some(refusal) = b.sandbox_refusal_note() {
+            if !note.is_empty() {
+                note.push(' ');
+            }
+            note.push_str(&refusal);
+        }
         ranges.push(Read { request: None, id: b.id().to_owned(), from, to, end: true });
         let status = if matches!(b.ending(), Some(Ending::Exit(0))) { "completed" } else { "failed" };
         text.push_str(&format!(

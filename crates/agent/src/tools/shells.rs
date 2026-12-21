@@ -99,6 +99,35 @@ enum Work {
     },
 }
 
+/// Sandboxed execution metadata carried by a [`Background`] command across foreground,
+/// explicit background, and timeout hand-over so every completion mode produces the exact
+/// same structured refusal or careful diagnostic hint.
+pub(crate) struct SandboxRun {
+    pub platform: crate::sandbox::SandboxPlatform,
+    pub network: bool,
+    pub launcher_status: Option<std::path::PathBuf>,
+    pub unattended: bool,
+    pub cwd: std::path::PathBuf,
+    pub command: String,
+}
+
+impl SandboxRun {
+    fn take_launcher_error(&mut self) -> Option<String> {
+        let path = self.launcher_status.take()?;
+        let text = std::fs::read_to_string(&path).ok();
+        let _ = std::fs::remove_file(&path);
+        text.map(|s| s.trim().to_owned()).filter(|s| !s.is_empty())
+    }
+}
+
+impl Drop for SandboxRun {
+    fn drop(&mut self) {
+        if let Some(path) = self.launcher_status.take() {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
 pub(crate) struct Background {
     /// Given when it is listed; a command that still runs in the foreground has none.
     id: OnceLock<String>,
@@ -121,6 +150,8 @@ pub(crate) struct Background {
     restored_log: Option<SavedCapture>,
     /// Bound before the first write, including for foreground commands.
     hide: Mutex<Option<Arc<Mutex<crate::redact::Redactor>>>>,
+    sandbox_run: Mutex<Option<SandboxRun>>,
+    sandbox_refusal: Mutex<Option<(crate::sandbox::SandboxRefusal, String)>>,
     killed: AtomicBool,
     expired: AtomicBool,
     end: Mutex<Option<(Ending, i64)>>,
@@ -346,6 +377,8 @@ impl Background {
             saved_preview: Mutex::default(),
             restored_log: None,
             hide: Mutex::new(None),
+            sandbox_run: Mutex::default(),
+            sandbox_refusal: Mutex::default(),
             killed: AtomicBool::new(false),
             expired: AtomicBool::new(false),
             end: Mutex::default(),
@@ -379,6 +412,27 @@ impl Background {
 
     pub(crate) fn ending(&self) -> Option<Ending> {
         self.end.lock().unwrap().as_ref().map(|(e, _)| e.clone())
+    }
+
+    pub(crate) fn sandbox_refusal_note(&self) -> Option<String> {
+        self.sandbox_refusal.lock().unwrap().as_ref().map(|(_, note)| note.clone())
+    }
+
+    fn record_sandbox_outcome(&self, code: i32, approvals: Option<&Weak<Mutex<crate::bash_approval::Approvals>>>) {
+        let mut run = self.sandbox_run.lock().unwrap();
+        let Some(run) = run.as_mut() else { return };
+        let launcher_err = run.take_launcher_error();
+        if code == 0 {
+            return;
+        }
+        let text = self.output();
+        if let Some(refusal) = bash::classify_sandbox_exit(run.platform, run.network, code, &text, launcher_err) {
+            let repeated = approvals
+                .and_then(Weak::upgrade)
+                .is_some_and(|a| a.lock().unwrap().record_refusal(&run.cwd, &run.command));
+            let rendered = refusal.render(run.platform, run.network, run.unattended, repeated);
+            *self.sandbox_refusal.lock().unwrap() = Some((refusal, rendered));
+        }
     }
 
     /// How long it ran; `None` while it runs.
@@ -709,8 +763,9 @@ pub(crate) fn spawn(
     command: &str,
     description: Option<&str>,
     mut cmd: Command,
-    sandboxed: bool,
+    sandbox_run: Option<SandboxRun>,
 ) -> Result<Arc<Background>, String> {
+    let sandboxed = sandbox_run.is_some();
     let capture = Capture::new(cx);
     let (mut reader, writer) = std::io::pipe().map_err(|e| format!("Cannot start the shell: {e}"))?;
     let writer2 = writer.try_clone().map_err(|e| format!("Cannot start the shell: {e}"))?;
@@ -720,6 +775,8 @@ pub(crate) fn spawn(
     let title = description.map(str::trim).filter(|d| !d.is_empty()).unwrap_or(command).to_owned();
     let shell = Arc::new(Background::new(title, call, Work::Command(tree), Some(capture)));
     *shell.hide.lock().unwrap() = cx.shells.keeps_out();
+    *shell.sandbox_run.lock().unwrap() = sandbox_run;
+    let approvals = cx.bash_approvals.as_ref().map(Arc::downgrade);
     let (pipe_done_tx, pipe_done_rx) = std::sync::mpsc::channel();
     let collect = {
         let shell = shell.clone();
@@ -761,6 +818,9 @@ pub(crate) fn spawn(
                 &shells,
             );
             return;
+        }
+        if let Ok(code) = &waited {
+            waiting.record_sandbox_outcome(*code, approvals.as_ref());
         }
         waiting.finish(waited.map_or_else(|e| Ending::Failed(e.to_string()), Ending::Exit), &shells);
     });
@@ -1217,9 +1277,9 @@ impl Shells {
         command: &str,
         description: Option<&str>,
         cmd: Command,
-        sandboxed: bool,
+        sandbox_run: Option<SandboxRun>,
     ) -> Output {
-        let shell = spawn(cx, call, command, description, cmd, sandboxed)?;
+        let shell = spawn(cx, call, command, description, cmd, sandbox_run)?;
         let id = self.add(&shell, None);
         let hear = if cx.wake { format!(" {WILL_HEAR}") } else { String::new() };
         Ok(format!("{STARTED}{id}. Read its output with BashOutput and end it with KillShell.{hear}"))
@@ -1514,6 +1574,9 @@ impl BashOutput {
         answer.push_str(text);
         if more > 0 {
             answer.push_str(&format!("\n\n[{more} more bytes were not shown: BashOutput again gives the next part]"));
+        }
+        if ended && let Some(refusal) = shell.sandbox_refusal_note() {
+            answer.push_str(&format!("\n\n{refusal}"));
         }
         Ok(answer)
     }
@@ -1956,7 +2019,7 @@ mod tests {
         for i in 0..3 {
             let mut cmd = bash::shell(sleep_cmd);
             cmd.current_dir(dir.path());
-            let sh = spawn(&cx, &format!("c{i}"), sleep_cmd, None, cmd, false).unwrap();
+            let sh = spawn(&cx, &format!("c{i}"), sleep_cmd, None, cmd, None).unwrap();
             let id = cx.shells.add(&sh, None);
             started.push((id, sh));
         }
@@ -1967,5 +2030,34 @@ mod tests {
             assert!(sh.wait_ended_within(Duration::from_secs(5)), "waiter thread did not publish end");
             assert_eq!(sh.ending(), Some(Ending::Killed));
         }
+    }
+
+    #[test]
+    fn background_and_timeout_handover_preserve_structured_sandbox_refusal() {
+        let dir = tempfile::tempdir().unwrap();
+        let status = dir.path().join("launcher-status.txt");
+        std::fs::write(&status, "ProcessContainer could not start").unwrap();
+        let (shells, b, _) = running();
+        *b.sandbox_run.lock().unwrap() = Some(SandboxRun {
+            platform: crate::sandbox::SandboxPlatform::Windows,
+            network: false,
+            launcher_status: Some(status.clone()),
+            unattended: false,
+            cwd: dir.path().to_path_buf(),
+            command: "git commit -m test".into(),
+        });
+        b.record_sandbox_outcome(125, None);
+        b.finish(Ending::Exit(125), &Arc::downgrade(&shells));
+        assert!(!status.exists(), "launcher status file must be consumed and deleted");
+        let note = b.sandbox_refusal_note().expect("trusted launcher refusal recorded");
+        assert!(note.contains("Windows sandbox launcher") && note.contains("ProcessContainer could not start"));
+        let notice = crate::news::message(&[b.clone()], false, &Scan::default());
+        assert!(notice.as_concat_text().contains("Windows sandbox launcher"), "{}", notice.as_concat_text());
+        // Unsandboxed commands never attach a sandbox refusal note.
+        let (shells2, plain, _) = running();
+        plain.collect(b"Permission denied on .git/index.lock");
+        plain.record_sandbox_outcome(128, None);
+        plain.finish(Ending::Exit(128), &Arc::downgrade(&shells2));
+        assert!(plain.sandbox_refusal_note().is_none());
     }
 }

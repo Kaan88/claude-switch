@@ -32,6 +32,7 @@ const WINDOWS_AUTO_MODE_APPROVED: bool = false;
 pub(super) const UNAPPROVED_REASON: &str = "Auto mode is not available on Windows yet";
 pub const FLAG: &str = "--native-mxc";
 const REQUEST: &str = "CLAUDE_SWITCH_MXC_REQUEST";
+const STATUS_FILE: &str = "CLAUDE_SWITCH_MXC_STATUS";
 type Result<T> = std::result::Result<T, String>;
 
 pub(super) const fn approved() -> bool {
@@ -237,6 +238,25 @@ fn is_protected_dir(path: &Path) -> bool {
 /// Both Bash and Shells use this wrapper. The original filtered environment
 /// travels to the launcher. Its request is never passed on to the workload.
 pub(super) fn command(sandbox: &Sandbox, cmd: Command) -> Result<Command> {
+    prepare_command_inner(sandbox, cmd, None)
+}
+
+/// Like [`command`], attaching a trusted parent-owned status file under Switch's denied
+/// state folder so launcher failures have verified provenance separate from command output.
+pub(super) fn prepare_command(sandbox: &Sandbox, cmd: Command) -> Result<super::PreparedCommand> {
+    let status_path = allocate_status_path();
+    let command = prepare_command_inner(sandbox, cmd, status_path.as_deref())?;
+    Ok(super::PreparedCommand { command, launcher_status: status_path })
+}
+
+fn allocate_status_path() -> Option<PathBuf> {
+    let local_app_data = std::env::var_os("LOCALAPPDATA")?;
+    let dir = PathBuf::from(local_app_data).join("claude-switch").join("mxc-status");
+    std::fs::create_dir_all(&dir).ok()?;
+    Some(dir.join(format!("status-{}.txt", uuid::Uuid::new_v4().simple())))
+}
+
+fn prepare_command_inner(sandbox: &Sandbox, cmd: Command, status_path: Option<&Path>) -> Result<Command> {
     let [folder] = sandbox.writable.as_slice() else { return Err("MXC needs one project folder.".into()) };
     let cwd = local_dir(cmd.get_current_dir().ok_or("The sandbox has no working folder.")?)?;
     if cwd != local_dir(folder)? || is_protected_dir(&cwd) {
@@ -263,6 +283,11 @@ pub(super) fn command(sandbox: &Sandbox, cmd: Command) -> Result<Command> {
             None => wrapper.env_remove(key),
         };
     }
+    if let Some(status_path) = status_path {
+        wrapper.env(STATUS_FILE, status_path);
+    } else {
+        wrapper.env_remove(STATUS_FILE);
+    }
     // The parent sends one byte only after installing the outer job. EOF
     // before that byte means the parent died or job setup failed.
     wrapper.env(REQUEST, request).current_dir(cwd).stdin(Stdio::piped()).creation_flags(CREATE_NO_WINDOW);
@@ -281,6 +306,9 @@ pub fn entry() -> i32 {
 
 fn finish(result: Result<i32>) -> i32 {
     result.unwrap_or_else(|why| {
+        if let Some(status_path) = std::env::var_os(STATUS_FILE).filter(|v| !v.is_empty()) {
+            let _ = std::fs::write(status_path, &why);
+        }
         eprintln!("MXC command failed: {why}");
         125
     })
@@ -343,7 +371,7 @@ fn environment_from(
 ) -> Result<Vec<(String, String)>> {
     let mut out = Vec::new();
     for (k, v) in vars {
-        if [REQUEST, "TMPDIR"].iter().any(|name| k.eq_ignore_ascii_case(name)) {
+        if [REQUEST, STATUS_FILE, "TMPDIR"].iter().any(|name| k.eq_ignore_ascii_case(name)) {
             continue;
         }
         out.push((unicode(&k)?.to_owned(), unicode(&v)?.to_owned()));

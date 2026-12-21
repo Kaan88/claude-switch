@@ -1,6 +1,6 @@
 //! The exact command and restrictions decided before a Bash call runs.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use serde_json::Value;
@@ -54,6 +54,14 @@ impl Scope {
         }
         Ok((self.cwd, self.sandbox))
     }
+
+    pub fn key(&self) -> (PathBuf, String) {
+        (self.cwd.clone(), self.command.clone())
+    }
+
+    pub fn is_outside_in_auto(&self) -> bool {
+        self.was_auto && self.sandbox.is_none()
+    }
 }
 
 #[cfg(test)]
@@ -86,6 +94,26 @@ mod tests {
         let updated = pending.tighten(&narrow).tighten(&wide);
         assert_eq!(updated.label(), "Runs in the sandbox with network access off.");
     }
+
+    #[test]
+    fn duplicate_refusal_is_offered_once_per_turn_and_cleared_on_new_turn() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut rules = Rules::default();
+        rules.auto = true;
+        let outside = serde_json::json!({"command": "git commit -m hi", "outside_sandbox": true});
+        let scope = Scope::new(dir.path(), &rules, &outside).unwrap();
+        assert!(scope.is_outside_in_auto());
+
+        let mut approvals = Approvals::default();
+        assert!(!approvals.record_refusal(dir.path(), "git commit -m hi"));
+        assert!(approvals.record_refusal(dir.path(), "git commit -m hi"));
+        approvals.declined_outside.insert(scope.key());
+        assert!(approvals.declined_outside.contains(&scope.key()));
+
+        approvals.clear_turn_refusals();
+        assert!(!approvals.declined_outside.contains(&scope.key()));
+        assert!(!approvals.record_refusal(dir.path(), "git commit -m hi"));
+    }
 }
 
 #[derive(Default)]
@@ -93,6 +121,10 @@ pub(crate) struct Approvals {
     pub waiting: HashMap<String, Scope>,
     pub ready: HashMap<String, Ready>,
     pub remembered: Vec<Scope>,
+    /// Commands the user already declined to run outside the sandbox in the current turn.
+    pub declined_outside: HashSet<(PathBuf, String)>,
+    /// Sandboxed commands whose refusal was already reported in the current turn.
+    pub seen_refusals: HashSet<(PathBuf, String)>,
 }
 
 pub(crate) enum Ready {
@@ -110,5 +142,17 @@ impl Approvals {
                 *scope = scope.clone().tighten(rules);
             }
         }
+    }
+
+    /// Clears per-turn duplicate refusal tracking when a new user turn begins.
+    pub fn clear_turn_refusals(&mut self) {
+        self.declined_outside.clear();
+        self.seen_refusals.clear();
+    }
+
+    /// Records a sandbox refusal for `(cwd, command)` and returns `true` if it was already seen.
+    pub fn record_refusal(&mut self, cwd: &Path, command: &str) -> bool {
+        let key = (cwd.canonicalize().unwrap_or_else(|_| cwd.to_path_buf()), command.to_owned());
+        !self.seen_refusals.insert(key)
     }
 }

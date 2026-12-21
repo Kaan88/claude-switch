@@ -957,7 +957,8 @@ impl Session {
             .with_read_images(config.supports_pictures())
             .with_undo(undo.clone())
             .require_bash_approval()
-            .with_wake(config.wake);
+            .with_wake(config.wake)
+            .with_unattended(config.unattended.is_some());
         cx.bash_rules = Some(config.rules.clone());
         let command_output = config.command_output.get_or_insert_with(Default::default);
         command_output.include(&used.lock().unwrap());
@@ -1765,6 +1766,7 @@ impl Session {
         }
         if submission.own {
             self.inner.calls.stopped.store(false, Ordering::Release);
+            self.inner.bash_approvals().lock().unwrap().clear_turn_refusals();
         }
         if state.running {
             state.queue.push_back(submission);
@@ -1854,6 +1856,11 @@ impl Session {
                 approvals.remembered.push(scope.clone());
             }
             approvals.ready.insert(id.to_owned(), crate::bash_approval::Ready::ByAnswer(scope));
+        } else if matches!(answer, Answer::Reject | Answer::RejectWith(_))
+            && let Some(scope) = scope
+            && scope.is_outside_in_auto()
+        {
+            self.inner.bash_approvals().lock().unwrap().declined_outside.insert(scope.key());
         }
         on_answer();
         if !state.asking.is_empty() {

@@ -79,6 +79,8 @@ pub struct Context {
     places: Vec<PathBuf>,
     /// The model hears of the end of background work, so long calls move there (`Config::wake`).
     pub wake: bool,
+    /// Nobody is available to answer approval prompts (headless mode).
+    pub unattended: bool,
     read_images: bool,
     #[cfg(feature = "fake")]
     pdf_test_worker: Option<&'static str>,
@@ -123,6 +125,7 @@ impl Context {
             readable: Vec::new(),
             places: Vec::new(),
             wake: false,
+            unattended: false,
             read_images: false,
             #[cfg(feature = "fake")]
             pdf_test_worker: None,
@@ -132,6 +135,17 @@ impl Context {
     pub fn with_wake(mut self, wake: bool) -> Context {
         self.wake = wake;
         self
+    }
+
+    pub fn with_unattended(mut self, unattended: bool) -> Context {
+        self.unattended = unattended;
+        self
+    }
+
+    /// Records a sandbox refusal for `(cwd, command)` in the current turn; returns `true` if
+    /// an equivalent refusal was already recorded.
+    pub(crate) fn record_sandbox_refusal(&self, cwd: &Path, command: &str) -> bool {
+        self.bash_approvals.as_ref().is_some_and(|a| a.lock().unwrap().record_refusal(cwd, command))
     }
 
     pub(crate) fn with_capture_scope(mut self, scope: &[uuid::Uuid]) -> Context {

@@ -69,6 +69,14 @@ impl ToolApproval<Loaded> for Policy {
                         let mut approvals = self.bash.lock().unwrap();
                         approvals.ready.remove(&r.id);
                         approvals.waiting.remove(&r.id);
+                        if scope.is_outside_in_auto() && approvals.declined_outside.contains(&scope.key()) {
+                            return ApprovalDecision::Deny {
+                                reason: "The user already declined running this command outside the sandbox in this \
+                                         turn. Do not ask again; continue without it or explain what could not be \
+                                         done."
+                                    .to_owned(),
+                            };
+                        }
                         if allowed || (rules.auto && self.unattended.is_none() && approvals.remembered.contains(&scope))
                         {
                             approvals.ready.insert(r.id.clone(), crate::bash_approval::Ready::ByRule(scope));
