@@ -34,10 +34,22 @@ impl Handler for Edit {
     }
 
     fn call(&self, cx: &Context, input: &serde_json::Map<String, Value>) -> Output {
-        let path = cx.resolve(string(input, "file_path").ok_or("file_path is required.")?);
+        Self::call_checked(cx, input, false)
+    }
+}
+
+impl Edit {
+    pub(super) fn call_checked(
+        cx: &Context,
+        input: &serde_json::Map<String, Value>,
+        rule_authorized: bool,
+    ) -> Output {
+        let raw_path = string(input, "file_path").ok_or("file_path is required.")?;
+        let path = cx.resolve(raw_path);
         let old = string(input, "old_string").ok_or("old_string is required.")?;
         let new = string(input, "new_string").ok_or("new_string is required.")?;
         let all = flag(input, "replace_all").unwrap_or(false);
+        cx.check_write_boundary(rule_authorized, raw_path, &path)?;
         if old.is_empty() {
             return Err("old_string is empty. Use Write to make a new file.".into());
         }
@@ -60,6 +72,7 @@ impl Handler for Edit {
             out.extend_from_slice(b"\xEF\xBB\xBF");
         }
         out.extend_from_slice(changed.as_bytes());
+        cx.check_write_boundary(rule_authorized, raw_path, &path)?;
         cx.before_change(&path)?;
         write_atomic(&path, &out)?;
         cx.after_change(&path);

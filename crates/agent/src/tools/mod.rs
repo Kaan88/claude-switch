@@ -216,19 +216,27 @@ impl Context {
         self.folder_calls.clone()
     }
 
-    /// For a Write or Edit a rule let run unasked: whether its path is still inside the folder.
-    pub(crate) fn still_inside(&self, request_id: &str, input: &serde_json::Map<String, Value>) -> Output {
-        if !self.folder_calls.lock().unwrap().remove(request_id) {
+    /// Removes and returns whether `request_id` was authorized by a rule (rather than explicit user approval).
+    pub(crate) fn take_rule_write(&self, request_id: &str) -> bool {
+        self.folder_calls.lock().unwrap().remove(request_id)
+    }
+
+    /// Revalidates a rule-authorized Write or Edit target right at the actual filesystem boundary,
+    /// sharing the exact same protected-path decision used during authorization.
+    pub(crate) fn check_write_boundary(&self, rule_authorized: bool, raw_path: &str, resolved_path: &Path) -> Output {
+        if !rule_authorized {
             return Ok(String::new());
         }
-        let path = string(input, "file_path").unwrap_or_default();
-        match crate::rules::inside(&self.cwd, path) {
-            Some(_) => Ok(String::new()),
-            None => Err(format!(
-                "{path} now leads outside the working folder (a link changed after it was allowed), so it was \
-                 not written. Ask again with a path inside the folder."
-            )),
+        let auto = self.bash_rules.as_ref().is_some_and(|r| r.read().unwrap().auto);
+        crate::rules::check_unprotected_project_write(&self.cwd, raw_path, auto)?;
+        if let Ok(meta) = std::fs::symlink_metadata(resolved_path)
+            && meta.file_type().is_symlink()
+        {
+            return Err(format!(
+                "{raw_path} is a symbolic link and cannot be modified without explicit approval."
+            ));
         }
+        Ok(String::new())
     }
 
     pub fn with_undo(mut self, undo: Arc<crate::undo::Undo>) -> Context {
@@ -544,10 +552,13 @@ impl ToolProvider<Loaded> for Tools {
         };
         let cx = self.cx.clone();
         let input = call.arguments.unwrap_or_default();
-        if (call.name == "Write" || call.name == "Edit")
-            && let Err(why) = cx.still_inside(request_id, &input)
-        {
-            return Ok(CallToolResult::error(vec![ContentBlock::text(why)]));
+        let rule_write = (call.name == "Write" || call.name == "Edit") && cx.take_rule_write(request_id);
+        if rule_write {
+            let raw = string(&input, "file_path").unwrap_or_default();
+            let resolved = cx.resolve(raw);
+            if let Err(why) = cx.check_write_boundary(true, raw, &resolved) {
+                return Ok(CallToolResult::error(vec![ContentBlock::text(why)]));
+            }
         }
         if call.name == "BashOutput" {
             let result = shells::BashOutput::read(&cx, &input, request_id, &mut session.reads());
@@ -557,14 +568,21 @@ impl ToolProvider<Loaded> for Tools {
             });
         }
         let killed = if call.name == "KillShell" { string(&input, "shell_id").map(str::to_owned) } else { None };
-        let edit = matches!(call.name.as_ref(), "Write" | "Edit");
+        let tool_name = call.name.to_string();
+        let edit = matches!(tool_name.as_str(), "Write" | "Edit");
         let cancel = emit.cancel_token().clone();
         let output = tokio::task::spawn_blocking(move || {
             let _edit = if edit { cx.undo.as_ref().map(|undo| undo.edits.lock().unwrap()) } else { None };
             if cancel.is_cancelled() {
                 return Err("The tool was stopped before it ran.".into());
             }
-            handler.content(&cx, &input)
+            match tool_name.as_str() {
+                "Write" => write::Write::call_checked(&cx, &input, rule_write)
+                    .map(|text| vec![ContentBlock::text(text)]),
+                "Edit" => edit::Edit::call_checked(&cx, &input, rule_write)
+                    .map(|text| vec![ContentBlock::text(text)]),
+                _ => handler.content(&cx, &input),
+            }
         })
         .await
         .unwrap_or_else(|e| Err(format!("The tool failed: {e}")));

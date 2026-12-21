@@ -305,22 +305,12 @@ impl Rules {
                 commands.iter().all(|words| self.commands.iter().any(|prefix| starts_with(shell, words, prefix)))
             }
             "Write" | "Edit" => {
-                let Some(rel) = input["file_path"].as_str().and_then(|p| inside(cwd, p)) else { return false };
-                // What starts programs or changes the agent's own commands and agents always asks:
-                // a project's MCP servers, Claude Code's folder and the shared `.agents`.
-                let lower = rel.to_ascii_lowercase();
-                #[cfg(windows)]
-                if self.auto
-                    && lower
-                        .split('/')
-                        .any(|part| crate::sandbox::windows::protected::is_protected_name(std::ffi::OsStr::new(part)))
-                {
+                let Some(rel) = input["file_path"]
+                    .as_str()
+                    .and_then(|p| check_unprotected_project_write(cwd, p, self.auto).ok())
+                else {
                     return false;
-                }
-                let top = lower.split('/').next().unwrap_or_default();
-                if lower == ".mcp.json" || matches!(top, ".claude" | ".agents") {
-                    return false;
-                }
+                };
                 self.folder_edits || self.auto || self.paths.iter().any(|(_, m)| m.is_match(&rel))
             }
             _ => self
@@ -479,6 +469,52 @@ fn split(text: &str) -> Vec<String> {
 
 fn join(words: &[String]) -> String {
     shlex::try_join(words.iter().map(String::as_str)).unwrap_or_else(|_| words.join(" "))
+}
+
+/// Unified project-protection check shared by `Write` and `Edit` authorization and
+/// write-boundary revalidation. Returns `Ok(rel)` only when `path` resolves inside `cwd`
+/// and does not touch protected project metadata or worktree Git internals.
+pub(crate) fn check_unprotected_project_write(cwd: &Path, path: &str, auto_mode: bool) -> Result<String, String> {
+    let rel = inside(cwd, path).ok_or_else(|| {
+        format!(
+            "{path} leads outside the working folder (or through an unresolvable link), so it was not written. \
+             Ask again with a path inside the folder."
+        )
+    })?;
+    if is_protected_write_rel(cwd, &rel, auto_mode) {
+        return Err(format!(
+            "{path} targets protected project metadata ({rel}), so it was not written without explicit approval."
+        ));
+    }
+    Ok(rel)
+}
+
+pub(crate) fn is_protected_write_rel(cwd: &Path, rel: &str, auto_mode: bool) -> bool {
+    let lower = rel.to_ascii_lowercase();
+    let top = lower.split('/').next().unwrap_or_default();
+    if lower == ".mcp.json" || matches!(top, ".claude" | ".agents") {
+        return true;
+    }
+    #[cfg(windows)]
+    if auto_mode {
+        if lower
+            .split('/')
+            .any(|part| crate::sandbox::windows::protected::is_protected_name(std::ffi::OsStr::new(part)))
+        {
+            return true;
+        }
+        if let Ok(cwd_canon) = cwd.canonicalize() {
+            let target = cwd_canon.join(rel.replace('/', "\\"));
+            for git_target in crate::sandbox::windows::protected::resolve_git_pointer_targets(&cwd_canon.join(".git")) {
+                if target.starts_with(&git_target) {
+                    return true;
+                }
+            }
+        }
+    }
+    #[cfg(not(windows))]
+    let _ = (cwd, auto_mode);
+    false
 }
 
 /// `path` relative to `cwd`, with `/` between names, when it is inside it: resolved the way the

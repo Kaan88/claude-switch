@@ -30,8 +30,20 @@ impl Handler for Write {
     }
 
     fn call(&self, cx: &Context, input: &serde_json::Map<String, Value>) -> Output {
-        let path = cx.resolve(string(input, "file_path").ok_or("file_path is required.")?);
+        Self::call_checked(cx, input, false)
+    }
+}
+
+impl Write {
+    pub(super) fn call_checked(
+        cx: &Context,
+        input: &serde_json::Map<String, Value>,
+        rule_authorized: bool,
+    ) -> Output {
+        let raw_path = string(input, "file_path").ok_or("file_path is required.")?;
+        let path = cx.resolve(raw_path);
         let content = string(input, "content").ok_or("content is required.")?;
+        cx.check_write_boundary(rule_authorized, raw_path, &path)?;
         if path.is_dir() {
             return Err(format!("{} is a folder.", shown(&path)));
         }
@@ -53,6 +65,7 @@ impl Handler for Write {
         } else {
             content.as_bytes().to_vec()
         };
+        cx.check_write_boundary(rule_authorized, raw_path, &path)?;
         cx.before_change(&path)?;
         write_atomic(&path, &bytes)?;
         cx.after_change(&path);
@@ -111,5 +124,65 @@ fn rename(from: &std::path::Path, to: &std::path::Path) -> std::io::Result<()> {
             }
             Err(e) => return Err(e),
         }
+    }
+}
+
+#[cfg(test)]
+mod protected_boundary_tests {
+    use super::*;
+    use crate::rules::Rules;
+
+    #[test]
+    fn write_and_edit_share_protected_path_decision_and_recheck_at_write_boundary() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join(".git/hooks")).unwrap();
+        std::fs::create_dir_all(dir.path().join(".vscode")).unwrap();
+        std::fs::create_dir_all(dir.path().join("src")).unwrap();
+        std::fs::write(dir.path().join(".git/config"), "orig-git").unwrap();
+        std::fs::write(dir.path().join(".vscode/tasks.json"), "orig-tasks").unwrap();
+        std::fs::write(dir.path().join(".mcp.json"), "{}").unwrap();
+        std::fs::write(dir.path().join("src/app.rs"), "fn main() {}\n").unwrap();
+
+        let mut rules = Rules::default();
+        rules.auto = true;
+        let shared = rules.clone().shared();
+
+        // Authorization and boundary check agree on protected paths.
+        let mut cx = Context::new(dir.path().to_path_buf());
+        cx.bash_rules = Some(shared);
+        cx.note_read(&dir.path().join(".git/config"));
+        cx.note_read(&dir.path().join(".vscode/tasks.json"));
+        cx.note_read(&dir.path().join(".mcp.json"));
+        cx.note_read(&dir.path().join("src/app.rs"));
+
+        // .mcp.json is protected on every platform; .git and .vscode are protected on Windows in auto mode.
+        let mcp_write = serde_json::json!({"file_path": ".mcp.json", "content": "bad"});
+        assert!(!rules.allows(dir.path(), crate::command_safety::Shell::here(), "Write", &mcp_write));
+        assert!(Write::call_checked(&cx, mcp_write.as_object().unwrap(), true).is_err());
+        assert_eq!(std::fs::read_to_string(dir.path().join(".mcp.json")).unwrap(), "{}");
+
+        let mcp_edit = serde_json::json!({"file_path": ".mcp.json", "old_string": "{}", "new_string": "{\"x\":1}"});
+        assert!(!rules.allows(dir.path(), crate::command_safety::Shell::here(), "Edit", &mcp_edit));
+        assert!(super::super::Edit::call_checked(&cx, mcp_edit.as_object().unwrap(), true).is_err());
+        assert_eq!(std::fs::read_to_string(dir.path().join(".mcp.json")).unwrap(), "{}");
+
+        #[cfg(windows)]
+        {
+            for (rel, orig) in [(".git/config", "orig-git"), (".vscode/tasks.json", "orig-tasks")] {
+                let w = serde_json::json!({"file_path": rel, "content": "tampered"});
+                assert!(!rules.allows(dir.path(), crate::command_safety::Shell::here(), "Write", &w), "{rel}");
+                assert!(Write::call_checked(&cx, w.as_object().unwrap(), true).is_err(), "{rel}");
+                let e = serde_json::json!({"file_path": rel, "old_string": orig, "new_string": "tampered"});
+                assert!(!rules.allows(dir.path(), crate::command_safety::Shell::here(), "Edit", &e), "{rel}");
+                assert!(super::super::Edit::call_checked(&cx, e.as_object().unwrap(), true).is_err(), "{rel}");
+                assert_eq!(std::fs::read_to_string(dir.path().join(rel)).unwrap(), orig);
+            }
+        }
+
+        // Normal project file succeeds for both Write and Edit when rule-authorized.
+        let ok_edit = serde_json::json!({"file_path": "src/app.rs", "old_string": "main()", "new_string": "run()"});
+        assert!(rules.allows(dir.path(), crate::command_safety::Shell::here(), "Edit", &ok_edit));
+        assert!(super::super::Edit::call_checked(&cx, ok_edit.as_object().unwrap(), true).is_ok());
+        assert_eq!(std::fs::read_to_string(dir.path().join("src/app.rs")).unwrap(), "fn run() {}\n");
     }
 }

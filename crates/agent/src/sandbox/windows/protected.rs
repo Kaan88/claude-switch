@@ -146,7 +146,7 @@ fn protect_git_targets(git_entry: &Path, cwd_norm: &str, push: &mut impl FnMut(&
 /// Parses a worktree or submodule `.git` file and returns the resolved `gitdir`
 /// and optional `commondir` directories. Returns empty if `git_entry` is a directory
 /// or not a valid `gitdir:` pointer file.
-pub(super) fn resolve_git_pointer_targets(git_entry: &Path) -> Vec<PathBuf> {
+pub(crate) fn resolve_git_pointer_targets(git_entry: &Path) -> Vec<PathBuf> {
     let Ok(meta) = fs::symlink_metadata(git_entry) else {
         return Vec::new();
     };
