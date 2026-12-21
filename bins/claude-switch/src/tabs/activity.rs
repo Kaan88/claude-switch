@@ -258,7 +258,7 @@ impl Icon {
             None if id == SESSIONS => Self::Sessions,
             None => Self::Terminal,
             Some(t) if t.codex => Self::Terminal,
-            Some(t) if t.native.is_some() => Self::Native,
+            Some(t) if t.is_native() => Self::Native,
             Some(t) if t.opencode.is_some() || t.is_opencode_chat() => Self::OpenCode,
             Some(t)
                 if t.signing_in

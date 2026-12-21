@@ -610,7 +610,7 @@ impl AppState {
             text.insert_str(0, "[Pictures unavailable]\n");
         }
         self.confirm_scroll = 0.0;
-        let title = if tab.native.is_some() { "Unfinished native agent work" } else { "Unfinished OpenCode work" };
+        let title = if tab.is_native() { "Unfinished native agent work" } else { "Unfinished OpenCode work" };
         self.dialog = Some(Dialog::Confirm {
             title: title.into(),
             text,
@@ -1404,7 +1404,7 @@ impl AppState {
         for action in actions {
             match action {
                 HostAction::Checkpoint => self.checkpoint_input(now),
-                HostAction::OpenSession(target) if self.tabs.get(tab_id).is_some_and(|t| t.native.is_some()) => {
+                HostAction::OpenSession(target) if self.tabs.get(tab_id).is_some_and(|t| t.is_native()) => {
                     self.open_from_native_picker(tab_id, target);
                 }
                 HostAction::OpenSession(target) => {

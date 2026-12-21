@@ -191,7 +191,7 @@ impl AppState {
     /// A tab of this window holds `id` (running, sleeping, native, or a deferred stream tab waiting to resume).
     fn tab_holds(&self, id: &str) -> bool {
         self.tabs.list.iter().any(|t| {
-            if t.native.as_ref().is_some_and(|n| n.session == id) {
+            if t.native_session_id() == Some(id) {
                 return true;
             }
             let matches = t.session.as_deref() == Some(id)

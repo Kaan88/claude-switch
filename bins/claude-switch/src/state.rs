@@ -843,7 +843,7 @@ impl AppState {
             .iter()
             .map(|r| r.session_id.clone())
             .chain(self.tabs.list.iter().filter_map(|tab| tab.session.clone()))
-            .chain(self.tabs.list.iter().filter_map(|tab| tab.native.as_ref().map(|n| n.session.clone())))
+            .chain(self.tabs.list.iter().filter_map(|tab| tab.native_session_id().map(str::to_owned)))
             .chain(self.selected.clone())
             .collect();
         let native_files: Vec<(String, std::path::PathBuf)> =

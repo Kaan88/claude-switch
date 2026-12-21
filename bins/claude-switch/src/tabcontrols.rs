@@ -152,7 +152,7 @@ impl AppState {
 
     pub fn tab_menu(&mut self, id: u64, anchor: Rect) {
         let Some(tab) = self.tabs.get(id) else { return };
-        if tab.native.is_some() {
+        if tab.is_native() {
             let items = self.native_tab_menu_items(id);
             self.menu = Some((MenuKind::Tab(id), Menu::new(items, 0.0, 0.0, false).around(anchor)));
             return;

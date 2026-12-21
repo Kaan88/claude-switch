@@ -69,8 +69,8 @@ impl AppState {
                     busy.insert(id.to_ascii_lowercase());
                 }
             }
-            if let Some(n) = &t.native {
-                busy.insert(n.session.to_ascii_lowercase());
+            if let Some(sid) = t.native_session_id() {
+                busy.insert(sid.to_ascii_lowercase());
             }
             if let Some(ip) = &t.in_place {
                 busy.insert(ip.from_session.to_ascii_lowercase());
