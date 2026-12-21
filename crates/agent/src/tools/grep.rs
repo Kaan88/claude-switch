@@ -43,8 +43,29 @@ impl Handler for Grep {
     }
 
     fn call(&self, cx: &Context, input: &serde_json::Map<String, Value>) -> Output {
+        self.search(cx, input, None)
+    }
+
+    fn content_approved(
+        &self,
+        cx: &Context,
+        input: &serde_json::Map<String, Value>,
+        approved_target: Option<&std::path::Path>,
+    ) -> Result<Vec<rmcp::model::ContentBlock>, String> {
+        self.search(cx, input, approved_target).map(|text| vec![rmcp::model::ContentBlock::text(text)])
+    }
+}
+
+impl Grep {
+    fn search(
+        &self,
+        cx: &Context,
+        input: &serde_json::Map<String, Value>,
+        approved_target: Option<&std::path::Path>,
+    ) -> Output {
         let pattern = string(input, "pattern").ok_or("pattern is required.")?;
-        let root = cx.resolve(string(input, "path").unwrap_or("."));
+        let raw = string(input, "path").unwrap_or(".");
+        let root = cx.resolve(raw);
         if !super::glob::visible_root(cx, &root) {
             return Err("This command output belongs to another session.".into());
         }
@@ -59,8 +80,23 @@ impl Handler for Grep {
             return Err(format!("{} does not exist.", shown(&root)));
         }
         // The walk leaves private files out, but not the one it starts at.
-        if root.is_file() && cx.is_private(&root) {
+        if root.is_file() && cx.is_settings_private(&root) {
             return Err(format!("{} is in Claude Switch's settings folder; it is not searched.", shown(&root)));
+        }
+        let resolved = crate::path_policy::resolve_path(&cx.cwd, &root);
+        let approved = approved_target.is_some_and(|t| crate::path_policy::paths_equal(t, &resolved));
+        if !approved && root.is_file() {
+            if let Some(label) =
+                cx.private_location_label(&root).or_else(|| cx.private_location_label(std::path::Path::new(raw)))
+            {
+                return Err(format!(
+                    "{} is in a private location ({label}); it is not searched without approval.",
+                    shown(&root)
+                ));
+            }
+            if crate::path_policy::is_dotenv_path(&cx.cwd, &root) {
+                return Err(format!("{} is a .env file; it is not searched without approval.", shown(&root)));
+            }
         }
         let mode = string(input, "output_mode").unwrap_or("files_with_matches");
         if !matches!(mode, "content" | "files_with_matches" | "count") {
@@ -86,7 +122,10 @@ impl Handler for Grep {
         let mut entries: Vec<String> = Vec::new();
         let mut size = 0;
         let full = |entries: &Vec<String>, size: usize| limit.is_some_and(|l| entries.len() >= l) || size > MAX_OUTPUT;
-        for entry in super::glob::walker_for(cx, &root).build().flatten() {
+        let walker =
+            if approved { super::glob::walker_approved(cx, &root) } else { super::glob::walker_for(cx, &root) };
+        let skip_dotenv = !approved && root.is_dir();
+        for entry in walker.build().flatten() {
             if full(&entries, size) {
                 break;
             }
@@ -94,6 +133,9 @@ impl Handler for Grep {
                 continue;
             }
             let path = entry.path();
+            if skip_dotenv && crate::path_policy::is_dotenv_path(&cx.cwd, path) {
+                continue;
+            }
             if path.file_name().is_some_and(|name| name.to_string_lossy().starts_with("bash-")) && is_log(path) {
                 continue;
             }

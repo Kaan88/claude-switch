@@ -134,9 +134,18 @@ skills, and the tools of the tab's MCP servers.
   or a whole MCP server for the tab's working folder. A `cd` in a command does not change
   which folder's rules apply. Remove saved rules in Settings › Native agent.
 - **Allow edits in this folder without asking** covers Write and Edit in this tab.
-  **Allow all tools in this folder without asking** also lets commands run outside a sandbox.
-  Changing a switch or saving a rule immediately releases matching calls already waiting for
-  approval. Dangerous commands and scripts the safety checks cannot read still ask.
+  **Allow all tools in this folder without asking** (off by default, per folder) runs commands
+  with your rights and without a sandbox — including redirections, variables, substitutions, loops,
+  heredocs, here-strings and multi-line scripts. The check of the command text is a help, not a
+  wall. Changing a switch or saving a rule immediately releases matching calls already waiting for
+  approval (including in subagents). Calls still ask — with a one-line reason on the permission
+  card — when they contain a dangerous command anywhere in the script, touch a private location
+  (`~/.ssh`, `~/.aws`, `~/.gnupg`, browser profiles, or Switch's settings folder), write or
+  redirect into a protected project file (`.git`, `.mcp.json`, `.claude` outside
+  `.claude/worktrees/<name>`, `.agents`, `.vscode`, `.cargo`, etc.) or outside the working folder
+  and allowed folders, read a `.env` file (not `.env.example`), or cannot be analyzed (`eval`,
+  `iex`, a command name from a variable, or malformed syntax). **Always allow** and saved command
+  prefixes stay as strict plain-command rules.
 - **Auto mode approval.** When a Bash command needs approval, you can allow it once, allow the
   exact command in the open session, save a rule if the existing safety checks allow it, or reject
   it. Approval keeps the command, folder, sandbox and network access shown when it asked. The

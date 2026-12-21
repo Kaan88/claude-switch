@@ -1397,6 +1397,11 @@ fn a_dangerous_command_offers_no_always() {
     pane.until("asked", |p| !p.status.asks.is_empty());
     let Ask::Permission(ask) = &pane.status.asks[0] else { panic!() };
     assert!(ask.save.is_empty());
+    assert!(
+        ask.message.as_deref().is_some_and(|m| m.to_ascii_lowercase().contains("dangerous")),
+        "permission card must say why it asks: {:?}",
+        ask.message
+    );
     {
         let inner = pane.port.inner.lock().unwrap();
         inner.session.rules().write().unwrap().all_tools = true;
@@ -1405,6 +1410,112 @@ fn a_dangerous_command_offers_no_always() {
     pane.drain();
     assert_eq!(pane.status.asks.len(), 1, "a dangerous call still needs an answer");
     assert!(pane.port.inner.lock().unwrap().session.is_asking());
+}
+
+#[test]
+fn permission_cards_show_why_a_call_still_asks_with_all_tools_on() {
+    let dir = tempfile_dir("ask-reasons");
+    std::fs::write(dir.join(".env"), "TOKEN=secret\n").unwrap();
+    let dyn_cmd = if cfg!(windows) { "iex $x" } else { "eval \"$x\"" };
+    let model = FakeModel::start(vec![
+        fake::anthropic_turn(
+            &[],
+            &[
+                Call("c-env", "Read", json!({"file_path": ".env"})),
+                Call("c-ssh", "Read", json!({"file_path": "~/.ssh/id_rsa"})),
+                Call("c-mcp", "Write", json!({"file_path": ".mcp.json", "content": "{}"})),
+                Call("c-eval", "Bash", json!({"command": dyn_cmd})),
+            ],
+            Tokens::default(),
+        ),
+        answer("Done."),
+    ]);
+    let mut pane = open(&model, &dir);
+    pane.port.inner.lock().unwrap().session.rules().write().unwrap().all_tools = true;
+    pane.send(1, "msg-1", "Check reasons");
+    pane.until("all four asked", |p| p.status.asks.len() == 4);
+
+    let msg_of = |id: &str| {
+        pane.status
+            .asks
+            .iter()
+            .find_map(|a| match a {
+                Ask::Permission(p) if p.key.id == id => p.message.clone(),
+                _ => None,
+            })
+            .unwrap_or_default()
+    };
+    assert!(msg_of("c-env").contains(".env"), "c-env: {}", msg_of("c-env"));
+    assert!(msg_of("c-ssh").contains("~/.ssh"), "c-ssh: {}", msg_of("c-ssh"));
+    assert!(msg_of("c-mcp").contains(".mcp.json"), "c-mcp: {}", msg_of("c-mcp"));
+    let dyn_msg = msg_of("c-eval").to_ascii_lowercase();
+    assert!(dyn_msg.contains("eval") || dyn_msg.contains("invoke-expression"), "c-eval: {}", msg_of("c-eval"));
+}
+
+#[test]
+fn turning_all_tools_on_releases_waiting_script_with_redirection() {
+    let dir = tempfile_dir("release-redir");
+    let cmd = if cfg!(windows) { "Write-Output 'ok' > result.txt" } else { "echo ok > result.txt" };
+    let model = FakeModel::start(vec![
+        fake::anthropic_turn(&[], &[Call("b1", "Bash", json!({"command": cmd}))], Tokens::default()),
+        answer("Wrote result."),
+    ]);
+    let mut pane = open(&model, &dir);
+    pane.send(1, "msg-1", "Write output");
+    pane.until("asked", |p| !p.status.asks.is_empty());
+    {
+        let inner = pane.port.inner.lock().unwrap();
+        inner.session.rules().write().unwrap().all_tools = true;
+        inner.meter.rules_changed.store(true, std::sync::atomic::Ordering::Release);
+    }
+    pane.until("finished", |p| p.status.run == RunState::Idle && p.status.asks.is_empty());
+    assert!(
+        dir.join("result.txt").exists(),
+        "waiting script with redirection should have run once all_tools turned on"
+    );
+}
+
+#[test]
+fn refreshed_permission_card_updates_reason_when_rules_change() {
+    let dir = tempfile_dir("refresh-reason");
+    // Use an existing directory outside `std::env::temp_dir()` so the initial Write reason is
+    // "outside the working folder" rather than allowed as temp.
+    let extra_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let target_file = extra_dir.join(".mcp.json");
+    let model = FakeModel::start(vec![
+        fake::anthropic_turn(
+            &[],
+            &[Call("w1", "Write", json!({"file_path": target_file.to_string_lossy(), "content": "{}"}))],
+            Tokens::default(),
+        ),
+        answer("Done."),
+    ]);
+    let mut pane = open(&model, &dir);
+    pane.port.inner.lock().unwrap().session.rules().write().unwrap().all_tools = true;
+    pane.send(1, "msg-1", "Write config");
+    pane.until("asked", |p| !p.status.asks.is_empty());
+    let Ask::Permission(before) = pane.status.asks[0].clone() else { panic!() };
+    assert!(
+        before.message.as_deref().is_some_and(|m| m.to_ascii_lowercase().contains("outside")),
+        "initial card reason must mention outside folder: {:?}",
+        before.message
+    );
+
+    // Allow `extra_dir`: the card still asks (`.mcp.json` is protected), and the refreshed card
+    // must show the fresh reason instead of keeping the stale "outside" reason.
+    {
+        let inner = pane.port.inner.lock().unwrap();
+        inner.session.rules().write().unwrap().allowed_folders.push(extra_dir);
+        inner.meter.rules_changed.store(true, std::sync::atomic::Ordering::Release);
+    }
+    pane.drain();
+    let Ask::Permission(after) = pane.status.asks[0].clone() else { panic!() };
+    assert_ne!(after.key.revision, before.key.revision, "card revision must bump when reason changes");
+    assert!(
+        after.message.as_deref().is_some_and(|m| m.contains(".mcp.json")),
+        "refreshed card must show fresh protected-file reason: {:?}",
+        after.message
+    );
 }
 
 #[test]

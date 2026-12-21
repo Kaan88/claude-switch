@@ -495,6 +495,14 @@ struct Inner {
     /// Explicit `(pattern, match_kind)` computed for each pending bash permission card, keyed by
     /// `(session, call_id)` so `ask_revision` bumps in `refresh_bash_asks` never lose it (Step 4).
     ask_command_kinds: std::collections::HashMap<(String, String), Vec<(String, NativeCommandMatch)>>,
+    /// The Bash sandbox/network policy label shown on each pending permission card, keyed by
+    /// `(session, call_id)` so reason text in `PermissionAsk::message` does not interfere with
+    /// policy matching in `Session::answer_card`.
+    ask_policy: std::collections::HashMap<(String, String), String>,
+    /// Short one-line safety reason why a call still asks, keyed by `(session, call_id)`.
+    ask_reason: std::collections::HashMap<(String, String), String>,
+    /// Last `LiveRules::version()` reflected in waiting cards' cached ask reasons.
+    rules_version: u64,
     ask_revision: u64,
     /// The custom commands of `~/.claude/commands` and the folder's `.claude/commands`, read when
     /// the tab opens and after each turn.
@@ -648,6 +656,7 @@ impl NativePort {
         status.client_commands = Some(CLIENT_COMMANDS);
         status.panels.context.limit = context_window;
         let home = session.claude_home().map(Path::to_path_buf);
+        let rules_version = session.rules().version();
         let mut inner = Inner {
             session,
             model_lookup: None,
@@ -669,6 +678,9 @@ impl NativePort {
             forms: Default::default(),
             outside_asks: Default::default(),
             ask_command_kinds: Default::default(),
+            ask_policy: Default::default(),
+            ask_reason: Default::default(),
+            rules_version,
             ask_revision: 0,
             pictures: BTreeMap::new(),
             early: Vec::new(),
@@ -1138,6 +1150,40 @@ impl Inner {
             && name == claude_switch_agent::tools::bash::NAME
             && !resources.is_empty()
             && self.session.rules().read().unwrap().auto;
+        if self.status.asks.is_empty() {
+            self.rules_version = self.session.rules().version();
+        }
+        let reason = if session == self.session.id() {
+            self.session.ask_reason(&id)
+        } else {
+            self.session.child(session).and_then(|s| s.ask_reason(&id))
+        }
+        .map(|why| self.session.mask_text(&why));
+        if let Some(why) = &reason {
+            self.ask_reason.insert((key.session.clone(), key.id.clone()), why.clone());
+        }
+        let policy = if name == claude_switch_agent::tools::bash::NAME {
+            let label = if session == self.session.id() {
+                self.session.bash_approval_label(&id)
+            } else {
+                self.session.child(session).and_then(|s| s.bash_approval_label(&id))
+            };
+            if let Some(l) = label {
+                self.ask_policy.insert((key.session.clone(), key.id.clone()), l.to_owned());
+            }
+            label
+        } else {
+            None
+        };
+        let message = compose_permission_message(policy, reason.as_deref()).or_else(|| {
+            for_session.then(|| {
+                if claude_switch_agent::tools::bash::outside(&input) {
+                    "Auto mode needs your approval to run this command outside the sandbox.".into()
+                } else {
+                    "Auto mode needs your approval before running this command.".into()
+                }
+            })
+        });
         self.status.asks.push(Ask::Permission(PermissionAsk {
             key,
             subagent,
@@ -1146,13 +1192,7 @@ impl Inner {
             resources,
             save,
             for_session,
-            message: for_session.then(|| {
-                if claude_switch_agent::tools::bash::outside(&input) {
-                    "Auto mode needs your approval to run this command outside the sandbox.".into()
-                } else {
-                    "Auto mode needs your approval before running this command.".into()
-                }
-            }),
+            message,
             incomplete: false,
         }));
         self.status_changed = true;
@@ -1244,6 +1284,8 @@ impl Inner {
             Ask::Form(f) => f.key.id != id || f.key.session != session,
         });
         self.ask_command_kinds.retain(|(s, i), _| i != id || s != session);
+        self.ask_policy.retain(|(s, i), _| i != id || s != session);
+        self.ask_reason.retain(|(s, i), _| i != id || s != session);
         if session == self.session.id() && !self.session.is_asking() {
             self.start_turn();
         }
@@ -1335,7 +1377,10 @@ impl Inner {
                     Some(reason) => Answer::RejectWith(reason),
                     None => Answer::Reject,
                 };
-                let policy = (card.action == "bash").then_some(card.message.as_deref()).flatten();
+                let policy = (card.action == "bash")
+                    .then(|| self.ask_policy.get(&(key.session.clone(), key.id.clone())).map(String::as_str))
+                    .flatten()
+                    .or_else(|| (card.action == "bash").then_some(card.message.as_deref()).flatten());
                 let is_outside = self.outside_asks.contains(&key.id);
                 let accepted = if key.session == self.session.id() {
                     self.session.answer_card(&key.id, policy, answer, || {
@@ -1891,20 +1936,72 @@ impl Inner {
     }
 
     fn refresh_bash_asks(&mut self) {
+        let current_rules_version = self.session.rules().version();
+        if current_rules_version != self.rules_version {
+            self.rules_version = current_rules_version;
+            if !self.status.asks.is_empty() {
+                self.session.refresh_ask_reasons();
+                let mut child_ids = std::collections::HashSet::new();
+                for ask in &self.status.asks {
+                    if let Ask::Permission(p) = ask
+                        && p.key.session != self.session.id()
+                    {
+                        child_ids.insert(p.key.session.clone());
+                    }
+                }
+                for cid in child_ids {
+                    if let Some(child) = self.session.child(&cid) {
+                        child.refresh_ask_reasons();
+                    }
+                }
+            }
+        }
         for ask in &mut self.status.asks {
             let Ask::Permission(ask) = ask else { continue };
+            let k = (ask.key.session.clone(), ask.key.id.clone());
             let label = if ask.key.session == self.session.id() {
                 self.session.bash_approval_label(&ask.key.id)
             } else {
                 self.session.child(&ask.key.session).and_then(|s| s.bash_approval_label(&ask.key.id))
             };
-            if let Some(label) = label
-                && ask.message.as_deref() != Some(label)
-            {
-                if !label.contains("outside the sandbox") && self.outside_asks.remove(&ask.key.id) {
+            let fresh_reason = if ask.key.session == self.session.id() {
+                self.session.ask_reason(&ask.key.id)
+            } else {
+                self.session.child(&ask.key.session).and_then(|s| s.ask_reason(&ask.key.id))
+            }
+            .map(|why| self.session.mask_text(&why));
+            let policy_changed = match label {
+                Some(l) => self.ask_policy.get(&k).map(String::as_str) != Some(l),
+                None => self.ask_policy.contains_key(&k),
+            };
+            let reason_changed = self.ask_reason.get(&k) != fresh_reason.as_ref();
+            let expected = compose_permission_message(label, fresh_reason.as_deref());
+            let message_stale =
+                (label.is_some() || fresh_reason.is_some() || reason_changed) && ask.message != expected;
+            if policy_changed || reason_changed || message_stale {
+                if let Some(l) = label
+                    && !l.contains("outside the sandbox")
+                    && self.outside_asks.remove(&ask.key.id)
+                {
                     ask.save.clear();
                 }
-                ask.message = Some(label.to_owned());
+                match label {
+                    Some(l) => {
+                        self.ask_policy.insert(k.clone(), l.to_owned());
+                    }
+                    None => {
+                        self.ask_policy.remove(&k);
+                    }
+                }
+                match &fresh_reason {
+                    Some(why) => {
+                        self.ask_reason.insert(k, why.clone());
+                    }
+                    None => {
+                        self.ask_reason.remove(&k);
+                    }
+                }
+                ask.message = expected;
                 self.ask_revision += 1;
                 ask.key.revision = self.ask_revision;
                 self.status_changed = true;
@@ -2690,6 +2787,15 @@ fn files_named(paths: &[PathBuf], cwd: &Path) -> String {
 
 /// The model's questions as the pane's form: one field per question, keyed `q0`, `q1`, ..., each
 /// with its choices and room for the user's own answer.
+fn compose_permission_message(policy: Option<&str>, reason: Option<&str>) -> Option<String> {
+    match (reason, policy) {
+        (Some(why), Some(label)) => Some(format!("{why} {label}")),
+        (Some(why), None) => Some(why.to_owned()),
+        (None, Some(label)) => Some(label.to_owned()),
+        (None, None) => None,
+    }
+}
+
 fn form_ask(key: AskKey, questions: &[Question]) -> FormAsk {
     let fields = questions
         .iter()

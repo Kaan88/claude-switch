@@ -6,6 +6,9 @@
 //! bash and for PowerShell, and its list of dangerous commands. Anything they cannot read asks.
 
 mod codex;
+pub mod script;
+
+pub use script::{AnalyzedCommand, CwdState, RedirectTarget, ScriptAnalysis, analyze, analyze_with_context};
 
 use codex::is_dangerous_command::{DangerousCommandPlatform, dangerous_command_match_for_platform};
 
@@ -32,7 +35,9 @@ pub struct Checked {
     pub dangerous: bool,
 }
 
-pub fn check(shell: Shell, script: &str) -> Checked {
+/// Pre-branch plain-command check (Codex parser + Codex dangerous list only, without the broad
+/// tree-sitter script analyzer). Used for auto-mode fallback and before/after table comparison.
+pub fn check_plain_legacy(shell: Shell, script: &str) -> Checked {
     let (invocation, platform) = match shell {
         Shell::Bash => (["bash", "-c", script], DangerousCommandPlatform::Posix),
         Shell::PowerShell => (["powershell", "-Command", script], DangerousCommandPlatform::Windows),
@@ -49,6 +54,14 @@ pub fn check(shell: Shell, script: &str) -> Checked {
     }
     let commands = commands.filter(|c| !c.is_empty());
     Checked { commands, dangerous }
+}
+
+pub fn check(shell: Shell, script: &str) -> Checked {
+    let mut checked = check_plain_legacy(shell, script);
+    if !checked.dangerous && !script.trim().is_empty() {
+        checked.dangerous |= script::analyze(shell, script).dangerous.is_some();
+    }
+    checked
 }
 
 #[cfg(test)]

@@ -74,6 +74,9 @@ pub struct Context {
     /// Write and Edit calls a rule let run unasked, by call id: checked again just before they
     /// write, since a link made after the decision could lead out of the folder.
     folder_calls: Arc<Mutex<std::collections::HashSet<String>>>,
+    /// Read/Grep/Glob calls explicitly approved by the user after a private/.env prompt,
+    /// bound to the resolved path that was approved.
+    approved_reads: Arc<Mutex<HashMap<String, PathBuf>>>,
     /// Folders the tools never read: Switch's settings folder, which holds the keys on Linux.
     pub private: Vec<PathBuf>,
     capture_space: capture_space::CaptureSpace,
@@ -113,7 +116,21 @@ impl Stamp {
 /// Whether `path`, taken as it is, is in a `private` folder and not under a `readable` path of it.
 pub(crate) fn barred(private: &[PathBuf], readable: &[PathBuf], path: &Path) -> bool {
     let up = path.components().any(|c| c == std::path::Component::ParentDir);
-    private.iter().any(|p| path.starts_with(p)) && (up || !readable.iter().any(|r| path.starts_with(r)))
+    let clean = crate::path_policy::strip_verbatim(path.to_path_buf());
+    let in_private = private.iter().any(|p| {
+        let cp = crate::path_policy::strip_verbatim(p.clone());
+        crate::path_policy::path_contains(&cp, &clean)
+    });
+    if !in_private {
+        return false;
+    }
+    if up {
+        return true;
+    }
+    !readable.iter().any(|r| {
+        let cr = crate::path_policy::strip_verbatim(r.clone());
+        crate::path_policy::path_contains(&cr, &clean)
+    })
 }
 
 /// Authorized Bash execution grant kept through slot acquisition and preparation so effective
@@ -140,6 +157,7 @@ impl Context {
             bash_approvals: None,
             bash_rules: None,
             folder_calls: Arc::default(),
+            approved_reads: Arc::default(),
             private: Vec::new(),
             capture_space: capture_space::CaptureSpace::new(&[uuid::Uuid::new_v4()]),
             command_output: Default::default(),
@@ -244,10 +262,28 @@ impl Context {
         self
     }
 
-    /// Whether `path` is in one of the private folders, links resolved where it exists.
+    /// Whether `path` is in Switch's configured settings/private folders (`self.private`),
+    /// respecting `self.readable` (`own/AGENTS.md` and `own/skills`).
+    pub fn is_settings_private(&self, path: &Path) -> bool {
+        let real = crate::path_policy::resolve_path(&self.cwd, path);
+        let canon = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+        [real.as_path(), canon.as_path(), path].iter().any(|p| barred(&self.private, &self.readable, p))
+    }
+
+    /// Returns the short label when `path` (or a `~`-expanded form) falls in a default private
+    /// location (`~/.ssh`, `~/.aws`, `~/.gnupg`, browser profiles), excluding `self.readable`.
+    pub fn private_location_label(&self, path: &Path) -> Option<&'static str> {
+        let env = crate::path_policy::EnvView::process();
+        if let Some(label) = crate::path_policy::match_private(&self.cwd, path, &[], &self.readable, &env) {
+            return Some(label);
+        }
+        path.to_str().and_then(|raw| crate::path_policy::match_private_str(&self.cwd, raw, &[], &self.readable, &env))
+    }
+
+    /// Whether `path` is in Switch's settings folder or another private location (`~/.ssh`,
+    /// `~/.aws`, `~/.gnupg`, browser profiles), links resolved where it exists.
     pub fn is_private(&self, path: &Path) -> bool {
-        let real = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-        [real.as_path(), path].iter().any(|p| barred(&self.private, &self.readable, p))
+        self.is_settings_private(path) || self.private_location_label(path).is_some()
     }
 
     pub(crate) fn require_bash_approval(mut self) -> Self {
@@ -302,19 +338,58 @@ impl Context {
         self.folder_calls.clone()
     }
 
+    pub(crate) fn approved_reads(&self) -> Arc<Mutex<HashMap<String, PathBuf>>> {
+        self.approved_reads.clone()
+    }
+
+    pub(crate) fn take_approved_read(&self, request_id: &str) -> Option<PathBuf> {
+        self.approved_reads.lock().unwrap().remove(request_id)
+    }
+
     /// Removes and returns whether `request_id` was authorized by a rule (rather than explicit user approval).
     pub(crate) fn take_rule_write(&self, request_id: &str) -> bool {
         self.folder_calls.lock().unwrap().remove(request_id)
     }
 
     /// Revalidates a rule-authorized Write or Edit target right at the actual filesystem boundary,
-    /// sharing the exact same protected-path decision used during authorization.
+    /// combining private-location, allowed-folder/temp, protected-file, git-pointer, and symlink checks.
     pub(crate) fn check_write_boundary(&self, rule_authorized: bool, raw_path: &str, resolved_path: &Path) -> Output {
         if !rule_authorized {
             return Ok(String::new());
         }
-        let auto = self.bash_rules.as_ref().is_some_and(|r| r.read().unwrap().auto);
-        crate::rules::check_unprotected_project_write(&self.cwd, raw_path, auto)?;
+        let (allowed_folders, auto, allow_temp) = self
+            .bash_rules
+            .as_ref()
+            .map(|r| {
+                let g = r.read().unwrap();
+                (g.allowed_folders.clone(), g.auto, g.all_tools || g.auto)
+            })
+            .unwrap_or_default();
+        let env = crate::path_policy::EnvView::process();
+        let expanded = crate::path_policy::resolve_tool_path(&self.cwd, raw_path, &env);
+        let expanded_str = expanded.to_string_lossy();
+        if crate::path_policy::match_private_str(&self.cwd, &expanded_str, &self.private, &[], &env).is_some() {
+            return Err(format!(
+                "{raw_path} now leads to a private location (a link changed after it was allowed), so it was not written."
+            ));
+        }
+        let temps = if allow_temp { crate::path_policy::temp_roots(&env) } else { Vec::new() };
+        let Some((root, rel)) =
+            crate::path_policy::inside_allowed_with_temps(&self.cwd, &allowed_folders, &temps, &expanded_str)
+        else {
+            return Err(format!(
+                "{raw_path} now leads outside the working folder (a link changed after it was allowed), so it was \
+                 not written. Ask again with a path inside the folder."
+            ));
+        };
+        if crate::path_policy::match_protected_relative(&rel).is_some()
+            || crate::path_policy::matches_git_pointer_target(&root, &crate::path_policy::resolve_path(&root, &rel))
+            || crate::rules::is_protected_write_rel(&root, &rel, auto)
+        {
+            return Err(format!(
+                "{raw_path} now leads to a protected file (a link changed after it was allowed), so it was not written."
+            ));
+        }
         if let Ok(meta) = std::fs::symlink_metadata(resolved_path)
             && meta.file_type().is_symlink()
         {
@@ -359,10 +434,9 @@ impl Context {
         }
     }
 
-    /// An absolute path, or one taken from the tab's folder.
+    /// An absolute path, `~`-prefixed home path, or one taken from the tab's folder.
     pub fn resolve(&self, path: &str) -> PathBuf {
-        let p = Path::new(path);
-        if p.is_absolute() { p.to_path_buf() } else { self.cwd.join(p) }
+        crate::path_policy::resolve_tool_path(&self.cwd, path, &crate::path_policy::EnvView::process())
     }
 
     pub fn note_read(&self, path: &Path) {
@@ -387,6 +461,15 @@ pub trait Handler: Send + Sync {
 
     fn content(&self, cx: &Context, input: &JsonObject) -> std::result::Result<Vec<ContentBlock>, String> {
         self.call(cx, input).map(|text| vec![ContentBlock::text(text)])
+    }
+
+    fn content_approved(
+        &self,
+        cx: &Context,
+        input: &JsonObject,
+        _approved_target: Option<&Path>,
+    ) -> std::result::Result<Vec<ContentBlock>, String> {
+        self.content(cx, input)
     }
 }
 
@@ -665,6 +748,11 @@ impl ToolProvider<Loaded> for Tools {
         let killed = if call.name == "KillShell" { string(&input, "shell_id").map(str::to_owned) } else { None };
         let tool_name = call.name.to_string();
         let edit = matches!(tool_name.as_str(), "Write" | "Edit");
+        let approved_target = if matches!(tool_name.as_str(), "Read" | "Grep" | "Glob") {
+            cx.take_approved_read(request_id)
+        } else {
+            None
+        };
         let cancel = emit.cancel_token().clone();
         let output = tokio::task::spawn_blocking(move || {
             let _edit = if edit { cx.undo.as_ref().map(|undo| undo.edits.lock().unwrap()) } else { None };
@@ -676,7 +764,7 @@ impl ToolProvider<Loaded> for Tools {
                     write::Write::call_checked(&cx, &input, rule_write).map(|text| vec![ContentBlock::text(text)])
                 }
                 "Edit" => edit::Edit::call_checked(&cx, &input, rule_write).map(|text| vec![ContentBlock::text(text)]),
-                _ => handler.content(&cx, &input),
+                _ => handler.content_approved(&cx, &input, approved_target.as_deref()),
             }
         })
         .await

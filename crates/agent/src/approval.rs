@@ -1,7 +1,8 @@
 //! Asking first: Write, Edit and Bash wait for the user's answer unless a saved rule covers the
 //! call (`crate::rules`); reads run unasked (docs/NATIVE-AGENT-PLAN.md, section 5).
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, Mutex};
 
 use anyhow::Result;
 use async_trait::async_trait;
@@ -9,6 +10,7 @@ use oi_kit_agent::tool_approval::{ApprovalDecision, ToolApproval};
 use oi_kit_provider_types::conversation::Conversation;
 use oi_kit_provider_types::conversation::message::{ActionRequiredData, MessageContent, ToolRequest};
 
+use crate::command_safety::Shell;
 use crate::store::Loaded;
 use crate::tools::{ASKING, bash};
 
@@ -25,9 +27,11 @@ pub struct Policy {
     pub quiet: Vec<String>,
     /// `(server_name, server_fingerprint)` pairs of MCP servers configured for this session (B20).
     pub servers: Vec<(String, String)>,
-    pub(crate) bash: std::sync::Arc<std::sync::Mutex<crate::bash_approval::Approvals>>,
+    pub(crate) bash: Arc<Mutex<crate::bash_approval::Approvals>>,
     /// Where a Write or Edit a rule allowed is noted, so its path is checked again before it writes.
-    pub folder_calls: std::sync::Arc<std::sync::Mutex<HashSet<String>>>,
+    pub folder_calls: Arc<Mutex<HashSet<String>>>,
+    /// Cached one-line ask reason per waiting call id, reused by the window without re-analyzing.
+    pub reasons: Arc<Mutex<HashMap<String, String>>>,
     /// Nobody is there to ask: what would ask is declined here, in the same step, with this reason,
     /// and `declined` is told. The turn never pauses.
     pub unattended: Option<crate::config::Unattended>,
@@ -40,6 +44,18 @@ impl Policy {
         let reason = (unattended.0)(name, &input);
         (self.declined)(Pending { id: id.to_owned(), name: name.to_owned(), input });
         ApprovalDecision::Deny { reason }
+    }
+
+    fn set_reason(&self, id: &str, reason: Option<String>) {
+        let mut map = self.reasons.lock().unwrap();
+        match reason {
+            Some(why) => {
+                map.insert(id.to_owned(), why);
+            }
+            None => {
+                map.remove(id);
+            }
+        }
     }
 }
 
@@ -58,6 +74,17 @@ impl ToolApproval<Loaded> for Policy {
         for r in requests {
             let decision = match &r.tool_call {
                 Ok(call) if self.quiet.iter().any(|q| *q == call.name) => ApprovalDecision::Allow,
+                Ok(call) if matches!(call.name.as_ref(), "Read" | "Grep" | "Glob") => {
+                    let input = serde_json::Value::Object(call.arguments.clone().unwrap_or_default());
+                    let reason = self.rules.read().unwrap().ask_reason(&self.cwd, Shell::here(), &call.name, &input);
+                    if reason.is_some() {
+                        self.set_reason(&r.id, reason);
+                        self.ask(&r.id, &call.name, input)
+                    } else {
+                        self.set_reason(&r.id, None);
+                        ApprovalDecision::Allow
+                    }
+                }
                 Ok(call) if ASKING.contains(&call.name.as_ref()) || call.name.starts_with(crate::mcp::PREFIX) => {
                     let input = serde_json::Value::Object(call.arguments.clone().unwrap_or_default());
                     // B7: snapshot rules briefly and drop the shared lock BEFORE any filesystem walk.
@@ -73,8 +100,9 @@ impl ToolApproval<Loaded> for Policy {
                     } else {
                         true
                     };
-                    let allowed = rules.allows_call_with_project_ready(
+                    let (allowed, reason) = rules.decide_call_with_project_ready(
                         &self.cwd,
+                        Shell::here(),
                         &call.name,
                         &input,
                         self.servers.iter().map(|(s, fp)| (s.as_str(), fp.as_str())),
@@ -102,6 +130,7 @@ impl ToolApproval<Loaded> for Policy {
                         }
                         if allowed || (rules.auto && self.unattended.is_none() && approvals.is_remembered(&scope)) {
                             approvals.ready.insert(r.id.clone(), crate::bash_approval::Ready::ByRule(scope));
+                            self.set_reason(&r.id, None);
                             decisions.push(ApprovalDecision::Allow);
                             continue;
                         }
@@ -113,8 +142,10 @@ impl ToolApproval<Loaded> for Policy {
                         if call.name == "Write" || call.name == "Edit" {
                             self.folder_calls.lock().unwrap().insert(r.id.clone());
                         }
+                        self.set_reason(&r.id, None);
                         ApprovalDecision::Allow
                     } else {
+                        self.set_reason(&r.id, reason);
                         self.ask(&r.id, &call.name, input)
                     }
                 }
@@ -195,6 +226,7 @@ mod tests {
                 rules: rules.clone(),
                 bash: Arc::default(),
                 folder_calls: Arc::default(),
+                reasons: Arc::default(),
                 servers: Vec::new(),
                 quiet: Vec::new(),
                 refuse: false,

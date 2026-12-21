@@ -1054,6 +1054,21 @@ fn a_question_marks_the_tab_and_its_seen_mark_is_kept_over_a_restart() {
 }
 
 #[test]
+fn all_tools_menu_starts_off_and_explains_unsandboxed_rights() {
+    let model = FakeModel::start(Vec::new());
+    let mut st = AppState::new(Source::Demo, None, Default::default());
+    st.config.native_agent.endpoints = vec![endpoint(&model.url)];
+    let dir = folder("all-tools-menu");
+    let id = st.open_native_agent_tab(&dir, None, None).unwrap();
+    let items = st.native_tab_menu_items(id);
+    let switch = items.iter().find(|i| i.id == NATIVE_ALL_TOOLS).expect("all-tools menu switch");
+    assert!(!switch.checked, "Allow all tools switch must start off by default");
+    let text = items.iter().map(|i| i.label.as_str()).collect::<Vec<_>>().join(" ");
+    assert!(text.contains("with your rights and without a sandbox"), "missing rights/sandbox warning: {text}");
+    assert!(text.contains("a help, not a wall"), "missing command-check disclaimer: {text}");
+}
+
+#[test]
 fn native_switch_resumes_the_waiting_call_and_covers_the_next_call() {
     let call = |id, command: &str| {
         fake::anthropic_turn(&[], &[fake::Call(id, "Bash", serde_json::json!({"command":command}))], Tokens::default())
