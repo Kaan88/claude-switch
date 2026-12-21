@@ -66,6 +66,28 @@ fn the_network_is_off_unless_allowed() {
     assert!(ok && text.contains("connected"), "{text}");
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn linux_sandbox_allows_owned_file_metadata_changes_and_still_protects_contents() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let work = outside("metadata");
+    let other = outside("metadata-other");
+    let file = other.join("protected.txt");
+    std::fs::write(&file, "keep").unwrap();
+    std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let sb = Sandbox::for_folder(&work, false);
+    let (ok, output) = run(&sb, &work, "touch inside && chmod 700 inside && chown \"$(id -u)\" inside");
+    assert!(ok, "{output}");
+    assert_eq!(std::fs::metadata(work.join("inside")).unwrap().permissions().mode() & 0o777, 0o700);
+    let (ok, output) = run(&sb, &work, &format!("chmod 400 '{}'", file.display()));
+    assert!(ok, "{output}");
+    assert_eq!(std::fs::metadata(&file).unwrap().permissions().mode() & 0o777, 0o400);
+    let (ok, output) =
+        run(&sb, &work, &format!("chmod 600 '{}' && echo changed > '{}'", file.display(), file.display()));
+    assert!(!ok, "{output}");
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "keep");
+}
+
 fn open(model: &FakeModel, cwd: &Path) -> (Session, mpsc::Receiver<()>) {
     let (tx, rx) = mpsc::channel();
     let tx = std::sync::Mutex::new(tx);
@@ -123,6 +145,97 @@ fn auto_mode_runs_commands_unasked_in_the_sandbox_and_asks_to_leave_it() {
     assert_eq!(asks, vec!["t3".to_owned()], "{events:?}");
     assert!(work.join("made.txt").exists(), "the first ran unasked in the folder");
     assert!(!escaped.exists(), "the second was kept in by the sandbox");
+}
+
+#[test]
+fn approval_keeps_the_sandbox_and_network_from_the_prompt() {
+    use claude_switch_agent::Answer;
+    let work = outside("approved-scope");
+    let other = outside("approved-scope-other").join("marker");
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let cmd = format!(
+        "echo inside > marker; echo outside > '{}'; (exec 3<>/dev/tcp/127.0.0.1/{port}) && echo connected",
+        other.display()
+    );
+    let model = FakeModel::start(vec![
+        fake::anthropic_turn(
+            &[],
+            &[
+                Call("first", "Bash", json!({"command": cmd})),
+                Call("last", "Bash", json!({"command": "echo wait", "outside_sandbox": true})),
+            ],
+            Tokens::default(),
+        ),
+        fake::anthropic_turn(&["done"], &[], Tokens::default()),
+    ]);
+    let (s, wake) = open(&model, &work);
+    {
+        let mut rules = s.rules().write().unwrap();
+        rules.auto = true;
+        rules.private.push(other.to_string_lossy().into_owned());
+    }
+    s.send("Start both");
+    let events = settle(&s, &wake);
+    assert_eq!(events.iter().filter(|event| matches!(event, Event::Ask { .. })).count(), 2);
+    s.answer("first", Answer::ForSession);
+    {
+        let mut rules = s.rules().write().unwrap();
+        rules.auto = false;
+        rules.auto_network = true;
+    }
+    s.answer("last", Answer::Reject);
+    let events = settle(&s, &wake);
+    assert!(work.join("marker").exists());
+    assert!(!other.exists());
+    assert!(events.iter().any(|e| matches!(e, Event::ToolResult { id, is_error: true, .. } if id == "first")));
+}
+
+#[test]
+fn tightening_a_waiting_approval_updates_the_card_and_the_run() {
+    for auto_at_ask in [false, true] {
+        let work = outside(&format!("tighten-{auto_at_ask}"));
+        let other = outside(&format!("tighten-other-{auto_at_ask}")).join("marker");
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let cmd = format!(
+            "echo inside > marker; echo outside > '{}'; (exec 3<>/dev/tcp/127.0.0.1/{port}) && echo connected > network",
+            other.display()
+        );
+        let model = FakeModel::start(vec![
+            fake::anthropic_turn(&[], &[Call("cmd", "Bash", json!({"command": cmd}))], Tokens::default()),
+            fake::anthropic_turn(&["done"], &[], Tokens::default()),
+        ]);
+        let (s, wake) = open(&model, &work);
+        {
+            let mut rules = s.rules().write().unwrap();
+            rules.auto = auto_at_ask;
+            rules.auto_network = true;
+            rules.private.push(other.to_string_lossy().into_owned());
+        }
+        s.send("Start");
+        assert!(settle(&s, &wake).iter().any(|e| matches!(e, Event::Ask { .. })));
+        assert!(s.bash_approval_label("cmd").unwrap().contains("with network access."));
+        let old = s.bash_approval_label("cmd");
+        {
+            let mut rules = s.rules().write().unwrap();
+            rules.auto = true;
+            rules.auto_network = false;
+        }
+        {
+            let mut rules = s.rules().write().unwrap();
+            rules.auto = auto_at_ask;
+            rules.auto_network = true;
+        }
+        assert_eq!(s.bash_approval_label("cmd"), Some("Runs in the sandbox with network access off."));
+        assert!(!s.answer_card("cmd", old, claude_switch_agent::Answer::ForSession, || panic!("stale answer")));
+        assert!(s.is_asking());
+        assert!(s.answer_card("cmd", s.bash_approval_label("cmd"), claude_switch_agent::Answer::Once, || {}));
+        settle(&s, &wake);
+        assert!(work.join("marker").exists());
+        assert!(!other.exists());
+        assert!(!work.join("network").exists());
+    }
 }
 
 #[test]

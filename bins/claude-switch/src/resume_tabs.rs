@@ -994,6 +994,7 @@ fn native_of(row: &Value, files: &pictures::Files) -> Option<Entry> {
     let session = row["session"].as_str().filter(|s| crate::opencode_chat_tab::valid_id(s))?;
     let text = |key: &str| row[key].as_str().filter(|s| !s.is_empty() && s.len() <= 256).map(str::to_owned);
     let native = crate::native_chat_tab::NativeTab {
+        scheduled: serde_json::from_value(row["continueAt"].clone()).ok(),
         session: session.to_owned(),
         endpoint: text("endpoint")?,
         model: text("model")?,
@@ -1037,6 +1038,9 @@ fn encode_with(rows: impl IntoIterator<Item = Entry>, files: &mut pictures::File
                         "endpoint": native.endpoint,
                         "model": native.model,
                     });
+                    if let Some(s) = &native.scheduled {
+                        obj["continueAt"] = json!(s);
+                    }
                     if native.edits {
                         obj["edits"] = json!(true);
                     }
@@ -4519,6 +4523,7 @@ mod tests {
             resources: vec![],
             save: vec![],
             message: None,
+            for_session: false,
             incomplete: false,
         }));
         for (seen, reconnecting) in [(true, false), (true, true), (false, false)] {

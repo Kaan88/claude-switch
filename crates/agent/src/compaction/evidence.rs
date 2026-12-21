@@ -234,19 +234,25 @@ Focus for this summary: {focus}"
                         text.to_owned()
                     };
                     messages.push(Message::user().with_text(text));
+                    if stopped() || writer.summary_cancel.as_ref().is_some_and(|c| c.is_cancelled()) {
+                        return Err(ProviderError::RequestFailed("Stopped.".into()));
+                    }
                     self.public.check_request().map_err(ProviderError::RequestFailed)?;
                     let answer = crate::runtime::get().block_on(async {
                         let complete = capture.client.provider.complete(&model, &system, &messages, &tools);
-                        if let Some((budget, cancel)) = &writer.summary {
-                            let (reply, usage) = tokio::select! {
+                        let (reply, usage) = if let Some(cancel) = &writer.summary_cancel {
+                            tokio::select! {
+                                biased;
                                 _ = cancel.cancelled() => return Err(ProviderError::RequestFailed("Stopped.".into())),
                                 result = complete => result?,
-                            };
-                            budget.usage(&usage);
-                            Ok(reply)
+                            }
                         } else {
-                            complete.await.map(|(reply, _)| reply)
+                            complete.await?
+                        };
+                        if let Some(budget) = &writer.summary_budget {
+                            budget.usage(&usage);
                         }
+                        Ok(reply)
                     })?;
                     if answer.get_tool_request_ids().is_empty()
                         && let Some(summary) = own_summary(&redact.debug_text(&answer.as_concat_text()))

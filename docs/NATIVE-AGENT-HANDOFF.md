@@ -150,18 +150,20 @@ Four Fable reviewers read the critical parts at `9b85ecdf`. What they found, and
 **Checked and not a problem:** the gateway compares history after parsing it, without
 `cache_control`, so oi-kit moving its cache markers does not restart the kept process.
 
-**Left, with the reason:**
+**Fable follow-ups on `native/tool-upgrades`:**
 
-- Subagents' edits are not undone; the undo notice says so. Sharing the parent's undo across
-  child sessions is a larger change.
-- Two tabs on one session file are not locked against each other; the tab layer opens a session
-  once, and a file lock broke reopening while the old handle was still closing.
-- Changing a file's mode or owner outside the folder is not limited by the Linux sandbox, and a
-  Unix socket file stays reachable (the programs that use them ask).
-- Lows not done: a failed ChatGPT revoke is not shown; the sign-in listener has no line limit;
-  endpoint names may contain `/` or `#`; two MCP servers can clean to the same tool prefix; Write
-  drops a file's BOM and CRLF; the undo folder is never pruned; per-session-open changes to the
-  system prompt (date, git branch) rewrite the gateway cache on reopen.
+- Subagents' Write and Edit calls share their parent turn's undo record.
+- The session writer holds the session file lock on its writing handle. A model change transfers that handle.
+- ChatGPT reports remote sign-out failures and bounds the callback request line. New endpoint
+  names reject `/` and `#`, duplicate MCP prefixes are refused, Write keeps the BOM and CRLF,
+  and undo removes unreferenced blobs. Reopening keeps the original date and branch in the prompt.
+
+### Left, with the reason
+
+- Landlock cannot limit changes to file mode or ownership by path. Blocking these operations
+  everywhere broke package managers such as npm. Sandboxed commands can change the permissions
+  of files the user owns outside the project. Landlock still blocks writes to those files'
+  contents.
 
 ## Known gaps
 

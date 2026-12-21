@@ -96,7 +96,16 @@ impl Provider for Capture {
                 })();
             }
         }
-        self.client.provider.stream(model, system, messages, tools).await
+        // Pinned handovers bypass Reloading. Apply all current masks here
+        // for both paths, without replacing the verified client.
+        let keys = self.used.lock().unwrap().clone();
+        if keys.is_empty() {
+            return self.client.provider.stream(model, system, messages, tools).await;
+        }
+        let mut safe = messages.to_vec();
+        keys.messages(&mut safe).map_err(ProviderError::Authentication)?;
+        let tools = super::evidence::clean(&keys, tools)?;
+        self.client.provider.stream(model, &keys.text(system), &safe, &tools).await
     }
 
     async fn fetch_model_info(&self, model_name: &str) -> Result<ModelInfo, ProviderError> {

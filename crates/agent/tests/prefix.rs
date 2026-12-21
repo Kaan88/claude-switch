@@ -770,3 +770,29 @@ fn a_side_question_reads_a_steered_message_with_its_fresh_note() {
         extends(format, &r[1], &r[3], "the next turn");
     }
 }
+
+#[test]
+fn a_goal_round_extends_the_request_without_unsaved_window_text() {
+    for format in FORMATS {
+        let d = Dir::project(&format!("goal-{format:?}"));
+        let model = FakeModel::start(vec![reply(format, &["First."], &[]), reply(format, &["Done."], &[])]);
+        let tab = Tab::open(config(&model, format, &d.work()), &d.0.join("s.jsonl"));
+        tab.turn("Start");
+        tab.session.keep_unsaved(
+            vec![claude_switch_agent::unsaved::Unsaved {
+                id: "lost".into(),
+                anchor: tab.session.last_stored_id().unwrap(),
+                text: "window-only-fragment".into(),
+                thought: false,
+            }],
+            "unsaved".into(),
+        );
+        assert!(tab.session.request_goal(false));
+        assert!(tab.session.send_if_idle("Continue"));
+        tab.settle();
+        let r = model.model_requests();
+        assert_eq!(r.len(), 2);
+        extends(format, &r[0], &r[1], "goal round");
+        assert!(!String::from_utf8_lossy(&r[1].body).contains("window-only-fragment"));
+    }
+}

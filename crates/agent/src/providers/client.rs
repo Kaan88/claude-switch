@@ -16,7 +16,7 @@ use async_trait::async_trait;
 use futures::StreamExt;
 use oi_kit_provider_types::base::MessageStream;
 use oi_kit_provider_types::base::ModelInfo;
-use oi_kit_provider_types::conversation::message::{Message, MessageContent};
+use oi_kit_provider_types::conversation::message::Message;
 use oi_kit_provider_types::errors::ProviderError;
 use oi_kit_provider_types::model::ModelConfig;
 use oi_kit_provider_types::retry::RetryConfig;
@@ -35,7 +35,7 @@ use oi_kit_providers::openai::OpenAiProviderBuilder;
 use oi_kit_providers::openrouter::OpenRouterProvider;
 use oi_kit_providers::snowflake::SnowflakeProvider;
 use oi_kit_providers::{anthropic, ollama, openai};
-use rmcp::model::{ContentBlock, Tool};
+use rmcp::model::Tool;
 
 use super::{API_VERSION, Choice, Family, Key, Preset};
 use crate::config::{Config, Effort, MIN_MAX_TOKENS, Secret};
@@ -351,26 +351,6 @@ struct Outside {
     key: Secret,
 }
 
-const NO_PICTURE: &str = "[image omitted: this provider takes no pictures]";
-
-fn without_pictures(messages: &[Message]) -> Vec<Message> {
-    let mut out = messages.to_vec();
-    for content in out.iter_mut().flat_map(|m| &mut m.content) {
-        match content {
-            MessageContent::Image(_) => *content = MessageContent::text(NO_PICTURE),
-            MessageContent::ToolResponse(r) => {
-                for b in r.tool_result.iter_mut().flat_map(|r| &mut r.content) {
-                    if matches!(b, ContentBlock::Image(_)) {
-                        *b = ContentBlock::text(NO_PICTURE);
-                    }
-                }
-            }
-            _ => {}
-        }
-    }
-    out
-}
-
 fn clean(key: &Secret, mut error: ProviderError) -> ProviderError {
     if let Some(text) = error.details_mut() {
         *text = crate::probe::redact(key.expose(), text);
@@ -393,7 +373,7 @@ impl Provider for Outside {
     ) -> Result<MessageStream, ProviderError> {
         let told;
         let messages = if model_config.supports_vision == Some(false) {
-            told = without_pictures(messages);
+            told = crate::pictures::without_pictures(messages);
             &told
         } else {
             messages

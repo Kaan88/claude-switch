@@ -41,22 +41,24 @@ const WAKE_NOTE: &str = " A command still running at its timeout is not ended: i
      when a background command ends, with its output, so never wait for one by sleeping or by reading its output again \
      and again. Such a notice comes in <task-notification> tags: it is not the user speaking.";
 
+pub(crate) const NO_INPUT: &str = "Commands run without interactive input. Pass any required values as arguments.";
+
 /// `wake`: the model hears of the end of background work (`Config::wake`).
 pub fn description(wake: bool) -> String {
     let base = if cfg!(windows) {
         "Runs a PowerShell command on Windows in the working folder (the tool keeps the name Bash). \
              Use PowerShell syntax, not bash. timeout is in milliseconds (default 120000, at most 600000). \
-             Output over 30000 characters is cut in the middle. Use Read, Grep and Glob, not commands, to \
+             Output over 50 KiB or 2000 lines is saved to a file. Use Read, Grep and Glob, not commands, to \
              read and search files."
     } else {
         "Runs a bash command in the working folder. timeout is in milliseconds (default 120000, at most \
-             600000). Output over 30000 characters is cut in the middle. Use Read, Grep and Glob, not \
+             600000). Output over 50 KiB or 2000 lines is saved to a file. Use Read, Grep and Glob, not \
              commands, to read and search files."
     };
     // Said where a sandbox exists, the same in and out of auto mode, so the tool list stays
     // the same when the user flips it.
     let sandbox = if crate::sandbox::available().is_ok() { SANDBOX_NOTE } else { "" };
-    format!("{base}{}{sandbox}", if wake { WAKE_NOTE } else { "" })
+    format!("{base} {NO_INPUT}{}{sandbox}", if wake { WAKE_NOTE } else { "" })
 }
 
 pub fn schema(wake: bool) -> Value {
@@ -88,7 +90,7 @@ pub async fn run(
     input: &serde_json::Map<String, Value>,
     env_remove: &[String],
 ) -> Output {
-    run_in_step(cx, request_id, input, env_remove, None).await
+    run_in_step(cx, request_id, input, env_remove, None, None).await
 }
 
 pub(crate) async fn run_in_step(
@@ -97,33 +99,37 @@ pub(crate) async fn run_in_step(
     input: &serde_json::Map<String, Value>,
     env_remove: &[String],
     step: Option<&crate::store::Loaded>,
+    cancel: Option<&tokio_util::sync::CancellationToken>,
 ) -> Output {
     let command = string(input, "command").ok_or("command is required.")?.to_string();
-    let sandbox = cx.sandbox_for(request_id, input)?;
+    let (cwd, sandbox) = cx.bash_execution(request_id, input)?;
+    let sandboxed = sandbox.is_some();
+    let prepared = prepared(&cwd, &command, env_remove, sandbox.as_ref())?;
     let about = string(input, "description");
     if super::flag(input, "run_in_background") == Some(true) {
-        return cx.shells.start(cx, request_id, &command, about, env_remove, sandbox.as_ref());
+        return cx.shells.start(cx, request_id, &command, about, prepared, sandboxed, cancel);
     }
     let timeout =
         Duration::from_millis(number(input, "timeout").unwrap_or(DEFAULT_TIMEOUT_MS).clamp(1_000, MAX_TIMEOUT_MS));
-    let shell = super::shells::spawn(cx, request_id, &command, about, env_remove, sandbox.as_ref())?;
+    let shell = super::shells::spawn(cx, request_id, &command, about, prepared, sandboxed, cancel)?;
     // Ends the command when this future is dropped (the turn was stopped).
     let mut end_on_drop = EndOnDrop(Some(shell.clone()));
     let in_time = tokio::time::timeout(timeout, shell.wait()).await.is_ok();
     if !in_time && cx.wake {
         end_on_drop.0 = None;
-        return Ok(cx.shells.take_over(&shell, timeout, super::shells::MOVED_LIMIT, step));
+        return Ok(cx.shells.take_over(&shell, timeout, super::shells::MOVED_LIMIT, step, cancel));
     }
     if !in_time {
         shell.kill();
         shell.wait().await;
     }
-    let text = middle_cut(shell.output(), MAX_OUTPUT);
+    let text = shell.output();
     match shell.ending() {
         _ if !in_time => {
             Err(format!("{text}\n\nThe command did not finish in {} seconds and was ended.", timeout.as_secs()))
         }
         Some(Ending::Exit(0)) => Ok(if text.trim().is_empty() { "(no output)".into() } else { text }),
+        Some(Ending::Exit(code)) if text.trim().is_empty() => Err(format!("Exit code {code}. {NO_INPUT}")),
         Some(Ending::Exit(code)) => Err(format!("{text}\n\nExit code {code}")),
         Some(Ending::Failed(e)) => Err(format!("{text}\n\nThe command could not be waited for: {e}")),
         _ => Err(format!("{text}\n\nThe command was ended.")),
@@ -142,16 +148,37 @@ impl Drop for EndOnDrop {
 
 /// The shell for `command` in the tab's folder, with no input, the session's variables taken out,
 /// and inside `sandbox` when there is one.
-pub(crate) fn prepared(
-    cx: &Context,
+fn prepared(
+    cwd: &std::path::Path,
     command: &str,
     env_remove: &[String],
     sandbox: Option<&crate::sandbox::Sandbox>,
 ) -> Result<Command, String> {
     let mut cmd = shell(command);
-    cmd.current_dir(&cx.cwd).stdin(Stdio::null());
+    cmd.current_dir(cwd).stdin(Stdio::null());
     for key in env_remove {
         cmd.env_remove(key);
+    }
+    // Detached shells cannot handle tools that expect a pager, editor or credential prompt.
+    cmd.envs([
+        ("PAGER", "cat"),
+        ("GIT_PAGER", "cat"),
+        ("SYSTEMD_PAGER", "cat"),
+        ("AWS_PAGER", ""),
+        ("EDITOR", "false"),
+        ("VISUAL", "false"),
+        ("GIT_EDITOR", "false"),
+        ("GIT_SEQUENCE_EDITOR", "false"),
+        ("GIT_MERGE_AUTOEDIT", "no"),
+        ("GIT_TERMINAL_PROMPT", "0"),
+        ("GIT_ASKPASS", "false"),
+        ("GCM_INTERACTIVE", "never"),
+        ("GH_PROMPT_DISABLED", "1"),
+        ("SSH_ASKPASS_REQUIRE", "never"),
+        ("SSH_ASKPASS", "false"),
+    ]);
+    if let Some(ssh) = super::git_ssh::batch_command(env_remove) {
+        cmd.env("GIT_SSH_COMMAND", ssh);
     }
     match sandbox {
         Some(s) => crate::sandbox::command(s, cmd),
@@ -167,7 +194,9 @@ pub(crate) fn shell(command: &str) -> Command {
         let script = format!(
             "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; $OutputEncoding = [System.Text.Encoding]::UTF8\n\
              {command}\n\
-             if ($null -ne $LASTEXITCODE -and $LASTEXITCODE -ne 0) {{ exit $LASTEXITCODE }}"
+            $succeeded = $?\n\
+             if ($null -ne $LASTEXITCODE -and $LASTEXITCODE -ne 0) {{ exit $LASTEXITCODE }}\n\
+             if (!$succeeded) {{ exit 1 }}"
         );
         c.args(["-NoLogo", "-NoProfile", "-NonInteractive", "-Command", &script]);
         c
@@ -231,49 +260,63 @@ pub(crate) mod tree {
     use std::os::unix::process::{CommandExt as _, ExitStatusExt as _};
     use std::process::{Child, Command, ExitStatus};
     use std::sync::Mutex;
+    use std::sync::atomic::{AtomicBool, Ordering};
 
     use crate::orphans::Registration;
 
     /// A process and what it starts: it leads a process group of its own, and ending the group
     /// ends them. The group's number is the process's, which the system gives to nobody else until
     /// the process is reaped; so it is signalled, taken off the helper's list and only then
-    /// reaped, once, under one lock.
+    /// reaped, once, without holding the mutex across the blocking `child.wait()`.
     pub struct Tree {
         pgid: i32,
         owned: Mutex<Option<(Child, Registration)>>,
+        reaped: AtomicBool,
     }
 
     impl Tree {
         pub fn spawn(mut cmd: Command, _sandboxed: bool) -> std::io::Result<(Tree, super::Pipes)> {
-            cmd.process_group(0);
+            // SAFETY: setsid is async-signal-safe. It also creates the process group used below
+            // for cleanup, without giving the child a controlling terminal to prompt on.
+            unsafe {
+                cmd.pre_exec(|| if libc::setsid() < 0 { Err(std::io::Error::last_os_error()) } else { Ok(()) });
+            }
             // Dropped, and so taken off the list, when the start fails.
             let registration = Registration::new(&mut cmd);
             let mut child = cmd.spawn()?;
             let pipes = super::Pipes::of(&mut child);
-            Ok((Tree { pgid: child.id() as i32, owned: Mutex::new(Some((child, registration))) }, pipes))
+            Ok((
+                Tree {
+                    pgid: child.id() as i32,
+                    owned: Mutex::new(Some((child, registration))),
+                    reaped: AtomicBool::new(false),
+                },
+                pipes,
+            ))
         }
 
         /// Waits for the process, then ends what it left running.
         pub fn wait(&self) -> std::io::Result<i32> {
             loop {
-                {
+                let taken = {
                     let mut owned = self.owned.lock().unwrap();
                     if owned.is_none() {
                         return Err(std::io::Error::other("ended"));
                     }
                     match self.exited() {
-                        Ok(false) => {}
-                        Ok(true) => {
-                            let status =
-                                self.finish(&mut owned).unwrap_or_else(|| Err(std::io::Error::other("ended")))?;
-                            return Ok(status.code().unwrap_or_else(|| 128 + status.signal().unwrap_or(0)));
-                        }
+                        Ok(false) => None,
+                        Ok(true) => self.take_for_finish(&mut owned),
                         Err(e) => {
                             // Reaped behind this program's back: the number may be another's now.
                             *owned = None;
+                            self.reaped.store(true, Ordering::Release);
                             return Err(e);
                         }
                     }
+                };
+                if let Some(taken) = taken {
+                    let status = self.reap(taken)?;
+                    return Ok(status.code().unwrap_or_else(|| 128 + status.signal().unwrap_or(0)));
                 }
                 std::thread::sleep(std::time::Duration::from_millis(20));
             }
@@ -293,18 +336,40 @@ pub(crate) mod tree {
             }
         }
 
-        fn finish(&self, owned: &mut Option<(Child, Registration)>) -> Option<std::io::Result<ExitStatus>> {
-            let (mut child, registration) = owned.take()?;
+        /// Never blocks on a stuck `end()` reaping the process: once `owned` is taken and not yet
+        /// reaped, returns `false` immediately so close's bounded wait is never defeated.
+        pub(crate) fn has_exited(&self) -> bool {
+            if self.reaped.load(Ordering::Acquire) {
+                return true;
+            }
+            let owned = self.owned.lock().unwrap();
+            owned.is_some() && self.exited().unwrap_or(true)
+        }
+
+        fn take_for_finish(&self, owned: &mut Option<(Child, Registration)>) -> Option<(Child, Registration)> {
+            let taken = owned.take()?;
             // SAFETY: the group of a child that is not reaped yet, so the number is still its own.
             unsafe { libc::killpg(self.pgid, libc::SIGKILL) };
+            Some(taken)
+        }
+
+        fn reap(&self, (mut child, registration): (Child, Registration)) -> std::io::Result<ExitStatus> {
             let _ = child.kill();
             drop(registration);
-            Some(child.wait())
+            let res = child.wait();
+            self.reaped.store(true, Ordering::Release);
+            res
         }
 
         /// Ends the process and what it started. Again, or after [`Self::wait`], it does nothing.
         pub fn end(&self) {
-            self.finish(&mut self.owned.lock().unwrap());
+            let taken = {
+                let mut owned = self.owned.lock().unwrap();
+                self.take_for_finish(&mut owned)
+            };
+            if let Some(taken) = taken {
+                let _ = self.reap(taken);
+            }
         }
 
         /// Whether the process still runs, leaving it unreaped.
@@ -358,6 +423,22 @@ pub(crate) mod tree {
             assert!(!tree.owns() && tree.wait().is_err());
             assert_eq!(sh("kill -9 $$").wait().unwrap(), 137);
         }
+
+        #[test]
+        fn taken_unreaped_tree_does_not_block_has_exited() {
+            // Simulate `end()` having taken `owned` and still being stuck inside `child.wait()`:
+            // `has_exited()` and `running()` must return `false` immediately without blocking.
+            let tree = sh("sleep 60");
+            let taken = {
+                let mut owned = tree.owned.lock().unwrap();
+                tree.take_for_finish(&mut owned)
+            };
+            assert!(taken.is_some());
+            assert!(!tree.has_exited(), "unreaped in-flight end must not report draining");
+            assert!(!tree.running());
+            let _ = tree.reap(taken.unwrap());
+            assert!(tree.has_exited(), "once reaped, has_exited reports true");
+        }
     }
 }
 
@@ -368,6 +449,7 @@ pub(crate) mod tree {
     use std::os::windows::process::CommandExt as _;
     use std::process::{Child, Command};
     use std::sync::Mutex;
+    use std::sync::atomic::{AtomicBool, Ordering};
 
     use windows_sys::Win32::Foundation::{HANDLE, INVALID_HANDLE_VALUE};
     use windows_sys::Win32::System::Diagnostics::ToolHelp::{
@@ -386,26 +468,22 @@ pub(crate) mod tree {
     pub struct Tree {
         job: OwnedHandle,
         child: Mutex<Option<Child>>,
+        reaped: AtomicBool,
     }
 
     impl Tree {
-        #[cfg(test)]
-        pub fn id(&self) -> u32 {
-            self.child.lock().unwrap().as_ref().unwrap().id()
-        }
-
         pub fn spawn(cmd: Command, sandboxed: bool) -> io::Result<(Tree, super::Pipes)> {
             let job = new_job()?;
             let mut child = spawn_assigned(cmd, job.as_raw_handle())?;
-            // MXC also waits for confirmation on stdin. Only acknowledge
-            // after assigning its launcher to our kill-on-close job.
-            if sandboxed && let Err(error) = crate::sandbox::windows::release_launcher(&mut child) {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err(error);
-            }
+            start_workload(&mut child, sandboxed)?;
             let pipes = super::Pipes::of(&mut child);
-            Ok((Tree { job, child: Mutex::new(Some(child)) }, pipes))
+            Ok((Tree { job, child: Mutex::new(Some(child)), reaped: AtomicBool::new(false) }, pipes))
+        }
+
+        /// The VM lifetime fixture records the launcher PID before the tree ends.
+        #[cfg(test)]
+        pub(crate) fn id(&self) -> u32 {
+            self.child.lock().unwrap().as_ref().expect("live launcher").id()
         }
 
         pub fn wait(&self) -> std::io::Result<i32> {
@@ -414,6 +492,8 @@ pub(crate) mod tree {
                     let mut slot = self.child.lock().unwrap();
                     let Some(child) = slot.as_mut() else { return Err(std::io::Error::other("ended")) };
                     if let Some(status) = child.try_wait()? {
+                        *slot = None;
+                        self.reaped.store(true, Ordering::Release);
                         return Ok(status.code().unwrap_or(1));
                     }
                 }
@@ -421,12 +501,24 @@ pub(crate) mod tree {
             }
         }
 
+        /// Never blocks on a stuck `end()` reaping the process: `end()` drops the `child` mutex
+        /// before calling `child.wait()`, and while `reaped` is still false this returns `false`.
+        pub(crate) fn has_exited(&self) -> bool {
+            if self.reaped.load(Ordering::Acquire) {
+                return true;
+            }
+            let mut slot = self.child.lock().unwrap();
+            slot.as_mut().is_some_and(|child| !matches!(child.try_wait(), Ok(None)))
+        }
+
         pub fn end(&self) {
             // SAFETY: the job handle is valid until drop.
             unsafe { TerminateJobObject(self.job.as_raw_handle(), 1) };
-            if let Some(mut child) = self.child.lock().unwrap().take() {
+            let taken = self.child.lock().unwrap().take();
+            if let Some(mut child) = taken {
                 let _ = child.kill();
                 let _ = child.wait();
+                self.reaped.store(true, Ordering::Release);
             }
         }
 
@@ -434,6 +526,16 @@ pub(crate) mod tree {
         pub fn running(&self) -> bool {
             self.child.lock().unwrap().as_mut().is_some_and(|c| c.try_wait().is_ok_and(|s| s.is_none()))
         }
+    }
+
+    // MXC waits for the parent to secure the outer job before starting its workload.
+    fn start_workload(child: &mut Child, sandboxed: bool) -> io::Result<()> {
+        if sandboxed && let Err(error) = crate::sandbox::windows::release_launcher(child) {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(error);
+        }
+        Ok(())
     }
 
     fn new_job() -> io::Result<OwnedHandle> {

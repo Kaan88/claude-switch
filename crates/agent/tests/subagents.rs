@@ -115,10 +115,13 @@ fn a_reused_task_call_id_starts_a_new_child() {
     until(&s, &wake, "first idle", idle);
     s.send("second");
     let events = until(&s, &wake, "second idle", idle);
-    assert_eq!(s.children().len(), 2);
+    let children = s.children();
+    assert_eq!(children.len(), 2);
+    assert_ne!(children[0].id, children[1].id);
+    let expected = format!("Subagent ID: {}\n\nSecond child answer", children[1].id);
     assert!(events.iter().any(|event| matches!(
         event,
-        Event::ToolResult { id, output, .. } if id == "reused-task" && output == "Second child answer"
+        Event::ToolResult { id, output, .. } if id == "reused-task" && output == &expected
     )));
     use claude_switch_agent::shown::ShownKind;
     let results: Vec<_> = s
@@ -129,7 +132,7 @@ fn a_reused_task_call_id_starts_a_new_child() {
             _ => None,
         })
         .collect();
-    assert_eq!(results, ["First child answer", "Second child answer"]);
+    assert!(results == [format!("Subagent ID: {}\n\nFirst child answer", children[0].id), expected]);
 }
 
 #[test]
@@ -226,6 +229,110 @@ fn a_childs_ask_reaches_the_parent_and_its_answer_goes_back() {
 }
 
 #[test]
+fn dropping_a_view_does_not_stop_a_running_child() {
+    let (release, gate) = mpsc::channel();
+    let model = FakeModel::start(vec![
+        fake::anthropic_turn(
+            &[],
+            &[Call("task", "Task", json!({"prompt": "Wait for the fixture"}))],
+            Tokens::default(),
+        ),
+        Reply::Gate(gate, Box::new(fake::anthropic_turn(&["Child finished."], &[], Tokens::default()))),
+        fake::anthropic_turn(&["Parent finished."], &[], Tokens::default()),
+    ]);
+    let (s, wake) = open(&model, "running-view");
+    s.send("Run a child");
+    until(&s, &wake, "running", |_, _| model.model_requests().len() == 2);
+    let view = s.child(&s.children()[0].id).unwrap();
+    assert!(view.is_running());
+    drop(view);
+    release.send(()).unwrap();
+    until(&s, &wake, "idle", idle);
+    assert_eq!(s.children()[0].state, ChildState::Done);
+}
+
+#[test]
+fn undo_and_redo_include_a_childs_edits_in_the_parent_turn() {
+    let model = FakeModel::start(vec![
+        fake::anthropic_turn(
+            &[],
+            &[Call("task", "Task", json!({"prompt": "Write an output file"}))],
+            Tokens::default(),
+        ),
+        fake::anthropic_turn(
+            &[],
+            &[Call("write", "Write", json!({"file_path": "child-out.txt", "content": "made"}))],
+            Tokens::default(),
+        ),
+        fake::anthropic_turn(&["Child done."], &[], Tokens::default()),
+        fake::anthropic_turn(&["Parent done."], &[], Tokens::default()),
+    ]);
+    let (s, wake) = open(&model, "undo");
+    let file = s.cwd().join("child-out.txt");
+    s.send("Run a child");
+    until(&s, &wake, "child asks", |_, s| s.children().first().is_some_and(|c| !c.asks.is_empty()));
+    s.answer_child(&s.children()[0].id, "write", Answer::Once);
+    until(&s, &wake, "idle", idle);
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "made");
+    let id = s
+        .shown()
+        .into_iter()
+        .find_map(|row| match row.kind {
+            claude_switch_agent::shown::ShownKind::Prompt(_) => row.message_id,
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(s.stage_undo(&id, true).unwrap().files.len(), 1);
+    assert!(!file.exists());
+    s.redo(true).unwrap();
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "made");
+}
+
+#[test]
+fn undo_keeps_a_file_edited_by_hand_between_two_child_writes() {
+    let (allow_second_child, gate) = mpsc::channel();
+    let tool = |id, name, input| fake::anthropic_turn(&[], &[Call(id, name, input)], Tokens::default());
+    let file_name = "manual-between.txt";
+    let model = FakeModel::start(vec![
+        tool("first-task", "Task", json!({"prompt": "Create the file"})),
+        tool("first-write", "Write", json!({"file_path": file_name, "content": "first"})),
+        fake::anthropic_turn(&["First child done."], &[], Tokens::default()),
+        Reply::Gate(gate, Box::new(tool("second-task", "Task", json!({"prompt": "Update the file"})))),
+        tool("read", "Read", json!({"file_path": file_name})),
+        tool("second-write", "Write", json!({"file_path": file_name, "content": "manual with next edit"})),
+        fake::anthropic_turn(&["Second child done."], &[], Tokens::default()),
+        fake::anthropic_turn(&["Parent done."], &[], Tokens::default()),
+    ]);
+    let (s, wake) = open(&model, "undo-intervening");
+    let file = s.cwd().join(file_name);
+    s.send("Run two children in order");
+    until(&s, &wake, "first child asks", |_, s| s.children().first().is_some_and(|c| !c.asks.is_empty()));
+    s.answer_child(&s.children()[0].id, "first-write", Answer::Once);
+    until(&s, &wake, "first child done", |_, s| s.children()[0].state == ChildState::Done);
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "first");
+    std::fs::write(&file, "manual").unwrap();
+    allow_second_child.send(()).unwrap();
+    until(&s, &wake, "second child asks", |_, s| s.children().get(1).is_some_and(|c| !c.asks.is_empty()));
+    s.answer_child(&s.children()[1].id, "second-write", Answer::Once);
+    until(&s, &wake, "idle", idle);
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "manual with next edit");
+
+    let prompt = s
+        .shown()
+        .into_iter()
+        .find_map(|row| match row.kind {
+            claude_switch_agent::shown::ShownKind::Prompt(_) => row.message_id,
+            _ => None,
+        })
+        .unwrap();
+    let staged = s.stage_undo(&prompt, true).unwrap();
+    assert_eq!(staged.files.len(), 1);
+    assert_eq!(staged.files[0].change, claude_switch_agent::undo::FileChange::Kept);
+    assert!(staged.files[0].intervening_edit);
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "manual with next edit");
+}
+
+#[test]
 fn stopping_the_parent_stops_its_children() {
     let (_hold, gate) = mpsc::channel::<()>();
     let model = FakeModel::start(vec![
@@ -279,4 +386,973 @@ fn an_agent_file_gives_its_instructions_tools_model_and_effort() {
     assert!(last.contains("Looks fine.") && last.contains("There is no agent named ghost"), "{last}");
     let states: Vec<_> = s.children().iter().map(|c| (c.kind.clone(), c.state)).collect();
     assert_eq!(states, [("reviewer".to_owned(), ChildState::Done), ("ghost".to_owned(), ChildState::Failed)]);
+}
+
+#[test]
+fn resume_keeps_the_conversation_and_model_only_in_its_own_session() {
+    let model = FakeModel::start(vec![
+        fake::anthropic_turn(
+            &[],
+            &[Call("one", "Task", json!({"description":"Read","prompt":"first step","model":"haiku"}))],
+            Tokens::default(),
+        ),
+        fake::anthropic_turn(&["first result"], &[], Tokens::default()),
+        fake::anthropic_turn(&["done"], &[], Tokens::default()),
+    ]);
+    let (s, wake) = open(&model, "resume");
+    s.send("start");
+    until(&s, &wake, "idle", idle);
+    let id = s.children()[0].id.clone();
+    assert!(model.model_requests()[2].json()["messages"].to_string().contains(&id));
+    let again = || {
+        fake::anthropic_turn(
+            &[],
+            &[Call("two", "Task", json!({"description":"Check","prompt":"second step","resume":id}))],
+            Tokens::default(),
+        )
+    };
+    model.push(again());
+    model.push(fake::anthropic_turn(&["second result"], &[], Tokens::default()));
+    model.push(fake::anthropic_turn(&["done"], &[], Tokens::default()));
+    s.send("continue");
+    until(&s, &wake, "idle", idle);
+    let r = model.model_requests();
+    assert_eq!(s.children().len(), 1);
+    assert_eq!(r[4].json()["model"], "haiku");
+    let m = r[4].json()["messages"].to_string();
+    assert!(m.contains("first step") && m.contains("first result") && m.contains("second step"));
+    assert_eq!(r[5].json()["messages"].to_string().matches("first result").count(), 1);
+    model.push(again());
+    model.push(fake::anthropic_turn(&["done"], &[], Tokens::default()));
+    let (other, wake) = open(&model, "other");
+    other.send("continue");
+    until(&other, &wake, "idle", idle);
+    assert!(other.children().is_empty());
+    assert!(model.model_requests()[7].json()["messages"].to_string().contains("Unknown subagent"));
+}
+
+#[test]
+fn background_permission_waits_after_parent_idle_then_wakes_once_or_stops() {
+    for stop in [false, true] {
+        // The child and parent may reach the provider in either order.
+        let ask = || fake::anthropic_turn(&[], &[Call("b", "Bash", json!({"command":"echo test"}))], Tokens::default());
+        let model = FakeModel::start(vec![
+            fake::anthropic_turn(
+                &[],
+                &[Call("task", "Task", json!({"description":"Check","prompt":"check","run_in_background":true}))],
+                Tokens::default(),
+            ),
+            ask(),
+            ask(),
+            fake::anthropic_turn(&["waiting"], &[], Tokens::default()),
+            fake::anthropic_turn(&["child done"], &[], Tokens::default()),
+            fake::anthropic_turn(&["finished"], &[], Tokens::default()),
+        ]);
+        let (s, wake) = open(&model, "background");
+        s.send("start");
+        until(&s, &wake, "asks", |_, s| s.is_asking() && s.children()[0].state == ChildState::Asking);
+        s.answer("b", Answer::Reject);
+        until(&s, &wake, "idle", idle);
+        let id = s.children()[0].id.clone();
+        drop(s.child(&id));
+        assert_eq!(model.model_requests().len(), 4);
+        if stop {
+            s.stop();
+            until(&s, &wake, "stopped", |_, s| s.children()[0].state == ChildState::Stopped);
+            assert_eq!(model.model_requests().len(), 4);
+        } else {
+            s.answer_child(&id, "b", Answer::Reject);
+            let events = until(&s, &wake, "woke", idle);
+            assert_eq!(events.iter().filter(|e| matches!(e, Event::Woke)).count(), 1);
+            let r = model.model_requests();
+            assert_eq!(r.len(), 6);
+            assert_eq!(r[5].json()["messages"].to_string().matches("child done").count(), 1);
+        }
+    }
+}
+
+#[test]
+fn automatic_turns_require_the_only_writer_and_unchanged_history() {
+    let model = FakeModel::start(vec![]);
+    let config = Config::new(Format::Anthropic, &model.url, Secret::default(), "sonnet");
+    let file = std::env::temp_dir().join(format!("{}.jsonl", uuid::Uuid::new_v4()));
+    let open = || Session::open_file("s", config.clone(), &file, Arc::new(|| {}));
+    let s = open().unwrap();
+    // A second tab reads the file (one writer a session); it starts no automatic work.
+    let reader = open().unwrap();
+    assert!(reader.writer_status().is_err());
+    assert!(!reader.send_if_idle("goal"));
+    drop(reader);
+    std::fs::write(&file, b"{}\n").unwrap();
+    assert!(!s.send_if_idle("retry"));
+    drop(s);
+    let s = open().unwrap();
+    std::fs::write(&file, b"[]\n").unwrap();
+    assert!(!s.send_if_idle("goal"));
+    assert!(model.model_requests().is_empty());
+}
+
+#[test]
+fn background_child_lifetime_follows_undo_stop_and_owner() {
+    for action in ["undo", "failed-undo", "stop", "close"] {
+        let ask = || fake::anthropic_turn(&[], &[Call("b", "Bash", json!({"command":"echo test"}))], Tokens::default());
+        let model = FakeModel::start(vec![
+            fake::anthropic_turn(
+                &[],
+                &[Call("task", "Task", json!({"description":"check","prompt":"check","run_in_background":true}))],
+                Tokens::default(),
+            ),
+            ask(),
+            ask(),
+            fake::anthropic_turn(&["done"], &[], Tokens::default()),
+        ]);
+        let file = std::env::temp_dir().join(format!("{}.jsonl", uuid::Uuid::new_v4()));
+        let mut config = Config::new(Format::Anthropic, &model.url, Secret::default(), "sonnet");
+        config.cwd = file.parent().unwrap().to_owned();
+        config.claude_home = None;
+        let (tx, rx) = mpsc::channel();
+        let open = || {
+            Session::open_file(
+                "s",
+                config.clone(),
+                &file,
+                Arc::new({
+                    let tx = tx.clone();
+                    move || {
+                        let _ = tx.send(());
+                    }
+                }),
+            )
+            .unwrap()
+        };
+        let s = open();
+        let prompt = s.send("start");
+        until(&s, &rx, "both ask", |_, s| s.is_asking() && s.children()[0].state == ChildState::Asking);
+        s.answer("b", Answer::Reject);
+        until(&s, &rx, "idle", idle);
+        let id = s.children()[0].id.clone();
+        let child = s.child(&id).unwrap();
+        match action {
+            "failed-undo" => {
+                std::fs::create_dir_all(file.with_extension("undo").join("staged.json")).unwrap();
+                assert!(s.stage_undo(&prompt, false).is_err());
+                assert!(s.child(&id).is_some() && child.is_asking());
+                s.stop();
+            }
+            "undo" => {
+                s.stage_undo(&prompt, false).unwrap();
+                assert!(s.child(&id).is_none() && s.children().is_empty());
+                assert!(child.shown().is_empty());
+                let boundary = s.undo_boundary().unwrap();
+                model.push(fake::anthropic_turn(
+                    &[],
+                    &[Call("again", "Task", json!({"description":"again","prompt":"go","resume":id}))],
+                    Tokens::default(),
+                ));
+                model.push(fake::anthropic_turn(&["done"], &[], Tokens::default()));
+                s.try_send("again", Some(&boundary)).unwrap();
+                until(&s, &rx, "idle", idle);
+                assert!(s.children().is_empty());
+            }
+            "stop" => {
+                s.stop();
+                until(&s, &rx, "child stops", |_, s| s.children()[0].state == ChildState::Stopped);
+                assert!(!s.send_if_idle("automatic"));
+                drop(s);
+                let reopened = open();
+                reopened.settle().unwrap();
+                assert!(
+                    !reopened
+                        .shown()
+                        .iter()
+                        .any(|x| matches!(x.kind, claude_switch_agent::shown::ShownKind::Background(_)))
+                );
+            }
+            _ => {
+                let retained = s.handle();
+                drop(s);
+                assert!(!child.is_asking());
+                // The closed child's driver task must see its final Idle and transition to Stopped.
+                let deadline = Instant::now() + Duration::from_secs(5);
+                while !retained.children().iter().any(|c| c.state == ChildState::Stopped) {
+                    assert!(
+                        Instant::now() < deadline,
+                        "closing child driver task stayed behind: {:?}",
+                        retained.children()
+                    );
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                drop(retained);
+            }
+        }
+        assert!(!child.is_asking());
+    }
+}
+
+#[test]
+fn child_and_parent_draw_from_one_budget() {
+    let model = FakeModel::start(vec![
+        fake::anthropic_turn(
+            &[],
+            &[Call("t", "Task", json!({"description":"check","prompt":"check"}))],
+            Tokens::default(),
+        ),
+        fake::anthropic_turn(&[], &[Call("read", "Read", json!({"file_path":"missing.txt"}))], Tokens::default()),
+        fake::anthropic_turn(&["ok"], &[], Tokens::default()),
+    ]);
+    let mut config = Config::new(Format::Anthropic, &model.url, Secret::default(), "sonnet");
+    config.max_turns = 22;
+    let (tx, rx) = mpsc::channel();
+    let s = Session::open(
+        "limited",
+        config,
+        Conversation::empty(),
+        Arc::new(move || {
+            let _ = tx.send(());
+        }),
+    )
+    .unwrap();
+    s.send("start");
+    let events = until(&s, &rx, "limited", idle);
+    assert!(events.iter().any(|e| matches!(e, Event::Idle(claude_switch_agent::End::Done))));
+    assert_eq!(model.model_requests().len(), 3);
+    assert!(model.model_requests()[2].json()["messages"].to_string().contains("reserved for the parent"));
+    assert!(s.budget_notice().contains("tab 2, subagents 1"));
+    for _ in 0..19 {
+        drop(s.begin_review().unwrap().unwrap());
+    }
+    assert!(s.automatic().is_err());
+}
+
+#[test]
+fn reviews_and_continuations_keep_the_count_on_reopen() {
+    let model = FakeModel::start(vec![fake::anthropic_turn(&["ok"], &[], Tokens::default())]);
+    let mut config = Config::new(Format::Anthropic, &model.url, Secret::default(), "sonnet");
+    config.max_turns = 1;
+    let file = std::env::temp_dir().join(format!("{}.jsonl", uuid::Uuid::new_v4()));
+    let (tx, rx) = mpsc::channel();
+    let wake: claude_switch_agent::Wake = Arc::new(move || {
+        let _ = tx.send(());
+    });
+    let open = || Session::open_file("s", config.clone(), &file, wake.clone()).unwrap();
+    let s = open();
+    drop(s.begin_review().unwrap().unwrap());
+    let next = s.reopen_file(config.clone(), wake.clone(), None).unwrap();
+    assert!(!next.send_if_idle("continue"));
+    drop(s);
+    drop(next);
+    let s = open();
+    assert!(s.begin_review().is_err());
+    assert!(!s.send_if_idle("retry"));
+    s.send("fresh");
+    until(&s, &rx, "idle", idle);
+    assert_eq!(model.model_requests().len(), 1);
+}
+
+#[test]
+fn resumed_child_refreshes_the_key_and_masks_both_keys_in_its_result() {
+    let model = FakeModel::start(vec![
+        fake::anthropic_turn(
+            &[],
+            &[Call("one", "Task", json!({"description":"Read","prompt":"first"}))],
+            Tokens::default(),
+        ),
+        fake::anthropic_turn(&["first result"], &[], Tokens::default()),
+        fake::anthropic_turn(&["done"], &[], Tokens::default()),
+    ]);
+    let dir = std::env::temp_dir().join(format!("cs-resume-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut config = Config::new(Format::Anthropic, &model.url, Secret::new("fixture-earlier"), "sonnet");
+    config.cwd = dir.clone();
+    config.claude_home = None;
+    let key = Arc::new(std::sync::Mutex::new("fixture-earlier"));
+    let saved = key.clone();
+    let (tx, wake) = mpsc::channel();
+    let file = dir.join("parent.jsonl");
+    let s = Session::open_tab(
+        "parent".into(),
+        config,
+        Some(&file),
+        Arc::new(move || {
+            let _ = tx.send(());
+        }),
+        Some(Arc::new(move || Ok(Secret::new(*saved.lock().unwrap())))),
+    )
+    .unwrap();
+    s.send("start");
+    until(&s, &wake, "first", idle);
+    let id = s.children()[0].id.clone();
+    *key.lock().unwrap() = "fixture-later";
+    s.key_change_flag().store(true, std::sync::atomic::Ordering::Release);
+    model.push(fake::anthropic_turn(
+        &[],
+        &[Call("two", "Task", json!({"description":"Check","prompt":"second","resume":id}))],
+        Tokens::default(),
+    ));
+    model.push(fake::anthropic_turn(&["fixture-earlier and fixture-later"], &[], Tokens::default()));
+    model.push(fake::anthropic_turn(&["done"], &[], Tokens::default()));
+    s.send("continue");
+    until(&s, &wake, "resumed", idle);
+    let requests = model.model_requests();
+    assert!(requests[4].headers.values().any(|value| value.contains("fixture-later")));
+    let result = requests[5].json()["messages"].to_string();
+    assert!(result.contains("[key removed] and [key removed]"));
+    assert!(!result.contains("fixture-"));
+    drop(s);
+    assert!(!std::fs::read_to_string(file).unwrap().contains("fixture-"));
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn child_background_shell_lifecycle_across_close_undo_switch_and_handover() {
+    for mode in ["close", "undo", "switch", "switch_then_undo", "handover"] {
+        let dir = std::env::temp_dir().join(format!("cs-child-shell-{mode}-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cmd = if cfg!(windows) {
+            "Write-Output ('CHILD_BG_' + 'OUTPUT'); Set-Content -Path 'started' -Value '1'; while (-not (Test-Path 'release')) { Start-Sleep -Milliseconds 50 }; Set-Content -Path 'escaped_marker' -Value '1'"
+        } else {
+            "printf 'CHILD_BG_%s\\n' OUTPUT; touch started; while [ ! -f release ]; do sleep 0.05; done; touch escaped_marker"
+        };
+        let mut replies = vec![
+            fake::anthropic_turn(
+                &[],
+                &[Call("t1", "Task", json!({"description": "bg child", "prompt": "Start bg shell"}))],
+                Tokens::default(),
+            ),
+            fake::anthropic_turn(
+                &[],
+                &[Call("cb1", "Bash", json!({"command": cmd, "run_in_background": true, "description": "child bg"}))],
+                Tokens::default(),
+            ),
+            fake::anthropic_turn(&["Child finished."], &[], Tokens::default()),
+            fake::anthropic_turn(&["Parent finished."], &[], Tokens::default()),
+        ];
+        if mode == "switch" {
+            replies.extend([
+                fake::anthropic_turn(&[], &[Call("r1", "BashOutput", json!({"bash_id": "bash_1"}))], Tokens::default()),
+                fake::anthropic_turn(&["Read child shell output."], &[], Tokens::default()),
+                fake::anthropic_turn(&[], &[Call("k1", "KillShell", json!({"shell_id": "bash_1"}))], Tokens::default()),
+                fake::anthropic_turn(&["Killed child shell."], &[], Tokens::default()),
+            ]);
+        } else if mode == "handover" {
+            replies.extend([
+                fake::anthropic_turn(&["Handover received."], &[], Tokens::default()),
+                fake::anthropic_turn(&["Child shell woke handover."], &[], Tokens::default()),
+            ]);
+        }
+        let model = FakeModel::start(replies);
+        let mut config = Config::new(Format::Anthropic, &model.url, Secret::new("k"), "sonnet");
+        config.cwd = dir.clone();
+        config.claude_home = None;
+        let (tx, rx) = mpsc::channel();
+        let wake = Arc::new({
+            let tx = tx.clone();
+            move || {
+                let _ = tx.send(());
+            }
+        });
+        let file = dir.join("parent.jsonl");
+        let s = Arc::new(Session::open_file("parent", config.clone(), &file, wake.clone()).unwrap());
+        let prompt_id = s.send("launch child with bg shell");
+        until(&s, &rx, "parent and finished child idle with child shell running", |events, s| {
+            for c in s.children() {
+                for ask in &c.asks {
+                    s.answer_child(&c.id, &ask.id, Answer::Once);
+                }
+            }
+            idle(events, s) && dir.join("started").exists() && s.children().iter().any(|c| c.state == ChildState::Done)
+        });
+        // The finished subagent's background command belongs to the conversation and is listed on
+        // the parent's Shells list (which feeds the Shells panel).
+        assert!(
+            s.shells().iter().any(|sh| sh.id == "bash_1" && sh.ended.is_none()),
+            "{mode}: parent shells must list the finished child's running command: {:?}",
+            s.shells()
+        );
+        let child_id = s.children()[0].id.clone();
+        let held_child = s.child(&child_id).expect("retained finished child session");
+
+        match mode {
+            "close" => {
+                s.close();
+                claude_switch_agent::tools::shells::wait_closing(Duration::from_secs(5));
+                std::fs::write(dir.join("release"), "1").unwrap();
+                std::thread::sleep(Duration::from_millis(300));
+                assert!(!dir.join("escaped_marker").exists(), "close must end the finished child's shell");
+            }
+            "undo" => {
+                s.stage_undo(&prompt_id, false).unwrap();
+                claude_switch_agent::tools::shells::wait_closing(Duration::from_secs(5));
+                std::fs::write(dir.join("release"), "1").unwrap();
+                std::thread::sleep(Duration::from_millis(300));
+                assert!(!dir.join("escaped_marker").exists(), "undo must end the finished child's shell");
+            }
+            "switch" => {
+                let mut next_cfg = config.clone();
+                next_cfg.model = "opus".into();
+                let next = s.reopen_file(next_cfg, wake.clone(), None).unwrap();
+                assert!(
+                    next.shells().iter().any(|sh| sh.id == "bash_1" && sh.ended.is_none()),
+                    "model switch must carry the finished child's shell: {:?}",
+                    next.shells()
+                );
+                next.send("read child shell");
+                let events = until(&next, &rx, "BashOutput on carried child shell", idle);
+                assert!(
+                    events.iter().any(|e| matches!(e, Event::ToolResult { id, output, .. } if id == "r1" && output.contains("CHILD_BG_OUTPUT"))),
+                    "BashOutput on replacement must read carried child shell output: {events:?}"
+                );
+                next.send("kill child shell");
+                until(&next, &rx, "KillShell on carried child shell", idle);
+                assert!(
+                    next.shells().iter().any(|sh| sh.id == "bash_1"
+                        && matches!(sh.ended, Some((claude_switch_agent::tools::shells::Ending::Killed, _)))),
+                    "KillShell on replacement must end carried child shell: {:?}",
+                    next.shells()
+                );
+                std::fs::write(dir.join("release"), "1").unwrap();
+                std::thread::sleep(Duration::from_millis(300));
+                assert!(!dir.join("escaped_marker").exists(), "killed carried child shell must not escape");
+                drop(next);
+            }
+            "switch_then_undo" => {
+                let mut next_cfg = config.clone();
+                next_cfg.model = "opus".into();
+                let next = s.reopen_file(next_cfg, wake.clone(), None).unwrap();
+                assert!(next.shells().iter().any(|sh| sh.id == "bash_1" && sh.ended.is_none()));
+                next.stage_undo(&prompt_id, false).unwrap();
+                claude_switch_agent::tools::shells::wait_closing(Duration::from_secs(5));
+                std::fs::write(dir.join("release"), "1").unwrap();
+                std::thread::sleep(Duration::from_millis(300));
+                assert!(
+                    !dir.join("escaped_marker").exists(),
+                    "undo of the launching prompt after a model switch must still end the child's shell"
+                );
+                drop(next);
+            }
+            "handover" => {
+                let next_file = dir.join("next.jsonl");
+                let next = Session::open_file("next", config.clone(), &next_file, wake.clone()).unwrap();
+                s.handover_to(s.version(), &next).unwrap();
+                assert!(
+                    next.shells().iter().any(|sh| sh.id == "bash_1" && sh.ended.is_none()),
+                    "handover must carry the finished child's shell: {:?}",
+                    next.shells()
+                );
+                next.send("continue");
+                until(&next, &rx, "handover first turn", idle);
+                let reqs_before = model.model_requests().len();
+                std::fs::write(dir.join("release"), "1").unwrap();
+                until(&next, &rx, "carried child shell wakes handover", |_, sess| {
+                    !sess.is_running() && model.model_requests().len() > reqs_before
+                });
+                assert!(dir.join("escaped_marker").exists(), "carried child shell must finish in handover");
+                assert_eq!(model.model_requests().len(), reqs_before + 1, "carried child shell wakes once");
+                drop(next);
+            }
+            _ => unreachable!(),
+        }
+        drop(held_child);
+        drop(s);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[test]
+fn subagent_cannot_read_or_kill_parent_or_sibling_shells() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let dir = std::env::temp_dir().join(format!("cs-agent-sub-isolation-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let bg_cmd = |marker: &str, ready: &str| {
+        if cfg!(windows) {
+            format!(
+                "Write-Output ('{marker}_' + 'SECRET'); Set-Content -Path '{ready}' -Value '1'; \
+                 while (!(Test-Path 'release_all')) {{ Start-Sleep -Milliseconds 30 }}"
+            )
+        } else {
+            format!("printf '{marker}_%s\\n' SECRET; touch {ready}; while [ ! -e release_all ]; do sleep 0.03; done")
+        }
+    };
+    let parent_cmd = bg_cmd("PARENT", "p_ready");
+    let child_a_cmd = bg_cmd("CHILDA", "a_ready");
+    let child_b_cmd = bg_cmd("CHILDB", "b_ready");
+    let dir_for_handler = dir.clone();
+    let child_b_probe_results = Arc::new(std::sync::Mutex::new(Vec::<(String, String)>::new()));
+    let probe_sink = child_b_probe_results.clone();
+    let parent_step = Arc::new(AtomicUsize::new(0));
+    let child_a_step = Arc::new(AtomicUsize::new(0));
+    let child_b_step = Arc::new(AtomicUsize::new(0));
+
+    let model = FakeModel::start_dynamic(move |rec| {
+        let j = rec.json();
+        let body = j["messages"].to_string();
+        let is_child = j["system"].to_string().contains("subagent");
+        if is_child && body.contains("CHILD_A_PROMPT") {
+            match child_a_step.fetch_add(1, Ordering::SeqCst) {
+                0 => fake::anthropic_turn(
+                    &[],
+                    &[Call(
+                        "ca_bash",
+                        "Bash",
+                        json!({"command": child_a_cmd, "run_in_background": true, "description": "child A bg"}),
+                    )],
+                    Tokens::default(),
+                ),
+                _ => fake::anthropic_turn(&["Child A started its shell."], &[], Tokens::default()),
+            }
+        } else if is_child && body.contains("CHILD_B_PROMPT") {
+            match child_b_step.fetch_add(1, Ordering::SeqCst) {
+                0 => fake::anthropic_turn(
+                    &[],
+                    &[Call(
+                        "cb_bash",
+                        "Bash",
+                        json!({"command": child_b_cmd, "run_in_background": true, "description": "child B bg"}),
+                    )],
+                    Tokens::default(),
+                ),
+                1 => {
+                    // Wait until child B's own shell wrote its output before probing.
+                    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+                    while !dir_for_handler.join("b_ready").exists() && std::time::Instant::now() < deadline {
+                        std::thread::sleep(Duration::from_millis(20));
+                    }
+                    fake::anthropic_turn(
+                        &[],
+                        &[
+                            Call("read_parent", "BashOutput", json!({"bash_id": "bash_1"})),
+                            Call("read_sibling", "BashOutput", json!({"bash_id": "bash_2"})),
+                            Call("read_own", "BashOutput", json!({"bash_id": "bash_3"})),
+                            Call("kill_parent", "KillShell", json!({"shell_id": "bash_1"})),
+                            Call("kill_sibling", "KillShell", json!({"shell_id": "bash_2"})),
+                            Call("kill_own", "KillShell", json!({"shell_id": "bash_3"})),
+                        ],
+                        Tokens::default(),
+                    )
+                }
+                _ => {
+                    // Capture all tool_result blocks that Child B received.
+                    let mut sink = probe_sink.lock().unwrap();
+                    if let Some(msgs) = j["messages"].as_array() {
+                        for m in msgs {
+                            if let Some(blocks) = m["content"].as_array() {
+                                for b in blocks {
+                                    if b["type"] == "tool_result" {
+                                        let id = b["tool_use_id"].as_str().unwrap_or_default().to_owned();
+                                        let content = b["content"].to_string();
+                                        sink.push((id, content));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    fake::anthropic_turn(&["Child B done."], &[], Tokens::default())
+                }
+            }
+        } else {
+            match parent_step.fetch_add(1, Ordering::SeqCst) {
+                0 => fake::anthropic_turn(
+                    &[],
+                    &[Call(
+                        "p_bash",
+                        "Bash",
+                        json!({"command": parent_cmd, "run_in_background": true, "description": "parent bg"}),
+                    )],
+                    Tokens::default(),
+                ),
+                1 => fake::anthropic_turn(
+                    &[],
+                    &[Call("t_a", "Task", json!({"description": "child A", "prompt": "CHILD_A_PROMPT"}))],
+                    Tokens::default(),
+                ),
+                2 => fake::anthropic_turn(
+                    &[],
+                    &[Call("t_b", "Task", json!({"description": "child B", "prompt": "CHILD_B_PROMPT"}))],
+                    Tokens::default(),
+                ),
+                3 => fake::anthropic_turn(&["All children done."], &[], Tokens::default()),
+                4 => fake::anthropic_turn(
+                    &[],
+                    &[
+                        Call("p_read_a", "BashOutput", json!({"bash_id": "bash_2"})),
+                        Call("p_kill_a", "KillShell", json!({"shell_id": "bash_2"})),
+                        Call("p_kill_p", "KillShell", json!({"shell_id": "bash_1"})),
+                    ],
+                    Tokens::default(),
+                ),
+                _ => fake::anthropic_turn(&["Parent cleaned up."], &[], Tokens::default()),
+            }
+        }
+    });
+
+    let mut config = Config::new(Format::Anthropic, &model.url, Secret::new("k"), "sonnet");
+    config.cwd = dir.clone();
+    config.claude_home = None;
+    let (tx, rx) = mpsc::channel();
+    let tx = std::sync::Mutex::new(tx);
+    let wake = Arc::new(move || {
+        let _ = tx.lock().unwrap().send(());
+    });
+    let file = dir.join("parent.jsonl");
+    let s = Arc::new(Session::open_file("parent", config, &file, wake).unwrap());
+    s.send("start isolation test");
+
+    use std::sync::atomic::AtomicBool;
+    let child_a_asked = AtomicBool::new(false);
+    let child_b_asked = AtomicBool::new(false);
+    until(&s, &rx, "parent and both children finish", |events, sess| {
+        for e in events {
+            if let Event::Ask { id, .. } = e {
+                sess.answer(id, Answer::Once);
+            }
+        }
+        for c in sess.children() {
+            for ask in &c.asks {
+                if c.title == "child A" {
+                    child_a_asked.store(true, Ordering::SeqCst);
+                }
+                if c.title == "child B" {
+                    child_b_asked.store(true, Ordering::SeqCst);
+                }
+                sess.answer_child(&c.id, &ask.id, Answer::Once);
+            }
+        }
+        idle(events, sess)
+    });
+
+    assert!(
+        child_a_asked.load(Ordering::SeqCst),
+        "child A's Bash call must still ask permission under child A's own policy"
+    );
+    assert!(
+        child_b_asked.load(Ordering::SeqCst),
+        "child B's Bash call must still ask permission under child B's own policy"
+    );
+
+    let results = child_b_probe_results.lock().unwrap();
+    let result_of =
+        |id: &str| -> String { results.iter().find(|(k, _)| k == id).map(|(_, v)| v.clone()).unwrap_or_default() };
+    assert!(
+        result_of("read_parent").contains("No background shell has the ID bash_1")
+            && !result_of("read_parent").contains("PARENT_SECRET"),
+        "child B must not read parent's shell bash_1: {}",
+        result_of("read_parent")
+    );
+    assert!(
+        result_of("read_sibling").contains("No background shell has the ID bash_2")
+            && !result_of("read_sibling").contains("CHILDA_SECRET"),
+        "child B must not read sibling child A's shell bash_2: {}",
+        result_of("read_sibling")
+    );
+    assert!(
+        result_of("read_own").contains("CHILDB_SECRET"),
+        "child B must be able to read its own shell bash_3: {}",
+        result_of("read_own")
+    );
+    assert!(
+        result_of("kill_parent").contains("No background shell has the ID bash_1"),
+        "child B must not kill parent's shell bash_1: {}",
+        result_of("kill_parent")
+    );
+    assert!(
+        result_of("kill_sibling").contains("No background shell has the ID bash_2"),
+        "child B must not kill sibling child A's shell bash_2: {}",
+        result_of("kill_sibling")
+    );
+    assert!(
+        result_of("kill_own").contains("Ended bash_3"),
+        "child B must be able to kill its own shell bash_3: {}",
+        result_of("kill_own")
+    );
+
+    // Parent's and child A's shells must still be running; parent sees all three while each child sees only its own.
+    let parent_shells = s.shells();
+    assert!(
+        parent_shells.iter().any(|sh| sh.id == "bash_1" && sh.ended.is_none()),
+        "parent's bash_1 must still be running: {parent_shells:?}"
+    );
+    assert!(
+        parent_shells.iter().any(|sh| sh.id == "bash_2" && sh.ended.is_none()),
+        "child A's bash_2 must still be running: {parent_shells:?}"
+    );
+    assert!(
+        parent_shells
+            .iter()
+            .any(|sh| sh.id == "bash_3"
+                && matches!(sh.ended, Some((claude_switch_agent::tools::shells::Ending::Killed, _)))),
+        "child B's bash_3 must be recorded as killed on parent's panel: {parent_shells:?}"
+    );
+    for c in s.children() {
+        let cs = s.child(&c.id).expect("child session");
+        let ids: Vec<String> = cs.shells().into_iter().map(|sh| sh.id).collect();
+        if c.title == "child A" {
+            assert_eq!(ids, vec!["bash_2".to_owned()], "child A must list only its own shell");
+        } else if c.title == "child B" {
+            assert_eq!(ids, vec!["bash_3".to_owned()], "child B must list only its own shell");
+        }
+    }
+
+    // Parent can read child A's shell and kill both parent's and child A's shells.
+    s.send("parent reads child A and cleans up");
+    let events = until(&s, &rx, "parent reads and kills", idle);
+    assert!(
+        events.iter().any(|e| matches!(e, Event::ToolResult { id, output, .. } if id == "p_read_a" && output.contains("CHILDA_SECRET"))),
+        "parent must be able to read child A's shell output: {events:?}"
+    );
+    assert!(
+        s.shells().iter().all(|sh| sh.ended.is_some()),
+        "parent must be able to kill both bash_1 and bash_2: {:?}",
+        s.shells()
+    );
+    let _ = std::fs::write(dir.join("release_all"), "1");
+    drop(s);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn undo_with_reused_task_call_id_keeps_surviving_child_shell() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let dir = std::env::temp_dir().join(format!("cs-agent-sub-reused-undo-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let bg_cmd = |ready: &str, release: &str, done: &str| {
+        if cfg!(windows) {
+            format!(
+                "Set-Content -Path '{ready}' -Value '1'; \
+                 while (!(Test-Path '{release}')) {{ Start-Sleep -Milliseconds 30 }}; \
+                 Set-Content -Path '{done}' -Value '1'"
+            )
+        } else {
+            format!("touch {ready}; while [ ! -e {release} ]; do sleep 0.03; done; touch {done}")
+        }
+    };
+    let cmd1 = bg_cmd("ready_1", "release_1", "survived_1");
+    let cmd1_late = bg_cmd("ready_1b", "release_1b", "survived_1b");
+    let cmd2 = bg_cmd("ready_2", "release_2", "escaped_2");
+
+    let (release_child1b, child1b_gate) = mpsc::channel::<()>();
+    let child1b_gate = std::sync::Mutex::new(Some(child1b_gate));
+
+    let parent_step = Arc::new(AtomicUsize::new(0));
+    let c1_step = Arc::new(AtomicUsize::new(0));
+    let c1b_step = Arc::new(AtomicUsize::new(0));
+    let c2_step = Arc::new(AtomicUsize::new(0));
+
+    let model = FakeModel::start_dynamic(move |rec| {
+        let j = rec.json();
+        let body = j["messages"].to_string();
+        let is_child = j["system"].to_string().contains("subagent");
+        if is_child && body.contains("CHILD_ONE_A") {
+            match c1_step.fetch_add(1, Ordering::SeqCst) {
+                0 => fake::anthropic_turn(
+                    &[],
+                    &[Call("b_c1", "Bash", json!({"command": cmd1, "run_in_background": true}))],
+                    Tokens::default(),
+                ),
+                _ => fake::anthropic_turn(&["Child 1A done."], &[], Tokens::default()),
+            }
+        } else if is_child && body.contains("CHILD_ONE_B") {
+            match c1b_step.fetch_add(1, Ordering::SeqCst) {
+                0 => {
+                    if let Some(gate) = child1b_gate.lock().unwrap().take() {
+                        fake::Reply::Gate(
+                            gate,
+                            Box::new(fake::anthropic_turn(
+                                &[],
+                                &[Call("b_c1b", "Bash", json!({"command": cmd1_late, "run_in_background": true}))],
+                                Tokens::default(),
+                            )),
+                        )
+                    } else {
+                        fake::anthropic_turn(&["Child 1B unexpected."], &[], Tokens::default())
+                    }
+                }
+                _ => fake::anthropic_turn(&["Child 1B done."], &[], Tokens::default()),
+            }
+        } else if is_child && body.contains("CHILD_TWO") {
+            match c2_step.fetch_add(1, Ordering::SeqCst) {
+                0 => fake::anthropic_turn(
+                    &[],
+                    &[Call("b_c2", "Bash", json!({"command": cmd2, "run_in_background": true}))],
+                    Tokens::default(),
+                ),
+                _ => fake::anthropic_turn(&["Child 2 done."], &[], Tokens::default()),
+            }
+        } else {
+            match parent_step.fetch_add(1, Ordering::SeqCst) {
+                // Prompt 1 launches both Child 1A (foreground) and Child 1B (background) using call id "call_dup".
+                0 => fake::anthropic_turn(
+                    &[],
+                    &[Call("call_dup", "Task", json!({"description": "child 1A", "prompt": "CHILD_ONE_A"}))],
+                    Tokens::default(),
+                ),
+                1 => fake::anthropic_turn(
+                    &[],
+                    &[Call(
+                        "call_dup_bg",
+                        "Task",
+                        json!({"description": "child 1B", "prompt": "CHILD_ONE_B", "run_in_background": true}),
+                    )],
+                    Tokens::default(),
+                ),
+                2 => fake::anthropic_turn(&["Prompt 1 done."], &[], Tokens::default()),
+                // Prompt 2 reuses BOTH provider call ids ("call_dup" and "call_dup_bg")!
+                3 => fake::anthropic_turn(
+                    &[],
+                    &[Call("call_dup", "Task", json!({"description": "child 2", "prompt": "CHILD_TWO"}))],
+                    Tokens::default(),
+                ),
+                4 => fake::anthropic_turn(
+                    &[],
+                    &[Call("call_dup_bg", "Glob", json!({"pattern": "*.none"}))],
+                    Tokens::default(),
+                ),
+                _ => fake::anthropic_turn(&["Prompt 2 done."], &[], Tokens::default()),
+            }
+        }
+    });
+
+    let mut config = Config::new(Format::Anthropic, &model.url, Secret::new("k"), "sonnet");
+    config.cwd = dir.clone();
+    config.claude_home = None;
+    let (tx, rx) = mpsc::channel();
+    let tx = std::sync::Mutex::new(tx);
+    let wake = Arc::new(move || {
+        let _ = tx.lock().unwrap().send(());
+    });
+    let file = dir.join("parent.jsonl");
+    let s = Arc::new(Session::open_file("parent", config, &file, wake).unwrap());
+
+    let approve_children = |sess: &Session| {
+        for c in sess.children() {
+            for ask in &c.asks {
+                sess.answer_child(&c.id, &ask.id, Answer::Once);
+            }
+        }
+    };
+
+    // Prompt 1: Child 1A starts bash_1 immediately; Child 1B stays gated in the background.
+    let _p1 = s.send("prompt one");
+    until(&s, &rx, "prompt 1 idle with bash_1 running", |events, sess| {
+        approve_children(sess);
+        idle(events, sess) && dir.join("ready_1").exists()
+    });
+
+    // Prompt 2: reuses call ids "call_dup" (launching Child 2 -> bash_2) and "call_dup_bg".
+    let p2 = s.send("prompt two");
+    until(&s, &rx, "prompt 2 idle with bash_2 running", |events, sess| {
+        approve_children(sess);
+        idle(events, sess) && dir.join("ready_2").exists()
+    });
+
+    // Now release Child 1B (launched by Prompt 1 under "call_dup_bg") AFTER Prompt 2 reused "call_dup_bg".
+    // Child 1B starts bash_3, which must carry Prompt 1's launch identity rather than Prompt 2's.
+    release_child1b.send(()).unwrap();
+    until(&s, &rx, "child 1B finishes and starts bash_3", |_, sess| {
+        approve_children(sess);
+        dir.join("ready_1b").exists()
+            && sess.children().iter().any(|c| c.title == "child 1B" && c.state == ChildState::Done)
+            && !sess.is_running()
+    });
+
+    // Undo ONLY Prompt 2: Child 2's bash_2 must be ended, while BOTH Prompt 1 shells (bash_1 and bash_3) MUST survive!
+    s.stage_undo(&p2, false).unwrap();
+    claude_switch_agent::tools::shells::wait_closing(Duration::from_secs(5));
+
+    std::fs::write(dir.join("release_1"), "1").unwrap();
+    std::fs::write(dir.join("release_1b"), "1").unwrap();
+    std::fs::write(dir.join("release_2"), "1").unwrap();
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while (!dir.join("survived_1").exists() || !dir.join("survived_1b").exists()) && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    std::thread::sleep(Duration::from_millis(200));
+
+    assert!(
+        dir.join("survived_1").exists(),
+        "undoing Prompt 2 must NOT kill Prompt 1's child shell even when call_dup was reused: {:?}",
+        s.shells()
+    );
+    assert!(
+        dir.join("survived_1b").exists(),
+        "undoing Prompt 2 must NOT kill Prompt 1's late-starting child shell when call_dup_bg was reused: {:?}",
+        s.shells()
+    );
+    assert!(
+        !dir.join("escaped_2").exists(),
+        "undoing Prompt 2 MUST still kill Prompt 2's own child shell: {:?}",
+        s.shells()
+    );
+    drop(s);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn stop_does_not_leave_child_running_when_racing_task_start() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let dir = std::env::temp_dir().join(format!("cs-stop-race-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let child_called_after_stop = Arc::new(AtomicBool::new(false));
+    let stopped_flag = Arc::new(AtomicBool::new(false));
+    let child_flag = child_called_after_stop.clone();
+    let stop_check = stopped_flag.clone();
+    let model = FakeModel::start_dynamic(move |req| {
+        let json = req.json();
+        let sys = json["system"].to_string();
+        if sys.contains("You are a subagent:") {
+            if stop_check.load(Ordering::Acquire) {
+                // Allow a child that already sent its HTTP request before Stop finished,
+                // but never a second round after Stop has settled.
+                if json["messages"].as_array().is_some_and(|a| a.len() > 1) {
+                    child_flag.store(true, Ordering::Release);
+                }
+            }
+            return fake::anthropic_turn(&[], &[Call("g1", "Glob", json!({"pattern": "*.rs"}))], Tokens::default());
+        }
+        fake::anthropic_turn(
+            &[],
+            &[Call("t1", "Task", json!({"description": "race child", "prompt": "List files"}))],
+            Tokens::default(),
+        )
+    });
+
+    for round in 0..10 {
+        stopped_flag.store(false, Ordering::Release);
+        let history = dir.join(format!("race_{round}.jsonl"));
+        let mut cfg = Config::new(Format::Anthropic, &model.url, Secret::new("test-key"), "sonnet");
+        cfg.cwd = dir.clone();
+        cfg.system_prompt = "Parent.".into();
+        cfg.claude_home = None;
+        cfg.wake = true;
+        let (tx, rx) = std::sync::mpsc::channel();
+        let s = Session::open_file(
+            format!("race_{round}"),
+            cfg,
+            &history,
+            Arc::new(move || {
+                let _ = tx.send(());
+            }),
+        )
+        .unwrap();
+        s.send("Start a subagent");
+        std::thread::sleep(Duration::from_millis((round as u64) * 3));
+        s.stop();
+        stopped_flag.store(true, Ordering::Release);
+        until(&s, &rx, "parent and children settled after Stop", |_, sess| {
+            !sess.is_running() && !sess.is_asking() && !sess.has_active_children()
+        });
+        assert!(!s.has_active_children(), "round {round}: Stop must leave no active child running: {:?}", s.children());
+        s.close();
+        drop(s);
+    }
+    assert!(
+        !child_called_after_stop.load(Ordering::Acquire),
+        "a child whose parent was Stopped must not continue running additional tool rounds"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
 }

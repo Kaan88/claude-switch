@@ -24,7 +24,7 @@ use serde_json::{Value, json};
 
 use crate::tools::shells::{Background, Ending, MOVED, STARTED};
 
-/// The most of a command's output, from its end, in the message.
+/// For a command imported from another session, the notice shows only the end of its preview.
 const COMMAND_OUTPUT: usize = 4_000;
 /// The most of an MCP call's answer (a worker's report).
 const CALL_OUTPUT: usize = 30_000;
@@ -128,7 +128,7 @@ fn summary(b: &Background) -> String {
     let title = inside(&short(&b.title(), 200));
     let after = b.lasted().map(duration).unwrap_or_default();
     match b.ending() {
-        Some(Ending::Lost) => format!("{what} \"{title}\" ended when the session was closed."),
+        Some(Ending::Lost) => format!("{what} \"{title}\" was interrupted or its ending could not be recovered."),
         Some(Ending::Exit(0)) if b.is_call() || b.is_agent() => {
             format!("{what} \"{title}\" was answered after {after}.")
         }
@@ -155,7 +155,38 @@ fn result(b: &Background, read: usize) -> (String, String, usize) {
             "It no longer runs, and its exit code and output are lost. Look at what it left behind, or start it \
              again if you still need it."
         };
+        if !b.is_agent()
+            && !b.is_call()
+            && let Some((text, preview_note, to)) = b.command_preview(read)
+        {
+            return (
+                text,
+                format!(
+                    "Its exit code is unavailable. It may have written more after the last saved preview. {preview_note}"
+                ),
+                to,
+            );
+        }
         return (String::new(), note.to_owned(), read);
+    }
+    if let Some((text, preview_note, to)) = b.command_preview(read) {
+        let text = text.trim();
+        if b.call().is_empty() && text.len() > COMMAND_OUTPUT {
+            let tail = &text[text.ceil_char_boundary(text.len() - COMMAND_OUTPUT)..];
+            let note =
+                format!("Only the end of its output is here. BashOutput gives the retained preview. {preview_note}");
+            return (tail.to_owned(), note, read);
+        }
+        let note = if !preview_note.is_empty() {
+            preview_note.as_str()
+        } else if !text.is_empty() || to > read {
+            ""
+        } else if matches!(b.ending(), Some(Ending::Exit(code)) if code != 0) {
+            crate::tools::bash::NO_INPUT
+        } else {
+            "It wrote nothing that you have not read."
+        };
+        return (text.to_owned(), note.to_owned(), to);
     }
     let max = if b.is_call() || b.is_agent() { CALL_OUTPUT } else { COMMAND_OUTPUT };
     let (text, lost, range) = b.notice(read, max);
@@ -171,6 +202,13 @@ fn result(b: &Background, read: usize) -> (String, String, usize) {
             note.push_str("It wrote nothing that you have not read.");
         }
         return (text.to_owned(), note, range.end);
+    }
+    if b.is_agent() {
+        return (
+            text.to_owned(),
+            note + "Only the end of the reply is here. Resume the subagent for more detail.",
+            read,
+        );
     }
     (text.to_owned(), note + "Only the end of its output is here. BashOutput gives the rest, part by part.", read)
 }
@@ -193,7 +231,7 @@ pub(crate) fn message(ended: &[Arc<Background>], steered: bool, scan: &Scan) -> 
             text.push_str(&format!("<result>\n{}\n</result>\n", inside(&output)));
         }
         if !note.is_empty() {
-            text.push_str(&format!("<note>{note}</note>\n"));
+            text.push_str(&format!("<note>{}</note>\n", inside(&note)));
         }
         text.push_str("</task-notification>\n\n");
         shown.push(if output.is_empty() { summary } else { format!("{summary}\n{output}") });
@@ -206,11 +244,9 @@ pub(crate) fn message(ended: &[Arc<Background>], steered: bool, scan: &Scan) -> 
     let mut message = Message::user().with_text(text).with_generated_id_if_missing();
     let ids: Vec<&str> = ended.iter().map(|b| b.id()).collect();
     message.metadata.set_operation_note(NOTE, "reads", json!(ranges));
-    if steered {
-        message.metadata.set_operation_note(NOTE, "steered", json!(true));
-    }
     message.metadata.set_operation_note(NOTE, "shown", json!(shown));
     message.metadata.set_operation_note(NOTE, "ids", json!(ids));
+    message.metadata.set_operation_note(NOTE, "steered", json!(steered));
     message
 }
 
@@ -236,7 +272,12 @@ pub(crate) fn own(message: &Message) -> bool {
 
 /// Only an idle wake starts a new notice budget.
 pub(crate) fn steered(message: &Message) -> bool {
-    message.metadata.operation_note(NOTE, "steered").and_then(Value::as_bool) == Some(true)
+    is_news(message)
+        && message
+            .metadata
+            .operation_note(NOTE, "steered")
+            .and_then(Value::as_bool)
+            .unwrap_or_else(|| message.as_concat_text().starts_with("<system-reminder>"))
 }
 
 /// Byte range and status returned by one tool result or notice. Only Switch
@@ -524,14 +565,18 @@ pub(crate) fn legacy(c: &mut Conversation, records: &mut Vec<crate::tools::shell
                     old.push(Record {
                         id: id.into(),
                         call: r.id.clone(),
+                        owner: None,
                         launch: launch.clone(),
                         resume_at: 0,
                         title,
                         start: m.created * 1000,
                         wait,
                         end: None,
+                        killed: false,
                         at: 0,
                         output: String::new(),
+                        capture: None,
+                        preview: None,
                         file: None,
                         archive: None,
                     });
@@ -547,7 +592,7 @@ pub(crate) fn legacy(c: &mut Conversation, records: &mut Vec<crate::tools::shell
 }
 
 fn legacy_end(status: &str) -> Ending {
-    if status.contains("session was closed") {
+    if status.contains("session was closed") || status.contains("ending could not be recovered") {
         return Ending::Lost;
     }
     if status.contains("ended with KillShell") {

@@ -112,9 +112,12 @@ $reviewedTexts = @{
     # tree-sitter's crate ships no licence file at its root; text from its repository's LICENSE at
     # v0.25.10 (da6fe9b, 2026-12-19).
     'tree-sitter 0.25.10' = @('notice-assets/tree-sitter-mit.txt')
+    # The alloc-stdlib package omits the repository's BSD licence.
+    'alloc-stdlib 0.2.4' = @('notice-assets/alloc-stdlib-bsd-3-clause.txt')
 }
 # The licence each reviewed text is: MIT unless named here.
 $reviewedLicence = @{}
+$reviewedLicence['alloc-stdlib 0.2.4'] = 'BSD-3-Clause'
 foreach ($label in @(
     'oi-kit-agent 0.1.0-alpha.16', 'oi-kit-context-management 0.1.0-alpha.16', 'oi-kit-provider-types 0.1.0-alpha.16',
     'oi-kit-providers 0.1.0-alpha.16', 'goose-acp-types 0.1.0-alpha.16', 'agent-client-protocol 2.2.0',
@@ -307,6 +310,10 @@ if ($Target -like '*-windows-*') {
 }
 Add-Notice "$codex/LICENSE" (Join-Path $PSScriptRoot 'notice-assets/codex-apache-2.0.txt')
 Add-Notice "$codex/NOTICE" (Join-Path $PSScriptRoot 'notice-assets/codex-notice.txt')
+
+$lines.Add('')
+$lines.Add('OpenCode shell capture and output previews, adapted into the native agent [MIT]')
+Add-Notice 'https://github.com/anomalyco/opencode/blob/c3a0e3dea16b/LICENSE' (Join-Path $PSScriptRoot 'notice-assets/opencode-mit.txt')
 
 $lines.AddRange([string[]]@('', 'Licence and notice texts', '========================'))
 for ($i = 0; $i -lt $texts.Count; $i++) {

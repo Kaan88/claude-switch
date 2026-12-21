@@ -103,6 +103,7 @@ fn ended(error: &rmcp::ServiceError) -> bool {
 #[derive(Clone)]
 struct Server {
     spec: ServerSpec,
+    reconnect: Arc<tokio::sync::Mutex<()>>,
     client: Option<Arc<Connection>>,
     /// Its tools under their own names.
     tools: Vec<Tool>,
@@ -146,6 +147,7 @@ impl Mcp {
             .map(|s| Server {
                 spec: s.clone(),
                 client: None,
+                reconnect: Arc::default(),
                 tools: Vec::new(),
                 instructions: None,
                 state: ServerState::Pending,
@@ -240,6 +242,54 @@ impl Mcp {
             .await;
     }
 
+    fn changed(&self) {
+        let notify = self.notify.lock().unwrap().clone();
+        if let Some(n) = notify {
+            n();
+        }
+    }
+
+    /// Restart once before sending a new call. Concurrent calls share a successful restart.
+    /// The tool definitions and instructions belong to the initial connection.
+    async fn connection(&self, index: usize) -> Result<Arc<Connection>, String> {
+        let reconnect = self.servers.lock().unwrap()[index].reconnect.clone();
+        let _restart = reconnect.lock().await;
+        let (old, spec) = {
+            let mut servers = self.servers.lock().unwrap();
+            let s = &mut servers[index];
+            if let Some(connection) = s.client.as_ref().filter(|c| c.alive()) {
+                return Ok(connection.clone());
+            }
+            (s.client.clone(), s.spec.clone())
+        };
+        if let Some(old) = old {
+            old._process.end();
+        }
+        let attempt =
+            tokio::time::timeout(START_LIMIT, transport(&spec, &self.cwd, &self.session, &self.env_remove)).await;
+        let result = match attempt {
+            Ok(result) => result,
+            Err(_) => Err(format!("did not reconnect in {} seconds", START_LIMIT.as_secs())),
+        };
+        let result = {
+            let mut servers = self.servers.lock().unwrap();
+            let s = &mut servers[index];
+            match result {
+                Ok(connection) => {
+                    s.client = Some(connection.clone());
+                    s.state = ServerState::Ready { tools: s.tools.len() };
+                    Ok(connection)
+                }
+                Err(why) => {
+                    s.state = ServerState::Failed(format!("Could not reconnect: {why}"));
+                    Err(format!("The MCP server could not reconnect: {why}"))
+                }
+            }
+        };
+        self.changed();
+        result
+    }
+
     /// The servers' tools under their session names, those that `offered` keeps. A server's own
     /// instructions go at the end of the description of its first tool that is offered, so the
     /// model reads them and the system prompt stays the same: on the first as listed they would
@@ -285,17 +335,17 @@ impl Mcp {
     ) -> CallToolResult {
         let found = {
             let servers = self.servers.lock().unwrap();
-            servers.iter().find_map(|s| {
+            servers.iter().enumerate().find_map(|(index, s)| {
                 let rest = name.strip_prefix(PREFIX)?.strip_prefix(&clean(&s.spec.name))?.strip_prefix("__")?;
                 let tool = s.tools.iter().find(|t| t.name == rest)?;
                 let jobs = s.spec.jobs && s.tools.iter().any(|t| t.name == RESULT);
-                Some((s.client.clone()?, tool.name.to_string(), s.spec.name.clone(), s.spec.patience, jobs))
+                Some((index, tool.name.to_string(), s.spec.name.clone(), s.spec.patience, jobs))
             })
         };
-        let Some((client, tool, server, patience, jobs)) = found else {
+        let Some((index, tool, server, patience, jobs)) = found else {
             return CallToolResult::error(vec![ContentBlock::text(format!("No MCP tool named {name}."))]);
         };
-        let connection = client.id;
+
         let input = serde_json::Value::Object(arguments.clone().unwrap_or_default());
         if jobs
             && tool == RESULT
@@ -304,6 +354,11 @@ impl Mcp {
         {
             return CallToolResult::success(vec![ContentBlock::text(answer)]);
         }
+        let client = match self.connection(index).await {
+            Ok(c) => c,
+            Err(e) => return CallToolResult::error(vec![ContentBlock::text(e)]),
+        };
+        let connection = client.id;
         if let Some(id) = shells.and_then(|s| s.same_call(&server, connection, &tool, &input)) {
             return CallToolResult::success(vec![ContentBlock::text(format!(
                 "Not made again: the background already waits for this ({id}). {WILL_HEAR}"
@@ -425,6 +480,9 @@ fn start_call(
             Err(e) => {
                 if ended(&e) {
                     client.dead.store(true, Ordering::Release);
+                    return CallToolResult::error(vec![ContentBlock::text(
+                        "The MCP server disconnected during the call. It was not replayed.",
+                    )]);
                 }
                 CallToolResult::error(vec![ContentBlock::text(format!("The MCP server failed: {e}"))])
             }
@@ -449,15 +507,18 @@ fn embedded_pictures(result: &mut CallToolResult) {
     }
 }
 
-async fn connect(
+async fn transport(
     spec: &ServerSpec,
     cwd: &std::path::Path,
     session: &str,
     env_remove: &[String],
-) -> Result<(Arc<Connection>, Vec<Tool>, Option<String>), String> {
+) -> Result<Arc<Connection>, String> {
     let mut command = std::process::Command::new(&spec.command);
     command.args(&spec.args).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
-    if cwd.is_dir() {
+    if !cwd.is_dir() {
+        return Err("The working folder is unavailable.".into());
+    }
+    {
         command.current_dir(cwd);
     }
     for key in env_remove {
@@ -506,6 +567,23 @@ async fn connect(
             return Err(if said.trim().is_empty() { e.to_string() } else { format!("{e}: {}", said.trim()) });
         }
     };
+    Ok(Arc::new(Connection {
+        session: session.to_owned(),
+        client,
+        _process: process,
+        id: CONNECTIONS.fetch_add(1, Ordering::Relaxed),
+        dead: AtomicBool::new(false),
+    }))
+}
+
+async fn connect(
+    spec: &ServerSpec,
+    cwd: &std::path::Path,
+    session: &str,
+    env_remove: &[String],
+) -> Result<(Arc<Connection>, Vec<Tool>, Option<String>), String> {
+    let connection = transport(spec, cwd, session, env_remove).await?;
+    let client = &connection.client;
     let mut tools = Vec::new();
     let mut cursor = None;
     loop {
@@ -529,17 +607,7 @@ async fn connect(
         .and_then(|i| i.instructions.clone())
         .map(|t| t.trim().chars().take(MAX_INSTRUCTIONS).collect::<String>())
         .filter(|t| !t.is_empty());
-    Ok((
-        Arc::new(Connection {
-            session: session.to_owned(),
-            client,
-            _process: process,
-            id: CONNECTIONS.fetch_add(1, Ordering::Relaxed),
-            dead: AtomicBool::new(false),
-        }),
-        tools,
-        instructions,
-    ))
+    Ok((connection, tools, instructions))
 }
 
 /// The keys of every object of `schema` in order of name, at every level. An array keeps its

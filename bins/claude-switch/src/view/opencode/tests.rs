@@ -1301,6 +1301,7 @@ fn lost_press_cancels_held_buttons_and_notifies_asks() {
         resources: vec!["cargo test".into()],
         save: vec![],
         message: None,
+        for_session: false,
         incomplete: false,
     })];
     port.push(Update::Items {
@@ -1369,6 +1370,7 @@ fn permission_under_overlay(native: bool) -> (OpenCodePane, FakePort) {
     let port = FakePort::new();
     let mut st = ready_status();
     st.asks = vec![Ask::Permission(PermissionAsk {
+        for_session: false,
         key: crate::opencode_chat::types::AskKey { session: "ses_01".into(), id: "covered".into(), revision: 1 },
         subagent: None,
         action: "edit".into(),
@@ -1455,6 +1457,7 @@ fn asks_keyboard_isolation_and_real_card_routing() {
         resources: vec!["src/main.rs".into()],
         save: vec!["src/**".into()],
         message: None,
+        for_session: false,
         incomplete: false,
     });
     st.asks = vec![perm];
@@ -1711,6 +1714,7 @@ fn opencode_pane_pictures() {
                 resources: vec!["cargo test -p claude-switch --locked".into()],
                 save: vec!["cargo test *".into()],
                 message: Some("Run the crate test suite to verify the changes.".into()),
+                for_session: false,
                 incomplete: false,
             })];
             port.push(Update::Items {
@@ -2131,9 +2135,17 @@ fn only_operations_covered_by_a_save_leave_the_pending_queue() {
         let mut pane = OpenCodePane::new(Box::new(port.clone()), PathBuf::from("/repo"), String::new());
         let a = Unsent::new("msg_a", "covered by the first write");
         let b = Unsent { id: "msg_b".into(), text: "take back after the next write".into(), cancelling: true };
-        pane.pending_ops.push(StagedOp { checkpoint_gen: None, kind: StagedOpKind::Send(a.clone()) });
+        pane.pending_ops.push(StagedOp {
+            destination: None,
+            checkpoint_gen: None,
+            kind: StagedOpKind::Send(a.clone()),
+        });
         pane.tag_staged_ops(1);
-        pane.pending_ops.push(StagedOp { checkpoint_gen: None, kind: StagedOpKind::TakeBack(b.clone()) });
+        pane.pending_ops.push(StagedOp {
+            destination: None,
+            checkpoint_gen: None,
+            kind: StagedOpKind::TakeBack(b.clone()),
+        });
 
         if success {
             assert!(pane.dispatch_staged_ops(1));
@@ -2186,8 +2198,11 @@ fn old_take_back_ack_cannot_retire_a_retry_and_put_back_retires_it_without_statu
     let mut queued = ready_status();
     queued.outgoing.push(Outgoing { id: request.id.clone(), text: request.text.clone(), state: SendState::Queued });
     for generation in [1, 2] {
-        pane.pending_ops
-            .push(StagedOp { checkpoint_gen: Some(generation), kind: StagedOpKind::TakeBack(request.clone()) });
+        pane.pending_ops.push(StagedOp {
+            destination: None,
+            checkpoint_gen: Some(generation),
+            kind: StagedOpKind::TakeBack(request.clone()),
+        });
         assert!(pane.dispatch_staged_ops(generation));
         queued.acknowledged_operation = 1;
         port.push_status(queued.clone());
@@ -2323,6 +2338,7 @@ fn scope_status(kind: &str) -> Status {
         resources,
         save: vec!["src/**".into()],
         message: None,
+        for_session: false,
         incomplete: false,
     })];
     status
@@ -2551,6 +2567,7 @@ fn outgoing_room_permission_and_strip_controls() {
                     resources: vec!["src/main.rs".into()],
                     save: vec!["src/**".into()],
                     message: None,
+                    for_session: false,
                     incomplete: false,
                 })];
                 let (mut pane, port) = small_queue(st, count);
@@ -3076,6 +3093,7 @@ fn current_request_error_and_retained_answer_have_separate_lines() {
             resources: vec!["src/main.rs".into()],
             save: vec![],
             message: None,
+            for_session: false,
             incomplete: false,
         })
     };
@@ -3497,6 +3515,7 @@ fn temporary_controls_return_navigation_to_the_child_or_root_reader() {
                     resources: vec!["src/main.rs".into()],
                     save: vec![],
                     message: None,
+                    for_session: false,
                     incomplete: false,
                 }));
             }

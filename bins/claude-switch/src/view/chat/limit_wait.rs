@@ -42,7 +42,7 @@ fn awake(now: Instant) -> i64 {
 }
 
 /// The local zone's offset (seconds) at instant `t`, with that date's rules.
-fn offset_at(t: i64) -> i64 {
+pub(crate) fn offset_at(t: i64) -> i64 {
     let c = crate::local_clock::at(t);
     limit::civil_seconds(
         c.year,

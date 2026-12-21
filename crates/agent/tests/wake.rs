@@ -43,7 +43,7 @@ fn open_with(model: &FakeModel, dir: &Path, change: impl FnOnce(&mut Config)) ->
     let wake = Arc::new(move || {
         let _ = tx.lock().unwrap().send(());
     });
-    let mut config = Config::new(Format::Anthropic, &model.url, Secret::new("k"), "sonnet");
+    let mut config = Config::new(Format::Anthropic, &model.url, Secret::new("synthetic-wake-key"), "sonnet");
     config.cwd = dir.to_path_buf();
     config.claude_home = None;
     change(&mut config);
@@ -166,6 +166,24 @@ fn news(model: &FakeModel, n: usize) -> String {
     let body = model.model_requests()[n].json();
     let texts = body["messages"].as_array().unwrap().iter().flat_map(|m| m["content"].as_array().unwrap());
     texts.filter_map(|c| c["text"].as_str()).filter(|t| t.contains("<task-notification>")).collect()
+}
+
+#[test]
+fn a_background_ending_shows_both_ends_and_the_retained_path() {
+    let command = if cfg!(windows) {
+        "while (!(Test-Path 'go')) { Start-Sleep -Milliseconds 50 }; 1..6000 | ForEach-Object { \"line $_\" }"
+    } else {
+        "while [ ! -e go ]; do sleep 0.05; done; seq 1 6000 | sed 's/^/line /'"
+    };
+    let model = FakeModel::start(vec![turn(&[start("log", command)]), say("It runs."), say("It ended.")]);
+    let mut t = open(&model, &folder("long-background"));
+    t.s.send("Run the command");
+    t.turns(1);
+    t.go("go");
+    t.turns(2);
+    let report = news(&model, 2);
+    assert!(report.contains("line 1") && report.contains("line 6000") && !report.contains("line 3000"));
+    assert!(report.contains("full command output saved to"));
 }
 
 #[test]
@@ -565,12 +583,12 @@ fn a_session_reopened_after_its_command_died_is_told_and_waits_for_nothing() {
     t.s.send("well?");
     t.turns(1);
     let news = news(&model, 3);
-    assert!(news.contains("work b1\" ended when the session was closed"), "{news}");
+    assert!(news.contains("work b1\" was interrupted or its ending could not be recovered"), "{news}");
     assert!(!news.contains("work b2\" ended when"), "its end was told before: {news}");
     // Told once, and the new command has an ID of its own.
     t.s.send("again");
     t.turns(2);
-    assert_eq!(sent(&model, 5).matches("ended when the session was closed").count(), 1);
+    assert_eq!(sent(&model, 5).matches("was interrupted or its ending could not be recovered").count(), 1);
     assert_eq!(t.s.shells().last().unwrap().id, "bash_3");
 }
 
@@ -695,7 +713,10 @@ fn a_job_running_when_the_session_closed_can_be_found_again() {
     t.s.send("well?");
     t.turns(1);
     let news = news(&model, 2);
-    assert!(news.contains("cliworkers result job_1-build\" ended when the session was closed"), "{news}");
+    assert!(
+        news.contains("cliworkers result job_1-build\" was interrupted or its ending could not be recovered"),
+        "{news}"
+    );
     assert!(news.contains("keeps its answer under its job ID"), "{news}");
     assert!(sent(&model, 3).contains("All tests pass."));
 }
@@ -769,7 +790,7 @@ fn news_nobody_told_before_the_session_ended_is_saved_and_not_lost() {
         t.turns(1);
         let last = sent(&model, 3);
         assert_eq!(last.matches("<result>\\nbuilt it\\n</result>").count(), 1, "{settle}: {last}");
-        assert!(!last.contains("ended when the session was closed"), "{settle}: {last}");
+        assert!(!last.contains("was interrupted or its ending could not be recovered"), "{settle}: {last}");
     }
 }
 
@@ -868,14 +889,11 @@ fn a_notice_a_failed_request_never_delivered_is_told_again_after_a_compaction() 
     assert_eq!(t.background().len(), 2, "the first one stays on screen; the model reads the second");
 }
 
-/// `reply` with its first piece `delay` later, so that a command the call before it started has
-/// ended by the time the model's next answer is in: its notice comes between two steps.
-fn slow(delay: Duration, reply: Reply) -> Reply {
-    let Reply::Sse(mut chunks) = reply else { return reply };
-    if let Some(first) = chunks.first_mut() {
-        first.0 = delay;
-    }
-    Reply::Sse(chunks)
+/// Let a model answer through only once the previous command has ended.
+/// Process startup on a busy Windows runner can outlast a fixed delay.
+fn gated_failure(id: &str) -> (mpsc::Sender<()>, Reply) {
+    let (tx, rx) = mpsc::channel();
+    (tx, Reply::Gate(rx, Box::new(turn(&[failing(id)]))))
 }
 
 /// A command that fails at once (a shell still takes a second to start on a busy machine).
@@ -886,32 +904,35 @@ fn failing(id: &str) -> Call<'_> {
 
 #[test]
 fn notices_do_not_start_the_model_call_budget_over() {
-    let ids: Vec<String> = (0..12).map(|i| format!("b{i}")).collect();
-    let replies = ids.iter().map(|id| slow(Duration::from_millis(1500), turn(&[failing(id)]))).collect();
+    let (gates, replies): (Vec<_>, Vec<_>) = (0..6).map(|i| gated_failure(&format!("b{i}"))).unzip();
     let model = FakeModel::start(replies);
     let mut t = open_with(&model, &folder("budget"), |c| c.max_turns = 6);
     t.s.send("keep trying");
+    for (i, gate) in gates.into_iter().enumerate() {
+        t.ended(i);
+        gate.send(()).unwrap();
+    }
     t.turns(1);
     assert!(matches!(t.last_end(), Some(End::TurnLimit)), "{:?}", t.events);
     assert_eq!(model.model_requests().len(), 6, "the budget since the user wrote");
     let last = sent(&model, 5);
-    assert!(last.matches("<task-notification>").count() >= 3, "the notices came between the steps: {last}");
+    assert!(last.matches("<task-notification>").count() >= 4, "the notices came between the steps: {last}");
 }
 
 #[test]
 fn a_wake_has_a_budget_of_its_own() {
-    let replies = vec![
-        turn(&[start("b1", &after("a", "built it", 0))]),
-        say("It runs."),
-        slow(Duration::from_millis(1500), turn(&[failing("c1")])),
-        slow(Duration::from_millis(1500), turn(&[failing("c2")])),
-        slow(Duration::from_millis(1500), turn(&[failing("c3")])),
-    ];
+    let mut replies = vec![turn(&[start("b1", &after("a", "built it", 0))]), say("It runs.")];
+    let (gates, calls): (Vec<_>, Vec<_>) = ["c1", "c2", "c3"].into_iter().map(gated_failure).unzip();
+    replies.extend(calls);
     let model = FakeModel::start(replies);
     let mut t = open_with(&model, &folder("wake-budget"), |c| c.wake_turns = 3);
     t.s.send("build");
     t.turns(1);
     t.go("a");
+    for (i, gate) in gates.into_iter().enumerate() {
+        t.ended(i + 1);
+        gate.send(()).unwrap();
+    }
     t.turns(2);
     assert_eq!(t.wakes(), 1);
     assert!(matches!(t.last_end(), Some(End::TurnLimit)), "{:?}", t.events);
@@ -968,15 +989,18 @@ fn a_job_the_model_cancelled_is_not_lost_in_a_reopened_session() {
     t.turns(1);
     t.s.send("cancel the build");
     t.turns(2);
-    t.until("the wait is ended", |t| t.s.shells()[0].ended.is_some());
-    assert_eq!(t.s.shells()[0].ended.as_ref().unwrap().0, Ending::Killed);
+    t.until("the cancelled wait is ended", |t| {
+        t.s.shells().into_iter().any(|shell| {
+            shell.title.contains("job_1-build") && shell.ended.is_some_and(|(ending, _)| ending == Ending::Killed)
+        })
+    });
     drop(t);
     let mut t = open_with(&model, &dir, |c| c.mcp_servers = vec![bridge(&dir)]);
     t.s.send("well?");
     t.turns(1);
     let news = news(&model, 4);
     assert!(!news.contains("job_1-build"), "{news}");
-    assert!(news.contains("job_2-review\" ended when the session was closed"), "{news}");
+    assert!(news.contains("job_2-review\" was interrupted or its ending could not be recovered"), "{news}");
 }
 
 /// A bridge `run` that takes longer than a call may hold the turn still gets its job waited for:
@@ -1049,11 +1073,18 @@ fn a_foreground_command_that_wrote_a_lot_keeps_its_start_and_end() {
     let mut t = open(&model, &folder("big"));
     t.s.send("big");
     t.turns(1);
-    let answer = sent(&model, 1);
-    let at = |needle: &str| answer.find(needle).unwrap_or_else(|| panic!("{needle}: {answer}"));
-    // The command itself is in the request, and ends with THE END too: the answer's end is the last.
-    let end = answer.rfind("THE END").unwrap_or_else(|| panic!("no end: {answer}"));
-    assert!(at("line 0\\") < at("characters cut") && at("characters cut") < end, "{answer}");
+    let request = model.model_requests()[1].json();
+    let answer = request["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .flat_map(|m| m["content"].as_array().unwrap())
+        .find(|c| c["type"] == "tool_result" && c["tool_use_id"] == "f1")
+        .and_then(|c| c["content"].as_str())
+        .expect("the recorded command result");
+    let cut = answer.find("bytes cut; full command output saved to").expect("a path to the saved output");
+    assert!(answer.starts_with("line 0") && cut < answer.find("THE END").unwrap());
+    assert!(answer.lines().count() < 2010, "the preview stays within its line budget");
 }
 
 #[test]
@@ -1095,4 +1126,302 @@ fn a_forks_first_command_has_its_own_notice_and_offset() {
     assert_eq!(news(&model, 7).matches("fresh result").count(), 1);
     assert_eq!(reopened.wakes(), 0);
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_failed_model_switch_rechecks_waiting_news() {
+    let model = FakeModel::start(vec![turn(&[start("b", &after("a", "ok", 0))]), say("running"), say("done")]);
+    let mut t = open(&model, &folder("switch-failed"));
+    t.s.send("start");
+    t.turns(1);
+    t.s.switching(true);
+    t.go("a");
+    t.ended(1);
+    t.calm();
+    assert_eq!(t.wakes(), 0);
+    t.s.switching(false);
+    t.turns(2);
+    assert_eq!(t.wakes(), 1);
+}
+
+#[test]
+fn invalid_selection_gate_suspends_all_automatic_sends_until_cleared() {
+    let model =
+        FakeModel::start(vec![turn(&[start("b", &after("a", "ok", 0))]), say("running"), say("woke"), say("title")]);
+    let mut t = open(&model, &folder("invalid-gate"));
+    t.s.send("start");
+    t.turns(1);
+    let summary_cancel = t.s.idle_summary_cancel();
+    assert!(!summary_cancel.is_cancelled());
+
+    // Enter switching, then invalidate and clear switching: the gate stays closed.
+    t.s.switching(true);
+    t.s.selection_invalid(true);
+    t.s.switching(false);
+    assert!(summary_cancel.is_cancelled(), "invalidation cancels in-flight idle summaries");
+    assert!(t.s.is_suspended() && t.s.is_selection_invalid());
+    assert!(t.s.automatic().is_err());
+    assert!(t.s.begin_review().is_err());
+    assert!(!t.s.send_if_idle("goal"));
+    assert!(!t.s.try_send_with_id("staged".into(), "staged", None).unwrap());
+    assert!(!t.s.try_send_handover_with_id("handover".into(), "handover", None).unwrap());
+    t.s.name_itself();
+
+    // Background completion arrives while invalid: must not wake the session.
+    t.go("a");
+    t.ended(1);
+    t.calm();
+    assert_eq!(t.wakes(), 0);
+    assert_eq!(model.model_requests().len(), 2, "no wake, title, or automatic send while invalid");
+
+    // Clearing invalidation reopens the single gate: waiting news wakes and title runs.
+    t.s.selection_invalid(false);
+    assert!(!t.s.is_suspended());
+    t.turns(2);
+    assert_eq!(t.wakes(), 1);
+    t.s.name_itself();
+    t.until("title", |t| t.s.title().is_some());
+    assert_eq!(model.model_requests().len(), 4);
+}
+
+#[test]
+fn invalid_selection_lets_running_turn_finish_holds_queue_and_controls_do_not_hang() {
+    let (release, gate) = std::sync::mpsc::channel();
+    let model = FakeModel::start(vec![fake::Reply::Gate(gate, Box::new(say("running turn done"))), say("side answer")]);
+    let mut t = open(&model, &folder("invalid-running"));
+    t.s.send("first turn");
+    t.until("first in flight", |_| model.model_requests().len() == 1);
+    let queued = t.s.send("queued while running");
+
+    t.s.selection_invalid(true);
+    release.send(()).unwrap();
+    t.turns(1);
+    assert!(
+        t.events.iter().any(|e| matches!(e, Event::Unsent(items) if items.iter().any(|i| i.id == queued))),
+        "queued prompt must be returned unsent when selection becomes invalid"
+    );
+    assert_eq!(model.model_requests().len(), 1, "queued prompt must not run on A");
+
+    // Side question, Stop and closing do not hang while invalid.
+    assert_eq!(t.s.side_question("Quick check".into()).run().unwrap().text, "side answer");
+    t.s.stop();
+    drop(t);
+}
+
+#[test]
+fn background_shell_ending_during_reopen_file_wakes_replacement_once() {
+    let model_a = FakeModel::start(vec![turn(&[start("b1", &after("go", "ENDED_DURING_SWITCH", 0))]), say("running")]);
+    let model_b = FakeModel::start(vec![say("handled on B"), say("unexpected second wake")]);
+    let dir = folder("reopen-during-exit");
+    let mut t = open(&model_a, &dir);
+    t.s.send("start");
+    t.turns(1);
+    assert!(t.s.shells().iter().any(|s| s.id == "bash_1" && s.ended.is_none()));
+
+    // Trigger the shell exit right as reopen_file runs (raced with replacement).
+    let trigger_dir = dir.clone();
+    let racer = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(10));
+        let _ = std::fs::write(trigger_dir.join("go"), "go");
+    });
+
+    let (tx, rx) = mpsc::channel();
+    let tx = std::sync::Mutex::new(tx);
+    let wake = Arc::new(move || {
+        let _ = tx.lock().unwrap().send(());
+    });
+    let mut next_config = Config::new(Format::Anthropic, &model_b.url, Secret::new("synthetic-wake-key-b"), "sonnet");
+    next_config.cwd = dir.clone();
+    next_config.claude_home = None;
+    let next = t.s.reopen_file(next_config, wake, None).unwrap();
+    drop(t);
+    racer.join().unwrap();
+
+    let mut next_tab = Tab { s: next, woke: rx, events: Vec::new(), dir: dir.clone(), hold: "AskUserQuestion" };
+    next_tab.s.recheck_wake();
+    next_tab.turns(1);
+    assert_eq!(next_tab.wakes(), 1, "replacement must wake exactly once for the command ending during switch");
+    assert!(
+        next_tab.s.shells().iter().any(|s| s.id == "bash_1" && matches!(s.ended, Some((Ending::Exit(0), _)))),
+        "real Exit(0) must be recorded instead of Lost: {:?}",
+        next_tab.s.shells()
+    );
+    assert!(
+        model_b.model_requests()[0].json()["messages"].to_string().contains("ENDED_DURING_SWITCH"),
+        "replacement must receive the command's real output"
+    );
+    next_tab.calm();
+    assert_eq!(model_b.model_requests().len(), 1, "no duplicate wake on B");
+    assert_eq!(model_a.model_requests().len(), 2, "old session must not wake");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn background_shell_keeps_identity_capture_and_read_ranges_across_reopen_file() {
+    // Emit markers dynamically so the Bash command text never contains the literal marker strings.
+    let script = if cfg!(windows) {
+        "Write-Output ('FIRST_PART_' + 'MARKER'); \
+         Set-Content -Path 'ready1' -Value '1'; \
+         while (!(Test-Path 'go1')) { Start-Sleep -Milliseconds 30 }; \
+         1..500 | ForEach-Object { Write-Output ('padA_' + $_ + '_' + ('a' * 60)) }; \
+         Write-Output ('MIDDLE_LOG_' + 'MARKER'); \
+         1..500 | ForEach-Object { Write-Output ('padB_' + $_ + '_' + ('b' * 60)) }; \
+         Set-Content -Path 'ready2' -Value '1'; \
+         while (!(Test-Path 'go2')) { Start-Sleep -Milliseconds 30 }; \
+         Write-Output ('FINAL_EXIT_' + 'MARKER'); exit 0"
+    } else {
+        "printf 'FIRST_PART_%s\\n' MARKER; \
+         touch ready1; \
+         while [ ! -e go1 ]; do sleep 0.03; done; \
+         i=0; while [ $i -lt 500 ]; do printf 'padA_%d_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\\n' $i; i=$((i+1)); done; \
+         printf 'MIDDLE_LOG_%s\\n' MARKER; \
+         i=0; while [ $i -lt 500 ]; do printf 'padB_%d_bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\\n' $i; i=$((i+1)); done; \
+         touch ready2; \
+         while [ ! -e go2 ]; do sleep 0.03; done; \
+         printf 'FINAL_EXIT_%s\\n' MARKER; exit 0"
+    };
+    let read_all = |id: &str| turn(&[Call(id, "BashOutput", json!({"bash_id": "bash_1"}))]);
+    let read_filter =
+        |id: &str, pat: &str| turn(&[Call(id, "BashOutput", json!({"bash_id": "bash_1", "filter": pat}))]);
+    let model_a =
+        FakeModel::start(vec![turn(&[start("b1", script)]), say("Started."), read_all("r1"), say("Read first part.")]);
+    let model_b = FakeModel::start(vec![
+        read_filter("r2", "MIDDLE_LOG_MARKER"),
+        say("Filtered."),
+        read_filter("r3", "FIRST_PART_MARKER"),
+        say("Re-read from start."),
+        say("Fresh prompt."),
+        say("Unexpected wake after undo of launch."),
+    ]);
+    let dir = folder("reopen-identity");
+    let mut t = open(&model_a, &dir);
+    t.s.send("start");
+    t.turns(1);
+    t.until("shell produced first part", |_| dir.join("ready1").exists());
+
+    // First BashOutput advances the read offset past FIRST_PART_MARKER before the model switch.
+    t.s.send("read1");
+    t.turns(2);
+
+    // Switch models on the same history file while bash_1 is still running.
+    let (tx, rx) = mpsc::channel();
+    let tx = std::sync::Mutex::new(tx);
+    let wake = Arc::new(move || {
+        let _ = tx.lock().unwrap().send(());
+    });
+    let mut next_config = Config::new(Format::Anthropic, &model_b.url, Secret::new("synthetic-id-key-b"), "sonnet");
+    next_config.cwd = dir.clone();
+    next_config.claude_home = None;
+    let next = t.s.reopen_file(next_config, wake, None).unwrap();
+    drop(t);
+    let mut next_tab = Tab { s: next, woke: rx, events: Vec::new(), dir: dir.clone(), hold: "AskUserQuestion" };
+
+    // Produce >60KB with MIDDLE_LOG_MARKER in the middle (outside retained head+tail preview).
+    std::fs::write(dir.join("go1"), "go").unwrap();
+    next_tab.until("shell produced large middle output", |_| dir.join("ready2").exists());
+
+    // 1. Full capture log must remain available to BashOutput (not degraded to retained preview).
+    next_tab.s.send("filter");
+    next_tab.turns(1);
+    let tool_out = |req_idx: usize, call_id: &str| -> String {
+        model_b.model_requests()[req_idx].json()["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .flat_map(|m| m["content"].as_array().into_iter().flatten())
+            .filter(|b| b["type"] == "tool_result" && b["tool_use_id"] == call_id)
+            .map(|b| b["content"].to_string())
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    let filtered = tool_out(1, "r2");
+    assert!(
+        filtered.contains("MIDDLE_LOG_MARKER"),
+        "full capture log must be searchable after reopen_file: {filtered}"
+    );
+    assert!(
+        !filtered.contains("The full command log is unavailable here"),
+        "reopen_file must not degrade BashOutput to retained preview: {filtered}"
+    );
+
+    // 2. Undoing read1 must restore the earlier read range (byte 0), not clamp to transferred_read.
+    let shown = next_tab.s.shown();
+    let read1_prompt = shown.iter().rfind(|s| matches!(&s.kind, ShownKind::Prompt(p) if p == "read1")).unwrap();
+    next_tab.s.stage_undo(read1_prompt.message_id.as_ref().unwrap(), false).unwrap();
+    let boundary = next_tab.s.undo_boundary().unwrap();
+    next_tab.s.try_send("read_again", Some(&boundary)).unwrap();
+    next_tab.turns(2);
+    let reread = tool_out(3, "r3");
+    assert!(
+        reread.contains("FIRST_PART_MARKER"),
+        "undoing read1 after reopen_file must restore byte-0 read range: {reread}"
+    );
+    assert!(
+        !reread.contains("The full command log is unavailable here"),
+        "reread after undo must still use the full capture log: {reread}"
+    );
+
+    // 3. Undoing the prompt that launched bash_1 must prevent its completion from waking the agent.
+    let shown = next_tab.s.shown();
+    let start_prompt = shown.iter().find(|s| matches!(&s.kind, ShownKind::Prompt(p) if p == "start")).unwrap();
+    next_tab.s.stage_undo(start_prompt.message_id.as_ref().unwrap(), false).unwrap();
+    let boundary = next_tab.s.undo_boundary().unwrap();
+    next_tab.s.try_send("fresh", Some(&boundary)).unwrap();
+    next_tab.turns(3);
+    let reqs_before_exit = model_b.model_requests().len();
+    std::fs::write(dir.join("go2"), "go").unwrap();
+    next_tab.until("undone shell exited", |tab| {
+        tab.s.shells().iter().any(|s| s.id == "bash_1" && matches!(s.ended, Some((Ending::Exit(0), _))))
+    });
+    next_tab.calm();
+    assert_eq!(
+        model_b.model_requests().len(),
+        reqs_before_exit,
+        "completion of a shell whose launching prompt was undone must not wake the agent"
+    );
+    drop(next_tab);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn title_consumes_a_call_and_cannot_exceed_the_limit() {
+    for limit in [1, 2] {
+        let model = FakeModel::start(vec![say("ok"), say("title")]);
+        let mut t = open_with(&model, &folder(&format!("title-{limit}")), |c| c.max_turns = limit);
+        t.s.send("start");
+        t.turns(1);
+        t.s.name_itself();
+        if limit == 2 {
+            t.until("title", |t| t.s.title().is_some());
+        } else {
+            t.calm();
+        }
+        assert!(t.s.automatic().is_err());
+        assert_eq!(model.model_requests().len(), limit as usize);
+    }
+}
+
+#[test]
+fn stop_cancels_in_flight_title_request() {
+    let (release_title, title_gate) = std::sync::mpsc::channel();
+    let model = FakeModel::start(vec![
+        say("ok"),
+        fake::Reply::Gate(title_gate, Box::new(say("Late title"))),
+        say("second"),
+        say("Real title"),
+    ]);
+    let mut t = open(&model, &folder("stop-title"));
+    t.s.send("first");
+    t.turns(1);
+    t.s.name_itself();
+    t.until("title request reached model", |_| model.model_requests().len() >= 2);
+    t.s.stop();
+    let _ = release_title.send(());
+    t.calm();
+    assert!(t.s.title().is_none(), "in-flight title cancelled by Stop must not land");
+    // A later user turn lifts Stop and can still title the conversation.
+    t.s.send("second");
+    t.turns(2);
+    t.s.name_itself();
+    t.until("title landed after next prompt", |t| t.s.title().as_deref() == Some("Real title"));
 }

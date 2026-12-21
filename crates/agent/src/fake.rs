@@ -61,11 +61,14 @@ impl Reply {
 }
 
 type Pages = Arc<Mutex<HashMap<String, String>>>;
+type HandlerFn = Box<dyn Fn(&Recorded) -> Reply + Send + Sync>;
+type Handler = Arc<Mutex<Option<HandlerFn>>>;
 
 pub struct FakeModel {
     pub url: String,
     requests: Arc<Mutex<Vec<Recorded>>>,
     script: Arc<Mutex<VecDeque<Reply>>>,
+    handler: Handler,
     /// The answer to `GET /v1/models` (status and body); none gives a 404.
     models: Arc<Mutex<Option<(u16, String, bool)>>>,
     /// What other GETs answer, by path without its query (a sign-in server's discovery document).
@@ -76,27 +79,46 @@ pub struct FakeModel {
 
 impl FakeModel {
     pub fn start(script: Vec<Reply>) -> FakeModel {
+        Self::start_with(script, None)
+    }
+
+    pub fn start_dynamic(handler: impl Fn(&Recorded) -> Reply + Send + Sync + 'static) -> FakeModel {
+        Self::start_with(Vec::new(), Some(Box::new(handler)))
+    }
+
+    fn start_with(script: Vec<Reply>, initial_handler: Option<HandlerFn>) -> FakeModel {
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
         let url = format!("http://{}", listener.local_addr().unwrap());
         let requests = Arc::new(Mutex::new(Vec::new()));
         let script = Arc::new(Mutex::new(VecDeque::from(script)));
+        let handler: Handler = Arc::new(Mutex::new(initial_handler));
         let models = Arc::new(Mutex::new(None));
         let pages = Pages::default();
         let recording = Arc::new(std::sync::atomic::AtomicBool::new(true));
-        let (reqs, scr, list, rec) = (requests.clone(), script.clone(), models.clone(), recording.clone());
+        let (reqs, scr, hdl, list, rec) =
+            (requests.clone(), script.clone(), handler.clone(), models.clone(), recording.clone());
         let others = pages.clone();
         thread::Builder::new()
             .name("fake-model".into())
             .spawn(move || {
                 for stream in listener.incoming() {
                     let Ok(stream) = stream else { break };
-                    let (reqs, scr, list, rec) = (reqs.clone(), scr.clone(), list.clone(), rec.clone());
+                    let (reqs, scr, hdl, list, rec) =
+                        (reqs.clone(), scr.clone(), hdl.clone(), list.clone(), rec.clone());
                     let others = others.clone();
-                    thread::spawn(move || serve(stream, &reqs, &scr, &list, &others, &rec));
+                    thread::spawn(move || serve(stream, &reqs, &scr, &hdl, &list, &others, &rec));
                 }
             })
             .unwrap();
-        FakeModel { url, requests, script, models, pages, recording }
+        FakeModel { url, requests, script, handler, models, pages, recording }
+    }
+
+    pub fn set_handler(&self, handler: impl Fn(&Recorded) -> Reply + Send + Sync + 'static) {
+        *self.handler.lock().unwrap() = Some(Box::new(handler));
+    }
+
+    pub fn clear_requests(&self) {
+        self.requests.lock().unwrap().clear();
     }
 
     /// Whether requests are kept for [`Self::requests`] (on at the start).
@@ -138,6 +160,7 @@ fn serve(
     stream: TcpStream,
     requests: &Mutex<Vec<Recorded>>,
     script: &Mutex<VecDeque<Reply>>,
+    handler: &Handler,
     models: &Mutex<Option<(u16, String, bool)>>,
     pages: &Mutex<HashMap<String, String>>,
     recording: &std::sync::atomic::AtomicBool,
@@ -171,11 +194,12 @@ fn serve(
         if reader.read_exact(&mut body).is_err() {
             return;
         }
+        let recorded = Recorded { method: method.clone(), path: path.clone(), headers, body };
         let page =
             pages.lock().unwrap().get(path.split('?').next().unwrap_or_default()).filter(|_| method == "GET").cloned();
         let listing = method == "GET" && path.trim_end_matches('/').ends_with("/models");
         let reply = if method == "POST" {
-            script.lock().unwrap().pop_front()
+            script.lock().unwrap().pop_front().or_else(|| handler.lock().unwrap().as_ref().map(|h| h(&recorded)))
         } else if let Some(body) = page {
             Some(Reply::Status { status: 200, headers: Vec::new(), body })
         } else if listing {
@@ -192,7 +216,7 @@ fn serve(
             let _ = release.recv();
         }
         if recording.load(std::sync::atomic::Ordering::Relaxed) {
-            requests.lock().unwrap().push(Recorded { method: method.clone(), path, headers, body });
+            requests.lock().unwrap().push(recorded);
         }
         if !answer(&mut writer, reply) {
             return;
@@ -356,10 +380,19 @@ pub fn responses_turn(text_pieces: &[&str], calls: &[Call], usage: Tokens) -> Re
     Reply::Sse(out)
 }
 
-/// Anthropic Messages: `message_start` with the input and cache counts, text in pieces, each
-/// tool call whole (its arguments in one `input_json_delta`), then `message_delta` with the stop
-/// reason and the output count.
+/// Anthropic Messages: `message_start` with the input and cache counts, optional thinking block,
+/// text in pieces, each tool call whole (its arguments in one `input_json_delta`), then
+/// `message_delta` with the stop reason and the output count.
 pub fn anthropic_turn(text_pieces: &[&str], calls: &[Call], usage: Tokens) -> Reply {
+    anthropic_turn_with_thought(None, text_pieces, calls, usage)
+}
+
+pub fn anthropic_turn_with_thought(
+    thought: Option<&str>,
+    text_pieces: &[&str],
+    calls: &[Call],
+    usage: Tokens,
+) -> Reply {
     let mut out = Vec::new();
     let ev = |name: &str, data: Value| (now(), format!("event: {name}\ndata: {data}\n\n"));
     out.push(ev(
@@ -371,6 +404,22 @@ pub fn anthropic_turn(text_pieces: &[&str], calls: &[Call], usage: Tokens) -> Re
                          "cache_creation_input_tokens": usage.cache_write}}}),
     ));
     let mut index = 0;
+    if let Some(thought) = thought {
+        out.push(ev(
+            "content_block_start",
+            json!({"type": "content_block_start", "index": index, "content_block": {"type": "thinking", "thinking": ""}}),
+        ));
+        out.push(ev(
+            "content_block_delta",
+            json!({"type": "content_block_delta", "index": index, "delta": {"type": "thinking_delta", "thinking": thought}}),
+        ));
+        out.push(ev(
+            "content_block_delta",
+            json!({"type": "content_block_delta", "index": index, "delta": {"type": "signature_delta", "signature": "sig_fake"}}),
+        ));
+        out.push(ev("content_block_stop", json!({"type": "content_block_stop", "index": index})));
+        index += 1;
+    }
     if !text_pieces.is_empty() {
         out.push(ev(
             "content_block_start",

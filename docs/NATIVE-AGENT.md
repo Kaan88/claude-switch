@@ -134,6 +134,13 @@ skills, and the tools of the tab's MCP servers.
   A command that the safety checks call dangerous, or can't read, always asks. Settings ›
   Native agent lists the saved rules, each with Remove. The tab's menu also has
   **Allow edits in this folder without asking**, for Write and Edit only.
+- **Auto mode approval.** When a Bash command needs approval, you can allow it once, allow the
+  exact command in the open session, save a rule if the existing safety checks allow it, or reject
+  it. Approval keeps the command, folder, sandbox and network access shown when it asked. The
+  headless agent declines calls that need approval. On Linux, a sandboxed command can change
+  the permissions of files you own outside the project. Landlock still blocks writes to their
+  contents.
+- Git keeps its configured SSH command. Native Bash adds BatchMode to recognized OpenSSH commands inherited through GIT_SSH_COMMAND.
 - **Background commands** show in the Shells panel (see "Background work"). Agents combines subagents and worker jobs.
   Both panels put active entries first and sort by recency. New entries above the visible cards
   keep the reader's place.
@@ -145,6 +152,26 @@ skills, and the tools of the tab's MCP servers.
   shared temporary folders (such as `/tmp`). If you allow network access, commands can send what they read and accept
   incoming connections. [Windows auto mode](NATIVE-WINDOWS-SANDBOX.md) is unavailable
   in this release.
+- **Background commands** show in the Shells panel (see "Background work").
+- **Commands run unattended.** Input is closed, PowerShell is noninteractive, and common pager,
+  editor, Git and SSH credential prompts are disabled. Pass required input as arguments or through
+  an explicit pipe or redirection.
+- **Long command output** shows the start and end, up to 50 KiB or 2,000 lines. Read can open the user-only
+  cache log for seven days. At 200 MB per command, the log keeps the first and latest output
+  and reports dropped bytes. Shell logs and background archives share one 2 GB user cache.
+  Cleanup protects command logs until their result can read the output.
+  Saving stops if less than 5 GB of disk space would remain. The model still sees a bounded preview.
+  Read, Grep and Glob can access a
+  session's own command logs and its subagents' logs.
+  Seven-day retention starts once each command finishes.
+- **Undo** keeps a file if it was changed outside the tools between edits in the same turn.
+- **Pictures and PDFs.** Read and the conversation history follow the same picture rules.
+  Custom endpoints may send pictures to model aliases the catalogue does not know.
+  Catalogue providers require confirmed picture support. Text-only models see an omission
+  marker for pictures. Read accepts PNG, JPEG, GIF or WebP files up to 5 MiB.
+  It extracts text from PDFs up to 16 MiB in a separate process
+  with an eight-second deadline and a 384 MiB memory limit (a cumulative allocation budget on macOS). Use `pages` with a page
+  number or range such as `3-8`, up to 20 pages at a time.
 
 **SessionHistory** searches earlier messages for words or reads a numbered range. It returns
 up to 12,000 characters at a time, with an offset for the next page. It only sees this conversation
@@ -155,6 +182,7 @@ asks for permission. Search and read return only model-visible text with the end
 The agent need not wait for a long command, a long call of an MCP server or a worker's job. It goes
 on, or ends its turn, and is told when the work ends.
 
+- **Subagents** wait by default. Task returns a subagent ID. Pass it as `resume` in the same open session for another turn with the original model, tools and history. With `run_in_background` the answer comes as a notification, also when a slow call of the same step delays its saving. Permission questions still come to you. Stop ends these children too.
 - **Commands:** started in the background, or moved there when they reach their time limit (2
   minutes unless the call says otherwise, 10 at most). A moved command is ended after 4 hours; one
   started in the background may be a server and has no limit.
@@ -166,14 +194,22 @@ While a turn runs, the news goes in after the current step. When the tab is idle
 and a small "Task notification" line in the chat says why. Endings close together make one message.
 Text in the message box is not touched. You are notified at the end of that turn as of any other.
 
-The news is not your message, so it does not start a turn's budget of model calls over: the budget
-counts from the last message you wrote. A turn that only news starts may make 40 model calls of its
-own. You are told when a turn stops at either limit, and nothing starts by itself after that.
+Stop or Undo during an automatic summary discards it. A handover you asked for goes on once its summary is written;
+the new session then waits for you.
+
+The tab can make up to 1,000 model calls after each message you write. This includes calls by
+subagents, goal rounds, reviews, the title request and scheduled continuations. The count starts
+over when your message enters the conversation, including while a turn is running. Taking a queued
+message back leaves the count alone. The count survives a restart or model change. Subagents
+leave the last 20 calls for the parent to finish and report. The limit notice lists the calls by use. A turn started by background news can use up to 40 of those calls. At the limit the goal
+pauses and the tab waits for you.
 
 Nothing starts by itself after **Stop**, after a failed turn (an error, a used-up limit, the limit of
 model calls), while a question or permission waits for you, while an undo is staged, or in a tab just
 opened. The news then comes with your next message, or once the question is answered or the undo
 redone. Work the agent ended, or whose end it has read, is not told of.
+Permission prompts and turn endings are published after the session changes state. An answer or
+new prompt can act on that state as soon as the pane receives the event.
 
 Such a turn may do no more than any other: the same rules and questions apply. Output is passed on as
 data, marked as not coming from you.
@@ -181,7 +217,7 @@ data, marked as not coming from you.
 Each end reaches the model once. A telling counts only when it is in what the model reads: what a
 compaction hides before the model answered, what an undo takes out, what could not be saved, is told
 again. Stop holds back results from work running at that moment until your next message is saved.
-Starting other work or switching models does not release them. When you close the tab, pick another
+Starting other work, resuming a goal or switching models does not release them. When you close the tab, pick another
 model or write a handover, the tab saves the results first. If saving fails, the tab stays open so
 you can retry.
 
@@ -194,11 +230,13 @@ When a handover is ready, a separate notice brings the new session the results t
 ### How it works
 
 - `tools/shells.rs` is the session's ledger. Each start, change to a worker wait, cancellation and
-  end is a native record in the session file. The same writer and pending queue as for tool results
-  save them in order. Reopening restores completed work even when its notice is still visible.
-  A start with no end is reported as lost. The launching message distinguishes a pending tool
-  response from an undone start, even when a provider reuses a call ID. Each stopped run records
-  how many saved user submissions will release it. Automatic rounds do not advance that count.
+  end is a native record in the session file, a subagent's background run included. The same writer
+  and pending queue as for tool results save them in order. Reopening restores completed work even
+  when its notice is still visible. A start with no end is reported as lost. The launching message
+  distinguishes a pending tool response from an undone start, even when a provider reuses a call ID.
+  Each stopped run records how many saved user submissions will release it. Automatic rounds do not
+  advance that count, so a goal that is set or resumed after Stop goes on with new work while what
+  Stop held back waits for the user's message.
 - Output stays available by ID. Memory holds the first 16 KB and a rolling tail of about 1 MB.
   Results over 32 KiB keep a bounded prefix on disk and the end in the ledger, up to 200 MB
   together. The writer masks sensitive text in place and moves the file to `<session>.undo/work`.
@@ -214,9 +252,12 @@ When a handover is ready, a separate notice brings the new session the results t
   lift Stop, even if held, restored and retried after a failed save, or sent later from the
   checkpoint saved before it left. Publication and switching
   share a lock so no ending can arrive between that last check and the switch.
-- `budget.rs` counts the model calls of a turn from the last message the user wrote (after oi-kit's
-  `max_turns`, Apache-2.0); a notice is not the user's message. `Config::wake_turns` is what a turn
-  that only a notice started may do.
+- `session/autonomy.rs` admits automatic work (a goal's round, a review, a wake) and counts the
+  tab's model calls at dispatch, shared with the subagents, the reviewer and the title request; the
+  history records the count. Only one writer can hold a conversation file, and automatic work checks
+  that the file still holds what the tab read and wrote: the file's end and time at once, and, when
+  only the time moved, the whole file compared off the thread. `budget.rs` also keeps a turn that
+  only news started to `Config::wake_turns` calls.
 - The message has Claude Code's `<task-notification>` shape and `origin`, which Switch's transcript
   readers know. In a running turn it is wrapped in `<system-reminder>`, as a steered message is.
 - Each call shares ownership of its server process. A handover reuses a running server when
@@ -246,6 +287,22 @@ When a handover is ready, a separate notice brings the new session the results t
   `shell/result.ts` and PR #63699, read at `c3a0e3dea16b`. Its issue #55981 (a report beside the
   answer to a question confused the model) is why answers come first.
 
+## Goals
+
+Choose **Set goal…** in a native tab's menu. The tab starts work when idle. Each finished round gets a separate review. A missing result starts another round with what is missing. A blocker, a failed review, two rounds without progress or the round limit pauses the goal. The limit uses the goal setting in Settings › Chat (five by default, counting the first round).
+
+Use **Pause**, **Edit goal…** or **Clear goal** above the toolbar or in the tab menu. Pause leaves the current turn to finish. Stop pauses the goal, ends the turn and all subagents, and cancels any planned continuation. A command can finish in the background. Its result waits for your next message. Undo removes the subagents started in the undone turns. Questions and permissions wait for your answer as usual. Switch keeps the goal text in the session's marks and reopens it paused. Setting or resuming a goal after Stop starts a fresh round count and uses the remaining model calls. Work that ran when you stopped still waits for a message of your own, also inside the goal's rounds; work the goal starts itself is told as usual. While a goal is active, the title request waits for it. At the call limit, **Resume with fresh budget** starts a new allowance. The estimated cost includes reviews at the reviewer's price.
+
+**Settings › Native agent › Goal reviewer** defaults to the model, address and account the tab is using. A model change takes effect before the next round. Starting or resuming a goal uses the selected reviewer. It receives only the goal and bounded recent results as data in a separate request without tools.
+
+## Usage limits
+
+After a usage limit, **Try again** continues the interrupted task. When the provider gives a reset time and Switch can identify the account, **Continue at HH:MM** schedules one continuation at that local time. The notice uses the provider’s time zone when given and local time otherwise. It shows the local date for another day. Past or unknown reset times and waits longer than eight days leave only Try again. Nothing is scheduled until you choose it. **Cancel**, Stop, sending a message or changing models cancels it. A repeated limit needs a new choice. A paused goal stays paused.
+
+The saved tab carries the choice across a restart. If the tab is more than 30 minutes late, it waits for you to choose **Try again**. Reopening a conversation separately does not schedule anything. Switch checks the session, last failed turn, folder, endpoint, model and sign-in or API key again. A changed credential invalidates the choice. Anonymous endpoints offer only **Try again**. For gateways, Switch can identify the gateway credential only. A gateway must keep that credential tied to the same upstream account.
+
+Explicit reset fields in provider errors, timestamps and Claude's local reset notices are supported. An ordinary retry delay does not count as a reset time.
+
 ## In the tab
 
 - `/model` and the model picker move the tab to another model or effort once its turn is over.
@@ -255,6 +312,7 @@ When a handover is ready, a separate notice brings the new session the results t
   Approvals and questions from a reopened session appear first so you can answer them.
 - `/sessions` lists the folder's native sessions. They also show in the Sessions list and Ctrl+K.
 - `/undo` and `/redo` put back the files Write and Edit changed, from copies kept per turn.
+  This includes Write and Edit calls made by a subagent in that turn. Bash changes are outside undo.
   The tab asks before a send makes a staged undo final. A headless job reports that the undo
   needs confirmation and leaves it staged. Changes made by Bash commands are not undone.
 - Recovered drafts fill an empty message box. Extra drafts stay below the conversation with
@@ -264,6 +322,9 @@ When a handover is ready, a separate notice brings the new session the results t
 - `/mcp` lists the tab's MCP servers, and `/mcp allow NAME` lets one of the folder's
   `.mcp.json` servers run.
 - `/compact` writes a summary and goes on from it in the same session (below).
+- An answer streams into the tab as the model writes it. If the turn then fails before the answer is saved (the disk
+  full, the gateway gone), the text stays on screen and the notice says it was not saved: copy it if you need it, as it
+  is in no file. A turn that ends any other way saved what it streamed.
 - Custom commands come from Claude Code's folders, `~/.claude/commands` and the project's
   `.claude/commands`; agents from `.claude/agents`; skills from `.claude/skills`. `$ARGUMENTS` and
   `$1` to `$9` work. Claude Code's `!` commands and `@` files stay plain text.
@@ -338,6 +399,9 @@ asks, so running a script that comes with a skill kept there asks each time.
 
 Settings › Native agent has Switch's own list of MCP servers, which can copy OpenCode's once. A
 project's `.mcp.json` server runs only after `/mcp allow`, and asks again if its command changes.
+If a server disconnects, its next tool call gets one connection attempt with a 30-second limit.
+A call interrupted by the disconnect is never replayed. The original tool list stays fixed for
+the session.
 
 **Chrome and Firefox in native tabs** turns on OpenCode Browse, when it is installed. Reading a
 page runs without asking; acting on one asks.
@@ -521,6 +585,7 @@ cargo run --release -p claude-switch-agent --example cache_trial -- \
   endpoints, never to a provider of the list.
 - Picture attachments use image parts. A path in message text stays text. Models known to take
   only text get an image omission marker in replayed history.
+- Goal reviews use the selected reviewer model on the tab’s endpoint.
 - WebFetch fetches the address the model asks for, after you allow it.
 - WebSearch sends the query to your search provider, after you allow it.
 - The handover writer in Settings receives assistant text, focus and tool categories. Only the
@@ -530,7 +595,7 @@ cargo run --release -p claude-switch-agent --example cache_trial -- \
 ## Where things are kept
 
 - Conversations: `<settings folder>/native/<folder>/<session>.jsonl`, in Claude Code's record
-  shape, so Switch's own session tools read them.
+  shape, so Switch's own session tools read them. Only one session can write each file.
 - Undo copies: beside the conversation, per turn.
 - Your global instructions and skills: `AGENTS.md` and `skills` in the settings folder.
 - Keys and sign-ins: the system's credential store.

@@ -511,6 +511,7 @@ pub struct Outgoing {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Decision {
     Once,
+    ForSession,
     Always,
     Reject,
 }
@@ -533,6 +534,7 @@ pub struct PermissionAsk {
     pub resources: Vec<String>,
     /// What "Always" would allow from now on in this project. Empty: there is no Always.
     pub save: Vec<String>,
+    pub for_session: bool,
     pub message: Option<String>,
     /// True when the whole scope could not be kept (too many entries, a non-string entry, or cut
     /// text). The core refuses `Decision::Once` and `Decision::Always`; `Decision::Reject` stays
@@ -680,6 +682,12 @@ pub struct RequestList {
 /// Everything the pane shows beside the conversation. Sent whole when any of it changes.
 #[derive(Clone, Debug, PartialEq, Eq, Default)]
 pub struct Status {
+    pub(crate) native_limit: Option<crate::native_chat::limit::Line>,
+    pub(crate) native_goal: Option<crate::native_chat::goal::Line>,
+    /// A pending model switch is waiting for an in-flight summary to finish.
+    pub(crate) native_switch_waiting: bool,
+    /// A requested handover is waiting for running subagents to finish.
+    pub(crate) native_handover_waiting: bool,
     /// Unfinished answer and reasoning parts in the visible transcript.
     pub streaming: Vec<ItemId>,
     pub link: LinkState,
@@ -923,6 +931,10 @@ impl Drop for SideJob {
 /// The window's end of a chat. Nothing here blocks; dropping it detaches the tab and leaves the
 /// session running in OpenCode.
 pub trait Port: Send {
+    fn native_endpoint(&self, _pending: bool) -> Option<claude_switch_core::config::Endpoint> {
+        None
+    }
+
     /// Queues `command` for the chat. Returns `false` if it could not be accepted (queue full or
     /// hub gone).
     #[must_use]
@@ -941,6 +953,17 @@ pub trait Port: Send {
     /// Startup may defer its first updates for a model switch if the pane can be replaced.
     fn drain_with_switch_blocked(&self, _blocked: &dyn Fn() -> bool) -> Vec<Update> {
         self.drain()
+    }
+
+    /// Unsent messages held inside the port itself (including restored prompts not yet drained to
+    /// the pane during a deferred startup switch).
+    fn native_unsent(&self) -> Vec<Unsent> {
+        Vec::new()
+    }
+
+    /// Whether `id` is already held (or a draft) inside the port itself.
+    fn native_is_held(&self, _id: &str) -> bool {
+        false
     }
 }
 

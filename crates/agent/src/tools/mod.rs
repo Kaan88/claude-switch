@@ -17,14 +17,19 @@ use serde_json::Value;
 use crate::store::Loaded;
 
 pub mod bash;
+mod capture;
+mod capture_budget;
+pub(crate) mod capture_space;
 mod edit;
 pub mod fetch;
+mod git_ssh;
 mod glob;
 pub use glob::walker_for;
 mod grep;
 mod loads;
 pub mod question;
 mod read;
+pub(crate) mod read_media;
 pub(crate) mod recall;
 pub mod search;
 pub mod shells;
@@ -55,16 +60,23 @@ pub struct Context {
     undo: Option<Arc<crate::undo::Undo>>,
     /// The prompt whose turn the tools run in (its message id).
     anchor: Mutex<Option<String>>,
-    /// The session's rules: whether the tab is in auto mode, so Bash runs sandboxed.
-    rules: Option<crate::rules::SharedRules>,
-    /// Bash calls that ran unasked only because of auto mode, by call id: they run in the sandbox
-    /// or not at all, even if auto mode was turned off between the decision and the run.
-    sandboxed_calls: Arc<Mutex<std::collections::HashSet<String>>>,
+    parent_anchor: Mutex<Option<String>>,
+    /// When this context belongs to a subagent sharing its parent's `shells` ledger, holds the
+    /// parent Task call id and launch identity that started (or resumed) this subagent.
+    child_call: Mutex<Option<(String, Option<String>)>>,
+    /// Stable session id of the session that owns this tool context (parent or child).
+    session_id: String,
+    /// True when this tool context belongs to a subagent; restricts shell access to own entries.
+    child: bool,
+    pub(crate) bash_approvals: Option<Arc<Mutex<crate::bash_approval::Approvals>>>,
+    pub(crate) bash_rules: Option<crate::rules::SharedRules>,
     /// Write and Edit calls a rule let run unasked, by call id: checked again just before they
     /// write, since a link made after the decision could lead out of the folder.
     folder_calls: Arc<Mutex<std::collections::HashSet<String>>>,
     /// Folders the tools never read: Switch's settings folder, which holds the keys on Linux.
     pub private: Vec<PathBuf>,
+    capture_space: capture_space::CaptureSpace,
+    pub(crate) command_output: crate::redact::CommandOutput,
     pub(crate) read_files: Option<Vec<PathBuf>>,
     /// What the tools may read although it is in a private folder: Switch's own global
     /// instructions and skills.
@@ -74,6 +86,11 @@ pub struct Context {
     places: Vec<PathBuf>,
     /// The model hears of the end of background work, so long calls move there (`Config::wake`).
     pub wake: bool,
+    read_images: bool,
+    #[cfg(feature = "fake")]
+    pdf_test_worker: Option<&'static str>,
+    #[cfg(test)]
+    pub(crate) capture_root: Option<PathBuf>,
 }
 
 /// A file as it was when read: its size and modification time.
@@ -104,19 +121,81 @@ impl Context {
             shells: Arc::default(),
             undo: None,
             anchor: Mutex::default(),
-            rules: None,
-            sandboxed_calls: Arc::default(),
+            parent_anchor: Mutex::default(),
+            child_call: Mutex::default(),
+            session_id: String::new(),
+            child: false,
+            bash_approvals: None,
+            bash_rules: None,
             folder_calls: Arc::default(),
             private: Vec::new(),
+            capture_space: capture_space::CaptureSpace::new(&[uuid::Uuid::new_v4()]),
+            command_output: Default::default(),
             read_files: None,
             readable: Vec::new(),
             places: Vec::new(),
             wake: false,
+            read_images: false,
+            #[cfg(feature = "fake")]
+            pdf_test_worker: None,
+            #[cfg(test)]
+            capture_root: None,
         }
     }
 
     pub fn with_wake(mut self, wake: bool) -> Context {
         self.wake = wake;
+        self
+    }
+
+    pub(crate) fn with_child_shells(
+        mut self,
+        shells: Arc<shells::Shells>,
+        call: String,
+        launch: Option<String>,
+    ) -> Context {
+        self.shells = shells;
+        *self.child_call.lock().unwrap() = Some((call, launch));
+        self
+    }
+
+    pub(crate) fn set_child_call(&self, call: String, launch: Option<String>) {
+        *self.child_call.lock().unwrap() = Some((call, launch));
+    }
+
+    pub(crate) fn child_call(&self) -> Option<(String, Option<String>)> {
+        self.child_call.lock().unwrap().clone()
+    }
+
+    pub(crate) fn with_session_id(mut self, session_id: String, child: bool) -> Context {
+        self.session_id = session_id;
+        self.child = child;
+        self
+    }
+
+    pub(crate) fn session_id(&self) -> &str {
+        &self.session_id
+    }
+
+    /// Filter for shell ledger queries: `None` on a parent (sees all entries including children),
+    /// `Some(child_session_id)` on a subagent (sees and ends only entries it started itself).
+    pub(crate) fn shell_owner_filter(&self) -> Option<&str> {
+        self.child.then_some(self.session_id.as_str())
+    }
+
+    pub(crate) fn with_capture_scope(mut self, scope: &[uuid::Uuid]) -> Context {
+        self.capture_space = capture_space::CaptureSpace::new(scope);
+        self
+    }
+
+    #[cfg(feature = "fake")]
+    pub fn with_pdf_test_worker(mut self, worker: &'static str) -> Context {
+        self.pdf_test_worker = Some(worker);
+        self
+    }
+
+    pub(crate) fn with_read_images(mut self, supported: bool) -> Context {
+        self.read_images = supported;
         self
     }
 
@@ -147,40 +226,27 @@ impl Context {
         [real.as_path(), path].iter().any(|p| barred(&self.private, &self.readable, p))
     }
 
-    pub fn with_rules(mut self, rules: crate::rules::SharedRules) -> Context {
-        self.rules = Some(rules);
+    pub(crate) fn require_bash_approval(mut self) -> Self {
+        self.bash_approvals = Some(Arc::default());
         self
     }
 
-    /// The sandbox a Bash call runs in: the tab's in auto mode, unless the call asked to run
-    /// outside it (and so was asked about). None outside auto mode, or where there is no sandbox.
-    pub fn sandbox_for(
+    pub(crate) fn bash_execution(
         &self,
         request_id: &str,
-        input: &serde_json::Map<String, Value>,
-    ) -> std::result::Result<Option<crate::sandbox::Sandbox>, String> {
-        let required = self.sandboxed_calls.lock().unwrap().remove(request_id);
-        let network = self.rules.as_ref().is_some_and(|r| r.read().unwrap().auto_network);
-        if required {
-            crate::sandbox::available()
-                .map_err(|why| format!("This command was allowed for the sandbox only, and {why}"))?;
-            return Ok(Some(crate::sandbox::Sandbox::for_folder(&self.cwd, network)));
-        }
-        let auto = self.rules.as_ref().is_some_and(|r| r.read().unwrap().auto);
-        if !auto || bash::outside(&Value::Object(input.clone())) {
-            return Ok(None);
-        }
-        #[cfg(windows)]
-        crate::sandbox::available()?;
-        #[cfg(not(windows))]
-        if crate::sandbox::available().is_err() {
-            return Ok(None);
-        }
-        Ok(Some(crate::sandbox::Sandbox::for_folder(&self.cwd, network)))
-    }
-
-    pub(crate) fn sandboxed_calls(&self) -> Arc<Mutex<std::collections::HashSet<String>>> {
-        self.sandboxed_calls.clone()
+        input: &JsonObject,
+    ) -> std::result::Result<(PathBuf, Option<crate::sandbox::Sandbox>), String> {
+        let Some(approvals) = &self.bash_approvals else { return Ok((self.cwd.clone(), None)) };
+        let rules = self.bash_rules.as_ref().map(|rules| rules.read().unwrap());
+        let scope = approvals.lock().unwrap().ready.remove(request_id).ok_or("This command needs a fresh approval.")?;
+        let scope = match scope {
+            crate::bash_approval::Ready::ByAnswer(scope) => scope,
+            crate::bash_approval::Ready::ByRule(scope) => match &rules {
+                Some(rules) => scope.tighten(rules),
+                None => scope,
+            },
+        };
+        scope.execution(&self.cwd, &Value::Object(input.clone()))
     }
 
     pub(crate) fn folder_calls(&self) -> Arc<Mutex<std::collections::HashSet<String>>> {
@@ -207,8 +273,18 @@ impl Context {
         self
     }
 
+    pub(crate) fn with_parent_undo(mut self, undo: Arc<crate::undo::Undo>, anchor: String) -> Context {
+        self.undo = Some(undo);
+        self.parent_anchor = Mutex::new(Some(anchor));
+        self
+    }
+
+    pub(crate) fn resume_on(&self, anchor: Option<String>) {
+        *self.parent_anchor.lock().unwrap() = anchor;
+    }
+
     pub fn set_anchor(&self, anchor: Option<String>) {
-        *self.anchor.lock().unwrap() = anchor;
+        *self.anchor.lock().unwrap() = self.parent_anchor.lock().unwrap().clone().or(anchor);
     }
 
     /// Before Write or Edit changes `path`: undo keeps the file as it is.
@@ -253,6 +329,10 @@ pub trait Handler: Send + Sync {
     /// The JSON schema of the input. The same text on every request.
     fn schema(&self) -> Value;
     fn call(&self, cx: &Context, input: &JsonObject) -> Output;
+
+    fn content(&self, cx: &Context, input: &JsonObject) -> std::result::Result<Vec<ContentBlock>, String> {
+        self.call(cx, input).map(|text| vec![ContentBlock::text(text)])
+    }
 }
 
 /// The tools as an oi-kit tool provider.
@@ -357,11 +437,15 @@ impl Tools {
         models: &[String],
         agents: &[crate::agents::AgentFile],
     ) -> Tools {
-        let Value::Object(schema) = crate::subagents::schema(models) else { unreachable!() };
+        let Value::Object(schema) = crate::subagents::schema(models, self.cx.wake) else { unreachable!() };
         let at = self.definitions.iter().position(|t| t.name == bash::NAME).map_or(self.definitions.len(), |i| i + 1);
         self.definitions.insert(
             at,
-            Tool::new(crate::subagents::NAME, crate::subagents::description(models, agents), Arc::new(schema)),
+            Tool::new(
+                crate::subagents::NAME,
+                crate::subagents::description(models, agents, self.cx.wake),
+                Arc::new(schema),
+            ),
         );
         self.subagents = Some(subagents);
         self
@@ -436,7 +520,7 @@ impl ToolProvider<Loaded> for Tools {
         session: &Loaded,
         request_id: &str,
         call: CallToolRequestParams,
-        _emit: &Emitter,
+        emit: &Emitter,
     ) -> std::result::Result<CallToolResult, ErrorData> {
         if call.name == recall::NAME && self.definitions.iter().any(|t| t.name == recall::NAME) {
             use oi_kit_agent::machine::MachineSession as _;
@@ -457,10 +541,21 @@ impl ToolProvider<Loaded> for Tools {
             && let Some(env_remove) = &self.shell
         {
             let input = call.arguments.unwrap_or_default();
-            return Ok(match bash::run_in_step(&self.cx, request_id, &input, env_remove, Some(session)).await {
-                Ok(text) => CallToolResult::success(vec![ContentBlock::text(text)]),
-                Err(text) => CallToolResult::error(vec![ContentBlock::text(text)]),
-            });
+            return Ok(
+                match bash::run_in_step(
+                    &self.cx,
+                    request_id,
+                    &input,
+                    env_remove,
+                    Some(session),
+                    Some(emit.cancel_token()),
+                )
+                .await
+                {
+                    Ok(text) => CallToolResult::success(vec![ContentBlock::text(text)]),
+                    Err(text) => CallToolResult::error(vec![ContentBlock::text(text)]),
+                },
+            );
         }
         if call.name.starts_with(crate::mcp::PREFIX)
             && let Some(mcp) = &self.mcp
@@ -479,21 +574,18 @@ impl ToolProvider<Loaded> for Tools {
             && let Some(subagents) = &self.subagents
         {
             use oi_kit_agent::machine::MachineSession as _;
-            return Ok(match subagents.run(session.conversation(), request_id).await {
-                Ok(text) => CallToolResult::success(vec![ContentBlock::text(text)]),
-                Err(text) => CallToolResult::error(vec![ContentBlock::text(text)]),
-            });
+            let conversation = session.conversation();
+            return Ok(
+                match subagents.run(conversation, request_id, last_prompt(conversation), emit.cancel_token()).await {
+                    Ok(text) => CallToolResult::success(vec![ContentBlock::text(text)]),
+                    Err(text) => CallToolResult::error(vec![ContentBlock::text(text)]),
+                },
+            );
         }
         if call.name == "Write" || call.name == "Edit" {
             // The prompt whose turn this is: undo files the change under it.
             use oi_kit_agent::machine::MachineSession as _;
-            let anchor = session.conversation().and_then(|c| {
-                crate::shown::shown(c).into_iter().rev().find_map(|s| match s.kind {
-                    crate::shown::ShownKind::Prompt(_) => s.message_id,
-                    _ => None,
-                })
-            });
-            self.cx.set_anchor(anchor);
+            self.cx.set_anchor(last_prompt(session.conversation()));
         }
         let Some(handler) = self.handlers.iter().find(|h| h.name() == call.name).cloned() else {
             return Ok(CallToolResult::error(vec![ContentBlock::text(format!("No tool named {}.", call.name))]));
@@ -505,27 +597,44 @@ impl ToolProvider<Loaded> for Tools {
         {
             return Ok(CallToolResult::error(vec![ContentBlock::text(why)]));
         }
-        let output = if call.name == "BashOutput" {
-            shells::BashOutput::read(&cx, &input, request_id, &mut session.reads())
-        } else {
-            let killed = if call.name == "KillShell" { string(&input, "shell_id").map(str::to_owned) } else { None };
-            let output = tokio::task::spawn_blocking(move || handler.call(&cx, &input))
-                .await
-                .unwrap_or_else(|e| Err(format!("The tool failed: {e}")));
-            if let Some(id) = killed
-                && output.is_ok()
-            {
-                let mut reads = session.reads();
-                let to = reads.offset(&id);
-                reads.read(request_id, &id, to, true);
+        if call.name == "BashOutput" {
+            let result = shells::BashOutput::read(&cx, &input, request_id, &mut session.reads());
+            return Ok(match result {
+                Ok(text) => CallToolResult::success(vec![ContentBlock::text(text)]),
+                Err(text) => CallToolResult::error(vec![ContentBlock::text(text)]),
+            });
+        }
+        let killed = if call.name == "KillShell" { string(&input, "shell_id").map(str::to_owned) } else { None };
+        let edit = matches!(call.name.as_ref(), "Write" | "Edit");
+        let cancel = emit.cancel_token().clone();
+        let output = tokio::task::spawn_blocking(move || {
+            let _edit = if edit { cx.undo.as_ref().map(|undo| undo.edits.lock().unwrap()) } else { None };
+            if cancel.is_cancelled() {
+                return Err("The tool was stopped before it ran.".into());
             }
-            output
-        };
+            handler.content(&cx, &input)
+        })
+        .await
+        .unwrap_or_else(|e| Err(format!("The tool failed: {e}")));
+        if let Some(id) = killed
+            && output.is_ok()
+        {
+            let mut reads = session.reads();
+            let to = reads.offset(&id);
+            reads.read(request_id, &id, to, true);
+        }
         Ok(match output {
-            Ok(text) => CallToolResult::success(vec![ContentBlock::text(text)]),
+            Ok(content) => CallToolResult::success(content),
             Err(text) => CallToolResult::error(vec![ContentBlock::text(text)]),
         })
     }
+}
+
+fn last_prompt(conversation: Option<&oi_kit_provider_types::conversation::Conversation>) -> Option<String> {
+    crate::shown::shown(conversation?).into_iter().rev().find_map(|s| match s.kind {
+        crate::shown::ShownKind::Prompt(_) => s.message_id,
+        _ => None,
+    })
 }
 
 /// A string field of the input.
@@ -570,33 +679,26 @@ pub fn shown(path: &Path) -> String {
     path.display().to_string()
 }
 
-#[cfg(test)]
+#[cfg(all(test, windows))]
 mod sandbox_tests {
     use super::*;
 
-    #[cfg(windows)]
     #[test]
     fn windows_auto_does_not_fall_back_if_unavailable() {
         if crate::sandbox::available().is_err() {
             let mut rules = crate::rules::Rules::default();
             rules.auto = true;
-            let cx = Context::new(std::env::temp_dir()).with_rules(rules.shared());
-            assert!(cx.sandbox_for("unavailable", &serde_json::Map::new()).is_err());
+            let cx = Context::new(std::env::temp_dir()).require_bash_approval();
+            let input = serde_json::json!({"command": "echo test"});
+            let scope = crate::bash_approval::Scope::new(&cx.cwd, &rules, &input).unwrap();
+            cx.bash_approvals
+                .as_ref()
+                .unwrap()
+                .lock()
+                .unwrap()
+                .ready
+                .insert("unavailable".into(), crate::bash_approval::Ready::ByAnswer(scope));
+            assert!(cx.bash_execution("unavailable", input.as_object().unwrap()).is_err());
         }
-    }
-
-    /// A call allowed only by auto mode runs in the sandbox even when auto mode was turned off
-    /// before it ran (the window replaces the rules when Settings or a switch change).
-    #[test]
-    fn a_call_allowed_by_auto_mode_stays_sandboxed_or_does_not_run() {
-        let rules = crate::rules::Rules::new(&[], &[], false).shared();
-        let cx = Context::new(std::env::temp_dir()).with_rules(rules);
-        cx.sandboxed_calls().lock().unwrap().insert("t1".into());
-        let input = serde_json::Map::new();
-        match crate::sandbox::available() {
-            Ok(()) => assert!(cx.sandbox_for("t1", &input).unwrap().is_some()),
-            Err(_) => assert!(cx.sandbox_for("t1", &input).is_err()),
-        }
-        assert!(cx.sandbox_for("t2", &input).unwrap().is_none(), "auto mode is off for other calls");
     }
 }

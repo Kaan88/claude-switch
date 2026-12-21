@@ -91,6 +91,7 @@ const TIP_W: f32 = 320.0;
 pub enum PaneEvent {
     Checkpoint,
     ChoosePictures,
+    NativeAction(u32),
     ReviewWork,
     NewSession,
     OpenTerminal,
@@ -200,6 +201,7 @@ impl StagedOpKind {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct StagedOp {
+    destination: Option<Box<claude_switch_core::config::Endpoint>>,
     checkpoint_gen: Option<u64>,
     kind: StagedOpKind,
 }
@@ -440,7 +442,17 @@ impl OpenCodePane {
             self.panel.observe_order(&self.status.panels);
             changed = true;
         }
-        let updates = self.port.drain_with_switch_blocked(&|| self.native_switch_blocked());
+        let updates = self.port.drain_with_switch_blocked(&|| {
+            self.switching_blocked()
+                || self.attach().unsent.iter().any(|u| {
+                    !self
+                        .status
+                        .outgoing
+                        .iter()
+                        .any(|o| o.id == u.id && matches!(o.state, SendState::Held | SendState::Draft))
+                        && !self.port.native_is_held(&u.id)
+                })
+        });
         if updates.is_empty() {
             return changed;
         }
@@ -623,6 +635,15 @@ impl OpenCodePane {
                 unsent.push(u.clone());
             }
         }
+        if self.native {
+            for u in self.port.native_unsent() {
+                if let Some(existing) = unsent.iter_mut().find(|existing| existing.id == u.id) {
+                    existing.cancelling |= u.cancelling;
+                } else {
+                    unsent.push(u);
+                }
+            }
+        }
         Attach {
             folder: self.folder.clone(),
             session: self.status.session.clone(),
@@ -686,6 +707,19 @@ impl OpenCodePane {
             let separate_handover = matches!(op.kind, StagedOpKind::Handover { separate: true, .. });
             let restore_draft = op.kind.restore_draft();
             let command = match op.kind {
+                StagedOpKind::TakeBack(_) => Command::TakeBack { operation, id },
+                StagedOpKind::Compact { .. } => {
+                    Command::Compact { operation, id, raw: restore_draft.then(|| record.text.full.clone()) }
+                }
+                // Only dispatch on the endpoint chosen at submission. A later
+                // model pick cannot redirect an already checkpointed prompt.
+                _ if self.native
+                    && !op.destination.as_ref().is_some_and(|bound| {
+                        self.port.native_endpoint(true).is_some_and(|selected| bound.fits(&selected))
+                    }) =>
+                {
+                    Command::Adopt { operation, unsent: vec![record.clone()] }
+                }
                 StagedOpKind::Handover { .. } => Command::Handover { operation, id, text: record.text.clone() },
                 StagedOpKind::Send(_) => Command::Send { operation, id, text: record.text.clone() },
                 StagedOpKind::SendCommitRevert { expected, .. } => {
@@ -694,10 +728,6 @@ impl OpenCodePane {
                 StagedOpKind::Slash { name, text, .. } => {
                     Command::Slash { operation, id, name, text, raw: record.text.full.clone() }
                 }
-                StagedOpKind::Compact { .. } => {
-                    Command::Compact { operation, id, raw: restore_draft.then(|| record.text.full.clone()) }
-                }
-                StagedOpKind::TakeBack(_) => Command::TakeBack { operation, id },
             };
             if self.port.send(command) {
                 let submitted = if take_back { &mut self.staged_take_backs } else { &mut self.staged_sends };
@@ -2057,6 +2087,7 @@ impl OpenCodePane {
                 }
                 Some(PaneEvent::Redraw)
             }
+            ComposerAction::NativeAction(id) => Some(PaneEvent::NativeAction(id)),
             ComposerAction::ReviewWork => Some(PaneEvent::ReviewWork),
             ComposerAction::RetryHistory => {
                 if !self.port.send(Command::RetryHistory) {
@@ -2130,7 +2161,11 @@ impl OpenCodePane {
         if kind.restore_draft() {
             self.composer.clear_draft();
         }
-        self.pending_ops.push(StagedOp { checkpoint_gen: None, kind });
+        // An automatic summary was verified for the writing endpoint. A
+        // pending picker choice cannot claim it as a new user submission.
+        let pending = !matches!(kind, StagedOpKind::Handover { separate: true, .. });
+        let destination = self.port.native_endpoint(pending).map(Box::new);
+        self.pending_ops.push(StagedOp { destination, checkpoint_gen: None, kind });
         if !self.defer_checkpoint {
             self.tag_staged_ops(0);
             let _ = self.dispatch_staged_ops(0);
@@ -2364,7 +2399,11 @@ impl OpenCodePane {
                     && !self.has_pending_or_staged_take_back(&id)
                 {
                     let record = Unsent { id, text: o.text.clone(), cancelling: true };
-                    self.pending_ops.push(StagedOp { checkpoint_gen: None, kind: StagedOpKind::TakeBack(record) });
+                    self.pending_ops.push(StagedOp {
+                        destination: None,
+                        checkpoint_gen: None,
+                        kind: StagedOpKind::TakeBack(record),
+                    });
                     if !self.defer_checkpoint {
                         self.tag_staged_ops(0);
                         let _ = self.dispatch_staged_ops(0);
@@ -3444,6 +3483,7 @@ fn pane_event_to_outcome(ev: Option<PaneEvent>, save: bool, checkpoint_send: boo
             PaneEvent::Checkpoint => out.actions.push(HostAction::Checkpoint),
             PaneEvent::ChoosePictures => out.actions.push(HostAction::ChoosePictures),
             PaneEvent::NewSession => out.actions.push(HostAction::OpenSession(None)),
+            PaneEvent::NativeAction(id) => out.actions.push(HostAction::NativeAction(id)),
             PaneEvent::ReviewWork => out.actions.push(HostAction::ReviewWork),
             PaneEvent::OpenTerminal => out.actions.push(HostAction::OpenTerminal),
             PaneEvent::Copy(text) => out.actions.push(HostAction::Copy(text)),
@@ -3470,6 +3510,18 @@ impl OpenCodePane {
 }
 
 impl ChatPane for OpenCodePane {
+    #[cfg(test)]
+    fn pick_native_model(&mut self, model: crate::opencode_chat::types::ModelRef) {
+        self.handle_composer_action(ComposerAction::PickModel(model), Instant::now());
+    }
+    #[cfg(test)]
+    fn send_stop(&mut self) {
+        let _ = self.port.send(Command::Stop);
+    }
+    #[cfg(test)]
+    fn send_port_command(&mut self, cmd: Command) -> bool {
+        self.port.send(cmd)
+    }
     fn take_side_question(&mut self) -> Option<btw::SideQuestion> {
         Some(std::mem::take(&mut self.side_question))
     }
@@ -3479,8 +3531,15 @@ impl ChatPane for OpenCodePane {
         side.rect = Rect::default();
         self.side_question = side;
     }
+    fn cancel_side_question(&mut self) {
+        self.side_question.job = None;
+    }
     fn fork_preview(&self, id: String, prompt: &str) -> Option<claude_switch_agent::Session> {
         self.port.fork_preview(id, prompt)
+    }
+
+    fn port_is_held(&self, id: &str) -> bool {
+        self.port.native_is_held(id)
     }
 
     fn draft_notice(&mut self, text: &str) {

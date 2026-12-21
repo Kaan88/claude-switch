@@ -38,6 +38,10 @@ impl TestPort {
 }
 
 impl Port for TestPort {
+    fn native_endpoint(&self, _pending: bool) -> Option<claude_switch_core::config::Endpoint> {
+        Some(Default::default())
+    }
+
     fn send(&self, command: Command) -> bool {
         self.commands.lock().unwrap().push(command);
         true

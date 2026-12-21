@@ -150,6 +150,10 @@ impl Store {
         }
     }
 
+    pub fn id(&self) -> &str {
+        &self.id
+    }
+
     pub fn version(&self) -> u64 {
         self.version.load(std::sync::atomic::Ordering::Acquire)
     }
@@ -209,6 +213,22 @@ impl Store {
 
     pub fn snapshot(&self) -> Conversation {
         self.conversation.lock().unwrap().clone()
+    }
+
+    /// The ids among `ids` the conversation does not hold, in their order.
+    pub(crate) fn missing(&self, ids: &[String]) -> Vec<String> {
+        let conversation = self.conversation.lock().unwrap();
+        ids.iter().filter(|id| !held(conversation.messages(), id)).cloned().collect()
+    }
+
+    /// Whether the conversation holds a message of that id.
+    pub(crate) fn holds(&self, id: &str) -> bool {
+        held(self.conversation.lock().unwrap().messages(), id)
+    }
+
+    /// The id of the conversation's last message, if its last message has one.
+    pub(crate) fn last_id(&self) -> Option<String> {
+        self.conversation.lock().unwrap().messages().last().and_then(|m| m.id.clone())
     }
 
     pub(crate) fn snapshot_before(&self, boundary: Option<&str>) -> Conversation {
@@ -421,6 +441,10 @@ impl EffectHandler<Loaded, Effect> for Store {
         }
         self.write(&mut batch, &mut unsaved)
     }
+}
+
+fn held(messages: &[Message], id: &str) -> bool {
+    messages.iter().any(|m| m.id.as_deref() == Some(id))
 }
 
 pub(crate) fn apply(conversation: &mut Conversation, effect: &ConversationEffect) {

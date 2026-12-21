@@ -16,11 +16,16 @@ use std::sync::{Arc, Mutex, OnceLock};
 use oi_kit_provider_types::conversation::Conversation;
 use oi_kit_provider_types::conversation::message::MessageContent;
 use serde_json::{Value, json};
+use tokio_util::sync::CancellationToken;
 
 use crate::agents::AgentFile;
 use crate::config::{Config, Effort};
 use crate::event::{End, Event};
 use crate::session::{Answer, Session};
+
+use crate::tools::shells::{Background, Shells, WILL_HEAR};
+
+pub(crate) const STARTED: &str = "Subagent running in the background with ID: ";
 
 pub const NAME: &str = "Task";
 pub const DEFAULT_LIMIT: usize = 4;
@@ -32,13 +37,20 @@ since it sees only your last message. You cannot ask that agent anything; ask th
 when the task cannot go on without them. Say nothing about long instruction files: the other \
 agent does.";
 
-pub fn description(models: &[String], agents: &[AgentFile]) -> String {
+pub fn description(models: &[String], agents: &[AgentFile], wake: bool) -> String {
     let mut text = "Starts a subagent for one self-contained task: searching or reading widely, or \
          work that can go on beside other work. It has the same tools except Task, works in the same \
          folder, and answers with one final message, which is this call's result. Several Task calls \
          in one reply run at the same time. Give it everything it needs in prompt: it sees nothing \
          of this conversation. description is a few words for the user."
         .to_owned();
+    if wake {
+        text.push_str(
+            " Pass resume with a returned subagent ID to continue its conversation in this session \
+        with the same model and tools. The call waits by default. Set run_in_background to true to return \
+        immediately and receive the result later without polling.",
+        );
+    }
     if !models.is_empty() {
         text.push_str(&format!(
             " model runs it on another model than yours, for a harder task or a cheaper one: one of {}.",
@@ -54,12 +66,12 @@ pub fn description(models: &[String], agents: &[AgentFile]) -> String {
     text
 }
 
-pub fn schema(models: &[String]) -> Value {
+pub fn schema(models: &[String], wake: bool) -> Value {
     let mut model = json!({"type": "string", "description": "The model to run it on; yours if left out"});
     if !models.is_empty() {
         model["enum"] = json!(models);
     }
-    json!({
+    let mut schema = json!({
         "type": "object",
         "properties": {
             "description": {"type": "string", "description": "The task in a few words"},
@@ -69,7 +81,13 @@ pub fn schema(models: &[String]) -> Value {
         },
         "required": ["description", "prompt"],
         "additionalProperties": false
-    })
+    });
+    if wake {
+        schema["properties"]["resume"] =
+            json!({"type":"string","description":"A finished subagent ID from this session"});
+        schema["properties"]["run_in_background"] = json!({"type":"boolean"});
+    }
+    schema
 }
 
 /// Where a child stands.
@@ -109,9 +127,11 @@ pub struct ChildInfo {
 }
 
 struct Child {
+    // Last Task that contributed to this context, including a resume.
+    position: usize,
     id: String,
     call: String,
-    message: (Option<String>, usize),
+    launch: Option<String>,
     kind: String,
     title: String,
     model: String,
@@ -122,7 +142,10 @@ struct Child {
     /// Why it cannot start (an agent that does not exist).
     refused: Option<String>,
     started_ms: i64,
-    session: OnceLock<Session>,
+    anchor: Option<String>,
+    session: Arc<OnceLock<Arc<Session>>>,
+    woke: Arc<tokio::sync::Notify>,
+    background: Option<Arc<Background>>,
     run: Mutex<Run>,
     stop: AtomicBool,
     finished: tokio::sync::Notify,
@@ -138,14 +161,24 @@ struct Run {
 type Notify = Arc<dyn Fn() + Send + Sync>;
 type Relay = Arc<dyn Fn(Event) + Send + Sync>;
 
-/// A session's children.
+#[derive(Default)]
+struct Step {
+    message: Option<(Option<String>, usize)>,
+    calls: std::collections::HashMap<String, Started>,
+}
+
+type Started = Result<Arc<Child>, String>;
+
 pub struct Subagents {
+    shells: Arc<Shells>,
+    step: Mutex<Step>,
     parent: String,
     config: Config,
     key_loader: Option<crate::KeyLoader>,
     /// Every key the parent used: kept out of a child's file and of what it shows too.
     used: Arc<Mutex<crate::redact::Redactor>>,
     dir: Option<PathBuf>,
+    undo: Arc<crate::undo::Undo>,
     limit: Mutex<usize>,
     running: Mutex<usize>,
     place: tokio::sync::Notify,
@@ -171,15 +204,20 @@ impl Subagents {
         dir: Option<PathBuf>,
         key_loader: Option<crate::KeyLoader>,
         used: Arc<Mutex<crate::redact::Redactor>>,
+        undo: Arc<crate::undo::Undo>,
         cx: &crate::tools::Context,
     ) -> Subagents {
         let agents = crate::agents::load(cx, config.claude_home.as_deref());
+        let shells = cx.shells.clone();
         Subagents {
+            shells,
+            step: Mutex::default(),
             parent: parent.to_owned(),
             config,
             key_loader,
             used,
             dir,
+            undo,
             limit: Mutex::new(DEFAULT_LIMIT),
             running: Mutex::new(0),
             place: tokio::sync::Notify::new(),
@@ -221,6 +259,16 @@ impl Subagents {
         n
     }
 
+    pub(crate) fn asking(&self) -> bool {
+        self.children.lock().unwrap().iter().any(|c| !c.run.lock().unwrap().asks.is_empty())
+    }
+
+    pub fn has_active(&self) -> bool {
+        self.children.lock().unwrap().iter().any(|c| {
+            matches!(c.run.lock().unwrap().state, ChildState::Waiting | ChildState::Running | ChildState::Asking)
+        })
+    }
+
     pub fn list(&self) -> Vec<ChildInfo> {
         self.children
             .lock()
@@ -247,19 +295,6 @@ impl Subagents {
         self.children.lock().unwrap().iter().find(|c| c.id == id).cloned()
     }
 
-    /// A Task belongs to its kickoff and its position within that turn.
-    /// A later branch can even reuse the same provider call id.
-    pub(crate) fn truncate(&self, at: usize, messages: &[oi_kit_provider_types::conversation::message::Message]) {
-        self.children.lock().unwrap().retain(|child| {
-            let (kickoff, index) = &child.message;
-            messages[..at].iter().enumerate().any(|(i, m)| {
-                &m.id == kickoff
-                    && i + index < at
-                    && messages[i + index].get_tool_request_ids().contains(child.call.as_str())
-            })
-        });
-    }
-
     /// Take a snapshot directly. Dropping a temporary Session handle
     /// could cancel a running child.
     pub(crate) fn history(&self, call: &str) -> Option<Conversation> {
@@ -268,14 +303,22 @@ impl Subagents {
     }
 
     /// A child's session, to read or answer.
-    pub fn session(&self, id: &str) -> Option<Session> {
-        self.find(id).and_then(|c| c.session.get().map(Session::handle))
+    pub fn session(&self, id: &str) -> Option<Arc<Session>> {
+        self.find(id).and_then(|c| c.session.get().cloned())
     }
 
     /// The user's answer to child `child`'s call `call`.
     pub fn answer(&self, child: &str, call: &str, answer: Answer) {
-        let Some(c) = self.find(child) else { return };
-        let Some(session) = c.session.get() else { return };
+        let policy = self.session(child).and_then(|session| session.bash_approval_label(call));
+        self.answer_card(child, call, policy, answer);
+    }
+
+    pub(crate) fn answer_card(&self, child: &str, call: &str, policy: Option<&str>, answer: Answer) -> bool {
+        let Some(c) = self.find(child) else { return false };
+        let Some(session) = c.session.get() else { return false };
+        if !session.answer_card(call, policy, answer, || {}) {
+            return false;
+        }
         {
             let mut run = c.run.lock().unwrap();
             run.asks.retain(|a| a.id != call);
@@ -283,7 +326,25 @@ impl Subagents {
                 run.state = ChildState::Running;
             }
         }
-        session.answer(call, answer);
+        self.changed();
+        true
+    }
+
+    /// The children the turns from `at` started go: they are stopped and forgotten. A run in the
+    /// background ends in the ledger as killed, so it is not told of.
+    pub(crate) fn discard_from(&self, at: usize) {
+        *self.step.lock().unwrap() = Step::default();
+        self.children.lock().unwrap().retain(|c| {
+            if c.position < at {
+                return true;
+            }
+            c.stop.store(true, Ordering::SeqCst);
+            if let Some(s) = c.session.get() {
+                s.discard_child();
+            }
+            false
+        });
+        self.place.notify_waiters();
         self.changed();
     }
 
@@ -298,12 +359,26 @@ impl Subagents {
         self.place.notify_waiters();
     }
 
+    /// Closes every retained child session (running and finished) using the same unified close
+    /// sequence, ending any background shells or work owned by the children.
+    pub fn close_all(&self, background: bool) {
+        for c in self.children.lock().unwrap().iter() {
+            c.stop.store(true, Ordering::SeqCst);
+            if let Some(s) = c.session.get() {
+                s.close_child(background);
+            }
+        }
+        self.place.notify_waiters();
+    }
+
     /// The Task call `call_id` of the newest step: starts every Task call of that step that has
     /// not started, then waits for this one's child and gives its last message.
     pub(crate) async fn run(
         self: &Arc<Self>,
         conversation: Option<&Conversation>,
         call_id: &str,
+        anchor: Option<String>,
+        cancel: &CancellationToken,
     ) -> Result<String, String> {
         let messages = conversation
             .and_then(|c| oi_kit_agent::operation::messages_since_kickoff(c).ok())
@@ -316,33 +391,74 @@ impl Subagents {
         // Providers may reuse message ids as well as call ids. Use the kickoff's local id and
         // the requesting message's position within that turn.
         let message = (messages[0].id.clone(), index);
-        for (id, input) in task_calls(last) {
-            self.start(&message, &id, &input);
+        let child = {
+            let mut step = self.step.lock().unwrap();
+            if step.message.as_ref() != Some(&message) {
+                step.message = Some(message);
+                step.calls.clear();
+                let launch = crate::news::launch(last);
+                for (id, input) in task_calls(last) {
+                    let result = self.start(
+                        anchor.clone(),
+                        cancel,
+                        &id,
+                        launch.clone(),
+                        &input,
+                        conversation.unwrap().messages().len().saturating_sub(1),
+                    );
+                    step.calls.insert(id, result);
+                }
+            }
+            step.calls.get(call_id).cloned().ok_or("The subagent could not be started.")??
+        };
+        if let Some(work) = &child.background {
+            return Ok(format!("{STARTED}{}. Subagent ID: {}. {WILL_HEAR}", work.id(), child.id));
         }
-        let child = self
-            .children
-            .lock()
-            .unwrap()
-            .iter()
-            .find(|c| c.message == message && c.call == call_id)
-            .cloned()
-            .ok_or("The subagent could not be started.")?;
         loop {
             let finished = child.finished.notified();
             if let Some(result) = child.run.lock().unwrap().result.clone() {
-                return result;
+                if !self.config.wake {
+                    return result;
+                }
+                return result.map(|text| format!("Subagent ID: {}\n\n{text}", child.id));
             }
             finished.await;
         }
     }
 
-    fn start(self: &Arc<Self>, message: &(Option<String>, usize), call: &str, input: &serde_json::Map<String, Value>) {
+    fn start(
+        self: &Arc<Self>,
+        anchor: Option<String>,
+        cancel: &CancellationToken,
+        call: &str,
+        launch: Option<String>,
+        input: &serde_json::Map<String, Value>,
+        position: usize,
+    ) -> Started {
         let mut children = self.children.lock().unwrap();
-        if children.iter().any(|c| &c.message == message && c.call == call) {
-            return;
+        if cancel.is_cancelled() {
+            return Err("The subagent was stopped.".into());
+        }
+        if let Some(calls) = &self.config.calls {
+            calls.allowed()?;
         }
         let text = |k: &str| input.get(k).and_then(Value::as_str).map(str::trim).unwrap_or_default().to_owned();
-        let kind = Some(text("subagent_type")).filter(|k| !k.is_empty()).unwrap_or_else(|| "general-purpose".into());
+        let resume = text("resume");
+        let previous = if self.config.wake && input.get("resume").is_some_and(|id| !id.is_null()) {
+            let old = children.iter().position(|c| c.id == resume).ok_or("Unknown subagent ID in this session.")?;
+            if children[old].run.lock().unwrap().result.is_none() {
+                return Err("That subagent is still working.".into());
+            }
+            Some(children.remove(old))
+        } else {
+            None
+        };
+        let kind = previous
+            .as_ref()
+            .map(|c| c.kind.clone())
+            .or_else(|| Some(text("subagent_type")))
+            .filter(|k| !k.is_empty())
+            .unwrap_or_else(|| "general-purpose".into());
         let agent = self.agents.iter().find(|a| a.name == kind).cloned();
         let refused = (agent.is_none() && kind != "general-purpose").then(|| {
             let names: Vec<&str> =
@@ -351,14 +467,23 @@ impl Subagents {
         });
         let mut models = self.config.subagent_models.clone();
         models.push(self.config.model.clone());
-        let model = Some(text("model"))
+        let model = previous
+            .as_ref()
+            .map(|c| c.model.clone())
+            .or_else(|| Some(text("model")))
             .filter(|m| !m.is_empty())
             .or_else(|| crate::agents::resolve_model(agent.as_ref().and_then(|a| a.model.as_deref()), &models))
             .unwrap_or_else(|| self.config.model.clone());
         let child = Arc::new(Child {
-            id: format!("{}-agent-{}", self.parent, uuid::Uuid::new_v4().simple()),
+            position,
+            id: previous
+                .as_ref()
+                .map(|c| c.id.clone())
+                .unwrap_or_else(|| format!("{}-agent-{}", self.parent, uuid::Uuid::new_v4().simple())),
+            background: (self.config.wake && input.get("run_in_background").and_then(Value::as_bool) == Some(true))
+                .then(|| self.shells.agent(text("description"), call, launch.clone())),
             call: call.to_owned(),
-            message: message.clone(),
+            launch,
             kind,
             title: text("description"),
             model,
@@ -367,7 +492,9 @@ impl Subagents {
             agent,
             refused,
             started_ms: now_ms(),
-            session: OnceLock::new(),
+            anchor,
+            session: previous.as_ref().map(|c| c.session.clone()).unwrap_or_default(),
+            woke: previous.as_ref().map(|c| c.woke.clone()).unwrap_or_default(),
             run: Mutex::new(Run { state: ChildState::Waiting, ended_ms: None, asks: Vec::new(), result: None }),
             stop: AtomicBool::new(false),
             finished: tokio::sync::Notify::new(),
@@ -375,8 +502,17 @@ impl Subagents {
         children.push(child.clone());
         drop(children);
         let this = self.clone();
+        let started = child.clone();
         crate::runtime::get().spawn(async move {
             let result = this.drive(&child).await;
+            let clean = |text: String| this.used.lock().unwrap().text(&text).into_owned();
+            let result = result.map(clean).map_err(clean);
+            // Publishing the ending briefly borrows the parent (and its writer).
+            // Finish that callback before a reader sees the child as stopped
+            // and can close and immediately reopen the session.
+            if let Some(work) = &child.background {
+                this.shells.answered(work, &result, child.stop.load(Ordering::SeqCst));
+            }
             let mut run = child.run.lock().unwrap();
             run.state = match &result {
                 Ok(_) => ChildState::Done,
@@ -391,6 +527,7 @@ impl Subagents {
             this.changed();
         });
         self.changed();
+        Ok(started)
     }
 
     /// Waits for a place, runs the child to its end and gives its last message.
@@ -422,50 +559,62 @@ impl Subagents {
     }
 
     async fn run_child(&self, child: &Child) -> Result<String, String> {
-        let mut config = self.config.clone();
-        if let Some(load) = &self.key_loader {
-            config.api_key = load()?;
+        let woke = &child.woke;
+        if child.session.get().is_none() {
+            let mut config = self.config.clone();
+            if child.model != config.model {
+                config.context_window = config.subagent_windows.get(&child.model).copied();
+            }
+            config.model = child.model.clone();
+            config.system_prompt = format!("{}{CHILD_PROMPT}", self.config.system_prompt);
+            if let Some(agent) = &child.agent {
+                config
+                    .system_prompt
+                    .push_str(&format!("\n\nYour instructions, as the {} agent:\n\n{}", agent.name, agent.prompt));
+                config.tools_only = agent.tools.clone();
+            }
+            if let Some(effort) = child.effort {
+                config.effort = effort;
+            }
+            config.subagent_models = Vec::new();
+            config.subagent_windows.clear();
+            config.child = true;
+            if let Some(scope) = &mut config.capture_scope {
+                scope.push(uuid::Uuid::parse_str(&child.id).unwrap_or_else(|_| uuid::Uuid::new_v4()));
+            }
+            config.wake = false;
+            config.parent_undo = child.anchor.as_ref().map(|anchor| (self.undo.clone(), anchor.clone()));
+            config.child_shells = Some((self.shells.clone(), child.call.clone(), child.launch.clone()));
+
+            let wake: crate::session::Wake = {
+                let woke = woke.clone();
+                Arc::new(move || woke.notify_one())
+            };
+            let file = self.dir.as_ref().map(|dir| dir.join(format!("{}.jsonl", child.id)));
+            let session = Session::open_tab(child.id.clone(), config, file.as_deref(), wake, self.key_loader.clone())
+                .map_err(|e| format!("The subagent could not be started: {e}"))?;
+            let _ = child.session.set(Arc::new(session));
         }
-        if child.model != config.model {
-            config.context_window = config.subagent_windows.get(&child.model).copied();
-        }
-        config.model = child.model.clone();
-        config.system_prompt = format!("{}{CHILD_PROMPT}", self.config.system_prompt);
-        if let Some(agent) = &child.agent {
-            config
-                .system_prompt
-                .push_str(&format!("\n\nYour instructions, as the {} agent:\n\n{}", agent.name, agent.prompt));
-            config.tools_only = agent.tools.clone();
-        }
-        if let Some(effort) = child.effort {
-            config.effort = effort;
-        }
-        config.subagent_models = Vec::new();
-        config.subagent_windows.clear();
-        config.child = true;
-        config.wake = false;
-        let woke = Arc::new(tokio::sync::Notify::new());
-        let wake: crate::session::Wake = {
-            let woke = woke.clone();
-            Arc::new(move || woke.notify_one())
-        };
-        let session = match &self.dir {
-            Some(dir) => Session::open_file(child.id.clone(), config, &dir.join(format!("{}.jsonl", child.id)), wake),
-            None => Session::open(child.id.clone(), config, Conversation::empty(), wake),
-        }
-        .map_err(|e| format!("The subagent could not be started: {e}"))?;
-        // The parent's keys stay out of the child's file too: the conversation it reads from may
-        // hold one, and the key it loads is the parent's.
-        let used = self.used.lock().unwrap().clone();
-        let _ = child.session.set(session);
         let session = child.session.get().unwrap();
+        // Resuming reuses the writer and conversation, but the saved key may have changed.
+        session.prepare_child()?;
+        let child_keys = session.used_keys();
+        let used = {
+            let mut used = self.used.lock().unwrap();
+            used.also(&child_keys);
+            used.clone()
+        };
         session.keep_out(&used);
+        session.resume_on(child.anchor.clone(), Some((child.call.clone(), child.launch.clone())));
         child.run.lock().unwrap().state = ChildState::Running;
         self.changed();
         if child.stop.load(Ordering::SeqCst) {
             return Err("The subagent was stopped.".into());
         }
-        session.send(child.prompt.as_str());
+        session.send(session.mask_text(&child.prompt));
+        if child.stop.load(Ordering::SeqCst) {
+            session.stop();
+        }
         loop {
             let notified = woke.notified();
             let mut end = None;
@@ -497,18 +646,23 @@ impl Subagents {
             if changed {
                 self.changed();
             }
-            if let Some(end) = end
-                && !session.is_running()
-            {
+            // The child has one prompt and cannot wake from background work. Its Idle event
+            // completes that prompt, including when a separate pane is reading the session.
+            if let Some(end) = end {
                 return match end {
                     End::Done => Ok(last_answer(session)),
                     End::Stopped => Err("The subagent was stopped.".into()),
                     End::TurnLimit => Err(format!(
-                        "The subagent stopped at its limit of model calls. What it had: {}",
+                        "{} {}. What it had: {}",
+                        crate::session::RESERVED,
+                        session.budget_notice(),
                         last_answer(session)
                     )),
                     End::Failed { message, .. } => Err(format!("The subagent failed: {message}")),
                 };
+            }
+            if session.is_closed() && !session.is_running() {
+                return Err("The subagent was stopped.".into());
             }
             notified.await;
         }
@@ -517,14 +671,16 @@ impl Subagents {
 
 impl Drop for Subagents {
     fn drop(&mut self) {
-        self.stop_all();
+        self.close_all(true);
     }
 }
 
 /// The child's final message: its last answer text, after its last tool call.
 fn last_answer(session: &Session) -> String {
     let shown = session.shown();
-    let last_tool = shown.iter().rposition(|s| matches!(s.kind, crate::shown::ShownKind::Tool { .. }));
+    let last_tool = shown
+        .iter()
+        .rposition(|s| matches!(s.kind, crate::shown::ShownKind::Tool { .. } | crate::shown::ShownKind::Prompt(_)));
     let text: Vec<String> = shown
         .iter()
         .enumerate()

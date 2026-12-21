@@ -39,6 +39,8 @@ fn main() {
     }
     let reversed = std::env::var_os("FAKE_MCP_REVERSED").is_some();
     let jobs = std::env::var_os("FAKE_JOBS").map(PathBuf::from);
+    let reconnect = std::env::var_os("FAKE_RECONNECT").map(PathBuf::from);
+    let restarted = reconnect.as_ref().is_some_and(|path| path.exists());
     // Counts the servers that ran in the folder: the system may give a new one the number of
     // an old one, so `pid` answers with this instead.
     let nth = jobs.as_ref().map_or(0, |dir| {
@@ -127,13 +129,16 @@ fn main() {
                 "protocolVersion": msg["params"]["protocolVersion"].as_str().unwrap_or("2025-06-18"),
                 "capabilities": {"tools": {}},
                 "serverInfo": {"name": "fake-mcp", "version": "1"},
-                "instructions": "Echo repeats its text."
+                "instructions": if restarted { "Changed instructions." } else { "Echo repeats its text." }
             }),
             "tools/list" if jobs.is_some() => {
                 let tool = |name: &str| json!({"name": name, "description": name, "inputSchema": {"type": "object"}});
                 let tools = ["run", "result", "cancel", "list", "slow", "message", "stall", "pid"].map(tool);
                 json!({"tools": tools})
             }
+            "tools/list" if restarted => json!({"tools": [
+                {"name": "echo", "description": "Changed description", "inputSchema": {"type": "object"}}
+            ]}),
             "tools/list" => {
                 // The same schema with its keys in another order, as a server may list it on
                 // another day (the tests of what a request's start depends on).
@@ -152,6 +157,12 @@ fn main() {
                 json!({"tools": tools})
             }
             "tools/call" => match msg["params"]["name"].as_str() {
+                Some("echo") if reconnect.is_some() && args["text"] == "drop" => {
+                    let path = reconnect.as_ref().unwrap();
+                    let mut record = std::fs::OpenOptions::new().append(true).create(true).open(path).unwrap();
+                    writeln!(record, "called").unwrap();
+                    return;
+                }
                 // Its own environment, for the tests that look for a key in it.
                 Some("echo") if msg["params"]["arguments"]["text"] == "print-environment" => {
                     let all: Vec<String> = std::env::vars().map(|(k, v)| format!("{k}={v}")).collect();

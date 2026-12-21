@@ -103,8 +103,7 @@ pub(crate) fn effective_window(window: Option<u64>) -> u64 {
     window.unwrap_or(64_000)
 }
 
-/// The default number of model calls a turn may make before it stops and asks, a rejected request
-/// and a summary counted.
+/// The default number of model calls a turn may make before it stops and asks, including rejected requests.
 pub const DEFAULT_MAX_TURNS: u32 = 1_000;
 /// The default number of model calls a turn that only background work started may make on its own.
 pub const DEFAULT_WAKE_TURNS: u32 = 40;
@@ -124,14 +123,18 @@ pub struct Config {
     pub api_key: Secret,
     /// The model id as the gateway lists it (`sonnet[1m]`, `gpt-6.2-sol`, ...).
     pub model: String,
+    /// The id of an oi-kit catalogue provider. A custom endpoint has no provider id.
+    pub catalogue_provider: Option<String>,
     /// The model's context window in tokens, from the catalogue or Settings (D8).
     pub context_window: Option<u64>,
     /// In-session summaries between model calls, for file-backed sessions.
     pub compaction: Option<crate::compaction::Policy>,
-    /// Set only on the private copy used by a running summary.
-    pub(crate) summary: Option<(std::sync::Arc<crate::session::Budget>, tokio_util::sync::CancellationToken)>,
+    /// Both automatic idle and mid-turn summaries can be stopped in flight.
+    pub summary_cancel: Option<tokio_util::sync::CancellationToken>,
+    /// Only mid-turn summaries charge the running turn.
+    pub(crate) summary_budget: Option<std::sync::Arc<crate::session::Budget>>,
     pub effort: Effort,
-    /// Model answers since the last message the user wrote before a turn stops and asks
+    /// Model calls since the last message the user wrote before a turn stops and asks
     /// (`budget`); a notice of background work does not start the count over. `0`: no limit.
     pub max_turns: u32,
     /// Model answers a turn that only a notice of background work started may make, inside
@@ -189,8 +192,17 @@ pub struct Config {
     pub own_folder: Option<PathBuf>,
     /// The MCP servers the session starts (A3).
     pub mcp_servers: Vec<crate::mcp::ServerSpec>,
+    /// One counter shared by this session and all its subagents.
+    pub(crate) calls: Option<std::sync::Arc<crate::session::Calls>>,
     /// A subagent's: its parent's servers, shared.
     pub(crate) shared_mcp: Option<std::sync::Arc<crate::mcp::Mcp>>,
+    /// A subagent's: its parent's background-work ledger, parent Task call id, and the Task
+    /// message's launch identity, so background commands started by a subagent belong to the
+    /// conversation, carry over across replacements, and match their exact launching prompt on undo.
+    pub(crate) child_shells: Option<(std::sync::Arc<crate::tools::shells::Shells>, String, Option<String>)>,
+    pub(crate) capture_scope: Option<Vec<uuid::Uuid>>,
+    pub(crate) command_output: Option<crate::redact::CommandOutput>,
+    pub(crate) parent_undo: Option<(std::sync::Arc<crate::undo::Undo>, String)>,
     /// A ChatGPT sign-in: requests carry its access token, refreshed as needed, in place of
     /// `api_key` (roadmap M4 A9).
     pub signed: Option<std::sync::Arc<crate::chatgpt::Signed>>,
@@ -203,9 +215,21 @@ pub struct Config {
     /// Tests: a provider's requests go to this address instead of its own.
     #[cfg(any(test, feature = "fake"))]
     pub reroute: Option<String>,
+    /// Tests: override the 500 ms background-wake gather delay so silence windows cover wakes fast.
+    #[cfg(any(test, feature = "fake"))]
+    pub gather_delay: Option<std::time::Duration>,
 }
 
 impl Config {
+    pub fn supports_pictures(&self) -> bool {
+        crate::probe::picture_support(
+            self.catalogue_provider.as_deref().unwrap_or_else(|| self.catalogue()),
+            &self.model,
+            self.provider.is_none() && self.catalogue_provider.is_none(),
+        )
+        .unwrap_or(false)
+    }
+
     pub fn new(format: Format, base_url: impl Into<String>, api_key: Secret, model: impl Into<String>) -> Self {
         Config {
             format,
@@ -213,9 +237,11 @@ impl Config {
             base_url: base_url.into(),
             api_key,
             model: model.into(),
+            catalogue_provider: None,
             context_window: None,
             compaction: None,
-            summary: None,
+            summary_cancel: None,
+            summary_budget: None,
             endpoint_name: None,
             effort: Effort::High,
             max_turns: DEFAULT_MAX_TURNS,
@@ -242,13 +268,20 @@ impl Config {
             global: crate::instructions::Global::None,
             own_folder: None,
             mcp_servers: Vec::new(),
+            calls: None,
             shared_mcp: None,
+            child_shells: None,
+            capture_scope: None,
+            command_output: None,
+            parent_undo: None,
             signed: None,
             chatgpt_turn: None,
             refused_reasoning: None,
             search: None,
             #[cfg(any(test, feature = "fake"))]
             reroute: None,
+            #[cfg(any(test, feature = "fake"))]
+            gather_delay: None,
         }
     }
 

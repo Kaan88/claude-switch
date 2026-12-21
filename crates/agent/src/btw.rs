@@ -83,16 +83,21 @@ async fn answer(settings: &Settings, history: &Conversation, question: &str) -> 
     let client = crate::provider::build(config).map_err(|_| failed())?;
     let window = client.provider.get_context_limit(&config.model, config.context_window.map(|w| w as usize)).await;
     let output = model.max_output_tokens().max(0) as usize;
+    let question = redactor.text(question);
     let ask = Message::user().with_text(format!("{INSTRUCTIONS}\n\n{question}"));
     // Pictures stay in: the client keeps or omits them by the session's rule, as for the turn.
     let mut messages = model_context(history, client.provider.get_name());
+    redactor.messages(&mut messages)?;
     let budget = window.saturating_sub(output + text_tokens(&config.system_prompt) + message_tokens(&ask) + 32);
     let context_note = fit_context(&mut messages, budget)?;
     messages.push(ask);
     let (fixed, _) = fix_conversation(Conversation::new_unvalidated(messages));
     let messages = merge_consecutive_messages_for_request(fixed.messages().clone());
-    let (reply, usage) =
-        client.provider.complete(model, &config.system_prompt, &messages, &[]).await.map_err(|_| failed())?;
+    let (reply, usage) = client
+        .provider
+        .complete(model, &redactor.text(&config.system_prompt), &messages, &[])
+        .await
+        .map_err(|_| failed())?;
     // One call of its own: never the sum of a turn's calls.
     let usage = crate::Usage::from_provider(&usage, 1);
     let cost_nanos =

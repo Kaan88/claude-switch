@@ -737,9 +737,10 @@ fn summary_requests_do_not_use_max_turns() {
 }
 
 #[test]
-fn a_compaction_refuses_the_history_another_window_extended() {
+fn a_compaction_refuses_a_history_extended_by_an_older_writer() {
     use claude_switch_agent::history::History;
     use oi_kit_provider_types::conversation::message::Message;
+
     let dir = Dir::new("compact-two-windows");
     let file = dir.0.join("sess-1.jsonl");
     let model = FakeModel::start(vec![fake::anthropic_turn(&["first answer"], &[], Tokens::default())]);
@@ -781,7 +782,7 @@ fn a_late_title_and_note_do_not_stale_a_reopened_session() {
     drop(old);
     let (reopened, _) = session(&model, &file);
     let mut writer = std::fs::OpenOptions::new().append(true).open(&file).unwrap();
-    writeln!(writer, "{}", serde_json::json!({"type": "ai-title", "aiTitle": "Title from an older program"})).unwrap();
+    writeln!(writer, "{}", serde_json::json!({"type": "ai-title", "aiTitle": "Title from the old pane"})).unwrap();
     writeln!(writer, "{}", serde_json::json!({
         "type": "native-agent", "op": "note", "message_id": "fixture", "operation": "test", "key": "status", "value": true
     })).unwrap();

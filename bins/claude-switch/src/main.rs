@@ -118,10 +118,17 @@ use mdshared_ui::host::{self, Config};
 use crate::source::Source;
 use crate::state::AppState;
 
+#[cfg(all(target_os = "macos", not(test)))]
+#[global_allocator]
+static ALLOCATOR: claude_switch_agent::pdf_worker::WorkerAllocator = claude_switch_agent::pdf_worker::WorkerAllocator;
+
 fn main() {
     #[cfg(windows)]
     if std::env::args_os().nth(1).is_some_and(|a| a == claude_switch_agent::sandbox::windows::FLAG) {
         std::process::exit(claude_switch_agent::sandbox::windows::entry());
+    }
+    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new(claude_switch_agent::pdf_worker::ARG)) {
+        std::process::exit(claude_switch_agent::pdf_worker::entry());
     }
     // Before any thread starts: the folders a login shell would have put on the PATH (Finder
     // and desktop-menu launches get a short one), so `claude` from the native installer is found.
@@ -298,6 +305,7 @@ fn main() {
     // The window is gone; JSON tabs' processes are still being ended (a clean end, then the hang
     // rule): wait for that, bounded, so none is left running unseen (docs/JSON-MODE.md, "Ending").
     claude_switch_stream::child::ending::wait(stream_tab::QUIT_WAIT);
+    claude_switch_agent::tools::shells::wait_closing(stream_tab::QUIT_WAIT);
     // The OpenCode server this window started, when the quit armed it; bounded.
     let _ = opencode_chat::link::exit::stop_on_exit();
     if let Err(e) = result {

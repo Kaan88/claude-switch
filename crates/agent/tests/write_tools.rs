@@ -56,6 +56,16 @@ fn write_asks_for_a_read_first_and_replaces_atomically() {
 }
 
 #[test]
+fn write_keeps_a_files_bom_and_crlf_endings() {
+    let t = Tree::new("write-crlf");
+    let file = t.file("a.txt", b"\xef\xbb\xbfold\r\n");
+    let cx = Context::new(t.0.clone());
+    Read.call(&cx, &input(json!({"file_path": "a.txt"}))).unwrap();
+    Write.call(&cx, &input(json!({"file_path": "a.txt", "content": "new\ntext\r\n"}))).unwrap();
+    assert_eq!(std::fs::read(file).unwrap(), b"\xef\xbb\xbfnew\r\ntext\r\n");
+}
+
+#[test]
 fn edit_matches_once_keeps_line_ends_and_bom_and_refuses_a_changed_file() {
     let t = Tree::new("edit");
     let p = t.file("a.rs", b"\xEF\xBB\xBFfn a() {\r\n    one();\r\n    one();\r\n}\r\n");
@@ -110,16 +120,145 @@ fn bash_reports_output_and_exit_codes() {
 }
 
 #[test]
-fn bash_cuts_long_output_in_the_middle() {
+fn bash_shows_both_ends_and_read_opens_the_private_full_output() {
     let t = Tree::new("bashcut");
     let cx = Context::new(t.0.clone());
     let cmd =
         if cfg!(windows) { "1..20000 | ForEach-Object { \"line $_\" }" } else { "seq 1 20000 | sed 's/^/line /'" };
-    let out = run(&cx, cmd, 60_000).unwrap();
-    assert!(out.len() < 31_000, "{}", out.len());
+    let model = FakeModel::start(vec![
+        fake::anthropic_turn(&[], &[Call("long", "Bash", json!({"command": cmd}))], Tokens::default()),
+        fake::anthropic_turn(&["done"], &[], Tokens::default()),
+    ]);
+    let (session, wake) = open(&model, &t.0);
+    session.send("run the command");
+    settle(&session, &wake);
+    session.answer("long", Answer::Once);
+    let events = settle(&session, &wake);
+    let out = events
+        .iter()
+        .find_map(|event| match event {
+            Event::ToolResult { output, is_error: false, .. } => Some(output),
+            _ => None,
+        })
+        .expect("successful Bash result");
+    assert!(out.len() < 52_000, "{}", out.len());
     assert!(out.contains("line 1\n") || out.contains("line 1\r\n"), "{}", &out[..50]);
     assert!(out.contains("line 20000"));
-    assert!(out.contains("characters cut"));
+    assert!(!out.contains("line 8000"));
+    let path = out.split_once("full command output saved to ").unwrap().1.split_once(']').unwrap().0;
+    let body = std::fs::read_to_string(path).unwrap();
+    assert_eq!(body.lines().count(), 20_000);
+    assert_eq!(body.lines().nth(7999), Some("line 8000"));
+    let read_input = json!({"file_path": path, "offset": 8000, "limit": 1});
+    let denied = Read.call(&cx, &input(read_input.clone())).unwrap_err();
+    assert!(denied.contains("another session"));
+    model.push(fake::anthropic_turn(&[], &[Call("own-log", "Read", read_input)], Tokens::default()));
+    model.push(fake::anthropic_turn(&["done"], &[], Tokens::default()));
+    session.send("Read the output");
+    let events = settle(&session, &wake);
+    let read = events
+        .iter()
+        .find_map(|e| match e {
+            Event::ToolResult { output, is_error: false, .. } => Some(output),
+            _ => None,
+        })
+        .expect("the owning session can read its output");
+    assert!(read.contains("8000\tline 8000"));
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        assert_eq!(std::fs::metadata(path).unwrap().permissions().mode() & 0o777, 0o600);
+    }
+}
+
+#[test]
+fn bash_runs_with_unattended_tool_settings() {
+    let t = Tree::new("bash-unattended");
+    let cmd = if cfg!(windows) {
+        "if ($env:GIT_PAGER -ne 'cat' -or $env:GIT_EDITOR -ne 'false' -or $env:GIT_TERMINAL_PROMPT -ne '0') { exit 3 }; Read-Host 'value'"
+    } else {
+        "test \"$GIT_PAGER:$GIT_EDITOR:$GIT_TERMINAL_PROMPT:$SSH_ASKPASS_REQUIRE\" = cat:false:0:never || exit 3; IFS= read -r value"
+    };
+    let model = FakeModel::start(vec![
+        fake::anthropic_turn(&[], &[Call("input", "Bash", json!({"command": cmd}))], Tokens::default()),
+        fake::anthropic_turn(&["done"], &[], Tokens::default()),
+    ]);
+    let (session, wake) = open(&model, &t.0);
+    session.send("run the command");
+    settle(&session, &wake);
+    session.answer("input", Answer::Once);
+    let events = settle(&session, &wake);
+    assert!(events.iter().any(|e| matches!(e, Event::ToolResult { output, is_error: true, .. }
+        if output.contains("Exit code 1") && (output.contains("without interactive input") || output.contains("NonInteractive")))));
+}
+
+#[test]
+fn bash_keeps_configured_git_ssh_options_while_disabling_prompts() {
+    let t = Tree::new("git-ssh");
+    let git = |args: &[&str]| {
+        let result = std::process::Command::new("git").args(args).current_dir(&t.0).status().unwrap();
+        assert!(result.success(), "Git config setup failed");
+    };
+    git(&["init", "-q"]);
+    git(&["config", "core.sshCommand", "ssh -F fixture.conf"]);
+    let cmd = if cfg!(windows) {
+        "if (!$env:GIT_SSH_COMMAND -and $env:SSH_ASKPASS_REQUIRE -eq 'never' -and (git config --get core.sshCommand) -eq 'ssh -F fixture.conf') { echo configured } else { exit 3 }"
+    } else {
+        "test -z \"$GIT_SSH_COMMAND\" && test \"$SSH_ASKPASS_REQUIRE\" = never && test \"$(git config --get core.sshCommand)\" = 'ssh -F fixture.conf' && echo configured"
+    };
+    let model = FakeModel::start(vec![
+        fake::anthropic_turn(&[], &[Call("ssh-check", "Bash", json!({"command": cmd}))], Tokens::default()),
+        fake::anthropic_turn(&["done"], &[], Tokens::default()),
+    ]);
+    let (tx, wake) = mpsc::channel();
+    let mut config = Config::new(Format::Anthropic, &model.url, Secret::new("k"), "sonnet");
+    config.cwd = t.0.clone();
+    config.shell_env_remove.extend(["GIT_SSH_COMMAND".into(), "GIT_SSH_VARIANT".into()]);
+    let session = Session::open(
+        "ssh",
+        config,
+        Conversation::empty(),
+        Arc::new(move || {
+            let _ = tx.send(());
+        }),
+    )
+    .unwrap();
+    session.send("Check a Git SSH fixture");
+    settle(&session, &wake);
+    session.answer("ssh-check", Answer::Once);
+    assert!(settle(&session, &wake).iter().any(|event| matches!(event,
+        Event::ToolResult { output, is_error: false, .. } if output.trim() == "configured")));
+}
+
+#[test]
+fn auto_mode_session_approval_waits_and_only_grants_the_exact_command() {
+    let t = Tree::new("auto-session");
+    let cmd = "echo approved > marker";
+    let tool = |id, command| {
+        fake::anthropic_turn(
+            &[],
+            &[Call(id, "Bash", json!({"command": command, "outside_sandbox": true}))],
+            Tokens::default(),
+        )
+    };
+    let model = FakeModel::start(vec![
+        tool("a", cmd),
+        tool("b", cmd),
+        tool("c", "echo different > other"),
+        fake::anthropic_turn(&["done"], &[], Tokens::default()),
+    ]);
+    let (s, wake) = open(&model, &t.0);
+    s.rules().write().unwrap().auto = true;
+    s.send("run");
+    assert_eq!(asks(&settle(&s, &wake)), [("a".to_owned(), "Bash".to_owned())]);
+    assert!(!t.0.join("marker").exists());
+    s.answer("a", Answer::ForSession);
+    assert_eq!(asks(&settle(&s, &wake)), [("c".to_owned(), "Bash".to_owned())]);
+    assert!(t.0.join("marker").exists());
+    assert!(!t.0.join("other").exists());
+    s.answer("c", Answer::Reject);
+    settle(&s, &wake);
+    assert!(!t.0.join("other").exists());
 }
 
 /// A command that starts a child that outlives it, then never ends: the timeout ends both.
@@ -356,6 +495,9 @@ fn a_message_sent_the_moment_the_asks_arrive_starts_the_next_turn() {
     let events = settle(&s, &wake);
     assert!(matches!(events.last(), Some(Event::Idle(End::Done))), "{events:?}");
     assert!(!s.is_running() && !s.is_asking());
+    let requests = model.model_requests();
+    assert_eq!(requests.len(), 2);
+    assert!(requests[1].json()["messages"].to_string().contains("actually, do something else"));
 }
 
 #[test]

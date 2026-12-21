@@ -17,6 +17,75 @@ pub const SHORTEST: usize = 8;
 pub const RESERVED_KEY: &str = "This key is a word that the records use, so it could not be kept out of them.";
 const GONE: &str = "[key removed]";
 
+/// Keys and raw logs witnessed by this live session, including across model changes.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct CommandOutput(std::sync::Arc<std::sync::Mutex<CommandOutputState>>);
+
+#[derive(Debug, Default)]
+struct CommandOutputState {
+    keys: Vec<Secret>,
+    logs: std::collections::HashSet<std::path::PathBuf>,
+}
+
+impl CommandOutput {
+    pub fn include(&self, other: &Redactor) {
+        for key in &other.keys {
+            self.remember_key(key);
+        }
+    }
+    pub fn remember_key(&self, key: &Secret) {
+        let mut state = self.0.lock().unwrap();
+        if key.expose().len() >= SHORTEST && Redactor::can_hide(key) && !state.keys.contains(key) {
+            state.keys.push(key.clone());
+            state.keys.sort_by_key(|key| std::cmp::Reverse(key.expose().len()));
+        }
+    }
+
+    pub fn remember_log(&self, path: &std::path::Path) {
+        self.0.lock().unwrap().logs.insert(path.to_owned());
+    }
+
+    pub fn include_keys(&self, other: &Self) {
+        let keys = other.0.lock().unwrap().keys.clone();
+        for key in &keys {
+            self.remember_key(key);
+        }
+    }
+
+    fn keys(&self) -> Redactor {
+        Redactor { keys: self.0.lock().unwrap().keys.clone() }
+    }
+    pub fn redact(&self, text: &mut String) {
+        self.keys().output(text);
+    }
+
+    pub fn overlap(&self) -> u64 {
+        self.0.lock().unwrap().keys.first().map_or(0, |key| key.expose().len().saturating_sub(1) as u64)
+    }
+
+    pub fn redact_bytes(&self, bytes: &mut [u8]) {
+        let keys = self.keys();
+        if !keys.is_empty() {
+            bytes.copy_from_slice(&OutputMask::default().release(&keys, bytes, true));
+        }
+    }
+
+    /// All model-facing raw log reads require a witnessed log and every in-memory session key.
+    pub fn read<E>(
+        &self,
+        path: &std::path::Path,
+        read: impl FnOnce() -> Result<String, E>,
+    ) -> Option<Result<String, E>> {
+        if !path.as_os_str().is_empty() && !self.0.lock().unwrap().logs.contains(path) {
+            return None;
+        }
+        Some(read().map(|mut text| {
+            self.redact(&mut text);
+            text
+        }))
+    }
+}
+
 /// The words of eight letters or more that give a record its shape, in the session file and in the
 /// headless binary's events: what they write themselves, and every name of a message as oi-kit saves
 /// it (`tests/headless.rs` there checks them against a job's own output).
@@ -73,6 +142,7 @@ const WORDS: &[&str] = &[
     "goose.toolSummary.title",
     "hideResponse",
     "inference",
+    "initial-environment",
     "inlineMessage",
     "input_tokens",
     "inputTokens",
@@ -92,6 +162,7 @@ const WORDS: &[&str] = &[
     "metadata",
     "mimeType",
     "native-agent",
+    "native-budget",
     "notificationType",
     "num_turns",
     "operation",
@@ -225,6 +296,43 @@ impl Redactor {
         for key in &other.keys {
             self.add(key);
         }
+    }
+
+    pub(crate) fn revision(&self) -> usize {
+        self.keys.len()
+    }
+
+    pub(crate) fn messages(
+        &self,
+        messages: &mut [oi_kit_provider_types::conversation::message::Message],
+    ) -> Result<(), String> {
+        use oi_kit_provider_types::conversation::message::MessageContent;
+        if self.is_empty() {
+            return Ok(());
+        }
+        for message in messages {
+            for content in &mut message.content {
+                match content {
+                    MessageContent::Text(t) => {
+                        if let Cow::Owned(text) = self.text(&t.text) {
+                            t.text = text;
+                        }
+                    }
+                    MessageContent::Thinking(t) => {
+                        if let Cow::Owned(text) = self.text(&t.thinking) {
+                            t.thinking = text;
+                        }
+                    }
+                    MessageContent::Image(_) => {}
+                    _ => {
+                        let mut value = serde_json::to_value(&*content).map_err(|_| "Could not mask message")?;
+                        self.json(&mut value);
+                        *content = serde_json::from_value(value).map_err(|_| "Could not mask message")?;
+                    }
+                }
+            }
+        }
+        Ok(())
     }
 
     pub fn hides(&self, key: &Secret) -> bool {

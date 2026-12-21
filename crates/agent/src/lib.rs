@@ -4,6 +4,7 @@
 
 pub mod agents;
 mod approval;
+mod bash_approval;
 mod btw;
 mod budget;
 pub mod chatgpt;
@@ -15,6 +16,8 @@ pub mod diff;
 pub mod event;
 #[cfg(any(test, feature = "fake"))]
 pub mod fake;
+#[cfg(feature = "fake")]
+pub mod fixture;
 pub mod history;
 pub mod instructions;
 pub mod keys;
@@ -22,6 +25,8 @@ mod machine;
 pub mod mcp;
 mod news;
 pub mod orphans;
+pub mod pdf_worker;
+mod pictures;
 pub mod probe;
 pub mod prompt;
 pub mod provider;
@@ -39,6 +44,7 @@ mod store;
 pub mod subagents;
 pub mod tools;
 pub mod undo;
+pub mod unsaved;
 
 pub use approval::REFUSED;
 pub use btw::{SideAnswer, SideCancel, SideRequest};

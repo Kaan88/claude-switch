@@ -182,6 +182,7 @@ fn a_waiting_permission_disables_it_and_its_tip_says_why() {
         resources: vec!["ls".into()],
         save: vec![],
         message: None,
+        for_session: false,
         incomplete: false,
     })];
     let (pane, _) = pane_with(st, now);

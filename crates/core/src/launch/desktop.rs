@@ -49,6 +49,30 @@ fn known_folder(id: &GUID) -> Option<PathBuf> {
     }
 }
 
+pub fn local_app_data() -> Option<PathBuf> {
+    use std::os::windows::io::{FromRawHandle as _, OwnedHandle};
+    use windows_sys::Win32::Security::TOKEN_QUERY;
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+    use windows_sys::Win32::UI::Shell::GetUserProfileDirectoryW;
+
+    let mut raw = null_mut();
+    // SAFETY: the call writes an owned handle to raw on success.
+    if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut raw) } == 0 {
+        return None;
+    }
+    // SAFETY: the successful call returned a live token handle owned here.
+    let token = unsafe { OwnedHandle::from_raw_handle(raw) };
+    let mut profile = vec![0_u16; 32768];
+    let mut len = profile.len() as u32;
+    // SAFETY: token is live and profile has len writable UTF-16 code units.
+    if unsafe { GetUserProfileDirectoryW(token.as_raw_handle(), profile.as_mut_ptr(), &mut len) } == 0 {
+        return None;
+    }
+    let end = profile.iter().position(|&unit| unit == 0)?;
+    // The token identifies the account even if a service or a test changed USERPROFILE.
+    Some(PathBuf::from(OsString::from_wide(&profile[..end])).join("AppData").join("Local"))
+}
+
 fn fixed_path(path: &Path) -> bool {
     let mut parts = path.components();
     let Some(Component::Prefix(prefix)) = parts.next() else { return false };

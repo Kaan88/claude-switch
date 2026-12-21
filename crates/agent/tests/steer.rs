@@ -108,3 +108,42 @@ fn a_message_taken_back_before_it_goes_in_is_not_sent() {
     assert!(!model.model_requests()[1].json()["messages"].to_string().contains("use tabs"));
     assert_eq!(prompts(&s), vec!["Tidy the file", "use spaces"]);
 }
+
+#[test]
+fn only_a_saved_steering_message_refreshes_the_budget() {
+    for retract in [true, false] {
+        let (tx, rx) = mpsc::channel();
+        let call = fake::anthropic_turn(&[], &[Call("c", "TodoWrite", todo())], Tokens::default());
+        let model = FakeModel::start(vec![
+            Reply::Gate(rx, Box::new(call)),
+            fake::anthropic_turn(&["ok"], &[], Tokens::default()),
+        ]);
+        let mut config = Config::new(Format::Anthropic, &model.url, Secret::default(), "sonnet");
+        config.max_turns = 1;
+        let (wake, events) = mpsc::channel();
+        let s = Session::open(
+            "s",
+            config,
+            Conversation::empty(),
+            Arc::new(move || {
+                let _ = wake.send(());
+            }),
+        )
+        .unwrap();
+        s.send("start");
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while model.model_requests().is_empty() {
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let id = s.send("change");
+        if retract {
+            assert!(s.take_back_submission(&id));
+        }
+        tx.send(()).unwrap();
+        let seen = until_idle(&s, &events);
+        assert_eq!(model.model_requests().len(), if retract { 1 } else { 2 });
+        assert_eq!(seen.contains(&Event::Taken(id)), !retract);
+        assert!(s.automatic().is_err());
+    }
+}

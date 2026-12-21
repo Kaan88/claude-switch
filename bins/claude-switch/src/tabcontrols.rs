@@ -22,8 +22,8 @@ const SPLIT_RIGHT: u32 = 100_002;
 const SPLIT_DOWN: u32 = 100_003;
 const CLOSE_PANE: u32 = 100_004;
 /// The goal's entries (`view::chat::goal`): set or edit, pause or resume, clear.
-const GOAL: u32 = 100_010;
-const GOAL_END: u32 = GOAL + 3;
+pub(crate) const GOAL: u32 = 100_010;
+const GOAL_END: u32 = GOAL + 8;
 /// A JSON-mode tab's protocol log (`stream_tab`).
 const COPY_PROTOCOL: u32 = 100_020;
 /// Per-tab automatic handover point override (`tab_handover_point_menu`).
@@ -292,7 +292,7 @@ impl AppState {
                 let anchor = self.rect_of(Target::Tab(id)).unwrap_or(Rect::new(self.mouse.0, self.mouse.1, 0.0, 0.0));
                 self.tab_handover_point_menu(id, anchor);
             }
-            GOAL..GOAL_END => self.goal_chosen(id, item - GOAL),
+            GOAL..=GOAL_END => self.goal_chosen(id, item - GOAL),
             COPY_PROTOCOL => {
                 if self.copy_protocol_log(id) {
                     self.toast("Protocol log copied (types, ids and sizes; no content).".into(), now);

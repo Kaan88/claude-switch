@@ -172,15 +172,6 @@ Updated 2026-12-14. Read `DESIGN.md` first.
   taken by native tabs by mistake), and Settings › Native agent grows long (endpoints and all
   providers, search, rules, MCP servers, instructions, skills, waits).
 
-- **Native agent: what the Fable review left** (2026-12-19; `docs/NATIVE-AGENT-HANDOFF.md`, "Left, with
-  the reason"): subagents' edits not undone; no lock between two writers of one session file; the Linux
-  sandbox does not limit chmod or chown outside the folder; and the lows listed there.
-
-- **Native agent: end of turn told before the session settled** (found 2026-12-19 while building M5). A
-  session queued its Idle event before it marked itself not running, so a reader woken by Idle could still see it
-  running and wait for a wake that never came: a subagent's driver then hung, which is likely why
-  `subagents_show_in_the_agents_panel...` failed in full runs. Fixed on its own branch `native/fix-idle-order`
-  (Idle queued once the state is settled, the wake after the lock is let go); it merges after N9.
 - **Native agent tab, first milestone** (owner, 2026-12-19; `docs/NATIVE-AGENT-PLAN.md`, roadmap in
   `docs/NATIVE-AGENT-ROADMAP.md`). One branch per step N0 to N9, merged when CI is green on all three systems; N9 (the
   memory comparison) needs the owner's PC. Done: N0 (oi-kit pinned, licences, size +6.5 MB on Windows), N1 (model
@@ -248,13 +239,6 @@ Updated 2026-12-14. Read `DESIGN.md` first.
   own per endpoint; the remembered OpenCode model that automatic handovers use is left as it was. A native endpoint's
   model can also be the search-by-meaning model, in Settings › Sessions, under the same ask before anything is
   sent).
-- **Flaky agent test** (found 2026-12-19 while building M4 A2). `a_message_sent_the_moment_the_asks_arrive_starts_
-  the_next_turn` (crates/agent/tests/write_tools.rs) failed once in seven full runs of the agent's tests on Linux,
-  under load, and not in 25 runs of its own file. The failure text was not kept. Look for a race between `send`
-  closing the asks and `settle` reading the end of the turn.
-- **Flaky subagent tab test** (found 2026-12-19 while building M4 A4). `native_chat::tests::subagents_show_in_the_
-  agents_panel_ask_through_the_tab_and_open_on_their_own` passed alone every time and failed in 2 of 3 full runs of the
-  app's tests on the cloud machine, at its 20-second wait. Not looked into yet: find what it waits on under load.
 - **Native agent: the gateway session header** (owner, 2026-12-19, from the Magic Context research). Done on its
   own branch, after M3's: every native session sends `model-gateway-session` with its id. Not measured yet: compare
   cache writes and reads on a second turn in the Context panel. A follow-up the research suggests and the owner has
@@ -696,6 +680,13 @@ Memory, CPU, sessions, first checks:
 
 ## Completed follow-ups
 
+- **Native agent permission and turn ordering** (2026-12-20). Ask events and the paused
+  state are published together. A new prompt can close an ask as soon as it is shown.
+  Idle is queued after the state settles, and a view no longer owns a child session.
+  This closes the permission timing and subagent panel flakes.
+- **Native agent Fable review follow-ups** (2026-12-20). Subagent edits join parent undo,
+  each history has one writer, and Linux package managers can set file modes in auto mode.
+  See the handoff for the remaining changes and the known Unix socket gap.
 - **Native agent A8 and A9: ChatGPT sign-in check** (2026-12-20). The owner's first live example verified the
   grant lifecycle and accepted both system prompt forms. Signed-in requests now use a leading developer
   message with a session fallback. The longer cache comparison is covered by the stand-in tests.

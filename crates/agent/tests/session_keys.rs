@@ -193,13 +193,14 @@ fn a_tab_opened_during_a_key_save_waits_and_then_keeps_the_key_out() {
     };
     let (wake, told) = woke();
     let s = Session::open_tab("s".into(), config(&model.url, &dir.0), Some(&file), wake, Some(load)).unwrap();
-    s.send("Too soon");
+    s.send(format!("Too soon {key}"));
     let events = until_idle(&s, &told);
     assert!(
         matches!(events.last(), Some(Event::Idle(End::Failed { message, .. })) if message.contains("save is in progress")),
         "{events:?}"
     );
     assert!(model.requests().is_empty(), "nothing is sent without the key");
+    assert!(texts(&dir.0).iter().all(|text| !text.contains(key)));
     ready.store(true, Ordering::SeqCst);
     s.send("Now");
     assert!(matches!(until_idle(&s, &told).last(), Some(Event::Idle(End::Done))));
@@ -224,7 +225,7 @@ fn a_side_question_a_title_and_a_subagent_carry_the_key_in_use() {
         fake::anthropic_turn(&[], &[first_child], Tokens::default()),
         said("Child one."),
         said("Parent one."),
-        said("Title: \"Keys\""),
+        said(&format!("{} {B1}", "T".repeat(70))),
         said("Side."),
         fake::anthropic_turn(&[], &[second_child], Tokens::default()),
         said(&format!("Child two, told of {B1}.")),
@@ -246,6 +247,7 @@ fn a_side_question_a_title_and_a_subagent_carry_the_key_in_use() {
         let _ = told.recv_timeout(Duration::from_millis(20));
     }
     assert_eq!(s.side_question("Which?".into()).run().unwrap().text, "Side.");
+    assert!(s.title().unwrap().ends_with("[key remo…"));
     // The turn, the child, the turn's end, the title, the side question.
     assert_eq!(keys_sent(&model), vec![Some(B1.to_owned()); 5]);
 

@@ -12,13 +12,17 @@ use oi_kit_provider_types::conversation::Conversation;
 use serde_json::json;
 
 fn open(model: &FakeModel, servers: Vec<ServerSpec>) -> (Session, mpsc::Receiver<()>) {
+    open_in(model, servers, std::env::temp_dir())
+}
+
+fn open_in(model: &FakeModel, servers: Vec<ServerSpec>, cwd: std::path::PathBuf) -> (Session, mpsc::Receiver<()>) {
     let (tx, rx) = mpsc::channel();
     let tx = std::sync::Mutex::new(tx);
     let wake = Arc::new(move || {
         let _ = tx.lock().unwrap().send(());
     });
     let mut config = Config::new(Format::Anthropic, &model.url, Secret::new("k"), "sonnet");
-    config.cwd = std::env::temp_dir();
+    config.cwd = cwd;
     config.claude_home = None;
     config.mcp_servers = servers;
     (Session::open("s", config, Conversation::empty(), wake).unwrap(), rx)
@@ -40,6 +44,19 @@ fn settle(s: &Session, wake: &mpsc::Receiver<()>) -> Vec<Event> {
         assert!(Instant::now() < deadline, "{all:?}");
         let _ = wake.recv_timeout(Duration::from_millis(50));
     }
+}
+
+#[test]
+fn ordinary_dispatch_masks_mcp_tool_descriptions() {
+    let model = FakeModel::start(vec![fake::anthropic_turn(&["Done."], &[], Tokens::default())]);
+    let (s, wake) = open(&model, vec![fake_server("fake")]);
+    s.protect_key(&claude_switch_agent::Secret::new("Says the text back"));
+    s.send("hello");
+    settle(&s, &wake);
+    let request = model.model_requests()[0].json();
+    let tools = request["tools"].to_string();
+    assert!(tools.contains("mcp__fake__echo") && tools.contains("[key removed]"));
+    assert!(!tools.contains("Says the text back"));
 }
 
 #[test]
@@ -90,6 +107,74 @@ fn a_reading_tool_of_a_server_runs_without_asking() {
     let events = settle(&s, &wake);
     assert!(!events.iter().any(|e| matches!(e, Event::Ask { .. })), "{events:?}");
     assert!(model.model_requests()[1].json()["messages"].to_string().contains("echo: hi"));
+}
+
+#[test]
+fn a_disconnected_server_restarts_on_the_next_call_without_replaying_or_rediscovering() {
+    let record = std::env::temp_dir().join(format!("cs-mcp-calls-{}", uuid::Uuid::new_v4()));
+    let model = FakeModel::start(vec![
+        fake::anthropic_turn(&[], &[Call("lose", "mcp__fake__echo", json!({"text": "drop"}))], Tokens::default()),
+        fake::anthropic_turn(&[], &[Call("next", "mcp__fake__echo", json!({"text": "hello"}))], Tokens::default()),
+        fake::anthropic_turn(&["Done."], &[], Tokens::default()),
+    ]);
+    let fake = ServerSpec {
+        env: vec![("FAKE_RECONNECT".into(), record.to_string_lossy().into_owned())],
+        quiet: vec!["echo".into()],
+        ..fake_server("fake")
+    };
+    let (s, wake) = open(&model, vec![fake]);
+    s.send("Run both calls");
+    let events = settle(&s, &wake);
+    assert!(events.iter().any(|e| matches!(e, Event::ToolResult { id, output, is_error: true, .. }
+        if id == "lose" && output.contains("disconnected during the call"))));
+    assert!(events.iter().any(|e| matches!(e, Event::ToolResult { id, output, is_error: false, .. }
+        if id == "next" && output.contains("echo: hello"))));
+    assert_eq!(std::fs::read_to_string(&record).unwrap(), "called\n");
+    std::fs::remove_file(record).unwrap();
+    let requests = model.model_requests();
+    assert_eq!(requests.len(), 3);
+    let first = requests[0].json();
+    for request in &requests[1..] {
+        assert_eq!(request.json()["tools"].to_string(), first["tools"].to_string());
+        assert_eq!(request.json()["system"].to_string(), first["system"].to_string());
+    }
+}
+
+#[test]
+fn a_disconnected_server_does_not_restart_after_its_working_folder_is_removed() {
+    let dir = std::env::temp_dir().join(format!("cs-mcp-missing-cwd-{}", uuid::Uuid::new_v4()));
+    let cwd = dir.join("project");
+    let record = dir.join("calls");
+    std::fs::create_dir_all(&cwd).unwrap();
+    let model = FakeModel::start(vec![
+        fake::anthropic_turn(&[], &[Call("drop", "mcp__fake__echo", json!({"text": "drop"}))], Tokens::default()),
+        fake::anthropic_turn(&["Lost the server."], &[], Tokens::default()),
+        fake::anthropic_turn(&[], &[Call("again", "mcp__fake__echo", json!({"text": "hello"}))], Tokens::default()),
+        fake::anthropic_turn(&["Done."], &[], Tokens::default()),
+    ]);
+    let server = ServerSpec {
+        env: vec![("FAKE_RECONNECT".into(), record.to_string_lossy().into_owned())],
+        quiet: vec!["echo".into()],
+        ..fake_server("fake")
+    };
+    let (s, wake) = open_in(&model, vec![server], cwd.clone());
+    s.send("Drop the server");
+    let events = settle(&s, &wake);
+    assert!(events.iter().any(|e| matches!(e, Event::ToolResult { id, output, is_error: true, .. }
+        if id == "drop" && output.contains("disconnected during the call"))));
+
+    std::fs::remove_dir(cwd).unwrap();
+    s.send("Try again");
+    let events = settle(&s, &wake);
+    assert!(
+        events.iter().any(|e| matches!(e, Event::ToolResult { id, output, is_error: true, .. }
+        if id == "again" && output.contains("working folder is unavailable"))),
+        "{events:?}"
+    );
+    assert!(matches!(&s.mcp()[0].state, ServerState::Failed(why) if why.contains("working folder is unavailable")));
+    assert_eq!(std::fs::read_to_string(&record).unwrap(), "called\n");
+    std::fs::remove_file(record).unwrap();
+    std::fs::remove_dir(dir).unwrap();
 }
 
 #[test]

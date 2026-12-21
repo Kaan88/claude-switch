@@ -351,8 +351,12 @@ pub(super) struct PermissionChoices {
 /// Measured heights and the exact scope for the permission choice rows.
 pub(super) fn permission_choice_rows(perm: &PermissionAsk, inner_w: f32, scale: f32) -> PermissionChoices {
     let text_w = (inner_w - 28.0).max(40.0);
-    let mut rows = Vec::with_capacity(3);
+    let mut rows = Vec::with_capacity(4);
     rows.push(("Allow once".into(), String::new(), measure_choice("Allow once", "", text_w, scale)));
+    if perm.for_session {
+        let label = "Allow for this session";
+        rows.push((label.into(), String::new(), measure_choice(label, "", text_w, scale)));
+    }
     let mut scope_complete = true;
     if !perm.save.is_empty() {
         let (scope, complete) = save_scope_text(&perm.save, text_w, scale);

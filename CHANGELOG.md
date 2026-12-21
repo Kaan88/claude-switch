@@ -17,6 +17,13 @@
 - Command output hides keys even across page and file boundaries. A possible key prefix waits for more output or the end of the command.
 - A fork announces its own commands even when their IDs appeared in the original conversation.
 - Headless jobs keep reasoning separate for saved endpoints sharing an address.
+- Finished command previews survive repeated closes and handovers. After a restart, Switch uses the saved redacted preview when the original log's keys are unavailable.
+- The last output of a command is kept when its log could not be saved and the final preview is shorter than the earlier one.
+- A command that ends just as its tab closes keeps its ending and its last output.
+- A handover hides the new endpoint's key in the command output it takes over.
+
+- Native Bash approvals retain tighter sandbox settings and ask again when the card changes. Commands still run with a bounded preview if the private output cache is unavailable. Read can extract PDF pages on macOS.
+- Native tabs keep background results through model changes, undo, compaction and handover. A handover carries pending worker waits and leaves stopped results waiting for your next message. The ledger keeps redacted previews of unread command output if the original log is gone.
 - An undo confirmed with a message that has a picture is made final with that message once the model's capability is known, instead of leaving the message held.
 - A fork takes over the conversation as it was, not the background work: it is not told that the original tab's work was lost, and that work goes on in the original tab.
 - A handover keeps every key the earlier session used out of the new one: of its file, and of what it is told and reads back, for work that had ended and for work that was still running.
@@ -26,6 +33,17 @@
 
 - Native chats can switch models, compact and hand over after recovering a partial history write.
 - Native sends ask before committing a staged undo. Recovered drafts stay in the message box or in a separate draft row until you send them.
+- A native goal that is set or resumed after Stop no longer brings back the results Stop held back: they wait for your next message. A subagent that finishes before its answer could be saved keeps it. Another program's rewrite of a session file is still found after Switch writes to it, and a file that only changed its time no longer pauses a goal or cancels a continuation. With few model calls left, a goal's review goes before the tab's title.
+- Native goals can resume after Stop with the calls left in the tab. At the limit, choose whether to start a fresh budget. Subagents leave the last 20 calls for the parent, and the estimated cost includes goal reviews.
+- If a scheduled continuation is more than 30 minutes late, the native tab waits for you to choose Try again.
+
+- Stop in a native tab pauses its goal and cancels planned continuations. Background results wait for your next message. Goal rounds, reviews and subagents share the tab’s call limit. Reset times show the local date when needed.
+
+- When a native account reaches its usage limit, choose Try again or schedule one continuation for the reported reset time. A restored tab keeps that choice only on the same account.
+
+- Set a goal from a native tab’s menu. A separate reviewer checks each result and the tab continues until the goal is met, blocked, paused or at its limit.
+
+- Native tabs can continue a subagent with its earlier conversation and run it in the background. Stop also stops subagents.
 - Native handovers keep the worker bridge alive for pending jobs. Retrying a held summary respects Stop, also when it is sent after a restart from the save made before it left.
 - A native handover starts an MCP server anew when the old one crashed, instead of sharing its dead connection.
 - Closing a native tab no longer leaves an MCP server that stopped reading running for ever.
@@ -46,6 +64,10 @@
 - Use `/btw` in a native tab to ask a side question while the main conversation runs. The reply opens in a temporary card.
 - Type `@` in a native tab’s message box to find files and folders in its working folder. The picker skips ignored paths.
 - The Agents and Shells panels in native and OpenCode chats show running entries first, newest first. Worker jobs and subagents share one list, and new entries above the visible cards keep the reader’s place.
+- Native tabs: text a turn streamed and then ended without saving leaves the screen with the turn, instead of staying until the next message. When the turn failed before saving its answer, the text stays on screen and the notice says it was not saved, so nothing the model wrote goes without a word.
+
+- Native tabs: while an answer streams, the tab changes only the new text instead of copying its whole conversation for every piece the model sends, so a long session no longer keeps the window busy while the model writes.
+
 - A native session has one writer across windows and headless jobs. A second tab can read it and continue when the first closes.
 - A native tab reopened with a waiting approval or question shows it even if you pick another model while the tab opens. The choice takes effect after the turn settles.
 - Native tabs keep a model choice made while the session opens and apply it when ready, including after **Try again**.
@@ -68,6 +90,27 @@
 - Settings › Native agent › Open for Switch's skills folder works on Linux and macOS; it failed every time there. The folder is made readable by you alone, as the settings folder is.
 - Settings › Native agent looks at, makes and opens its files in the background, so a path on a slow or offline share no longer freezes the page, which shows what it last found meanwhile.
 - Native tabs save any waiting tool results before compaction, handover, model changes, or closing.
+
+- Bash approvals keep their sandbox and network restrictions if auto mode changes before the command runs.
+
+- Native permission prompts and end-of-turn notifications now reflect the settled session state. Viewing a running subagent no longer stops it.
+
+- Native Undo and Redo include subagents’ file edits. A session file has one writer, and switching models transfers that writer to the new session.
+- Native Write preserves UTF-8 BOMs and CRLF, and ChatGPT sign-out reports a failed remote revocation.
+
+- When native auto mode needs approval for a Bash command, you can allow it once, allow that exact command for the open session, save an eligible rule, or reject it.
+
+- A dropped MCP server reconnects on the next native tool call if its working folder still exists. A call interrupted by the disconnect is never replayed.
+
+- Native Read and conversation history allow pictures for unknown model aliases on custom endpoints. Catalogue providers require confirmed support, and text-only models see a picture omission marker. Read also extracts text by PDF page range.
+
+- Native Bash runs commands without interactive input, with pagers, editors and Git credential prompts disabled in foreground and background work. It preserves configured Git SSH transports.
+
+- Linux auto mode allows package managers to set file permissions.
+- Native Read limits the memory and time available to the PDF reader.
+- Native undo keeps files with intervening changes between tool edits in the same turn.
+- Native Bash keeps session-private output logs for seven days after each command finishes, with per-command and folder size limits and a free-space cutoff. Long results show both ends and a path you can open with Read.
+
 - The native agent keeps completed tool results in the conversation if a save fails, and retries the save before accepting more work.
 
 - The headless native agent keeps prompt acknowledgements and turn results in order when a save fails or a job is stopped. It reports unsupported pictures before sending a request and keeps the final result after its background shell status.
@@ -92,6 +135,7 @@
 - Native agent: **Read models** refreshes context windows from the provider and keeps manual limits. Picture attachments are sent as image parts, and paths typed in a prompt stay text. Settings checks and saves provider keys in the background.
 
 - **A native tab wakes its agent when background work ends.** A command started in the background or moved there at its time limit, a long call of an MCP server, and the jobs claude-workers' bridge starts tell the agent when they end, with their output: between two steps of a running turn, or by starting a turn in an idle tab (a small "Task notification" line says why). Each end is told once, also through a compaction, an undo, a model pick or a restart; the news does not start a turn's budget of model calls over, and a turn that only news started stops after 40 model calls and says so. `BashOutput` reads a long report part by part.
+
 - Switch keeps originals when a handover's first message has no finished answer, when work continues after a skill handover, or when an account copy no longer proves the current original.
 
 - A rewind or a new attachment with conversation content makes an earlier handover summary stale and keeps the original session. Switch also keeps the original when it sees an attachment type it does not recognize.

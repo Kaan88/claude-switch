@@ -89,8 +89,12 @@ fn a_session_reopens_where_it_was() {
     assert!(text.contains("first answer, in pieces") && text.contains("hello"), "{text}");
 
     // The assistant record carries Claude Code's usage, the cached part apart.
-    let lines: Vec<serde_json::Value> =
-        std::fs::read_to_string(&file).unwrap().lines().map(|l| serde_json::from_str(l).unwrap()).collect();
+    let lines: Vec<serde_json::Value> = std::fs::read_to_string(&file)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str::<serde_json::Value>(l).unwrap())
+        .filter(|record| record["uuid"].is_string())
+        .collect();
     let first_answer = lines.iter().find(|l| l["type"] == "assistant").unwrap();
     assert_eq!(first_answer["message"]["usage"]["cache_read_input_tokens"], 800);
     assert_eq!(first_answer["message"]["usage"]["input_tokens"], 900, "Claude Code counts input without the cache");
@@ -135,6 +139,7 @@ fn a_last_line_cut_short_is_dropped_not_fatal() {
     assert_eq!(conversation.len(), 3, "the prompt, its note and the answer");
     // The next record starts on a line of its own.
     history.message(&Message::user().with_text("after").with_generated_id_if_missing(), None).unwrap();
+    drop(history);
     let (_, again) = History::open(&file, "sess-1", Path::new("/w"), "sonnet", Default::default()).unwrap();
     assert_eq!(again.len(), 4);
 }
@@ -175,11 +180,34 @@ fn tool_calls_and_results_round_trip() {
     let file = dir.0.join("s.jsonl");
     let (history, _) = History::open(&file, "sess-1", Path::new("/w"), "sonnet", Default::default()).unwrap();
     tool_turn(&history);
+    let (locked, _) = History::open(&file, "sess-1", Path::new("/w"), "sonnet", Default::default()).unwrap();
+    assert!(locked.message(&Message::user().with_text("blocked"), None).is_err());
+    drop(history);
     let (_, read) = History::open(&file, "sess-1", Path::new("/w"), "sonnet", Default::default()).unwrap();
     assert_eq!(read.len(), 6);
     let tool_result = &serde_json::to_value(&read.messages()[4]).unwrap();
     assert!(tool_result.to_string().contains("declined"));
     assert!(tool_result.to_string().contains("\"isError\":true"), "{tool_result}");
+}
+
+#[test]
+fn changing_models_transfers_the_file_writer() {
+    let dir = Dir::new("model-writer");
+    let file = dir.0.join("s.jsonl");
+    let model = FakeModel::start(vec![fake::anthropic_turn(&["done"], &[], Tokens::default())]);
+    let (old, _) = session(&model, &file);
+    let config = Config::new(Format::Anthropic, &model.url, Secret::new("k"), "claude-sonnet-4-5");
+    let (tx, rx) = mpsc::channel();
+    let wake = Arc::new(move || {
+        let _ = tx.send(());
+    });
+    let new = old.reopen_file(config, wake, None).unwrap();
+    old.send("must stay closed");
+    new.send("use the new writer");
+    idle(&new, &rx);
+    assert_eq!(model.model_requests().len(), 1);
+    assert_eq!(model.model_requests()[0].json()["model"], "claude-sonnet-4-5");
+    assert!(!std::fs::read_to_string(&file).unwrap().contains("must stay closed"));
 }
 
 #[test]
@@ -251,6 +279,7 @@ fn both_readers_keep_the_message_before_a_misplaced_replacement() {
     )
     .unwrap();
 
+    drop(history);
     let (_, replay) = History::open(&file, "sess-1", Path::new("/w"), "sonnet", Default::default()).unwrap();
     assert_eq!(replay.len(), 2);
     let session = claude_switch_core::sessions::read_transcript(&file).unwrap();
@@ -297,6 +326,122 @@ fn a_session_closed_while_asking_asks_again_when_reopened() {
 }
 
 #[test]
+fn explicit_close_keeps_unanswered_permission_question_for_reopen() {
+    for round in 0..5 {
+        let dir = Dir::new(&format!("explicit-close-ask-{round}"));
+        let file = dir.0.join("s.jsonl");
+        let call = fake::Call("w1", "Bash", serde_json::json!({"command": "echo hi"}));
+        let model = FakeModel::start(vec![
+            fake::anthropic_turn(&[], &[call], Tokens::default()),
+            fake::anthropic_turn(&["ran it"], &[], Tokens::default()),
+        ]);
+        let (s, wake) = session(&model, &file);
+        s.send("run it");
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while !(s.is_asking() && !s.is_running()) {
+            assert!(Instant::now() < deadline);
+            let _ = wake.recv_timeout(Duration::from_millis(50));
+        }
+        // Hold `s` across explicit close() (just like a slow summary worker holding Arc<Session>).
+        s.close();
+        claude_switch_agent::tools::shells::wait_closing(Duration::from_secs(5));
+        std::thread::sleep(Duration::from_millis(100));
+
+        let (reopened, wake2) = session(&model, &file);
+        assert!(
+            reopened.is_asking() && !reopened.is_running(),
+            "round {round}: explicit close must keep unanswered permission ask for reopen"
+        );
+        let asks: Vec<_> = reopened.drain().into_iter().filter(|e| matches!(e, Event::Ask { .. })).collect();
+        assert!(matches!(&asks[..], [Event::Ask { id, name, .. }] if id == "w1" && name == "Bash"), "{asks:?}");
+        reopened.answer("w1", claude_switch_agent::Answer::Once);
+        let events = idle(&reopened, &wake2);
+        assert!(
+            events.iter().any(|e| matches!(e, Event::ToolResult { output, .. } if output.contains("hi"))),
+            "{events:?}"
+        );
+        assert_eq!(model.model_requests().len(), 2);
+        drop(reopened);
+        drop(s);
+    }
+}
+
+#[test]
+fn immediate_reopen_after_close_waits_for_close_and_stays_writable() {
+    let dir = Dir::new("immediate-reopen");
+    let file = dir.0.join("s.jsonl");
+    let cmd = if cfg!(windows) {
+        "Write-Output ('REOPEN_AFTER_' + 'CLOSE_OUT'); Set-Content -Path 'started' -Value '1'; Start-Sleep -Seconds 30"
+    } else {
+        "printf 'REOPEN_AFTER_%s\\n' CLOSE_OUT; touch started; sleep 30"
+    };
+    let model = FakeModel::start(vec![
+        fake::anthropic_turn(
+            &[],
+            &[fake::Call(
+                "bg1",
+                "Bash",
+                serde_json::json!({"command": cmd, "run_in_background": true, "description": "bg"}),
+            )],
+            Tokens::default(),
+        ),
+        fake::anthropic_turn(&["Started."], &[], Tokens::default()),
+    ]);
+    let open_in = || {
+        let (tx, rx) = mpsc::channel();
+        let tx = std::sync::Mutex::new(tx);
+        let wake = Arc::new(move || {
+            let _ = tx.lock().unwrap().send(());
+        });
+        let mut config = Config::new(Format::Anthropic, &model.url, Secret::new("k"), "sonnet");
+        config.cwd = dir.0.clone();
+        config.claude_home = None;
+        (Session::open_file("sess-1", config, &file, wake).unwrap(), rx)
+    };
+    let (s, wake) = open_in();
+    s.send("start bg");
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while s.is_running() || s.is_asking() || !dir.0.join("started").exists() {
+        if s.is_asking() {
+            s.answer("bg1", claude_switch_agent::Answer::Once);
+        }
+        assert!(Instant::now() < deadline, "bg shell did not start");
+        let _ = wake.recv_timeout(Duration::from_millis(20));
+    }
+
+    // Close explicitly and reopen IMMEDIATELY without waiting for background close!
+    s.close();
+    let (reopened, _wake2) = open_in();
+    assert!(
+        reopened.writer_status().is_ok(),
+        "immediate reopen after close must wait for close and acquire the writer, got: {:?}",
+        reopened.writer_status()
+    );
+    assert!(
+        reopened
+            .shells()
+            .iter()
+            .any(|sh| sh.id == "bash_1"
+                && matches!(sh.ended, Some((claude_switch_agent::tools::shells::Ending::Lost, _)))),
+        "reopened conversation must see the completed close record: {:?}",
+        reopened.shells()
+    );
+    assert!(
+        std::fs::read_to_string(&file).unwrap().contains("REOPEN_AFTER_CLOSE_OUT"),
+        "reopened history must include checkpointed background output"
+    );
+
+    // Real contention by another live writer (not closing) must still open read-only promptly.
+    let started = Instant::now();
+    let (reader, _wake3) = open_in();
+    assert!(started.elapsed() < Duration::from_secs(1), "real contention must not stall waiting on close");
+    assert!(reader.writer_status().is_err(), "second live reader must stay read-only");
+    drop(reader);
+    drop(reopened);
+    drop(s);
+}
+
+#[test]
 fn a_picture_goes_to_the_model_and_round_trips_in_claude_codes_shape() {
     let dir = Dir::new("picture");
     let file = dir.0.join("s.jsonl");
@@ -316,8 +461,12 @@ fn a_picture_goes_to_the_model_and_round_trips_in_claude_codes_shape() {
     assert_eq!(content[0]["text"], "What is this?", "{body}");
     assert_eq!(content[1]["type"], "image", "{body}");
     assert_eq!(content[1]["source"]["data"], "iVBORw0KGgo=", "{body}");
-    let first: serde_json::Value =
-        serde_json::from_str(std::fs::read_to_string(&file).unwrap().lines().next().unwrap()).unwrap();
+    let first = std::fs::read_to_string(&file)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str::<serde_json::Value>(l).unwrap())
+        .find(|r| r["type"] == "user")
+        .unwrap();
     assert_eq!(first["message"]["content"][1]["source"]["media_type"], "image/png", "{first}");
     let (s, _) = session(&model, &file);
     assert_eq!(json(&s.conversation()), json(&before));
@@ -330,6 +479,61 @@ fn a_picture_goes_to_the_model_and_round_trips_in_claude_codes_shape() {
         _ => None,
     });
     assert_eq!(pictures, Some(1));
+}
+
+#[test]
+fn picture_history_follows_custom_and_catalogue_model_support() {
+    let dir = Dir::new("switch-pictures");
+    let file = dir.0.join("session.jsonl");
+    std::fs::write(dir.0.join("picture.png"), b"\x89PNG\r\n\x1a\nfixture").unwrap();
+    let read = fake::Call("read-picture", "Read", serde_json::json!({"file_path": "picture.png"}));
+    let model = FakeModel::start(vec![
+        fake::anthropic_turn(&[], &[read], Tokens::default()),
+        fake::anthropic_turn(&["Both pictures received."], &[], Tokens::default()),
+        fake::anthropic_turn(&["Gateway alias."], &[], Tokens::default()),
+        fake::anthropic_turn(&["Unknown catalogue model."], &[], Tokens::default()),
+        fake::openai_turn(&["Text received."], &[], Some(Tokens::default())),
+    ]);
+    let (tx, rx) = mpsc::channel();
+    let wake: claude_switch_agent::Wake = Arc::new(move || {
+        let _ = tx.send(());
+    });
+    let mut vision = Config::new(Format::Anthropic, &model.url, Secret::new("k"), "claude-sonnet-4-5");
+    vision.cwd = dir.0.clone();
+    let session = Session::open_file("pictures", vision, &file, wake.clone()).unwrap();
+    session.send(claude_switch_agent::Prompt {
+        text: "Read the other picture.".into(),
+        pictures: vec![("image/png".into(), "iVBORw0KGgo=".into())],
+    });
+    idle(&session, &rx);
+    let before = model.model_requests()[1].json().to_string();
+    assert_eq!(before.matches("\"type\":\"image\"").count(), 2);
+
+    let mut alias = Config::new(Format::Anthropic, &model.url, Secret::new("k"), "sonnet[1m]");
+    alias.cwd = dir.0.clone();
+    let session = session.reopen_file(alias.clone(), wake.clone(), None).unwrap();
+    session.send("Continue with the gateway alias.");
+    idle(&session, &rx);
+    assert_eq!(model.model_requests()[2].json().to_string().matches("\"type\":\"image\"").count(), 2);
+    alias.catalogue_provider = Some("anthropic".into());
+    let session = session.reopen_file(alias, wake.clone(), None).unwrap();
+    session.send("Continue with the catalogue provider.");
+    idle(&session, &rx);
+    let catalogue = model.model_requests()[3].json().to_string();
+    assert_eq!(catalogue.matches("[image omitted: this provider takes no pictures]").count(), 2);
+    assert!(!catalogue.contains("iVBORw0KGgo"));
+
+    // The fake endpoint accepts a catalogue fixture with an explicit text-only input modality.
+    let mut words = Config::new(Format::OpenAi, &model.url, Secret::new("k"), "text-embedding-3-small");
+    words.cwd = dir.0.clone();
+    assert_eq!(claude_switch_agent::probe::takes_pictures(words.catalogue(), &words.model), Some(false));
+    let session = session.reopen_file(words, wake, None).unwrap();
+    session.send("Keep going.");
+    idle(&session, &rx);
+    let after = model.model_requests()[4].json().to_string();
+    assert_eq!(after.matches("[image omitted: this provider takes no pictures]").count(), 2);
+    assert!(!after.contains("iVBORw0KGgo"));
+    assert!(std::fs::read_to_string(file).unwrap().contains("iVBORw0KGgo="));
 }
 
 #[test]

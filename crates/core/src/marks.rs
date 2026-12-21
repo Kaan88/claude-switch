@@ -418,6 +418,12 @@ impl Marks {
         self.data["sessions"][id]["goal"].as_str().filter(|goal| !goal.trim().is_empty())
     }
 
+    /// Native session ids use the OpenCode form. Only the text survives restart.
+    pub fn set_native_goal(&mut self, id: &str, text: &str) -> bool {
+        id.starts_with("ses_")
+            && crate::goal::clean(text).is_some_and(|goal| self.set("sessions", id, "goal", json!(goal)))
+    }
+
     pub fn set_goal(&mut self, id: &str, goal: &str) -> bool {
         crate::launch::validate_session_id(id).is_ok()
             && crate::goal::clean(goal).is_some_and(|goal| self.set("sessions", id, "goal", json!(goal)))

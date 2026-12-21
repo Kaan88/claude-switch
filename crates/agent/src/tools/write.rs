@@ -39,8 +39,22 @@ impl Handler for Write {
         if existed {
             check_read(cx, &path)?;
         }
+        let bytes = if existed {
+            let old = std::fs::read(&path).map_err(|e| format!("Cannot read {}: {e}", shown(&path)))?;
+            let mut new = if old.contains(&b'\r') && old.windows(2).any(|pair| pair == b"\r\n") {
+                content.replace("\r\n", "\n").replace('\n', "\r\n")
+            } else {
+                content.to_owned()
+            };
+            if old.starts_with(b"\xEF\xBB\xBF") && !new.starts_with('\u{feff}') {
+                new.insert(0, '\u{feff}');
+            }
+            new.into_bytes()
+        } else {
+            content.as_bytes().to_vec()
+        };
         cx.before_change(&path)?;
-        write_atomic(&path, content.as_bytes())?;
+        write_atomic(&path, &bytes)?;
         cx.after_change(&path);
         cx.note_read(&path);
         Ok(if existed {

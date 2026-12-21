@@ -201,7 +201,8 @@ pub(crate) struct Running {
 impl Running {
     fn writer_config(&self) -> Result<(Config, Arc<Capture>), String> {
         let (mut config, capture) = (self.current)()?;
-        config.summary = Some((self.budget.clone(), self.cancel.clone()));
+        config.summary_budget = Some(self.budget.clone());
+        config.summary_cancel = Some(self.cancel.clone());
         Ok((config, capture))
     }
 
@@ -211,14 +212,14 @@ impl Running {
     }
 
     fn evidence(data: Handover, config: &Config, used: Arc<std::sync::Mutex<Redactor>>, background: bool) -> Handover {
-        let (budget, cancel) = config.summary.clone().expect("running writer");
-        let limit = config.max_turns;
+        let budget = config.summary_budget.clone().expect("running writer");
+        let cancel = config.summary_cancel.clone().expect("running writer");
         data.native(true).with_parts(background, move |s| used.lock().unwrap().text(s).into_owned()).before_request(
             move || {
                 if cancel.is_cancelled() {
                     return Err("Stopped.".into());
                 }
-                if background { budget.background_call(limit) } else { Ok(()) }
+                if background { budget.background_call() } else { Ok(()) }
             },
         )
     }
@@ -227,6 +228,7 @@ impl Running {
     // writing and locking all happen off the inference thread.
     fn prepare_parts(&self, used: u64, conversation: &Conversation) {
         if used < 32_000
+            || self.budget.suspended()
             || self.budget.background_deferred.load(Ordering::Acquire)
             || self.progress.writing.load(Ordering::Acquire)
             || !self.policy.prepares_parts()
@@ -252,9 +254,11 @@ impl Running {
         let source =
             Snapshot::new(&config, conversation.clone(), Some(capture), self.redactor()).track(self.current.clone());
         let task = tokio::task::spawn_blocking(move || {
-            let stopped = || cancel.is_cancelled() || progress.closed.load(Ordering::Acquire);
-            if !stopped()
-                && let Some(session) = claude_switch_core::sessions::read_transcript(&file)
+            let stopped = || cancel.is_cancelled() || progress.closed.load(Ordering::Acquire) || budget.suspended();
+            // Dispatch appends a native-budget record beside this background read.
+            // A snapshot that straddles the append is rejected. Read it once more.
+            let snapshot = || (!stopped()).then(|| claude_switch_core::sessions::read_transcript(&file)).flatten();
+            if let Some(session) = snapshot().or_else(snapshot)
                 && let Ok(data) = Handover::read_for_compaction(session, "native".into(), stopped)
                 && !stopped()
             {
@@ -275,7 +279,7 @@ impl Running {
 
     async fn summarize(&self, conversation: &Conversation, point: u64) -> Result<OperationResult<Effect>> {
         for attempt in 0..2 {
-            self.budget.check(self.config.max_turns)?;
+            self.budget.check()?;
             if attempt > 0 {
                 tokio::time::sleep(std::time::Duration::from_millis(500)).await;
             }
@@ -345,7 +349,7 @@ impl Inference<Loaded, Effect> for Running {
         input: InferenceInput,
         emit: &Emitter,
     ) -> Result<OperationResult<Effect>> {
-        self.budget.check(self.config.max_turns)?;
+        self.budget.check()?;
         let messages = c.messages();
         let start = messages.iter().rposition(|m| m.is_compaction_summary()).unwrap_or(0);
         let visible = &messages[start..];
@@ -354,16 +358,19 @@ impl Inference<Loaded, Effect> for Running {
         let request = projected.as_ref().unwrap_or(c);
         let fixed = fixed_tokens(&self.config.system_prompt, &input.tools);
         let estimate = || fixed + request.messages().iter().map(message_tokens).sum::<u64>();
+        // Steered notices and fresh environment notes can follow tool results.
+        // Include their size without letting them hide the compaction boundary.
+        let steered = |m: &Message| m.metadata.steer || crate::news::steered(m) || crate::prompt::is_note(m);
         // Usage includes the previous output but not the results just appended.
         let used = self.usage.load(Ordering::Relaxed);
         let size = if used == 0 {
             estimate()
         } else {
-            let extra = visible.iter().rev().take_while(|m| m.is_tool_response() || m.metadata.steer);
+            let extra = visible.iter().rev().take_while(|m| m.is_tool_response() || steered(m));
             used.saturating_add(extra.map(message_tokens).sum())
         };
         if !self.retried.load(Ordering::Relaxed) {
-            if visible.iter().rev().find(|m| !m.metadata.steer).is_some_and(Message::is_tool_response)
+            if visible.iter().rev().find(|m| !steered(m)).is_some_and(Message::is_tool_response)
                 && let Some(limit) = point
                 && size >= limit
             {
@@ -419,7 +426,7 @@ impl Inference<Loaded, Effect> for Running {
                             .messages()
                             .iter()
                             .rev()
-                            .take_while(|m| m.is_tool_response() || m.metadata.steer)
+                            .take_while(|m| m.is_tool_response() || steered(m))
                             .filter(|m| m.is_tool_response())
                             .map(message_tokens)
                             .sum();

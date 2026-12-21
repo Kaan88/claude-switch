@@ -4,8 +4,9 @@
 //! [`crate::command_safety`] calls dangerous or cannot read, nor a path outside the folder.
 //! "Always" offers what it would save ([`Rules::would_save`]); every other call asks.
 
+use std::ops::{Deref, DerefMut};
 use std::path::{Component, Path, PathBuf};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, LockResult, Mutex, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard, Weak};
 
 use globset::GlobMatcher;
 use serde_json::Value;
@@ -15,7 +16,59 @@ use crate::tools::bash;
 
 /// One session's rules, shared with the window, which adds to them on "Always" and when Settings
 /// change.
-pub type SharedRules = Arc<RwLock<Rules>>;
+pub type SharedRules = Arc<LiveRules>;
+
+type ApprovalQueue = Mutex<crate::bash_approval::Approvals>;
+
+#[derive(Debug, Default)]
+pub struct LiveRules {
+    rules: RwLock<Rules>,
+    queues: Mutex<Vec<Weak<ApprovalQueue>>>,
+}
+
+impl LiveRules {
+    pub fn read(&self) -> LockResult<RwLockReadGuard<'_, Rules>> {
+        self.rules.read()
+    }
+
+    pub fn write(&self) -> LockResult<RulesWrite<'_>> {
+        let guard = |rules| RulesWrite { rules, queues: &self.queues };
+        self.rules.write().map(guard).map_err(|e| PoisonError::new(guard(e.into_inner())))
+    }
+
+    pub(crate) fn track(&self, queue: &Arc<ApprovalQueue>) {
+        self.queues.lock().unwrap().push(Arc::downgrade(queue));
+    }
+}
+
+pub struct RulesWrite<'a> {
+    rules: RwLockWriteGuard<'a, Rules>,
+    queues: &'a Mutex<Vec<Weak<ApprovalQueue>>>,
+}
+
+impl Deref for RulesWrite<'_> {
+    type Target = Rules;
+
+    fn deref(&self) -> &Rules {
+        &self.rules
+    }
+}
+
+impl DerefMut for RulesWrite<'_> {
+    fn deref_mut(&mut self) -> &mut Rules {
+        &mut self.rules
+    }
+}
+
+impl Drop for RulesWrite<'_> {
+    fn drop(&mut self) {
+        self.queues.lock().unwrap().retain(|queue| {
+            let Some(queue) = queue.upgrade() else { return false };
+            queue.lock().unwrap().tighten(&self.rules);
+            true
+        });
+    }
+}
 
 #[derive(Debug, Clone, Default)]
 pub struct Rules {
@@ -173,7 +226,7 @@ impl Rules {
     }
 
     pub fn shared(self) -> SharedRules {
-        Arc::new(RwLock::new(self))
+        Arc::new(LiveRules { rules: RwLock::new(self), ..Default::default() })
     }
 
     pub fn add_command(&mut self, prefix: &str) {

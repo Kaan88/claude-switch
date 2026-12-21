@@ -97,6 +97,16 @@ fn a_finished_shell_reports_its_exit_code_and_unknown_ids_are_refused() {
 }
 
 #[test]
+fn a_background_filter_finds_matches_outside_the_preview() {
+    let cx = context();
+    let command =
+        if cfg!(windows) { "1..6000 | ForEach-Object { \"line $_\" }" } else { "seq 1 6000 | sed 's/^/line /'" };
+    let id = start(&cx, command);
+    until("finished", || cx.shells.list()[0].ended.is_some());
+    assert!(read(&cx, &id, Some("^line 3000$")).contains("line 3000"));
+}
+
+#[test]
 fn dropping_the_session_ends_its_shells() {
     let cx = context();
     let marker = cx.cwd.join(format!("marker-{}", std::process::id()));
@@ -109,4 +119,19 @@ fn dropping_the_session_ends_its_shells() {
     drop(cx);
     std::thread::sleep(Duration::from_secs(5));
     assert!(!marker.exists(), "the shell ran on after its session ended");
+}
+
+#[test]
+fn background_commands_have_no_interactive_input() {
+    let cx = context();
+    let command = if cfg!(windows) {
+        "if ($env:GIT_TERMINAL_PROMPT -ne '0') { exit 3 }; Read-Host 'value'"
+    } else {
+        "test \"$GIT_TERMINAL_PROMPT\" = 0 || exit 3; IFS= read -r value"
+    };
+    let id = start(&cx, command);
+    until("input prompt ended", || cx.shells.list()[0].ended.is_some());
+    assert_eq!(cx.shells.list()[0].ended.as_ref().unwrap().0, Ending::Exit(1));
+    let out = read(&cx, &id, None).to_ascii_lowercase();
+    assert!(out.contains("without interactive input") || out.contains("noninteractive"), "{out}");
 }

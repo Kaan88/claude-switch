@@ -1,0 +1,241 @@
+//! One admission check for automatic sends, wake-ups and tool-free reviews.
+//! The dispatch counter is shared with child sessions, including resumed ones.
+use super::{Arc, AtomicBool, History, Inner, Mutex, Ordering, Session, State};
+use std::sync::Weak;
+
+const LIMIT: &str = "Model call limit reached";
+const STALE: &str = "Session changed. Reopen the tab.";
+
+const PARENT_RESERVE: u32 = 20;
+pub(crate) const RESERVED: &str = "Subagent call limit reached. The last 20 calls are reserved for the parent.";
+
+// Order is persisted in native-budget records.
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) enum Caller {
+    Parent,
+    Child,
+    Review,
+    Title,
+}
+
+fn total(counts: [u32; 4]) -> u32 {
+    counts.into_iter().fold(0, u32::saturating_add)
+}
+
+pub(crate) struct Calls {
+    pub(super) credentials: super::keys::Family,
+    used: Mutex<[u32; 4]>,
+    limit: u32,
+    history: Option<Weak<History>>,
+    reviewing: Arc<AtomicBool>,
+    review_cost: Arc<Mutex<u64>>,
+    pub(super) stopped: AtomicBool,
+}
+
+impl std::fmt::Debug for Calls {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("session call budget")
+    }
+}
+
+impl Calls {
+    pub(crate) fn new(limit: u32, file: Option<&Arc<History>>, previous: Option<&Calls>) -> Arc<Self> {
+        Arc::new(Self {
+            credentials: Default::default(),
+            used: Mutex::new(file.map_or([0; 4], |f| *f.calls.lock().unwrap())),
+            limit,
+            history: file.map(Arc::downgrade),
+            review_cost: previous.map(|p| p.review_cost.clone()).unwrap_or_default(),
+            reviewing: previous.map(|p| p.reviewing.clone()).unwrap_or_default(),
+            stopped: AtomicBool::new(previous.is_some_and(|p| p.stopped.load(Ordering::Acquire))),
+        })
+    }
+
+    pub(super) fn reload(&self, file: &History) {
+        *self.used.lock().unwrap() = *file.calls.lock().unwrap();
+    }
+
+    pub(super) fn reset(&self) {
+        let mut counts = self.used.lock().unwrap();
+        *counts = [0; 4];
+        if let Some(history) = self.history.as_ref().and_then(Weak::upgrade) {
+            let _ = history.save_calls(*counts);
+        }
+    }
+
+    /// Background preparation leaves one call for the next inference.
+    pub(super) fn spare(&self) -> bool {
+        self.limit == 0 || total(*self.used.lock().unwrap()) < self.limit.saturating_sub(1)
+    }
+
+    pub(crate) fn exhausted(&self) -> bool {
+        self.limit != 0 && total(*self.used.lock().unwrap()) >= self.limit
+    }
+
+    /// A model call fits when the budget has one left and the file is still the tab's own.
+    fn fit(&self) -> Result<(), &'static str> {
+        if self.exhausted() {
+            return Err(LIMIT);
+        }
+        // A moved time alone is compared whole, off the thread: wait for that comparison, so an
+        // unchanged file whose time moved goes on instead of stopping automatic work.
+        if let Some(history) = &self.history
+            && !history.upgrade().is_some_and(|h| h.verified())
+        {
+            return Err(STALE);
+        }
+        Ok(())
+    }
+
+    /// Automatic work is admitted: not while Stop holds, within the budget, on the tab's own file.
+    pub(crate) fn allowed(&self) -> Result<(), &'static str> {
+        if self.stopped.load(Ordering::Acquire) {
+            return Err("Paused");
+        }
+        self.fit()
+    }
+
+    // Same dispatch boundary as #174's Budget::calling. All clients share this
+    // reservation, even when several children reach the provider together.
+    pub(crate) fn calling(&self, who: Caller) -> Result<(), &'static str> {
+        // A turn that was admitted before Stop goes on with what is left: Stop holds automatic
+        // work (`allowed`), not the calls of a turn that runs or of one the user's message started.
+        self.fit()?;
+        let mut used = self.used.lock().unwrap();
+        if self.limit != 0 && total(*used) >= self.limit {
+            return Err(LIMIT);
+        }
+        if who == Caller::Child && self.limit != 0 && total(*used) >= self.limit.saturating_sub(PARENT_RESERVE) {
+            return Err(RESERVED);
+        }
+        used[who as usize] = used[who as usize].saturating_add(1);
+        if let Some(history) = &self.history {
+            history.upgrade().ok_or(STALE)?.save_calls(*used).map_err(|_| "Could not save the call count")?;
+        }
+        Ok(())
+    }
+}
+
+/// Held by the worker until the provider returns, even when a goal was edited.
+pub struct Review(Arc<Calls>, std::sync::Weak<Inner>);
+impl Review {
+    /// Record usage even when the goal is edited while its review runs.
+    pub fn complete(&self, config: &crate::Config, system: &str, prompt: &str) -> Result<String, String> {
+        let inner = self.1.upgrade().ok_or("The tab was closed.")?;
+        let mut own = inner.own_config()?;
+        if config.endpoint_name != own.endpoint_name || config.base_url != own.base_url || config.format != own.format {
+            return Err("Choose a reviewer on the tab’s endpoint.".into());
+        }
+        own.model.clone_from(&config.model);
+        own.effort = config.effort;
+        let mut data: serde_json::Value =
+            serde_json::from_str(prompt).unwrap_or_else(|_| serde_json::Value::String(prompt.into()));
+        inner.redactor().json(&mut data);
+        let (text, usage) = crate::probe::complete_metered(&own, system, &data.to_string(), |error| {
+            inner.redactor().text(error).chars().take(300).collect()
+        })?;
+        let text = inner.redactor().text(&text).into_owned();
+        if let Some(usd) = crate::probe::estimate_cost(own.catalogue(), &config.model, &usage) {
+            let mut pending = self.0.review_cost.lock().unwrap();
+            *pending = pending.saturating_add((usd * 1e9).round() as u64);
+        }
+        Ok(text)
+    }
+}
+impl Drop for Review {
+    fn drop(&mut self) {
+        self.0.reviewing.store(false, Ordering::Release);
+    }
+}
+
+impl Inner {
+    pub(super) fn admission(&self, state: &State) -> Result<(), &'static str> {
+        if state.closed || state.suspended() || state.handing_over {
+            return Err("Paused");
+        }
+        if !state.asking.is_empty() || self.subagents.as_ref().is_some_and(|s| s.asking()) {
+            return Err("Waiting for your answer");
+        }
+        if self.undo.staged().is_some() {
+            return Err("Undo pending");
+        }
+        // Also where Stop holds (`Calls::stopped`), until the user's message or `request_goal`.
+        self.calls.allowed()
+    }
+}
+
+impl Session {
+    /// Setting or resuming a goal is the user's own act: automatic work may go on after Stop.
+    /// What Stop held back waits for the user's next saved message all the same (`Shells::paused`).
+    /// Only the separately labelled fresh-budget action can replenish an exhausted allowance.
+    pub fn request_goal(&self, fresh: bool) -> bool {
+        let state = self.inner.state.lock().unwrap();
+        if state.closed || self.inner.config.child {
+            return false;
+        }
+        if fresh && self.inner.calls.exhausted() {
+            if state.running {
+                return false;
+            }
+            self.inner.calls.reset();
+        }
+        self.inner.calls.stopped.store(false, Ordering::Release);
+        true
+    }
+
+    pub fn automatic(&self) -> Result<(), &'static str> {
+        let state = self.inner.state.lock().unwrap();
+        self.inner.admission(&state)
+    }
+
+    pub fn begin_review(&self) -> Result<Option<Review>, &'static str> {
+        let state = self.inner.state.lock().unwrap();
+        if state.running {
+            return Ok(None);
+        }
+        self.inner.admission(&state)?;
+        let calls = &self.inner.calls;
+        if calls.reviewing.swap(true, Ordering::AcqRel) {
+            return Ok(None);
+        }
+        let guard = Review(calls.clone(), Arc::downgrade(&self.inner));
+        calls.calling(Caller::Review)?;
+        Ok(Some(guard))
+    }
+
+    /// The credential already taken on the worker, for binding a usage
+    /// retry to the same account. Never opens the credential store here.
+    pub fn loaded_config(&self) -> Option<crate::Config> {
+        let mut config = self.inner.config.clone();
+        let keys = self.inner.keys.try_lock().ok()?;
+        if !self.inner.calls.credentials.current(&keys) {
+            return None;
+        }
+        config.api_key = keys.now.clone()?;
+        Some(config)
+    }
+
+    pub fn take_review_cost_nanos(&self) -> u64 {
+        std::mem::take(&mut *self.inner.calls.review_cost.lock().unwrap())
+    }
+
+    pub fn budget_exhausted(&self) -> bool {
+        self.inner.calls.exhausted()
+    }
+
+    pub fn budget_notice(&self) -> String {
+        let [parent, children, reviews, titles] = *self.inner.calls.used.lock().unwrap();
+        let reason = if self.budget_exhausted() {
+            "Model call limit reached"
+        } else if self.inner.config.child {
+            "Subagent limit reached"
+        } else {
+            "Background turn limit reached"
+        };
+        format!("{reason} · tab {parent}, subagents {children}, reviews {reviews}, titles {titles}")
+    }
+
+    pub fn reviewer(&self) -> crate::Config {
+        self.inner.config.clone()
+    }
+}

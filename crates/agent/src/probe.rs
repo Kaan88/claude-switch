@@ -141,16 +141,31 @@ pub async fn test_async(config: &Config) -> Result<String, String> {
 /// One request with no tools: `system` and `prompt` in, the answer's text out. For the
 /// handover's summary (N8), which the tab's own endpoint and model write.
 pub fn complete(config: &Config, system: &str, prompt: &str) -> Result<String, String> {
-    request(config, system, prompt, false)
+    complete_metered(config, system, prompt, |e| clean(config, e)).map(|(text, _)| text)
+}
+
+pub(crate) fn complete_metered(
+    config: &Config,
+    system: &str,
+    prompt: &str,
+    clean_error: impl Fn(&str) -> String,
+) -> Result<(String, crate::Usage), String> {
+    request(config, system, prompt, false, clean_error)
 }
 
 /// Only native summaries opt in to the shorter answer budget.
 pub fn summarize(config: &Config, system: &str, prompt: &str) -> Result<String, String> {
-    request(config, system, prompt, true)
+    request(config, system, prompt, true, |e| clean(config, e)).map(|(text, _)| text)
 }
 
-fn request(config: &Config, system: &str, prompt: &str, summary: bool) -> Result<String, String> {
-    let client = crate::provider::build(config).map_err(|e| clean(config, &e.to_string()))?;
+fn request(
+    config: &Config,
+    system: &str,
+    prompt: &str,
+    summary: bool,
+    clean_error: impl Fn(&str) -> String,
+) -> Result<(String, crate::Usage), String> {
+    let client = crate::provider::build(config).map_err(|e| clean_error(&e.to_string()))?;
     crate::runtime::get().block_on(async {
         let ask = Message::user().with_text(prompt);
         let model = if summary && config.format == crate::Format::Anthropic {
@@ -160,7 +175,7 @@ fn request(config: &Config, system: &str, prompt: &str, summary: bool) -> Result
         };
         let messages = [ask];
         let complete = client.provider.complete(&model, system, &messages, &[]);
-        let (reply, usage) = if let Some((_, cancel)) = &config.summary {
+        let (reply, usage) = if let Some(cancel) = &config.summary_cancel {
             tokio::select! {
                 _=cancel.cancelled()=>return Err("Stopped.".into()),
                 result=complete=>result,
@@ -168,11 +183,11 @@ fn request(config: &Config, system: &str, prompt: &str, summary: bool) -> Result
         } else {
             complete.await
         }
-        .map_err(|e| clean(config, &e.to_string()))?;
-        if let Some((budget, _)) = &config.summary {
+        .map_err(|e| clean_error(&e.to_string()))?;
+        if let Some(budget) = &config.summary_budget {
             budget.usage(&usage);
         }
-        Ok(reply.as_concat_text())
+        Ok((reply.as_concat_text(), crate::Usage::from_provider(&usage, 1)))
     })
 }
 

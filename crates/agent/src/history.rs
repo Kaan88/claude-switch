@@ -5,11 +5,12 @@
 //! for. Messages the user never sees, and changes to earlier messages, are records of a type of our
 //! own (`native-agent`) that the transcript reader skips.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs::{File, OpenOptions};
 use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, LazyLock, Mutex};
+use std::time::{Duration, Instant, SystemTime};
 
 use oi_kit_agent::operation::ConversationEffect;
 use oi_kit_provider_types::conversation::Conversation;
@@ -47,8 +48,12 @@ pub(crate) fn inherited(message: &Message) -> bool {
 use crate::tools::shells::Record;
 
 pub struct History {
+    environment: Option<(String, Option<String>)>,
     pub(crate) work: Mutex<Vec<Record>>,
     pub(crate) users: std::sync::atomic::AtomicU64,
+    /// The model calls by kind since the user's last message (`session::Calls`), as the file's
+    /// newest `native-budget` record has them.
+    pub(crate) calls: Mutex<[u32; 4]>,
     path: PathBuf,
     session_id: String,
     cwd: String,
@@ -77,6 +82,58 @@ struct State {
     /// The current turn's model calls that came without a count, since the last one that had a
     /// count, as the file has them when it was read ([`History::uncounted`]).
     uncounted: u32,
+    /// All that this instance read and wrote: the file as long as no other program touches it.
+    digest: ring::digest::Context,
+    /// The file's time after our last write, when the time before that write was ours too. A time
+    /// that something else changed is not taken for ours: `None` until a comparison was made.
+    modified: Option<SystemTime>,
+    /// The comparison made, or under way, for the file's time it names.
+    verification: Option<Verification>,
+}
+
+/// A comparison of the whole file with [`State::digest`], made off the thread that found the
+/// file's time changed (`History::current`).
+struct Verification {
+    modified: Option<SystemTime>,
+    done: Arc<Done>,
+}
+
+/// The outcome of a comparison, once it ended.
+#[derive(Default)]
+struct Done(Mutex<Option<bool>>, std::sync::Condvar);
+
+impl Done {
+    fn get(&self) -> Option<bool> {
+        *self.0.lock().unwrap()
+    }
+
+    fn set(&self, same: bool) {
+        *self.0.lock().unwrap() = Some(same);
+        self.1.notify_all();
+    }
+
+    /// Waits for the outcome; `None` when `deadline` passed first.
+    fn wait(&self, deadline: Instant) -> Option<bool> {
+        let mut outcome = self.0.lock().unwrap();
+        while outcome.is_none() {
+            let now = Instant::now();
+            if now >= deadline {
+                return None;
+            }
+            let (waited, _) = self.1.wait_timeout(outcome, deadline - now).unwrap_or_else(|e| e.into_inner());
+            outcome = waited;
+        }
+        *outcome
+    }
+}
+
+/// What the file is against this instance's copy of it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Current {
+    Same,
+    Changed,
+    /// The file's time moved and no write of ours explains it: the whole file is being compared.
+    Checking,
 }
 
 // Use the same OS lock and writer transfer as #173, on the sidecar shared with headless.
@@ -270,7 +327,8 @@ impl FileEnd {
             // instruction notices were told, or background work of the ledger.
             let bookkeeping = (matches!(record["op"].as_str(), Some("note" | "told" | "untold"))
                 && parse(&record).is_some())
-                || (record["op"] == "work" && record["item"].is_object());
+                || (record["op"] == "work" && record["item"].is_object())
+                || (record["op"] == "initial-environment" && record["date"].is_string());
             let harmless = matches!(record["type"].as_str(), Some("ai-title" | "custom-title"))
                 || (record["type"] == OWN_TYPE
                     && (!claude_switch_core::transcript::native_record_at(&record, end.len) || bookkeeping));
@@ -292,7 +350,9 @@ impl State {
         let end = FileEnd::read(&mut self.file)?;
         if end.tail.last().is_some_and(|b| *b != b'\n') {
             // An older writer may be appending concurrently. Only append to the file.
+            let before = self.file.metadata().and_then(|m| m.modified()).ok();
             self.file.write_all(b"\n")?;
+            self.wrote(b"\n", before);
         }
         if let Some(separated) = self.separated.take()
             && self.file.metadata()?.len() >= separated.len
@@ -305,8 +365,26 @@ impl State {
 
     fn append(&mut self, bytes: &[u8], replacing: bool, broken: bool) -> io::Result<()> {
         if !replacing && let Some(end) = &self.end {
+            let from = end.len;
             self.end = end.with_metadata(&mut self.file)?;
+            // Records another program added that do not change the conversation (a title) are
+            // part of the file this instance holds once our record follows them.
+            if let Some(advanced) = &self.end
+                && (1..=1 << 20).contains(&(advanced.len - from))
+            {
+                self.file.seek(SeekFrom::Start(from))?;
+                let mut skipped = vec![0; (advanced.len - from) as usize];
+                self.file.read_exact(&mut skipped)?;
+                self.digest.update(&skipped);
+                // An external append can share our last write's timestamp on Windows.
+                // Recheck the whole file even when the clock did not advance.
+                self.modified = None;
+                self.verification = None;
+            }
         }
+        // The time before our write. The one after it is ours only when this was the time our
+        // last write left: a time that something else changed stays to be compared.
+        let before = self.file.metadata().and_then(|m| m.modified()).ok();
         let mut remaining = if broken { &bytes[..bytes.len() / 2] } else { bytes };
         let attempted = remaining.len();
         let result = (|| {
@@ -330,8 +408,10 @@ impl State {
                 separated.advance(b"\n");
                 self.separated = Some(separated);
             }
+            self.wrote(&bytes[..written], before);
             return Err(error);
         }
+        self.wrote(bytes, before);
         if let Some(end) = &mut self.end {
             let previous = end.clone();
             end.advance(bytes);
@@ -341,6 +421,130 @@ impl State {
             }
         }
         Ok(())
+    }
+
+    /// `bytes` of ours are in the file: they are part of what this instance holds, and the file's
+    /// time is ours when the time before the write was the one our last write left, or one a
+    /// comparison confirmed. Otherwise the time stays unverified (`History::current` compares).
+    fn wrote(&mut self, bytes: &[u8], before: Option<SystemTime>) {
+        self.digest.update(bytes);
+        let ours = before.is_some() && (before == self.modified || self.confirmed(before));
+        self.verification = None;
+        self.modified = if ours { self.file.metadata().and_then(|m| m.modified()).ok() } else { None };
+    }
+
+    /// Whether the whole file was found to be ours while its time was `at`.
+    fn confirmed(&self, at: Option<SystemTime>) -> bool {
+        self.verification.as_ref().is_some_and(|v| v.modified == at && v.done.get() == Some(true))
+    }
+
+    /// The file against this instance's copy, starting a comparison off this thread when only the
+    /// time says it may have changed. Never reads the body here.
+    fn inspect(&mut self, path: &Path) -> Current {
+        let Ok(mut file) = File::open(path) else { return Current::Changed };
+        let Ok(modified) = file.metadata().and_then(|m| m.modified()) else { return Current::Changed };
+        // A different end is conclusive.
+        if self.end.as_ref().is_some_and(|end| FileEnd::read(&mut file).ok().as_ref() != Some(end)) {
+            return Current::Changed;
+        }
+        if self.modified == Some(modified) {
+            return Current::Same;
+        }
+        if let Some(check) = &self.verification
+            && check.modified == Some(modified)
+        {
+            return match check.done.get() {
+                Some(true) => Current::Same,
+                Some(false) => Current::Changed,
+                None => Current::Checking,
+            };
+        }
+        let expected = self.digest.clone().finish();
+        let done: Arc<Done> = Arc::default();
+        crate::runtime::get().spawn_blocking({
+            let done = done.clone();
+            move || {
+                let same = (|| -> io::Result<bool> {
+                    file.rewind()?;
+                    let mut actual = ring::digest::Context::new(&ring::digest::SHA256);
+                    let mut buf = [0u8; 65536];
+                    loop {
+                        let n = file.read(&mut buf)?;
+                        if n == 0 {
+                            break;
+                        }
+                        actual.update(&buf[..n]);
+                    }
+                    Ok(file.metadata()?.modified()? == modified && actual.finish().as_ref() == expected.as_ref())
+                })();
+                done.set(same.unwrap_or(false));
+            }
+        });
+        self.verification = Some(Verification { modified: Some(modified), done });
+        Current::Checking
+    }
+}
+
+static CLOSING_PATHS: LazyLock<(Mutex<HashMap<PathBuf, usize>>, Condvar)> =
+    LazyLock::new(|| (Mutex::new(HashMap::new()), Condvar::new()));
+
+/// Maximum time an opening worker waits for an in-process session close on the same history file
+/// before falling through to `LockedWriter::acquire`.
+const CLOSE_WAIT: Duration = Duration::from_secs(5);
+
+fn close_key(path: &Path) -> PathBuf {
+    if let Ok(canon) = std::fs::canonicalize(path) {
+        return canon;
+    }
+    if let (Some(parent), Some(name)) = (path.parent(), path.file_name())
+        && let Ok(canon_parent) = std::fs::canonicalize(parent)
+    {
+        return canon_parent.join(name);
+    }
+    path.to_path_buf()
+}
+
+/// Registers an in-process session close for a history file path so an immediate reopen waits
+/// off the window thread for close to finish releasing the writer instead of opening read-only.
+pub(crate) struct ClosingPath {
+    key: PathBuf,
+}
+
+impl ClosingPath {
+    pub(crate) fn enter(path: &Path) -> Self {
+        let key = close_key(path);
+        let (lock, _) = &*CLOSING_PATHS;
+        *lock.lock().unwrap().entry(key.clone()).or_insert(0) += 1;
+        Self { key }
+    }
+}
+
+impl Drop for ClosingPath {
+    fn drop(&mut self) {
+        let (lock, cv) = &*CLOSING_PATHS;
+        let mut map = lock.lock().unwrap();
+        if let Some(count) = map.get_mut(&self.key) {
+            *count = count.saturating_sub(1);
+            if *count == 0 {
+                map.remove(&self.key);
+                cv.notify_all();
+            }
+        }
+    }
+}
+
+fn wait_for_close(path: &Path, limit: Duration) {
+    let key = close_key(path);
+    let (lock, cv) = &*CLOSING_PATHS;
+    let deadline = Instant::now() + limit;
+    let mut map = lock.lock().unwrap();
+    while map.get(&key).copied().unwrap_or(0) > 0 {
+        let now = Instant::now();
+        if now >= deadline {
+            break;
+        }
+        let (guard, _) = cv.wait_timeout(map, deadline - now).unwrap_or_else(|e| e.into_inner());
+        map = guard;
     }
 }
 
@@ -410,6 +614,7 @@ impl History {
         model: &str,
         redactor: crate::redact::Redactor,
     ) -> io::Result<(History, Conversation)> {
+        wait_for_close(path, CLOSE_WAIT);
         match LockedWriter::acquire(path) {
             Ok(writer) => Self::with_writer(path, session_id, cwd, model, writer, redactor),
             Err(error) => {
@@ -444,9 +649,6 @@ impl History {
         redactor: crate::redact::Redactor,
     ) -> io::Result<(History, Conversation)> {
         let active = matches!(writer, Writer::Active(_));
-        if active {
-            crate::tools::shells::archive::prune(path);
-        }
         let mut file = if active {
             // Older writers can still append without the lock. The OS must choose EOF at write time.
             OpenOptions::new().read(true).append(true).create(true).open(path)?
@@ -454,12 +656,27 @@ impl History {
             File::open(path)?
         };
         let end = FileEnd::read(&mut file)?;
+        let before = file.metadata().and_then(|m| m.modified()).ok();
         let mut work = Vec::new();
         let mut users = 0;
-        let LoadedHistory { conversation, parent, submissions, title, complete, uncounted, told } =
-            read(&mut file, &mut work, &mut users, path, active)?;
-        let mut state =
-            State { writer, file, parent, submissions, end: complete.then(|| end.clone()), separated: None, uncounted };
+        let mut calls = [0; 4];
+        let mut digest = ring::digest::Context::new(&ring::digest::SHA256);
+        let LoadedHistory { conversation, environment, parent, submissions, title, complete, uncounted, told } =
+            read(&mut file, &mut work, &mut users, &mut calls, &mut digest, path, active)?;
+        // The time of what was read, only if it did not move while it was read.
+        let modified = before.filter(|b| file.metadata().and_then(|m| m.modified()).ok() == Some(*b));
+        let mut state = State {
+            writer,
+            file,
+            parent,
+            submissions,
+            uncounted,
+            end: complete.then(|| end.clone()),
+            separated: None,
+            digest,
+            modified,
+            verification: None,
+        };
         if active {
             state.separate_tail()?;
             if complete {
@@ -467,8 +684,10 @@ impl History {
             }
         }
         let history = History {
+            environment,
             work: Mutex::new(work),
             users: users.into(),
+            calls: Mutex::new(calls),
             path: path.to_path_buf(),
             session_id: session_id.into(),
             cwd: cwd.to_string_lossy().into_owned(),
@@ -502,7 +721,18 @@ impl History {
                 return Ok(());
             }
             let (mut work, mut users) = (Vec::new(), 0);
-            state.submissions.extend(read(&mut file, &mut work, &mut users, &self.path, false)?.submissions);
+            state.submissions.extend(
+                read(
+                    &mut file,
+                    &mut work,
+                    &mut users,
+                    &mut [0; 4],
+                    &mut ring::digest::Context::new(&ring::digest::SHA256),
+                    &self.path,
+                    false,
+                )?
+                .submissions,
+            );
         }
         Ok(())
     }
@@ -512,6 +742,11 @@ impl History {
         recover: impl FnOnce(&History, &mut Conversation) -> anyhow::Result<()>,
     ) -> anyhow::Result<Option<Conversation>> {
         let mut old = self.state.lock().unwrap();
+        if matches!(old.writer, Writer::Busy(_)) {
+            drop(old);
+            wait_for_close(&self.path, CLOSE_WAIT);
+            old = self.state.lock().unwrap();
+        }
         match old.writer {
             Writer::Active(_) => return Ok(None),
             Writer::Closed => old.writer.check()?,
@@ -530,6 +765,7 @@ impl History {
         let history = history.keeping_out(self.redactor.clone());
         recover(&history, &mut conversation)?;
         self.users.store(history.users.into_inner(), std::sync::atomic::Ordering::Release);
+        *self.calls.lock().unwrap() = history.calls.into_inner().unwrap();
         *self.work.lock().unwrap() = history.work.into_inner().unwrap();
         *old = history.state.into_inner().unwrap();
         *self.title.lock().unwrap() = history.title.into_inner().unwrap();
@@ -567,6 +803,25 @@ impl History {
     }
 
     /// Whether the notice `key` was shown in this session before.
+    pub(crate) fn remember_environment(&self, env: &mut crate::prompt::Environment) -> io::Result<()> {
+        if let Some((date, branch)) = &self.environment {
+            env.date.clone_from(date);
+            env.branch.clone_from(branch);
+            return Ok(());
+        }
+        let mut branch = json!(env.branch);
+        self.redactor.lock().unwrap().json(&mut branch);
+        env.branch = branch.as_str().map(str::to_owned);
+        if self.writer_status().is_err() {
+            return Ok(());
+        }
+        let record = json!({
+            "type": OWN_TYPE, "op": "initial-environment", "date": env.date,
+            "branch": branch, "sessionId": self.session_id,
+        });
+        self.write(&mut self.state.lock().unwrap(), record, false)
+    }
+
     pub fn told(&self, key: &str) -> bool {
         self.told.lock().unwrap().iter().any(|k| k == key)
     }
@@ -617,6 +872,43 @@ impl History {
         self
     }
 
+    /// Whether the file still holds what this instance read and wrote. Its end and its time say
+    /// so at once. A time that moved, and no write of ours explains, needs the whole file compared,
+    /// off this thread: `Checking` until that ended, when asking again says [`Current::Same`] or
+    /// [`Current::Changed`]. Never waits and never reads the body here.
+    pub(crate) fn current(&self) -> Current {
+        self.state.lock().unwrap().inspect(&self.path)
+    }
+
+    /// [`Self::current`], waiting for a comparison that is under way: automatic work goes on once
+    /// the full check says the file is the same, and not before it said anything.
+    pub(crate) fn verified(&self) -> bool {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            let under_way = {
+                let mut state = self.state.lock().unwrap();
+                match state.inspect(&self.path) {
+                    Current::Same => return true,
+                    Current::Changed => return false,
+                    Current::Checking => state.verification.as_ref().map(|v| v.done.clone()),
+                }
+            };
+            // Once the comparison ended, look again; a file that could not be compared in time
+            // counts as changed.
+            if !under_way.is_some_and(|done| done.wait(deadline).is_some()) {
+                return false;
+            }
+        }
+    }
+
+    /// The call budget (`session::Calls`), as a record of its own: the count goes on after a
+    /// restart.
+    pub(crate) fn save_calls(&self, counts: [u32; 4]) -> io::Result<()> {
+        let mut state = self.state.lock().unwrap();
+        let record = json!({"type": "native-budget", "calls": counts.into_iter().map(u64::from).sum::<u64>(), "counts": counts, "parentUuid": state.parent});
+        self.write(&mut state, record, false)
+    }
+
     pub(crate) fn work(&self, item: &Record) -> io::Result<()> {
         let mut state = self.state.lock().unwrap();
         state.writer.check()?;
@@ -624,8 +916,9 @@ impl History {
         // Masked with every key the session has used: the redactor is the one it shares.
         let redactor = self.redactor.lock().unwrap().clone();
         if let (Some(archive), Some(name)) = (&item.archive, &item.file)
-            && !archive.save(&self.path, name)
+            && !archive.save(&self.path, name)?
         {
+            // Keep 'at' so notices and BashOutput report the missing prefix.
             record["item"]["file"] = Value::Null;
         }
         if let Value::String(output) = &mut record["item"]["output"] {
@@ -1017,6 +1310,7 @@ fn parse(record: &Value) -> Option<Line> {
 /// ids the file recorded, the title, whether every record was understood, and the current turn's
 /// model calls that came without a count.
 struct LoadedHistory {
+    environment: Option<(String, Option<String>)>,
     conversation: Conversation,
     parent: Option<String>,
     submissions: HashSet<String>,
@@ -1042,15 +1336,19 @@ fn torn(line: &[u8]) -> bool {
     !std::str::from_utf8(line).is_ok_and(|text| serde_json::from_str::<serde::de::IgnoredAny>(text).is_ok())
 }
 
-/// Reads the visible conversation and records whether replay omitted any unreadable work.
+/// Reads the visible conversation and records whether replay omitted any unreadable work. Sums
+/// all it read into `digest` and takes the call budget from the file's newest record of it.
 fn read(
     file: &mut File,
     work: &mut Vec<Record>,
     users: &mut u64,
+    calls: &mut [u32; 4],
+    digest: &mut ring::digest::Context,
     path: &Path,
     writer: bool,
 ) -> io::Result<LoadedHistory> {
     file.seek(SeekFrom::Start(0))?;
+    let mut environment = None;
     let mut reader = BufReader::new(&mut *file);
     let mut conversation = Conversation::empty();
     let mut parent = None;
@@ -1073,6 +1371,7 @@ fn read(
         if offset == start {
             break;
         }
+        digest.update(&line);
         let complete = line.last() == Some(&b'\n');
         if !complete && !writer {
             break;
@@ -1098,6 +1397,17 @@ fn read(
             (Some("custom-title"), Some(t), _) => custom = Some(t.to_owned()),
             (Some("ai-title"), _, Some(t)) => ai = Some(t.to_owned()),
             _ => {}
+        }
+        if record["type"] == OWN_TYPE && record["op"] == "initial-environment" {
+            environment =
+                record["date"].as_str().map(|date| (date.to_owned(), record["branch"].as_str().map(str::to_owned)));
+            continue;
+        }
+        if record["type"] == "native-budget"
+            && let Some(n) = record["calls"].as_u64()
+        {
+            *calls =
+                serde_json::from_value(record["counts"].clone()).unwrap_or([n.min(u32::MAX as u64) as u32, 0, 0, 0]);
         }
         if record["type"] == OWN_TYPE && record["op"] == "work" {
             let mut item: Record = serde_json::from_value(record["item"].take()).map_err(io::Error::other)?;
@@ -1190,6 +1500,7 @@ fn read(
             Some(Line::ForkPrefix) => {
                 // Older forks copied ledger entries before this marker.
                 work.clear();
+                *calls = [0; 4];
                 mark_fork_prefix(&mut conversation);
             }
             None if matches!(record["type"].as_str(), Some("user" | "assistant" | OWN_TYPE)) => {
@@ -1200,9 +1511,19 @@ fn read(
     }
     let mut rest = Vec::new();
     reader.read_to_end(&mut rest)?;
+    digest.update(&rest);
     prefer_saved_results(&mut conversation, &mut counted);
     let uncounted = uncounted_in_turn(&conversation, &counted);
-    Ok(LoadedHistory { conversation, parent, submissions, title: custom.or(ai), complete: understood, uncounted, told })
+    Ok(LoadedHistory {
+        conversation,
+        environment,
+        parent,
+        submissions,
+        title: custom.or(ai),
+        complete: understood,
+        uncounted,
+        told,
+    })
 }
 /// Of the current turn's model calls, how many came without a count since the last one that had a
 /// count; `counted` says of each message whether its answer kept one. The gateway gives zeros for
@@ -1332,6 +1653,28 @@ mod fork_tests {
 
     /// A replacement counts only at the byte it was written for: one that another writer's record
     /// moved, which its own file no longer reads, is left out of a fork too.
+    #[test]
+    fn a_fork_inherits_messages_without_the_goal_budget() {
+        let dir = std::env::temp_dir().join(format!("cs-fork-budget-{}", uuid::Uuid::new_v4()));
+        let original = dir.join("original.jsonl");
+        let fork = dir.join("fork.jsonl");
+        let (source, _) = History::open(&original, "source", &dir, "test", Default::default()).unwrap();
+        for id in ["one", "two"] {
+            let mut message = Message::user().with_text(id);
+            message.id = Some(id.into());
+            source.message(&message, None).unwrap();
+            source.save_calls([1, 2, 3, 4]).unwrap();
+        }
+        drop(source);
+        History::fork_before(&original, &fork, "fork", "two").unwrap();
+        assert!(std::fs::read_to_string(&original).unwrap().contains("native-budget"));
+        assert!(!std::fs::read_to_string(&fork).unwrap().contains("native-budget"));
+        let (file, prefix) = History::open(&fork, "fork", &dir, "test", Default::default()).unwrap();
+        assert_eq!(prefix.messages().len(), 1);
+        drop(file);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     #[test]
     fn a_fork_leaves_out_a_replacement_that_no_longer_counts() {
         let dir = std::env::temp_dir().join(format!("cs-fork-moved-{}", uuid::Uuid::new_v4()));
@@ -1628,5 +1971,136 @@ mod notice_tests {
         assert!(!history.told(passed) && history.told(kept), "the file remembers what was forgotten");
         drop(history);
         std::fs::remove_file(path).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod admission_tests {
+    use super::*;
+
+    /// The quick check trusts an unchanged time without reading the body; a time that moved is
+    /// compared whole, off the thread, and finds a rewrite of an earlier record.
+    #[test]
+    fn unchanged_checks_skip_the_body_and_a_rewrite_before_the_tail_is_verified_off_thread() {
+        let dir = std::env::temp_dir().join(format!("cs-history-admission-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("s.jsonl");
+        let mut data = vec![b' '; 1024 * 128];
+        data.push(b'\n');
+        std::fs::write(&path, &data).unwrap();
+        let (h, _) = History::open(&path, "s", &dir, "m", Default::default()).unwrap();
+        for _ in 0..10 {
+            assert_eq!(h.current(), Current::Same);
+        }
+        assert!(h.state.lock().unwrap().verification.is_none());
+        for changed in [false, true] {
+            if changed {
+                data[0] = b'x';
+            }
+            std::fs::write(&path, &data).unwrap();
+            File::options()
+                .write(true)
+                .open(&path)
+                .unwrap()
+                .set_modified(
+                    std::time::UNIX_EPOCH
+                        + std::time::Duration::from_secs(if changed { 1700000001 } else { 1700000000 }),
+                )
+                .unwrap();
+            assert_eq!(h.current(), Current::Checking, "only the time moved: nothing is known yet");
+            let result = h.state.lock().unwrap().verification.as_ref().unwrap().done.clone();
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            while result.get().is_none() {
+                assert!(std::time::Instant::now() < deadline, "the comparison did not end");
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            assert_eq!(h.current(), if changed { Current::Changed } else { Current::Same });
+        }
+        drop(h);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// Another program rewrites an earlier record with the same length while a request runs, then
+    /// Switch appends: the file's new time is not Switch's own, and the change is still found.
+    #[test]
+    fn an_append_does_not_adopt_the_time_a_foreign_rewrite_left() {
+        let dir = std::env::temp_dir().join(format!("cs-history-rewrite-{}", uuid::Uuid::new_v4()));
+        let (history, _) = History::open(&dir.join("s.jsonl"), "s", &dir, "m", Default::default()).unwrap();
+        history.message(&Message::user().with_text("first words"), None).unwrap();
+        history.message(&Message::user().with_text("later words"), None).unwrap();
+        assert_eq!(history.current(), Current::Same, "our own file");
+        let path = dir.join("s.jsonl");
+        let mut bytes = std::fs::read(&path).unwrap();
+        let at = bytes.windows(5).position(|w| w == b"first").unwrap();
+        assert!(at + 5 + 128 < bytes.len(), "the rewrite is outside the tail, which is compared at once");
+        bytes[at..at + 5].copy_from_slice(b"other");
+        std::fs::write(&path, &bytes).unwrap();
+        File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_001))
+            .unwrap();
+        history.message(&Message::user().with_text("ours after it"), None).unwrap();
+        assert!(
+            history.state.lock().unwrap().modified.is_none(),
+            "the append kept the need to compare: the time was not ours"
+        );
+        assert!(!history.verified(), "the rewrite is found after our append");
+        assert_eq!(history.current(), Current::Changed);
+        drop(history);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// The file did not change, only its time did (a backup, a sync tool). That is not a change:
+    /// the check says so once the whole file was compared, and the confirmed time is ours.
+    #[test]
+    fn an_unchanged_file_whose_time_moved_is_the_same_once_compared() {
+        let dir = std::env::temp_dir().join(format!("cs-history-touch-{}", uuid::Uuid::new_v4()));
+        let (history, _) = History::open(&dir.join("s.jsonl"), "s", &dir, "m", Default::default()).unwrap();
+        history.message(&Message::user().with_text("first words"), None).unwrap();
+        assert!(history.verified(), "our own file");
+        File::options()
+            .write(true)
+            .open(dir.join("s.jsonl"))
+            .unwrap()
+            .set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_002))
+            .unwrap();
+        assert_eq!(history.current(), Current::Checking, "nothing is known until the whole file was compared");
+        assert!(history.verified(), "the full check says it is the same");
+        assert_eq!(history.current(), Current::Same);
+        // Our next write makes the confirmed time ours: nothing is compared a second time.
+        history.message(&Message::user().with_text("second words"), None).unwrap();
+        assert!(history.state.lock().unwrap().verification.is_none());
+        assert!(history.verified());
+        drop(history);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// Another program renames the session while it is open: a `custom-title` record does not
+    /// change the conversation. Once our next record follows it, the file is ours, title included.
+    #[test]
+    fn a_title_another_program_added_is_not_a_change_after_our_next_record() {
+        let dir = std::env::temp_dir().join(format!("cs-history-title-{}", uuid::Uuid::new_v4()));
+        let path = dir.join("s.jsonl");
+        let (history, _) = History::open(&path, "s", &dir, "m", Default::default()).unwrap();
+        history.message(&Message::user().with_text("first words"), None).unwrap();
+        assert_eq!(history.current(), Current::Same, "our own file");
+        std::fs::OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .unwrap()
+            .write_all(b"{\"type\":\"custom-title\",\"customTitle\":\"Renamed\",\"sessionId\":\"s\"}\n")
+            .unwrap();
+        assert_eq!(history.current(), Current::Changed, "another program wrote, and nothing of ours explains it yet");
+        history.message(&Message::user().with_text("second words"), None).unwrap();
+        assert!(history.is_current().unwrap(), "the end is ours again, the title included");
+        assert_eq!(history.current(), Current::Checking, "the time is not ours yet: the file is compared once");
+        assert!(history.verified(), "our record follows the title: the file is ours, title included");
+        history.message(&Message::user().with_text("third words"), None).unwrap();
+        assert_eq!(history.current(), Current::Same, "the confirmed time is ours: nothing is compared again");
+        assert!(history.state.lock().unwrap().verification.is_none());
+        drop(history);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }

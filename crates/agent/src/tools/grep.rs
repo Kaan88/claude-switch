@@ -45,6 +45,16 @@ impl Handler for Grep {
     fn call(&self, cx: &Context, input: &serde_json::Map<String, Value>) -> Output {
         let pattern = string(input, "pattern").ok_or("pattern is required.")?;
         let root = cx.resolve(string(input, "path").unwrap_or("."));
+        if !super::glob::visible_root(cx, &root) {
+            return Err("This command output belongs to another session.".into());
+        }
+        let is_log = |path: &std::path::Path| {
+            let real = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_owned());
+            super::capture_space::CaptureSpace::is_command_log(&real)
+        };
+        if root.is_file() && is_log(&root) {
+            return Err("Use Read or BashOutput to read command logs with redaction.".into());
+        }
         if !root.exists() {
             return Err(format!("{} does not exist.", shown(&root)));
         }
@@ -84,6 +94,9 @@ impl Handler for Grep {
                 continue;
             }
             let path = entry.path();
+            if path.file_name().is_some_and(|name| name.to_string_lossy().starts_with("bash-")) && is_log(path) {
+                continue;
+            }
             if let Some(only) = &only {
                 let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
                 let rel = path.strip_prefix(&root).unwrap_or(path).to_string_lossy().replace('\\', "/");

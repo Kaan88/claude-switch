@@ -37,12 +37,18 @@ use std::path::{Path, PathBuf};
 mod notices;
 
 use notices::Notice;
+pub(crate) mod goal;
+mod kept;
+pub(crate) mod limit;
+mod live;
 
 pub type Wake = Arc<dyn Fn() + Send + Sync>;
 /// A written summary with the conversation's version it covers, or why there is none.
 pub type Summarized = Result<(claude_switch_agent::compaction::Written, u64), String>;
 const CONTEXT_FULL: &str =
     "The conversation still does not fit after compaction and one retry. Hand it over to a new tab.";
+/// What the tab says of a turn's text that is on screen and in no file: the advice first, the error after it.
+const NOT_SAVED: &str = "Not saved: what the model wrote is still on screen; copy it if you need it.";
 #[derive(Debug)]
 pub enum CompactionOutcome {
     Applied,
@@ -63,8 +69,12 @@ type ModelLookup = mdshared_app::job::Job<Vec<ModelInfo>>;
 
 /// What the tab reads of its chat without the pane: the context in use and how the last turn
 /// ended, for the handover point (N8).
-#[derive(Default, Debug)]
+#[derive(Default)]
 pub struct Meter {
+    pub(crate) limit: Mutex<limit::Limit>,
+    pub(crate) goal: Mutex<Option<goal::Goal>>,
+    /// Carry a finished turn's deferred title through a model switch.
+    pub(crate) title_waits: std::sync::atomic::AtomicBool,
     pub writer: Mutex<crate::compact_runner::WriterUsage>,
     pub endpoint_changed: std::sync::atomic::AtomicBool,
     pub history_changed: std::sync::atomic::AtomicBool,
@@ -78,12 +88,24 @@ pub struct Meter {
     pub opened_for_switch: std::sync::atomic::AtomicBool,
     /// Calls of MCP servers do (a worker's job): a model pick waits for them.
     pub jobs: std::sync::atomic::AtomicBool,
+    /// A handover or compaction summary is being written: a model pick waits for it.
+    pub(crate) writing: std::sync::atomic::AtomicBool,
+    /// A requested handover is waiting for active subagents to finish.
+    pub(crate) handover_waiting: std::sync::atomic::AtomicBool,
     /// What "Always" saved since the window last looked: command prefixes (`true`) or path
     /// globs, already in the session's rules; the window keeps them in Settings.
     pub always: Mutex<Vec<(bool, Vec<String>)>>,
     /// The model and effort the picker chose; the window moves the tab to it once its turn is
     /// over.
     pub switch: Mutex<Option<ModelRef>>,
+    /// A removed or replaced pick holds submissions until an explicit new choice.
+    pub(crate) selection_invalid: std::sync::atomic::AtomicBool,
+    opened: Option<claude_switch_core::config::Endpoint>,
+    pub(crate) destinations: Mutex<Vec<claude_switch_core::config::Endpoint>>,
+    pub(crate) switch_key: Mutex<Option<crate::native_chat_tab::SwitchKey>>,
+    /// Only explicit submissions for the pending destination travel with it, bound to the
+    /// endpoint identity they were meant for. The pane's normal held records own the text/pictures.
+    pub(crate) switch_sends: Mutex<Vec<(String, claude_switch_core::config::Endpoint)>>,
     /// Servers of the folder's `.mcp.json` that `/mcp allow` let run; the window saves them in
     /// Settings and starts the tab's session again once its turn is over.
     /// Project servers allowed with `/mcp allow`: name and the mark of the entry as shown.
@@ -92,6 +114,8 @@ pub struct Meter {
     pub compact: std::sync::atomic::AtomicBool,
     /// Access to the session for history reads and close, while the pane owns it.
     session: Mutex<Weak<Session>>,
+    // A save may finish between the opening worker's read and publication.
+    opening_keys: Mutex<Vec<claude_switch_agent::Secret>>,
     /// Since when the tab is idle, for the cold-cache rule; `None` while a turn runs.
     pub idle_since: Mutex<Option<std::time::Instant>>,
     /// A summary the window wrote and the version it was written from, or why none was, with
@@ -102,13 +126,207 @@ pub struct Meter {
     notices: Mutex<TranscriptNotices>,
 }
 
+/// How a live native tab is being replaced in place.
+pub(crate) enum ReplaceKind {
+    /// Model or endpoint switch (including startup switch and credential rebind).
+    ModelSwitch { reviewer: Option<Box<claude_switch_agent::Config>> },
+    /// Same-endpoint, same-model restart after `/mcp allow`.
+    McpRestart,
+    /// Handover into a new session on the same tab.
+    Handover,
+}
+
 impl Meter {
+    pub(crate) fn for_endpoint(
+        opened: &claude_switch_core::config::Endpoint,
+        choices: &[claude_switch_core::config::Endpoint],
+    ) -> Self {
+        Self { opened: Some(opened.clone()), destinations: Mutex::new(choices.to_vec()), ..Self::default() }
+    }
+
+    /// Transfers every piece of `self` to `next` on a live tab replacement.
+    /// Exhaustively destructured so any new `Meter` field fails to compile until decided.
+    pub(crate) fn transfer_to(&self, next: &Self, kind: ReplaceKind) {
+        use std::sync::atomic::Ordering;
+        let Self {
+            limit,                 // carried on McpRestart; dropped on ModelSwitch/Handover (account/model specific)
+            goal,                  // carried on ModelSwitch/McpRestart (with switched reviewer); dropped on Handover
+            title_waits,           // carried on ModelSwitch/McpRestart; dropped on Handover (new session titles itself)
+            writer,                // carried on ModelSwitch/McpRestart; dropped on Handover (old session usage)
+            endpoint_changed: _,   // dropped: recomputed for the new Live's bound endpoint
+            history_changed: _,    // dropped: verified fresh by prepare_history_read
+            tokens,                // carried on ModelSwitch/McpRestart; dropped on Handover (fresh context)
+            full: _,               // dropped: re-evaluated on the new model's context window
+            idle: _,               // dropped: recomputed on the new pane's first drain
+            opened_for_switch: _,  // dropped: startup deferral flag for the replaced Preparing port
+            jobs: _,               // waited for: replacements wait while meter.jobs is true
+            writing: _,            // waited for: replacements wait while live.writing() is true
+            handover_waiting: _,   // waited for: replacements wait while live.writing() is true
+            always,                // carried defensively (keep_native_always drains beforehand)
+            switch,                // carried and synced onto next.session()
+            selection_invalid,     // carried and synced onto next.session()
+            opened: _,             // dropped: next holds the destination endpoint
+            destinations,          // carried when pending_switch is Some so Settings replacements invalidate it
+            switch_key,            // carried: any pending credential lookup travels with switch
+            switch_sends,          // carried on ModelSwitch/McpRestart; dropped on Handover
+            allow_mcp,             // carried (any valid switch/handover already applied them before opening)
+            compact,               // carried on ModelSwitch/McpRestart; dropped on Handover
+            session: _,            // dropped: old session is closed by reopen_file/handover_to
+            opening_keys: _,       // dropped: already protected on old session and merged into file redactor
+            idle_since,            // carried on ModelSwitch/McpRestart; dropped on Handover
+            compacted: _,          // waited for: replacements wait while live.writing()
+            compaction_outcome: _, // waited for: replacements wait while live.writing()
+            notices: _,            // carried on ModelSwitch/McpRestart via inherit_notices in native_pane_with_session
+        } = self;
+
+        // Carry pending selection and invalid-selection gate under the unified switch -> session lock order.
+        let pending_switch = switch.lock().unwrap().take();
+        let pending_key = switch_key.lock().unwrap().take();
+        let old_destinations = pending_switch.as_ref().map(|_| destinations.lock().unwrap().clone());
+        let invalid = self.is_selection_invalid();
+        selection_invalid.store(false, Ordering::Release);
+        let next_session = {
+            let mut next_switch = next.switch.lock().unwrap();
+            let slot = next.session.lock().unwrap();
+            *next_switch = pending_switch.clone();
+            if let Some(old_dests) = old_destinations {
+                *next.destinations.lock().unwrap() = old_dests;
+            }
+            *next.switch_key.lock().unwrap() = pending_key;
+            next.selection_invalid.store(invalid, Ordering::Release);
+            slot.upgrade()
+        };
+        if let Some(session) = next_session {
+            if invalid {
+                session.selection_invalid(true);
+            }
+            if pending_switch.is_some() {
+                session.switching(true);
+            }
+        }
+
+        next.always.lock().unwrap().append(&mut *always.lock().unwrap());
+        *next.allow_mcp.lock().unwrap() = std::mem::take(&mut *allow_mcp.lock().unwrap());
+
+        let allowed_sends = next.submission_endpoint(true);
+        match kind {
+            ReplaceKind::ModelSwitch { reviewer } => {
+                if let Some(mut g) = goal.lock().unwrap().take() {
+                    g.switched(reviewer.map(|c| *c));
+                    *next.goal.lock().unwrap() = Some(g);
+                }
+                *next.switch_sends.lock().unwrap() = std::mem::take(&mut *switch_sends.lock().unwrap())
+                    .into_iter()
+                    .filter(|(_, target)| allowed_sends.as_ref().is_some_and(|ep| target.fits(ep)))
+                    .collect();
+                next.title_waits.store(title_waits.swap(false, Ordering::AcqRel), Ordering::Release);
+                let usage = std::mem::take(&mut *writer.lock().unwrap());
+                if usage != Default::default() {
+                    next.writer.lock().unwrap().add(usage);
+                }
+                next.tokens.store(tokens.load(Ordering::Relaxed), Ordering::Relaxed);
+                *next.idle_since.lock().unwrap() = *idle_since.lock().unwrap();
+                next.compact.store(compact.load(Ordering::Relaxed), Ordering::Relaxed);
+            }
+            ReplaceKind::McpRestart => {
+                *next.limit.lock().unwrap() = std::mem::take(&mut *limit.lock().unwrap());
+                if let Some(mut g) = goal.lock().unwrap().take() {
+                    g.switched(None);
+                    *next.goal.lock().unwrap() = Some(g);
+                }
+                *next.switch_sends.lock().unwrap() = std::mem::take(&mut *switch_sends.lock().unwrap())
+                    .into_iter()
+                    .filter(|(_, target)| allowed_sends.as_ref().is_some_and(|ep| target.fits(ep)))
+                    .collect();
+                next.title_waits.store(title_waits.swap(false, Ordering::AcqRel), Ordering::Release);
+                let usage = std::mem::take(&mut *writer.lock().unwrap());
+                if usage != Default::default() {
+                    next.writer.lock().unwrap().add(usage);
+                }
+                next.tokens.store(tokens.load(Ordering::Relaxed), Ordering::Relaxed);
+                *next.idle_since.lock().unwrap() = *idle_since.lock().unwrap();
+                next.compact.store(compact.load(Ordering::Relaxed), Ordering::Relaxed);
+            }
+            ReplaceKind::Handover => {}
+        }
+    }
+
+    pub(crate) fn is_selection_invalid(&self) -> bool {
+        let slot = self.session.lock().unwrap();
+        match slot.upgrade() {
+            Some(session) => session.is_selection_invalid(),
+            None => self.selection_invalid.load(std::sync::atomic::Ordering::Acquire),
+        }
+    }
+
+    pub(crate) fn is_suspended(&self) -> bool {
+        self.switch.lock().unwrap().is_some()
+            || self.selection_invalid.load(std::sync::atomic::Ordering::Acquire)
+            || self.session().is_some_and(|session| session.is_suspended())
+    }
+
+    pub(crate) fn invalidate_selection(&self) {
+        self.switch_key.lock().unwrap().take();
+        self.switch_sends.lock().unwrap().clear();
+        let session = {
+            let slot = self.session.lock().unwrap();
+            self.selection_invalid.store(true, std::sync::atomic::Ordering::Release);
+            slot.upgrade()
+        };
+        if let Some(session) = session {
+            session.selection_invalid(true);
+            session.switching(false);
+        }
+    }
+
+    pub(crate) fn pick_before_ready(&self, model: ModelRef) {
+        let session = {
+            let mut switch = self.switch.lock().unwrap();
+            let slot = self.session.lock().unwrap();
+            *switch = Some(model);
+            self.selection_invalid.store(false, std::sync::atomic::Ordering::Release);
+            slot.upgrade()
+        };
+        if let Some(session) = session {
+            session.switching(true);
+            session.selection_invalid(false);
+        }
+    }
+
+    pub(crate) fn submission_endpoint(&self, pending: bool) -> Option<claude_switch_core::config::Endpoint> {
+        if self.is_selection_invalid() {
+            return None;
+        }
+        if pending && let Some(choice) = self.switch.lock().unwrap().as_ref() {
+            return self.destinations.lock().unwrap().iter().find(|e| e.name == choice.provider).cloned();
+        }
+        self.opened.clone()
+    }
+
     pub(crate) fn session(&self) -> Option<Arc<Session>> {
         self.session.lock().unwrap().upgrade()
     }
 
+    pub(crate) fn protect_key(&self, key: claude_switch_agent::Secret) -> Option<Arc<Session>> {
+        let mut pending = self.opening_keys.lock().unwrap();
+        let Some(session) = self.session() else {
+            pending.push(key);
+            return None;
+        };
+        session.protect_key(&key);
+        Some(session)
+    }
+
     pub(crate) fn session_at_rest(&self) -> bool {
-        self.session().is_some_and(|session| !session.is_running() && !session.is_asking())
+        self.session()
+            .is_some_and(|session| !session.is_running() && !session.is_asking() && !session.has_active_children())
+    }
+
+    /// Authoritative check for running background MCP/worker calls: reads the live session's
+    /// ledger directly when attached so switches never see a stale cached `jobs` flag.
+    pub(crate) fn has_running_calls(&self) -> bool {
+        self.session()
+            .map_or_else(|| self.jobs.load(std::sync::atomic::Ordering::Relaxed), |session| session.has_running_calls())
     }
 
     pub(crate) fn inherit_notices(&self, previous: &Self) {
@@ -155,6 +373,20 @@ pub const COMPACTING: &str = "Writing a summary to compact this conversation, wi
 /// Said when a model is picked while calls of MCP servers run in the background.
 pub const WAITS_FOR_JOBS: &str =
     "The model changes once the background calls in the Shells panel have ended: they would end with this session.";
+/// Said when a model is picked while a handover or compaction summary is being written.
+pub const WAITS_FOR_SUMMARY: &str = "The model changes once the summary finishes.";
+/// Said when a model is picked while only background subagents are still running.
+pub const WAITS_FOR_CHILDREN: &str = "The model changes once running subagents finish.";
+/// Said when a handover is requested while background subagents are still running.
+pub const HANDOVER_WAITS_FOR_CHILDREN: &str = "The handover starts once running subagents finish.";
+/// Said when a handover is requested while the current turn or permission question is still open.
+pub const HANDOVER_WAITS_FOR_TURN: &str = "The handover starts once the current turn finishes.";
+/// Composer `NativeAction` id for cancelling a pending model switch waiting on a summary.
+pub(crate) const CANCEL_SWITCH: u32 = 9;
+/// Composer `NativeAction` id for stopping active subagents while a handover waits on them.
+pub(crate) const STOP_HANDOVER_CHILDREN: u32 = 10;
+/// Composer `NativeAction` id for cancelling a handover waiting on active subagents.
+pub(crate) const CANCEL_HANDOVER: u32 = 11;
 /// Said once a compaction that was asked for (`/compact` or the menu) has landed. An automatic one
 /// is quiet: the muted line alone.
 pub const COMPACTED: &str =
@@ -206,13 +438,22 @@ struct Inner {
     status_changed: bool,
     notices_changed: bool,
     endpoint_warning: bool,
+    selection_warning: bool,
     history_warning: bool,
     was_read_only: bool,
     items: BTreeMap<ItemId, Item>,
     /// The conversation's version the items were built from; `None` before the first build.
     built: Option<u64>,
+    /// Whether a turn ran at the last whole build: a call with no result is running or failed by it,
+    /// so the end of a turn builds again though nothing else moved.
+    built_running: bool,
+    /// What the last full build found, for the streamed pieces meanwhile (`live`).
+    kept: live::Kept,
     /// Pieces streamed but not yet in the stored conversation: message id, text, reasoning.
     live: Vec<(String, String, bool)>,
+    /// The tool calls shown as running, newest first: read from the items at each whole build,
+    /// not looked for again at every drain.
+    running: Vec<Step>,
     /// Updates that go out before the next items and status (text put back).
     early: Vec<Update>,
     /// The live queue when the user asked to stop and send it.
@@ -222,7 +463,8 @@ struct Inner {
     /// Prompts' pictures as the pane shows them, decoded once by message identity.
     pictures: BTreeMap<String, Vec<claude_switch_core::transcript::Picture>>,
     /// The questions of each call shown as a form, by call id.
-    forms: BTreeMap<String, Vec<Question>>,
+    forms: std::collections::HashMap<AskKey, Vec<Question>>,
+    ask_revision: u64,
     /// The custom commands of `~/.claude/commands` and the folder's `.claude/commands`, read when
     /// the tab opens and after each turn.
     custom: Vec<CustomCommand>,
@@ -237,6 +479,7 @@ struct Inner {
     child_built: Option<(String, u64)>,
     /// An undo asked for while a turn ran: staged once the turn is over.
     pending_undo: Option<(String, bool)>,
+    mask_revision: usize,
     /// How many pages of prompts are drawn, from the newest (Earlier adds one).
     pages: usize,
     /// Prompts in a page: `PAGE_PROMPTS`, fewer in tests.
@@ -336,7 +579,21 @@ impl NativePort {
         wake: Wake,
     ) -> NativePort {
         let session = Arc::new(session);
-        *meter.session.lock().unwrap() = Arc::downgrade(&session);
+        {
+            let mut pending = meter.opening_keys.lock().unwrap();
+            for key in pending.drain(..) {
+                session.protect_key(&key);
+            }
+            let switch = meter.switch.lock().unwrap();
+            let mut slot = meter.session.lock().unwrap();
+            if meter.selection_invalid.load(std::sync::atomic::Ordering::Acquire) {
+                session.selection_invalid(true);
+            }
+            if switch.is_some() {
+                session.switching(true);
+            }
+            *slot = Arc::downgrade(&session);
+        }
         let mut status = Status {
             link: LinkState::Ready { version: "native".into() },
             loaded: true,
@@ -354,6 +611,9 @@ impl NativePort {
         status.notice = session.writer_status().err();
         let was_read_only = status.notice.is_some();
         status.revert = session.staged().map(|s| revert_info(&s, session.cwd(), session.version()));
+        if !was_read_only && let Some(notice) = session.unsaved_notice() {
+            status.notice = Some(notice);
+        }
         status.client_commands = Some(CLIENT_COMMANDS);
         status.panels.context.limit = context_window;
         let home = session.claude_home().map(Path::to_path_buf);
@@ -366,12 +626,17 @@ impl NativePort {
             status_changed: true,
             notices_changed: false,
             endpoint_warning: false,
+            selection_warning: false,
             history_warning: false,
             was_read_only,
             items: BTreeMap::new(),
             built: None,
+            built_running: false,
+            kept: live::Kept::default(),
             live: Vec::new(),
-            forms: BTreeMap::new(),
+            running: Vec::new(),
+            forms: Default::default(),
+            ask_revision: 0,
             pictures: BTreeMap::new(),
             early: Vec::new(),
             send_after_stop: Vec::new(),
@@ -379,6 +644,7 @@ impl NativePort {
             meter,
             pages: 1,
             pending_undo: None,
+            mask_revision: 0,
             mcp_waiting: Vec::new(),
             viewing: None,
             child_built: None,
@@ -392,12 +658,17 @@ impl NativePort {
         };
         inner.turn_diff();
         inner.mcp_panel();
+        inner.shells();
         inner.load_commands();
         NativePort { inner: Mutex::new(inner), wake }
     }
 }
 
 impl Port for NativePort {
+    fn native_endpoint(&self, pending: bool) -> Option<claude_switch_core::config::Endpoint> {
+        self.inner.lock().unwrap().meter.submission_endpoint(pending)
+    }
+
     fn send(&self, command: Command) -> bool {
         self.inner.lock().unwrap().command(command);
         (self.wake)();
@@ -409,7 +680,13 @@ impl Port for NativePort {
     }
 
     fn ask_side_question(&self, question: String) -> Option<crate::opencode_chat::types::SideJob> {
-        let work = self.inner.lock().unwrap().session.side_question(question);
+        let work = {
+            let inner = self.inner.lock().unwrap();
+            if inner.changing_endpoint() {
+                return None;
+            }
+            inner.session.side_question(question)
+        };
         let wake = self.wake.clone();
         let cancel = work.cancellation();
         let job = mdshared_app::job::Job::start(move || wake(), move |_, _| work.run()).ok()?;
@@ -418,6 +695,27 @@ impl Port for NativePort {
 
     fn fork_preview(&self, id: String, prompt: &str) -> Option<Session> {
         self.inner.lock().unwrap().session.fork_preview(id, prompt, self.wake.clone())
+    }
+
+    fn native_unsent(&self) -> Vec<Unsent> {
+        self.inner
+            .lock()
+            .unwrap()
+            .status
+            .outgoing
+            .iter()
+            .map(|o| Unsent { id: o.id.clone(), text: o.text.clone(), cancelling: o.state.is_cancelling() })
+            .collect()
+    }
+
+    fn native_is_held(&self, id: &str) -> bool {
+        self.inner
+            .lock()
+            .unwrap()
+            .status
+            .outgoing
+            .iter()
+            .any(|o| o.id == id && matches!(o.state, SendState::Held | SendState::Draft))
     }
 }
 
@@ -430,7 +728,7 @@ impl Inner {
     }
 
     fn notice(&mut self, text: &str) {
-        self.status.notice = Some(text.to_owned());
+        self.status.notice = Some(self.session.mask_text(text));
         self.status_changed = true;
     }
 
@@ -438,6 +736,11 @@ impl Inner {
         self.ack(operation);
         self.notice(NOT_HERE);
         self.early.push(Update::PutBack { id: id.to_owned(), text });
+    }
+
+    /// A goal is active and may still ask for a model call: its review, or its next round.
+    fn goal_may_call(&self) -> bool {
+        self.meter.goal.lock().unwrap().as_ref().is_some_and(|g| g.active)
     }
 
     fn start_turn(&mut self) {
@@ -448,9 +751,35 @@ impl Inner {
         }
     }
 
+    fn changing_endpoint(&self) -> bool {
+        if self.session.is_selection_invalid() {
+            return true;
+        }
+        self.meter.switch.lock().unwrap().as_ref().is_some_and(|next| {
+            self.status.model.as_ref().is_none_or(|old| old.provider != next.provider)
+                || self.meter.endpoint_changed.load(std::sync::atomic::Ordering::Relaxed)
+                || self.meter.switch_key.lock().unwrap().is_some()
+        })
+    }
+
     fn send_text(&mut self, id: String, text: PromptText, expected: Option<&RevertInfo>) -> bool {
         use claude_switch_agent::session::ActionError;
 
+        self.meter.limit.lock().unwrap().clear();
+        if self.changing_endpoint() {
+            let generated = text.handover;
+            self.set_outgoing(&id, text, SendState::Held);
+            if generated || self.session.is_selection_invalid() {
+                return true;
+            }
+            if let Some(target) = self.meter.submission_endpoint(true) {
+                let mut sends = self.meter.switch_sends.lock().unwrap();
+                if !sends.iter().any(|(sent, _)| sent == &id) {
+                    sends.push((id, target));
+                }
+            }
+            return true;
+        }
         if !text.pictures.is_empty() {
             if self.waiting_for_pictures.iter().any(|(waiting, _)| waiting == &id) {
                 return true;
@@ -490,7 +819,7 @@ impl Inner {
         let idle = !self.session.is_running();
         let pictures =
             text.pictures.iter().filter_map(|p| Some((p.media_type.clone(), STANDARD.encode(p.bytes()?)))).collect();
-        let prompt = claude_switch_agent::Prompt { text: text.full.clone(), pictures };
+        let prompt = claude_switch_agent::Prompt { text: self.session.mask_text(&text.full), pictures };
         let submission = if let Some(expected) = expected {
             self.session.prepare_action().and_then(|_| {
                 let boundary = self.session.undo_boundary();
@@ -536,6 +865,19 @@ impl Inner {
         }
         let state = if idle { SendState::Sending } else { SendState::Queued };
         self.set_outgoing(&id, text, state);
+        if idle && (!self.status.asks.is_empty() || !self.forms.is_empty()) {
+            // Sending a new prompt while paused on unanswered parent asks interrupts them
+            // (`Session::send_with_id` calls `close_asks()` without emitting `Event::Idle`),
+            // so clear only stale parent ask cards/forms while keeping active child asks/forms.
+            let parent = self.session.id();
+            let before_asks = self.status.asks.len();
+            let before_forms = self.forms.len();
+            self.status.asks.retain(|a| a.key().session != parent);
+            self.forms.retain(|k, _| k.session != parent);
+            if self.status.asks.len() != before_asks || self.forms.len() != before_forms {
+                self.status_changed = true;
+            }
+        }
         self.start_turn();
         true
     }
@@ -565,6 +907,9 @@ impl Inner {
         }
         // Delivered with the undo the user confirmed for it, checked again as any confirmed send.
         for (id, expected) in std::mem::take(&mut self.waiting_for_pictures) {
+            if self.changing_endpoint() {
+                continue;
+            }
             let Some(outgoing) = self.status.outgoing.iter().find(|o| o.id == id).cloned() else { continue };
             match self.picture_support() {
                 Some(true) => {
@@ -577,6 +922,11 @@ impl Inner {
     }
 
     fn set_outgoing(&mut self, id: &str, text: PromptText, state: SendState) {
+        let mut text = text;
+        if let std::borrow::Cow::Owned(clean) = self.session.masked(&text.full) {
+            text.full = clean;
+            text.pastes.clear();
+        }
         match self.status.outgoing.iter_mut().find(|o| o.id == id) {
             Some(o) => o.state = state,
             None => self.status.outgoing.push(Outgoing { id: id.to_owned(), text, state }),
@@ -586,13 +936,10 @@ impl Inner {
 
     /// "Always" for call `id`: what its card offered to save goes into the session's rules now and
     /// to the window, which keeps it in Settings.
-    fn always(&mut self, id: &str) {
-        let Some(ask) = self.status.asks.iter().find_map(|a| match a {
-            Ask::Permission(p) if p.key.id == id && !p.save.is_empty() => Some(p.clone()),
-            _ => None,
-        }) else {
+    fn always(&self, ask: PermissionAsk) {
+        if ask.save.is_empty() {
             return;
-        };
+        }
         let command = ask.action == "bash";
         {
             let mut rules = self.session.rules().write().unwrap();
@@ -606,14 +953,20 @@ impl Inner {
     /// A call that waits for the user, the session's own (`subagent` none) or a subagent's: a
     /// form for questions, else a permission card.
     fn add_ask(&mut self, session: &str, id: String, name: String, input: Value, subagent: Option<String>) {
-        let key = AskKey { session: session.to_owned(), id: id.clone(), revision: 0 };
+        self.ask_revision += 1;
+        let subagent = subagent.map(|label| self.session.mask_text(&label));
+        let mut input = input;
+        let original = input.clone();
+        self.session.mask_value(&mut input);
+        let masked = input != original;
+        let key = AskKey { session: session.to_owned(), id: id.clone(), revision: self.ask_revision };
         if name == question::NAME {
             match question::questions(&input) {
                 Ok(questions) => {
-                    let mut form = form_ask(key, &questions);
+                    let mut form = form_ask(key.clone(), &questions);
                     form.subagent = subagent;
                     self.status.asks.push(Ask::Form(form));
-                    self.forms.insert(id, questions);
+                    self.forms.insert(key, questions);
                     self.status_changed = true;
                 }
                 // Questions the form cannot show go back to the model as an error.
@@ -631,7 +984,7 @@ impl Inner {
             }
             return;
         }
-        let save = if subagent.is_some() {
+        let save = if masked || subagent.is_some() {
             // A subagent's card offers no Always: the rule would be the tab's, decided on a
             // call the user may not be reading closely.
             Vec::new()
@@ -648,13 +1001,24 @@ impl Inner {
             .find_map(|k| input[*k].as_str())
             .map(|s| vec![s.to_owned()])
             .unwrap_or_default();
+        let for_session = !masked
+            && name == claude_switch_agent::tools::bash::NAME
+            && !resources.is_empty()
+            && self.session.rules().read().unwrap().auto;
         self.status.asks.push(Ask::Permission(PermissionAsk {
             key,
             subagent,
             action: name.to_lowercase(),
             resources,
             save,
-            message: None,
+            for_session,
+            message: for_session.then(|| {
+                if claude_switch_agent::tools::bash::outside(&input) {
+                    "Auto mode needs your approval to run this command outside the sandbox.".into()
+                } else {
+                    "Auto mode needs your approval before running this command.".into()
+                }
+            }),
             incomplete: false,
         }));
         self.status_changed = true;
@@ -671,7 +1035,7 @@ impl Inner {
                 id: c.id.clone(),
                 parent: self.session.id().to_owned(),
                 name: c.kind.clone(),
-                title: c.title.clone(),
+                title: self.session.mask_text(&c.title),
                 state: match c.state {
                     SubState::Waiting => ChildState::Waiting,
                     SubState::Running | SubState::Asking => ChildState::Running,
@@ -683,6 +1047,12 @@ impl Inner {
                 ended: c.ended_ms,
             })
             .collect();
+        if self.viewing.as_ref().is_some_and(|id| !rows.iter().any(|c| &c.id == id)) {
+            self.viewing = None;
+            self.status.panels.viewing = None;
+            self.child_built = None;
+            self.built = None;
+        }
         if *self.status.panels.children != rows {
             self.status.panels.children = Arc::new(rows);
             self.status_changed = true;
@@ -693,12 +1063,10 @@ impl Inner {
             list.iter().flat_map(|c| c.asks.iter().map(|a| (c.id.clone(), a.id.clone()))).collect();
         let before = self.status.asks.len();
         self.status.asks.retain(|a| {
-            let k = match a {
-                Ask::Permission(p) => &p.key,
-                Ask::Form(f) => &f.key,
-            };
+            let k = a.key();
             k.session == own || waiting.contains(&(k.session.clone(), k.id.clone()))
         });
+        self.forms.retain(|k, _| k.session == own || waiting.contains(&(k.session.clone(), k.id.clone())));
         if self.status.asks.len() != before {
             self.status_changed = true;
         }
@@ -724,6 +1092,10 @@ impl Inner {
         } else {
             self.session.answer_child(session, id, answer);
         }
+        self.remove_answered(session, id);
+    }
+
+    fn remove_answered(&mut self, session: &str, id: &str) {
         let n = self.status.answers.processed;
         self.status.answers.succeeded.push_back(n);
         while self.status.answers.succeeded.len() > 64 {
@@ -733,7 +1105,7 @@ impl Inner {
             Ask::Permission(p) => p.key.id != id || p.key.session != session,
             Ask::Form(f) => f.key.id != id || f.key.session != session,
         });
-        if self.status.asks.is_empty() && session == self.session.id() {
+        if session == self.session.id() && !self.session.is_asking() {
             self.start_turn();
         }
         self.status_changed = true;
@@ -787,6 +1159,7 @@ impl Inner {
                     self.notice("That message already went in, so it can't be taken back.");
                     return;
                 }
+                self.meter.switch_sends.lock().unwrap().retain(|(sent, _)| sent != &id);
                 let o = self.status.outgoing.remove(i);
                 self.waiting_for_pictures.retain(|(waiting, _)| *waiting != o.id);
                 self.early.push(Update::PutBack { id: o.id, text: o.text });
@@ -806,20 +1179,42 @@ impl Inner {
             Command::Stop => self.stop(),
             Command::Permission { key, decision, message } => {
                 self.status.answers.processed += 1;
-                if decision == Decision::Always {
-                    self.always(&key.id);
-                }
+                self.status_changed = true;
+                self.refresh_bash_asks();
+                let Some(card) = self.status.asks.iter().find_map(|ask| match ask {
+                    Ask::Permission(p) if p.key == key && (decision != Decision::ForSession || p.for_session) => {
+                        Some(p.clone())
+                    }
+                    _ => None,
+                }) else {
+                    return;
+                };
                 // "No, and tell the agent what to do instead": the reason is the call's result.
                 let answer = match message.filter(|m| !m.trim().is_empty()) {
+                    _ if decision == Decision::ForSession => Answer::ForSession,
                     _ if decision != Decision::Reject => Answer::Once,
                     Some(reason) => Answer::RejectWith(reason),
                     None => Answer::Reject,
                 };
-                self.answered(&key.session, &key.id, answer);
+                let policy = (card.action == "bash").then_some(card.message.as_deref()).flatten();
+                let accepted = if key.session == self.session.id() {
+                    self.session.answer_card(&key.id, policy, answer, || {
+                        if decision == Decision::Always {
+                            self.always(card.clone());
+                        }
+                    })
+                } else {
+                    self.session.answer_child_card(&key.session, &key.id, policy, answer)
+                };
+                if accepted {
+                    self.remove_answered(&key.session, &key.id);
+                } else {
+                    self.refresh_bash_asks();
+                }
             }
             Command::FormReply { key, answer } => {
                 self.status.answers.processed += 1;
-                let questions = self.forms.remove(&key.id).unwrap_or_default();
+                let questions = self.forms.remove(&key).unwrap_or_default();
                 let answers: Vec<Vec<String>> = (0..questions.len())
                     .map(|i| match answer.get(&format!("q{i}")) {
                         Some(serde_json::Value::String(s)) => vec![s.clone()],
@@ -833,7 +1228,7 @@ impl Inner {
             }
             Command::FormCancel { key } => {
                 self.status.answers.processed += 1;
-                self.forms.remove(&key.id);
+                self.forms.remove(&key);
                 self.answered(
                     &key.session,
                     &key.id,
@@ -947,23 +1342,55 @@ impl Inner {
                 const WAIT: &str = "The model changes once this turn is over.";
                 let shown = self.status.model.as_ref() == Some(&m);
                 let rebinding = self.meter.endpoint_changed.load(std::sync::atomic::Ordering::Relaxed);
-                let queued = {
+                let picked_endpoint =
+                    self.meter.destinations.lock().unwrap().iter().find(|e| e.name == m.provider).cloned();
+                let (queued, cancelled_switch) = {
                     let mut pending = self.meter.switch.lock().unwrap();
+                    if pending.as_ref().is_some_and(|old| old.provider != m.provider) {
+                        self.meter.switch_key.lock().unwrap().take();
+                    }
+                    self.meter
+                        .switch_sends
+                        .lock()
+                        .unwrap()
+                        .retain(|(_, target)| picked_endpoint.as_ref().is_some_and(|ep| target.fits(ep)));
                     if shown && (pending.is_some() || !rebinding) {
-                        *pending = None;
-                        false
+                        let had_pending = pending.take().is_some();
+                        (false, had_pending)
                     } else {
                         *pending = Some(m);
-                        true
+                        (true, false)
                     }
                 };
-                if queued && (self.session.is_running() || self.session.is_asking()) {
-                    self.notice(WAIT);
-                } else if queued && self.meter.jobs.load(std::sync::atomic::Ordering::Relaxed) {
-                    self.notice(WAITS_FOR_JOBS);
-                } else if !queued && matches!(self.status.notice.as_deref(), Some(WAIT | WAITS_FOR_JOBS)) {
-                    self.status.notice = None;
-                    self.status_changed = true;
+                if queued {
+                    self.meter.limit.lock().unwrap().clear();
+                    self.session.switching(true);
+                    self.meter.selection_invalid.store(false, std::sync::atomic::Ordering::Release);
+                    self.session.selection_invalid(false);
+                    if self.session.is_running() || self.session.is_asking() {
+                        self.notice(WAIT);
+                    } else if self.meter.has_running_calls() {
+                        self.notice(WAITS_FOR_JOBS);
+                    } else if self.meter.writing.load(std::sync::atomic::Ordering::Acquire) {
+                        self.notice(WAITS_FOR_SUMMARY);
+                    } else if self.session.has_active_children() {
+                        self.notice(WAITS_FOR_CHILDREN);
+                    }
+                } else {
+                    self.meter.switch_key.lock().unwrap().take();
+                    if cancelled_switch {
+                        self.meter.switch_sends.lock().unwrap().clear();
+                    }
+                    self.meter.selection_invalid.store(false, std::sync::atomic::Ordering::Release);
+                    self.session.switching(false);
+                    self.session.selection_invalid(false);
+                    if matches!(
+                        self.status.notice.as_deref(),
+                        Some(WAIT | WAITS_FOR_JOBS | WAITS_FOR_SUMMARY | WAITS_FOR_CHILDREN)
+                    ) {
+                        self.status.notice = None;
+                        self.status_changed = true;
+                    }
                 }
             }
             Command::Earlier => {
@@ -1050,18 +1477,47 @@ impl Inner {
     }
 
     fn stop(&mut self) {
-        if self.session.is_running() || self.session.is_asking() {
-            self.session.stop();
+        self.meter.switch_sends.lock().unwrap().clear();
+        self.meter.title_waits.store(false, std::sync::atomic::Ordering::Release);
+        self.meter.limit.lock().unwrap().clear();
+        if let Some(goal) = self.meter.goal.lock().unwrap().as_mut() {
+            goal.pause("Paused");
+        }
+        let active = self.session.is_running() || self.session.is_asking();
+        self.session.stop();
+        if active {
             self.status.run = RunState::Stopping;
             self.status_changed = true;
         }
     }
 
+    #[cfg(test)]
     fn event(&mut self, e: Event) {
+        let loss = (!self.session.streamed_was_saved()).then(|| claude_switch_agent::session::TurnLoss {
+            ids: self.session.unstored(&self.live.iter().map(|l| l.0.clone()).collect::<Vec<_>>()),
+            anchor: self.session.last_stored_id().unwrap_or_default(),
+        });
+        self.turn_event(e, loss);
+    }
+
+    fn turn_event(&mut self, e: Event, loss: Option<claude_switch_agent::session::TurnLoss>) {
         match e {
             Event::Text { message, text } => self.stream(message, text, false),
             Event::Reasoning { message, text } => self.stream(message, text, true),
-            Event::ToolCall { .. } | Event::ToolResult { .. } => {}
+            Event::ToolCall { .. } => {}
+            Event::ToolResult { id, .. } => {
+                let parent = self.session.id();
+                let before_asks = self.status.asks.len();
+                let before_forms = self.forms.len();
+                self.status.asks.retain(|a| {
+                    let k = a.key();
+                    k.session != parent || k.id != id
+                });
+                self.forms.retain(|k, _| k.session != parent || k.id != id);
+                if self.status.asks.len() != before_asks || self.forms.len() != before_forms {
+                    self.status_changed = true;
+                }
+            }
             Event::Taken(id) => {
                 self.status.outgoing.retain(|o| o.id != id);
                 self.status_changed = true;
@@ -1124,10 +1580,17 @@ impl Inner {
             Event::Woke => self.start_turn(),
             Event::Mcp => self.mcp_panel(),
             Event::Title(title) => {
-                self.status.title = Some(title);
+                self.status.title = Some(self.session.mask_text(&title));
                 self.status_changed = true;
             }
             Event::Idle(end) => {
+                if let Some(goal) = self.meter.goal.lock().unwrap().as_mut() {
+                    if end == End::TurnLimit && goal.active {
+                        goal.at_limit(&self.session)
+                    } else {
+                        goal.ended(end == End::Done);
+                    }
+                }
                 self.status.run = RunState::Idle;
                 self.load_commands();
                 self.turn_diff();
@@ -1140,29 +1603,74 @@ impl Inner {
                     self.meter.tokens.store(0, std::sync::atomic::Ordering::Relaxed);
                 }
                 self.meter.full.store(false, std::sync::atomic::Ordering::Relaxed);
-                self.status.asks.clear();
-                self.forms.clear();
-                match end {
-                    End::Done => self.session.name_itself(),
-                    End::Stopped => {}
+                let parent = self.session.id();
+                self.status.asks.retain(|a| a.key().session != parent);
+                self.forms.retain(|k, _| k.session != parent);
+                self.children();
+                // What the turn streamed and the conversation does not hold is the model's text only
+                // here. The session says whether all of it is stored; an id stored after all is taken
+                // out first (text, a tool call, then the next call fails before the window drains). The
+                // rest is kept, keyed by its message and anchored to the one it followed (the agent's
+                // `unsaved.rs`), and the notice says so. What a turn that saved its text streamed and the
+                // conversation does not hold is nothing to keep, but the items still show it, so the next
+                // drain builds the conversation again.
+                let unsaved: Vec<_> = if let Some(loss) = loss {
+                    let unstored = loss.ids;
+                    self.live
+                        .iter()
+                        .filter(|(message, text, _)| unstored.contains(message) && !text.trim().is_empty())
+                        .map(|(message, text, thought)| claude_switch_agent::unsaved::Unsaved {
+                            id: message.clone(),
+                            anchor: loss.anchor.clone(),
+                            text: text.clone(),
+                            thought: *thought,
+                        })
+                        .collect()
+                } else {
+                    Vec::new()
+                };
+                let reason = match end {
+                    End::Done => {
+                        self.meter.title_waits.store(true, std::sync::atomic::Ordering::Release);
+                        None
+                    }
+                    End::Stopped => None,
                     End::TurnLimit => {
-                        self.notice("The turn stopped at its limit of model calls. Send a message to go on.")
+                        self.notice(&format!("{}. Send a message to go on.", self.session.budget_notice()));
+                        None
                     }
-                    End::Failed { kind, message } => {
-                        let text = match kind {
-                            Failure::Auth => {
-                                "The gateway refused the key. Check it in Settings › Native agent.".to_owned()
-                            }
-                            Failure::ContextFull => CONTEXT_FULL.to_owned(),
-                            Failure::Exhausted => "The gateway's account is out of usage for now.".to_owned(),
-                            Failure::Other => message.chars().take(300).collect(),
-                        };
-                        self.notice(&text);
-                    }
+                    End::Failed { kind, message } => Some(match kind {
+                        Failure::Auth => "The gateway refused the key. Check it in Settings › Native agent.".to_owned(),
+                        Failure::ContextFull => CONTEXT_FULL.to_owned(),
+                        Failure::Exhausted => {
+                            self.exhausted(&message);
+                            "This account is out of usage for now.".to_owned()
+                        }
+                        Failure::Other => self.session.masked(&message).chars().take(300).collect(),
+                    }),
+                };
+                if let Some(reason) = &reason {
+                    self.notice(reason);
                 }
-                self.live.clear();
+                if !unsaved.is_empty() {
+                    let pieces = unsaved;
+                    // The advice first: it is what to do; the error says why.
+                    let notice = match reason {
+                        Some(reason) => format!("{NOT_SAVED} {reason}"),
+                        None => NOT_SAVED.to_owned(),
+                    };
+                    self.session.keep_unsaved(pieces, notice);
+                    self.status.notice = self.session.unsaved_notice();
+                }
+                if !self.live.is_empty() {
+                    self.live.clear();
+                    self.built = self.built.map(|_| u64::MAX);
+                }
                 self.status_changed = true;
                 for id in std::mem::take(&mut self.send_after_stop) {
+                    if self.changing_endpoint() {
+                        break;
+                    }
                     if self.status.outgoing.iter().any(|o| o.id == id && o.state == SendState::Held)
                         && !self.send_held(&id)
                     {
@@ -1177,6 +1685,7 @@ impl Inner {
     /// counted them: from nothing again, as after a compaction. Kept, a later turn whose calls
     /// the gateway sums would be held at the old size by it.
     fn undone(&mut self) {
+        self.meter.switch_sends.lock().unwrap().clear();
         self.meter.tokens.store(0, std::sync::atomic::Ordering::Relaxed);
         self.meter.full.store(false, std::sync::atomic::Ordering::Relaxed);
         let context = &mut self.status.panels.context;
@@ -1193,7 +1702,8 @@ impl Inner {
         let applied = match result {
             Ok((summary, basis)) => {
                 if quiet
-                    && (self.session.is_running()
+                    && (self.session.automatic().is_err()
+                        || self.session.is_running()
                         || self.session.is_asking()
                         || self.session.version() != basis
                         || self.status.revert.is_some())
@@ -1239,7 +1749,74 @@ impl Inner {
         self.status.activity.writing = true;
     }
 
+    fn refresh_bash_asks(&mut self) {
+        for ask in &mut self.status.asks {
+            let Ask::Permission(ask) = ask else { continue };
+            let label = if ask.key.session == self.session.id() {
+                self.session.bash_approval_label(&ask.key.id)
+            } else {
+                self.session.child(&ask.key.session).and_then(|s| s.bash_approval_label(&ask.key.id))
+            };
+            if let Some(label) = label
+                && ask.message.as_deref() != Some(label)
+            {
+                ask.message = Some(label.to_owned());
+                self.ask_revision += 1;
+                ask.key.revision = self.ask_revision;
+                self.status_changed = true;
+            }
+        }
+    }
+
     fn drain(&mut self) -> Vec<Update> {
+        let revision = self.session.mask_revision();
+        if revision != self.mask_revision {
+            self.mask_revision = revision;
+            self.children();
+            self.shells();
+            self.notices_changed = true;
+            self.child_built = None;
+            self.built = self.built.map(|_| u64::MAX);
+            self.status.notice = self.status.notice.as_deref().map(|text| self.session.mask_text(text));
+            for entry in &mut self.status.outgoing {
+                if let std::borrow::Cow::Owned(clean) = self.session.masked(&entry.text.full) {
+                    entry.text.full = clean;
+                    entry.text.pastes.clear();
+                }
+            }
+            for ask in &mut self.status.asks {
+                let label = match ask {
+                    Ask::Permission(card) => &mut card.subagent,
+                    Ask::Form(card) => &mut card.subagent,
+                };
+                if let Some(text) = label {
+                    *text = self.session.mask_text(text);
+                }
+                if let Ask::Form(form) = ask
+                    && let Some(questions) = self.forms.get_mut(&form.key)
+                {
+                    for q in questions.iter_mut() {
+                        q.header = self.session.mask_text(&q.header);
+                        q.question = self.session.mask_text(&q.question);
+                        for (label, description) in &mut q.options {
+                            *label = self.session.mask_text(label);
+                            *description = self.session.mask_text(description);
+                        }
+                    }
+                    form.fields = form_ask(form.key.clone(), questions).fields;
+                }
+                if let Ask::Permission(card) = ask {
+                    for resource in &mut card.resources {
+                        if let std::borrow::Cow::Owned(clean) = self.session.masked(resource) {
+                            *resource = clean;
+                            card.save.clear();
+                            card.for_session = false;
+                        }
+                    }
+                }
+            }
+            self.status_changed = true;
+        }
         if self.built.is_none() {
             self.meter.notices.lock().unwrap().instructions.get_or_insert_with(|| {
                 self.session.take_instruction_notes().iter().map(|n| Notice::new(n.text())).collect()
@@ -1252,10 +1829,26 @@ impl Inner {
                 self.status_changed = true;
             }
         }
-        self.finish_picture_wait();
-        for e in self.session.drain() {
-            self.event(e);
+        // Only a successful writer transfer gives a new pane these IDs.
+        // Wait while an undo is staged so a switch completion neither collides with
+        // UndoRequired nor strands the held prompt if the user chooses Redo.
+        if !self.session.is_suspended()
+            && self.meter.switch.lock().unwrap().is_none()
+            && self.session.staged().is_none()
+        {
+            let endpoint_changed = self.meter.endpoint_changed.load(std::sync::atomic::Ordering::Relaxed);
+            let sends = std::mem::take(&mut *self.meter.switch_sends.lock().unwrap());
+            for (id, target) in sends {
+                if !endpoint_changed && self.meter.opened.as_ref().is_some_and(|opened| target.fits(opened)) {
+                    self.send_held(&id);
+                }
+            }
         }
+        self.finish_picture_wait();
+        for (e, loss) in self.session.drain_turns() {
+            self.turn_event(e, loss);
+        }
+        self.refresh_bash_asks();
         let writer = std::mem::take(&mut *self.meter.writer.lock().unwrap());
         if writer != Default::default() {
             let ctx = &mut self.status.panels.context;
@@ -1279,6 +1872,14 @@ impl Inner {
         if let Some((request, rows)) = listed {
             self.known = rows.clone();
             self.status.sessions = Some(SessionList { request, rows: Ok(rows.into()) });
+            self.status_changed = true;
+        }
+        let extra = self.session.take_review_cost_nanos();
+        if extra != 0 {
+            let context = &mut self.status.panels.context;
+            context.total_cost_nanos = context.total_cost_nanos.saturating_add(extra);
+            context.root_cost_nanos = context.root_cost_nanos.saturating_add(extra);
+            context.estimated = Some(true);
             self.status_changed = true;
         }
         let mut out = std::mem::take(&mut self.early);
@@ -1306,7 +1907,59 @@ impl Inner {
                 self.status_changed = true;
             }
         }
-        let idle = self.status.run == RunState::Idle && self.status.asks.is_empty();
+        let invalid = self.session.is_selection_invalid();
+        if self.selection_warning != invalid {
+            const PICK: &str = "The selected endpoint changed. Choose a model again. Messages are held until then.";
+            self.selection_warning = invalid;
+            if invalid {
+                self.notice(PICK);
+            } else if self.status.notice.as_deref() == Some(PICK) {
+                self.status.notice = None;
+                self.status_changed = true;
+            }
+        }
+        let idle = self.status.run == RunState::Idle
+            && self.status.asks.is_empty()
+            && !self.status.panels.children.iter().any(|c| c.state.active());
+        let switching = self.meter.switch.lock().unwrap().is_some();
+        let waiting_for_summary = switching && self.meter.writing.load(std::sync::atomic::Ordering::Acquire);
+        let waiting_for_children = switching
+            && !waiting_for_summary
+            && !self.session.is_running()
+            && !self.session.is_asking()
+            && !self.meter.has_running_calls()
+            && self.session.has_active_children();
+        let switch_waiting = waiting_for_summary || waiting_for_children;
+        if self.status.native_switch_waiting != switch_waiting {
+            self.status.native_switch_waiting = switch_waiting;
+            if !switch_waiting && matches!(self.status.notice.as_deref(), Some(WAITS_FOR_SUMMARY | WAITS_FOR_CHILDREN))
+            {
+                self.status.notice = None;
+            }
+            self.status_changed = true;
+        }
+        let handover_waiting = self.meter.handover_waiting.load(std::sync::atomic::Ordering::Acquire);
+        if self.status.native_handover_waiting != handover_waiting {
+            self.status.native_handover_waiting = handover_waiting;
+            self.status_changed = true;
+        }
+        let suspended = switching
+            || handover_waiting
+            || self.meter.writing.load(std::sync::atomic::Ordering::Acquire)
+            || self.session.is_suspended();
+        self.advance_limit(idle && !suspended);
+        self.advance_goal(
+            !suspended && idle && self.status.run == RunState::Idle && self.status.native_limit.is_none(),
+        );
+        if !suspended
+            && !self.goal_may_call()
+            && self.meter.title_waits.swap(false, std::sync::atomic::Ordering::AcqRel)
+        {
+            self.session.name_itself();
+        }
+        let idle = idle
+            && self.status.run == RunState::Idle
+            && (switching || !self.status.native_goal.as_ref().is_some_and(|g| g.active));
         self.meter.idle.store(idle, std::sync::atomic::Ordering::Relaxed);
         let mut since = self.meter.idle_since.lock().unwrap();
         if !idle {
@@ -1324,18 +1977,7 @@ impl Inner {
 
     fn activity(&mut self) {
         let activity = if self.status.run == RunState::Running {
-            let steps = self
-                .items
-                .values()
-                .rev()
-                .filter_map(|item| match &item.kind {
-                    ItemKind::Tool { name, summary, state: ToolState::Running, .. } => {
-                        Some(Step { kind: StepKind::Tool(name.clone()), title: summary.clone(), started: None })
-                    }
-                    _ => None,
-                })
-                .take(4)
-                .collect::<Vec<_>>();
+            let steps = self.running.clone();
             Activity { writing: steps.is_empty() && !self.live.is_empty(), steps }
         } else {
             Activity::default()
@@ -1350,6 +1992,10 @@ impl Inner {
     /// Undo to prompt `message_id`: a turn that runs is stopped first, and the undo is staged
     /// once it is over.
     fn stage_undo(&mut self, message_id: String, files: bool) {
+        self.meter.limit.lock().unwrap().clear();
+        if let Some(goal) = self.meter.goal.lock().unwrap().as_mut() {
+            goal.pause("Paused");
+        }
         if self.session.is_running() || self.session.is_asking() {
             self.pending_undo = Some((message_id.clone(), files));
             self.status.revert_busy = Some(RevertBusy::Interrupting { message_id });
@@ -1365,9 +2011,21 @@ impl Inner {
                 self.status.revert = Some(revert_info(&staged, &cwd, self.session.version()));
                 self.built = self.built.map(|_| u64::MAX);
                 self.turn_diff();
-                let kept: Vec<PathBuf> =
-                    staged.files.iter().filter(|f| f.change == FileChange::Kept).map(|f| f.path.clone()).collect();
+                let kept: Vec<PathBuf> = staged
+                    .files
+                    .iter()
+                    .filter(|f| f.change == FileChange::Kept && !f.intervening_edit)
+                    .map(|f| f.path.clone())
+                    .collect();
+                let intervening: Vec<PathBuf> =
+                    staged.files.iter().filter(|f| f.intervening_edit).map(|f| f.path.clone()).collect();
                 let mut notice = Vec::new();
+                if !intervening.is_empty() {
+                    notice.push(format!(
+                        "Kept {} because of changes made between tool edits.",
+                        files_named(&intervening, &cwd)
+                    ));
+                }
                 if !kept.is_empty() {
                     notice.push(format!(
                         "{} changed after the turn, or could not be put back, and {} left as {}.",
@@ -1377,7 +2035,7 @@ impl Inner {
                     ));
                 }
                 if files {
-                    notice.push("Changes made by commands or by subagents are not undone.".into());
+                    notice.push("Changes made by shell commands are not undone.".into());
                 }
                 if !notice.is_empty() {
                     self.notice(&notice.join(" "));
@@ -1563,8 +2221,10 @@ impl Inner {
             }
         }
         let message_ids = Arc::new(message_ids);
+        self.running = running_steps(&items);
         if first {
             self.items = items.clone();
+            self.kept.away();
             return Some(Update::Items {
                 message_ids,
                 reset: true,
@@ -1578,6 +2238,7 @@ impl Inner {
             .map(|(id, i)| (*id, i.clone()))
             .collect();
         let remove: Vec<ItemId> = self.items.keys().filter(|id| !items.contains_key(id)).copied().collect();
+        self.kept.away();
         self.items = items;
         (!upsert.is_empty() || !remove.is_empty()).then_some(Update::Items {
             message_ids,
@@ -1601,7 +2262,14 @@ impl Inner {
                     Some((Ending::Killed | Ending::Lost, at)) => (ChildState::Stopped, Some(at)),
                     Some((_, at)) => (ChildState::Failed, Some(at)),
                 };
-                Shell { id: s.id, state, ended, script: false, title: s.title, started: Some(s.started_ms) }
+                Shell {
+                    id: s.id,
+                    state,
+                    ended,
+                    script: false,
+                    title: self.session.mask_text(&s.title),
+                    started: Some(s.started_ms),
+                }
             })
             .collect();
         if shells != self.status.panels.shells {
@@ -1612,8 +2280,16 @@ impl Inner {
 
     fn build(&mut self) -> Option<Update> {
         let version = self.session.version();
-        if self.built == Some(version) && self.live.is_empty() && !self.notices_changed {
+        // A call that waits for the user's answer is still running, not failed.
+        let running = self.session.is_running() || self.session.is_asking();
+        if self.built == Some(version) && self.live.is_empty() && self.built_running == running && !self.notices_changed
+        {
             return None;
+        }
+        // The conversation as at the last full build, and only new streamed text: the stored
+        // items stay as they are (live).
+        if !self.notices_changed && self.kept.same(self.built, version, running, self.facing()) {
+            return live::update(self);
         }
         let first = self.built.is_none();
         if self.built != Some(version) {
@@ -1633,6 +2309,7 @@ impl Inner {
             }
         }
         self.built = Some(version);
+        self.built_running = running;
         let shown = self.session.shown();
         // Only the last pages of a long conversation are drawn; Earlier adds a page.
         let cutoff = shown
@@ -1659,8 +2336,6 @@ impl Inner {
             self.status.has_earlier = has_earlier;
             self.status_changed = true;
         }
-        // A call that waits for the user's answer is still running, not failed.
-        let running = self.session.is_running() || self.session.is_asking();
         let mut items = BTreeMap::new();
         let mut message_ids = BTreeMap::new();
         let mut known = std::collections::HashSet::new();
@@ -1695,6 +2370,7 @@ impl Inner {
             items.insert(id, item);
         }
         self.pictures.retain(|id, _| known.contains(id));
+        let stored = message_ids.clone();
         // The task list is the newest TodoWrite call's (its input, as Claude Code's).
         let todos = shown.iter().rev().find_map(|s| match &s.kind {
             ShownKind::Tool { name, input, .. } if name == "TodoWrite" => Some(todo_items(input)),
@@ -1709,12 +2385,13 @@ impl Inner {
         // Streamed pieces of messages the stored conversation does not have yet.
         self.live.retain(|(m, _, _)| !known.contains(m));
         for (k, (message, text, thought)) in self.live.iter().enumerate() {
+            let text = self.session.masked(text);
             let id = ItemId { offset: next as u64 + 1, block: k };
             message_ids.insert(id.offset, message.clone());
             let kind = if *thought {
-                ItemKind::Notice { kind: NoticeKind::Thought, text: text.clone() }
+                ItemKind::Notice { kind: NoticeKind::Thought, text: text.into_owned() }
             } else {
-                ItemKind::Assistant { markdown: text.clone(), thought: false }
+                ItemKind::Assistant { markdown: text.into_owned(), thought: false }
             };
             items.insert(id, Item { timestamp: None, kind });
         }
@@ -1739,16 +2416,34 @@ impl Inner {
             }
             items.insert(
                 ItemId { offset: at, block: usize::MAX - (count - 1 - k) },
-                Item { timestamp: None, kind: ItemKind::Notice { kind: NoticeKind::Info, text: notice.text.clone() } },
+                Item {
+                    timestamp: None,
+                    kind: ItemKind::Notice { kind: NoticeKind::Info, text: self.session.mask_text(&notice.text) },
+                },
             );
         }
         drop(notices);
         self.notices_changed = false;
+        // What a turn streamed and the conversation did not hold is drawn after the message it followed.
+        if self.session.has_unsaved() {
+            let (pieces, _) = self.session.unsaved();
+            if !pieces.is_empty() {
+                kept::draw(&pieces, &shown, undone, cutoff, &mut items);
+            } else if self.status.notice.as_deref().is_some_and(|notice| notice.starts_with(NOT_SAVED)) {
+                // The last kept piece is gone, its anchor undone: what the tab says of it goes too.
+                self.status.notice = None;
+                self.status_changed = true;
+            }
+        }
+        self.running = running_steps(&items);
         if session != self.status.session {
             self.status.session = session;
             self.status_changed = true;
         }
         let message_ids = Arc::new(message_ids);
+        let beside = self.beside();
+        self.kept.has_conversation = shown.iter().any(|s| !matches!(s.kind, ShownKind::Background(_)));
+        self.kept.full(known, next + 1, running, beside, (stored, Arc::clone(&message_ids)), &self.live);
         if first {
             self.items = items.clone();
             return Some(Update::Items {
@@ -1772,6 +2467,21 @@ impl Inner {
             remove,
         })
     }
+}
+
+/// The tool calls shown as running, newest first, at most four: what the working line shows.
+fn running_steps(items: &BTreeMap<ItemId, Item>) -> Vec<Step> {
+    items
+        .values()
+        .rev()
+        .filter_map(|item| match &item.kind {
+            ItemKind::Tool { name, summary, state: ToolState::Running, .. } => {
+                Some(Step { kind: StepKind::Tool(name.clone()), title: summary.clone(), started: None })
+            }
+            _ => None,
+        })
+        .take(4)
+        .collect()
 }
 
 /// The pane's view of a staged undo: its prompt and what it did to each file.
@@ -1930,5 +2640,7 @@ fn item(s: &Shown, running: bool) -> Item {
     Item { timestamp, kind }
 }
 
+#[cfg(test)]
+mod mem;
 #[cfg(test)]
 mod tests;
