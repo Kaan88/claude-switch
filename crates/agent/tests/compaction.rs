@@ -1777,8 +1777,8 @@ fn b7_automatic_partwise_compaction_retries_only_failed_part_and_never_restarts_
     let dir = Dir::new("b7-partwise-transient");
     let part1_marker = "B7_TURKISH_PART_ONE_ÖĞRENCİ_ÇALIŞMA";
     let part2_marker = "B7_TURKISH_PART_TWO_ŞEHİR_ÇÖZÜM";
-    let body_a = format!("{part1_marker}\n{}", "öğrenci çalışmaları-0123456789\n".repeat(1_800));
-    let body_b = format!("{part2_marker}\n{}", "şehir çözümleri-9876543210\n".repeat(1_800));
+    let body_a = format!("{part1_marker}\n{}", "öğrenci çalışmaları-0123456789\n".repeat(1_400));
+    let body_b = format!("{}\n{part2_marker}", "şehir çözümleri-9876543210\n".repeat(1_400));
     let prompt = format!("{body_a}\n{body_b}");
     let file = dir.0.join("b7.jsonl");
 
@@ -1799,7 +1799,7 @@ fn b7_automatic_partwise_compaction_retries_only_failed_part_and_never_restarts_
     let (tx, rx) = mpsc::channel();
     let mut c = Config::new(Format::Anthropic, &model.url, Secret::new("k"), "sonnet");
     c.cwd = dir.0.clone();
-    c.context_window = Some(32_000);
+    c.context_window = Some(100_000);
     c.compaction = Some(Policy::local(claude_switch_core::compact::Preferences {
         auto_point: HardPoint::Tokens(12_000),
         ..Default::default()
@@ -1837,7 +1837,7 @@ fn b7_automatic_partwise_compaction_retries_only_failed_part_and_never_restarts_
     let (tx2, rx2) = mpsc::channel();
     let mut c2 = Config::new(Format::Anthropic, &model2.url, Secret::new("k"), "sonnet");
     c2.cwd = dir2.0.clone();
-    c2.context_window = Some(32_000);
+    c2.context_window = Some(100_000);
     c2.compaction = Some(Policy::local(claude_switch_core::compact::Preferences {
         auto_point: HardPoint::Tokens(12_000),
         ..Default::default()
