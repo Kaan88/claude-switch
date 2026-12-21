@@ -423,6 +423,10 @@ impl Tools {
         self
     }
 
+    pub(crate) fn skills(&self) -> &[crate::skills::SkillFile] {
+        &self.skills
+    }
+
     fn search_allowed(&self) -> bool {
         self.only.as_ref().is_none_or(|o| o.iter().any(|n| n == search::NAME))
             && !self.without.iter().any(|n| n == search::NAME)

@@ -3048,6 +3048,9 @@ impl Chat {
                     self.maybe_create_session(now, effects);
                 }
             }
+            Command::NativeSlash { operation, .. } => {
+                self.acknowledged_operation = operation;
+            }
             Command::Compact { operation, id, raw } => {
                 self.acknowledged_operation = operation;
                 let reason = self.sending_blocked_reason().or_else(|| {

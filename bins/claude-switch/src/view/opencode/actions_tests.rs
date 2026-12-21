@@ -973,7 +973,7 @@ fn a_chat_that_answers_some_commands_offers_and_runs_only_those() {
     let names: Vec<_> = super::slash::catalog(&status).into_iter().map(|e| e.name).collect();
     assert_eq!(names, ["model", "redo", "sessions", "undo"]);
     assert_eq!(super::slash::resolve_line("/sessions", &status), Some(super::slash::SlashDispatch::OpenSessions));
-    assert_eq!(super::slash::resolve_line("/model", &status), Some(super::slash::SlashDispatch::OpenModelPicker));
+    assert_eq!(super::slash::resolve_line("/model", &status), Some(super::slash::SlashDispatch::Model(None)));
     // The others go to the model as text.
     assert_eq!(super::slash::resolve_line("/compact", &status), None);
     assert_eq!(super::slash::resolve_line("/terminal", &status), None);

@@ -199,7 +199,20 @@ pub const SUBAGENTS: &str = "subagents";
 pub const MCP: &str = "mcp";
 
 /// The built-in slash commands a native tab answers.
-pub const CLIENT_COMMANDS: &[&str] = &["model", "redo", "sessions", "undo"];
+pub const CLIENT_COMMANDS: &[&str] = &[
+    "clear",
+    "compact",
+    "context",
+    "effort",
+    "goal",
+    "model",
+    "new",
+    "permissions",
+    "redo",
+    "sessions",
+    "tasks",
+    "undo",
+];
 pub const BTW: &str = "btw";
 
 /// What a native tab says when asked for something only OpenCode does.
@@ -1103,15 +1116,36 @@ impl Inner {
                 self.mcp_command(text.trim());
             }
             Command::Slash { operation, id, name, text, raw } => {
-                match self.custom.iter().find(|c| c.name.eq_ignore_ascii_case(&name)) {
-                    Some(command) => {
-                        let prompt = claude_switch_agent::commands::expand(command, &text);
-                        self.ack(operation);
-                        if !self.status.outgoing.iter().any(|o| o.id == id) {
-                            self.send_text(id, prompt.into(), None);
-                        }
+                if let Some(command) = self.custom.iter().find(|c| c.name.eq_ignore_ascii_case(&name)) {
+                    let prompt = claude_switch_agent::commands::expand(command, &text);
+                    self.ack(operation);
+                    if !self.status.outgoing.iter().any(|o| o.id == id) {
+                        self.send_text(id, prompt.into(), None);
                     }
-                    None => self.refuse(operation, &id, raw.into()),
+                } else if self.session.skills().iter().any(|s| s.name.eq_ignore_ascii_case(&name)) {
+                    self.ack(operation);
+                    if !self.status.outgoing.iter().any(|o| o.id == id) {
+                        self.send_text(id, raw.into(), None);
+                    }
+                } else {
+                    self.refuse(operation, &id, raw.into());
+                }
+            }
+            Command::NativeSlash { operation, id, name, text, mut prompt } => {
+                if let Some(command) = self.custom.iter().find(|c| c.name.eq_ignore_ascii_case(&name)) {
+                    prompt.full = claude_switch_agent::commands::expand(command, &text);
+                    prompt.pastes.clear();
+                    self.ack(operation);
+                    if !self.status.outgoing.iter().any(|o| o.id == id) {
+                        self.send_text(id, prompt, None);
+                    }
+                } else if self.session.skills().iter().any(|s| s.name.eq_ignore_ascii_case(&name)) {
+                    self.ack(operation);
+                    if !self.status.outgoing.iter().any(|o| o.id == id) {
+                        self.send_text(id, prompt, None);
+                    }
+                } else {
+                    self.refuse(operation, &id, prompt);
                 }
             }
             Command::Compact { operation, .. } => {
@@ -1964,6 +1998,11 @@ impl Inner {
                 .filter(|c| c.name != SUBAGENTS && c.name != MCP && !c.name.eq_ignore_ascii_case(BTW))
                 .map(|c| CommandInfo { name: c.name.clone(), description: c.description.clone() }),
         );
+        for skill in self.session.skills() {
+            if !infos.iter().any(|c| c.name.eq_ignore_ascii_case(&skill.name)) {
+                infos.push(CommandInfo { name: skill.name.clone(), description: skill.description.clone() });
+            }
+        }
         if infos != self.status.commands {
             self.status.commands = infos;
             self.status_changed = true;

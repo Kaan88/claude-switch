@@ -81,6 +81,7 @@ pub enum HostAction {
     Clear {
         from_editor: bool,
     },
+    OpenGoal(Option<String>),
     TogglePinCommand(String),
 }
 
@@ -1443,6 +1444,8 @@ impl AppState {
                 HostAction::PickMode(mode) => self.set_native_mode(tab_id, mode),
                 HostAction::Handover => self.ask_tab_compact(tab_id, None),
                 HostAction::Clear { from_editor } => self.ask_native_clear(tab_id, from_editor),
+                HostAction::OpenGoal(None) => self.goal_dialog(tab_id),
+                HostAction::OpenGoal(Some(text)) => self.set_native_goal(tab_id, &text),
                 HostAction::TogglePinCommand(name) => self.toggle_native_pin(tab_id, name),
                 HostAction::Copy(text) => {
                     if !copy(&text) {

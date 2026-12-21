@@ -2037,6 +2037,10 @@ impl Session {
         crate::commands::load(self.inner.tools.context(), home)
     }
 
+    pub fn skills(&self) -> &[crate::skills::SkillFile] {
+        self.inner.tools.skills()
+    }
+
     pub fn cwd(&self) -> &std::path::Path {
         &self.inner.config.cwd
     }

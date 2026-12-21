@@ -124,7 +124,7 @@ pub(super) fn native_model_label(status: &Status, separate_effort: bool) -> Stri
     }
 }
 
-pub(super) fn current_model_variants(status: &Status) -> &[String] {
+pub(in crate::view::opencode) fn current_model_variants(status: &Status) -> &[String] {
     let Some(cur) = &status.model else {
         return &[];
     };

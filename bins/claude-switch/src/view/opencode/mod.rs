@@ -113,6 +113,7 @@ pub enum PaneEvent {
     Clear {
         from_editor: bool,
     },
+    OpenGoal(Option<String>),
     TogglePinCommand(String),
     Redraw,
 }
@@ -728,7 +729,11 @@ impl OpenCodePane {
                     Command::SendCommitRevert { operation, id, text: record.text.clone(), expected }
                 }
                 StagedOpKind::Slash { name, text, .. } => {
-                    Command::Slash { operation, id, name, text, raw: record.text.full.clone() }
+                    if self.native && !record.text.pictures.is_empty() {
+                        Command::NativeSlash { operation, id, name, text, prompt: record.text.clone() }
+                    } else {
+                        Command::Slash { operation, id, name, text, raw: record.text.full.clone() }
+                    }
                 }
             };
             if self.port.send(command) {
@@ -2009,7 +2014,7 @@ impl OpenCodePane {
                 self.side_question.open = true;
                 self.composer.set_notice("A side question is already running.");
             } else if let Some(job) = self.port.ask_side_question(text.clone()) {
-                self.composer.clear_draft();
+                self.composer.clear_command_text_keep_attachments();
                 self.side_question.start(job);
             } else {
                 self.composer.set_notice("Could not start the side question.");
@@ -2054,7 +2059,7 @@ impl OpenCodePane {
                 }
                 Some(PaneEvent::Redraw)
             }
-            ComposerAction::RunSlash { name, text, raw } => {
+            ComposerAction::RunSlash { name, text, raw, prompt } => {
                 if self.status.revert.is_some() {
                     self.composer
                         .set_notice("An undo is staged — Redo first, or send a new prompt to commit the undo.");
@@ -2063,14 +2068,24 @@ impl OpenCodePane {
                 if self.status.session.is_none() && self.planned_session.is_none() {
                     self.planned_session = Some(crate::opencode_chat::new_session_id());
                 }
-                let record = action_record(raw);
+                let record = match prompt {
+                    Some(prompt) => Unsent::new(crate::opencode_chat::new_message_id(), prompt),
+                    None => action_record(raw),
+                };
                 self.stage_send(StagedOpKind::Slash { record, name, text });
                 Some(PaneEvent::Redraw)
             }
             ComposerAction::RunOwn(line) => {
-                if let Some(dispatch) = slash::resolve_line(&line, &self.status) {
-                    let next = self.composer.dispatch_external_slash(dispatch, &self.status);
-                    return self.handle_composer_action(next, now);
+                match slash::resolve_line_for(&line, &self.status, self.native) {
+                    slash::SlashResolution::Dispatch(dispatch) => {
+                        let next = self.composer.dispatch_external_slash(dispatch, &self.status);
+                        return self.handle_composer_action(next, now);
+                    }
+                    slash::SlashResolution::Invalid(msg) => {
+                        self.composer.set_notice(msg);
+                        return Some(PaneEvent::Redraw);
+                    }
+                    slash::SlashResolution::NotCommand => {}
                 }
                 if matches!(self.status.link, LinkState::Ready { .. }) {
                     let prompt = PromptText { full: line, ..Default::default() };
@@ -2082,11 +2097,16 @@ impl OpenCodePane {
             }
             ComposerAction::TogglePin(name) => Some(PaneEvent::TogglePinCommand(name)),
             ComposerAction::Handover => Some(PaneEvent::Handover),
-            ComposerAction::Clear => Some(PaneEvent::Clear { from_editor: false }),
+            ComposerAction::Clear { from_editor } => Some(PaneEvent::Clear { from_editor }),
             ComposerAction::OpenContext => {
                 self.panel.open_context();
                 Some(PaneEvent::Redraw)
             }
+            ComposerAction::OpenTasks => {
+                self.panel.open_tab(crate::view::chat::Side::Tasks);
+                Some(PaneEvent::Redraw)
+            }
+            ComposerAction::OpenGoal(text) => Some(PaneEvent::OpenGoal(text)),
             ComposerAction::ToggleDetails => {
                 self.panel.toggle();
                 Some(PaneEvent::Redraw)
@@ -3541,6 +3561,7 @@ fn pane_event_to_outcome(ev: Option<PaneEvent>, save: bool, checkpoint_send: boo
             PaneEvent::PickMode(mode) => out.actions.push(HostAction::PickMode(mode)),
             PaneEvent::Handover => out.actions.push(HostAction::Handover),
             PaneEvent::Clear { from_editor } => out.actions.push(HostAction::Clear { from_editor }),
+            PaneEvent::OpenGoal(text) => out.actions.push(HostAction::OpenGoal(text)),
             PaneEvent::TogglePinCommand(name) => out.actions.push(HostAction::TogglePinCommand(name)),
             PaneEvent::Redraw => {}
         }

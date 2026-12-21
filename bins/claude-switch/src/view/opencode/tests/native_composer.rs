@@ -33,6 +33,12 @@ fn native_status() -> Status {
 
 fn make_native_pane(status: Status) -> (OpenCodePane, FakePort) {
     let port = FakePort::new();
+    port.set_native_endpoint(claude_switch_core::config::Endpoint {
+        name: "gw".into(),
+        format: claude_switch_core::config::NativeFormat::Anthropic,
+        base_url: "http://127.0.0.1:1".into(),
+        ..Default::default()
+    });
     port.push_status(status);
     let mut pane = OpenCodePane::new(Box::new(port.clone()), PathBuf::from("/work/proj"), String::new());
     pane.set_native();
@@ -423,4 +429,132 @@ fn native_composer_ctrl_r_searches_prompts_and_fills_without_sending() {
     assert!(!pane.composer.history_open());
     assert_eq!(pane.composer.text(), "fix the push bug");
     assert!(port.take_commands().is_empty(), "Enter in Ctrl+R fills the draft without sending");
+}
+
+#[test]
+fn native_slash_commands_with_args_choices_validation_and_attachments() {
+    let mut status = native_status();
+    status.models.push(ModelInfo {
+        provider: "gw".into(),
+        id: "claude-opus-5-5".into(),
+        name: "claude-opus-5-5".into(),
+        variants: vec!["low".into(), "medium".into(), "high".into(), "max".into()],
+        images: Some(true),
+    });
+    status.commands = vec![
+        crate::opencode_chat::types::CommandInfo { name: "review".into(), description: "Review code".into() },
+        crate::opencode_chat::types::CommandInfo { name: "my-skill".into(), description: "Run skill".into() },
+    ];
+    let (mut pane, port) = make_native_pane(status);
+    draw_at(&mut pane, 1100, 640, true);
+    let now = Instant::now();
+
+    let send_line = |pane: &mut OpenCodePane, line: &str| {
+        pane.composer.clear_draft();
+        pane.text(line, now);
+        pane.key(Some(&KeyName::Enter), Mods::default(), None, false, now)
+    };
+
+    // 1. /compact is allowed and dispatches Command::Compact.
+    let _ = send_line(&mut pane, "/compact");
+    assert!(port.take_commands().iter().any(|c| matches!(c, Command::Compact { .. })), "/compact must dispatch");
+
+    // 2. /clear and /new trigger Clear confirmation.
+    assert_eq!(send_line(&mut pane, "/clear"), Some(PaneEvent::Clear { from_editor: true }));
+    assert_eq!(send_line(&mut pane, "/new"), Some(PaneEvent::Clear { from_editor: true }));
+
+    // 3. /context opens panel; /tasks opens Tasks tab.
+    pane.set_panel_open(false);
+    draw_at(&mut pane, 1100, 640, true);
+    assert!(!pane.panel_is_open());
+    let _ = send_line(&mut pane, "/context");
+    draw_at(&mut pane, 1100, 640, true);
+    assert!(pane.panel_is_open());
+    pane.set_panel_open(false);
+    draw_at(&mut pane, 1100, 640, true);
+    let _ = send_line(&mut pane, "/tasks");
+    draw_at(&mut pane, 1100, 640, true);
+    assert!(pane.panel_is_open());
+
+    // 4. /permissions with and without args.
+    let _ = send_line(&mut pane, "/permissions");
+    assert_eq!(pane.composer.picker_kind(), Some(PickerKind::Mode));
+    let _ = pane.key(Some(&KeyName::Escape), Mods::default(), None, false, now);
+    assert_eq!(send_line(&mut pane, "/permissions edits"), Some(PaneEvent::PickMode(NativeMode::Edits)));
+    assert_eq!(send_line(&mut pane, "/permissions all"), Some(PaneEvent::PickMode(NativeMode::AllTools)));
+    let _ = send_line(&mut pane, "/permissions invalid");
+    assert!(pane.composer.limit_notice().unwrap().contains("Unknown permission mode"));
+    assert!(port.take_commands().is_empty());
+
+    // 5. /goal with and without args.
+    assert_eq!(send_line(&mut pane, "/goal"), Some(PaneEvent::OpenGoal(None)));
+    assert_eq!(send_line(&mut pane, "/goal finish tests"), Some(PaneEvent::OpenGoal(Some("finish tests".into()))));
+
+    // 6. /effort with and without args.
+    let _ = send_line(&mut pane, "/effort");
+    assert_eq!(pane.composer.picker_kind(), Some(PickerKind::Effort));
+    let _ = pane.key(Some(&KeyName::Escape), Mods::default(), None, false, now);
+    let _ = send_line(&mut pane, "/effort max");
+    assert!(port.take_commands().iter().any(|c| matches!(c, Command::Model(m) if m.variant.as_deref() == Some("max"))));
+    let _ = send_line(&mut pane, "/effort bogus");
+    assert!(pane.composer.limit_notice().unwrap().contains("Unsupported effort"));
+    assert!(port.take_commands().is_empty());
+
+    // 7. /model with and without args.
+    let _ = send_line(&mut pane, "/model");
+    assert_eq!(pane.composer.picker_kind(), Some(PickerKind::Model));
+    let _ = pane.key(Some(&KeyName::Escape), Mods::default(), None, false, now);
+    let _ = send_line(&mut pane, "/model opus");
+    assert!(port.take_commands().iter().any(|c| matches!(c, Command::Model(m) if m.id == "claude-opus-5-5")));
+    let _ = send_line(&mut pane, "/model nonexistent");
+    assert!(pane.composer.limit_notice().unwrap().contains("No model matches"));
+    assert!(port.take_commands().is_empty());
+
+    // 8. Argument choice button in slash menu directly dispatches /effort choice.
+    pane.composer.clear_draft();
+    pane.text("/eff", now);
+    draw_at(&mut pane, 1100, 640, true);
+    let arg_btn = pane.composer.slash_arg_rect(0, 0).expect("effort choice button in slash menu");
+    let _ = click(&mut pane, arg_btn);
+    assert!(port.take_commands().iter().any(|c| matches!(c, Command::Model(m) if m.variant.as_deref() == Some("low"))));
+
+    // 9. Mistyped / unsupported commands are NEVER sent to the model as text.
+    let _ = send_line(&mut pane, "/compct");
+    assert!(port.take_commands().is_empty(), "mistyped command must not be sent");
+    assert!(pane.composer.limit_notice().unwrap().contains("/compact"), "should suggest /compact");
+    assert_eq!(pane.composer.text(), "/compct", "draft kept for correction");
+
+    let _ = send_line(&mut pane, "/totallyunknown");
+    assert!(port.take_commands().is_empty(), "unsupported command must not be sent");
+    assert!(pane.composer.limit_notice().unwrap().contains("Unknown command"));
+
+    // 10. Custom commands and skills still dispatch, and local commands work with pictures attached.
+    let _ = send_line(&mut pane, "/review HEAD~1");
+    assert!(port.take_commands().iter().any(|c| matches!(c, Command::Slash { name, text, .. } if name == "review" && text == "HEAD~1")));
+
+    let _ = send_line(&mut pane, "/my-skill run");
+    assert!(port.take_commands().iter().any(|c| matches!(c, Command::Slash { name, text, .. } if name == "my-skill" && text == "run")));
+
+    // Finding 48: local command with a picture attached works and preserves the picture;
+    // custom command/skill with a picture attached dispatches Command::NativeSlash with the picture.
+    pane.composer.clear_draft();
+    let pic = claude_switch_core::transcript::Picture::inline(
+        "image/png",
+        crate::view::chat::clipboard::Picture::sample_png(64).to_png().unwrap(),
+    );
+    pane.composer.put_back(&crate::opencode_chat::types::PromptText {
+        pictures: vec![pic].into(),
+        ..Default::default()
+    });
+    pane.text("/effort high", now);
+    pane.key(Some(&KeyName::Enter), Mods::default(), None, false, now);
+    assert!(port.take_commands().iter().any(|c| matches!(c, Command::Model(m) if m.variant.as_deref() == Some("high"))));
+    assert_eq!(pane.composer.prompt().pictures.len(), 1, "local slash command keeps attached picture");
+
+    pane.text("/my-skill inspect", now);
+    pane.key(Some(&KeyName::Enter), Mods::default(), None, false, now);
+    assert!(
+        port.take_commands().iter().any(|c| matches!(c, Command::NativeSlash { name, prompt, .. } if name == "my-skill" && prompt.pictures.len() == 1)),
+        "custom command/skill carries attached picture"
+    );
 }

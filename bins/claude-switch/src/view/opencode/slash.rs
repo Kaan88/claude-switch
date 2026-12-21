@@ -18,6 +18,13 @@ const POPUP_GAP: f32 = 4.0;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum ClientAction {
     Compact,
+    Clear,
+    New,
+    Context,
+    Permissions,
+    Goal,
+    Tasks,
+    Effort,
     Undo,
     Redo,
     Model,
@@ -43,13 +50,27 @@ pub(super) struct SlashEntry {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum SlashDispatch {
     Compact,
+    Clear,
+    OpenContext,
+    Permissions(Option<String>),
+    Goal(Option<String>),
+    OpenTasks,
+    Effort(Option<String>),
     Undo,
     Redo,
-    OpenModelPicker,
+    Model(Option<String>),
     OpenAgentPicker,
     OpenSessions,
     OpenTerminal,
     ServerCommand { name: String, text: String, raw: String },
+}
+
+/// Result of resolving a submitted line against the slash catalogue.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum SlashResolution {
+    NotCommand,
+    Dispatch(SlashDispatch),
+    Invalid(String),
 }
 
 /// What a slash-menu interaction asks the composer to do.
@@ -63,8 +84,17 @@ pub(super) enum SlashOutcome {
     TogglePin(String),
 }
 
+const OPENCODE_DEFAULT_COMMANDS: &[&str] = &["compact", "undo", "redo", "model", "agent", "sessions", "terminal"];
+
 const BUILTIN_CLIENT_COMMANDS: &[(&str, &str, ClientAction)] = &[
     ("compact", "Compact conversation history", ClientAction::Compact),
+    ("clear", "Start a fresh conversation", ClientAction::Clear),
+    ("new", "Start a fresh conversation", ClientAction::New),
+    ("context", "Show context usage", ClientAction::Context),
+    ("permissions", "Choose permission mode", ClientAction::Permissions),
+    ("goal", "Set or edit a goal for this tab", ClientAction::Goal),
+    ("tasks", "Show the Tasks panel", ClientAction::Tasks),
+    ("effort", "Set reasoning effort", ClientAction::Effort),
     ("undo", "Undo last message and restore files", ClientAction::Undo),
     ("redo", "Redo last undone message", ClientAction::Redo),
     ("model", "Choose model", ClientAction::Model),
@@ -73,9 +103,13 @@ const BUILTIN_CLIENT_COMMANDS: &[(&str, &str, ClientAction)] = &[
     ("terminal", "Open session in terminal", ClientAction::Terminal),
 ];
 
-/// Whether the chat answers built-in command `name` (a native tab answers only some).
+/// Whether the chat answers built-in command `name` (OpenCode answers its original 7; native tabs
+/// answer what `status.client_commands` lists).
 fn answers(status: &Status, name: &str) -> bool {
-    status.client_commands.is_none_or(|names| names.contains(&name))
+    match status.client_commands {
+        Some(names) => names.contains(&name),
+        None => OPENCODE_DEFAULT_COMMANDS.contains(&name),
+    }
 }
 
 /// Builds the merged OpenCode command catalog (built-in client actions + server commands from
@@ -144,37 +178,105 @@ pub(super) fn matching_indices(entries: &[SlashEntry], draft: &str) -> Vec<usize
 /// commands with no trailing text or commands present in `GET /api/command` are dispatched as
 /// commands; built-ins with extra text are never treated as built-in commands so no text is lost).
 pub(super) fn resolve_line(draft: &str, status: &Status) -> Option<SlashDispatch> {
+    match resolve_line_for(draft, status, false) {
+        SlashResolution::Dispatch(d) => Some(d),
+        SlashResolution::NotCommand | SlashResolution::Invalid(_) => None,
+    }
+}
+
+/// Resolves a submitted draft for either OpenCode (`native == false`) or a native agent tab
+/// (`native == true`). In native mode, built-ins accept arguments where supported and mistyped or
+/// unsupported `/command` lines return [`SlashResolution::Invalid`] instead of falling through to
+/// the model as ordinary text.
+pub(super) fn resolve_line_for(draft: &str, status: &Status, native: bool) -> SlashResolution {
     let trimmed = draft.trim();
-    let rest = trimmed.strip_prefix('/')?;
+    let Some(rest) = trimmed.strip_prefix('/') else {
+        return SlashResolution::NotCommand;
+    };
     if rest.is_empty() {
-        return None;
+        return SlashResolution::NotCommand;
     }
     let split = rest.find(char::is_whitespace);
     let (raw_name, raw_args) = match split {
         Some(idx) => (&rest[..idx], rest[idx..].trim()),
         None => (rest, ""),
     };
-    if raw_name.is_empty() {
-        return None;
+    if raw_name.is_empty() || raw_name.contains('/') {
+        return SlashResolution::NotCommand;
     }
+    let lookup_name = if native && raw_name.eq_ignore_ascii_case("reset") { "clear" } else { raw_name };
     for &(name, _, action) in BUILTIN_CLIENT_COMMANDS {
-        if raw_name.eq_ignore_ascii_case(name) && answers(status, name) {
-            // Built-in client commands take no arguments; if the user wrote additional text after
-            // the command name (e.g. `/model explain ...` or `/compact\nnotes`), never discard it.
-            if !raw_args.is_empty() {
-                return None;
+        if lookup_name.eq_ignore_ascii_case(name) && answers(status, name) {
+            if !native {
+                if !raw_args.is_empty() {
+                    return SlashResolution::NotCommand;
+                }
+                return SlashResolution::Dispatch(client_dispatch(action, None));
             }
-            return Some(client_dispatch(action));
+            let takes_args = matches!(
+                action,
+                ClientAction::Model | ClientAction::Effort | ClientAction::Permissions | ClientAction::Goal
+            );
+            if !raw_args.is_empty() && !takes_args {
+                return SlashResolution::Invalid(format!(
+                    "/{name} does not take arguments. Remove the extra text or add a space before / to send as text."
+                ));
+            }
+            let arg = (!raw_args.is_empty()).then(|| raw_args.to_owned());
+            return SlashResolution::Dispatch(client_dispatch(action, arg));
         }
     }
     if let Some(cmd) = status.commands.iter().find(|c| c.name.eq_ignore_ascii_case(raw_name)) {
-        return Some(SlashDispatch::ServerCommand {
+        return SlashResolution::Dispatch(SlashDispatch::ServerCommand {
             name: cmd.name.clone(),
             text: raw_args.to_owned(),
             raw: trimmed.to_owned(),
         });
     }
-    None
+    if native {
+        let entries = catalog_for(status, true, &[]);
+        let suggestion = closest_command(raw_name, &entries);
+        let msg = match suggestion {
+            Some(best) => format!(
+                "Unknown command \"/{raw_name}\". Did you mean /{best}? Type / to see available commands."
+            ),
+            None => format!(
+                "Unknown command \"/{raw_name}\". Type / to see available commands, or start with a space to send it as text."
+            ),
+        };
+        return SlashResolution::Invalid(msg);
+    }
+    SlashResolution::NotCommand
+}
+
+fn closest_command(typed: &str, entries: &[SlashEntry]) -> Option<String> {
+    let q = typed.to_ascii_lowercase();
+    let mut best: Option<(usize, &str)> = None;
+    for entry in entries {
+        let cand = entry.name.to_ascii_lowercase();
+        let dist = edit_distance(&q, &cand);
+        let max_dist = if q.len() <= 3 { 1 } else { 2 };
+        if (dist <= max_dist || cand.starts_with(&q)) && best.is_none_or(|(d, _)| dist < d) {
+            best = Some((dist, entry.name.as_str()));
+        }
+    }
+    best.map(|(_, name)| name.to_owned())
+}
+
+fn edit_distance(a: &str, b: &str) -> usize {
+    let a: Vec<char> = a.chars().collect();
+    let b: Vec<char> = b.chars().collect();
+    let mut prev: Vec<usize> = (0..=b.len()).collect();
+    let mut curr = vec![0; b.len() + 1];
+    for (i, &ca) in a.iter().enumerate() {
+        curr[0] = i + 1;
+        for (j, &cb) in b.iter().enumerate() {
+            let cost = usize::from(ca != cb);
+            curr[j + 1] = (prev[j + 1] + 1).min(curr[j] + 1).min(prev[j] + cost);
+        }
+        std::mem::swap(&mut prev, &mut curr);
+    }
+    prev[b.len()]
 }
 
 #[derive(Default)]
@@ -185,11 +287,14 @@ pub(super) struct SlashMenu {
     moved: bool,
     hover: Option<usize>,
     hover_star: Option<usize>,
+    hover_arg: Option<(usize, usize)>,
     pressed: Option<usize>,
     pressed_star: Option<usize>,
+    pressed_arg: Option<(usize, usize)>,
     bounds: Rect,
     row_hits: Vec<(Rect, usize)>,
     star_hits: Vec<(Rect, usize)>,
+    arg_hits: Vec<(Rect, usize, usize, ClientAction, String)>,
 }
 
 impl SlashMenu {
@@ -207,16 +312,20 @@ impl SlashMenu {
         self.moved = false;
         self.hover = None;
         self.hover_star = None;
+        self.hover_arg = None;
         self.pressed = None;
         self.pressed_star = None;
+        self.pressed_arg = None;
         self.bounds = Rect::default();
         self.row_hits.clear();
         self.star_hits.clear();
+        self.arg_hits.clear();
     }
 
     pub fn cancel(&mut self) -> bool {
         let had = self.pressed.take().is_some();
-        self.pressed_star.take().is_some() || had
+        let had_star = self.pressed_star.take().is_some();
+        self.pressed_arg.take().is_some() || had_star || had
     }
 
     pub fn toggle(&mut self) {
@@ -252,7 +361,7 @@ impl SlashMenu {
         if !self.contains(x, y) {
             return None;
         }
-        if self.hit_star(x, y).is_some() || self.hit_row(x, y).is_some() {
+        if self.hit_arg(x, y).is_some() || self.hit_star(x, y).is_some() || self.hit_row(x, y).is_some() {
             Some(Cursor::Hand)
         } else {
             Some(Cursor::Default)
@@ -265,6 +374,10 @@ impl SlashMenu {
 
     fn hit_star(&self, x: f32, y: f32) -> Option<usize> {
         self.star_hits.iter().rev().find(|(r, _)| r.contains(x, y)).map(|(_, i)| *i)
+    }
+
+    fn hit_arg(&self, x: f32, y: f32) -> Option<(usize, usize)> {
+        self.arg_hits.iter().rev().find(|(r, _, _, _, _)| r.contains(x, y)).map(|(_, n, k, _, _)| (*n, *k))
     }
 
     fn step(&mut self, len: usize, down: bool) {
@@ -292,9 +405,11 @@ impl SlashMenu {
         status: &Status,
         native: bool,
         pins: &[String],
+        auto_available: bool,
     ) {
         self.row_hits.clear();
         self.star_hits.clear();
+        self.arg_hits.clear();
         self.bounds = Rect::default();
         if !self.open || anchor_box.w < 80.0 {
             return;
@@ -324,12 +439,17 @@ impl SlashMenu {
         p.text(Face::Ui, 11.0, r.x + 10.0, r.y + 11.0, heading, pal.muted, (r.w - 20.0).max(0.0));
 
         if matches.is_empty() {
+            let empty_msg = if native {
+                "No matching command. Fix the name or press Esc."
+            } else {
+                "No matching commands. Enter sends as a message."
+            };
             p.text(
                 Face::Ui,
                 12.0,
                 r.x + 10.0,
                 r.y + PICKER_HEADER + PICKER_ROW / 2.0,
-                "No matching commands. Enter sends as a message.",
+                empty_msg,
                 pal.muted,
                 (r.w - 20.0).max(0.0),
             );
@@ -358,6 +478,20 @@ impl SlashMenu {
                 EntryKind::Client(_) => None,
             };
             let mut right = row.right() - 8.0;
+            if native && let EntryKind::Client(action) = entry.kind {
+                let choices = native_arg_choices(action, status, auto_available);
+                for (k, (label, value)) in choices.into_iter().enumerate().rev() {
+                    let w = (p.measure(Face::Semibold, 11.0, &label) + 12.0).max(33.0);
+                    if right - w <= row.x + 160.0 {
+                        break;
+                    }
+                    right -= w;
+                    let btn = Rect::new(right, row.y + 2.0, w, row.h - 4.0);
+                    crate::view::chat::paint::button(p, pal, btn, &label, self.hover_arg == Some((n, k)), false);
+                    self.arg_hits.push((btn, n, k, action, value));
+                    right -= 4.0;
+                }
+            }
             if let Some(tag_label) = tag {
                 let tw = p.measure(Face::Ui, 10.5, tag_label);
                 if right - tw > row.x + 120.0 {
@@ -391,7 +525,7 @@ impl SlashMenu {
             if !entry.description.is_empty() && right > desc_x + 12.0 {
                 p.text(Face::Ui, 11.5, desc_x, row.cy(), &entry.description, pal.muted, (right - desc_x).max(0.0));
             }
-            let hit_rect = if native { Rect::new(x - 5.0, row.y, (row.right() - (x - 5.0)).max(0.0), row.h) } else { row };
+            let hit_rect = if native { Rect::new(x - 5.0, row.y, (right - (x - 5.0)).max(0.0), row.h) } else { row };
             self.row_hits.push((hit_rect, n));
         }
         p.restore(clip);
@@ -403,9 +537,11 @@ impl SlashMenu {
         }
         let prev = self.hover;
         let prev_star = self.hover_star;
-        self.hover_star = self.hit_star(x, y);
-        self.hover = if self.hover_star.is_some() { None } else { self.hit_row(x, y) };
-        if self.hover != prev || self.hover_star != prev_star {
+        let prev_arg = self.hover_arg;
+        self.hover_arg = self.hit_arg(x, y);
+        self.hover_star = if self.hover_arg.is_some() { None } else { self.hit_star(x, y) };
+        self.hover = if self.hover_arg.is_some() || self.hover_star.is_some() { None } else { self.hit_row(x, y) };
+        if self.hover != prev || self.hover_star != prev_star || self.hover_arg != prev_arg {
             SlashOutcome::Redraw
         } else if self.contains(x, y) {
             SlashOutcome::Taken
@@ -423,6 +559,13 @@ impl SlashMenu {
             return SlashOutcome::Redraw;
         }
         if button == Button::Left {
+            if let Some(arg) = self.hit_arg(x, y) {
+                self.pressed_arg = Some(arg);
+                self.pressed_star = None;
+                self.pressed = None;
+                return SlashOutcome::Redraw;
+            }
+            self.pressed_arg = None;
             if let Some(star) = self.hit_star(x, y) {
                 self.pressed_star = Some(star);
                 self.pressed = None;
@@ -452,6 +595,17 @@ impl SlashMenu {
     ) -> SlashOutcome {
         if !self.open {
             return SlashOutcome::Unused;
+        }
+        if let Some((rn, rk)) = self.pressed_arg.take() {
+            if button == Button::Left
+                && self.hit_arg(x, y) == Some((rn, rk))
+                && let Some((_, _, _, action, value)) =
+                    self.arg_hits.iter().find(|(_, n, k, _, _)| *n == rn && *k == rk).cloned()
+            {
+                self.close();
+                return SlashOutcome::Dispatch(client_dispatch(action, Some(value)));
+            }
+            return SlashOutcome::Redraw;
         }
         if let Some(star) = self.pressed_star.take() {
             if button == Button::Left && self.hit_star(x, y) == Some(star) {
@@ -483,14 +637,14 @@ impl SlashMenu {
         match entry.kind {
             EntryKind::Client(action) if is_destructive_builtin(action) => {
                 if exact {
-                    SlashOutcome::Dispatch(client_dispatch(action))
+                    SlashOutcome::Dispatch(client_dispatch(action, None))
                 } else if draft.is_empty() || (typed && !self.toolbar) {
                     SlashOutcome::Fill(complete_entry(entry, draft))
                 } else {
                     SlashOutcome::Redraw
                 }
             }
-            EntryKind::Client(action) => SlashOutcome::Dispatch(client_dispatch(action)),
+            EntryKind::Client(action) => SlashOutcome::Dispatch(client_dispatch(action, None)),
             EntryKind::Server => {
                 if draft.is_empty() || (typed && !self.toolbar) {
                     SlashOutcome::Fill(complete_entry(entry, draft))
@@ -571,7 +725,7 @@ impl SlashMenu {
                 let exact_chosen = typed && !q.is_empty() && chosen.is_some_and(|e| e.name.eq_ignore_ascii_case(q));
                 if exact_chosen {
                     self.close();
-                    if let Some(dispatch) = resolve_line(trimmed, status) {
+                    if let SlashResolution::Dispatch(dispatch) = resolve_line_for(trimmed, status, native) {
                         return SlashOutcome::Dispatch(dispatch);
                     }
                     return SlashOutcome::Unused;
@@ -586,13 +740,13 @@ impl SlashMenu {
                     // the draft and never run destructive built-ins on non-exact text.
                     return match entry.kind {
                         EntryKind::Client(action) if !is_destructive_builtin(action) => {
-                            SlashOutcome::Dispatch(client_dispatch(action))
+                            SlashOutcome::Dispatch(client_dispatch(action, None))
                         }
                         _ => SlashOutcome::Redraw,
                     };
                 }
 
-                // Unknown `/...`: close and let Composer send as a normal prompt.
+                // Unknown `/...`: close and let Composer handle (OpenCode sends as text; native refuses).
                 self.close();
                 SlashOutcome::Unused
             }
@@ -614,25 +768,74 @@ impl SlashMenu {
     pub fn test_star_rect(&self, index: usize) -> Option<Rect> {
         self.star_hits.iter().find_map(|(r, i)| (*i == index).then_some(*r))
     }
+
+    #[cfg(test)]
+    pub fn test_arg_rect(&self, row: usize, arg_index: usize) -> Option<Rect> {
+        self.arg_hits.iter().find_map(|(r, n, k, _, _)| (*n == row && *k == arg_index).then_some(*r))
+    }
+}
+
+fn native_arg_choices(action: ClientAction, status: &Status, auto_available: bool) -> Vec<(String, String)> {
+    match action {
+        ClientAction::Effort => super::composer::current_model_variants(status)
+            .iter()
+            .take(5)
+            .map(|v| (v.clone(), v.clone()))
+            .collect(),
+        ClientAction::Model => status
+            .models
+            .iter()
+            .take(4)
+            .map(|m| {
+                let raw = if m.name.is_empty() { m.id.as_str() } else { m.name.as_str() };
+                let label = if raw.starts_with("claude-") || raw.starts_with("Demo ") {
+                    crate::view::chat::composer::compact_model(raw)
+                } else {
+                    raw.to_owned()
+                };
+                (label, m.id.clone())
+            })
+            .collect(),
+        ClientAction::Permissions => {
+            let mut list = vec![("ask".into(), "ask".into()), ("edits".into(), "edits".into()), ("all".into(), "all".into())];
+            if auto_available {
+                list.push(("auto".into(), "auto".into()));
+            }
+            list
+        }
+        _ => Vec::new(),
+    }
 }
 
 fn is_destructive_builtin(action: ClientAction) -> bool {
-    matches!(action, ClientAction::Compact | ClientAction::Undo | ClientAction::Redo)
+    matches!(
+        action,
+        ClientAction::Compact | ClientAction::Clear | ClientAction::New | ClientAction::Undo | ClientAction::Redo
+    )
 }
 
 fn complete_entry(entry: &SlashEntry, draft: &str) -> String {
     match entry.kind {
         EntryKind::Server => commands::fill(&entry.name, draft),
+        EntryKind::Client(ClientAction::Model | ClientAction::Effort | ClientAction::Permissions | ClientAction::Goal) => {
+            commands::fill(&entry.name, draft)
+        }
         EntryKind::Client(_) => format!("/{}", entry.name),
     }
 }
 
-fn client_dispatch(action: ClientAction) -> SlashDispatch {
+fn client_dispatch(action: ClientAction, arg: Option<String>) -> SlashDispatch {
     match action {
         ClientAction::Compact => SlashDispatch::Compact,
+        ClientAction::Clear | ClientAction::New => SlashDispatch::Clear,
+        ClientAction::Context => SlashDispatch::OpenContext,
+        ClientAction::Permissions => SlashDispatch::Permissions(arg),
+        ClientAction::Goal => SlashDispatch::Goal(arg),
+        ClientAction::Tasks => SlashDispatch::OpenTasks,
+        ClientAction::Effort => SlashDispatch::Effort(arg),
         ClientAction::Undo => SlashDispatch::Undo,
         ClientAction::Redo => SlashDispatch::Redo,
-        ClientAction::Model => SlashDispatch::OpenModelPicker,
+        ClientAction::Model => SlashDispatch::Model(arg),
         ClientAction::Agent => SlashDispatch::OpenAgentPicker,
         ClientAction::Sessions => SlashDispatch::OpenSessions,
         ClientAction::Terminal => SlashDispatch::OpenTerminal,

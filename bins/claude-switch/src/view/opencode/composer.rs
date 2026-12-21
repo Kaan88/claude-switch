@@ -8,6 +8,7 @@ mod native_bar;
 mod pictures;
 mod recall;
 pub use native_bar::{NativeComposerPrefs, NativeMode};
+pub(super) use native_bar::current_model_variants;
 use native_bar::OverflowItem;
 pub(crate) use pictures::ReviewDraft;
 use recall::{HistoryPopup, PromptRecall};
@@ -38,7 +39,7 @@ use crate::opencode_chat::types::{
 use crate::view::{look, pasted};
 use cards::Cards;
 
-use super::slash::{SlashDispatch, SlashMenu, SlashOutcome};
+use super::slash::{SlashDispatch, SlashMenu, SlashOutcome, SlashResolution};
 
 pub(super) const LINE: f32 = 21.0;
 const EDITOR_PAD: f32 = 8.0;
@@ -144,13 +145,15 @@ pub(super) enum ComposerAction {
     Inserted,
     Send(PromptText),
     OpenPaste(std::sync::Arc<pasted::Paste>),
-    RunSlash { name: String, text: String, raw: String },
+    RunSlash { name: String, text: String, raw: String, prompt: Option<PromptText> },
     RunOwn(String),
     TogglePin(String),
     Compact(Option<String>),
     Handover,
-    Clear,
+    Clear { from_editor: bool },
     OpenContext,
+    OpenTasks,
+    OpenGoal(Option<String>),
     ToggleDetails,
     PickMode(NativeMode),
     Undo,
@@ -724,6 +727,7 @@ impl Composer {
                 status,
                 self.native,
                 &self.native_prefs.pins,
+                self.native_prefs.auto_available,
             );
         }
         if let Some(picker) = &mut self.picker {
@@ -1501,7 +1505,7 @@ impl Composer {
                     }
                     ToolbarHit::Compact => ComposerAction::Compact(None),
                     ToolbarHit::Handover => ComposerAction::Handover,
-                    ToolbarHit::Clear => ComposerAction::Clear,
+                    ToolbarHit::Clear => ComposerAction::Clear { from_editor: false },
                     ToolbarHit::Context => ComposerAction::OpenContext,
                     ToolbarHit::Details => ComposerAction::ToggleDetails,
                     ToolbarHit::Own(i) => self
@@ -1770,7 +1774,7 @@ impl Composer {
                         }
                         OverflowItem::Handover => ComposerAction::Handover,
                         OverflowItem::Compact => ComposerAction::Compact(None),
-                        OverflowItem::Clear => ComposerAction::Clear,
+                        OverflowItem::Clear => ComposerAction::Clear { from_editor: false },
                         OverflowItem::Commands => {
                             self.slash.toggle();
                             ComposerAction::Redraw
@@ -1958,11 +1962,43 @@ impl Composer {
         }
     }
 
+    /// Clears only the editor text and paste cards, keeping any attached pictures (for native
+    /// local commands like `/model sonnet` or `/effort high` run with attachments present).
+    pub(super) fn clear_command_text_keep_attachments(&mut self) {
+        self.limit_notice = None;
+        self.slash.close();
+        self.files.close();
+        self.recall.end();
+        self.editor.set_text("");
+        self.cards = Cards::default();
+    }
+
     /// Clears the draft only when the box holds a single `/<token>` (no arguments or extra text),
     /// ensuring built-in actions opened from the `/ …` button never discard an existing draft.
     fn clear_if_slash_token(&mut self, token: &str) {
-        if self.editor.text().eq_ignore_ascii_case(token) {
-            self.clear_draft();
+        if self.editor.text().trim().eq_ignore_ascii_case(token) {
+            if self.native {
+                self.clear_command_text_keep_attachments();
+            } else {
+                self.clear_draft();
+            }
+        } else {
+            self.slash.close();
+        }
+    }
+
+    fn clear_if_slash_command(&mut self, name: &str) {
+        let trimmed = self.editor.text().trim();
+        let matches = trimmed
+            .strip_prefix('/')
+            .and_then(|s| s.split_whitespace().next())
+            .is_some_and(|w| w.eq_ignore_ascii_case(name));
+        if matches {
+            if self.native {
+                self.clear_command_text_keep_attachments();
+            } else {
+                self.clear_draft();
+            }
         } else {
             self.slash.close();
         }
@@ -1970,68 +2006,156 @@ impl Composer {
 
     pub(super) fn dispatch_external_slash(&mut self, dispatch: SlashDispatch, status: &Status) -> ComposerAction {
         self.slash.close();
-        match dispatch {
-            SlashDispatch::Compact => ComposerAction::Compact(None),
-            SlashDispatch::Undo => ComposerAction::Undo,
-            SlashDispatch::Redo => ComposerAction::Redo,
-            SlashDispatch::OpenModelPicker => {
-                self.open_picker(PickerKind::Model, status);
-                ComposerAction::Redraw
-            }
-            SlashDispatch::OpenAgentPicker => {
-                self.open_picker(PickerKind::Agent, status);
-                ComposerAction::Redraw
-            }
-            SlashDispatch::OpenSessions => self.browse_sessions(status),
-            SlashDispatch::OpenTerminal => ComposerAction::OpenTerminal,
-            SlashDispatch::ServerCommand { name, text, raw } => ComposerAction::RunSlash { name, text, raw },
-        }
+        self.dispatch_slash_inner(dispatch, status, false)
     }
 
     fn apply_slash_dispatch(&mut self, dispatch: SlashDispatch, status: &Status) -> ComposerAction {
-        if !self.pictures.is_empty()
+        if !self.native
+            && !self.pictures.is_empty()
             && (matches!(dispatch, SlashDispatch::ServerCommand { .. }) || self.text().trim().starts_with('/'))
         {
             self.slash.close();
             self.set_notice("Remove attachments before running a slash command.");
             return ComposerAction::Redraw;
         }
+        self.dispatch_slash_inner(dispatch, status, true)
+    }
+
+    fn dispatch_slash_inner(
+        &mut self,
+        dispatch: SlashDispatch,
+        status: &Status,
+        from_editor: bool,
+    ) -> ComposerAction {
         match dispatch {
             SlashDispatch::Compact => {
                 let text = self.editor.text();
-                let raw = text.eq_ignore_ascii_case("/compact").then(|| text.to_owned());
+                let raw = (from_editor && text.trim().eq_ignore_ascii_case("/compact")).then(|| text.to_owned());
                 self.slash.close();
                 ComposerAction::Compact(raw)
             }
+            SlashDispatch::Clear => {
+                self.slash.close();
+                if from_editor {
+                    self.clear_if_slash_command("clear");
+                    self.clear_if_slash_command("new");
+                    self.clear_if_slash_command("reset");
+                }
+                ComposerAction::Clear { from_editor }
+            }
+            SlashDispatch::OpenContext => {
+                if from_editor {
+                    self.clear_if_slash_token("/context");
+                }
+                ComposerAction::OpenContext
+            }
+            SlashDispatch::OpenTasks => {
+                if from_editor {
+                    self.clear_if_slash_token("/tasks");
+                }
+                ComposerAction::OpenTasks
+            }
+            SlashDispatch::Goal(arg) => {
+                if from_editor {
+                    self.clear_if_slash_command("goal");
+                }
+                ComposerAction::OpenGoal(arg)
+            }
+            SlashDispatch::Permissions(None) => {
+                if from_editor {
+                    self.clear_if_slash_token("/permissions");
+                }
+                self.open_picker(PickerKind::Mode, status);
+                ComposerAction::Redraw
+            }
+            SlashDispatch::Permissions(Some(arg)) => match resolve_permissions_arg(&arg, self.native_prefs.auto_available) {
+                Ok(mode) => {
+                    if from_editor {
+                        self.clear_if_slash_command("permissions");
+                    }
+                    ComposerAction::PickMode(mode)
+                }
+                Err(msg) => {
+                    self.slash.close();
+                    self.set_notice(msg);
+                    ComposerAction::Redraw
+                }
+            },
+            SlashDispatch::Effort(None) => {
+                if from_editor {
+                    self.clear_if_slash_token("/effort");
+                }
+                self.open_picker(PickerKind::Effort, status);
+                ComposerAction::Redraw
+            }
+            SlashDispatch::Effort(Some(arg)) => match resolve_effort_arg(&arg, status) {
+                Ok(model) => {
+                    if from_editor {
+                        self.clear_if_slash_command("effort");
+                    }
+                    ComposerAction::PickModel(model)
+                }
+                Err(msg) => {
+                    self.slash.close();
+                    self.set_notice(msg);
+                    ComposerAction::Redraw
+                }
+            },
             SlashDispatch::Undo => {
-                self.clear_if_slash_token("/undo");
+                if from_editor {
+                    self.clear_if_slash_token("/undo");
+                }
                 ComposerAction::Undo
             }
             SlashDispatch::Redo => {
-                self.clear_if_slash_token("/redo");
+                if from_editor {
+                    self.clear_if_slash_token("/redo");
+                }
                 ComposerAction::Redo
             }
-            SlashDispatch::OpenModelPicker => {
-                self.clear_if_slash_token("/model");
+            SlashDispatch::Model(None) => {
+                if from_editor {
+                    self.clear_if_slash_token("/model");
+                }
                 self.open_picker(PickerKind::Model, status);
                 ComposerAction::Redraw
             }
+            SlashDispatch::Model(Some(arg)) => match resolve_model_arg(&arg, status) {
+                Ok(model) => {
+                    if from_editor {
+                        self.clear_if_slash_command("model");
+                    }
+                    ComposerAction::PickModel(model)
+                }
+                Err(msg) => {
+                    self.slash.close();
+                    self.set_notice(msg);
+                    ComposerAction::Redraw
+                }
+            },
             SlashDispatch::OpenAgentPicker => {
-                self.clear_if_slash_token("/agent");
+                if from_editor {
+                    self.clear_if_slash_token("/agent");
+                }
                 self.open_picker(PickerKind::Agent, status);
                 ComposerAction::Redraw
             }
             SlashDispatch::OpenSessions => {
-                self.clear_if_slash_token("/sessions");
+                if from_editor {
+                    self.clear_if_slash_token("/sessions");
+                }
                 self.browse_sessions(status)
             }
             SlashDispatch::OpenTerminal => {
-                self.clear_if_slash_token("/terminal");
+                if from_editor {
+                    self.clear_if_slash_token("/terminal");
+                }
                 ComposerAction::OpenTerminal
             }
             SlashDispatch::ServerCommand { name, text, raw } => {
                 self.slash.close();
-                ComposerAction::RunSlash { name, text, raw }
+                let prompt = (self.native && from_editor && !self.pictures.is_empty()).then(|| self.prompt());
+                ComposerAction::RunSlash { name, text, raw, prompt }
             }
         }
     }
@@ -2041,6 +2165,30 @@ impl Composer {
             return ComposerAction::Taken;
         }
         let text = self.prompt();
+        if self.native {
+            match super::slash::resolve_line_for(&text, status, true) {
+                SlashResolution::Dispatch(dispatch) => {
+                    let is_local = !matches!(dispatch, SlashDispatch::ServerCommand { .. } | SlashDispatch::Compact);
+                    if is_local || matches!(status.link, LinkState::Ready { .. }) {
+                        if matches!(dispatch, SlashDispatch::ServerCommand { .. })
+                            && let Some(error) =
+                                self.picture_issue().or_else(|| text.picture_error(status.model.as_ref(), &status.models))
+                        {
+                            self.set_notice(error);
+                            return ComposerAction::Redraw;
+                        }
+                        return self.apply_slash_dispatch(dispatch, status);
+                    }
+                    return ComposerAction::Taken;
+                }
+                SlashResolution::Invalid(msg) => {
+                    self.slash.close();
+                    self.set_notice(msg);
+                    return ComposerAction::Redraw;
+                }
+                SlashResolution::NotCommand => {}
+            }
+        }
         if let Some(error) = self.picture_issue().or_else(|| text.picture_error(status.model.as_ref(), &status.models))
         {
             self.set_notice(error);
@@ -2049,10 +2197,12 @@ impl Composer {
         if !self.saved_draft().has_content() {
             return ComposerAction::Taken;
         }
-        if let Some(dispatch) = super::slash::resolve_line(&text, status) {
+        if !self.native
+            && let Some(dispatch) = super::slash::resolve_line(&text, status)
+        {
             if matches!(
                 dispatch,
-                SlashDispatch::OpenModelPicker
+                SlashDispatch::Model(None)
                     | SlashDispatch::OpenAgentPicker
                     | SlashDispatch::OpenSessions
                     | SlashDispatch::OpenTerminal
@@ -2138,6 +2288,11 @@ impl Composer {
     }
 
     #[cfg(test)]
+    pub(super) fn slash_arg_rect(&self, row: usize, arg_index: usize) -> Option<Rect> {
+        self.slash.test_arg_rect(row, arg_index)
+    }
+
+    #[cfg(test)]
     pub(super) fn toolbar_hits(&self) -> &[(Rect, ToolbarHit)] {
         &self.hits
     }
@@ -2160,6 +2315,73 @@ impl Composer {
     #[cfg(test)]
     pub(super) fn editor_preedit(&self) -> Option<&Preedit> {
         self.editor.preedit()
+    }
+}
+
+fn resolve_permissions_arg(arg: &str, auto_available: bool) -> Result<NativeMode, String> {
+    let q = arg.trim().to_ascii_lowercase();
+    match q.as_str() {
+        "ask" | "default" => Ok(NativeMode::Ask),
+        "edits" | "edit" | "accept-edits" => Ok(NativeMode::Edits),
+        "all" | "all-tools" | "bypass" => Ok(NativeMode::AllTools),
+        "auto" if auto_available => Ok(NativeMode::Auto),
+        "auto" => Err("Auto mode is not available on this system.".into()),
+        _ => Err(format!(
+            "Unknown permission mode \"{arg}\". Choose: {}.",
+            if auto_available { "ask, edits, all, auto" } else { "ask, edits, all" }
+        )),
+    }
+}
+
+fn resolve_effort_arg(arg: &str, status: &Status) -> Result<ModelRef, String> {
+    let Some(cur) = &status.model else {
+        return Err("No model selected.".into());
+    };
+    let variants = current_model_variants(status);
+    if variants.is_empty() {
+        return Err("This model does not support effort levels.".into());
+    }
+    let q = arg.trim();
+    if q.eq_ignore_ascii_case("default") {
+        return Ok(ModelRef { variant: None, ..cur.clone() });
+    }
+    if let Some(found) = variants.iter().find(|v| v.eq_ignore_ascii_case(q)) {
+        return Ok(ModelRef { variant: Some(found.clone()), ..cur.clone() });
+    }
+    Err(format!("Unsupported effort \"{q}\". Choose: {}.", variants.join(", ")))
+}
+
+fn resolve_model_arg(arg: &str, status: &Status) -> Result<ModelRef, String> {
+    if status.models.is_empty() {
+        return Err("No models available.".into());
+    }
+    let q = arg.trim();
+    let lower = q.to_ascii_lowercase();
+    let cur_variant = status.model.as_ref().and_then(|m| m.variant.as_deref());
+    let build = |m: &crate::opencode_chat::types::ModelInfo| ModelRef {
+        provider: m.provider.clone(),
+        id: m.id.clone(),
+        variant: cur_variant.filter(|v| m.variants.iter().any(|x| x == v)).map(str::to_owned),
+    };
+    if let Some(exact) = status.models.iter().find(|m| {
+        m.id.eq_ignore_ascii_case(q)
+            || m.name.eq_ignore_ascii_case(q)
+            || format!("{}/{}", m.provider, m.id).eq_ignore_ascii_case(q)
+    }) {
+        return Ok(build(exact));
+    }
+    let matches: Vec<_> = status
+        .models
+        .iter()
+        .filter(|m| m.id.to_ascii_lowercase().contains(&lower) || m.name.to_ascii_lowercase().contains(&lower))
+        .collect();
+    match matches.as_slice() {
+        [only] => Ok(build(only)),
+        [] => Err(format!("No model matches \"{q}\". Type /model to pick from the list.")),
+        many => {
+            let names: Vec<&str> = many.iter().take(4).map(|m| m.id.as_str()).collect();
+            Err(format!("Multiple models match \"{q}\": {}.", names.join(", ")))
+        }
     }
 }
 

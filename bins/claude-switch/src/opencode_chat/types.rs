@@ -890,6 +890,14 @@ pub enum Command {
         text: String,
         raw: String,
     },
+    /// Runs a native custom command or skill while keeping attachments (pictures / paste cards).
+    NativeSlash {
+        operation: u64,
+        id: String,
+        name: String,
+        text: String,
+        prompt: PromptText,
+    },
     /// Triggers session compaction (`POST /api/session/{id}/compact`).
     Compact {
         operation: u64,

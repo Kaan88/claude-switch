@@ -29,6 +29,7 @@ struct PortInner {
     updates: VecDeque<Update>,
     commands: Vec<Command>,
     reject_sends: bool,
+    endpoint: Option<claude_switch_core::config::Endpoint>,
 }
 
 #[derive(Clone, Default)]
@@ -53,6 +54,10 @@ impl FakePort {
         self.push(Update::Status(Box::new(status)));
     }
 
+    fn set_native_endpoint(&self, endpoint: claude_switch_core::config::Endpoint) {
+        self.inner.lock().unwrap().endpoint = Some(endpoint);
+    }
+
     fn take_commands(&self) -> Vec<Command> {
         std::mem::take(&mut self.inner.lock().unwrap().commands)
     }
@@ -70,6 +75,10 @@ impl Port for FakePort {
 
     fn drain(&self) -> Vec<Update> {
         self.inner.lock().unwrap().updates.drain(..).collect()
+    }
+
+    fn native_endpoint(&self, _pending: bool) -> Option<claude_switch_core::config::Endpoint> {
+        self.inner.lock().unwrap().endpoint.clone()
     }
 }
 

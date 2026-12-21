@@ -299,6 +299,11 @@ impl SidePanel {
         self.folded.remove(&Section::Context);
     }
 
+    pub fn open_tab(&mut self, side: Side) {
+        self.choice = Some(true);
+        self.side = Some(side);
+    }
+
     pub fn overlay_open(&self) -> bool {
         self.diff_overlay.is_open() || self.magic_popup.open
     }
