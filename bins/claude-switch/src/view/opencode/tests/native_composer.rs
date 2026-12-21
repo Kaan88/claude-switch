@@ -658,3 +658,41 @@ fn native_composer_shift_enter_continues_lists_keeps_indent_ends_empty_and_skips
     pane.key(Some(&KeyName::Enter), shift, None, false, now);
     assert_eq!(pane.composer.text(), "```md\n- inside fence\n```\n- outside\n- ");
 }
+
+#[test]
+fn native_composer_send_stays_in_place_and_stop_has_its_own_slot() {
+    let mut status = native_status();
+    status.run = RunState::Idle;
+    let (mut pane, port) = make_native_pane(status.clone());
+    let now = Instant::now();
+
+    // Idle with draft: Send is armed at its fixed slot; Stop is absent.
+    pane.text("hello", now);
+    draw_at(&mut pane, 1100, 640, true);
+    let send_rect = pane.composer.hit_rect(ToolbarHit::Send).expect("armed Send when idle with text");
+    assert!(pane.composer.hit_rect(ToolbarHit::Stop).is_none());
+
+    // Running with EMPTY draft: Stop stands in its own smaller slot left of Send (never over Send).
+    pane.composer.clear_draft();
+    status.run = RunState::Running;
+    port.push_status(status.clone());
+    pane.drain();
+    draw_at(&mut pane, 1100, 640, true);
+    let stop_empty = pane.composer.hit_rect(ToolbarHit::Stop).expect("Stop while running with empty draft");
+    assert!(stop_empty.right() <= send_rect.x && stop_empty.w < send_rect.w, "Stop ({stop_empty:?}) sits left of Send ({send_rect:?})");
+    assert!(pane.composer.hit_rect(ToolbarHit::Send).is_none(), "Send is unarmed when draft is empty");
+
+    // Running with a draft: Send is at the exact same rect and Stop stays at the exact same slot.
+    pane.text("follow up", now);
+    draw_at(&mut pane, 1100, 640, true);
+    assert_eq!(pane.composer.hit_rect(ToolbarHit::Send), Some(send_rect));
+    assert_eq!(pane.composer.hit_rect(ToolbarHit::Stop), Some(stop_empty));
+
+    // Stopping: Stop is dimmed/unclickable, Send stays in place.
+    status.run = RunState::Stopping;
+    port.push_status(status);
+    pane.drain();
+    draw_at(&mut pane, 1100, 640, true);
+    assert_eq!(pane.composer.hit_rect(ToolbarHit::Send), Some(send_rect));
+    assert!(pane.composer.hit_rect(ToolbarHit::Stop).is_none());
+}

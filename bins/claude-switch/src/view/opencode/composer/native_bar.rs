@@ -537,15 +537,13 @@ impl Composer {
         let has_text = !self.pictures.is_empty() || self.saved_draft().has_content();
         let link_ready = matches!(status.link, crate::opencode_chat::types::LinkState::Ready { .. });
 
-        if running && !has_text {
-            self.draw_round_stop(p, pal, rsend, !stopping);
-        } else {
-            let can_send = link_ready && has_text && !status.session_sync_pending;
-            self.draw_send(p, pal, rsend, can_send);
-            if running {
-                let stop_r = Rect::new(rsend.x - STOP_SLOT - 3.0, pill_y, CHIP_H, CHIP_H);
-                self.draw_small_stop(p, pal, stop_r, !stopping);
-            }
+        // The round button is always Send; while a turn runs Stop stands in its own slot beside
+        // it whether the draft is empty or not, so Send never becomes Stop under the pointer.
+        let can_send = link_ready && has_text && !status.session_sync_pending;
+        self.draw_send(p, pal, rsend, can_send);
+        if running {
+            let stop_r = Rect::new(rsend.x - STOP_SLOT - 3.0, pill_y, CHIP_H, CHIP_H);
+            self.draw_small_stop(p, pal, stop_r, !stopping);
         }
 
         let mut right_x = rsend.x - STOP_SLOT - 4.0;
