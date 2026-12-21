@@ -438,9 +438,17 @@ impl Background {
         self.stop();
     }
 
+    pub(crate) fn is_command(&self) -> bool {
+        matches!(self.work, Work::Command(_))
+    }
+
+    pub(crate) fn mark_interrupted(&self) {
+        self.interrupted.store(true, Ordering::SeqCst);
+    }
+
     /// Ends it because its owning session closed: records Ending::Lost (preserving capture/preview).
     pub(crate) fn interrupt(&self) {
-        self.interrupted.store(true, Ordering::SeqCst);
+        self.mark_interrupted();
         self.stop();
     }
 

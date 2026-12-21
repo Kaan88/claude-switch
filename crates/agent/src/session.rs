@@ -4,7 +4,7 @@
 use crate::tools::shells::Delivery;
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 
 use oi_kit_agent::events::AgentEvent;
 use oi_kit_agent::exit_on_error::ExitOnErrorOperation;
@@ -301,6 +301,9 @@ struct Inner {
     events: Events,
     turn: Mutex<Turn>,
     state: Arc<Mutex<State>>,
+    /// Notified whenever `state.running` transitions to `false`, so close can wait boundedly for
+    /// a cancelled turn's last writes before flushing and releasing the history writer.
+    turn_done: Condvar,
     file: Option<Arc<History>>,
     undo: Arc<crate::undo::Undo>,
     subagents: Option<Arc<crate::subagents::Subagents>>,
@@ -796,6 +799,7 @@ impl Session {
             events: _,          // dropped: old pane's event channel ends with old port
             turn: _,            // dropped: switch_model requires !state.running
             state: _,           // carried/waited for via switch_model's exhaustive State destructuring
+            turn_done: _,       // dropped: switch_model requires !state.running
             file,               // carried via file.replace_writer
             undo: _,            // carried: staged undo reloaded from history file
             subagents: _,       // waited for: window waits for active children before switching
@@ -1135,6 +1139,7 @@ impl Session {
             turn: Mutex::new(Turn { budget: Arc::new(Budget::new(events.clone(), state.clone())), verified: None }),
             events,
             state,
+            turn_done: Condvar::new(),
             file,
             undo,
             temp_undo,
@@ -2395,6 +2400,10 @@ impl Session {
             // and sealed/closed this session; repeated close()/Drop is a no-op.
             return;
         }
+        // Register the closing path synchronously before spawning the background close worker so
+        // an immediate reopen waits for close to flush and release the writer instead of reading
+        // an incomplete or read-only history.
+        let closing_path = self.inner.file.as_ref().map(|f| crate::history::ClosingPath::enter(f.path()));
         // Step 1: stop accepting new work before ending children or draining.
         self.inner.tools.context().shells.begin_close();
         // Step 3: end children (running and finished) with the same unified close sequence.
@@ -2402,7 +2411,7 @@ impl Session {
             s.close_all(background);
         }
         let inner = self.inner.clone();
-        let finish = move || inner.finish_close(was_running, had_asks);
+        let finish = move || inner.finish_close(was_running, had_asks, closing_path);
         if background {
             crate::tools::shells::run_closing(finish);
         } else {
@@ -2420,20 +2429,82 @@ impl Drop for Session {
     }
 }
 
+/// Maximum time close waits for a cancelled running turn's last writes before releasing the writer.
+const TURN_CLOSE_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
+/// Maximum time close waits for OS process-tree termination before proceeding to seal and release
+/// the history writer, so a stuck process end never holds the writer indefinitely.
+const KILL_CLOSE_WAIT: std::time::Duration = std::time::Duration::from_millis(500);
+
+fn interrupt_bounded(items: Vec<Arc<crate::tools::shells::Background>>, limit: std::time::Duration) {
+    let mut commands = Vec::new();
+    for item in items {
+        if item.is_command() {
+            item.mark_interrupted();
+            commands.push(item);
+        } else {
+            item.interrupt();
+        }
+    }
+    if commands.is_empty() {
+        return;
+    }
+    let done = Arc::new((Mutex::new(false), Condvar::new()));
+    let signal = done.clone();
+    if std::thread::Builder::new()
+        .name("cs-shell-interrupt".into())
+        .spawn(move || {
+            for item in commands {
+                item.interrupt();
+            }
+            *signal.0.lock().unwrap() = true;
+            signal.1.notify_all();
+        })
+        .is_err()
+    {
+        return;
+    }
+    let deadline = std::time::Instant::now() + limit;
+    let mut finished = done.0.lock().unwrap();
+    while !*finished {
+        let now = std::time::Instant::now();
+        if now >= deadline {
+            break;
+        }
+        let (guard, _) = done.1.wait_timeout(finished, deadline - now).unwrap_or_else(|e| e.into_inner());
+        finished = guard;
+    }
+}
+
 impl Inner {
-    /// Steps 4-8 of the unified close sequence: end process trees/calls, bounded drain,
-    /// checkpoint owned commands (idle or busy), seal, and release the writer.
-    fn finish_close(&self, was_running: bool, had_asks: bool) {
+    /// Steps 4-8 of the unified close sequence: end process trees/calls (bounded), wait boundedly
+    /// for a cancelled turn's last writes, bounded drain, flush/checkpoint owned commands (idle or
+    /// busy), seal, and release the writer. `_closing_path` drops last to wake any waiting reopen.
+    fn finish_close(&self, was_running: bool, had_asks: bool, _closing_path: Option<crate::history::ClosingPath>) {
         let shells = &self.tools.context().shells;
         let mut sealed = shells.sealed.lock().unwrap();
         if !*sealed {
             // Step 4: end still-running process trees and MCP calls without holding `sealed`,
             // while leaving already-exited commands to drain their final output in Step 5.
             let to_interrupt = shells.running_to_interrupt();
-            if !to_interrupt.is_empty() {
+            if !to_interrupt.is_empty() || was_running {
                 drop(sealed);
-                for item in to_interrupt {
-                    item.interrupt();
+                if !to_interrupt.is_empty() {
+                    interrupt_bounded(to_interrupt, KILL_CLOSE_WAIT);
+                }
+                // Wait boundedly for a cancelled running turn to finish its last history writes
+                // before flushing, checkpointing, sealing, and releasing the writer.
+                if was_running {
+                    let deadline = std::time::Instant::now() + TURN_CLOSE_WAIT;
+                    let mut state = self.state.lock().unwrap();
+                    while state.running {
+                        let now = std::time::Instant::now();
+                        if now >= deadline {
+                            break;
+                        }
+                        let (guard, _) =
+                            self.turn_done.wait_timeout(state, deadline - now).unwrap_or_else(|e| e.into_inner());
+                        state = guard;
+                    }
                 }
                 sealed = shells.sealed.lock().unwrap();
             }
@@ -2441,7 +2512,9 @@ impl Inner {
                 // Step 5: bounded drain of exited/interrupted commands.
                 sealed = shells.drain_ended(sealed, DRAIN);
                 if !*sealed {
-                    // Step 6: checkpoint owned commands whether the parent was idle or busy.
+                    // Step 6: flush pending tool/work writes, checkpoint owned commands whether
+                    // the parent was idle or busy, and save idle news.
+                    let _ = self.store.flush_results();
                     shells.checkpoint_commands();
                     if !was_running && !had_asks && self.file.as_ref().is_some_and(|f| f.current() == Current::Same) {
                         let _ = self.save_news();
@@ -2452,7 +2525,7 @@ impl Inner {
             *sealed = true;
         }
         drop(sealed);
-        // Step 8: release the writer.
+        // Step 8: release the writer before dropping `_closing_path`.
         if let Some(file) = &self.file {
             file.close_writer();
         }
@@ -2709,6 +2782,7 @@ impl Inner {
         state.running = false;
         state.cancel = None;
         state.quiet = true;
+        self.turn_done.notify_all();
         let unsent: Vec<_> = lost.into_iter().chain(state.queue.drain(..).map(Submission::unsent)).collect();
         // Queued under the lock: a message sent from now on starts its turn after them.
         if !unsent.is_empty() {
@@ -2785,6 +2859,7 @@ impl Inner {
                 } else {
                     state.running = false;
                     state.cancel = None;
+                    self.turn_done.notify_all();
                 }
                 // Queued with the state already settled and still held: whoever wakes on Idle sees
                 // the session no longer running (when nothing was queued), and a message sent now
@@ -3004,6 +3079,7 @@ impl Inner {
                     state.asking = asks.iter().map(|a| a.id.clone()).collect();
                     state.running = false;
                     state.cancel = None;
+                    self.turn_done.notify_all();
                     // A sender observing the pause and a reader draining the asks see the same
                     // transition. A new turn cannot overtake the complete batch of asks.
                     self.events.queue_all(asks.into_iter().map(|a| Event::Ask {

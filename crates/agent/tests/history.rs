@@ -367,6 +367,81 @@ fn explicit_close_keeps_unanswered_permission_question_for_reopen() {
 }
 
 #[test]
+fn immediate_reopen_after_close_waits_for_close_and_stays_writable() {
+    let dir = Dir::new("immediate-reopen");
+    let file = dir.0.join("s.jsonl");
+    let cmd = if cfg!(windows) {
+        "Write-Output ('REOPEN_AFTER_' + 'CLOSE_OUT'); Set-Content -Path 'started' -Value '1'; Start-Sleep -Seconds 30"
+    } else {
+        "printf 'REOPEN_AFTER_%s\\n' CLOSE_OUT; touch started; sleep 30"
+    };
+    let model = FakeModel::start(vec![
+        fake::anthropic_turn(
+            &[],
+            &[fake::Call(
+                "bg1",
+                "Bash",
+                serde_json::json!({"command": cmd, "run_in_background": true, "description": "bg"}),
+            )],
+            Tokens::default(),
+        ),
+        fake::anthropic_turn(&["Started."], &[], Tokens::default()),
+    ]);
+    let open_in = || {
+        let (tx, rx) = mpsc::channel();
+        let tx = std::sync::Mutex::new(tx);
+        let wake = Arc::new(move || {
+            let _ = tx.lock().unwrap().send(());
+        });
+        let mut config = Config::new(Format::Anthropic, &model.url, Secret::new("k"), "sonnet");
+        config.cwd = dir.0.clone();
+        config.claude_home = None;
+        (Session::open_file("sess-1", config, &file, wake).unwrap(), rx)
+    };
+    let (s, wake) = open_in();
+    s.send("start bg");
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while s.is_running() || s.is_asking() || !dir.0.join("started").exists() {
+        if s.is_asking() {
+            s.answer("bg1", claude_switch_agent::Answer::Once);
+        }
+        assert!(Instant::now() < deadline, "bg shell did not start");
+        let _ = wake.recv_timeout(Duration::from_millis(20));
+    }
+
+    // Close explicitly and reopen IMMEDIATELY without waiting for background close!
+    s.close();
+    let (reopened, _wake2) = open_in();
+    assert!(
+        reopened.writer_status().is_ok(),
+        "immediate reopen after close must wait for close and acquire the writer, got: {:?}",
+        reopened.writer_status()
+    );
+    assert!(
+        reopened
+            .shells()
+            .iter()
+            .any(|sh| sh.id == "bash_1"
+                && matches!(sh.ended, Some((claude_switch_agent::tools::shells::Ending::Lost, _)))),
+        "reopened conversation must see the completed close record: {:?}",
+        reopened.shells()
+    );
+    assert!(
+        std::fs::read_to_string(&file).unwrap().contains("REOPEN_AFTER_CLOSE_OUT"),
+        "reopened history must include checkpointed background output"
+    );
+
+    // Real contention by another live writer (not closing) must still open read-only promptly.
+    let started = Instant::now();
+    let (reader, _wake3) = open_in();
+    assert!(started.elapsed() < Duration::from_secs(1), "real contention must not stall waiting on close");
+    assert!(reader.writer_status().is_err(), "second live reader must stay read-only");
+    drop(reader);
+    drop(reopened);
+    drop(s);
+}
+
+#[test]
 fn a_picture_goes_to_the_model_and_round_trips_in_claude_codes_shape() {
     let dir = Dir::new("picture");
     let file = dir.0.join("s.jsonl");
