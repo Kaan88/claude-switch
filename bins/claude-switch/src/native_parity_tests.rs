@@ -335,15 +335,8 @@ fn native_tab_menu_has_full_parity_and_no_opencode_wording() {
     let (MenuKind::TabHandoverPoint(_), menu) = st.menu.take().expect("handover point menu") else { panic!() };
     let hp_labels: Vec<&str> = menu.items.iter().map(|i| i.label.as_str()).collect();
     assert!(!hp_labels.contains(&"Where it continues"), "Claude-only setting must not show on native tab");
-    st.set_tab_handover_point(
-        Instant::now(),
-        tab_id,
-        Some(claude_switch_core::compact::HardPoint::Percent(80)),
-    );
-    assert_eq!(
-        st.tabs.get(tab_id).unwrap().auto.point,
-        Some(claude_switch_core::compact::HardPoint::Percent(80))
-    );
+    st.set_tab_handover_point(Instant::now(), tab_id, Some(claude_switch_core::compact::HardPoint::Percent(80)));
+    assert_eq!(st.tabs.get(tab_id).unwrap().auto.point, Some(claude_switch_core::compact::HardPoint::Percent(80)));
 }
 
 #[test]
@@ -411,12 +404,7 @@ fn bug21_native_close_warning_and_strings_never_mention_opencode() {
     assert!(warning.contains("native agent"));
 
     // Mixed native + OpenCode tabs still work cleanly.
-    let mixed = crate::tabs::OpenCodeWork {
-        native_tabs: 1,
-        opencode_tabs: 1,
-        drafts: 2,
-        ..Default::default()
-    };
+    let mixed = crate::tabs::OpenCodeWork { native_tabs: 1, opencode_tabs: 1, drafts: 2, ..Default::default() };
     let mixed_warn = mixed.close_warning();
     assert!(mixed_warn.contains("unsent drafts"));
 }
@@ -575,7 +563,8 @@ fn native_handover_delete_original_waits_for_confirmation_and_respects_lock() {
 
     // Write the new native transcript on disk and rescan, while holding the original's .lock.
     let lock = claude_switch_agent::history::LockedWriter::acquire(&src_file).unwrap();
-    let _new_file = write_native_transcript(&roots, &project, &new_id, "## Goal\n\nFinish feature X.", "Continuing.", "test-model");
+    let _new_file =
+        write_native_transcript(&roots, &project, &new_id, "## Goal\n\nFinish feature X.", "Continuing.", "test-model");
     rescan(&mut st);
     st.finish_launched_handovers();
     assert!(src_file.exists(), "locked original must not be deleted while .lock is held");
@@ -600,7 +589,7 @@ fn native_handover_delete_original_waits_for_confirmation_and_respects_lock() {
 
 fn write_bmp_png(path: &Path, bmp: &Bitmap) {
     let mut rgba = Vec::with_capacity(bmp.pixels.len());
-    for px in bmp.pixels.chunks_exact(4) {
+    for px in bmp.pixels.as_chunks::<4>().0 {
         rgba.extend_from_slice(&[px[2], px[1], px[0], 255]);
     }
     if let Some(parent) = path.parent() {
@@ -714,13 +703,7 @@ fn render_native_parity_shots(out_dir: Option<&Path>) {
             let (mut gfx, mut bmp) = (Gfx::new(), Bitmap::new((w * scale) as u32, (h * scale) as u32));
             let mut anim = Animator::default();
             let mut hits = Vec::new();
-            let look = crate::tabs::Look {
-                hover: None,
-                pressed: None,
-                chat: None,
-                terminal: None,
-                session_view: None,
-            };
+            let look = crate::tabs::Look { hover: None, pressed: None, chat: None, terminal: None, session_view: None };
             {
                 let mut p = Painter::new(&mut bmp, &mut gfx, scale);
                 p.fill(Rect::new(0.0, 0.0, w, h), pal.page);
@@ -750,7 +733,12 @@ fn render_native_parity_shots(out_dir: Option<&Path>) {
                     let bx = 20.0 + i as f32 * 76.0;
                     let card = Rect::new(bx, 96.0, 64.0, 56.0);
                     p.frame(card, 6.0, pal.bar, pal.line);
-                    crate::scout_icon::draw(&mut p, Rect::new(card.cx() - 8.0, card.y + 10.0, 16.0, 16.0), pal.bar, *frame);
+                    crate::scout_icon::draw(
+                        &mut p,
+                        Rect::new(card.cx() - 8.0, card.y + 10.0, 16.0, 16.0),
+                        pal.bar,
+                        *frame,
+                    );
                     p.text_center(Face::Ui, 11.0, Rect::new(card.x, card.y + 34.0, card.w, 16.0), label, pal.muted);
                 }
             }

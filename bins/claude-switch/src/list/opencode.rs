@@ -38,10 +38,7 @@ pub struct Choice {
 }
 impl Choice {
     pub(super) fn new((s, folder): &Row) -> Self {
-        Self {
-            target: SessionTarget { id: s.id.clone(), project: s.project.clone() },
-            folder: folder.clone(),
-        }
+        Self { target: SessionTarget { id: s.id.clone(), project: s.project.clone() }, folder: folder.clone() }
     }
 }
 

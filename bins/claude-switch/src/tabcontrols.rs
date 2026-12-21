@@ -410,16 +410,10 @@ impl AppState {
         let global = self.config.compact.auto_point;
         let global_continue = self.config.compact.continue_in();
         let chat_info = tab.pane.as_ref().map(|p| p.chat_info());
-        let model = tab
-            .native
-            .as_ref()
-            .map(|n| n.model.as_str())
-            .or_else(|| chat_info.and_then(|c| c.model.as_deref()));
+        let model =
+            tab.native.as_ref().map(|n| n.model.as_str()).or_else(|| chat_info.and_then(|c| c.model.as_deref()));
         let used = if is_native {
-            tab.opencode_chat
-                .as_ref()
-                .and_then(|p| p.attention_status())
-                .and_then(|s| s.panels.context.tokens)
+            tab.opencode_chat.as_ref().and_then(|p| p.attention_status()).and_then(|s| s.panels.context.tokens)
         } else {
             chat_info.and_then(|c| c.effective_context())
         };
@@ -434,21 +428,15 @@ impl AppState {
                 .unwrap_or_default()
         };
         let window = if is_native {
-            let native_window = tab
-                .opencode_chat
-                .as_ref()
-                .and_then(|p| p.attention_status())
-                .and_then(|s| s.panels.context.limit);
+            let native_window =
+                tab.opencode_chat.as_ref().and_then(|p| p.attention_status()).and_then(|s| s.panels.context.limit);
             claude_switch_agent::config::effective_window(native_window)
         } else {
             crate::auto_handover::model_window(model, context, &limits)
         };
         let window_label = crate::auto_handover::tokens_label(window);
-        let model_name = if is_native {
-            model.map(str::to_owned)
-        } else {
-            model.map(crate::auto_handover::model_label)
-        };
+        let model_name =
+            if is_native { model.map(str::to_owned) } else { model.map(crate::auto_handover::model_label) };
         let model_possessive = model_name.as_deref().map_or_else(|| "the model's".to_owned(), |m| format!("{m}'s"));
         let tab_header = match (&model_name, used) {
             (Some(name), Some(used)) => {

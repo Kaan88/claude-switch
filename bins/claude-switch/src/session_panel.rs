@@ -59,11 +59,7 @@ impl Picker {
         .map(|i| {
             let s = &st.sessions[i];
             let where_ = if s.is_native() { format!("Native  ·  {}", labels[i]) } else { labels[i].clone() };
-            let hint = if s.last_prompt.is_empty() {
-                where_
-            } else {
-                format!("{where_}  ·  {}", s.last_prompt)
-            };
+            let hint = if s.last_prompt.is_empty() { where_ } else { format!("{where_}  ·  {}", s.last_prompt) };
             let title =
                 if st.is_archived(s) { format!("{} · Archived", st.title_of(s)) } else { st.title_of(s).to_string() };
             Hit { id: s.id.clone(), native: s.is_native(), running: st.row_flags(s).running, title, hint }

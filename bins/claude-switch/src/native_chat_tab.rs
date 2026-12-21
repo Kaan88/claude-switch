@@ -889,14 +889,15 @@ impl AppState {
         let endpoints = &self.config.native_agent.endpoints;
         let found = model
             .as_ref()
-            .and_then(|m| endpoints.iter().find(|e| e.models.iter().any(|x| x.id == *m)).map(|e| (e.name.clone(), m.clone())))
+            .and_then(|m| {
+                endpoints.iter().find(|e| e.models.iter().any(|x| x.id == *m)).map(|e| (e.name.clone(), m.clone()))
+            })
             .or_else(|| endpoints.iter().find_map(|e| Some((e.name.clone(), e.models.first()?.id.clone()))));
         let (endpoint, model) = match found {
             Some(pair) => pair,
-            None if self.source.is_demo() => (
-                "Gateway".to_owned(),
-                model.unwrap_or_else(|| "claude-sonnet-4-6".to_owned()),
-            ),
+            None if self.source.is_demo() => {
+                ("Gateway".to_owned(), model.unwrap_or_else(|| "claude-sonnet-4-6".to_owned()))
+            }
             None => return Err("No endpoint of Settings › Native agent has a model read.".into()),
         };
         let native = NativeTab {
@@ -1435,10 +1436,7 @@ impl AppState {
                 }
                 self.autosave_soon(now);
                 self.opencode_chat_wake()();
-                self.toast(
-                    format!("Continued in {}", claude_switch_core::sessions::folder_name(folder)),
-                    now,
-                );
+                self.toast(format!("Continued in {}", claude_switch_core::sessions::folder_name(folder)), now);
             }
             Err(why) => {
                 self.error("Could not reopen in the new folder", why);

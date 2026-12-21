@@ -722,8 +722,7 @@ impl Tabs {
     /// Like [`by_session`](Self::by_session), also matching open native agent tabs by their session id.
     pub fn by_any_session(&self, session: &str, eligible: impl Fn(&Tab) -> bool) -> Option<&Tab> {
         self.list.iter().find(|t| {
-            (t.session.as_deref() == Some(session)
-                || t.native.as_ref().is_some_and(|n| n.session == session))
+            (t.session.as_deref() == Some(session) || t.native.as_ref().is_some_and(|n| n.session == session))
                 && eligible(t)
         })
     }
@@ -929,9 +928,7 @@ pub fn draw(
         // A goal Switch keeps for the tab's session: a ring while it runs, a faint one while it
         // is paused or met (the tooltip has the counter and the goal).
         if tw >= 36.0
-            && let Some(active) = tabs
-                .get(*id)
-                .and_then(|t| t.goal.as_ref().map(|g| g.active()).or(t.native_goal_ring))
+            && let Some(active) = tabs.get(*id).and_then(|t| t.goal.as_ref().map(|g| g.active()).or(t.native_goal_ring))
         {
             let ink = if active { pal.accent } else { pal.muted };
             let ink = mdshared_ui::tokens::legible(ink, under, 3.0);

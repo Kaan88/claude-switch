@@ -29,7 +29,8 @@ pub(crate) const OPENCODE_KEEPS: &str = "The original session was kept: In OpenC
 /// The same for "In native agent".
 pub(crate) const NATIVE_KEEPS: &str = "The original session was kept: In native agent never deletes it.";
 /// The same for "In Claude Desktop".
-pub(crate) const DESKTOP_KEEPS: &str = "The original session was kept: Switch cannot check that Claude Desktop took the pasted handover.";
+pub(crate) const DESKTOP_KEEPS: &str =
+    "The original session was kept: Switch cannot check that Claude Desktop took the pasted handover.";
 /// The same for "In Codex CLI" and "In ChatGPT app".
 pub(crate) const ELSEWHERE_KEEPS: &str = "The original session was kept: Switch cannot check that Codex or ChatGPT took the handover, so it never deletes it then.";
 /// The first entry of the writer list: Claude Code with Haiku on the session's own account, used
@@ -541,11 +542,7 @@ impl Compact {
             .iter()
             .flat_map(|e| e.models.iter().map(move |m| (e.name.clone(), m.id.clone())))
             .collect();
-        let desktop = if st.source.is_demo() {
-            session.is_native()
-        } else {
-            cfg!(windows) && !st.desktop_missing()
-        };
+        let desktop = if st.source.is_demo() { session.is_native() } else { cfg!(windows) && !st.desktop_missing() };
         let mut this = Self {
             source_tab,
             in_place: false,

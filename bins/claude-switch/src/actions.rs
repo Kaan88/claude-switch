@@ -1985,11 +1985,8 @@ impl AppState {
                 None => format!("setting: {}", crate::auto_handover::point_short_label(self.config.compact.auto_point)),
             };
             entries.push(Entry::new(TAB_HANDOVER_POINT, "Hand over at…").text_hint(point_hint).group(0));
-            let label = if self.native_goal(tab.id).is_some_and(|g| !g.is_empty()) {
-                "Edit goal…"
-            } else {
-                "Set goal…"
-            };
+            let label =
+                if self.native_goal(tab.id).is_some_and(|g| !g.is_empty()) { "Edit goal…" } else { "Set goal…" };
             entries.push(Entry::new(SET_GOAL, label).group(0));
         }
         if let Some(tab) = self.tabs.shown().filter(|tab| tab.pane.is_some()) {

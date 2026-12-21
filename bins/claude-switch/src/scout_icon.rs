@@ -53,6 +53,7 @@ impl Size {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn px(self) -> u32 {
         match self {
             Self::S16 => 16,
@@ -99,16 +100,8 @@ const RAW: [[[&[u8]; 10]; 3]; 2] = [
 ];
 
 static DECODED: [[[OnceLock<Sprite>; 10]; 3]; 2] = [
-    [
-        [const { OnceLock::new() }; 10],
-        [const { OnceLock::new() }; 10],
-        [const { OnceLock::new() }; 10],
-    ],
-    [
-        [const { OnceLock::new() }; 10],
-        [const { OnceLock::new() }; 10],
-        [const { OnceLock::new() }; 10],
-    ],
+    [[const { OnceLock::new() }; 10], [const { OnceLock::new() }; 10], [const { OnceLock::new() }; 10]],
+    [[const { OnceLock::new() }; 10], [const { OnceLock::new() }; 10], [const { OnceLock::new() }; 10]],
 ];
 
 fn decode_png(bytes: &[u8]) -> Sprite {
@@ -124,12 +117,12 @@ fn decode_png(bytes: &[u8]) -> Sprite {
     match info.color_type {
         png::ColorType::Rgba => rgba.extend_from_slice(raw),
         png::ColorType::Rgb => {
-            for px in raw.chunks_exact(3) {
+            for px in raw.as_chunks::<3>().0 {
                 rgba.extend_from_slice(&[px[0], px[1], px[2], 255]);
             }
         }
         png::ColorType::GrayscaleAlpha => {
-            for px in raw.chunks_exact(2) {
+            for px in raw.as_chunks::<2>().0 {
                 rgba.extend_from_slice(&[px[0], px[0], px[0], px[1]]);
             }
         }
@@ -168,7 +161,14 @@ pub(crate) fn draw(p: &mut Painter, r: Rect, surface: Rgb, frame: Frame) {
                 continue;
             }
             let px = x0 + col as i32;
-            p.fill_dev(px, py, px + 1, py + 1, [sprite.rgba[i], sprite.rgba[i + 1], sprite.rgba[i + 2]], f32::from(a) / 255.0);
+            p.fill_dev(
+                px,
+                py,
+                px + 1,
+                py + 1,
+                [sprite.rgba[i], sprite.rgba[i + 1], sprite.rgba[i + 2]],
+                f32::from(a) / 255.0,
+            );
         }
     }
 }
@@ -190,7 +190,7 @@ mod tests {
                     assert_eq!(s.width, size.px());
                     assert_eq!(s.height, size.px());
                     assert_eq!(s.rgba.len(), (size.px() * size.px() * 4) as usize);
-                    assert!(s.rgba.chunks_exact(4).any(|px| px[3] > 0), "frame {frame:?} has visible pixels");
+                    assert!(s.rgba.as_chunks::<4>().0.iter().any(|px| px[3] > 0), "frame {frame:?} has visible pixels");
                 }
             }
         }

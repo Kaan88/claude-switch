@@ -986,14 +986,9 @@ pub fn plan_native(roots: &Roots, file: &Path, id: &str) -> Result<Plan, Refusal
         )));
     }
     let transcript = std::fs::canonicalize(file).map_err(gone)?;
-    let root = native_root(roots)
-        .filter(|r| in_native_root(&transcript, r))
-        .ok_or_else(|| {
-            Refusal::Invalid(format!(
-                "{} is not in the native sessions folder. Nothing was deleted.",
-                transcript.display()
-            ))
-        })?;
+    let root = native_root(roots).filter(|r| in_native_root(&transcript, r)).ok_or_else(|| {
+        Refusal::Invalid(format!("{} is not in the native sessions folder. Nothing was deleted.", transcript.display()))
+    })?;
     let _ = root;
     let undo = transcript.with_extension("undo");
     let (folder, linked_folder) = match std::fs::symlink_metadata(&undo) {
@@ -1046,7 +1041,7 @@ pub struct Outcome {
 #[derive(Debug)]
 pub enum ManualError {
     /// An item in the plan cannot go to the Recycle Bin; nothing was moved.
-    NeedsPermanent { why: String, plan: Plan },
+    NeedsPermanent { why: String, plan: Box<Plan> },
     /// Refused for another reason; nothing was moved.
     Refused(Refusal),
 }
@@ -1184,7 +1179,7 @@ fn delete_as(
         match mode {
             Mode::ManualRecycle => {
                 if let Err(e) = bin.check(&items) {
-                    return Ok(Err(ManualError::NeedsPermanent { why: e.to_string(), plan }));
+                    return Ok(Err(ManualError::NeedsPermanent { why: e.to_string(), plan: Box::new(plan) }));
                 }
                 recycle(bin, &plan.transcript).map_err(|e| {
                     Refusal::Io(format!("The transcript was not moved to the Recycle Bin ({e}). Nothing was deleted."))

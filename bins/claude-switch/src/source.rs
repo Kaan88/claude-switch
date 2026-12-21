@@ -195,6 +195,7 @@ impl Source {
         }
     }
 
+    #[cfg(test)]
     pub fn activity(
         &self,
         c: &Config,

@@ -79,11 +79,7 @@ pub fn draw(st: &mut AppState, p: &mut Painter, area: Rect) {
     );
     let mut facts: Vec<(&str, String)> = if s.is_native() {
         let live_tab = st.native_tab_of(&s.id).and_then(|t| t.native.as_ref());
-        let model = live_tab
-            .map(|n| n.model.as_str())
-            .or(s.model.as_deref())
-            .unwrap_or("Unknown")
-            .to_owned();
+        let model = live_tab.map(|n| n.model.as_str()).or(s.model.as_deref()).unwrap_or("Unknown").to_owned();
         let endpoint = live_tab
             .map(|n| n.endpoint.clone())
             .or_else(|| s.endpoint.clone())

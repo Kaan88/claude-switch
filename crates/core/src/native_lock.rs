@@ -13,9 +13,7 @@ pub const MAX_ID_LEN: usize = 256;
 
 /// Valid native session id: non-empty, bounded, ASCII alphanumeric plus `_` and `-`.
 pub fn valid_native_id(id: &str) -> bool {
-    !id.is_empty()
-        && id.len() <= MAX_ID_LEN
-        && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+    !id.is_empty() && id.len() <= MAX_ID_LEN && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
 }
 
 /// Exclusive writer lock held over a native transcript's `.lock` sidecar.
