@@ -133,6 +133,10 @@ pub trait ChatPane {
     fn send_stop(&mut self) {
         unreachable!()
     }
+    #[cfg(test)]
+    fn send_port_command(&mut self, _cmd: crate::opencode_chat::types::Command) -> bool {
+        unreachable!()
+    }
     fn take_side_question(&mut self) -> Option<crate::view::opencode::btw::SideQuestion> {
         None
     }

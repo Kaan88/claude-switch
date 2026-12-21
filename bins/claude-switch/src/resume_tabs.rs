@@ -70,6 +70,17 @@ struct OpenCodeChatRow {
 /// Combine native window snapshots before dropping any duplicate session rows.
 pub(crate) fn merge_native_work(kept: &mut Entry, other: &mut Entry) {
     kept.active |= other.active;
+    if other.native_has_history == Some(true)
+        || (kept.native_has_history.is_none() && other.native_has_history.is_some())
+    {
+        kept.native_has_history = other.native_has_history;
+    }
+    if kept.native_history_file.is_none() {
+        kept.native_history_file = other.native_history_file.take();
+    }
+    if kept.native_folder_id.is_none() {
+        kept.native_folder_id = other.native_folder_id.take();
+    }
     for (key, seen) in std::mem::take(&mut other.native_requests) {
         kept.native_requests.entry(key).and_modify(|old| *old |= seen).or_insert(seen);
     }

@@ -140,8 +140,6 @@ pub struct Cache {
 pub(crate) struct PendingNativeHandover {
     pub(crate) source_id: String,
     pub(crate) saved_doc: Option<PathBuf>,
-    /// Active goal captured right before `continue_native_here` replaced the source tab in place.
-    pub(crate) same_tab_active_goal: Option<String>,
     /// Exact submission ID of the armed handover message; unrelated prompts never settle it.
     pub(crate) submission_id: Option<String>,
 }

@@ -856,7 +856,7 @@ fn explicit_close_drains_exited_command_off_thread_and_checkpoints_busy_tab() {
             .tools
             .context()
             .shells
-            .start(s.inner.tools.context(), "late", "echo late", None, bash::shell("echo late"), false,)
+            .start(s.inner.tools.context(), "late", "echo late", None, bash::shell("echo late"), false, None)
             .is_err(),
         "late shell registration after Session::close() must be refused"
     );
@@ -1201,7 +1201,7 @@ fn a_child_that_ends_before_its_start_is_saved_keeps_its_answer() {
                     json!({"description":"check","prompt":"check","run_in_background":true}),
                 ))
                 .unwrap();
-            let work = ledger.agent("check".into(), "task");
+            let work = ledger.agent("check".into(), "task", None);
             finish(&ledger, &work);
             assert!(
                 !store.snapshot().messages().iter().any(|m| m.as_concat_text().contains(work.id())),
@@ -1518,7 +1518,7 @@ fn takeover_counts_stored_bytes_before_utf8_replacement_and_display_cuts() {
     let b = shells.unlisted_fixture(false);
     b.collect(b"\xffnewly");
     s.protect_key(&Secret::new("newly-known"));
-    shells.take_over(&b, Duration::ZERO, Duration::from_secs(60), Some(&step));
+    shells.take_over(&b, Duration::ZERO, Duration::from_secs(60), Some(&step), None);
     assert_eq!(step.reads().offset(b.id()), 1);
     b.collect(b"-other");
     let args = json!({"bash_id":b.id()});
@@ -1526,7 +1526,7 @@ fn takeover_counts_stored_bytes_before_utf8_replacement_and_display_cuts() {
     assert!(page.ends_with("newly-other"));
     let long = shells.unlisted_fixture(false);
     long.collect(&vec![0xff; 12_000]);
-    shells.take_over(&long, Duration::ZERO, Duration::from_secs(60), Some(&step));
+    shells.take_over(&long, Duration::ZERO, Duration::from_secs(60), Some(&step), None);
     assert_eq!(step.reads().offset(long.id()), 0);
 }
 

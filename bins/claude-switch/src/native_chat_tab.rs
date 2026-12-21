@@ -672,7 +672,7 @@ impl AppState {
             // summary must finish before replacing Live so its result is never dropped.
             if choice.is_none()
                 || live.writing()
-                || live.meter.jobs.load(Ordering::Relaxed)
+                || live.meter.has_running_calls()
                 || !(live.meter.idle.load(Ordering::Relaxed) || live.meter.opened_for_switch.load(Ordering::Relaxed))
                 || !live.meter.session_at_rest()
                 || self.model_switch_blocked(*id, live)
@@ -725,7 +725,7 @@ impl AppState {
                         .any(|o| o.id == id && o.state == crate::opencode_chat::types::SendState::Held)
                 }) || pane.port_is_held(id)
             };
-            sends.iter().any(|id| !held(id)) || pane.attach().unsent.iter().any(|u| !held(&u.id))
+            sends.iter().any(|(id, _)| !held(id)) || pane.attach().unsent.iter().any(|u| !held(&u.id))
         })
     }
 
@@ -985,10 +985,16 @@ impl AppState {
         if let Some(live) = self.native_lives.get_mut(&id) {
             live.handover_waiting = false;
             live.meter.handover_waiting.store(false, Ordering::Release);
+            // Dropping the Job cancels its worker token and prevents take_written_native_handovers
+            // from opening a new session after the user cancelled.
+            let _ = live.handover.take();
+            live.handover_changed = None;
+            live.meter.writing.store(live.writing_summary(), Ordering::Release);
         }
         if let Some(session) = self.native_session(id) {
             session.handing_over(false);
         }
+        self.switch_native_models();
         self.opencode_chat_wake()();
     }
 
@@ -1050,7 +1056,7 @@ impl AppState {
                 && !live.meter.is_suspended()
                 && !live.writing()
                 && live.meter.idle.load(Ordering::Relaxed)
-                && !live.meter.jobs.load(Ordering::Relaxed)
+                && !live.meter.has_running_calls()
                 && live.meter.session_at_rest()
                 && !self.model_switch_blocked(*id, live)
             {
@@ -1361,7 +1367,6 @@ impl AppState {
             crate::compact_dialog::PendingNativeHandover {
                 source_id: session.id.clone(),
                 saved_doc: saved,
-                same_tab_active_goal: None,
                 submission_id,
             },
         );
@@ -1808,7 +1813,7 @@ pub(crate) fn resolve_native_file_and_folder(
 /// Locates the unique existing `<id>.jsonl` file under `roots`'s native directory.
 /// Fails closed if native folders cannot be read or if more than one bucket holds `<id>.jsonl` (B5, Blocker 7).
 fn locate_exact_native_file(roots: &claude_switch_core::Roots, id: &str) -> Result<Option<PathBuf>, String> {
-    if !claude_switch_core::native_lock::valid_native_id(id) {
+    if !crate::opencode_chat_tab::valid_id(id) {
         return Err("Invalid native session id.".into());
     }
     let root = roots.config_file().with_file_name("native");
@@ -3729,6 +3734,10 @@ impl AppState {
             config_for(&self.source, &endpoint, &native.model, native.effort.as_deref())?
         };
         config.cwd = folder.to_path_buf();
+        #[cfg(test)]
+        {
+            config.gather_delay = self.test_gather_delay;
+        }
         let (built_rules, uncertain_rules) = self.native_rules_checked(folder, native);
         config.rules = built_rules.shared();
         self.note_disabled_uncertain_rules(folder, uncertain_rules);
@@ -4044,7 +4053,7 @@ impl AppState {
         let Some(live) = self.native_lives.get(&tab_id) else { return };
         if live.writing()
             || !live.meter.idle.load(Ordering::Relaxed)
-            || live.meter.jobs.load(Ordering::Relaxed)
+            || live.meter.has_running_calls()
             || !live.meter.session_at_rest()
             || self.model_switch_blocked(tab_id, live)
             || self.native_tab_has_background_work(tab_id)
@@ -4383,6 +4392,10 @@ impl AppState {
             self.toast(HANDOVER_DESTINATION.into(), Instant::now());
             return;
         }
+        if self.native_session(id).is_some_and(|s| s.conversation().messages().is_empty() && !s.is_running()) {
+            self.toast("Nothing to hand over yet.".into(), Instant::now());
+            return;
+        }
         let not_at_rest = !self.native_lives.get(&id).is_some_and(|l| l.meter.session_at_rest());
         if not_at_rest && let Some(s) = self.native_session(id) {
             s.handing_over(true);
@@ -4699,8 +4712,6 @@ impl AppState {
             .map(|s| self.title_of(s).to_owned())
             .or_else(|| tab.rename.clone())
             .unwrap_or_else(|| tab.label.clone());
-        let same_tab_active_goal =
-            self.native_goal_active(id).then(|| self.native_goal(id)).flatten().filter(|g| !g.is_empty());
         let native = NativeTab { scheduled: None, session: crate::opencode_chat::new_session_id(), ..old };
         let switching_endpoint = self
             .native_lives
@@ -4766,7 +4777,6 @@ impl AppState {
             return Err(why);
         }
         let dest_id = native.session.clone();
-        let submission_id = pane.handover_id();
         self.replace_native_tab(id, native, pane, live, crate::native_chat::ReplaceKind::Handover)?;
         if !self.marks_read_only {
             let _ = self.marks.set_handover_from(&dest_id, &old_title);
@@ -4774,15 +4784,6 @@ impl AppState {
             let _ = self.marks.set_handed_over_to(&old_session_id, &dest_id);
             self.save_marks();
         }
-        self.compact.pending_native_handovers.insert(
-            dest_id,
-            crate::compact_dialog::PendingNativeHandover {
-                source_id: old_session_id,
-                saved_doc: None,
-                same_tab_active_goal,
-                submission_id,
-            },
-        );
         let now = Instant::now();
         self.toast(
             if sends {
@@ -4829,13 +4830,7 @@ impl AppState {
             if let (crate::source::Source::Real(roots), Some(saved)) = (&self.source, pending.saved_doc.as_deref()) {
                 claude_switch_core::compact::mark_opened(roots, saved);
             }
-            self.copy_active_goal_on_handover(
-                &pending.source_id,
-                &dest_id,
-                Some(tab_id),
-                None,
-                pending.same_tab_active_goal.as_deref(),
-            );
+            self.copy_active_goal_on_handover(&pending.source_id, &dest_id, Some(tab_id), None);
         }
         // Drop entries for destination tabs that were closed before accepting a prompt.
         let open_ids: std::collections::HashSet<&str> =

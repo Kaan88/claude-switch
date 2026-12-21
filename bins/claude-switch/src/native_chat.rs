@@ -112,9 +112,9 @@ pub struct Meter {
     opened: Option<claude_switch_core::config::Endpoint>,
     pub(crate) destinations: Mutex<Vec<claude_switch_core::config::Endpoint>>,
     pub(crate) switch_key: Mutex<Option<crate::native_chat_tab::SwitchKey>>,
-    /// Only explicit submissions for the pending destination travel with it.
-    /// The pane's normal held records own the text and pictures.
-    pub(crate) switch_sends: Mutex<Vec<String>>,
+    /// Only explicit submissions for the pending destination travel with it, bound to the
+    /// endpoint identity they were meant for. The pane's normal held records own the text/pictures.
+    pub(crate) switch_sends: Mutex<Vec<(String, claude_switch_core::config::Endpoint)>>,
     /// Servers of the folder's `.mcp.json` that `/mcp allow` let run; the window saves them in
     /// Settings and starts the tab's session again once its turn is over.
     /// Project servers allowed with `/mcp allow`: name and the mark of the entry as shown.
@@ -227,13 +227,17 @@ impl Meter {
             allow_mcp.lock().unwrap().clear();
         }
 
+        let allowed_sends = next.submission_endpoint(true);
         match kind {
             ReplaceKind::ModelSwitch { reviewer } => {
                 if let Some(mut g) = goal.lock().unwrap().take() {
                     g.switched(reviewer.map(|c| *c));
                     *next.goal.lock().unwrap() = Some(g);
                 }
-                *next.switch_sends.lock().unwrap() = std::mem::take(&mut *switch_sends.lock().unwrap());
+                *next.switch_sends.lock().unwrap() = std::mem::take(&mut *switch_sends.lock().unwrap())
+                    .into_iter()
+                    .filter(|(_, target)| allowed_sends.as_ref().is_some_and(|ep| target.fits(ep)))
+                    .collect();
                 next.accepted_sends.lock().unwrap().append(&mut *accepted_sends.lock().unwrap());
                 next.title_waits.store(title_waits.swap(false, Ordering::AcqRel), Ordering::Release);
                 let usage = std::mem::take(&mut *writer.lock().unwrap());
@@ -250,7 +254,10 @@ impl Meter {
                     g.switched(None);
                     *next.goal.lock().unwrap() = Some(g);
                 }
-                *next.switch_sends.lock().unwrap() = std::mem::take(&mut *switch_sends.lock().unwrap());
+                *next.switch_sends.lock().unwrap() = std::mem::take(&mut *switch_sends.lock().unwrap())
+                    .into_iter()
+                    .filter(|(_, target)| allowed_sends.as_ref().is_some_and(|ep| target.fits(ep)))
+                    .collect();
                 next.accepted_sends.lock().unwrap().append(&mut *accepted_sends.lock().unwrap());
                 next.title_waits.store(title_waits.swap(false, Ordering::AcqRel), Ordering::Release);
                 let usage = std::mem::take(&mut *writer.lock().unwrap());
@@ -334,6 +341,13 @@ impl Meter {
     pub(crate) fn session_at_rest(&self) -> bool {
         self.session()
             .is_some_and(|session| !session.is_running() && !session.is_asking() && !session.has_active_children())
+    }
+
+    /// Authoritative check for running background MCP/worker calls: reads the live session's
+    /// ledger directly when attached so switches never see a stale cached `jobs` flag.
+    pub(crate) fn has_running_calls(&self) -> bool {
+        self.session()
+            .map_or_else(|| self.jobs.load(std::sync::atomic::Ordering::Relaxed), |session| session.has_running_calls())
     }
 
     pub(crate) fn inherit_notices(&self, previous: &Self) {
@@ -783,9 +797,11 @@ impl Inner {
             if generated || self.session.is_selection_invalid() {
                 return true;
             }
-            let mut sends = self.meter.switch_sends.lock().unwrap();
-            if !sends.contains(&id) {
-                sends.push(id);
+            if let Some(target) = self.meter.submission_endpoint(true) {
+                let mut sends = self.meter.switch_sends.lock().unwrap();
+                if !sends.iter().any(|(sent, _)| sent == &id) {
+                    sends.push((id, target));
+                }
             }
             return true;
         }
@@ -872,23 +888,20 @@ impl Inner {
             self.status.revert = None;
             self.undone();
         }
-        // An accepted idle submission cancels the previous unanswered calls in Session::submit_inner.
-        if idle {
-            self.status.asks.clear();
-            self.forms.clear();
-        }
         let state = if idle { SendState::Sending } else { SendState::Queued };
         self.set_outgoing(&id, text, state);
         if idle && (!self.status.asks.is_empty() || !self.forms.is_empty()) {
             // Sending a new prompt while paused on unanswered parent asks interrupts them
             // (`Session::send_with_id` calls `close_asks()` without emitting `Event::Idle`),
-            // so clear stale parent ask cards immediately while keeping active child asks.
-            self.status.asks.retain(|a| match a {
-                Ask::Permission(p) => p.subagent.is_some(),
-                Ask::Form(_) => false,
-            });
-            self.forms.clear();
-            self.status_changed = true;
+            // so clear only stale parent ask cards/forms while keeping active child asks/forms.
+            let parent = self.session.id();
+            let before_asks = self.status.asks.len();
+            let before_forms = self.forms.len();
+            self.status.asks.retain(|a| a.key().session != parent);
+            self.forms.retain(|k, _| k.session != parent);
+            if self.status.asks.len() != before_asks || self.forms.len() != before_forms {
+                self.status_changed = true;
+            }
         }
         self.meter.accepted_sends.lock().unwrap().push(id);
         self.start_turn();
@@ -1144,12 +1157,10 @@ impl Inner {
             list.iter().flat_map(|c| c.asks.iter().map(|a| (c.id.clone(), a.id.clone()))).collect();
         let before = self.status.asks.len();
         self.status.asks.retain(|a| {
-            let k = match a {
-                Ask::Permission(p) => &p.key,
-                Ask::Form(f) => &f.key,
-            };
+            let k = a.key();
             k.session == own || waiting.contains(&(k.session.clone(), k.id.clone()))
         });
+        self.forms.retain(|k, _| k.session == own || waiting.contains(&(k.session.clone(), k.id.clone())));
         if self.status.asks.len() != before {
             self.status_changed = true;
         }
@@ -1247,7 +1258,7 @@ impl Inner {
                     self.notice("That message already went in, so it can't be taken back.");
                     return;
                 }
-                self.meter.switch_sends.lock().unwrap().retain(|sent| sent != &id);
+                self.meter.switch_sends.lock().unwrap().retain(|(sent, _)| sent != &id);
                 let o = self.status.outgoing.remove(i);
                 self.waiting_for_pictures.retain(|(waiting, _)| *waiting != o.id);
                 self.early.push(Update::PutBack { id: o.id, text: o.text });
@@ -1430,18 +1441,24 @@ impl Inner {
                 const WAIT: &str = "The model changes once this turn is over.";
                 let shown = self.status.model.as_ref() == Some(&m);
                 let rebinding = self.meter.endpoint_changed.load(std::sync::atomic::Ordering::Relaxed);
-                let queued = {
+                let picked_endpoint =
+                    self.meter.destinations.lock().unwrap().iter().find(|e| e.name == m.provider).cloned();
+                let (queued, cancelled_switch) = {
                     let mut pending = self.meter.switch.lock().unwrap();
                     if pending.as_ref().is_some_and(|old| old.provider != m.provider) {
                         self.meter.switch_key.lock().unwrap().take();
-                        self.meter.switch_sends.lock().unwrap().clear();
                     }
+                    self.meter
+                        .switch_sends
+                        .lock()
+                        .unwrap()
+                        .retain(|(_, target)| picked_endpoint.as_ref().is_some_and(|ep| target.fits(ep)));
                     if shown && (pending.is_some() || !rebinding) {
-                        *pending = None;
-                        false
+                        let had_pending = pending.take().is_some();
+                        (false, had_pending)
                     } else {
                         *pending = Some(m);
-                        true
+                        (true, false)
                     }
                 };
                 if queued {
@@ -1451,7 +1468,7 @@ impl Inner {
                     self.session.selection_invalid(false);
                     if self.session.is_running() || self.session.is_asking() {
                         self.notice(WAIT);
-                    } else if self.meter.jobs.load(std::sync::atomic::Ordering::Relaxed) {
+                    } else if self.meter.has_running_calls() {
                         self.notice(WAITS_FOR_JOBS);
                     } else if self.meter.writing.load(std::sync::atomic::Ordering::Acquire) {
                         self.notice(WAITS_FOR_SUMMARY);
@@ -1460,7 +1477,9 @@ impl Inner {
                     }
                 } else {
                     self.meter.switch_key.lock().unwrap().take();
-                    self.meter.switch_sends.lock().unwrap().clear();
+                    if cancelled_switch {
+                        self.meter.switch_sends.lock().unwrap().clear();
+                    }
                     self.meter.selection_invalid.store(false, std::sync::atomic::Ordering::Release);
                     self.session.switching(false);
                     self.session.selection_invalid(false);
@@ -1586,13 +1605,15 @@ impl Inner {
             Event::Reasoning { message, text } => self.stream(message, text, true),
             Event::ToolCall { .. } => {}
             Event::ToolResult { id, .. } => {
-                let before = self.status.asks.len();
-                self.status.asks.retain(|a| match a {
-                    Ask::Permission(p) => p.subagent.is_some() || p.key.id != id,
-                    Ask::Form(f) => f.key.id != id,
+                let parent = self.session.id();
+                let before_asks = self.status.asks.len();
+                let before_forms = self.forms.len();
+                self.status.asks.retain(|a| {
+                    let k = a.key();
+                    k.session != parent || k.id != id
                 });
-                self.forms.retain(|k, _| k.id != id);
-                if self.status.asks.len() != before {
+                self.forms.retain(|k, _| k.session != parent || k.id != id);
+                if self.status.asks.len() != before_asks || self.forms.len() != before_forms {
                     self.status_changed = true;
                 }
             }
@@ -1681,8 +1702,9 @@ impl Inner {
                     self.meter.tokens.store(0, std::sync::atomic::Ordering::Relaxed);
                 }
                 self.meter.full.store(false, std::sync::atomic::Ordering::Relaxed);
-                self.status.asks.clear();
-                self.forms.clear();
+                let parent = self.session.id();
+                self.status.asks.retain(|a| a.key().session != parent);
+                self.forms.retain(|k, _| k.session != parent);
                 self.children();
                 // What the turn streamed and the conversation does not hold is the model's text only
                 // here. The session says whether all of it is stored; an id stored after all is taken
@@ -1762,6 +1784,7 @@ impl Inner {
     /// counted them: from nothing again, as after a compaction. Kept, a later turn whose calls
     /// the gateway sums would be held at the old size by it.
     fn undone(&mut self) {
+        self.meter.switch_sends.lock().unwrap().clear();
         self.meter.tokens.store(0, std::sync::atomic::Ordering::Relaxed);
         self.meter.full.store(false, std::sync::atomic::Ordering::Relaxed);
         let context = &mut self.status.panels.context;
@@ -1907,10 +1930,18 @@ impl Inner {
             }
         }
         // Only a successful writer transfer gives a new pane these IDs.
-        if !self.session.is_suspended() && self.meter.switch.lock().unwrap().is_none() {
+        // Wait while an undo is staged so a switch completion neither collides with
+        // UndoRequired nor strands the held prompt if the user chooses Redo.
+        if !self.session.is_suspended()
+            && self.meter.switch.lock().unwrap().is_none()
+            && self.session.staged().is_none()
+        {
+            let endpoint_changed = self.meter.endpoint_changed.load(std::sync::atomic::Ordering::Relaxed);
             let sends = std::mem::take(&mut *self.meter.switch_sends.lock().unwrap());
-            for id in sends {
-                self.send_held(&id);
+            for (id, target) in sends {
+                if !endpoint_changed && self.meter.opened.as_ref().is_some_and(|opened| target.fits(opened)) {
+                    self.send_held(&id);
+                }
             }
         }
         self.finish_picture_wait();
@@ -2017,7 +2048,7 @@ impl Inner {
             && !waiting_for_summary
             && !self.session.is_running()
             && !self.session.is_asking()
-            && !self.meter.jobs.load(std::sync::atomic::Ordering::Relaxed)
+            && !self.meter.has_running_calls()
             && self.session.has_active_children();
         let switch_waiting = waiting_for_summary || waiting_for_children;
         if self.status.native_switch_waiting != switch_waiting {

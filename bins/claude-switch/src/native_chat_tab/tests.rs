@@ -1870,10 +1870,10 @@ fn the_picker_moves_the_tab_to_another_model_and_effort_once_idle() {
     *st.native_lives[&id].meter.switch.lock().unwrap() = Some(pick.clone());
     // Not while a worker's job runs in the background: it would end with the session.
     st.native_lives[&id].meter.idle.store(true, Ordering::Relaxed);
-    st.native_lives[&id].meter.jobs.store(true, Ordering::Relaxed);
+    let (_call_id, finish_job) = st.native_session(id).unwrap().fake_worker_cancellable("picker_job");
     st.check_native_points(Instant::now());
     assert_eq!(st.tabs.get(id).unwrap().native.as_ref().unwrap().model, "sonnet");
-    st.native_lives[&id].meter.jobs.store(false, Ordering::Relaxed);
+    finish_job();
     wait(&mut st, "switched", |st| st.tabs.get(id).unwrap().native.as_ref().unwrap().model == "opus");
     let native = st.tabs.get(id).unwrap().native.clone().unwrap();
     assert_eq!((native.effort.as_deref(), native.session.as_str()), (Some("max"), session.as_str()), "same session");

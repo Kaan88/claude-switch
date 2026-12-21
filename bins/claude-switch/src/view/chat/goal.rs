@@ -1871,7 +1871,6 @@ impl AppState {
         dest_id: &str,
         dest_tab: Option<u64>,
         handover: Option<&goal::Handover>,
-        same_tab_active_goal: Option<&str>,
     ) {
         let dest_has_goal = self.marks.goal(dest_id).is_some_and(|g| !g.is_empty())
             || dest_tab.is_some_and(|tid| {
@@ -1882,8 +1881,7 @@ impl AppState {
             return;
         }
 
-        // Source must currently have an ACTIVE goal (or an active goal captured from the same tab
-        // immediately before `continue_native_here` replaced it).
+        // Source must currently have an ACTIVE goal.
         let src_native_tab = self.native_tab_of(source_id).map(|t| t.id);
         let src_claude_tab = self
             .tabs
@@ -1901,7 +1899,7 @@ impl AppState {
                 .filter(|g| g.active() && !g.text.is_empty())
                 .map(|g| g.text.clone())
         } else {
-            same_tab_active_goal.filter(|g| !g.trim().is_empty()).map(str::to_owned)
+            None
         };
         let Some(goal_text) = active_text else {
             return;

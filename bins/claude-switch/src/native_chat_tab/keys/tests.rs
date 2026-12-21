@@ -2973,3 +2973,461 @@ fn handover_completion_does_not_bypass_pending_switch_invalidation() {
     );
     assert!(c.model_requests().is_empty(), "replaced server C must receive zero requests");
 }
+
+#[test]
+fn followup_and_parent_tool_result_keep_background_child_question_form() {
+    use crate::opencode_chat::types::{Ask, Command};
+
+    let (release_followup, followup_gate) = std::sync::mpsc::channel();
+    let followup_gate = std::sync::Mutex::new(Some(followup_gate));
+    let parent_step = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let child_step = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let ps = parent_step.clone();
+    let cs = child_step.clone();
+
+    let mut f = fixture_with("child-form-followup", Vec::new(), script("B"), &|_, _| {});
+    let id = f.id;
+    f.a.set_handler(move |rec| {
+        let j = rec.json();
+        let sys = j["system"].to_string();
+        if sys.contains("short title") {
+            return fake::anthropic_turn(&["Tab title"], &[], Tokens::default());
+        }
+        if sys.contains("subagent") {
+            match cs.fetch_add(1, std::sync::atomic::Ordering::SeqCst) {
+                0 => fake::anthropic_turn(
+                    &[],
+                    &[Call(
+                        "q_shared",
+                        "AskUserQuestion",
+                        serde_json::json!({
+                            "questions": [{
+                                "header": "Mode",
+                                "question": "Which mode should the child use?",
+                                "options": [
+                                    {"label": "Fast", "description": "Quick run"},
+                                    {"label": "Full", "description": "Thorough run"}
+                                ],
+                                "multiSelect": false
+                            }]
+                        }),
+                    )],
+                    Tokens::default(),
+                ),
+                _ => fake::anthropic_turn(&["Child received form answer."], &[], Tokens::default()),
+            }
+        } else {
+            match ps.fetch_add(1, std::sync::atomic::Ordering::SeqCst) {
+                0 => fake::anthropic_turn(
+                    &[],
+                    &[Call(
+                        "task_q",
+                        "Task",
+                        serde_json::json!({
+                            "description": "question child",
+                            "prompt": "Ask user via form",
+                            "run_in_background": true
+                        }),
+                    )],
+                    Tokens::default(),
+                ),
+                1 => fake::anthropic_turn(&["Started background child."], &[], Tokens::default()),
+                // Follow-up turn emits a parent ToolResult with the SAME call id "q_shared",
+                // then pauses at followup_gate so we can inspect asks mid-turn.
+                2 => fake::anthropic_turn(
+                    &[],
+                    &[Call("q_shared", "Glob", serde_json::json!({"pattern": "*.none"}))],
+                    Tokens::default(),
+                ),
+                3 => {
+                    if let Some(gate) = followup_gate.lock().unwrap().take() {
+                        fake::Reply::Gate(
+                            gate,
+                            Box::new(fake::anthropic_turn(&["Follow-up done."], &[], Tokens::default())),
+                        )
+                    } else {
+                        fake::anthropic_turn(&["Follow-up done."], &[], Tokens::default())
+                    }
+                }
+                _ => fake::anthropic_turn(&["Noted."], &[], Tokens::default()),
+            }
+        }
+    });
+
+    // 1. Start the background child; wait until parent is idle and the child's Ask::Form is open.
+    f.say(id, "Launch background child");
+    wait(&mut f, "parent idle and child question form open", |f| {
+        let parent_idle = f.st.native_session(id).is_some_and(|s| !s.is_running() && !s.is_asking());
+        let has_form =
+            f.st.tabs.get(id).and_then(|t| t.opencode_chat.as_ref()).and_then(|p| p.attention_status()).is_some_and(
+                |s| {
+                    s.asks
+                        .iter()
+                        .any(|a| matches!(a, Ask::Form(form) if form.subagent.is_some() && form.key.id == "q_shared"))
+                },
+            );
+        parent_idle && has_form
+    });
+    let child_form_key =
+        f.st.tabs
+            .get(id)
+            .unwrap()
+            .opencode_chat
+            .as_ref()
+            .unwrap()
+            .attention_status()
+            .unwrap()
+            .asks
+            .iter()
+            .find_map(|a| match a {
+                Ask::Form(form) if form.subagent.is_some() && form.key.id == "q_shared" => Some(form.key.clone()),
+                _ => None,
+            })
+            .unwrap();
+
+    // 2. Send a follow-up prompt on the parent while the background child's question form is open.
+    f.say(id, "Follow-up on parent");
+    f.st.drain_opencode_chats(Instant::now());
+    let has_child_form = |st: &AppState| {
+        st.tabs
+            .get(id)
+            .and_then(|t| t.opencode_chat.as_ref())
+            .and_then(|p| p.attention_status())
+            .is_some_and(|s| {
+                s.asks
+                    .iter()
+                    .any(|a| matches!(a, Ask::Form(form) if form.key.session == child_form_key.session && form.key.id == "q_shared"))
+            })
+    };
+    assert!(
+        has_child_form(&f.st),
+        "sending a follow-up message must NOT hide an open question form of a background child"
+    );
+
+    // 3. Wait until the parent's follow-up turn runs its Glob tool (emitting Event::ToolResult with id "q_shared").
+    wait(&mut f, "parent follow-up ran Glob with same id", |_| {
+        parent_step.load(std::sync::atomic::Ordering::SeqCst) >= 4
+    });
+    assert!(
+        has_child_form(&f.st),
+        "a parent ToolResult with the same call id must NOT hide a background child's open question form"
+    );
+
+    // 4. Release the follow-up turn and submit FormReply through NativePort; self.forms must still
+    //    hold the child's questions so the answer reaches the child and completes it.
+    let _ = release_followup.send(());
+    let live_key =
+        f.st.tabs
+            .get(id)
+            .unwrap()
+            .opencode_chat
+            .as_ref()
+            .unwrap()
+            .attention_status()
+            .unwrap()
+            .asks
+            .iter()
+            .find_map(|a| match a {
+                Ask::Form(form) if form.key.session == child_form_key.session && form.key.id == "q_shared" => {
+                    Some(form.key.clone())
+                }
+                _ => None,
+            })
+            .expect("child form must still be present");
+    let mut answer = serde_json::Map::new();
+    answer.insert("q0".into(), serde_json::json!("Fast"));
+    assert!(
+        f.st.tabs
+            .get_mut(id)
+            .unwrap()
+            .opencode_chat
+            .as_mut()
+            .unwrap()
+            .send_port_command(Command::FormReply { key: live_key, answer })
+    );
+    wait(&mut f, "child finished after answering preserved form", |f| {
+        f.st.native_session(id).is_some_and(|s| !s.is_running() && !s.has_active_children())
+    });
+}
+
+#[test]
+fn handover_on_empty_tab_refuses_immediately_with_visible_reason() {
+    let mut f = fixture("handover-empty-tab", "A", "B");
+    let id = f.id;
+    let old_sid = f.st.tabs.get(id).unwrap().native.as_ref().unwrap().session.clone();
+    f.st.toasts.clear();
+    f.st.start_native_handover(id);
+    assert!(
+        f.st.toasts.find(|t| t == "Nothing to hand over yet.").is_some(),
+        "empty-tab handover must refuse immediately with a visible toast"
+    );
+    assert!(!f.st.native_lives[&id].writing(), "empty-tab handover must not spawn a summary job");
+    assert!(!f.st.native_lives[&id].handover_waiting);
+    assert!(f.st.info.is_none(), "empty-tab handover must not leave an error banner");
+    assert_eq!(f.st.tabs.get(id).unwrap().native.as_ref().unwrap().session, old_sid);
+    assert_eq!(f.asked(), 0);
+}
+
+#[test]
+fn cancel_native_handover_stops_in_flight_handover_summary() {
+    let (release_summary, summary_gate) = std::sync::mpsc::channel();
+    let say = |text: &str| fake::anthropic_turn(&[text], &[], Tokens::default());
+    let a_replies = vec![
+        say("First reply."),
+        say("Title A"),
+        fake::Reply::Gate(summary_gate, Box::new(say(r#"{"goal":"Cancelled summary"}"#))),
+        say("Should never continue."),
+    ];
+    let mut f = fixture_with("cancel-in-flight-handover", a_replies, script("B"), &|_, _| {});
+    let id = f.id;
+    let old_sid = f.st.tabs.get(id).unwrap().native.as_ref().unwrap().session.clone();
+
+    f.say(id, "First prompt");
+    f.turn_ends(id);
+    wait(&mut f, "title settled", |f| f.st.native_session(id).is_some_and(|s| s.title().is_some()));
+
+    f.st.start_native_handover(id);
+    wait(&mut f, "handover summary in flight", |f| f.a.model_requests().len() >= 3 && f.st.native_lives[&id].writing());
+
+    // Cancel while the handover summary is actively writing.
+    f.st.cancel_native_handover(id);
+    assert!(!f.st.native_lives[&id].writing(), "cancel must drop in-flight handover job");
+    assert!(!f.st.native_lives[&id].handover_waiting);
+
+    // Release the summary server reply and tick: no new session may open.
+    let _ = release_summary.send(());
+    let since = Instant::now();
+    while since.elapsed() < Duration::from_millis(200) {
+        f.st.take_native_handovers();
+        f.st.check_native_points(Instant::now());
+        f.st.drain_opencode_chats(Instant::now());
+        std::thread::sleep(Duration::from_millis(15));
+    }
+    assert_eq!(
+        f.st.tabs.get(id).unwrap().native.as_ref().unwrap().session,
+        old_sid,
+        "cancelled in-flight handover must not open a new session"
+    );
+}
+
+#[test]
+fn model_switch_and_mcp_restart_wait_for_undrained_running_mcp_call() {
+    let say = |text: &str| fake::anthropic_turn(&[text], &[], Tokens::default());
+    let mut f = fixture_with(
+        "undrained-mcp-call-switch",
+        vec![say("Ready."), say("Title")],
+        vec![say("Woke on B with report.")],
+        &|_, _| {},
+    );
+    let id = f.id;
+    let b = f.b_name.clone();
+    f.say(id, "Prime session");
+    f.turn_ends(id);
+    wait(&mut f, "title settled", |f| f.st.native_session(id).is_some_and(|s| s.title().is_some()));
+
+    let old_session = f.st.native_session(id).unwrap();
+    // Register a running MCP worker call WITHOUT draining NativePort (`meter.jobs` is still false!).
+    let (call_id, finish) = old_session.fake_worker_cancellable("job_undrained");
+    assert!(!call_id.is_empty());
+    assert!(!f.st.native_meter(id).unwrap().jobs.load(std::sync::atomic::Ordering::Relaxed));
+
+    // Immediately pick model B and run check_native_points/switch_native_models before any drain:
+    // the switch MUST wait for the running MCP call rather than replacing the session and dropping it.
+    f.st.tabs.get_mut(id).unwrap().opencode_chat.as_mut().unwrap().pick_native_model(ModelRef {
+        provider: b.clone(),
+        id: "sonnet".into(),
+        variant: None,
+    });
+    f.st.check_native_points(Instant::now());
+    assert!(
+        std::sync::Arc::ptr_eq(&f.st.native_session(id).unwrap(), &old_session),
+        "model switch must wait for an undrained running MCP call"
+    );
+
+    // Finish the MCP call: now the switch completes onto B and wakes once with the report.
+    finish();
+    wait(&mut f, "switched to B and delivered MCP report", |f| {
+        f.st.tabs.get(id).unwrap().native.as_ref().unwrap().endpoint == b
+            && f.b.model_requests().iter().any(|r| r.json()["messages"].to_string().contains("REPORT_job_undrained"))
+    });
+    assert_eq!(f.b.model_requests().len(), 1);
+}
+
+#[test]
+fn repicking_current_model_after_switch_does_not_strand_switch_sends() {
+    use super::super::tests::{dispatch_send, stage_send};
+
+    let say = |text: &str| fake::anthropic_turn(&[text], &[], Tokens::default());
+    let mut f = fixture_with(
+        "repick-keeps-switch-sends",
+        vec![say("Ready on A."), say("Title")],
+        vec![say("Answered on B."), say("Title B")],
+        &|_, _| {},
+    );
+    let id = f.id;
+    let b = f.b_name.clone();
+    f.say(id, "Prime A");
+    f.turn_ends(id);
+    wait(&mut f, "title settled", |f| f.st.native_session(id).is_some_and(|s| s.title().is_some()));
+
+    // Block the switch to B with a running MCP call, pick B, and submit a prompt meant for B.
+    let old_session = f.st.native_session(id).unwrap();
+    let (_call_id, finish) = old_session.fake_worker_cancellable("job_repick");
+    let target = ModelRef { provider: b.clone(), id: "sonnet".into(), variant: None };
+    f.st.tabs.get_mut(id).unwrap().opencode_chat.as_mut().unwrap().pick_native_model(target.clone());
+    f.st.drain_opencode_chats(Instant::now());
+    stage_send(&mut f.st, id, "Prompt meant for B");
+    dispatch_send(&mut f.st, id);
+    assert!(!f.st.native_meter(id).unwrap().switch_sends.lock().unwrap().is_empty());
+
+    // Finish the MCP call and complete the switch to B WITHOUT draining the new B pane yet.
+    finish();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while f.st.tabs.get(id).unwrap().native.as_ref().unwrap().endpoint != b {
+        assert!(Instant::now() < deadline, "switch to B did not complete");
+        f.st.check_native_points(Instant::now());
+        std::thread::sleep(Duration::from_millis(10));
+    }
+
+    // Re-pick the exact same model (B/sonnet) before the new pane drains its carried switch_sends.
+    f.st.tabs.get_mut(id).unwrap().opencode_chat.as_mut().unwrap().pick_native_model(target);
+    wait(&mut f, "prompt meant for B is sent on B rather than stranded Held", |f| {
+        f.b.model_requests().iter().any(|r| r.json()["messages"].to_string().contains("Prompt meant for B"))
+    });
+    f.turn_ends(id);
+    assert!(
+        f.st.tabs.get(id).unwrap().opencode_chat.as_ref().unwrap().attention_status().unwrap().outgoing.is_empty(),
+        "prompt must not remain stranded in outgoing"
+    );
+}
+
+#[test]
+fn switch_sends_wait_across_staged_undo_and_resume_after_redo() {
+    use super::super::tests::{dispatch_send, stage_send};
+    use crate::opencode_chat::types::SendState;
+
+    let say = |text: &str| fake::anthropic_turn(&[text], &[], Tokens::default());
+    let mut f = fixture_with(
+        "switch-sends-staged-undo",
+        vec![say("Ready on A."), say("Title"), say("Unexpected on A.")],
+        vec![say("Answered on B."), say("Title B"), say("Unexpected on B.")],
+        &|_, _| {},
+    );
+    let id = f.id;
+    let a = f.a_name.clone();
+    let b = f.b_name.clone();
+    f.say(id, "Prime A");
+    f.turn_ends(id);
+    wait(&mut f, "title settled", |f| f.st.native_session(id).is_some_and(|s| s.title().is_some()));
+
+    // Block the switch to B with a running MCP call, pick B, and submit a prompt meant for B.
+    let old_session = f.st.native_session(id).unwrap();
+    let (_call_id, finish) = old_session.fake_worker_cancellable("job_undo_switch");
+    let target = ModelRef { provider: b.clone(), id: "sonnet".into(), variant: None };
+    f.st.tabs.get_mut(id).unwrap().opencode_chat.as_mut().unwrap().pick_native_model(target);
+    f.st.drain_opencode_chats(Instant::now());
+    stage_send(&mut f.st, id, "Prompt after staged undo");
+    dispatch_send(&mut f.st, id);
+    assert!(!f.st.native_meter(id).unwrap().switch_sends.lock().unwrap().is_empty());
+
+    // Stage an undo on Prime A before the switch completes.
+    let first_id = old_session
+        .shown()
+        .into_iter()
+        .find_map(|s| {
+            matches!(s.kind, claude_switch_agent::shown::ShownKind::Prompt(_)).then_some(s.message_id).flatten()
+        })
+        .expect("Prime A message id");
+    old_session.stage_undo(&first_id, false).expect("stage undo");
+
+    // Finish the MCP call and let the switch to B complete while undo is still staged.
+    finish();
+    wait(&mut f, "switch to B completed", |f| f.st.tabs.get(id).unwrap().native.as_ref().unwrap().endpoint == b);
+    for _ in 0..5 {
+        f.st.drain_opencode_chats(Instant::now());
+        f.st.check_native_points(Instant::now());
+        std::thread::sleep(Duration::from_millis(15));
+    }
+
+    // While undo is staged, the carried switch_send must wait (neither committing the undo nor
+    // dropping from switch_sends with UndoRequired).
+    let b_session = f.st.native_session(id).unwrap();
+    assert!(b_session.staged().is_some(), "staged undo must not be committed automatically");
+    assert!(
+        !f.b.model_requests().iter().any(|r| r.json()["messages"].to_string().contains("Prompt after staged undo")),
+        "prompt must wait while undo is staged"
+    );
+
+    // Choosing Redo clears the staged undo and automatically sends the waiting prompt on B.
+    b_session.redo(false).expect("redo");
+    wait(&mut f, "waiting switch_send sent on B after Redo", |f| {
+        f.b.model_requests().iter().any(|r| r.json()["messages"].to_string().contains("Prompt after staged undo"))
+    });
+    f.turn_ends(id);
+    assert!(
+        f.st.tabs.get(id).unwrap().opencode_chat.as_ref().unwrap().attention_status().unwrap().outgoing.is_empty(),
+        "prompt must not remain stranded in outgoing after Redo"
+    );
+
+    // Second scenario: an MCP call delays switching from B to A, a prompt meant for A is
+    // submitted, an undo is staged, the switch to A completes, and then the user switches again
+    // to B before pressing Redo. Redo must NOT send the prompt meant for A to B; it stays Held.
+    let b_session = f.st.native_session(id).unwrap();
+    let (_call_id2, finish2) = b_session.fake_worker_cancellable("job_undo_switch_2");
+    f.st.tabs.get_mut(id).unwrap().opencode_chat.as_mut().unwrap().pick_native_model(ModelRef {
+        provider: a.clone(),
+        id: "sonnet".into(),
+        variant: None,
+    });
+    f.st.drain_opencode_chats(Instant::now());
+    stage_send(&mut f.st, id, "Prompt meant only for A");
+    dispatch_send(&mut f.st, id);
+    let undo_id2 = b_session
+        .shown()
+        .into_iter()
+        .find_map(|s| {
+            matches!(s.kind, claude_switch_agent::shown::ShownKind::Prompt(_)).then_some(s.message_id).flatten()
+        })
+        .expect("prompt message id for second staged undo");
+    b_session.stage_undo(&undo_id2, false).expect("stage undo 2");
+    finish2();
+    wait(&mut f, "switch to A completed", |f| f.st.tabs.get(id).unwrap().native.as_ref().unwrap().endpoint == a);
+    for _ in 0..5 {
+        f.st.drain_opencode_chats(Instant::now());
+        f.st.check_native_points(Instant::now());
+        std::thread::sleep(Duration::from_millis(15));
+    }
+    assert!(f.st.native_session(id).unwrap().staged().is_some(), "undo must stay staged on A");
+
+    // Switch again from A back to B before pressing Redo.
+    f.st.tabs.get_mut(id).unwrap().opencode_chat.as_mut().unwrap().pick_native_model(ModelRef {
+        provider: b.clone(),
+        id: "sonnet".into(),
+        variant: None,
+    });
+    f.st.drain_opencode_chats(Instant::now());
+    wait(&mut f, "second switch back to B completed", |f| {
+        f.st.tabs.get(id).unwrap().native.as_ref().unwrap().endpoint == b
+    });
+
+    // Redo on B must not send the prompt that was meant for A; it must stay Held.
+    f.st.native_session(id).unwrap().redo(false).expect("redo after second switch");
+    for _ in 0..10 {
+        f.st.drain_opencode_chats(Instant::now());
+        f.st.check_native_points(Instant::now());
+        std::thread::sleep(Duration::from_millis(15));
+    }
+    assert!(
+        !f.b.model_requests().iter().any(|r| r.json()["messages"].to_string().contains("Prompt meant only for A")),
+        "Redo must not send a prompt meant for A to B after a second switch"
+    );
+    assert!(
+        !f.a.model_requests().iter().any(|r| r.json()["messages"].to_string().contains("Prompt meant only for A")),
+        "prompt meant for A must not have been sent while undo was staged"
+    );
+    let outgoing = &f.st.tabs.get(id).unwrap().opencode_chat.as_ref().unwrap().attention_status().unwrap().outgoing;
+    assert!(
+        outgoing.iter().any(|o| o.text.full == "Prompt meant only for A" && o.state == SendState::Held),
+        "prompt meant for A must remain Held after switching to B and Redo, got {outgoing:?}"
+    );
+}

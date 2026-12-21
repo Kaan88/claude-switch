@@ -380,10 +380,19 @@ pub fn responses_turn(text_pieces: &[&str], calls: &[Call], usage: Tokens) -> Re
     Reply::Sse(out)
 }
 
-/// Anthropic Messages: `message_start` with the input and cache counts, text in pieces, each
-/// tool call whole (its arguments in one `input_json_delta`), then `message_delta` with the stop
-/// reason and the output count.
+/// Anthropic Messages: `message_start` with the input and cache counts, optional thinking block,
+/// text in pieces, each tool call whole (its arguments in one `input_json_delta`), then
+/// `message_delta` with the stop reason and the output count.
 pub fn anthropic_turn(text_pieces: &[&str], calls: &[Call], usage: Tokens) -> Reply {
+    anthropic_turn_with_thought(None, text_pieces, calls, usage)
+}
+
+pub fn anthropic_turn_with_thought(
+    thought: Option<&str>,
+    text_pieces: &[&str],
+    calls: &[Call],
+    usage: Tokens,
+) -> Reply {
     let mut out = Vec::new();
     let ev = |name: &str, data: Value| (now(), format!("event: {name}\ndata: {data}\n\n"));
     out.push(ev(
@@ -395,6 +404,22 @@ pub fn anthropic_turn(text_pieces: &[&str], calls: &[Call], usage: Tokens) -> Re
                          "cache_creation_input_tokens": usage.cache_write}}}),
     ));
     let mut index = 0;
+    if let Some(thought) = thought {
+        out.push(ev(
+            "content_block_start",
+            json!({"type": "content_block_start", "index": index, "content_block": {"type": "thinking", "thinking": ""}}),
+        ));
+        out.push(ev(
+            "content_block_delta",
+            json!({"type": "content_block_delta", "index": index, "delta": {"type": "thinking_delta", "thinking": thought}}),
+        ));
+        out.push(ev(
+            "content_block_delta",
+            json!({"type": "content_block_delta", "index": index, "delta": {"type": "signature_delta", "signature": "sig_fake"}}),
+        ));
+        out.push(ev("content_block_stop", json!({"type": "content_block_stop", "index": index})));
+        index += 1;
+    }
     if !text_pieces.is_empty() {
         out.push(ev(
             "content_block_start",

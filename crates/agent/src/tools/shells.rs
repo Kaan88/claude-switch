@@ -25,7 +25,7 @@ use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
 
 use super::bash::{self, tree};
-use super::capture::{Capture, CommandPreview, SavedCapture};
+use super::capture::{Capture, CommandPreview, LivePreview, SavedCapture};
 use super::{Context, Handler, Output, string};
 
 /// How much of the output of listed work is kept: the newest part.
@@ -65,6 +65,13 @@ pub struct Shells {
     pub(crate) sealed: Mutex<bool>,
     /// True once a real close has started; late registrations are refused and ended.
     closing: AtomicBool,
+    /// Incremented under `sealed` on each `pause_running()` snapshot: any work spawned before a
+    /// Stop whose `register()` lands after `pause_running()` inherits the pause watermark, while
+    /// new work started by a later automatic round (e.g. a resumed goal) does not.
+    stop_epoch: AtomicU64,
+    /// Launch identities whose prompts were staged-undone; late child registrations for them are
+    /// refused and ended immediately.
+    undone_launches: Mutex<std::collections::HashSet<String>>,
     list: Mutex<Vec<Arc<Background>>>,
     next: AtomicU64,
     /// Told when something starts or ends.
@@ -107,6 +114,8 @@ pub(crate) struct Background {
     title: Mutex<String>,
     /// The tool call that started it.
     call: String,
+    /// Stable session id of the session (parent or subagent) that started this entry.
+    owner: String,
     launch: OnceLock<String>,
     destination: Mutex<Option<Weak<Shells>>>,
     /// True only when handed over into another conversation (`handover_to`), not a same-file replacement.
@@ -116,6 +125,8 @@ pub(crate) struct Background {
     transferred_read: AtomicUsize,
     /// Number of saved user submissions required to lift Stop for this run.
     resume_at: AtomicU64,
+    /// `Shells::stop_epoch` when this work was spawned, to detect a Stop racing with `register()`.
+    spawn_epoch: u64,
     started_ms: i64,
     work: Work,
     /// What a call waits for, once that is known: the tool and its input. A bridge `run` that
@@ -123,6 +134,8 @@ pub(crate) struct Background {
     waiting: Mutex<Option<(String, Value)>>,
     out: Mutex<Buffer>,
     capture: Option<Mutex<Capture>>,
+    live_preview: Option<Mutex<LivePreview>>,
+    saved_capture: Mutex<Option<SavedCapture>>,
     saved_preview: Mutex<Option<CommandPreview>>,
     restored_log: Option<SavedCapture>,
     /// Bound before the first write, including for foreground commands.
@@ -130,6 +143,7 @@ pub(crate) struct Background {
     killed: AtomicBool,
     interrupted: AtomicBool,
     expired: AtomicBool,
+    finishing: AtomicBool,
     end: Mutex<Option<(Ending, i64)>>,
     ended: tokio::sync::Notify,
     published_end: Mutex<bool>,
@@ -282,6 +296,8 @@ impl Buffer {
 pub(crate) struct Record {
     pub id: String,
     pub call: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner: Option<String>,
     #[serde(default)]
     pub launch: Option<String>,
     #[serde(default, rename = "resume")]
@@ -336,21 +352,25 @@ fn now_ms() -> i64 {
 }
 
 impl Background {
-    fn new(title: String, call: &str, work: Work, capture: Option<Capture>) -> Background {
+    fn new(title: String, call: &str, owner: String, work: Work, capture: Option<Capture>) -> Background {
         Background {
             id: OnceLock::new(),
             title: Mutex::new(title),
             call: call.to_owned(),
+            owner,
             launch: OnceLock::new(),
             destination: Mutex::default(),
             imported: AtomicBool::new(false),
             from_child: AtomicBool::new(false),
             transferred_read: AtomicUsize::new(0),
             resume_at: AtomicU64::new(0),
+            spawn_epoch: 0,
             started_ms: now_ms(),
             work,
             waiting: Mutex::new(None),
             out: Mutex::default(),
+            saved_capture: Mutex::new(capture.as_ref().and_then(Capture::saved)),
+            live_preview: capture.as_ref().map(|c| Mutex::new(c.live_preview())),
             capture: capture.map(Mutex::new),
             saved_preview: Mutex::default(),
             restored_log: None,
@@ -358,6 +378,7 @@ impl Background {
             killed: AtomicBool::new(false),
             interrupted: AtomicBool::new(false),
             expired: AtomicBool::new(false),
+            finishing: AtomicBool::new(false),
             end: Mutex::default(),
             ended: tokio::sync::Notify::new(),
             published_end: Mutex::default(),
@@ -372,6 +393,15 @@ impl Background {
     /// The tool call that started it.
     pub(crate) fn call(&self) -> &str {
         &self.call
+    }
+
+    /// Whether this entry is visible to `owner`: `None` (parent / user panel) sees all entries;
+    /// `Some(session_id)` (a subagent) sees only entries it started itself.
+    pub(crate) fn visible_to(&self, owner: Option<&str>) -> bool {
+        match owner {
+            None => true,
+            Some(session) => !session.is_empty() && self.owner == session,
+        }
     }
 
     pub(crate) fn title(&self) -> String {
@@ -469,6 +499,21 @@ impl Background {
 
     fn release(&self, bytes: &[u8], eof: bool) {
         let hide = self.hide.lock().unwrap().clone();
+        if let Some(capture) = &self.capture {
+            // Compute masked output under `out`, then drop `out` before acquiring `capture`
+            // (which may touch disk and the shared capture quota lock).
+            let ready = {
+                let mut out = self.out.lock().unwrap();
+                if let Some(hide) = hide { out.mask.release(&hide.lock().unwrap(), bytes, eof) } else { bytes.to_vec() }
+            };
+            if let Some(live) = &self.live_preview {
+                live.lock().unwrap().push(&ready, eof);
+            }
+            let mut capture = capture.lock().unwrap();
+            capture.push(&ready);
+            *self.saved_capture.lock().unwrap() = capture.saved();
+            return;
+        }
         let mut out = self.out.lock().unwrap();
         let ready;
         let bytes = if let Some(hide) = hide {
@@ -477,11 +522,7 @@ impl Background {
         } else {
             bytes
         };
-        if let Some(capture) = &self.capture {
-            capture.lock().unwrap().push(bytes);
-        } else {
-            out.push(bytes);
-        }
+        out.push(bytes);
     }
 
     fn record(&self, from: usize, checkpoint: bool) -> Record {
@@ -491,11 +532,25 @@ impl Background {
             .capture
             .as_ref()
             .and_then(|capture| {
-                let mut capture = capture.lock().unwrap();
-                if end.is_none() && checkpoint {
-                    self.update_preview(&mut capture, from, true);
+                // Never block a checkpoint (Stop/close) on a capture mutex currently doing disk
+                // or quota-lock work; fall back to the already-known saved capture + preview.
+                if let Ok(mut capture) = capture.try_lock() {
+                    if end.is_none() && checkpoint {
+                        self.update_preview(&mut capture, from, true);
+                    }
+                    let saved = capture.saved();
+                    *self.saved_capture.lock().unwrap() = saved.clone();
+                    (end.is_some() || checkpoint).then_some(saved).flatten()
+                } else {
+                    if (end.is_some() || checkpoint)
+                        && let Some(live) = &self.live_preview
+                    {
+                        let preview = live.lock().unwrap().preview(from, &self.keys(), end.is_none());
+                        let mut saved = self.saved_preview.lock().unwrap();
+                        *saved = Some(CommandPreview::retain(preview, saved.as_ref()));
+                    }
+                    (end.is_some() || checkpoint).then(|| self.saved_capture.lock().unwrap().clone()).flatten()
                 }
-                (end.is_some() || checkpoint).then(|| capture.saved()).flatten()
             })
             .or_else(|| self.restored_log.clone());
         let mut command_preview = self.saved_preview.lock().unwrap().clone();
@@ -519,6 +574,7 @@ impl Background {
         Record {
             id: self.id().into(),
             call: self.call.clone(),
+            owner: (!self.owner.is_empty()).then(|| self.owner.clone()),
             launch: self.launch.get().cloned(),
             resume_at: self.resume_at.load(Ordering::Acquire),
             title: self.title(),
@@ -536,48 +592,84 @@ impl Background {
     }
 
     pub(crate) fn finish(&self, ending: Ending, shells: &Weak<Shells>) {
-        let owner = shells.upgrade();
-        let gate = owner.as_ref().map(|s| s.sealed.lock().unwrap());
-        let next = self.destination.lock().unwrap().clone();
-        if let Some(next) = next
-            && !next.ptr_eq(shells)
-        {
-            drop(gate);
-            return self.finish(ending, &next);
-        }
-        let mut end = self.end.lock().unwrap();
-        if end.is_some() {
+        if self.end.lock().unwrap().is_some() || self.finishing.swap(true, Ordering::AcqRel) {
             return;
         }
-        let ending = match ending {
-            _ if self.killed.load(Ordering::SeqCst) => Ending::Killed,
-            _ if self.expired.load(Ordering::SeqCst) => Ending::Expired,
-            _ if self.interrupted.load(Ordering::SeqCst) => Ending::Lost,
-            e => e,
-        };
+        // Step 1: perform all capture/disk/archive work OUTSIDE `Shells::sealed` so blocked file
+        // work (such as the capture quota lock) never stalls starts, Stop, or close.
+        let mut target = shells.clone();
+        loop {
+            let next = self.destination.lock().unwrap().clone();
+            if let Some(next) = next
+                && !next.ptr_eq(&target)
+            {
+                target = next;
+                continue;
+            }
+            break;
+        }
+        let pre_owner = target.upgrade();
         self.release(&[], true);
-        let killed = ending == Ending::Killed;
         if let Some(capture) = &self.capture {
             let mut capture = capture.lock().unwrap();
-            let from = owner
+            let from = pre_owner
                 .as_ref()
                 .and_then(|s| s.store.get())
                 .map_or(0, |store| store.answered().offset(self.id()))
                 .max(self.transferred_read.load(Ordering::Acquire));
             self.update_preview(&mut capture, from, false);
             capture.finish();
+            *self.saved_capture.lock().unwrap() = capture.saved();
+        } else {
+            let tail_for_archive = {
+                let out = self.out.lock().unwrap();
+                (out.total > PREVIEW && out.at == 0 && out.archive.is_none()).then(|| out.tail.clone())
+            };
+            if let Some(tail) = tail_for_archive
+                && let Ok(archive) = Archive::new(&tail)
+            {
+                let mut out = self.out.lock().unwrap();
+                if out.archive.is_none() {
+                    out.archive = Some(archive);
+                }
+            }
         }
-        *end = Some((ending, now_ms()));
-        drop(end);
-        let listed = self.id.get().is_some() && gate.as_deref() == Some(&false);
-        if listed && let Some(s) = &owner {
-            s.save(self);
-        }
+        drop(pre_owner);
+
+        // Step 2: under `Shells::sealed`, decide and publish state only (one end, saved before it
+        // is shown, nothing written after close), with zero capture/quota file locks.
+        let (owner, listed, killed) = loop {
+            let owner = target.upgrade();
+            let gate = owner.as_ref().map(|s| s.sealed.lock().unwrap());
+            let next = self.destination.lock().unwrap().clone();
+            if let Some(next) = next
+                && !next.ptr_eq(&target)
+            {
+                drop(gate);
+                target = next;
+                continue;
+            }
+            let final_ending = match ending {
+                _ if self.killed.load(Ordering::SeqCst) => Ending::Killed,
+                _ if self.expired.load(Ordering::SeqCst) => Ending::Expired,
+                _ if self.interrupted.load(Ordering::SeqCst) => Ending::Lost,
+                e => e,
+            };
+            let killed = final_ending == Ending::Killed;
+            *self.end.lock().unwrap() = Some((final_ending, now_ms()));
+            let listed = self.id.get().is_some() && gate.as_deref() == Some(&false);
+            if listed && let Some(s) = &owner {
+                s.save(self);
+            }
+            *self.published_end.lock().unwrap() = true;
+            drop(gate);
+            break (owner, listed, killed);
+        };
+
+        // Step 3: release killed capture lease and wake waiters/UI outside `Shells::sealed`.
         if killed {
             self.release_capture();
         }
-        *self.published_end.lock().unwrap() = true;
-        drop(gate);
         self.ended.notify_waiters();
         self.published.notify_all();
         if listed && let Some(s) = owner {
@@ -704,7 +796,13 @@ impl Background {
     /// For tests: work that ended as `ending` says, listed as `id`.
     #[cfg(test)]
     pub(crate) fn test_ended(id: &str, title: &str, is_call: bool, ending: Ending) -> Arc<Background> {
-        let b = Arc::new(Background::new(title.to_owned(), "test", Work::Gone { call: is_call, wait: None }, None));
+        let b = Arc::new(Background::new(
+            title.to_owned(),
+            "test",
+            String::new(),
+            Work::Gone { call: is_call, wait: None },
+            None,
+        ));
         let _ = b.id.set(id.to_owned());
         *b.end.lock().unwrap() = Some((ending, b.started_ms));
         b
@@ -719,15 +817,37 @@ pub(crate) fn spawn(
     description: Option<&str>,
     mut cmd: Command,
     sandboxed: bool,
+    cancel: Option<&CancellationToken>,
 ) -> Result<Arc<Background>, String> {
+    let stopped = |spawn_epoch: u64| -> Option<&'static str> {
+        if cx.shells.is_closing() || *cx.shells.sealed.lock().unwrap() {
+            return Some("The session is closed.");
+        }
+        if cancel.is_some_and(CancellationToken::is_cancelled)
+            || cx.shells.stop_epoch.load(Ordering::Acquire) != spawn_epoch
+        {
+            return Some("The command was stopped.");
+        }
+        None
+    };
+    let spawn_epoch = cx.shells.stop_epoch.load(Ordering::Acquire);
+    if let Some(reason) = stopped(spawn_epoch) {
+        return Err(reason.into());
+    }
     let capture = Capture::new(cx);
+    if let Some(reason) = stopped(spawn_epoch) {
+        capture.discard();
+        return Err(reason.into());
+    }
     let (mut reader, writer) = std::io::pipe().map_err(|e| format!("Cannot start the shell: {e}"))?;
     let writer2 = writer.try_clone().map_err(|e| format!("Cannot start the shell: {e}"))?;
     cmd.stdout(writer).stderr(writer2);
     // Takes the command, and with it the pipe's write ends: only the child holds them now.
     let (tree, _) = tree::Tree::spawn(cmd, sandboxed).map_err(|e| format!("Cannot start the shell: {e}"))?;
     let title = description.map(str::trim).filter(|d| !d.is_empty()).unwrap_or(command).to_owned();
-    let shell = Arc::new(Background::new(title, call, Work::Command(tree), Some(capture)));
+    let mut bg = Background::new(title, call, cx.session_id().to_owned(), Work::Command(tree), Some(capture));
+    bg.spawn_epoch = spawn_epoch;
+    let shell = Arc::new(bg);
     *shell.hide.lock().unwrap() = cx.shells.keeps_out();
     let collect = {
         let shell = shell.clone();
@@ -771,11 +891,15 @@ impl Shells {
     }
 
     pub fn list(&self) -> Vec<ShellInfo> {
+        self.list_for(None)
+    }
+
+    pub fn list_for(&self, owner: Option<&str>) -> Vec<ShellInfo> {
         self.list
             .lock()
             .unwrap()
             .iter()
-            .filter(|b| !b.is_agent())
+            .filter(|b| !b.is_agent() && b.visible_to(owner))
             .map(|b| ShellInfo {
                 id: b.id().to_owned(),
                 title: b.title(),
@@ -786,17 +910,24 @@ impl Shells {
             .collect()
     }
 
+    #[cfg(test)]
     pub(crate) fn find(&self, id: &str) -> Option<Arc<Background>> {
-        self.list.lock().unwrap().iter().find(|b| b.id() == id).cloned()
+        self.find_for(id, None)
     }
 
-    pub(super) fn saved_log_preview(&self, path: &std::path::Path) -> String {
+    pub(crate) fn find_for(&self, id: &str, owner: Option<&str>) -> Option<Arc<Background>> {
+        self.list.lock().unwrap().iter().find(|b| b.id() == id && b.visible_to(owner)).cloned()
+    }
+
+    pub(super) fn saved_log_preview_for(&self, cx: &Context, path: &std::path::Path) -> String {
         let path = super::shown(path);
         let note = "Redaction keys for this log are unknown. Showing the retained preview.";
+        let owner = cx.shell_owner_filter();
         self.list
             .lock()
             .unwrap()
             .iter()
+            .filter(|item| item.visible_to(owner))
             .find_map(|item| {
                 let saved = item.saved_preview.lock().unwrap();
                 let preview = saved.as_ref().filter(|preview| preview.log.as_deref() == Some(path.as_str()))?;
@@ -809,11 +940,26 @@ impl Shells {
 
     /// Ends everything that still runs.
     pub fn end_all(&self) {
-        let running: Vec<_> =
-            self.list.lock().unwrap().iter().filter(|b| b.end.lock().unwrap().is_none()).cloned().collect();
+        self.end_all_for(None);
+    }
+
+    /// Ends everything that still runs (or only entries owned by `owner` when scoped to a child).
+    pub fn end_all_for(&self, owner: Option<&str>) {
+        let running: Vec<_> = self
+            .list
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|b| b.visible_to(owner) && b.end.lock().unwrap().is_none())
+            .cloned()
+            .collect();
         for shell in running {
             shell.kill();
         }
+    }
+
+    fn session_id(&self) -> String {
+        self.store.get().map(|s| s.id().to_owned()).unwrap_or_default()
     }
 
     #[cfg(test)]
@@ -836,7 +982,9 @@ impl Shells {
         } else {
             Work::Gone { call: false, wait: None }
         };
-        let b = Arc::new(Background::new("work".into(), "launch", work, None));
+        let mut bg = Background::new("work".into(), "launch", String::new(), work, None);
+        bg.spawn_epoch = self.stop_epoch.load(Ordering::Acquire);
+        let b = Arc::new(bg);
         *b.hide.lock().unwrap() = self.keeps_out();
         b
     }
@@ -854,8 +1002,13 @@ impl Shells {
         } else {
             Capture::fixture(cx, root)
         };
-        let b =
-            Arc::new(Background::new("work".into(), "launch", Work::Gone { call: false, wait: None }, Some(capture)));
+        let b = Arc::new(Background::new(
+            "work".into(),
+            "launch",
+            cx.session_id().to_owned(),
+            Work::Gone { call: false, wait: None },
+            Some(capture),
+        ));
         cx.shells.add(&b, None);
         (b, path)
     }
@@ -869,8 +1022,13 @@ impl Shells {
         let capture = Capture::new(cx);
         let path = capture.path_for_test();
         assert!(path.is_file());
-        let b =
-            Arc::new(Background::new("work".into(), "launch", Work::Gone { call: false, wait: None }, Some(capture)));
+        let b = Arc::new(Background::new(
+            "work".into(),
+            "launch",
+            cx.session_id().to_owned(),
+            Work::Gone { call: false, wait: None },
+            Some(capture),
+        ));
         cx.shells.add(&b, None);
         (b, path)
     }
@@ -883,7 +1041,13 @@ impl Shells {
         tree: tree::Tree,
     ) -> (Arc<Background>, std::path::PathBuf) {
         let (capture, path) = Capture::fixture(cx, root);
-        let b = Arc::new(Background::new("work".into(), "launch", Work::Command(tree), Some(capture)));
+        let b = Arc::new(Background::new(
+            "work".into(),
+            "launch",
+            cx.session_id().to_owned(),
+            Work::Command(tree),
+            Some(capture),
+        ));
         cx.shells.add(&b, None);
         (b, path)
     }
@@ -905,6 +1069,7 @@ impl Shells {
             let mut record = item.record(store.answered().offset(item.id()), checkpoint);
             if item.imported.load(Ordering::Acquire) {
                 record.call.clear();
+                record.owner = None;
                 record.launch = None;
                 record.capture = None;
             }
@@ -928,6 +1093,7 @@ impl Shells {
             return;
         }
         let resume_at = self.users() + 1;
+        self.stop_epoch.fetch_add(1, Ordering::AcqRel);
         let running: Vec<_> = self.list.lock().unwrap().iter().filter(|b| b.ending().is_none()).cloned().collect();
         for b in running {
             if b.resume_at.swap(resume_at, Ordering::AcqRel) != resume_at || b.capture.is_some() {
@@ -969,14 +1135,21 @@ impl Shells {
     }
 
     pub(crate) fn pending(&self, scan: &Scan, delivery: Delivery) -> Vec<Arc<Background>> {
+        self.pending_for(scan, delivery, None)
+    }
+
+    pub(crate) fn pending_for(&self, scan: &Scan, delivery: Delivery, owner: Option<&str>) -> Vec<Arc<Background>> {
         self.list
             .lock()
             .unwrap()
             .iter()
             .filter(|b| {
-                (b.call().is_empty()
-                    || b.imported.load(Ordering::Acquire)
-                    || b.launch.get().map_or_else(|| scan.calls.contains(b.call()), |id| scan.launches.contains(id)))
+                b.visible_to(owner)
+                    && (b.call().is_empty()
+                        || b.imported.load(Ordering::Acquire)
+                        || b.launch
+                            .get()
+                            .map_or_else(|| scan.calls.contains(b.call()), |id| scan.launches.contains(id)))
                     && (delivery != Delivery::Automatic || !self.paused(b))
                     && !scan.told.contains(b.id())
                     && !b.killed.load(Ordering::SeqCst)
@@ -990,13 +1163,14 @@ impl Shells {
             .collect()
     }
 
-    pub(crate) fn news(
+    pub(crate) fn news_for(
         &self,
         scan: &Scan,
         steered: bool,
         delivery: Delivery,
+        owner: Option<&str>,
     ) -> Option<oi_kit_provider_types::conversation::message::Message> {
-        let ended = self.pending(scan, delivery);
+        let ended = self.pending_for(scan, delivery, owner);
         (!ended.is_empty()).then(|| crate::news::message(&ended, steered, scan))
     }
 
@@ -1009,6 +1183,11 @@ impl Shells {
             .filter(|b| b.ending().is_none() && !b.is_call() && !matches!(b.work, Work::Agent))
             .cloned()
             .collect()
+    }
+
+    /// True if any background MCP/worker call is currently running on this ledger.
+    pub(crate) fn has_running_calls(&self) -> bool {
+        self.list.lock().unwrap().iter().any(|b| b.is_call() && b.ending().is_none())
     }
 
     pub(crate) fn restore(
@@ -1063,8 +1242,13 @@ impl Shells {
             preview.hide(&cx.command_output);
         }
         let capture = r.capture.clone().and_then(|saved| Capture::restore(cx, saved));
-        let mut b =
-            Background::new(r.title, &r.call, Work::Gone { call: r.id.starts_with("call_"), wait: r.wait }, capture);
+        let mut b = Background::new(
+            r.title,
+            &r.call,
+            r.owner.unwrap_or_default(),
+            Work::Gone { call: r.id.starts_with("call_"), wait: r.wait },
+            capture,
+        );
         *b.hide.get_mut().unwrap() = self.keeps_out();
         b.started_ms = r.start;
         *b.resume_at.get_mut() = r.resume_at;
@@ -1103,6 +1287,7 @@ impl Shells {
                 preview.hide(&cx.command_output);
             }
             record.call.clear();
+            record.owner = None;
             record.launch = None;
             record.capture = None;
             record.archive = record.archive.as_ref().map(Archive::for_transfer);
@@ -1131,17 +1316,22 @@ impl Shells {
         if running.is_empty() {
             return;
         }
-        let mut source = self.list.lock().unwrap();
-        let mut dest = target.list.lock().unwrap();
-        for b in running {
+        for b in &running {
             if let Some(capture) = &b.capture {
                 capture.lock().unwrap().hand_over(&cx.command_output);
+            }
+            if let Some(live) = &b.live_preview {
+                live.lock().unwrap().hand_over(&cx.command_output);
             }
             if let Some(preview) = b.saved_preview.lock().unwrap().as_mut() {
                 preview.hide(&cx.command_output);
             }
             *b.destination.lock().unwrap() = Some(Arc::downgrade(target));
             *b.hide.lock().unwrap() = target.keeps_out();
+        }
+        let mut source = self.list.lock().unwrap();
+        let mut dest = target.list.lock().unwrap();
+        for b in running {
             source.retain(|old| !Arc::ptr_eq(old, &b));
             dest.push(b);
         }
@@ -1159,11 +1349,12 @@ impl Shells {
         if running.is_empty() {
             return;
         }
-        let mut source = self.list.lock().unwrap();
-        let mut dest = target.list.lock().unwrap();
-        for b in running {
+        for b in &running {
             if let Some(capture) = &b.capture {
                 capture.lock().unwrap().hand_over(&cx.command_output);
+            }
+            if let Some(live) = &b.live_preview {
+                live.lock().unwrap().hand_over(&cx.command_output);
             }
             // Its kept preview was masked with the source's keys. What the destination is told
             // of it, and saves from now on, hides its own keys too.
@@ -1173,11 +1364,15 @@ impl Shells {
             if let Some(scan) = &answered {
                 b.transferred_read.fetch_max(scan.offset(b.id()), Ordering::AcqRel);
             }
-            let resume = if self.paused(&b) { target.users() + 1 } else { 0 };
+            let resume = if self.paused(b) { target.users() + 1 } else { 0 };
             b.resume_at.store(resume, Ordering::Release);
             b.imported.store(true, Ordering::Release);
             *b.destination.lock().unwrap() = Some(Arc::downgrade(target));
             *b.hide.lock().unwrap() = target.keeps_out();
+        }
+        let mut source = self.list.lock().unwrap();
+        let mut dest = target.list.lock().unwrap();
+        for b in running {
             source.retain(|old| !Arc::ptr_eq(old, &b));
             dest.push(b);
         }
@@ -1197,18 +1392,36 @@ impl Shells {
 
     /// Register each execution under its own ID and its launching message,
     /// even when the provider has reused an earlier tool request ID.
-    /// Returns `false` (and ends `shell`) if the ledger is already closing or sealed.
-    fn register(&self, shell: &Arc<Background>, id: String) -> bool {
+    /// Returns `false` (and ends `shell`) if the ledger is already closing/sealed, the call was
+    /// cancelled (Stop / undo), or a child's launching prompt was already staged-undone.
+    fn register(
+        &self,
+        shell: &Arc<Background>,
+        id: String,
+        explicit_launch: Option<String>,
+        cancel: Option<&CancellationToken>,
+    ) -> bool {
         let gate = self.sealed.lock().unwrap();
-        if *gate || self.is_closing() {
+        if *gate || self.is_closing() || cancel.is_some_and(CancellationToken::is_cancelled) {
+            drop(gate);
+            close_items(vec![shell.clone()], true);
+            return false;
+        }
+        let launch = explicit_launch.or_else(|| self.store.get().and_then(|s| s.launch_message(shell.call())));
+        if shell.from_child.load(Ordering::Acquire)
+            && launch.as_ref().is_some_and(|l| self.undone_launches.lock().unwrap().contains(l))
+        {
             drop(gate);
             close_items(vec![shell.clone()], true);
             return false;
         }
         let _ = shell.id.set(id);
         *shell.hide.lock().unwrap() = self.keeps_out();
-        if let Some(launch) = self.store.get().and_then(|s| s.launch_message(shell.call())) {
+        if let Some(launch) = launch {
             let _ = shell.launch.set(launch);
+        }
+        if self.stop_epoch.load(Ordering::Acquire) != shell.spawn_epoch {
+            shell.resume_at.fetch_max(self.users() + 1, Ordering::AcqRel);
         }
         self.list.lock().unwrap().push(shell.clone());
         self.save(shell);
@@ -1220,10 +1433,12 @@ impl Shells {
     /// Lists a subagent's background run, started by the Task call `call`, under its own ID. The
     /// start is a record of the ledger at once, and the run is known by its launching message: an
     /// answer that comes before the step's tool responses are saved is kept (`Background::launch`).
-    pub(crate) fn agent(self: &Arc<Self>, title: String, call: &str) -> Arc<Background> {
+    pub(crate) fn agent(self: &Arc<Self>, title: String, call: &str, launch: Option<String>) -> Arc<Background> {
         // Each execution, including a resume, has its own durable work ID.
-        let work = Arc::new(Background::new(title, call, Work::Agent, None));
-        self.register(&work, format!("agent_{}", uuid::Uuid::new_v4().simple()));
+        let mut bg = Background::new(title, call, self.session_id(), Work::Agent, None);
+        bg.spawn_epoch = self.stop_epoch.load(Ordering::Acquire);
+        let work = Arc::new(bg);
+        self.register(&work, format!("agent_{}", uuid::Uuid::new_v4().simple()), launch, None);
         work
     }
 
@@ -1241,16 +1456,33 @@ impl Shells {
 
     #[cfg(test)]
     pub(crate) fn fixture_child(&self, id: String) -> Arc<Background> {
-        let b = Arc::new(Background::new("child".into(), "task", Work::Gone { call: false, wait: None }, None));
-        self.register(&b, id);
+        let b = Arc::new(Background::new(
+            "child".into(),
+            "task",
+            String::new(),
+            Work::Gone { call: false, wait: None },
+            None,
+        ));
+        self.register(&b, id, None, None);
         b
     }
 
-    /// Lists the work, giving it its ID. Returns `None` if the session is closing/sealed.
+    /// Lists the work, giving it its ID. Returns `None` if the session is closing/sealed or cancelled.
+    #[cfg(test)]
     fn add(self: &Arc<Self>, shell: &Arc<Background>, limit: Option<Duration>) -> Option<String> {
+        self.add_with_launch(shell, limit, None, None)
+    }
+
+    fn add_with_launch(
+        self: &Arc<Self>,
+        shell: &Arc<Background>,
+        limit: Option<Duration>,
+        launch: Option<String>,
+        cancel: Option<&CancellationToken>,
+    ) -> Option<String> {
         let kind = if shell.is_call() { "call" } else { "bash" };
         let id = format!("{kind}_{}", self.next.fetch_add(1, Ordering::Relaxed) + 1);
-        if !self.register(shell, id.clone()) {
+        if !self.register(shell, id.clone(), launch, cancel) {
             return None;
         }
         if let Some(limit) = limit {
@@ -1269,6 +1501,7 @@ impl Shells {
     }
 
     /// Starts `command` in the background and answers with its id.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn start(
         self: &Arc<Self>,
         cx: &Context,
@@ -1277,18 +1510,32 @@ impl Shells {
         description: Option<&str>,
         cmd: Command,
         sandboxed: bool,
+        cancel: Option<&CancellationToken>,
     ) -> Output {
         if self.is_closing() || *self.sealed.lock().unwrap() {
             return Err("The session is closed.".into());
         }
-        let child_call = cx.child_call();
-        let effective_call = child_call.as_deref().unwrap_or(call);
-        let shell = spawn(cx, effective_call, command, description, cmd, sandboxed)?;
-        if child_call.is_some() {
+        if cancel.is_some_and(CancellationToken::is_cancelled) {
+            return Err("The command was stopped.".into());
+        }
+        let child_info = cx.child_call();
+        let (effective_call, explicit_launch, from_child) = match &child_info {
+            Some((task_call, launch)) => (task_call.as_str(), launch.clone(), true),
+            None => (call, None, false),
+        };
+        if from_child && explicit_launch.as_ref().is_some_and(|l| self.undone_launches.lock().unwrap().contains(l)) {
+            return Err("The command was stopped.".into());
+        }
+        let shell = spawn(cx, effective_call, command, description, cmd, sandboxed, cancel)?;
+        if from_child {
             shell.from_child.store(true, Ordering::Release);
         }
-        let Some(id) = self.add(&shell, None) else {
-            return Err("The session is closed.".into());
+        let Some(id) = self.add_with_launch(&shell, None, explicit_launch, cancel) else {
+            return Err(if cancel.is_some_and(CancellationToken::is_cancelled) {
+                "The command was stopped.".into()
+            } else {
+                "The session is closed.".into()
+            });
         };
         let hear = if cx.wake { format!(" {WILL_HEAR}") } else { String::new() };
         Ok(format!("{STARTED}{id}. Read its output with BashOutput and end it with KillShell.{hear}"))
@@ -1301,9 +1548,14 @@ impl Shells {
         waited: Duration,
         limit: Duration,
         step: Option<&crate::store::Loaded>,
+        cancel: Option<&CancellationToken>,
     ) -> String {
-        let Some(id) = self.add(shell, Some(limit)) else {
-            return "The session is closed.".into();
+        let Some(id) = self.add_with_launch(shell, Some(limit), None, cancel) else {
+            return if cancel.is_some_and(CancellationToken::is_cancelled) {
+                "The command was stopped.".into()
+            } else {
+                "The session is closed.".into()
+            };
         };
         let (so_far, range) = if let Some((text, note, to)) = shell.command_preview(0) {
             (output_with_note(text, &note), Some(0..to))
@@ -1342,9 +1594,18 @@ impl Shells {
         Fut: Future<Output = (String, bool)> + Send + 'static,
     {
         let title = crate::news::call_title(&server, &tool, &input);
-        let work = Arc::new(Background::new(title, call, Work::Call { cancel, server, connection, tool, input }, None));
+        let cancel_check = cancel.clone();
+        let mut bg = Background::new(
+            title,
+            call,
+            self.session_id(),
+            Work::Call { cancel, server, connection, tool, input },
+            None,
+        );
+        bg.spawn_epoch = self.stop_epoch.load(Ordering::Acquire);
+        let work = Arc::new(bg);
         *work.hide.lock().unwrap() = self.keeps_out();
-        let Some(id) = self.add(&work, Some(CALL_MOVED_LIMIT)) else {
+        let Some(id) = self.add_with_launch(&work, Some(CALL_MOVED_LIMIT), None, Some(&cancel_check)) else {
             return String::new();
         };
         let shells = Arc::downgrade(self);
@@ -1447,6 +1708,7 @@ impl Shells {
     pub(crate) fn terminate(&self, b: &Background) -> bool {
         let sealed = self.sealed.lock().unwrap();
         if b.ending().is_some() {
+            drop(sealed);
             b.release_capture();
             return false;
         }
@@ -1493,8 +1755,15 @@ impl Shells {
         self.list.lock().unwrap().iter().filter(|b| b.ending().is_none() && !b.draining()).cloned().collect()
     }
 
+    /// Clears remembered undone launch identities when a staged undo is redone.
+    pub(crate) fn clear_undone_launches(&self) {
+        self.undone_launches.lock().unwrap().clear();
+    }
+
     /// Ends running background shells started by subagents whose launching prompt is being undone,
-    /// including commands carried over across a model switch or MCP restart.
+    /// including commands carried over across a model switch or MCP restart. Serializes with
+    /// `register` via `sealed` so a command registering concurrently for an undone launch is
+    /// refused and ended too.
     pub(crate) fn kill_undone_child_shells(&self, undone: &[oi_kit_provider_types::conversation::message::Message]) {
         use oi_kit_provider_types::conversation::message::MessageContent;
         let mut launches = std::collections::HashSet::new();
@@ -1512,6 +1781,10 @@ impl Shells {
         if launches.is_empty() && calls.is_empty() {
             return;
         }
+        let _gate = self.sealed.lock().unwrap();
+        if !launches.is_empty() {
+            self.undone_launches.lock().unwrap().extend(launches.iter().cloned());
+        }
         let doomed: Vec<Arc<Background>> = self
             .list
             .lock()
@@ -1521,10 +1794,14 @@ impl Shells {
                 b.from_child.load(Ordering::Acquire)
                     && !b.imported.load(Ordering::Acquire)
                     && b.ending().is_none()
-                    && (b.launch.get().is_some_and(|l| launches.contains(l)) || calls.contains(b.call()))
+                    && match b.launch.get() {
+                        Some(l) => launches.contains(l),
+                        None => calls.contains(b.call()),
+                    }
             })
             .cloned()
             .collect();
+        drop(_gate);
         if doomed.is_empty() {
             return;
         }
@@ -1673,7 +1950,10 @@ impl BashOutput {
             .map(regex::Regex::new)
             .transpose()
             .map_err(|e| format!("The filter is not a valid expression: {e}"))?;
-        let shell = cx.shells.find(id).ok_or_else(|| format!("No background shell has the ID {id}."))?;
+        let shell = cx
+            .shells
+            .find_for(id, cx.shell_owner_filter())
+            .ok_or_else(|| format!("No background shell has the ID {id}."))?;
         if cx.shells.paused(&shell) {
             return Err("The result waits for a message from the user.".into());
         }
@@ -1738,7 +2018,10 @@ impl Handler for KillShell {
     }
     fn call(&self, cx: &Context, input: &JsonObject) -> Output {
         let id = string(input, "shell_id").ok_or("shell_id is required.")?;
-        let shell = cx.shells.find(id).ok_or_else(|| format!("No background shell has the ID {id}."))?;
+        let shell = cx
+            .shells
+            .find_for(id, cx.shell_owner_filter())
+            .ok_or_else(|| format!("No background shell has the ID {id}."))?;
         if cx.shells.paused(&shell) {
             return Err("The result waits for a message from the user.".into());
         }
@@ -2132,5 +2415,296 @@ mod tests {
         keys.lock().unwrap().add(&crate::Secret::new("newly-known"));
         let notice = crate::news::message(&[b], false, &Scan::default());
         assert!(notice.as_concat_text().contains("***********..."));
+    }
+
+    #[test]
+    fn register_checks_pause_cancel_and_undone_launch() {
+        use oi_kit_provider_types::conversation::message::Message;
+
+        // 1. Work spawned before Stop (`pause_running`) whose registration lands after Stop
+        //    inherits the pause watermark, while brand-new work spawned after Stop does not.
+        let shells = Arc::new(Shells::default());
+        let racing_with_stop = shells.unlisted_fixture(false);
+        shells.pause_running();
+        assert!(shells.add(&racing_with_stop, None).is_some());
+        assert!(
+            shells.paused(&racing_with_stop),
+            "work spawned before Stop and registered after pause_running must be paused"
+        );
+        let started_after_stop = shells.unlisted_fixture(false);
+        assert!(shells.add(&started_after_stop, None).is_some());
+        assert!(
+            !shells.paused(&started_after_stop),
+            "new work spawned by a later round after Stop must not be falsely paused"
+        );
+
+        // 2. Registering with a cancelled token is refused and ends the item immediately.
+        let cancelled = CancellationToken::new();
+        cancelled.cancel();
+        let doomed = shells.unlisted_fixture(false);
+        assert!(shells.add_with_launch(&doomed, None, None, Some(&cancelled)).is_none());
+        assert!(doomed.killed.load(Ordering::SeqCst), "cancelled registration must kill the item");
+        assert!(shells.find(doomed.id()).is_none() || doomed.id().is_empty());
+
+        // 3. Registering a child command whose launch identity was staged-undone is refused.
+        let mut msg = Message::assistant()
+            .with_generated_id_if_missing()
+            .with_tool_request("t_undone", Ok(rmcp::model::CallToolRequestParams::new("Task")));
+        crate::news::mark_launch(&mut msg);
+        let undone_launch = crate::news::launch(&msg).unwrap();
+        shells.kill_undone_child_shells(&[msg]);
+
+        let late_child = shells.unlisted_fixture(false);
+        late_child.from_child.store(true, Ordering::Release);
+        assert!(
+            shells.add_with_launch(&late_child, None, Some(undone_launch.clone()), None).is_none(),
+            "child shell registering concurrently with undo of its launch must be refused"
+        );
+        assert!(late_child.killed.load(Ordering::SeqCst));
+
+        // Redo clears undone_launches.
+        shells.clear_undone_launches();
+        let after_redo = shells.unlisted_fixture(false);
+        after_redo.from_child.store(true, Ordering::Release);
+        assert!(shells.add_with_launch(&after_redo, None, Some(undone_launch), None).is_some());
+    }
+
+    #[test]
+    fn blocked_finish_file_work_does_not_block_start_stop_or_close() {
+        let dir = tempfile::tempdir().unwrap();
+        let cap_root = dir.path().join("cap");
+        std::fs::create_dir_all(&cap_root).unwrap();
+        let cx = Context::new(dir.path().to_path_buf());
+        let (capture, _log_path) = Capture::fixture(&cx, &cap_root);
+        let finishing = Arc::new(Background::new(
+            "slow finish".into(),
+            "call_slow",
+            String::new(),
+            Work::Gone { call: false, wait: None },
+            Some(capture),
+        ));
+        let slow_id = cx.shells.add(&finishing, None).expect("register slow command");
+        // Put bytes into the capture so `release(&[], true)` / `capture.push()` hits `budget::lock`.
+        finishing.collect(b"partial output");
+
+        // Hold the capture folder's quota lock on this thread so `finishing.finish()` blocks
+        // inside its capture file work.
+        let quota_guard = crate::tools::capture_budget::lock(&cap_root).unwrap();
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let f_clone = finishing.clone();
+        let s_weak = Arc::downgrade(&cx.shells);
+        let finish_thread = std::thread::spawn(move || {
+            let _ = entered_tx.send(());
+            f_clone.finish(Ending::Exit(0), &s_weak);
+        });
+        entered_rx.recv().unwrap();
+        // Wait until `finish()` has started and blocked on the quota lock.
+        let wait_started = Instant::now() + Duration::from_secs(2);
+        while !finishing.finishing.load(Ordering::Acquire) {
+            assert!(Instant::now() < wait_started, "finish() did not start");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        std::thread::sleep(Duration::from_millis(30));
+        assert!(finishing.ending().is_none(), "finish() must still be blocked on file work");
+
+        // 1. Start (registering a new command) completes immediately without waiting on `finishing`.
+        let t0 = Instant::now();
+        let fresh = cx.shells.unlisted_fixture(false);
+        assert!(cx.shells.add(&fresh, None).is_some(), "start must not block on finishing file work");
+        assert!(t0.elapsed() < Duration::from_millis(300), "start took {:?}", t0.elapsed());
+
+        // 2. Stop (`pause_running`) completes immediately without waiting on `finishing`.
+        let t1 = Instant::now();
+        cx.shells.pause_running();
+        assert!(t1.elapsed() < Duration::from_millis(300), "Stop (pause_running) took {:?}", t1.elapsed());
+
+        // 3. Close (`begin_close` + `checkpoint_commands` + sealing) completes immediately without
+        //    blocking on `finishing`'s capture lock or file lock, and prevents late writes after close.
+        let t2 = Instant::now();
+        cx.shells.begin_close();
+        {
+            let mut sealed = cx.shells.sealed.lock().unwrap();
+            cx.shells.checkpoint_commands();
+            *sealed = true;
+        }
+        assert!(t2.elapsed() < Duration::from_millis(300), "close took {:?}", t2.elapsed());
+
+        // Release the quota lock: `finish()` completes cleanly without panicking or writing after close.
+        drop(quota_guard);
+        finish_thread.join().unwrap();
+        assert!(finishing.ending().is_some(), "{slow_id} should settle once file work unblocks");
+    }
+
+    #[test]
+    fn closing_while_capture_quota_is_busy_preserves_masked_output_across_reopen() {
+        let dir = tempfile::tempdir().unwrap();
+        let cap_root = dir.path().join("cap");
+        std::fs::create_dir_all(&cap_root).unwrap();
+        let history_path = dir.path().join("session.jsonl");
+        let secret_val = "sk-ant-secret-quota-test-99999";
+
+        let mut cfg = crate::Config::new(
+            crate::Format::Anthropic,
+            "http://127.0.0.1:1",
+            crate::Secret::new(secret_val),
+            "sonnet",
+        );
+        cfg.cwd = dir.path().to_path_buf();
+        cfg.system_prompt = "Test".into();
+        cfg.claude_home = None;
+        cfg.wake = true;
+
+        let session = crate::Session::open_file("s1", cfg.clone(), &history_path, Arc::new(|| {})).unwrap();
+        let cx = session.tools_context_for_test();
+        let (capture, _log_path) = Capture::fixture(&cx, &cap_root);
+        let cmd = Arc::new(Background::new(
+            "quota blocked cmd".into(),
+            "call_quota",
+            String::new(),
+            Work::Gone { call: false, wait: None },
+            Some(capture),
+        ));
+        *cmd.hide.lock().unwrap() = cx.shells.keeps_out();
+        let id = cx.shells.add(&cmd, None).expect("register cmd");
+
+        // Push output containing a secret plus a tail shorter than the masking overlap (so the tail
+        // stays held in `out.mask` until `finish()` flushes EOF), while `saved_preview` is still
+        // empty. Then hold the capture quota lock before `finish()` runs so `finish()` blocks on
+        // the quota lock while holding `cmd.capture`.
+        cmd.collect(format!("OUTPUT_VISIBLE_MARKER {secret_val} TAIL_AFTER_SECRET\n").as_bytes());
+        let quota_guard = crate::tools::capture_budget::lock(&cap_root).unwrap();
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let cmd_w = cmd.clone();
+        let weak_shells = Arc::downgrade(&cx.shells);
+        let worker = std::thread::spawn(move || {
+            let _ = started_tx.send(());
+            cmd_w.finish(Ending::Exit(0), &weak_shells);
+        });
+        started_rx.recv().unwrap();
+        // Wait until `finish()` has entered `capture.lock()` and blocked on `quota_guard`.
+        let wait_locked = Instant::now() + Duration::from_secs(2);
+        while cmd.capture.as_ref().unwrap().try_lock().is_ok() {
+            assert!(Instant::now() < wait_locked, "worker did not block on capture quota lock");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+
+        // Close the session while the capture quota lock is still held.
+        session.close();
+        wait_closing(Duration::from_secs(5));
+        drop(session);
+
+        // Release the quota lock so the background worker thread can exit cleanly.
+        drop(quota_guard);
+        worker.join().unwrap();
+
+        // Reopen the history file and read the command's output via BashOutput.
+        let reopened = crate::Session::open_file("s1", cfg, &history_path, Arc::new(|| {})).unwrap();
+        let reopened_cx = reopened.tools_context_for_test();
+        let mut input = serde_json::Map::new();
+        input.insert("bash_id".into(), serde_json::Value::String(id));
+        let text = BashOutput::read(&reopened_cx, &input, "read1", &mut Scan::default())
+            .expect("BashOutput on reopened session");
+        assert!(
+            text.contains("OUTPUT_VISIBLE_MARKER") && text.contains("TAIL_AFTER_SECRET"),
+            "reopened command output must preserve text even when close happened while capture quota was busy: {text}"
+        );
+        assert!(!text.contains(secret_val), "reopened command output must keep secrets masked: {text}");
+        reopened.close();
+        wait_closing(Duration::from_secs(5));
+    }
+
+    #[test]
+    fn stop_while_waiting_for_capture_lock_prevents_starting_command_foreground_and_background() {
+        let dir = tempfile::tempdir().unwrap();
+        let cap_root = Capture::prepare_test_root(&dir.path().join("cap"));
+
+        let make_cmd = |marker: &std::path::Path| {
+            if cfg!(windows) {
+                format!("Set-Content -Path '{}' -Value 'ran'", marker.to_string_lossy().replace('\'', "''"))
+            } else {
+                format!("touch '{}'", marker.to_string_lossy().replace('\'', "'\\''"))
+            }
+        };
+
+        // 1. Background command blocked on capture quota lock when Stop arrives.
+        {
+            let marker = dir.path().join("bg_ran");
+            let mut cx = Context::new(dir.path().to_path_buf()).with_wake(true);
+            cx.capture_root = Some(cap_root.clone());
+            let cx = Arc::new(cx);
+            let cancel = CancellationToken::new();
+
+            let quota_guard = crate::tools::capture_budget::lock(&cap_root).unwrap();
+            let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+            let cx_bg = cx.clone();
+            let cancel_bg = cancel.clone();
+            let cmd_text = make_cmd(&marker);
+            let handle = std::thread::spawn(move || {
+                let mut input = serde_json::Map::new();
+                input.insert("command".into(), serde_json::Value::String(cmd_text));
+                input.insert("run_in_background".into(), serde_json::Value::Bool(true));
+                let _ = entered_tx.send(());
+                crate::runtime::get().block_on(crate::tools::bash::run_in_step(
+                    &cx_bg,
+                    "bg_stop",
+                    &input,
+                    &[],
+                    None,
+                    Some(&cancel_bg),
+                ))
+            });
+            entered_rx.recv().unwrap();
+            std::thread::sleep(Duration::from_millis(80));
+            assert!(!handle.is_finished(), "background spawn must block on the capture quota lock");
+            // Press Stop while spawn is waiting for the capture quota lock.
+            cancel.cancel();
+            cx.shells.pause_running();
+            drop(quota_guard);
+
+            let res = handle.join().unwrap();
+            std::thread::sleep(Duration::from_millis(200));
+            assert!(res.is_err(), "background command must fail when stopped before spawn: {res:?}");
+            assert!(!marker.exists(), "background command marker must NEVER appear after Stop");
+        }
+
+        // 2. Foreground command blocked on capture quota lock when Stop arrives.
+        {
+            let marker = dir.path().join("fg_ran");
+            let mut cx = Context::new(dir.path().to_path_buf()).with_wake(true);
+            cx.capture_root = Some(cap_root.clone());
+            let cx = Arc::new(cx);
+            let cancel = CancellationToken::new();
+
+            let quota_guard = crate::tools::capture_budget::lock(&cap_root).unwrap();
+            let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+            let cx_fg = cx.clone();
+            let cancel_fg = cancel.clone();
+            let cmd_text = make_cmd(&marker);
+            let handle = std::thread::spawn(move || {
+                let mut input = serde_json::Map::new();
+                input.insert("command".into(), serde_json::Value::String(cmd_text));
+                let _ = entered_tx.send(());
+                crate::runtime::get().block_on(crate::tools::bash::run_in_step(
+                    &cx_fg,
+                    "fg_stop",
+                    &input,
+                    &[],
+                    None,
+                    Some(&cancel_fg),
+                ))
+            });
+            entered_rx.recv().unwrap();
+            std::thread::sleep(Duration::from_millis(80));
+            assert!(!handle.is_finished(), "foreground spawn must block on the capture quota lock");
+            // Press Stop while spawn is waiting for the capture quota lock.
+            cancel.cancel();
+            cx.shells.pause_running();
+            drop(quota_guard);
+
+            let res = handle.join().unwrap();
+            std::thread::sleep(Duration::from_millis(200));
+            assert!(res.is_err(), "foreground command must fail when stopped before spawn: {res:?}");
+            assert!(!marker.exists(), "foreground command marker must NEVER appear after Stop");
+        }
     }
 }

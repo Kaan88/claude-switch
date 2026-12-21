@@ -857,3 +857,502 @@ fn child_background_shell_lifecycle_across_close_undo_switch_and_handover() {
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
+
+#[test]
+fn subagent_cannot_read_or_kill_parent_or_sibling_shells() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let dir = std::env::temp_dir().join(format!("cs-agent-sub-isolation-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let bg_cmd = |marker: &str, ready: &str| {
+        if cfg!(windows) {
+            format!(
+                "Write-Output ('{marker}_' + 'SECRET'); Set-Content -Path '{ready}' -Value '1'; \
+                 while (!(Test-Path 'release_all')) {{ Start-Sleep -Milliseconds 30 }}"
+            )
+        } else {
+            format!("printf '{marker}_%s\\n' SECRET; touch {ready}; while [ ! -e release_all ]; do sleep 0.03; done")
+        }
+    };
+    let parent_cmd = bg_cmd("PARENT", "p_ready");
+    let child_a_cmd = bg_cmd("CHILDA", "a_ready");
+    let child_b_cmd = bg_cmd("CHILDB", "b_ready");
+    let dir_for_handler = dir.clone();
+    let child_b_probe_results = Arc::new(std::sync::Mutex::new(Vec::<(String, String)>::new()));
+    let probe_sink = child_b_probe_results.clone();
+    let parent_step = Arc::new(AtomicUsize::new(0));
+    let child_a_step = Arc::new(AtomicUsize::new(0));
+    let child_b_step = Arc::new(AtomicUsize::new(0));
+
+    let model = FakeModel::start_dynamic(move |rec| {
+        let j = rec.json();
+        let body = j["messages"].to_string();
+        let is_child = j["system"].to_string().contains("subagent");
+        if is_child && body.contains("CHILD_A_PROMPT") {
+            match child_a_step.fetch_add(1, Ordering::SeqCst) {
+                0 => fake::anthropic_turn(
+                    &[],
+                    &[Call(
+                        "ca_bash",
+                        "Bash",
+                        json!({"command": child_a_cmd, "run_in_background": true, "description": "child A bg"}),
+                    )],
+                    Tokens::default(),
+                ),
+                _ => fake::anthropic_turn(&["Child A started its shell."], &[], Tokens::default()),
+            }
+        } else if is_child && body.contains("CHILD_B_PROMPT") {
+            match child_b_step.fetch_add(1, Ordering::SeqCst) {
+                0 => fake::anthropic_turn(
+                    &[],
+                    &[Call(
+                        "cb_bash",
+                        "Bash",
+                        json!({"command": child_b_cmd, "run_in_background": true, "description": "child B bg"}),
+                    )],
+                    Tokens::default(),
+                ),
+                1 => {
+                    // Wait until child B's own shell wrote its output before probing.
+                    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+                    while !dir_for_handler.join("b_ready").exists() && std::time::Instant::now() < deadline {
+                        std::thread::sleep(Duration::from_millis(20));
+                    }
+                    fake::anthropic_turn(
+                        &[],
+                        &[
+                            Call("read_parent", "BashOutput", json!({"bash_id": "bash_1"})),
+                            Call("read_sibling", "BashOutput", json!({"bash_id": "bash_2"})),
+                            Call("read_own", "BashOutput", json!({"bash_id": "bash_3"})),
+                            Call("kill_parent", "KillShell", json!({"shell_id": "bash_1"})),
+                            Call("kill_sibling", "KillShell", json!({"shell_id": "bash_2"})),
+                            Call("kill_own", "KillShell", json!({"shell_id": "bash_3"})),
+                        ],
+                        Tokens::default(),
+                    )
+                }
+                _ => {
+                    // Capture all tool_result blocks that Child B received.
+                    let mut sink = probe_sink.lock().unwrap();
+                    if let Some(msgs) = j["messages"].as_array() {
+                        for m in msgs {
+                            if let Some(blocks) = m["content"].as_array() {
+                                for b in blocks {
+                                    if b["type"] == "tool_result" {
+                                        let id = b["tool_use_id"].as_str().unwrap_or_default().to_owned();
+                                        let content = b["content"].to_string();
+                                        sink.push((id, content));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    fake::anthropic_turn(&["Child B done."], &[], Tokens::default())
+                }
+            }
+        } else {
+            match parent_step.fetch_add(1, Ordering::SeqCst) {
+                0 => fake::anthropic_turn(
+                    &[],
+                    &[Call(
+                        "p_bash",
+                        "Bash",
+                        json!({"command": parent_cmd, "run_in_background": true, "description": "parent bg"}),
+                    )],
+                    Tokens::default(),
+                ),
+                1 => fake::anthropic_turn(
+                    &[],
+                    &[Call("t_a", "Task", json!({"description": "child A", "prompt": "CHILD_A_PROMPT"}))],
+                    Tokens::default(),
+                ),
+                2 => fake::anthropic_turn(
+                    &[],
+                    &[Call("t_b", "Task", json!({"description": "child B", "prompt": "CHILD_B_PROMPT"}))],
+                    Tokens::default(),
+                ),
+                3 => fake::anthropic_turn(&["All children done."], &[], Tokens::default()),
+                4 => fake::anthropic_turn(
+                    &[],
+                    &[
+                        Call("p_read_a", "BashOutput", json!({"bash_id": "bash_2"})),
+                        Call("p_kill_a", "KillShell", json!({"shell_id": "bash_2"})),
+                        Call("p_kill_p", "KillShell", json!({"shell_id": "bash_1"})),
+                    ],
+                    Tokens::default(),
+                ),
+                _ => fake::anthropic_turn(&["Parent cleaned up."], &[], Tokens::default()),
+            }
+        }
+    });
+
+    let mut config = Config::new(Format::Anthropic, &model.url, Secret::new("k"), "sonnet");
+    config.cwd = dir.clone();
+    config.claude_home = None;
+    let (tx, rx) = mpsc::channel();
+    let tx = std::sync::Mutex::new(tx);
+    let wake = Arc::new(move || {
+        let _ = tx.lock().unwrap().send(());
+    });
+    let file = dir.join("parent.jsonl");
+    let s = Arc::new(Session::open_file("parent", config, &file, wake).unwrap());
+    s.send("start isolation test");
+
+    use std::sync::atomic::AtomicBool;
+    let child_a_asked = AtomicBool::new(false);
+    let child_b_asked = AtomicBool::new(false);
+    until(&s, &rx, "parent and both children finish", |events, sess| {
+        for e in events {
+            if let Event::Ask { id, .. } = e {
+                sess.answer(id, Answer::Once);
+            }
+        }
+        for c in sess.children() {
+            for ask in &c.asks {
+                if c.title == "child A" {
+                    child_a_asked.store(true, Ordering::SeqCst);
+                }
+                if c.title == "child B" {
+                    child_b_asked.store(true, Ordering::SeqCst);
+                }
+                sess.answer_child(&c.id, &ask.id, Answer::Once);
+            }
+        }
+        idle(events, sess)
+    });
+
+    assert!(
+        child_a_asked.load(Ordering::SeqCst),
+        "child A's Bash call must still ask permission under child A's own policy"
+    );
+    assert!(
+        child_b_asked.load(Ordering::SeqCst),
+        "child B's Bash call must still ask permission under child B's own policy"
+    );
+
+    let results = child_b_probe_results.lock().unwrap();
+    let result_of =
+        |id: &str| -> String { results.iter().find(|(k, _)| k == id).map(|(_, v)| v.clone()).unwrap_or_default() };
+    assert!(
+        result_of("read_parent").contains("No background shell has the ID bash_1")
+            && !result_of("read_parent").contains("PARENT_SECRET"),
+        "child B must not read parent's shell bash_1: {}",
+        result_of("read_parent")
+    );
+    assert!(
+        result_of("read_sibling").contains("No background shell has the ID bash_2")
+            && !result_of("read_sibling").contains("CHILDA_SECRET"),
+        "child B must not read sibling child A's shell bash_2: {}",
+        result_of("read_sibling")
+    );
+    assert!(
+        result_of("read_own").contains("CHILDB_SECRET"),
+        "child B must be able to read its own shell bash_3: {}",
+        result_of("read_own")
+    );
+    assert!(
+        result_of("kill_parent").contains("No background shell has the ID bash_1"),
+        "child B must not kill parent's shell bash_1: {}",
+        result_of("kill_parent")
+    );
+    assert!(
+        result_of("kill_sibling").contains("No background shell has the ID bash_2"),
+        "child B must not kill sibling child A's shell bash_2: {}",
+        result_of("kill_sibling")
+    );
+    assert!(
+        result_of("kill_own").contains("Ended bash_3"),
+        "child B must be able to kill its own shell bash_3: {}",
+        result_of("kill_own")
+    );
+
+    // Parent's and child A's shells must still be running; parent sees all three while each child sees only its own.
+    let parent_shells = s.shells();
+    assert!(
+        parent_shells.iter().any(|sh| sh.id == "bash_1" && sh.ended.is_none()),
+        "parent's bash_1 must still be running: {parent_shells:?}"
+    );
+    assert!(
+        parent_shells.iter().any(|sh| sh.id == "bash_2" && sh.ended.is_none()),
+        "child A's bash_2 must still be running: {parent_shells:?}"
+    );
+    assert!(
+        parent_shells
+            .iter()
+            .any(|sh| sh.id == "bash_3"
+                && matches!(sh.ended, Some((claude_switch_agent::tools::shells::Ending::Killed, _)))),
+        "child B's bash_3 must be recorded as killed on parent's panel: {parent_shells:?}"
+    );
+    for c in s.children() {
+        let cs = s.child(&c.id).expect("child session");
+        let ids: Vec<String> = cs.shells().into_iter().map(|sh| sh.id).collect();
+        if c.title == "child A" {
+            assert_eq!(ids, vec!["bash_2".to_owned()], "child A must list only its own shell");
+        } else if c.title == "child B" {
+            assert_eq!(ids, vec!["bash_3".to_owned()], "child B must list only its own shell");
+        }
+    }
+
+    // Parent can read child A's shell and kill both parent's and child A's shells.
+    s.send("parent reads child A and cleans up");
+    let events = until(&s, &rx, "parent reads and kills", idle);
+    assert!(
+        events.iter().any(|e| matches!(e, Event::ToolResult { id, output, .. } if id == "p_read_a" && output.contains("CHILDA_SECRET"))),
+        "parent must be able to read child A's shell output: {events:?}"
+    );
+    assert!(
+        s.shells().iter().all(|sh| sh.ended.is_some()),
+        "parent must be able to kill both bash_1 and bash_2: {:?}",
+        s.shells()
+    );
+    let _ = std::fs::write(dir.join("release_all"), "1");
+    drop(s);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn undo_with_reused_task_call_id_keeps_surviving_child_shell() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let dir = std::env::temp_dir().join(format!("cs-agent-sub-reused-undo-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let bg_cmd = |ready: &str, release: &str, done: &str| {
+        if cfg!(windows) {
+            format!(
+                "Set-Content -Path '{ready}' -Value '1'; \
+                 while (!(Test-Path '{release}')) {{ Start-Sleep -Milliseconds 30 }}; \
+                 Set-Content -Path '{done}' -Value '1'"
+            )
+        } else {
+            format!("touch {ready}; while [ ! -e {release} ]; do sleep 0.03; done; touch {done}")
+        }
+    };
+    let cmd1 = bg_cmd("ready_1", "release_1", "survived_1");
+    let cmd1_late = bg_cmd("ready_1b", "release_1b", "survived_1b");
+    let cmd2 = bg_cmd("ready_2", "release_2", "escaped_2");
+
+    let (release_child1b, child1b_gate) = mpsc::channel::<()>();
+    let child1b_gate = std::sync::Mutex::new(Some(child1b_gate));
+
+    let parent_step = Arc::new(AtomicUsize::new(0));
+    let c1_step = Arc::new(AtomicUsize::new(0));
+    let c1b_step = Arc::new(AtomicUsize::new(0));
+    let c2_step = Arc::new(AtomicUsize::new(0));
+
+    let model = FakeModel::start_dynamic(move |rec| {
+        let j = rec.json();
+        let body = j["messages"].to_string();
+        let is_child = j["system"].to_string().contains("subagent");
+        if is_child && body.contains("CHILD_ONE_A") {
+            match c1_step.fetch_add(1, Ordering::SeqCst) {
+                0 => fake::anthropic_turn(
+                    &[],
+                    &[Call("b_c1", "Bash", json!({"command": cmd1, "run_in_background": true}))],
+                    Tokens::default(),
+                ),
+                _ => fake::anthropic_turn(&["Child 1A done."], &[], Tokens::default()),
+            }
+        } else if is_child && body.contains("CHILD_ONE_B") {
+            match c1b_step.fetch_add(1, Ordering::SeqCst) {
+                0 => {
+                    if let Some(gate) = child1b_gate.lock().unwrap().take() {
+                        fake::Reply::Gate(
+                            gate,
+                            Box::new(fake::anthropic_turn(
+                                &[],
+                                &[Call("b_c1b", "Bash", json!({"command": cmd1_late, "run_in_background": true}))],
+                                Tokens::default(),
+                            )),
+                        )
+                    } else {
+                        fake::anthropic_turn(&["Child 1B unexpected."], &[], Tokens::default())
+                    }
+                }
+                _ => fake::anthropic_turn(&["Child 1B done."], &[], Tokens::default()),
+            }
+        } else if is_child && body.contains("CHILD_TWO") {
+            match c2_step.fetch_add(1, Ordering::SeqCst) {
+                0 => fake::anthropic_turn(
+                    &[],
+                    &[Call("b_c2", "Bash", json!({"command": cmd2, "run_in_background": true}))],
+                    Tokens::default(),
+                ),
+                _ => fake::anthropic_turn(&["Child 2 done."], &[], Tokens::default()),
+            }
+        } else {
+            match parent_step.fetch_add(1, Ordering::SeqCst) {
+                // Prompt 1 launches both Child 1A (foreground) and Child 1B (background) using call id "call_dup".
+                0 => fake::anthropic_turn(
+                    &[],
+                    &[Call("call_dup", "Task", json!({"description": "child 1A", "prompt": "CHILD_ONE_A"}))],
+                    Tokens::default(),
+                ),
+                1 => fake::anthropic_turn(
+                    &[],
+                    &[Call(
+                        "call_dup_bg",
+                        "Task",
+                        json!({"description": "child 1B", "prompt": "CHILD_ONE_B", "run_in_background": true}),
+                    )],
+                    Tokens::default(),
+                ),
+                2 => fake::anthropic_turn(&["Prompt 1 done."], &[], Tokens::default()),
+                // Prompt 2 reuses BOTH provider call ids ("call_dup" and "call_dup_bg")!
+                3 => fake::anthropic_turn(
+                    &[],
+                    &[Call("call_dup", "Task", json!({"description": "child 2", "prompt": "CHILD_TWO"}))],
+                    Tokens::default(),
+                ),
+                4 => fake::anthropic_turn(
+                    &[],
+                    &[Call("call_dup_bg", "Glob", json!({"pattern": "*.none"}))],
+                    Tokens::default(),
+                ),
+                _ => fake::anthropic_turn(&["Prompt 2 done."], &[], Tokens::default()),
+            }
+        }
+    });
+
+    let mut config = Config::new(Format::Anthropic, &model.url, Secret::new("k"), "sonnet");
+    config.cwd = dir.clone();
+    config.claude_home = None;
+    let (tx, rx) = mpsc::channel();
+    let tx = std::sync::Mutex::new(tx);
+    let wake = Arc::new(move || {
+        let _ = tx.lock().unwrap().send(());
+    });
+    let file = dir.join("parent.jsonl");
+    let s = Arc::new(Session::open_file("parent", config, &file, wake).unwrap());
+
+    let approve_children = |sess: &Session| {
+        for c in sess.children() {
+            for ask in &c.asks {
+                sess.answer_child(&c.id, &ask.id, Answer::Once);
+            }
+        }
+    };
+
+    // Prompt 1: Child 1A starts bash_1 immediately; Child 1B stays gated in the background.
+    let _p1 = s.send("prompt one");
+    until(&s, &rx, "prompt 1 idle with bash_1 running", |events, sess| {
+        approve_children(sess);
+        idle(events, sess) && dir.join("ready_1").exists()
+    });
+
+    // Prompt 2: reuses call ids "call_dup" (launching Child 2 -> bash_2) and "call_dup_bg".
+    let p2 = s.send("prompt two");
+    until(&s, &rx, "prompt 2 idle with bash_2 running", |events, sess| {
+        approve_children(sess);
+        idle(events, sess) && dir.join("ready_2").exists()
+    });
+
+    // Now release Child 1B (launched by Prompt 1 under "call_dup_bg") AFTER Prompt 2 reused "call_dup_bg".
+    // Child 1B starts bash_3, which must carry Prompt 1's launch identity rather than Prompt 2's.
+    release_child1b.send(()).unwrap();
+    until(&s, &rx, "child 1B finishes and starts bash_3", |_, sess| {
+        approve_children(sess);
+        dir.join("ready_1b").exists()
+            && sess.children().iter().any(|c| c.title == "child 1B" && c.state == ChildState::Done)
+            && !sess.is_running()
+    });
+
+    // Undo ONLY Prompt 2: Child 2's bash_2 must be ended, while BOTH Prompt 1 shells (bash_1 and bash_3) MUST survive!
+    s.stage_undo(&p2, false).unwrap();
+    claude_switch_agent::tools::shells::wait_closing(Duration::from_secs(5));
+
+    std::fs::write(dir.join("release_1"), "1").unwrap();
+    std::fs::write(dir.join("release_1b"), "1").unwrap();
+    std::fs::write(dir.join("release_2"), "1").unwrap();
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while (!dir.join("survived_1").exists() || !dir.join("survived_1b").exists()) && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    std::thread::sleep(Duration::from_millis(200));
+
+    assert!(
+        dir.join("survived_1").exists(),
+        "undoing Prompt 2 must NOT kill Prompt 1's child shell even when call_dup was reused: {:?}",
+        s.shells()
+    );
+    assert!(
+        dir.join("survived_1b").exists(),
+        "undoing Prompt 2 must NOT kill Prompt 1's late-starting child shell when call_dup_bg was reused: {:?}",
+        s.shells()
+    );
+    assert!(
+        !dir.join("escaped_2").exists(),
+        "undoing Prompt 2 MUST still kill Prompt 2's own child shell: {:?}",
+        s.shells()
+    );
+    drop(s);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn stop_does_not_leave_child_running_when_racing_task_start() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let dir = std::env::temp_dir().join(format!("cs-stop-race-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let child_called_after_stop = Arc::new(AtomicBool::new(false));
+    let stopped_flag = Arc::new(AtomicBool::new(false));
+    let child_flag = child_called_after_stop.clone();
+    let stop_check = stopped_flag.clone();
+    let model = FakeModel::start_dynamic(move |req| {
+        let json = req.json();
+        let sys = json["system"].to_string();
+        if sys.contains("You are a subagent:") {
+            if stop_check.load(Ordering::Acquire) {
+                // Allow a child that already sent its HTTP request before Stop finished,
+                // but never a second round after Stop has settled.
+                if json["messages"].as_array().is_some_and(|a| a.len() > 1) {
+                    child_flag.store(true, Ordering::Release);
+                }
+            }
+            return fake::anthropic_turn(&[], &[Call("g1", "Glob", json!({"pattern": "*.rs"}))], Tokens::default());
+        }
+        fake::anthropic_turn(
+            &[],
+            &[Call("t1", "Task", json!({"description": "race child", "prompt": "List files"}))],
+            Tokens::default(),
+        )
+    });
+
+    for round in 0..10 {
+        stopped_flag.store(false, Ordering::Release);
+        let history = dir.join(format!("race_{round}.jsonl"));
+        let mut cfg = Config::new(Format::Anthropic, &model.url, Secret::new("test-key"), "sonnet");
+        cfg.cwd = dir.clone();
+        cfg.system_prompt = "Parent.".into();
+        cfg.claude_home = None;
+        cfg.wake = true;
+        let (tx, rx) = std::sync::mpsc::channel();
+        let s = Session::open_file(
+            format!("race_{round}"),
+            cfg,
+            &history,
+            Arc::new(move || {
+                let _ = tx.send(());
+            }),
+        )
+        .unwrap();
+        s.send("Start a subagent");
+        std::thread::sleep(Duration::from_millis((round as u64) * 3));
+        s.stop();
+        stopped_flag.store(true, Ordering::Release);
+        until(&s, &rx, "parent and children settled after Stop", |_, sess| {
+            !sess.is_running() && !sess.is_asking() && !sess.has_active_children()
+        });
+        assert!(!s.has_active_children(), "round {round}: Stop must leave no active child running: {:?}", s.children());
+        s.close();
+        drop(s);
+    }
+    assert!(
+        !child_called_after_stop.load(Ordering::Acquire),
+        "a child whose parent was Stopped must not continue running additional tool rounds"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
