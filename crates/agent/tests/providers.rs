@@ -390,7 +390,7 @@ fn openrouter() {
     assert_eq!(r[0].header("authorization"), Some(bearer().as_str()));
     let body = r[0].json();
     assert!(body.to_string().contains("cache_control"), "a Claude model's cache goes by marks: {body}");
-    assert_eq!(body["reasoning"]["effort"], "high");
+    assert_eq!(body["reasoning"]["effort"], "medium", "claude-sonnet-5.5 defaults to medium effort");
     assert!(body.get("user").is_none() && body.get("session_id").is_none(), "{body}");
 }
 
