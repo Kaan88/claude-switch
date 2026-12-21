@@ -1656,6 +1656,7 @@ fn b8_move_open_native_tab_refuses_while_ordinary_background_shell_runs() {
         pattern: "*".into(),
         folder: Some(dir_a.display().to_string()),
         fingerprint: None,
+        disabled: false,
     });
     let id = "ses_b8_shell";
     write_production_native_transcript(&roots, &dir_a, id, &[("Init", "Ready")], "claude-sonnet-4-6");
@@ -1916,12 +1917,14 @@ fn b18_b20_wide_saved_runner_rule_dropped_with_notice_and_replaced_mcp_server_in
         kind: config::NativeRuleKind::Command,
         pattern: "python".into(),
         fingerprint: None,
+        disabled: false,
     });
     st.config.native_agent.rules.push(config::NativeRule {
         folder: Some(project.display().to_string()),
         kind: config::NativeRuleKind::McpServer,
         pattern: "tools".into(),
         fingerprint: Some(v1.fingerprint()),
+        disabled: false,
     });
     // Also include a legacy unbound MCP rule with fingerprint: None — must NOT authorize calls!
     st.config.native_agent.rules.push(config::NativeRule {
@@ -1929,6 +1932,7 @@ fn b18_b20_wide_saved_runner_rule_dropped_with_notice_and_replaced_mcp_server_in
         kind: config::NativeRuleKind::McpTool,
         pattern: "tools/run".into(),
         fingerprint: None,
+        disabled: false,
     });
 
     let id = "ses_b18_b20_ui";
@@ -1936,14 +1940,12 @@ fn b18_b20_wide_saved_runner_rule_dropped_with_notice_and_replaced_mcp_server_in
     rescan(&mut st);
 
     let tab_id = st.open_native_session_sync(&project, id.into(), Some("claude-sonnet-4-6".into())).unwrap();
-    // 1. Wide `python` rule was dropped from config AND surfaced a user-visible notice!
+    // 1. Wide `python` rule is switched OFF (NOT deleted!) and surfaces a user-visible notice (Blocker 13)!
+    let py_rule = st.config.native_agent.rules.iter().find(|r| r.pattern == "python").expect("rule kept for review");
+    assert!(py_rule.disabled, "uncertain wide runner rule must be switched off, not deleted");
     assert!(
-        !st.config.native_agent.rules.iter().any(|r| r.pattern == "python"),
-        "wide runner rule must be dropped on load"
-    );
-    assert!(
-        st.info.as_ref().is_some_and(|i| i.title().contains("unsafe") && i.message().contains("python")),
-        "dropping wide saved command rules must notify the user: {:?}",
+        st.info.as_ref().is_some_and(|i| i.title().contains("uncertain") && i.message().contains("python")),
+        "switching off uncertain saved command rules must notify the user: {:?}",
         st.info
     );
 
@@ -3134,4 +3136,91 @@ fn cause_c_blocker10_blocker12_restore_old_saved_tab_after_move_and_url_path_cas
     assert_eq!(moved_tab.folder.as_deref(), Some(dir_a.as_path()));
     let moved_id = moved_tab.id;
     st.close_tab_now(moved_id);
+}
+
+/// Cause D (Required test — Blocker 13): Loading an old `config.json` with mixed rules:
+/// - Safe exact runner rule (`python --version`) and safe subcommand rule (`cargo test`) stay ACTIVE.
+/// - Uncertain wide runner rule (`python`) in `folder_a` is switched OFF (`disabled: true`), NEVER
+///   deleted, persisted as disabled, and displayed in Settings › Native agent.
+/// - Uncertain rules belonging to ANOTHER folder (`folder_b`) are NOT touched at all!
+/// - Hyphenated external binary (`git-lfs -X fetch`) compares arguments literally even in PowerShell.
+#[test]
+fn cause_d_old_config_with_mixed_rules_disables_uncertain_without_deleting_or_touching_other_folders() {
+    use claude_switch_agent::command_safety::Shell;
+
+    let scratch = crate::testing::Scratch::created("cs-cause-d-mixed-cfg");
+    let roots = Roots { home: scratch.join("home"), appdata: scratch.join("appdata") };
+    let folder_a = scratch.join("proj-a");
+    let folder_b = scratch.join("proj-b");
+    std::fs::create_dir_all(&folder_a).unwrap();
+    std::fs::create_dir_all(&folder_b).unwrap();
+    std::fs::create_dir_all(roots.config_file().parent().unwrap()).unwrap();
+
+    // Write a legacy config.json (no `disabled` field at all) with mixed rules across two folders.
+    let legacy_json = serde_json::json!({
+        "nativeAgent": {
+            "endpoints": [{
+                "name": "GW",
+                "format": "anthropic",
+                "baseUrl": "http://127.0.0.1:9/v1",
+                "models": [{"id": "test-model"}]
+            }],
+            "rules": [
+                {"folder": folder_a, "kind": "command", "pattern": "python"},
+                {"folder": folder_a, "kind": "command", "pattern": "python --version"},
+                {"folder": folder_a, "kind": "command", "pattern": "cargo test"},
+                {"folder": folder_a, "kind": "command", "pattern": "git-lfs -X fetch"},
+                {"folder": folder_b, "kind": "command", "pattern": "bash -c"}
+            ]
+        }
+    });
+    std::fs::write(roots.config_file(), serde_json::to_string_pretty(&legacy_json).unwrap()).unwrap();
+
+    let mut st = AppState::new(Source::Real(roots.clone()), None, Default::default());
+    let id_a = "ses_cause_d_mixed_a";
+    write_production_native_transcript(&roots, &folder_a, id_a, &[("Check", "Ok")], "test-model");
+    rescan(&mut st);
+
+    let tab_id = st.open_native_session_sync(&folder_a, id_a.into(), Some("test-model".into())).unwrap();
+
+    // 1. ALL 5 rules are STILL present (NONE deleted!).
+    assert_eq!(st.config.native_agent.rules.len(), 5, "no legacy rule may be deleted");
+    // 2. Folder A's uncertain `python` rule is switched OFF (`disabled: true`) and persisted.
+    let py_a = st.config.native_agent.rules.iter().find(|r| r.pattern == "python").unwrap();
+    assert!(py_a.disabled, "uncertain `python` in folder_a must be switched off");
+    // 3. Safe rules in folder A stay active (`disabled: false`).
+    let py_ver = st.config.native_agent.rules.iter().find(|r| r.pattern == "python --version").unwrap();
+    let cargo_t = st.config.native_agent.rules.iter().find(|r| r.pattern == "cargo test").unwrap();
+    assert!(!py_ver.disabled && !cargo_t.disabled);
+    // 4. Folder B's rule (`bash -c`) was NOT touched when opening folder A!
+    let bash_b = st.config.native_agent.rules.iter().find(|r| r.pattern == "bash -c").unwrap();
+    assert!(!bash_b.disabled, "rules of OTHER folders must NOT be touched");
+
+    // 5. Verify live rules enforcement in folder A.
+    let native_a = st.tabs.get(tab_id).unwrap().native.clone().unwrap();
+    let loaded_rules = st.native_rules(&folder_a, &native_a);
+    assert!(loaded_rules.allows(&folder_a, Shell::Bash, "Bash", &serde_json::json!({"command": "python --version"})));
+    assert!(
+        !loaded_rules.allows(&folder_a, Shell::Bash, "Bash", &serde_json::json!({"command": "python evil.py"})),
+        "switched-off `python` rule must not authorize arbitrary scripts"
+    );
+    assert!(loaded_rules.allows(&folder_a, Shell::Bash, "Bash", &serde_json::json!({"command": "cargo test --lib"})));
+    assert!(loaded_rules.allows(
+        &folder_a,
+        Shell::PowerShell,
+        "Bash",
+        &serde_json::json!({"command": "git-lfs -X fetch"})
+    ));
+    assert!(
+        !loaded_rules.allows(&folder_a, Shell::PowerShell, "Bash", &serde_json::json!({"command": "git-lfs -x fetch"})),
+        "hyphenated external binary args must compare literally in PowerShell"
+    );
+
+    // 6. Reload config.json from disk and verify disabled state persisted!
+    let reloaded = config::load(&roots);
+    assert_eq!(reloaded.native_agent.rules.len(), 5);
+    assert!(reloaded.native_agent.rules.iter().find(|r| r.pattern == "python").unwrap().disabled);
+    assert!(!reloaded.native_agent.rules.iter().find(|r| r.pattern == "bash -c").unwrap().disabled);
+
+    st.close_tab_now(tab_id);
 }

@@ -200,13 +200,168 @@ pub fn valid_path(glob: &str) -> bool {
     globset::Glob::new(&glob.replace('\\', "/")).is_ok()
 }
 
-/// Whether a command prefix would let anything run: a program that runs whatever it is given,
-/// with nothing after it that says what (`python`, `bash -c`, `powershell -NoProfile -Command`),
-/// while still allowing pinned script invocations like `python script.py --fast` (B18).
+/// Programs whose subcommands execute arbitrary code/programs: saved ONLY as exact full commands
+/// and rejected when unconstrained (no target command/script after the subcommand) (Blocker 13).
+const RUNNER_SUBCOMMANDS: &[(&str, &str)] = &[
+    ("uv", "run"),
+    ("uv", "tool"),
+    ("pnpm", "dlx"),
+    ("pnpm", "exec"),
+    ("npm", "exec"),
+    ("yarn", "dlx"),
+    ("yarn", "exec"),
+    ("docker", "run"),
+    ("docker", "exec"),
+    ("podman", "run"),
+    ("podman", "exec"),
+    ("kubectl", "exec"),
+    ("kubectl", "run"),
+    ("cargo", "run"),
+    ("go", "run"),
+    ("gh", "api"),
+    ("gh", "extension"),
+    ("dotnet", "run"),
+    ("dotnet", "exec"),
+    ("poetry", "run"),
+    ("pipenv", "run"),
+    ("bundle", "exec"),
+    ("nix", "run"),
+    ("nix", "shell"),
+];
+
+/// Safe read-only informational flags that are safe even on a runner when saved as an exact
+/// command (e.g. `python --version`, `node -v`, `bash --version`) (Blocker 13).
+const SAFE_INFO_FLAGS: &[&str] = &["--version", "-V", "-v", "--help", "-h", "-?"];
+
+/// Known safe single-word commands that may be saved as a 1-word prefix; every unknown command is
+/// saved ONLY as an exact full command (Blocker 13).
+const SAFE_ONE_WORD: &[&str] = &[
+    "ls",
+    "dir",
+    "pwd",
+    "echo",
+    "cat",
+    "head",
+    "tail",
+    "wc",
+    "grep",
+    "rg",
+    "diff",
+    "stat",
+    "file",
+    "which",
+    "where",
+    "whoami",
+    "hostname",
+    "date",
+    "uname",
+    "rustc",
+    "rustfmt",
+    "tsc",
+    "eslint",
+    "prettier",
+    "jest",
+    "vitest",
+    "pytest",
+    "mypy",
+    "ruff",
+    "black",
+    "flake8",
+    "gofmt",
+    "golangci-lint",
+    "clang-format",
+    "cmake",
+    "ninja",
+    "ctest",
+    "msbuild",
+    "rm",
+];
+
+/// Explicit allowlist of built-in PowerShell cmdlets whose `-Parameter` names PowerShell resolves
+/// case-insensitively. External programs — even hyphenated ones like `git-lfs` or `my-tool` —
+/// are NOT in this list and always have their arguments compared literally (Blocker 13).
+const POWERSHELL_CMDLETS: &[&str] = &[
+    "get-childitem",
+    "set-location",
+    "get-location",
+    "get-content",
+    "set-content",
+    "add-content",
+    "clear-content",
+    "select-string",
+    "where-object",
+    "foreach-object",
+    "sort-object",
+    "group-object",
+    "measure-object",
+    "select-object",
+    "format-table",
+    "format-list",
+    "out-string",
+    "test-path",
+    "resolve-path",
+    "join-path",
+    "split-path",
+    "get-item",
+    "get-itemproperty",
+    "new-item",
+    "copy-item",
+    "move-item",
+    "rename-item",
+    "remove-item",
+    "get-date",
+    "write-output",
+    "write-host",
+    "convertfrom-json",
+    "convertto-json",
+    "get-process",
+    "get-service",
+    "get-command",
+    "get-help",
+    "get-member",
+    "compare-object",
+    "get-filehash",
+    "test-connection",
+    "invoke-restmethod",
+    "invoke-webrequest",
+];
+
+/// Whether a command prefix would let anything run: a runner program (`python`, `bash -c`,
+/// `powershell -NoProfile -Command`) or runner subcommand (`uv run`, `pnpm dlx`, `docker exec`)
+/// with nothing pinned after it, while still permitting safe exact info invocations (`python --version`)
+/// and pinned scripts (`python script.py --fast`) (B18, Blocker 13).
 pub fn runs_anything(prefix: &str) -> bool {
     let words = split(prefix);
     let Some(program) = words.first() else { return true };
-    RUNNERS.contains(&program_name(program).as_str()) && words[1..].iter().all(|w| w.starts_with('-'))
+    let prog = program_name(program);
+    if RUNNERS.contains(&prog.as_str()) {
+        if words.len() == 2 && SAFE_INFO_FLAGS.contains(&words[1].as_str()) {
+            return false;
+        }
+        return words[1..].iter().all(|w| w.starts_with('-'));
+    }
+    if let Some(sub) = words.get(1)
+        && RUNNER_SUBCOMMANDS.iter().any(|(p, s)| *p == prog && *s == sub.to_ascii_lowercase())
+    {
+        return words[2..].iter().all(|w| w.starts_with('-'));
+    }
+    false
+}
+
+/// Whether a saved command rule is too broad / uncertain to enforce automatically and should be
+/// switched off (not deleted) for user review in Settings › Native agent (Blocker 13).
+pub fn is_uncertain_rule(pattern: &str) -> bool {
+    let words = split(pattern);
+    if words.is_empty() || runs_anything(pattern) {
+        return true;
+    }
+    let prog = program_name(&words[0]);
+    // A bare 1-word rule for a multi-command tool (`git`, `cargo`, `docker`) or an unknown
+    // program (e.g. `my-wrapper`) saved by an older version is uncertain: disable for review.
+    if words.len() == 1 && !SAFE_ONE_WORD.contains(&prog.as_str()) && !is_powershell_cmdlet(&words[0]) {
+        return true;
+    }
+    false
 }
 
 /// Whether a plain command's program is one of [`LEAVE_SANDBOX`], or a runner wrapping one.
@@ -260,30 +415,31 @@ impl Rules {
         Self::new_checked(commands, paths, folder_edits).0
     }
 
-    /// Like [`Self::new`], returning any saved command rules that were dropped because they are
-    /// too wide (`runs_anything`) so callers can notify the user (B18).
+    /// Like [`Self::new`], returning any saved command rules that were switched off because they
+    /// are too wide or uncertain (`is_uncertain_rule`) so callers can disable them non-destructively
+    /// and notify the user (B18, Blocker 13).
     pub fn new_checked(commands: &[String], paths: &[String], folder_edits: bool) -> (Rules, Vec<String>) {
         let mut rules = Rules { folder_edits, ..Rules::default() };
-        let mut dropped = Vec::new();
+        let mut uncertain = Vec::new();
         for c in commands {
-            if !rules.add_command(c) && !c.trim().is_empty() && runs_anything(c) {
-                dropped.push(c.clone());
+            if !rules.add_command(c) && !c.trim().is_empty() && is_uncertain_rule(c) {
+                uncertain.push(c.clone());
             }
         }
         for p in paths {
             rules.add_path(p);
         }
-        (rules, dropped)
+        (rules, uncertain)
     }
 
     pub fn shared(self) -> SharedRules {
         Arc::new(LiveRules { rules: RwLock::new(self), ..Default::default() })
     }
 
-    /// Adds a command prefix rule. Returns `false` and refuses to install it if empty or if
-    /// [`runs_anything`] rejects it as an unconstrained runner prefix (B18).
+    /// Adds a command rule. Returns `false` and refuses to install it if empty or if
+    /// [`is_uncertain_rule`] rejects it as an unconstrained runner or bare unknown prefix (B18, Blocker 13).
     pub fn add_command(&mut self, prefix: &str) -> bool {
-        if runs_anything(prefix) {
+        if is_uncertain_rule(prefix) {
             return false;
         }
         let words = split(prefix);
@@ -348,7 +504,7 @@ impl Rules {
                 }
                 let Some(commands) = checked.commands else { return false };
                 ((self.shell || self.all_tools) && !leaves && !names_private && !bash::outside(input))
-                    || commands.iter().all(|words| self.commands.iter().any(|prefix| starts_with(shell, words, prefix)))
+                    || commands.iter().all(|words| self.commands.iter().any(|rule| matches_command(shell, words, rule)))
             }
             "Write" | "Edit" => {
                 let Some(rel) = input["file_path"].as_str().and_then(|p| inside(cwd, p)) else { return false };
@@ -387,8 +543,8 @@ impl Rules {
                 let mut out: Vec<String> = Vec::new();
                 for words in &commands {
                     let prefix = join(&prefix_of(words));
-                    // Never offer or save an unconstrained runner prefix (`python`, `bash -c`, etc.) (B18).
-                    if runs_anything(&prefix) {
+                    // Never offer or save an unconstrained runner or uncertain rule (B18, Blocker 13).
+                    if is_uncertain_rule(&prefix) {
                         return Vec::new();
                     }
                     if !out.contains(&prefix) {
@@ -462,23 +618,58 @@ const WITH_COMMANDS: &[&str] = &[
     "svn",
 ];
 
-/// The words a saved prefix keeps of a command: the program and, for a program with commands of
-/// its own, the first one; a runner keeps every word.
+/// The words a saved rule keeps of a command (Blocker 13):
+/// - Known runners (`RUNNERS`) and runner subcommands (`uv run`, `pnpm dlx`, `docker exec`, ...)
+///   keep the exact full command.
+/// - Known subcommand tools (`WITH_COMMANDS`) with a safe non-runner subcommand keep `[prog, sub]`.
+/// - Known safe single-word tools (`SAFE_ONE_WORD`) and built-in PowerShell cmdlets keep `[prog]`.
+/// - Everything UNKNOWN is ONLY saved as an exact full command (`words.to_vec()`).
 fn prefix_of(words: &[String]) -> Vec<String> {
     let program = program_name(&words[0]);
     if RUNNERS.contains(&program.as_str()) {
         return words.to_vec();
     }
     if WITH_COMMANDS.contains(&program.as_str()) {
-        // `git status` keeps its command; `git -c x=y …` or `cargo +nightly …` keeps every word,
-        // since the options before the command can change what runs.
+        // `git status` keeps its subcommand; runner subcommands (`uv run`, `pnpm dlx`, ...) and
+        // pre-subcommand options (`git -c x=y …`, `cargo +nightly …`) keep the exact full command.
         return match words.get(1) {
-            Some(sub) if is_subcommand(sub) => words[..2].to_vec(),
+            Some(sub)
+                if is_subcommand(sub)
+                    && !RUNNER_SUBCOMMANDS.iter().any(|(p, s)| *p == program && *s == sub.as_str()) =>
+            {
+                words[..2].to_vec()
+            }
             Some(_) => words.to_vec(),
             None => words[..1].to_vec(),
         };
     }
-    words[..1].to_vec()
+    if SAFE_ONE_WORD.contains(&program.as_str()) || is_powershell_cmdlet(&words[0]) {
+        return words[..1].to_vec();
+    }
+    // Unknown command: NEVER truncate to a 1-word prefix; save only as exact full command!
+    words.to_vec()
+}
+
+/// Whether `rule` may match as a command prefix (known safe 1-word command, built-in PowerShell
+/// cmdlet, or known safe `[prog, sub]` pair). Runners, runner subcommands, and unknown commands
+/// always match ONLY the exact full command (`words.len() == rule.len()`).
+fn allows_prefix_match(rule: &[String]) -> bool {
+    let Some(first) = rule.first() else { return false };
+    let prog = program_name(first);
+    if RUNNERS.contains(&prog.as_str()) {
+        return false;
+    }
+    if rule.len() == 1 {
+        return SAFE_ONE_WORD.contains(&prog.as_str()) || is_powershell_cmdlet(first);
+    }
+    if rule.len() == 2
+        && WITH_COMMANDS.contains(&prog.as_str())
+        && is_subcommand(&rule[1])
+        && !RUNNER_SUBCOMMANDS.iter().any(|(p, s)| *p == prog && *s == rule[1].as_str())
+    {
+        return true;
+    }
+    false
 }
 
 fn is_subcommand(word: &str) -> bool {
@@ -498,17 +689,11 @@ fn program_name(word: &str) -> String {
     name
 }
 
-/// True when `word` is a PowerShell Verb-Noun cmdlet name (no path separator, no file extension,
-/// contains `-`, ASCII alphanumeric/hyphen). PowerShell resolves its own cmdlets and their
-/// `-Parameter` flags case-insensitively, whereas external executables & their options are
-/// compared literally per platform (B18).
+/// True ONLY when `word` is an explicitly known built-in PowerShell cmdlet (`POWERSHELL_CMDLETS`).
+/// Hyphenated external executables (`git-lfs`, `docker-compose`, `my-tool`) return `false` so
+/// their arguments are always compared literally even in PowerShell (Blocker 13).
 fn is_powershell_cmdlet(word: &str) -> bool {
-    !has_folder(word)
-        && !word.contains('.')
-        && word.contains('-')
-        && word.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
-        && !word.starts_with('-')
-        && !word.ends_with('-')
+    !has_folder(word) && POWERSHELL_CMDLETS.contains(&word.to_ascii_lowercase().as_str())
 }
 
 /// Compares program identity (word 0) according to platform semantics (B18):
@@ -532,6 +717,14 @@ fn same_program(shell: Shell, w: &str, p: &str) -> bool {
         norm(w) == norm(p)
     } else {
         w == p
+    }
+}
+
+fn matches_command(shell: Shell, words: &[String], rule: &[String]) -> bool {
+    if allows_prefix_match(rule) {
+        starts_with(shell, words, rule)
+    } else {
+        words.len() == rule.len() && starts_with(shell, words, rule)
     }
 }
 
@@ -772,6 +965,47 @@ mod tests {
         assert_eq!(dropped, vec!["python".to_owned(), "bash -c".to_owned()]);
         assert!(!loaded.allows(&cwd, Shell::Bash, "Bash", &bash_call("python evil.py")));
         assert!(loaded.allows(&cwd, Shell::Bash, "Bash", &bash_call("cargo test --lib")));
+
+        // 3. Blocker 13: hyphenated external binaries (`git-lfs`, `my-tool`) are NOT treated as
+        //    PowerShell cmdlets — their flags compare literally even in PowerShell!
+        let ext_rules = Rules::new(&["git-lfs -X fetch".into(), "my-tool --Check all".into()], &[], false);
+        assert!(ext_rules.allows(&cwd, Shell::PowerShell, "Bash", &bash_call("git-lfs -X fetch")));
+        assert!(
+            !ext_rules.allows(&cwd, Shell::PowerShell, "Bash", &bash_call("git-lfs -x fetch")),
+            "hyphenated external program flags must compare literally in PowerShell"
+        );
+        assert!(ext_rules.allows(&cwd, Shell::PowerShell, "Bash", &bash_call("my-tool --Check all")));
+        assert!(
+            !ext_rules.allows(&cwd, Shell::PowerShell, "Bash", &bash_call("my-tool --check all")),
+            "unknown hyphenated external tool flags must compare literally in PowerShell"
+        );
+
+        // 4. Unknown commands are saved ONLY as exact full commands, never truncated to a 1-word prefix,
+        //    and match ONLY the exact full command (never extra arguments).
+        assert_eq!(
+            Rules::would_save(&cwd, Shell::Bash, "Bash", &bash_call("my-custom-tool --check src")),
+            vec!["my-custom-tool --check src"]
+        );
+        assert!(
+            !ext_rules.allows(&cwd, Shell::PowerShell, "Bash", &bash_call("my-tool --Check all --extra")),
+            "unknown exact command rule must NOT match extra trailing arguments"
+        );
+
+        // 5. Safe exact info-only runner invocations (`python --version`) are allowed & matched
+        //    EXACTLY, while runner subcommands (`uv run`, `pnpm dlx`) require full exact commands!
+        let (safe_runner, dropped_safe) =
+            Rules::new_checked(&["python --version".into(), "uv run".into(), "pnpm dlx".into()], &[], false);
+        assert_eq!(dropped_safe, vec!["uv run".to_owned(), "pnpm dlx".to_owned()]);
+        assert!(safe_runner.allows(&cwd, Shell::Bash, "Bash", &bash_call("python --version")));
+        assert!(
+            !safe_runner.allows(&cwd, Shell::Bash, "Bash", &bash_call("python --version evil.py")),
+            "exact runner rule must NOT match extra arguments"
+        );
+        assert_eq!(
+            Rules::would_save(&cwd, Shell::Bash, "Bash", &bash_call("uv run pytest tests")),
+            vec!["uv run pytest tests"]
+        );
+        assert!(Rules::would_save(&cwd, Shell::Bash, "Bash", &bash_call("uv run")).is_empty());
     }
 
     #[cfg(unix)]

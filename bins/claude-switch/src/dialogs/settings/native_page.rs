@@ -886,19 +886,22 @@ fn rule_rows(st: &AppState) -> Vec<Row> {
         return rows;
     }
     for (i, r) in rules.iter().enumerate().take(SHOWN_RULES) {
-        let what = match r.kind {
-            NativeRuleKind::Command => format!("Commands starting with {}", r.pattern),
+        let base_what = match r.kind {
+            NativeRuleKind::Command => format!("Command rule: {}", r.pattern),
             NativeRuleKind::McpTool => format!("MCP tool {}", r.pattern),
             NativeRuleKind::McpServer => format!("Every tool from {}", r.pattern),
             NativeRuleKind::Shell => "All shell commands".into(),
             NativeRuleKind::AllTools => "All tools".into(),
             NativeRuleKind::Path => format!("Edits of {}", r.pattern),
         };
+        let what = if r.disabled { format!("{base_what} (disabled)") } else { base_what };
         let place = match &r.folder {
             Some(f) => format!("In {f}"),
             None => "In every folder".to_owned(),
         };
-        rows.push(Row::action(RULE + i as u32, what, "Remove").help(place));
+        let help =
+            if r.disabled { format!("{place} · Switched off (uncertain rule — review or remove)") } else { place };
+        rows.push(Row::action(RULE + i as u32, what, "Remove").help(help));
     }
     if rules.len() > SHOWN_RULES {
         rows.push(Row::header(format!("{} more not shown", rules.len() - SHOWN_RULES)));

@@ -272,38 +272,20 @@ pub enum RuleKind {
     Path,
 }
 
-/// Canonical, filesystem-appropriate folder identity for permission grants and project MCP
-/// approvals, kept separate from [`crate::sessions::folder_key`] (display grouping) (B19).
+/// Filesystem folder identity for permission grants, project MCP approvals, and project memory
+/// ownership, kept separate from [`crate::sessions::folder_key`] (display grouping) (B19, Blocker 14).
 ///
-/// Fails closed (`None`) when `path` is empty or cannot be canonicalized. Preserves exact case
-/// on case-sensitive Unix filesystems so `Project` and `project` never share grants; normalizes
-/// case and separators on Windows.
+/// Uses the operating system's real directory identity (`GetFileInformationByHandle` volume +
+/// file index on Windows; `dev + ino` on Unix) so two case-sensitive directories (`Project` vs
+/// `project`) on Linux OR on case-sensitive Windows NTFS folders NEVER share grants.
+/// Fails closed (`None`) when `path` is empty, does not exist as a directory, or cannot be opened.
 pub fn permission_folder_key(path: &std::path::Path) -> Option<String> {
     if path.as_os_str().is_empty() {
         return None;
     }
-    let real = std::fs::canonicalize(path).ok()?;
-    let raw = real.to_str()?;
-    #[cfg(windows)]
-    {
-        let stripped = raw
-            .strip_prefix(r"\\?\UNC\")
-            .map(|rest| format!(r"\\{rest}"))
-            .unwrap_or_else(|| raw.strip_prefix(r"\\?\").unwrap_or(raw).to_owned());
-        let mut s = stripped.replace('\\', "/").to_ascii_lowercase();
-        while s.len() > 3 && s.ends_with('/') {
-            s.pop();
-        }
-        Some(s)
-    }
-    #[cfg(not(windows))]
-    {
-        let mut s = raw.to_owned();
-        while s.len() > 1 && s.ends_with('/') {
-            s.pop();
-        }
-        Some(s)
-    }
+    let id = crate::util::dir_id(path)?;
+    let key = id.key();
+    (!key.is_empty()).then_some(key)
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -315,6 +297,9 @@ pub struct Rule {
     /// Required server fingerprint for [`RuleKind::McpServer`] and [`RuleKind::McpTool`] grants so
     /// replacing a server behind the same name invalidates old call authorizations (B20).
     pub fingerprint: Option<String>,
+    /// Switched off without deleting when an older saved rule is too broad/uncertain to enforce
+    /// automatically; shown in Settings › Native agent so the user can review or remove it (Blocker 13).
+    pub disabled: bool,
 }
 
 impl Rule {
@@ -624,7 +609,8 @@ impl NativeAgent {
             }
             let fingerprint =
                 r["fingerprint"].as_str().map(str::trim).filter(|s| !s.is_empty() && s.len() <= 128).map(str::to_owned);
-            let rule = Rule { folder, kind, pattern: pattern.to_owned(), fingerprint };
+            let disabled = r["disabled"] == true;
+            let rule = Rule { folder, kind, pattern: pattern.to_owned(), fingerprint, disabled };
             if !rules.contains(&rule) {
                 rules.push(rule);
             }
@@ -736,11 +722,11 @@ impl NativeAgent {
         true
     }
 
-    /// The rules that hold in `folder`, as command prefixes and path globs.
+    /// The active (non-disabled) rules that hold in `folder`, as command rules and path globs.
     pub fn rules_for(&self, folder: &std::path::Path) -> (Vec<String>, Vec<String>) {
         let mut commands = Vec::new();
         let mut paths = Vec::new();
-        for r in self.rules.iter().filter(|r| r.holds_in(folder)) {
+        for r in self.rules.iter().filter(|r| !r.disabled && r.holds_in(folder)) {
             match r.kind {
                 RuleKind::Command => commands.push(r.pattern.clone()),
                 RuleKind::Path => paths.push(r.pattern.clone()),
@@ -782,6 +768,9 @@ impl NativeAgent {
                 let mut obj = json!({"folder": r.folder, "kind": kind, "pattern": r.pattern});
                 if let Some(fp) = &r.fingerprint {
                     obj["fingerprint"] = json!(fp);
+                }
+                if r.disabled {
+                    obj["disabled"] = json!(true);
                 }
                 obj
             })
@@ -993,22 +982,43 @@ mod tests {
                     kind: RuleKind::Command,
                     pattern: "cargo build".into(),
                     fingerprint: None,
+                    disabled: false,
                 },
                 Rule {
                     folder: Some(folder.into()),
                     kind: RuleKind::McpTool,
                     pattern: "browse/click".into(),
                     fingerprint: Some("fp-browse-v1".into()),
+                    disabled: false,
                 },
                 Rule {
                     folder: Some(folder.into()),
                     kind: RuleKind::McpServer,
                     pattern: "workers".into(),
                     fingerprint: Some("fp-workers-v1".into()),
+                    disabled: false,
                 },
-                Rule { folder: Some(folder.into()), kind: RuleKind::Shell, pattern: "*".into(), fingerprint: None },
-                Rule { folder: Some(folder.into()), kind: RuleKind::AllTools, pattern: "*".into(), fingerprint: None },
-                Rule { folder: None, kind: RuleKind::Path, pattern: "docs/**".into(), fingerprint: None },
+                Rule {
+                    folder: Some(folder.into()),
+                    kind: RuleKind::Shell,
+                    pattern: "*".into(),
+                    fingerprint: None,
+                    disabled: false,
+                },
+                Rule {
+                    folder: Some(folder.into()),
+                    kind: RuleKind::AllTools,
+                    pattern: "*".into(),
+                    fingerprint: None,
+                    disabled: false,
+                },
+                Rule {
+                    folder: None,
+                    kind: RuleKind::Path,
+                    pattern: "docs/**".into(),
+                    fingerprint: None,
+                    disabled: false,
+                },
             ],
             ..NativeAgent::default()
         };
@@ -1047,6 +1057,7 @@ mod tests {
             kind: RuleKind::AllTools,
             pattern: "*".into(),
             fingerprint: None,
+            disabled: false,
         };
         assert!(rule.holds_in(&upper));
         assert!(!rule.holds_in(&lower), "Project rule must NOT hold in distinct folder project");
@@ -1065,6 +1076,52 @@ mod tests {
         let (run_lower, waiting_lower) = na.mcp_for(&lower);
         assert!(run_lower.is_empty(), "MCP startup approval in Project must NOT authorize project");
         assert_eq!(waiting_lower.len(), 1);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn cause_d_blocker14_windows_folder_identity_uses_dir_id_and_separates_case_sensitive_ntfs() {
+        let dir = crate::util::testing::TempDir::new("b14-win-dir-id");
+        let a = dir.0.join("folder-a");
+        let b = dir.0.join("folder-b");
+        std::fs::create_dir_all(&a).unwrap();
+        std::fs::create_dir_all(&b).unwrap();
+        let key_a = permission_folder_key(&a).expect("dir_id key for a");
+        let key_b = permission_folder_key(&b).expect("dir_id key for b");
+        assert!(key_a.starts_with("win:"), "Windows permission key must use filesystem dir_id: {key_a}");
+        assert_ne!(key_a, key_b);
+
+        // If the parent supports NTFS per-directory case sensitivity (`fsutil`), create both
+        // `Project` and `project` inside `cs_parent` and verify their dir_id keys and rules stay
+        // strictly isolated!
+        let cs_parent = dir.0.join("cs-root");
+        std::fs::create_dir_all(&cs_parent).unwrap();
+        let enabled = std::process::Command::new("fsutil")
+            .args(["file", "setCaseSensitiveInfo"])
+            .arg(&cs_parent)
+            .arg("enable")
+            .status()
+            .is_ok_and(|s| s.success());
+        if enabled {
+            let upper = cs_parent.join("Project");
+            let lower = cs_parent.join("project");
+            std::fs::create_dir(&upper).unwrap();
+            std::fs::create_dir(&lower).unwrap();
+            assert_ne!(
+                permission_folder_key(&upper),
+                permission_folder_key(&lower),
+                "case-sensitive Windows NTFS folders Project and project MUST have distinct folder identities"
+            );
+            let rule = Rule {
+                folder: Some(upper.to_str().unwrap().into()),
+                kind: RuleKind::AllTools,
+                pattern: "*".into(),
+                fingerprint: None,
+                disabled: false,
+            };
+            assert!(rule.holds_in(&upper));
+            assert!(!rule.holds_in(&lower), "rule for Project MUST NOT hold in case-sensitive sibling project");
+        }
     }
 
     #[test]

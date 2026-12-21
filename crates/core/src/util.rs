@@ -218,6 +218,25 @@ pub struct FileId {
     ino: u64,
 }
 
+impl FileId {
+    /// Stable opaque filesystem identity key (`volume + file index` on Windows, `dev + ino` on Unix)
+    /// used to separate folder permission grants across case-sensitive directories and symlinks (Blocker 14).
+    pub fn key(&self) -> String {
+        #[cfg(windows)]
+        {
+            format!("win:{:08x}:{:08x}:{:08x}", self.volume, self.index_high, self.index_low)
+        }
+        #[cfg(unix)]
+        {
+            format!("unix:{:016x}:{:016x}", self.dev, self.ino)
+        }
+        #[cfg(not(any(windows, unix)))]
+        {
+            String::new()
+        }
+    }
+}
+
 /// File identity of an already-opened handle.
 pub(crate) fn file_id(file: &std::fs::File) -> Option<FileId> {
     #[cfg(windows)]

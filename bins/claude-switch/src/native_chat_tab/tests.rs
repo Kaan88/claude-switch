@@ -1081,6 +1081,7 @@ fn always_is_kept_for_the_folder_and_reaches_its_other_tabs() {
         kind: NativeRuleKind::Command,
         pattern: "cargo build".into(),
         fingerprint: None,
+        disabled: false,
     };
     assert_eq!(st.config.native_agent.rules, vec![rule]);
     assert!(allows(&st, b, "Bash", &build), "the other tab in the folder has it");

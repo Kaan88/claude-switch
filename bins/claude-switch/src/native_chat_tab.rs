@@ -288,17 +288,20 @@ fn default_model(st: &AppState) -> Option<(String, String)> {
 }
 
 impl AppState {
-    /// The rules a native tab in `folder` runs by: Settings' rules for that folder and for every
-    /// folder, and the tab's own switch. Drops any overly wide saved runner prefixes (B18) and
-    /// ignores MCP grants that lack a server fingerprint (B20). Returns `(rules, dropped_commands)`.
+    /// The rules a native tab in `folder` runs by: Settings' active (non-disabled) rules for that
+    /// folder and for every folder, and the tab's own switch. Switches off any overly wide/uncertain
+    /// saved command rules non-destructively (Blocker 13) and ignores MCP grants that lack a server
+    /// fingerprint (B20). Returns `(rules, uncertain_commands)`.
     pub(crate) fn native_rules_checked(
         &self,
         folder: &Path,
         native: &NativeTab,
     ) -> (claude_switch_agent::rules::Rules, Vec<String>) {
         let (commands, paths) = self.config.native_agent.rules_for(folder);
-        let (mut rules, dropped) = claude_switch_agent::rules::Rules::new_checked(&commands, &paths, native.edits);
-        for r in self.config.native_agent.rules.iter().filter(|r| r.folder.is_some() && r.holds_in(folder)) {
+        let (mut rules, uncertain) = claude_switch_agent::rules::Rules::new_checked(&commands, &paths, native.edits);
+        for r in
+            self.config.native_agent.rules.iter().filter(|r| !r.disabled && r.folder.is_some() && r.holds_in(folder))
+        {
             match r.kind {
                 // Only load MCP grants bound to a server fingerprint; unbound legacy grants
                 // require reconfirmation so replacing a server never inherits old grants (B20).
@@ -320,7 +323,7 @@ impl AppState {
         rules.auto = native.auto && claude_switch_agent::sandbox::available().is_ok();
         rules.auto_network = native.network;
         rules.private = self.native_private_folders().iter().map(|p| p.to_string_lossy().into_owned()).collect();
-        (rules, dropped)
+        (rules, uncertain)
     }
 
     #[cfg(test)]
@@ -328,39 +331,55 @@ impl AppState {
         self.native_rules_checked(folder, native).0
     }
 
-    fn note_dropped_wide_rules(&mut self, dropped: Vec<String>) {
-        if dropped.is_empty() {
+    /// Switches off uncertain saved command rules for `folder` WITHOUT deleting them and WITHOUT
+    /// touching rules belonging to any other folder (Blocker 13). Switched-off rules remain visible
+    /// in Settings › Native agent so the user can review or remove them.
+    fn note_disabled_uncertain_rules(&mut self, folder: &Path, uncertain: Vec<String>) {
+        if uncertain.is_empty() {
             return;
         }
-        let mut uniq = dropped;
-        uniq.sort();
-        uniq.dedup();
-        self.config
-            .native_agent
-            .rules
-            .retain(|r| !(r.kind == NativeRuleKind::Command && claude_switch_agent::rules::runs_anything(&r.pattern)));
+        let mut newly_disabled = Vec::new();
+        for r in &mut self.config.native_agent.rules {
+            if !r.disabled
+                && r.kind == NativeRuleKind::Command
+                && r.holds_in(folder)
+                && claude_switch_agent::rules::is_uncertain_rule(&r.pattern)
+            {
+                r.disabled = true;
+                newly_disabled.push(r.pattern.clone());
+            }
+        }
+        if newly_disabled.is_empty() {
+            return;
+        }
+        newly_disabled.sort();
+        newly_disabled.dedup();
         self.save_config();
         self.warn(
-            "Dropped unsafe saved command rules",
+            "Switched off uncertain saved command rules",
             format!(
-                "Removed saved command rule(s) that were too broad to safely authorize arbitrary commands: {}. Re-approve specific commands if needed.",
-                uniq.join(", ")
+                "Switched off saved command rule(s) that were too broad to enforce automatically: {}. Review or remove them in Settings › Native agent.",
+                newly_disabled.join(", ")
             ),
         );
     }
 
     /// Gives every open native tab its rules again, after Settings or a tab's switch changed.
     pub(crate) fn sync_native_rules(&mut self) {
-        let mut dropped_all = Vec::new();
+        let mut disabled_per_folder: Vec<(PathBuf, Vec<String>)> = Vec::new();
         for (id, live) in &self.native_lives {
             let Some(tab) = self.tabs.get(*id) else { continue };
             let (Some(native), Some(folder)) = (&tab.native, &tab.folder) else { continue };
-            let (rules, dropped) = self.native_rules_checked(folder, native);
-            dropped_all.extend(dropped);
+            let (rules, uncertain) = self.native_rules_checked(folder, native);
+            if !uncertain.is_empty() {
+                disabled_per_folder.push((folder.clone(), uncertain));
+            }
             *live.rules.write().unwrap() = rules;
             live.meter.rules_changed.store(true, Ordering::Release);
         }
-        self.note_dropped_wide_rules(dropped_all);
+        for (folder, uncertain) in disabled_per_folder {
+            self.note_disabled_uncertain_rules(&folder, uncertain);
+        }
         self.opencode_chat_wake()();
     }
 
@@ -375,7 +394,7 @@ impl AppState {
             };
             for (kind, patterns, fingerprint) in saved {
                 for pattern in patterns {
-                    if kind == NativeRuleKind::Command && claude_switch_agent::rules::runs_anything(&pattern) {
+                    if kind == NativeRuleKind::Command && claude_switch_agent::rules::is_uncertain_rule(&pattern) {
                         continue;
                     }
                     if matches!(kind, NativeRuleKind::McpServer | NativeRuleKind::McpTool)
@@ -383,8 +402,13 @@ impl AppState {
                     {
                         continue;
                     }
-                    let rule =
-                        NativeRule { folder: Some(folder.to_owned()), kind, pattern, fingerprint: fingerprint.clone() };
+                    let rule = NativeRule {
+                        folder: Some(folder.to_owned()),
+                        kind,
+                        pattern,
+                        fingerprint: fingerprint.clone(),
+                        disabled: false,
+                    };
                     if !self.config.native_agent.rules.contains(&rule) {
                         self.config.native_agent.rules.push(rule);
                         added = true;
@@ -753,6 +777,7 @@ impl AppState {
                 kind: NativeRuleKind::AllTools,
                 pattern: "*".into(),
                 fingerprint: None,
+                disabled: false,
             });
         }
         self.save_config();
@@ -2134,9 +2159,9 @@ impl AppState {
             config_for(&self.source, &endpoint, &native.model, native.effort.as_deref())?
         };
         config.cwd = folder.to_path_buf();
-        let (built_rules, dropped_wide) = self.native_rules_checked(folder, native);
+        let (built_rules, uncertain_rules) = self.native_rules_checked(folder, native);
         config.rules = built_rules.shared();
-        self.note_dropped_wide_rules(dropped_wide);
+        self.note_disabled_uncertain_rules(folder, uncertain_rules);
         config.shell_env_remove = self.native_env_remove();
         config.private_folders = self.native_private_folders();
         // The user's global instructions and skills; the demo reads nobody's files.
