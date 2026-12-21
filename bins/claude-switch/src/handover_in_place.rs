@@ -1871,6 +1871,14 @@ Keep going.",
                 std::fs::write(&orig_file, mutated).unwrap();
             }
             let mut st = AppState::new(crate::source::Source::Real(roots.clone()), None, Default::default());
+            st.config.accounts = vec![claude_switch_core::Account {
+                slug: "main".into(),
+                name: "Main".into(),
+                color: [0; 3],
+                primary: true,
+                cli_dir: cli_dir.clone(),
+                desktop_dir: root.join("desktop"),
+            }];
             let mut session = crate::demo::scan(&st.config).sessions[0].clone();
             session.id = OLD_ID.into();
             session.file = orig_file.clone();
@@ -1932,21 +1940,33 @@ Keep going.",
             "{{\"type\":\"user\",\"uuid\":\"u1\",\"sessionId\":\"{OLD_ID}\",\"message\":{{\"role\":\"user\",\"content\":\"ZZZZ\"}}}}\n"
         );
         let good_succ = format!(
-            "{}\n",
+            "{}\n{}\n",
             serde_json::json!({
                 "type": "user",
                 "uuid": "u2",
                 "sessionId": NEW_ID,
                 "message": { "role": "user", "content": PROMPT },
+            }),
+            serde_json::json!({
+                "type": "assistant",
+                "uuid": "a2",
+                "sessionId": NEW_ID,
+                "message": { "role": "assistant", "content": [{ "type": "text", "text": "Continuing." }] },
             })
         );
         let wrong_succ = format!(
-            "{}\n",
+            "{}\n{}\n",
             serde_json::json!({
                 "type": "user",
                 "uuid": "u2",
                 "sessionId": NEW_ID,
                 "message": { "role": "user", "content": "unrelated prompt" },
+            }),
+            serde_json::json!({
+                "type": "assistant",
+                "uuid": "a2",
+                "sessionId": NEW_ID,
+                "message": { "role": "assistant", "content": [{ "type": "text", "text": "Continuing." }] },
             })
         );
 

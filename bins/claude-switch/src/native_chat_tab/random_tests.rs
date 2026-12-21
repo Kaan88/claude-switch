@@ -2045,7 +2045,7 @@ fn run_sequence_inner(
                             chosen_url = url_for_name(&chosen_endpoint, &b_url);
                             selection_invalid = false;
                             stopped_quiet = false;
-                            reopened_quiet = false;
+                            reopened_quiet = true;
                             handover_held_quiet = false;
                             last_session_id = new_session_id;
                         }

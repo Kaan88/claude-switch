@@ -3340,9 +3340,19 @@ fn switch_sends_wait_across_staged_undo_and_resume_after_redo() {
     f.turn_ends(id);
     wait(&mut f, "title settled", |f| f.st.native_session(id).is_some_and(|s| s.title().is_some()));
 
-    // Block the switch to B with a running MCP call, pick B, and submit a prompt meant for B.
+    // Block the switch to B with an in-flight summary, pick B, and submit a prompt meant for B.
     let old_session = f.st.native_session(id).unwrap();
-    let (_call_id, finish) = old_session.fake_worker_cancellable("job_undo_switch");
+    let (release_summary, wait_summary) = std::sync::mpsc::channel::<()>();
+    let summary_job = mdshared_app::job::Job::start(
+        || {},
+        move |_, _| {
+            let _ = wait_summary.recv();
+            Err("cancelled".into())
+        },
+    )
+    .unwrap();
+    f.st.native_lives.get_mut(&id).unwrap().compaction = Some((summary_job, u64::MAX));
+    f.st.native_lives[&id].meter.writing.store(true, Ordering::Release);
     let target = ModelRef { provider: b.clone(), id: "sonnet".into(), variant: None };
     f.st.tabs.get_mut(id).unwrap().opencode_chat.as_mut().unwrap().pick_native_model(target);
     f.st.drain_opencode_chats(Instant::now());
@@ -3360,8 +3370,10 @@ fn switch_sends_wait_across_staged_undo_and_resume_after_redo() {
         .expect("Prime A message id");
     old_session.stage_undo(&first_id, false).expect("stage undo");
 
-    // Finish the MCP call and let the switch to B complete while undo is still staged.
-    finish();
+    // Finish the summary and let the switch to B complete while undo is still staged.
+    let _ = release_summary.send(());
+    wait(&mut f, "summary settled", |f| f.st.native_lives[&id].compaction.is_none());
+    f.st.native_lives[&id].meter.writing.store(false, Ordering::Release);
     wait(&mut f, "switch to B completed", |f| f.st.tabs.get(id).unwrap().native.as_ref().unwrap().endpoint == b);
     for _ in 0..5 {
         f.st.drain_opencode_chats(Instant::now());

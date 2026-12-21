@@ -561,14 +561,14 @@ fn native_slash_commands_with_args_choices_validation_and_attachments() {
     assert!(
         port.take_commands()
             .iter()
-            .any(|c| matches!(c, Command::Slash { name, text, .. } if name == "review" && text == "HEAD~1"))
+            .any(|c| matches!(c, Command::NativeSlash { name, text, .. } if name == "review" && text == "HEAD~1"))
     );
 
     let _ = send_line(&mut pane, "/my-skill run");
     assert!(
         port.take_commands()
             .iter()
-            .any(|c| matches!(c, Command::Slash { name, text, .. } if name == "my-skill" && text == "run"))
+            .any(|c| matches!(c, Command::NativeSlash { name, text, .. } if name == "my-skill" && text == "run"))
     );
 
     // Finding 48: local command with a picture attached works and preserves the picture;
@@ -1587,7 +1587,7 @@ fn slash_commands_shortcuts_and_attachments_share_one_ownership_and_send_gate() 
         let _ = pane.key(Some(&KeyName::Enter), Mods::default(), None, false, now);
         let cmds = port.take_commands();
         assert!(
-            cmds.iter().any(|c| matches!(c, Command::Slash { .. })),
+            cmds.iter().any(|c| matches!(c, Command::NativeSlash { .. })),
             "`{cmd_line}` with picture must dispatch cleanly: {cmds:?}"
         );
         let kept = ChatPane::draft(&pane).expect("attachments must remain after local server command");
@@ -1604,8 +1604,10 @@ fn slash_commands_shortcuts_and_attachments_share_one_ownership_and_send_gate() 
     let _ = pane.key(Some(&KeyName::Enter), Mods::default(), None, false, now);
     let cmds = port.take_commands();
     assert!(
-        cmds.iter()
-            .any(|c| matches!(c, Command::Slash { name, text, .. } if name == "review" && text.contains("main.rs"))),
+        cmds.iter().any(|c| matches!(
+            c,
+            Command::NativeSlash { name, text, .. } if name == "review" && text.contains("main.rs")
+        )),
         "open slash menu Enter must carry attached file path into /review args: {cmds:?}"
     );
 

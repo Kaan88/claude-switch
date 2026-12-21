@@ -1231,6 +1231,7 @@ impl AppState {
                 && !live.meter.is_suspended()
                 && !live.writing()
                 && live.meter.idle.load(Ordering::Relaxed)
+                && !live.meter.has_running_calls()
                 && live.meter.session_at_rest()
                 && !self.model_switch_blocked(*id, live)
             {
@@ -1239,11 +1240,17 @@ impl AppState {
         }
         for (id, names) in due {
             let Some(tab) = self.tabs.get(id) else { continue };
-            let Some(folder) = tab.folder.clone() else { continue };
+            let (Some(native), Some(folder)) = (tab.native.clone(), tab.folder.clone()) else { continue };
             if !self.apply_mcp_approvals(&folder, &names) {
                 continue;
             }
-            if let Err(why) = self.bound_endpoint(&self.native_lives[&id]) {
+            let m = ModelRef {
+                provider: native.endpoint.clone(),
+                id: native.model.clone(),
+                variant: native.effort.clone(),
+            };
+            let bound = self.bound_endpoint(&self.native_lives[&id]).map(|_| ());
+            if let Err(why) = bound.and_then(|()| self.switch_native_model_kind(id, m, true)) {
                 self.error("The MCP server was not started", why);
                 continue;
             }
@@ -1438,7 +1445,7 @@ impl AppState {
                 }
             }
         };
-        let keep_composer = draft.is_none();
+        let keep_composer = draft.is_none() && !unsent.iter().any(|u| u.is_draft());
         let had_existing = exact_file.as_ref().is_some_and(|p| p.is_file());
         let (mut pane, live) = self.native_pane_full_mode(
             folder,
@@ -1458,7 +1465,7 @@ impl AppState {
         )?;
         let saved_anchor = if let Some(mut ui_state) = self.native_ui_memory.remove(&native.session) {
             let anchor = ui_state.anchor.take();
-            pane.restore_ui_state(ui_state, keep_composer);
+            pane.restore_ui_state(ui_state, keep_composer && pane.draft().is_none());
             anchor
         } else {
             None

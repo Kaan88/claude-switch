@@ -324,13 +324,19 @@ fn a_copy_deletes_its_original_only_once_the_copy_is_written() {
 /// the old transcript at `/clear`, so every in-place original counted as changed and was kept as
 fn in_place_proof(r: &Real, new_id: &str, prompt: &str) -> crate::delete::HandoverDeleteProof {
     let succ_file = r.transcript.with_file_name(format!("{new_id}.jsonl"));
-    let line = serde_json::json!({
+    let user = serde_json::json!({
         "type": "user",
         "uuid": "u-handover",
         "sessionId": new_id,
         "message": { "role": "user", "content": prompt },
     });
-    put(&succ_file, &format!("{line}\n"));
+    let assistant = serde_json::json!({
+        "type": "assistant",
+        "uuid": "a-handover",
+        "sessionId": new_id,
+        "message": { "role": "assistant", "content": [{ "type": "text", "text": "Continuing." }] },
+    });
+    put(&succ_file, &format!("{user}\n{assistant}\n"));
     let basis = std::fs::metadata(&r.transcript).unwrap().len();
     let coverage = claude_switch_core::handed_over::Coverage::capture(&r.transcript, basis, new_id, false)
         .unwrap()
