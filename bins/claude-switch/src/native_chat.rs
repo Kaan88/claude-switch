@@ -307,7 +307,8 @@ impl Meter {
     }
 
     pub(crate) fn session_at_rest(&self) -> bool {
-        self.session().is_some_and(|session| !session.is_running() && !session.is_asking())
+        self.session()
+            .is_some_and(|session| !session.is_running() && !session.is_asking() && !session.has_active_children())
     }
 
     pub(crate) fn inherit_notices(&self, previous: &Self) {

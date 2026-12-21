@@ -1493,11 +1493,11 @@ fn running_background_shell_survives_model_switch_and_mcp_restart() {
     let cmd = |trigger: &str| {
         if cfg!(windows) {
             format!(
-                "Write-Output 'SHELL_LIVE_START'; while (!(Test-Path '{trigger}')) {{ Start-Sleep -Milliseconds 50 }}; Write-Output 'SHELL_LIVE_DONE'; exit 0"
+                "Write-Output ('SHELL_LIVE_' + 'START'); while (!(Test-Path '{trigger}')) {{ Start-Sleep -Milliseconds 50 }}; Write-Output ('SHELL_LIVE_' + 'DONE'); exit 0"
             )
         } else {
             format!(
-                "echo 'SHELL_LIVE_START'; while [ ! -e '{trigger}' ]; do sleep 0.05; done; echo 'SHELL_LIVE_DONE'; exit 0"
+                "printf 'SHELL_LIVE_%s\\n' START; while [ ! -e '{trigger}' ]; do sleep 0.05; done; printf 'SHELL_LIVE_%s\\n' DONE; exit 0"
             )
         }
     };
@@ -1614,32 +1614,49 @@ fn running_background_shell_survives_model_switch_and_mcp_restart() {
 
         match mode {
             "switch-finish" | "mcp-finish" => {
-                // Verify BashOutput reads live output from the handed-over command.
+                // Verify BashOutput tool_result (not the whole conversation) reads live output.
+                let bash_output_results = |reqs: &[fake::Recorded]| -> Vec<String> {
+                    reqs.iter()
+                        .flat_map(|r| r.json()["messages"].as_array().cloned().unwrap_or_default())
+                        .flat_map(|m| m["content"].as_array().cloned().unwrap_or_default())
+                        .filter(|b| b["type"] == "tool_result" && b["tool_use_id"] == "call_out")
+                        .map(|b| b["content"].to_string())
+                        .collect()
+                };
+                let completion_notices = |reqs: &[fake::Recorded]| -> Vec<String> {
+                    reqs.iter()
+                        .filter_map(|r| {
+                            let msgs = r.json()["messages"].as_array()?.clone();
+                            let last = msgs.last()?;
+                            let text = last["content"].to_string();
+                            text.contains("<task-notification>").then_some(text)
+                        })
+                        .collect()
+                };
                 let before_read =
                     if mode == "mcp-finish" { f.a.model_requests().len() } else { f.b.model_requests().len() };
                 f.say(id, "Check shell output");
                 f.turn_ends(id);
                 let reqs = if mode == "mcp-finish" { f.a.model_requests() } else { f.b.model_requests() };
+                let results = bash_output_results(&reqs[before_read..]);
                 assert!(
-                    reqs[before_read..].iter().any(|r| r.json()["messages"].to_string().contains("SHELL_LIVE_START")),
-                    "{mode}: BashOutput on replacement must read live shell output"
+                    results.iter().any(|res| res.contains("SHELL_LIVE_START")),
+                    "{mode}: BashOutput tool_result on replacement must read live shell output: {results:?}"
                 );
-                // Now let the real command finish and verify it wakes the replacement exactly once.
+                // Now let the real command finish and verify its completion notice wakes the replacement once.
                 let before_wake = reqs.len();
                 std::fs::write(f.dir.join(&trigger), "go").unwrap();
                 wait(&mut f, "replacement woke with real shell completion", |f| {
                     let reqs = if mode == "mcp-finish" { f.a.model_requests() } else { f.b.model_requests() };
-                    reqs[before_wake..].iter().any(|r| r.json()["messages"].to_string().contains("SHELL_LIVE_DONE"))
+                    completion_notices(&reqs[before_wake..]).iter().any(|n| n.contains("SHELL_LIVE_DONE"))
                 });
                 f.turn_ends(id);
                 let since = Instant::now();
                 wait(&mut f, "no duplicate wake", |_| since.elapsed() >= Duration::from_millis(800));
                 let reqs = if mode == "mcp-finish" { f.a.model_requests() } else { f.b.model_requests() };
-                let wakes = reqs[before_wake..]
-                    .iter()
-                    .filter(|r| r.json()["messages"].to_string().contains("SHELL_LIVE_DONE"))
-                    .count();
-                assert_eq!(wakes, 1, "{mode}: real completion must wake replacement exactly once");
+                let wakes =
+                    completion_notices(&reqs[before_wake..]).iter().filter(|n| n.contains("SHELL_LIVE_DONE")).count();
+                assert_eq!(wakes, 1, "{mode}: real completion notice must wake replacement exactly once");
                 assert!(
                     next.shells().iter().any(|sh| sh.id == "bash_1" && matches!(sh.ended, Some((Ending::Exit(0), _)))),
                     "{mode}: real Exit(0) recorded on replacement"
@@ -2093,6 +2110,50 @@ fn closing_tab_during_slow_handover_summary_ends_background_shell_and_records_it
     drop(reopened);
     let _ = release_summary.send(());
     drop(held_session);
+}
+
+#[test]
+fn held_draft_does_not_delay_mcp_restart() {
+    use crate::opencode_chat::types::{SendState, Unsent};
+
+    let mut f = fixture("held-mcp-restart", "A", "B");
+    let id = f.id;
+    let old = f.st.native_session(id).unwrap();
+    let held_text = "Held draft kept across MCP restart";
+    f.st.tabs
+        .get_mut(id)
+        .unwrap()
+        .opencode_chat
+        .as_mut()
+        .unwrap()
+        .hold_native_messages(vec![Unsent::new("held_mcp_1", held_text)]);
+    f.st.drain_opencode_chats(Instant::now());
+    assert!(
+        f.st.tabs
+            .get(id)
+            .unwrap()
+            .opencode_chat
+            .as_ref()
+            .unwrap()
+            .attention_status()
+            .is_some_and(|s| s.outgoing.iter().any(|o| o.text.full == held_text && o.state == SendState::Held)),
+        "held draft must be visible before MCP restart"
+    );
+
+    std::fs::write(f.dir.join(".mcp.json"), r#"{"mcpServers":{"fixture":{"command":"stand-in"}}}"#).unwrap();
+    let server = claude_switch_core::config::project_mcp(&f.dir).pop().unwrap();
+    let mark = server.fingerprint();
+    f.st.native_meter(id).unwrap().allow_mcp.lock().unwrap().push((server.name, mark));
+    wait(&mut f, "MCP restart completes without waiting on Held draft", |f| {
+        f.st.native_session(id)
+            .is_some_and(|s| !std::sync::Arc::ptr_eq(&old, &s) && s.mcp().iter().any(|m| m.name == "fixture"))
+    });
+    f.st.drain_opencode_chats(Instant::now());
+    let outgoing = &f.st.tabs.get(id).unwrap().opencode_chat.as_ref().unwrap().attention_status().unwrap().outgoing;
+    assert!(
+        outgoing.iter().any(|o| o.text.full == held_text && o.state == SendState::Held),
+        "Held draft must be carried across the MCP restart: {outgoing:?}"
+    );
 }
 
 #[test]

@@ -447,10 +447,6 @@ impl AppState {
         })
     }
 
-    fn native_switch_blocked(&self, id: u64) -> bool {
-        self.tabs.get(id).and_then(|tab| tab.opencode_chat.as_ref()).is_some_and(|pane| pane.native_switch_blocked())
-    }
-
     fn switch_native_model(&mut self, id: u64, m: ModelRef) -> Result<(), String> {
         self.switch_native_model_kind(id, m, false)
     }
@@ -706,7 +702,7 @@ impl AppState {
                 && live.meter.idle.load(Ordering::Relaxed)
                 && !live.meter.jobs.load(Ordering::Relaxed)
                 && live.meter.session_at_rest()
-                && !self.native_switch_blocked(*id)
+                && !self.model_switch_blocked(*id, live)
             {
                 due.push((*id, std::mem::take(&mut *names)));
             }

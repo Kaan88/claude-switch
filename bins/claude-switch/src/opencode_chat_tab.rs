@@ -153,11 +153,6 @@ pub trait ChatPane {
     fn switching_blocked(&self) -> bool {
         self.awaiting_checkpoint()
     }
-    fn native_switch_blocked(&self) -> bool {
-        self.switching_blocked()
-            || self.attention_status().is_some_and(|status| !status.outgoing.is_empty())
-            || self.unsent_count() > 0
-    }
     fn port_is_held(&self, _id: &str) -> bool {
         false
     }

@@ -1549,6 +1549,9 @@ impl Session {
         if *running || !asking.is_empty() {
             return Err("Wait for the turn to finish.".into());
         }
+        if self.has_active_children() {
+            return Err("Wait for the subagents to finish.".into());
+        }
         let quiet = *quiet;
         let shells = &self.inner.tools.context().shells;
         let mut sealed = shells.sealed.lock().unwrap();
