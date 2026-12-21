@@ -186,7 +186,7 @@ impl Chip {
         }
     }
 
-    fn poll(&mut self, wake: Option<Wake>) -> Result<bool, &'static str> {
+    pub(super) fn poll(&mut self, wake: Option<Wake>) -> Result<bool, &'static str> {
         let (pic, thumb) = match &self.state {
             State::Restoring(pic, task) => {
                 let Some(result) = task.take() else { return Ok(false) };
@@ -236,6 +236,7 @@ fn is_picture_file(path: &Path) -> bool {
 
 impl Composer {
     fn append_chip(&mut self, chip: Chip) {
+        self.end_recall();
         self.pictures.push(chip);
         self.cards.invalidate();
         self.last_page();
@@ -244,6 +245,7 @@ impl Composer {
 
     pub(super) fn remove_picture(&mut self, i: usize) -> ComposerAction {
         if i < self.pictures.len() {
+            self.end_recall();
             self.pictures.remove(i);
             self.cards.invalidate();
             self.limit_notice = None;
@@ -253,6 +255,7 @@ impl Composer {
 
     pub(super) fn remove_file(&mut self, i: usize) -> ComposerAction {
         if i < self.attached_files.len() {
+            self.end_recall();
             self.attached_files.remove(i);
             self.cards.invalidate();
             self.limit_notice = None;
@@ -329,8 +332,22 @@ impl Composer {
         ComposerAction::Redraw
     }
 
+    #[cfg(test)]
+    pub(in crate::view::opencode) fn add_controlled_picture_for_test(
+        &mut self,
+        bytes: usize,
+        task: Task<clipboard::Picture>,
+    ) {
+        self.append_chip(Chip {
+            returned: None,
+            bytes,
+            charge: None,
+            state: State::Clipboard(LoadingPicture { bytes, task }),
+        });
+    }
+
     pub(in crate::view::opencode) fn collect_pictures(&mut self) -> bool {
-        let mut changed = false;
+        let mut changed = self.recall.collect_saved_pictures(self.wake.clone());
         for chip in &mut self.pictures {
             match chip.poll(self.wake.clone()) {
                 Ok(ready) => changed |= ready,
@@ -354,6 +371,7 @@ impl Composer {
 
     pub(in crate::view::opencode) fn unsaved_pictures(&self) -> bool {
         self.pictures.iter().any(|p| p.picture().is_none() && !p.is_unavailable())
+            || self.recall.has_unsaved_pictures()
     }
 
     pub(in crate::view::opencode) fn picture_issue(&self) -> Option<&'static str> {

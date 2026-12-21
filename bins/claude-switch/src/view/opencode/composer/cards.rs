@@ -99,14 +99,34 @@ pub(super) struct Cards {
 }
 
 impl Cards {
-    pub(super) fn current_draft_without_files(
+    pub(super) fn expand_all(
         &self,
-        editor: &TextArea,
+        text: &str,
         pictures: &[super::pictures::Chip],
+        attached_files: &[std::path::PathBuf],
         deferred_returns: &[PromptText],
     ) -> DraftText {
-        let text = editor.text();
         let mut draft = self.current.expand(text, 0..text.len());
+        let paths = crate::view::attach::paths(attached_files);
+        if !paths.is_empty() {
+            if draft.prompt.full.is_empty() {
+                draft.prompt.full = paths;
+            } else if draft.prompt.full.trim_start().starts_with('/') {
+                if !draft.prompt.full.ends_with(char::is_whitespace) {
+                    draft.prompt.full.push(' ');
+                }
+                draft.prompt.full.push_str(&paths);
+            } else {
+                let shift = paths.len() + 1;
+                draft.prompt.full = format!("{paths} {}", draft.prompt.full);
+                for r in &mut draft.prompt.pastes {
+                    *r = r.start + shift..r.end + shift;
+                }
+                for r in &mut draft.shown {
+                    *r = r.start + shift..r.end + shift;
+                }
+            }
+        }
         draft.prompt.unavailable = pictures.iter().any(super::pictures::Chip::is_unavailable);
         draft.prompt.pictures = pictures
             .iter()
@@ -230,53 +250,23 @@ impl Composer {
     }
 
     fn expand_draft(&self) -> DraftText {
-        let text = self.editor.text();
-        let mut draft = self.cards.current.expand(text, 0..text.len());
-        let paths = crate::view::attach::paths(&self.attached_files);
-        if !paths.is_empty() {
-            if draft.prompt.full.is_empty() {
-                draft.prompt.full = paths;
-            } else if draft.prompt.full.trim_start().starts_with('/') {
-                if !draft.prompt.full.ends_with(char::is_whitespace) {
-                    draft.prompt.full.push(' ');
-                }
-                draft.prompt.full.push_str(&paths);
-            } else {
-                let shift = paths.len() + 1;
-                draft.prompt.full = format!("{paths} {}", draft.prompt.full);
-                for r in &mut draft.prompt.pastes {
-                    *r = r.start + shift..r.end + shift;
-                }
-                for r in &mut draft.shown {
-                    *r = r.start + shift..r.end + shift;
-                }
-            }
-        }
-        draft.prompt.unavailable = self.pictures.iter().any(super::pictures::Chip::is_unavailable);
-        draft.prompt.pictures = self
-            .pictures
-            .iter()
-            .filter_map(|p| p.picture())
-            .chain(self.deferred_returns.iter().flat_map(|p| p.pictures.iter()))
-            .cloned()
-            .collect::<Vec<_>>()
-            .into();
-        for returned in &self.deferred_returns {
-            draft.prompt.unavailable |= returned.unavailable;
-            if !draft.prompt.full.is_empty() {
-                draft.prompt.full.push_str("\n\n");
-            }
-            let offset = draft.len();
-            draft.prompt.full.push_str(returned);
-            draft.prompt.pastes.extend(returned.pastes.iter().map(|r| offset + r.start..offset + r.end));
-        }
-        draft
+        self.cards.expand_all(self.editor.text(), &self.pictures, &self.attached_files, &self.deferred_returns)
     }
 
     /// Compare both display mode and bytes for autosave. A tick or redraw
     /// without an edit can share the same expanded draft.
     pub(in crate::view::opencode) fn saved_draft(&self) -> &Arc<DraftText> {
         self.cards.expanded.get_or_init(|| Arc::new(self.expand_draft()))
+    }
+
+    /// The real user draft for autosave and restart: while browsing Up/Down recall, Ctrl+R
+    /// history, or a starter command, this remains the original saved draft rather than the
+    /// temporary recalled text.
+    pub(in crate::view::opencode) fn durable_draft(&self) -> Arc<DraftText> {
+        if let Some(saved) = self.recall.saved_draft() {
+            return saved.clone();
+        }
+        self.saved_draft().clone()
     }
 
     pub fn text(&self) -> &str {
@@ -348,6 +338,7 @@ impl Composer {
             }
         }
         if restored || matches!(outcome, Outcome::Edited) {
+            self.end_recall();
             self.cards.expanded.take();
             if !restored {
                 let end = self.editor.caret().0;

@@ -1250,3 +1250,193 @@ fn duplicate_model_ids_across_endpoints_require_disambiguation_and_chips_carry_e
         "clicking Backup's /model chip must carry endpoint Backup: {cmds:?}"
     );
 }
+
+#[test]
+fn reversible_draft_preserves_cards_files_and_preparing_pictures_across_recall_ctrl_r_and_autosave() {
+    use crate::opencode_chat_tab::ChatPane;
+    use crate::view::chat::clipboard::{Picture as ClipPicture, worker::Task};
+
+    let mut status = native_status();
+    status.session = Some("sess-rev".into());
+    let (mut pane, port) = make_native_pane(status);
+    let now = Instant::now();
+    port.push(Update::Items {
+        message_ids: Arc::new(BTreeMap::from([(1, "m1".into())])),
+        reset: true,
+        upsert: vec![(
+            ItemId { offset: 1, block: 0 },
+            Item {
+                timestamp: None,
+                kind: ItemKind::Prompt {
+                    uuid: None,
+                    text: "older prompt".into(),
+                    pastes: Vec::new(),
+                    pictures: Vec::new(),
+                    synthetic: false,
+                    queued: false,
+                },
+            },
+        )],
+        remove: Vec::new(),
+    });
+    pane.drain();
+
+    // Build a real draft with typed text, a paste card, an attached file, and a still-preparing picture.
+    let dir = std::env::temp_dir().join(format!("cs-rev-draft-{}", std::process::id()));
+    let _ = std::fs::create_dir_all(&dir);
+    let file_a = dir.join("notes.txt");
+    let file_b = dir.join("extra.txt");
+    std::fs::write(&file_a, "hello").unwrap();
+    std::fs::write(&file_b, "world").unwrap();
+
+    pane.text("keep me ", now);
+    let big_paste = (0..12).map(|i| format!("pasted line {i}")).collect::<Vec<_>>().join("\n");
+    let _ = pane.paste(&big_paste, None, now);
+    pane.composer.attach_files(std::slice::from_ref(&file_a));
+    let sample = ClipPicture::sample_png(64);
+    let (tx, task) = Task::controlled();
+    pane.composer.add_controlled_picture_for_test(sample.bytes(), task);
+    assert!(ChatPane::unsaved_pictures(&pane), "preparing picture must be tracked before recall");
+
+    // 1. Up recall replaces visible text, yet autosave (`ChatPane::draft`) keeps the REAL draft and
+    //    `unsaved_pictures()` still reports the preparing picture.
+    let _ = pane.key(Some(&KeyName::Up), Mods::default(), None, false, now);
+    assert_eq!(pane.composer.text(), "older prompt");
+    assert!(ChatPane::unsaved_pictures(&pane), "preparing picture must remain tracked while browsing recall");
+    let saved_while_browsing = ChatPane::draft(&pane).expect("autosave must keep real draft during recall");
+    assert!(saved_while_browsing.prompt.full.contains("keep me"), "{:?}", saved_while_browsing.prompt.full);
+    assert!(saved_while_browsing.prompt.full.contains("pasted line 0"), "{:?}", saved_while_browsing.prompt.full);
+    assert!(saved_while_browsing.prompt.full.contains("notes.txt"), "{:?}", saved_while_browsing.prompt.full);
+    assert!(!saved_while_browsing.prompt.pastes.is_empty(), "paste card range preserved in autosave");
+    assert!(!saved_while_browsing.prompt.full.contains("older prompt"));
+
+    // Finish the preparing picture WHILE still browsing recall, then press Escape to restore.
+    tx.send(Ok(sample)).unwrap();
+    let deadline = Instant::now() + std::time::Duration::from_secs(5);
+    while ChatPane::unsaved_pictures(&pane) {
+        pane.composer.collect_pictures();
+        assert!(Instant::now() < deadline, "preparing picture should finish while browsing recall");
+        std::thread::yield_now();
+    }
+    let _ = pane.key(Some(&KeyName::Escape), Mods::default(), None, false, now);
+    let restored = ChatPane::draft(&pane).expect("Escape restores full draft");
+    assert!(restored.prompt.full.contains("keep me") && restored.prompt.full.contains("pasted line 0"));
+    assert!(restored.prompt.full.contains("notes.txt"));
+    assert_eq!(restored.prompt.pastes.len(), 1, "paste card restored");
+    assert_eq!(restored.prompt.pictures.len(), 1, "preparing picture survived Up/Escape intact");
+
+    // 2. Ctrl+R choice enters the same reversible transaction: autosave keeps real draft and
+    //    Escape restores text + card + file + picture.
+    let ctrl = Mods { ctrl: true, ..Default::default() };
+    let _ = pane.key(Some(&KeyName::Char('r')), ctrl, None, false, now);
+    let _ = pane.key(Some(&KeyName::Enter), Mods::default(), None, false, now);
+    assert_eq!(pane.composer.text(), "older prompt");
+    let during_ctrl_r = ChatPane::draft(&pane).expect("autosave must keep real draft after Ctrl+R fill");
+    assert!(during_ctrl_r.prompt.full.contains("keep me") && during_ctrl_r.prompt.pictures.len() == 1);
+    let _ = pane.key(Some(&KeyName::Escape), Mods::default(), None, false, now);
+    let after_esc = ChatPane::draft(&pane).expect("Escape after Ctrl+R restores real draft");
+    assert!(after_esc.prompt.full.contains("keep me") && after_esc.prompt.pictures.len() == 1);
+    assert_eq!(after_esc.prompt.pastes.len(), 1);
+
+    // 3. Attaching a file during recall commits the recalled text so pressing Down does NOT clobber it.
+    let _ = pane.key(Some(&KeyName::Up), Mods::default(), None, false, now);
+    assert_eq!(pane.composer.text(), "older prompt");
+    pane.composer.attach_files(std::slice::from_ref(&file_b));
+    let _ = pane.key(Some(&KeyName::Down), Mods::default(), None, false, now);
+    let committed = ChatPane::draft(&pane).expect("committed draft after attaching file during recall");
+    assert!(committed.prompt.full.contains("older prompt") && committed.prompt.full.contains("extra.txt"));
+
+    // 4. Welcome starter pills hide when a draft exists, and starter fill is reversible via Escape.
+    let mut welcome_status = native_status();
+    welcome_status.session = None;
+    let (mut welcome, _) = make_native_pane(welcome_status);
+    welcome.text("draft on welcome", now);
+    draw_at(&mut welcome, 1100, 640, true);
+    assert!(welcome.welcome_hits.is_empty(), "starter pills must not appear over a non-empty draft");
+    let _ = welcome.composer.fill_starter_command(welcome.model.generation, "goal");
+    assert_eq!(welcome.composer.text(), "/goal ");
+    let _ = welcome.key(Some(&KeyName::Escape), Mods::default(), None, false, now);
+    assert_eq!(welcome.composer.text(), "draft on welcome", "Escape must undo starter command fill");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn ctrl_r_history_popup_loads_older_history_on_up() {
+    let mut status = native_status();
+    status.session = Some("sess-ctrlr-earlier".into());
+    status.has_earlier = true;
+    let (mut pane, port) = make_native_pane(status.clone());
+    let now = Instant::now();
+    port.push(Update::Items {
+        message_ids: Arc::new(BTreeMap::from([(2, "m2".into())])),
+        reset: true,
+        upsert: vec![(
+            ItemId { offset: 2, block: 0 },
+            Item {
+                timestamp: None,
+                kind: ItemKind::Prompt {
+                    uuid: None,
+                    text: "recent prompt".into(),
+                    pastes: Vec::new(),
+                    pictures: Vec::new(),
+                    synthetic: false,
+                    queued: false,
+                },
+            },
+        )],
+        remove: Vec::new(),
+    });
+    pane.drain();
+
+    // Open Ctrl+R and search for an older prompt that is not loaded yet.
+    let ctrl = Mods { ctrl: true, ..Default::default() };
+    let _ = pane.key(Some(&KeyName::Char('r')), ctrl, None, false, now);
+    pane.text("ancient", now);
+    // Pressing Up asks the port for older history as the popup promises.
+    let _ = pane.key(Some(&KeyName::Up), Mods::default(), None, false, now);
+    let cmds = port.take_commands();
+    assert!(cmds.iter().any(|c| matches!(c, Command::Earlier)), "Ctrl+R Up must load older history: {cmds:?}");
+
+    // Deliver the older page; Ctrl+R now matches and fills it on Enter.
+    status.has_earlier = false;
+    port.push_status(status);
+    port.push(Update::Items {
+        message_ids: Arc::new(BTreeMap::from([(1, "m1".into()), (2, "m2".into())])),
+        reset: true,
+        upsert: vec![
+            (
+                ItemId { offset: 1, block: 0 },
+                Item {
+                    timestamp: None,
+                    kind: ItemKind::Prompt {
+                        uuid: None,
+                        text: "ancient deploy script".into(),
+                        pastes: Vec::new(),
+                        pictures: Vec::new(),
+                        synthetic: false,
+                        queued: false,
+                    },
+                },
+            ),
+            (
+                ItemId { offset: 2, block: 0 },
+                Item {
+                    timestamp: None,
+                    kind: ItemKind::Prompt {
+                        uuid: None,
+                        text: "recent prompt".into(),
+                        pastes: Vec::new(),
+                        pictures: Vec::new(),
+                        synthetic: false,
+                        queued: false,
+                    },
+                },
+            ),
+        ],
+        remove: Vec::new(),
+    });
+    pane.drain();
+    let _ = pane.key(Some(&KeyName::Enter), Mods::default(), None, false, now);
+    assert_eq!(pane.composer.text(), "ancient deploy script");
+}

@@ -1112,6 +1112,7 @@ impl OpenCodePane {
             && self.native
             && self.model.agent.is_none()
             && matches!(self.status.link, LinkState::Ready { .. })
+            && !self.composer.has_any_draft()
         {
             crate::view::chat::welcome::STARTS
         } else {
@@ -3047,7 +3048,7 @@ impl OpenCodePane {
                 && let Some((_, start)) = self.welcome_starts.get(idx).cloned()
             {
                 let act = match start {
-                    WelcomeStart::Command(name) => self.composer.fill_starter_command(&name),
+                    WelcomeStart::Command(name) => self.composer.fill_starter_command(self.model.generation, &name),
                     WelcomeStart::Paste => self.composer.paste_picture(true),
                 };
                 return self.handle_composer_action(act, now).or(Some(PaneEvent::Redraw));
@@ -3954,19 +3955,19 @@ impl ChatPane for OpenCodePane {
     }
 
     fn key(&mut self, now: Instant, key: &KeyPress) -> InputOutcome {
-        let before_draft = self.composer.saved_draft().clone();
+        let before_draft = self.composer.durable_draft();
         self.defer_checkpoint = true;
         let ev = OpenCodePane::key(self, key.name.as_ref(), key.mods, key.text.as_deref(), key.repeat, now);
         self.defer_checkpoint = false;
         let checkpoint_send = self.has_untagged_staged_ops();
-        let save = checkpoint_send || self.composer.saved_draft() != &before_draft;
+        let save = checkpoint_send || self.composer.durable_draft() != before_draft;
         pane_event_to_outcome(ev, save, checkpoint_send)
     }
 
     fn text(&mut self, now: Instant, text: &str) -> InputOutcome {
-        let before = self.composer.saved_draft().clone();
+        let before = self.composer.durable_draft();
         let event = OpenCodePane::text(self, text, now);
-        pane_event_to_outcome(event, self.composer.saved_draft() != &before, false)
+        pane_event_to_outcome(event, self.composer.durable_draft() != before, false)
     }
 
     fn complete_cut(&mut self, text: &str) -> bool {
@@ -3998,16 +3999,16 @@ impl ChatPane for OpenCodePane {
     }
 
     fn paste(&mut self, now: Instant, text: &str, html: Option<&str>) -> InputOutcome {
-        let before_draft = self.composer.saved_draft().clone();
+        let before_draft = self.composer.durable_draft();
         let ev = OpenCodePane::paste(self, text, html, now);
-        let save = self.composer.saved_draft() != &before_draft;
+        let save = self.composer.durable_draft() != before_draft;
         pane_event_to_outcome(ev, save, false)
     }
 
     fn pointer_press(&mut self, now: Instant, x: f32, y: f32, button: Button, clicks: u32, mods: Mods) -> InputOutcome {
-        let before_draft = self.composer.saved_draft().clone();
+        let before_draft = self.composer.durable_draft();
         let ev = OpenCodePane::pointer_press(self, x, y, button, clicks, mods, now);
-        let save = self.composer.saved_draft() != &before_draft;
+        let save = self.composer.durable_draft() != before_draft;
         pane_event_to_outcome(ev, save, false)
     }
 
@@ -4017,12 +4018,12 @@ impl ChatPane for OpenCodePane {
     }
 
     fn pointer_release(&mut self, now: Instant, x: f32, y: f32, button: Button, mods: Mods) -> InputOutcome {
-        let before_draft = self.composer.saved_draft().clone();
+        let before_draft = self.composer.durable_draft();
         self.defer_checkpoint = true;
         let ev = OpenCodePane::pointer_release(self, x, y, button, mods, now);
         self.defer_checkpoint = false;
         let checkpoint_send = self.has_untagged_staged_ops();
-        let save = checkpoint_send || self.composer.saved_draft() != &before_draft;
+        let save = checkpoint_send || self.composer.durable_draft() != before_draft;
         pane_event_to_outcome(ev, save, checkpoint_send)
     }
 
@@ -4078,10 +4079,10 @@ impl ChatPane for OpenCodePane {
     }
 
     fn tick(&mut self, now: Instant) -> InputOutcome {
-        let before_draft = self.composer.saved_draft().clone();
+        let before_draft = self.composer.durable_draft();
         let before_attach = self.attach();
         let redraw = OpenCodePane::tick(self, now);
-        let save = self.composer.saved_draft() != &before_draft || self.attach() != before_attach;
+        let save = self.composer.durable_draft() != before_draft || self.attach() != before_attach;
         InputOutcome { handled: redraw, redraw, save, checkpoint_send: false, actions: self.session_actions(now) }
     }
 
@@ -4093,14 +4094,14 @@ impl ChatPane for OpenCodePane {
         let before_title = self.title().map(str::to_owned);
         let before_running = (self.running(), self.background_running());
         let before_attach = self.attach();
-        let before_draft = self.composer.saved_draft().clone();
+        let before_draft = self.composer.durable_draft();
         let changed = OpenCodePane::drain(self);
         if !changed {
             return Drained::default();
         }
         let strip = self.title().map(str::to_owned) != before_title
             || (self.running(), self.background_running()) != before_running;
-        let save = self.attach() != before_attach || self.composer.saved_draft() != &before_draft;
+        let save = self.attach() != before_attach || self.composer.durable_draft() != before_draft;
         let actions = self.session_actions(now);
         Drained { changed, strip, save, actions }
     }
@@ -4114,8 +4115,8 @@ impl ChatPane for OpenCodePane {
     }
 
     fn draft(&self) -> Option<DraftText> {
-        let text = self.composer.saved_draft();
-        (!text.is_empty()).then(|| text.as_ref().clone())
+        let text = self.composer.durable_draft();
+        text.has_content().then(|| text.as_ref().clone())
     }
 
     fn unsaved_pictures(&self) -> bool {

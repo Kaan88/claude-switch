@@ -371,17 +371,24 @@ impl Composer {
         self.inserted()
     }
 
-    /// Fills a welcome starter `/command ` into the editor without sending it.
-    pub(super) fn fill_starter_command(&mut self, name: &str) -> ComposerAction {
+    /// True when the composer holds any draft text, attachments, pictures, or deferred returns
+    /// (including a draft held aside during recall).
+    pub(super) fn has_any_draft(&self) -> bool {
+        !self.editor.text().is_empty()
+            || !self.pictures.is_empty()
+            || !self.attached_files.is_empty()
+            || !self.deferred_returns.is_empty()
+            || self.recall.active()
+    }
+
+    /// Fills a welcome starter `/command ` into the editor without sending it, using the same
+    /// reversible draft transaction as Up/Down and Ctrl+R so Escape restores any prior draft.
+    pub(super) fn fill_starter_command(&mut self, generation: u64, name: &str) -> ComposerAction {
         let line = format!("/{name} ");
-        self.recall.end();
         self.history.close();
-        self.files.close();
-        self.limit_notice = None;
-        self.cards = Cards::default();
-        self.editor.set_text(&line);
+        self.enter_reversible_draft(generation, None, &line, false);
         self.sync_completions();
-        self.inserted()
+        ComposerAction::Inserted
     }
 
     fn would_exceed_draft_limit(&self, added_bytes: usize) -> bool {
@@ -1506,7 +1513,7 @@ impl Composer {
             if button == Button::Left && self.history.hit(x, y) == Some(row) {
                 let items = self.history.items(model);
                 if let Some(prompt) = items.get(row) {
-                    self.choose_history(prompt);
+                    self.choose_history(model, prompt);
                 }
             }
             return ComposerAction::Redraw;
