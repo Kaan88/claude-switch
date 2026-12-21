@@ -1874,17 +1874,22 @@ fn handover_waits_for_running_subagent_and_includes_its_result() {
                 say("New title"),
                 say("Extra"),
             ],
-            _ => vec![
-                start_child,
-                ask_bash(),
-                ask_bash(),
-                say("Started child."),
-                fake::Reply::Gate(child_gate, Box::new(say("SUBAGENT_AUTO_RESULT"))),
-                say("Parent heard child."),
-                say("Title"),
-                say("Auto compacted summary."),
-                say("Extra"),
-            ],
+            _ => {
+                let high = Tokens { input: 250_000, ..Tokens::default() };
+                let compact_reply = || fake::anthropic_turn(&[r#"{"goal":"Auto compacted summary."}"#], &[], high);
+                vec![
+                    start_child,
+                    ask_bash(),
+                    ask_bash(),
+                    say("Started child."),
+                    fake::Reply::Gate(child_gate, Box::new(say("SUBAGENT_AUTO_RESULT"))),
+                    compact_reply(),
+                    compact_reply(),
+                    compact_reply(),
+                    compact_reply(),
+                    compact_reply(),
+                ]
+            }
         };
         let mut f = fixture_with(&format!("handover-subagent-{mode}"), a_replies, script("B"), &|_, _| {});
         let id = f.id;
@@ -1910,16 +1915,27 @@ fn handover_waits_for_running_subagent_and_includes_its_result() {
 
         if mode == "automatic" {
             f.st.config.compact.auto = AutoHandover::Automatic;
+            f.st.native_meter(id).unwrap().tokens.store(250_000, std::sync::atomic::Ordering::Relaxed);
             f.st.native_meter(id).unwrap().full.store(true, std::sync::atomic::Ordering::Relaxed);
             f.st.check_native_points(Instant::now());
             let since = Instant::now();
             wait(&mut f, "automatic summary waits while child runs", |_| since.elapsed() >= Duration::from_millis(400));
             assert!(!f.st.native_writing(id), "automatic summary must not start while a background subagent is active");
             release_child.send(()).unwrap();
-            wait(&mut f, "child finished and automatic summary started/completed", |f| {
-                !f.st.native_session(id).unwrap().has_active_children()
-                    && !f.st.native_meter(id).unwrap().full.load(std::sync::atomic::Ordering::Relaxed)
+            wait(&mut f, "child finished and automatic compaction summary really completed", |f| {
+                f.st.native_session(id).is_some_and(|s| {
+                    !s.has_active_children()
+                        && s.shown().iter().any(|x| {
+                            matches!(
+                                &x.kind,
+                                claude_switch_agent::shown::ShownKind::Compacted(t)
+                                    if t.contains("Auto compacted summary.")
+                            )
+                        })
+                })
             });
+            assert!(!f.st.native_writing(id));
+            assert_eq!(f.st.native_meter(id).unwrap().tokens.load(std::sync::atomic::Ordering::Relaxed), 0);
             continue;
         }
 
@@ -2312,6 +2328,85 @@ fn requested_handover_survives_child_ending_before_parent_and_beats_goal() {
         reqs.iter().any(|r| r.json()["messages"].to_string().contains("CHILD_FINISHED_FIRST")),
         "new session's handover turn must include the finished child's result"
     );
+}
+
+#[test]
+fn model_switch_waiting_for_child_shows_bar_and_cancels() {
+    use claude_switch_agent::Answer;
+    use claude_switch_agent::subagents::ChildState;
+
+    let (release_child, child_gate) = std::sync::mpsc::channel();
+    let say = |text: &str| fake::anthropic_turn(&[text], &[], Tokens::default());
+    let start_child = fake::anthropic_turn(
+        &[],
+        &[Call(
+            "task_bg",
+            "Task",
+            serde_json::json!({"description": "bg child", "prompt": "Check details", "run_in_background": true}),
+        )],
+        Tokens::default(),
+    );
+    let ask_bash = || {
+        fake::anthropic_turn(
+            &[],
+            &[Call("child_bash", "Bash", serde_json::json!({"command": "echo CHILD_HELPER"}))],
+            Tokens::default(),
+        )
+    };
+    let a_replies = vec![
+        start_child,
+        ask_bash(),
+        ask_bash(),
+        say("Started child."),
+        fake::Reply::Gate(child_gate, Box::new(say("CHILD_DONE_FOR_SWITCH"))),
+        say("Parent heard child on A."),
+        say("Title"),
+    ];
+    let mut f = fixture_with("switch-waits-child", a_replies, script("B"), &|_, _| {});
+    let id = f.id;
+    let b = f.b_name.clone();
+    f.say(id, "Start background helper");
+    wait(&mut f, "parent and child both ask Bash", |f| {
+        f.st.native_session(id)
+            .is_some_and(|s| s.is_asking() && s.children().iter().any(|c| c.state == ChildState::Asking))
+    });
+    f.st.native_session(id).unwrap().answer("child_bash", Answer::Reject);
+    wait(&mut f, "parent idle and child still asking", |f| {
+        f.st.native_session(id).is_some_and(|s| {
+            !s.is_running() && !s.is_asking() && s.children().iter().any(|c| c.state == ChildState::Asking)
+        })
+    });
+    let child_id = f.st.native_session(id).unwrap().children()[0].id.clone();
+    f.st.native_session(id).unwrap().answer_child(&child_id, "child_bash", Answer::Reject);
+    wait(&mut f, "child running and blocked on gate", |f| {
+        f.a.model_requests().len() >= 5
+            && f.st.native_session(id).is_some_and(|s| s.children().iter().any(|c| c.state == ChildState::Running))
+    });
+
+    // Pick model B while only the background child is running.
+    f.st.tabs.get_mut(id).unwrap().opencode_chat.as_mut().unwrap().pick_native_model(ModelRef {
+        provider: b,
+        id: "sonnet".into(),
+        variant: None,
+    });
+    f.st.drain_opencode_chats(Instant::now());
+    let status = f.st.tabs.get(id).unwrap().opencode_chat.as_ref().unwrap().attention_status().unwrap();
+    assert!(status.native_switch_waiting, "model switch waiting on a child must show the waiting bar");
+    assert_eq!(status.notice.as_deref(), Some(crate::native_chat::WAITS_FOR_CHILDREN));
+
+    // Cancel from the composer action: switch clears and tab stays on A after child ends.
+    f.st.cancel_native_switch(id);
+    f.st.drain_opencode_chats(Instant::now());
+    let status = f.st.tabs.get(id).unwrap().opencode_chat.as_ref().unwrap().attention_status().unwrap();
+    assert!(!status.native_switch_waiting);
+    assert!(f.st.native_meter(id).unwrap().switch.lock().unwrap().is_none());
+
+    release_child.send(()).unwrap();
+    wait(&mut f, "child finished on A", |f| {
+        f.a.model_requests().iter().any(|r| r.json()["messages"].to_string().contains("CHILD_DONE_FOR_SWITCH"))
+    });
+    assert_eq!(f.st.tabs.get(id).unwrap().native.as_ref().unwrap().endpoint, f.a_name);
+    assert!(f.b.model_requests().is_empty());
 }
 
 #[test]

@@ -357,6 +357,8 @@ pub const WAITS_FOR_JOBS: &str =
     "The model changes once the background calls in the Shells panel have ended: they would end with this session.";
 /// Said when a model is picked while a handover or compaction summary is being written.
 pub const WAITS_FOR_SUMMARY: &str = "The model changes once the summary finishes.";
+/// Said when a model is picked while only background subagents are still running.
+pub const WAITS_FOR_CHILDREN: &str = "The model changes once running subagents finish.";
 /// Said when a handover is requested while background subagents are still running.
 pub const HANDOVER_WAITS_FOR_CHILDREN: &str = "The handover starts once running subagents finish.";
 /// Said when a handover is requested while the current turn or permission question is still open.
@@ -1333,6 +1335,8 @@ impl Inner {
                         self.notice(WAITS_FOR_JOBS);
                     } else if self.meter.writing.load(std::sync::atomic::Ordering::Acquire) {
                         self.notice(WAITS_FOR_SUMMARY);
+                    } else if self.session.has_active_children() {
+                        self.notice(WAITS_FOR_CHILDREN);
                     }
                 } else {
                     self.meter.switch_key.lock().unwrap().take();
@@ -1340,7 +1344,10 @@ impl Inner {
                     self.meter.selection_invalid.store(false, std::sync::atomic::Ordering::Release);
                     self.session.switching(false);
                     self.session.selection_invalid(false);
-                    if matches!(self.status.notice.as_deref(), Some(WAIT | WAITS_FOR_JOBS | WAITS_FOR_SUMMARY)) {
+                    if matches!(
+                        self.status.notice.as_deref(),
+                        Some(WAIT | WAITS_FOR_JOBS | WAITS_FOR_SUMMARY | WAITS_FOR_CHILDREN)
+                    ) {
                         self.status.notice = None;
                         self.status_changed = true;
                     }
@@ -1852,10 +1859,18 @@ impl Inner {
             && self.status.asks.is_empty()
             && !self.status.panels.children.iter().any(|c| c.state.active());
         let switching = self.meter.switch.lock().unwrap().is_some();
-        let switch_waiting = switching && self.meter.writing.load(std::sync::atomic::Ordering::Acquire);
+        let waiting_for_summary = switching && self.meter.writing.load(std::sync::atomic::Ordering::Acquire);
+        let waiting_for_children = switching
+            && !waiting_for_summary
+            && !self.session.is_running()
+            && !self.session.is_asking()
+            && !self.meter.jobs.load(std::sync::atomic::Ordering::Relaxed)
+            && self.session.has_active_children();
+        let switch_waiting = waiting_for_summary || waiting_for_children;
         if self.status.native_switch_waiting != switch_waiting {
             self.status.native_switch_waiting = switch_waiting;
-            if !switch_waiting && self.status.notice.as_deref() == Some(WAITS_FOR_SUMMARY) {
+            if !switch_waiting && matches!(self.status.notice.as_deref(), Some(WAITS_FOR_SUMMARY | WAITS_FOR_CHILDREN))
+            {
                 self.status.notice = None;
             }
             self.status_changed = true;

@@ -2358,6 +2358,7 @@ impl Session {
     /// 6. Checkpoint owned commands (whether parent was idle or busy) and save idle news.
     /// 7. Seal the ledger.
     /// 8. Release the history writer.
+    ///
     /// When `background` is true, steps 4-8 run on a tracked blocking worker (`wait_closing`)
     /// so nothing blocks the window thread. Successful replacements already set `state.closed`
     /// and moved live work, so they return immediately.
