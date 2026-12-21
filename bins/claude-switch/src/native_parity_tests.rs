@@ -4813,3 +4813,382 @@ fn r5_point3_closed_move_marks_failure_keeps_work_and_second_open_merges_into_in
     let opened_id = opened.id;
     st.close_tab_now(opened_id);
 }
+
+/// Review-6 Point 1: A live native-opening placeholder tab has an explicit native identity and is
+/// NEVER serialized as an OpenCode chat row across autosave, final shutdown, or private-window
+/// snapshots (including a second window's own opening jobs and pickers); normal restore opens
+/// exactly one native tab with the draft once.
+#[test]
+fn r6_point1_opening_placeholder_saves_only_one_native_row_across_all_three_save_paths_and_restores_once() {
+    let (scratch, roots, mut st) = real_app("cs-r6-p1-opening-identity");
+    let project = scratch.join("proj-r6-p1");
+    std::fs::create_dir_all(&project).unwrap();
+    let ep = config::Endpoint {
+        name: "R6GW".into(),
+        base_url: "http://127.0.0.1:19931".into(),
+        format: config::NativeFormat::Anthropic,
+        models: vec![config::NativeModel { id: "test-model".into(), ..Default::default() }],
+        ..Default::default()
+    };
+    st.config.native_agent.endpoints.push(ep.clone());
+
+    let id = "ses_r6_p1_open";
+    write_production_native_transcript_for(&roots, &project, id, &[("Hi", "Hello")], "test-model", Some(&ep));
+    rescan(&mut st);
+
+    let tab_id = st.open_native_session(&project, id.into(), Some("test-model".into())).unwrap();
+    st.tabs.get_mut(tab_id).unwrap().opencode_chat.as_mut().unwrap().text(Instant::now(), "Live opening draft");
+    assert_eq!(st.tabs.active, Some(tab_id));
+
+    // Identity checks while still opening: native work, NOT OpenCode!
+    {
+        let tab = st.tabs.get(tab_id).unwrap();
+        let work = tab.opencode_work();
+        assert_eq!(work.native_tabs, 1, "opening native tab must count as native work");
+        assert_eq!(work.opencode_tabs, 0, "opening native tab must NOT count as OpenCode work");
+        assert!(!tab.owns_opencode_chat(id), "opening native tab must NOT claim OpenCode session ownership");
+    }
+
+    let check_single_native_row = |label: &str, json_text: &str, check_active: bool| {
+        let rows: Vec<serde_json::Value> =
+            serde_json::from_str(json_text).unwrap_or_else(|e| panic!("{label}: invalid JSON ({e}): {json_text}"));
+        assert_eq!(rows.len(), 1, "{label}: expected exactly 1 row (no OpenCode row), got: {json_text}");
+        assert_eq!(rows[0]["kind"], "native", "{label}: expected native row, got: {json_text}");
+        assert!(!rows.iter().any(|r| r["kind"] == "opencode"), "{label}: must NEVER emit an OpenCode row: {json_text}");
+        assert_eq!(rows[0]["session"], id, "{label}: wrong session id");
+        assert_eq!(rows[0]["draft"], "Live opening draft", "{label}: draft missing");
+        if check_active {
+            assert_eq!(rows[0]["active"], true, "{label}: active-tab state must be preserved: {json_text}");
+        }
+    };
+
+    let saved_file = crate::resume_tabs::saved_tabs_path_for_test(&st.source).unwrap();
+
+    // 1. Autosave path.
+    st.autosave_tabs().unwrap();
+    let autosaved = std::fs::read_to_string(&saved_file).expect("autosave wrote saved-tabs file");
+    check_single_native_row("autosave", &autosaved, true);
+
+    // 2. Final shutdown path (`save_tab_restore`).
+    st.save_tab_restore().unwrap();
+    let shutdown = std::fs::read_to_string(&saved_file).expect("shutdown wrote saved-tabs file");
+    check_single_native_row("shutdown", &shutdown, true);
+
+    // 3. Normal restore from the saved file produces ONE native tab with the draft ONCE!
+    let mut restored = AppState::new(Source::Real(roots.clone()), Some(false), Default::default());
+    restored.config.native_agent.endpoints = st.config.native_agent.endpoints.clone();
+    rescan(&mut restored);
+    crate::resume_tabs::restore_from_saved_file(&mut restored);
+    assert_eq!(restored.tabs.list.len(), 1, "normal restore must open exactly 1 tab (no duplicate OpenCode tab)");
+    let rtab = &restored.tabs.list[0];
+    assert!(rtab.native.is_some(), "restored tab must be native");
+    assert_eq!(restored.tabs.active, Some(rtab.id), "active state restored");
+    let rpane = rtab.opencode_chat.as_ref().unwrap();
+    assert_eq!(rpane.draft().map(|d| d.prompt.full), Some("Live opening draft".into()));
+    assert!(
+        rpane.attach().unsent.is_empty(),
+        "draft must appear ONCE, not duplicated in unsent: {:?}",
+        rpane.attach().unsent
+    );
+    let rtab_id = rtab.id;
+    restored.close_tab_now(rtab_id);
+
+    // 4. Private-window snapshot path (second window with live opening placeholder).
+    st.restore.second_window = true;
+    st.flush_private_tabs().unwrap();
+    let side_file = crate::resume_tabs::private_tabs_path_for_test(&st).expect("second window wrote private side file");
+    let private_json = std::fs::read_to_string(&side_file).expect("private side file readable");
+    check_single_native_row("private-snapshot-opening", &private_json, true);
+
+    // 5. Private-window snapshot with a second window's own waiting endpoint picker!
+    let ep2 = config::Endpoint {
+        name: "R6GW2".into(),
+        base_url: "http://127.0.0.1:19932".into(),
+        format: config::NativeFormat::Anthropic,
+        models: vec![config::NativeModel { id: "test-model".into(), ..Default::default() }],
+        ..Default::default()
+    };
+    let mut st2 = AppState::new(Source::Real(roots.clone()), Some(false), Default::default());
+    st2.config.native_agent.endpoints = vec![ep, ep2];
+    st2.restore.second_window = true;
+    let id_pick = "ses_r6_p1_pick";
+    write_production_native_transcript(&roots, &project, id_pick, &[("Legacy", "Ans")], "test-model");
+    rescan(&mut st2);
+    let pick_tab = st2.open_native_session(&project, id_pick.into(), Some("test-model".into())).unwrap();
+    st2.tabs
+        .get_mut(pick_tab)
+        .unwrap()
+        .opencode_chat
+        .as_mut()
+        .unwrap()
+        .text(Instant::now(), "Second window picker draft");
+    st2.drain_native_open_jobs();
+    assert!(matches!(st2.menu, Some((MenuKind::NativeEndpoint, _))));
+    st2.flush_private_tabs().unwrap();
+    let side_pick =
+        crate::resume_tabs::private_tabs_path_for_test(&st2).expect("second window picker wrote private file");
+    let pick_json = std::fs::read_to_string(&side_pick).unwrap();
+    let pick_rows: Vec<serde_json::Value> = serde_json::from_str(&pick_json).unwrap();
+    assert_eq!(pick_rows.len(), 1, "second window picker private snapshot must have 1 native row: {pick_json}");
+    assert_eq!(pick_rows[0]["kind"], "native");
+    assert_eq!(pick_rows[0]["session"], id_pick);
+    assert_eq!(pick_rows[0]["draft"], "Second window picker draft");
+
+    st.close_tab_now(tab_id);
+}
+
+/// Review-6 Point 2: A picture that timed out or failed during opening is told to the user at once
+/// in every failure outcome (refusal, cancelled picker, and failed move).
+#[test]
+fn r6_point2_picture_timeout_reports_visible_warning_on_refusal_and_cancel() {
+    let (scratch, roots, mut st) = real_app("cs-r6-p2-pic-warn");
+    let project = scratch.join("proj-r6-p2");
+    std::fs::create_dir_all(&project).unwrap();
+    let ep1 = config::Endpoint {
+        name: "WarnGW1".into(),
+        base_url: "http://127.0.0.1:19941".into(),
+        format: config::NativeFormat::Anthropic,
+        models: vec![config::NativeModel { id: "shared-model".into(), ..Default::default() }],
+        ..Default::default()
+    };
+    let ep2 = config::Endpoint {
+        name: "WarnGW2".into(),
+        base_url: "http://127.0.0.1:19942".into(),
+        format: config::NativeFormat::Anthropic,
+        models: vec![config::NativeModel { id: "shared-model".into(), ..Default::default() }],
+        ..Default::default()
+    };
+    st.config.native_agent.endpoints.push(ep1);
+    st.config.native_agent.endpoints.push(ep2);
+
+    // 1. Timeout then Refusal (corrupt file) -> visible warning tells user picture could not be kept!
+    let id_refuse = "ses_r6_p2_refuse";
+    let file_refuse = config::native_history(&roots, &project, id_refuse);
+    std::fs::create_dir_all(file_refuse.parent().unwrap()).unwrap();
+    std::fs::write(&file_refuse, "{broken\n").unwrap();
+    let tab_r = st
+        .start_native_open_job(
+            id_refuse.into(),
+            &project,
+            Some(file_refuse),
+            false,
+            false,
+            false,
+            None,
+            None,
+            None,
+            Some("shared-model".into()),
+            None,
+            None,
+            None,
+            None,
+            Vec::new(),
+            Default::default(),
+            false,
+            None,
+            true,
+        )
+        .unwrap();
+    let _tx_r = {
+        let pane = st.tabs.get_mut(tab_r).unwrap().opencode_chat.as_mut().unwrap();
+        pane.text(Instant::now(), "Refusal with timed-out pic");
+        pane.inject_pending_picture(16)
+    };
+    st.wait_native_open_workers_done();
+    let t0 = Instant::now();
+    st.take_native_open_jobs(t0);
+    assert_eq!(st.native_open_jobs.len(), 1);
+    st.info = None;
+    st.take_native_open_jobs(t0 + Duration::from_secs(15));
+    assert!(st.native_open_jobs.is_empty());
+    let warn_r = st.info.as_ref().expect("visible warning must be shown on timeout + refusal");
+    assert!(
+        warn_r.message().to_ascii_lowercase().contains("picture")
+            && warn_r.message().to_ascii_lowercase().contains("pasted"),
+        "timeout + refusal warning must state that a picture could not be kept and must be pasted again: {:?}",
+        warn_r.message()
+    );
+
+    // 2. Timeout then Cancel (ambiguous endpoint picker) -> visible warning tells user picture could not be kept!
+    let id_cancel = "ses_r6_p2_cancel";
+    write_production_native_transcript(&roots, &project, id_cancel, &[("Legacy", "Ans")], "shared-model");
+    rescan(&mut st);
+    let tab_c = st.open_native_session(&project, id_cancel.into(), Some("shared-model".into())).unwrap();
+    let _tx_c = {
+        let pane = st.tabs.get_mut(tab_c).unwrap().opencode_chat.as_mut().unwrap();
+        pane.text(Instant::now(), "Cancel with timed-out pic");
+        pane.inject_pending_picture(16)
+    };
+    st.wait_native_open_workers_done();
+    let t1 = Instant::now();
+    st.take_native_open_jobs(t1);
+    assert_eq!(st.native_open_jobs.len(), 1);
+    st.take_native_open_jobs(t1 + Duration::from_secs(15));
+    assert!(matches!(st.menu, Some((MenuKind::NativeEndpoint, _))));
+    st.menu = None;
+    st.info = None;
+    st.cancel_native_endpoint_picker();
+    let warn_c = st.info.as_ref().expect("visible warning must be shown on timeout + cancel");
+    assert!(
+        warn_c.message().to_ascii_lowercase().contains("picture")
+            && warn_c.message().to_ascii_lowercase().contains("pasted"),
+        "timeout + cancel warning must state that a picture could not be kept and must be pasted again: {:?}",
+        warn_c.message()
+    );
+}
+
+/// Review-6 Point 3: (a) closing a placeholder with a held worker result drops it with no picker
+/// and nothing opened; (b) a second open request never focuses a closed placeholder; (c) an
+/// identical second draft is never duplicated alongside the live composer or held drafts.
+#[test]
+fn r6_point3_closed_placeholder_drops_held_result_second_open_never_focuses_closed_and_no_duplicate_draft() {
+    let (scratch, roots, mut st) = real_app("cs-r6-p3-neighbours");
+    let project = scratch.join("proj-r6-p3");
+    std::fs::create_dir_all(&project).unwrap();
+    let ep1 = config::Endpoint {
+        name: "N3GW1".into(),
+        base_url: "http://127.0.0.1:19951".into(),
+        format: config::NativeFormat::Anthropic,
+        models: vec![config::NativeModel { id: "shared-model".into(), ..Default::default() }],
+        ..Default::default()
+    };
+    let ep2 = config::Endpoint {
+        name: "N3GW2".into(),
+        base_url: "http://127.0.0.1:19952".into(),
+        format: config::NativeFormat::Anthropic,
+        models: vec![config::NativeModel { id: "shared-model".into(), ..Default::default() }],
+        ..Default::default()
+    };
+    st.config.native_agent.endpoints.push(ep1.clone());
+    st.config.native_agent.endpoints.push(ep2);
+
+    // (a) Held AskEndpoint result whose placeholder tab is closed -> dropped, NO picker, nothing opened!
+    let id_drop = "ses_r6_p3_drop";
+    write_production_native_transcript(&roots, &project, id_drop, &[("Legacy", "Ans")], "shared-model");
+    rescan(&mut st);
+    let tab_drop = st.open_native_session(&project, id_drop.into(), Some("shared-model".into())).unwrap();
+    let _tx_drop = st.tabs.get_mut(tab_drop).unwrap().opencode_chat.as_mut().unwrap().inject_pending_picture(16);
+    st.wait_native_open_workers_done();
+    let t0 = Instant::now();
+    st.take_native_open_jobs(t0);
+    assert_eq!(st.native_open_jobs.len(), 1, "AskEndpoint result held for pending picture");
+    st.close_tab_now(tab_drop);
+    st.take_native_open_jobs(t0);
+    assert!(st.native_open_jobs.is_empty(), "held job for closed tab must be dropped");
+    assert!(st.menu.is_none(), "closed tab's held result must NOT open endpoint picker");
+    assert!(st.pending_native_endpoints.is_empty(), "closed tab's held result must NOT enqueue picker");
+    assert!(st.tabs.list.is_empty(), "nothing opened for closed tab");
+
+    // (b) Second open request never focuses a closed placeholder!
+    let id_reopen = "ses_r6_p3_reopen";
+    write_production_native_transcript_for(&roots, &project, id_reopen, &[("Hi", "Hello")], "shared-model", Some(&ep1));
+    rescan(&mut st);
+    let closed_tab = st.open_native_session(&project, id_reopen.into(), Some("shared-model".into())).unwrap();
+    st.close_tab_now(closed_tab);
+    let fresh_tab = st.open_native_session(&project, id_reopen.into(), Some("shared-model".into())).unwrap();
+    assert_ne!(fresh_tab, closed_tab, "second open must NOT reuse closed placeholder id");
+    assert!(st.tabs.get(fresh_tab).is_some(), "second open must create a live placeholder");
+    assert_eq!(st.tabs.active, Some(fresh_tab));
+    st.drain_native_open_jobs();
+    assert!(st.native_tab_of(id_reopen).is_some(), "second open completes cleanly");
+    st.close_tab_now(fresh_tab);
+
+    // (c) Identical second draft is NOT kept twice (compared against live composer AND held drafts)!
+    let id_dup = "ses_r6_p3_dup";
+    let file_dup = write_production_native_transcript_for(
+        &roots,
+        &project,
+        id_dup,
+        &[("Hi", "Hello")],
+        "shared-model",
+        Some(&ep1),
+    );
+    rescan(&mut st);
+    let tab_dup = st.open_native_session(&project, id_dup.into(), Some("shared-model".into())).unwrap();
+    st.tabs.get_mut(tab_dup).unwrap().opencode_chat.as_mut().unwrap().text(Instant::now(), "Same exact draft");
+    // Second open arrives with the IDENTICAL draft as the live composer.
+    let same_tab = st
+        .start_native_open_job(
+            id_dup.into(),
+            &project,
+            Some(file_dup.clone()),
+            false,
+            false,
+            false,
+            None,
+            None,
+            None,
+            Some("shared-model".into()),
+            None,
+            None,
+            None,
+            Some("Same exact draft".into()),
+            vec![crate::opencode_chat::types::Unsent::draft("Same exact draft".into())],
+            Default::default(),
+            false,
+            None,
+            true,
+        )
+        .unwrap();
+    assert_eq!(same_tab, tab_dup);
+    // Third open arrives with a distinct held draft twice -> kept only ONCE in unsent.
+    let _ = st
+        .start_native_open_job(
+            id_dup.into(),
+            &project,
+            Some(file_dup.clone()),
+            false,
+            false,
+            false,
+            None,
+            None,
+            None,
+            Some("shared-model".into()),
+            None,
+            None,
+            None,
+            Some("Second distinct draft".into()),
+            Vec::new(),
+            Default::default(),
+            false,
+            None,
+            true,
+        )
+        .unwrap();
+    let _ = st
+        .start_native_open_job(
+            id_dup.into(),
+            &project,
+            Some(file_dup),
+            false,
+            false,
+            false,
+            None,
+            None,
+            None,
+            Some("shared-model".into()),
+            None,
+            None,
+            None,
+            Some("Second distinct draft".into()),
+            Vec::new(),
+            Default::default(),
+            false,
+            None,
+            true,
+        )
+        .unwrap();
+    st.drain_native_open_jobs();
+    let opened = st.native_tab_of(id_dup).expect("opened tab");
+    let pane = opened.opencode_chat.as_ref().unwrap();
+    assert_eq!(pane.draft().map(|d| d.prompt.full), Some("Same exact draft".into()));
+    let held_drafts: Vec<_> = pane.attach().unsent.into_iter().filter(|u| u.is_draft()).collect();
+    assert_eq!(
+        held_drafts.len(),
+        1,
+        "identical drafts must NOT be duplicated against live composer or held drafts: {held_drafts:?}"
+    );
+    assert_eq!(held_drafts[0].text.full, "Second distinct draft");
+    let opened_id = opened.id;
+    st.close_tab_now(opened_id);
+}
