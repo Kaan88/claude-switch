@@ -1836,15 +1836,20 @@ impl Session {
         self.inner.tools.context().shells.end_all_for(self.inner.shell_owner_filter());
     }
 
-    /// The active fingerprint of configured MCP server `name`, used to bind persisted "Always"
-    /// MCP grants to the exact server definition (B20).
-    pub fn server_fingerprint(&self, name: &str) -> Option<String> {
-        if let Some(m) = &self.inner.config.shared_mcp
-            && let Some(s) = m.snapshot().into_iter().find(|s| s.spec.name == name)
-        {
-            return Some(s.spec.fingerprint());
-        }
-        self.inner.config.mcp_servers.iter().find(|s| s.name == name).map(crate::mcp::ServerSpec::fingerprint)
+    /// Binds a restored pending MCP call to its matching live server if not yet bound, returning
+    /// the offered server's `(name, fingerprint, generation)` identity (B2).
+    pub fn bind_pending_mcp(&self, call_id: &str, call_name: &str) -> Option<crate::tools::McpOffer> {
+        self.inner.tools.bind_pending_mcp_if_missing(call_id, call_name)
+    }
+
+    /// The offered MCP server identity `(name, fingerprint, generation)` bound to `call_id` (B2).
+    pub fn pending_mcp_offer(&self, call_id: &str) -> Option<crate::tools::McpOffer> {
+        self.inner.tools.bound_mcp_offer(call_id)
+    }
+
+    /// Whether the MCP server bound to `call_id` is still the active live server (B2).
+    pub fn pending_mcp_is_current(&self, call_id: &str) -> Option<bool> {
+        self.inner.tools.bound_mcp_is_current(call_id)
     }
 
     /// The tools offered to the model, by name; the MCP servers' are known once they started.
@@ -2494,13 +2499,23 @@ impl Session {
                 else {
                     return false;
                 };
-                let server_fps: Vec<(&str, String)> =
-                    config.mcp_servers.iter().map(|s| (s.name.as_str(), s.fingerprint())).collect();
+                let bound_mcp = if call.name.starts_with(crate::mcp::PREFIX) {
+                    self.inner.tools.bound_mcp_current_fingerprint(id)
+                } else {
+                    None
+                };
+                let server_fps: Vec<(String, String)> = match bound_mcp {
+                    Some(Some(pair)) => vec![pair],
+                    Some(None) => Vec::new(),
+                    None => self.inner.tools.active_server_fingerprints().unwrap_or_else(|| {
+                        config.mcp_servers.iter().map(|s| (s.name.clone(), s.fingerprint())).collect()
+                    }),
+                };
                 if !rules.allows_call(
                     &config.cwd,
                     &call.name,
                     &call.input,
-                    server_fps.iter().map(|(s, fp)| (*s, fp.as_str())),
+                    server_fps.iter().map(|(s, fp)| (s.as_str(), fp.as_str())),
                 ) {
                     return false;
                 }
@@ -2520,7 +2535,19 @@ impl Session {
             }
             approvals.waiting.remove(id).map(|s| s.with_revision(rev))
         };
-        let approved_read_target = if matches!(answer, Answer::Once | Answer::ForSession) && !by_rule {
+        // B2: if the offered MCP server was replaced or removed while this permission card waited,
+        // invalidate any approval instead of running the stale connection or saving a grant under a
+        // same-name replacement server.
+        let mcp_changed = matches!(answer, Answer::Once | Answer::ForSession)
+            && self.inner.tools.bound_mcp_is_current(id) == Some(false);
+        let effective_answer = if mcp_changed {
+            Answer::Error(
+                "The MCP server changed while waiting for permission. Ask again to use the updated server.".into(),
+            )
+        } else {
+            answer
+        };
+        let approved_read_target = if matches!(effective_answer, Answer::Once | Answer::ForSession) && !by_rule {
             crate::approval::pending(&self.inner.store.snapshot())
                 .into_iter()
                 .find(|a| a.id == id)
@@ -2530,8 +2557,8 @@ impl Session {
         };
         state.asking.remove(at);
         self.inner.ask_reasons.lock().unwrap().remove(id);
-        state.answered |= !matches!(answer, Answer::Once | Answer::ForSession | Answer::Reject);
-        let permission = match answer {
+        state.answered |= !matches!(effective_answer, Answer::Once | Answer::ForSession | Answer::Reject);
+        let permission = match effective_answer {
             Answer::Once | Answer::ForSession => Permission::AllowOnce,
             Answer::Reject | Answer::RejectWith(_) | Answer::Error(_) => Permission::DenyOnce,
             Answer::Reply(_) => Permission::AllowOnce,
@@ -2539,7 +2566,7 @@ impl Session {
         let mut saved = self.inner.store.append(confirmation_response_message(id, permission));
         // The reason or reply is the call's result, so the approval step and the tool step have
         // nothing left to do for it.
-        let result = match &answer {
+        let result = match &effective_answer {
             Answer::RejectWith(reason) => Some(CallToolResult::error(vec![ContentBlock::text(declined_with(reason))])),
             Answer::Reply(text) => Some(CallToolResult::success(vec![ContentBlock::text(text.clone())])),
             Answer::Error(text) => Some(CallToolResult::error(vec![ContentBlock::text(text.clone())])),
@@ -2549,7 +2576,7 @@ impl Session {
             && let Some(mut result) = self.result_message(id, result)
         {
             // Record provenance separately from untrusted tool text.
-            if matches!(answer, Answer::Reply(_) | Answer::RejectWith(_)) {
+            if matches!(effective_answer, Answer::Reply(_) | Answer::RejectWith(_)) {
                 result.metadata.set_operation_note("native", "answer", serde_json::Value::Bool(true));
             }
             let mut out = Vec::new();
@@ -2560,31 +2587,37 @@ impl Session {
             }
         }
         if let Err(e) = saved {
+            self.inner.tools.release_bound_call(id);
             state.asking.clear();
             drop(state);
             let message = format!("Could not save the answer: {e}");
             self.inner.finish(End::Failed { kind: event::Failure::Other, message }, None);
             return false;
         }
+        if !matches!(effective_answer, Answer::Once | Answer::ForSession) {
+            self.inner.tools.release_bound_call(id);
+        }
         if let Some(target) = approved_read_target {
             self.inner.tools.cx.approved_reads().lock().unwrap().insert(id.to_owned(), target);
         }
-        if matches!(answer, Answer::Once | Answer::ForSession)
+        if matches!(effective_answer, Answer::Once | Answer::ForSession)
             && let Some(scope) = scope
         {
             let mut approvals = self.inner.bash_approvals().lock().unwrap();
-            if answer == Answer::ForSession {
+            if effective_answer == Answer::ForSession {
                 approvals.remember(scope.clone());
             }
             use crate::bash_approval::Ready;
             approvals.ready.insert(id.to_owned(), if by_rule { Ready::ByRule(scope) } else { Ready::ByAnswer(scope) });
-        } else if matches!(answer, Answer::Reject | Answer::RejectWith(_))
+        } else if matches!(effective_answer, Answer::Reject | Answer::RejectWith(_))
             && let Some(scope) = scope
             && scope.is_outside_in_auto()
         {
             self.inner.bash_approvals().lock().unwrap().declined_outside.insert(scope.key());
         }
-        on_answer();
+        if !mcp_changed {
+            on_answer();
+        }
         if !state.asking.is_empty() {
             return true;
         }
@@ -2670,6 +2703,7 @@ impl Session {
         if self.inner.config.wake {
             self.inner.tools.context().shells.pause_running();
         }
+        self.inner.tools.clear_bound_calls();
         let asking = {
             let mut state = self.inner.state.lock().unwrap();
             std::mem::take(&mut state.idle_summary).cancel();
@@ -3063,6 +3097,7 @@ impl Session {
         if self.inner.config.child && !was_running && !was_closed {
             self.inner.events.wake();
         }
+        self.inner.tools.clear_bound_calls();
         if was_closed {
             // Successful replacements (switch_model / handover_to) already moved live work
             // and sealed/closed this session; repeated close()/Drop is a no-op.
@@ -3523,6 +3558,7 @@ impl Inner {
     /// comes back with the ones that waited.
     fn finish(&self, end: End, lost: Option<event::Unsent>) {
         // No turn ran: nothing was streamed that the conversation could lack.
+        self.tools.clear_bound_calls();
         self.streamed_saved.store(true, Ordering::Release);
         let mut state = self.state.lock().unwrap();
         state.running = false;

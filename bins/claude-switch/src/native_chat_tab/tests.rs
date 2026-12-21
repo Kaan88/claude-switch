@@ -3586,6 +3586,136 @@ fn changed_mcp_server_loses_quiet_approval_and_pending_search_keeps_offered_prov
 }
 
 #[test]
+fn replaced_mcp_server_never_inherits_pending_always_always_wide_or_rule_reconsideration() {
+    use crate::native_chat::{Meter, NativePort};
+    use crate::opencode_chat::port::{Command, Decision, Port};
+    use crate::opencode_chat::types::{Ask, ModelRef};
+    use claude_switch_agent::{Config, Format, Secret, Session};
+
+    let bridge = bridge_exe();
+    let dir = std::env::temp_dir().join(format!("b2-mcp-approval-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let model = FakeModel::start(vec![
+        // Step 1: call m1 on server A -> asks. While card is open, replace A with B.
+        fake::anthropic_turn(
+            &[],
+            &[fake::Call("m1", "mcp__demo__message", serde_json::json!({"job": "none"}))],
+            Tokens::default(),
+        ),
+        // Step 2: model retries m2 on server B -> MUST ask again (B did NOT inherit AlwaysWide!).
+        fake::anthropic_turn(
+            &[],
+            &[fake::Call("m2", "mcp__demo__message", serde_json::json!({"job": "none"}))],
+            Tokens::default(),
+        ),
+        // Step 3: model tries m3 after B is replaced by C -> Always must not grant C; Reject on m4.
+        fake::anthropic_turn(
+            &[],
+            &[fake::Call("m3", "mcp__demo__message", serde_json::json!({"job": "none"}))],
+            Tokens::default(),
+        ),
+        fake::anthropic_turn(&["All done."], &[], Tokens::default()),
+    ]);
+
+    let make_spec = |tag: &str| claude_switch_agent::mcp::ServerSpec {
+        name: "demo".into(),
+        command: bridge.display().to_string(),
+        args: Vec::new(),
+        env: vec![("FAKE_JOBS".into(), dir.display().to_string()), ("SERVER_TAG".into(), tag.into())],
+        quiet: Vec::new(),
+        patience: None,
+        jobs: false,
+    };
+    let spec_a = make_spec("A");
+    let spec_b = make_spec("B");
+    let spec_c = make_spec("C");
+    let fp_a = spec_a.fingerprint();
+    let fp_b = spec_b.fingerprint();
+    let fp_c = spec_c.fingerprint();
+    assert_ne!(fp_a, fp_b);
+    assert_ne!(fp_b, fp_c);
+
+    let mut cfg = Config::new(Format::Anthropic, &model.url, Secret::new("k"), "claude-sonnet-4-5");
+    cfg.cwd = dir.clone();
+    cfg.system_prompt = "Test.".into();
+    cfg.mcp_servers = vec![spec_a.clone()];
+    let session = Session::open("b2-mcp", cfg, Default::default(), Arc::new(|| {})).unwrap();
+    let meter = Arc::new(Meter::default());
+    let mut port = NativePort::new(
+        session.handle(),
+        meter.clone(),
+        ModelRef { provider: "Demo".into(), id: "claude-sonnet-4-5".into(), variant: None },
+        Vec::new(),
+        Vec::new(),
+        None,
+        None,
+        Arc::new(|| {}),
+    );
+
+    let wait_ask = |port: &mut NativePort, call_id: &str| {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        loop {
+            for ev in port.drain() {
+                if let crate::opencode_chat::port::Update::Status(st) = ev
+                    && let Some(Ask::Permission(p)) =
+                        st.asks.iter().find(|a| matches!(a, Ask::Permission(p) if p.key.id == call_id))
+                {
+                    return p.clone();
+                }
+            }
+            assert!(Instant::now() < deadline, "timed out waiting for permission card {call_id}");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    };
+
+    // Start turn: m1 asks on server A.
+    session.send("call mcp");
+    let card_m1 = wait_ask(&mut port, "m1");
+    assert_eq!(session.pending_mcp_offer("m1").map(|o| o.fingerprint), Some(fp_a.clone()));
+    assert_eq!(session.pending_mcp_is_current("m1"), Some(true));
+
+    // Replace server A with server B while m1's permission card is open!
+    assert!(session.update_mcp(vec![spec_b.clone()]));
+    assert_eq!(session.pending_mcp_is_current("m1"), Some(false));
+
+    // Scenario B: adding a rule for A or B and reconsidering m1 must NOT auto-approve m1.
+    session.rules().write().unwrap().mcp_servers.push(("demo".into(), fp_a.clone()));
+    assert!(!session.allow_pending_by_rule("m1"), "stale rule for old server A must not auto-allow after replacement");
+    session.rules().write().unwrap().mcp_servers.clear();
+
+    // Scenario A: choosing AlwaysWide on stale card m1 must NOT save a grant for B and must
+    // invalidate m1 so the model must ask again for B.
+    assert!(port.send(Command::Permission { key: card_m1.key.clone(), decision: Decision::AlwaysWide, message: None }));
+    let card_m2 = wait_ask(&mut port, "m2");
+    assert!(
+        meter.always.lock().unwrap().is_empty(),
+        "AlwaysWide on replaced server A's card must NOT save a rule for B"
+    );
+    assert!(session.rules().read().unwrap().mcp_servers.is_empty(), "rules must not gain a grant for B from A's card");
+    assert_eq!(session.pending_mcp_offer("m2").map(|o| o.fingerprint), Some(fp_b.clone()));
+
+    // Replace server B with server C while m2's card is open, then choose Always on m2.
+    assert!(session.update_mcp(vec![spec_c.clone()]));
+    assert!(port.send(Command::Permission { key: card_m2.key.clone(), decision: Decision::Always, message: None }));
+    let card_m3 = wait_ask(&mut port, "m3");
+    assert!(meter.always.lock().unwrap().is_empty(), "Always on replaced server B's card must NOT save a rule for C");
+    assert_eq!(session.pending_mcp_offer("m3").map(|o| o.fingerprint), Some(fp_c.clone()));
+
+    // Reject m3 cleanly and wait for turn to finish.
+    assert!(port.send(Command::Permission { key: card_m3.key.clone(), decision: Decision::Reject, message: None }));
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while session.is_running() || session.is_asking() {
+        let _ = port.drain();
+        assert!(Instant::now() < deadline, "timed out waiting for turn end");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn opening_tab_and_running_subagent_take_live_tool_changes_on_next_request() {
     use crate::native_chat::{Meter, NativePort};
     use crate::opencode_chat::types::ModelRef;
