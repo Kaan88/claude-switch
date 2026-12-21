@@ -1891,12 +1891,8 @@ Keep going.",
             st.rebuild_view();
             let bin = Arc::new(FolderBin::new(root.join("bin"), root.clone()));
             st.recycle = bin;
-            let new = crate::tabs::NewTab {
-                label: "t".into(),
-                color: [0; 3],
-                session: None,
-                account: st.config.accounts.first().map(|a| a.name.clone()),
-            };
+            let new =
+                crate::tabs::NewTab { label: "t".into(), color: [0; 3], session: None, account: Some("main".into()) };
             let tab = st.tabs.open(new, crate::term::Term::empty((8, 4)));
             let seen = Seen { source_digest: Some(source_digest), ..Default::default() };
             {
@@ -1951,7 +1947,7 @@ Keep going.",
                 "type": "assistant",
                 "uuid": "a2",
                 "sessionId": NEW_ID,
-                "message": { "role": "assistant", "content": [{ "type": "text", "text": "Continuing." }] },
+                "message": { "role": "assistant", "stop_reason": "end_turn", "content": [{ "type": "text", "text": "Continuing." }] },
             })
         );
         let wrong_succ = format!(
@@ -1966,7 +1962,7 @@ Keep going.",
                 "type": "assistant",
                 "uuid": "a2",
                 "sessionId": NEW_ID,
-                "message": { "role": "assistant", "content": [{ "type": "text", "text": "Continuing." }] },
+                "message": { "role": "assistant", "stop_reason": "end_turn", "content": [{ "type": "text", "text": "Continuing." }] },
             })
         );
 

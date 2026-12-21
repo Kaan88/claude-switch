@@ -1211,6 +1211,7 @@ fn run_sequence_inner(
         }
     };
 
+    let use_override = script_override.is_some();
     let events: Vec<EventKind> = match script_override {
         Some(list) => list,
         None => {
@@ -1218,7 +1219,6 @@ fn run_sequence_inner(
             (0..n_events).map(|_| EventKind::Send).collect() // placeholder length; chosen dynamically below
         }
     };
-    let use_override = !events.is_empty() && fault.is_some();
 
     for (step, &preset_ev) in events.iter().enumerate() {
         let ev = if use_override {
@@ -1240,7 +1240,6 @@ fn run_sequence_inner(
                 EventKind::McpRestart,
                 EventKind::HandoverRequest,
                 EventKind::Stop,
-                EventKind::Clear,
                 EventKind::TabCloseImmediateReopen,
                 EventKind::AppExitAndRestart,
             ];
@@ -2817,4 +2816,24 @@ fn randomised_native_tab_lifecycle() {
         "randomised_native_tab_lifecycle: {sequences}/{sequences} passed in {:.2}s (seed=0x{base_seed:016x}, threads={threads})",
         started.elapsed().as_secs_f64()
     );
+}
+
+#[test]
+fn randomised_native_tab_clear_lifecycle() {
+    let pool = WorkerPool::new(0);
+    let scripts: &[&[EventKind]] = &[
+        &[
+            EventKind::Send,
+            EventKind::BgShellStart,
+            EventKind::Clear,
+            EventKind::Send,
+            EventKind::TabCloseImmediateReopen,
+        ],
+        &[EventKind::Send, EventKind::McpCallStart, EventKind::ModelSwitch, EventKind::Clear, EventKind::Send],
+        &[EventKind::PermissionAsk, EventKind::Clear, EventKind::Send, EventKind::AppExitAndRestart],
+        &[EventKind::Send, EventKind::HandoverRequest, EventKind::Clear, EventKind::Send],
+    ];
+    for (idx, script) in scripts.iter().enumerate() {
+        run_sequence_inner(&pool, DEFAULT_SEED, 10_000 + idx, Some(script.to_vec()), None);
+    }
 }

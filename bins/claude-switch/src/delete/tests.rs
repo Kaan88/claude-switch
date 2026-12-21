@@ -334,7 +334,7 @@ fn in_place_proof(r: &Real, new_id: &str, prompt: &str) -> crate::delete::Handov
         "type": "assistant",
         "uuid": "a-handover",
         "sessionId": new_id,
-        "message": { "role": "assistant", "content": [{ "type": "text", "text": "Continuing." }] },
+        "message": { "role": "assistant", "stop_reason": "end_turn", "content": [{ "type": "text", "text": "Continuing." }] },
     });
     put(&succ_file, &format!("{user}\n{assistant}\n"));
     let basis = std::fs::metadata(&r.transcript).unwrap().len();
