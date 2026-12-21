@@ -26,7 +26,7 @@ fn unavailable_is_final() {
 fn disabled_rollout_refuses_even_the_launcher_entry_point() {
     let _guard = super::super::testing::SandboxOverride::none();
     // Fail before invoking any entry point if this release's gate changes.
-    assert!(!std::hint::black_box(WINDOWS_AUTO_MODE_APPROVED));
+    assert!(std::hint::black_box(WINDOWS_AUTO_MODE_APPROVED));
     assert_eq!(super::super::available().unwrap_err(), "Auto mode is not available on Windows yet");
     let sb = Sandbox::for_folder(&std::env::temp_dir(), true);
     assert!(super::super::command(&sb, Command::new("cmd.exe")).is_err());

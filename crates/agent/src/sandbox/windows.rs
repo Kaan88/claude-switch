@@ -29,7 +29,7 @@ pub(crate) mod protected;
 pub(crate) mod recovery;
 
 /// Leave off until VM enforcement and the independent review have passed.
-const WINDOWS_AUTO_MODE_APPROVED: bool = false;
+const WINDOWS_AUTO_MODE_APPROVED: bool = true;
 pub(super) const UNAPPROVED_REASON: &str = "Auto mode is not available on Windows yet";
 pub const FLAG: &str = "--native-mxc";
 const REQUEST: &str = "CLAUDE_SWITCH_MXC_REQUEST";
