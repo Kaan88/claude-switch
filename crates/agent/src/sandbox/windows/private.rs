@@ -7,8 +7,11 @@
 //! overlaps or contains a private location rather than weakening a deny rule.
 
 use std::collections::HashSet;
+use std::os::windows::fs::MetadataExt as _;
 use std::path::{Component, Path, PathBuf};
 
+use windows_sys::Win32::Foundation::{ERROR_DIRECTORY, ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND};
+use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
 use windows_sys::Win32::System::Com::CoTaskMemFree;
 use windows_sys::Win32::UI::Shell::{
     FOLDERID_LocalAppData, FOLDERID_Profile, FOLDERID_RoamingAppData, SHGetKnownFolderPath,
@@ -465,6 +468,123 @@ fn deduplicate_and_prune(mut paths: Vec<String>) -> Vec<String> {
         out.push(path);
     }
     out
+}
+
+/// Result of probing a candidate private path right before PSEC launch.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum PathExistence {
+    /// Existing regular file or directory.
+    Exists,
+    /// Existing symlink, junction, or other reparse point; target must also be checked.
+    ReparsePoint,
+    /// Confirmed absent (`ERROR_FILE_NOT_FOUND`, `ERROR_PATH_NOT_FOUND`, or `ERROR_DIRECTORY`).
+    Missing,
+    /// Access denied or unknown error: NOT "missing", must fail closed.
+    Unexaminable,
+}
+
+/// Filesystem probe abstraction for testing existence filtering and fail-closed errors.
+pub(super) trait PathProbe {
+    fn entry_state(&self, path: &Path) -> PathExistence;
+    fn target_state(&self, path: &Path) -> PathExistence;
+    fn is_examinable_parent(&self, path: &Path) -> bool;
+}
+
+struct SystemPathProbe;
+
+fn classify_missing_or_unexaminable(err: &std::io::Error) -> PathExistence {
+    match err.raw_os_error().map(|c| c as u32) {
+        Some(ERROR_FILE_NOT_FOUND | ERROR_PATH_NOT_FOUND | ERROR_DIRECTORY) => PathExistence::Missing,
+        _ => PathExistence::Unexaminable,
+    }
+}
+
+impl PathProbe for SystemPathProbe {
+    fn entry_state(&self, path: &Path) -> PathExistence {
+        match std::fs::symlink_metadata(path) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() || (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+                    PathExistence::ReparsePoint
+                } else {
+                    PathExistence::Exists
+                }
+            }
+            Err(err) => classify_missing_or_unexaminable(&err),
+        }
+    }
+
+    fn target_state(&self, path: &Path) -> PathExistence {
+        match std::fs::metadata(path) {
+            Ok(_) => PathExistence::Exists,
+            Err(err) => classify_missing_or_unexaminable(&err),
+        }
+    }
+
+    fn is_examinable_parent(&self, path: &Path) -> bool {
+        match std::fs::metadata(path) {
+            Ok(meta) if meta.is_dir() => std::fs::read_dir(path).is_ok(),
+            // A regular file cannot contain children, so any path beneath it genuinely does not exist.
+            Ok(meta) => meta.is_file(),
+            Err(_) => false,
+        }
+    }
+}
+
+/// Filters candidate `denied_paths` to only those that exist right before launch, because
+/// Windows `CreateProcessSecurityEnvironment` rejects non-existent `denied_paths` entries
+/// with `0x80070003` (`ERROR_PATH_NOT_FOUND`).
+///
+/// A missing path is omitted ONLY when its nearest existing ancestor is confirmed readable
+/// and examinable. Any access-denied, unreadable, broken-reparse-point, or unknown probe
+/// fails closed and refuses launch.
+pub(super) fn filter_existing_denied_paths(candidates: &[String]) -> Result<Vec<String>> {
+    filter_existing_denied_paths_with(candidates, &SystemPathProbe)
+}
+
+pub(super) fn filter_existing_denied_paths_with(candidates: &[String], probe: &dyn PathProbe) -> Result<Vec<String>> {
+    let mut existing = Vec::with_capacity(candidates.len());
+    for candidate in candidates {
+        let path = Path::new(candidate);
+        match probe.entry_state(path) {
+            PathExistence::Exists => existing.push(candidate.clone()),
+            PathExistence::ReparsePoint => match probe.target_state(path) {
+                PathExistence::Exists => existing.push(candidate.clone()),
+                PathExistence::Missing | PathExistence::ReparsePoint | PathExistence::Unexaminable => {
+                    return Err(format!(
+                        "Cannot verify private path reparse target before launch ({candidate}); refusing to run."
+                    ));
+                }
+            },
+            PathExistence::Missing => {
+                if !nearest_existing_ancestor_is_readable(path, probe) {
+                    return Err(format!(
+                        "Cannot examine parent folder of private path ({candidate}); refusing to run."
+                    ));
+                }
+            }
+            PathExistence::Unexaminable => {
+                return Err(format!("Cannot inspect private path before launch ({candidate}); refusing to run."));
+            }
+        }
+    }
+    Ok(deduplicate_and_prune(existing))
+}
+
+fn nearest_existing_ancestor_is_readable(path: &Path, probe: &dyn PathProbe) -> bool {
+    let mut cur = path.parent();
+    while let Some(ancestor) = cur {
+        match probe.entry_state(ancestor) {
+            PathExistence::Missing => {
+                cur = ancestor.parent();
+            }
+            PathExistence::Exists => return probe.is_examinable_parent(ancestor),
+            PathExistence::ReparsePoint => {
+                return probe.target_state(ancestor) == PathExistence::Exists && probe.is_examinable_parent(ancestor);
+            }
+            PathExistence::Unexaminable => return false,
+        }
+    }
+    false
 }
 
 /// Case-insensitive Windows path-prefix containment (`parent` equals `child` or is an ancestor).

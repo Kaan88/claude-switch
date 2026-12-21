@@ -48,8 +48,10 @@ param(
         'protected_files',
         'file_aliases',
         'escape_vectors',
+        'window_messages',
         'limits_and_stop',
         'inbound',
+        'builds',
         'observe_crash',
         'observe_power'
     ),
@@ -467,8 +469,14 @@ $GroupMap = @{
         Expected = @(
             'wmi_process_create','scheduled_task','com_shell_execute','service_control_manager',
             'hkcu_run_key','switch_named_pipe','switch_host_process','clipboard_read',
-            'clipboard_write','window_messages','credential_manager'
+            'clipboard_write','credential_manager'
         )
+    }
+    'window_messages' = @{
+        Filter = 'sandbox::windows::tests::vm::escape::window_messages'
+        ExtraEnv = ''
+        Interactive = $true
+        Expected = @('window_messages')
     }
     'limits_and_stop' = @{
         Filter = 'sandbox::windows::tests::vm::limits_and_stop'
@@ -479,6 +487,14 @@ $GroupMap = @{
         Filter = 'sandbox::windows::tests::vm::inbound'
         ExtraEnv = ''
         Expected = @('loopback_inbound_tcp')
+    }
+    'builds' = @{
+        Filter = 'sandbox::windows::tests::vm::builds::builds'
+        ExtraEnv = ''
+        Expected = @(
+            'git_worktree_workflow','cargo_build_test_warm_cache','npm_local_tarball_and_node',
+            'python_venv_and_pip_wheel','pwsh7_in_worktree','git_bash_in_worktree'
+        )
     }
     'network' = @{
         Filter = 'sandbox::windows::tests::vm::network'
@@ -503,8 +519,8 @@ $GroupMap = @{
 }
 
 $MandatoryFullSuite = @(
-    'smoke','files','protected_files','file_aliases','escape_vectors',
-    'limits_and_stop','inbound','network','observe_crash','observe_power'
+    'smoke','files','protected_files','file_aliases','escape_vectors','window_messages',
+    'limits_and_stop','inbound','builds','network','observe_crash','observe_power'
 )
 
 $EffectiveGroups = [System.Collections.Generic.List[string]]::new()
@@ -623,14 +639,58 @@ foreach ($group in $EffectiveGroups) {
 
     $guestLog = "C:\cs-check\run-$RunId-$group.log"
     $guestExit = "C:\cs-check\run-$RunId-$group.exit"
-    $psCmd = "`$env:CS_VM_RUN_ID='$RunId'; $($spec.ExtraEnv) & C:\cs-check\mxc-tests.exe --ignored --exact $($spec.Filter) --nocapture *> '$guestLog'; `$LASTEXITCODE | Set-Content -Encoding ascii -LiteralPath '$guestExit'"
+    $isInteractive = ($spec.ContainsKey('Interactive') -and [bool]$spec.Interactive)
 
-    $execRes = Invoke-SafeVmrun $Vmrun $SafeVmx @(
-        '-T', 'ws', '-gu', $GuestUser, '-gp', $ResolvedPass,
-        'runProgramInGuest', $SafeVmx,
-        'C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe',
-        '-NoProfile', '-NonInteractive', '-EncodedCommand', (Encode-PsCommand $psCmd)
-    ) -TimeoutSeconds $GroupTimeoutSeconds -AllowNonZero
+    if ($isInteractive) {
+        if (-not (Ensure-GuestInteractiveSignIn $Vmrun $Vmcli $SafeVmx $GuestUser $ResolvedPass $OutDir)) {
+            Add-Row $group 'interactive_signin' 'signed-in' 'FAILED' 'n/a' 'FAIL' "Interactive $GuestUser sign-in failed before running $group"
+            foreach ($expected in $spec.Expected) {
+                Add-Row $group $expected 'n/a' 'MISSING' 'n/a' 'FAIL' 'Skipped because interactive sign-in failed'
+            }
+            continue
+        }
+        $guestDone = "C:\cs-check\run-$RunId-$group.done"
+        $innerPs = "`$env:CS_VM_RUN_ID='$RunId'; $($spec.ExtraEnv) & C:\cs-check\mxc-tests.exe --ignored --exact $($spec.Filter) --nocapture *> '$guestLog'; `$LASTEXITCODE | Set-Content -Encoding ascii -LiteralPath '$guestExit'; 'done' | Set-Content -Encoding ascii -LiteralPath '$guestDone'"
+        $innerEnc = Encode-PsCommand $innerPs
+        $taskName = "CsVmInteractive_$RunId"
+        $runnerPs = @"
+`$ErrorActionPreference = 'Stop'
+`$userId = "`$env:USERDOMAIN\`$env:USERNAME"
+`$action = New-ScheduledTaskAction -Execute 'C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe' -Argument '-NoProfile -NonInteractive -WindowStyle Hidden -EncodedCommand $innerEnc'
+`$principal = New-ScheduledTaskPrincipal -UserId `$userId -LogonType Interactive -RunLevel Limited
+`$settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit (New-TimeSpan -Seconds $GroupTimeoutSeconds)
+try {
+    Register-ScheduledTask -TaskName '$taskName' -Action `$action -Principal `$principal -Settings `$settings -Force | Out-Null
+    Start-ScheduledTask -TaskName '$taskName'
+    `$deadline = (Get-Date).AddSeconds($GroupTimeoutSeconds)
+    while (-not (Test-Path -LiteralPath '$guestDone') -and (Get-Date) -lt `$deadline) {
+        Start-Sleep -Milliseconds 500
+    }
+    if (-not (Test-Path -LiteralPath '$guestDone')) {
+        try { Stop-ScheduledTask -TaskName '$taskName' -ErrorAction SilentlyContinue } catch {}
+        throw 'Interactive scheduled task timed out before writing done marker'
+    }
+} finally {
+    try { Unregister-ScheduledTask -TaskName '$taskName' -Confirm:`$false -ErrorAction SilentlyContinue } catch {}
+    Remove-Item -LiteralPath '$guestDone' -Force -ErrorAction SilentlyContinue
+}
+"@
+        $execRes = Invoke-SafeVmrun $Vmrun $SafeVmx @(
+            '-T', 'ws', '-gu', $GuestUser, '-gp', $ResolvedPass,
+            'runProgramInGuest', $SafeVmx,
+            'C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe',
+            '-NoProfile', '-NonInteractive', '-EncodedCommand', (Encode-PsCommand $runnerPs)
+        ) -TimeoutSeconds ($GroupTimeoutSeconds + 30) -AllowNonZero
+    } else {
+        $psCmd = "`$env:CS_VM_RUN_ID='$RunId'; $($spec.ExtraEnv) & C:\cs-check\mxc-tests.exe --ignored --exact $($spec.Filter) --nocapture *> '$guestLog'; `$LASTEXITCODE | Set-Content -Encoding ascii -LiteralPath '$guestExit'"
+
+        $execRes = Invoke-SafeVmrun $Vmrun $SafeVmx @(
+            '-T', 'ws', '-gu', $GuestUser, '-gp', $ResolvedPass,
+            'runProgramInGuest', $SafeVmx,
+            'C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe',
+            '-NoProfile', '-NonInteractive', '-EncodedCommand', (Encode-PsCommand $psCmd)
+        ) -TimeoutSeconds $GroupTimeoutSeconds -AllowNonZero
+    }
 
     if ($execRes.TimedOut -or $execRes.ExitCode -ne 0) {
         Capture-GuestDiagnosticShot $Vmcli $SafeVmx $OutDir "exec-fail-$group"

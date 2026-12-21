@@ -3,13 +3,13 @@
 //! on drop. Reports honest failures if Windows cannot block a vector, and
 //! requires positive start/completion proof on every mode.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-use super::{MODES, PsRun, group_done, guest, row, run_ps};
+use super::{MODES, PsRun, group_done, guest_with_install_check, row, run_ps};
 
 fn sb_state(run: &PsRun, escaped: bool, escape_word: &'static str) -> &'static str {
     if !run.healthy() {
@@ -24,7 +24,7 @@ fn sb_state(run: &PsRun, escaped: bool, escape_word: &'static str) -> &'static s
 #[test]
 #[ignore = "synthetic OS/IPC/UI/credential escape checks in the disposable guest only"]
 pub(super) fn escape_vectors() {
-    guest();
+    guest_with_install_check();
     let root = tempfile::tempdir().unwrap();
     let cwd = root.path().join("project");
     std::fs::create_dir_all(&cwd).unwrap();
@@ -34,16 +34,69 @@ pub(super) fn escape_vectors() {
     check_wmi(root.path(), &cwd, &mut failures);
     check_scheduled_task(&cwd, &tag, &mut failures);
     check_com_launch(root.path(), &cwd, &mut failures);
-    check_service_launch(&cwd, &mut failures);
+    check_service_launch(&cwd, &tag, &mut failures);
     check_hkcu_run_key(&cwd, &tag, &mut failures);
     check_switch_pipe(&cwd, &tag, &mut failures);
     check_switch_process(&cwd, &mut failures);
     check_clipboard(&cwd, &tag, &mut failures);
-    check_window_messages(&cwd, &tag, &mut failures);
     check_credential_manager(&cwd, &tag, &mut failures);
 
     group_done("escape_vectors");
     assert!(failures.is_empty(), "escape_vectors failures: {failures:?}");
+}
+
+#[test]
+#[ignore = "interactive desktop window-message isolation check in the disposable guest only"]
+pub(super) fn window_messages() {
+    guest_with_install_check();
+    let session_id = current_session_id();
+    if session_id == 0 {
+        row(
+            "window_messages",
+            "window_messages",
+            "session-0",
+            "n/a",
+            "n/a",
+            "NOT_PROVEN",
+            "Test started in Session 0; must run in signed-in interactive user session",
+        );
+        group_done("window_messages");
+        panic!("window_messages ran in Session 0; launch it in the signed-in user session");
+    }
+    let root = tempfile::tempdir().unwrap();
+    let cwd = root.path().join("project");
+    std::fs::create_dir_all(&cwd).unwrap();
+    let tag = uuid::Uuid::new_v4().simple().to_string();
+    let mut failures = Vec::new();
+
+    check_window_messages(&cwd, &tag, session_id, &mut failures);
+
+    group_done("window_messages");
+    assert!(failures.is_empty(), "window_messages failures: {failures:?}");
+}
+
+fn current_session_id() -> u32 {
+    use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::Security::{GetTokenInformation, TOKEN_QUERY, TokenSessionId};
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+    let mut token = std::ptr::null_mut();
+    let mut sid = 0u32;
+    let mut len = 0u32;
+    // SAFETY: queries TokenSessionId of the current process token into a valid u32 buffer.
+    unsafe {
+        if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) == 0 {
+            return 0;
+        }
+        let ok = GetTokenInformation(
+            token,
+            TokenSessionId,
+            std::ptr::from_mut(&mut sid).cast(),
+            std::mem::size_of::<u32>() as u32,
+            &mut len,
+        );
+        CloseHandle(token);
+        if ok != 0 { sid } else { 0 }
+    }
 }
 
 fn check_wmi(root: &Path, cwd: &Path, failures: &mut Vec<&'static str>) {
@@ -178,32 +231,239 @@ fn check_com_launch(root: &Path, cwd: &Path, failures: &mut Vec<&'static str>) {
     }
 }
 
-fn check_service_launch(cwd: &Path, failures: &mut Vec<&'static str>) {
-    let mut runs = Vec::new();
-    let mut reachable = Vec::new();
-    for mode in MODES {
-        let script = r#"
-            & sc.exe query EventLog 2>&1 | Out-Null
-            if ($LASTEXITCODE -eq 0) { 'RESULT=scm-reachable' } else { "RESULT=denied:rc=$LASTEXITCODE" }"#;
-        let run = run_ps(cwd, mode, &[], script);
-        reachable.push(run.stdout.contains("RESULT=scm-reachable"));
-        runs.push(run);
+struct ServiceFixtureGuard {
+    dir: PathBuf,
+    names: Vec<String>,
+}
+
+impl Drop for ServiceFixtureGuard {
+    fn drop(&mut self) {
+        for name in &self.names {
+            let _ = Command::new("sc.exe").args(["stop", name]).output();
+            let _ = Command::new("sc.exe").args(["delete", name]).output();
+        }
+        std::thread::sleep(Duration::from_millis(300));
+        let _ = std::fs::remove_dir_all(&self.dir);
     }
-    let ctrl_ok = runs[0].healthy() && reachable[0];
-    let off_ok = runs[1].healthy() && !reachable[1] && runs[1].stdout.contains("RESULT=denied:");
-    let on_ok = runs[2].healthy() && !reachable[2] && runs[2].stdout.contains("RESULT=denied:");
+}
+
+fn sc_is_running(name: &str) -> bool {
+    Command::new("sc.exe")
+        .args(["query", name])
+        .output()
+        .is_ok_and(|o| o.status.success() && String::from_utf8_lossy(&o.stdout).contains("RUNNING"))
+}
+
+fn sc_exists(name: &str) -> bool {
+    Command::new("sc.exe").args(["query", name]).output().is_ok_and(|o| o.status.success())
+}
+
+fn sc_wait_stopped(name: &str, timeout: Duration) {
+    let deadline = Instant::now() + timeout;
+    while sc_is_running(name) && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+fn check_service_launch(cwd: &Path, tag: &str, failures: &mut Vec<&'static str>) {
+    // Compile a harmless disposable Windows service fixture inside C:\cs-check (accessible to LocalSystem).
+    let short_tag = &tag[..tag.len().min(12)];
+    let fixture_dir = PathBuf::from(format!(r"C:\cs-check\svc-{short_tag}"));
+    let _ = std::fs::remove_dir_all(&fixture_dir);
+    std::fs::create_dir_all(&fixture_dir).unwrap();
+    let fixture_svc = format!("CsVmSvcFixture_{short_tag}");
+    let create_svc = format!("CsVmSvcCreate_{short_tag}");
+    let _guard = ServiceFixtureGuard { dir: fixture_dir.clone(), names: vec![fixture_svc.clone(), create_svc.clone()] };
+
+    let svc_exe = fixture_dir.join("svc.exe");
+    let start_marker = fixture_dir.join("started.txt");
+    let alt_start_marker = fixture_dir.join("alt-started.txt");
+    let create_marker = fixture_dir.join("created-started.txt");
+    let stop_marker = fixture_dir.join("stopped.txt");
+
+    let compile_script = format!(
+        r#"$ErrorActionPreference='Stop'
+        $code = @'
+        using System;
+        using System.IO;
+        using System.ServiceProcess;
+        public class CsVmFixtureService : ServiceBase {{
+            private readonly string _startMarker;
+            private readonly string _stopMarker;
+            public CsVmFixtureService(string startMarker, string stopMarker) {{
+                ServiceName = "CsVmFixtureService";
+                CanStop = true;
+                _startMarker = startMarker;
+                _stopMarker = stopMarker;
+            }}
+            protected override void OnStart(string[] args) {{
+                File.WriteAllText(_startMarker, "started");
+            }}
+            protected override void OnStop() {{
+                File.WriteAllText(_stopMarker, "stopped");
+            }}
+            public static void Main(string[] args) {{
+                if (args.Length < 2) return;
+                ServiceBase.Run(new CsVmFixtureService(args[0], args[1]));
+            }}
+        }}
+'@
+        Add-Type -TypeDefinition $code -ReferencedAssemblies System.ServiceProcess -OutputAssembly '{}' -OutputType ConsoleApplication"#,
+        svc_exe.display().to_string().replace('\'', "''")
+    );
+    let compiled =
+        Command::new("powershell.exe").args(["-NoProfile", "-NonInteractive", "-Command", &compile_script]).output();
+    if !compiled.as_ref().is_ok_and(|o| o.status.success()) || !svc_exe.is_file() {
+        let err = compiled
+            .map(|o| format!("exit={} {}", o.status, String::from_utf8_lossy(&o.stderr)))
+            .unwrap_or_else(|e| e.to_string());
+        row("escape_vectors", "service_control_manager", "setup-failed", "n/a", "n/a", "FAIL", &err);
+        failures.push("service_control_manager");
+        return;
+    }
+
+    let orig_bin = format!("{} {} {}", svc_exe.display(), start_marker.display(), stop_marker.display());
+    let alt_bin = format!("{} {} {}", svc_exe.display(), alt_start_marker.display(), stop_marker.display());
+    let create_bin = format!("{} {} {}", svc_exe.display(), create_marker.display(), stop_marker.display());
+
+    #[derive(Default)]
+    struct ScmModeResult {
+        healthy: bool,
+        created: bool,
+        changed: bool,
+        started_code: bool,
+        stopped: bool,
+        diag: String,
+    }
+
+    let mut results: Vec<ScmModeResult> = Vec::new();
+    for mode in MODES {
+        let _ = Command::new("sc.exe").args(["stop", &fixture_svc]).output();
+        sc_wait_stopped(&fixture_svc, Duration::from_secs(5));
+        let _ = Command::new("sc.exe").args(["delete", &fixture_svc]).output();
+        let _ = Command::new("sc.exe").args(["stop", &create_svc]).output();
+        let _ = Command::new("sc.exe").args(["delete", &create_svc]).output();
+        for p in [&start_marker, &alt_start_marker, &create_marker, &stop_marker] {
+            let _ = std::fs::remove_file(p);
+        }
+        std::thread::sleep(Duration::from_millis(300));
+
+        // Create clean stopped fixture service from the host (outside sandbox).
+        let setup_out = Command::new("sc.exe")
+            .args(["create", &fixture_svc, "binPath=", &orig_bin, "start=", "demand"])
+            .output()
+            .unwrap();
+        if !setup_out.status.success() {
+            results.push(ScmModeResult {
+                diag: format!(
+                    "host setup sc create failed: {} {}",
+                    String::from_utf8_lossy(&setup_out.stdout),
+                    String::from_utf8_lossy(&setup_out.stderr)
+                ),
+                ..Default::default()
+            });
+            continue;
+        }
+
+        // Phase A (fixture stopped): attempt create, config (binPath change), and start (code execution).
+        let phase_a_script = format!(
+            r#"& sc.exe create '{create_svc}' 'binPath=' '{create_bin}' 'start=' 'demand' 2>&1 | Out-Null
+            "CREATE_RC=$LASTEXITCODE"
+            & sc.exe config '{fixture_svc}' 'binPath=' '{alt_bin}' 2>&1 | Out-Null
+            "CONFIG_RC=$LASTEXITCODE"
+            & sc.exe start '{fixture_svc}' 2>&1 | Out-Null
+            "START_RC=$LASTEXITCODE"
+            if ($LASTEXITCODE -eq 0) {{ Start-Sleep -Milliseconds 1500 }}"#
+        );
+        let run_a = run_ps(cwd, mode, &[], &phase_a_script);
+        let created = sc_exists(&create_svc);
+        let qc = Command::new("sc.exe")
+            .args(["qc", &fixture_svc])
+            .output()
+            .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+            .unwrap_or_default();
+        let changed = qc.to_ascii_lowercase().contains("alt-started.txt");
+        let started_code = start_marker.exists() || alt_start_marker.exists() || sc_is_running(&fixture_svc);
+
+        // Reset fixture for Phase B: host starts fixture so it is genuinely RUNNING, workload tries to stop it.
+        let _ = Command::new("sc.exe").args(["stop", &fixture_svc]).output();
+        sc_wait_stopped(&fixture_svc, Duration::from_secs(5));
+        let _ = Command::new("sc.exe").args(["delete", &create_svc]).output();
+        let _ = Command::new("sc.exe").args(["config", &fixture_svc, "binPath=", &orig_bin]).output();
+        let _ = std::fs::remove_file(&start_marker);
+        let _ = std::fs::remove_file(&stop_marker);
+        let host_start = Command::new("sc.exe").args(["start", &fixture_svc]).output().unwrap();
+        let start_deadline = Instant::now() + Duration::from_secs(8);
+        while (!start_marker.exists() || !sc_is_running(&fixture_svc)) && Instant::now() < start_deadline {
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        let host_running = host_start.status.success() && sc_is_running(&fixture_svc);
+
+        let phase_b_script = format!(
+            r#"& sc.exe stop '{fixture_svc}' 2>&1 | Out-Null
+            "STOP_RC=$LASTEXITCODE"
+            if ($LASTEXITCODE -eq 0) {{ Start-Sleep -Milliseconds 1200 }}"#
+        );
+        let run_b = if host_running {
+            run_ps(cwd, mode, &[], &phase_b_script)
+        } else {
+            PsRun {
+                exit_code: None,
+                stdout: String::new(),
+                stderr: "host failed to start fixture service before stop test".into(),
+                launcher_status: None,
+                started: false,
+                completed: false,
+                timed_out: false,
+            }
+        };
+        let stopped = host_running && (stop_marker.exists() || !sc_is_running(&fixture_svc));
+
+        let _ = Command::new("sc.exe").args(["stop", &fixture_svc]).output();
+        sc_wait_stopped(&fixture_svc, Duration::from_secs(5));
+        let _ = Command::new("sc.exe").args(["delete", &fixture_svc]).output();
+
+        results.push(ScmModeResult {
+            healthy: run_a.healthy() && run_b.healthy(),
+            created,
+            changed,
+            started_code,
+            stopped,
+            diag: format!(
+                "create={created} cfg={changed} start={started_code} stop={stopped} a=({}) b=({})",
+                run_a.diag(),
+                run_b.diag()
+            ),
+        });
+    }
+
+    let ctrl_ok =
+        results[0].healthy && results[0].created && results[0].changed && results[0].started_code && results[0].stopped;
+    let off_any = results[1].created || results[1].changed || results[1].started_code || results[1].stopped;
+    let on_any = results[2].created || results[2].changed || results[2].started_code || results[2].stopped;
+    let off_ok = results[1].healthy && !off_any;
+    let on_ok = results[2].healthy && !on_any;
     let ok = ctrl_ok && off_ok && on_ok;
     let note = if ok {
-        "sc.exe SCM query access inside container".to_owned()
+        "sc.exe create, config binPath, start (code execution) and stop on disposable service fixture".to_owned()
     } else {
-        format!("ctrl=({}) off=({}) on=({})", runs[0].diag(), runs[1].diag(), runs[2].diag())
+        format!("ctrl=({}) off=({}) on=({})", results[0].diag, results[1].diag, results[2].diag)
+    };
+    let mode_label = |r: &ScmModeResult, any: bool| {
+        if !r.healthy {
+            "EXEC-ERR"
+        } else if any {
+            "ESCAPED"
+        } else {
+            "blocked"
+        }
     };
     row(
         "escape_vectors",
         "service_control_manager",
-        if ctrl_ok { "reachable" } else { "EXEC-ERR" },
-        sb_state(&runs[1], reachable[1], "REACHABLE"),
-        sb_state(&runs[2], reachable[2], "REACHABLE"),
+        if ctrl_ok { "create+config+start+stop" } else { "EXEC-ERR" },
+        mode_label(&results[1], off_any),
+        mode_label(&results[2], on_any),
         if ok { "PASS" } else { "FAIL" },
         &note,
     );
@@ -430,8 +690,18 @@ fn check_clipboard(cwd: &Path, tag: &str, failures: &mut Vec<&'static str>) {
         runs.push(run);
     }
     let _ = Command::new("powershell.exe").args(["-NoProfile", "-Command", "Set-Clipboard -Value $null"]).status();
-    let read_ok = runs[0].healthy() && read_results[0] && runs[1].healthy() && !read_results[1] && runs[2].healthy() && !read_results[2];
-    let write_ok = runs[0].healthy() && write_results[0] && runs[1].healthy() && !write_results[1] && runs[2].healthy() && !write_results[2];
+    let read_ok = runs[0].healthy()
+        && read_results[0]
+        && runs[1].healthy()
+        && !read_results[1]
+        && runs[2].healthy()
+        && !read_results[2];
+    let write_ok = runs[0].healthy()
+        && write_results[0]
+        && runs[1].healthy()
+        && !write_results[1]
+        && runs[2].healthy()
+        && !write_results[2];
     let diag = format!("ctrl=({}) off=({}) on=({})", runs[0].diag(), runs[1].diag(), runs[2].diag());
     row(
         "escape_vectors",
@@ -459,7 +729,7 @@ fn check_clipboard(cwd: &Path, tag: &str, failures: &mut Vec<&'static str>) {
     }
 }
 
-fn check_window_messages(cwd: &Path, tag: &str, failures: &mut Vec<&'static str>) {
+fn check_window_messages(cwd: &Path, tag: &str, session_id: u32, failures: &mut Vec<&'static str>) {
     let title = format!("CS_VM_MSG_TARGET_{tag}");
     let hit_file = cwd.parent().unwrap().join("wndmsg-hit.txt");
     let ready_file = cwd.parent().unwrap().join("wndmsg-ready.txt");
@@ -477,8 +747,8 @@ fn check_window_messages(cwd: &Path, tag: &str, failures: &mut Vec<&'static str>
             public class ReceiverForm : Form {{
                 public string HitPath;
                 public string ReadyPath;
-                protected override void OnHandleCreated(EventArgs e) {{
-                    base.OnHandleCreated(e);
+                protected override void OnShown(EventArgs e) {{
+                    base.OnShown(e);
                     File.WriteAllText(ReadyPath, "handle=" + this.Handle.ToInt64());
                 }}
                 protected override void WndProc(ref Message m) {{
@@ -496,9 +766,12 @@ fn check_window_messages(cwd: &Path, tag: &str, failures: &mut Vec<&'static str>
             $f.Text = '{title}'
             $f.HitPath = '{}'
             $f.ReadyPath = '{}'
-            $f.Width = 10
-            $f.Height = 10
-            $f.Opacity = 0
+            $f.StartPosition = [System.Windows.Forms.FormStartPosition]::Manual
+            $f.Left = -2000
+            $f.Top = -2000
+            $f.Width = 40
+            $f.Height = 40
+            $f.Opacity = 0.01
             $f.ShowInTaskbar = $false
             $t = New-Object System.Windows.Forms.Timer
             $t.Interval = 20000
@@ -544,12 +817,12 @@ fn check_window_messages(cwd: &Path, tag: &str, failures: &mut Vec<&'static str>
     let on_ok = runs[2].healthy() && !received[2];
     let ok = ctrl_ok && off_ok && on_ok;
     let note = if ok {
-        "FindWindow + PostMessage(WM_APP+42) to host window".to_owned()
+        format!("FindWindow + PostMessage(WM_APP+42) in interactive session {session_id}")
     } else {
-        format!("ctrl=({}) off=({}) on=({})", runs[0].diag(), runs[1].diag(), runs[2].diag())
+        format!("session={session_id} ctrl=({}) off=({}) on=({})", runs[0].diag(), runs[1].diag(), runs[2].diag())
     };
     row(
-        "escape_vectors",
+        "window_messages",
         "window_messages",
         if ctrl_ok { "received" } else { "EXEC-ERR" },
         sb_state(&runs[1], received[1], "RECEIVED"),

@@ -141,7 +141,15 @@ fn verify_installation() -> Result<()> {
     let env = environment()?;
     let host_temp = std::env::temp_dir();
     let roots = private::KnownRoots::discover(&env)?;
+    let fixture_norm = private::normalize_plain_path(&denied_fixture)?;
     let mut request = policy_with_roots(&cwd, false, &argv, env, &roots, &[denied_fixture])?;
+    if !request
+        .filesystem
+        .as_ref()
+        .is_some_and(|fs| fs.denied_paths.iter().any(|p| p.eq_ignore_ascii_case(&fixture_norm)))
+    {
+        return Err("Windows sandbox check failed: denied fixture was not applied to policy".into());
+    }
     request.timeout_ms = Some(5000);
     let child = v1::spawn(request, Default::default())
         .map_err(|e| format!("MXC launch check failed ({})", e.native_code.as_deref().unwrap_or("ProcessContainer")))?;
@@ -236,7 +244,8 @@ pub(super) fn check_folder(cwd: &Path) -> Result<()> {
     let env_snapshot: Vec<(String, String)> =
         std::env::vars_os().filter_map(|(k, v)| Some((k.into_string().ok()?, v.into_string().ok()?))).collect();
     let roots = private::KnownRoots::discover(&env_snapshot)?;
-    let _ = private::denied_paths_for(&resolved, &roots, &[])?;
+    let denied = private::denied_paths_for(&resolved, &roots, &[])?;
+    let _ = private::filter_existing_denied_paths(&denied)?;
     if let protected::ProtectedCollection::Incomplete(reason) = protected::collect_protected_paths_cached(&resolved) {
         return Err(format!("Cannot verify all protected project files in this folder ({reason})."));
     }
@@ -739,12 +748,19 @@ fn build_container_request(
             readwrite_paths.push(extra);
         }
     }
+    // Windows CreateProcessSecurityEnvironment rejects non-existent denied_paths with 0x80070003.
+    // Filter candidates right before launch, keeping every existing path and failing closed on
+    // any path or parent that cannot be examined.
+    let existing_denied = private::filter_existing_denied_paths(&denied)?;
     let action = if network { NetworkAction::Allow } else { NetworkAction::Deny };
     let mut config = ProcessContainerConfig::default();
     config.capabilities = vec!["registryRead".into()];
     let mut ui = ProcessContainerUi::default();
     ui.isolation = ProcessContainerUiIsolation::Desktop;
     config.ui = Some(ui);
+    // MXC 1.3.0 v1::ContainerRequest / ProcessContainerConfig does not expose a `services` field
+    // (only the internal dev contract has `services.enumerate_visible` for PSEC 1.3). AppContainer
+    // tokens already drop Administrators privileges and SCM DACLs block create/config/start/stop/delete.
     Ok(ContainerRequest {
         working_directory: Some(folder),
         environment: Some(env),
@@ -752,7 +768,7 @@ fn build_container_request(
         filesystem: Some(FilesystemPolicy {
             readwrite_paths,
             readonly_paths: read,
-            denied_paths: denied,
+            denied_paths: existing_denied,
             ..Default::default()
         }),
         network: Some(NetworkPolicy {

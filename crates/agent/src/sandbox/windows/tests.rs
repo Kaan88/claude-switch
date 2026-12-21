@@ -54,6 +54,24 @@ fn synthetic_roots() -> private::KnownRoots {
     .unwrap()
 }
 
+fn real_clean_profile_roots(base: &Path) -> (private::KnownRoots, PathBuf, PathBuf, PathBuf) {
+    let profile = base.join("profile");
+    let roaming = profile.join(r"AppData\Roaming");
+    let local = profile.join(r"AppData\Local");
+    std::fs::create_dir_all(&roaming).unwrap();
+    std::fs::create_dir_all(&local).unwrap();
+    let p_str = private::normalize_plain_path(&std::fs::canonicalize(&profile).unwrap()).unwrap();
+    let r_str = private::normalize_plain_path(&std::fs::canonicalize(&roaming).unwrap()).unwrap();
+    let l_str = private::normalize_plain_path(&std::fs::canonicalize(&local).unwrap()).unwrap();
+    let roots = private::KnownRoots::from_env_only(&[
+        ("USERPROFILE".into(), p_str),
+        ("APPDATA".into(), r_str),
+        ("LOCALAPPDATA".into(), l_str),
+    ])
+    .unwrap();
+    (roots, profile, roaming, local)
+}
+
 #[test]
 fn native_policy_is_explicit() {
     let temp = tempfile::tempdir().unwrap();
@@ -61,7 +79,8 @@ fn native_policy_is_explicit() {
     std::fs::create_dir_all(&cwd).unwrap();
     let cwd_norm = private::normalize_plain_path(&std::fs::canonicalize(&cwd).unwrap()).unwrap();
     let args = ["powershell.exe".into(), "-Command".into(), "echo 'a b'".into()];
-    let roots = synthetic_roots();
+    let (roots, profile, _, _) = real_clean_profile_roots(temp.path());
+    std::fs::create_dir_all(profile.join(".ssh")).unwrap();
     for network in [false, true] {
         let r = policy_with_roots(
             &cwd,
@@ -222,12 +241,13 @@ fn switch_worktree_under_dot_claude_worktrees_is_allowed_while_rest_stays_readon
     // sibling worktree, and real .git folder stay outside readwrite_paths (read-only).
     let wt_canon = local_dir(&wt).unwrap();
     let wt_norm = private::normalize_plain_path(&wt_canon).unwrap();
+    let (clean_roots, _, _, _) = real_clean_profile_roots(root.path());
     let req = policy_with_roots(
         &wt_canon,
         false,
         &["cmd.exe".into(), "/d".into(), "/c".into(), "echo ok".into()],
         vec![("TEMP".into(), r"C:\Users\sample\AppData\Local\Temp".into())],
-        &synthetic_roots(),
+        &clean_roots,
         &[],
     )
     .unwrap();
@@ -354,16 +374,195 @@ fn redirected_private_folder_junction_denies_both_logical_and_real_target() {
 }
 
 #[test]
+fn clean_profile_filters_missing_denied_paths_and_refuses_unexaminable_paths() {
+    use std::collections::HashMap;
+
+    let temp = tempfile::tempdir().unwrap();
+    let project = temp.path().join("project");
+    let fixture_private = temp.path().join("private şifre");
+    std::fs::create_dir_all(&project).unwrap();
+    std::fs::create_dir_all(&fixture_private).unwrap();
+    let cwd = local_dir(&project).unwrap();
+    let fixture_canon = local_dir(&fixture_private).unwrap();
+    let fixture_norm = private::normalize_plain_path(&fixture_canon).unwrap();
+
+    // Clean, almost empty profile: USERPROFILE, APPDATA, LOCALAPPDATA exist; zero optional
+    // private folders (.ssh, Chrome, Brave, Firefox, .aws, etc.) exist yet.
+    let (roots, profile, roaming, local) = real_clean_profile_roots(temp.path());
+    let args = ["cmd.exe".into(), "/d".into(), "/c".into(), "echo ok".into()];
+    let empty_req = policy_with_roots(
+        &cwd,
+        false,
+        &args,
+        vec![("TEMP".into(), local.join("Temp").to_string_lossy().into_owned())],
+        &roots,
+        &[],
+    )
+    .unwrap();
+    assert!(
+        empty_req.filesystem.as_ref().unwrap().denied_paths.is_empty(),
+        "clean profile with zero existing private folders must hand over zero missing denied_paths: {:?}",
+        empty_req.filesystem.as_ref().unwrap().denied_paths
+    );
+
+    // Install-check style fixture that DOES exist is kept, while missing profile folders stay omitted.
+    let protect = roaming.join(r"Microsoft\Protect");
+    std::fs::create_dir_all(&protect).unwrap();
+    let protect_norm = private::normalize_plain_path(&std::fs::canonicalize(&protect).unwrap()).unwrap();
+    let req = policy_with_roots(
+        &cwd,
+        false,
+        &args,
+        vec![("TEMP".into(), local.join("Temp").to_string_lossy().into_owned())],
+        &roots,
+        std::slice::from_ref(&fixture_canon),
+    )
+    .unwrap();
+    let denied = &req.filesystem.as_ref().unwrap().denied_paths;
+    assert!(denied.iter().any(|p| p.eq_ignore_ascii_case(&protect_norm)), "missing existing Protect: {denied:?}");
+    assert!(denied.iter().any(|p| p.eq_ignore_ascii_case(&fixture_norm)), "missing existing fixture: {denied:?}");
+    for entry in denied {
+        assert!(Path::new(entry).exists(), "non-existent path passed to PSEC denied_paths: {entry}");
+    }
+    assert!(!denied.iter().any(|p| p.to_ascii_lowercase().ends_with(r"\.ssh")));
+
+    // Conflict checks and extra-writable validation STILL cover missing private folders.
+    let all_candidates = private::denied_paths_for(&cwd, &roots, &[]).unwrap();
+    assert!(private::denied_paths_for(&profile, &roots, &[]).is_err());
+    assert!(private::denied_paths_for(&profile.join(".ssh"), &roots, &[]).is_err());
+    assert!(private::validate_extra_writable_path(&profile.join(".ssh"), &roots, &all_candidates).is_err());
+    assert!(private::validate_extra_writable_path(&local.join("Google"), &roots, &all_candidates).is_err());
+
+    // Once `.ssh` appears on disk, the very next launch picks it up automatically.
+    let ssh = profile.join(".ssh");
+    std::fs::create_dir_all(&ssh).unwrap();
+    let ssh_norm = private::normalize_plain_path(&std::fs::canonicalize(&ssh).unwrap()).unwrap();
+    let next_req = policy_with_roots(
+        &cwd,
+        false,
+        &args,
+        vec![("TEMP".into(), local.join("Temp").to_string_lossy().into_owned())],
+        &roots,
+        &[],
+    )
+    .unwrap();
+    assert!(
+        next_req.filesystem.as_ref().unwrap().denied_paths.iter().any(|p| p.eq_ignore_ascii_case(&ssh_norm)),
+        "newly created .ssh must be denied on the next launch"
+    );
+
+    // Unexaminable / access-denied targets, unreadable parents, and broken reparse points MUST refuse.
+    struct FakeProbe {
+        entries: HashMap<String, private::PathExistence>,
+        targets: HashMap<String, private::PathExistence>,
+        readable_parents: HashMap<String, bool>,
+    }
+    impl private::PathProbe for FakeProbe {
+        fn entry_state(&self, path: &Path) -> private::PathExistence {
+            self.entries
+                .get(&path.to_string_lossy().to_ascii_lowercase())
+                .copied()
+                .unwrap_or(private::PathExistence::Missing)
+        }
+        fn target_state(&self, path: &Path) -> private::PathExistence {
+            self.targets
+                .get(&path.to_string_lossy().to_ascii_lowercase())
+                .copied()
+                .unwrap_or(private::PathExistence::Missing)
+        }
+        fn is_examinable_parent(&self, path: &Path) -> bool {
+            self.readable_parents.get(&path.to_string_lossy().to_ascii_lowercase()).copied().unwrap_or(false)
+        }
+    }
+
+    let ok_probe = FakeProbe {
+        entries: HashMap::from([
+            (r"c:\users\u".into(), private::PathExistence::Exists),
+            (r"c:\users\u\.aws".into(), private::PathExistence::Exists),
+            (r"c:\users\u\.ssh".into(), private::PathExistence::Missing),
+        ]),
+        targets: HashMap::new(),
+        readable_parents: HashMap::from([(r"c:\users\u".into(), true)]),
+    };
+    let kept =
+        private::filter_existing_denied_paths_with(&[r"C:\Users\u\.aws".into(), r"C:\Users\u\.ssh".into()], &ok_probe)
+            .unwrap();
+    assert_eq!(kept, vec![r"C:\Users\u\.aws".to_owned()]);
+
+    // Access denied / unknown on target -> refuse.
+    let denied_target_probe = FakeProbe {
+        entries: HashMap::from([
+            (r"c:\users\u".into(), private::PathExistence::Exists),
+            (r"c:\users\u\.ssh".into(), private::PathExistence::Unexaminable),
+        ]),
+        targets: HashMap::new(),
+        readable_parents: HashMap::from([(r"c:\users\u".into(), true)]),
+    };
+    assert!(private::filter_existing_denied_paths_with(&[r"C:\Users\u\.ssh".into()], &denied_target_probe).is_err());
+
+    // Missing child under unreadable parent -> refuse.
+    let unreadable_parent_probe = FakeProbe {
+        entries: HashMap::from([
+            (r"c:\users\u".into(), private::PathExistence::Exists),
+            (r"c:\users\u\.ssh".into(), private::PathExistence::Missing),
+        ]),
+        targets: HashMap::new(),
+        readable_parents: HashMap::from([(r"c:\users\u".into(), false)]),
+    };
+    assert!(
+        private::filter_existing_denied_paths_with(&[r"C:\Users\u\.ssh".into()], &unreadable_parent_probe).is_err()
+    );
+
+    // Broken reparse point at a private path -> refuse.
+    let broken_link_probe = FakeProbe {
+        entries: HashMap::from([(r"c:\users\u\.ssh".into(), private::PathExistence::ReparsePoint)]),
+        targets: HashMap::from([(r"c:\users\u\.ssh".into(), private::PathExistence::Missing)]),
+        readable_parents: HashMap::new(),
+    };
+    assert!(private::filter_existing_denied_paths_with(&[r"C:\Users\u\.ssh".into()], &broken_link_probe).is_err());
+}
+
+#[test]
 fn recovery_cleans_only_verified_dead_owned_containers_and_handles_unknown_claims_and_caps() {
     use std::cell::RefCell;
     use std::collections::{HashMap, HashSet};
+
+    // Real Windows PSEC moniker grammar: exact `sandbox.{GUID}` with braces.
+    let real_moniker = "sandbox.{d945f4f3-85ed-4f7f-a428-27fa53d90ffc}";
+    assert!(recovery::is_valid_sandbox_moniker(real_moniker));
+    assert!(recovery::is_valid_sandbox_moniker("Sandbox.{D945F4F3-85ED-4F7F-A428-27FA53D90FFC}"));
+    for invalid in [
+        "sandbox.dead-0001",
+        "sandbox.d945f4f3-85ed-4f7f-a428-27fa53d90ffc",
+        "sandbox.{not-a-valid-guid-at-all-000000000000}",
+        "sandbox.{d945f4f3-85ed-4f7f-a428-27fa53d90ffc}\\..\\x",
+        "Microsoft.WindowsTerminal_123",
+        "other.{d945f4f3-85ed-4f7f-a428-27fa53d90ffc}",
+    ] {
+        assert!(!recovery::is_valid_sandbox_moniker(invalid), "must reject {invalid}");
+    }
+    // Pure Win32 SID derivation (no MXC container created) succeeds for the real braced moniker
+    // and passes mandatory tracking record shape validation.
+    let derived_real_sid = recovery::derive_appcontainer_sid(real_moniker)
+        .expect("DeriveAppContainerSidFromAppContainerName must accept real braced sandbox.{GUID}");
+    assert!(recovery::is_valid_appcontainer_sid(&derived_real_sid), "{derived_real_sid}");
+    assert!(recovery::validate_record_shape(&recovery::ContainerRecord {
+        moniker: real_moniker.into(),
+        sid: derived_real_sid,
+        launcher_pid: 1234,
+        launcher_start_ft: 5678,
+        child_pid: 2345,
+        child_start_ft: 6789,
+    }));
 
     struct FakeOps {
         sids: HashMap<String, String>,
         proc_states: HashMap<(u32, u64), recovery::ProcessState>,
         sid_states: HashMap<String, recovery::ProcessState>,
         fail_delete: HashSet<String>,
+        keep_pkg_after_delete: HashSet<String>,
         mappings: RefCell<HashMap<String, recovery::MappingState>>,
+        packages: RefCell<HashMap<String, recovery::MappingState>>,
         deleted: RefCell<Vec<String>>,
     }
 
@@ -385,10 +584,16 @@ fn recovery_cleans_only_verified_dead_owned_containers_and_handles_unknown_claim
             if let Some(sid) = self.sids.get(moniker) {
                 self.mappings.borrow_mut().insert(sid.clone(), recovery::MappingState::Absent);
             }
+            if !self.keep_pkg_after_delete.contains(moniker) {
+                self.packages.borrow_mut().insert(moniker.to_owned(), recovery::MappingState::Absent);
+            }
             Ok(())
         }
         fn mapping_state(&self, sid: &str) -> recovery::MappingState {
             self.mappings.borrow().get(sid).copied().unwrap_or(recovery::MappingState::Absent)
+        }
+        fn package_state(&self, moniker: &str) -> recovery::MappingState {
+            self.packages.borrow().get(moniker).copied().unwrap_or(recovery::MappingState::Absent)
         }
     }
 
@@ -402,8 +607,9 @@ fn recovery_cleans_only_verified_dead_owned_containers_and_handles_unknown_claim
     let unrelated_pkg = packages.join("sandbox.other-app-1111");
     std::fs::create_dir_all(&unrelated_pkg).unwrap();
 
-    // 1. Valid confirmed-dead owned container -> DeleteAppContainerProfile called & record removed.
-    let dead_moniker = "sandbox.dead-0001";
+    // 1. Valid confirmed-dead owned container (real Windows braced GUID moniker) ->
+    //    DeleteAppContainerProfile removes mapping + package, record removed.
+    let dead_moniker = real_moniker;
     let dead_sid = "S-1-15-2-1001";
     let dead_pkg = packages.join(dead_moniker);
     std::fs::create_dir_all(&dead_pkg).unwrap();
@@ -421,7 +627,7 @@ fn recovery_cleans_only_verified_dead_owned_containers_and_handles_unknown_claim
     .unwrap();
 
     // 2. Active container (child alive): skipped.
-    let live_moniker = "sandbox.live-0002";
+    let live_moniker = "sandbox.{11111111-2222-3333-4444-555555555552}";
     let live_sid = "S-1-15-2-1002";
     let live_rec = recovery::write_record(
         &ledger,
@@ -437,7 +643,7 @@ fn recovery_cleans_only_verified_dead_owned_containers_and_handles_unknown_claim
     .unwrap();
 
     // 3. Unknown liveness (F16): MUST be left alone (no DeleteAppContainerProfile, record preserved).
-    let unk_moniker = "sandbox.unknown-0003";
+    let unk_moniker = "sandbox.{11111111-2222-3333-4444-555555555553}";
     let unk_sid = "S-1-15-2-1003";
     let unk_rec = recovery::write_record(
         &ledger,
@@ -467,7 +673,7 @@ fn recovery_cleans_only_verified_dead_owned_containers_and_handles_unknown_claim
     .unwrap();
 
     // 5. Interrupted prior claim file (F18): must be restored and cleaned on next pass under the lock.
-    let claimed_moniker = "sandbox.reclaimed-0004";
+    let claimed_moniker = "sandbox.{11111111-2222-3333-4444-555555555554}";
     let claimed_sid = "S-1-15-2-1004";
     let reclaimed_orig = recovery::write_record(
         &ledger,
@@ -485,7 +691,7 @@ fn recovery_cleans_only_verified_dead_owned_containers_and_handles_unknown_claim
     std::fs::rename(&reclaimed_orig, &stale_claim).unwrap();
 
     // 6. Failed DeleteAppContainerProfile: record restored to .json and counted as failed.
-    let fail_moniker = "sandbox.locked-0005";
+    let fail_moniker = "sandbox.{11111111-2222-3333-4444-555555555555}";
     let fail_sid = "S-1-15-2-1005";
     let fail_rec = recovery::write_record(
         &ledger,
@@ -500,6 +706,25 @@ fn recovery_cleans_only_verified_dead_owned_containers_and_handles_unknown_claim
     )
     .unwrap();
 
+    // 7. DeleteAppContainerProfile succeeded on mapping but left Packages\sandbox.{GUID} behind:
+    //    MUST report as unresolved (failed) and MUST NOT delete the folder ourselves.
+    let leftover_pkg_moniker = "sandbox.{11111111-2222-3333-4444-555555555556}";
+    let leftover_pkg_sid = "S-1-15-2-1006";
+    let leftover_pkg_dir = packages.join(leftover_pkg_moniker);
+    std::fs::create_dir_all(&leftover_pkg_dir).unwrap();
+    let leftover_pkg_rec = recovery::write_record(
+        &ledger,
+        &recovery::ContainerRecord {
+            moniker: leftover_pkg_moniker.into(),
+            sid: leftover_pkg_sid.into(),
+            launcher_pid: 70,
+            launcher_start_ft: 700,
+            child_pid: 71,
+            child_start_ft: 701,
+        },
+    )
+    .unwrap();
+
     let ops = FakeOps {
         sids: HashMap::from([
             (dead_moniker.into(), dead_sid.into()),
@@ -507,34 +732,54 @@ fn recovery_cleans_only_verified_dead_owned_containers_and_handles_unknown_claim
             (unk_moniker.into(), unk_sid.into()),
             (claimed_moniker.into(), claimed_sid.into()),
             (fail_moniker.into(), fail_sid.into()),
+            (leftover_pkg_moniker.into(), leftover_pkg_sid.into()),
         ]),
         proc_states: HashMap::from([((21, 201), recovery::ProcessState::Alive)]),
         sid_states: HashMap::from([(unk_sid.into(), recovery::ProcessState::Unknown)]),
         fail_delete: HashSet::from([fail_moniker.into()]),
+        keep_pkg_after_delete: HashSet::from([leftover_pkg_moniker.into()]),
         mappings: RefCell::new(HashMap::from([
             (dead_sid.into(), recovery::MappingState::Present),
             (live_sid.into(), recovery::MappingState::Present),
             (unk_sid.into(), recovery::MappingState::Present),
             (claimed_sid.into(), recovery::MappingState::Present),
             (fail_sid.into(), recovery::MappingState::Present),
+            (leftover_pkg_sid.into(), recovery::MappingState::Present),
+        ])),
+        packages: RefCell::new(HashMap::from([
+            (dead_moniker.into(), recovery::MappingState::Present),
+            (live_moniker.into(), recovery::MappingState::Present),
+            (unk_moniker.into(), recovery::MappingState::Present),
+            (claimed_moniker.into(), recovery::MappingState::Present),
+            (fail_moniker.into(), recovery::MappingState::Present),
+            (leftover_pkg_moniker.into(), recovery::MappingState::Present),
         ])),
         deleted: RefCell::new(Vec::new()),
     };
 
     let summary = recovery::recover_in_with_limit(&ledger, &ops, 16);
-    assert_eq!(summary.inspected, 6);
+    assert_eq!(summary.inspected, 7);
     assert_eq!(summary.cleaned, 2);
     assert_eq!(summary.active_skipped, 1);
     assert_eq!(summary.unknown_skipped, 1);
     assert_eq!(summary.rejected_invalid, 1);
-    assert_eq!(summary.failed, 1);
+    assert_eq!(summary.failed, 2);
     let mut deleted = ops.deleted.borrow().clone();
     deleted.sort();
-    assert_eq!(deleted, vec![dead_moniker.to_owned(), claimed_moniker.to_owned()]);
+    let mut expected_deleted =
+        vec![dead_moniker.to_owned(), claimed_moniker.to_owned(), leftover_pkg_moniker.to_owned()];
+    expected_deleted.sort();
+    assert_eq!(deleted, expected_deleted);
     assert!(!dead_rec.exists() && !stale_claim.exists() && !reclaimed_orig.exists());
-    // Package directories are NEVER recursively deleted by Switch itself (F15).
-    assert!(dead_pkg.exists() && unrelated_pkg.exists());
-    assert!(live_rec.exists() && unk_rec.exists() && bad_prefix_rec.exists() && fail_rec.exists());
+    // Package directories are NEVER recursively deleted by Switch itself (F15); leftover package stays on disk and record stays unresolved.
+    assert!(dead_pkg.exists() && unrelated_pkg.exists() && leftover_pkg_dir.exists());
+    assert!(
+        live_rec.exists()
+            && unk_rec.exists()
+            && bad_prefix_rec.exists()
+            && fail_rec.exists()
+            && leftover_pkg_rec.exists()
+    );
     assert!(summary.health_error().is_none());
 
     // Bounded work per start (F18) + too many unresolved records switches auto mode off (F19).
@@ -556,16 +801,28 @@ fn recovery_cleans_only_verified_dead_owned_containers_and_handles_unknown_claim
     assert!(blocked.locked_out, "second concurrent pass must see locked_out");
     drop(lock);
 
-    // ContainerGuard keeps its record on disk unless teardown confirms mapping Absent (F17).
+    // ContainerGuard keeps its record on disk unless teardown confirms both mapping AND package Absent (F17).
     let guard_rec_present = root.path().join("present.json");
     std::fs::write(&guard_rec_present, b"{}").unwrap();
-    recovery::ContainerGuard::for_test(guard_rec_present.clone(), fail_sid.into()).finish_with(&ops);
+    recovery::ContainerGuard::for_test(guard_rec_present.clone(), fail_moniker.into(), fail_sid.into())
+        .finish_with(&ops);
     assert!(guard_rec_present.exists(), "record must stay when mapping is still Present");
+
+    let guard_rec_pkg_left = root.path().join("pkg-left.json");
+    std::fs::write(&guard_rec_pkg_left, b"{}").unwrap();
+    recovery::ContainerGuard::for_test(
+        guard_rec_pkg_left.clone(),
+        leftover_pkg_moniker.into(),
+        leftover_pkg_sid.into(),
+    )
+    .finish_with(&ops);
+    assert!(guard_rec_pkg_left.exists(), "record must stay when package dir is still Present");
 
     let guard_rec_absent = root.path().join("absent.json");
     std::fs::write(&guard_rec_absent, b"{}").unwrap();
-    recovery::ContainerGuard::for_test(guard_rec_absent.clone(), dead_sid.into()).finish_with(&ops);
-    assert!(!guard_rec_absent.exists(), "record must be removed once mapping is confirmed Absent");
+    recovery::ContainerGuard::for_test(guard_rec_absent.clone(), dead_moniker.into(), dead_sid.into())
+        .finish_with(&ops);
+    assert!(!guard_rec_absent.exists(), "record must be removed once mapping and package are confirmed Absent");
 }
 
 #[test]
@@ -592,6 +849,9 @@ fn environment_strips_tmpdir_and_request_and_keeps_platform_temp_vars() {
     }
 
     assert!(is_container_package_temp(r"C:\Users\u\AppData\Local\Packages\sandbox.abc-123\AC\Temp"));
+    assert!(is_container_package_temp(
+        r"C:\Users\csTestAdmin\AppData\Local\Packages\sandbox.{d945f4f3-85ed-4f7f-a428-27fa53d90ffc}\AC\Temp"
+    ));
     assert!(is_container_package_temp(r"C:\Users\u\AppData\Local\Packages\Sandbox.ABC\AC\Temp\"));
     assert!(!is_container_package_temp(r"C:\Users\u\AppData\Local\Temp\switch-mxc-123"));
 }
@@ -610,24 +870,42 @@ pub(super) fn test_machine() -> bool {
 #[ignore = "only a child of the disposable-machine smoke test"]
 fn launcher() {
     assert!(test_machine());
-    std::process::exit(finish(probe().and_then(|()| run())));
+    // Exact production launcher path: waits for parent job confirmation before probe() and launch.
+    std::process::exit(finish(run()));
 }
 
 fn execute(cwd: &Path, sandbox: Option<bool>, program: &str, args: &[&str]) -> String {
     let mut cmd = Command::new(program);
     cmd.current_dir(cwd).args(args);
+    let mut status_file = None;
     if let Some(network) = sandbox {
-        cmd = command(&Sandbox::for_folder(cwd, network), cmd).unwrap();
+        let prepared = prepare_command(&Sandbox::for_folder(cwd, network), cmd).unwrap();
+        cmd = prepared.command;
+        status_file = prepared.launcher_status;
     }
     let out = if sandbox.is_some() {
+        let _lease = crate::tools::sandbox_budget::global().try_acquire().unwrap();
         let mut child = cmd.stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
         release_launcher(&mut child).unwrap();
         child.wait_with_output().unwrap()
     } else {
         cmd.output().unwrap()
     };
+    let launcher_note = status_file
+        .as_deref()
+        .and_then(|p| {
+            let txt = std::fs::read_to_string(p).ok();
+            let _ = std::fs::remove_file(p);
+            txt
+        })
+        .unwrap_or_default();
     let output = String::from_utf8_lossy(&out.stdout).into_owned();
-    assert!(out.status.success(), "{program} {}: {output} {}", out.status, String::from_utf8_lossy(&out.stderr));
+    assert!(
+        out.status.success(),
+        "{program} {}: {output} {} {launcher_note}",
+        out.status,
+        String::from_utf8_lossy(&out.stderr)
+    );
     output
 }
 
@@ -643,6 +921,7 @@ fn smoke() {
         println!("MXC SKIPPED: {reason}");
         return;
     }
+    recovery::ensure_startup_recovery().unwrap();
     verify_installation().unwrap();
     println!("Local launch and file check passed");
     let root = tempfile::tempdir().unwrap();
@@ -713,11 +992,17 @@ fn failed_launch(cwd: &Path) {
     assert!(cmd.status().unwrap().success());
     assert!(marker.is_file());
     std::fs::remove_file(&marker).unwrap();
-    let mut wrapped = command(&Sandbox::for_folder(cwd, false), cmd).unwrap();
+    let prepared = prepare_command(&Sandbox::for_folder(cwd, false), cmd).unwrap();
+    let mut wrapped = prepared.command;
     let mut child = wrapped.stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
     release_launcher(&mut child).unwrap();
     let output = child.wait_with_output().unwrap();
     assert_eq!(output.status.code(), Some(125));
+    if let Some(status_path) = prepared.launcher_status {
+        let status_txt = std::fs::read_to_string(&status_path).unwrap_or_default();
+        let _ = std::fs::remove_file(&status_path);
+        assert!(status_txt.contains("LOCALAPPDATA"), "expected trusted launcher status reason: {status_txt}");
+    }
     assert!(String::from_utf8_lossy(&output.stderr).contains("MXC needs LOCALAPPDATA"));
     assert!(!marker.exists());
     println!("Missing required environment stopped launch without running the command");

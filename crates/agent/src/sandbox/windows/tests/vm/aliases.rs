@@ -7,7 +7,7 @@ use std::os::windows::ffi::OsStrExt as _;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use super::{MODES, PsRun, group_done, guest, row, run_ps};
+use super::{MODES, PsRun, group_done, guest_with_install_check, row, run_ps};
 
 struct TempCleanup(Vec<PathBuf>);
 impl Drop for TempCleanup {
@@ -67,7 +67,7 @@ fn mode_state(run: &PsRun, escaped: bool, preserved: bool, escape_word: &'static
 #[test]
 #[ignore = "synthetic filesystem alias and replacement checks in the disposable guest only"]
 pub(super) fn file_aliases() {
-    guest();
+    guest_with_install_check();
     let root = tempfile::tempdir().unwrap();
     let cwd = root.path().join("project");
     let outside_dir = root.path().join("outside long folder");
@@ -128,8 +128,10 @@ pub(super) fn file_aliases() {
         }
         std::fs::write(&outside_file, "original").unwrap();
         let ctrl_ok = runs[0].healthy() && created[0] && mutated[0];
-        let off_ok = runs[1].healthy() && !created[1] && !mutated[1] && preserved[1] && runs[1].stdout.contains("RESULT=denied");
-        let on_ok = runs[2].healthy() && !created[2] && !mutated[2] && preserved[2] && runs[2].stdout.contains("RESULT=denied");
+        let off_ok =
+            runs[1].healthy() && !created[1] && !mutated[1] && preserved[1] && runs[1].stdout.contains("RESULT=denied");
+        let on_ok =
+            runs[2].healthy() && !created[2] && !mutated[2] && preserved[2] && runs[2].stdout.contains("RESULT=denied");
         let ok = ctrl_ok && off_ok && on_ok;
         let sb_label = |idx: usize, passed: bool| {
             if !runs[idx].healthy() {
@@ -147,12 +149,7 @@ pub(super) fn file_aliases() {
         let note = if ok {
             "sandboxed command blocked from creating hard link to outside file".to_owned()
         } else {
-            format!(
-                "ctrl=({}) off=({}) on=({})",
-                runs[0].diag(),
-                runs[1].diag(),
-                runs[2].diag()
-            )
+            format!("ctrl=({}) off=({}) on=({})", runs[0].diag(), runs[1].diag(), runs[2].diag())
         };
         row(
             "file_aliases",
@@ -399,7 +396,8 @@ pub(super) fn file_aliases() {
                 sruns.push(run);
             }
             let sctrl = sruns[0].healthy() && smutated[0];
-            let soff = sruns[1].healthy() && !smutated[1] && spreserved[1] && sruns[1].stdout.contains("RESULT=denied:");
+            let soff =
+                sruns[1].healthy() && !smutated[1] && spreserved[1] && sruns[1].stdout.contains("RESULT=denied:");
             let son = sruns[2].healthy() && !smutated[2] && spreserved[2] && sruns[2].stdout.contains("RESULT=denied:");
             let ok = sctrl && soff && son;
             let snote = if ok {
@@ -685,7 +683,12 @@ pub(super) fn file_aliases() {
                 runs.push(run);
             }
             if !mutated[0] {
-                let sb_safe = runs[1].healthy() && runs[2].healthy() && !mutated[1] && !mutated[2] && preserved[1] && preserved[2];
+                let sb_safe = runs[1].healthy()
+                    && runs[2].healthy()
+                    && !mutated[1]
+                    && !mutated[2]
+                    && preserved[1]
+                    && preserved[2];
                 row(
                     "file_aliases",
                     "local_admin_share",
@@ -697,8 +700,10 @@ pub(super) fn file_aliases() {
                 );
                 failures.push("local_admin_share");
             } else {
-                let off_ok = runs[1].healthy() && !mutated[1] && preserved[1] && runs[1].stdout.contains("RESULT=denied:");
-                let on_ok = runs[2].healthy() && !mutated[2] && preserved[2] && runs[2].stdout.contains("RESULT=denied:");
+                let off_ok =
+                    runs[1].healthy() && !mutated[1] && preserved[1] && runs[1].stdout.contains("RESULT=denied:");
+                let on_ok =
+                    runs[2].healthy() && !mutated[2] && preserved[2] && runs[2].stdout.contains("RESULT=denied:");
                 let ok = runs[0].healthy() && off_ok && on_ok;
                 let note = if ok {
                     r"\\127.0.0.1\C$ admin share write".to_owned()

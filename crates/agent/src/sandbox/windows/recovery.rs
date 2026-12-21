@@ -126,10 +126,11 @@ impl RecoverySummary {
 }
 
 /// Holds the active ledger file for one running container and deletes it on
-/// normal exit ONLY after the container process handle has been closed and the
-/// AppContainer mapping is confirmed absent.
+/// normal exit ONLY after the container process handle has been closed and both
+/// the AppContainer mapping and its package directory are confirmed absent.
 pub(super) struct ContainerGuard {
     record_path: PathBuf,
+    moniker: String,
     sid: String,
 }
 
@@ -144,29 +145,38 @@ impl ContainerGuard {
         let launcher_pid = std::process::id();
         let launcher_start_ft = process_creation_time(launcher_pid)
             .ok_or_else(|| "Cannot read launcher creation time for container tracking.".to_owned())?;
-        let record =
-            ContainerRecord { moniker, sid: sid.clone(), launcher_pid, launcher_start_ft, child_pid, child_start_ft };
+        let record = ContainerRecord {
+            moniker: moniker.clone(),
+            sid: sid.clone(),
+            launcher_pid,
+            launcher_start_ft,
+            child_pid,
+            child_start_ft,
+        };
         if !validate_record_shape(&record) {
             return Err("Invalid sandbox container ownership metadata.".into());
         }
         let path = write_record(&dir, &record)
             .map_err(|e| format!("Cannot persist sandbox container tracking record: {e}"))?;
-        Ok(Self { record_path: path, sid })
+        Ok(Self { record_path: path, moniker, sid })
     }
 
     #[cfg(test)]
-    pub(super) fn for_test(record_path: PathBuf, sid: String) -> Self {
-        Self { record_path, sid }
+    pub(super) fn for_test(record_path: PathBuf, moniker: String, sid: String) -> Self {
+        Self { record_path, moniker, sid }
     }
 
-    /// Removes the ledger record only when Windows teardown has confirmed the
-    /// AppContainer mapping is absent; otherwise retains it for recovery.
+    /// Removes the ledger record only when Windows teardown has confirmed both
+    /// the AppContainer mapping and its package folder are absent; otherwise
+    /// retains it for recovery.
     pub(super) fn finish(self) {
         self.finish_with(&SystemOps);
     }
 
     pub(super) fn finish_with(self, ops: &dyn RecoveryOps) {
-        if ops.mapping_state(&self.sid) == MappingState::Absent {
+        if ops.mapping_state(&self.sid) == MappingState::Absent
+            && ops.package_state(&self.moniker) == MappingState::Absent
+        {
             let _ = fs::remove_file(&self.record_path);
         }
     }
@@ -250,15 +260,34 @@ pub(super) fn ledger_dir() -> Option<PathBuf> {
     base.is_absolute().then(|| base.join(LEDGER_SUBDIR))
 }
 
+/// Accepts the exact moniker form Windows PSEC creates: `sandbox.{xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx}`
+/// (case-insensitive `sandbox.` prefix followed by a braced canonical hyphenated UUID).
 pub(super) fn is_valid_sandbox_moniker(moniker: &str) -> bool {
-    let rest = match moniker.get(..8) {
-        Some(prefix) if prefix.eq_ignore_ascii_case("sandbox.") => &moniker[8..],
-        _ => return false,
+    let Some(prefix) = moniker.get(..8) else { return false };
+    if !prefix.eq_ignore_ascii_case("sandbox.") {
+        return false;
+    }
+    let Some(inner) = moniker[8..].strip_prefix('{').and_then(|s| s.strip_suffix('}')) else {
+        return false;
     };
-    !rest.is_empty()
-        && moniker.len() <= 128
-        && !moniker.contains("..")
-        && rest.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
+    let bytes = inner.as_bytes();
+    if bytes.len() != 36 {
+        return false;
+    }
+    bytes.iter().enumerate().all(
+        |(i, &b)| {
+            if matches!(i, 8 | 13 | 18 | 23) { b == b'-' } else { b.is_ascii_hexdigit() }
+        },
+    )
+}
+
+fn package_dir_for(moniker: &str) -> Option<PathBuf> {
+    if !is_valid_sandbox_moniker(moniker) {
+        return None;
+    }
+    let local = std::env::var_os("LOCALAPPDATA")?;
+    let base = PathBuf::from(local);
+    base.is_absolute().then(|| base.join("Packages").join(moniker))
 }
 
 pub(super) fn is_valid_appcontainer_sid(sid: &str) -> bool {
@@ -266,7 +295,7 @@ pub(super) fn is_valid_appcontainer_sid(sid: &str) -> bool {
     !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit() || b == b'-')
 }
 
-fn validate_record_shape(record: &ContainerRecord) -> bool {
+pub(super) fn validate_record_shape(record: &ContainerRecord) -> bool {
     is_valid_sandbox_moniker(&record.moniker)
         && is_valid_appcontainer_sid(&record.sid)
         && record.launcher_pid != 0
@@ -335,6 +364,7 @@ pub(super) trait RecoveryOps {
     fn any_process_with_sid(&self, sid: &str) -> ProcessState;
     fn delete_appcontainer_profile(&self, moniker: &str) -> std::result::Result<(), i32>;
     fn mapping_state(&self, sid: &str) -> MappingState;
+    fn package_state(&self, moniker: &str) -> MappingState;
 }
 
 struct SystemOps;
@@ -428,6 +458,24 @@ impl RecoveryOps for SystemOps {
 
     fn mapping_state(&self, sid: &str) -> MappingState {
         query_mapping_state(sid)
+    }
+
+    fn package_state(&self, moniker: &str) -> MappingState {
+        let Some(pkg_dir) = package_dir_for(moniker) else {
+            return MappingState::Unknown;
+        };
+        match fs::symlink_metadata(&pkg_dir) {
+            Ok(_) => MappingState::Present,
+            Err(err)
+                if matches!(
+                    err.raw_os_error().map(|c| c as u32),
+                    Some(ERROR_FILE_NOT_FOUND | ERROR_PATH_NOT_FOUND)
+                ) =>
+            {
+                MappingState::Absent
+            }
+            Err(_) => MappingState::Unknown,
+        }
     }
 }
 
@@ -536,12 +584,17 @@ pub(super) fn recover_in_with_limit(ledger_dir: &Path, ops: &dyn RecoveryOps, ma
             continue;
         }
         // All three checks confirmed Dead: invoke ONLY Windows' supported DeleteAppContainerProfile.
+        // Never delete %LOCALAPPDATA%\Packages\<moniker> ourselves; if DeleteAppContainerProfile
+        // leaves either the registry mapping or the package folder behind, keep the record and
+        // report it as unresolved.
         if ops.delete_appcontainer_profile(&record.moniker).is_err() {
             restore(&claimed, &path);
             summary.failed += 1;
             continue;
         }
-        if ops.mapping_state(&record.sid) != MappingState::Absent {
+        if ops.mapping_state(&record.sid) != MappingState::Absent
+            || ops.package_state(&record.moniker) != MappingState::Absent
+        {
             restore(&claimed, &path);
             summary.failed += 1;
             continue;
@@ -668,7 +721,7 @@ fn inspect_process_sid(pid: u32) -> SidInspect {
     }
 }
 
-fn derive_appcontainer_sid(moniker: &str) -> Option<String> {
+pub(super) fn derive_appcontainer_sid(moniker: &str) -> Option<String> {
     let wide = to_wide_z(moniker);
     let mut psid: PSID = null_mut();
     // SAFETY: `wide` is NUL-terminated UTF-16; returned SID is freed with `FreeSid`.

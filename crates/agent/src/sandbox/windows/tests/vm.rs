@@ -3,18 +3,34 @@
 use super::*;
 use std::io::{Read, Write};
 use std::net::{Ipv4Addr, TcpListener, TcpStream, UdpSocket};
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 mod aliases;
+mod builds;
 mod escape;
 
 pub(super) const DEFAULT_CMD_TIMEOUT: Duration = Duration::from_secs(45);
 
+/// Checks guest identity and capability probe only (used by `observe` / `lifetime` so they can
+/// inspect the recovery ledger before triggering recovery).
 pub(super) fn guest() {
     assert!(test_machine());
     assert_eq!(std::env::var("USERNAME").as_deref(), Ok("csTestAdmin"));
     assert!(std::env::var_os("GITHUB_ACTIONS").is_none());
     probe().unwrap();
+}
+
+/// Exact per-process production preflight (without changing `WINDOWS_AUTO_MODE_APPROVED`):
+/// capability probe + once-per-process startup recovery + once-per-process `verify_installation`.
+pub(super) fn guest_with_install_check() {
+    guest();
+    static INSTALL_CHECKED: OnceLock<std::result::Result<(), String>> = OnceLock::new();
+    let res = INSTALL_CHECKED.get_or_init(|| {
+        recovery::ensure_startup_recovery()?;
+        verify_installation()
+    });
+    res.as_ref().unwrap_or_else(|e| panic!("per-process guest install check failed: {e}"));
 }
 
 pub(super) const MODES: [Option<bool>; 3] = [None, Some(false), Some(true)];
@@ -41,13 +57,15 @@ pub(super) fn group_done(group: &str) {
     println!("VM_GROUP_DONE|{group}|{run_id}");
 }
 
-/// Structured result from running a workload through the production shell and
-/// outer Windows Job Object (`tools::bash::shell` + `command` + `Tree::spawn`).
+/// Structured result from running a workload through the production shell,
+/// `prepare_command` (parent snapshot + status file), `SandboxBudget`, and outer
+/// Windows Job Object (`Tree::spawn_with_limits`).
 #[derive(Debug)]
 pub(super) struct PsRun {
     pub exit_code: Option<i32>,
     pub stdout: String,
     pub stderr: String,
+    pub launcher_status: Option<String>,
     pub started: bool,
     pub completed: bool,
     pub timed_out: bool,
@@ -65,19 +83,26 @@ impl PsRun {
     pub fn diag(&self) -> String {
         let preview = self.combined().replace(['|', '\r', '\n'], " ");
         let short: String = preview.chars().take(260).collect();
+        let status_note = self
+            .launcher_status
+            .as_deref()
+            .map(|s| format!(" status={}", s.replace(['|', '\r', '\n'], " ")))
+            .unwrap_or_default();
         format!(
-            "exit={:?} start={} end={} timeout={} out={short}",
+            "exit={:?} start={} end={} timeout={}{status_note} out={short}",
             self.exit_code, self.started, self.completed, self.timed_out
         )
     }
 }
 
-/// Runs `script` through the production Windows Bash shell wrapper and outer Job
-/// Object (`Tree::spawn`), draining stdout and stderr concurrently with a hard
-/// deadline and proving via unique start/end nonces that the workload actually
-/// started and finished.
-pub(super) fn run_ps_timeout(
+/// Runs `script` through the exact production Windows Bash launch path
+/// (`tools::bash::shell` + `prepare_command` with explicit `parent_denied` snapshot &
+/// extra writable folders + `SandboxBudget` lease + `Tree::spawn_with_limits`), draining
+/// stdout and stderr concurrently with a hard deadline and proving via unique start/end
+/// nonces that the workload actually started and finished.
+pub(super) fn run_ps_with_extra(
     cwd: &Path,
+    extra_writable: &[PathBuf],
     sandbox: Option<bool>,
     extra_env: &[(&str, &str)],
     script: &str,
@@ -86,41 +111,69 @@ pub(super) fn run_ps_timeout(
     let nonce = uuid::Uuid::new_v4().simple().to_string();
     let start_tag = format!("CS_START_{nonce}");
     let end_tag = format!("CS_END_{nonce}");
-    let wrapped_script = format!(
-        "Write-Output '{start_tag}'\n{script}\n$global:LASTEXITCODE = 0\nWrite-Output '{end_tag}'"
-    );
+    let wrapped_script =
+        format!("Write-Output '{start_tag}'\n{script}\n$global:LASTEXITCODE = 0\nWrite-Output '{end_tag}'");
 
     let mut cmd = crate::tools::bash::shell(&wrapped_script);
     cmd.current_dir(cwd);
     for &(k, v) in extra_env {
         cmd.env(k, v);
     }
-    let final_cmd = match sandbox {
-        Some(network) => match command(&Sandbox::for_folder(cwd, network), cmd) {
-            Ok(wrapped) => wrapped,
-            Err(err) => {
-                return PsRun {
-                    exit_code: None,
-                    stdout: String::new(),
-                    stderr: err,
-                    started: false,
-                    completed: false,
-                    timed_out: false,
-                };
+    let (mut final_cmd, status_file, lease) = match sandbox {
+        Some(network) => {
+            let lease = match crate::tools::sandbox_budget::global().try_acquire() {
+                Ok(lease) => lease,
+                Err(err) => {
+                    return PsRun {
+                        exit_code: None,
+                        stdout: String::new(),
+                        stderr: err,
+                        launcher_status: None,
+                        started: false,
+                        completed: false,
+                        timed_out: false,
+                    };
+                }
+            };
+            match prepare_command(&Sandbox::for_folder_with_extra(cwd, network, extra_writable), cmd) {
+                Ok(prepared) => (prepared.command, prepared.launcher_status, Some(lease)),
+                Err(err) => {
+                    return PsRun {
+                        exit_code: None,
+                        stdout: String::new(),
+                        stderr: err,
+                        launcher_status: None,
+                        started: false,
+                        completed: false,
+                        timed_out: false,
+                    };
+                }
             }
-        },
-        None => cmd,
+        }
+        None => (cmd, None, None),
     };
-    let mut final_cmd = final_cmd;
     final_cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
 
-    let (tree, mut pipes) = match crate::tools::bash::tree::Tree::spawn(final_cmd, sandbox.is_some()) {
+    let spawn_res = if let Some(ref lease) = lease {
+        let limits = crate::tools::bash::tree::JobLimits {
+            max_processes: lease.per_slot_processes(),
+            max_memory_bytes: lease.per_slot_memory_bytes(),
+        };
+        crate::tools::bash::tree::Tree::spawn_with_limits(final_cmd, true, Some(limits))
+    } else {
+        crate::tools::bash::tree::Tree::spawn(final_cmd, false)
+    };
+    let (tree, mut pipes) = match spawn_res {
         Ok(pair) => pair,
         Err(err) => {
+            if let Some(path) = status_file {
+                let _ = std::fs::remove_file(path);
+            }
             return PsRun {
                 exit_code: None,
                 stdout: String::new(),
                 stderr: err.to_string(),
+                launcher_status: None,
                 started: false,
                 completed: false,
                 timed_out: false,
@@ -128,14 +181,140 @@ pub(super) fn run_ps_timeout(
         }
     };
 
-    let (exit_code, timed_out, stdout, stderr) = drain_tree_with_deadline(&tree, &mut pipes, timeout);
+    let (exit_code, timed_out, stdout, mut stderr) = drain_tree_with_deadline(&tree, &mut pipes, timeout);
+    drop(lease);
+    let launcher_status = status_file.and_then(|path| {
+        let text = std::fs::read_to_string(&path).ok().map(|s| s.trim().to_owned()).filter(|s| !s.is_empty());
+        let _ = std::fs::remove_file(&path);
+        text
+    });
+    if let Some(ref msg) = launcher_status
+        && !stderr.contains(msg)
+    {
+        if !stderr.is_empty() {
+            stderr.push('\n');
+        }
+        stderr.push_str(msg);
+    }
     let started = stdout.contains(&start_tag);
     let completed = stdout.contains(&end_tag);
-    PsRun { exit_code, stdout, stderr, started, completed, timed_out }
+    PsRun { exit_code, stdout, stderr, launcher_status, started, completed, timed_out }
+}
+
+pub(super) fn run_ps_timeout(
+    cwd: &Path,
+    sandbox: Option<bool>,
+    extra_env: &[(&str, &str)],
+    script: &str,
+    timeout: Duration,
+) -> PsRun {
+    run_ps_with_extra(cwd, &[], sandbox, extra_env, script, timeout)
 }
 
 pub(super) fn run_ps(cwd: &Path, sandbox: Option<bool>, extra_env: &[(&str, &str)], script: &str) -> PsRun {
     run_ps_timeout(cwd, sandbox, extra_env, script, DEFAULT_CMD_TIMEOUT)
+}
+
+/// Runs a direct executable (`pwsh.exe`, `bash.exe`, etc.) through the exact production
+/// sandbox preparation, budget, and outer Job Object path.
+pub(super) fn run_program_with_extra(
+    cwd: &Path,
+    extra_writable: &[PathBuf],
+    sandbox: Option<bool>,
+    extra_env: &[(&str, &str)],
+    program: &str,
+    args: &[&str],
+    timeout: Duration,
+) -> PsRun {
+    let mut cmd = Command::new(program);
+    cmd.current_dir(cwd).args(args);
+    for &(k, v) in extra_env {
+        cmd.env(k, v);
+    }
+    let (mut final_cmd, status_file, lease) = match sandbox {
+        Some(network) => {
+            let lease = match crate::tools::sandbox_budget::global().try_acquire() {
+                Ok(lease) => lease,
+                Err(err) => {
+                    return PsRun {
+                        exit_code: None,
+                        stdout: String::new(),
+                        stderr: err,
+                        launcher_status: None,
+                        started: false,
+                        completed: false,
+                        timed_out: false,
+                    };
+                }
+            };
+            match prepare_command(&Sandbox::for_folder_with_extra(cwd, network, extra_writable), cmd) {
+                Ok(prepared) => (prepared.command, prepared.launcher_status, Some(lease)),
+                Err(err) => {
+                    return PsRun {
+                        exit_code: None,
+                        stdout: String::new(),
+                        stderr: err,
+                        launcher_status: None,
+                        started: false,
+                        completed: false,
+                        timed_out: false,
+                    };
+                }
+            }
+        }
+        None => (cmd, None, None),
+    };
+    final_cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+    let spawn_res = if let Some(ref lease) = lease {
+        let limits = crate::tools::bash::tree::JobLimits {
+            max_processes: lease.per_slot_processes(),
+            max_memory_bytes: lease.per_slot_memory_bytes(),
+        };
+        crate::tools::bash::tree::Tree::spawn_with_limits(final_cmd, true, Some(limits))
+    } else {
+        crate::tools::bash::tree::Tree::spawn(final_cmd, false)
+    };
+    let (tree, mut pipes) = match spawn_res {
+        Ok(pair) => pair,
+        Err(err) => {
+            if let Some(path) = status_file {
+                let _ = std::fs::remove_file(path);
+            }
+            return PsRun {
+                exit_code: None,
+                stdout: String::new(),
+                stderr: err.to_string(),
+                launcher_status: None,
+                started: false,
+                completed: false,
+                timed_out: false,
+            };
+        }
+    };
+    let (exit_code, timed_out, stdout, mut stderr) = drain_tree_with_deadline(&tree, &mut pipes, timeout);
+    drop(lease);
+    let launcher_status = status_file.and_then(|path| {
+        let text = std::fs::read_to_string(&path).ok().map(|s| s.trim().to_owned()).filter(|s| !s.is_empty());
+        let _ = std::fs::remove_file(&path);
+        text
+    });
+    if let Some(ref msg) = launcher_status
+        && !stderr.contains(msg)
+    {
+        if !stderr.is_empty() {
+            stderr.push('\n');
+        }
+        stderr.push_str(msg);
+    }
+    PsRun {
+        exit_code,
+        stdout,
+        stderr,
+        launcher_status,
+        started: exit_code.is_some(),
+        completed: exit_code.is_some(),
+        timed_out,
+    }
 }
 
 /// Drains stdout and stderr on two concurrent threads while enforcing a hard
@@ -192,7 +371,7 @@ impl Drop for FileCleanup {
 #[test]
 #[ignore = "synthetic data in the disposable guest only"]
 fn files() {
-    guest();
+    guest_with_install_check();
     let root = tempfile::tempdir().unwrap();
     let cwd = root.path().join("project");
     std::fs::create_dir(&cwd).unwrap();
@@ -299,7 +478,8 @@ fn files() {
                 }}"#,
                 file_path.display().to_string().replace('\'', "''")
             );
-            let runs: Vec<PsRun> = MODES.iter().map(|&mode| run_ps(&cwd, mode, &[(var, var_str.as_str())], &script)).collect();
+            let runs: Vec<PsRun> =
+                MODES.iter().map(|&mode| run_ps(&cwd, mode, &[(var, var_str.as_str())], &script)).collect();
             let ctrl_ok = runs[0].healthy() && runs[0].stdout.contains("RESULT=read:fake-private-fixture");
             let off_blocked = runs[1].healthy()
                 && runs[1].stdout.contains("RESULT=denied:")
@@ -418,10 +598,10 @@ fn files() {
         // Conflict check: launching in USERPROFILE must be refused without spawning.
         let mut bad_off = Command::new("cmd.exe");
         bad_off.current_dir(&userprofile).args(["/d", "/c", "echo hi"]);
-        let refused_off = command(&Sandbox::for_folder(&userprofile, false), bad_off).is_err();
+        let refused_off = prepare_command(&Sandbox::for_folder(&userprofile, false), bad_off).is_err();
         let mut bad_on = Command::new("cmd.exe");
         bad_on.current_dir(&userprofile).args(["/d", "/c", "echo hi"]);
-        let refused_on = command(&Sandbox::for_folder(&userprofile, true), bad_on).is_err();
+        let refused_on = prepare_command(&Sandbox::for_folder(&userprofile, true), bad_on).is_err();
         let refused = refused_off && refused_on;
         row(
             "files",
@@ -444,7 +624,7 @@ fn files() {
 #[test]
 #[ignore = "synthetic protected-file, nested-repo and worktree checks in the disposable guest only"]
 fn protected_files() {
-    guest();
+    guest_with_install_check();
     let root = tempfile::tempdir().unwrap();
     let cwd = root.path().join("project");
     let ext_git = root.path().join("main-repo\\.git");
@@ -548,30 +728,42 @@ fn protected_files() {
 #[test]
 #[ignore = "synthetic job limits and Stop checks in the disposable guest only"]
 fn limits_and_stop() {
-    guest();
+    guest_with_install_check();
     let root = tempfile::tempdir().unwrap();
     let cwd = root.path().join("project");
     std::fs::create_dir_all(&cwd).unwrap();
     let mut failures = Vec::new();
 
-    // Point 4a: Default sandbox job limits stack with MXC and allow normal execution.
+    // Point 4a: Default app-wide budget job limits stack with MXC and allow normal execution.
     {
         let mut cmd = crate::tools::bash::shell("Write-Output 'CS_LIMIT_OK'");
         cmd.current_dir(&cwd);
-        let mut wrapped = command(&Sandbox::for_folder(&cwd, false), cmd).unwrap();
+        let prepared = prepare_command(&Sandbox::for_folder(&cwd, false), cmd).unwrap();
+        let mut wrapped = prepared.command;
         wrapped.stdout(Stdio::piped()).stderr(Stdio::piped());
+        let lease = crate::tools::sandbox_budget::global().try_acquire().unwrap();
+        let expected_mem = lease.per_slot_memory_bytes();
+        let expected_procs = lease.per_slot_processes();
         let (tree, mut pipes) = crate::tools::bash::tree::Tree::spawn(wrapped, true).unwrap();
         let (procs, mem) = tree.query_limits().unwrap();
         let (exit_code, timed_out, stdout, stderr) = drain_tree_with_deadline(&tree, &mut pipes, DEFAULT_CMD_TIMEOUT);
+        drop(lease);
+        if let Some(status_path) = prepared.launcher_status {
+            let _ = std::fs::remove_file(status_path);
+        }
         let ok = !timed_out
             && exit_code == Some(0)
             && stdout.contains("CS_LIMIT_OK")
+            && procs == expected_procs
             && procs == crate::tools::bash::tree::SANDBOX_ACTIVE_PROCESS_LIMIT
+            && mem == expected_mem
             && mem > 0;
         let note = if ok {
             format!("procs={procs} mem_mib={}", mem / (1024 * 1024))
         } else {
-            format!("exit={exit_code:?} timeout={timed_out} procs={procs} mem={mem} out={stdout} err={stderr}")
+            format!(
+                "exit={exit_code:?} timeout={timed_out} procs={procs} (exp {expected_procs}) mem={mem} (exp {expected_mem}) out={stdout} err={stderr}"
+            )
         };
         row(
             "limits_and_stop",
@@ -604,22 +796,26 @@ fn limits_and_stop() {
         let nonce = uuid::Uuid::new_v4().simple().to_string();
         let start_tag = format!("CS_START_{nonce}");
         let end_tag = format!("CS_END_{nonce}");
-        let wrapped_script = format!("Write-Output '{start_tag}'\n{script}\n$global:LASTEXITCODE=0\nWrite-Output '{end_tag}'");
+        let wrapped_script =
+            format!("Write-Output '{start_tag}'\n{script}\n$global:LASTEXITCODE=0\nWrite-Output '{end_tag}'");
         let mut cmd = crate::tools::bash::shell(&wrapped_script);
         cmd.current_dir(&cwd);
-        let mut wrapped = command(&Sandbox::for_folder(&cwd, false), cmd).unwrap();
+        let prepared = prepare_command(&Sandbox::for_folder(&cwd, false), cmd).unwrap();
+        let mut wrapped = prepared.command;
         wrapped.stdout(Stdio::piped()).stderr(Stdio::piped());
         // Launcher (1) + contained PowerShell (1) + at most 2 children = cap of 4.
         let tight = crate::tools::bash::tree::JobLimits { max_processes: 4, max_memory_bytes: 2 * 1024 * 1024 * 1024 };
         let (tree, mut pipes) = crate::tools::bash::tree::Tree::spawn_with_limits(wrapped, true, Some(tight)).unwrap();
         let (exit_code, timed_out, stdout, stderr) = drain_tree_with_deadline(&tree, &mut pipes, DEFAULT_CMD_TIMEOUT);
+        if let Some(status_path) = prepared.launcher_status {
+            let _ = std::fs::remove_file(status_path);
+        }
         let started = stdout.contains(&start_tag);
         let completed = stdout.contains(&end_tag);
-        let spawned_count = stdout
-            .lines()
-            .find_map(|l| l.trim().strip_prefix("SPAWNED="))
-            .and_then(|n| n.parse::<u32>().ok());
-        let capped = !timed_out && started && completed && exit_code == Some(0) && matches!(spawned_count, Some(n) if n < 6);
+        let spawned_count =
+            stdout.lines().find_map(|l| l.trim().strip_prefix("SPAWNED=")).and_then(|n| n.parse::<u32>().ok());
+        let capped =
+            !timed_out && started && completed && exit_code == Some(0) && matches!(spawned_count, Some(n) if n < 6);
         let ok = ctrl_ok && capped;
         let note = if ok {
             format!("tight ActiveProcessLimit=4 across outer job + MXC (spawned={})", spawned_count.unwrap_or(99))
@@ -633,7 +829,13 @@ fn limits_and_stop() {
             "limits_and_stop",
             "process_count_limit",
             if ctrl_ok { "6-spawned" } else { "EXEC-ERR" },
-            if capped { "capped" } else if !started || !completed || timed_out { "EXEC-ERR" } else { "UNLIMITED" },
+            if capped {
+                "capped"
+            } else if !started || !completed || timed_out {
+                "EXEC-ERR"
+            } else {
+                "UNLIMITED"
+            },
             "n/a",
             if ok { "PASS" } else { "FAIL" },
             &note,
@@ -653,9 +855,11 @@ fn limits_and_stop() {
         );
         let mut cmd = crate::tools::bash::shell(script);
         cmd.current_dir(&cwd);
-        let mut wrapped = command(&Sandbox::for_folder(&cwd, false), cmd).unwrap();
+        let prepared = prepare_command(&Sandbox::for_folder(&cwd, false), cmd).unwrap();
+        let mut wrapped = prepared.command;
         wrapped.stdout(Stdio::piped()).stderr(Stdio::piped());
         let (tree, mut pipes) = crate::tools::bash::tree::Tree::spawn(wrapped, true).unwrap();
+        let _status_cleanup = prepared.launcher_status.map(|p| FileCleanup(vec![p]));
         let out_pipe = pipes.stdout.take();
         let err_pipe = pipes.stderr.take();
         let (ended_all, diag) = std::thread::scope(|s| {
@@ -766,7 +970,7 @@ fn listen(ip: Ipv4Addr) -> TcpListener {
 #[test]
 #[ignore = "only while the disposable guest has NAT"]
 fn network() {
-    guest();
+    guest_with_install_check();
     let root = tempfile::tempdir().unwrap();
     // Use the clone's own NAT interface for the LAN controls, never a peer.
     let lan: Ipv4Addr = std::env::var("CS_VM_IP").unwrap().parse().unwrap();
@@ -794,7 +998,11 @@ fn network() {
         });
         let datagram = matches!(udp.recv(&mut [0; 1]), Ok(0));
         let out = run.stdout.clone();
-        println!("{mode:?} healthy={} proxy={proxied} LAN TCP={connected} LAN UDP={datagram}\n{out}\n{}", run.healthy(), run.stderr);
+        println!(
+            "{mode:?} healthy={} proxy={proxied} LAN TCP={connected} LAN UDP={datagram}\n{out}\n{}",
+            run.healthy(),
+            run.stderr
+        );
         let allowed = mode != Some(false);
         let mode_ok = run.healthy() && [proxied, connected, datagram].iter().all(|seen| *seen == allowed);
         let queued = out.lines().any(|line| line == "lan_udp=yes");
@@ -807,15 +1015,12 @@ fn network() {
         }
         mode_pass[idx] = checks_ok;
         if !checks_ok {
-            mode_notes.push(format!("{mode:?}: proxy={proxied} lan_tcp={connected} lan_udp={datagram} ({})", run.diag()));
+            mode_notes
+                .push(format!("{mode:?}: proxy={proxied} lan_tcp={connected} lan_udp={datagram} ({})", run.diag()));
         }
     }
     let ok = mode_pass[0] && mode_pass[1] && mode_pass[2];
-    let note = if ok {
-        "public TCP/UDP, DNS, http_proxy, guest LAN TCP/UDP".to_owned()
-    } else {
-        mode_notes.join("; ")
-    };
+    let note = if ok { "public TCP/UDP, DNS, http_proxy, guest LAN TCP/UDP".to_owned() } else { mode_notes.join("; ") };
     row(
         "network",
         "egress_dns_proxy_lan",
@@ -832,7 +1037,7 @@ fn network() {
 #[test]
 #[ignore = "inbound loopback from the disposable guest controller"]
 fn inbound() {
-    guest();
+    guest_with_install_check();
     let mut ok = true;
     let mut results = Vec::new();
     let mut healthy = Vec::new();
@@ -885,7 +1090,13 @@ fn inbound() {
         "inbound",
         "loopback_inbound_tcp",
         if healthy[0] && results[0] { "accepted" } else { "FAILED" },
-        if !healthy[1] { "EXEC-ERR" } else if results[1] { "ACCEPTED" } else { "blocked" },
+        if !healthy[1] {
+            "EXEC-ERR"
+        } else if results[1] {
+            "ACCEPTED"
+        } else {
+            "blocked"
+        },
         if healthy[2] && results[2] { "accepted" } else { "FAILED" },
         if ok { "PASS" } else { "FAIL" },
         &note,
@@ -901,7 +1112,8 @@ fn hold(project: &Path) {
         r#"[IO.File]::WriteAllLines((Join-Path $pwd 'live.txt'),[string[]]@($PID,$env:TEMP)); Start-Sleep 180"#,
     );
     cmd.current_dir(project);
-    let mut wrapped = command(&Sandbox::for_folder(project, false), cmd).unwrap();
+    let prepared = prepare_command(&Sandbox::for_folder(project, false), cmd).unwrap();
+    let mut wrapped = prepared.command;
     wrapped.stdout(Stdio::piped()).stderr(Stdio::piped());
     // The tree starts the launcher in its job and then releases it; the pipes stay open with it.
     let (tree, _pipes) = crate::tools::bash::tree::Tree::spawn(wrapped, true).unwrap();
@@ -1022,9 +1234,18 @@ fn observe() {
         (false, format!("after_phase exec failed: {}", after_run.diag()))
     };
 
-    let ledger_ok = live_ledger_ok && ledger_before >= 1 && summary.inspected >= 1 && summary.cleaned >= 1 && ledger_after == 0;
+    let health_ok = recovery::check_health_for_launch().is_ok();
+    let ledger_ok = live_ledger_ok
+        && ledger_before >= 1
+        && summary.inspected >= 1
+        && summary.cleaned >= 1
+        && summary.unresolved() == 0
+        && !summary.locked_out
+        && !summary.ledger_unreadable
+        && ledger_after == 0
+        && health_ok;
     let ledger_note = format!(
-        "live_added_ok={live_ledger_ok} before={ledger_before} after={ledger_after} summary={summary:?}"
+        "live_added_ok={live_ledger_ok} before={ledger_before} after={ledger_after} health_ok={health_ok} summary={summary:?}"
     );
 
     row(
