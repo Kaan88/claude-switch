@@ -180,6 +180,7 @@ pub enum Target {
     FolderOpen,
     OpenAs,
     OpenCopy,
+    HandoverSession,
     Handovers,
     Info(u32),
     InfoClose,
@@ -378,6 +379,8 @@ pub struct AppState {
     pub scan_job: Option<Job<Scan>>,
     pub running_job: Option<Job<crate::source::ActivityScan>>,
     pub running_ids: HashSet<String>,
+    /// Native session ids whose `.lock` sidecar is currently held by a writer, with the owner hint.
+    pub native_locked: HashMap<String, String>,
     /// When each running record was last read (Unix ms), by process: the scan that read it.
     /// A tab's session is known named as of its own record's read, not of a later scan of
     /// another process (`identify_tabs`, `Pane::note_named`).
@@ -616,6 +619,7 @@ impl AppState {
             scan_job: None,
             running_job: None,
             running_ids: HashSet::new(),
+            native_locked: HashMap::new(),
             running_seen: HashMap::new(),
             running_scan_ms: None,
             full_scan_ms: None,
@@ -826,12 +830,17 @@ impl AppState {
             .iter()
             .map(|r| r.session_id.clone())
             .chain(self.tabs.list.iter().filter_map(|tab| tab.session.clone()))
+            .chain(self.tabs.list.iter().filter_map(|tab| tab.native.as_ref().map(|n| n.session.clone())))
             .chain(self.selected.clone())
             .collect();
+        let native_files: Vec<(String, std::path::PathBuf)> =
+            self.sessions.iter().filter(|s| s.is_native()).map(|s| (s.id.clone(), s.file.clone())).collect();
         let processes = self.wants_processes();
         self.running_scan_ms = Some(claude_switch_core::usage::now_ms() as i64);
-        self.running_job =
-            Job::start(self.wake_fn(), move |_, _| source.activity(&config, files, watch, processes)).ok();
+        self.running_job = Job::start(self.wake_fn(), move |_, _| {
+            source.activity_with_native(&config, files, watch, native_files, processes)
+        })
+        .ok();
     }
 
     /// The running records of `pids` (all of them for `None`) were read at `at` (Unix ms).
@@ -910,6 +919,7 @@ impl AppState {
         self.cancel_related();
         self.grouping.related_index = scan.related;
         self.running = scan.running;
+        self.native_locked = scan.native_locked;
         let at = self.full_scan_ms.take().unwrap_or_else(|| claude_switch_core::usage::now_ms() as i64);
         self.note_running_seen(None, at);
         self.ambiguous_ids = scan.ambiguous_ids;
@@ -1040,7 +1050,11 @@ impl AppState {
         } else {
             self.session_size.start(&session, self.source.is_demo(), wake);
         }
-        self.last_account = self.source.last_account(&self.config, &session).map(|account| (id.to_string(), account));
+        self.last_account = if session.is_native() {
+            None
+        } else {
+            self.source.last_account(&self.config, &session).map(|account| (id.to_string(), account))
+        };
         if let Some(reader) = self.details_reader.as_ref().filter(|r| r.id == id && r.file == session.file) {
             // The same session again (a rescan): the reader goes on from where it read.
             if again {
@@ -1113,6 +1127,20 @@ impl AppState {
             return None;
         }
         claude_switch_core::running::find(&self.running, id)
+    }
+
+    /// The open native tab in this window running session `id`, if any.
+    pub(crate) fn native_tab_of(&self, id: &str) -> Option<&crate::tabs::Tab> {
+        self.tabs.list.iter().find(|t| t.native.as_ref().is_some_and(|n| n.session == id))
+    }
+
+    /// The lock owner hint when native session `id` is locked by another process (not a tab of
+    /// this window).
+    pub(crate) fn native_locked_elsewhere(&self, id: &str) -> Option<&str> {
+        if self.native_tab_of(id).is_some() {
+            return None;
+        }
+        self.native_locked.get(id).map(String::as_str)
     }
 
     /// The Claude desktop app was looked for and is not installed: Desktop is offered greyed out.

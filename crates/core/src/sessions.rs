@@ -1,7 +1,7 @@
 //! The sessions on disk: transcripts joined with the desktop apps' records.
 
 use crate::util::{squeeze, str_field};
-use crate::{App, Config, Roots, Session};
+use crate::{App, Config, Roots, Session, SessionKind};
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 use std::fs::File;
@@ -240,11 +240,14 @@ fn read_inner(file: &Path, stamp: Stamp, lines: &Lines) -> Option<(Session, Titl
             _ => {}
         }
     }
-    let (mut cwd, mut branch, mut entrypoint) = (None::<String>, None::<String>, None::<String>);
+    let (mut cwd, mut branch, mut entrypoint, mut model, mut endpoint) =
+        (None::<String>, None::<String>, None::<String>, None::<String>, None::<String>);
     for line in lines.iter().rev() {
         let needed = (!is_session || cwd.is_none()) && contains(line, b"\"cwd\"")
             || (!is_session || entrypoint.is_none()) && contains(line, b"\"entrypoint\"")
-            || (!is_session || branch.is_none()) && contains(line, b"\"gitBranch\"");
+            || (!is_session || branch.is_none()) && contains(line, b"\"gitBranch\"")
+            || model.is_none() && contains(line, b"\"model\"")
+            || endpoint.is_none() && contains(line, b"\"nativeEndpoint\"");
         if !needed {
             continue;
         }
@@ -252,7 +255,8 @@ fn read_inner(file: &Path, stamp: Stamp, lines: &Lines) -> Option<(Session, Titl
         if flag(&v, "isSidechain") {
             continue;
         }
-        if matches!(str_field(&v, "type"), Some("user" | "assistant")) {
+        let kind = str_field(&v, "type");
+        if matches!(kind, Some("user" | "assistant")) {
             is_session = true;
         }
         let take = |slot: &mut Option<String>, key: &str| {
@@ -263,7 +267,14 @@ fn read_inner(file: &Path, stamp: Stamp, lines: &Lines) -> Option<(Session, Titl
         take(&mut cwd, "cwd");
         take(&mut branch, "gitBranch");
         take(&mut entrypoint, "entrypoint");
-        if is_session && cwd.is_some() && entrypoint.is_some() && branch.is_some() {
+        take(&mut endpoint, "nativeEndpoint");
+        if model.is_none()
+            && kind == Some("assistant")
+            && let Some(m) = v["message"]["model"].as_str().filter(|s| !s.is_empty())
+        {
+            model = Some(m.to_owned());
+        }
+        if is_session && cwd.is_some() && entrypoint.is_some() && branch.is_some() && model.is_some() {
             break;
         }
     }
@@ -277,6 +288,7 @@ fn read_inner(file: &Path, stamp: Stamp, lines: &Lines) -> Option<(Session, Titl
         _ => (id.chars().take(8).collect(), TitleFrom::Id),
     };
     let session = Session {
+        kind: SessionKind::Claude,
         title,
         last_prompt,
         grouping,
@@ -293,6 +305,8 @@ fn read_inner(file: &Path, stamp: Stamp, lines: &Lines) -> Option<(Session, Titl
         worker: entrypoint.as_deref().is_some_and(|e| e.starts_with("sdk")),
         file: file.to_path_buf(),
         owner_uuid: None,
+        model,
+        endpoint,
         id,
     };
     Some((session, from))
@@ -750,6 +764,43 @@ fn scan_cached(
     }
     for id in prior_ids.difference(&current) {
         found.remove(id);
+    }
+
+    // Native agent sessions stored under `<settings>/native/<folder>/<session>.jsonl`.
+    // Skipped for `scan_without_owners` (used only for Claude account Import).
+    if read_owners {
+        let native_base = roots.config_file().with_file_name("native");
+        if let Ok(dirs) = std::fs::read_dir(&native_base) {
+            for dir in dirs.flatten() {
+                let Ok(ft) = dir.file_type() else { continue };
+                if !ft.is_dir() || ft.is_symlink() {
+                    continue;
+                }
+                let Ok(files) = std::fs::read_dir(dir.path()) else { continue };
+                for file in files.flatten() {
+                    let Ok(ft) = file.file_type() else { continue };
+                    if !ft.is_file() || ft.is_symlink() {
+                        continue;
+                    }
+                    let path = file.path();
+                    if !path.extension().is_some_and(|e| e == "jsonl") {
+                        continue;
+                    }
+                    let Some((mut s, from)) = cached.transcript(path, next, false) else { continue };
+                    if s.cwd.as_os_str().is_empty()
+                        || !crate::native_lock::valid_native_id(&s.id)
+                        || crate::naming::is_private_folder(&s.cwd)
+                    {
+                        continue;
+                    }
+                    s.kind = SessionKind::Native;
+                    s.worker = false;
+                    s.archived = false;
+                    s.owner_uuid = None;
+                    found.entry(s.id.clone()).or_insert((s, from));
+                }
+            }
+        }
     }
 
     let mut sessions: Vec<Session> =

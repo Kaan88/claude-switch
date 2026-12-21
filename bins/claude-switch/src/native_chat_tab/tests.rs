@@ -1837,15 +1837,15 @@ fn native_row_moves_working_folder_without_losing_history() {
     assert!(matches!(st.menu.take(),Some((MenuKind::Tab(t),_)) if t==id));
     seed_turn(&mut st, id, "Remember this turn");
     st.close_tab_now(id);
-    st.load_native_history();
-    wait(&mut st, "native index", |st| {
-        st.collect_opencode_history();
-        st.oc_history.is_native(&session)
-    });
-    let entry = (0..st.sections.len()).find(|&e| st.history_at(e).is_some_and(|(s, _)| s.id == session)).unwrap();
+    st.config.show_opencode_sessions = false;
+    let scan = st.source.scan(&st.config, &mut claude_switch_core::sessions::ScanCache::default());
+    st.apply_scan(scan);
+    let entry = st.entry_of(&session).expect("native session in list");
     st.row_menu(entry, Rect::default());
     let (MenuKind::Row, menu) = st.menu.take().unwrap() else { panic!() };
     assert!(menu.items.iter().any(|i| i.label == "Continue in another folder…"));
+    assert!(menu.items.iter().any(|i| i.label == "Hand over…"));
+    assert!(menu.items.iter().any(|i| i.label == "Delete session…"));
     assert!(st.rename_session(&session, "Moved session"));
     let new = folder("new-working-folder");
     std::fs::write(new.join("AGENTS.md"), "New folder instructions").unwrap();
@@ -1859,9 +1859,9 @@ fn native_row_moves_working_folder_without_losing_history() {
     seed_turn(&mut st, id, "Continue");
     let request = model.model_requests().last().unwrap().json().to_string();
     assert!(request.contains("Remember this turn") && request.contains("New folder instructions"));
-    let (summary, path) = st.oc_history.rows.iter().find(|(s, _)| s.id == session).unwrap();
-    assert_eq!(summary.title, "Moved session");
-    assert_eq!(path, &new);
+    let row = st.sessions.iter().find(|s| s.id == session).unwrap();
+    assert_eq!(st.title_of(row), "Moved session");
+    assert_eq!(row.cwd, new);
 }
 
 #[test]
@@ -1872,21 +1872,23 @@ fn native_sessions_are_listed_searched_and_opened_from_the_list() {
     let folder = st.tabs.get(id).unwrap().folder.clone().unwrap();
     seed_turn(&mut st, id, "Fix the parser in the lexer module");
     st.close_tab_now(id);
-    st.load_native_history();
-    wait(&mut st, "the index", |st| {
-        st.collect_opencode_history();
-        st.oc_history.is_native(&session)
-    });
-    let row = st.oc_history.rows.iter().find(|(s, _)| s.id == session).cloned().unwrap();
-    assert_eq!(row.0.title, "Fix the parser in the lexer module");
-    assert_eq!(row.1, folder);
-    // The palette lists it as native.
-    let entries = st.oc_history.merge_palette(Vec::new(), Vec::new());
-    let hint = format!("Native · {}", claude_switch_core::sessions::folder_name(&folder));
-    assert!(entries.iter().any(|e| e.hint == hint), "{:?}", entries.iter().map(|e| &e.hint).collect::<Vec<_>>());
-    // Opened from the list, it is a native tab on that session again.
-    let choice = st.oc_history.choice(&row);
-    st.open_history(choice);
+    st.config.show_opencode_sessions = false;
+    let scan = st.source.scan(&st.config, &mut claude_switch_core::sessions::ScanCache::default());
+    st.apply_scan(scan);
+    let row = st.sessions.iter().find(|s| s.id == session).cloned().unwrap();
+    assert!(row.is_native());
+    assert_eq!(row.title, "Fix the parser in the lexer module");
+    assert_eq!(row.cwd, folder);
+    // The palette lists it as native even when OpenCode sessions are hidden.
+    st.open_palette();
+    let palette_entry = st
+        .palette_sessions
+        .iter()
+        .find_map(|(&k, id)| (id == &session).then_some(k))
+        .expect("native session in palette");
+    // Opened from the palette/list, it is a native tab on that session again.
+    st.palette = None;
+    st.command(Instant::now(), palette_entry, None);
     let tab = st.tabs.list.iter().find(|t| t.native.as_ref().is_some_and(|n| n.session == session)).expect("reopened");
     assert_eq!(tab.native.as_ref().unwrap().model, "sonnet");
 }

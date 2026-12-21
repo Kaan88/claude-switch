@@ -977,6 +977,7 @@ mod tests {
     fn latest_uses_transcript_time_not_desktop_activity_and_honors_folder() {
         let make = |id: &str, cwd: &str, transcript_ms, last_active_ms| Session {
             id: id.into(),
+            kind: claude_switch_core::SessionKind::Claude,
             cwd: PathBuf::from(cwd),
             transcript_ms,
             last_active_ms,
@@ -993,6 +994,8 @@ mod tests {
             worker: false,
             file: PathBuf::new(),
             owner_uuid: None,
+            model: None,
+            endpoint: None,
         };
         let all = [make("a", "C:/Work", 3, 100), make("b", "c:/work/", 4, 4), make("c", "C:/Other", 10, 10)];
         assert_eq!(find(&all, "latest", Some(Path::new("C:\\Work"))).unwrap().id, "b");

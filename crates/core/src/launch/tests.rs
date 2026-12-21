@@ -6,6 +6,7 @@ const COPY: &str = "11111111-2222-4333-8444-555555555555";
 fn session(cwd: &Path) -> Session {
     Session {
         id: ID.into(),
+        kind: crate::SessionKind::Claude,
         title: "T".into(),
         last_prompt: String::new(),
         grouping: Default::default(),
@@ -22,6 +23,8 @@ fn session(cwd: &Path) -> Session {
         worker: false,
         file: PathBuf::new(),
         owner_uuid: None,
+        model: None,
+        endpoint: None,
     }
 }
 

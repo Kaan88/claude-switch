@@ -1,0 +1,130 @@
+//! One-writer lock checks for native agent session transcripts.
+//!
+//! Matches `claude_switch_agent::history::LockedWriter`: locks byte `1 << 30` on Windows (leaving
+//! the owner hint at offset 0 readable) and uses `File::try_lock` on Unix on the `<session>.lock`
+//! sidecar. The lock file is never unlinked so two processes cannot lock different inodes.
+
+use std::fs::{File, OpenOptions};
+use std::io::{self, Read};
+use std::path::Path;
+
+/// Maximum byte length of a native session id.
+pub const MAX_ID_LEN: usize = 256;
+
+/// Valid native session id: non-empty, bounded, ASCII alphanumeric plus `_` and `-`.
+pub fn valid_native_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= MAX_ID_LEN
+        && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
+
+/// Exclusive writer lock held over a native transcript's `.lock` sidecar.
+pub struct NativeLock {
+    _file: Option<File>,
+}
+
+#[cfg(not(windows))]
+impl Drop for NativeLock {
+    fn drop(&mut self) {
+        if let Some(file) = &self._file {
+            let _ = file.unlock();
+        }
+    }
+}
+
+/// Acquires the exclusive writer lock for `transcript` without blocking. Returns an error naming
+/// the current lock owner when another writer holds it.
+pub fn try_lock(transcript: &Path) -> Result<NativeLock, String> {
+    let sidecar = transcript.with_extension("lock");
+    let mut file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&sidecar)
+        .map_err(|e| format!("Could not open the session lock: {e}. Nothing was changed."))?;
+    match lock_file(&file) {
+        Ok(()) => Ok(NativeLock { _file: Some(file) }),
+        Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+            let owner = read_owner(&mut file);
+            let detail = if owner.is_empty() { String::new() } else { format!(" ({owner})") };
+            Err(format!("This session is in use by another writer{detail}. Close it there first."))
+        }
+        Err(e) if locking_unsupported(&e) => Ok(NativeLock { _file: None }),
+        Err(e) => Err(format!("Could not lock the session: {e}. Nothing was changed.")),
+    }
+}
+
+/// Non-intrusive probe: if `<transcript>.lock` already exists and another writer holds the lock,
+/// returns the owner hint (or an empty string if none was written). Never creates a lock file.
+pub fn lock_owner(transcript: &Path) -> Option<String> {
+    let sidecar = transcript.with_extension("lock");
+    let mut file = OpenOptions::new().read(true).write(true).open(&sidecar).ok()?;
+    match lock_file(&file) {
+        Ok(()) => {
+            #[cfg(not(windows))]
+            let _ = file.unlock();
+            None
+        }
+        Err(e) if e.kind() == io::ErrorKind::WouldBlock => Some(read_owner(&mut file)),
+        Err(_) => None,
+    }
+}
+
+fn read_owner(file: &mut File) -> String {
+    let mut owner = String::new();
+    let _ = file.take(256).read_to_string(&mut owner);
+    owner.trim().to_owned()
+}
+
+fn writer_busy() -> io::Error {
+    io::Error::new(io::ErrorKind::WouldBlock, "This session is open for writing elsewhere.")
+}
+
+#[cfg(not(windows))]
+fn lock_file(file: &File) -> io::Result<()> {
+    match file.try_lock() {
+        Ok(()) => Ok(()),
+        Err(std::fs::TryLockError::WouldBlock) => Err(writer_busy()),
+        Err(std::fs::TryLockError::Error(e)) => Err(e),
+    }
+}
+
+#[cfg(windows)]
+fn lock_file(file: &File) -> io::Result<()> {
+    use std::os::windows::io::AsRawHandle as _;
+    use windows_sys::Win32::Foundation::ERROR_LOCK_VIOLATION;
+    use windows_sys::Win32::Storage::FileSystem::{LOCKFILE_EXCLUSIVE_LOCK, LOCKFILE_FAIL_IMMEDIATELY, LockFileEx};
+    use windows_sys::Win32::System::IO::{OVERLAPPED, OVERLAPPED_0, OVERLAPPED_0_0};
+    let mut at = OVERLAPPED {
+        Anonymous: OVERLAPPED_0 { Anonymous: OVERLAPPED_0_0 { Offset: 0, OffsetHigh: 1 << 30 } },
+        ..OVERLAPPED::default()
+    };
+    // SAFETY: the file handle is live, synchronous, and owns the lock until it closes.
+    if unsafe {
+        LockFileEx(file.as_raw_handle(), LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY, 0, 1, 0, &mut at)
+    } != 0
+    {
+        return Ok(());
+    }
+    let error = io::Error::last_os_error();
+    if error.raw_os_error() == Some(ERROR_LOCK_VIOLATION as i32) { Err(writer_busy()) } else { Err(error) }
+}
+
+fn locking_unsupported(error: &io::Error) -> bool {
+    if error.kind() == io::ErrorKind::Unsupported {
+        return true;
+    }
+    #[cfg(unix)]
+    if matches!(error.raw_os_error(), Some(libc::ENOLCK | libc::ENOSYS)) {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::Foundation::{ERROR_INVALID_FUNCTION, ERROR_NOT_SUPPORTED};
+        if matches!(error.raw_os_error().map(|e| e as u32), Some(ERROR_INVALID_FUNCTION | ERROR_NOT_SUPPORTED)) {
+            return true;
+        }
+    }
+    false
+}

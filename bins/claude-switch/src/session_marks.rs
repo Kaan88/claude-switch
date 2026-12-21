@@ -52,11 +52,25 @@ impl AppState {
     }
 
     pub fn row_flags(&self, s: &Session) -> Flags {
-        let running =
-            self.running_ids.contains(&s.id) || self.tabs.by_session(&s.id, |tab| tab.term.running()).is_some();
+        let (running, waiting) = if s.is_native() {
+            if let Some(tab) = self.native_tab_of(&s.id) {
+                let waiting = tab.opencode_chat.as_ref().is_some_and(|chat| {
+                    chat.attention_status().is_some_and(|st| !st.asks.is_empty())
+                        || (!chat.running() && !chat.background_running() && s.turn_ended)
+                });
+                (true, waiting)
+            } else {
+                let locked = self.native_locked.contains_key(&s.id);
+                (locked, locked && s.turn_ended)
+            }
+        } else {
+            let running =
+                self.running_ids.contains(&s.id) || self.tabs.by_session(&s.id, |tab| tab.term.running()).is_some();
+            (running, running && s.turn_ended)
+        };
         Flags {
             running,
-            waiting: running && s.turn_ended,
+            waiting,
             pinned: self.marks.pinned(&s.id),
             unseen: self.marks.unseen(&s.id, s.transcript_ms),
             hidden: self.hidden_session(s),
@@ -119,6 +133,10 @@ impl AppState {
             self.restore.processes = Some(processes);
         }
         let mut changed = self.update_running(activity.running, |tab| tab.term.running(), Self::identify_tabs);
+        if self.native_locked != activity.native_locked {
+            self.native_locked = activity.native_locked;
+            changed = true;
+        }
         if !changed {
             changed |= self.verify_external_owners();
         }
@@ -357,7 +375,15 @@ impl AppState {
             return;
         }
         let id = if self.terminal_shown() {
-            self.tabs.shown().filter(|tab| !tab.needs_identity()).and_then(|tab| tab.session.as_deref())
+            self.tabs.shown().and_then(|tab| {
+                if let Some(native) = &tab.native {
+                    Some(native.session.as_str())
+                } else if !tab.needs_identity() {
+                    tab.session.as_deref()
+                } else {
+                    None
+                }
+            })
         } else {
             self.selected.as_deref()
         };
@@ -374,13 +400,15 @@ impl AppState {
 
     /// Whether the session's mark now carries `name` (blank: no custom name).
     pub fn rename_session(&mut self, id: &str, name: &str) -> bool {
-        if let Some(file) = self.native_transcript(id) {
-            if self.edit_marks(|st| st.marks.rename(id, &file, name)) {
-                self.refresh_native_rows();
+        let Some(&i) = self.by_id.get(id) else {
+            if let Some(file) = self.native_transcript(id) {
+                if self.edit_marks(|st| st.marks.rename(id, &file, name)) {
+                    self.rebuild_view();
+                }
+                return self.marks.name(id).unwrap_or_default() == name.trim();
             }
-            return self.marks.name(id).unwrap_or_default() == name.trim();
-        }
-        let Some(&i) = self.by_id.get(id) else { return false };
+            return false;
+        };
         if self.edit_marks(|st| st.marks.rename(id, &st.sessions[i].file, name)) {
             self.rebuild_view();
         }
@@ -456,8 +484,6 @@ impl AppState {
         let saved = self.edit_marks(|st| {
             if folder {
                 st.marks.hide_folder(key, hide)
-            } else if let Some(file) = st.native_transcript(key) {
-                st.marks.hide(key, &file, hide)
             } else if let Some(&i) = st.by_id.get(key) {
                 st.marks.hide(key, &st.sessions[i].file, hide)
             } else {
@@ -488,7 +514,7 @@ impl AppState {
         let hidden = if undo.folder {
             self.marks.folder_hidden(&undo.key)
         } else {
-            (self.by_id.contains_key(&undo.key) || self.oc_history.is_native(&undo.key)) && self.marks.hidden(&undo.key)
+            self.by_id.contains_key(&undo.key) && self.marks.hidden(&undo.key)
         };
         if hidden && !self.set_hidden(now, &undo.key, undo.folder, false) {
             self.undo_hide = Some(undo);

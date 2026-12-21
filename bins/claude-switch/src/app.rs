@@ -208,6 +208,7 @@ impl AppState {
             }
             Target::OpenAs => self.command(now, actions::OPEN_AS, self.rect_of(t)),
             Target::OpenCopy => self.command(now, actions::OPEN_COPY, None),
+            Target::HandoverSession => self.command(now, crate::compact_dialog::COMMAND, None),
             Target::Handovers => self.ask_compact(true),
             Target::ListMode(mode) if self.list_mode() != mode => {
                 self.config.sessions_mode = mode;
@@ -618,12 +619,7 @@ impl AppState {
         if self.focus != Focus::List || !self.nothing_over() || self.terminal_shown() || self.tabs.workers_shown() {
             return false;
         }
-        let Some(entry) = self
-            .selected
-            .as_deref()
-            .and_then(|id| self.entry_of(id))
-            .or_else(|| self.history_cursor().filter(|_| self.selected_native_row().is_some()))
-        else {
+        let Some(entry) = self.selected.as_deref().and_then(|id| self.entry_of(id)) else {
             return false;
         };
         let Some(row) = self.rect_of(Target::Entry(entry)) else { return false };

@@ -58,6 +58,8 @@ mod local_clock;
 mod meaning;
 mod native_chat;
 mod native_chat_tab;
+#[cfg(test)]
+mod native_parity_tests;
 mod opencode_chat;
 mod opencode_chat_tab;
 mod opencode_status;

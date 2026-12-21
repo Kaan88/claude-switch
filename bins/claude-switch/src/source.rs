@@ -41,6 +41,8 @@ pub struct Scan {
     /// Lowercase session ids seen at more than one distinct physical path before deduplication.
     pub ambiguous_ids: HashSet<String>,
     pub hidden_duplicates: Option<crate::duplicates::HiddenRows>,
+    /// Native session ids whose `.lock` sidecar is currently held by a writer, with the owner hint.
+    pub native_locked: HashMap<String, String>,
 }
 
 impl Scan {
@@ -53,6 +55,8 @@ impl Scan {
 pub struct ActivityScan {
     pub running: Vec<Running>,
     pub updates: Vec<ActivityUpdate>,
+    /// Native session ids whose `.lock` sidecar is currently held by a writer, with the owner hint.
+    pub native_locked: HashMap<String, String>,
     /// The process list, when the poll was asked to read it (`AppState::wants_processes`).
     pub processes: Option<crate::resume_tabs::process::Snapshot>,
 }
@@ -147,6 +151,13 @@ impl Source {
                 if logins_changed {
                     let _ = known_logins.save(roots);
                 }
+                let native_locked: HashMap<String, String> = sessions
+                    .iter()
+                    .filter(|s| s.is_native())
+                    .filter_map(|s| {
+                        claude_switch_core::native_lock::lock_owner(&s.file).map(|owner| (s.id.clone(), owner))
+                    })
+                    .collect();
                 Scan {
                     partial: cache.partial(),
                     ambiguous_ids: cache.ambiguous_ids().clone(),
@@ -159,6 +170,7 @@ impl Source {
                     launch_profiles,
                     known_logins,
                     hidden_duplicates,
+                    native_locked,
                     ..Scan::default()
                 }
                 .with_related()
@@ -186,15 +198,33 @@ impl Source {
     pub fn activity(
         &self,
         c: &Config,
+        files: HashMap<String, (PathBuf, Stamp, Option<TailCheck>)>,
+        watch: HashSet<String>,
+        processes: bool,
+    ) -> ActivityScan {
+        self.activity_with_native(c, files, watch, Vec::new(), processes)
+    }
+
+    pub fn activity_with_native(
+        &self,
+        c: &Config,
         mut files: HashMap<String, (PathBuf, Stamp, Option<TailCheck>)>,
         mut watch: HashSet<String>,
+        native_files: Vec<(String, PathBuf)>,
         processes: bool,
     ) -> ActivityScan {
         // Read before the records: a record names a process that ran when the list was read.
         let processes = processes.then(crate::resume_tabs::process::Snapshot::now);
         let running = self.running(c);
         let mut updates = Vec::new();
+        let mut native_locked = HashMap::new();
         if !self.is_demo() {
+            for (id, file) in native_files {
+                if let Some(owner) = claude_switch_core::native_lock::lock_owner(&file) {
+                    watch.insert(id.clone());
+                    native_locked.insert(id, owner);
+                }
+            }
             watch.extend(running.iter().map(|r| r.session_id.clone()));
             for id in watch {
                 let Some((file, previous, previous_tail)) = files.remove(&id) else { continue };
@@ -212,7 +242,7 @@ impl Source {
                 }
             }
         }
-        ActivityScan { running, updates, processes }
+        ActivityScan { running, updates, native_locked, processes }
     }
 
     pub fn last_account(&self, c: &Config, s: &Session) -> Option<String> {

@@ -12,7 +12,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use claude_switch_core::share::{LinkState, SHARED, ShareState};
 use claude_switch_core::{
-    Account, AccountStatus, App, Config, Launch, Place, Refusal, Running, Session, WorkersUse, running,
+    Account, AccountStatus, App, Config, Launch, Place, Refusal, Running, Session, SessionKind, WorkersUse, running,
 };
 
 use crate::source::Scan;
@@ -195,6 +195,7 @@ fn sessions() -> Vec<Session> {
         let desktop = i % 4 == 1;
         out.push(Session {
             id: format!("{:08x}-1c2d-4e5f-8a9b-{:012x}", 0x5eed_0000 + i * 7919, i * 104_729),
+            kind: SessionKind::Claude,
             title: title.clone(),
             last_prompt,
             grouping: claude_switch_core::grouping::Transcript {
@@ -215,6 +216,70 @@ fn sessions() -> Vec<Session> {
             worker: i % 9 == 4,
             file: under_home(&format!(".claude/projects/demo/{i}.jsonl")),
             owner_uuid: None,
+            model: None,
+            endpoint: None,
+        });
+    }
+    // Native agent sessions in demo mode, placed after index 6 so existing index-based tests stay intact.
+    let native_demos = [
+        (
+            "ses_demo_native_1",
+            "Build the native search indexer",
+            "Check that conversation search matches both Claude and native sessions.",
+            FOLDERS[0],
+            22u64,
+            "claude-sonnet-4-6",
+            "Gateway",
+            true,
+        ),
+        (
+            "ses_demo_native_2",
+            "Audit icon rendering at 150% DPI",
+            "Make sure Scout draws pixel-exact at 16, 24 and 32 pixels.",
+            FOLDERS[2],
+            52u64,
+            "gpt-5.4",
+            "ChatGPT",
+            false,
+        ),
+        (
+            "ses_demo_native_3",
+            "Migrate handover writer settings",
+            "Verify that handovers carry findings across endpoints.",
+            FOLDERS[1],
+            1_600u64,
+            "claude-sonnet-4-6",
+            "Gateway",
+            true,
+        ),
+    ];
+    for (id, title, prompt, (cwd, branch), age_min, model, endpoint, turn_ended) in native_demos {
+        let at = now.saturating_sub(age_min * 60_000);
+        out.push(Session {
+            id: id.into(),
+            kind: SessionKind::Native,
+            title: title.into(),
+            last_prompt: prompt.into(),
+            grouping: claude_switch_core::grouping::Transcript {
+                first_active: Some(at.saturating_sub(18 * 60_000)),
+                first_prompt: Some(title.into()),
+                parent: None,
+            },
+            turn_ended,
+            transcript_ms: at,
+            cwd: under_home(cwd),
+            branch: Some(branch.into()),
+            last_active_ms: at,
+            bytes: 420_000,
+            last_app: App::Cli,
+            desktop_id: None,
+            desktop_account: None,
+            archived: false,
+            worker: false,
+            file: under_home(&format!(".claude-switch/native/demo/{id}.jsonl")),
+            owner_uuid: None,
+            model: Some(model.into()),
+            endpoint: Some(endpoint.into()),
         });
     }
     out.sort_by_key(|s| std::cmp::Reverse(s.last_active_ms));
@@ -313,7 +378,7 @@ pub fn seed_marks(marks: &mut claude_switch_core::marks::Marks, sessions: &[Sess
         if matches!(i, 80 | 156 | 292) {
             marks.archive(&s.id, &s.file, Some(now_ms()));
         }
-        if matches!(i, 2 | 5 | 18) {
+        if matches!(i, 2 | 5 | 18) || s.id == "ses_demo_native_1" {
             marks.pin(&s.id, &s.file, true);
         }
         if i == 5 {

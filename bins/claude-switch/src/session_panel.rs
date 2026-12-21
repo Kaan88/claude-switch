@@ -33,6 +33,7 @@ pub struct Suggestion {
 
 struct Hit {
     id: String,
+    native: bool,
     title: String,
     hint: String,
 }
@@ -56,14 +57,15 @@ impl Picker {
         .into_iter()
         .map(|i| {
             let s = &st.sessions[i];
+            let where_ = if s.is_native() { format!("Native  ·  {}", labels[i]) } else { labels[i].clone() };
             let hint = if s.last_prompt.is_empty() {
-                labels[i].clone()
+                where_
             } else {
-                format!("{}  ·  {}", labels[i], s.last_prompt)
+                format!("{where_}  ·  {}", s.last_prompt)
             };
             let title =
                 if st.is_archived(s) { format!("{} · Archived", st.title_of(s)) } else { st.title_of(s).to_string() };
-            Hit { id: s.id.clone(), title, hint }
+            Hit { id: s.id.clone(), native: s.is_native(), title, hint }
         })
         .collect();
         self.selected = 0;
@@ -399,7 +401,7 @@ impl Panel {
                     st.select(&hit.id);
                     st.show_sessions();
                     st.reveal_selected();
-                    st.command(now, if other { OPEN_AS } else { OPEN_LAST }, anchor);
+                    st.command(now, if other && !hit.native { OPEN_AS } else { OPEN_LAST }, anchor);
                 }
             }
             Mode::Rename { id: session, .. } if id == OK => {
@@ -453,7 +455,7 @@ impl Panel {
                 st.searchable(s, true).then_some(())?;
                 let about = st.meaning.cache.digests.get(id).map_or("", |d| d.summary.as_str());
                 let hint = format!("{}  ·  {about}", labels[id]);
-                Some(Hit { id: id.clone(), title: st.title_of(s).to_string(), hint })
+                Some(Hit { id: id.clone(), native: s.is_native(), title: st.title_of(s).to_string(), hint })
             })
             .collect();
         let picker = Picker { hits, selected: 0, first: 0 };
@@ -508,11 +510,6 @@ impl AppState {
     }
 
     pub fn ask_rename_session(&mut self) {
-        if let Some((s, _)) = self.selected_native_row() {
-            let original = self.oc_history.native_row(&s.id).unwrap().summary.title.clone();
-            self.dialog = Some(Panel::dialog(Mode::Rename { id: s.id.clone(), original }, &s.title));
-            return;
-        }
         if let Some(s) = self.selected_session() {
             self.dialog =
                 Some(Panel::dialog(Mode::Rename { id: s.id.clone(), original: s.title.clone() }, self.title_of(s)));

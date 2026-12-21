@@ -165,7 +165,7 @@ impl AppState {
     pub fn delete_block(&self, id: &str) -> Option<&'static str> {
         if self.delete_jobs.iter().any(|job| job.id == id) {
             Some("Deleting")
-        } else if self.running_ids.contains(id) {
+        } else if self.running_ids.contains(id) || self.native_locked_elsewhere(id).is_some() {
             Some("Running")
         } else if self.tab_holds(id) {
             Some("Open in a tab")
@@ -176,9 +176,12 @@ impl AppState {
         }
     }
 
-    /// A tab of this window holds `id` (running, sleeping, or a deferred stream tab waiting to resume).
+    /// A tab of this window holds `id` (running, sleeping, native, or a deferred stream tab waiting to resume).
     fn tab_holds(&self, id: &str) -> bool {
         self.tabs.list.iter().any(|t| {
+            if t.native.as_ref().is_some_and(|n| n.session == id) {
+                return true;
+            }
             let matches = t.session.as_deref() == Some(id)
                 || t.resume_id.as_deref() == Some(id)
                 || t.stream.as_ref().and_then(|s| s.waiting_resume_id()) == Some(id);
@@ -284,6 +287,8 @@ impl AppState {
                  transcript and its own folder are moved to the Recycle Bin. If the original still runs or is \
                  open in a tab then, it is kept.",
             );
+        } else if s.is_native() {
+            text.push_str("Its transcript and undo data are moved to the Recycle Bin.");
         } else {
             text.push_str("Its transcript and its own folder (subagents, tool results) are moved to the Recycle Bin.");
         }

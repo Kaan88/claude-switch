@@ -120,7 +120,7 @@ pub(crate) const PIN: u32 = 22;
 const SUGGEST: u32 = 23;
 const SUGGEST_BATCH: u32 = 24;
 pub const HIDE: u32 = 25;
-const HIDE_FOLDER: u32 = 26;
+pub(crate) const HIDE_FOLDER: u32 = 26;
 const COPY_ID: u32 = 27;
 const COPY_PATH: u32 = 28;
 const REVEAL: u32 = 29;
@@ -328,18 +328,6 @@ impl AppState {
             MEANING_INDEX => self.ask_meaning_index(),
             MEANING_ASK => self.ask_meaning_question(),
             HIDE_FOLDER if let Some(key) = self.context_folder.take() => self.toggle_group_hidden(now, key),
-            HIDE if let Some((s, _)) = self.selected_native_row() => {
-                let key = s.id.clone();
-                self.set_hidden(now, &key, false, !self.marks.hidden(&key));
-            }
-            PIN if let Some((s, _)) = self.selected_native_row() => {
-                let key = s.id.clone();
-                if let Some(file) = self.native_transcript(&key)
-                    && self.edit_marks(|st| st.marks.pin(&key, &file, !st.marks.pinned(&key)))
-                {
-                    self.rebuild_view();
-                }
-            }
             HIDE | HIDE_FOLDER => self.toggle_hidden(now, id == HIDE_FOLDER),
             PIN => {
                 if let Some(&i) = self.selected.as_ref().and_then(|id| self.by_id.get(id)) {
@@ -421,8 +409,7 @@ impl AppState {
                 }
             }
             MOVE_FOLDER => {
-                if let Some(s) = self.selected.clone().or_else(|| self.selected_native_row().map(|(s, _)| s.id.clone()))
-                {
+                if let Some(s) = self.selected.clone() {
                     self.pick_session_folder(now, &s, None);
                 }
             }
@@ -434,12 +421,16 @@ impl AppState {
                 }
             }
             OPEN_AS => {
-                if self.selected.is_some() {
-                    let anchor = anchor.unwrap_or(Rect::new(self.mouse.0, self.mouse.1, 0.0, 0.0));
-                    self.menu = Some((
-                        MenuKind::OpenAs,
-                        Menu::new_marked(self.open_as_items(), 0.0, 0.0, false).around(anchor),
-                    ));
+                if let Some(s) = self.selected_session().cloned() {
+                    if s.is_native() {
+                        self.open_last(now, &s.id);
+                    } else {
+                        let anchor = anchor.unwrap_or(Rect::new(self.mouse.0, self.mouse.1, 0.0, 0.0));
+                        self.menu = Some((
+                            MenuKind::OpenAs,
+                            Menu::new_marked(self.open_as_items(), 0.0, 0.0, false).around(anchor),
+                        ));
+                    }
                 }
             }
             OPEN_JSON => {
@@ -697,6 +688,16 @@ impl AppState {
     }
 
     fn open_last(&mut self, now: Instant, id: &str) {
+        if let Some(s) = self.by_id.get(id).and_then(|&i| self.sessions.get(i)).filter(|s| s.is_native()).cloned() {
+            if let Some(tab_id) = self.native_tab_of(&s.id).map(|t| t.id) {
+                self.show_tab(tab_id);
+                return;
+            }
+            if let Err(why) = self.open_native_session(&s.cwd, s.id, s.model) {
+                self.error("The session was not opened", why);
+            }
+            return;
+        }
         let target = id.to_owned();
         if self.defer_for_profiles(None, move |st, now| st.open_last(now, &target)) {
             return;
@@ -2002,9 +2003,10 @@ impl AppState {
                 continue;
             }
             let folder = s.cwd.file_name().map_or(String::new(), |n| n.to_string_lossy().into_owned());
+            let hint = if s.is_native() { format!("Native · {folder}") } else { folder };
             let entry = SESSION_BASE + i as u32;
             session_entries.insert(entry, s.id.clone());
-            entries.push(Entry::new(entry, format!("Open {}", self.title_of(s))).text_hint(folder).group(2));
+            entries.push(Entry::new(entry, format!("Open {}", self.title_of(s))).text_hint(hint).group(2));
             if self.config.show_opencode_sessions {
                 times.push(s.last_active_ms);
             }
@@ -2047,50 +2049,54 @@ impl AppState {
             }
             return;
         }
-        if self.history_at(entry).is_some_and(|(s, _)| self.oc_history.is_native(&s.id)) {
-            self.context_folder = None;
-            self.select_history(entry);
-            let items = vec![
-                Item::new(OPEN_LAST, "Open in native tab"),
-                Item::new(MOVE_FOLDER, "Continue in another folder…"),
-                Item::new(RENAME, "Rename").hint("F2").sep(),
-                Item::new(PIN, "Pinned").hint("Ctrl+D"),
-                Item::new(HIDE, "Session hidden"),
-                Item::new(OPEN_FOLDER, "Open working folder").sep(),
-                Item::new(COPY_ID, "Copy session id"),
-                Item::new(COPY_PATH, "Copy folder path"),
-                Item::new(REVEAL, "Reveal transcript in Explorer"),
-            ];
-            self.menu = Some((MenuKind::Row, Menu::new(items, 0., 0., false).around(anchor).min_width(244.)));
-            return;
-        }
         let Some(i) = self.session_at(entry) else { return };
         let id = self.sessions[i].id.clone();
         self.context_folder = None;
         self.select(&id);
         let s = &self.sessions[i];
-        let mut items = vec![
-            Item::new(OPEN_CLI, "Open in CLI"),
-            desktop_item(Item::new(OPEN_DESKTOP, "Open in Desktop"), self.desktop_missing()),
-            Item::new(OPEN_AS, "Open as…"),
-            Item::new(OPEN_COPY, "Open a copy"),
-            crate::delete::copy_item(self.delete_block(&s.id)),
-            Item::new(MOVE_FOLDER, "Continue in another folder…"),
-            Item::new(crate::compact_dialog::COMMAND, crate::compact_dialog::LABEL),
-            Item::new(RENAME, "Rename").hint("F2").sep(),
-            Item::new(SET_TOPIC, "Set topic…"),
-            Item::new(SUGGEST, "Suggest name"),
-            Item::new(PIN, "Pinned").hint("Ctrl+D").enabled(!self.is_archived(s)),
-            Item::new(HIDE, "Session hidden").hint("Delete"),
-            Item::new(HIDE_FOLDER, "Folder hidden").enabled(!s.cwd.as_os_str().is_empty()),
-            archive_row_item(self.is_archived(s), self.row_flags(s)),
-            crate::delete::row_item(self.delete_block(&s.id)),
-            Item::new(ARCHIVE_FOLDER, "Archive folder…").enabled(!s.cwd.as_os_str().is_empty()),
-            Item::new(OPEN_FOLDER, "Open working folder").enabled(!s.cwd.as_os_str().is_empty()).sep(),
-            Item::new(COPY_ID, "Copy session id"),
-            Item::new(COPY_PATH, "Copy folder path").enabled(!s.cwd.as_os_str().is_empty()),
-            Item::new(REVEAL, "Reveal transcript in Explorer"),
-        ];
+        let mut items = if s.is_native() {
+            vec![
+                Item::new(OPEN_LAST, "Open in native tab"),
+                Item::new(MOVE_FOLDER, "Continue in another folder…"),
+                Item::new(crate::compact_dialog::COMMAND, crate::compact_dialog::LABEL),
+                Item::new(RENAME, "Rename").hint("F2").sep(),
+                Item::new(SET_TOPIC, "Set topic…"),
+                Item::new(SUGGEST, "Suggest name"),
+                Item::new(PIN, "Pinned").hint("Ctrl+D").enabled(!self.is_archived(s)),
+                Item::new(HIDE, "Session hidden").hint("Delete"),
+                Item::new(HIDE_FOLDER, "Folder hidden").enabled(!s.cwd.as_os_str().is_empty()),
+                archive_row_item(self.is_archived(s), self.row_flags(s)),
+                crate::delete::row_item(self.delete_block(&s.id)),
+                Item::new(ARCHIVE_FOLDER, "Archive folder…").enabled(!s.cwd.as_os_str().is_empty()),
+                Item::new(OPEN_FOLDER, "Open working folder").enabled(!s.cwd.as_os_str().is_empty()).sep(),
+                Item::new(COPY_ID, "Copy session id"),
+                Item::new(COPY_PATH, "Copy folder path").enabled(!s.cwd.as_os_str().is_empty()),
+                Item::new(REVEAL, "Reveal transcript in Explorer"),
+            ]
+        } else {
+            vec![
+                Item::new(OPEN_CLI, "Open in CLI"),
+                desktop_item(Item::new(OPEN_DESKTOP, "Open in Desktop"), self.desktop_missing()),
+                Item::new(OPEN_AS, "Open as…"),
+                Item::new(OPEN_COPY, "Open a copy"),
+                crate::delete::copy_item(self.delete_block(&s.id)),
+                Item::new(MOVE_FOLDER, "Continue in another folder…"),
+                Item::new(crate::compact_dialog::COMMAND, crate::compact_dialog::LABEL),
+                Item::new(RENAME, "Rename").hint("F2").sep(),
+                Item::new(SET_TOPIC, "Set topic…"),
+                Item::new(SUGGEST, "Suggest name"),
+                Item::new(PIN, "Pinned").hint("Ctrl+D").enabled(!self.is_archived(s)),
+                Item::new(HIDE, "Session hidden").hint("Delete"),
+                Item::new(HIDE_FOLDER, "Folder hidden").enabled(!s.cwd.as_os_str().is_empty()),
+                archive_row_item(self.is_archived(s), self.row_flags(s)),
+                crate::delete::row_item(self.delete_block(&s.id)),
+                Item::new(ARCHIVE_FOLDER, "Archive folder…").enabled(!s.cwd.as_os_str().is_empty()),
+                Item::new(OPEN_FOLDER, "Open working folder").enabled(!s.cwd.as_os_str().is_empty()).sep(),
+                Item::new(COPY_ID, "Copy session id"),
+                Item::new(COPY_PATH, "Copy folder path").enabled(!s.cwd.as_os_str().is_empty()),
+                Item::new(REVEAL, "Reveal transcript in Explorer"),
+            ]
+        };
         self.archive_view_items(&mut items);
         self.menu = Some((
             MenuKind::Row,
@@ -2099,9 +2105,6 @@ impl AppState {
     }
 
     pub(crate) fn row_switches(&self) -> [(u32, bool); 3] {
-        if let Some((s, _)) = self.selected_native_row() {
-            return [(PIN, self.marks.pinned(&s.id)), (HIDE, self.marks.hidden(&s.id)), (HIDE_FOLDER, false)];
-        }
         let s = self.selected_session();
         let folder =
             self.context_folder.clone().or_else(|| s.map(|s| claude_switch_core::sessions::folder_key(&s.cwd)));
@@ -2114,14 +2117,8 @@ impl AppState {
 
     fn session_file_action(&mut self, now: Instant, action: u32) {
         use mdshared_ui::platform::set_clipboard_text;
-        let (id, cwd, file) = if let Some((s, path)) = self.selected_native_row() {
-            let Some(file) = self.native_transcript(&s.id) else { return };
-            (&s.id, path, file)
-        } else if let Some(s) = self.selected_session() {
-            (&s.id, &s.cwd, s.file.clone())
-        } else {
-            return;
-        };
+        let Some(s) = self.selected_session() else { return };
+        let (id, cwd, file) = (&s.id, &s.cwd, s.file.clone());
         match action {
             COPY_ID => {
                 set_clipboard_text(id);
@@ -2157,11 +2154,11 @@ impl AppState {
             self.toast("Demo: the folder picker was not opened".into(), now);
             return;
         }
-        let start = if let Some((_, path)) = self.selected_native_row().filter(|(s, _)| s.id == id && then.is_none()) {
-            Some(path.clone())
-        } else {
-            self.by_id.get(id).map(|&i| self.sessions[i].cwd.clone())
-        };
+        let start = self
+            .by_id
+            .get(id)
+            .map(|&i| self.sessions[i].cwd.clone())
+            .or_else(|| self.native_tab_of(id).and_then(|t| t.folder.clone()));
         let start = start.filter(|cwd| cwd.is_dir());
         let (proxy, id) = (self.proxy.clone(), id.to_owned());
         mdshared_ui::platform::pick_folder_async(start.as_deref(), move |folder| {
@@ -2281,29 +2278,39 @@ impl AppState {
     /// group and the next Open follow it. Only a session that is not open anywhere: it moves when
     /// it starts again.
     pub(crate) fn continue_in_folder(&mut self, now: Instant, id: &str, folder: &std::path::Path) {
-        if let Some(row) = self.oc_history.native_row(id).cloned() {
+        if let Some(&i) = self.by_id.get(id)
+            && self.sessions[i].is_native()
+        {
             if !folder.is_dir() {
                 return self.warn("Folder not found", folder.display().to_string());
             }
-            if self.tabs.list.iter().any(|t| t.native.as_ref().is_some_and(|n| n.session == id)) {
+            if self.native_tab_of(id).is_some() {
                 return self.warn(
                     "Close the session first",
                     "Close the native tab before changing its working folder.".into(),
                 );
             }
-            let Some(file) = self.native_transcript(id) else { return };
+            let file = self.sessions[i].file.clone();
             if !file.is_file() {
                 return self.warn("Transcript not found", file.display().to_string());
             }
-            let current = self.marks.folder(id).map(std::path::Path::new).unwrap_or(&row.folder);
+            let lock = match claude_switch_core::native_lock::try_lock(&file) {
+                Ok(lock) => lock,
+                Err(why) => return self.warn("Session in use", why),
+            };
+            let current = self.sessions[i].cwd.clone();
+            let model = self.sessions[i].model.clone();
             if current != folder {
-                let origin = self.marks.native_origin(id).unwrap_or(&row.folder).to_owned();
+                let origin = self.marks.native_origin(id).unwrap_or(&current).to_owned();
                 if !self.edit_marks(|st| st.marks.move_native(id, &file, &origin, folder)) {
                     return;
                 }
-                self.refresh_native_rows();
+                self.sessions[i].cwd = folder.to_path_buf();
+                self.all_groups = claude_switch_core::sessions::group_by_folder(&self.sessions);
+                self.rebuild_view();
             }
-            if let Err(why) = self.open_native_session(folder, id.into(), row.model) {
+            drop(lock);
+            if let Err(why) = self.open_native_session(folder, id.into(), model) {
                 self.error("The session was not opened", why);
             }
             return;

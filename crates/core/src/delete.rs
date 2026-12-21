@@ -911,10 +911,12 @@ pub struct Plan {
     /// The one real transcript file, after following links: the same transcript reached from
     /// several accounts through the shared `projects` junction is this one file.
     pub transcript: PathBuf,
-    /// `<session id>/` beside the transcript, when it is a real folder.
+    /// `<session id>/` (or `<session id>.undo/` for native sessions) beside the transcript, when it is a real folder.
     pub folder: Option<PathBuf>,
     /// That folder is a link (a junction or symbolic link): left in place, never followed.
     pub linked_folder: Option<PathBuf>,
+    /// Extra sidecar files owned exclusively by this session (e.g. `<session id>.parts` for native sessions).
+    pub extra_files: Vec<PathBuf>,
 }
 
 /// What deleting `id`, whose transcript the index found at `file`, would move. Refuses anything
@@ -950,7 +952,69 @@ pub fn plan(file: &Path, id: &str) -> Result<Plan, Refusal> {
         Ok(m) if m.is_dir() => (Some(own), None),
         _ => (None, None),
     };
-    Ok(Plan { transcript, folder, linked_folder })
+    Ok(Plan { transcript, folder, linked_folder, extra_files: Vec::new() })
+}
+
+/// Canonical `<settings>/native` root when it exists.
+pub fn native_root(roots: &Roots) -> Option<PathBuf> {
+    std::fs::canonicalize(roots.config_file().with_file_name("native")).ok()
+}
+
+/// True when `canonical_transcript` lives directly inside `<native_root>/<folder>/`.
+pub fn in_native_root(canonical_transcript: &Path, root: &Path) -> bool {
+    canonical_transcript.parent().and_then(Path::parent) == Some(root)
+}
+
+/// Plans deletion of a native agent transcript (`<settings>/native/<folder>/<id>.jsonl`), its
+/// `.undo` folder (when a real directory) and `.parts` sidecar (when a plain file). Never touches
+/// `<id>.lock`.
+pub fn plan_native(roots: &Roots, file: &Path, id: &str) -> Result<Plan, Refusal> {
+    if !crate::native_lock::valid_native_id(id) {
+        return Err(Refusal::Invalid("That session id is not valid. Nothing was deleted.".into()));
+    }
+    let named = file.file_stem().and_then(|s| s.to_str()).is_some_and(|stem| stem.eq_ignore_ascii_case(id))
+        && file.extension().is_some_and(|e| e.eq_ignore_ascii_case("jsonl"));
+    if !named {
+        return Err(Refusal::Invalid("That file is not this session's transcript. Nothing was deleted.".into()));
+    }
+    let gone = |e: io::Error| Refusal::Io(format!("Could not read {}: {e}. Nothing was deleted.", file.display()));
+    let meta = std::fs::symlink_metadata(file).map_err(gone)?;
+    if !meta.is_file() || is_link(&meta) {
+        return Err(Refusal::Invalid(format!(
+            "{} is not a plain file (a link or a folder). Nothing was deleted.",
+            file.display()
+        )));
+    }
+    let transcript = std::fs::canonicalize(file).map_err(gone)?;
+    let root = native_root(roots)
+        .filter(|r| in_native_root(&transcript, r))
+        .ok_or_else(|| {
+            Refusal::Invalid(format!(
+                "{} is not in the native sessions folder. Nothing was deleted.",
+                transcript.display()
+            ))
+        })?;
+    let _ = root;
+    let undo = transcript.with_extension("undo");
+    let (folder, linked_folder) = match std::fs::symlink_metadata(&undo) {
+        Ok(m) if is_link(&m) => (None, Some(undo)),
+        Ok(m) if m.is_dir() => (Some(undo), None),
+        _ => (None, None),
+    };
+    let mut extra_files = Vec::new();
+    let parts = transcript.with_extension("parts");
+    if let Ok(m) = std::fs::symlink_metadata(&parts)
+        && m.is_file()
+        && !is_link(&m)
+    {
+        extra_files.push(parts);
+    }
+    Ok(Plan { transcript, folder, linked_folder, extra_files })
+}
+
+fn is_native_path(roots: &Roots, file: &Path) -> bool {
+    let Some(root) = native_root(roots) else { return false };
+    std::fs::canonicalize(file).is_ok_and(|canonical| in_native_root(&canonical, &root))
 }
 
 /// Canonical `projects/` roots for every configured account.
@@ -1087,26 +1151,36 @@ fn delete_as(
 ) -> Result<Outcome, ManualError> {
     let inner = crate::launch::with_delete_check(roots, config, id, || {
         also().map_err(Refusal::Invalid)?;
-        let plan = plan(file, id)?;
-        let projects_roots = account_projects_roots(config);
-        if !in_account_projects(&plan.transcript, &projects_roots) {
-            return Err(Refusal::Invalid(format!(
-                "{} is outside configured account folders. Nothing was deleted.",
-                plan.transcript.display()
-            )));
-        }
-        let (ambiguous, partial) = crate::sessions::ambiguous_transcript_ids(config);
-        if partial {
-            return Err(Refusal::Invalid(
-                "Could not check all account folders for duplicate session ids. Nothing was deleted.".into(),
-            ));
-        }
-        if ambiguous.contains(&id.to_ascii_lowercase()) {
-            return Err(Refusal::Invalid(
-                "Another account holds a transcript with the same session id. Nothing was deleted.".into(),
-            ));
-        }
-        let items: Vec<&Path> = std::iter::once(plan.transcript.as_path()).chain(plan.folder.as_deref()).collect();
+        let (plan, _native_lock) = if is_native_path(roots, file) {
+            let plan = plan_native(roots, file, id)?;
+            let lock = crate::native_lock::try_lock(&plan.transcript).map_err(Refusal::Invalid)?;
+            (plan, Some(lock))
+        } else {
+            let plan = plan(file, id)?;
+            let projects_roots = account_projects_roots(config);
+            if !in_account_projects(&plan.transcript, &projects_roots) {
+                return Err(Refusal::Invalid(format!(
+                    "{} is outside configured account folders. Nothing was deleted.",
+                    plan.transcript.display()
+                )));
+            }
+            let (ambiguous, partial) = crate::sessions::ambiguous_transcript_ids(config);
+            if partial {
+                return Err(Refusal::Invalid(
+                    "Could not check all account folders for duplicate session ids. Nothing was deleted.".into(),
+                ));
+            }
+            if ambiguous.contains(&id.to_ascii_lowercase()) {
+                return Err(Refusal::Invalid(
+                    "Another account holds a transcript with the same session id. Nothing was deleted.".into(),
+                ));
+            }
+            (plan, None)
+        };
+        let items: Vec<&Path> = std::iter::once(plan.transcript.as_path())
+            .chain(plan.folder.as_deref())
+            .chain(plan.extra_files.iter().map(PathBuf::as_path))
+            .collect();
         match mode {
             Mode::ManualRecycle => {
                 if let Err(e) = bin.check(&items) {
@@ -1116,6 +1190,9 @@ fn delete_as(
                     Refusal::Io(format!("The transcript was not moved to the Recycle Bin ({e}). Nothing was deleted."))
                 })?;
                 let folder_error = plan.folder.as_ref().and_then(|f| recycle(bin, f).err()).map(|e| e.to_string());
+                for extra in &plan.extra_files {
+                    let _ = recycle(bin, extra);
+                }
                 Ok(Ok(Outcome { plan, folder_error, permanent: false }))
             }
             Mode::Unattended => {
@@ -1128,6 +1205,9 @@ fn delete_as(
                     Refusal::Io(format!("The transcript was not moved to the Recycle Bin ({e}). Nothing was deleted."))
                 })?;
                 let folder_error = plan.folder.as_ref().and_then(|f| recycle(bin, f).err()).map(|e| e.to_string());
+                for extra in &plan.extra_files {
+                    let _ = recycle(bin, extra);
+                }
                 Ok(Ok(Outcome { plan, folder_error, permanent: false }))
             }
             Mode::ManualPermanent => {
@@ -1136,6 +1216,9 @@ fn delete_as(
                 })?;
                 let folder_error =
                     plan.folder.as_ref().and_then(|f| remove_permanently(bin, f).err()).map(|e| e.to_string());
+                for extra in &plan.extra_files {
+                    let _ = remove_permanently(bin, extra);
+                }
                 Ok(Ok(Outcome { plan, folder_error, permanent: true }))
             }
         }

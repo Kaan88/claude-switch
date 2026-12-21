@@ -279,6 +279,7 @@ fn prior_ids_stay_when_the_current_transcript_is_missing() {
 fn session(id: &str, cwd: &str, at: u64) -> Session {
     Session {
         id: id.into(),
+        kind: crate::SessionKind::Claude,
         title: id.into(),
         last_prompt: String::new(),
         grouping: Default::default(),
@@ -295,6 +296,8 @@ fn session(id: &str, cwd: &str, at: u64) -> Session {
         worker: false,
         file: PathBuf::new(),
         owner_uuid: None,
+        model: None,
+        endpoint: None,
     }
 }
 

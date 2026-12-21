@@ -792,15 +792,22 @@ impl AppState {
         model: Option<String>,
     ) -> Result<u64, String> {
         let endpoints = &self.config.native_agent.endpoints;
-        let (endpoint, model) = model
+        let found = model
             .as_ref()
-            .and_then(|m| endpoints.iter().find(|e| e.models.iter().any(|x| x.id == *m)).map(|e| (e, m.clone())))
-            .or_else(|| endpoints.iter().find_map(|e| Some((e, e.models.first()?.id.clone()))))
-            .ok_or("No endpoint of Settings › Native agent has a model read.")?;
+            .and_then(|m| endpoints.iter().find(|e| e.models.iter().any(|x| x.id == *m)).map(|e| (e.name.clone(), m.clone())))
+            .or_else(|| endpoints.iter().find_map(|e| Some((e.name.clone(), e.models.first()?.id.clone()))));
+        let (endpoint, model) = match found {
+            Some(pair) => pair,
+            None if self.source.is_demo() => (
+                "Gateway".to_owned(),
+                model.unwrap_or_else(|| "claude-sonnet-4-6".to_owned()),
+            ),
+            None => return Err("No endpoint of Settings › Native agent has a model read.".into()),
+        };
         let native = NativeTab {
             scheduled: None,
             session,
-            endpoint: endpoint.name.clone(),
+            endpoint,
             model,
             edits: false,
             effort: None,
@@ -849,9 +856,18 @@ impl AppState {
     }
 
     pub(crate) fn native_transcript(&self, id: &str) -> Option<PathBuf> {
+        if let Some(&i) = self.by_id.get(id)
+            && self.sessions[i].is_native()
+        {
+            return Some(self.sessions[i].file.clone());
+        }
         let crate::source::Source::Real(roots) = &self.source else { return None };
-        let row = self.oc_history.native_row(id)?;
-        Some(claude_switch_core::config::native_history(roots, self.marks.native_origin(id).unwrap_or(&row.folder), id))
+        let folder = self
+            .marks
+            .native_origin(id)
+            .map(Path::to_path_buf)
+            .or_else(|| self.native_tab_of(id).and_then(|t| t.folder.clone()))?;
+        Some(claude_switch_core::config::native_history(roots, &folder, id))
     }
 
     /// Lists the saved native sessions of `folder` for a tab's `/sessions` picker, newest first.
@@ -875,6 +891,26 @@ impl AppState {
             .iter()
             .find(|e| e.name == name)
             .cloned()
+            .or_else(|| {
+                (self.source.is_demo() && name == "Gateway").then(|| Endpoint {
+                    name: "Gateway".into(),
+                    format: NativeFormat::Anthropic,
+                    base_url: "http://demo.invalid".into(),
+                    models: vec![
+                        claude_switch_core::config::NativeModel {
+                            id: "claude-sonnet-4-6".into(),
+                            context_window: Some(200_000),
+                            ..Default::default()
+                        },
+                        claude_switch_core::config::NativeModel {
+                            id: "gpt-5.4".into(),
+                            context_window: Some(272_000),
+                            ..Default::default()
+                        },
+                    ],
+                    ..Default::default()
+                })
+            })
             .ok_or_else(|| format!("The endpoint {name} is no longer in Settings › Native agent."))
     }
 

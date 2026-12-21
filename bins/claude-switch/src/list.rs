@@ -414,8 +414,7 @@ fn row(
         let x = area.x + 12.;
         let badge = Rect::new(x, area.cy() + 1., 67., 18.);
         p.frame(badge, 5., pal.on, pal.line);
-        let kind = if st.oc_history.is_native(&s.id) { "Native" } else { "OpenCode" };
-        p.text_center(Face::Semibold, 11., badge, kind, pal.text);
+        p.text_center(Face::Semibold, 11., badge, "OpenCode", pal.text);
         let age = ago_at(clock.0, s.updated, clock.1);
         let ax = area.right() - 10. - p.measure(Face::Ui, 11.5, &age);
         p.text(Face::Ui, 11.5, ax, area.cy() - 10., &age, pal.muted, area.right() - ax);
@@ -472,15 +471,23 @@ fn row(
         }
     }
     let line3 = if snippets.is_some() { rr.bottom() - 10.0 } else { rr.y + 48.0 };
-    // The account's dot always, for a stopped session the account it last ran as (owner,
-    // 2026-12-02); a running session has a ring around it (the row's state says Running too).
-    let account = row_account(st, s);
-    let c = account.as_deref().map_or(pal.accent, |acct| st.account_color(acct));
-    if account.is_some() {
-        p.rbox(Rect::new(rr.x + 9.0, line1 - 4.0, 8.0, 8.0), 4.0, c);
-    }
-    if flags.running {
-        p.ring(rr.x + 13.0, line1, 6.5, 1.5, c, 1.0);
+    // The account's dot for Claude sessions; for native sessions a native visor icon (upgraded to
+    // Scout in the icon step); a running session has a ring around it.
+    if s.is_native() {
+        let c = pal.accent;
+        p.rbox(Rect::new(rr.x + 8.0, line1 - 4.0, 10.0, 8.0), 3.0, c);
+        if flags.running {
+            p.ring(rr.x + 13.0, line1, 6.5, 1.5, c, 1.0);
+        }
+    } else {
+        let account = row_account(st, s);
+        let c = account.as_deref().map_or(pal.accent, |acct| st.account_color(acct));
+        if account.is_some() {
+            p.rbox(Rect::new(rr.x + 9.0, line1 - 4.0, 8.0, 8.0), 4.0, c);
+        }
+        if flags.running {
+            p.ring(rr.x + 13.0, line1, 6.5, 1.5, c, 1.0);
+        }
     }
     let star = Rect::new(right - 23.0, line1 - 10.0, 24.0, 22.0);
     let when = ago_at(clock.0, s.last_active_ms, clock.1);
@@ -642,7 +649,13 @@ pub(crate) fn press_entry(st: &mut AppState, entry: usize, clicks: u32, shift: b
         return None;
     }
     match row? {
-        RowPress::Claude(_) => Some(crate::actions::row_double_click(shift)),
+        RowPress::Claude(id) => {
+            if st.by_id.get(&id).and_then(|&i| st.sessions.get(i)).is_some_and(claude_switch_core::Session::is_native) {
+                Some(crate::actions::OPEN_LAST)
+            } else {
+                Some(crate::actions::row_double_click(shift))
+            }
+        }
         RowPress::OpenCode(_) => Some(crate::actions::OPEN_LAST),
     }
 }
