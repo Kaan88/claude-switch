@@ -4499,3 +4499,141 @@ fn locate_exact_native_file_accepts_only_ses_and_uuid_ids() {
         );
     }
 }
+
+#[test]
+fn b4_reopen_via_worker_reconciles_learned_window_mcp_search_suggestions_ui_memory_and_cost_breakdown() {
+    use claude_switch_core::config::{Endpoint, McpServer, NativeFormat, NativeModel, SearchKind, SearchProvider};
+
+    let scratch = crate::testing::Scratch::created("cs-b4-reopen-worker");
+    let roots = claude_switch_core::Roots { home: scratch.join("home"), appdata: scratch.join("appdata") };
+    let project = scratch.join("proj");
+    std::fs::create_dir_all(&project).unwrap();
+    let model = FakeModel::start(vec![fake::anthropic_turn(&["Hello from reopened."], &[], Tokens::default())]);
+    let endpoint = Endpoint {
+        name: "B4GW".into(),
+        format: NativeFormat::Anthropic,
+        base_url: model.url.clone(),
+        key_env: Some("CS_B4_REOPEN_KEY".into()),
+        models: vec![NativeModel {
+            id: "claude-sonnet-4-5".into(),
+            context_window: Some(1_000_000),
+            manual_window: false,
+            efforts: Vec::new(),
+        }],
+        ..Default::default()
+    };
+    unsafe { std::env::set_var("CS_B4_REOPEN_KEY", "test-key-b4") };
+
+    let mut st = AppState::new(crate::source::Source::Real(roots.clone()), None, Default::default());
+    st.config.native_agent.endpoints.push(endpoint.clone());
+    st.config.native_agent.mcp.push(McpServer {
+        name: "old_srv".into(),
+        command: "nonexistent-old-mcp".into(),
+        args: Vec::new(),
+        env: Vec::new(),
+        enabled: true,
+    });
+    st.config.chat.prompt_suggestions = false;
+
+    // Seed an existing native session file on disk so open_native_session takes the real off-thread
+    // worker path (`start_native_open_job` -> `finish_native_open_job`).
+    let session_id = "ses_b4_reopen_test";
+    let hist_file = claude_switch_core::config::native_history(&roots, &project, session_id);
+    std::fs::create_dir_all(hist_file.parent().unwrap()).unwrap();
+    {
+        let mut cfg = claude_switch_agent::Config::new(
+            claude_switch_agent::Format::Anthropic,
+            &model.url,
+            claude_switch_agent::Secret::new("test-key-b4"),
+            "claude-sonnet-4-5",
+        );
+        cfg.cwd = project.clone();
+        cfg.endpoint_name = Some("B4GW".into());
+        cfg.endpoint_id = Some(endpoint.identity_fingerprint());
+        let s = claude_switch_agent::Session::open_file(session_id, &hist_file, cfg, Arc::new(|| {})).unwrap();
+        s.record_cost_nanos(500).unwrap();
+        s.close();
+    }
+
+    // Seed saved same-process UI memory for this session.
+    st.native_ui_memory.insert(session_id.into(), crate::view::opencode::PaneUiState::default());
+
+    // Start the real off-thread history opener, wait for the worker to finish, and mutate Settings
+    // BEFORE publication (`take_native_open_jobs`) runs on the window thread!
+    let tab_id = st.open_native_session(&project, session_id.into(), None).unwrap();
+    st.wait_native_open_workers_done();
+
+    // Mutate Settings while the worker result is waiting for publication:
+    // 1. Record a learned lower context window (128_000 vs provider's 1_000_000).
+    st.config.native_agent.record_learned_window(&endpoint, "claude-sonnet-4-5", 128_000);
+    // 2. Replace MCP server `old_srv` with `new_srv`.
+    st.config.native_agent.mcp.clear();
+    st.config.native_agent.mcp.push(McpServer {
+        name: "new_srv".into(),
+        command: "nonexistent-new-mcp".into(),
+        args: Vec::new(),
+        env: Vec::new(),
+        enabled: true,
+    });
+    // 3. Add a WebSearch provider.
+    st.config.native_agent.search.push(SearchProvider {
+        name: "B4Search".into(),
+        kind: SearchKind::SearXng,
+        base_url: "http://127.0.0.1:9".into(),
+        key_env: None,
+    });
+    st.config.native_agent.search_active = Some("B4Search".into());
+    // 4. Turn prompt suggestions ON.
+    st.config.chat.prompt_suggestions = true;
+
+    // Publish on the window thread.
+    st.drain_native_open_jobs();
+
+    let live = st.native_lives.get(&tab_id).expect("tab published into native_lives");
+    let session = live.meter.session().expect("session published");
+    assert_eq!(session.context_window(), Some(128_000), "reopened session must use learned context window (B4)");
+    assert!(
+        live.meter.prompt_suggestions.load(Ordering::Relaxed),
+        "reopened session must pick up prompt_suggestions preference (B4)"
+    );
+    let mcp_names: Vec<String> = session.mcp().into_iter().map(|m| m.name).collect();
+    assert_eq!(mcp_names, vec!["new_srv".to_owned()], "reopened session must reconcile live MCP servers (B4)");
+    assert!(
+        session.tool_names().iter().any(|n| n == claude_switch_agent::tools::search::NAME),
+        "reopened session must reconcile live WebSearch provider (B4)"
+    );
+    assert!(!st.native_ui_memory.contains_key(session_id), "reopened session must consume saved native_ui_memory (B4)");
+
+    // Also verify equal-total cost breakdown preservation (LATER item).
+    let mut carried = crate::opencode_chat::panels::ContextUsage::default();
+    carried.total_cost_nanos = 500;
+    carried.root_cost_nanos = 300;
+    carried.descendant_cost_nanos = 200;
+    carried.descendant_count = 2;
+    let meter2 = Arc::new(crate::native_chat::Meter::default());
+    let mut port2 = crate::native_chat::NativePort::new(
+        session.handle(),
+        crate::opencode_chat::types::ModelRef {
+            provider: "B4GW".into(),
+            id: "claude-sonnet-4-5".into(),
+            variant: None,
+        },
+        Some(128_000),
+        meter2,
+        Arc::new(|| {}),
+    )
+    .with_context_cost(carried);
+    let mut got_ctx = None;
+    for ev in crate::opencode_chat::port::Port::drain(&mut port2) {
+        if let crate::opencode_chat::port::Update::Status(s) = ev {
+            got_ctx = Some(s.panels.context);
+        }
+    }
+    let ctx = got_ctx.expect("status emitted");
+    assert_eq!(ctx.total_cost_nanos, 500);
+    assert_eq!(ctx.root_cost_nanos, 300, "equal persisted total must preserve root cost breakdown");
+    assert_eq!(ctx.descendant_cost_nanos, 200, "equal persisted total must preserve descendant cost breakdown");
+    assert_eq!(ctx.descendant_count, 2, "equal persisted total must preserve descendant count");
+
+    st.close_tab_now(tab_id);
+}

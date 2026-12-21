@@ -901,6 +901,31 @@ impl NativeAgent {
         (run, waiting)
     }
 
+    /// Like [`Self::mcp_for`], using a folder identity and project `.mcp.json` list already read
+    /// off the window thread so session publication never performs project-file I/O on the UI
+    /// thread while still reconciling live Settings edits (B4).
+    pub fn mcp_for_preloaded(
+        &self,
+        folder_key: Option<&str>,
+        project_servers: &[McpServer],
+    ) -> (Vec<McpServer>, Vec<McpServer>) {
+        let mut run: Vec<McpServer> = self.mcp.iter().filter(|s| s.enabled).cloned().collect();
+        let mut waiting = Vec::new();
+        for s in project_servers {
+            if run.iter().any(|x| x.name == s.name) {
+                continue;
+            }
+            let fp = s.fingerprint();
+            let allowed = folder_key.is_some_and(|fk| {
+                self.mcp_allowed
+                    .iter()
+                    .any(|a| a.name == s.name && a.fingerprint == fp && a.folder_id.as_deref() == Some(fk))
+            });
+            if allowed { run.push(s.clone()) } else { waiting.push(s.clone()) }
+        }
+        (run, waiting)
+    }
+
     /// Allows the project server `name` of `folder` as the user was shown it (`fingerprint`):
     /// false when `.mcp.json` has changed it since or when `folder`'s filesystem identity cannot
     /// be read (Blocker 7).

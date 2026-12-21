@@ -701,7 +701,12 @@ impl NativePort {
         {
             let mut inner = self.inner.lock().unwrap();
             let ctx = &mut inner.status.panels.context;
-            if cost.total_cost_nanos > ctx.total_cost_nanos {
+            if cost.total_cost_nanos > ctx.total_cost_nanos
+                || (cost.total_cost_nanos == ctx.total_cost_nanos
+                    && (cost.descendant_cost_nanos > 0 || cost.descendant_count > 0)
+                    && ctx.descendant_cost_nanos == 0
+                    && ctx.descendant_count == 0)
+            {
                 ctx.total_cost_nanos = cost.total_cost_nanos;
                 ctx.root_cost_nanos = cost.root_cost_nanos;
                 ctx.descendant_cost_nanos = cost.descendant_cost_nanos;
@@ -727,6 +732,7 @@ impl NativePort {
         meter: Arc<Meter>,
         wake: Wake,
     ) -> NativePort {
+        let mut context_window = context_window;
         let session = Arc::new(session);
         {
             let mut pending_keys = meter.opening_keys.lock().unwrap();
@@ -741,6 +747,11 @@ impl NativePort {
             }
             if let Some(search) = pending_search.take() {
                 session.update_search(search);
+            }
+            if let Some(ov) = meter.window_override.lock().unwrap().take() {
+                let ver = session.set_context_window(ov);
+                meter.window_version.fetch_max(ver, std::sync::atomic::Ordering::AcqRel);
+                context_window = ov;
             }
             let switch = meter.switch.lock().unwrap();
             let mut slot = meter.session.lock().unwrap();

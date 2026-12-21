@@ -895,6 +895,7 @@ impl Session {
         key_loader: Option<KeyLoader>,
     ) -> anyhow::Result<Session> {
         history.set_catalogue(config.catalogue());
+        history.materialize_legacy_cost(config.catalogue());
         let file = Arc::new(history);
         file.protect(&config.api_key);
         if file.writer_status().is_ok() {
