@@ -42,7 +42,7 @@ pub(crate) const PROTECTED_NAMES: &[&str] = &[
 ];
 
 const MAX_WALK_DEPTH: usize = 32;
-const MAX_WALK_ENTRIES: usize = 250_000;
+const MAX_WALK_ENTRIES: usize = 50_000;
 const MAX_NESTED_PATHS: usize = 512;
 const MAX_GIT_POINTER_BYTES: u64 = 4096;
 const CACHE_TTL: Duration = Duration::from_secs(30);

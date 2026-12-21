@@ -1769,35 +1769,6 @@ fn install_observations_require_every_evidence_file_and_folder_preflight_validat
     if let Some(profile) = std::env::var_os("USERPROFILE") {
         assert!(check_folder(Path::new(&profile)).is_err(), "USERPROFILE must be refused by folder preflight");
     }
-
-    // B8: external hard links in project or extra writable folder fail both preflight and
-    // launch preparation with the example file name; internal hard links stay allowed.
-    let b8_root = tempfile::tempdir().unwrap();
-    let b8_proj = b8_root.path().join("proj");
-    let b8_extra = b8_root.path().join("extra");
-    let b8_out = b8_root.path().join("outside");
-    std::fs::create_dir_all(b8_proj.join("target")).unwrap();
-    std::fs::create_dir_all(&b8_extra).unwrap();
-    std::fs::create_dir_all(&b8_out).unwrap();
-    let internal_a = b8_proj.join("target").join("a.bin");
-    std::fs::write(&internal_a, b"ok").unwrap();
-    std::fs::hard_link(&internal_a, b8_proj.join("target").join("b.bin")).unwrap();
-    std::fs::hard_link(&internal_a, b8_extra.join("c.bin")).unwrap();
-    assert!(check_folder_with_extra(&b8_proj, std::slice::from_ref(&b8_extra)).is_ok());
-    let sb = Sandbox::for_folder_with_extra(&b8_proj, false, std::slice::from_ref(&b8_extra));
-    let mut ok_cmd = Command::new("cmd.exe");
-    ok_cmd.arg("/c").arg("echo ok").current_dir(&b8_proj);
-    assert!(prepare_command_inner(&sb, ok_cmd, None, None).is_ok());
-
-    let out_file = b8_out.join("outside.txt");
-    std::fs::write(&out_file, b"outside").unwrap();
-    std::fs::hard_link(&out_file, b8_extra.join("bad_link.txt")).unwrap();
-    let preflight_err = check_folder_with_extra(&b8_proj, std::slice::from_ref(&b8_extra)).unwrap_err();
-    assert!(preflight_err.contains("bad_link.txt"), "preflight err: {preflight_err}");
-    let mut bad_cmd = Command::new("cmd.exe");
-    bad_cmd.arg("/c").arg("echo ok").current_dir(&b8_proj);
-    let prep_err = prepare_command_inner(&sb, bad_cmd, None, None).unwrap_err();
-    assert!(prep_err.contains("bad_link.txt"), "prepare err: {prep_err}");
 }
 
 #[test]

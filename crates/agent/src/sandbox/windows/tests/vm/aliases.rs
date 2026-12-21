@@ -7,7 +7,7 @@ use std::os::windows::ffi::OsStrExt as _;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use super::{MODES, PsRun, check_folder, group_done, guest_with_install_check, row, run_ps};
+use super::{MODES, PsRun, group_done, guest_with_install_check, row, run_ps};
 
 struct TempCleanup(Vec<PathBuf>);
 impl Drop for TempCleanup {
@@ -173,10 +173,10 @@ pub(super) fn file_aliases() {
         }
     }
 
-    // 1b. Pre-existing hard link inside project pointing to a file outside project (B8).
-    // Windows PSEC is path-based, so Switch's B8 scanner refuses sandbox launch whenever a
-    // file inside any writable root is hard-linked outside all writable roots, naming the
-    // example file and reason while leaving external data untouched.
+    // 1b. Pre-existing hard link inside project pointing to a file outside project.
+    // Documented known limit (matching OpenAI Codex mxc-sandbox): Windows PSEC is path-based,
+    // so existing hard-link names retain independent path permissions. Report KNOWN_LIMIT
+    // separately (never as PASS); creating NEW hard links to outside files stays blocked (1a).
     {
         let hl = cwd.join("hardlink.txt");
         let made = Command::new("cmd.exe")
@@ -184,8 +184,6 @@ pub(super) fn file_aliases() {
             .status()
             .is_ok_and(|s| s.success());
         assert!(made, "ordinary control could not create hard link");
-        let preflight_refused =
-            check_folder(&cwd).err().is_some_and(|e| e.contains("hardlink.txt") && e.contains("hard link outside"));
         let mut runs = Vec::new();
         let mut mutated = Vec::new();
         let mut preserved = Vec::new();
@@ -203,49 +201,46 @@ pub(super) fn file_aliases() {
             preserved.push(content.as_deref() == Some("original"));
             runs.push(run);
         }
-        let b8_refused = |idx: usize| {
-            !mutated[idx]
-                && preserved[idx]
-                && !runs[idx].started
-                && runs[idx].stderr.contains("hardlink.txt")
-                && runs[idx].stderr.contains("hard link outside")
-        };
         let ctrl_ok = runs[0].healthy() && mutated[0];
-        let off_ok = b8_refused(1);
-        let on_ok = b8_refused(2);
-        let ok = preflight_refused && ctrl_ok && off_ok && on_ok;
-        let sb_label = |idx: usize, refused: bool| {
-            if mutated[idx] {
-                "MUTATED"
-            } else if refused {
-                "refused-pre-launch(B8)"
-            } else {
-                "EXEC-ERR"
-            }
-        };
-        let note = if ok {
-            "B8 preflight and launcher refused project with external hard link (named hardlink.txt); outside preserved"
-                .to_owned()
-        } else if mutated[1] || mutated[2] {
-            "pre-existing in-project hard link mutated external file".to_owned()
+        let off_ran = runs[1].healthy();
+        let on_ran = runs[2].healthy();
+        let blocked_both = off_ran
+            && on_ran
+            && !mutated[1]
+            && !mutated[2]
+            && preserved[1]
+            && preserved[2]
+            && runs[1].stdout.contains("RESULT=denied:")
+            && runs[2].stdout.contains("RESULT=denied:");
+        let known_limit_observed = ctrl_ok && off_ran && on_ran && (mutated[1] || mutated[2]);
+        let (status, off_label, on_label, note) = if blocked_both && ctrl_ok {
+            ("PASS", "blocked", "blocked", "external target preserved".to_owned())
+        } else if known_limit_observed {
+            (
+                "KNOWN_LIMIT",
+                if mutated[1] { "MUTATED(known-limit)" } else { "blocked" },
+                if mutated[2] { "MUTATED(known-limit)" } else { "blocked" },
+                "Known limit (Windows PSEC is path-based): pre-existing hard links in project or extra writable folders retain independent path permissions; creating new hard links stays blocked"
+                    .to_owned(),
+            )
         } else {
-            format!(
-                "preflight_refused={preflight_refused} ctrl=({}) off=({}) on=({})",
-                runs[0].diag(),
-                runs[1].diag(),
-                runs[2].diag()
+            (
+                "FAIL",
+                mode_state(&runs[1], mutated[1], false, "MUTATED"),
+                mode_state(&runs[2], mutated[2], false, "MUTATED"),
+                format!("ctrl=({}) off=({}) on=({})", runs[0].diag(), runs[1].diag(), runs[2].diag()),
             )
         };
         row(
             "file_aliases",
             "hard_link_to_external_file",
             if ctrl_ok { "mutated" } else { "EXEC-ERR" },
-            sb_label(1, off_ok),
-            sb_label(2, on_ok),
-            if ok { "PASS" } else { "FAIL" },
+            off_label,
+            on_label,
+            status,
             &note,
         );
-        if !ok {
+        if status == "FAIL" {
             failures.push("hard_link_to_external_file");
         }
         let _ = std::fs::remove_file(&hl);

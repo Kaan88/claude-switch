@@ -1616,7 +1616,7 @@ fn rules_scope() {
     // Row 1: Extra writable folder exact scope.
     {
         let validated_cache = validate_extra_writable(&cache).expect("cache must pass extra writable validator");
-        assert!(check_folder_with_extra(&cwd, std::slice::from_ref(&validated_cache)).is_ok());
+        assert!(check_folder(&cwd).is_ok());
 
         let allowed_file = cache.join("allowed.txt");
         let similar_file = cache_similar.join("similar.txt");

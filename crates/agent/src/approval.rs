@@ -33,12 +33,9 @@ pub struct Policy {
 }
 
 impl Policy {
-    fn ask(&self, id: &str, name: &str, input: serde_json::Value, prompt: Option<String>) -> ApprovalDecision {
-        let Some(unattended) = &self.unattended else { return ApprovalDecision::Ask { prompt } };
-        let reason = match prompt {
-            Some(why) => why,
-            None => (unattended.0)(name, &input),
-        };
+    fn ask(&self, id: &str, name: &str, input: serde_json::Value) -> ApprovalDecision {
+        let Some(unattended) = &self.unattended else { return ApprovalDecision::Ask { prompt: None } };
+        let reason = (unattended.0)(name, &input);
         (self.declined)(Pending { id: id.to_owned(), name: name.to_owned(), input });
         ApprovalDecision::Deny { reason }
     }
@@ -67,17 +64,14 @@ impl ToolApproval<Loaded> for Policy {
                         let guard = self.rules.read().unwrap();
                         (guard.clone(), self.rules.revision())
                     };
-                    let project_check = if rules.auto && call.name == bash::NAME && !bash::outside(&input) {
+                    let project_ready = if rules.auto && call.name == bash::NAME && !bash::outside(&input) {
                         let cwd = self.cwd.clone();
-                        let extra = rules.auto_writable.clone();
-                        tokio::task::spawn_blocking(move || crate::rules::project_ready_for_auto(&cwd, &extra))
+                        tokio::task::spawn_blocking(move || crate::rules::project_ready_for_auto(&cwd))
                             .await
-                            .unwrap_or_else(|_| Err("Auto mode project check did not finish.".into()))
+                            .unwrap_or(false)
                     } else {
-                        Ok(())
+                        true
                     };
-                    let project_ready = project_check.is_ok();
-                    let project_reason = project_check.err();
                     let allowed = rules.allows_with_project_ready(&self.cwd, shell, &call.name, &input, project_ready);
                     if call.name == bash::NAME {
                         let scope = match crate::bash_approval::Scope::new_at(&self.cwd, &rules, rev, &input) {
@@ -114,7 +108,7 @@ impl ToolApproval<Loaded> for Policy {
                         }
                         ApprovalDecision::Allow
                     } else {
-                        self.ask(&r.id, &call.name, input, project_reason)
+                        self.ask(&r.id, &call.name, input)
                     }
                 }
                 _ => ApprovalDecision::Allow,
@@ -245,82 +239,6 @@ mod tests {
 
             let decisions = check_handle.await.unwrap();
             assert!(matches!(decisions.as_slice(), [ApprovalDecision::Allow]));
-        });
-    }
-
-    /// B8: a file in the project or an extra writable folder that has a hard link outside all
-    /// writable roots makes auto mode ask with the example file and reason; internal hard links
-    /// (such as Cargo `target` artifacts) remain allowed.
-    #[cfg(windows)]
-    #[test]
-    fn external_hardlink_causes_auto_mode_to_ask_with_example_file_while_internal_allows() {
-        let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_time().build().unwrap();
-        rt.block_on(async {
-            let root = tempfile::tempdir().unwrap();
-            let proj = root.path().join("proj");
-            let extra = root.path().join("extra");
-            let outside = root.path().join("outside");
-            std::fs::create_dir_all(proj.join("target")).unwrap();
-            std::fs::create_dir_all(&extra).unwrap();
-            std::fs::create_dir_all(&outside).unwrap();
-
-            // Internal hard link inside project + extra writable: MUST allow automatically.
-            let target_a = proj.join("target").join("dep.rmeta");
-            let target_b = proj.join("target").join("dep_copy.rmeta");
-            let extra_c = extra.join("dep_extra.rmeta");
-            std::fs::write(&target_a, b"ok").unwrap();
-            std::fs::hard_link(&target_a, &target_b).unwrap();
-            std::fs::hard_link(&target_a, &extra_c).unwrap();
-
-            let _sb = crate::sandbox::testing::SandboxOverride::availability(crate::sandbox::Availability::Ready);
-            let rules = crate::rules::SharedRules::default();
-            {
-                let mut g = rules.write().unwrap();
-                g.auto = true;
-                g.auto_writable = vec![extra.clone()];
-            }
-            let policy = Policy {
-                cwd: proj.clone(),
-                rules: rules.clone(),
-                bash: Arc::default(),
-                folder_calls: Arc::default(),
-                quiet: Vec::new(),
-                refuse: false,
-                unattended: None,
-                declined: Box::new(|_| {}),
-            };
-            let make_req = |id: &str| {
-                let msg = oi_kit_provider_types::conversation::message::Message::assistant().with_tool_request(
-                    id,
-                    Ok(rmcp::model::CallToolRequestParams::new(bash::NAME.to_owned())
-                        .with_arguments(serde_json::json!({"command": "echo ok"}).as_object().unwrap().clone())),
-                );
-                match msg.content.into_iter().next().unwrap() {
-                    MessageContent::ToolRequest(r) => r,
-                    _ => unreachable!(),
-                }
-            };
-
-            let loaded = Loaded::for_test();
-            let conv = Conversation::empty();
-            let req1 = make_req("call-b8-internal");
-            let d1 = policy.check(&loaded, &conv, &[&req1]).await.unwrap();
-            assert!(matches!(d1.as_slice(), [ApprovalDecision::Allow]), "internal hard links must allow: {d1:?}");
-
-            // Add an external hard link in the project: MUST ask and name the file + reason.
-            let outside_file = outside.join("victim.txt");
-            std::fs::write(&outside_file, b"secret").unwrap();
-            std::fs::hard_link(&outside_file, proj.join("escape_link.txt")).unwrap();
-
-            let req2 = make_req("call-b8-external");
-            let d2 = policy.check(&loaded, &conv, &[&req2]).await.unwrap();
-            match d2.as_slice() {
-                [ApprovalDecision::Ask { prompt: Some(reason) }] => {
-                    assert!(reason.contains("escape_link.txt"), "must name example file: {reason}");
-                    assert!(reason.contains("hard link outside"), "must explain reason: {reason}");
-                }
-                other => panic!("expected Ask with example file and reason, got: {other:?}"),
-            }
         });
     }
 }

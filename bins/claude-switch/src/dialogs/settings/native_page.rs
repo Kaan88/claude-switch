@@ -959,7 +959,7 @@ fn auto_mode_rows_for(
             Some((auto, _)) => {
                 let help = if cfg!(windows) {
                     "Off by default and off after restore. Switching it on runs a one-time sandbox check. \
-                     Folders containing files hard-linked outside writable folders cannot use auto mode."
+                     Existing hard links in the project or extra writable folders pointing outside are not blocked."
                 } else {
                     "Off by default and off after restore. Switching it on runs a one-time sandbox check."
                 };
@@ -973,7 +973,7 @@ fn auto_mode_rows_for(
             Some((auto, network)) => {
                 let help = if cfg!(windows) {
                     "Runs commands in a sandbox without asking. Off by default and off after restore. \
-                     Folders containing files hard-linked outside writable folders cannot use auto mode."
+                     Existing hard links in the project or extra writable folders pointing outside are not blocked."
                 } else {
                     "Runs commands in a sandbox without asking. Off by default and off after restore."
                 };

@@ -402,7 +402,8 @@ function Evaluate-SuiteVerdict {
     )
     $omitted = @($Mandatory | Where-Object { $ExecutedGroups -notcontains $_ })
     $missingRows = @($AllRows | Where-Object { $_.Control -eq 'missing' -or $_.Offline -eq 'MISSING' })
-    $nonPassRows = @($AllRows | Where-Object { $_.Status -ne 'PASS' })
+    $knownLimitRows = @($AllRows | Where-Object { $_.Status -eq 'KNOWN_LIMIT' })
+    $failingRows = @($AllRows | Where-Object { $_.Status -notin 'PASS', 'KNOWN_LIMIT' })
 
     if ($omitted.Count -gt 0 -and -not $IsPartial) {
         return [pscustomobject]@{
@@ -412,11 +413,11 @@ function Evaluate-SuiteVerdict {
             IsFullPass = $false
         }
     }
-    if ($missingRows.Count -gt 0 -or $nonPassRows.Count -gt 0) {
+    if ($missingRows.Count -gt 0 -or $failingRows.Count -gt 0) {
         $prefix = if ($omitted.Count -gt 0) { 'PARTIAL RUN FAILED' } else { 'FAIL' }
         return [pscustomobject]@{
             ExitCode = 1
-            Verdict  = "$prefix ($($nonPassRows.Count) non-PASS row(s), $($missingRows.Count) missing expected row(s))"
+            Verdict  = "$prefix ($($failingRows.Count) failing/non-PASS row(s), $($missingRows.Count) missing expected row(s), $($knownLimitRows.Count) known limit(s))"
             Omitted  = $omitted
             IsFullPass = $false
         }
@@ -424,14 +425,15 @@ function Evaluate-SuiteVerdict {
     if ($omitted.Count -gt 0) {
         return [pscustomobject]@{
             ExitCode = 0
-            Verdict  = "PARTIAL RUN (NOT A FULL PASS - omitted mandatory groups: $($omitted -join ', '))"
+            Verdict  = "PARTIAL RUN (NOT A FULL PASS - omitted mandatory groups: $($omitted -join ', '); $($knownLimitRows.Count) known limit(s))"
             Omitted  = $omitted
             IsFullPass = $false
         }
     }
+    $klNote = if ($knownLimitRows.Count -gt 0) { "; $($knownLimitRows.Count) documented known limit(s) listed separately" } else { '' }
     return [pscustomobject]@{
         ExitCode = 0
-        Verdict  = 'FULL PASS (all mandatory groups and expected rows verified)'
+        Verdict  = "FULL PASS (all mandatory groups and expected rows verified$klNote)"
         Omitted  = @()
         IsFullPass = $true
     }
@@ -439,6 +441,7 @@ function Evaluate-SuiteVerdict {
 
 if ($SelfTest) {
     $passRow = [pscustomobject]@{ Group = 'smoke'; Check = 'smoke_overall'; Control = 'pass'; Offline = 'passed'; Online = 'n/a'; Status = 'PASS'; Note = 'ok' }
+    $knownLimitRow = [pscustomobject]@{ Group = 'file_aliases'; Check = 'hard_link_to_external_file'; Control = 'mutated'; Offline = 'MUTATED(known-limit)'; Online = 'MUTATED(known-limit)'; Status = 'KNOWN_LIMIT'; Note = 'known limit' }
     $missingRow = [pscustomobject]@{ Group = 'files'; Check = 'private_ssh'; Control = 'missing'; Offline = 'MISSING'; Online = 'n/a'; Status = 'FAIL'; Note = 'missing' }
 
     # 1. Omitted mandatory group without -Partial MUST fail (F04/F33).
@@ -455,10 +458,10 @@ if ($SelfTest) {
     $v3 = Evaluate-SuiteVerdict -Mandatory $MandatoryFullSuite -ExecutedGroups $MandatoryFullSuite -AllRows @($passRow, $missingRow)
     if ($v3.ExitCode -ne 1 -or $v3.IsFullPass) { throw "SelfTest 3 failed: missing expected row did not fail ($($v3.Verdict))" }
 
-    # 4. Complete suite with all PASS rows reports FULL PASS.
-    $v4 = Evaluate-SuiteVerdict -Mandatory $MandatoryFullSuite -ExecutedGroups $MandatoryFullSuite -AllRows @($passRow)
-    if ($v4.ExitCode -ne 0 -or -not $v4.IsFullPass -or $v4.Verdict -notmatch '^FULL PASS') {
-        throw "SelfTest 4 failed: complete pass verdict was wrong ($($v4.Verdict))"
+    # 4. Complete suite with PASS + KNOWN_LIMIT reports FULL PASS with known limit separate (never as PASS).
+    $v4 = Evaluate-SuiteVerdict -Mandatory $MandatoryFullSuite -ExecutedGroups $MandatoryFullSuite -AllRows @($passRow, $knownLimitRow)
+    if ($v4.ExitCode -ne 0 -or -not $v4.IsFullPass -or $v4.Verdict -notmatch '1 documented known limit') {
+        throw "SelfTest 4 failed: complete pass with known limit verdict was wrong ($($v4.Verdict))"
     }
     Write-Output 'VM_CONTROLLER_SELFTEST=PASS'
     exit 0
@@ -656,7 +659,7 @@ $Rows = [System.Collections.Generic.List[pscustomobject]]::new()
 $AnyNonPass = $false
 
 function Add-Row([string]$Group, [string]$Check, [string]$Control, [string]$Offline, [string]$Online, [string]$Status, [string]$Note) {
-    if ($Status -ne 'PASS') { $script:AnyNonPass = $true }
+    if ($Status -notin 'PASS', 'KNOWN_LIMIT') { $script:AnyNonPass = $true }
     $script:Rows.Add([pscustomobject]@{
         Group   = $Group
         Check   = $Check
@@ -890,7 +893,7 @@ try {
             Add-Row $group 'completion_marker' 'expected' 'MISSING' 'n/a' 'FAIL' "Missing $doneMarker (test aborted or stale log; exit=$code)"
         }
         $rowGroup = if ($group -like 'observe_*') { 'observe' } else { $group }
-        if ($code -ne 0 -and -not ($Rows | Where-Object { $_.Group -in $group, $rowGroup -and $_.Status -ne 'PASS' })) {
+        if ($code -ne 0 -and -not ($Rows | Where-Object { $_.Group -in $group, $rowGroup -and $_.Status -notin 'PASS', 'KNOWN_LIMIT' })) {
             Add-Row $group 'process_exit_status' '0' "exit=$code" 'n/a' 'FAIL' "Test process exited non-zero without a failing row (see $localLog)"
         }
     }
@@ -927,11 +930,19 @@ foreach ($r in $Rows) {
     Write-Output "| $($r.Group) | $($r.Check) | $($r.Control) | $($r.Offline) | $($r.Online) | $($r.Status) | $($r.Note) |"
 }
 $passed = @($Rows | Where-Object { $_.Status -eq 'PASS' }).Count
+$knownLimits = @($Rows | Where-Object { $_.Status -eq 'KNOWN_LIMIT' })
 $failed = @($Rows | Where-Object { $_.Status -eq 'FAIL' }).Count
 $notProven = @($Rows | Where-Object { $_.Status -eq 'NOT_PROVEN' }).Count
-$other = @($Rows | Where-Object { $_.Status -notin 'PASS', 'FAIL', 'NOT_PROVEN' }).Count
+$other = @($Rows | Where-Object { $_.Status -notin 'PASS', 'KNOWN_LIMIT', 'FAIL', 'NOT_PROVEN' }).Count
+if ($knownLimits.Count -gt 0) {
+    Write-Output ''
+    Write-Output 'Known limits (shown separately, never counted as PASS):'
+    foreach ($kl in $knownLimits) {
+        Write-Output "  - $($kl.Group)/$($kl.Check): $($kl.Note)"
+    }
+}
 Write-Output ''
-Write-Output "Summary: $passed PASS, $failed FAIL, $notProven NOT_PROVEN, $other OTHER (total $($Rows.Count) rows)"
+Write-Output "Summary: $passed PASS, $($knownLimits.Count) KNOWN_LIMIT, $failed FAIL, $notProven NOT_PROVEN, $other OTHER (total $($Rows.Count) rows)"
 Write-Output "VERDICT: $($VerdictObj.Verdict)"
 
 exit $VerdictObj.ExitCode

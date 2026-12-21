@@ -24,7 +24,6 @@ use windows_sys::Win32::System::WindowsProgramming::DRIVE_FIXED;
 
 use super::Sandbox;
 
-pub(crate) mod hardlinks;
 mod private;
 pub(crate) mod protected;
 pub(crate) mod recovery;
@@ -361,16 +360,9 @@ fn validate_install_observations(
     Ok(())
 }
 
-#[cfg(test)]
+/// Pure local folder preflight check run when the user switches auto mode on for a tab (F24).
+/// Never creates a container or starts MXC.
 pub(super) fn check_folder(cwd: &Path) -> Result<()> {
-    check_folder_with_extra(cwd, &[])
-}
-
-/// Pure local folder preflight check run when the user switches auto mode on for a tab (F24, B8).
-/// Checks `cwd` and all `extra_writable` roots for protected conflicts, denied conflicts,
-/// incomplete protected-path scans, external hard links, and recovery health. Never creates a
-/// container or starts MXC.
-pub(super) fn check_folder_with_extra(cwd: &Path, extra_writable: &[PathBuf]) -> Result<()> {
     let resolved = local_dir(cwd)?;
     if is_protected_dir(&resolved) {
         return Err("Auto mode cannot run inside a protected metadata folder.".into());
@@ -380,35 +372,11 @@ pub(super) fn check_folder_with_extra(cwd: &Path, extra_writable: &[PathBuf]) ->
     let roots = private::KnownRoots::discover(&env_snapshot)?;
     let denied = private::denied_paths_for(&resolved, &roots, &[])?;
     let _ = private::filter_existing_denied_paths(&denied)?;
-    let mut resolved_extras = Vec::new();
-    for extra in extra_writable {
-        let dir = local_dir(extra)?;
-        let _ = private::validate_extra_writable_path(&dir, &roots, &denied)?;
-        resolved_extras.push(dir);
+    if let protected::ProtectedCollection::Incomplete(reason) = protected::collect_protected_paths_cached(&resolved) {
+        return Err(format!("Cannot verify all protected project files in this folder ({reason})."));
     }
-    let protected_ro = match protected::collect_protected_paths_cached(&resolved) {
-        protected::ProtectedCollection::Complete(paths) => paths,
-        protected::ProtectedCollection::Incomplete(reason) => {
-            return Err(format!("Cannot verify all protected project files in this folder ({reason})."));
-        }
-    };
-    hardlinks::check_writable_roots(&resolved, &resolved_extras, &protected_ro, &denied).into_result()?;
     recovery::check_health_for_launch()?;
     Ok(())
-}
-
-/// Checks whether `cwd` and `extra_writable` are free of incomplete protected-path scans and
-/// external hard links (B8). Called by `rules::project_ready_for_auto` off the `LiveRules` lock.
-pub(crate) fn check_project_ready(cwd: &Path, extra_writable: &[PathBuf]) -> Result<()> {
-    let protected_ro = match protected::collect_protected_paths_cached(cwd) {
-        protected::ProtectedCollection::Complete(paths) => paths,
-        protected::ProtectedCollection::Incomplete(reason) => return Err(reason),
-    };
-    let env_snapshot: Vec<(String, String)> =
-        std::env::vars_os().filter_map(|(k, v)| Some((k.into_string().ok()?, v.into_string().ok()?))).collect();
-    let roots = private::KnownRoots::discover(&env_snapshot)?;
-    let denied = private::denied_paths_for(cwd, &roots, &[])?;
-    hardlinks::check_writable_roots(cwd, extra_writable, &protected_ro, &denied).into_result()
 }
 
 /// Validates a user-chosen extra writable folder (C1) against drive-root, protected-name,
@@ -619,24 +587,17 @@ fn prepare_command_inner(
         }
     }
     let mut extra_writable = Vec::new();
-    let mut extra_paths = Vec::new();
     for extra in extras {
         let extra_dir = local_dir(extra)?;
         let norm = private::validate_extra_writable_path(&extra_dir, &roots, &parent_denied)?;
         if !extra_writable.iter().any(|e: &String| e.eq_ignore_ascii_case(&norm)) {
             extra_writable.push(norm);
-            extra_paths.push(extra_dir);
         }
     }
-    // Recheck protected project files and external hard links right before launch (B8);
-    // an incomplete scan or external hard link must refuse auto launch.
-    let protected_ro = match protected::collect_protected_paths_cached(&cwd) {
-        protected::ProtectedCollection::Complete(paths) => paths,
-        protected::ProtectedCollection::Incomplete(reason) => {
-            return Err(format!("Cannot verify all protected project files ({reason}); approval is required."));
-        }
-    };
-    hardlinks::check_writable_roots(&cwd, &extra_paths, &protected_ro, &parent_denied).into_result()?;
+    // Recheck protected project files right before launch; an incomplete scan must ask, not run.
+    if let protected::ProtectedCollection::Incomplete(reason) = protected::collect_protected_paths_cached(&cwd) {
+        return Err(format!("Cannot verify all protected project files ({reason}); approval is required."));
+    }
     let mut argv: Vec<String> = std::iter::once(cmd.get_program())
         .chain(cmd.get_args())
         .map(|s| unicode(s).map(str::to_owned))
@@ -1026,19 +987,16 @@ fn build_container_request(
     let mut read: Vec<_> = (0..26).filter(|i| mask & (1 << i) != 0).filter_map(|i| drive_root(b'A' + i)).collect();
     // Protect project files and directories that programs outside the sandbox execute
     // (Git hooks/config, agent configs, IDE tasks, Cargo config, nested repos and worktrees).
-    let protected_ro = match protected::collect_protected_paths_cached(cwd) {
-        protected::ProtectedCollection::Complete(protected) => protected,
+    match protected::collect_protected_paths_cached(cwd) {
+        protected::ProtectedCollection::Complete(protected) => read.extend(protected),
         protected::ProtectedCollection::Incomplete(reason) => {
             return Err(format!("Cannot verify all protected project files ({reason}); approval is required."));
         }
-    };
-    read.extend(protected_ro.iter().cloned());
+    }
     let folder = unicode(cwd.as_os_str())?.to_owned();
     let mut readwrite_paths = vec![folder.clone()];
-    let mut extra_paths = Vec::new();
     for extra in extra_writable {
         if !readwrite_paths.iter().any(|existing| existing.eq_ignore_ascii_case(&extra)) {
-            extra_paths.push(PathBuf::from(&extra));
             readwrite_paths.push(extra);
         }
     }
@@ -1046,8 +1004,6 @@ fn build_container_request(
     // Filter candidates right before launch, keeping every existing path and failing closed on
     // any path or parent that cannot be examined.
     let existing_denied = private::filter_existing_denied_paths(&denied)?;
-    // B8: Final live hard-link scan right before container launch to close the check-to-launch gap.
-    hardlinks::check_writable_roots(cwd, &extra_paths, &protected_ro, &denied).into_result()?;
     let action = if network { NetworkAction::Allow } else { NetworkAction::Deny };
     let mut config = ProcessContainerConfig::default();
     config.capabilities = vec!["registryRead".into()];

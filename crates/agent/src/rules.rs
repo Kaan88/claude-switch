@@ -263,22 +263,24 @@ pub(crate) fn set_project_ready_hook(hook: Option<Arc<dyn Fn() + Send + Sync>>) 
     *PROJECT_READY_HOOK.lock().unwrap_or_else(|e| e.into_inner()) = hook;
 }
 
-/// Checks whether `cwd` and `extra_writable` are eligible for automatic Windows sandboxed
-/// execution (complete protected-path scan, no external hard links, no disqualifying project
-/// error). Must NEVER be called while holding a shared [`LiveRules`] lock (B7, B8).
-pub(crate) fn project_ready_for_auto(cwd: &Path, extra_writable: &[PathBuf]) -> Result<(), String> {
+/// Checks whether `cwd` is eligible for automatic Windows sandboxed execution (complete
+/// protected-path scan). Must NEVER be called while holding a shared [`LiveRules`] lock (B7).
+pub(crate) fn project_ready_for_auto(cwd: &Path) -> bool {
     #[cfg(test)]
     if let Some(hook) = PROJECT_READY_HOOK.lock().unwrap_or_else(|e| e.into_inner()).clone() {
         hook();
     }
     #[cfg(windows)]
     {
-        crate::sandbox::windows::check_project_ready(cwd, extra_writable)
+        !matches!(
+            crate::sandbox::windows::protected::collect_protected_paths_cached(cwd),
+            crate::sandbox::windows::protected::ProtectedCollection::Incomplete(_)
+        )
     }
     #[cfg(not(windows))]
     {
-        let _ = (cwd, extra_writable);
-        Ok(())
+        let _ = cwd;
+        true
     }
 }
 
@@ -344,8 +346,7 @@ impl Rules {
 
     /// Whether a call that would ask may run without asking.
     pub fn allows(&self, cwd: &Path, shell: Shell, name: &str, input: &Value) -> bool {
-        let project_ready = !(self.auto && name == bash::NAME && !bash::outside(input))
-            || project_ready_for_auto(cwd, &self.auto_writable).is_ok();
+        let project_ready = !(self.auto && name == bash::NAME && !bash::outside(input)) || project_ready_for_auto(cwd);
         self.allows_with_project_ready(cwd, shell, name, input, project_ready)
     }
 
