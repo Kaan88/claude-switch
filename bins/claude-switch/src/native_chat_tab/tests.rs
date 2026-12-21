@@ -1334,7 +1334,10 @@ fn held_open_with(fake: FakeModel, fail_first: bool, handover: bool, restore: Op
         pane.arm_handover();
     }
     let id = st.show_native_tab(dir, Box::new(pane), native);
-    st.native_lives.insert(id, Live { meter, endpoint: Some(endpoint), ..Live::default() });
+    st.native_lives.insert(
+        id,
+        Live::for_preparing(meter, Some(endpoint), None, None, claude_switch_agent::rules::Rules::default().shared()),
+    );
     HeldOpen { st, id, fake, port, release, woken, pick, _scratch: scratch }
 }
 
@@ -1771,7 +1774,16 @@ fn a_model_picked_while_a_handover_tab_opens_takes_its_first_message_with_its_ow
     pane.set_native();
     pane.arm_handover();
     let id = st.show_native_tab(dir.clone(), Box::new(pane), native);
-    st.native_lives.insert(id, Live { meter, endpoint: Some(on_a), key_changed: Some(key_flag), ..Live::default() });
+    st.native_lives.insert(
+        id,
+        Live::for_preparing(
+            meter,
+            Some(on_a),
+            Some(key_flag),
+            None,
+            claude_switch_agent::rules::Rules::default().shared(),
+        ),
+    );
 
     // The user picks B's model while the tab opens, then the opening ends.
     let pick = ModelRef { provider: b_name.clone(), id: "sonnet".into(), variant: None };
@@ -2953,11 +2965,13 @@ fn completing_a_key_save_invalidates_only_tabs_with_that_credential_and_origin()
     ] {
         st.native_lives.insert(
             id,
-            Live {
-                endpoint: Some(Endpoint { name: name.into(), base_url: address.into(), ..Default::default() }),
-                key_changed: Some(Arc::default()),
-                ..Default::default()
-            },
+            Live::for_preparing(
+                Arc::default(),
+                Some(Endpoint { name: name.into(), base_url: address.into(), ..Default::default() }),
+                Some(Arc::default()),
+                None,
+                claude_switch_agent::rules::Rules::default().shared(),
+            ),
         );
     }
     st.native_key_saved("Fixture", "https://fixture.invalid", "");

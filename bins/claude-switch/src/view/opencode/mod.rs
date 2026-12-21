@@ -2162,14 +2162,18 @@ impl OpenCodePane {
         }
     }
 
-    fn stage_prompt(&mut self, mut text: PromptText, handover: bool) {
+    fn stage_prompt(&mut self, text: PromptText, handover: bool) {
+        self.stage_prompt_with_id(crate::opencode_chat::new_message_id(), text, handover);
+    }
+
+    fn stage_prompt_with_id(&mut self, id: String, mut text: PromptText, handover: bool) {
         if self.status.session.is_none() && self.planned_session.is_none() {
             self.planned_session = Some(crate::opencode_chat::new_session_id());
         }
         // The checkpoint saves this record before the send leaves. Reopened from it, the summary
         // must still go as a handover, not as a message of the user's that lifts Stop.
         text.handover |= handover;
-        let record = Unsent::new(crate::opencode_chat::new_message_id(), text);
+        let record = Unsent::new(id, text);
         self.stage_send(if handover {
             StagedOpKind::Handover { record, separate: false }
         } else {
@@ -3679,9 +3683,18 @@ impl ChatPane for OpenCodePane {
             })
     }
 
-    fn arm_handover(&mut self) {
+    fn arm_handover(&mut self) -> Option<String> {
         let record = Unsent::new(crate::opencode_chat::new_message_id(), self.composer.prompt());
+        let id = record.id.clone();
         self.handover = Some((record, false));
+        Some(id)
+    }
+
+    fn handover_id(&self) -> Option<String> {
+        self.handover
+            .as_ref()
+            .map(|(record, _)| record.id.clone())
+            .or_else(|| self.attach().unsent.into_iter().rfind(|u| u.text.handover).map(|u| u.id))
     }
 
     fn arm_native_handover(&mut self, record: Unsent) {
@@ -3744,7 +3757,7 @@ impl ChatPane for OpenCodePane {
         if separate {
             self.stage_send(StagedOpKind::Handover { record, separate });
         } else if let ComposerAction::Send(text) = self.composer.try_send(&self.status, self.outgoing_count()) {
-            self.stage_prompt(text, true);
+            self.stage_prompt_with_id(record.id, text, true);
         }
         self.defer_checkpoint = false;
         self.has_untagged_staged_ops()

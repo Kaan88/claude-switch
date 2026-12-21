@@ -164,7 +164,12 @@ pub trait ChatPane {
     fn port_is_held(&self, _id: &str) -> bool {
         false
     }
-    fn arm_handover(&mut self) {}
+    fn arm_handover(&mut self) -> Option<String> {
+        None
+    }
+    fn handover_id(&self) -> Option<String> {
+        None
+    }
     fn arm_native_handover(&mut self, _record: Unsent) {}
     #[cfg(test)]
     fn send_held_now(&self, _id: String) {

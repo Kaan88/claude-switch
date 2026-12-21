@@ -789,6 +789,23 @@ impl Marks {
         Ok(())
     }
 
+    /// Clears a legacy `pendingPinFile` reservation on a native-involved handover without moving
+    /// the original session's pin (Item 7).
+    pub fn clear_handover_pin(&mut self, roots: &Roots, id: &str) -> Result<(), Refusal> {
+        let path = path(roots);
+        let _lock = lock_beside(&path)?;
+        self.take_disk(&path)?;
+        if !self.has_pending_handover_pin(id) {
+            return Ok(());
+        }
+        let mut next = self.clone();
+        next.clear_session_key(id, "launchPercent");
+        next.clear_session_key(id, "pendingPinFile");
+        next.write_locked(&path)?;
+        *self = next;
+        Ok(())
+    }
+
     /// Puts session `id`'s own entry back as it is in `before`, gone when it has none there: the
     /// undo for marks set on a session that then never started. Other entries are not touched.
     pub fn restore_entry(&mut self, id: &str, before: &Marks) {

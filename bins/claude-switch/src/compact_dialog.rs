@@ -97,8 +97,8 @@ pub type PipeReply = std::sync::mpsc::Sender<Result<crate::handover_pipe::Outcom
 pub struct Cache {
     pub(crate) launched: std::collections::HashMap<String, crate::compact_open::LaunchFollow>,
     /// Originals of Claude-to-Claude handovers into a new tab, to go to the Recycle Bin once no
-    /// tab runs them any more.
-    pub(crate) left_deletes: Vec<(String, String, crate::auto_handover::Stamp)>,
+    /// tab runs them any more, each carrying its verified coverage and successor delivery proof (B2).
+    pub(crate) left_deletes: Vec<crate::compact_open::LeftDelete>,
     /// Checks of a tab's new session for being a copy to another account (`account_copy`).
     pub(crate) copy_checks: Vec<crate::account_copy::CopyCheck>,
     /// Paid summaries that could not be written. Retry the file save on exit, never the send.
@@ -142,6 +142,8 @@ pub(crate) struct PendingNativeHandover {
     pub(crate) saved_doc: Option<PathBuf>,
     /// Active goal captured right before `continue_native_here` replaced the source tab in place.
     pub(crate) same_tab_active_goal: Option<String>,
+    /// Exact submission ID of the armed handover message; unrelated prompts never settle it.
+    pub(crate) submission_id: Option<String>,
 }
 
 pub(crate) struct NativeCopyDone {
