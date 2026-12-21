@@ -524,7 +524,7 @@ fn tab_working_inner(
     ))
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "windows", target_arch = "x86_64"))]
 fn tab_working(tab: &crate::tabs::Tab, now: std::time::Instant) -> Option<String> {
     tab_working_inner(tab, None, now)
 }
