@@ -231,7 +231,9 @@ mod tests {
                 folder_calls: Arc::default(),
                 reasons: Arc::default(),
                 servers: Vec::new(),
-                quiet: Vec::new(),
+                tools: Arc::new(crate::tools::Tools::reading(Arc::new(crate::tools::Context::new(
+                    dir.path().to_path_buf(),
+                )))),
                 refuse: false,
                 unattended: None,
                 declined: Box::new(|_| {}),

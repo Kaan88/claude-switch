@@ -332,7 +332,7 @@ fn native_clear_asks_before_stopping_work_and_starts_fresh_session() {
 fn native_mode_button_opens_mains_tab_mode_menu() {
     use crate::native_chat_tab::{NATIVE_ALL_TOOLS, NATIVE_AUTO, NATIVE_EDITS};
 
-    let mut st = crate::state::AppState::demo();
+    let mut st = crate::state::AppState::new(crate::source::Source::Demo, Some(true), Default::default());
     let dir = crate::testing::Scratch::created("cs-native-mode-menu");
     let mut status = native_status();
     status.session = Some("sess-mode".into());

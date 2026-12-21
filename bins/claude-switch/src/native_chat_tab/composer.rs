@@ -72,14 +72,14 @@ impl AppState {
         let want_edits = mode == NativeMode::Edits;
         let want_all = mode == NativeMode::AllTools;
         let want_auto = mode == NativeMode::Auto;
-        if want_auto && !auto_on {
-            if let claude_switch_agent::sandbox::Availability::Unavailable(why) =
+        if want_auto
+            && !auto_on
+            && let claude_switch_agent::sandbox::Availability::Unavailable(why) =
                 claude_switch_agent::sandbox::cached_availability()
-                && !claude_switch_agent::sandbox::is_retryable_availability_error(&why)
-            {
-                self.note("Auto mode is not available", why);
-                return;
-            }
+            && !claude_switch_agent::sandbox::is_retryable_availability_error(&why)
+        {
+            self.note("Auto mode is not available", why);
+            return;
         }
         if all_on != want_all {
             self.toggle_native_all_tools(id);
