@@ -279,6 +279,9 @@ struct Inner {
     selection_warning: bool,
     history_warning: bool,
     was_read_only: bool,
+    /// Lowered context window currently undergoing overflow compaction + retry; promoted to a
+    /// success notice only once the retried turn actually produces output or finishes cleanly.
+    pending_overflow_notice: Option<u64>,
     items: BTreeMap<ItemId, Item>,
     /// The conversation's version the items were built from; `None` before the first build.
     built: Option<u64>,
@@ -490,6 +493,7 @@ impl NativePort {
             selection_warning: false,
             history_warning: false,
             was_read_only,
+            pending_overflow_notice: None,
             items: BTreeMap::new(),
             built: None,
             built_running: false,
@@ -1357,6 +1361,12 @@ impl Inner {
                 if self.status.retry.take().is_some() {
                     self.status_changed = true;
                 }
+                if let Some(window) = self.pending_overflow_notice.take() {
+                    self.notice(&format!(
+                        "Prompt exceeded the model's context limit: lowered the effective window to {} tokens, compacted, and continued.",
+                        comma_u64(window)
+                    ));
+                }
                 self.stream(message, text, false);
             }
             Event::Reasoning { message, text } => {
@@ -1479,6 +1489,7 @@ impl Inner {
                     };
                     *slot = Some(next);
                     drop(slot);
+                    self.pending_overflow_notice = Some(window);
                     self.notice(&format!(
                         "Prompt exceeded the model's context limit: lowered the effective window to {} tokens, compacting and trying again.",
                         comma_u64(window)
@@ -1535,26 +1546,41 @@ impl Inner {
                 };
                 let reason = match end {
                     End::Done => {
+                        if let Some(window) = self.pending_overflow_notice.take() {
+                            self.notice(&format!(
+                                "Prompt exceeded the model's context limit: lowered the effective window to {} tokens, compacted, and continued.",
+                                comma_u64(window)
+                            ));
+                        }
                         self.meter.title_waits.store(true, std::sync::atomic::Ordering::Release);
                         if self.meter.prompt_suggestions.load(std::sync::atomic::Ordering::Relaxed) {
                             self.meter.suggest_waits.store(true, std::sync::atomic::Ordering::Release);
                         }
                         None
                     }
-                    End::Stopped => None,
+                    End::Stopped => {
+                        self.pending_overflow_notice = None;
+                        None
+                    }
                     End::TurnLimit => {
+                        self.pending_overflow_notice = None;
                         self.notice(&format!("{}. Send a message to go on.", self.session.budget_notice()));
                         None
                     }
-                    End::Failed { kind, message } => Some(match kind {
-                        Failure::Auth => "The gateway refused the key. Check it in Settings › Native agent.".to_owned(),
-                        Failure::ContextFull => CONTEXT_FULL.to_owned(),
-                        Failure::Exhausted => {
-                            self.exhausted(&message);
-                            "This account is out of usage for now.".to_owned()
-                        }
-                        Failure::Other => self.session.masked(&message).chars().take(300).collect(),
-                    }),
+                    End::Failed { kind, message } => {
+                        self.pending_overflow_notice = None;
+                        Some(match kind {
+                            Failure::Auth => {
+                                "The gateway refused the key. Check it in Settings › Native agent.".to_owned()
+                            }
+                            Failure::ContextFull => CONTEXT_FULL.to_owned(),
+                            Failure::Exhausted => {
+                                self.exhausted(&message);
+                                "This account is out of usage for now.".to_owned()
+                            }
+                            Failure::Other => self.session.masked(&message).chars().take(300).collect(),
+                        })
+                    }
                 };
                 if let Some(reason) = &reason {
                     self.notice(reason);

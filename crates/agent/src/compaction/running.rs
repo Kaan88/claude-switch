@@ -295,8 +295,14 @@ impl Running {
         *self.progress.pending.lock().unwrap() = Some(task);
     }
 
-    async fn summarize(&self, conversation: &Conversation, point: u64) -> Result<OperationResult<Effect>> {
-        for attempt in 0..2 {
+    async fn summarize(
+        &self,
+        conversation: &Conversation,
+        point: u64,
+        allow_retry: bool,
+    ) -> Result<OperationResult<Effect>> {
+        let attempts = if allow_retry { 2 } else { 1 };
+        for attempt in 0..attempts {
             self.budget.check()?;
             if attempt > 0 {
                 tokio::time::sleep(std::time::Duration::from_millis(500)).await;
@@ -392,7 +398,7 @@ impl Inference<Loaded, Effect> for Running {
                 && let Some(limit) = point
                 && size >= limit
             {
-                return self.summarize(c, limit).await;
+                return self.summarize(c, limit, true).await;
             }
             self.prepare_parts(size, c);
         }
@@ -484,7 +490,7 @@ impl Inference<Loaded, Effect> for Running {
                             crate::config::effective_window(self.window_snapshot().0)
                         };
                         let next_point = super::running_point(self.policy.point(), Some(effective)).unwrap_or(effective / 2);
-                        return self.summarize(c, next_point).await;
+                        return self.summarize(c, next_point, false).await;
                     }
                     *m = Message::assistant().with_error(MessageErrorKind::ContextLengthExceeded, TOO_LARGE);
                 }

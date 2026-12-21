@@ -2978,8 +2978,8 @@ fn prompt_too_long_refusal_remembers_lower_window_for_endpoint_and_model_and_not
     assert_eq!(st.config.native_agent.endpoints[0].models[0].context_window, Some(1_000_000));
     let notice = st.tabs.get(id).unwrap().opencode_chat.as_ref().unwrap().attention_status().unwrap().notice.clone();
     assert!(
-        notice.as_deref().is_some_and(|n| n.contains("lowered the effective window") && n.contains("trying again")),
-        "expected one-line notice, got {notice:?}"
+        notice.as_deref().is_some_and(|n| n.contains("lowered the effective window") && n.contains("compacted, and continued")),
+        "expected completion notice after retry succeeded, got {notice:?}"
     );
     // A second tab opened on the same endpoint and model inherits the lowered effective window.
     let second = st.open_native_agent_tab(&folder, None, None).unwrap();

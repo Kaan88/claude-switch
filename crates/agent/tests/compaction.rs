@@ -1652,21 +1652,29 @@ fn private_findings_survive_an_outside_checkpoint_without_leaving_the_tab() {
 }
 
 #[test]
-fn overflow_lowers_claimed_million_window_splits_oversized_summary_and_retries_once() {
+fn overflow_lowers_claimed_million_window_splits_only_refused_range_and_retries_once() {
     let dir = Dir::new("million-overflow");
+    // Build a prompt (~96K chars) that spans exactly 2 initial summary excerpts at the 60K PART_CHARS
+    // budget: Part 1 succeeds, Part 2 overflows and splits into 2 halves, while Part 1 is NEVER re-sent!
+    let part1_marker = "FIRST_HALF_FACT_ALPHA";
+    let part2_marker = "SECOND_HALF_FACT_BETA";
+    let body_a = format!("{part1_marker}\n{}", "alpha-line-0123456789\n".repeat(2_200));
+    let body_b = format!("{part2_marker}\n{}", "beta-line-9876543210\n".repeat(2_200));
     let model = FakeModel::start(vec![
-        // Turn step 1 reports usage well below the 400K point.
+        // 1. Step 1 reports usage below the 400K point.
         step(1, 180_000),
-        // Step 2 is refused by the backend even though the endpoint claimed 1,000,000 tokens.
+        // 2. Step 2 is refused by the backend despite the 1,000,000-token claim.
         full(),
-        // The first summary part is also refused as too long, forcing a split into smaller parts.
+        // 3. Cached-prefix summary attempt overflows -> falls back to excerpt range queue.
         fake::error(true, 400, "invalid_request_error", "prompt is too long: input exceeds limit"),
-        // Split parts succeed.
-        summary_reply("fact-part-1"),
-        summary_reply("fact-part-2"),
-        summary_reply("fact-part-3"),
-        summary_reply("fact-part-4"),
-        // The single retry after compaction succeeds.
+        // 4. Excerpt Part 1 summary succeeds (paid!).
+        summary_reply("kept-part-1"),
+        // 5. Excerpt Part 2 summary overflows -> ONLY Part 2 must split (Part 1 must NOT be repeated!).
+        fake::error(true, 400, "invalid_request_error", "prompt is too long: input exceeds limit"),
+        // 6 & 7. Split halves of Part 2 succeed.
+        summary_reply("kept-part-2a"),
+        summary_reply("kept-part-2b"),
+        // 8. Single retry after compaction returns the final answer.
         fake::anthropic_turn(&["recovered"], &[], Tokens { input: 12_000, output: 100, ..Default::default() }),
     ]);
     let (tx, rx) = mpsc::channel();
@@ -1686,8 +1694,7 @@ fn overflow_lowers_claimed_million_window_splits_oversized_summary_and_retries_o
         }),
     )
     .unwrap();
-    // Large enough prompt so the lowered window forces a split when the summary request overflows.
-    s.send(format!("Work on this task:\n{}", "detail-line-0123456789\n".repeat(400)));
+    s.send(format!("{body_a}\n{body_b}"));
     let events = idle(&s, &rx);
     assert!(matches!(events.last(), Some(Event::Idle(End::Done))), "{events:?}");
     let lowered = events.iter().find_map(|e| match e {
@@ -1698,7 +1705,31 @@ fn overflow_lowers_claimed_million_window_splits_oversized_summary_and_retries_o
     assert_eq!(previous, Some(1_000_000));
     assert!((1_024..180_000).contains(&window), "lowered window={window}");
     assert_eq!(s.effective_window(), Some(window));
-    assert!(s.shown().iter().any(|x| matches!(x.kind, ShownKind::Compacted(_))), "compaction summary must be recorded");
+    // Verify exact request count: 2 initial + 1 cached-prefix overflow + 1 paid Part 1
+    // + 1 refused Part 2 + 2 split halves + 1 final retry = 8.
+    let reqs = model.model_requests();
+    assert_eq!(reqs.len(), 8, "Part 1 must never be re-sent when Part 2 splits; got {} requests", reqs.len());
+    // Part 1 marker appears in summary request #4, NOT in split requests #6 or #7.
+    let summary_part1 = reqs[3].json().to_string();
+    let split_left = reqs[5].json().to_string();
+    let split_right = reqs[6].json().to_string();
+    assert!(summary_part1.contains(part1_marker), "request 4 summarizes part 1");
+    assert!(!split_left.contains(part1_marker) && !split_right.contains(part1_marker), "part 1 must not be re-summarized");
+    // Final answer is specifically "recovered" and compaction preserves both paid summaries in order.
+    let shown = s.shown();
+    let compacted = shown.iter().find_map(|x| match &x.kind {
+        ShownKind::Compacted(text) => Some(text.as_str()),
+        _ => None,
+    });
+    let compacted = compacted.expect("compaction summary must be recorded");
+    assert!(
+        compacted.contains("kept-part-1") && compacted.contains("kept-part-2a") && compacted.contains("kept-part-2b"),
+        "compacted summary must preserve paid part 1 and split part 2 halves: {compacted}"
+    );
+    assert!(
+        shown.iter().any(|x| matches!(&x.kind, ShownKind::Answer(t) if t == "recovered")),
+        "final retried answer must be `recovered`"
+    );
 }
 
 #[test]
