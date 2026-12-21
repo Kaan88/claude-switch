@@ -2032,16 +2032,34 @@ pub(super) fn state_infobar(status: &Status, native: bool) -> Option<InfoBar> {
                 } else if rev.files.len() > 1 {
                     parts.push(format!("{} files restored", rev.files.len()));
                 }
-                let detail = if parts.is_empty() {
+                let mut detail = if parts.is_empty() {
                     "Undone to an earlier point. Send a new message to keep it, or Redo.".to_owned()
                 } else {
                     format!("Undone ({}). Send a new message to keep it, or Redo.", parts.join(" · "))
                 };
-                return Some(InfoBar::new(Severity::Info, "", detail).closable(false).side_actions(true).action_with(
-                    ACT_REDO,
-                    "Redo",
-                    ActionKind::Accent,
-                ));
+                let title = if status.native_handover_waiting { "Handover waiting" } else { "" };
+                if status.native_handover_waiting {
+                    detail.push_str(" Handover waits until the undo is resolved.");
+                }
+                let mut bar = InfoBar::new(Severity::Info, title, detail)
+                    .closable(false)
+                    .side_actions(true)
+                    .action_with(ACT_REDO, "Redo", ActionKind::Accent);
+                if status.native_handover_waiting {
+                    if status.panels.children.iter().any(|c| c.state.active()) {
+                        bar = bar.action_with(
+                            NATIVE + crate::native_chat::STOP_HANDOVER_CHILDREN,
+                            "Stop subagents",
+                            ActionKind::Secondary,
+                        );
+                    }
+                    bar = bar.action_with(
+                        NATIVE + crate::native_chat::CANCEL_HANDOVER,
+                        "Cancel handover",
+                        ActionKind::Secondary,
+                    );
+                }
+                return Some(bar);
             }
             if status.native_handover_waiting {
                 let has_children = status.panels.children.iter().any(|c| c.state.active());

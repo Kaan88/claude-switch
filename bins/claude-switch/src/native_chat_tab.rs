@@ -1400,13 +1400,13 @@ impl AppState {
         let writer = Self::native_writer(roots, automatic, live.meter.clone());
         let owner = self.native_session(id).ok_or("The tab was closed.")?;
         let variable = self.bound_endpoint(live)?.key_env.clone();
-        let signal = automatic.then(|| owner.idle_summary_cancel());
+        let signal = if automatic { owner.idle_summary_cancel() } else { owner.close_cancel() };
         let guard = signal.clone();
         // Policy checks this immediately before each request, including retries.
-        let writer = writer.while_current(move || !guard.as_ref().is_some_and(|s| s.is_cancelled()));
+        let writer = writer.while_current(move || !guard.is_cancelled());
         let job = Job::start(self.wake_fn(), move |cancel, _| {
             use claude_switch_agent::compaction::{SUMMARY_FAILED, WRITER_CHANGED};
-            let stopped = || cancel.cancelled() || signal.as_ref().is_some_and(|s| s.is_cancelled());
+            let stopped = || cancel.cancelled() || signal.is_cancelled();
             for _ in 0..2 {
                 if stopped() {
                     return Err("Stopped.".into());
@@ -1418,7 +1418,7 @@ impl AppState {
                         .map_err(|e| format!("The conversation's file could not be read: {e}"))?;
                 let snapshot = owner.summary_snapshot()?;
                 let mut own = snapshot.owner().clone();
-                own.summary_cancel = signal.clone();
+                own.summary_cancel = Some(signal.clone());
                 let mut attempt = writer.clone();
                 // A changed environment key can see only the outside transcript.
                 if let Some(var) = variable.clone() {

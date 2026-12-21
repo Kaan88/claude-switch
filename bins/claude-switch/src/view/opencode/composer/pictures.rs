@@ -311,7 +311,7 @@ impl Composer {
     }
 
     pub(in crate::view::opencode) fn unsaved_pictures(&self) -> bool {
-        self.pictures.iter().any(|p| p.picture().is_none() && !p.is_unavailable())
+        self.pictures.iter().any(|p| p.picture().is_none() && !matches!(p.state, State::Unavailable | State::Failed))
     }
 
     pub(in crate::view::opencode) fn picture_issue(&self) -> Option<&'static str> {
@@ -349,6 +349,63 @@ mod tests {
             assert!(Instant::now() < deadline, "{:?}", c.limit_notice());
             std::thread::yield_now();
         }
+    }
+
+    #[test]
+    fn failed_picture_is_not_unsaved_and_handover_bar_stays_visible_with_staged_undo() {
+        use crate::opencode_chat::panels::{Child, ChildState};
+        use crate::opencode_chat::types::RevertInfo;
+        use crate::view::opencode::composer::{ACT_REDO, NATIVE, state_infobar};
+
+        let mut c = Composer::new(Default::default());
+        let (tx, task) = Task::controlled();
+        c.read_picture(false, |_| Ok(Some(LoadingPicture { bytes: 128, task })));
+        assert!(c.unsaved_pictures(), "in-flight clipboard picture is unsaved");
+        tx.send(Err("Bad image".into())).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !c.collect_pictures() {
+            assert!(Instant::now() < deadline);
+            std::thread::yield_now();
+        }
+        assert!(!c.unsaved_pictures(), "a failed picture must not stay unsaved or block a finished handover");
+        assert_eq!(c.picture_issue(), Some(FAILED));
+
+        let mut status = Status {
+            link: LinkState::Ready { version: "native".into() },
+            revert: Some(RevertInfo {
+                message_id: "m1".into(),
+                part_id: None,
+                snapshot: None,
+                hidden_messages: 1,
+                files: Vec::new(),
+            }),
+            native_handover_waiting: true,
+            ..Default::default()
+        };
+        let bar = state_infobar(&status, true).expect("infobar must show");
+        assert_eq!(bar.title(), "Handover waiting");
+        assert!(bar.actions().iter().any(|a| a.id == ACT_REDO && a.label == "Redo"));
+        assert!(
+            bar.actions().iter().any(|a| a.id == NATIVE + crate::native_chat::CANCEL_HANDOVER),
+            "Cancel handover must stay visible while undo is staged: {:?}",
+            bar.actions()
+        );
+        std::sync::Arc::make_mut(&mut status.panels.children).push(Child {
+            id: "c1".into(),
+            parent: "p1".into(),
+            name: "general-purpose".into(),
+            title: "worker".into(),
+            model: None,
+            state: ChildState::Running,
+            started: 0,
+            ended: None,
+        });
+        let bar = state_infobar(&status, true).expect("infobar with active child");
+        assert!(
+            bar.actions().iter().any(|a| a.id == NATIVE + crate::native_chat::STOP_HANDOVER_CHILDREN),
+            "Stop subagents must also stay visible while undo is staged: {:?}",
+            bar.actions()
+        );
     }
 
     #[test]

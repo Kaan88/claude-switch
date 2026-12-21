@@ -2672,3 +2672,38 @@ fn finished_subagent_shell_shows_in_shells_panel_and_survives_switch_and_mcp_res
         assert_eq!(count, reqs_before + 1, "{mode}: carried child shell must wake replacement once");
     }
 }
+
+#[test]
+fn close_cancels_in_flight_title_and_manual_summary_immediately() {
+    let (release_title, title_gate) = std::sync::mpsc::channel();
+    let (release_summary, summary_gate) = std::sync::mpsc::channel();
+    let say = |text: &str| fake::anthropic_turn(&[text], &[], Tokens::default());
+    let a_replies = vec![
+        say("First reply."),
+        fake::Reply::Gate(title_gate, Box::new(say("Slow title"))),
+        fake::Reply::Gate(summary_gate, Box::new(say("Slow manual summary"))),
+    ];
+    let mut f = fixture_with("close-cancel-title-summary", a_replies, script("B"), &|_, _| {});
+    let id = f.id;
+    f.say(id, "Hello");
+    f.turn_ends(id);
+    // Title request is now in flight (blocked on title_gate).
+    wait(&mut f, "title request reached model", |f| f.a.model_requests().len() >= 2);
+    // Start a manual handover summary (blocked on summary_gate).
+    f.st.start_native_handover(id);
+    wait(&mut f, "manual summary request reached model", |f| f.a.model_requests().len() >= 3);
+    let session = f.st.native_session(id).unwrap();
+    let close_cancel = session.close_cancel();
+    assert!(!close_cancel.is_cancelled());
+
+    // Closing the tab must cancel both in-flight requests immediately without waiting for either gate.
+    f.st.close_tab_now(id);
+    assert!(close_cancel.is_cancelled(), "close must cancel close_cancel token immediately");
+    assert!(f.st.tabs.get(id).is_none());
+    // Release gates afterwards to ensure neither orphaned task touches the closed session/title.
+    let _ = release_title.send(());
+    let _ = release_summary.send(());
+    std::thread::sleep(Duration::from_millis(150));
+    assert!(session.title().is_none(), "cancelled title must not land after close");
+    drop(session);
+}

@@ -301,6 +301,9 @@ struct Inner {
     events: Events,
     turn: Mutex<Turn>,
     state: Arc<Mutex<State>>,
+    /// Cancelled once when the session closes or is replaced, aborting in-flight title and
+    /// manual summary requests immediately.
+    close_cancel: CancellationToken,
     /// Notified whenever `state.running` transitions to `false`, so close can wait boundedly for
     /// a cancelled turn's last writes before flushing and releasing the history writer.
     turn_done: Condvar,
@@ -799,6 +802,7 @@ impl Session {
             events: _,          // dropped: old pane's event channel ends with old port
             turn: _,            // dropped: switch_model requires !state.running
             state: _,           // carried/waited for via switch_model's exhaustive State destructuring
+            close_cancel: _,    // dropped: old session's in-flight title is cancelled on replacement
             turn_done: _,       // dropped: switch_model requires !state.running
             file,               // carried via file.replace_writer
             undo: _,            // carried: staged undo reloaded from history file
@@ -1143,6 +1147,7 @@ impl Session {
             turn: Mutex::new(Turn { budget: Arc::new(Budget::new(events.clone(), state.clone())), verified: None }),
             events,
             state,
+            close_cancel: CancellationToken::new(),
             turn_done: Condvar::new(),
             file,
             undo,
@@ -1598,6 +1603,7 @@ impl Session {
         next.inner.state.lock().unwrap().quiet = quiet;
         *sealed = true;
         state.closed = true;
+        self.inner.close_cancel.cancel();
         drop(sealed);
         drop(state);
         if let Some(s) = &self.inner.subagents {
@@ -1644,6 +1650,7 @@ impl Session {
         shells.adopt_running(next.inner.tools.context(), running);
         *sealed = true;
         state.closed = true;
+        self.inner.close_cancel.cancel();
         drop(sealed);
         drop(state);
         if let Some(s) = &self.inner.subagents {
@@ -1727,6 +1734,7 @@ impl Session {
         drop(state);
         let inner = self.inner.clone();
         let titling = self.inner.titling.clone();
+        let close_cancel = self.inner.close_cancel.clone();
         let weak = Arc::downgrade(&inner);
         crate::runtime::get().spawn(async move {
             // Its own client, outside the conversation's: under the session's name, this one-off
@@ -1740,10 +1748,15 @@ impl Session {
                 }
             };
             let Ok(client) = provider::build(&config) else { return };
-            let ask = Message::user().with_text(inner.redactor().text(&prompt).into_owned());
+            let asks = [Message::user().with_text(inner.redactor().text(&prompt).into_owned())];
             drop(inner);
-            let Ok((reply, _)) = client.provider.complete(&client.model, TITLER, &[ask], &[]).await else {
-                return;
+            let reply = tokio::select! {
+                biased;
+                _ = close_cancel.cancelled() => return,
+                res = client.provider.complete(&client.model, TITLER, &asks, &[]) => match res {
+                    Ok((reply, _)) => reply,
+                    Err(_) => return,
+                },
             };
             // Only the session that asked still holds its file: one that was replaced on a model
             // change, or that another program wrote to, stays as it is.
@@ -2028,7 +2041,14 @@ impl Session {
     /// An automatic idle writer can overlap a later turn. Stop cancels both,
     /// even if a new prompt immediately reopens automatic admission.
     pub fn idle_summary_cancel(&self) -> CancellationToken {
-        self.inner.state.lock().unwrap().idle_summary.clone()
+        let state = self.inner.state.lock().unwrap();
+        if state.closed { self.inner.close_cancel.clone() } else { state.idle_summary.clone() }
+    }
+
+    /// Cancelled when this session closes (tab close, app exit, or replacement), so in-flight
+    /// manual summary requests abort immediately.
+    pub fn close_cancel(&self) -> CancellationToken {
+        self.inner.close_cancel.clone()
     }
 
     /// Stops the running turn, or leaves the calls that wait for an answer unrun. Messages waiting
@@ -2392,9 +2412,10 @@ impl Session {
             let was_running = state.running;
             let had_asks = !std::mem::take(&mut state.asking).is_empty();
             state.closed = true;
-            // Step 2: cancel requests in progress (summary, active turn, title sees state.closed).
+            // Step 2: cancel requests in progress (summary, active turn, in-flight title).
             // Never call close_asks() here: ordinary close preserves unanswered parent permission
             // questions in history for reopen (only explicit Stop writes interrupted results).
+            self.inner.close_cancel.cancel();
             std::mem::take(&mut state.idle_summary).cancel();
             if let Some(cancel) = &state.cancel {
                 cancel.cancel();
