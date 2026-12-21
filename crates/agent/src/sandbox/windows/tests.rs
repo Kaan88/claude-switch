@@ -73,8 +73,8 @@ fn native_policy_is_explicit() {
         let fs = r.filesystem.unwrap();
         // Only the project folder gets an explicit write grant; temporary files use the container's AC\Temp.
         assert_eq!(fs.readwrite_paths, [r"C:\work space"]);
-        for name in [".git", ".claude", ".mcp.json"] {
-            assert!(fs.readonly_paths.contains(&format!(r"C:\work space\{name}")));
+        for name in [".git", ".claude", ".mcp.json", ".codex", ".agents", ".vscode", ".cargo", ".husky", ".envrc"] {
+            assert!(fs.readonly_paths.contains(&format!(r"C:\work space\{name}")), "missing {name}");
         }
         assert!(!fs.denied_paths.is_empty());
         let n = r.network.unwrap();
@@ -84,9 +84,61 @@ fn native_policy_is_explicit() {
         assert_eq!(ingress.default, action);
         assert_eq!(ingress.host_loopback, action);
     }
-    assert!(protected(Path::new(r"C:\work\.Git\hooks")));
-    assert!(protected(Path::new(r"C:\work\.Claude\agents")));
+    assert!(is_protected_dir(Path::new(r"C:\work\.Git\hooks")));
+    assert!(is_protected_dir(Path::new(r"C:\work\.Claude\agents")));
+    assert!(is_protected_dir(Path::new(r"C:\work\.VSCode")));
+    assert!(is_protected_dir(Path::new(r"C:\work\.Cargo")));
     assert!(policy_with_roots(cwd, false, &[], vec![], &roots, &[]).is_err());
+}
+
+#[test]
+fn nested_repos_worktree_gitdirs_and_auto_run_configs_are_protected() {
+    let root = tempfile::tempdir().unwrap();
+    let project = root.path().join("project");
+    let external_git = root.path().join("main-repo\\.git");
+    let external_wt_git = external_git.join("worktrees\\wt1");
+    std::fs::create_dir_all(&external_wt_git).unwrap();
+    std::fs::write(external_wt_git.join("commondir"), "../..").unwrap();
+
+    // Project itself is a linked worktree whose .git is a file pointing outside project.
+    std::fs::create_dir_all(&project).unwrap();
+    std::fs::write(project.join(".git"), format!("gitdir: {}\n", external_wt_git.display())).unwrap();
+
+    // Nested repo + nested configs + nested worktree whose gitdir is inside project.
+    let sub = project.join("packages\\sub");
+    let internal_git_store = project.join("internal-git-store\\wt");
+    std::fs::create_dir_all(sub.join(".vscode")).unwrap();
+    std::fs::create_dir_all(sub.join(".cargo")).unwrap();
+    std::fs::create_dir_all(sub.join(".claude")).unwrap();
+    std::fs::create_dir_all(&internal_git_store).unwrap();
+    std::fs::write(sub.join(".git"), format!("gitdir: {}\n", internal_git_store.display())).unwrap();
+    std::fs::write(sub.join(".mcp.json"), "{}").unwrap();
+    std::fs::write(sub.join(".envrc"), "echo hi").unwrap();
+
+    // Target directory should be skipped during nested walk.
+    std::fs::create_dir_all(project.join("target\\debug\\.vscode")).unwrap();
+
+    let ro = protected::collect_protected_paths(&project);
+    let has = |p: PathBuf| {
+        let norm = private::normalize_plain_path(&p).unwrap();
+        ro.iter().any(|entry| entry.eq_ignore_ascii_case(&norm))
+    };
+
+    assert!(has(project.join(".git")));
+    assert!(has(project.join(".vscode")));
+    assert!(has(project.join(".cargo")));
+    assert!(has(sub.join(".git")));
+    assert!(has(sub.join(".vscode")));
+    assert!(has(sub.join(".cargo")));
+    assert!(has(sub.join(".claude")));
+    assert!(has(sub.join(".mcp.json")));
+    assert!(has(sub.join(".envrc")));
+    // Nested worktree gitdir inside project must be explicitly protected.
+    assert!(has(std::fs::canonicalize(&internal_git_store).unwrap()));
+    // External worktree gitdir is outside project (already read-only under drive root).
+    let ext_targets = protected::resolve_git_pointer_targets(&project.join(".git"));
+    assert_eq!(ext_targets.len(), 2);
+    assert!(!has(project.join("target\\debug\\.vscode")));
 }
 
 #[test]

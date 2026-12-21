@@ -24,13 +24,19 @@ use windows_sys::Win32::System::WindowsProgramming::DRIVE_FIXED;
 use super::Sandbox;
 
 mod private;
+pub(crate) mod protected;
 pub(crate) mod recovery;
 
 /// Leave off until VM enforcement and the independent review have passed.
 const WINDOWS_AUTO_MODE_APPROVED: bool = false;
+pub(super) const UNAPPROVED_REASON: &str = "Auto mode is not available on Windows yet";
 pub const FLAG: &str = "--native-mxc";
 const REQUEST: &str = "CLAUDE_SWITCH_MXC_REQUEST";
 type Result<T> = std::result::Result<T, String>;
+
+pub(super) const fn approved() -> bool {
+    WINDOWS_AUTO_MODE_APPROVED
+}
 
 // Check the linked SDK's generated values, including when built outside the
 // workspace where Cargo might not have read .cargo/config.toml.
@@ -224,9 +230,8 @@ fn local_dir(path: &Path) -> Result<PathBuf> {
     Ok(folder)
 }
 
-fn protected(path: &Path) -> bool {
-    path.components()
-        .any(|part| [".git", ".claude", ".mcp.json"].iter().any(|name| part.as_os_str().eq_ignore_ascii_case(name)))
+fn is_protected_dir(path: &Path) -> bool {
+    protected::is_protected_path(path)
 }
 
 /// Both Bash and Shells use this wrapper. The original filtered environment
@@ -234,7 +239,7 @@ fn protected(path: &Path) -> bool {
 pub(super) fn command(sandbox: &Sandbox, cmd: Command) -> Result<Command> {
     let [folder] = sandbox.writable.as_slice() else { return Err("MXC needs one project folder.".into()) };
     let cwd = local_dir(cmd.get_current_dir().ok_or("The sandbox has no working folder.")?)?;
-    if cwd != local_dir(folder)? || protected(&cwd) {
+    if cwd != local_dir(folder)? || is_protected_dir(&cwd) {
         return Err("The working folder is protected or differs from the tab's folder.".into());
     }
     let env_snapshot: Vec<(String, String)> =
@@ -291,7 +296,7 @@ fn run() -> Result<i32> {
     let (expected, network, argv): (String, bool, Vec<String>) =
         serde_json::from_str(&encoded).map_err(|_| "Invalid MXC request.")?;
     let cwd = local_dir(&std::env::current_dir().map_err(|_| "Cannot read the working folder.")?)?;
-    if cwd != Path::new(&expected) || protected(&cwd) {
+    if cwd != Path::new(&expected) || is_protected_dir(&cwd) {
         return Err("The sandbox's working folder changed.".into());
     }
     let _ = recovery::recover_abandoned();
@@ -332,7 +337,10 @@ fn environment() -> Result<Vec<(String, String)>> {
 /// `TMP` and `TMPDIR` to the container's `AC\Temp` on entry). Keeps `TEMP` and
 /// `TMP` present so PSEC redirects both to the container's own `AC\Temp`; the
 /// host temp folder receives no write grant.
-fn environment_from(vars: Vec<(std::ffi::OsString, std::ffi::OsString)>, fallback_temp: &Path) -> Result<Vec<(String, String)>> {
+fn environment_from(
+    vars: Vec<(std::ffi::OsString, std::ffi::OsString)>,
+    fallback_temp: &Path,
+) -> Result<Vec<(String, String)>> {
     let mut out = Vec::new();
     for (k, v) in vars {
         if [REQUEST, "TMPDIR"].iter().any(|name| k.eq_ignore_ascii_case(name)) {
@@ -380,11 +388,9 @@ fn policy_with_roots(
         return Err("Cannot enumerate local drives.".into());
     }
     let mut read: Vec<_> = (0..26).filter(|i| mask & (1 << i) != 0).filter_map(|i| drive_root(b'A' + i)).collect();
-    // Protect the entire .git directory, including config and hooks. Granting
-    // a narrower writable exception under it would override this restriction.
-    for name in [".git", ".claude", ".mcp.json"] {
-        read.push(unicode(cwd.join(name).as_os_str())?.to_owned());
-    }
+    // Protect project files and directories that programs outside the sandbox execute
+    // (Git hooks/config, agent configs, IDE tasks, Cargo config, nested repos and worktrees).
+    read.extend(protected::collect_protected_paths(cwd));
     let folder = unicode(cwd.as_os_str())?.to_owned();
     let action = if network { NetworkAction::Allow } else { NetworkAction::Deny };
     let mut config = ProcessContainerConfig::default();

@@ -127,10 +127,7 @@ impl KnownRoots {
     pub(super) fn from_env_only(env: &[(String, String)]) -> Self {
         let mut roots = Self::default();
         let get = |name: &str| {
-            env.iter()
-                .rev()
-                .find(|(k, v)| k.eq_ignore_ascii_case(name) && !v.trim().is_empty())
-                .map(|(_, v)| v.trim())
+            env.iter().rev().find(|(k, v)| k.eq_ignore_ascii_case(name) && !v.trim().is_empty()).map(|(_, v)| v.trim())
         };
         for key in ["USERPROFILE", "HOME"] {
             if let Some(val) = get(key) {

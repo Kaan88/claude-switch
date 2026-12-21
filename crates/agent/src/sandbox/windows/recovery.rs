@@ -85,15 +85,8 @@ impl ContainerGuard {
         let (sid, moniker, child_start_ft) = inspect_container_child(child_pid)?;
         let launcher_pid = std::process::id();
         let launcher_start_ft = process_creation_time(launcher_pid)?;
-        let record = ContainerRecord {
-            moniker,
-            sid,
-            launcher_pid,
-            launcher_start_ft,
-            child_pid,
-            child_start_ft,
-            scratch: None,
-        };
+        let record =
+            ContainerRecord { moniker, sid, launcher_pid, launcher_start_ft, child_pid, child_start_ft, scratch: None };
         if !validate_record_shape(&record) {
             return None;
         }
@@ -207,7 +200,8 @@ impl RecoveryOps for SystemOps {
                 // Fail closed: if we cannot verify inactivity, treat as active so we never delete a live container.
                 return true;
             }
-            let mut entry = PROCESSENTRY32W { dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32, ..Default::default() };
+            let mut entry =
+                PROCESSENTRY32W { dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32, ..Default::default() };
             let mut ok = Process32FirstW(snap, &mut entry);
             let mut found = false;
             while ok != 0 {
@@ -231,11 +225,7 @@ impl RecoveryOps for SystemOps {
         let hr = unsafe { DeleteAppContainerProfile(wide.as_ptr()) };
         const HR_FILE_NOT_FOUND: i32 = (0x8007_0000u32 | ERROR_FILE_NOT_FOUND) as i32;
         const HR_PATH_NOT_FOUND: i32 = (0x8007_0000u32 | ERROR_PATH_NOT_FOUND) as i32;
-        if hr == 0 || hr == HR_FILE_NOT_FOUND || hr == HR_PATH_NOT_FOUND {
-            Ok(())
-        } else {
-            Err(hr)
-        }
+        if hr == 0 || hr == HR_FILE_NOT_FOUND || hr == HR_PATH_NOT_FOUND { Ok(()) } else { Err(hr) }
     }
 
     fn mapping_exists(&self, sid: &str) -> bool {

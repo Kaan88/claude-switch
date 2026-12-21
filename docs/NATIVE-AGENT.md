@@ -146,12 +146,16 @@ skills, and the tools of the tab's MCP servers.
   keep the reader's place.
 - **CLI sign-in:** Commands run without provider key variables. If a CLI uses one of those variables
   to sign in, set up that CLI's own sign-in or credential mechanism before using it from a native tab.
-- **Auto mode** runs commands in a sandbox on supported Linux and macOS systems.
-  Commands can read almost all your files, including browser profiles, SSH files and
-  Switch's own settings and sessions. They can write in the project and in the system's
-  shared temporary folders (such as `/tmp`). If you allow network access, commands can send what they read and accept
-  incoming connections. [Windows auto mode](NATIVE-WINDOWS-SANDBOX.md) is unavailable
-  in this release.
+- **Auto mode** runs commands in a sandbox on supported Linux and macOS systems, switched on per
+  tab in the tab's `⋯` menu or in Settings › Native agent (off by default and off after restore on
+  Windows). On Linux and macOS, commands can read almost all your files, including browser profiles,
+  SSH files and Switch's own settings and sessions, and can write in the project and shared
+  temporary folders (such as `/tmp`). If you allow network access, commands can send what they read
+  and accept incoming connections. When a sandboxed command fails because of the sandbox, Bash
+  explains why so the model can ask once to run it outside the sandbox instead of retrying in a
+  loop. [Windows auto mode](NATIVE-WINDOWS-SANDBOX.md) remains unavailable pending disposable-VM
+  verification and owner approval; its availability check runs off the window thread only when a
+  user first switches it on.
 - **Background commands** show in the Shells panel (see "Background work").
 - **Commands run unattended.** Input is closed, PowerShell is noninteractive, and common pager,
   editor, Git and SSH credential prompts are disabled. Pass required input as arguments or through

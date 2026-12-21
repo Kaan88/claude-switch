@@ -91,7 +91,7 @@ Nothing is released or tagged; that is the owner's call after the Fable review.
 | | Item | State |
 |---|---|---|
 | | Sandbox for commands with a per-tab auto mode (E11, owner said start 2026-12-19): Linux (Landlock and seccomp) and macOS (sandbox-exec) | merged |
-| | [Windows sandbox](NATIVE-WINDOWS-SANDBOX.md) with Microsoft MXC ProcessContainer | off pending approval |
+| | [Windows sandbox](NATIVE-WINDOWS-SANDBOX.md) with Microsoft MXC ProcessContainer | off pending VM run and owner approval; single container `AC\Temp`, private-folder `denied_paths`, per-container crash/power-loss recovery, whole-job memory and process limits, nested/worktree read-only configs, refusal hints, lazy tab-menu and Settings switch, and `tools/vm-auto-mode.ps1` built |
 | | Headless binary on `crates/agent`, for claude-workers as an engine: `claude-switch-headless` ([NATIVE-AGENT-HEADLESS.md](NATIVE-AGENT-HEADLESS.md)). The bridge's side is separate work | built, with one writer per session, tests for recovering tool results before continuing, and a check for staged undo before sending |
 | | Native submission recovery with one ID from checkpoint to history | built, with queued prompts recovered for review and recorded prompts skipped |
 | | Global instructions and skills of Switch's own, with notices about long files (E13) | built, in review; automatic loads share the session's checks, startup has a bounded global read, model picks wait through startup, retry and restored approvals, and rebuilds preserve the prompt |

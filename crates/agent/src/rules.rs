@@ -294,7 +294,12 @@ impl Rules {
                 // What starts programs or changes the agent's own commands and agents always asks:
                 // a project's MCP servers, Claude Code's folder and the shared `.agents`.
                 let lower = rel.to_ascii_lowercase();
-                if cfg!(windows) && self.auto && (lower == ".git" || lower.starts_with(".git/")) {
+                #[cfg(windows)]
+                if self.auto
+                    && lower
+                        .split('/')
+                        .any(|part| crate::sandbox::windows::protected::is_protected_name(std::ffi::OsStr::new(part)))
+                {
                     return false;
                 }
                 let top = lower.split('/').next().unwrap_or_default();
@@ -632,6 +637,20 @@ mod tests {
         assert!(!rules.allows(&cwd, Shell::PowerShell, "Bash", &input));
         assert!(rules.allows_only_sandboxed(&cwd, Shell::PowerShell, "Bash", &json!({"command":"git status"})));
         assert!(!rules.allows(&cwd, Shell::PowerShell, "Edit", &json!({"file_path":".git/hooks/pre-commit"})));
+        for protected in [
+            ".vscode/tasks.json",
+            ".cargo/config.toml",
+            ".codex/config.toml",
+            ".husky/pre-commit",
+            ".envrc",
+            "sub/.git/config",
+            "sub/.vscode/tasks.json",
+            "sub/.cargo/config.toml",
+            "sub/.mcp.json",
+        ] {
+            assert!(!rules.allows(&cwd, Shell::PowerShell, "Write", &json!({"file_path": protected})), "{protected}");
+        }
+        assert!(rules.allows(&cwd, Shell::PowerShell, "Write", &json!({"file_path": "src/lib.rs"})));
     }
 
     #[test]

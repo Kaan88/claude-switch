@@ -9,24 +9,47 @@ use claude_switch_core::compact::{AutoHandover, ContinueIn, HardPoint};
 
 #[test]
 fn auto_menu_explains_permissions_before_opt_in() {
-    let off = auto_menu(Err("Auto mode is not available on Windows yet".into()), true, true);
-    assert_eq!(off.len(), 1);
-    assert!(!off[0].enabled && !off[0].checked);
-    if cfg!(windows) {
-        assert_eq!(off[0].label, "Auto mode is not available on Windows yet");
+    use claude_switch_agent::sandbox::Availability;
+    for reason in [
+        "Auto mode is not available on Windows yet",
+        "Windows is too old for auto mode (ProcessContainer unavailable)",
+        "Sign in to Windows to load your user profile",
+        "Windows sandbox file check failed",
+    ] {
+        let off = auto_menu(Availability::Unavailable(reason.into()), false, true, true);
+        assert_eq!(off.len(), 1);
+        assert!(!off[0].enabled && !off[0].checked);
+        assert_eq!(off[0].label, reason);
     }
-    for auto in [false, true] {
-        let rows = auto_menu(Ok(()), auto, false);
-        let text = rows.iter().map(|row| row.label.as_str()).collect::<Vec<_>>().join(" ");
-        for warning in [
-            "read almost all your files",
-            "browser profiles, SSH files, Switch settings and sessions",
-            "write in the project and shared temporary folders",
-            "send what they read and accept connections",
-        ] {
-            assert!(text.contains(warning));
+    let checking = auto_menu(Availability::Unchecked, true, false, false);
+    assert_eq!(checking.len(), 1);
+    assert!(!checking[0].enabled && checking[0].label.contains("Checking"));
+
+    for state in [Availability::Unchecked, Availability::Ready] {
+        for auto in [false, true] {
+            let rows = auto_menu(state.clone(), false, auto, false);
+            let text = rows.iter().map(|row| row.label.as_str()).collect::<Vec<_>>().join(" ");
+            if cfg!(windows) {
+                for warning in [
+                    "project and container temp folder",
+                    "Private user folders, browser profiles, SSH and Switch files are blocked",
+                    ".git, .claude, .mcp.json, .vscode, .cargo",
+                    "send what they read and accept connections",
+                ] {
+                    assert!(text.contains(warning), "{text}");
+                }
+            } else {
+                for warning in [
+                    "read almost all your files",
+                    "browser profiles, SSH files, Switch settings and sessions",
+                    "write in the project and shared temporary folders",
+                    "send what they read and accept connections",
+                ] {
+                    assert!(text.contains(warning), "{text}");
+                }
+            }
+            assert_eq!(rows.iter().find(|row| row.id == NATIVE_NETWORK).unwrap().enabled, auto);
         }
-        assert_eq!(rows.iter().find(|row| row.id == NATIVE_NETWORK).unwrap().enabled, auto);
     }
 }
 

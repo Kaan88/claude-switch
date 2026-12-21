@@ -76,6 +76,8 @@ const ALLOWED: u32 = 15100;
 /// The browser switch: Browse in Switch's MCP list, on or off.
 pub(super) const BROWSER: u32 = 15095;
 pub(super) const GOAL_REVIEWER: u32 = 15097;
+pub(super) const AUTO_TAB: u32 = 15098;
+pub(super) const AUTO_NETWORK_TAB: u32 = 15099;
 const SHOWN_ALLOWED: usize = 300;
 
 /// A search provider's rows (M5 L9): `SEARCH_FIRST + place * SEARCH_STRIDE + part`.
@@ -106,6 +108,7 @@ pub(super) enum Done {
 const SIGN_IN_LIMIT: std::time::Duration = std::time::Duration::from_secs(300);
 
 type WindowEdits = HashMap<(usize, String), (Instant, Option<u64>)>;
+type AutoCheckJob = (Option<u64>, Job<Result<(), String>>);
 
 /// The page's state that is not a setting.
 #[derive(Default)]
@@ -149,6 +152,8 @@ pub(crate) struct Read {
     pub(super) files: native_instructions::Files,
     /// The running read or test: the endpoint's name and its job.
     pub(super) job: Option<(String, Job<Done>)>,
+    /// Background auto-mode availability check (tab ID to enable once ready, if any).
+    pub(crate) auto_check: Option<AutoCheckJob>,
     revoking: Vec<Job<Result<(), String>>>,
     model_job_endpoint: Option<(Endpoint, usize)>,
     credentials: key_jobs::Queue,
@@ -180,7 +185,7 @@ pub(super) fn owns(id: u32) -> bool {
         || id >= FIRST
         || (RULE..RULE + SHOWN_RULES as u32).contains(&id)
         || (MCP_FIRST..=BROWSER).contains(&id)
-        || id == GOAL_REVIEWER
+        || matches!(id, GOAL_REVIEWER | AUTO_TAB | AUTO_NETWORK_TAB)
         || (ALLOWED..ALLOWED + SHOWN_ALLOWED as u32).contains(&id)
         || (SEARCH_FIRST..=ADD_SEARCH).contains(&id)
         || native_instructions::owns(id)
@@ -276,6 +281,7 @@ pub(super) fn rows(st: &AppState) -> Vec<Row> {
     }
     rows.extend(native_providers::add_rows(st));
     rows.push(Row::choice(GOAL_REVIEWER, "Goal reviewer", &names, selected).help("Use the tab’s endpoint."));
+    rows.extend(auto_mode_rows(st));
     rows.extend(native_instructions::rows(st));
     rows.extend(rule_rows(st));
     rows.extend(mcp_rows(st));
@@ -877,6 +883,64 @@ fn sign_out(st: &mut AppState, name: &str) {
     st.native_page.signed_in.remove(name);
 }
 
+fn active_native_tab(st: &AppState) -> Option<(u64, bool, bool)> {
+    let id = st.tabs.active?;
+    let native = st.tabs.get(id)?.native.as_ref()?;
+    Some((id, native.auto, native.network))
+}
+
+fn auto_mode_rows(st: &AppState) -> Vec<Row> {
+    let active = active_native_tab(st).map(|(_, auto, network)| (auto, network));
+    auto_mode_rows_for(claude_switch_agent::sandbox::cached_availability(), st.native_page.auto_check.is_some(), active)
+}
+
+fn auto_mode_rows_for(
+    availability: claude_switch_agent::sandbox::Availability,
+    checking: bool,
+    active_native: Option<(bool, bool)>,
+) -> Vec<Row> {
+    use claude_switch_agent::sandbox::Availability;
+    let mut rows = vec![Row::header("Auto mode")];
+    if checking {
+        rows.push(Row::header("Checking auto mode availability…"));
+        return rows;
+    }
+    match availability {
+        Availability::Unavailable(reason) => {
+            rows.push(Row::header(reason));
+        }
+        Availability::Unchecked => match active_native {
+            Some((auto, _)) => {
+                rows.push(
+                    Row::toggle(AUTO_TAB, "Auto mode for this tab", auto)
+                        .help("Off by default and off after restore. Switching it on runs a one-time sandbox check."),
+                );
+            }
+            None => {
+                rows.push(Row::action(AUTO_TAB, "Off by default per tab; switch on in a tab’s ⋯ menu", "Check"));
+            }
+        },
+        Availability::Ready => match active_native {
+            Some((auto, network)) => {
+                rows.push(
+                    Row::toggle(AUTO_TAB, "Auto mode for this tab", auto)
+                        .help("Runs commands in a sandbox without asking. Off by default and off after restore."),
+                );
+                if auto {
+                    rows.push(
+                        Row::toggle(AUTO_NETWORK_TAB, "Allow network access in auto mode", network)
+                            .help("Lets sandboxed commands connect to the network and localhost."),
+                    );
+                }
+            }
+            None => {
+                rows.push(Row::header("Available: off by default, switch it on per tab in the tab’s ⋯ menu"));
+            }
+        },
+    }
+    rows
+}
+
 /// The saved rules, newest last, each with Remove.
 fn rule_rows(st: &AppState) -> Vec<Row> {
     let rules = &st.config.native_agent.rules;
@@ -937,6 +1001,19 @@ pub(super) fn apply(st: &mut AppState, id: u32, value: Option<Value>) {
                 Some(r)
             };
             save(st);
+        }
+        (AUTO_TAB, Some(Value::Bool(_))) => {
+            if let Some((id, _, _)) = active_native_tab(st) {
+                st.toggle_native_auto(id);
+            }
+        }
+        (AUTO_TAB, None) => {
+            st.start_native_auto_check(None);
+        }
+        (AUTO_NETWORK_TAB, Some(Value::Bool(_))) => {
+            if let Some((id, _, _)) = active_native_tab(st) {
+                st.toggle_native_network(id);
+            }
         }
         (id, value) if (native_providers::PICK..native_providers::ADD_ROWS_END).contains(&id) => {
             if !native_providers::new_change(st, id, value) {
@@ -1239,7 +1316,34 @@ pub(crate) fn take_job(st: &mut AppState) -> bool {
         }
         revoked = true;
     }
-    revoked | key_jobs::take(st) | take_endpoint_job(st)
+    revoked | key_jobs::take(st) | take_endpoint_job(st) | take_auto_check_job(st)
+}
+
+fn take_auto_check_job(st: &mut AppState) -> bool {
+    let Some(result) = st.native_page.auto_check.as_ref().and_then(|(_, job)| job.finished()) else {
+        return false;
+    };
+    let (tab_id, _) = st.native_page.auto_check.take().unwrap();
+    match result {
+        Some(Ok(())) => {
+            if let Some(id) = tab_id
+                && let Some(native) = st.tabs.get_mut(id).and_then(|t| t.native.as_mut())
+            {
+                native.auto = true;
+                st.sync_native_rules();
+                st.opencode_chat_wake()();
+                st.autosave_soon(Instant::now());
+            }
+        }
+        Some(Err(why)) => {
+            st.note("Auto mode is not available", why);
+        }
+        None => {
+            st.note("Auto mode is not available", "The sandbox check did not finish.".into());
+        }
+    }
+    refresh(st);
+    true
 }
 
 fn take_endpoint_job(st: &mut AppState) -> bool {
@@ -1916,5 +2020,34 @@ mod tests {
         apply(&mut st, id(0, TEST), None);
         wait(&mut st);
         assert_eq!(st.native_page.notes["Claude"], "Test: answered");
+    }
+
+    #[test]
+    fn auto_mode_settings_rows_cover_all_states_and_reasons() {
+        use claude_switch_agent::sandbox::Availability;
+        for reason in [
+            "Auto mode is not available on Windows yet",
+            "Windows is too old for auto mode (ProcessContainer unavailable)",
+            "Sign in to Windows to load your user profile",
+            "Windows sandbox file check failed",
+        ] {
+            let rows = auto_mode_rows_for(Availability::Unavailable(reason.into()), false, Some((false, false)));
+            assert!(rows.iter().all(|r| r.id().is_none()));
+            assert!(rows.len() == 2);
+        }
+        let checking = auto_mode_rows_for(Availability::Unchecked, true, Some((false, false)));
+        assert!(checking.iter().all(|r| r.id().is_none()));
+
+        let unchecked_tab = auto_mode_rows_for(Availability::Unchecked, false, Some((false, false)));
+        assert!(unchecked_tab.iter().any(|r| r.id() == Some(AUTO_TAB)));
+        assert!(!unchecked_tab.iter().any(|r| r.id() == Some(AUTO_NETWORK_TAB)));
+
+        let ready_off = auto_mode_rows_for(Availability::Ready, false, Some((false, false)));
+        assert!(ready_off.iter().any(|r| r.id() == Some(AUTO_TAB)));
+        assert!(!ready_off.iter().any(|r| r.id() == Some(AUTO_NETWORK_TAB)));
+
+        let ready_on = auto_mode_rows_for(Availability::Ready, false, Some((true, false)));
+        assert!(ready_on.iter().any(|r| r.id() == Some(AUTO_TAB)));
+        assert!(ready_on.iter().any(|r| r.id() == Some(AUTO_NETWORK_TAB)));
     }
 }

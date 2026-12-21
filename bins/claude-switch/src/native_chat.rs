@@ -754,9 +754,14 @@ impl Inner {
             }
             return;
         }
-        let save = if masked || subagent.is_some() {
+        let auto_outside_windows = cfg!(windows)
+            && name == claude_switch_agent::tools::bash::NAME
+            && claude_switch_agent::tools::bash::outside(&input)
+            && self.session.rules().read().unwrap().auto;
+        let save = if masked || subagent.is_some() || auto_outside_windows {
             // A subagent's card offers no Always: the rule would be the tab's, decided on a
-            // call the user may not be reading closely.
+            // call the user may not be reading closely. On Windows, a saved rule cannot
+            // authorize leaving the sandbox in auto mode, so offer Once / For this session only.
             Vec::new()
         } else {
             claude_switch_agent::rules::Rules::would_save(

@@ -31,10 +31,19 @@ pub fn outside(input: &Value) -> bool {
     }
 }
 
+#[cfg(not(windows))]
 const SANDBOX_NOTE: &str = " When the user has the tab in auto mode, commands run in a sandbox without asking: \
      only the working folder and the temporary folders can be written, and the network is off unless the user \
      allowed it. If a command fails because of the sandbox, run it again with outside_sandbox set to true and \
      say why in description; the user is asked first.";
+
+#[cfg(windows)]
+const SANDBOX_NOTE: &str = " When the user has the tab in auto mode, commands run in a sandbox without asking: \
+     only the working folder and its temporary folder are writable, project metadata and config files (such as \
+     .git, .claude, .mcp.json, .vscode, .cargo) are read-only, private user folders are blocked, and the network \
+     is off unless the user allowed it. If a command fails because of the sandbox (for example git commit, a write \
+     outside the folder, or network off), do not retry it unchanged: run it again with outside_sandbox set to true \
+     and say why in description; the user is asked first.";
 
 /// Added where the model hears of the end of background work.
 const WAKE_NOTE: &str = " A command still running at its timeout is not ended: it moves to the background. You are told \
@@ -56,8 +65,8 @@ pub fn description(wake: bool) -> String {
              commands, to read and search files."
     };
     // Said where a sandbox exists, the same in and out of auto mode, so the tool list stays
-    // the same when the user flips it.
-    let sandbox = if crate::sandbox::available().is_ok() { SANDBOX_NOTE } else { "" };
+    // the same when the user flips it. On Windows this avoids probing MXC at startup.
+    let sandbox = if crate::sandbox::note_included() { SANDBOX_NOTE } else { "" };
     format!("{base} {NO_INPUT}{}{sandbox}", if wake { WAKE_NOTE } else { "" })
 }
 
@@ -128,11 +137,116 @@ pub(crate) async fn run_in_step(
             Err(format!("{text}\n\nThe command did not finish in {} seconds and was ended.", timeout.as_secs()))
         }
         Some(Ending::Exit(0)) => Ok(if text.trim().is_empty() { "(no output)".into() } else { text }),
-        Some(Ending::Exit(code)) if text.trim().is_empty() => Err(format!("Exit code {code}. {NO_INPUT}")),
-        Some(Ending::Exit(code)) => Err(format!("{text}\n\nExit code {code}")),
+        Some(Ending::Exit(code)) => {
+            let note = sandbox.as_ref().and_then(|sb| sandbox_failure_note(sb, code, &text));
+            match (text.trim().is_empty(), note) {
+                (true, Some(note)) => Err(format!("Exit code {code}.\n\n{note}")),
+                (true, None) => Err(format!("Exit code {code}. {NO_INPUT}")),
+                (false, Some(note)) => Err(format!("{text}\n\nExit code {code}\n\n{note}")),
+                (false, None) => Err(format!("{text}\n\nExit code {code}")),
+            }
+        }
         Some(Ending::Failed(e)) => Err(format!("{text}\n\nThe command could not be waited for: {e}")),
         _ => Err(format!("{text}\n\nThe command was ended.")),
     }
+}
+
+/// Returns a clear explanation and one-step guidance when a sandboxed command
+/// appears to have been refused by the sandbox, so the model asks the user to
+/// run it with `outside_sandbox: true` instead of retrying in a loop.
+pub(crate) fn sandbox_failure_note(sandbox: &crate::sandbox::Sandbox, code: i32, text: &str) -> Option<&'static str> {
+    if code == 0 {
+        return None;
+    }
+    let lower = text.to_ascii_lowercase();
+    if code == 125 && (lower.contains("mxc command failed") || lower.contains("processcontainer")) {
+        return Some(
+            "The sandbox could not run this command. Do not retry it unchanged; if it needs to run outside the \
+             sandbox, call Bash again with outside_sandbox set to true and say why in description so the user can \
+             approve it.",
+        );
+    }
+    let access_denied = [
+        "access is denied",
+        "access to the path",
+        "unauthorizedaccessexception",
+        "permission denied",
+        "read-only file system",
+        "operation not permitted",
+        "eperm",
+        "eacces",
+        "-2147024891",
+        "0x80070005",
+    ]
+    .iter()
+    .any(|needle| lower.contains(needle));
+
+    let metadata_hit = [
+        ".git",
+        ".claude",
+        ".mcp.json",
+        ".vscode",
+        ".cargo",
+        ".codex",
+        ".agents",
+        ".husky",
+        ".githooks",
+        ".envrc",
+        "index.lock",
+    ]
+    .iter()
+    .any(|needle| lower.contains(needle));
+
+    if access_denied && metadata_hit {
+        return Some(
+            "This command failed in the sandbox because project metadata and config files (such as .git, .claude, \
+             .mcp.json, .vscode, .cargo) are read-only. Do not retry it unchanged; call Bash again with \
+             outside_sandbox set to true and say why in description so the user can approve it.",
+        );
+    }
+
+    if !sandbox.network {
+        let network_error = [
+            "could not resolve",
+            "no such host",
+            "name or service not known",
+            "temporary failure in name resolution",
+            "failed to connect",
+            "connection refused",
+            "network is unreachable",
+            "socketexception",
+            "unable to connect",
+            "curl: (6)",
+            "curl: (7)",
+            "winhttp",
+            "access a socket in a way forbidden",
+            "wsaeacces",
+        ]
+        .iter()
+        .any(|needle| lower.contains(needle))
+            || (access_denied
+                && ["socket", "tcp", "udp", "http://", "https://", "connect", "dns"]
+                    .iter()
+                    .any(|needle| lower.contains(needle)));
+        if network_error {
+            return Some(
+                "This command failed in the sandbox because network access is off. Do not retry it unchanged; either \
+                 ask the user to allow network access for this tab or call Bash again with outside_sandbox set to \
+                 true and say why in description.",
+            );
+        }
+    }
+
+    if access_denied {
+        return Some(
+            "This command failed because of the sandbox (only the working folder and its temporary folder are \
+             writable, and private folders are blocked). Do not retry it unchanged; if it needs access outside the \
+             sandbox, call Bash again with outside_sandbox set to true and say why in description so the user can \
+             approve it.",
+        );
+    }
+
+    None
 }
 
 struct EndOnDrop(Option<Arc<super::shells::Background>>);
@@ -449,7 +563,8 @@ pub(crate) mod tree {
     }
 
     fn total_physical_memory_bytes() -> u64 {
-        let mut status = MEMORYSTATUSEX { dwLength: std::mem::size_of::<MEMORYSTATUSEX>() as u32, ..Default::default() };
+        let mut status =
+            MEMORYSTATUSEX { dwLength: std::mem::size_of::<MEMORYSTATUSEX>() as u32, ..Default::default() };
         // SAFETY: `status.dwLength` is initialized to the exact struct size.
         if unsafe { GlobalMemoryStatusEx(&mut status) } != 0 && status.ullTotalPhys > 0 {
             status.ullTotalPhys
@@ -603,8 +718,7 @@ pub(crate) mod tree {
             let mut info = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
             info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
             if let Some(limits) = limits {
-                info.BasicLimitInformation.LimitFlags |=
-                    JOB_OBJECT_LIMIT_ACTIVE_PROCESS | JOB_OBJECT_LIMIT_JOB_MEMORY;
+                info.BasicLimitInformation.LimitFlags |= JOB_OBJECT_LIMIT_ACTIVE_PROCESS | JOB_OBJECT_LIMIT_JOB_MEMORY;
                 info.BasicLimitInformation.ActiveProcessLimit = limits.max_processes;
                 info.JobMemoryLimit = limits.max_memory_bytes;
             }
@@ -788,5 +902,58 @@ pub(crate) mod tree {
                 CloseHandle(grand_h);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod failure_note_tests {
+    use super::sandbox_failure_note;
+    use crate::sandbox::Sandbox;
+    use std::path::PathBuf;
+
+    fn sb(network: bool) -> Sandbox {
+        Sandbox { writable: vec![PathBuf::from("work")], network }
+    }
+
+    #[test]
+    fn explains_git_commit_and_protected_metadata_refusal() {
+        let note = sandbox_failure_note(
+            &sb(false),
+            128,
+            "fatal: Unable to create 'C:/work/.git/index.lock': Permission denied",
+        )
+        .unwrap();
+        assert!(note.contains(".git") && note.contains("outside_sandbox"), "{note}");
+    }
+
+    #[test]
+    fn explains_network_off_refusal_and_ignores_when_network_is_on() {
+        for err in [
+            "curl: (7) Failed to connect to 1.1.1.1 port 443",
+            "SocketException: An attempt was made to access a socket in a way forbidden by its access permissions",
+            "No such host is known",
+        ] {
+            let note = sandbox_failure_note(&sb(false), 1, err).unwrap();
+            assert!(note.contains("network access is off") && note.contains("outside_sandbox"), "{err} -> {note}");
+        }
+        assert!(sandbox_failure_note(&sb(true), 7, "curl: (7) Failed to connect to 1.1.1.1").is_none());
+    }
+
+    #[test]
+    fn explains_write_outside_and_launcher_refusal_without_flagging_normal_failures() {
+        let write_note = sandbox_failure_note(
+            &sb(true),
+            1,
+            "UnauthorizedAccessException: Access to the path 'C:\\outside\\file.txt' is denied.",
+        )
+        .unwrap();
+        assert!(write_note.contains("outside_sandbox") && write_note.contains("working folder"), "{write_note}");
+
+        let launch_note =
+            sandbox_failure_note(&sb(false), 125, "MXC command failed: ProcessContainer could not start").unwrap();
+        assert!(launch_note.contains("could not run") && launch_note.contains("outside_sandbox"), "{launch_note}");
+
+        assert!(sandbox_failure_note(&sb(false), 101, "error[E0425]: cannot find value `x`").is_none());
+        assert!(sandbox_failure_note(&sb(false), 0, "Access is denied").is_none());
     }
 }

@@ -292,7 +292,11 @@ impl AppState {
     pub(crate) fn native_rules(&self, folder: &Path, native: &NativeTab) -> claude_switch_agent::rules::Rules {
         let (commands, paths) = self.config.native_agent.rules_for(folder);
         let mut rules = claude_switch_agent::rules::Rules::new(&commands, &paths, native.edits);
-        rules.auto = native.auto && claude_switch_agent::sandbox::available().is_ok();
+        rules.auto = native.auto
+            && matches!(
+                claude_switch_agent::sandbox::cached_availability(),
+                claude_switch_agent::sandbox::Availability::Ready
+            );
         rules.auto_network = native.network;
         rules.private = self.native_private_folders().iter().map(|p| p.to_string_lossy().into_owned()).collect();
         rules
@@ -646,16 +650,51 @@ impl AppState {
     }
 
     /// The tab's auto mode: commands run unasked in the sandbox (decision E11).
+    /// On Windows, the first opt-in runs the availability check off the window thread.
     pub(crate) fn toggle_native_auto(&mut self, id: u64) {
-        if let Err(why) = claude_switch_agent::sandbox::available() {
-            self.note("Auto mode is not available", why);
+        let already_on = self.tabs.get(id).and_then(|t| t.native.as_ref()).is_some_and(|n| n.auto);
+        if already_on {
+            if let Some(native) = self.tabs.get_mut(id).and_then(|t| t.native.as_mut()) {
+                native.auto = false;
+            }
+            self.sync_native_rules();
+            self.opencode_chat_wake()();
+            self.autosave_soon(Instant::now());
             return;
         }
-        let Some(native) = self.tabs.get_mut(id).and_then(|t| t.native.as_mut()) else { return };
-        native.auto = !native.auto;
-        self.sync_native_rules();
-        self.opencode_chat_wake()();
-        self.autosave_soon(Instant::now());
+        match claude_switch_agent::sandbox::cached_availability() {
+            claude_switch_agent::sandbox::Availability::Ready => {
+                let Some(native) = self.tabs.get_mut(id).and_then(|t| t.native.as_mut()) else { return };
+                native.auto = true;
+                self.sync_native_rules();
+                self.opencode_chat_wake()();
+                self.autosave_soon(Instant::now());
+            }
+            claude_switch_agent::sandbox::Availability::Unavailable(why) => {
+                self.note("Auto mode is not available", why);
+            }
+            claude_switch_agent::sandbox::Availability::Unchecked => {
+                self.start_native_auto_check(Some(id));
+            }
+        }
+    }
+
+    /// Runs the one-time sandbox availability check on a background thread so the window never blocks.
+    pub(crate) fn start_native_auto_check(&mut self, tab_id: Option<u64>) {
+        if let Some((pending, _)) = &mut self.native_page.auto_check {
+            if tab_id.is_some() {
+                *pending = tab_id;
+            }
+            return;
+        }
+        match mdshared_app::job::Job::start(self.wake_fn(), |_, _| claude_switch_agent::sandbox::available()) {
+            Ok(job) => {
+                self.native_page.auto_check = Some((tab_id, job));
+            }
+            Err(e) => {
+                self.note("Auto mode is not available", format!("Could not start the sandbox check: {e}"));
+            }
+        }
     }
 
     /// Whether auto mode's sandbox lets commands use the network.
@@ -1154,7 +1193,8 @@ impl AppState {
                 .checked(native.is_some_and(|n| n.edits)),
         ]);
         items.extend(auto_menu(
-            claude_switch_agent::sandbox::available(),
+            claude_switch_agent::sandbox::cached_availability(),
+            self.native_page.auto_check.is_some(),
             native.is_some_and(|n| n.auto),
             native.is_some_and(|n| n.network),
         ));
@@ -1813,20 +1853,42 @@ pub(crate) const NATIVE_AUTO: u32 = 100_033;
 pub(crate) const NATIVE_NETWORK: u32 = 100_034;
 pub(crate) const NATIVE_WORKTREE: u32 = 100_035;
 
-fn auto_menu(availability: Result<(), String>, auto: bool, network: bool) -> Vec<mdshared_ui::menu::Item<u32>> {
+fn auto_menu(
+    availability: claude_switch_agent::sandbox::Availability,
+    checking: bool,
+    auto: bool,
+    network: bool,
+) -> Vec<mdshared_ui::menu::Item<u32>> {
+    use claude_switch_agent::sandbox::Availability;
     use mdshared_ui::menu::Item;
-    if let Err(reason) = availability {
-        let label = if cfg!(windows) { reason } else { "Auto mode unavailable".into() };
-        return vec![Item::new(NATIVE_AUTO, label).enabled(false).sep()];
+    if checking {
+        return vec![Item::new(NATIVE_AUTO, "Checking auto mode…").enabled(false).sep()];
     }
-    vec![
-        Item::new(NATIVE_AUTO, "Auto mode runs sandboxed commands without asking").checked(auto).sep(),
-        Item::new(100_035, "Commands can read almost all your files, including").enabled(false),
-        Item::new(100_036, "browser profiles, SSH files, Switch settings and sessions.").enabled(false),
-        Item::new(100_037, "They can write in the project and shared temporary folders.").enabled(false),
+    if let Availability::Unavailable(reason) = availability {
+        return vec![Item::new(NATIVE_AUTO, reason).enabled(false).sep()];
+    }
+    let mut items =
+        vec![Item::new(NATIVE_AUTO, "Auto mode runs sandboxed commands without asking").checked(auto).sep()];
+    if cfg!(windows) {
+        items.extend([
+            Item::new(100_040, "Commands can write only in the project and container temp folder.").enabled(false),
+            Item::new(100_041, "Private user folders, browser profiles, SSH and Switch files are blocked.")
+                .enabled(false),
+            Item::new(100_042, "Project metadata (.git, .claude, .mcp.json, .vscode, .cargo) stays read-only.")
+                .enabled(false),
+        ]);
+    } else {
+        items.extend([
+            Item::new(100_040, "Commands can read almost all your files, including").enabled(false),
+            Item::new(100_041, "browser profiles, SSH files, Switch settings and sessions.").enabled(false),
+            Item::new(100_042, "They can write in the project and shared temporary folders.").enabled(false),
+        ]);
+    }
+    items.extend([
         Item::new(NATIVE_NETWORK, "Allow network access").checked(network).enabled(auto).sep(),
-        Item::new(100_038, "Commands can then send what they read and accept connections.").enabled(false),
-    ]
+        Item::new(100_043, "Commands can then send what they read and accept connections.").enabled(false),
+    ]);
+    items
 }
 
 /// The tokens at `point` in a window of `window` tokens; `None` when the point needs the window

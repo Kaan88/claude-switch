@@ -51,10 +51,61 @@ impl Sandbox {
     }
 }
 
+/// Non-blocking view of whether the sandbox is ready, not yet checked, or unavailable.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Availability {
+    /// Verified and ready to run sandboxed commands.
+    Ready,
+    /// Supported on this platform, but the runtime probe/launch check has not run yet
+    /// (Windows defers it until the user first enables auto mode).
+    Unchecked,
+    /// Unavailable on this system, with a plain-English reason for the UI.
+    Unavailable(String),
+}
+
+static AVAILABLE: std::sync::OnceLock<Result<(), String>> = std::sync::OnceLock::new();
+
 /// Whether commands can be sandboxed on this system; the reason when they cannot. Checked once.
 pub fn available() -> Result<(), String> {
-    static AVAILABLE: std::sync::OnceLock<Result<(), String>> = std::sync::OnceLock::new();
     AVAILABLE.get_or_init(imp::available).clone()
+}
+
+/// Non-blocking availability state for UI surfaces (tab menu and Settings).
+/// On Windows this never runs the MXC probe or launch check; it returns [`Availability::Unchecked`]
+/// until [`available`] has been called on a worker thread.
+pub fn cached_availability() -> Availability {
+    #[cfg(windows)]
+    {
+        if !windows::approved() {
+            return Availability::Unavailable(windows::UNAPPROVED_REASON.into());
+        }
+        match AVAILABLE.get() {
+            Some(Ok(())) => Availability::Ready,
+            Some(Err(why)) => Availability::Unavailable(why.clone()),
+            None => Availability::Unchecked,
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        match available() {
+            Ok(()) => Availability::Ready,
+            Err(why) => Availability::Unavailable(why),
+        }
+    }
+}
+
+/// Whether the Bash tool description should include the static sandbox note.
+/// Constant for the lifetime of the process so prompt caching stays byte-for-byte stable
+/// without triggering a Windows MXC check at startup.
+pub fn note_included() -> bool {
+    #[cfg(windows)]
+    {
+        windows::approved()
+    }
+    #[cfg(not(windows))]
+    {
+        available().is_ok()
+    }
 }
 
 /// `cmd` made to run inside `sandbox`. Fails when the sandbox cannot be set up, so a command

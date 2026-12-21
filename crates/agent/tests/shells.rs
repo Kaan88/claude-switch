@@ -158,11 +158,8 @@ fn stop_ends_foreground_command_with_descendants_while_background_shell_continue
         fg_pid_file.display()
     );
     #[cfg(not(windows))]
-    let fg_cmd = format!(
-        "(sleep 60 && echo bad > '{}') & echo $! > '{}'; wait",
-        fg_done.display(),
-        fg_pid_file.display()
-    );
+    let fg_cmd =
+        format!("(sleep 60 && echo bad > '{}') & echo $! > '{}'; wait", fg_done.display(), fg_pid_file.display());
 
     let model = FakeModel::start(vec![
         fake::anthropic_turn(

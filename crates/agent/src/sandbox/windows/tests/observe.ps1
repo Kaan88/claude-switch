@@ -39,8 +39,8 @@ function Report-After {
         Write-Output ($w.ProcessName+' alive='+$live)
     }
     $private = (Get-Content -LiteralPath .\project\live.txt)[1]
-    if ($private -notlike '*\switch-mxc-*' -and $private -notlike '*\Packages\sandbox.*\AC\Temp') {
-        throw 'Missing workload TEMP record'
+    if ($private -notlike '*\Packages\sandbox.*\AC\Temp') {
+        throw 'Missing container package AC\Temp record'
     }
     Write-Output ('workload TEMP exists='+(Test-Path -LiteralPath $private))
     $active = Get-Content -LiteralPath .\during.json -Raw | ConvertFrom-Json
