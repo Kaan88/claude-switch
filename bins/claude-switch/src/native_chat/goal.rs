@@ -124,6 +124,7 @@ impl Goal {
         }
     }
 
+    #[cfg(test)]
     pub fn note(&self) -> &str {
         &self.note
     }

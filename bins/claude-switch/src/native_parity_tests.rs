@@ -235,6 +235,7 @@ fn native_continue_in_folder_refuses_when_locked() {
 
     let lock = claude_switch_agent::history::LockedWriter::acquire(&file).unwrap();
     st.continue_in_folder(Instant::now(), id, &next);
+    st.drain_native_open_jobs();
     assert_eq!(st.sessions[st.by_id[id]].cwd, project, "locked native session must not move");
     assert!(st.tabs.list.is_empty(), "must not open a tab when move was refused");
     drop(lock);
@@ -605,17 +606,19 @@ fn native_handover_archives_reversibly_only_on_delivery_and_never_deletes() {
     assert!(st.marks.archived_at(src_id).is_none(), "native handover must NEVER auto-archive");
     assert!(!st.handover_archive_ready(&src_session), "Archive must not be offered before destination answers");
 
-    // Drive the real new native tab through its send gate and FakeModel reply!
+    // Drive the real new native tab through its checkpoint autosave, send gate, and FakeModel reply!
     let deadline = Instant::now() + Duration::from_secs(10);
     let expected_digest = claude_switch_core::handed_over::prompt_digest("## Goal\n\nFinish feature X.");
     while !claude_switch_core::handed_over::prompt_delivered(&new_file, &expected_digest) && Instant::now() < deadline {
         let now = Instant::now();
         st.drain_opencode_chats(now);
+        st.autosave_drain();
         st.check_native_points(now);
         std::thread::sleep(Duration::from_millis(10));
     }
     let now = Instant::now();
     st.drain_opencode_chats(now);
+    st.autosave_drain();
     st.check_native_points(now);
     assert!(
         claude_switch_core::handed_over::prompt_delivered(&new_file, &expected_digest),
@@ -2145,7 +2148,9 @@ fn l10_native_compaction_point_menu_uses_native_threshold_for_custom_window() {
         }],
         ..Default::default()
     });
-    let native = st.sessions.iter().find(|s| s.is_native()).unwrap().clone();
+    let idx = st.sessions.iter().position(|s| s.is_native()).unwrap();
+    st.sessions[idx].model = Some("custom-128k".into());
+    let native = st.sessions[idx].clone();
     st.open_native_session(&native.cwd, native.id.clone(), Some("custom-128k".into())).unwrap();
     let tab_id = st.native_tab_of(&native.id).unwrap().id;
     st.tab_handover_point_menu(tab_id, Rect::new(0.0, 0.0, 10.0, 10.0));

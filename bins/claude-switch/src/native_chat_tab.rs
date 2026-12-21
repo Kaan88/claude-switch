@@ -41,6 +41,7 @@ pub(crate) struct SwitchKey {
 /// out all change together; a demo's fork (`preview`) is given; otherwise it opens for its tab on
 /// `file` or in memory, and builds its client on its first turn's worker, with the saved key read
 /// there.
+#[allow(clippy::too_many_arguments)]
 fn session_for_tab(
     native: &NativeTab,
     file: Option<&Path>,
@@ -1538,19 +1539,21 @@ pub(crate) enum NativeOpenIssue {
     },
 }
 
+struct NativeOpenReady {
+    resolved: ResolvedNativeOpen,
+    session: claude_switch_agent::Session,
+    endpoint: Endpoint,
+    saved_key: bool,
+    key_flag: Arc<std::sync::atomic::AtomicBool>,
+    meter: Arc<crate::native_chat::Meter>,
+    window: Option<u64>,
+    waiting_mcp: Vec<(String, String, String)>,
+    private_folders: Vec<PathBuf>,
+    uncertain_rules: Vec<String>,
+}
+
 enum NativeOpenWorkerResult {
-    Ready {
-        resolved: Box<ResolvedNativeOpen>,
-        session: Box<claude_switch_agent::Session>,
-        endpoint: Endpoint,
-        saved_key: bool,
-        key_flag: Arc<std::sync::atomic::AtomicBool>,
-        meter: Arc<crate::native_chat::Meter>,
-        window: Option<u64>,
-        waiting_mcp: Vec<(String, String, String)>,
-        private_folders: Vec<PathBuf>,
-        uncertain_rules: Vec<String>,
-    },
+    Ready(Box<NativeOpenReady>),
     AskEndpoint {
         reason: String,
         file: Option<PathBuf>,
@@ -1995,21 +1998,6 @@ impl AppState {
             self.restore_native_failed(&entry, "endpoint choice cancelled", true);
         }
         self.show_next_native_endpoint_picker();
-    }
-
-    /// Opens a saved native session on an explicitly resolved `(file, folder, endpoint, model)`.
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn open_native_session_on(
-        &mut self,
-        folder: &Path,
-        exact_file: Option<PathBuf>,
-        session: String,
-        endpoint: String,
-        model: String,
-        sync_open: bool,
-        require_writer: bool,
-    ) -> Result<u64, String> {
-        self.open_native_session_on_mode(folder, exact_file, session, endpoint, model, sync_open, require_writer, false)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2479,9 +2467,9 @@ impl AppState {
             let window = config.context_window;
             let waiting_mcp: Vec<_> =
                 waiting.into_iter().map(|s| (s.name.clone(), s.shown(), s.fingerprint())).collect();
-            NativeOpenWorkerResult::Ready {
-                resolved: Box::new(resolved),
-                session: Box::new(session),
+            NativeOpenWorkerResult::Ready(Box::new(NativeOpenReady {
+                resolved,
+                session,
                 endpoint,
                 saved_key,
                 key_flag,
@@ -2490,7 +2478,7 @@ impl AppState {
                 waiting_mcp,
                 private_folders,
                 uncertain_rules,
-            }
+            }))
         })
         .map_err(|e| format!("Could not start the session opener: {e}"))?;
 
@@ -2573,18 +2561,19 @@ impl AppState {
     ) {
         let tab_alive = self.tabs.get(tab_id).is_some();
         match result {
-            NativeOpenWorkerResult::Ready {
-                resolved,
-                session,
-                endpoint,
-                saved_key,
-                key_flag,
-                meter,
-                window,
-                waiting_mcp,
-                private_folders,
-                uncertain_rules,
-            } => {
+            NativeOpenWorkerResult::Ready(ready) => {
+                let NativeOpenReady {
+                    resolved,
+                    session,
+                    endpoint,
+                    saved_key,
+                    key_flag,
+                    meter,
+                    window,
+                    waiting_mcp,
+                    private_folders,
+                    uncertain_rules,
+                } = *ready;
                 if !tab_alive {
                     drop(session);
                     return;
@@ -2656,8 +2645,11 @@ impl AppState {
                 let models = self.native_models();
                 let sessions = self.native_lister(&resolved.folder);
                 let history_file = session.history_path().or(resolved.file.clone());
-                let had_history = history_file.as_ref().is_some_and(|p| p.is_file()) || session.version() > 0;
-                let port = crate::native_chat::NativePort::new(*session, model, window, meter.clone(), wake.clone())
+                let had_history =
+                    resolved.history.as_ref().is_some_and(|h| h.saw_conversation_record || h.valid_lines > 0)
+                        || resolved.stamp.is_some()
+                        || session.version() > 0;
+                let port = crate::native_chat::NativePort::new(session, model, window, meter.clone(), wake.clone())
                     .with_unsent(unsent)
                     .with_models(models)
                     .with_sessions(sessions)
@@ -2923,15 +2915,16 @@ impl AppState {
                 "Session marks are read-only right now; cannot persist the folder change.".into(),
             );
         }
-        // Save the mark FIRST (Step 3); if strict exclusive open fails, restore the old mark so
-        // nothing is left moved without an exclusive writer.
-        let old_marks = self.marks.clone();
+        // Save the mark FIRST (Step 3); if strict exclusive open fails, revert the mark explicitly
+        // via `revert_native_move` so disk and memory both return to the prior state.
+        let prev_folder = self.marks.folder(id).map(str::to_owned);
+        let prev_origin = self.marks.native_origin(id).map(Path::to_path_buf);
+        let file_for_marks = exact_file
+            .clone()
+            .or_else(|| self.by_id.get(id).map(|&i| self.sessions[i].file.clone()))
+            .unwrap_or_default();
         let moved_marks = if old_folder != target_folder {
-            let file_for_marks = exact_file
-                .clone()
-                .or_else(|| self.by_id.get(id).map(|&i| self.sessions[i].file.clone()))
-                .unwrap_or_default();
-            let origin = self.marks.native_origin(id).unwrap_or(old_folder).to_owned();
+            let origin = prev_origin.as_deref().unwrap_or(old_folder).to_owned();
             if !self.edit_marks(|st| st.marks.move_native(id, &file_for_marks, &origin, target_folder)) {
                 return;
             }
@@ -2952,8 +2945,9 @@ impl AppState {
             Ok(tab_id) => tab_id,
             Err(why) => {
                 if moved_marks {
-                    self.marks = old_marks;
-                    self.save_marks();
+                    let _ = self.edit_marks(|st| {
+                        st.marks.revert_native_move(id, &file_for_marks, prev_folder.as_deref(), prev_origin.as_deref())
+                    });
                 }
                 return self.error("The session was not moved", why);
             }
@@ -3749,19 +3743,20 @@ impl AppState {
 
         // Blocker 5: save the mark FIRST before touching the writer or tab. If mark persistence
         // fails, neither the tab nor its writer was touched at all!
-        let old_marks = self.marks.clone();
-        let saved_mark = if let Some(file) = &exact_file {
+        let prev_folder = self.marks.folder(&next_native.session).map(str::to_owned);
+        let prev_origin = self.marks.native_origin(&next_native.session).map(Path::to_path_buf);
+        let saved_mark_file = if let Some(file) = &exact_file {
             if !self.edit_marks(|st| st.marks.move_native(&next_native.session, file, &origin, folder)) {
                 return;
             }
-            true
+            Some(file.clone())
         } else {
-            false
+            None
         };
 
         // Transfer exclusive writer atomically via `previous = old_session.as_deref()`.
         // `History::replace_writer` closes `old.writer` ONLY AFTER the replacement succeeds; on
-        // failure, restore the mark and leave the old tab + writer 100% untouched.
+        // failure, revert the mark explicitly and leave the old tab + writer 100% untouched.
         let built = self.native_pane_full_mode(
             folder,
             exact_file,
@@ -3786,9 +3781,15 @@ impl AppState {
                     new_live,
                     crate::native_chat::ReplaceKind::FolderMove { folder: folder.to_path_buf() },
                 ) {
-                    if saved_mark {
-                        self.marks = old_marks;
-                        self.save_marks();
+                    if let Some(file) = &saved_mark_file {
+                        let _ = self.edit_marks(|st| {
+                            st.marks.revert_native_move(
+                                &next_native.session,
+                                file,
+                                prev_folder.as_deref(),
+                                prev_origin.as_deref(),
+                            )
+                        });
                     }
                     return self.error("Could not reopen in the new folder", why);
                 }
@@ -3800,9 +3801,15 @@ impl AppState {
                 self.toast(format!("Continued in {}", claude_switch_core::sessions::folder_name(folder)), now);
             }
             Err(why) => {
-                if saved_mark {
-                    self.marks = old_marks;
-                    self.save_marks();
+                if let Some(file) = &saved_mark_file {
+                    let _ = self.edit_marks(|st| {
+                        st.marks.revert_native_move(
+                            &next_native.session,
+                            file,
+                            prev_folder.as_deref(),
+                            prev_origin.as_deref(),
+                        )
+                    });
                 }
                 self.error("Could not reopen in the new folder", why);
             }

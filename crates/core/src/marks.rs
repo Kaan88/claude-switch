@@ -390,6 +390,30 @@ impl Marks {
         self.set_folder(id, file, folder)
     }
 
+    /// Reverts a persisted [`Self::move_native`] mark change explicitly (recording dirty edits
+    /// so `Marks::save` overwrites the moved values on disk instead of merging them back).
+    pub fn revert_native_move(
+        &mut self,
+        id: &str,
+        file: &Path,
+        prev_folder: Option<&str>,
+        prev_origin: Option<&Path>,
+    ) -> bool {
+        match prev_folder {
+            Some(folder) => {
+                self.session(id, file, "folder", json!(folder));
+            }
+            None => self.clear_session_key(id, "folder"),
+        }
+        match prev_origin {
+            Some(origin) => {
+                self.session(id, file, "nativeOrigin", json!(origin));
+            }
+            None => self.clear_session_key(id, "nativeOrigin"),
+        }
+        true
+    }
+
     pub fn set_folder(&mut self, id: &str, file: &Path, folder: &Path) -> bool {
         self.session(id, file, "folder", json!(folder.to_string_lossy()))
     }
