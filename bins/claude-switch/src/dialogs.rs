@@ -176,6 +176,8 @@ pub enum Pending {
     NativeClear {
         tab: u64,
         session: String,
+        from_editor: bool,
+        snapshot: crate::native_chat_tab::composer::ClearSnapshot,
     },
     /// Close the window, with terminal tabs that run.
     Quit,
@@ -1023,8 +1025,8 @@ pub fn click(st: &mut AppState, now: Instant, id: u32, x: f32) {
             (OK, Pending::ChatSlash { tab, session, line, from_editor }) => {
                 st.chat_confirm_slash(now, tab, session, &line, from_editor);
             }
-            (OK, Pending::NativeClear { tab, session }) => {
-                st.confirm_native_clear(tab, &session);
+            (OK, Pending::NativeClear { tab, session, from_editor, snapshot }) => {
+                st.confirm_native_clear(tab, &session, from_editor, &snapshot);
             }
             (OK, Pending::ManageShell { tab, generation, tool }) => st.confirm_shell_manager(tab, generation, tool),
             (OK, Pending::FolderGone(then)) => st.choose_folder_for(now, *then),

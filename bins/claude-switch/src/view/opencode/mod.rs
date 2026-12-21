@@ -4152,6 +4152,14 @@ impl ChatPane for OpenCodePane {
         self.composer.clear_editor_command_text(name);
     }
 
+    fn has_clear_residual_draft(&self, from_editor: bool) -> bool {
+        self.composer.has_clear_residual_draft(from_editor)
+    }
+
+    fn clear_draft_fingerprint(&self) -> (usize, usize, usize) {
+        self.composer.clear_draft_fingerprint()
+    }
+
     fn draft(&self) -> Option<DraftText> {
         let text = self.composer.durable_draft();
         text.has_content().then(|| text.as_ref().clone())

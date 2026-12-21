@@ -392,6 +392,33 @@ impl Composer {
             || self.recall.active()
     }
 
+    /// True when clearing the tab would discard composer content beyond a bare `/clear`, `/new`,
+    /// or `/reset` command typed in the editor (attachments, pictures, deferred returns, recalled
+    /// draft, or other text).
+    pub(in crate::view::opencode) fn has_clear_residual_draft(&self, from_editor: bool) -> bool {
+        if !from_editor {
+            return self.has_any_draft();
+        }
+        if !self.attached_files.is_empty()
+            || !self.pictures.is_empty()
+            || !self.deferred_returns.is_empty()
+            || self.recall.active()
+        {
+            return true;
+        }
+        let trimmed = self.editor.text().trim();
+        !trimmed.is_empty()
+            && !trimmed.eq_ignore_ascii_case("/clear")
+            && !trimmed.eq_ignore_ascii_case("/new")
+            && !trimmed.eq_ignore_ascii_case("/reset")
+    }
+
+    /// Fingerprint of durable draft + live attachment counts used to detect changes while a Clear
+    /// confirmation dialog is open.
+    pub(in crate::view::opencode) fn clear_draft_fingerprint(&self) -> (usize, usize, usize) {
+        (self.durable_draft().len(), self.pictures.len(), self.attached_files.len())
+    }
+
     /// Fills a welcome starter `/command ` into the editor without sending it, using the same
     /// reversible draft transaction as Up/Down and Ctrl+R so Escape restores any prior draft.
     pub(super) fn fill_starter_command(&mut self, generation: u64, name: &str) -> ComposerAction {

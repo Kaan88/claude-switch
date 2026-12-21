@@ -289,7 +289,7 @@ fn native_clear_asks_before_stopping_work_and_starts_fresh_session() {
     let Some(crate::dialogs::Dialog::Confirm {
         title,
         text,
-        then: crate::dialogs::Pending::NativeClear { tab: tid, session },
+        then: crate::dialogs::Pending::NativeClear { tab: tid, session, from_editor, snapshot },
         ..
     }) = &st.dialog
     else {
@@ -302,8 +302,10 @@ fn native_clear_asks_before_stopping_work_and_starts_fresh_session() {
 
     // Confirming starts a fresh session ID in the same tab, preserving endpoint/model/effort.
     let session = session.clone();
+    let from_editor = *from_editor;
+    let snapshot = snapshot.clone();
     st.dialog = None;
-    st.confirm_native_clear(id, &session);
+    st.confirm_native_clear(id, &session, from_editor, &snapshot);
     let after = st.tabs.get(id).unwrap().native.as_ref().unwrap();
     assert_ne!(after.session, "sess-old");
     assert_eq!(after.endpoint, "Demo");
@@ -1600,6 +1602,135 @@ fn slash_commands_shortcuts_and_attachments_share_one_ownership_and_send_gate() 
     let _ = click(&mut pane, own_rect);
     assert!(port.take_commands().is_empty(), "oversized slash command must obey MAX_DRAFT_BYTES");
     assert!(pane.composer.limit_notice().is_some());
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn native_clear_warns_on_attachments_pending_pictures_unfinished_answers_and_rechecks_on_confirm() {
+    use crate::opencode_chat::types::{Ask, AskKey, Field, FieldKind, FormAsk};
+    use crate::native_chat_tab::NativeTab;
+    use crate::view::chat::clipboard::{Picture as ClipPicture, worker::Task};
+    use claude_switch_core::config::{Endpoint, NativeFormat, NativeModel};
+
+    let mut status = native_status();
+    status.session = None;
+    status.run = RunState::Idle;
+    let (mut pane, port) = make_native_pane(status.clone());
+    let now = Instant::now();
+
+    let dir = std::env::temp_dir().join(format!("cs-clear-c4-{}", std::process::id()));
+    let _ = std::fs::create_dir_all(&dir);
+    let attached = dir.join("keep.txt");
+    std::fs::write(&attached, "important").unwrap();
+
+    // Add a pending form ask and type an unfinished answer into it BEFORE typing `/clear`
+    // (which opens the slash popup).
+    let mut with_ask = status.clone();
+    with_ask.asks.push(Ask::Form(FormAsk {
+        key: AskKey { id: "ask-1".into(), session: "sess-fresh".into(), revision: 0 },
+        subagent: None,
+        title: "Details".into(),
+        description: String::new(),
+        fields: Some(vec![Field {
+            key: "q1".into(),
+            title: "Reason".into(),
+            description: String::new(),
+            required: true,
+            kind: FieldKind::Text,
+        }]),
+    }));
+    port.push_status(with_ask);
+    pane.drain();
+    draw_at(&mut pane, 1100, 640, true);
+    let armed = Instant::now() + std::time::Duration::from_secs(1);
+    assert!(pane.asks.enter_focus(true));
+    let _ = pane.text("wait, check path first", armed);
+    if !pane.asks.has_drafts() {
+        let _ = pane.key(Some(&KeyName::Tab), Mods::default(), None, false, armed);
+        let _ = pane.text("wait, check path first", armed);
+    }
+    assert!(pane.asks.has_drafts(), "ask form must hold unfinished answer");
+    pane.asks.clear_focus();
+
+    // Editor-originated `/clear` on a fresh session with attached file + preparing picture + unfinished ask answer.
+    pane.composer.attach_files(std::slice::from_ref(&attached));
+    let sample = ClipPicture::sample_png(48);
+    let (_tx, task) = Task::controlled();
+    pane.composer.add_controlled_picture_for_test(sample.bytes(), task);
+    pane.text("/clear", now);
+
+    let mut st = crate::state::AppState::new(crate::source::Source::Demo, None, Default::default());
+    st.config.native_agent.endpoints.push(Endpoint {
+        name: "Demo".into(),
+        format: NativeFormat::Anthropic,
+        base_url: "http://127.0.0.1:1".into(),
+        models: vec![NativeModel {
+            id: "claude-sonnet-5-5".into(),
+            context_window: Some(200_000),
+            manual_window: false,
+            efforts: vec!["medium".into()],
+        }],
+        ..Default::default()
+    });
+    let t = crate::tabs::NewTab { label: "Native".into(), color: [0; 3], session: None, account: None };
+    let id = st.tabs.open(t, crate::term::Term::empty((10, 10)));
+    let tab = st.tabs.get_mut(id).unwrap();
+    tab.folder = Some(dir.clone());
+    tab.opencode = Some(dir.clone());
+    tab.native = Some(NativeTab {
+        endpoint: "Demo".into(),
+        model: "claude-sonnet-5-5".into(),
+        effort: Some("medium".into()),
+        session: "sess-fresh".into(),
+        scheduled: None,
+        edits: false,
+        auto: false,
+        network: false,
+    });
+    tab.opencode_chat = Some(Box::new(pane));
+    st.tabs.active = Some(id);
+
+    // 1. Editor-originated `/clear` MUST warn about attachments, pending pictures, and unfinished answers.
+    st.ask_native_clear(id, true);
+    let Some(crate::dialogs::Dialog::Confirm {
+        text,
+        then: crate::dialogs::Pending::NativeClear { session, from_editor, snapshot, .. },
+        ..
+    }) = st.dialog.take()
+    else {
+        panic!("expected NativeClear dialog even for from_editor=true with attachments/pictures/answers");
+    };
+    assert!(text.contains("attachments"), "must warn about attachments: {text}");
+    assert!(text.contains("pictures still loading"), "must warn about pending pictures: {text}");
+    assert!(text.contains("unfinished answers"), "must warn about unfinished answers: {text}");
+    assert!(snapshot.has_draft && snapshot.has_pending_pictures && snapshot.has_unfinished_answers);
+
+    // 2. While dialog is open, draft changes (user attaches a second file) -> confirm MUST NOT clear silently!
+    let extra = dir.join("extra.txt");
+    std::fs::write(&extra, "more").unwrap();
+    st.tabs.get_mut(id).unwrap().opencode_chat.as_mut().unwrap().attach_pictures(std::slice::from_ref(&extra));
+    st.confirm_native_clear(id, &session, from_editor, &snapshot);
+    assert_eq!(
+        st.tabs.get(id).unwrap().native.as_ref().unwrap().session,
+        "sess-fresh",
+        "changing draft while Clear dialog is open must abort clearing"
+    );
+    assert!(
+        matches!(st.dialog, Some(crate::dialogs::Dialog::Confirm { then: crate::dialogs::Pending::NativeClear { .. }, .. })),
+        "aborted clear must re-open updated confirmation dialog"
+    );
+
+    // 3. Confirming with the refreshed unchanged snapshot succeeds and starts a fresh session.
+    let Some(crate::dialogs::Dialog::Confirm {
+        then: crate::dialogs::Pending::NativeClear { session: s2, from_editor: fe2, snapshot: snap2, .. },
+        ..
+    }) = st.dialog.take()
+    else {
+        unreachable!();
+    };
+    st.confirm_native_clear(id, &s2, fe2, &snap2);
+    assert_ne!(st.tabs.get(id).unwrap().native.as_ref().unwrap().session, "sess-fresh");
 
     let _ = std::fs::remove_dir_all(&dir);
 }

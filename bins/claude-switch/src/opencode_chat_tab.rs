@@ -280,6 +280,16 @@ pub trait ChatPane {
     /// Clears only a host-accepted `/command` line from the editor, preserving attachments.
     fn clear_editor_command_text(&mut self, _name: &str) {}
 
+    /// True when clearing would discard residual draft text or attachments beyond a bare `/clear`.
+    fn has_clear_residual_draft(&self, from_editor: bool) -> bool {
+        !from_editor && self.draft().is_some_and(|d| d.has_content())
+    }
+
+    /// Snapshot of draft length and attachment counts for detecting changes during Clear confirm.
+    fn clear_draft_fingerprint(&self) -> (usize, usize, usize) {
+        (self.draft().map_or(0, |d| d.len()), 0, 0)
+    }
+
     /// The recoverable part of the message box, including ready pictures.
     fn draft(&self) -> Option<DraftText>;
 
