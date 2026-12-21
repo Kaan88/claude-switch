@@ -68,7 +68,7 @@ struct OpenCodeChatRow {
 }
 
 /// Combine native window snapshots before dropping any duplicate session rows.
-fn merge_native_work(kept: &mut Entry, other: &mut Entry) {
+pub(crate) fn merge_native_work(kept: &mut Entry, other: &mut Entry) {
     kept.active |= other.active;
     for (key, seen) in std::mem::take(&mut other.native_requests) {
         kept.native_requests.entry(key).and_modify(|old| *old |= seen).or_insert(seen);
@@ -655,7 +655,7 @@ impl Entry {
             network: false,
         });
         let mut entry = Self::native(cwd.clone(), false, native, Default::default(), 0);
-        entry.native_has_history = Some(file.is_some());
+        entry.native_has_history = Some(true);
         entry.native_history_file = file;
         entry.native_folder_id = claude_switch_core::config::permission_folder_key(&cwd);
         entry.set_native_work(draft, unsent);
@@ -937,6 +937,30 @@ pub(crate) fn native_resume_snapshot(tabs: &Tabs) -> impl FnOnce(&mut AppState) 
     }
 }
 
+/// Captures `rows_to_save` through the real encoder (including picture files) and returns
+/// `(encoded_json, restore_fn)` that decodes and restores native rows into a fresh `AppState`.
+#[cfg(test)]
+pub(crate) fn save_and_restore_all_native_rows(st: &AppState) -> (String, impl FnOnce(&mut AppState) + use<>) {
+    let mut files = pictures::Files::new();
+    let all_rows = st.rows_to_save(rows(&st.tabs, false));
+    let text = encode_with(all_rows, &mut files);
+    let text_for_restore = text.clone();
+    let restore = move |next: &mut AppState| {
+        for entry in decode_with(&text_for_restore, &files) {
+            if let Some(native) = entry.native.clone() {
+                next.restore_native(entry, native);
+            }
+        }
+        next.drain_native_open_jobs();
+    };
+    (text, restore)
+}
+
+#[cfg(test)]
+pub(crate) fn decode_native_count(text: &str) -> usize {
+    decode(text).into_iter().filter(|e| e.native.is_some()).count()
+}
+
 #[cfg(test)]
 fn decode(text: &str) -> VecDeque<Entry> {
     decode_with(text, &pictures::Files::new())
@@ -1066,38 +1090,56 @@ fn decode_with(text: &str, files: &pictures::Files) -> VecDeque<Entry> {
     out
 }
 
-/// A native tab's row: `{"kind": "native", "folder", "active", "session", "endpoint", "model"}`.
-/// It has no `id`, so a Switch from before native tabs skips it and keeps the other rows.
+/// A native tab's row: `{"kind": "native", "folder", "active", "session", "endpoint", "model"}`,
+/// or an explicit unresolved recovery row (`"unresolved": true`) whose endpoint/model is not yet
+/// known (B3a). It has no `id`, so a Switch from before native tabs skips it and keeps the other rows.
 fn native_of(row: &Value, files: &pictures::Files) -> Option<Entry> {
     let cwd = PathBuf::from(row["folder"].as_str()?);
     let active = row["active"].as_bool()?;
     let session = row["session"].as_str().filter(|s| crate::opencode_chat_tab::valid_id(s))?;
     let text = |key: &str| row[key].as_str().filter(|s| !s.is_empty() && s.len() <= 256).map(str::to_owned);
-    let native = crate::native_chat_tab::NativeTab {
-        scheduled: serde_json::from_value(row["continueAt"].clone()).ok(),
-        session: session.to_owned(),
-        endpoint: text("endpoint")?,
-        model: text("model")?,
-        edits: row["edits"] == true,
-        // Windows requires a fresh choice in this run, even for a row
-        // saved by a different installation that supported a sandbox.
-        auto: !cfg!(windows) && row["auto"] == true,
-        network: !cfg!(windows) && row["network"] == true,
-        effort: row["effort"]
-            .as_str()
-            .filter(|e| claude_switch_core::config::NATIVE_EFFORTS.contains(e))
-            .map(str::to_owned),
+    let unresolved = row["unresolved"] == true;
+    let native = if unresolved {
+        crate::native_chat_tab::NativeTab {
+            scheduled: None,
+            session: session.to_owned(),
+            endpoint: text("endpoint").unwrap_or_default(),
+            model: text("model").unwrap_or_default(),
+            edits: false,
+            auto: false,
+            network: false,
+            effort: None,
+        }
+    } else {
+        crate::native_chat_tab::NativeTab {
+            scheduled: serde_json::from_value(row["continueAt"].clone()).ok(),
+            session: session.to_owned(),
+            endpoint: text("endpoint")?,
+            model: text("model")?,
+            edits: row["edits"] == true,
+            // Windows requires a fresh choice in this run, even for a row
+            // saved by a different installation that supported a sandbox.
+            auto: !cfg!(windows) && row["auto"] == true,
+            network: !cfg!(windows) && row["network"] == true,
+            effort: row["effort"]
+                .as_str()
+                .filter(|e| claude_switch_core::config::NATIVE_EFFORTS.contains(e))
+                .map(str::to_owned),
+        }
     };
     if !cwd.is_absolute() {
         return None;
     }
     let mut entry = Entry::native(cwd, active, native, read_requests(row), offered_of(row));
-    entry.native_has_history = row["hasHistory"].as_bool();
+    entry.native_has_history = row["hasHistory"].as_bool().or_else(|| unresolved.then_some(true));
     entry.native_history_file = row["historyFile"].as_str().map(PathBuf::from).filter(|p| p.is_absolute());
     entry.native_folder_id = row["folderId"].as_str().filter(|s| !s.is_empty()).map(str::to_owned);
     let chat = read_chat(row, files);
     if chat.draft.is_some() || !chat.unsent.is_empty() {
         entry.opencode_chat = Some(chat);
+    }
+    if unresolved && entry.opencode_chat.is_none() && entry.native_history_file.is_none() {
+        return None;
     }
     Some(entry)
 }
@@ -1113,25 +1155,48 @@ fn encode_with(rows: impl IntoIterator<Item = Entry>, files: &mut pictures::File
             .filter_map(|row| {
                 let draft = row.draft.as_ref().and_then(bounded).map(|d| draft_json(&d));
                 let mut v = if let Some(native) = &row.native {
-                    let mut obj = json!({
-                        "kind": "native",
-                        "folder": row.cwd.to_str()?,
-                        "active": row.active,
-                        "session": native.session,
-                        "endpoint": native.endpoint,
-                        "model": native.model,
-                    });
-                    if let Some(s) = &native.scheduled {
-                        obj["continueAt"] = json!(s);
-                    }
-                    if native.edits {
-                        obj["edits"] = json!(true);
-                    }
-                    if !cfg!(windows) && native.auto {
-                        obj["auto"] = json!(true);
-                    }
-                    if !cfg!(windows) && native.network {
-                        obj["network"] = json!(true);
+                    let unresolved = native.endpoint.is_empty() || native.model.is_empty();
+                    let mut obj = if unresolved {
+                        let mut o = json!({
+                            "kind": "native",
+                            "unresolved": true,
+                            "folder": row.cwd.to_str()?,
+                            "active": row.active,
+                            "session": native.session,
+                        });
+                        if !native.endpoint.is_empty() {
+                            o["endpoint"] = json!(native.endpoint);
+                        }
+                        if !native.model.is_empty() {
+                            o["model"] = json!(native.model);
+                        }
+                        o
+                    } else {
+                        json!({
+                            "kind": "native",
+                            "folder": row.cwd.to_str()?,
+                            "active": row.active,
+                            "session": native.session,
+                            "endpoint": native.endpoint,
+                            "model": native.model,
+                        })
+                    };
+                    if !unresolved {
+                        if let Some(s) = &native.scheduled {
+                            obj["continueAt"] = json!(s);
+                        }
+                        if native.edits {
+                            obj["edits"] = json!(true);
+                        }
+                        if !cfg!(windows) && native.auto {
+                            obj["auto"] = json!(true);
+                        }
+                        if !cfg!(windows) && native.network {
+                            obj["network"] = json!(true);
+                        }
+                        if let Some(effort) = &native.effort {
+                            obj["effort"] = json!(effort);
+                        }
                     }
                     if let Some(has_history) = row.native_has_history {
                         obj["hasHistory"] = json!(has_history);
@@ -1141,9 +1206,6 @@ fn encode_with(rows: impl IntoIterator<Item = Entry>, files: &mut pictures::File
                     }
                     if let Some(fid) = row.native_folder_id.as_deref() {
                         obj["folderId"] = json!(fid);
-                    }
-                    if let Some(effort) = &native.effort {
-                        obj["effort"] = json!(effort);
                     }
                     if let Some(chat) = &row.opencode_chat {
                         write_chat(&mut obj, chat, files);
