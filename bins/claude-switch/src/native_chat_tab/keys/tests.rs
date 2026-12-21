@@ -2092,6 +2092,7 @@ fn closing_tab_during_slow_handover_summary_ends_background_shell_and_records_it
     );
 
     // Reopen the history file while the summary worker still holds held_session: writer is free and end is recorded.
+    claude_switch_agent::tools::shells::wait_closing(Duration::from_secs(5));
     let mut cfg = claude_switch_agent::Config::new(
         claude_switch_agent::Format::Anthropic,
         &f.a.url,
@@ -2110,6 +2111,98 @@ fn closing_tab_during_slow_handover_summary_ends_background_shell_and_records_it
     drop(reopened);
     let _ = release_summary.send(());
     drop(held_session);
+}
+
+#[test]
+fn closing_busy_tab_and_app_exit_preserve_background_output() {
+    use claude_switch_agent::Answer;
+    use claude_switch_agent::tools::shells::Ending;
+
+    for mode in ["tab-close", "app-exit"] {
+        let (release_turn, turn_gate) = std::sync::mpsc::channel();
+        let say = |text: &str| fake::anthropic_turn(&[text], &[], Tokens::default());
+        let shell_cmd = if cfg!(windows) {
+            "Write-Output ('BUSY_WINDOW_' + 'OUTPUT'); Set-Content -Path 'busy_started' -Value '1'; Start-Sleep -Seconds 30"
+        } else {
+            "printf 'BUSY_WINDOW_%s\\n' OUTPUT; touch busy_started; sleep 30"
+        };
+        let start_bash = fake::anthropic_turn(
+            &[],
+            &[Call(
+                "call_bg",
+                "Bash",
+                serde_json::json!({"command": shell_cmd, "run_in_background": true, "description": "busy window bg"}),
+            )],
+            Tokens::default(),
+        );
+        let a_replies =
+            vec![start_bash, say("Started."), say("Title"), fake::Reply::Gate(turn_gate, Box::new(say("Busy reply.")))];
+        let mut f = fixture_with(&format!("busy-close-{mode}"), a_replies, script("B"), &|_, _| {});
+        let id = f.id;
+        let session_id = f.st.tabs.get(id).unwrap().native.as_ref().unwrap().session.clone();
+        let dir = f.dir.clone();
+        let roots = match &f.st.source {
+            crate::source::Source::Real(r) => r.clone(),
+            crate::source::Source::Demo => unreachable!(),
+        };
+        let history_path = claude_switch_core::config::native_history(&roots, &dir, &session_id);
+
+        f.say(id, "Start background shell");
+        wait(&mut f, "bg shell started", |f| {
+            let s = f.st.native_session(id).unwrap();
+            if let Some(status) =
+                f.st.tabs.get(id).and_then(|t| t.opencode_chat.as_ref()).and_then(|p| p.attention_status())
+            {
+                for ask in &status.asks {
+                    if let crate::opencode_chat::types::Ask::Permission(p) = ask {
+                        s.answer(&p.key.id, Answer::Once);
+                    }
+                }
+            }
+            !s.is_running()
+                && dir.join("busy_started").exists()
+                && s.shells().iter().any(|sh| sh.id == "bash_1" && sh.ended.is_none())
+        });
+        f.turn_ends(id);
+        wait(&mut f, "title settled", |f| f.st.native_session(id).is_some_and(|s| s.title().is_some()));
+
+        // Start a second turn so the parent tab is actively busy when closed.
+        let held = f.st.native_session(id).unwrap();
+        f.say(id, "Busy question");
+        wait(&mut f, "busy turn in flight", |f| f.a.model_requests().len() >= 4 && held.is_running());
+
+        if mode == "tab-close" {
+            f.st.close_tab_now(id);
+        } else {
+            f.st.close_all_native_tabs();
+        }
+        claude_switch_agent::tools::shells::wait_closing(Duration::from_secs(5));
+
+        let raw = std::fs::read_to_string(&history_path).unwrap();
+        assert!(
+            raw.contains("BUSY_WINDOW_OUTPUT"),
+            "{mode}: closing a busy tab must checkpoint background shell output into history: {raw}"
+        );
+        let mut cfg = claude_switch_agent::Config::new(
+            claude_switch_agent::Format::Anthropic,
+            &f.a.url,
+            claude_switch_agent::Secret::new("k"),
+            "sonnet",
+        );
+        cfg.cwd = dir.clone();
+        cfg.claude_home = None;
+        let reopened =
+            claude_switch_agent::Session::open_file(&session_id, cfg, &history_path, std::sync::Arc::new(|| ()))
+                .unwrap();
+        assert!(
+            reopened.shells().iter().any(|sh| sh.id == "bash_1" && matches!(sh.ended, Some((Ending::Lost, _)))),
+            "{mode}: reopened session must record Lost ending: {:?}",
+            reopened.shells()
+        );
+        drop(reopened);
+        let _ = release_turn.send(());
+        drop(held);
+    }
 }
 
 #[test]

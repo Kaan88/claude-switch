@@ -131,6 +131,7 @@ pub trait ChatPane {
     }
 
     fn restore_side_question(&mut self, _side: crate::view::opencode::btw::SideQuestion) {}
+    fn cancel_side_question(&mut self) {}
     fn fork_preview(&self, _id: String, _prompt: &str) -> Option<claude_switch_agent::Session> {
         None
     }

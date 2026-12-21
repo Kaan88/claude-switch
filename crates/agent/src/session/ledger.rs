@@ -743,6 +743,145 @@ fn closing_drains_a_command_that_already_ended_before_the_writer_is_released() {
 }
 
 #[test]
+fn explicit_close_drains_exited_command_off_thread_and_checkpoints_busy_tab() {
+    use crate::tools::bash::{self, tree};
+    // Part A: explicit Session::close() (used by tab close and app exit) on an idle tab must not
+    // block the caller thread, yet must still drain an already-exited command off-thread before
+    // sealing and releasing the writer.
+    let dir = tempfile::tempdir().unwrap();
+    let mut config = Config::new(Format::Anthropic, "http://127.0.0.1:1", Secret::new("k"), "test");
+    config.cwd = dir.path().into();
+    config.claude_home = None;
+    let path = dir.path().join("idle-close.jsonl");
+    let owner = Arc::new(Session::open_file("idle-close", config, &path, Arc::new(|| ())).unwrap());
+    let (tree, pipes) = tree::Tree::spawn(bash::shell("exit 0"), false).unwrap();
+    drop(pipes);
+    assert_eq!(tree.wait().unwrap(), 0);
+    owner.inner.store.append(request("launch", "Bash", json!({}))).unwrap();
+    let cx = owner.inner.tools.context();
+    let (work, log) = Shells::fixture_process(cx, dir.path(), tree);
+    let id = work.id().to_owned();
+    owner.inner.store.append(response("launch", &id)).unwrap();
+    let ledger = cx.shells.clone();
+    let shells = Arc::downgrade(&ledger);
+    let list = ledger.hold_list();
+    let (done_tx, done_rx) = std::sync::mpsc::channel();
+    let close_owner = owner.clone();
+    let caller = std::thread::spawn(move || {
+        close_owner.close();
+        let _ = done_tx.send(());
+    });
+    if done_rx.recv_timeout(Duration::from_millis(500)).is_err() {
+        drop(list);
+        let _ = caller.join();
+        panic!("Session::close() must return without blocking the window thread while list/drain runs off-thread");
+    }
+    caller.join().unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !ledger.gate_held() {
+        assert!(Instant::now() < deadline, "background close worker never took the publication gate");
+        std::thread::yield_now();
+    }
+    let waiter = std::thread::spawn(move || {
+        work.collect(b"explicit-close-tail");
+        work.finish(Ending::Exit(0), &shells);
+    });
+    drop(list);
+    waiter.join().unwrap();
+    crate::tools::shells::wait_closing(Duration::from_secs(5));
+    let last = std::fs::read_to_string(&path)
+        .unwrap()
+        .lines()
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .rfind(|record| record["op"] == "work" && record["item"]["id"] == id)
+        .unwrap();
+    assert_eq!(
+        last["item"]["end"][0],
+        json!({"Exit": 0}),
+        "idle explicit close must drain exited command before sealing"
+    );
+    assert!(
+        last["item"]["preview"]["text"].as_str().unwrap().contains("explicit-close-tail"),
+        "draining output must be saved before sealing: {last}"
+    );
+    drop(owner);
+    let _ = std::fs::remove_file(log);
+
+    // Part B: explicit Session::close() while the parent is busy answering must still checkpoint
+    // running background command output and release the writer so reopen recovers it.
+    let (release_turn, turn_gate) = std::sync::mpsc::channel();
+    let cmd = if cfg!(windows) {
+        "Write-Output ('BUSY_CLOSE_' + 'OUTPUT'); Set-Content -Path 'busy_started' -Value '1'; Start-Sleep -Seconds 30"
+    } else {
+        "printf 'BUSY_CLOSE_%s\\n' OUTPUT; touch busy_started; sleep 30"
+    };
+    let model = FakeModel::start(vec![
+        fake::anthropic_turn(
+            &[],
+            &[Call("b1", "Bash", json!({"command": cmd, "run_in_background": true, "description": "busy bg"}))],
+            Tokens::default(),
+        ),
+        fake::anthropic_turn(&["Started."], &[], Tokens::default()),
+        Reply::Gate(turn_gate, Box::new(fake::anthropic_turn(&["Busy reply."], &[], Tokens::default()))),
+    ]);
+    let busy_dir = tempfile::tempdir().unwrap();
+    let busy_path = busy_dir.path().join("busy-close.jsonl");
+    let make_cfg = || {
+        let mut c = Config::new(Format::Anthropic, &model.url, Secret::new("k"), "sonnet");
+        c.cwd = busy_dir.path().into();
+        c.claude_home = None;
+        c
+    };
+    let s = Arc::new(Session::open_file("busy-close", make_cfg(), &busy_path, Arc::new(|| ())).unwrap());
+    s.send("start bg");
+    let until = Instant::now() + Duration::from_secs(15);
+    while s.is_running() || !busy_dir.path().join("busy_started").exists() {
+        if s.is_asking() {
+            s.answer("b1", crate::Answer::Once);
+        }
+        assert!(Instant::now() < until, "bg shell did not start");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    // Start a second turn so the parent is actively busy when close() runs.
+    s.send("busy turn");
+    let until = Instant::now() + Duration::from_secs(15);
+    while model.model_requests().len() < 3 || !s.is_running() {
+        assert!(Instant::now() < until, "busy turn did not reach provider");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    s.close();
+    // Late registration after close() must be refused and not leak a running command.
+    assert!(
+        s.inner
+            .tools
+            .context()
+            .shells
+            .start(s.inner.tools.context(), "late", "echo late", None, bash::shell("echo late"), false,)
+            .is_err(),
+        "late shell registration after Session::close() must be refused"
+    );
+    crate::tools::shells::wait_closing(Duration::from_secs(5));
+    // Reopen while `s` is still held (as with a slow worker): writer is free and output survived.
+    let reopened = Session::open_file("busy-close", make_cfg(), &busy_path, Arc::new(|| ())).unwrap();
+    let info = reopened.shells();
+    assert!(
+        info.iter().any(|sh| sh.id == "bash_1" && matches!(sh.ended, Some((Ending::Lost, _)))),
+        "busy close must record Lost ending on reopen: {info:?}"
+    );
+    let out = BashOutput::read(
+        reopened.inner.tools.context(),
+        json!({"bash_id": "bash_1"}).as_object().unwrap(),
+        "check",
+        &mut crate::news::Scan::default(),
+    )
+    .unwrap();
+    assert!(out.contains("BUSY_CLOSE_OUTPUT"), "closing a busy tab must preserve its background shell output: {out:?}");
+    let _ = release_turn.send(());
+    drop(reopened);
+    drop(s);
+}
+
+#[test]
 fn a_running_handover_preserves_only_unread_command_output_after_reopen() {
     let dir = tempfile::tempdir().unwrap();
     let open = |id: &str| {

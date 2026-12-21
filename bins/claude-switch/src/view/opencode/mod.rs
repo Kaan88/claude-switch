@@ -3527,6 +3527,9 @@ impl ChatPane for OpenCodePane {
         side.rect = Rect::default();
         self.side_question = side;
     }
+    fn cancel_side_question(&mut self) {
+        self.side_question.job = None;
+    }
     fn fork_preview(&self, id: String, prompt: &str) -> Option<claude_switch_agent::Session> {
         self.port.fork_preview(id, prompt)
     }

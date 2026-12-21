@@ -597,6 +597,9 @@ impl AppState {
     /// Explicitly closes a native tab's session before dropping its tab so a slow summary worker
     /// still holding an `Arc<Session>` cannot let it wake or keep its background work running.
     pub(crate) fn close_native_tab(&mut self, id: u64) {
+        if let Some(pane) = self.tabs.get_mut(id).and_then(|t| t.opencode_chat.as_mut()) {
+            pane.cancel_side_question();
+        }
         if let Some(live) = self.native_lives.remove(&id)
             && let Some(session) = live.meter.session()
         {
@@ -604,9 +607,15 @@ impl AppState {
         }
     }
 
-    /// Closes every open native tab's session on app exit, cancelling in-flight summary jobs and
-    /// ending owned background work even if a slow worker still holds an `Arc<Session>`.
+    /// Closes every open native tab's session on app exit or update restart, cancelling in-flight
+    /// summary jobs and side questions and ending owned background work even if a slow worker
+    /// still holds an `Arc<Session>`.
     pub(crate) fn close_all_native_tabs(&mut self) {
+        for tab in &mut self.tabs.list {
+            if let Some(pane) = tab.opencode_chat.as_mut() {
+                pane.cancel_side_question();
+            }
+        }
         for (_, live) in self.native_lives.drain() {
             if let Some(session) = live.meter.session() {
                 session.close();

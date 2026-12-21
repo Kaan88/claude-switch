@@ -63,6 +63,8 @@ pub struct Shells {
     redactor: OnceLock<Arc<Mutex<crate::redact::Redactor>>>,
     // Serializes publication with a model change or transfer to a new session.
     pub(crate) sealed: Mutex<bool>,
+    /// True once a real close has started; late registrations are refused and ended.
+    closing: AtomicBool,
     list: Mutex<Vec<Arc<Background>>>,
     next: AtomicU64,
     /// Told when something starts or ends.
@@ -124,6 +126,7 @@ pub(crate) struct Background {
     /// Bound before the first write, including for foreground commands.
     hide: Mutex<Option<Arc<Mutex<crate::redact::Redactor>>>>,
     killed: AtomicBool,
+    interrupted: AtomicBool,
     expired: AtomicBool,
     end: Mutex<Option<(Ending, i64)>>,
     ended: tokio::sync::Notify,
@@ -350,6 +353,7 @@ impl Background {
             restored_log: None,
             hide: Mutex::new(None),
             killed: AtomicBool::new(false),
+            interrupted: AtomicBool::new(false),
             expired: AtomicBool::new(false),
             end: Mutex::default(),
             ended: tokio::sync::Notify::new(),
@@ -431,6 +435,12 @@ impl Background {
     /// Ends it on purpose: the model is not told.
     pub(crate) fn kill(&self) {
         self.killed.store(true, Ordering::SeqCst);
+        self.stop();
+    }
+
+    /// Ends it because its owning session closed: records Ending::Lost (preserving capture/preview).
+    pub(crate) fn interrupt(&self) {
+        self.interrupted.store(true, Ordering::SeqCst);
         self.stop();
     }
 
@@ -531,6 +541,7 @@ impl Background {
         let ending = match ending {
             _ if self.killed.load(Ordering::SeqCst) => Ending::Killed,
             _ if self.expired.load(Ordering::SeqCst) => Ending::Expired,
+            _ if self.interrupted.load(Ordering::SeqCst) => Ending::Lost,
             e => e,
         };
         self.release(&[], true);
@@ -1164,10 +1175,25 @@ impl Shells {
         target.notify();
     }
 
+    /// Stops accepting new background work. Late registrations are refused and ended immediately.
+    pub(crate) fn begin_close(&self) {
+        self.closing.store(true, Ordering::Release);
+    }
+
+    pub(crate) fn is_closing(&self) -> bool {
+        self.closing.load(Ordering::Acquire)
+    }
+
     /// Register each execution under its own ID and its launching message,
     /// even when the provider has reused an earlier tool request ID.
-    fn register(&self, shell: &Arc<Background>, id: String) {
+    /// Returns `false` (and ends `shell`) if the ledger is already closing or sealed.
+    fn register(&self, shell: &Arc<Background>, id: String) -> bool {
         let gate = self.sealed.lock().unwrap();
+        if *gate || self.is_closing() {
+            drop(gate);
+            close_items(vec![shell.clone()], true);
+            return false;
+        }
         let _ = shell.id.set(id);
         *shell.hide.lock().unwrap() = self.keeps_out();
         if let Some(launch) = self.store.get().and_then(|s| s.launch_message(shell.call())) {
@@ -1177,6 +1203,7 @@ impl Shells {
         self.save(shell);
         drop(gate);
         self.notify();
+        true
     }
 
     /// Lists a subagent's background run, started by the Task call `call`, under its own ID. The
@@ -1208,11 +1235,13 @@ impl Shells {
         b
     }
 
-    /// Lists the work, giving it its ID.
-    fn add(self: &Arc<Self>, shell: &Arc<Background>, limit: Option<Duration>) -> String {
+    /// Lists the work, giving it its ID. Returns `None` if the session is closing/sealed.
+    fn add(self: &Arc<Self>, shell: &Arc<Background>, limit: Option<Duration>) -> Option<String> {
         let kind = if shell.is_call() { "call" } else { "bash" };
         let id = format!("{kind}_{}", self.next.fetch_add(1, Ordering::Relaxed) + 1);
-        self.register(shell, id.clone());
+        if !self.register(shell, id.clone()) {
+            return None;
+        }
         if let Some(limit) = limit {
             let shell = Arc::downgrade(shell);
             crate::runtime::get().spawn(async move {
@@ -1225,7 +1254,7 @@ impl Shells {
                 }
             });
         }
-        id
+        Some(id)
     }
 
     /// Starts `command` in the background and answers with its id.
@@ -1238,8 +1267,13 @@ impl Shells {
         cmd: Command,
         sandboxed: bool,
     ) -> Output {
+        if self.is_closing() || *self.sealed.lock().unwrap() {
+            return Err("The session is closed.".into());
+        }
         let shell = spawn(cx, call, command, description, cmd, sandboxed)?;
-        let id = self.add(&shell, None);
+        let Some(id) = self.add(&shell, None) else {
+            return Err("The session is closed.".into());
+        };
         let hear = if cx.wake { format!(" {WILL_HEAR}") } else { String::new() };
         Ok(format!("{STARTED}{id}. Read its output with BashOutput and end it with KillShell.{hear}"))
     }
@@ -1252,7 +1286,9 @@ impl Shells {
         limit: Duration,
         step: Option<&crate::store::Loaded>,
     ) -> String {
-        let id = self.add(shell, Some(limit));
+        let Some(id) = self.add(shell, Some(limit)) else {
+            return "The session is closed.".into();
+        };
         let (so_far, range) = if let Some((text, note, to)) = shell.command_preview(0) {
             (output_with_note(text, &note), Some(0..to))
         } else {
@@ -1292,7 +1328,9 @@ impl Shells {
         let title = crate::news::call_title(&server, &tool, &input);
         let work = Arc::new(Background::new(title, call, Work::Call { cancel, server, connection, tool, input }, None));
         *work.hide.lock().unwrap() = self.keeps_out();
-        let id = self.add(&work, Some(CALL_MOVED_LIMIT));
+        let Some(id) = self.add(&work, Some(CALL_MOVED_LIMIT)) else {
+            return String::new();
+        };
         let shells = Arc::downgrade(self);
         let answer = answer(work.clone());
         crate::runtime::get().spawn(async move {
@@ -1432,13 +1470,38 @@ impl Shells {
     pub(crate) fn running_for_close(&self) -> Vec<Arc<Background>> {
         self.list.lock().unwrap().iter().filter(|b| b.ending().is_none()).cloned().collect()
     }
+
+    /// Running items whose process/call has not already exited, to interrupt during close
+    /// before bounded draining. Already-exited (`draining`) commands are left to finish draining.
+    pub(crate) fn running_to_interrupt(&self) -> Vec<Arc<Background>> {
+        self.list.lock().unwrap().iter().filter(|b| b.ending().is_none() && !b.draining()).cloned().collect()
+    }
 }
 
 static CLOSING: (Mutex<usize>, Condvar) = (Mutex::new(0), Condvar::new());
 
-/// Ends unfinished work collected by a real session close. When `background` is true, process-tree
-/// termination runs on a blocking worker so the window thread never waits on OS process reaping;
-/// cancellation tokens for MCP calls fire immediately either way.
+/// Runs a session-close continuation on a blocking worker tracked by [`wait_closing`],
+/// so tab close / app exit never blocks the window thread.
+pub(crate) fn run_closing(f: impl FnOnce() + Send + 'static) {
+    *CLOSING.0.lock().unwrap() += 1;
+    crate::runtime::get().spawn_blocking(move || {
+        struct Done;
+        impl Drop for Done {
+            fn drop(&mut self) {
+                let mut count = CLOSING.0.lock().unwrap();
+                *count = count.saturating_sub(1);
+                if *count == 0 {
+                    CLOSING.1.notify_all();
+                }
+            }
+        }
+        let _done = Done;
+        f();
+    });
+}
+
+/// Ends unfinished work collected by late registration or drop. When `background` is true,
+/// process-tree termination runs on a tracked blocking worker so the window thread never waits.
 pub(crate) fn close_items(items: Vec<Arc<Background>>, background: bool) {
     if items.is_empty() {
         return;
@@ -1460,27 +1523,15 @@ pub(crate) fn close_items(items: Vec<Arc<Background>>, background: bool) {
         }
         return;
     }
-    *CLOSING.0.lock().unwrap() += 1;
-    crate::runtime::get().spawn_blocking(move || {
-        struct Done;
-        impl Drop for Done {
-            fn drop(&mut self) {
-                let mut count = CLOSING.0.lock().unwrap();
-                *count = count.saturating_sub(1);
-                if *count == 0 {
-                    CLOSING.1.notify_all();
-                }
-            }
-        }
-        let _done = Done;
+    run_closing(move || {
         for item in blocking {
             item.kill();
         }
     });
 }
 
-/// Waits up to `limit` for background shell terminations started by [`crate::Session::close`]
-/// to finish before process exit.
+/// Waits up to `limit` for background close workers started by [`crate::Session::close`]
+/// or [`Shells::drop`] to finish before process exit.
 pub fn wait_closing(limit: Duration) {
     let deadline = Instant::now() + limit;
     let mut count = CLOSING.0.lock().unwrap();
@@ -1499,9 +1550,8 @@ pub fn wait_closing(limit: Duration) {
 
 impl Drop for Shells {
     fn drop(&mut self) {
-        for shell in self.list.lock().unwrap().iter() {
-            shell.kill();
-        }
+        // Never block the dropping (e.g., window) thread waiting on OS process reaping.
+        close_items(self.running_for_close(), true);
     }
 }
 

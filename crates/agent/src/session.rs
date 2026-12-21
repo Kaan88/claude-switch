@@ -2326,7 +2326,7 @@ impl Session {
 
     /// Explicitly closes this session so a background worker still holding an `Arc<Session>`
     /// cannot wake it or keep its background commands, calls, or subagents alive after its tab
-    /// is closed. Process-tree termination runs off the caller thread so nothing blocks the window.
+    /// is closed. Runs the unified close sequence with blocking work off the caller thread.
     pub fn close(&self) {
         if !self.owner {
             return;
@@ -2334,51 +2334,51 @@ impl Session {
         self.close_owned(true);
     }
 
-    fn close_owned(&self, background_kill: bool) {
-        let mut state = self.inner.state.lock().unwrap();
-        let was_closed = state.closed;
-        state.closed = true;
-        std::mem::take(&mut state.idle_summary).cancel();
-        if let Some(cancel) = &state.cancel {
-            cancel.cancel();
-        }
-        if let Some(s) = &self.inner.subagents {
-            s.stop_all();
-        }
+    /// Unified close sequence used by tab close, app exit, update restart, and Drop:
+    /// 1. Stop accepting new work (late registrations are refused and ended).
+    /// 2. Cancel requests in progress (idle summary, active turn, in-flight title; window cancels
+    ///    manual summary jobs and side questions).
+    /// 3. End children.
+    /// 4. End still-running process trees and MCP calls (leaving already-exited commands draining).
+    /// 5. Bounded drain of ended/interrupted commands.
+    /// 6. Checkpoint owned commands (whether parent was idle or busy) and save idle news.
+    /// 7. Seal the ledger.
+    /// 8. Release the history writer.
+    /// When `background` is true, steps 4-8 run on a tracked blocking worker (`wait_closing`)
+    /// so nothing blocks the window thread. Successful replacements already set `state.closed`
+    /// and moved live work, so they return immediately.
+    fn close_owned(&self, background: bool) {
+        let (was_closed, was_running, had_asks) = {
+            let mut state = self.inner.state.lock().unwrap();
+            let was_closed = state.closed;
+            let was_running = state.running;
+            let had_asks = !state.asking.is_empty();
+            state.closed = true;
+            // Step 2: cancel requests in progress (summary, active turn, title sees state.closed).
+            std::mem::take(&mut state.idle_summary).cancel();
+            if let Some(cancel) = &state.cancel {
+                cancel.cancel();
+            }
+            (was_closed, was_running, had_asks)
+        };
         if was_closed {
             // Successful replacements (switch_model / handover_to) already moved live work
             // and sealed/closed this session; repeated close()/Drop is a no-op.
             return;
         }
-        let shells = &self.inner.tools.context().shells;
-        let mut sealed = shells.sealed.lock().unwrap();
-        if !state.running
-            && let Some(file) = &self.inner.file
-        {
-            // An idle turn may still be waking the window. It has finished writing, so a
-            // reopen can claim ownership now even if that task still holds the last Inner.
-            if !*sealed && self.inner.config.wake && file.writer_status().is_ok() {
-                if !background_kill {
-                    // A command whose process ended may still be draining its output. Its final
-                    // record is written before the ledger is sealed and the writer let go.
-                    sealed = shells.drain_ended(sealed, DRAIN);
-                }
-                if !*sealed {
-                    shells.checkpoint_commands();
-                    if state.asking.is_empty() && file.current() == Current::Same {
-                        let _ = self.inner.save_news();
-                    }
-                }
-            }
-            *sealed = true;
-            file.close_writer();
-        } else {
-            *sealed = true;
+        // Step 1: stop accepting new work before ending children or draining.
+        self.inner.tools.context().shells.begin_close();
+        // Step 3: end children.
+        if let Some(s) = &self.inner.subagents {
+            s.stop_all();
         }
-        let to_stop = shells.running_for_close();
-        drop(sealed);
-        drop(state);
-        crate::tools::shells::close_items(to_stop, background_kill);
+        let inner = self.inner.clone();
+        let finish = move || inner.finish_close(was_running, had_asks);
+        if background {
+            crate::tools::shells::run_closing(finish);
+        } else {
+            finish();
+        }
     }
 }
 
@@ -2392,6 +2392,42 @@ impl Drop for Session {
 }
 
 impl Inner {
+    /// Steps 4-8 of the unified close sequence: end process trees/calls, bounded drain,
+    /// checkpoint owned commands (idle or busy), seal, and release the writer.
+    fn finish_close(&self, was_running: bool, had_asks: bool) {
+        let shells = &self.tools.context().shells;
+        let mut sealed = shells.sealed.lock().unwrap();
+        if !*sealed {
+            // Step 4: end still-running process trees and MCP calls without holding `sealed`,
+            // while leaving already-exited commands to drain their final output in Step 5.
+            let to_interrupt = shells.running_to_interrupt();
+            if !to_interrupt.is_empty() {
+                drop(sealed);
+                for item in to_interrupt {
+                    item.interrupt();
+                }
+                sealed = shells.sealed.lock().unwrap();
+            }
+            if !*sealed && self.config.wake && self.file.as_ref().is_some_and(|f| f.writer_status().is_ok()) {
+                // Step 5: bounded drain of exited/interrupted commands.
+                sealed = shells.drain_ended(sealed, DRAIN);
+                if !*sealed {
+                    // Step 6: checkpoint owned commands whether the parent was idle or busy.
+                    shells.checkpoint_commands();
+                    if !was_running && !had_asks && self.file.as_ref().is_some_and(|f| f.current() == Current::Same) {
+                        let _ = self.save_news();
+                    }
+                }
+            }
+            // Step 7: seal the ledger.
+            *sealed = true;
+        }
+        drop(sealed);
+        // Step 8: release the writer.
+        if let Some(file) = &self.file {
+            file.close_writer();
+        }
+    }
     fn bash_approvals(&self) -> &Arc<Mutex<crate::bash_approval::Approvals>> {
         self.tools.cx.bash_approvals.as_ref().unwrap()
     }
