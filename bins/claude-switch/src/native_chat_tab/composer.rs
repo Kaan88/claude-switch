@@ -60,35 +60,49 @@ impl AppState {
     }
 
     pub(crate) fn set_native_mode(&mut self, id: u64, mode: NativeMode) {
-        let Some((folder, edits_on, auto_on)) = self
-            .tabs
-            .get(id)
-            .and_then(|t| Some((t.folder.clone()?, t.native.as_ref()?.edits, t.native.as_ref()?.auto)))
+        let Some((folder, edits_on, auto_on)) =
+            self.tabs.get(id).and_then(|t| Some((t.folder.clone(), t.native.as_ref()?.edits, t.native.as_ref()?.auto)))
         else {
             return;
         };
-        let all_on =
-            self.native_lives.get(&id).is_some_and(|l| l.session_all_tools) || self.native_all_tools_in(&folder);
-        let want_edits = mode == NativeMode::Edits;
-        let want_all = mode == NativeMode::AllTools;
-        let want_auto = mode == NativeMode::Auto;
-        if want_auto
-            && !auto_on
-            && let claude_switch_agent::sandbox::Availability::Unavailable(why) =
-                claude_switch_agent::sandbox::cached_availability()
-            && !claude_switch_agent::sandbox::is_retryable_availability_error(&why)
-        {
-            self.note("Auto mode is not available", why);
-            return;
-        }
-        if all_on != want_all {
-            self.toggle_native_all_tools(id);
-        }
-        if edits_on != want_edits {
-            self.toggle_native_edits(id);
-        }
-        if auto_on != want_auto {
-            self.toggle_native_auto(id);
+        let all_eligible = folder.as_deref().and_then(Path::to_str).is_some();
+        let all_on = self.native_lives.get(&id).is_some_and(|l| l.session_all_tools)
+            || folder.as_deref().is_some_and(|f| self.native_all_tools_in(f));
+        match mode {
+            // Returning to Ask turns off every independent grant through main's own toggles
+            // and invalidates any pending Auto preflight for this tab so it cannot land late.
+            NativeMode::Ask => {
+                if self.native_page.auto_check.as_ref().is_some_and(|(req, _)| req.tab_id == Some(id)) {
+                    self.native_page.auto_check_generation = self.native_page.auto_check_generation.wrapping_add(1);
+                    self.native_page.auto_check = None;
+                }
+                if auto_on {
+                    self.toggle_native_auto(id);
+                }
+                if all_on && all_eligible {
+                    self.toggle_native_all_tools(id);
+                }
+                if edits_on {
+                    self.toggle_native_edits(id);
+                }
+            }
+            // Edits, All tools, and Auto are independent switches in main's Mode menu:
+            // granting one never turns off Auto or removes another grant.
+            NativeMode::Edits => {
+                if !edits_on {
+                    self.toggle_native_edits(id);
+                }
+            }
+            NativeMode::AllTools => {
+                if all_eligible && !all_on {
+                    self.toggle_native_all_tools(id);
+                }
+            }
+            NativeMode::Auto => {
+                if !auto_on && self.native_page.auto_check.is_none() {
+                    self.toggle_native_auto(id);
+                }
+            }
         }
     }
 

@@ -101,7 +101,16 @@ impl ToolApproval<Loaded> for Policy {
                     } else {
                         true
                     };
-                    let live_servers = self.tools.active_server_fingerprints();
+                    let bound_mcp = if call.name.starts_with(crate::mcp::PREFIX) {
+                        self.tools.bound_mcp_current_fingerprint(&r.id)
+                    } else {
+                        None
+                    };
+                    let live_servers = match bound_mcp {
+                        Some(Some(pair)) => Some(vec![pair]),
+                        Some(None) => Some(Vec::new()),
+                        None => self.tools.active_server_fingerprints(),
+                    };
                     let servers = live_servers.as_deref().unwrap_or(&self.servers);
                     let (allowed, reason) = rules.decide_call_with_project_ready(
                         &self.cwd,
@@ -154,6 +163,9 @@ impl ToolApproval<Loaded> for Policy {
                 }
                 _ => ApprovalDecision::Allow,
             };
+            if matches!(decision, ApprovalDecision::Deny { .. }) {
+                self.tools.release_bound_call(&r.id);
+            }
             decisions.push(decision);
         }
         Ok(decisions)
@@ -284,6 +296,51 @@ mod tests {
 
             let decisions = check_handle.await.unwrap();
             assert!(matches!(decisions.as_slice(), [ApprovalDecision::Allow]));
+        });
+    }
+
+    #[test]
+    fn unattended_denial_releases_bound_call_reference() {
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        rt.block_on(async {
+            let dir = tempfile::tempdir().unwrap();
+            let rules = crate::rules::SharedRules::default();
+            let search = crate::tools::SearchProvider {
+                name: "S".into(),
+                kind: crate::tools::SearchKind::SearXng,
+                base_url: "http://127.0.0.1:9".into(),
+                key: None,
+            };
+            let tools = Arc::new(
+                crate::tools::Tools::reading(Arc::new(crate::tools::Context::new(dir.path().to_path_buf())))
+                    .with_search(Some(search)),
+            );
+            let policy = Policy {
+                cwd: dir.path().to_path_buf(),
+                rules,
+                bash: Arc::default(),
+                folder_calls: Arc::default(),
+                reasons: Arc::default(),
+                servers: Vec::new(),
+                tools: tools.clone(),
+                refuse: false,
+                unattended: Some(crate::config::Unattended(Arc::new(|_, _| "headless".into()))),
+                declined: Box::new(|_| {}),
+            };
+            let msg = oi_kit_provider_types::conversation::message::Message::assistant().with_tool_request(
+                "ws-deny",
+                Ok(rmcp::model::CallToolRequestParams::new(crate::tools::search::NAME)
+                    .with_arguments(serde_json::Map::new())),
+            );
+            let req = match msg.content.into_iter().next().unwrap() {
+                MessageContent::ToolRequest(r) => r,
+                _ => unreachable!(),
+            };
+            let loaded = Loaded::for_test();
+            let conv = Conversation::empty();
+            let decisions = policy.check(&loaded, &conv, &[&req]).await.unwrap();
+            assert!(matches!(decisions.as_slice(), [ApprovalDecision::Deny { .. }]));
+            assert_eq!(tools.bound_call_count(), 0, "denied call must not retain bound search/MCP references");
         });
     }
 }

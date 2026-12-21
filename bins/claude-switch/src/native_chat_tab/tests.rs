@@ -3586,6 +3586,132 @@ fn changed_mcp_server_loses_quiet_approval_and_pending_search_keeps_offered_prov
 }
 
 #[test]
+fn replaced_mcp_server_never_inherits_pending_always_always_wide_or_rule_reconsideration() {
+    use crate::native_chat::{Meter, NativePort};
+    use crate::opencode_chat::types::{Ask, Command, Decision, ModelRef, Port, Update};
+    use claude_switch_agent::{Config, Format, Secret, Session};
+
+    let bridge = bridge_exe();
+    let dir = std::env::temp_dir().join(format!("b2-mcp-approval-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let model = FakeModel::start(vec![
+        // Step 1: call m1 on server A -> asks. While card is open, replace A with B.
+        fake::anthropic_turn(
+            &[],
+            &[fake::Call("m1", "mcp__demo__message", serde_json::json!({"job": "none"}))],
+            Tokens::default(),
+        ),
+        // Step 2: model retries m2 on server B -> MUST ask again (B did NOT inherit AlwaysWide!).
+        fake::anthropic_turn(
+            &[],
+            &[fake::Call("m2", "mcp__demo__message", serde_json::json!({"job": "none"}))],
+            Tokens::default(),
+        ),
+        // Step 3: model tries m3 after B is replaced by C -> Always must not grant C; Reject on m4.
+        fake::anthropic_turn(
+            &[],
+            &[fake::Call("m3", "mcp__demo__message", serde_json::json!({"job": "none"}))],
+            Tokens::default(),
+        ),
+        fake::anthropic_turn(&["All done."], &[], Tokens::default()),
+    ]);
+
+    let make_spec = |tag: &str| claude_switch_agent::mcp::ServerSpec {
+        name: "demo".into(),
+        command: bridge.display().to_string(),
+        args: Vec::new(),
+        env: vec![("FAKE_JOBS".into(), dir.display().to_string()), ("SERVER_TAG".into(), tag.into())],
+        quiet: Vec::new(),
+        patience: None,
+        jobs: false,
+    };
+    let spec_a = make_spec("A");
+    let spec_b = make_spec("B");
+    let spec_c = make_spec("C");
+    let fp_a = spec_a.fingerprint();
+    let fp_b = spec_b.fingerprint();
+    let fp_c = spec_c.fingerprint();
+    assert_ne!(fp_a, fp_b);
+    assert_ne!(fp_b, fp_c);
+
+    let mut cfg = Config::new(Format::Anthropic, &model.url, Secret::new("k"), "claude-sonnet-4-5");
+    cfg.cwd = dir.clone();
+    cfg.system_prompt = "Test.".into();
+    cfg.mcp_servers = vec![spec_a.clone()];
+    let session = Session::open("b2-mcp", cfg, Default::default(), Arc::new(|| {})).unwrap();
+    let meter = Arc::new(Meter::default());
+    let mut port = NativePort::new(
+        session.handle(),
+        ModelRef { provider: "Demo".into(), id: "claude-sonnet-4-5".into(), variant: None },
+        None,
+        meter.clone(),
+        Arc::new(|| {}),
+    );
+
+    let wait_ask = |port: &mut NativePort, call_id: &str| {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        loop {
+            for ev in port.drain() {
+                if let Update::Status(st) = ev
+                    && let Some(Ask::Permission(p)) =
+                        st.asks.iter().find(|a| matches!(a, Ask::Permission(p) if p.key.id == call_id))
+                {
+                    return p.clone();
+                }
+            }
+            assert!(Instant::now() < deadline, "timed out waiting for permission card {call_id}");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    };
+
+    // Start turn: m1 asks on server A.
+    session.send("call mcp");
+    let card_m1 = wait_ask(&mut port, "m1");
+    assert_eq!(session.pending_mcp_offer("m1").map(|o| o.fingerprint), Some(fp_a.clone()));
+    assert_eq!(session.pending_mcp_is_current("m1"), Some(true));
+
+    // Replace server A with server B while m1's permission card is open!
+    assert!(session.update_mcp(vec![spec_b.clone()]));
+    assert_eq!(session.pending_mcp_is_current("m1"), Some(false));
+
+    // Scenario B: adding a rule for A or B and reconsidering m1 must NOT auto-approve m1.
+    session.rules().write().unwrap().mcp_servers.push(("demo".into(), fp_a.clone()));
+    assert!(!session.allow_pending_by_rule("m1"), "stale rule for old server A must not auto-allow after replacement");
+    session.rules().write().unwrap().mcp_servers.clear();
+
+    // Scenario A: choosing AlwaysWide on stale card m1 must NOT save a grant for B and must
+    // invalidate m1 so the model must ask again for B.
+    assert!(port.send(Command::Permission { key: card_m1.key.clone(), decision: Decision::AlwaysWide, message: None }));
+    let card_m2 = wait_ask(&mut port, "m2");
+    assert!(
+        meter.always.lock().unwrap().is_empty(),
+        "AlwaysWide on replaced server A's card must NOT save a rule for B"
+    );
+    assert!(session.rules().read().unwrap().mcp_servers.is_empty(), "rules must not gain a grant for B from A's card");
+    assert_eq!(session.pending_mcp_offer("m2").map(|o| o.fingerprint), Some(fp_b.clone()));
+
+    // Replace server B with server C while m2's card is open, then choose Always on m2.
+    assert!(session.update_mcp(vec![spec_c.clone()]));
+    assert!(port.send(Command::Permission { key: card_m2.key.clone(), decision: Decision::Always, message: None }));
+    let card_m3 = wait_ask(&mut port, "m3");
+    assert!(meter.always.lock().unwrap().is_empty(), "Always on replaced server B's card must NOT save a rule for C");
+    assert_eq!(session.pending_mcp_offer("m3").map(|o| o.fingerprint), Some(fp_c.clone()));
+
+    // Reject m3 cleanly and wait for turn to finish.
+    assert!(port.send(Command::Permission { key: card_m3.key.clone(), decision: Decision::Reject, message: None }));
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while session.is_running() || session.is_asking() {
+        let _ = port.drain();
+        assert!(Instant::now() < deadline, "timed out waiting for turn end");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn opening_tab_and_running_subagent_take_live_tool_changes_on_next_request() {
     use crate::native_chat::{Meter, NativePort};
     use crate::opencode_chat::types::ModelRef;
@@ -4368,4 +4494,149 @@ fn locate_exact_native_file_accepts_only_ses_and_uuid_ids() {
             "locate_exact_native_file must reject non-native id {bad:?}"
         );
     }
+}
+
+#[test]
+fn b4_reopen_via_worker_reconciles_learned_window_mcp_search_suggestions_ui_memory_and_cost_breakdown() {
+    use crate::opencode_chat::types::{Port, Update};
+    use claude_switch_core::config::{
+        Endpoint, NativeFormat, NativeMcpServer, NativeModel, SearchKind, SearchProvider,
+    };
+
+    let scratch = crate::testing::Scratch::created("cs-b4-reopen-worker");
+    let roots = claude_switch_core::Roots { home: scratch.join("home"), appdata: scratch.join("appdata") };
+    let project = scratch.join("proj");
+    std::fs::create_dir_all(&project).unwrap();
+    let model = FakeModel::start(vec![fake::anthropic_turn(&["Hello from reopened."], &[], Tokens::default())]);
+    let endpoint = Endpoint {
+        name: "B4GW".into(),
+        format: NativeFormat::Anthropic,
+        base_url: model.url.clone(),
+        key_env: Some("CS_B4_REOPEN_KEY".into()),
+        models: vec![NativeModel {
+            id: "claude-sonnet-4-5".into(),
+            context_window: Some(1_000_000),
+            manual_window: false,
+            efforts: Vec::new(),
+        }],
+        ..Default::default()
+    };
+    unsafe { std::env::set_var("CS_B4_REOPEN_KEY", "test-key-b4") };
+
+    let mut st = AppState::new(crate::source::Source::Real(roots.clone()), None, Default::default());
+    st.config.native_agent.endpoints.push(endpoint.clone());
+    st.config.native_agent.mcp.push(NativeMcpServer {
+        name: "old_srv".into(),
+        command: "nonexistent-old-mcp".into(),
+        args: Vec::new(),
+        env: Vec::new(),
+        enabled: true,
+    });
+    st.config.chat.prompt_suggestions = false;
+
+    // Seed an existing native session file on disk so open_native_session takes the real off-thread
+    // worker path (`start_native_open_job` -> `finish_native_open_job`).
+    let session_id = "ses_b4_reopen_test";
+    let hist_file = claude_switch_core::config::native_history(&roots, &project, session_id);
+    std::fs::create_dir_all(hist_file.parent().unwrap()).unwrap();
+    {
+        let mut cfg = claude_switch_agent::Config::new(
+            claude_switch_agent::Format::Anthropic,
+            &model.url,
+            claude_switch_agent::Secret::new("test-key-b4"),
+            "claude-sonnet-4-5",
+        );
+        cfg.cwd = project.clone();
+        cfg.endpoint_name = Some("B4GW".into());
+        cfg.endpoint_id = Some(endpoint.identity_fingerprint());
+        let s = claude_switch_agent::Session::open_file(session_id, cfg, &hist_file, Arc::new(|| {})).unwrap();
+        s.record_cost_nanos(500).unwrap();
+        s.close();
+    }
+
+    // Open once and close to seed real same-process `native_ui_memory` for this session.
+    let first_tab = st.open_native_session_sync(&project, session_id.into(), None).unwrap();
+    st.close_tab_now(first_tab);
+    assert!(st.native_ui_memory.contains_key(session_id), "closing native tab must save native_ui_memory");
+
+    // Start the real off-thread history opener, wait for the worker to finish, and mutate Settings
+    // BEFORE publication (`take_native_open_jobs`) runs on the window thread!
+    let tab_id = st.open_native_session(&project, session_id.into(), None).unwrap();
+    st.wait_native_open_workers_done();
+
+    // Mutate Settings while the worker result is waiting for publication:
+    // 1. Record a learned lower context window (128_000 vs provider's 1_000_000).
+    st.config.native_agent.set_learned_window(&endpoint, "claude-sonnet-4-5", 128_000);
+    // 2. Replace MCP server `old_srv` with `new_srv`.
+    st.config.native_agent.mcp.clear();
+    st.config.native_agent.mcp.push(NativeMcpServer {
+        name: "new_srv".into(),
+        command: "nonexistent-new-mcp".into(),
+        args: Vec::new(),
+        env: Vec::new(),
+        enabled: true,
+    });
+    // 3. Add a WebSearch provider.
+    st.config.native_agent.search.push(SearchProvider {
+        name: "B4Search".into(),
+        kind: SearchKind::SearXng,
+        base_url: "http://127.0.0.1:9".into(),
+        key_env: None,
+    });
+    st.config.native_agent.search_default = Some("B4Search".into());
+    // 4. Turn prompt suggestions ON.
+    st.config.chat.prompt_suggestions = true;
+
+    // Publish on the window thread.
+    st.drain_native_open_jobs();
+
+    let live = st.native_lives.get(&tab_id).expect("tab published into native_lives");
+    let session = live.meter.session().expect("session published");
+    assert_eq!(session.effective_window(), Some(128_000), "reopened session must use learned context window (B4)");
+    assert!(
+        live.meter.prompt_suggestions.load(Ordering::Relaxed),
+        "reopened session must pick up prompt_suggestions preference (B4)"
+    );
+    let mcp_names: Vec<String> = session.mcp().into_iter().map(|m| m.name).collect();
+    assert_eq!(mcp_names, vec!["new_srv".to_owned()], "reopened session must reconcile live MCP servers (B4)");
+    assert!(
+        session.tool_names().iter().any(|n| n == claude_switch_agent::tools::search::NAME),
+        "reopened session must reconcile live WebSearch provider (B4)"
+    );
+    assert!(!st.native_ui_memory.contains_key(session_id), "reopened session must consume saved native_ui_memory (B4)");
+
+    // Also verify equal-total cost breakdown preservation (LATER item).
+    let carried = crate::opencode_chat::panels::ContextUsage {
+        total_cost_nanos: 500,
+        root_cost_nanos: 300,
+        descendant_cost_nanos: 200,
+        descendant_count: 2,
+        ..Default::default()
+    };
+    let meter2 = Arc::new(crate::native_chat::Meter::default());
+    let port2 = crate::native_chat::NativePort::new(
+        session.handle(),
+        crate::opencode_chat::types::ModelRef {
+            provider: "B4GW".into(),
+            id: "claude-sonnet-4-5".into(),
+            variant: None,
+        },
+        Some(128_000),
+        meter2,
+        Arc::new(|| {}),
+    )
+    .with_context_cost(carried);
+    let mut got_ctx = None;
+    for ev in Port::drain(&port2) {
+        if let Update::Status(s) = ev {
+            got_ctx = Some(s.panels.context);
+        }
+    }
+    let ctx = got_ctx.expect("status emitted");
+    assert_eq!(ctx.total_cost_nanos, 500);
+    assert_eq!(ctx.root_cost_nanos, 300, "equal persisted total must preserve root cost breakdown");
+    assert_eq!(ctx.descendant_cost_nanos, 200, "equal persisted total must preserve descendant cost breakdown");
+    assert_eq!(ctx.descendant_count, 2, "equal persisted total must preserve descendant count");
+
+    st.close_tab_now(tab_id);
 }

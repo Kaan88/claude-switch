@@ -586,6 +586,7 @@ fn tab_activity_keeps_the_ball_lit_for_subagent_worker_and_mcp_call() {
 
     let port = FakePort::new();
     let mut pane = OpenCodePane::new(Box::new(port.clone()), PathBuf::from("/repo"), String::new());
+    pane.set_native();
 
     // 1. Subagent only (turn idle, no shells, no workers).
     let mut status = Status { run: RunState::Idle, ..ready_status() };

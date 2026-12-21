@@ -303,6 +303,7 @@ impl Running {
         allow_retry: bool,
     ) -> Result<OperationResult<Effect>> {
         let attempts = if allow_retry { 2 } else { 1 };
+        let parts_started = Arc::new(AtomicBool::new(false));
         for attempt in 0..attempts {
             self.budget.check()?;
             if attempt > 0 {
@@ -312,7 +313,9 @@ impl Running {
             let (file, policy, cancel) = (self.file.clone(), self.policy.clone(), self.cancel.clone());
             let used = self.used.clone();
             let source = Snapshot::new(&config, conversation.clone(), Some(capture), self.redactor())
-                .track(self.current.clone());
+                .track(self.current.clone())
+                .retry_transient(allow_retry)
+                .parts_started(parts_started.clone());
             let result = tokio::task::spawn_blocking(move || {
                 let stopped = || cancel.is_cancelled();
                 let session = claude_switch_core::sessions::read_transcript(&file)
@@ -334,6 +337,10 @@ impl Running {
                     return applied([Effect::from(note)]);
                 }
                 Ok(Err(why)) if why.contains(PART_FAILED) || why.contains(TOO_LARGE) => bail!("{why}"),
+                // B7: once Evidence::own has started making requests, never restart the whole
+                // compaction operation from scratch (individual request retries already ran under
+                // the shared request budget).
+                Ok(Err(_)) if parts_started.load(Ordering::Acquire) => break,
                 _ => {}
             }
         }

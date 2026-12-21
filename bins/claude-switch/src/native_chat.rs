@@ -581,6 +581,8 @@ struct Inner {
     /// The Bash sandbox/network policy label shown on each pending permission card, keyed by
     /// `(session, call_id)` so reason text in `PermissionAsk::message` does not interfere with
     /// policy matching in `Session::answer_card`.
+    /// Offered MCP server identity `(name, fingerprint, generation)` per pending ask card (B2).
+    ask_mcp: std::collections::HashMap<(String, String), claude_switch_agent::tools::McpOffer>,
     ask_policy: std::collections::HashMap<(String, String), String>,
     /// Short one-line safety reason why a call still asks, keyed by `(session, call_id)`.
     ask_reason: std::collections::HashMap<(String, String), String>,
@@ -699,7 +701,12 @@ impl NativePort {
         {
             let mut inner = self.inner.lock().unwrap();
             let ctx = &mut inner.status.panels.context;
-            if cost.total_cost_nanos > ctx.total_cost_nanos {
+            if cost.total_cost_nanos > ctx.total_cost_nanos
+                || (cost.total_cost_nanos == ctx.total_cost_nanos
+                    && (cost.descendant_cost_nanos > 0 || cost.descendant_count > 0)
+                    && ctx.descendant_cost_nanos == 0
+                    && ctx.descendant_count == 0)
+            {
                 ctx.total_cost_nanos = cost.total_cost_nanos;
                 ctx.root_cost_nanos = cost.root_cost_nanos;
                 ctx.descendant_cost_nanos = cost.descendant_cost_nanos;
@@ -725,6 +732,7 @@ impl NativePort {
         meter: Arc<Meter>,
         wake: Wake,
     ) -> NativePort {
+        let mut context_window = context_window;
         let session = Arc::new(session);
         {
             let mut pending_keys = meter.opening_keys.lock().unwrap();
@@ -739,6 +747,11 @@ impl NativePort {
             }
             if let Some(search) = pending_search.take() {
                 session.update_search(search);
+            }
+            if let Some(ov) = meter.window_override.lock().unwrap().take() {
+                let ver = session.set_context_window(ov);
+                meter.window_version.fetch_max(ver, std::sync::atomic::Ordering::AcqRel);
+                context_window = ov;
             }
             let switch = meter.switch.lock().unwrap();
             let mut slot = meter.session.lock().unwrap();
@@ -802,6 +815,7 @@ impl NativePort {
             forms: Default::default(),
             outside_asks: Default::default(),
             ask_command_kinds: Default::default(),
+            ask_mcp: Default::default(),
             ask_policy: Default::default(),
             ask_reason: Default::default(),
             rules_version,
@@ -1154,21 +1168,37 @@ impl Inner {
         let mut rules = self.session.rules().write().unwrap();
         let (kind, patterns, fingerprint) = match ask.native_scope {
             Some(NativeScope::Mcp { server, .. }) if wide => {
-                let Some(fp) = self.session.server_fingerprint(&server) else { return };
-                rules.mcp_servers.push((server.clone(), fp.clone()));
-                (NativeRuleKind::McpServer, vec![(server, NativeCommandMatch::Prefix)], Some(fp))
+                let offer = self
+                    .ask_mcp
+                    .get(&(ask.key.session.clone(), ask.key.id.clone()))
+                    .cloned()
+                    .or_else(|| self.session.pending_mcp_offer(&ask.key.id));
+                let Some(offer) = offer.filter(|o| o.server == server) else { return };
+                if self.session.pending_mcp_is_current(&ask.key.id) == Some(false) {
+                    return;
+                }
+                rules.mcp_servers.push((offer.server.clone(), offer.fingerprint.clone()));
+                (NativeRuleKind::McpServer, vec![(offer.server, NativeCommandMatch::Prefix)], Some(offer.fingerprint))
             }
             Some(NativeScope::Mcp { server, .. }) => {
-                let Some(fp) = self.session.server_fingerprint(&server) else { return };
+                let offer = self
+                    .ask_mcp
+                    .get(&(ask.key.session.clone(), ask.key.id.clone()))
+                    .cloned()
+                    .or_else(|| self.session.pending_mcp_offer(&ask.key.id));
+                let Some(offer) = offer.filter(|o| o.server == server) else { return };
+                if self.session.pending_mcp_is_current(&ask.key.id) == Some(false) {
+                    return;
+                }
                 let items: Vec<_> = ask
                     .save
                     .into_iter()
                     .map(|p| {
-                        rules.mcp_tools.push((p.clone(), fp.clone()));
+                        rules.mcp_tools.push((p.clone(), offer.fingerprint.clone()));
                         (p, NativeCommandMatch::Prefix)
                     })
                     .collect();
-                (NativeRuleKind::McpTool, items, Some(fp))
+                (NativeRuleKind::McpTool, items, Some(offer.fingerprint))
             }
             Some(NativeScope::Shell) if wide => {
                 rules.shell = true;
@@ -1272,13 +1302,31 @@ impl Inner {
         if name == claude_switch_agent::tools::bash::NAME && !save_with_kind.is_empty() {
             self.ask_command_kinds.insert((key.session.clone(), key.id.clone()), save_with_kind);
         }
+        let mcp_offer = if name.starts_with(claude_switch_agent::mcp::PREFIX) {
+            if session == self.session.id() {
+                self.session.bind_pending_mcp(&id, &name)
+            } else {
+                self.session.child(session).and_then(|s| s.bind_pending_mcp(&id, &name))
+            }
+        } else {
+            None
+        };
         let native_scope = if !masked && subagent.is_none() && name.starts_with(claude_switch_agent::mcp::PREFIX) {
-            claude_switch_agent::rules::mcp_call(&name, self.session.mcp().iter().map(|s| s.name.as_str())).map(
-                |(server, tool)| {
-                    save = vec![format!("{server}/{tool}")];
-                    NativeScope::Mcp { server: server.into(), tool: tool.into() }
-                },
-            )
+            let resolved = mcp_offer
+                .as_ref()
+                .and_then(|o| {
+                    claude_switch_agent::rules::mcp_call(&name, std::iter::once(o.server.as_str()))
+                        .map(|(server, tool)| (server.to_owned(), tool.to_owned()))
+                })
+                .or_else(|| {
+                    let live = self.session.mcp();
+                    claude_switch_agent::rules::mcp_call(&name, live.iter().map(|s| s.name.as_str()))
+                        .map(|(server, tool)| (server.to_owned(), tool.to_owned()))
+                });
+            resolved.map(|(server, tool)| {
+                save = vec![format!("{server}/{tool}")];
+                NativeScope::Mcp { server, tool }
+            })
         } else if name == claude_switch_agent::tools::bash::NAME
             && !save.is_empty()
             && !claude_switch_agent::tools::bash::outside(&input)
@@ -1287,6 +1335,9 @@ impl Inner {
         } else {
             None
         };
+        if let Some(offer) = mcp_offer {
+            self.ask_mcp.insert((key.session.clone(), key.id.clone()), offer);
+        }
         let resources = ["command", "file_path", "path"]
             .iter()
             .find_map(|k| input[*k].as_str())
@@ -1430,6 +1481,7 @@ impl Inner {
             Ask::Form(f) => f.key.id != id || f.key.session != session,
         });
         self.ask_command_kinds.retain(|(s, i), _| i != id || s != session);
+        self.ask_mcp.retain(|(s, i), _| i != id || s != session);
         self.ask_policy.retain(|(s, i), _| i != id || s != session);
         self.ask_reason.retain(|(s, i), _| i != id || s != session);
         if session == self.session.id() && !self.session.is_asking() {

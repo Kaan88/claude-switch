@@ -604,15 +604,11 @@ impl AppState {
         self.opencode_chat_wake()();
     }
 
-    /// The MCP servers that may run in `folder` and those still waiting for `/mcp allow`.
-    fn native_mcp_for(
-        &self,
-        folder: &Path,
-    ) -> (Vec<claude_switch_agent::mcp::ServerSpec>, Vec<(String, String, String)>) {
-        let (run, waiting) = self.config.native_agent.mcp_for(folder);
-        let settings_list = &self.config.native_agent.mcp;
-        let specs = run
-            .into_iter()
+    fn mcp_specs_from(
+        settings_list: &[claude_switch_core::config::NativeMcpServer],
+        run: Vec<claude_switch_core::config::NativeMcpServer>,
+    ) -> Vec<claude_switch_agent::mcp::ServerSpec> {
+        run.into_iter()
             .map(|s| {
                 // Browse's reading tools run without asking; acting ones ask (M4 A6). Only for
                 // Browse from Settings' own list: a project's `.mcp.json` cannot name itself so.
@@ -636,7 +632,29 @@ impl AppState {
                 }
                 spec
             })
-            .collect();
+            .collect()
+    }
+
+    /// The MCP servers that may run in `folder` and those still waiting for `/mcp allow`.
+    fn native_mcp_for(
+        &self,
+        folder: &Path,
+    ) -> (Vec<claude_switch_agent::mcp::ServerSpec>, Vec<(String, String, String)>) {
+        let (run, waiting) = self.config.native_agent.mcp_for(folder);
+        let specs = Self::mcp_specs_from(&self.config.native_agent.mcp, run);
+        let waiting = waiting.into_iter().map(|s| (s.name.clone(), s.shown(), s.fingerprint())).collect();
+        (specs, waiting)
+    }
+
+    /// Like [`Self::native_mcp_for`], using project MCP servers and folder identity already read
+    /// off the window thread so publication never touches project files on the UI thread (B4).
+    fn native_mcp_for_preloaded(
+        &self,
+        folder_key: Option<&str>,
+        project_servers: &[claude_switch_core::config::NativeMcpServer],
+    ) -> (Vec<claude_switch_agent::mcp::ServerSpec>, Vec<(String, String, String)>) {
+        let (run, waiting) = self.config.native_agent.mcp_for_preloaded(folder_key, project_servers);
+        let specs = Self::mcp_specs_from(&self.config.native_agent.mcp, run);
         let waiting = waiting.into_iter().map(|s| (s.name.clone(), s.shown(), s.fingerprint())).collect();
         (specs, waiting)
     }
@@ -1081,11 +1099,7 @@ impl AppState {
             let old_session = is_clear.then(|| old_meter.session()).flatten();
             old_meter.transfer_to(&live.meter, kind);
             if let Some(old_session) = old_session {
-                let owned_lock = old_session.has_exclusive_lock();
-                old_session.close();
-                if owned_lock {
-                    self.native_locked.remove(old_session.id());
-                }
+                self.close_native_session_handle(old_session);
             }
             if keep_session_grants {
                 live.session_all_tools = session_all_tools;
@@ -1173,6 +1187,15 @@ impl AppState {
         Ok(())
     }
 
+    /// Shared session shutdown used by Clear, ordinary tab close, and app exit.
+    fn close_native_session_handle(&mut self, session: Arc<claude_switch_agent::Session>) {
+        let owned_lock = session.has_exclusive_lock();
+        session.close();
+        if owned_lock {
+            self.native_locked.remove(session.id());
+        }
+    }
+
     /// Explicitly closes a native tab's session before dropping its tab so a slow summary worker
     /// still holding an `Arc<Session>` cannot let it wake or keep its background work running.
     pub(crate) fn close_native_tab(&mut self, id: u64) {
@@ -1182,11 +1205,7 @@ impl AppState {
         if let Some(live) = self.native_lives.remove(&id)
             && let Some(session) = live.meter.session()
         {
-            let owned_lock = session.has_exclusive_lock();
-            session.close();
-            if owned_lock {
-                self.native_locked.remove(session.id());
-            }
+            self.close_native_session_handle(session);
         }
     }
 
@@ -1194,15 +1213,14 @@ impl AppState {
     /// summary jobs and side questions and ending owned background work even if a slow worker
     /// still holds an `Arc<Session>`.
     pub(crate) fn close_all_native_tabs(&mut self) {
-        for tab in &mut self.tabs.list {
-            if let Some(pane) = tab.opencode_chat.as_mut() {
-                pane.cancel_side_question();
+        let mut ids: Vec<u64> = self.tabs.list.iter().map(|t| t.id).collect();
+        for &id in self.native_lives.keys() {
+            if !ids.contains(&id) {
+                ids.push(id);
             }
         }
-        for (_, live) in self.native_lives.drain() {
-            if let Some(session) = live.meter.session() {
-                session.close();
-            }
+        for id in ids {
+            self.close_native_tab(id);
         }
     }
 
@@ -1589,13 +1607,7 @@ impl AppState {
             true,
             allow_create,
         )?;
-        let saved_anchor = if let Some(mut ui_state) = self.native_ui_memory.remove(&native.session) {
-            let anchor = ui_state.anchor.take();
-            pane.restore_ui_state(ui_state, keep_composer && pane.draft().is_none());
-            anchor
-        } else {
-            None
-        };
+        let saved_anchor = self.restore_native_ui_memory(pane.as_mut(), &native.session, keep_composer);
         let live_file = live.meter.session().and_then(|s| s.history_path()).or(exact_file);
         let id = self.show_native_tab(folder.to_path_buf(), pane, native);
         if let Some(tab) = self.tabs.get_mut(id) {
@@ -1994,10 +2006,10 @@ struct NativeOpenReady {
     endpoint: Endpoint,
     saved_key: bool,
     meter: Arc<crate::native_chat::Meter>,
-    window: Option<u64>,
-    waiting_mcp: Vec<(String, String, String)>,
     private_folders: Vec<PathBuf>,
     uncertain_rules: Vec<String>,
+    folder_id: Option<String>,
+    project_mcp: Vec<claude_switch_core::config::NativeMcpServer>,
 }
 
 enum NativeOpenWorkerResult {
@@ -2933,6 +2945,7 @@ impl AppState {
             verify_recorded_endpoint,
         };
         let native_agent_cfg = self.config.native_agent.clone();
+        let prompt_suggestions_pref = self.config.chat.prompt_suggestions;
         let global_instructions = crate::dialogs::native_global(&self.config.native_instructions);
         let env_remove = self.native_env_remove();
         let template_for_worker = template.clone();
@@ -2998,6 +3011,7 @@ impl AppState {
                     Err(why) => return NativeOpenWorkerResult::Refused(why),
                 }
             };
+            config.context_window = effective_window_from(&native_agent_cfg, &endpoint, &nat.model);
             config.cwd = resolved.folder.clone();
             let (built_rules, uncertain_rules) =
                 Self::build_native_rules_from(&native_agent_cfg, &resolved.folder, &nat, &private_folders);
@@ -3008,35 +3022,16 @@ impl AppState {
             config.own_folder = Some(claude_switch_core::config::native_folder(&roots));
             config.global = global_instructions;
 
-            let (run, waiting) = native_agent_cfg.mcp_for(&resolved.folder);
-            let settings_list = &native_agent_cfg.mcp;
-            config.mcp_servers = run
-                .into_iter()
-                .map(|s| {
-                    let from_settings = settings_list.iter().any(|x| x.enabled && *x == s);
-                    let quiet = if from_settings && claude_switch_core::config::is_browse(&s) {
-                        claude_switch_core::config::BROWSE_READING.iter().map(|t| (*t).to_owned()).collect()
-                    } else {
-                        Vec::new()
-                    };
-                    let mut spec = claude_switch_agent::mcp::ServerSpec {
-                        name: s.name,
-                        command: s.command,
-                        args: s.args,
-                        env: s.env,
-                        quiet,
-                        patience: None,
-                        jobs: false,
-                    };
-                    if crate::cc_update::is_bridge(&spec.name, &spec.command) {
-                        wait_in_background(&mut spec);
-                    }
-                    spec
-                })
-                .collect();
+            // Read folder identity and project `.mcp.json` on the worker so UI-thread publication
+            // performs zero project-file I/O while still reconciling live Settings edits (B4).
+            let folder_id = claude_switch_core::config::permission_folder_key(&resolved.folder);
+            let project_mcp = claude_switch_core::config::project_mcp(&resolved.folder);
+            let (run, _) = native_agent_cfg.mcp_for_preloaded(folder_id.as_deref(), &project_mcp);
+            config.mcp_servers = Self::mcp_specs_from(&native_agent_cfg.mcp, run);
             config.search = search_provider(&source, &native_agent_cfg);
 
             let meter = Arc::new(crate::native_chat::Meter::for_endpoint(&endpoint, &native_agent_cfg.endpoints));
+            meter.prompt_suggestions.store(prompt_suggestions_pref, std::sync::atomic::Ordering::Relaxed);
             let mut writer = Self::native_writer(&roots, true, meter.clone());
             if let Some(var) = endpoint.key_env.clone() {
                 let key = config.api_key.clone();
@@ -3085,19 +3080,16 @@ impl AppState {
                 limits.defer_identity(&nat);
             }
             *meter.limit.lock().unwrap() = limits;
-            let window = config.context_window;
-            let waiting_mcp: Vec<_> =
-                waiting.into_iter().map(|s| (s.name.clone(), s.shown(), s.fingerprint())).collect();
             NativeOpenWorkerResult::Ready(Box::new(NativeOpenReady {
                 resolved,
                 session,
                 endpoint,
                 saved_key,
                 meter,
-                window,
-                waiting_mcp,
                 private_folders,
                 uncertain_rules,
+                folder_id,
+                project_mcp,
             }))
         })
         .map_err(|e| format!("Could not start the session opener: {e}"))?;
@@ -3303,10 +3295,10 @@ impl AppState {
                     endpoint,
                     saved_key,
                     meter,
-                    window,
-                    waiting_mcp,
                     private_folders,
                     uncertain_rules,
+                    folder_id,
+                    project_mcp,
                 } = *ready;
                 if !tab_alive {
                     session.close();
@@ -3380,6 +3372,18 @@ impl AppState {
 
                 *meter.goal.lock().unwrap() =
                     self.marks.goal(&native.session).map(crate::native_chat::goal::Goal::restored);
+                // B4: reconcile current Settings (endpoint identity, learned/manual window, MCP,
+                // search provider, prompt-suggestion preference, rules) BEFORE publishing the
+                // session into NativePort so it can neither wake nor accept a turn with stale state.
+                let (window, waiting_mcp) = self.reconcile_native_session_before_publish(
+                    &resolved.folder,
+                    &native,
+                    &endpoint,
+                    &session,
+                    &meter,
+                    folder_id.as_deref(),
+                    &project_mcp,
+                );
                 let wake = self.opencode_chat_wake();
                 let model = ModelRef {
                     provider: endpoint.name.clone(),
@@ -3393,6 +3397,7 @@ impl AppState {
                     resolved.history.as_ref().is_some_and(|h| h.saw_conversation_record || h.valid_lines > 0)
                         || resolved.stamp.is_some()
                         || session.version() > 0;
+                let keep_composer = draft.is_none() && !unsent.iter().any(|u| u.is_draft());
                 let live = Live::from_session(&session, meter.clone(), Some(endpoint.clone()), saved_key, None);
                 let port = crate::native_chat::NativePort::new(session, model, window, meter.clone(), wake.clone())
                     .with_unsent(unsent)
@@ -3412,6 +3417,7 @@ impl AppState {
                 if let Some(notice) = opening_notice {
                     pane.set_composer_notice(&notice);
                 }
+                let saved_anchor = self.restore_native_ui_memory(&mut pane, &native.session, keep_composer);
                 let label = self
                     .by_id
                     .get(&native.session)
@@ -3422,7 +3428,6 @@ impl AppState {
                         let who = if native.model.is_empty() { "Native agent" } else { native.model.as_str() };
                         format!("{who} · {}", claude_switch_core::sessions::folder_name(&resolved.folder))
                     });
-                let folder_id = claude_switch_core::config::permission_folder_key(&resolved.folder);
                 if let Some(tab) = self.tabs.get_mut(tab_id) {
                     tab.label = label;
                     tab.folder = Some(resolved.folder);
@@ -3431,13 +3436,12 @@ impl AppState {
                     tab.native_had_history = had_history;
                     tab.native_history_file = history_file;
                     tab.native_folder_id = folder_id;
+                    tab.chat_anchor = saved_anchor;
+                    pane.restore_anchor(&mut tab.chat_anchor);
                     tab.opencode_chat = Some(Box::new(pane));
                     tab.attention.restore_requests(native_requests);
                 }
                 self.native_lives.insert(tab_id, live);
-                // B1: reapply current Settings and tab rules immediately upon publishing so any
-                // rule/switch change made while the worker was opening takes effect at once.
-                self.sync_native_rules();
                 if restore_active {
                     self.restore.active = Some(tab_id);
                 }
@@ -5381,18 +5385,57 @@ impl AppState {
     /// otherwise the provider-reported window capped by any lower limit learned for this exact
     /// endpoint destination (`Endpoint::window_identity`) and model.
     pub(crate) fn effective_window_for(&self, endpoint: &Endpoint, model: &str) -> Option<u64> {
-        let entry = endpoint.models.iter().find(|m| m.id == model);
-        if entry.is_some_and(|m| m.manual_window) {
-            return entry.and_then(|m| m.context_window);
+        effective_window_from(&self.config.native_agent, endpoint, model)
+    }
+
+    /// Reconciles an already-loaded native `Session` and its `Meter` with current Settings
+    /// (endpoint identity, learned/manual context window, MCP servers and waiting approvals,
+    /// search provider, prompt-suggestion preference, and live rules) BEFORE publishing it into
+    /// `NativePort`, without touching project files on the window thread (B4).
+    #[allow(clippy::too_many_arguments)]
+    fn reconcile_native_session_before_publish(
+        &mut self,
+        folder: &Path,
+        native: &NativeTab,
+        opened: &Endpoint,
+        session: &claude_switch_agent::Session,
+        meter: &crate::native_chat::Meter,
+        folder_key: Option<&str>,
+        project_mcp: &[claude_switch_core::config::NativeMcpServer],
+    ) -> (Option<u64>, Vec<(String, String, String)>) {
+        let current_ep = self.config.native_agent.endpoints.iter().find(|e| e.fits(opened)).cloned();
+        if current_ep.is_none() && !self.source.is_demo() {
+            meter.endpoint_changed.store(true, std::sync::atomic::Ordering::Release);
+            session.selection_invalid(true);
         }
-        let configured = entry.and_then(|m| m.context_window);
-        let learned = self.config.native_agent.learned_window(endpoint, model);
-        match (configured, learned) {
-            (Some(c), Some(l)) => Some(c.min(l)),
-            (Some(c), None) => Some(c),
-            (None, Some(l)) => Some(l),
-            (None, None) => None,
-        }
+        let ep_for_window = current_ep.as_ref().unwrap_or(opened);
+        let window = self.effective_window_for(ep_for_window, &native.model);
+        let ver = session.set_context_window(window);
+        meter.window_version.fetch_max(ver, std::sync::atomic::Ordering::AcqRel);
+        *meter.window_override.lock().unwrap() = Some(window);
+        let (mcp_specs, waiting_mcp) = self.native_mcp_for_preloaded(folder_key, project_mcp);
+        session.update_mcp(mcp_specs);
+        let search = self.search_provider_cached();
+        session.update_search(search);
+        meter.prompt_suggestions.store(self.config.chat.prompt_suggestions, std::sync::atomic::Ordering::Relaxed);
+        let (built_rules, uncertain_rules) = self.native_rules_checked(folder, native);
+        self.note_disabled_uncertain_rules(folder, uncertain_rules);
+        *session.rules().write().unwrap() = built_rules;
+        (window, waiting_mcp)
+    }
+
+    /// Consumes same-process saved UI state (`native_ui_memory`) for `session_id` onto `pane`,
+    /// preserving any authoritative restored/opening draft over an empty saved composer (B4).
+    fn restore_native_ui_memory(
+        &mut self,
+        pane: &mut dyn ChatPane,
+        session_id: &str,
+        keep_composer: bool,
+    ) -> Option<crate::view::ChatAnchor> {
+        let mut ui_state = self.native_ui_memory.remove(session_id)?;
+        let anchor = ui_state.anchor.take();
+        pane.restore_ui_state(ui_state, keep_composer && pane.draft().is_none());
+        anchor
     }
 
     /// Applies an updated context window for `(endpoint, model)` to every open native tab on that
@@ -5573,6 +5616,25 @@ const NATIVE_NOTE_AUTO_2: u32 = 100_053;
 const NATIVE_NOTE_AUTO_3: u32 = 100_054;
 const NATIVE_NOTE_AUTO_4: u32 = 100_055;
 const NATIVE_NOTE_NETWORK: u32 = 100_056;
+
+fn effective_window_from(
+    cfg: &claude_switch_core::config::NativeAgent,
+    endpoint: &Endpoint,
+    model: &str,
+) -> Option<u64> {
+    let entry = endpoint.models.iter().find(|m| m.id == model);
+    if entry.is_some_and(|m| m.manual_window) {
+        return entry.and_then(|m| m.context_window);
+    }
+    let configured = entry.and_then(|m| m.context_window);
+    let learned = cfg.learned_window(endpoint, model);
+    match (configured, learned) {
+        (Some(c), Some(l)) => Some(c.min(l)),
+        (Some(c), None) => Some(c),
+        (None, Some(l)) => Some(l),
+        (None, None) => None,
+    }
+}
 
 fn auto_menu(
     availability: claude_switch_agent::sandbox::Availability,

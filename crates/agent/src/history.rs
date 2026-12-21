@@ -119,6 +119,8 @@ pub struct History {
 struct RecordedCost {
     nanos: u64,
     estimated: bool,
+    /// True once any legacy assistant usage record has been seen (even if unpriced).
+    had_legacy: bool,
     /// Assistant usage records written before `native_cost_tracked` was stored.
     legacy: Vec<(String, crate::Usage)>,
 }
@@ -1115,27 +1117,38 @@ impl History {
         Ok(())
     }
 
-    /// Cumulative cost persisted in this session's journal. Legacy assistant records written
-    /// before `native_cost_tracked` was stored are priced against `fallback_catalogue`.
-    pub fn recorded_cost(&self, fallback_catalogue: &str) -> (u64, Option<bool>) {
-        let cost = self.cost.lock().unwrap();
-        let mut total = cost.nanos;
-        let mut any_priced = cost.estimated;
-        let any_usage = cost.estimated || !cost.legacy.is_empty();
-        for (model, usage) in &cost.legacy {
-            if let Some(usd) = crate::probe::estimate_cost(fallback_catalogue, model, usage) {
-                total = total.saturating_add((usd * 1e9).round() as u64);
-                any_priced = true;
+    /// Aggregates legacy assistant usage records into `nanos` and `estimated` once (called on
+    /// the history-opening worker so UI-thread publication is O(1) even for >1 GB transcripts).
+    pub fn materialize_legacy_cost(&self, fallback_catalogue: &str) {
+        let mut cost = self.cost.lock().unwrap();
+        if cost.legacy.is_empty() {
+            return;
+        }
+        cost.had_legacy = true;
+        let legacy = std::mem::take(&mut cost.legacy);
+        for (model, usage) in legacy {
+            if let Some(usd) = crate::probe::estimate_cost(fallback_catalogue, &model, &usage) {
+                cost.nanos = cost.nanos.saturating_add((usd * 1e9).round() as u64);
+                cost.estimated = true;
             }
         }
-        let estimated = if any_priced {
+    }
+
+    /// Cumulative cost persisted in this session's journal. Legacy assistant records written
+    /// before `native_cost_tracked` was stored are priced against `fallback_catalogue` (already
+    /// materialized off the UI thread during session open).
+    pub fn recorded_cost(&self, fallback_catalogue: &str) -> (u64, Option<bool>) {
+        self.materialize_legacy_cost(fallback_catalogue);
+        let cost = self.cost.lock().unwrap();
+        let any_usage = cost.estimated || cost.had_legacy;
+        let estimated = if cost.estimated {
             Some(true)
         } else if any_usage {
             Some(false)
         } else {
             None
         };
-        (total, estimated)
+        (cost.nanos, estimated)
     }
 
     pub(crate) fn with_endpoint(mut self, name: Option<String>, id: Option<String>) -> Self {

@@ -488,6 +488,16 @@ struct OfferedSnapshot {
     search: Option<ActiveSearch>,
 }
 
+/// Identity of the specific MCP server offered to the model for one tool call.
+/// Used to bind initial approval, rule reconsideration, Always/AlwaysWide grants, and execution
+/// to that exact server definition and generation (B2).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct McpOffer {
+    pub server: String,
+    pub fingerprint: String,
+    pub generation: u64,
+}
+
 #[derive(Clone)]
 enum BoundCall {
     Mcp(Option<crate::mcp::OfferedServer>),
@@ -708,6 +718,94 @@ impl Tools {
             return quiet;
         }
         false
+    }
+
+    /// Ensures a restored pending MCP call (from history before any inference ran in this process)
+    /// is bound once to the current matching server snapshot so subsequent Settings replacements
+    /// invalidate its pending authorization instead of silently switching servers (B2).
+    pub(crate) fn bind_pending_mcp_if_missing(&self, call_id: &str, call_name: &str) -> Option<McpOffer> {
+        if !call_name.starts_with(crate::mcp::PREFIX) {
+            return None;
+        }
+        let mut map = self.bound_calls.lock().unwrap();
+        if let Some(BoundCall::Mcp(offer)) = map.get(call_id) {
+            return offer.as_ref().map(|s| McpOffer {
+                server: s.spec.name.clone(),
+                fingerprint: s.spec.fingerprint(),
+                generation: s.generation,
+            });
+        }
+        let mcp = self.mcp.as_ref()?;
+        let offered = mcp.snapshot().into_iter().find(|s| s.tool_name(call_name).is_some());
+        let identity = offered.as_ref().map(|s| McpOffer {
+            server: s.spec.name.clone(),
+            fingerprint: s.spec.fingerprint(),
+            generation: s.generation,
+        });
+        map.insert(call_id.to_owned(), BoundCall::Mcp(offered));
+        identity
+    }
+
+    /// Returns the offered MCP server's identity `(name, fingerprint, generation)` bound to
+    /// `call_id`, if any.
+    pub(crate) fn bound_mcp_offer(&self, call_id: &str) -> Option<McpOffer> {
+        let map = self.bound_calls.lock().unwrap();
+        match map.get(call_id) {
+            Some(BoundCall::Mcp(Some(s))) => Some(McpOffer {
+                server: s.spec.name.clone(),
+                fingerprint: s.spec.fingerprint(),
+                generation: s.generation,
+            }),
+            _ => None,
+        }
+    }
+
+    /// Returns whether the MCP server bound to `call_id` is still the active live server
+    /// (same generation and spec). Returns `None` if `call_id` is not bound to an MCP server.
+    pub(crate) fn bound_mcp_is_current(&self, call_id: &str) -> Option<bool> {
+        let map = self.bound_calls.lock().unwrap();
+        match map.get(call_id) {
+            Some(BoundCall::Mcp(Some(s))) => {
+                Some(self.mcp.as_ref().is_some_and(|m| m.is_current(s.generation, &s.spec)))
+            }
+            Some(BoundCall::Mcp(None)) => Some(false),
+            _ => None,
+        }
+    }
+
+    /// For an MCP call bound to `call_id`, returns:
+    /// - `Some(Some((name, fingerprint)))` if its offered server is still current,
+    /// - `Some(None)` if its offered server has changed or been removed,
+    /// - `None` if `call_id` has no MCP binding yet.
+    pub(crate) fn bound_mcp_current_fingerprint(&self, call_id: &str) -> Option<Option<(String, String)>> {
+        let map = self.bound_calls.lock().unwrap();
+        match map.get(call_id) {
+            Some(BoundCall::Mcp(Some(s))) => Some(
+                self.mcp
+                    .as_ref()
+                    .is_some_and(|m| m.is_current(s.generation, &s.spec))
+                    .then(|| (s.spec.name.clone(), s.spec.fingerprint())),
+            ),
+            Some(BoundCall::Mcp(None)) => Some(None),
+            _ => None,
+        }
+    }
+
+    /// Drops any retained MCP connection or search-provider reference for `call_id` when a call
+    /// is rejected, denied unattended, or invalidated.
+    pub(crate) fn release_bound_call(&self, call_id: &str) {
+        self.bound_calls.lock().unwrap().remove(call_id);
+    }
+
+    /// Drops all retained per-call MCP connection and search-provider references when a turn
+    /// stops, finishes, or closes.
+    pub(crate) fn clear_bound_calls(&self) {
+        self.bound_calls.lock().unwrap().clear();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn bound_call_count(&self) -> usize {
+        self.bound_calls.lock().unwrap().len()
     }
 
     /// `(server_name, server_fingerprint)` pairs for the currently offered (or active) MCP

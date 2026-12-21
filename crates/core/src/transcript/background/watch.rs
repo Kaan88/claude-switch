@@ -31,8 +31,12 @@ enum Call {
         label: String,
         start_ms: Option<i64>,
     },
-    /// An MCP call, with what a workers `run` call named (its worker, label and effort).
-    Mcp(Option<std::sync::Arc<crate::bridge::WorkerCall>>),
+    /// An MCP call, with what a workers `run` call named (its worker, label and effort) and its
+    /// launch timestamp.
+    Mcp {
+        worker_call: Option<std::sync::Arc<crate::bridge::WorkerCall>>,
+        start_ms: Option<i64>,
+    },
     /// A workers `result` call on these jobs.
     WorkerWait(Vec<String>),
     Workflow,
@@ -374,7 +378,7 @@ impl Work {
                         }
                     }
                     "Workflow" => Call::Workflow,
-                    "mcp__workers__result" => Call::WorkerWait(
+                    _ if crate::bridge::is_worker_result_tool(name) => Call::WorkerWait(
                         ["job", "job_id"]
                             .iter()
                             .filter_map(|key| input[*key].as_str())
@@ -384,10 +388,11 @@ impl Work {
                             .take(32)
                             .collect(),
                     ),
-                    _ if name.starts_with("mcp__") => Call::Mcp(
-                        (name == "mcp__workers__run")
+                    _ if name.starts_with("mcp__") => Call::Mcp {
+                        worker_call: crate::bridge::is_worker_run_tool(name)
                             .then(|| std::sync::Arc::new(crate::bridge::WorkerCall::from_input(input))),
-                    ),
+                        start_ms: time(record),
+                    },
                     _ => Call::Other,
                 };
                 self.calls.insert(tool.into(), call);
@@ -463,7 +468,7 @@ impl Work {
                     self.shells.insert(shell.id);
                 }
             }
-            Call::Mcp(worker_call) => {
+            Call::Mcp { worker_call, start_ms } => {
                 if let Some((name, job, id)) = chat::result_text(content).find_map(mcp_start) {
                     let worker_launch =
                         worker_call.is_some() && crate::bridge::job_id(&format!("{job}.json")).is_some();
@@ -472,7 +477,7 @@ impl Work {
                         CarriedMcp {
                             job: job.into(),
                             name: name.into(),
-                            start_ms: at,
+                            start_ms: start_ms.or(at),
                             alive_ms: None,
                             worker_call,
                             worker_launch,

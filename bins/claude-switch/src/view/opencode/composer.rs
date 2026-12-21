@@ -2364,21 +2364,19 @@ impl Composer {
                 self.picker = None;
                 ComposerAction::OpenModeMenu(self.mode_menu_anchor())
             }
-            SlashDispatch::Permissions(Some(arg)) => {
-                match resolve_permissions_arg(&arg, self.native_prefs.auto_available) {
-                    Ok(mode) => {
-                        if from_editor {
-                            self.clear_if_slash_command("permissions");
-                        }
-                        ComposerAction::PickMode(mode)
+            SlashDispatch::Permissions(Some(arg)) => match resolve_permissions_arg(&arg) {
+                Ok(mode) => {
+                    if from_editor {
+                        self.clear_if_slash_command("permissions");
                     }
-                    Err(msg) => {
-                        self.slash.close();
-                        self.set_notice(msg);
-                        ComposerAction::Redraw
-                    }
+                    ComposerAction::PickMode(mode)
                 }
-            }
+                Err(msg) => {
+                    self.slash.close();
+                    self.set_notice(msg);
+                    ComposerAction::Redraw
+                }
+            },
             SlashDispatch::Effort(None) => {
                 if from_editor {
                     self.clear_if_slash_token("/effort");
@@ -2660,18 +2658,14 @@ impl Composer {
     }
 }
 
-fn resolve_permissions_arg(arg: &str, auto_available: bool) -> Result<NativeMode, String> {
+fn resolve_permissions_arg(arg: &str) -> Result<NativeMode, String> {
     let q = arg.trim().to_ascii_lowercase();
     match q.as_str() {
         "ask" | "default" => Ok(NativeMode::Ask),
         "edits" | "edit" | "accept-edits" => Ok(NativeMode::Edits),
         "all" | "all-tools" | "bypass" => Ok(NativeMode::AllTools),
-        "auto" if auto_available => Ok(NativeMode::Auto),
-        "auto" => Err("Auto mode is not available on this system.".into()),
-        _ => Err(format!(
-            "Unknown permission mode \"{arg}\". Choose: {}.",
-            if auto_available { "ask, edits, all, auto" } else { "ask, edits, all" }
-        )),
+        "auto" => Ok(NativeMode::Auto),
+        _ => Err(format!("Unknown permission mode \"{arg}\". Choose: ask, edits, all, auto.")),
     }
 }
 

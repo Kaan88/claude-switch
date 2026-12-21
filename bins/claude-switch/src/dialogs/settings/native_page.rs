@@ -380,11 +380,11 @@ pub(super) fn model_rows(st: &AppState, i: usize, e: &Endpoint) -> Vec<Row> {
     for (k, m) in e.models.iter().enumerate().take(64) {
         let learned = (!m.manual_window).then(|| st.config.native_agent.learned_window(e, &m.id)).flatten();
         let help = if m.manual_window {
-            "Context window in tokens (manual; clear to use provider value).".to_owned()
+            "Context window (manual override).".to_owned()
         } else if let Some(w) = learned {
-            format!("Context window in tokens (from provider; learned lower limit: {w} tokens).")
+            format!("Context window (learned limit: {w}).")
         } else if m.context_window.is_some() {
-            "Context window in tokens (from provider; type to override).".to_owned()
+            "Context window (from provider).".to_owned()
         } else {
             "Context window in tokens.".to_owned()
         };
