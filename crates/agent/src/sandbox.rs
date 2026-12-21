@@ -207,8 +207,75 @@ pub enum Availability {
 
 static AVAILABLE: std::sync::OnceLock<Result<(), String>> = std::sync::OnceLock::new();
 
+#[cfg(any(test, feature = "fake"))]
+pub mod testing {
+    use std::process::Command;
+    use std::sync::{Arc, Mutex, RwLock};
+
+    use super::{Availability, PreparedCommand, Sandbox, SandboxRefusal};
+
+    type LauncherFn = Arc<dyn Fn(&Sandbox, Command) -> Result<PreparedCommand, SandboxRefusal> + Send + Sync>;
+
+    #[derive(Clone)]
+    pub(super) struct Override {
+        pub(super) availability: Availability,
+        pub(super) launcher: Option<LauncherFn>,
+    }
+
+    static OVERRIDE: RwLock<Option<Override>> = RwLock::new(None);
+    static SERIAL: Mutex<()> = Mutex::new(());
+
+    pub(super) fn current() -> Option<Override> {
+        OVERRIDE.read().unwrap().clone()
+    }
+
+    /// RAII guard that injects sandbox availability and optional launcher behavior for ordinary
+    /// tests, so flipping release gates never starts real Windows MXC containers during tests.
+    pub struct SandboxOverride {
+        _serial: std::sync::MutexGuard<'static, ()>,
+        previous: Option<Override>,
+    }
+
+    impl SandboxOverride {
+        pub fn availability(availability: Availability) -> Self {
+            Self::with_launcher(availability, None)
+        }
+
+        pub fn unavailable(reason: impl Into<String>) -> Self {
+            Self::availability(Availability::Unavailable(reason.into()))
+        }
+
+        pub fn ready_with_launcher<F>(launcher: F) -> Self
+        where
+            F: Fn(&Sandbox, Command) -> Result<PreparedCommand, SandboxRefusal> + Send + Sync + 'static,
+        {
+            Self::with_launcher(Availability::Ready, Some(Arc::new(launcher)))
+        }
+
+        fn with_launcher(availability: Availability, launcher: Option<LauncherFn>) -> Self {
+            let serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+            let previous = OVERRIDE.write().unwrap().replace(Override { availability, launcher });
+            Self { _serial: serial, previous }
+        }
+    }
+
+    impl Drop for SandboxOverride {
+        fn drop(&mut self) {
+            *OVERRIDE.write().unwrap() = self.previous.take();
+        }
+    }
+}
+
 /// Whether commands can be sandboxed on this system; the reason when they cannot. Checked once.
 pub fn available() -> Result<(), String> {
+    #[cfg(any(test, feature = "fake"))]
+    if let Some(ov) = testing::current() {
+        return match ov.availability {
+            Availability::Ready => Ok(()),
+            Availability::Unavailable(why) => Err(why),
+            Availability::Unchecked => Err("Sandbox availability has not been checked in this test.".into()),
+        };
+    }
     AVAILABLE.get_or_init(imp::available).clone()
 }
 
@@ -216,6 +283,10 @@ pub fn available() -> Result<(), String> {
 /// On Windows this never runs the MXC probe or launch check; it returns [`Availability::Unchecked`]
 /// until [`available`] has been called on a worker thread.
 pub fn cached_availability() -> Availability {
+    #[cfg(any(test, feature = "fake"))]
+    if let Some(ov) = testing::current() {
+        return ov.availability;
+    }
     #[cfg(windows)]
     {
         if !windows::approved() {
@@ -253,6 +324,22 @@ pub fn note_included() -> bool {
 /// `cmd` made to run inside `sandbox`. Fails when the sandbox cannot be set up, so a command
 /// never runs unsandboxed by mistake.
 pub fn command(sandbox: &Sandbox, cmd: Command) -> Result<Command, String> {
+    #[cfg(any(test, feature = "fake"))]
+    if let Some(ov) = testing::current() {
+        return match (ov.availability, ov.launcher) {
+            (Availability::Ready, Some(launcher)) => {
+                launcher(sandbox, cmd).map(|p| p.command).map_err(|r| match r {
+                    SandboxRefusal::Preparation { reason } | SandboxRefusal::Launcher { reason } => reason,
+                    SandboxRefusal::PossibleHint { .. } => "Sandbox launcher refused.".into(),
+                })
+            }
+            (Availability::Ready, None) => {
+                Err("No test sandbox launcher injected; refusing to invoke host sandbox.".into())
+            }
+            (Availability::Unavailable(why), _) => Err(why),
+            (Availability::Unchecked, _) => Err("Sandbox availability has not been checked in this test.".into()),
+        };
+    }
     available()?;
     imp::command(sandbox, cmd)
 }
@@ -260,6 +347,19 @@ pub fn command(sandbox: &Sandbox, cmd: Command) -> Result<Command, String> {
 /// Like [`command`], returning a structured [`SandboxRefusal::Preparation`] on failure and
 /// attaching any trusted launcher status channel (Windows).
 pub fn prepare_command(sandbox: &Sandbox, cmd: Command) -> Result<PreparedCommand, SandboxRefusal> {
+    #[cfg(any(test, feature = "fake"))]
+    if let Some(ov) = testing::current() {
+        return match (ov.availability, ov.launcher) {
+            (Availability::Ready, Some(launcher)) => launcher(sandbox, cmd),
+            (Availability::Ready, None) => Err(SandboxRefusal::Preparation {
+                reason: "No test sandbox launcher injected; refusing to invoke host sandbox.".into(),
+            }),
+            (Availability::Unavailable(reason), _) => Err(SandboxRefusal::Preparation { reason }),
+            (Availability::Unchecked, _) => Err(SandboxRefusal::Preparation {
+                reason: "Sandbox availability has not been checked in this test.".into(),
+            }),
+        };
+    }
     available().map_err(|reason| SandboxRefusal::Preparation { reason })?;
     #[cfg(windows)]
     {
@@ -547,5 +647,41 @@ mod imp {
 
     pub fn command(_sandbox: &Sandbox, _cmd: Command) -> Result<Command, String> {
         Err(available().unwrap_err())
+    }
+}
+
+#[cfg(test)]
+mod override_tests {
+    use super::*;
+
+    #[test]
+    fn injected_override_controls_availability_and_launcher_without_touching_host() {
+        {
+            let _guard = testing::SandboxOverride::unavailable("injected unavailable");
+            assert_eq!(available().unwrap_err(), "injected unavailable");
+            assert_eq!(cached_availability(), Availability::Unavailable("injected unavailable".into()));
+            let sb = Sandbox::for_folder(&std::env::temp_dir(), false);
+            assert!(command(&sb, Command::new("echo")).is_err());
+            assert_eq!(
+                prepare_command(&sb, Command::new("echo")).err(),
+                Some(SandboxRefusal::Preparation { reason: "injected unavailable".into() })
+            );
+        }
+        {
+            // Ready without an injected launcher still refuses to invoke the host sandbox.
+            let _guard = testing::SandboxOverride::availability(Availability::Ready);
+            assert!(available().is_ok());
+            assert_eq!(cached_availability(), Availability::Ready);
+            let sb = Sandbox::for_folder(&std::env::temp_dir(), false);
+            assert!(prepare_command(&sb, Command::new("echo")).is_err());
+        }
+        {
+            let _guard = testing::SandboxOverride::ready_with_launcher(|_sb, cmd| {
+                Ok(PreparedCommand { command: cmd, launcher_status: None })
+            });
+            assert!(available().is_ok());
+            let sb = Sandbox::for_folder(&std::env::temp_dir(), true);
+            assert!(prepare_command(&sb, Command::new("echo")).is_ok());
+        }
     }
 }

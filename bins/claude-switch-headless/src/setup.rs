@@ -204,7 +204,7 @@ pub fn config(
     let edits = args.allowed.edits || args.mode == Mode::AcceptEdits;
     let mut rules = Rules::new(&args.allowed.commands, &args.allowed.paths, edits);
     if args.mode == Mode::Auto {
-        claude_switch_agent::sandbox::available()
+        check_sandbox_available()
             .map_err(|why| Stop::start(format!("--permission-mode auto needs the sandbox, and: {why}")))?;
         rules.auto = true;
         rules.auto_network = args.sandbox_network;
@@ -234,6 +234,16 @@ pub fn config(
     })));
     c.system_prompt_suffix = job_prompt(args);
     Ok(c)
+}
+
+fn check_sandbox_available() -> Result<(), String> {
+    #[cfg(feature = "fake")]
+    if let Ok(why) = std::env::var("CLAUDE_SWITCH_TEST_SANDBOX_UNAVAILABLE")
+        && !why.trim().is_empty()
+    {
+        return Err(why);
+    }
+    claude_switch_agent::sandbox::available()
 }
 
 /// What the model reads for a call that would have asked. The decision is the crate's rules' (it

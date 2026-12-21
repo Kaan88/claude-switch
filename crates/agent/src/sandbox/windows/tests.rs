@@ -468,7 +468,7 @@ fn environment_strips_tmpdir_and_request_and_keeps_platform_temp_vars() {
     assert!(!is_container_package_temp(r"C:\Users\u\AppData\Local\Temp\switch-mxc-123"));
 }
 
-fn test_machine() -> bool {
+pub(super) fn test_machine() -> bool {
     let is = |key, value: &str| std::env::var(key).as_deref() == Ok(value);
     (is("GITHUB_ACTIONS", "true")
         && is("RUNNER_ENVIRONMENT", "github-hosted")

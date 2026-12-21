@@ -349,16 +349,17 @@ fn auto_mode_keeps_commands_in_the_sandbox() {
     let _ = std::fs::remove_dir_all(outside);
 }
 
-/// Where there is no sandbox. (Where Windows has one, its own tests run it.)
+/// Where there is no sandbox (injected so flipping WINDOWS_AUTO_MODE_APPROVED never starts MXC).
 #[cfg(windows)]
 #[test]
 fn auto_mode_without_a_sandbox_does_not_start() {
-    if claude_switch_agent::sandbox::available().is_ok() {
-        return;
-    }
     let place = Place::new("auto");
     let model = FakeModel::start(vec![says("Never asked.")]);
-    let end = run(&place, &model, &["--permission-mode", "auto"], "go");
+    let mut cmd = place.command(&model, &["--permission-mode", "auto"]);
+    cmd.env("CLAUDE_SWITCH_TEST_SANDBOX_UNAVAILABLE", "Auto mode is unavailable in this test");
+    let mut job = common::Job::start(cmd);
+    job.prompt("u1", "go");
+    let end = job.end();
     assert_eq!((end.code, end.last()["error_kind"].as_str()), (Some(2), Some("start")));
     assert!(end.last()["result"].as_str().unwrap().contains("sandbox"));
     assert!(model.requests().is_empty(), "nothing ran without the sandbox");
@@ -368,10 +369,17 @@ fn auto_mode_without_a_sandbox_does_not_start() {
 #[test]
 fn the_mxc_helper_flag_reaches_the_locked_windows_launcher() {
     let place = Place::new("mxc-entry");
-    let output = place.bare(&["--native-mxc"]).output().unwrap();
+    let mut cmd = place.bare(&["--native-mxc"]);
+    cmd.stdin(std::process::Stdio::null());
+    let output = cmd.output().unwrap();
     assert_eq!(output.status.code(), Some(125));
     assert!(output.stdout.is_empty());
-    assert!(String::from_utf8_lossy(&output.stderr).contains("Auto mode is not available on Windows yet"));
+    let err = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        err.contains("Auto mode is not available on Windows yet")
+            || err.contains("The launcher job was not confirmed"),
+        "{err}"
+    );
 }
 
 #[test]

@@ -1097,7 +1097,10 @@ fn always_is_kept_for_the_folder_and_reaches_its_other_tabs() {
     assert!(allows(&st, a, "Write", &edit), "the switch stays");
 
     // Auto mode survives a Settings change. Windows asks again on restore.
-    if claude_switch_agent::sandbox::available().is_ok() {
+    {
+        let _sb = claude_switch_agent::sandbox::testing::SandboxOverride::availability(
+            claude_switch_agent::sandbox::Availability::Ready,
+        );
         let anything = serde_json::json!({"command": "make test"});
         assert!(!allows(&st, b, "Bash", &anything));
         st.toggle_native_auto(b);

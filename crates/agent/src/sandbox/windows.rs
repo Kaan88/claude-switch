@@ -71,6 +71,12 @@ pub fn available() -> Result<()> {
     if record.routed != 0 || record.eligible != 0 {
         return Err("MXC diagnostics are enabled".into());
     }
+    // Ordinary tests outside a disposable VM must use SandboxOverride and never start MXC,
+    // even if WINDOWS_AUTO_MODE_APPROVED is flipped to true.
+    #[cfg(test)]
+    if !tests::test_machine() {
+        return Err("Windows MXC live check is disabled in ordinary tests outside the disposable VM".into());
+    }
     probe()?;
     verify_installation()
 }
@@ -334,9 +340,21 @@ pub(crate) fn release_launcher(child: &mut std::process::Child) -> std::io::Resu
     child.stdin.take().ok_or_else(|| std::io::Error::other("Missing launcher pipe"))?.write_all(b"1")
 }
 
-/// Invoked before parsing UI arguments. Even direct invocation must respect the rollout.
+/// Invoked before parsing UI arguments. Even direct invocation must respect the rollout
+/// and wait for parent confirmation before any MXC or container work.
 pub fn entry() -> i32 {
-    finish(super::available().and_then(|()| run()))
+    finish(entry_checked())
+}
+
+fn entry_checked() -> Result<i32> {
+    let record = std::hint::black_box(&BUILD);
+    if !WINDOWS_AUTO_MODE_APPROVED {
+        return Err(UNAPPROVED_REASON.into());
+    }
+    if record.routed != 0 || record.eligible != 0 {
+        return Err("MXC diagnostics are enabled".into());
+    }
+    run()
 }
 
 fn finish(result: Result<i32>) -> i32 {
