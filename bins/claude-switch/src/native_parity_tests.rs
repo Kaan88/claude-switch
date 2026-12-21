@@ -770,13 +770,13 @@ fn finding78_handover_dialog_carries_goal_across_native_and_claude() {
         crate::term::Term::empty(st.grid),
     );
     st.marks.set_goal(claude_id, "Existing destination goal");
-    st.copy_active_goal_on_handover(&dst_id, claude_id, Some(claude_tab), None);
+    st.copy_active_goal_on_handover(&dst_id, claude_id, Some(claude_tab), None, None);
     assert_eq!(st.marks.goal(claude_id), Some("Existing destination goal"), "destination goal must stay untouched");
     assert!(st.native_goal_active(dst_tab), "source goal must stay active when destination already has a goal");
 
     // 3. When destination has NO goal, copying from native to Claude copies active goal and pauses native.
     st.marks.clear_goal(claude_id);
-    st.copy_active_goal_on_handover(&dst_id, claude_id, Some(claude_tab), None);
+    st.copy_active_goal_on_handover(&dst_id, claude_id, Some(claude_tab), None, None);
     assert_eq!(st.marks.goal(claude_id), Some("Ship full native tab parity"));
     assert_eq!(st.marks.goal(&dst_id), Some("Ship full native tab parity"), "native goal kept, paused");
     assert!(!st.native_goal_active(dst_tab));

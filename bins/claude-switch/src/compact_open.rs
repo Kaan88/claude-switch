@@ -702,7 +702,7 @@ impl AppState {
             // Do not attach a goal to a tab that has since switched sessions.
             if self.tabs.get(job.tab).is_some_and(|tab| tab.session.as_ref() == Some(&id)) {
                 if native_source {
-                    self.copy_active_goal_on_handover(&job.parent, &id, Some(job.tab), Some(&job.goal));
+                    self.copy_active_goal_on_handover(&job.parent, &id, Some(job.tab), Some(&job.goal), None);
                 } else {
                     self.carry_goal(&job.parent, &id, job.tab, Some(&job.goal));
                 }

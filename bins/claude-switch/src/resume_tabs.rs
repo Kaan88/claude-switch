@@ -78,9 +78,8 @@ pub(crate) fn merge_native_work(kept: &mut Entry, other: &mut Entry) {
     if kept.native_history_file.is_none() {
         kept.native_history_file = other.native_history_file.take();
     }
-    if kept.native_folder_id.is_none() {
-        kept.native_folder_id = other.native_folder_id.take();
-    }
+    // Never lend `other.native_folder_id` to `kept`'s saved permissions: a folder identity is
+    // bound only to the grants captured alongside it; if `kept` lacks one, its grants stay off.
     for (key, seen) in std::mem::take(&mut other.native_requests) {
         kept.native_requests.entry(key).and_modify(|old| *old |= seen).or_insert(seen);
     }
@@ -1134,7 +1133,7 @@ fn decode_with(text: &str, files: &pictures::Files) -> VecDeque<Entry> {
 fn native_of(row: &Value, files: &pictures::Files) -> Option<Entry> {
     let cwd = PathBuf::from(row["folder"].as_str()?);
     let active = row["active"].as_bool()?;
-    let session = row["session"].as_str().filter(|s| crate::opencode_chat_tab::valid_id(s))?;
+    let session = row["session"].as_str().filter(|s| crate::native_chat_tab::valid_native_session_id(s))?;
     let text = |key: &str| row[key].as_str().filter(|s| !s.is_empty() && s.len() <= 256).map(str::to_owned);
     let unresolved = row["unresolved"] == true;
     let native = if unresolved {

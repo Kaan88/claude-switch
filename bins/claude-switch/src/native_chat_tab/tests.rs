@@ -3120,3 +3120,26 @@ fn a_changed_endpoint_blocks_the_thin_retry_and_bounds_writer_reselection() {
     assert_eq!(job.take().unwrap().unwrap_err(), claude_switch_agent::compaction::SUMMARY_FAILED);
     assert_eq!(model.model_requests().len(), 2);
 }
+
+#[test]
+fn locate_exact_native_file_accepts_only_ses_and_uuid_ids() {
+    let scratch = crate::testing::Scratch::created("cs-native-id-check");
+    let roots = claude_switch_core::Roots { home: scratch.join("home"), appdata: scratch.join("appdata") };
+
+    assert!(super::locate_exact_native_file(&roots, "ses_valid_123").is_ok());
+    assert!(super::locate_exact_native_file(&roots, "11111111-0000-0000-0000-000000000000").is_ok());
+
+    for bad in [
+        "opencode_123",
+        "plain-id",
+        "ses_",
+        "{11111111-0000-0000-0000-000000000000}",
+        "11111111000000000000000000000000",
+        "../escape",
+    ] {
+        assert!(
+            super::locate_exact_native_file(&roots, bad).is_err(),
+            "locate_exact_native_file must reject non-native id {bad:?}"
+        );
+    }
+}
