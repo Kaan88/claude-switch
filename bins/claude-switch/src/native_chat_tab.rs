@@ -614,13 +614,14 @@ impl AppState {
     fn keep_native_always(&mut self) {
         let mut added = false;
         let mut session_only_notice = false;
-        let mut pending: Vec<(
-            u64,
-            PathBuf,
-            Vec<crate::native_chat::PendingRule>,
-            Vec<crate::native_chat::PendingRule>,
-            Vec<String>,
-        )> = Vec::new();
+        struct PendingGrants {
+            tab_id: u64,
+            folder: PathBuf,
+            saved: Vec<crate::native_chat::PendingRule>,
+            session_only: Vec<crate::native_chat::PendingRule>,
+            saved_outside: Vec<String>,
+        }
+        let mut pending: Vec<PendingGrants> = Vec::new();
         for (id, live) in &self.native_lives {
             let saved = std::mem::take(&mut *live.meter.always.lock().unwrap());
             let session_only = std::mem::take(&mut *live.meter.session_only.lock().unwrap());
@@ -631,11 +632,11 @@ impl AppState {
             let Some(folder) = self.tabs.get(*id).and_then(|t| t.folder.clone()) else {
                 continue;
             };
-            pending.push((*id, folder, saved, session_only, saved_outside));
+            pending.push(PendingGrants { tab_id: *id, folder, saved, session_only, saved_outside });
         }
         let private_folders = self.native_private_folders();
         let env = claude_switch_agent::path_policy::EnvView::process();
-        for (tab_id, folder, saved, session_only, saved_outside) in pending {
+        for PendingGrants { tab_id, folder, saved, session_only, saved_outside } in pending {
             let Some(folder_str) = folder.to_str() else { continue };
             if !session_only.is_empty()
                 && let Some(live) = self.native_lives.get_mut(&tab_id)

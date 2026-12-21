@@ -72,8 +72,7 @@ fn same_host_redirects_follow_but_cross_host_redirects_stop_and_ask_again() {
     // Same host redirect follows.
     let same = serve_raw(vec![
         "HTTP/1.1 302 Found\r\nLocation: /final\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".into(),
-        "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 9\r\nConnection: close\r\n\r\nfinal-doc"
-            .into(),
+        "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 9\r\nConnection: close\r\n\r\nfinal-doc".into(),
     ]);
     let page = fetch(&format!("{same}/start")).unwrap();
     assert!(page.contains("final-doc") && page.contains("/final") && page.contains("from "), "{page}");

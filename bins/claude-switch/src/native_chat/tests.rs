@@ -2879,24 +2879,24 @@ fn web_fetch_card_offers_session_and_domain_always_and_ip_literal_offers_neither
         fake::anthropic_turn(
             &[],
             &[Call("wf1", "WebFetch", json!({"url": "https://Docs.Invalid:443/tokio"}))],
-            None,
+            Tokens::default(),
         ),
         fake::anthropic_turn(
             &[],
             &[Call("wf2", "WebFetch", json!({"url": "https://docs.invalid/other"}))],
-            None,
+            Tokens::default(),
         ),
         fake::anthropic_turn(
             &[],
             &[Call("wf3", "WebFetch", json!({"url": "http://127.0.0.1:9/local"}))],
-            None,
+            Tokens::default(),
         ),
         fake::anthropic_turn(
             &[],
             &[Call("wf4", "WebFetch", json!({"url": "https://Example.Invalid/a"}))],
-            None,
+            Tokens::default(),
         ),
-        fake::anthropic_turn(&["Done."], &[], None),
+        fake::anthropic_turn(&["Done."], &[], Tokens::default()),
     ]);
     let mut pane = open(&model, &dir);
     pane.send(1, "m1", "Fetch docs");
@@ -2958,19 +2958,19 @@ fn outside_folder_edit_card_offers_session_and_always_and_skips_protected_files(
         fake::anthropic_turn(
             &[],
             &[Call("w1", "Write", json!({"file_path": file_a.to_string_lossy(), "content": "one"}))],
-            None,
+            Tokens::default(),
         ),
         fake::anthropic_turn(
             &[],
             &[Call("w2", "Write", json!({"file_path": file_b.to_string_lossy(), "content": "two"}))],
-            None,
+            Tokens::default(),
         ),
         fake::anthropic_turn(
             &[],
             &[Call("w3", "Write", json!({"file_path": mcp_file.to_string_lossy(), "content": "{}"}))],
-            None,
+            Tokens::default(),
         ),
-        fake::anthropic_turn(&["Done."], &[], None),
+        fake::anthropic_turn(&["Done."], &[], Tokens::default()),
     ]);
     let mut pane = open(&model, &project);
     pane.send(1, "m1", "Write outside");
@@ -2988,9 +2988,7 @@ fn outside_folder_edit_card_offers_session_and_always_and_skips_protected_files(
     // Click "Allow edits in shared-docs for this session": w2 in nested subdir runs without asking;
     // w3 (.mcp.json inside shared-docs) STILL asks and offers no OutsideFolder scope!
     assert!(pane.port.send(Command::Permission { key: ask1.key, decision: Decision::ForSession, message: None }));
-    pane.until("w3 asks", |p| {
-        p.status.asks.iter().any(|a| matches!(a, Ask::Permission(card) if card.key.id == "w3"))
-    });
+    pane.until("w3 asks", |p| p.status.asks.iter().any(|a| matches!(a, Ask::Permission(card) if card.key.id == "w3")));
     assert_eq!(std::fs::read_to_string(&file_a).unwrap(), "one");
     assert_eq!(std::fs::read_to_string(&file_b).unwrap(), "two");
     let Ask::Permission(ask3) = pane.status.asks[0].clone() else { panic!() };

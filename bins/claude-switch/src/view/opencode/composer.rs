@@ -774,15 +774,7 @@ impl Composer {
         }
     }
 
-    fn draw_model_chip(
-        &mut self,
-        p: &mut Painter,
-        pal: &Palette,
-        r: Rect,
-        status: &Status,
-        label: &str,
-        picked: bool,
-    ) {
+    fn draw_model_chip(&mut self, p: &mut Painter, pal: &Palette, r: Rect, status: &Status, label: &str, picked: bool) {
         if let Some((head, tail)) = model_chip_default_parts(status)
             && !picked
         {
@@ -2219,9 +2211,7 @@ pub(super) fn model_chip_label(status: &Status) -> String {
         return "Model ▾".into();
     };
     let info = status.models.iter().find(|m| m.provider == cur.provider && m.id == cur.id);
-    let base = info
-        .map(|m| if m.name.is_empty() { m.id.as_str() } else { m.name.as_str() })
-        .unwrap_or(cur.id.as_str());
+    let base = info.map(|m| if m.name.is_empty() { m.id.as_str() } else { m.name.as_str() }).unwrap_or(cur.id.as_str());
     match &cur.variant {
         Some(v) if !v.is_empty() => format!("{base} · {v} ▾"),
         _ => match info.and_then(|m| m.default_variant.as_deref()).filter(|v| !v.is_empty()) {

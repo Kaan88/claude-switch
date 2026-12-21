@@ -72,21 +72,19 @@ fn fetch(url: url::Url) -> Output {
         let mut current = url.clone();
         let mut hops = 0usize;
         let mut response = loop {
-            let resp = client
-                .get(current.clone())
-                .send()
-                .await
-                .map_err(|e| format!("{current} could not be fetched: {e}"))?;
+            let resp =
+                client.get(current.clone()).send().await.map_err(|e| format!("{current} could not be fetched: {e}"))?;
             if resp.status().is_redirection()
                 && let Some(location) = resp.headers().get(reqwest::header::LOCATION)
             {
-                let loc = location
-                    .to_str()
-                    .map_err(|_| format!("{current} redirected to an unreadable address."))?
-                    .trim();
-                let next = current.join(loc).map_err(|_| format!("{current} redirected to an invalid address: {loc}"))?;
+                let loc =
+                    location.to_str().map_err(|_| format!("{current} redirected to an unreadable address."))?.trim();
+                let next =
+                    current.join(loc).map_err(|_| format!("{current} redirected to an invalid address: {loc}"))?;
                 if !matches!(next.scheme(), "http" | "https") {
-                    return Err(format!("{current} redirected to a non-http(s) address ({next}); it was not followed."));
+                    return Err(format!(
+                        "{current} redirected to a non-http(s) address ({next}); it was not followed."
+                    ));
                 }
                 if !same_fetch_host(&current, &next) {
                     return Ok(format!(

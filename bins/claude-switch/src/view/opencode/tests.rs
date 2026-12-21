@@ -897,13 +897,7 @@ fn effort_menu_and_chip_show_resolved_default_and_keep_explicit_choice() {
     draw_frame(&mut pane, &dark_pal(), 900.0, 700.0, 1.0, now);
     assert_eq!(
         pane.composer.picker_menu_items(1),
-        vec![
-            ("Default (medium)", true),
-            ("low", false),
-            ("medium", false),
-            ("high", false),
-            ("max", false),
-        ]
+        vec![("Default (medium)", true), ("low", false), ("medium", false), ("high", false), ("max", false),]
     );
     pane.key(Some(&KeyName::Escape), Mods::default(), None, false, now);
     pane.key(Some(&KeyName::Escape), Mods::default(), None, false, now);
@@ -923,13 +917,7 @@ fn effort_menu_and_chip_show_resolved_default_and_keep_explicit_choice() {
     draw_frame(&mut pane, &dark_pal(), 900.0, 700.0, 1.0, now);
     assert_eq!(
         pane.composer.picker_menu_items(1),
-        vec![
-            ("Default (medium)", false),
-            ("low", false),
-            ("medium", false),
-            ("high", true),
-            ("max", false),
-        ]
+        vec![("Default (medium)", false), ("low", false), ("medium", false), ("high", true), ("max", false),]
     );
 
     // Provider with unknown/provider-side default (default_variant: None) shows plain chip & "Default".

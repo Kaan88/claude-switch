@@ -227,8 +227,10 @@ fn build_with(config: &Config, session: Option<&str>) -> anyhow::Result<Client> 
             // A path of its own, not oi-kit's default: with the default, model names like gpt-6
             // are sent to the Responses API, and the gateway's Chat Completions route is wanted (D10).
             if let Some(effort) = effort {
-                model = model
-                    .with_merged_request_params(HashMap::from([("reasoning_effort".to_string(), json!(effort.wire()))]));
+                model = model.with_merged_request_params(HashMap::from([(
+                    "reasoning_effort".to_string(),
+                    json!(effort.wire()),
+                )]));
             }
             let inner = OpenAiProviderBuilder::new(guarded(config, client)?)
                 .base_path("chat/completions")

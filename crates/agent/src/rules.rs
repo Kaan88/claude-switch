@@ -2442,10 +2442,17 @@ mod tests {
 
         // `..` escapes (existing and non-existent intermediate segments) must be refused.
         let dotdot_existing = extra.join("..").join("secret-sibling").join("leak.txt");
-        let dotdot_nonexistent = extra.join("no-such-dir").join("..").join("..").join("secret-sibling").join("leak.txt");
+        let dotdot_nonexistent =
+            extra.join("no-such-dir").join("..").join("..").join("secret-sibling").join("leak.txt");
         for escaped in [&dotdot_existing, &dotdot_nonexistent] {
             assert!(
-                !rules.allows_with_env(&cwd, Shell::Bash, "Write", &json!({"file_path": escaped.to_string_lossy()}), &env),
+                !rules.allows_with_env(
+                    &cwd,
+                    Shell::Bash,
+                    "Write",
+                    &json!({"file_path": escaped.to_string_lossy()}),
+                    &env
+                ),
                 ".. escape must be refused: {}",
                 escaped.display()
             );
@@ -2580,11 +2587,7 @@ mod tests {
         ]);
         let private = vec![switch_cfg.to_string_lossy().into_owned()];
 
-        let drive_root = if cfg!(windows) {
-            PathBuf::from(root.components().next().unwrap().as_os_str()).join("\\")
-        } else {
-            PathBuf::from("/")
-        };
+        let drive_root = root.ancestors().last().unwrap().to_path_buf();
 
         let forbidden_folders = vec![
             drive_root,
