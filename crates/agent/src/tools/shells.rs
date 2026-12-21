@@ -107,6 +107,8 @@ pub(crate) struct Background {
     title: Mutex<String>,
     /// The tool call that started it.
     call: String,
+    /// Stable session id of the session (parent or subagent) that started this entry.
+    owner: String,
     launch: OnceLock<String>,
     destination: Mutex<Option<Weak<Shells>>>,
     /// True only when handed over into another conversation (`handover_to`), not a same-file replacement.
@@ -282,6 +284,8 @@ impl Buffer {
 pub(crate) struct Record {
     pub id: String,
     pub call: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner: Option<String>,
     #[serde(default)]
     pub launch: Option<String>,
     #[serde(default, rename = "resume")]
@@ -336,11 +340,12 @@ fn now_ms() -> i64 {
 }
 
 impl Background {
-    fn new(title: String, call: &str, work: Work, capture: Option<Capture>) -> Background {
+    fn new(title: String, call: &str, owner: String, work: Work, capture: Option<Capture>) -> Background {
         Background {
             id: OnceLock::new(),
             title: Mutex::new(title),
             call: call.to_owned(),
+            owner,
             launch: OnceLock::new(),
             destination: Mutex::default(),
             imported: AtomicBool::new(false),
@@ -372,6 +377,15 @@ impl Background {
     /// The tool call that started it.
     pub(crate) fn call(&self) -> &str {
         &self.call
+    }
+
+    /// Whether this entry is visible to `owner`: `None` (parent / user panel) sees all entries;
+    /// `Some(session_id)` (a subagent) sees only entries it started itself.
+    pub(crate) fn visible_to(&self, owner: Option<&str>) -> bool {
+        match owner {
+            None => true,
+            Some(session) => !session.is_empty() && self.owner == session,
+        }
     }
 
     pub(crate) fn title(&self) -> String {
@@ -519,6 +533,7 @@ impl Background {
         Record {
             id: self.id().into(),
             call: self.call.clone(),
+            owner: (!self.owner.is_empty()).then(|| self.owner.clone()),
             launch: self.launch.get().cloned(),
             resume_at: self.resume_at.load(Ordering::Acquire),
             title: self.title(),
@@ -704,7 +719,13 @@ impl Background {
     /// For tests: work that ended as `ending` says, listed as `id`.
     #[cfg(test)]
     pub(crate) fn test_ended(id: &str, title: &str, is_call: bool, ending: Ending) -> Arc<Background> {
-        let b = Arc::new(Background::new(title.to_owned(), "test", Work::Gone { call: is_call, wait: None }, None));
+        let b = Arc::new(Background::new(
+            title.to_owned(),
+            "test",
+            String::new(),
+            Work::Gone { call: is_call, wait: None },
+            None,
+        ));
         let _ = b.id.set(id.to_owned());
         *b.end.lock().unwrap() = Some((ending, b.started_ms));
         b
@@ -727,7 +748,7 @@ pub(crate) fn spawn(
     // Takes the command, and with it the pipe's write ends: only the child holds them now.
     let (tree, _) = tree::Tree::spawn(cmd, sandboxed).map_err(|e| format!("Cannot start the shell: {e}"))?;
     let title = description.map(str::trim).filter(|d| !d.is_empty()).unwrap_or(command).to_owned();
-    let shell = Arc::new(Background::new(title, call, Work::Command(tree), Some(capture)));
+    let shell = Arc::new(Background::new(title, call, cx.session_id().to_owned(), Work::Command(tree), Some(capture)));
     *shell.hide.lock().unwrap() = cx.shells.keeps_out();
     let collect = {
         let shell = shell.clone();
@@ -771,11 +792,15 @@ impl Shells {
     }
 
     pub fn list(&self) -> Vec<ShellInfo> {
+        self.list_for(None)
+    }
+
+    pub fn list_for(&self, owner: Option<&str>) -> Vec<ShellInfo> {
         self.list
             .lock()
             .unwrap()
             .iter()
-            .filter(|b| !b.is_agent())
+            .filter(|b| !b.is_agent() && b.visible_to(owner))
             .map(|b| ShellInfo {
                 id: b.id().to_owned(),
                 title: b.title(),
@@ -786,17 +811,24 @@ impl Shells {
             .collect()
     }
 
+    #[cfg(test)]
     pub(crate) fn find(&self, id: &str) -> Option<Arc<Background>> {
-        self.list.lock().unwrap().iter().find(|b| b.id() == id).cloned()
+        self.find_for(id, None)
     }
 
-    pub(super) fn saved_log_preview(&self, path: &std::path::Path) -> String {
+    pub(crate) fn find_for(&self, id: &str, owner: Option<&str>) -> Option<Arc<Background>> {
+        self.list.lock().unwrap().iter().find(|b| b.id() == id && b.visible_to(owner)).cloned()
+    }
+
+    pub(super) fn saved_log_preview_for(&self, cx: &Context, path: &std::path::Path) -> String {
         let path = super::shown(path);
         let note = "Redaction keys for this log are unknown. Showing the retained preview.";
+        let owner = cx.shell_owner_filter();
         self.list
             .lock()
             .unwrap()
             .iter()
+            .filter(|item| item.visible_to(owner))
             .find_map(|item| {
                 let saved = item.saved_preview.lock().unwrap();
                 let preview = saved.as_ref().filter(|preview| preview.log.as_deref() == Some(path.as_str()))?;
@@ -807,13 +839,23 @@ impl Shells {
             .unwrap_or_else(|| format!("[{note} Full command log location: {path}]"))
     }
 
-    /// Ends everything that still runs.
-    pub fn end_all(&self) {
-        let running: Vec<_> =
-            self.list.lock().unwrap().iter().filter(|b| b.end.lock().unwrap().is_none()).cloned().collect();
+    /// Ends everything that still runs (or only entries owned by `owner` when scoped to a child).
+    pub fn end_all_for(&self, owner: Option<&str>) {
+        let running: Vec<_> = self
+            .list
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|b| b.visible_to(owner) && b.end.lock().unwrap().is_none())
+            .cloned()
+            .collect();
         for shell in running {
             shell.kill();
         }
+    }
+
+    fn session_id(&self) -> String {
+        self.store.get().map(|s| s.id().to_owned()).unwrap_or_default()
     }
 
     #[cfg(test)]
@@ -836,7 +878,7 @@ impl Shells {
         } else {
             Work::Gone { call: false, wait: None }
         };
-        let b = Arc::new(Background::new("work".into(), "launch", work, None));
+        let b = Arc::new(Background::new("work".into(), "launch", String::new(), work, None));
         *b.hide.lock().unwrap() = self.keeps_out();
         b
     }
@@ -854,8 +896,13 @@ impl Shells {
         } else {
             Capture::fixture(cx, root)
         };
-        let b =
-            Arc::new(Background::new("work".into(), "launch", Work::Gone { call: false, wait: None }, Some(capture)));
+        let b = Arc::new(Background::new(
+            "work".into(),
+            "launch",
+            cx.session_id().to_owned(),
+            Work::Gone { call: false, wait: None },
+            Some(capture),
+        ));
         cx.shells.add(&b, None);
         (b, path)
     }
@@ -869,8 +916,13 @@ impl Shells {
         let capture = Capture::new(cx);
         let path = capture.path_for_test();
         assert!(path.is_file());
-        let b =
-            Arc::new(Background::new("work".into(), "launch", Work::Gone { call: false, wait: None }, Some(capture)));
+        let b = Arc::new(Background::new(
+            "work".into(),
+            "launch",
+            cx.session_id().to_owned(),
+            Work::Gone { call: false, wait: None },
+            Some(capture),
+        ));
         cx.shells.add(&b, None);
         (b, path)
     }
@@ -883,7 +935,13 @@ impl Shells {
         tree: tree::Tree,
     ) -> (Arc<Background>, std::path::PathBuf) {
         let (capture, path) = Capture::fixture(cx, root);
-        let b = Arc::new(Background::new("work".into(), "launch", Work::Command(tree), Some(capture)));
+        let b = Arc::new(Background::new(
+            "work".into(),
+            "launch",
+            cx.session_id().to_owned(),
+            Work::Command(tree),
+            Some(capture),
+        ));
         cx.shells.add(&b, None);
         (b, path)
     }
@@ -905,6 +963,7 @@ impl Shells {
             let mut record = item.record(store.answered().offset(item.id()), checkpoint);
             if item.imported.load(Ordering::Acquire) {
                 record.call.clear();
+                record.owner = None;
                 record.launch = None;
                 record.capture = None;
             }
@@ -969,14 +1028,21 @@ impl Shells {
     }
 
     pub(crate) fn pending(&self, scan: &Scan, delivery: Delivery) -> Vec<Arc<Background>> {
+        self.pending_for(scan, delivery, None)
+    }
+
+    pub(crate) fn pending_for(&self, scan: &Scan, delivery: Delivery, owner: Option<&str>) -> Vec<Arc<Background>> {
         self.list
             .lock()
             .unwrap()
             .iter()
             .filter(|b| {
-                (b.call().is_empty()
-                    || b.imported.load(Ordering::Acquire)
-                    || b.launch.get().map_or_else(|| scan.calls.contains(b.call()), |id| scan.launches.contains(id)))
+                b.visible_to(owner)
+                    && (b.call().is_empty()
+                        || b.imported.load(Ordering::Acquire)
+                        || b.launch
+                            .get()
+                            .map_or_else(|| scan.calls.contains(b.call()), |id| scan.launches.contains(id)))
                     && (delivery != Delivery::Automatic || !self.paused(b))
                     && !scan.told.contains(b.id())
                     && !b.killed.load(Ordering::SeqCst)
@@ -990,13 +1056,14 @@ impl Shells {
             .collect()
     }
 
-    pub(crate) fn news(
+    pub(crate) fn news_for(
         &self,
         scan: &Scan,
         steered: bool,
         delivery: Delivery,
+        owner: Option<&str>,
     ) -> Option<oi_kit_provider_types::conversation::message::Message> {
-        let ended = self.pending(scan, delivery);
+        let ended = self.pending_for(scan, delivery, owner);
         (!ended.is_empty()).then(|| crate::news::message(&ended, steered, scan))
     }
 
@@ -1063,8 +1130,13 @@ impl Shells {
             preview.hide(&cx.command_output);
         }
         let capture = r.capture.clone().and_then(|saved| Capture::restore(cx, saved));
-        let mut b =
-            Background::new(r.title, &r.call, Work::Gone { call: r.id.starts_with("call_"), wait: r.wait }, capture);
+        let mut b = Background::new(
+            r.title,
+            &r.call,
+            r.owner.unwrap_or_default(),
+            Work::Gone { call: r.id.starts_with("call_"), wait: r.wait },
+            capture,
+        );
         *b.hide.get_mut().unwrap() = self.keeps_out();
         b.started_ms = r.start;
         *b.resume_at.get_mut() = r.resume_at;
@@ -1103,6 +1175,7 @@ impl Shells {
                 preview.hide(&cx.command_output);
             }
             record.call.clear();
+            record.owner = None;
             record.launch = None;
             record.capture = None;
             record.archive = record.archive.as_ref().map(Archive::for_transfer);
@@ -1222,7 +1295,7 @@ impl Shells {
     /// answer that comes before the step's tool responses are saved is kept (`Background::launch`).
     pub(crate) fn agent(self: &Arc<Self>, title: String, call: &str) -> Arc<Background> {
         // Each execution, including a resume, has its own durable work ID.
-        let work = Arc::new(Background::new(title, call, Work::Agent, None));
+        let work = Arc::new(Background::new(title, call, self.session_id(), Work::Agent, None));
         self.register(&work, format!("agent_{}", uuid::Uuid::new_v4().simple()));
         work
     }
@@ -1241,7 +1314,13 @@ impl Shells {
 
     #[cfg(test)]
     pub(crate) fn fixture_child(&self, id: String) -> Arc<Background> {
-        let b = Arc::new(Background::new("child".into(), "task", Work::Gone { call: false, wait: None }, None));
+        let b = Arc::new(Background::new(
+            "child".into(),
+            "task",
+            String::new(),
+            Work::Gone { call: false, wait: None },
+            None,
+        ));
         self.register(&b, id);
         b
     }
@@ -1342,7 +1421,13 @@ impl Shells {
         Fut: Future<Output = (String, bool)> + Send + 'static,
     {
         let title = crate::news::call_title(&server, &tool, &input);
-        let work = Arc::new(Background::new(title, call, Work::Call { cancel, server, connection, tool, input }, None));
+        let work = Arc::new(Background::new(
+            title,
+            call,
+            self.session_id(),
+            Work::Call { cancel, server, connection, tool, input },
+            None,
+        ));
         *work.hide.lock().unwrap() = self.keeps_out();
         let Some(id) = self.add(&work, Some(CALL_MOVED_LIMIT)) else {
             return String::new();
@@ -1673,7 +1758,10 @@ impl BashOutput {
             .map(regex::Regex::new)
             .transpose()
             .map_err(|e| format!("The filter is not a valid expression: {e}"))?;
-        let shell = cx.shells.find(id).ok_or_else(|| format!("No background shell has the ID {id}."))?;
+        let shell = cx
+            .shells
+            .find_for(id, cx.shell_owner_filter())
+            .ok_or_else(|| format!("No background shell has the ID {id}."))?;
         if cx.shells.paused(&shell) {
             return Err("The result waits for a message from the user.".into());
         }
@@ -1738,7 +1826,10 @@ impl Handler for KillShell {
     }
     fn call(&self, cx: &Context, input: &JsonObject) -> Output {
         let id = string(input, "shell_id").ok_or("shell_id is required.")?;
-        let shell = cx.shells.find(id).ok_or_else(|| format!("No background shell has the ID {id}."))?;
+        let shell = cx
+            .shells
+            .find_for(id, cx.shell_owner_filter())
+            .ok_or_else(|| format!("No background shell has the ID {id}."))?;
         if cx.shells.paused(&shell) {
             return Err("The result waits for a message from the user.".into());
         }

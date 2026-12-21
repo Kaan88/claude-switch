@@ -1032,6 +1032,7 @@ impl Session {
             .capture_scope
             .get_or_insert_with(|| crate::tools::capture_space::session_scope(file.as_deref().map(History::path)));
         let mut cx = cx
+            .with_session_id(id.clone(), config.child)
             .with_capture_scope(scope)
             .with_read_images(config.supports_pictures())
             .with_undo(undo.clone())
@@ -1542,14 +1543,15 @@ impl Session {
         self.inner.file.clone()
     }
 
-    /// The session's background shells, oldest first.
+    /// The session's background shells, oldest first. A subagent sees only its own entries;
+    /// the parent (and user panel) sees all.
     pub fn shells(&self) -> Vec<crate::tools::shells::ShellInfo> {
-        self.inner.tools.context().shells.list()
+        self.inner.tools.context().shells.list_for(self.inner.shell_owner_filter())
     }
 
-    /// Ends every background shell that still runs.
+    /// Ends every background shell that still runs (for a child, only its own entries).
     pub fn end_shells(&self) {
-        self.inner.tools.context().shells.end_all();
+        self.inner.tools.context().shells.end_all_for(self.inner.shell_owner_filter());
     }
 
     /// The tools offered to the model, by name; the MCP servers' are known once they started.
@@ -2818,13 +2820,18 @@ impl Inner {
         (!state.running && state.asking.is_empty() && !state.closed).then_some(state)
     }
 
+    fn shell_owner_filter(&self) -> Option<&str> {
+        self.config.child.then_some(self.id.as_str())
+    }
+
     /// Background work that ended and the conversation does not tell the model of.
     fn has_news(&self) -> bool {
         let current = self.store.delivery();
         let scan = current.get().unwrap();
         // Compaction can install a notice during the gather delay. The next
         // inference already has it, but still needs to start if allowed.
-        scan.last_notice || !self.tools.context().shells.pending(scan, Delivery::Automatic).is_empty()
+        scan.last_notice
+            || !self.tools.context().shells.pending_for(scan, Delivery::Automatic, self.shell_owner_filter()).is_empty()
     }
 
     /// Whether background work that ended may go to the model now without the user.
@@ -2880,7 +2887,12 @@ impl Inner {
         if !self.config.wake || !self.notice_key_ready() {
             return None;
         }
-        self.tools.context().shells.news(self.store.delivery().get().unwrap(), steered, delivery)
+        self.tools.context().shells.news_for(
+            self.store.delivery().get().unwrap(),
+            steered,
+            delivery,
+            self.shell_owner_filter(),
+        )
     }
 
     /// Saves that message, as the next one of the user would have it saved before it: the model
