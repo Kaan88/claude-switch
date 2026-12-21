@@ -817,6 +817,7 @@ impl AppState {
         self.open_native_agent_tab_exact(folder, None, saved, draft, Vec::new(), false, false)
     }
 
+    #[cfg(test)]
     pub(crate) fn open_native_agent_tab_with_unsent(
         &mut self,
         folder: &Path,
@@ -892,7 +893,6 @@ impl AppState {
     /// folder that sends the handover as its first message once ready, beside the source's tab.
     /// Optionally targets a specific `(endpoint, model)`, sets a custom name, and tracks disk
     /// confirmation for provenance and safe "Delete the original session afterwards".
-    #[allow(clippy::too_many_arguments)]
     /// Continues a session in a new native agent tab with `text` as its first prompt.
     /// Native handovers NEVER delete the original; when `archive_original` is true, the persisted
     /// handover receipt archives the original reversibly once delivery is verified (`Cause B`).
@@ -1585,6 +1585,7 @@ impl AppState {
 
     /// Like [`Self::open_native_session`], opening synchronously so callers know immediately if
     /// history loading or writer locking failed.
+    #[cfg(test)]
     pub(crate) fn open_native_session_sync(
         &mut self,
         folder: &Path,
@@ -1897,68 +1898,95 @@ impl AppState {
             return;
         }
         let crate::source::Source::Real(roots) = &self.source else { return };
-        let roots = roots.clone();
-        let (ambiguous, scan_incomplete) = claude_switch_core::sessions::ambiguous_native_ids(&roots);
-        if scan_incomplete || ambiguous.contains(&id.to_ascii_lowercase()) {
-            self.warn(
-                "Could not copy session",
-                if scan_incomplete {
-                    "Could not verify that this native session id is unique. Nothing was copied.".into()
-                } else {
-                    "Multiple native transcripts share this session id. Nothing was copied.".into()
-                },
-            );
+        if self.compact.copy_job.is_some() {
             return;
         }
-        // If open in this window, ensure no turn/background work or staged undo is pending and
-        // flush history before copying. If closed, take a real source writer lock so no concurrent
-        // writer mutates the source while reading its effective history.
-        let _source_lock = if let Some(tab_id) = self.native_tab_of(id).map(|t| t.id) {
+        let roots = roots.clone();
+        // If open in this window, validate readiness and flush history before starting the off-thread copy.
+        let open_in_window = if let Some(tab_id) = self.native_tab_of(id).map(|t| t.id) {
             if let Err(why) = self.prepare_native_handover_source(id, Some(tab_id), Some(source.clone())) {
                 self.warn("Could not copy session", why);
                 return;
             }
-            None
+            true
         } else {
-            match claude_switch_core::native_lock::try_lock(&source.file) {
-                Ok(guard) => Some(guard),
-                Err(why) => {
-                    self.warn("Could not copy session", why.to_string());
-                    return;
-                }
-            }
+            false
         };
         let cwd = self.effective_native_folder(&source.id, &source.cwd);
         let target = claude_switch_core::config::native_history(&roots, &cwd, &new_id);
-        if let Err(err) = claude_switch_agent::history::History::copy_effective(
-            &source.file,
-            &target,
-            &new_id,
-            &source.id,
-            &cwd,
-            source.model.as_deref(),
-        ) {
-            self.error("Could not copy session", format!("Could not write the copy: {err}"));
-            return;
+        let id_lower = id.to_ascii_lowercase();
+        // Run ambiguity scan, closed-session lock acquisition, and effective-history copy off the
+        // window thread (L11).
+        if let Ok(job) = Job::start(self.wake_fn(), move |_, _| {
+            let (ambiguous, scan_incomplete) = claude_switch_core::sessions::ambiguous_native_ids(&roots);
+            if scan_incomplete || ambiguous.contains(&id_lower) {
+                return Err(if scan_incomplete {
+                    "Could not verify that this native session id is unique. Nothing was copied.".into()
+                } else {
+                    "Multiple native transcripts share this session id. Nothing was copied.".into()
+                });
+            }
+            let _source_lock = if open_in_window {
+                None
+            } else {
+                Some(claude_switch_core::native_lock::try_lock(&source.file).map_err(|e| e.to_string())?)
+            };
+            claude_switch_agent::history::History::copy_effective(
+                &source.file,
+                &target,
+                &new_id,
+                &source.id,
+                &cwd,
+                source.model.as_deref(),
+            )
+            .map_err(|err| format!("Could not write the copy: {err}"))?;
+            drop(_source_lock);
+            Ok(crate::compact_dialog::NativeCopyDone { source, title, copy_title, new_id, cwd, target })
+        }) {
+            self.compact.copy_job = Some(job);
+        } else {
+            self.error("Could not copy session", "Could not start the copy worker.".into());
         }
-        drop(_source_lock);
-        let mut copy_session = source.clone();
-        copy_session.id = new_id.clone();
-        copy_session.file = target.clone();
-        copy_session.cwd = cwd.clone();
-        copy_session.title = copy_title.clone();
-        copy_session.grouping.parent = Some(source.id.clone());
-        let _ = self.marks.set_parent(&new_id, &source.id);
-        self.marks.rename(&new_id, &target, &copy_title);
-        self.save_marks();
-        self.sessions.insert(0, copy_session);
-        self.by_id = self.sessions.iter().enumerate().map(|(i, s)| (s.id.clone(), i)).collect();
-        self.all_groups = claude_switch_core::sessions::group_by_folder(&self.sessions);
-        self.rebuild_view();
-        match self.open_native_session(&cwd, new_id, source.model) {
-            Ok(_) => self.toast(format!("Opened a copy of \u{201c}{title}\u{201d}"), now),
-            Err(_) if self.menu.as_ref().is_some_and(|(k, _)| *k == crate::state::MenuKind::NativeEndpoint) => {}
-            Err(why) => self.error("Could not open copy", why),
+    }
+
+    /// Completes an off-thread native "Open a copy" worker on the window thread (L11).
+    pub(crate) fn take_native_copy_job(&mut self, now: Instant) -> bool {
+        let Some(job) = &self.compact.copy_job else { return false };
+        match crate::state::poll_job(job) {
+            crate::state::PollJob::Done(Ok(done)) => {
+                self.compact.copy_job = None;
+                let mut copy_session = done.source.clone();
+                copy_session.id = done.new_id.clone();
+                copy_session.file = done.target.clone();
+                copy_session.cwd = done.cwd.clone();
+                copy_session.title = done.copy_title.clone();
+                copy_session.grouping.parent = Some(done.source.id.clone());
+                let _ = self.marks.set_parent(&done.new_id, &done.source.id);
+                self.marks.rename(&done.new_id, &done.target, &done.copy_title);
+                self.save_marks();
+                self.sessions.insert(0, copy_session);
+                self.by_id = self.sessions.iter().enumerate().map(|(i, s)| (s.id.clone(), i)).collect();
+                self.all_groups = claude_switch_core::sessions::group_by_folder(&self.sessions);
+                self.rebuild_view();
+                match self.open_native_session(&done.cwd, done.new_id, done.source.model) {
+                    Ok(_) => self.toast(format!("Opened a copy of \u{201c}{}\u{201d}", done.title), now),
+                    Err(_) if self.menu.as_ref().is_some_and(|(k, _)| *k == crate::state::MenuKind::NativeEndpoint) => {
+                    }
+                    Err(why) => self.error("Could not open copy", why),
+                }
+                true
+            }
+            crate::state::PollJob::Done(Err(why)) => {
+                self.compact.copy_job = None;
+                self.warn("Could not copy session", why);
+                true
+            }
+            crate::state::PollJob::Panicked => {
+                self.compact.copy_job = None;
+                self.error("Could not copy session", "The copy worker stopped unexpectedly.".into());
+                true
+            }
+            crate::state::PollJob::Pending => false,
         }
     }
 

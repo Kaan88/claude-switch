@@ -151,6 +151,23 @@ impl Activity {
         Some(Rect::new(first.x, first.y - 1., last.right() - first.x, first.h + 2.))
     }
 
+    /// Tight union bounding rectangle covering active non-strip Scout icons (and strip marks when
+    /// `strip_active` is true) so animation ticks redraw only the animating icon bounds instead of
+    /// the whole window (L12).
+    pub(crate) fn surface_bounds(&self, strip_active: bool) -> Option<Rect> {
+        let mut iter = self.surface_scouts.iter().copied();
+        let mut rect = match (iter.next(), strip_active.then(|| self.bounds()).flatten()) {
+            (Some(a), Some(b)) => union_rect(a, b),
+            (Some(a), None) => a,
+            (None, Some(b)) => b,
+            (None, None) => return None,
+        };
+        for r in iter {
+            rect = union_rect(rect, r);
+        }
+        Some(Rect::new((rect.x - 1.0).max(0.0), (rect.y - 1.0).max(0.0), rect.w + 2.0, rect.h + 2.0))
+    }
+
     pub(crate) fn repaint(&self, p: &mut Painter, pal: &Palette, damage: Rect, overlay: impl Fn(&mut Painter)) -> bool {
         let Some(r) = self.bounds() else { return false };
         let px = p.px();
@@ -201,7 +218,9 @@ impl Tabs {
         self.activity.next = Some(cx.now() + step);
         self.activity.elapsed += step;
         if surface_active {
-            cx.request_redraw_all();
+            if let Some(bounds) = self.activity.surface_bounds(strip_active) {
+                cx.request_redraw(bounds);
+            }
         } else if let Some(bounds) = self.activity.bounds() {
             // Also redrawn whole when a turn ends into background work, or background work
             // becomes a turn: the mark changes its pace and strength. A mark that stopped
@@ -213,6 +232,14 @@ impl Tabs {
             cx.request_redraw(if current { bounds } else { strip_rect(TITLE_H, cx.size().0) });
         }
     }
+}
+
+fn union_rect(a: Rect, b: Rect) -> Rect {
+    let x = a.x.min(b.x);
+    let y = a.y.min(b.y);
+    let right = a.right().max(b.right());
+    let bottom = a.bottom().max(b.bottom());
+    Rect::new(x, y, (right - x).max(0.0), (bottom - y).max(0.0))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]

@@ -13,7 +13,7 @@ fn valid_link_id(id: &str) -> bool {
 }
 
 fn parse_handover_receipt(obj: &serde_json::Map<String, Value>) -> Option<crate::handed_over::HandoverReceipt> {
-    let state = crate::handed_over::ReceiptState::from_str(obj.get("state")?.as_str()?)?;
+    let state = crate::handed_over::ReceiptState::parse(obj.get("state")?.as_str()?)?;
     let source_id = obj.get("sourceId")?.as_str()?.to_owned();
     let destination_id = obj.get("destinationId")?.as_str()?.to_owned();
     if !valid_link_id(&source_id) || !valid_link_id(&destination_id) {

@@ -945,7 +945,10 @@ impl AppState {
             self.prune_marks(&hidden);
             self.apply_hidden_duplicates(hidden);
         }
+        #[cfg(test)]
         self.finish_launched_handovers();
+        #[cfg(not(test))]
+        self.start_handover_receipt_checks();
         self.rebuild_threads();
         self.scanned = true;
         self.scan_complete = !partial;

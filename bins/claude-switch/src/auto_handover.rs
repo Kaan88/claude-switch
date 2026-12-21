@@ -314,6 +314,7 @@ impl Stamp {
         self.0 == std::time::UNIX_EPOCH + SKILL_MARK
     }
 
+    #[cfg(test)]
     pub(crate) fn covered_bytes(self) -> u64 {
         self.1
     }

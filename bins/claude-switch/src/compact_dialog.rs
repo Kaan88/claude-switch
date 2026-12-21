@@ -132,6 +132,20 @@ pub struct Cache {
     pub(crate) offers_job: Option<Job<crate::codex_open::Offers>>,
     /// Persisted `Unknown` handover receipts already surfaced to the user in this window.
     pub(crate) warned_unknown: std::collections::HashSet<String>,
+    /// Handover receipt delivery verification running off the window thread (L11).
+    pub(crate) receipt_check_job:
+        Option<Job<std::collections::HashMap<String, claude_switch_core::handed_over::DeliveryCheck>>>,
+    /// Native "Open a copy" transcript duplication running off the window thread (L11).
+    pub(crate) copy_job: Option<Job<Result<NativeCopyDone, String>>>,
+}
+
+pub(crate) struct NativeCopyDone {
+    pub(crate) source: claude_switch_core::Session,
+    pub(crate) title: String,
+    pub(crate) copy_title: String,
+    pub(crate) new_id: String,
+    pub(crate) cwd: PathBuf,
+    pub(crate) target: PathBuf,
 }
 
 pub(crate) enum Update {
@@ -537,6 +551,8 @@ impl AppState {
                 PollJob::Pending => {}
             }
         }
+        changed |= self.take_handover_receipt_checks();
+        changed |= self.take_native_copy_job(Instant::now());
         self.compact.retiring.retain(Job::running);
         let Some(Dialog::Compact(mut dialog)) = self.dialog.take_if(|d| matches!(d, Dialog::Compact(_))) else {
             return changed;

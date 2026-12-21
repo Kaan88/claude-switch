@@ -1839,13 +1839,12 @@ impl AppState {
         }
         if let Some(goal) =
             self.tabs.list.iter().find_map(|t| t.goal.as_ref().filter(|g| g.session.eq_ignore_ascii_case(id)))
+            && !goal.text.is_empty()
         {
-            if !goal.text.is_empty() {
-                return claude_switch_core::handed_over::GoalSnapshot::Present {
-                    text: goal.text.clone(),
-                    active: goal.active(),
-                };
-            }
+            return claude_switch_core::handed_over::GoalSnapshot::Present {
+                text: goal.text.clone(),
+                active: goal.active(),
+            };
         }
         if let Some(text) = self.marks.goal(id).filter(|g| !g.is_empty()) {
             return claude_switch_core::handed_over::GoalSnapshot::Present { text: text.to_owned(), active: true };

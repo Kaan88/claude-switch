@@ -61,7 +61,8 @@ pub fn draw(st: &mut AppState, p: &mut Painter, area: Rect) {
     if s.is_native() {
         let working = st.row_flags(&s).working;
         let icon_rect = Rect::new(x, y - 8.0, 16.0, 16.0);
-        let visible = st.dialog.is_none() && st.palette.is_none();
+        let visible =
+            st.dialog.is_none() && st.palette.is_none() && icon_rect.bottom() > area.y && icon_rect.y < area.bottom();
         let frame = st.tabs.activity.scout_frame(working, visible, icon_rect);
         crate::scout_icon::draw(p, icon_rect, pal.page, frame);
         p.text(Face::Semibold, 12.0, x + 22.0, y, "Native agent", pal.accent, (w - 22.0).max(0.0));

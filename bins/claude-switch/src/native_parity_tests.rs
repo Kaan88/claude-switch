@@ -2075,8 +2075,16 @@ fn l4_open_copy_creates_fresh_native_session_with_effective_history_and_own_lock
     let Some((MenuKind::Row, menu)) = st.menu.take() else { panic!("expected row menu") };
     assert!(menu.items.iter().any(|i| i.id == crate::actions::OPEN_COPY), "native row menu must include Open a copy");
 
-    // Triggering OPEN_COPY creates a fresh `ses_...` copy with effective history and opens it!
+    // Triggering OPEN_COPY runs the effective-history copy off the window thread (`copy_job`),
+    // then opens the fresh `ses_...` copy in a new native tab (L4, L11)!
     st.command(Instant::now(), crate::actions::OPEN_COPY, None);
+    assert!(st.compact.copy_job.is_some(), "L11: native Open a copy must run off the window thread");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while st.compact.copy_job.is_some() && Instant::now() < deadline {
+        st.take_compact_jobs();
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(st.compact.copy_job.is_none());
     assert_eq!(st.tabs.list.len(), 1, "copy should open in a new native tab");
     let copy_tab = st.tabs.list[0].id;
     let copy_id = st.tabs.list[0].native.as_ref().unwrap().session.clone();
@@ -3223,4 +3231,90 @@ fn cause_d_old_config_with_mixed_rules_disables_uncertain_without_deleting_or_to
     assert!(!reloaded.native_agent.rules.iter().find(|r| r.pattern == "bash -c").unwrap().disabled);
 
     st.close_tab_now(tab_id);
+}
+
+/// L11: Handover receipt delivery verification runs off the window thread via `receipt_check_job`
+/// and settles through the shared completion routine once the worker finishes.
+#[test]
+fn l11_handover_receipt_verification_runs_off_window_thread() {
+    use claude_switch_core::handed_over::{GoalSnapshot, HandoverReceipt, ReceiptState, prompt_digest};
+
+    let (scratch, roots, mut st) = real_app("cs-l11-receipt-job");
+    let project = scratch.join("proj");
+    std::fs::create_dir_all(&project).unwrap();
+    let src = "ses_l11_src";
+    let dst = "ses_l11_dst";
+    let prompt = "## Goal\n\nVerify L11 off-thread receipt check.";
+    let f_src = write_production_native_transcript(&roots, &project, src, &[("Start", "Done")], "claude-sonnet-4-6");
+    let f_dst =
+        write_production_native_transcript(&roots, &project, dst, &[(prompt, "Delivered.")], "claude-sonnet-4-6");
+    st.marks.set_handed_over_to(src, dst);
+    st.marks.set_parent(dst, src);
+    st.marks.set_handover_receipt(&HandoverReceipt {
+        state: ReceiptState::Sent,
+        source_id: src.into(),
+        source_file: f_src,
+        source_digest: None,
+        destination_id: dst.into(),
+        destination_file: f_dst,
+        destination_is_native: true,
+        expected_prompt_digest: prompt_digest(prompt),
+        goal_snapshot: GoalSnapshot::Absent,
+        had_pin: false,
+        saved_doc: None,
+        archive_original: true,
+        earlier_handed_over_to: None,
+        provisional_name: None,
+    });
+    st.marks.save(&roots).unwrap();
+
+    st.start_handover_receipt_checks();
+    assert!(st.compact.receipt_check_job.is_some(), "receipt delivery check must run off the window thread");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while st.compact.receipt_check_job.is_some() && Instant::now() < deadline {
+        st.take_compact_jobs();
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(st.compact.receipt_check_job.is_none());
+    assert!(st.marks.archived_at(src).is_some(), "off-thread delivery verification settled archive mark");
+    assert!(st.marks.handover_receipt(dst).is_none(), "off-thread verification cleared settled receipt");
+}
+
+/// L12: A scrolled-away Details Scout icon does not register for animation, and active non-strip
+/// Scout icons compute a tight targeted redraw rect instead of redrawing the entire window.
+#[test]
+fn l12_scrolled_details_scout_does_not_animate_and_surface_redraw_is_targeted() {
+    let mut st = AppState::new(Source::Demo, Some(false), Default::default());
+    st.apply_scan(crate::demo::scan(&st.config));
+    let idx = st.sessions.iter().position(|s| s.is_native()).unwrap();
+    let native_id = st.sessions[idx].id.clone();
+    st.sessions[idx].turn_ended = false;
+    st.native_locked.insert(native_id.clone(), "other-window".into());
+    st.select(&native_id);
+
+    let area = Rect::new(300.0, 40.0, 600.0, 500.0);
+    let mut bmp = mdshared_text::Bitmap::new(960, 600);
+    let mut gfx = mdshared_ui::gfx::Gfx::new();
+    let mut p = mdshared_ui::gfx::Painter::new(&mut bmp, &mut gfx, 1.0);
+
+    // 1. At scroll offset 0, the working Details Scout icon IS visible and registers a tight rect.
+    st.tabs.activity.begin_frame(true);
+    st.details_scroll.offset = 0.0;
+    crate::details::draw(&mut st, &mut p, area);
+    assert_eq!(st.tabs.activity.surface_scouts.len(), 1);
+    let targeted = st.tabs.activity.surface_bounds(false).expect("tight surface redraw bounds");
+    assert!(
+        targeted.w < 40.0 && targeted.h < 40.0,
+        "targeted redraw rect must cover only the icon, not the full window: {targeted:?}"
+    );
+
+    // 2. Scrolled far past the header, the Details Scout icon is off-screen -> zero animation!
+    st.tabs.activity.begin_frame(true);
+    st.details_scroll.offset = 200.0;
+    crate::details::draw(&mut st, &mut p, area);
+    assert!(
+        st.tabs.activity.surface_scouts.is_empty(),
+        "scrolled-away Details Scout icon must NOT register for animation"
+    );
+    assert!(st.tabs.activity.deadline_for_test(Instant::now(), true).is_none());
 }

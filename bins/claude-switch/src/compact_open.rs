@@ -821,11 +821,75 @@ impl AppState {
         Ok(())
     }
 
+    /// Starts off-thread delivery verification for all active launches and persisted handover
+    /// receipts so the window thread never reads or parses destination transcripts on disk (L11).
+    pub(crate) fn start_handover_receipt_checks(&mut self) {
+        use claude_switch_core::handed_over::{ReceiptState, verify_receipt_delivery};
+        let Source::Real(_) = &self.source else { return };
+        if self.marks_read_only || self.compact.receipt_check_job.is_some() {
+            return;
+        }
+        let mut targets: Vec<(String, PathBuf, String)> = Vec::new();
+        for (id, job) in &self.compact.launched {
+            if let Some(digest) = &job.expected_prompt {
+                targets.push((id.clone(), job.file.clone(), digest.clone()));
+            }
+        }
+        for receipt in self.marks.handover_receipts() {
+            if self.compact.launched.contains_key(&receipt.destination_id) {
+                continue;
+            }
+            if matches!(receipt.state, ReceiptState::Prepared | ReceiptState::Sent)
+                && !receipt.expected_prompt_digest.is_empty()
+            {
+                targets.push((receipt.destination_id, receipt.destination_file, receipt.expected_prompt_digest));
+            }
+        }
+        if targets.is_empty() {
+            self.finish_launched_handovers_with(None);
+            return;
+        }
+        if let Ok(job) = mdshared_app::job::Job::start(self.wake_fn(), move |_, _| {
+            let mut results = std::collections::HashMap::with_capacity(targets.len());
+            for (id, file, digest) in targets {
+                results.insert(id, verify_receipt_delivery(&file, &digest));
+            }
+            results
+        }) {
+            self.compact.receipt_check_job = Some(job);
+        }
+    }
+
+    /// Collects completed off-thread handover receipt verification results and settles them (L11).
+    pub(crate) fn take_handover_receipt_checks(&mut self) -> bool {
+        let Some(job) = &self.compact.receipt_check_job else { return false };
+        match crate::state::poll_job(job) {
+            crate::state::PollJob::Done(results) => {
+                self.compact.receipt_check_job = None;
+                self.finish_launched_handovers_with(Some(&results));
+                true
+            }
+            crate::state::PollJob::Panicked => {
+                self.compact.receipt_check_job = None;
+                false
+            }
+            crate::state::PollJob::Pending => false,
+        }
+    }
+
     /// ONE shared handover receipt completion routine for live windows, second windows, and
     /// restarts (`Cause B`, Blockers 4, 5, 6): settles `Delivered` receipts, rolls back ONLY
     /// provisional fields on `Failed` receipts, and keeps both sessions intact with a clear user
     /// notice on `Unknown` receipts.
+    #[cfg(test)]
     pub(crate) fn finish_launched_handovers(&mut self) {
+        self.finish_launched_handovers_with(None);
+    }
+
+    fn finish_launched_handovers_with(
+        &mut self,
+        prechecked: Option<&std::collections::HashMap<String, claude_switch_core::handed_over::DeliveryCheck>>,
+    ) {
         use claude_switch_core::handed_over::{DeliveryCheck, ReceiptState, verify_receipt_delivery};
         let Source::Real(roots) = &self.source else { return };
         let roots = roots.clone();
@@ -850,7 +914,9 @@ impl AppState {
                     self.by_id.get(&id).and_then(|&i| self.sessions.get(i)).is_some_and(|s| s.file == job.file);
                 if indexed_at_expected {
                     match &job.expected_prompt {
-                        Some(digest) => verify_receipt_delivery(&job.file, digest),
+                        Some(digest) => prechecked
+                            .and_then(|m| m.get(&id).copied())
+                            .unwrap_or_else(|| verify_receipt_delivery(&job.file, digest)),
                         None => DeliveryCheck::Delivered,
                     }
                 } else {
@@ -858,7 +924,9 @@ impl AppState {
                 }
             } else {
                 match &job.expected_prompt {
-                    Some(digest) => verify_receipt_delivery(&job.file, digest),
+                    Some(digest) => prechecked
+                        .and_then(|m| m.get(&id).copied())
+                        .unwrap_or_else(|| verify_receipt_delivery(&job.file, digest)),
                     None => DeliveryCheck::Unreadable,
                 }
             };
@@ -942,13 +1010,17 @@ impl AppState {
                     if receipt.expected_prompt_digest.is_empty() {
                         DeliveryCheck::Delivered
                     } else {
-                        verify_receipt_delivery(&receipt.destination_file, &receipt.expected_prompt_digest)
+                        prechecked.and_then(|m| m.get(&receipt.destination_id).copied()).unwrap_or_else(|| {
+                            verify_receipt_delivery(&receipt.destination_file, &receipt.expected_prompt_digest)
+                        })
                     }
                 } else {
                     DeliveryCheck::Pending
                 }
             } else {
-                verify_receipt_delivery(&receipt.destination_file, &receipt.expected_prompt_digest)
+                prechecked.and_then(|m| m.get(&receipt.destination_id).copied()).unwrap_or_else(|| {
+                    verify_receipt_delivery(&receipt.destination_file, &receipt.expected_prompt_digest)
+                })
             };
             match check {
                 DeliveryCheck::Delivered => {

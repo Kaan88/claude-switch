@@ -358,10 +358,7 @@ pub fn is_uncertain_rule(pattern: &str) -> bool {
     let prog = program_name(&words[0]);
     // A bare 1-word rule for a multi-command tool (`git`, `cargo`, `docker`) or an unknown
     // program (e.g. `my-wrapper`) saved by an older version is uncertain: disable for review.
-    if words.len() == 1 && !SAFE_ONE_WORD.contains(&prog.as_str()) && !is_powershell_cmdlet(&words[0]) {
-        return true;
-    }
-    false
+    words.len() == 1 && !SAFE_ONE_WORD.contains(&prog.as_str()) && !is_powershell_cmdlet(&words[0])
 }
 
 /// Whether a plain command's program is one of [`LEAVE_SANDBOX`], or a runner wrapping one.
