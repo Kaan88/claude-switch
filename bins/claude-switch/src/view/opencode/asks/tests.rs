@@ -89,6 +89,7 @@ fn sample_permission(id: &str, save: Vec<&str>) -> Ask {
         resources: vec!["cargo test -p claude-switch".into()],
         save: save.into_iter().map(Into::into).collect(),
         message: Some("Run the crate test suite.".into()),
+        native_scope: None,
         for_session: false,
         incomplete: false,
     })
@@ -728,6 +729,7 @@ fn very_long_command_and_200_resources_scroll_and_expand_without_hiding_anything
         resources: resources.clone(),
         save: vec!["crates/**/*.rs".into()],
         message: None,
+        native_scope: None,
         for_session: false,
         incomplete: false,
     });
@@ -774,6 +776,7 @@ fn very_long_command_and_200_resources_scroll_and_expand_without_hiding_anything
         resources: vec![long_cmd.clone()],
         save: vec![],
         message: None,
+        native_scope: None,
         for_session: false,
         incomplete: false,
     });
@@ -851,6 +854,7 @@ fn revision_or_session_change_under_held_press_cancels_and_dispatches_full_key()
         resources: vec!["echo safe".into()],
         save: vec!["echo *".into()],
         message: None,
+        native_scope: None,
         for_session: false,
         incomplete: false,
     });
@@ -861,6 +865,7 @@ fn revision_or_session_change_under_held_press_cancels_and_dispatches_full_key()
         resources: vec!["rm -rf /tmp/changed".into()],
         save: vec!["rm *".into()],
         message: None,
+        native_scope: None,
         for_session: false,
         incomplete: false,
     });
@@ -871,6 +876,7 @@ fn revision_or_session_change_under_held_press_cancels_and_dispatches_full_key()
         resources: vec!["git push --force".into()],
         save: vec![],
         message: None,
+        native_scope: None,
         for_session: false,
         incomplete: false,
     });
@@ -952,6 +958,7 @@ fn incomplete_permission_disables_approvals_escapes_control_and_bidi_and_lists_s
         resources: vec![spoofed_cmd.into()],
         save: vec![pat1.into(), pat2.into()],
         message: None,
+        native_scope: None,
         for_session: false,
         incomplete: true,
     });

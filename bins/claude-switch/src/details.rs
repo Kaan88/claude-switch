@@ -37,8 +37,7 @@ pub fn draw(st: &mut AppState, p: &mut Painter, area: Rect) {
         let x = area.x + PAD;
         let w = area.w - 2. * PAD;
         let y = area.y + 24.;
-        let kind = if st.oc_history.is_native(&s.id) { "Native agent" } else { "OpenCode" };
-        p.text(Face::Semibold, 13., x, y, kind, pal.accent, w);
+        p.text(Face::Semibold, 13., x, y, "OpenCode", pal.accent, w);
         let y = y + 22.;
         let y = y + p.paragraph_wrapped(Face::Semibold, 18., x, y, w, &s.title, pal.text, Wrap::Words) + 6.;
         let y = y
@@ -59,6 +58,16 @@ pub fn draw(st: &mut AppState, p: &mut Painter, area: Rect) {
     let w = (area.w - 2.0 * PAD).max(40.0);
     let offset = st.details_scroll.offset;
     let mut y = area.y + 22.0 - offset;
+    if s.is_native() {
+        let working = st.row_flags(&s).working;
+        let icon_rect = Rect::new(x, y - 8.0, 16.0, 16.0);
+        let visible =
+            st.dialog.is_none() && st.palette.is_none() && icon_rect.bottom() > area.y && icon_rect.y < area.bottom();
+        let frame = st.tabs.activity.scout_frame(working, visible, icon_rect);
+        crate::scout_icon::draw(p, icon_rect, pal.page, frame);
+        p.text(Face::Semibold, 12.0, x + 22.0, y, "Native agent", pal.accent, (w - 22.0).max(0.0));
+        y += 20.0;
+    }
     y += p.paragraph_wrapped(Face::Semibold, 18.0, x, y, w, st.title_of(&s), pal.text, Wrap::Words) + 4.0;
     let folder = if s.cwd.as_os_str().is_empty() { "(no folder)".to_string() } else { s.cwd.display().to_string() };
     y += p.paragraph_wrapped(Face::Mono, 12.0, x, y, w, &folder, pal.muted, Wrap::Anywhere) + 14.0;
@@ -71,16 +80,55 @@ pub fn draw(st: &mut AppState, p: &mut Painter, area: Rect) {
         ago(now, s.last_active_ms),
         local_date_time(s.last_active_ms, claude_switch_core::clock::local_offset_minutes())
     );
-    let mut facts: Vec<(&str, String)> = vec![
-        ("Branch", s.branch.clone().unwrap_or_else(|| "none".into())),
-        ("Last active", when),
-        ("Size", mdshared_app::fmt::size(s.bytes)),
-        ("Last ran in", if s.last_app == App::Cli { "the CLI".into() } else { "the desktop app".into() }),
-        // Its value has a colour dot and is drawn over the empty cell below; the row is here so the label column fits it.
-        ("Last ran as", String::new()),
-    ];
-    if s.archived {
+    let mut facts: Vec<(&str, String)> = if s.is_native() {
+        let live_tab = st.native_tab_of(&s.id).and_then(|t| t.native.as_ref());
+        let model = live_tab.map(|n| n.model.as_str()).or(s.model.as_deref()).unwrap_or("Unknown").to_owned();
+        let endpoint = live_tab
+            .map(|n| n.endpoint.clone())
+            .or_else(|| s.endpoint.clone())
+            .or_else(|| {
+                // Only infer an endpoint for legacy history when EXACTLY ONE configured endpoint
+                // offers the model; never guess the first configured service (B17).
+                s.model.as_deref().and_then(|m| {
+                    let mut matches =
+                        st.config.native_agent.endpoints.iter().filter(|e| e.models.iter().any(|x| x.id == m));
+                    let first = matches.next()?;
+                    matches.next().is_none().then(|| first.name.clone())
+                })
+            })
+            .unwrap_or_else(|| "Unknown".into());
+        vec![
+            ("Model", model),
+            ("Endpoint", endpoint),
+            ("Branch", s.branch.clone().unwrap_or_else(|| "none".into())),
+            ("Last active", when),
+            ("Size", mdshared_app::fmt::size(s.bytes)),
+        ]
+    } else {
+        vec![
+            ("Branch", s.branch.clone().unwrap_or_else(|| "none".into())),
+            ("Last active", when),
+            ("Size", mdshared_app::fmt::size(s.bytes)),
+            ("Last ran in", if s.last_app == App::Cli { "the CLI".into() } else { "the desktop app".into() }),
+            // Its value has a colour dot and is drawn over the empty cell below; the row is here so the label column fits it.
+            ("Last ran as", String::new()),
+        ]
+    };
+    if !s.is_native() && s.archived {
         facts.push(("Desktop archive", "yes".into()));
+    }
+    if let Some(from) = st.marks.handover_from(&s.id) {
+        facts.push(("Handed over from", from.to_owned()));
+    }
+    if let Some(to_id) = st.marks.handed_over_to(&s.id) {
+        let to_title = st
+            .by_id
+            .get(to_id)
+            .and_then(|&i| st.sessions.get(i))
+            .map(|dest| st.title_of(dest).to_owned())
+            .or_else(|| st.marks.name(to_id).map(str::to_owned))
+            .unwrap_or_else(|| to_id.to_owned());
+        facts.push(("Handed over to", to_title));
     }
     if let Some(topic) = st.marks.topic(&s.id) {
         facts.push(("Topic", topic.to_owned()));
@@ -106,7 +154,9 @@ pub fn draw(st: &mut AppState, p: &mut Painter, area: Rect) {
         layout = propgrid::measure(p, &pal, &grid, x, y, w);
     }
     propgrid::draw(p, &pal, &grid, &layout, false);
-    if let Some(cell) = layout.place(LAST_RAN_AS).map(|place| place.value) {
+    if !s.is_native()
+        && let Some(cell) = layout.place(LAST_RAN_AS).map(|place| place.value)
+    {
         let cy = cell.y + propgrid::line_height(p) / 2.0;
         if let Some(slug) = &last {
             p.rbox(Rect::new(cell.x, cy - 5.0, 10.0, 10.0), 5.0, st.account_color(slug));
@@ -125,10 +175,50 @@ pub fn draw(st: &mut AppState, p: &mut Painter, area: Rect) {
     }
     y += layout.height + 14.0;
     y = crate::conversation_draw::size(st, p, x, y, w);
-    y = crate::folder_defaults::draw_details(st, p, x, y, w, &s.cwd, s.last_app);
+    if !s.is_native() {
+        y = crate::folder_defaults::draw_details(st, p, x, y, w, &s.cwd, s.last_app);
+    }
 
     // Open, or where it runs.
-    if let Some(acct) = st.tab_account(&s.id) {
+    if s.is_native() {
+        let open_label = if st.native_tab_of(&s.id).is_some() {
+            let text = "It runs in a native agent tab of this window. Opening it shows that tab.";
+            let bar = InfoBar::new(Severity::Info, "Open in a tab", text).closable(false);
+            let h = bar.height(p, w);
+            draw_infobar(p, &pal, Rect::new(x, y, w, h), &bar, None);
+            y += h + 10.0;
+            "Switch to tab"
+        } else if let Some(owner) = st.native_locked_elsewhere(&s.id) {
+            let detail = if owner.is_empty() { String::new() } else { format!(" ({owner})") };
+            let text = format!(
+                "This session is open for writing in another process{detail}. Opening it shows a read-only view."
+            );
+            let bar = InfoBar::new(Severity::Warning, "Open elsewhere", text).closable(false);
+            let h = bar.height(p, w);
+            draw_infobar(p, &pal, Rect::new(x, y, w, h), &bar, None);
+            y += h + 10.0;
+            "Open read-only"
+        } else {
+            "Open in native tab"
+        };
+        let mut buttons = vec![(open_label, true, Target::OpenDefault), ("Hand over…", false, Target::HandoverSession)];
+        if st.handover_archive_ready(&s) {
+            buttons.push(("Archive", false, Target::ArchiveSelected));
+        }
+        let mut bx = x;
+        for (label, primary, t) in buttons {
+            let bw = (p.measure(Face::Semibold, 13.0, label) + 32.0).round().min(w);
+            if bx > x && bx + bw > x + w {
+                bx = x;
+                y += 40.0;
+            }
+            let r = Rect::new(bx, y, bw, 32.0);
+            draw_dialog_button(p, &pal, r, label, primary, st.hover == Some(t), st.pressed == Some(t));
+            st.hits.push((r, t));
+            bx += bw + 8.0;
+        }
+        y += 32.0 + 26.0;
+    } else if let Some(acct) = st.tab_account(&s.id) {
         let text = format!("It runs in a tab of this window as {}. Opening it shows that tab.", st.account_name(&acct));
         let bar = InfoBar::new(Severity::Info, "Open in a tab", text).closable(false);
         let h = bar.height(p, w);
@@ -153,10 +243,13 @@ pub fn draw(st: &mut AppState, p: &mut Painter, area: Rect) {
         });
         let name = st.account_name(&slug);
         let app = if app == App::Cli { "CLI" } else { "Desktop" };
-        let buttons = [
+        let mut buttons = vec![
             (format!("Open in {app} as {name}"), true, Target::OpenDefault),
             ("Open as\u{2026}".to_string(), false, Target::OpenAs),
         ];
+        if st.handover_archive_ready(&s) {
+            buttons.push(("Archive".to_string(), false, Target::ArchiveSelected));
+        }
         let mut bx = x;
         for (label, primary, t) in buttons {
             let bw = (p.measure(Face::Semibold, 13.0, &label) + 32.0).round().min(w);

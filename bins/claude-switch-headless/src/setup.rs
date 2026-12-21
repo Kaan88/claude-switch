@@ -202,7 +202,7 @@ pub fn config(
     c.private_folders = roots.and_then(|r| r.config_file().parent().map(Path::to_path_buf)).into_iter().collect();
 
     let edits = args.allowed.edits || args.mode == Mode::AcceptEdits;
-    let mut rules = Rules::new(&args.allowed.commands, &args.allowed.paths, edits);
+    let mut rules = Rules::new_explicit(&args.allowed.commands, &args.allowed.paths, edits);
     if args.mode == Mode::Auto {
         claude_switch_agent::sandbox::available()
             .map_err(|why| Stop::start(format!("--permission-mode auto needs the sandbox, and: {why}")))?;
@@ -483,5 +483,87 @@ mod tests {
         for bad in ["", " ", "a\nb", "a b", "ü"] {
             assert!(checked_key(bad).is_err(), "{bad:?}");
         }
+    }
+
+    #[test]
+    fn explicit_allowed_tools_match_one_word_and_two_word_prefixes() {
+        let parsed = crate::args::parse(
+            [
+                "--model",
+                "m",
+                "--api-format",
+                "openai",
+                "--base-url",
+                "http://127.0.0.1:9",
+                "--allowedTools",
+                "Bash(cargo:*)",
+                "Bash(cargo run:*)",
+                "Bash(uv run:*)",
+                "Bash(cmd /c:*)",
+                "Bash(git:*)",
+                "Bash(my-tool check:*)",
+                "Bash(rustup show:*)",
+                "Bash(rm:*)",
+            ]
+            .into_iter()
+            .map(str::to_owned),
+        )
+        .unwrap();
+        let crate::args::Parsed::Run(args) = parsed else {
+            panic!("expected Parsed::Run");
+        };
+        let ep = endpoint(&args, None).unwrap();
+        let cwd = std::env::temp_dir();
+        let cfg = config(&args, &ep, Secret::new("sk-headless-setup-test-key"), &cwd, None).unwrap();
+        let rules = cfg.rules.read().unwrap();
+        let ok = |cmd: &str| rules.allows(&cwd, Shell::here(), "Bash", &json!({"command": cmd}));
+
+        // Explicit one-word rules (cargo, git) match any subcommand and arguments.
+        assert!(ok("cargo test --lib"), "Bash(cargo:*) must allow cargo test");
+        assert!(ok("cargo build --release"), "Bash(cargo:*) must allow cargo build");
+        assert!(ok("cargo run --bin app"), "Bash(cargo run:*) must allow cargo run");
+        assert!(ok("uv run pytest"), "Bash(uv run:*) must allow uv run");
+        assert!(ok("cmd /c set"), "Bash(cmd /c:*) must allow cmd /c");
+        assert!(ok("git status"), "Bash(git:*) must allow git status");
+        assert!(ok("git diff --stat"), "Bash(git:*) must allow git diff");
+
+        // Explicit two-word rules (unknown tool and subcommand tool) match as whole-word prefixes.
+        assert!(ok("my-tool check src"), "Bash(my-tool check:*) must allow extra args");
+        assert!(ok("rustup show active-toolchain"), "Bash(rustup show:*) must allow extra args");
+
+        // Commands outside the explicit rules, partial word matches, dangerous commands,
+        // redirections, and substitutions are refused.
+        assert!(!ok("curl https://example.com"), "unlisted command must be refused");
+        assert!(!ok("my-tool deploy"), "other subcommand outside two-word rule must be refused");
+        assert!(!ok("rustup update"), "other subcommand outside two-word rule must be refused");
+        assert!(!ok("cargo-clippy"), "whole-word prefix must not match cargo-clippy");
+        assert!(!ok("git status > out.txt"), "redirection must be refused");
+        assert!(!ok("git status $(echo x)"), "substitution must be refused");
+        assert!(!ok("rm -rf build"), "dangerous command must be refused");
+
+        // `Bash(cargo run:*)` alone (without `Bash(cargo:*)`) is accepted just as on origin/main
+        // and covers only `cargo run`, not other cargo subcommands.
+        let cargo_run_only = crate::args::parse(
+            [
+                "--model",
+                "m",
+                "--api-format",
+                "openai",
+                "--base-url",
+                "http://127.0.0.1:9",
+                "--allowedTools",
+                "Bash(cargo run:*)",
+            ]
+            .into_iter()
+            .map(str::to_owned),
+        )
+        .unwrap();
+        let crate::args::Parsed::Run(cr_args) = cargo_run_only else {
+            panic!("expected Parsed::Run");
+        };
+        let cr_cfg = config(&cr_args, &ep, Secret::new("sk-headless-setup-test-key"), &cwd, None).unwrap();
+        let cr_rules = cr_cfg.rules.read().unwrap();
+        assert!(cr_rules.allows(&cwd, Shell::here(), "Bash", &json!({"command": "cargo run --bin app"})));
+        assert!(!cr_rules.allows(&cwd, Shell::here(), "Bash", &json!({"command": "cargo build"})));
     }
 }

@@ -384,7 +384,7 @@ fn reparse(meta: &fs::Metadata) -> bool {
 }
 
 fn valid_id(id: &str) -> bool {
-    !id.is_empty() && id.len() <= 64 && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+    !id.is_empty() && id.len() <= 64 && id.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
 }
 
 pub fn list(roots: &Roots, id: &str) -> io::Result<Vec<PathBuf>> {

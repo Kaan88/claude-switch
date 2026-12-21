@@ -2904,16 +2904,72 @@ pub(super) fn state_infobar(status: &Status, native: bool) -> Option<InfoBar> {
                 } else if rev.files.len() > 1 {
                     parts.push(format!("{} files restored", rev.files.len()));
                 }
-                let detail = if parts.is_empty() {
+                let mut detail = if parts.is_empty() {
                     "Undone to an earlier point. Send a new message to keep it, or Redo.".to_owned()
                 } else {
                     format!("Undone ({}). Send a new message to keep it, or Redo.", parts.join(" · "))
                 };
-                return Some(InfoBar::new(Severity::Info, "", detail).closable(false).side_actions(true).action_with(
-                    ACT_REDO,
-                    "Redo",
-                    ActionKind::Accent,
+                let title = if status.native_handover_waiting { "Handover waiting" } else { "" };
+                if status.native_handover_waiting {
+                    detail.push_str(" Handover waits until the undo is resolved.");
+                }
+                let mut bar = InfoBar::new(Severity::Info, title, detail)
+                    .closable(false)
+                    .side_actions(true)
+                    .action_with(ACT_REDO, "Redo", ActionKind::Accent);
+                if status.native_handover_waiting {
+                    if status.panels.children.iter().any(|c| c.state.active()) {
+                        bar = bar.action_with(
+                            NATIVE + crate::native_chat::STOP_HANDOVER_CHILDREN,
+                            "Stop subagents",
+                            ActionKind::Secondary,
+                        );
+                    }
+                    bar = bar.action_with(
+                        NATIVE + crate::native_chat::CANCEL_HANDOVER,
+                        "Cancel handover",
+                        ActionKind::Secondary,
+                    );
+                }
+                return Some(bar);
+            }
+            if status.native_handover_waiting {
+                let has_children = status.panels.children.iter().any(|c| c.state.active());
+                let detail = if has_children {
+                    crate::native_chat::HANDOVER_WAITS_FOR_CHILDREN
+                } else {
+                    crate::native_chat::HANDOVER_WAITS_FOR_TURN
+                };
+                let mut bar =
+                    InfoBar::new(Severity::Info, "Handover waiting", detail).closable(false).side_actions(true);
+                if has_children {
+                    bar = bar.action_with(
+                        NATIVE + crate::native_chat::STOP_HANDOVER_CHILDREN,
+                        "Stop subagents",
+                        ActionKind::Secondary,
+                    );
+                }
+                return Some(bar.action_with(
+                    NATIVE + crate::native_chat::CANCEL_HANDOVER,
+                    "Cancel",
+                    ActionKind::Secondary,
                 ));
+            }
+            if status.native_switch_waiting {
+                let detail = if status.notice.as_deref() == Some(crate::native_chat::WAITS_FOR_CHILDREN)
+                    || (status.panels.children.iter().any(|c| c.state.active())
+                        && status.notice.as_deref() != Some(crate::native_chat::WAITS_FOR_SUMMARY))
+                {
+                    crate::native_chat::WAITS_FOR_CHILDREN
+                } else {
+                    crate::native_chat::WAITS_FOR_SUMMARY
+                };
+                return Some(
+                    InfoBar::new(Severity::Info, "Model switch waiting", detail)
+                        .closable(false)
+                        .side_actions(true)
+                        .action_with(NATIVE + crate::native_chat::CANCEL_SWITCH, "Cancel", ActionKind::Secondary),
+                );
             }
             if let Some(line) = &status.native_limit {
                 use crate::native_chat::limit::{ARM, CANCEL, TRY};

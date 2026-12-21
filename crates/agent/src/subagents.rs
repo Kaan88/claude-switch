@@ -131,6 +131,7 @@ struct Child {
     position: usize,
     id: String,
     call: String,
+    launch: Option<String>,
     kind: String,
     title: String,
     model: String,
@@ -275,6 +276,12 @@ impl Subagents {
         self.children.lock().unwrap().iter().any(|c| !c.run.lock().unwrap().asks.is_empty())
     }
 
+    pub fn has_active(&self) -> bool {
+        self.children.lock().unwrap().iter().any(|c| {
+            matches!(c.run.lock().unwrap().state, ChildState::Waiting | ChildState::Running | ChildState::Asking)
+        })
+    }
+
     pub fn list(&self) -> Vec<ChildInfo> {
         self.children
             .lock()
@@ -320,9 +327,12 @@ impl Subagents {
     }
 
     pub(crate) fn answer_card(&self, child: &str, call: &str, policy: Option<&str>, answer: Answer) -> bool {
+        self.finish_card(child, call, |session| session.answer_card(call, policy, answer, || {}))
+    }
+    pub(crate) fn finish_card(&self, child: &str, call: &str, answer: impl FnOnce(&crate::Session) -> bool) -> bool {
         let Some(c) = self.find(child) else { return false };
         let Some(session) = c.session.get() else { return false };
-        if !session.answer_card(call, policy, answer, || {}) {
+        if !answer(session) {
             return false;
         }
         {
@@ -344,6 +354,7 @@ impl Subagents {
             if c.position < at {
                 return true;
             }
+            let _run = c.run.lock().unwrap();
             c.stop.store(true, Ordering::SeqCst);
             if let Some(s) = c.session.get() {
                 s.discard_child();
@@ -357,9 +368,23 @@ impl Subagents {
     /// Stops every child that has not ended, and those still waiting for a place.
     pub fn stop_all(&self) {
         for c in self.children.lock().unwrap().iter() {
+            let _run = c.run.lock().unwrap();
             c.stop.store(true, Ordering::SeqCst);
             if let Some(s) = c.session.get() {
                 s.stop();
+            }
+        }
+        self.place.notify_waiters();
+    }
+
+    /// Closes every retained child session (running and finished) using the same unified close
+    /// sequence, ending any background shells or work owned by the children.
+    pub fn close_all(&self, background: bool) {
+        for c in self.children.lock().unwrap().iter() {
+            let _run = c.run.lock().unwrap();
+            c.stop.store(true, Ordering::SeqCst);
+            if let Some(s) = c.session.get() {
+                s.close_child(background);
             }
         }
         self.place.notify_waiters();
@@ -390,11 +415,13 @@ impl Subagents {
             if step.message.as_ref() != Some(&message) {
                 step.message = Some(message);
                 step.calls.clear();
+                let launch = crate::news::launch(last);
                 for (id, input) in task_calls(last) {
                     let result = self.start(
                         anchor.clone(),
                         cancel,
                         &id,
+                        launch.clone(),
                         &input,
                         conversation.unwrap().messages().len().saturating_sub(1),
                     );
@@ -423,6 +450,7 @@ impl Subagents {
         anchor: Option<String>,
         cancel: &CancellationToken,
         call: &str,
+        launch: Option<String>,
         input: &serde_json::Map<String, Value>,
         position: usize,
     ) -> Started {
@@ -472,8 +500,9 @@ impl Subagents {
                 .map(|c| c.id.clone())
                 .unwrap_or_else(|| format!("{}-agent-{}", self.parent, uuid::Uuid::new_v4().simple())),
             background: (self.config.wake && input.get("run_in_background").and_then(Value::as_bool) == Some(true))
-                .then(|| self.shells.agent(text("description"), call)),
+                .then(|| self.shells.agent(text("description"), call, launch.clone())),
             call: call.to_owned(),
+            launch,
             kind,
             title: text("description"),
             model,
@@ -575,6 +604,7 @@ impl Subagents {
             }
             config.wake = false;
             config.parent_undo = child.anchor.as_ref().map(|anchor| (self.undo.clone(), anchor.clone()));
+            config.child_shells = Some((self.shells.clone(), child.call.clone(), child.launch.clone()));
 
             let wake: crate::session::Wake = {
                 let woke = woke.clone();
@@ -597,16 +627,18 @@ impl Subagents {
             used.clone()
         };
         session.keep_out(&used);
-        session.resume_on(child.anchor.clone());
-        child.run.lock().unwrap().state = ChildState::Running;
+        session.resume_on(child.anchor.clone(), Some((child.call.clone(), child.launch.clone())));
+        #[cfg(test)]
+        wait_before_child_send();
+        {
+            let mut run = child.run.lock().unwrap();
+            if child.stop.load(Ordering::SeqCst) {
+                return Err("The subagent was stopped.".into());
+            }
+            run.state = ChildState::Running;
+            session.send(session.mask_text(&child.prompt));
+        }
         self.changed();
-        if child.stop.load(Ordering::SeqCst) {
-            return Err("The subagent was stopped.".into());
-        }
-        session.send(session.mask_text(&child.prompt));
-        if child.stop.load(Ordering::SeqCst) {
-            session.stop();
-        }
         loop {
             let notified = woke.notified();
             let mut end = None;
@@ -653,6 +685,9 @@ impl Subagents {
                     End::Failed { message, .. } => Err(format!("The subagent failed: {message}")),
                 };
             }
+            if session.is_closed() && !session.is_running() {
+                return Err("The subagent was stopped.".into());
+            }
             notified.await;
         }
     }
@@ -660,7 +695,7 @@ impl Subagents {
 
 impl Drop for Subagents {
     fn drop(&mut self) {
-        self.stop_all();
+        self.close_all(true);
     }
 }
 
@@ -697,4 +732,102 @@ fn task_calls(
             _ => None,
         })
         .collect()
+}
+
+#[cfg(test)]
+static BEFORE_CHILD_SEND: Mutex<Option<(std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>)>> =
+    Mutex::new(None);
+
+#[cfg(test)]
+fn wait_before_child_send() {
+    let gate = BEFORE_CHILD_SEND.lock().unwrap().take();
+    if let Some((arrived, release)) = gate {
+        let _ = arrived.send(());
+        let _ = release.recv();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::fake::{self, Call, FakeModel, Tokens};
+    use std::time::{Duration, Instant};
+
+    struct ClearGate;
+    impl Drop for ClearGate {
+        fn drop(&mut self) {
+            *BEFORE_CHILD_SEND.lock().unwrap() = None;
+        }
+    }
+
+    #[test]
+    fn stop_all_between_check_and_send_admits_no_child_request() {
+        let _clear = ClearGate;
+        let model = FakeModel::start_dynamic(|rec| {
+            let j = rec.json();
+            let sys = j["system"].to_string();
+            if sys.contains("You are a subagent:") {
+                return fake::anthropic_turn(&["CHILD_LEAKED"], &[], Tokens::default());
+            }
+            if j["messages"].to_string().contains("tool_result") {
+                return fake::anthropic_turn(&["Parent started child."], &[], Tokens::default());
+            }
+            fake::anthropic_turn(
+                &[],
+                &[Call(
+                    "task_stop_race",
+                    "Task",
+                    json!({"description": "bg child", "prompt": "Do child work", "run_in_background": true}),
+                )],
+                Tokens::default(),
+            )
+        });
+        let dir = std::env::temp_dir().join(format!("cs-agent-subagent-stop-{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("parent.jsonl");
+        let mut config = Config::new(crate::Format::Anthropic, &model.url, crate::Secret::new("k"), "m");
+        config.cwd = dir.clone();
+        config.wake = true;
+        config.subagent_models = vec!["m".into()];
+        let parent = Session::open_file("ses_stop_race_parent", config, &file, Arc::new(|| {})).unwrap();
+
+        let (arrived_tx, arrived_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        *BEFORE_CHILD_SEND.lock().unwrap() = Some((arrived_tx, release_rx));
+
+        parent.send("Start background child");
+        arrived_rx.recv_timeout(Duration::from_secs(10)).expect("child must reach pre-send gate");
+
+        // Parent Stop (and stop_all) completes while child sits right before session.send.
+        parent.stop();
+        let _ = release_tx.send(());
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while (parent.is_running() || parent.has_active_children()) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(!parent.is_running() && !parent.has_active_children());
+        std::thread::sleep(Duration::from_millis(150));
+
+        let child_reqs: Vec<_> = model
+            .model_requests()
+            .into_iter()
+            .filter(|r| r.json()["system"].to_string().contains("You are a subagent:"))
+            .collect();
+        assert!(
+            child_reqs.is_empty(),
+            "no child model request may be admitted after stop_all returned, got {}",
+            child_reqs.len()
+        );
+        if let Some(child_info) = parent.children().first()
+            && let Some(child_session) = parent.child(&child_info.id)
+        {
+            assert!(
+                child_session.conversation().messages().is_empty(),
+                "stopped child must not submit its prompt after stop_all returned"
+            );
+        }
+        parent.close();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

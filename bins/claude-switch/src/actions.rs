@@ -46,6 +46,21 @@ pub(crate) struct OpenIntent {
 }
 
 /// Carries the approved transcript owner to the handoff worker while the index keeps polling.
+/// Outcome of launching an external/tab target, keeping asynchronous Windows Desktop launches
+/// distinct from real launch failures (B11).
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum LaunchOutcome {
+    Started(Option<u64>),
+    PendingDesktop,
+}
+
+/// Handover preview state waiting on an asynchronous Windows Desktop launch to complete (B11).
+#[derive(Clone, Debug)]
+pub(crate) struct DesktopHandoverPending {
+    pub(crate) saved: Option<PathBuf>,
+    pub(crate) delete_original: bool,
+}
+
 #[derive(Clone)]
 pub(crate) struct DesktopApproval {
     pub(crate) session: String,
@@ -120,7 +135,7 @@ pub(crate) const PIN: u32 = 22;
 const SUGGEST: u32 = 23;
 const SUGGEST_BATCH: u32 = 24;
 pub const HIDE: u32 = 25;
-const HIDE_FOLDER: u32 = 26;
+pub(crate) const HIDE_FOLDER: u32 = 26;
 const COPY_ID: u32 = 27;
 const COPY_PATH: u32 = 28;
 const REVEAL: u32 = 29;
@@ -165,9 +180,9 @@ pub const DESKTOP_WARNING: &str =
 const ACCOUNT_BASE: u32 = 50_000;
 const SESSION_BASE: u32 = 100_000;
 /// Menu ids of "Open as…": `OPEN_AS_BASE + account index * 2 + (0 CLI, 1 Desktop)`.
-const OPEN_AS_BASE: u32 = 1_000;
+pub(crate) const OPEN_AS_BASE: u32 = 1_000;
 /// Menu ids of "Open in JSON mode as…": `OPEN_JSON_AS_BASE + account index`.
-const OPEN_JSON_AS_BASE: u32 = 1_200;
+pub(crate) const OPEN_JSON_AS_BASE: u32 = 1_200;
 
 /// The commands that act on the selected session (or its row or folder) of the Sessions list.
 pub fn on_selected_session(id: u32) -> bool {
@@ -344,7 +359,7 @@ impl AppState {
                 }
             }
             TAB_HANDOVER_POINT => {
-                if let Some(id) = self.tabs.shown().filter(|t| t.pane.is_some()).map(|t| t.id) {
+                if let Some(id) = self.tabs.shown().filter(|t| t.pane.is_some() || t.native.is_some()).map(|t| t.id) {
                     let anchor = self
                         .rect_of(crate::state::Target::Chat(crate::view::chat::Control::Context))
                         .or_else(|| self.rect_of(crate::state::Target::Tab(id)))
@@ -397,6 +412,13 @@ impl AppState {
                 self.search.select_all();
             }
             OPEN_CLI | OPEN_DESKTOP => {
+                if self.selected_session().is_some_and(claude_switch_core::Session::is_native) {
+                    self.warn(
+                        "Not available for native sessions",
+                        "Open in CLI and Open in Desktop are for Claude Code sessions. Press Enter to open in a native tab.".into(),
+                    );
+                    return;
+                }
                 let app = if id == OPEN_CLI { App::Cli } else { App::Desktop };
                 let account = self.current().slug.clone();
                 if let Some(s) = self.selected.clone() {
@@ -404,8 +426,12 @@ impl AppState {
                 }
             }
             OPEN_COPY => {
-                if let Some(s) = self.selected.clone() {
-                    self.open_copy(now, &s);
+                if let Some(s) = self.selected_session().cloned() {
+                    if s.is_native() {
+                        self.copy_native_session(now, &s.id);
+                    } else {
+                        self.open_copy(now, &s.id);
+                    }
                 }
             }
             MOVE_FOLDER => {
@@ -421,28 +447,44 @@ impl AppState {
                 }
             }
             OPEN_AS => {
-                if self.selected.is_some() {
-                    let anchor = anchor.unwrap_or(Rect::new(self.mouse.0, self.mouse.1, 0.0, 0.0));
-                    self.menu = Some((
-                        MenuKind::OpenAs,
-                        Menu::new_marked(self.open_as_items(), 0.0, 0.0, false).around(anchor),
-                    ));
+                if let Some(s) = self.selected_session().cloned() {
+                    if s.is_native() {
+                        self.open_last(now, &s.id);
+                    } else {
+                        let anchor = anchor.unwrap_or(Rect::new(self.mouse.0, self.mouse.1, 0.0, 0.0));
+                        self.menu = Some((
+                            MenuKind::OpenAs,
+                            Menu::new_marked(self.open_as_items(), 0.0, 0.0, false).around(anchor),
+                        ));
+                    }
                 }
             }
             OPEN_JSON => {
                 if let Some(s) = self.selected_session() {
+                    if s.is_native() {
+                        self.warn("Not available for native sessions", "JSON mode is for Claude Code sessions.".into());
+                        return;
+                    }
                     let id = s.id.clone();
                     let account = self.folder_open(&s.cwd, s.last_app).0.to_owned();
                     self.open_json(now, &id, account);
                 }
             }
             OPEN_JSON_CLI => {
+                if self.selected_session().is_some_and(claude_switch_core::Session::is_native) {
+                    self.warn("Not available for native sessions", "JSON mode is for Claude Code sessions.".into());
+                    return;
+                }
                 let account = self.current().slug.clone();
                 if let Some(s) = self.selected.clone() {
                     self.open_json(now, &s, account);
                 }
             }
             OPEN_JSON_AS => {
+                if self.selected_session().is_some_and(claude_switch_core::Session::is_native) {
+                    self.warn("Not available for native sessions", "JSON mode is for Claude Code sessions.".into());
+                    return;
+                }
                 if self.selected.is_some() {
                     let anchor = anchor.unwrap_or(Rect::new(self.mouse.0, self.mouse.1, 0.0, 0.0));
                     self.menu = Some((
@@ -452,6 +494,10 @@ impl AppState {
                 }
             }
             x if (OPEN_JSON_AS_BASE..OPEN_JSON_AS_BASE + 200).contains(&x) => {
+                if self.selected_session().is_some_and(claude_switch_core::Session::is_native) {
+                    self.warn("Not available for native sessions", "JSON mode is for Claude Code sessions.".into());
+                    return;
+                }
                 if let (Some(a), Some(s)) =
                     (self.config.accounts.get((x - OPEN_JSON_AS_BASE) as usize), self.selected.clone())
                 {
@@ -460,6 +506,13 @@ impl AppState {
                 }
             }
             x if (OPEN_AS_BASE..OPEN_AS_BASE + 200).contains(&x) => {
+                if self.selected_session().is_some_and(claude_switch_core::Session::is_native) {
+                    self.warn(
+                        "Not available for native sessions",
+                        "Open as account is for Claude Code sessions.".into(),
+                    );
+                    return;
+                }
                 let k = ((x - OPEN_AS_BASE) / 2) as usize;
                 let app = if (x - OPEN_AS_BASE).is_multiple_of(2) { App::Cli } else { App::Desktop };
                 if let (Some(a), Some(s)) = (self.config.accounts.get(k), self.selected.clone()) {
@@ -684,6 +737,18 @@ impl AppState {
     }
 
     fn open_last(&mut self, now: Instant, id: &str) {
+        if let Some(s) = self.by_id.get(id).and_then(|&i| self.sessions.get(i)).filter(|s| s.is_native()).cloned() {
+            if let Some(tab_id) = self.native_tab_of(&s.id).map(|t| t.id) {
+                self.show_tab(tab_id);
+                return;
+            }
+            if let Err(why) = self.open_native_session(&s.cwd, s.id, s.model)
+                && !self.menu.as_ref().is_some_and(|(k, _)| *k == MenuKind::NativeEndpoint)
+            {
+                self.error("The session was not opened", why);
+            }
+            return;
+        }
         let target = id.to_owned();
         if self.defer_for_profiles(None, move |st, now| st.open_last(now, &target)) {
             return;
@@ -1629,7 +1694,7 @@ impl AppState {
 
     /// Returns the new tab's id when started in a tab. Refusals and pending handoffs return `Err`
     /// so the caller waits to remember the folder preference.
-    fn start_with_result(
+    pub(crate) fn start_with_result(
         &mut self,
         now: Instant,
         l: &Launch,
@@ -1638,6 +1703,21 @@ impl AppState {
         done: String,
         folder: Option<(&Path, App, bool)>,
     ) -> Result<Option<u64>, ()> {
+        match self.start_launch_outcome(now, l, approval, account, done, folder) {
+            Ok(LaunchOutcome::Started(tab)) => Ok(tab),
+            Ok(LaunchOutcome::PendingDesktop) | Err(()) => Err(()),
+        }
+    }
+
+    pub(crate) fn start_launch_outcome(
+        &mut self,
+        now: Instant,
+        l: &Launch,
+        approval: Option<ResumeApproval>,
+        account: Option<&str>,
+        done: String,
+        folder: Option<(&Path, App, bool)>,
+    ) -> Result<LaunchOutcome, ()> {
         if !self.source.is_demo() && crate::run::needs_desktop_worker(l) {
             if self.desktop_job.is_some() {
                 self.warn("Desktop handoff pending", "Wait for the current handoff to finish.".into());
@@ -1665,12 +1745,15 @@ impl AppState {
                 stamp,
                 crate::run::native_program_worker,
             );
+            if self.desktop_job.is_none() {
+                return Err(());
+            }
             self.desktop_folder_open = self
                 .desktop_job
                 .as_ref()
                 .and(folder.zip(account))
                 .map(|((cwd, app, by_owner), slug)| (cwd.to_owned(), slug.to_owned(), app, by_owner));
-            return Err(());
+            return Ok(LaunchOutcome::PendingDesktop);
         }
         let in_tab = self.cli_in_tabs() && l.place == Place::Terminal;
         self.info = None;
@@ -1691,7 +1774,7 @@ impl AppState {
                     let done = if self.source.is_demo() { format!("{done} (demo: nothing started)") } else { done };
                     self.toast(done, now);
                 }
-                Ok(tab)
+                Ok(LaunchOutcome::Started(tab))
             }
             Err(e) => {
                 self.error("Could not start it", format!("{}: {e}", l.program.display()));
@@ -1800,15 +1883,50 @@ impl AppState {
         }
         self.desktop_approval = None;
         let folder = self.desktop_folder_open.take();
+        let handover = self.desktop_handover.take();
         match self.desktop_job.take().and_then(|job| job.take()) {
             Some(Ok(done)) => {
-                self.toast(done, now);
+                if let Some(pending) = handover {
+                    if let (crate::source::Source::Real(roots), Some(saved)) = (&self.source, pending.saved.as_deref())
+                    {
+                        claude_switch_core::compact::mark_opened(roots, saved);
+                    }
+                    if let Some(Dialog::Compact(dialog)) = &self.dialog
+                        && dialog.saved.as_deref() == pending.saved.as_deref()
+                        && let Some(Dialog::Compact(mut dialog)) = self.dialog.take()
+                    {
+                        dialog.settle_desktop_opened(self);
+                    }
+                    let msg = if pending.delete_original {
+                        format!("{done} {}", crate::compact_dialog::DESKTOP_KEEPS)
+                    } else {
+                        done
+                    };
+                    self.toast(msg, now);
+                } else {
+                    self.toast(done, now);
+                }
                 if let Some((cwd, account, app, by_owner)) = folder {
                     self.remember_open(&cwd, &account, app, by_owner);
                 }
             }
-            Some(Err(error)) => self.error("Desktop handoff", error),
-            None => self.error("Desktop handoff", "The handoff worker stopped.".into()),
+            Some(Err(error)) => {
+                if handover.is_some()
+                    && let Some(Dialog::Compact(dialog)) = &mut self.dialog
+                {
+                    dialog.set_desktop_error(error.clone());
+                }
+                self.error("Desktop handoff", error);
+            }
+            None => {
+                let error = "The handoff worker stopped.".to_owned();
+                if handover.is_some()
+                    && let Some(Dialog::Compact(dialog)) = &mut self.dialog
+                {
+                    dialog.set_desktop_error(error.clone());
+                }
+                self.error("Desktop handoff", error);
+            }
         }
         true
     }
@@ -1927,9 +2045,24 @@ impl AppState {
     pub fn open_palette(&mut self) {
         let mut session_entries = std::collections::HashMap::new();
         let missing = self.desktop_missing();
+        let native_selected =
+            !self.terminal_shown() && self.selected_session().is_some_and(claude_switch_core::Session::is_native);
         let mut entries: Vec<Entry> = self
             .keymap
             .entries()
+            .filter(|e| {
+                !(native_selected
+                    && matches!(
+                        e.id,
+                        OPEN_CLI
+                            | OPEN_DESKTOP
+                            | OPEN_AS
+                            | OPEN_JSON
+                            | OPEN_JSON_CLI
+                            | OPEN_JSON_AS
+                            | crate::delete::COPY_DELETE
+                    ))
+            })
             .map(|e| if missing && e.id == NEW_DESKTOP { e.enabled(false).text_hint("not installed") } else { e })
             .map(|e| e.group(0))
             .collect();
@@ -1949,7 +2082,7 @@ impl AppState {
                 entries.push(Entry::new(OPEN_OPENCODE_CHAT, label).group(0));
             }
             // A native tab's session is not OpenCode's: it has no terminal to open.
-            if let Some(tab) = self.tabs.shown().filter(|t| t.is_opencode_chat() && t.native.is_none()) {
+            if let Some(tab) = self.tabs.shown().filter(|t| t.is_opencode_chat() && !t.is_native()) {
                 entries.push(
                     Entry::new(OPEN_OPENCODE_TERMINAL, "Open in terminal")
                         .enabled(tab.opencode_chat_session().is_some())
@@ -1964,6 +2097,16 @@ impl AppState {
                 entries.push(Entry::new(CLOSE_PANE, "Close pane").group(0));
                 entries.push(Entry::new(NEXT_PANE, "Next pane").group(0));
             }
+        }
+        if let Some(tab) = self.tabs.shown().filter(|tab| tab.native.is_some()) {
+            let point_hint = match tab.auto.point {
+                Some(p) => format!("tab: {}", crate::auto_handover::point_short_label(p)),
+                None => format!("setting: {}", crate::auto_handover::point_short_label(self.config.compact.auto_point)),
+            };
+            entries.push(Entry::new(TAB_HANDOVER_POINT, "Hand over at…").text_hint(point_hint).group(0));
+            let label =
+                if self.native_goal(tab.id).is_some_and(|g| !g.is_empty()) { "Edit goal…" } else { "Set goal…" };
+            entries.push(Entry::new(SET_GOAL, label).group(0));
         }
         if let Some(tab) = self.tabs.shown().filter(|tab| tab.pane.is_some()) {
             entries.push(Entry::new(CHAT_LAYOUT, "Switch Chat / Terminal (F6 works while this list is open)").group(0));
@@ -1994,9 +2137,10 @@ impl AppState {
                 continue;
             }
             let folder = s.cwd.file_name().map_or(String::new(), |n| n.to_string_lossy().into_owned());
+            let hint = if s.is_native() { format!("Native · {folder}") } else { folder };
             let entry = SESSION_BASE + i as u32;
             session_entries.insert(entry, s.id.clone());
-            entries.push(Entry::new(entry, format!("Open {}", self.title_of(s))).text_hint(folder).group(2));
+            entries.push(Entry::new(entry, format!("Open {}", self.title_of(s))).text_hint(hint).group(2));
             if self.config.show_opencode_sessions {
                 times.push(s.last_active_ms);
             }
@@ -2044,28 +2188,50 @@ impl AppState {
         self.context_folder = None;
         self.select(&id);
         let s = &self.sessions[i];
-        let mut items = vec![
-            Item::new(OPEN_CLI, "Open in CLI"),
-            desktop_item(Item::new(OPEN_DESKTOP, "Open in Desktop"), self.desktop_missing()),
-            Item::new(OPEN_AS, "Open as…"),
-            Item::new(OPEN_COPY, "Open a copy"),
-            crate::delete::copy_item(self.delete_block(&s.id)),
-            Item::new(MOVE_FOLDER, "Continue in another folder…"),
-            Item::new(crate::compact_dialog::COMMAND, crate::compact_dialog::LABEL),
-            Item::new(RENAME, "Rename").hint("F2").sep(),
-            Item::new(SET_TOPIC, "Set topic…"),
-            Item::new(SUGGEST, "Suggest name"),
-            Item::new(PIN, "Pinned").hint("Ctrl+D").enabled(!self.is_archived(s)),
-            Item::new(HIDE, "Session hidden").hint("Delete"),
-            Item::new(HIDE_FOLDER, "Folder hidden").enabled(!s.cwd.as_os_str().is_empty()),
-            archive_row_item(self.is_archived(s), self.row_flags(s)),
-            crate::delete::row_item(self.delete_block(&s.id)),
-            Item::new(ARCHIVE_FOLDER, "Archive folder…").enabled(!s.cwd.as_os_str().is_empty()),
-            Item::new(OPEN_FOLDER, "Open working folder").enabled(!s.cwd.as_os_str().is_empty()).sep(),
-            Item::new(COPY_ID, "Copy session id"),
-            Item::new(COPY_PATH, "Copy folder path").enabled(!s.cwd.as_os_str().is_empty()),
-            Item::new(REVEAL, "Reveal transcript in Explorer"),
-        ];
+        let mut items = if s.is_native() {
+            vec![
+                Item::new(OPEN_LAST, "Open in native tab"),
+                Item::new(OPEN_COPY, "Open a copy"),
+                Item::new(MOVE_FOLDER, "Continue in another folder…"),
+                Item::new(crate::compact_dialog::COMMAND, crate::compact_dialog::LABEL),
+                Item::new(RENAME, "Rename").hint("F2").sep(),
+                Item::new(SET_TOPIC, "Set topic…"),
+                Item::new(SUGGEST, "Suggest name"),
+                Item::new(PIN, "Pinned").hint("Ctrl+D").enabled(!self.is_archived(s)),
+                Item::new(HIDE, "Session hidden").hint("Delete"),
+                Item::new(HIDE_FOLDER, "Folder hidden").enabled(!s.cwd.as_os_str().is_empty()),
+                archive_row_item(self.is_archived(s), self.row_flags(s)),
+                crate::delete::row_item(self.delete_block(&s.id)),
+                Item::new(ARCHIVE_FOLDER, "Archive folder…").enabled(!s.cwd.as_os_str().is_empty()),
+                Item::new(OPEN_FOLDER, "Open working folder").enabled(!s.cwd.as_os_str().is_empty()).sep(),
+                Item::new(COPY_ID, "Copy session id"),
+                Item::new(COPY_PATH, "Copy folder path").enabled(!s.cwd.as_os_str().is_empty()),
+                Item::new(REVEAL, "Reveal transcript in Explorer"),
+            ]
+        } else {
+            vec![
+                Item::new(OPEN_CLI, "Open in CLI"),
+                desktop_item(Item::new(OPEN_DESKTOP, "Open in Desktop"), self.desktop_missing()),
+                Item::new(OPEN_AS, "Open as…"),
+                Item::new(OPEN_COPY, "Open a copy"),
+                crate::delete::copy_item(self.delete_block(&s.id)),
+                Item::new(MOVE_FOLDER, "Continue in another folder…"),
+                Item::new(crate::compact_dialog::COMMAND, crate::compact_dialog::LABEL),
+                Item::new(RENAME, "Rename").hint("F2").sep(),
+                Item::new(SET_TOPIC, "Set topic…"),
+                Item::new(SUGGEST, "Suggest name"),
+                Item::new(PIN, "Pinned").hint("Ctrl+D").enabled(!self.is_archived(s)),
+                Item::new(HIDE, "Session hidden").hint("Delete"),
+                Item::new(HIDE_FOLDER, "Folder hidden").enabled(!s.cwd.as_os_str().is_empty()),
+                archive_row_item(self.is_archived(s), self.row_flags(s)),
+                crate::delete::row_item(self.delete_block(&s.id)),
+                Item::new(ARCHIVE_FOLDER, "Archive folder…").enabled(!s.cwd.as_os_str().is_empty()),
+                Item::new(OPEN_FOLDER, "Open working folder").enabled(!s.cwd.as_os_str().is_empty()).sep(),
+                Item::new(COPY_ID, "Copy session id"),
+                Item::new(COPY_PATH, "Copy folder path").enabled(!s.cwd.as_os_str().is_empty()),
+                Item::new(REVEAL, "Reveal transcript in Explorer"),
+            ]
+        };
         self.archive_view_items(&mut items);
         self.menu = Some((
             MenuKind::Row,
@@ -2087,22 +2253,23 @@ impl AppState {
     fn session_file_action(&mut self, now: Instant, action: u32) {
         use mdshared_ui::platform::set_clipboard_text;
         let Some(s) = self.selected_session() else { return };
+        let (id, cwd, file) = (&s.id, &s.cwd, s.file.clone());
         match action {
             COPY_ID => {
-                set_clipboard_text(&s.id);
+                set_clipboard_text(id);
                 self.toast("Session id copied".into(), now);
             }
             COPY_PATH => {
-                set_clipboard_text(&s.cwd.to_string_lossy());
+                set_clipboard_text(&cwd.to_string_lossy());
                 self.toast("Folder path copied".into(), now);
             }
             OPEN_FOLDER => {
-                let folder = s.cwd.clone();
+                let folder = cwd.clone();
                 self.open_working_folder(now, &folder);
             }
             REVEAL if self.source.is_demo() => self.toast("Demo: Explorer was not started".into(), now),
             REVEAL => {
-                let path = s.file.clone();
+                let path = file;
                 if !path.is_file() {
                     self.warn("Transcript not found", path.display().to_string());
                 } else if let Err(e) = crate::run::reveal(&path) {
@@ -2117,13 +2284,17 @@ impl AppState {
 impl AppState {
     /// "Continue in another folder…": the system's folder picker, starting at the session's. With
     /// `then`, the folder is for that opening of a session whose folder is gone.
-    fn pick_session_folder(&mut self, now: Instant, id: &str, then: Option<Pending>) {
+    pub(crate) fn pick_session_folder(&mut self, now: Instant, id: &str, then: Option<Pending>) {
         if self.source.is_demo() {
             self.toast("Demo: the folder picker was not opened".into(), now);
             return;
         }
-        let Some(&i) = self.by_id.get(id) else { return };
-        let start = Some(self.sessions[i].cwd.clone()).filter(|cwd| cwd.is_dir());
+        let start = self
+            .by_id
+            .get(id)
+            .map(|&i| self.sessions[i].cwd.clone())
+            .or_else(|| self.native_tab_of(id).and_then(|t| t.folder.clone()));
+        let start = start.filter(|cwd| cwd.is_dir());
         let (proxy, id) = (self.proxy.clone(), id.to_owned());
         mdshared_ui::platform::pick_folder_async(start.as_deref(), move |folder| {
             if let Some(folder) = folder
@@ -2242,6 +2413,16 @@ impl AppState {
     /// group and the next Open follow it. Only a session that is not open anywhere: it moves when
     /// it starts again.
     pub(crate) fn continue_in_folder(&mut self, now: Instant, id: &str, folder: &std::path::Path) {
+        if let Some(tab_id) = self.native_tab_of(id).map(|t| t.id) {
+            self.move_open_native_tab(now, tab_id, folder);
+            return;
+        }
+        if let Some(&i) = self.by_id.get(id)
+            && self.sessions[i].is_native()
+        {
+            self.move_closed_native_session(now, id, folder);
+            return;
+        }
         let Some(&i) = self.by_id.get(id) else { return };
         if !folder.is_dir() {
             self.warn("Folder not found", folder.display().to_string());

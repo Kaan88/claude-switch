@@ -502,7 +502,7 @@ impl SlashMenu {
         p.rbox(r.inset(1.0), 7.0, pal.popup);
         let clip = p.clip(r);
         let heading = if matches!(status.link, LinkState::Connecting | LinkState::Starting) {
-            if native { "Commands · opening the native agent…" } else { "Commands · loading from OpenCode…" }
+            if native { "Commands · loading…" } else { "Commands · loading from OpenCode…" }
         } else {
             "Commands · ↑↓ choose · Tab/Enter completes · Enter on exact name runs"
         };

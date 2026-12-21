@@ -58,6 +58,8 @@ mod local_clock;
 mod meaning;
 mod native_chat;
 mod native_chat_tab;
+#[cfg(test)]
+mod native_parity_tests;
 mod opencode_chat;
 mod opencode_chat_tab;
 mod opencode_status;
@@ -69,6 +71,7 @@ mod resume_tabs;
 mod rollover_hook;
 mod run;
 mod save_queue;
+mod scout_icon;
 mod session_marks;
 mod session_panel;
 mod session_size;
@@ -306,6 +309,7 @@ fn main() {
     // The window is gone; JSON tabs' processes are still being ended (a clean end, then the hang
     // rule): wait for that, bounded, so none is left running unseen (docs/JSON-MODE.md, "Ending").
     claude_switch_stream::child::ending::wait(stream_tab::QUIT_WAIT);
+    claude_switch_agent::tools::shells::wait_closing(stream_tab::QUIT_WAIT);
     // The OpenCode server this window started, when the quit armed it; bounded.
     let _ = opencode_chat::link::exit::stop_on_exit();
     if let Err(e) = result {

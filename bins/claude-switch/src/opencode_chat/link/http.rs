@@ -507,10 +507,11 @@ pub fn encode_request(request: &Request) -> Result<EncodedRequest, RequestError>
             let p = encode_segment(id)?;
             let decision_str = match decision {
                 Decision::Once => "once",
-                Decision::ForSession => {
+                Decision::ForSession | Decision::AlwaysWide => {
                     return Err(RequestError::Unreadable("This session-only permission is for native tabs.".into()));
                 }
                 Decision::Always => "always",
+
                 Decision::Reject => "reject",
             };
             let mut body = Map::new();

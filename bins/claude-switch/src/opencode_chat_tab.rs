@@ -132,13 +132,28 @@ pub trait ChatPane {
     fn pick_native_model(&mut self, _model: crate::opencode_chat::types::ModelRef) {
         unreachable!()
     }
+    fn native_compaction(
+        &mut self,
+        _settings: &claude_switch_core::Config,
+        _point: claude_switch_core::compact::HardPoint,
+    ) {
+    }
+    fn open_find(&mut self) {}
     #[cfg(test)]
+    fn send_stop(&mut self) {
+        unreachable!()
+    }
+    #[cfg(test)]
+    fn send_port_command(&mut self, _cmd: crate::opencode_chat::types::Command) -> bool {
+        unreachable!()
+    }
     fn take_side_question(&mut self) -> Option<crate::view::opencode::btw::SideQuestion> {
         None
     }
 
     fn sync_composer_prefs(&mut self, _prefs: crate::view::opencode::NativeComposerPrefs) {}
     fn restore_side_question(&mut self, _side: crate::view::opencode::btw::SideQuestion) {}
+    fn cancel_side_question(&mut self) {}
     fn take_ui_state(&mut self) -> Option<crate::view::opencode::PaneUiState> {
         None
     }
@@ -177,12 +192,15 @@ pub trait ChatPane {
     fn switching_blocked(&self) -> bool {
         self.awaiting_checkpoint()
     }
-    fn native_switch_blocked(&self) -> bool {
-        self.switching_blocked()
-            || self.attention_status().is_some_and(|status| !status.outgoing.is_empty())
-            || self.unsent_count() > 0
+    fn port_is_held(&self, _id: &str) -> bool {
+        false
     }
-    fn arm_handover(&mut self) {}
+    fn arm_handover(&mut self) -> Option<String> {
+        None
+    }
+    fn handover_id(&self) -> Option<String> {
+        None
+    }
     fn arm_native_handover(&mut self, _record: Unsent) {}
     #[cfg(test)]
     fn send_held_now(&self, _id: String) {
@@ -302,6 +320,20 @@ pub trait ChatPane {
     /// Picture chips whose bytes aren't available for autosave yet.
     fn unsaved_pictures(&self) -> bool {
         false
+    }
+    fn composer_notice(&self) -> Option<String> {
+        None
+    }
+    fn set_composer_notice(&mut self, _notice: &str) {}
+    fn fail_pending_pictures(&mut self, _reason: &str) -> bool {
+        false
+    }
+    #[cfg(test)]
+    fn inject_pending_picture(
+        &mut self,
+        _bytes: usize,
+    ) -> std::sync::mpsc::Sender<Result<claude_switch_core::transcript::Picture, &'static str>> {
+        unreachable!()
     }
 
     /// Session identity and unsent/uncertain messages kept in the saved tab row.
@@ -622,8 +654,9 @@ impl AppState {
             text.insert_str(0, "[Pictures unavailable]\n");
         }
         self.confirm_scroll = 0.0;
+        let title = if tab.is_native() { "Unfinished native agent work" } else { "Unfinished OpenCode work" };
         self.dialog = Some(Dialog::Confirm {
-            title: "Unfinished OpenCode work".into(),
+            title: title.into(),
             text,
             ok: "Copy".into(),
             then: Pending::ReviewOpenCode {
@@ -1089,9 +1122,14 @@ impl AppState {
                 high_contrast: self.high_contrast,
             };
             let prefs = self.tabs.shown().filter(|t| t.native.is_some()).map(|t| self.native_composer_prefs(t));
-            let Some(pane) = self.tabs.shown_mut().and_then(|t| t.opencode_chat.as_mut()) else { return (None, None) };
+            let Some(tab) = self.tabs.shown_mut() else { return (None, None) };
+            let Some(pane) = tab.opencode_chat.as_mut() else { return (None, None) };
             if let Some(prefs) = prefs {
                 pane.sync_composer_prefs(prefs);
+            }
+            if tab.native.is_some() {
+                let point = tab.auto.effective_point(self.config.compact.auto_point);
+                pane.native_compaction(&self.config, point);
             }
             let moving = pane.draw(p, pal, area, ctx);
             (pane.deadline(), (motion && moving).then_some(area))
@@ -1282,10 +1320,14 @@ impl AppState {
     pub fn opencode_chat_woke(&mut self, cx: &mut Cx<'_, Msg>) {
         let now = cx.now();
         let (shown_changed, strip_changed) = self.drain_opencode_chats(now);
+        let open_changed = self.take_native_open_jobs(now);
         if self.tabs.list.iter().any(|tab| tab.is_opencode_chat() && tab.attention.pending_signal()) {
             self.attention_tick(cx);
         }
-        if shown_changed || matches!(self.dialog, Some(Dialog::Confirm { then: Pending::ReviewOpenCode { .. }, .. })) {
+        if shown_changed
+            || open_changed
+            || matches!(self.dialog, Some(Dialog::Confirm { then: Pending::ReviewOpenCode { .. }, .. }))
+        {
             cx.request_redraw_all();
         } else if strip_changed {
             cx.request_redraw(crate::tabs::strip_rect(TITLE_H, cx.size().0));
@@ -1410,7 +1452,7 @@ impl AppState {
         for action in actions {
             match action {
                 HostAction::Checkpoint => self.checkpoint_input(now),
-                HostAction::OpenSession(target) if self.tabs.get(tab_id).is_some_and(|t| t.native.is_some()) => {
+                HostAction::OpenSession(target) if self.tabs.get(tab_id).is_some_and(|t| t.is_native()) => {
                     self.open_from_native_picker(tab_id, target);
                 }
                 HostAction::OpenSession(target) => {
@@ -1432,6 +1474,15 @@ impl AppState {
                             self.autosave_soon(now);
                         }
                     }
+                }
+                HostAction::NativeAction(item) if item == crate::native_chat::CANCEL_SWITCH => {
+                    self.cancel_native_switch(tab_id);
+                }
+                HostAction::NativeAction(item) if item == crate::native_chat::STOP_HANDOVER_CHILDREN => {
+                    self.stop_native_children(tab_id);
+                }
+                HostAction::NativeAction(item) if item == crate::native_chat::CANCEL_HANDOVER => {
+                    self.cancel_native_handover(tab_id);
                 }
                 HostAction::NativeAction(item) if !matches!(item, 3..=5) => self.goal_chosen(tab_id, item),
                 HostAction::NativeAction(item) => self.choose_native_limit(tab_id, item, now),

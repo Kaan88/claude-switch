@@ -513,6 +513,7 @@ pub enum Decision {
     Once,
     ForSession,
     Always,
+    AlwaysWide,
     Reject,
 }
 
@@ -526,7 +527,13 @@ pub struct AskKey {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub enum NativeScope {
+    Shell,
+    Mcp { server: String, tool: String },
+}
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PermissionAsk {
+    pub native_scope: Option<NativeScope>,
     pub key: AskKey,
     pub subagent: Option<String>,
     pub action: String,
@@ -693,6 +700,10 @@ pub struct Status {
     pub(crate) native_goal: Option<crate::native_chat::goal::Line>,
     /// One suggested follow-up prompt after a completed native turn (accepted with Tab).
     pub next_prompt: Option<String>,
+    /// A pending model switch is waiting for an in-flight summary to finish.
+    pub(crate) native_switch_waiting: bool,
+    /// A requested handover is waiting for running subagents to finish.
+    pub(crate) native_handover_waiting: bool,
     /// Unfinished answer and reasoning parts in the visible transcript.
     pub streaming: Vec<ItemId>,
     pub link: LinkState,
@@ -968,6 +979,17 @@ pub trait Port: Send {
     /// Startup may defer its first updates for a model switch if the pane can be replaced.
     fn drain_with_switch_blocked(&self, _blocked: &dyn Fn() -> bool) -> Vec<Update> {
         self.drain()
+    }
+
+    /// Unsent messages held inside the port itself (including restored prompts not yet drained to
+    /// the pane during a deferred startup switch).
+    fn native_unsent(&self) -> Vec<Unsent> {
+        Vec::new()
+    }
+
+    /// Whether `id` is already held (or a draft) inside the port itself.
+    fn native_is_held(&self, _id: &str) -> bool {
+        false
     }
 }
 

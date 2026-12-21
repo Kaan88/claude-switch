@@ -53,6 +53,28 @@ pub struct ServerSpec {
     pub jobs: bool,
 }
 
+impl ServerSpec {
+    /// Stable SHA-256 fingerprint matching `claude_switch_core::config::McpServer::fingerprint()`
+    /// so persisted MCP tool/server grants stay bound to the exact approved server definition (B20).
+    pub fn fingerprint(&self) -> String {
+        let mut ctx = ring::digest::Context::new(&ring::digest::SHA256);
+        let mut eat = |kind: u8, s: &str| {
+            ctx.update(&[kind]);
+            ctx.update(&(s.len() as u64).to_le_bytes());
+            ctx.update(s.as_bytes());
+        };
+        eat(b'c', &self.command);
+        for a in &self.args {
+            eat(b'a', a);
+        }
+        for (k, v) in &self.env {
+            eat(b'k', k);
+            eat(b'v', v);
+        }
+        ctx.finish().as_ref().iter().map(|b| format!("{b:02x}")).collect()
+    }
+}
+
 /// Where a server stands, for the MCP panel.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ServerState {

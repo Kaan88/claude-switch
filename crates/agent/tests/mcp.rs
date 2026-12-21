@@ -96,6 +96,35 @@ fn an_mcp_tool_is_listed_asks_and_answers() {
 }
 
 #[test]
+fn live_mcp_rules_cover_the_next_call_but_not_another_server() {
+    let call = |id, name| fake::anthropic_turn(&[], &[Call(id, name, json!({"text":"hi"}))], Tokens::default());
+    let model = FakeModel::start(vec![
+        call("one", "mcp__fake__echo"),
+        call("two", "mcp__fake__echo"),
+        call("three", "mcp__fake__fail"),
+        call("four", "mcp__fake__fail"),
+        call("five", "mcp__other__echo"),
+    ]);
+    let fake_spec = fake_server("fake");
+    let fake_fp = fake_spec.fingerprint();
+    let (s, wake) = open(&model, vec![fake_spec, fake_server("other")]);
+    s.send("Try each tool");
+    let asked = |id: &str| settle(&s, &wake).iter().any(|e| matches!(e,Event::Ask{id:call,..} if call==id));
+    assert!(asked("one"));
+    // A rule bound to a different server fingerprint (replaced server) must NOT unlock `one` (B20).
+    s.rules().write().unwrap().mcp_tools.push(("fake/echo".into(), "stale-fingerprint".into()));
+    assert!(!s.allow_pending_by_rule("one"));
+    s.rules().write().unwrap().mcp_tools.push(("fake/echo".into(), fake_fp.clone()));
+    assert!(s.allow_pending_by_rule("one"));
+    assert!(asked("three"));
+    s.rules().write().unwrap().mcp_servers.push(("fake".into(), fake_fp));
+    assert!(s.allow_pending_by_rule("three"));
+    assert!(asked("five"));
+    assert!(!s.allow_pending_by_rule("five"));
+    s.stop();
+}
+
+#[test]
 fn a_reading_tool_of_a_server_runs_without_asking() {
     let model = FakeModel::start(vec![
         fake::anthropic_turn(&[], &[Call("m1", "mcp__fake__echo", json!({"text": "hi"}))], Tokens::default()),

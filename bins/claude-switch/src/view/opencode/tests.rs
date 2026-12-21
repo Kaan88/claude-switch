@@ -1406,6 +1406,7 @@ fn lost_press_cancels_held_buttons_and_notifies_asks() {
         resources: vec!["cargo test".into()],
         save: vec![],
         message: None,
+        native_scope: None,
         for_session: false,
         incomplete: false,
     })];
@@ -1475,6 +1476,7 @@ fn permission_under_overlay(native: bool) -> (OpenCodePane, FakePort) {
     let port = FakePort::new();
     let mut st = ready_status();
     st.asks = vec![Ask::Permission(PermissionAsk {
+        native_scope: None,
         for_session: false,
         key: crate::opencode_chat::types::AskKey { session: "ses_01".into(), id: "covered".into(), revision: 1 },
         subagent: None,
@@ -1562,6 +1564,7 @@ fn asks_keyboard_isolation_and_real_card_routing() {
         resources: vec!["src/main.rs".into()],
         save: vec!["src/**".into()],
         message: None,
+        native_scope: None,
         for_session: false,
         incomplete: false,
     });
@@ -1819,6 +1822,7 @@ fn opencode_pane_pictures() {
                 resources: vec!["cargo test -p claude-switch --locked".into()],
                 save: vec!["cargo test *".into()],
                 message: Some("Run the crate test suite to verify the changes.".into()),
+                native_scope: None,
                 for_session: false,
                 incomplete: false,
             })];
@@ -2446,6 +2450,7 @@ fn scope_status(kind: &str) -> Status {
         resources,
         save: vec!["src/**".into()],
         message: None,
+        native_scope: None,
         for_session: false,
         incomplete: false,
     })];
@@ -2675,6 +2680,7 @@ fn outgoing_room_permission_and_strip_controls() {
                     resources: vec!["src/main.rs".into()],
                     save: vec!["src/**".into()],
                     message: None,
+                    native_scope: None,
                     for_session: false,
                     incomplete: false,
                 })];
@@ -3201,6 +3207,7 @@ fn current_request_error_and_retained_answer_have_separate_lines() {
             resources: vec!["src/main.rs".into()],
             save: vec![],
             message: None,
+            native_scope: None,
             for_session: false,
             incomplete: false,
         })
@@ -3623,6 +3630,7 @@ fn temporary_controls_return_navigation_to_the_child_or_root_reader() {
                     resources: vec!["src/main.rs".into()],
                     save: vec![],
                     message: None,
+                    native_scope: None,
                     for_session: false,
                     incomplete: false,
                 }));

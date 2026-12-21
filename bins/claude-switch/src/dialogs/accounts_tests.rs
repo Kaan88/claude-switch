@@ -46,8 +46,16 @@ fn both_accounts_get_a_complete_refresh_target_when_scrolled_into_view_at_minimu
         let mut painter = Painter::new(&mut bitmap, &mut gfx, scale);
         for (account, mut scroll) in [(0, 0.0), (1, f32::MAX)] {
             let mut hits = Vec::new();
-            let mut draw =
-                Draw { hits: &mut hits, hover: None, pressed: None, pal: theme::DARK, radius: 9.0, shadow: 0.0 };
+            let mut draw = Draw {
+                hits: &mut hits,
+                hover: None,
+                pressed: None,
+                pal: theme::DARK,
+                radius: 9.0,
+                shadow: 0.0,
+                scout_phase: None,
+                scout_rects: Vec::new(),
+            };
             draw_accounts((&config, &Default::default(), &usages), &mut draw, &mut painter, w, h, &mut scroll, &[]);
             let id = ACCOUNT + account * 10 + ACT_REFRESH_USAGE;
             let (button, _) = hits.iter().find(|(_, target)| *target == Target::Dialog(id)).unwrap();
@@ -195,7 +203,16 @@ fn the_share_buttons_end_where_refresh_and_the_rows_end() {
     let mut bitmap = Bitmap::new(w as u32, h as u32);
     let mut painter = Painter::new(&mut bitmap, &mut gfx, 1.0);
     let mut hits = Vec::new();
-    let mut draw = Draw { hits: &mut hits, hover: None, pressed: None, pal: theme::DARK, radius: 9.0, shadow: 0.0 };
+    let mut draw = Draw {
+        hits: &mut hits,
+        hover: None,
+        pressed: None,
+        pal: theme::DARK,
+        radius: 9.0,
+        shadow: 0.0,
+        scout_phase: None,
+        scout_rects: Vec::new(),
+    };
     let mut scroll = 0.0;
     draw_accounts((&config, &Default::default(), &usages), &mut draw, &mut painter, w, h, &mut scroll, &[]);
     let edge = |act: u32| {
@@ -263,7 +280,16 @@ fn duplicate_logins_appear_in_the_account_dropdown_and_accounts_dialog() {
     let mut painter = Painter::new(&mut bitmap, &mut gfx, 1.0);
     let mut hits = Vec::new();
     let mut scroll = 0.0;
-    let mut draw = Draw { hits: &mut hits, hover: None, pressed: None, pal: theme::DARK, radius: 9.0, shadow: 0.0 };
+    let mut draw = Draw {
+        hits: &mut hits,
+        hover: None,
+        pressed: None,
+        pal: theme::DARK,
+        radius: 9.0,
+        shadow: 0.0,
+        scout_phase: None,
+        scout_rects: Vec::new(),
+    };
     draw_accounts((&st.config, &st.statuses, &[]), &mut draw, &mut painter, w, h, &mut scroll, &[]);
     for row in 0..2u32 {
         let id = ACCOUNT + row * 10 + ACT_LOGIN;

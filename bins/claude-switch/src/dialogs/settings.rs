@@ -606,9 +606,9 @@ fn handovers(st: &AppState) -> Vec<Row> {
     let writer_value = if st.config.helpers.handover { model_value + 1 } else { 0 };
     let writer_value = writer_value.min(writer_labels.len() - 1);
     let writer_help = match (st.config.helpers.handover, st.config.helpers.why_claude(&st.config.compact)) {
-        (_, Some(_)) => "OpenCode is not ready: Claude writes.",
-        (true, None) => "Tested when chosen; Claude if it fails.",
-        (false, None) => "Claude Haiku, on the session's account.",
+        (_, Some(_)) => "OpenCode not ready; uses Claude or tab.",
+        (true, None) => "Tested when chosen; falls back on error.",
+        (false, None) => "Claude Haiku, or the native tab's model.",
     };
     let continue_in = prefs.continue_in();
     let continue_help = continue_help(continue_in);
@@ -629,7 +629,7 @@ fn handovers(st: &AppState) -> Vec<Row> {
         } else {
             "New tabs only. This tab keeps its agent."
         }),
-        Row::header("Instead of Claude Code's compaction"),
+        Row::header("Automatic handover and compaction"),
         Row::choice(
             SET_AUTO_HANDOVER,
             "Hand over automatically",

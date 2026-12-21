@@ -61,8 +61,8 @@ const MODEL: u32 = 20;
 /// Reset a model's learned lower context limit: `RESET_LEARNED + its place`, up to 64 models.
 const RESET_LEARNED: u32 = 100;
 /// A saved rule's Remove: `RULE + its place`, for the first `SHOWN_RULES`.
-const RULE: u32 = 13700;
-const SHOWN_RULES: usize = 300;
+const RULE: u32 = 17000;
+const SHOWN_RULES: usize = 1024;
 /// An MCP server's rows: `MCP_FIRST + MCP_STRIDE * place + part`, up to `SHOWN_MCP`.
 const MCP_FIRST: u32 = 14400;
 const MCP_STRIDE: u32 = 10;
@@ -917,16 +917,33 @@ fn rule_rows(st: &AppState) -> Vec<Row> {
         return rows;
     }
     for (i, r) in rules.iter().enumerate().take(SHOWN_RULES) {
-        let what = match r.kind {
-            NativeRuleKind::Command => format!("Commands starting with {}", r.pattern),
+        let base_what = match r.kind {
+            NativeRuleKind::Command => {
+                if r.match_kind == claude_switch_core::config::NativeCommandMatch::Exact {
+                    format!("Exact command: {}", r.pattern)
+                } else {
+                    format!("Command rule: {}", r.pattern)
+                }
+            }
+            NativeRuleKind::McpTool => format!("MCP tool {}", r.pattern),
+            NativeRuleKind::McpServer => format!("Every tool from {}", r.pattern),
+            NativeRuleKind::Shell => "All shell commands".into(),
             NativeRuleKind::AllTools => "All tools".into(),
             NativeRuleKind::Path => format!("Edits of {}", r.pattern),
         };
+        let what = if r.disabled { format!("{base_what} (disabled)") } else { base_what };
         let place = match &r.folder {
             Some(f) => format!("In {f}"),
             None => "In every folder".to_owned(),
         };
-        rows.push(Row::action(RULE + i as u32, what, "Remove").help(place));
+        let help = if r.disabled {
+            format!("{place} · Switched off (uncertain rule — review or remove)")
+        } else if r.folder.is_some() && r.folder_id.is_none() {
+            format!("{place} · Needs one-time confirmation to bind folder identity")
+        } else {
+            place
+        };
+        rows.push(Row::action(RULE + i as u32, what, "Remove").help(help));
     }
     if rules.len() > SHOWN_RULES {
         rows.push(Row::header(format!("{} more not shown", rules.len() - SHOWN_RULES)));
@@ -1750,6 +1767,7 @@ mod tests {
 
         st.config.native_agent.mcp_allowed.push(claude_switch_core::config::AllowedMcp {
             folder: "/p".into(),
+            folder_id: None,
             name: "x".into(),
             fingerprint: "f".into(),
         });

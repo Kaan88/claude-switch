@@ -133,7 +133,7 @@ impl AppState {
         } else {
             self.open_opencode_tab(&session.cwd, Start::Prompt(first_prompt(text, saved)?))?
         };
-        if let Some(source) = self.tabs.by_session(&session.id, |t| t.id != tab).map(|t| t.id) {
+        if let Some(source) = self.tabs.by_any_session(&session.id, |t| t.id != tab).map(|t| t.id) {
             self.tabs.place_after(tab, source);
         }
         Ok(tab)

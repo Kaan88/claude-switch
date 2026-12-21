@@ -127,7 +127,7 @@ impl Cards {
                 }
             }
         }
-        draft.prompt.unavailable = pictures.iter().any(super::pictures::Chip::is_unavailable);
+        draft.prompt.unavailable = pictures.iter().any(|p| p.is_unavailable() || p.is_failed());
         draft.prompt.pictures = pictures
             .iter()
             .filter_map(|p| p.picture())

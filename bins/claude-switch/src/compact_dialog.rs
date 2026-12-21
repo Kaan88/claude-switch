@@ -28,6 +28,9 @@ const MODEL: u32 = 10;
 pub(crate) const OPENCODE_KEEPS: &str = "The original session was kept: In OpenCode never deletes it, as Switch cannot check that OpenCode took the handover.";
 /// The same for "In native agent".
 pub(crate) const NATIVE_KEEPS: &str = "The original session was kept: In native agent never deletes it.";
+/// The same for "In Claude Desktop".
+pub(crate) const DESKTOP_KEEPS: &str =
+    "The original session was kept: Switch cannot check that Claude Desktop took the pasted handover.";
 /// The same for "In Codex CLI" and "In ChatGPT app".
 pub(crate) const ELSEWHERE_KEEPS: &str = "The original session was kept: Switch cannot check that Codex or ChatGPT took the handover, so it never deletes it then.";
 /// The first entry of the writer list: Claude Code with Haiku on the session's own account, used
@@ -79,8 +82,10 @@ pub(crate) const CODEX: u32 = 25;
 pub(crate) const CHATGPT: u32 = 26;
 /// "In native agent" (roadmap M5 L2): a new native tab in the session's folder.
 pub(crate) const NATIVE: u32 = 27;
-/// "Open in… ▾": a menu of the two above.
-pub(crate) const OPEN_IN: u32 = 27;
+/// "Open in… ▾": opens the menu of handover destinations (`elsewhere_actions`).
+pub(crate) const OPEN_IN: u32 = 28;
+/// "In Claude Desktop": opens Claude Desktop as the chosen account with the handover copied.
+pub(crate) const DESKTOP: u32 = 29;
 const OPEN_IN_LABEL: &str = "Open in…  ▾";
 const OPTION: u32 = 100;
 const PAGE: usize = 7;
@@ -91,10 +96,9 @@ pub type PipeReply = std::sync::mpsc::Sender<Result<crate::handover_pipe::Outcom
 #[derive(Default)]
 pub struct Cache {
     pub(crate) launched: std::collections::HashMap<String, crate::compact_open::LaunchFollow>,
-    /// Originals of handovers into a new tab, to go to the Recycle Bin once no tab runs them any
-    /// more (the source tab usually still does when the new session starts): (id, name, what the
-    /// summary covered).
-    pub(crate) left_deletes: Vec<(String, String, crate::auto_handover::Stamp)>,
+    /// Originals of Claude-to-Claude handovers into a new tab, to go to the Recycle Bin once no
+    /// tab runs them any more, each carrying its verified coverage and successor delivery proof (B2).
+    pub(crate) left_deletes: Vec<crate::compact_open::LeftDelete>,
     /// Checks of a tab's new session for being a copy to another account (`account_copy`).
     pub(crate) copy_checks: Vec<crate::account_copy::CopyCheck>,
     /// Paid summaries that could not be written. Retry the file save on exit, never the send.
@@ -116,6 +120,8 @@ pub struct Cache {
     /// Handovers left unopened by an earlier run were looked for (once, after the first scan).
     pub unopened_offered: bool,
     pub history: Option<(String, Vec<PathBuf>)>,
+    /// Handover history listing running off the window thread (L11).
+    pub(crate) history_job: Option<(String, Job<Option<Vec<PathBuf>>>)>,
     /// Settings › Handovers' agent choice: (name, label), read when that page opens.
     pub settings_agents: Vec<(String, String)>,
     pub auto: crate::auto_handover::Watcher,
@@ -124,6 +130,29 @@ pub struct Cache {
     /// Codex CLI and the ChatGPT app, probed off the window thread (`codex_open::Offers`).
     pub(crate) offers: Option<crate::codex_open::Offers>,
     pub(crate) offers_job: Option<Job<crate::codex_open::Offers>>,
+    /// Native destination tabs waiting for their first prompt to be accepted by the send gate so
+    /// an active goal is copied (and the original's paused) and any saved handover note settled.
+    pub(crate) pending_native_handovers: std::collections::HashMap<String, PendingNativeHandover>,
+    /// Native "Open a copy" transcript duplication running off the window thread (L11).
+    pub(crate) copy_job: Option<Job<Result<NativeCopyDone, String>>>,
+}
+
+pub(crate) struct PendingNativeHandover {
+    pub(crate) source_id: String,
+    pub(crate) saved_doc: Option<PathBuf>,
+    /// Active goal captured right before `continue_native_here` replaced the source tab in place.
+    pub(crate) same_tab_active_goal: Option<String>,
+    /// Exact submission ID of the armed handover message; unrelated prompts never settle it.
+    pub(crate) submission_id: Option<String>,
+}
+
+pub(crate) struct NativeCopyDone {
+    pub(crate) source: claude_switch_core::Session,
+    pub(crate) title: String,
+    pub(crate) copy_title: String,
+    pub(crate) new_id: String,
+    pub(crate) cwd: PathBuf,
+    pub(crate) target: PathBuf,
 }
 
 pub(crate) enum Update {
@@ -139,6 +168,7 @@ enum Choice {
     Model,
     Account,
     Agent,
+    NativeTarget,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -173,6 +203,10 @@ pub struct Compact {
     pub(crate) offers: crate::codex_open::Offers,
     /// An endpoint of Settings › Native agent has a model: "In native agent" is offered.
     pub(crate) native: bool,
+    /// Configured `(endpoint, model)` targets offered by "In native agent".
+    pub(crate) native_targets: Vec<(String, String)>,
+    /// Claude Desktop is available as a handover destination ("In Claude Desktop").
+    pub(crate) desktop: bool,
     /// Claude was picked in the writer list by the user.
     pub(crate) claude_chosen: bool,
     /// Said under the writer: who writes and why (`refresh_note`).
@@ -192,12 +226,16 @@ pub struct Compact {
     agents_loaded: bool,
     agent: usize,
     agent_focus: usize,
+    /// Keyboard-focused row inside `Choice::NativeTarget`, kept separate from `scroll` (B16).
+    pub(crate) native_target_focus: usize,
+    /// Native `Session::version()` captured during `prepare_native_handover_source` (B12).
+    source_version: Option<u64>,
     focus: Editor,
     /// The focus put in the box when the transcript was read: the session's own `/compact`
     /// focus (kind `None`) or the Settings text for the kind picked for this session.
     picked: Option<(Option<compact::FocusKind>, String)>,
     preview: Editor,
-    saved: Option<PathBuf>,
+    pub(crate) saved: Option<PathBuf>,
     /// The copy saved the moment the model's handover arrived, while it is not yet opened: a
     /// crash keeps it (offered again at the next start); discarding the review deletes it.
     arrived: Option<PathBuf>,
@@ -210,7 +248,8 @@ pub struct Compact {
     job: Option<Work>,
     saving: Option<mpsc::Receiver<Result<Option<()>, String>>>,
     message: Option<(String, bool)>,
-    /// "Delete the original session afterwards": off each time the dialog opens.
+    /// For native sources: "Archive the original session afterwards" (unticked by default).
+    /// For Claude sources: "Delete the original session afterwards" (Claude CLI only).
     pub(crate) delete_original: bool,
     /// Where the review's “More ▾” was drawn, when Copy and Save as… were folded into it.
     more_at: Option<Rect>,
@@ -329,10 +368,31 @@ impl AppState {
     }
 
     pub fn load_handover_history(&mut self, id: &str) {
-        self.compact.history = match &self.source {
-            Source::Real(roots) => compact::list(roots, id).ok().map(|files| (id.into(), files)),
-            Source::Demo => None,
-        };
+        if let Some((_, old)) = self.compact.history_job.take() {
+            old.cancel();
+        }
+        match &self.source {
+            Source::Real(roots) => {
+                // Keep cached result if we already listed this session id; otherwise list off the
+                // window thread so selecting sessions never blocks input on cold storage (L11).
+                if self.compact.history.as_ref().is_some_and(|(cached, _)| cached == id) {
+                    return;
+                }
+                self.compact.history = None;
+                let roots = roots.clone();
+                let target = id.to_owned();
+                let target_for_worker = target.clone();
+                if let Ok(job) = Job::start(self.wake_fn(), move |cancel, _| {
+                    if cancel.cancelled() {
+                        return None;
+                    }
+                    compact::list(&roots, &target_for_worker).ok()
+                }) {
+                    self.compact.history_job = Some((target, job));
+                }
+            }
+            Source::Demo => self.compact.history = None,
+        }
     }
 
     pub fn ask_compact(&mut self, history: bool) {
@@ -345,8 +405,13 @@ impl AppState {
     }
 
     pub fn ask_tab_compact(&mut self, tab: u64, account: Option<&str>) {
-        if self.tabs.get(tab).is_some_and(|t| t.native.is_some()) {
-            self.open_native_handover_dialog(tab);
+        if let Some(native_id) = self.tabs.get(tab).and_then(|t| t.native.as_ref()).map(|n| n.session.clone()) {
+            match self.prepare_native_handover_source(&native_id, Some(tab), None) {
+                Ok((session, open_tab, version)) => {
+                    self.ask_compact_with_version(session, account, open_tab, version, false);
+                }
+                Err(why) => self.warn("Handover not started", why),
+            }
             return;
         }
         let Some(id) = self.recheck_tab_identity(tab) else {
@@ -362,7 +427,7 @@ impl AppState {
             return;
         };
         let tab_account = account.map(str::to_owned).or_else(|| self.tabs.get(tab).and_then(|t| t.account.clone()));
-        self.ask_compact_with(session, tab_account.as_deref(), Some(tab), false);
+        self.ask_compact_with_version(session, tab_account.as_deref(), Some(tab), None, false);
     }
 
     #[cfg(test)]
@@ -374,14 +439,27 @@ impl AppState {
     }
 
     pub fn ask_compact_for(&mut self, session: Session, account: Option<&str>, history: bool) {
-        self.ask_compact_with(session, account, None, history);
+        if !history && session.is_native() {
+            let id = session.id.clone();
+            match self.prepare_native_handover_source(&id, None, Some(session)) {
+                Ok((prepared, open_tab, version)) => {
+                    self.ask_compact_with_version(prepared, account, open_tab, version, false);
+                }
+                Err(why) => self.warn("Handover not started", why),
+            }
+            return;
+        }
+        self.ask_compact_with_version(session, account, None, None, history);
     }
 
-    pub(crate) fn ask_compact_for_native_tab(&mut self, session: Session, tab: u64) {
-        self.ask_compact_with(session, None, Some(tab), false);
-    }
-
-    fn ask_compact_with(&mut self, session: Session, account: Option<&str>, source_tab: Option<u64>, history: bool) {
+    fn ask_compact_with_version(
+        &mut self,
+        session: Session,
+        account: Option<&str>,
+        source_tab: Option<u64>,
+        source_version: Option<u64>,
+        history: bool,
+    ) {
         // One handover a session at a time: a written or failed one opens instead.
         if !history && self.background_handover_of(&session.id, Instant::now()) {
             return;
@@ -398,6 +476,7 @@ impl AppState {
             self.ensure_codex_offers();
         }
         let mut dialog = Compact::new_with_tab(self, session, account, source_tab);
+        dialog.source_version = source_version;
         if history {
             dialog.phase = Phase::History;
             if let Source::Real(roots) = &self.source {
@@ -444,6 +523,22 @@ impl AppState {
 
     pub fn take_compact_jobs(&mut self) -> bool {
         let mut changed = false;
+        if let Some((id, job)) = &self.compact.history_job {
+            match poll_job(job) {
+                PollJob::Done(files) => {
+                    let id = id.clone();
+                    self.compact.history_job = None;
+                    if self.selected.as_deref() == Some(id.as_str()) {
+                        self.compact.history = files.map(|f| (id, f));
+                        changed = true;
+                    }
+                }
+                PollJob::Panicked => {
+                    self.compact.history_job = None;
+                }
+                PollJob::Pending => {}
+            }
+        }
         if let Some(job) = &self.compact.offers_job {
             match poll_job(job) {
                 PollJob::Done(offers) => {
@@ -463,6 +558,7 @@ impl AppState {
                 PollJob::Pending => {}
             }
         }
+        changed |= self.take_native_copy_job(Instant::now());
         self.compact.retiring.retain(Job::running);
         let Some(Dialog::Compact(mut dialog)) = self.dialog.take_if(|d| matches!(d, Dialog::Compact(_))) else {
             return changed;
@@ -521,7 +617,19 @@ impl Compact {
         let suggested_name = names::suggest(&name);
         let mut new_name = crate::fieldmouse::undoable();
         new_name.set_text(&suggested_name);
-        let session_agent = claude_switch_core::sessions::agent_setting(&session.file);
+        // Claude Code `agent-setting` scans up to 64 MiB and only applies to Claude transcripts;
+        // skip it completely for native sessions (L11).
+        let session_agent =
+            if session.is_native() { None } else { claude_switch_core::sessions::agent_setting(&session.file) };
+        let native_targets: Vec<(String, String)> = st
+            .config
+            .native_agent
+            .endpoints
+            .iter()
+            .flat_map(|e| e.models.iter().map(move |m| (e.name.clone(), m.id.clone())))
+            .collect();
+        let is_native_source = session.is_native();
+        let desktop = if st.source.is_demo() { is_native_source } else { cfg!(windows) && !st.desktop_missing() };
         let mut this = Self {
             source_tab,
             in_place: false,
@@ -542,13 +650,17 @@ impl Compact {
             agents_loaded: false,
             agent: 0,
             agent_focus: 0,
+            native_target_focus: 0,
+            source_version: None,
             program: None,
             data: None,
             models: [vec![CLAUDE_ENTRY.to_owned()], native_entries(st)].concat(),
             model: 0,
             tried_opencode: false,
             offers: if st.source.is_demo() { Default::default() } else { st.compact.offers.unwrap_or_default() },
-            native: st.config.native_agent.endpoints.iter().any(|e| !e.models.is_empty()),
+            native: !native_targets.is_empty(),
+            native_targets,
+            desktop,
             claude_chosen: false,
             note: None,
             focus: Editor::default(),
@@ -565,8 +677,8 @@ impl Compact {
             job: None,
             saving: None,
             message: None,
-            // On by default (owner, 2026-12-07): a handover must not leave a duplicate.
-            delete_original: true,
+            // Claude CLI handovers keep main's default (ticked); native sources show no delete box.
+            delete_original: !is_native_source,
             more_at: None,
             open_in_at: None,
             generating: false,
@@ -593,6 +705,11 @@ impl Compact {
     }
 
     pub(super) fn check_in_place(&mut self, st: &AppState) {
+        if self.session.is_native() {
+            self.in_place = false;
+            self.compact_in_place = false;
+            return;
+        }
         let account = self.accounts.get(self.account).map(|a| a.0.as_str());
         // An imported session has no tab here; a local one with its id is not it.
         self.in_place = self.import.is_none()
@@ -732,10 +849,10 @@ impl Compact {
     }
 
     fn make(&mut self, st: &mut AppState, approve: bool) {
-        if let Some(tab) = self.source_tab
-            && st.recheck_tab_identity(tab).as_deref() != Some(self.session.id.as_str())
+        if let Err(why) =
+            st.verify_handover_source(self.source_tab, &self.session.id, self.source_version, self.session.is_native())
         {
-            self.error("The terminal's session changed or could not be verified. Nothing was sent.".into());
+            self.error(why);
             return;
         }
         let account = self.accounts.get(self.account).map(|a| a.0.as_str());
@@ -826,10 +943,10 @@ impl Compact {
     /// Writes the handover with Claude (Haiku) on the account that owns the session: no provider
     /// consent, the user's own plan. Also "Do it with Claude instead" after OpenCode failed.
     pub(crate) fn make_with_claude(&mut self, st: &mut AppState) {
-        if let Some(tab) = self.source_tab
-            && st.recheck_tab_identity(tab).as_deref() != Some(self.session.id.as_str())
+        if let Err(why) =
+            st.verify_handover_source(self.source_tab, &self.session.id, self.source_version, self.session.is_native())
         {
-            self.error("The terminal's session changed or could not be verified. Nothing was sent.".into());
+            self.error(why);
             return;
         }
         self.message = None;
@@ -873,10 +990,10 @@ impl Compact {
     /// Writes the handover with a native endpoint's model (roadmap M5 L3), after the same consent as
     /// an OpenCode provider: the session's text goes to that endpoint.
     fn make_with_native(&mut self, st: &mut AppState, endpoint: &str, model: &str, approve: bool) {
-        if let Some(tab) = self.source_tab
-            && st.recheck_tab_identity(tab).as_deref() != Some(self.session.id.as_str())
+        if let Err(why) =
+            st.verify_handover_source(self.source_tab, &self.session.id, self.source_version, self.session.is_native())
         {
-            self.error("The terminal's session changed or could not be verified. Nothing was sent.".into());
+            self.error(why);
             return;
         }
         self.message = None;
@@ -919,7 +1036,7 @@ impl Compact {
         crate::auto_handover::log_handover(roots, "dialog, native agent", &self.session, None, set);
         let focus = self.focus.text.clone();
         self.job = Job::start(st.wake_fn(), move |cancel, _| {
-            data.make(&focus, claude_switch_core::compact::PART_CHARS, |input| {
+            data.make_consented(&focus, claude_switch_core::compact::PART_CHARS, |input| {
                 if cancel.cancelled() {
                     return Err("Stopped.".into());
                 }
@@ -959,6 +1076,7 @@ impl Compact {
     }
 
     fn open(&mut self, st: &mut AppState, now: Instant) -> Result<(), String> {
+        st.verify_handover_source(self.source_tab, &self.session.id, self.source_version, self.session.is_native())?;
         // Where it continues is judged again now: a ticked JSON box shown for a new tab is never
         // dropped silently because the session's tab can now continue in place.
         let json = self.json_wanted();
@@ -1020,10 +1138,15 @@ impl Compact {
             }
             return Ok(());
         }
-        // What the summary covered, not the transcript at this click: turns added while it was
-        // written in the background must keep the original.
-        let original = basis.filter(|_| self.delete_original).map(crate::auto_handover::Stamp::covered_to);
-        let delete_original = self.delete_original.then(|| (self.name.clone(), original));
+        // Native sources never delete or archive the original automatically; Claude-to-Claude keeps
+        // main's behaviour using the pre-captured source digest from the exact read.
+        let source_digest = self.data.as_ref().and_then(|d| d.source_digest().cloned());
+        let delete_original = if self.session.is_native() {
+            None
+        } else {
+            let original = basis.filter(|_| self.delete_original).map(crate::auto_handover::Stamp::covered_to);
+            self.delete_original.then(|| (self.name.clone(), original))
+        };
         st.open_handover_when_ready(
             now,
             compact_open::HandoverOpen {
@@ -1037,7 +1160,8 @@ impl Compact {
                 json_once: self.json_wanted(),
                 delete_original,
                 expected_marks: None,
-                coverage_basis: basis.map(|b| (b, false)),
+                coverage_basis: (!self.session.is_native()).then(|| basis.map(|b| (b, false))).flatten(),
+                source_digest,
             },
         )
         .inspect_err(|why| st.stopped_attempt(&self.session.id, Step::Fresh, now, why))?;
@@ -1047,6 +1171,7 @@ impl Compact {
     /// The handover as the first prompt of a new OpenCode tab in the session's folder, kept as
     /// for a Claude handover (the long-text rule names that file).
     fn open_in_opencode(&mut self, st: &mut AppState) -> Result<(), String> {
+        st.verify_handover_source(self.source_tab, &self.session.id, self.source_version, self.session.is_native())?;
         if let Some(why) = st.handover_continuing(&self.session.id) {
             return Err(why);
         }
@@ -1070,22 +1195,113 @@ impl Compact {
     }
 
     /// "In native agent": a new native tab in the session's folder, the handover its first message.
-    /// Like In OpenCode, the original session is never deleted here.
-    fn open_in_native(&mut self, st: &mut AppState) -> Result<(), String> {
+    /// Switch changes nothing about the original automatically (no archive, no deletion, no moved
+    /// pin): both sessions are linked, and the original offers a plain "Archive" action once the
+    /// destination has answered.
+    fn open_in_native(&mut self, st: &mut AppState, target: Option<(String, String)>) -> Result<(), String> {
+        st.verify_handover_source(self.source_tab, &self.session.id, self.source_version, self.session.is_native())?;
         if let Some(why) = st.handover_continuing(&self.session.id) {
             return Err(why);
         }
         st.auto_give_way(&self.session.id);
         compact_open::validate_prompt(&self.preview.text)?;
+        let new_name = if self.new_name.text() == self.suggested_name {
+            names::suggest(&self.name)
+        } else {
+            names::validate(self.new_name.text())?.to_owned()
+        };
         if let Source::Real(roots) = &st.source {
-            let saved = compact_open::keep(roots, &self.session.id, &self.preview.text, self.saved.as_deref())?;
-            self.saved = Some(saved);
+            let saved = compact_open::keep_unopened(
+                roots,
+                &self.session.id,
+                &self.preview.text,
+                self.arrived.as_deref().or(self.saved.as_deref()),
+            )?;
+            self.saved = Some(saved.clone());
+            self.arrived = Some(saved);
         }
-        st.continue_in_native(&self.session, &self.preview.text)?;
-        if self.delete_original {
+        st.continue_in_native_target(&self.session, &self.preview.text, target, Some(&new_name), self.saved.clone())?;
+        if !self.session.is_native() && self.delete_original {
             st.toast(NATIVE_KEEPS.into(), Instant::now());
         }
         Ok(())
+    }
+
+    /// "In Claude Desktop": copies the handover text to the clipboard and opens the Claude Desktop
+    /// app as the chosen account (Claude Desktop has no CLI prompt flag for new chats; the user
+    /// must paste the copied text). Returns `Ok(true)` when opened synchronously/demo, or
+    /// `Ok(false)` when a Windows Desktop launch is pending so `take_desktop_job` settles it (B11).
+    fn open_in_desktop(&mut self, st: &mut AppState, now: Instant) -> Result<bool, String> {
+        st.verify_handover_source(self.source_tab, &self.session.id, self.source_version, self.session.is_native())?;
+        if let Some(why) = st.handover_continuing(&self.session.id) {
+            return Err(why);
+        }
+        st.auto_give_way(&self.session.id);
+        compact_open::validate_prompt(&self.preview.text)?;
+        let Some((slug, account_name)) = self.accounts.get(self.account).cloned() else {
+            return Err("Choose an account.".into());
+        };
+        if let Source::Real(roots) = &st.source {
+            let saved = compact_open::keep_unopened(
+                roots,
+                &self.session.id,
+                &self.preview.text,
+                self.arrived.as_deref().or(self.saved.as_deref()),
+            )?;
+            self.saved = Some(saved.clone());
+            self.arrived = Some(saved);
+        }
+        platform::set_clipboard_text(&self.preview.text);
+        if st.source.is_demo() {
+            st.toast(
+                format!(
+                    "Demo: would open Claude Desktop as {account_name} — handover copied to clipboard; paste it into a new chat."
+                ),
+                now,
+            );
+            if self.delete_original {
+                st.toast(DESKTOP_KEEPS.into(), now);
+            }
+            return Ok(true);
+        }
+        let launch = claude_switch_core::launch::open_desktop(&st.config, &slug).map_err(|e| e.to_string())?;
+        let done = format!(
+            "Opened Claude Desktop as {account_name} — handover copied to clipboard; paste it into a new chat."
+        );
+        match st.start_launch_outcome(now, &launch, None, Some(&slug), done, None) {
+            Ok(crate::actions::LaunchOutcome::Started(_)) => {
+                if let (Source::Real(roots), Some(saved)) = (&st.source, self.saved.as_deref()) {
+                    compact::mark_opened(roots, saved);
+                }
+                if self.delete_original {
+                    st.toast(DESKTOP_KEEPS.into(), now);
+                }
+                Ok(true)
+            }
+            Ok(crate::actions::LaunchOutcome::PendingDesktop) => {
+                st.desktop_handover = Some(crate::actions::DesktopHandoverPending {
+                    saved: self.saved.clone(),
+                    delete_original: self.delete_original,
+                });
+                self.message = Some((
+                    format!(
+                        "Opening Claude Desktop as {account_name}… Handover copied to clipboard; paste it into a new chat."
+                    ),
+                    false,
+                ));
+                Ok(false)
+            }
+            Err(()) => Err("Could not open Claude Desktop.".to_owned()),
+        }
+    }
+
+    pub(crate) fn settle_desktop_opened(&mut self, st: &mut AppState) {
+        self.acted = true;
+        self.opened(st);
+    }
+
+    pub(crate) fn set_desktop_error(&mut self, error: String) {
+        self.error(error);
     }
 
     /// The handover's file, saved marked unopened before it goes to Codex or ChatGPT so a
@@ -1118,6 +1334,7 @@ impl Compact {
     /// when a real opening was queued off the window thread (the review stays marked unopened
     /// until the shell accepts the ChatGPT link or the Codex tab attaches).
     fn open_elsewhere(&mut self, st: &mut AppState, now: Instant, chatgpt: bool) -> Result<bool, String> {
+        st.verify_handover_source(self.source_tab, &self.session.id, self.source_version, self.session.is_native())?;
         let saved = self.keep_for_elsewhere(st)?;
         if chatgpt {
             let on_ok: Option<Box<dyn FnOnce() -> std::io::Result<()> + Send>> = match &st.source {
@@ -1185,7 +1402,9 @@ impl Compact {
     /// False closes the dialog; the caller hands it to `AppState::compact_closed`, which keeps
     /// a handover being written, or a written one not acted on, and cancels anything else.
     pub fn click(&mut self, st: &mut AppState, now: Instant, id: u32, x: f32) -> bool {
-        if self.settling(now) && matches!(id, OK | OPENCODE | CODEX | CHATGPT | NATIVE | DELETE_ORIGINAL | JSON_BOX) {
+        if self.settling(now)
+            && matches!(id, OK | OPENCODE | CODEX | CHATGPT | NATIVE | DESKTOP | DELETE_ORIGINAL | JSON_BOX)
+        {
             return true;
         }
         match id {
@@ -1213,12 +1432,28 @@ impl Compact {
                 Err(e) => self.error(e),
             },
             NATIVE if self.phase == Phase::Preview && self.choice.is_none() && self.native => {
-                match self.open_in_native(st) {
-                    Ok(()) => {
+                if self.native_targets.len() > 1 {
+                    self.pick(Choice::NativeTarget, st);
+                } else {
+                    let target = self.native_targets.first().cloned();
+                    match self.open_in_native(st, target) {
+                        Ok(()) => {
+                            self.acted = true;
+                            self.opened(st);
+                            return false;
+                        }
+                        Err(e) => self.error(e),
+                    }
+                }
+            }
+            DESKTOP if self.phase == Phase::Preview && self.choice.is_none() && self.desktop => {
+                match self.open_in_desktop(st, now) {
+                    Ok(true) => {
                         self.acted = true;
                         self.opened(st);
                         return false;
                     }
+                    Ok(false) => {}
                     Err(e) => self.error(e),
                 }
             }
@@ -1270,7 +1505,12 @@ impl Compact {
                     st.menu = Some((crate::state::MenuKind::HandoverMore, menu));
                 }
             }
-            DELETE_ORIGINAL if self.phase == Phase::Preview && self.choice.is_none() && self.import.is_none() => {
+            DELETE_ORIGINAL
+                if self.phase == Phase::Preview
+                    && self.choice.is_none()
+                    && self.import.is_none()
+                    && !self.session.is_native() =>
+            {
                 self.delete_original = !self.delete_original;
             }
             JSON_BOX if self.phase == Phase::Preview && self.choice.is_none() && self.json_enabled() => {
@@ -1316,7 +1556,7 @@ impl Compact {
                     self.error(format!("Could not open that Markdown file ({e})."));
                 }
             }
-            id if id >= OPTION => self.choose(st, (id - OPTION) as usize),
+            id if id >= OPTION => return self.choose(st, (id - OPTION) as usize),
             _ => {}
         }
         true
@@ -1335,6 +1575,9 @@ impl Compact {
         if self.choice == Some(Choice::Agent) {
             return self.agent_key(k);
         }
+        if self.choice == Some(Choice::NativeTarget) {
+            return self.native_target_key(k);
+        }
         if self.choice.is_some() || self.phase == Phase::History {
             match k {
                 KeyName::PageUp | KeyName::Up => self.page(false),
@@ -1344,7 +1587,12 @@ impl Compact {
             }
         } else if self.phase == Phase::Preview && matches!(k, KeyName::Char('a' | 'A')) && mods.alt && !mods.ctrl {
             return Some(AGENT);
-        } else if self.phase == Phase::Preview && matches!(k, KeyName::Char('d' | 'D')) && mods.alt && !mods.ctrl {
+        } else if self.phase == Phase::Preview
+            && !self.session.is_native()
+            && matches!(k, KeyName::Char('d' | 'D'))
+            && mods.alt
+            && !mods.ctrl
+        {
             return Some(DELETE_ORIGINAL);
         } else if self.phase == Phase::Preview && matches!(k, KeyName::Char('j' | 'J')) && mods.alt && !mods.ctrl {
             return self.json_enabled().then_some(JSON_BOX);
@@ -1414,6 +1662,10 @@ impl Compact {
             };
             if self.choice == Some(Choice::Agent) {
                 self.agent_focus = self.agent_focus.clamp(self.scroll, self.scroll + PAGE - 1);
+            } else if self.choice == Some(Choice::NativeTarget) {
+                let max_row = self.count().saturating_sub(1);
+                self.native_target_focus =
+                    self.native_target_focus.clamp(self.scroll, (self.scroll + PAGE - 1).min(max_row));
             }
         } else {
             self.editor().wheel(dy);
@@ -1497,6 +1749,7 @@ impl Compact {
         let pending_delivery = |saved: &PathBuf| {
             st.tabs.list.iter().any(|t| t.in_place.as_ref().is_some_and(|j| &j.saved == saved))
                 || st.compact.launched.values().any(|j| j.saved.as_ref() == Some(saved))
+                || st.compact.pending_native_handovers.values().any(|p| p.saved_doc.as_ref() == Some(saved))
         };
         if let Some(saved) = self.saved.as_ref().filter(|saved| !pending_delivery(saved)) {
             compact::mark_opened(roots, saved);
@@ -1566,12 +1819,43 @@ impl Compact {
 
     /// Shown again: rechecks where it continues, keeps the delete box as the user left it, and when it opened by itself (`settle_from`) lets keys settle first.
     pub(crate) fn reopened(&mut self, st: &AppState, settle_from: Option<Instant>) {
-        self.check_in_place(st);
-        if !st.source.is_demo()
-            && let Some(offers) = st.compact.offers
+        // Refresh the source session's current effective folder if it moved while parked (B10).
+        let current_cwd = st
+            .marks
+            .folder(&self.session.id)
+            .map(PathBuf::from)
+            .or_else(|| st.by_id.get(&self.session.id).map(|&i| st.sessions[i].cwd.clone()));
+        if let Some(cwd) = current_cwd
+            && !cwd.as_os_str().is_empty()
+            && cwd != self.session.cwd
         {
-            self.offers = offers;
+            self.session.cwd = cwd;
+            self.acted = false;
+            if self.message.is_none() {
+                self.message = Some((
+                    format!(
+                        "This session moved to {} while the review was parked. Review the folder before opening.",
+                        self.session.cwd.display()
+                    ),
+                    false,
+                ));
+            }
         }
+        self.check_in_place(st);
+        if !st.source.is_demo() {
+            if let Some(offers) = st.compact.offers {
+                self.offers = offers;
+            }
+            self.desktop = cfg!(windows) && !st.desktop_missing();
+        }
+        self.native_targets = st
+            .config
+            .native_agent
+            .endpoints
+            .iter()
+            .flat_map(|e| e.models.iter().map(move |m| (e.name.clone(), m.id.clone())))
+            .collect();
+        self.native = !self.native_targets.is_empty();
         self.choice = None;
         self.settle_until = settle_from.map(|at| at + crate::handover_jobs::SETTLE);
         self.unfocused = settle_from.is_some();
@@ -1633,6 +1917,12 @@ impl Compact {
         self.preview.insert(text);
     }
 
+    pub(crate) fn enter_preview_for_test(&mut self, text: String) {
+        self.preview.set(text);
+        self.phase = Phase::Preview;
+        self.choice = None;
+    }
+
     /// A worker standing in for the model: it returns what `gate` sends, or ends when cancelled.
     pub(crate) fn start_test_generation(
         &mut self,
@@ -1654,6 +1944,11 @@ impl Compact {
 }
 
 impl Compact {
+    #[cfg(test)]
+    pub(crate) fn error_message(&self) -> Option<&str> {
+        self.message.as_ref().filter(|(_, err)| *err).map(|(m, _)| m.as_str())
+    }
+
     /// The focus box's label: which focus it holds.
     pub(super) fn focus_label(&self) -> String {
         match &self.picked {

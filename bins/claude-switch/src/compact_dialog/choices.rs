@@ -100,6 +100,7 @@ impl Compact {
             Some(Choice::Model) => self.models.len(),
             Some(Choice::Account) => self.accounts.len(),
             Some(Choice::Agent) => 1 + self.agents.len(),
+            Some(Choice::NativeTarget) => self.native_targets.len(),
             None => self.history.len(),
         }
     }
@@ -114,10 +115,17 @@ impl Compact {
             self.agent_focus = self.agent;
             self.load_agents(st);
         }
+        if choice == Choice::NativeTarget {
+            self.native_target_focus = 0;
+            if !self.session.is_native() {
+                self.delete_original = false;
+            }
+        }
         self.scroll = match choice {
             Choice::Model => self.model,
             Choice::Account => self.account,
             Choice::Agent => self.agent,
+            Choice::NativeTarget => 0,
         }
         .min(self.count().saturating_sub(PAGE));
     }
@@ -146,7 +154,7 @@ impl Compact {
         .ok();
     }
 
-    pub(super) fn choose(&mut self, st: &mut AppState, i: usize) {
+    pub(super) fn choose(&mut self, st: &mut AppState, i: usize) -> bool {
         match self.choice.take() {
             Some(Choice::Model) if i < self.models.len() => {
                 self.model = i;
@@ -155,7 +163,7 @@ impl Compact {
                 self.claude_chosen = model == super::CLAUDE_ENTRY;
                 if self.claude_chosen {
                     // Claude for this handover; the saved OpenCode model stays for the next.
-                    return;
+                    return true;
                 }
                 // A model chosen or changed is tested before automatic handovers rely on it.
                 if st.config.helpers.handover && st.config.compact.model != model {
@@ -182,8 +190,41 @@ impl Compact {
                 }
             }
             Some(Choice::Agent) if i <= self.agents.len() => self.agent = i,
+            Some(Choice::NativeTarget) if i < self.native_targets.len() => {
+                let target = self.native_targets[i].clone();
+                match self.open_in_native(st, Some(target)) {
+                    Ok(()) => {
+                        self.acted = true;
+                        self.opened(st);
+                        return false;
+                    }
+                    Err(e) => self.error(e),
+                }
+            }
             _ => {}
         }
+        true
+    }
+
+    pub(super) fn native_target_key(&mut self, key: &KeyName) -> Option<u32> {
+        let count = self.count();
+        if count == 0 {
+            return None;
+        }
+        let last = count - 1;
+        self.native_target_focus = match key {
+            KeyName::Home => 0,
+            KeyName::End => last,
+            KeyName::Up => self.native_target_focus.saturating_sub(1),
+            KeyName::Down => (self.native_target_focus + 1).min(last),
+            KeyName::PageUp => self.native_target_focus.saturating_sub(PAGE),
+            KeyName::PageDown => (self.native_target_focus + PAGE).min(last),
+            KeyName::Enter | KeyName::Space => return Some(OPTION + self.native_target_focus as u32),
+            _ => return None,
+        };
+        self.scroll =
+            self.scroll.min(self.native_target_focus).max((self.native_target_focus + 1).saturating_sub(PAGE));
+        None
     }
 
     pub(super) fn agent_key(&mut self, key: &KeyName) -> Option<u32> {

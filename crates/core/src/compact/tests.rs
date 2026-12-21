@@ -131,7 +131,7 @@ fn native_writer_masks_before_part_boundaries() {
         .native(true)
         .with_parts(false, |s| s.replace("hidden-field", "[removed]"));
     let mut sent = String::new();
-    data.visit_parts(8, |part, _| {
+    data.visit_parts(8, false, |part, _| {
         sent.push_str(part);
         Ok::<_, ()>(())
     })

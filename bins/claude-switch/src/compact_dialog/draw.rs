@@ -39,19 +39,22 @@ pub fn draw_history_row(st: &mut AppState, p: &mut Painter, id: &str, x: f32, y:
 }
 
 impl Compact {
-    /// The review footer's left group: Copy and Save as…, and "Open in… ▾" for Codex CLI and the
-    /// ChatGPT app where either is installed (its menu is `elsewhere_actions`).
+    /// The review footer's left group: Copy and Save as…, and "Open in… ▾" for Claude Desktop,
+    /// Codex CLI, ChatGPT app, and native agent where available (its menu is `elsewhere_actions`).
     pub(super) fn left_actions(&self) -> Vec<(&'static str, bool, u32)> {
         let mut items = vec![("Copy", false, COPY), ("Save as…", false, SAVE)];
-        if self.offers.codex || self.offers.chatgpt || self.native {
+        if self.desktop || self.offers.codex || self.offers.chatgpt || self.native {
             items.push((OPEN_IN_LABEL, false, OPEN_IN));
         }
         items
     }
 
-    /// What "Open in… ▾" offers: only the installed ones.
+    /// What "Open in… ▾" offers: only the installed / configured ones.
     pub(super) fn elsewhere_actions(&self) -> Vec<(&'static str, u32)> {
         let mut items = Vec::new();
+        if self.desktop {
+            items.push(("In Claude Desktop", DESKTOP));
+        }
         if self.offers.codex {
             items.push(("In Codex CLI", CODEX));
         }
@@ -59,15 +62,17 @@ impl Compact {
             items.push(("In ChatGPT app", CHATGPT));
         }
         if self.native {
-            items.push(("In native agent", NATIVE));
+            let label = if self.native_targets.len() > 1 { "In native agent…" } else { "In native agent" };
+            items.push((label, NATIVE));
         }
         items
     }
 
     pub fn draw(&mut self, d: &mut Draw<'_>, p: &mut Painter, w: f32, h: f32) {
         // The review is wider when the window has room, so its footer actions fit in a row.
-        // "Open in… ▾" (Codex CLI or the ChatGPT app installed) needs a wider card to stay unfolded.
-        let review_w = if self.offers.codex || self.offers.chatgpt || self.native { 880.0_f32 } else { 760.0 };
+        // "Open in… ▾" needs a wider card to stay unfolded.
+        let review_w =
+            if self.desktop || self.offers.codex || self.offers.chatgpt || self.native { 880.0_f32 } else { 760.0 };
         let (width, height) = if self.phase == Phase::Preview { (review_w, 480.0_f32) } else { (660.0, 410.0) };
         let card = dialog_card(width.min(w - 28.0), height.min(h - 24.0), w, h);
         let footer = d.card(p, card);
@@ -220,6 +225,7 @@ impl Compact {
                 Choice::Agent if self.job.is_some() => "Reading CLI agents…",
                 Choice::Agent if self.agents.is_empty() => "No custom CLI agents found",
                 Choice::Agent => "Choose an agent for the CLI session",
+                Choice::NativeTarget => "Choose a native agent model",
                 _ => "Choose an account",
             };
             p.text(Face::Ui, FONT, body.x, body.y + 34.0, title, d.pal.text, body.w);
@@ -284,8 +290,9 @@ impl Compact {
         self.draw_editor(d, p, Rect::new(body.x, body.y + editor_y, body.w, (body.h - 60.0 - editor_y).max(0.0)), true);
         let row = Rect::new(body.x, footer.y - 50.0, body.w, 20.0);
         let json_w = if self.json_offered { self.draw_json_box(d, p, row) } else { 0.0 };
-        // An imported session's original is a copied file: it is never deleted.
-        if self.import.is_none() {
+        // An imported session's original is a copied file, and handovers from a native session
+        // never delete or archive the original automatically: hide the checkbox for both.
+        if self.import.is_none() && !self.session.is_native() {
             self.draw_delete_box(d, p, Rect::new(row.x, row.y, (row.w - json_w).max(0.0), row.h));
         }
         // Copy and Save as… keep the text without acting on it, and Open in… hands it to another
@@ -326,10 +333,15 @@ impl Compact {
         w + 24.0
     }
 
-    /// "Delete the original session afterwards" (Alt+D), on each time the dialog opens.
+    /// Claude sources only: "Delete the original session afterwards" (Claude CLI only; native
+    /// agent, Desktop, OpenCode, Codex, and ChatGPT handovers keep the original).
     fn draw_delete_box(&self, d: &mut Draw<'_>, p: &mut Painter, row: Rect) {
-        let label =
-            format!("{} (to the Recycle Bin, not when opened in another tool)  ·  Alt+D", crate::delete::CHECKBOX);
+        let full = format!(
+            "{} (Recycle Bin: Claude CLI only; native agent, Desktop, OpenCode, Codex, ChatGPT keep the original)  ·  Alt+D",
+            crate::delete::CHECKBOX
+        );
+        let short = format!("{} (Claude CLI only)  ·  Alt+D", crate::delete::CHECKBOX);
+        let label = if p.measure(Face::Ui, FONT, &full) <= row.w - 24.0 { full } else { short };
         let box_ = Rect::new(row.x, row.cy() - 8.0, 16.0, 16.0);
         let hot = d.hover == Some(Target::Dialog(DELETE_ORIGINAL));
         p.frame(
@@ -374,6 +386,10 @@ impl Compact {
             let (label, selected) = match self.choice {
                 Some(Choice::Model) => (writer_label(&self.models[i]), self.model == i),
                 Some(Choice::Account) => (self.accounts[i].1.as_str().into(), self.account == i),
+                Some(Choice::NativeTarget) => {
+                    let (ep, model) = &self.native_targets[i];
+                    (format!("{model} · {ep}").into(), self.native_target_focus == i)
+                }
                 Some(Choice::Agent) => unreachable!(),
                 None => (self.history[i].file_name().and_then(|n| n.to_str()).unwrap_or("Handover").into(), false),
             };

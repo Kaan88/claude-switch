@@ -109,3 +109,58 @@ fn a_compaction_after_the_last_answer_makes_the_context_size_stale() {
     assert_eq!(stats.compacted_size, None);
     assert_eq!(stats.context, Tokens { count: 9000, about: false });
 }
+
+/// L6: Details statistics replay native `cut` (undo) so undone turns are not counted, and count
+/// native subagent transcripts under `<session>.agents/*.jsonl`.
+#[test]
+fn l6_native_stats_replay_cut_and_count_native_agents_folder() {
+    use serde_json::json;
+    let dir = std::env::temp_dir().join(format!("cs-stats-l6-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("ses_l6.jsonl");
+    let agents_dir = dir.join("ses_l6.agents");
+    fs::create_dir_all(&agents_dir).unwrap();
+    fs::write(agents_dir.join("sub-1.jsonl"), "{}\n").unwrap();
+    fs::write(agents_dir.join("sub-2.jsonl"), "{}\n").unwrap();
+    fs::write(agents_dir.join("notes.txt"), "ignore\n").unwrap();
+
+    let u1 = format!(
+        "{}\n",
+        json!({
+            "type": "user", "version": "claude-switch-native",
+            "native": {"id": "u1"},
+            "message": {"role": "user", "content": [{"type": "text", "text": "Turn one"}]}
+        })
+    );
+    let a1 = format!(
+        "{}\n",
+        json!({
+            "type": "assistant", "version": "claude-switch-native",
+            "native": {"id": "a1"},
+            "message": {"role": "assistant", "id": "a1", "content": [{"type": "text", "text": "Reply one"}], "usage": {"input_tokens": 500, "output_tokens": 40}}
+        })
+    );
+    let u2 = format!(
+        "{}\n",
+        json!({
+            "type": "user", "version": "claude-switch-native",
+            "native": {"id": "u2"},
+            "message": {"role": "user", "content": [{"type": "text", "text": "Turn two undone"}]}
+        })
+    );
+    let cut_offset = (u1.len() + a1.len() + u2.len()) as u64;
+    let cut = format!(
+        "{}\n",
+        json!({
+            "type": "native-agent", "op": "cut", "before": "u2", "replacesAt": cut_offset
+        })
+    );
+    fs::write(&path, format!("{u1}{a1}{u2}{cut}")).unwrap();
+
+    let cached = read(&path, None, || false).unwrap().unwrap();
+    assert_eq!(cached.stats.turns, 1, "undone turn must not be counted in details statistics");
+    assert_eq!(cached.stats.subagents, 2, "native .agents/*.jsonl files must be counted");
+    assert_eq!(cached.stats.output, Tokens { count: 40, about: false });
+    let _ = fs::remove_dir_all(&dir);
+}

@@ -22,6 +22,15 @@ fn total(counts: [u32; 4]) -> u32 {
     counts.into_iter().fold(0, u32::saturating_add)
 }
 
+#[cfg(any(test, feature = "fake"))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AdmittedCall {
+    Parent,
+    Child,
+    Review,
+    Title,
+}
+
 pub(crate) struct Calls {
     pub(super) credentials: super::keys::Family,
     used: Mutex<[u32; 4]>,
@@ -30,6 +39,8 @@ pub(crate) struct Calls {
     reviewing: Arc<AtomicBool>,
     review_cost: Arc<Mutex<u64>>,
     pub(super) stopped: AtomicBool,
+    #[cfg(any(test, feature = "fake"))]
+    admitted: Mutex<Vec<AdmittedCall>>,
 }
 
 impl std::fmt::Debug for Calls {
@@ -48,6 +59,8 @@ impl Calls {
             review_cost: previous.map(|p| p.review_cost.clone()).unwrap_or_default(),
             reviewing: previous.map(|p| p.reviewing.clone()).unwrap_or_default(),
             stopped: AtomicBool::new(previous.is_some_and(|p| p.stopped.load(Ordering::Acquire))),
+            #[cfg(any(test, feature = "fake"))]
+            admitted: Mutex::new(Vec::new()),
         })
     }
 
@@ -100,6 +113,10 @@ impl Calls {
     pub(crate) fn calling(&self, who: Caller) -> Result<(), &'static str> {
         // A turn that was admitted before Stop goes on with what is left: Stop holds automatic
         // work (`allowed`), not the calls of a turn that runs or of one the user's message started.
+        // Children are stopped with the parent (`stop_all`), so no child call is admitted after Stop.
+        if who == Caller::Child && self.stopped.load(Ordering::Acquire) {
+            return Err("Paused");
+        }
         self.fit()?;
         let mut used = self.used.lock().unwrap();
         if self.limit != 0 && total(*used) >= self.limit {
@@ -111,6 +128,16 @@ impl Calls {
         used[who as usize] = used[who as usize].saturating_add(1);
         if let Some(history) = &self.history {
             history.upgrade().ok_or(STALE)?.save_calls(*used).map_err(|_| "Could not save the call count")?;
+        }
+        #[cfg(any(test, feature = "fake"))]
+        {
+            let kind = match who {
+                Caller::Parent => AdmittedCall::Parent,
+                Caller::Child => AdmittedCall::Child,
+                Caller::Review => AdmittedCall::Review,
+                Caller::Title => AdmittedCall::Title,
+            };
+            self.admitted.lock().unwrap().push(kind);
         }
         Ok(())
     }
@@ -150,7 +177,7 @@ impl Drop for Review {
 
 impl Inner {
     pub(super) fn admission(&self, state: &State) -> Result<(), &'static str> {
-        if state.closed || state.switching {
+        if state.closed || state.suspended() || state.handing_over {
             return Err("Paused");
         }
         if !state.asking.is_empty() || self.subagents.as_ref().is_some_and(|s| s.asking()) {
@@ -181,6 +208,17 @@ impl Session {
         }
         self.inner.calls.stopped.store(false, Ordering::Release);
         true
+    }
+
+    pub fn is_stopped(&self) -> bool {
+        self.inner.calls.stopped.load(Ordering::Acquire)
+    }
+
+    /// Client-side log of model calls admitted by this session's `Calls` (parent, children,
+    /// reviews, titles), recorded at admission time before HTTP dispatch.
+    #[cfg(any(test, feature = "fake"))]
+    pub fn admitted_calls(&self) -> Vec<AdmittedCall> {
+        self.inner.calls.admitted.lock().unwrap().clone()
     }
 
     pub fn automatic(&self) -> Result<(), &'static str> {

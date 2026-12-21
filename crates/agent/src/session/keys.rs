@@ -66,32 +66,36 @@ impl Inner {
     /// worker, with the saved key read there; after the saved key was replaced
     /// ([`super::Session::key_change_flag`]) the next request reads it again and makes a new one.
     pub(super) fn client(&self) -> Result<Arc<Client>, String> {
-        let mut keys = self.keys.lock().unwrap();
-        self.settled(&mut keys);
-        self.build_client(&mut keys)
-    }
-
-    fn build_client(&self, keys: &mut Keys) -> Result<Arc<Client>, String> {
-        if let Some(client) = &keys.client {
-            return Ok(client.clone());
-        }
-        let key = self.resolve(keys)?;
-        let client =
-            Arc::new(crate::provider::build_for_session(&self.config_with(key), &self.id).map_err(|e| e.to_string())?);
-        keys.client = Some(client.clone());
-        keys.capture = Some(Arc::new(Capture::new(client.clone(), self.used.clone())));
-        Ok(client)
+        self.summary_client().map(|(_, capture)| capture.client.clone())
     }
 
     /// Build from the verified key without settling a replacement into its place.
+    /// Never holds `self.keys` across client construction.
     pub(super) fn handover_capture(&self, config: &Config) -> Result<Arc<Capture>, &'static str> {
+        {
+            let keys = self.keys.lock().unwrap();
+            if !self.calls.credentials.current(&keys) || keys.now.as_ref() != Some(&config.api_key) {
+                return Err("Handover held because the destination changed. Review it before sending.");
+            }
+            if let Some(capture) = &keys.capture {
+                return Ok(capture.clone());
+            }
+        }
+        let client = Arc::new(
+            crate::provider::build_for_session(&self.config_with(config.api_key.clone()), &self.id)
+                .map_err(|_| "Handover held. Could not create the model client. Check Settings and send again.")?,
+        );
+        let capture = Arc::new(Capture::new(client.clone(), self.used.clone()));
         let mut keys = self.keys.lock().unwrap();
         if !self.calls.credentials.current(&keys) || keys.now.as_ref() != Some(&config.api_key) {
             return Err("Handover held because the destination changed. Review it before sending.");
         }
-        self.build_client(&mut keys)
-            .map_err(|_| "Handover held. Could not create the model client. Check Settings and send again.")?;
-        Ok(keys.capture.clone().expect("client and capture are built together"))
+        if let Some(existing) = &keys.capture {
+            return Ok(existing.clone());
+        }
+        keys.client = Some(client);
+        keys.capture = Some(capture.clone());
+        Ok(capture)
     }
 
     /// A summary still requires a live destination, even during a bound turn.
@@ -111,28 +115,73 @@ impl Inner {
     }
 
     /// Read the capture and its destination under one lock, including after a key replacement.
+    /// Never holds `self.keys` across credential loading (`key_loader`) or client construction.
     pub(super) fn summary_client(&self) -> Result<(Config, Arc<Capture>), String> {
-        let mut keys = self.keys.lock().unwrap();
-        self.settled(&mut keys);
-        self.build_client(&mut keys)?;
-        let capture = keys.capture.clone().ok_or("The session key changed. Try again.")?;
-        let config = self.config_with(keys.now.clone().unwrap_or_else(|| self.config.api_key.clone()));
-        Ok((config, capture))
+        loop {
+            let (epoch, existing_key) = {
+                let mut keys = self.keys.lock().unwrap();
+                self.settled(&mut keys);
+                if let Some(capture) = &keys.capture {
+                    let config = self.config_with(keys.now.clone().unwrap_or_else(|| self.config.api_key.clone()));
+                    return Ok((config, capture.clone()));
+                }
+                (keys.epoch, keys.now.clone())
+            };
+            let key = match existing_key {
+                Some(key) => key,
+                None => self.load_and_protect_key()?,
+            };
+            let client = Arc::new(
+                crate::provider::build_for_session(&self.config_with(key.clone()), &self.id)
+                    .map_err(|e| e.to_string())?,
+            );
+            let capture = Arc::new(Capture::new(client.clone(), self.used.clone()));
+            let mut keys = self.keys.lock().unwrap();
+            self.settled(&mut keys);
+            if keys.epoch != epoch {
+                continue;
+            }
+            if keys.now.is_none() {
+                keys.now = Some(key);
+            }
+            if keys.capture.is_none() {
+                keys.client = Some(client);
+                keys.capture = Some(capture);
+            }
+            let capture = keys.capture.clone().ok_or("The session key changed. Try again.")?;
+            let config = self.config_with(keys.now.clone().unwrap_or_else(|| self.config.api_key.clone()));
+            return Ok((config, capture));
+        }
     }
 
     /// Opening registers the key before publication. Revalidate the binding at
     /// dispatch too: Settings can remove and recreate an endpoint in between.
     pub(super) fn prepare(&self) -> Result<Config, String> {
-        let key = self.resolve(&mut Keys::default())?;
+        let key = self.load_and_protect_key()?;
         Ok(self.config_with(key))
     }
 
     /// The settings of a request of its own (a title, a side question), with the key in use.
+    /// Never holds `self.keys` across credential loading (`key_loader`).
     pub(super) fn own_config(&self) -> Result<Config, String> {
-        let mut keys = self.keys.lock().unwrap();
-        self.settled(&mut keys);
-        let key = self.resolve(&mut keys)?;
-        Ok(self.config_with(key))
+        loop {
+            let epoch = {
+                let mut keys = self.keys.lock().unwrap();
+                self.settled(&mut keys);
+                if let Some(now) = &keys.now {
+                    return Ok(self.config_with(now.clone()));
+                }
+                keys.epoch
+            };
+            let key = self.load_and_protect_key()?;
+            let mut keys = self.keys.lock().unwrap();
+            self.settled(&mut keys);
+            if keys.epoch != epoch {
+                continue;
+            }
+            let key = keys.now.get_or_insert(key).clone();
+            return Ok(self.config_with(key));
+        }
     }
 
     /// Everything that keeps the keys used out of what the session writes and shows.
@@ -166,11 +215,9 @@ impl Inner {
     }
 
     /// Reads the key (the saved one through the tab's loader) and keeps it out from here on,
-    /// before any request can carry it.
-    fn resolve(&self, keys: &mut Keys) -> Result<Secret, String> {
-        if let Some(now) = &keys.now {
-            return Ok(now.clone());
-        }
+    /// before any request can carry it. Runs outside `self.keys` so credential I/O never blocks
+    /// notice checks or other readers of `self.keys`.
+    fn load_and_protect_key(&self) -> Result<Secret, String> {
         let key = match &self.key_loader {
             Some(load) => load()?,
             None => self.config.api_key.clone(),
@@ -180,7 +227,6 @@ impl Inner {
         }
         self.calls.credentials.protect(&key);
         self.tools.context().command_output.remember_key(&key);
-        keys.now = Some(key.clone());
         Ok(key)
     }
 }

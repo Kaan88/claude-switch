@@ -168,6 +168,26 @@ impl Goal {
         self
     }
 
+    /// Active goal copied onto a handover destination once its first prompt was accepted by the
+    /// send gate: waits for that first turn to end, then reviews it rather than sending an extra
+    /// prompt immediately.
+    pub fn carried(text: &str, limit: u8, reviewer: Config) -> Self {
+        Self {
+            active: true,
+            round: 1,
+            limit: limit.max(1),
+            note: String::new(),
+            reviewer: Some(reviewer),
+            next: None,
+            ..Self::restored(text)
+        }
+    }
+
+    #[cfg(test)]
+    pub fn note(&self) -> &str {
+        &self.note
+    }
+
     pub fn switched(&mut self, reviewer: Option<Config>, new_version: Option<u64>) {
         if !self.active {
             return;

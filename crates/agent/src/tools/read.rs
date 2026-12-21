@@ -65,7 +65,7 @@ impl Handler for Read {
             });
             return match read {
                 Some(result) => result.map(|text| vec![ContentBlock::text(text)]),
-                None => Ok(vec![ContentBlock::text(cx.shells.saved_log_preview(&real))]),
+                None => Ok(vec![ContentBlock::text(cx.shells.saved_log_preview_for(cx, &real))]),
             };
         }
         self.file_content(cx, input, &path, false)

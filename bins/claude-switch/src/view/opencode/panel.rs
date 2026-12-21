@@ -150,6 +150,8 @@ pub(crate) struct PanelState {
 
 #[derive(Default)]
 pub(super) struct SidePanel {
+    pub(super) native: bool,
+    pub(super) compaction: Option<(String, Option<f32>)>,
     /// `None` = auto (open on wide screens when panel has content); `Some(bool)` = user choice.
     choice: Option<bool>,
     side: Option<Side>,
@@ -179,7 +181,7 @@ pub(super) struct SidePanel {
     magic_popup: MagicContextPopup,
 }
 
-fn status(s: ChildState, finished: &'static str) -> agent_status::Status {
+fn status(s: ChildState, finished: &'static str, native: bool) -> agent_status::Status {
     use agent_status::State;
     let (state, word) = match s {
         ChildState::Running => (State::Running, "Running"),
@@ -189,7 +191,8 @@ fn status(s: ChildState, finished: &'static str) -> agent_status::Status {
         ChildState::Stopped => (State::Stopped, "Stopped"),
         ChildState::Unknown => (State::Unknown, "Unknown"),
     };
-    agent_status::Status { state, word, why: "OpenCode session activity" }
+    let why = if native { "Native agent activity" } else { "OpenCode session activity" };
+    agent_status::Status { state, word, why }
 }
 /// A worker job's state, from the bridge's file as last read.
 fn worker_status(run: &WorkerRun) -> agent_status::Status {
@@ -855,12 +858,15 @@ impl SidePanel {
                     let room = (row_r.w - 34.0 - note_w).max(0.0);
                     p.text(Face::Semibold, 12.5, row_r.x + 6.0, row_r.cy(), title, pal.text, room);
                 }
-                RailRow::ProgressBar { fraction, tone } => {
+                RailRow::ProgressBar { fraction, tone, marker } => {
                     let track = Rect::new(r.x + 6.0, r.y + 3.0, (r.w - 12.0).max(0.0), 4.0);
                     p.rbox(track, 2.0, pal.line);
                     if *fraction > 0.0 {
                         let fw = (track.w * fraction.clamp(0.0, 1.0)).round().max(4.0).min(track.w);
                         p.rbox(Rect::new(track.x, track.y, fw, track.h), 2.0, tone.color(pal));
+                    }
+                    if let Some(at) = marker {
+                        p.fill(Rect::new(track.x + track.w * at - 1., track.y - 2., 2., 8.), pal.text);
                     }
                 }
                 RailRow::Stat { label, value, tone } => {
@@ -934,7 +940,7 @@ impl SidePanel {
                     let card = Card::from_session(
                         "Subagent".into(),
                         detail,
-                        status(c.state, "Completed"),
+                        status(c.state, "Completed", self.native),
                         (c.started > 0).then_some(c.started),
                         c.ended,
                     );
@@ -950,7 +956,7 @@ impl SidePanel {
                     let card = Card::from_session(
                         if shell.script { "Script" } else { "Shell" }.into(),
                         shell.title.clone(),
-                        status(shell.state, "Finished"),
+                        status(shell.state, "Finished", self.native),
                         shell.started,
                         shell.ended,
                     );
@@ -1175,7 +1181,10 @@ impl SidePanel {
         if side == Side::Tasks && !panels.todos.is_empty() {
             let done = panels.todos.iter().filter(|t| t.status == TodoStatus::Completed).count();
             let total = panels.todos.len();
-            out.push(12.0, RailRow::ProgressBar { fraction: done as f32 / total as f32, tone: BarTone::Accent });
+            out.push(
+                12.0,
+                RailRow::ProgressBar { marker: None, fraction: done as f32 / total as f32, tone: BarTone::Accent },
+            );
             for (idx, todo) in panels.todos.iter().enumerate() {
                 let expanded = self.expanded_todos.contains(&idx);
                 let first = first_line(&todo.content).to_owned();
@@ -1266,7 +1275,14 @@ impl SidePanel {
                 } else {
                     BarTone::Accent
                 };
-                out.push(12.0, RailRow::ProgressBar { fraction: pct as f32 / 100.0, tone });
+                out.push(
+                    12.0,
+                    RailRow::ProgressBar {
+                        marker: self.compaction.as_ref().and_then(|(_, m)| *m),
+                        fraction: pct as f32 / 100.0,
+                        tone,
+                    },
+                );
             }
             let tok_val = match (ctx.tokens, ctx.limit) {
                 (Some(t), Some(l)) => format!("{} / {}", format_compact_tokens(t), format_compact_tokens(l)),
@@ -1278,6 +1294,10 @@ impl SidePanel {
             };
             out.push(ROW_H, RailRow::Stat { label: Cow::Borrowed("Tokens"), value: tok_val, tone: StatTone::Normal });
 
+            if let Some((note, _)) = &self.compaction {
+                let h = p.paragraph_height(Face::Ui, 11., text_w, note) + 6.;
+                out.push(h, RailRow::MutedNote(note.clone()));
+            }
             let estimate = ctx.side_cost_nanos.map(|_| true).or(ctx.estimated);
             let cost_val = match estimate {
                 Some(false) => "unknown".to_owned(),
@@ -1461,7 +1481,10 @@ impl SidePanel {
                             RailRow::Stat { label: Cow::Borrowed("Recomp"), value: label, tone: StatTone::Warn },
                         );
                         if recomp.total_messages > 0 {
-                            out.push(10.0, RailRow::ProgressBar { fraction: frac, tone: BarTone::Accent });
+                            out.push(
+                                10.0,
+                                RailRow::ProgressBar { marker: None, fraction: frac, tone: BarTone::Accent },
+                            );
                         }
                     }
                     let mem_val = if snap.memory_block_count > 0 {
@@ -1661,6 +1684,7 @@ enum RailRow {
     },
     ProgressBar {
         fraction: f32,
+        marker: Option<f32>,
         tone: BarTone,
     },
     Stat {
@@ -1776,7 +1800,51 @@ pub(super) fn format_tenths_pct(tenths: u32) -> String {
     if tenths.is_multiple_of(10) { format!("{}%", tenths / 10) } else { format!("{}.{}%", tenths / 10, tenths % 10) }
 }
 
-/// Compact token formatting matching Claude Chat's context chip (`view/chat/composer.rs::tokens`).
+pub(super) fn compaction_note(
+    mode: claude_switch_core::compact::AutoHandover,
+    point: claude_switch_core::compact::HardPoint,
+    window: Option<u64>,
+    writer: claude_switch_core::helpers::Writer,
+) -> (String, Option<f32>) {
+    use claude_switch_core::{compact::AutoHandover, helpers::Writer};
+    if mode == AutoHandover::Off {
+        return ("Automatic compaction off".into(), None);
+    }
+    let limit = claude_switch_agent::config::effective_window(window);
+    let tokens = if mode == AutoHandover::Ask {
+        claude_switch_agent::compaction::threshold(point, window)
+    } else {
+        claude_switch_agent::compaction::running_point(point, window)
+    };
+    let writer = match writer {
+        Writer::OpenCode(model) => model,
+        Writer::Claude => "Claude Code".to_owned(),
+    };
+    let action = if mode == AutoHandover::Ask { "Asks to compact" } else { "Compacts" };
+    let Some(tokens) = tokens else { return (format!("{action} when full\nSummary by {writer}"), None) };
+    let fraction = tokens as f32 / limit.max(1) as f32;
+    let amount = format_compact_tokens(tokens);
+    (format!("{action} at {amount} ({:.0}%)\nSummary by {writer}", fraction * 100.), Some(fraction))
+}
+
+#[test]
+fn native_compaction_text_tracks_the_running_point_and_writer() {
+    use claude_switch_core::{
+        compact::{AutoHandover, HardPoint},
+        helpers::Writer,
+    };
+    let note =
+        |mode, point| compaction_note(mode, point, Some(1_000_000), Writer::OpenCode("deepseek/deepseek-flash".into()));
+    assert_eq!(
+        note(AutoHandover::Automatic, HardPoint::Tokens(400_000)),
+        ("Compacts at 400k (40%)\nSummary by deepseek/deepseek-flash".into(), Some(0.4))
+    );
+    assert!(note(AutoHandover::Automatic, HardPoint::Percent(60)).0.starts_with("Compacts at 600k (60%)"));
+    assert!(note(AutoHandover::Automatic, HardPoint::Percent(95)).0.starts_with("Compacts at 800k (80%)"));
+    assert_eq!(note(AutoHandover::Off, HardPoint::Percent(60)), ("Automatic compaction off".into(), None));
+}
+
+/// Compact token formatting matching Claude Chat’s context chip.
 pub(super) fn format_compact_tokens(n: u64) -> String {
     for (unit, suffix) in [(1_000_000_000, "B"), (1_000_000, "M"), (1_000, "k")] {
         if n >= unit {

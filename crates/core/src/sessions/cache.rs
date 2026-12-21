@@ -105,6 +105,12 @@ fn read_transcript_handle(
     previous_owner: Option<&OwnerCache>,
 ) -> Option<(Option<TranscriptEntry>, u64)> {
     checked(f, stamp, |f| {
+        if !read_owners && path.file_stem().and_then(|s| s.to_str()).is_some_and(crate::native_lock::valid_native_id) {
+            let Some((session, from)) = super::read_native_inner(path, f, stamp) else {
+                return Some((None, 0));
+            };
+            return Some((Some((session, from, None)), 0));
+        }
         let lines = Lines::read_from(f, stamp.size, CHUNK)?;
         let Some((mut session, from)) = read_inner(path, stamp, &lines) else {
             return Some((None, 0));

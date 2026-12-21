@@ -4,7 +4,7 @@
 use crate::tools::shells::Delivery;
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 
 use oi_kit_agent::events::AgentEvent;
 use oi_kit_agent::exit_on_error::ExitOnErrorOperation;
@@ -30,6 +30,8 @@ use crate::store::{Loaded, Observer, Store};
 use crate::tools::{Context, Tools};
 
 mod autonomy;
+#[cfg(any(test, feature = "fake"))]
+pub use autonomy::AdmittedCall;
 pub use autonomy::Review;
 pub(crate) use autonomy::{Caller, Calls, RESERVED};
 
@@ -86,7 +88,7 @@ impl Drop for Inner {
             }
         }
         if let Some(s) = &self.subagents {
-            s.stop_all();
+            s.close_all(true);
         }
         if self.temp_undo {
             let _ = std::fs::remove_dir_all(crate::undo::Undo::dir(&self.undo));
@@ -129,39 +131,49 @@ fn instruction_context(config: &Config, global: Option<&std::path::Path>, resolv
 
 type ContextOf = Arc<dyn Fn(&Config, Option<&std::path::Path>, bool) -> Context + Send + Sync>;
 
-/// How long a session waits for the global file, and then for the project's own files. A slow or
-/// offline place costs its own part only, and is said on its own.
+/// How long a session waits for the global file, the project's own files, and then project memory.
+/// A slow or offline place costs its own part only, and is said on its own.
 const GLOBAL_WAIT: std::time::Duration = std::time::Duration::from_secs(3);
 const PROJECT_WAIT: std::time::Duration = std::time::Duration::from_secs(3);
+const MEMORY_WAIT: std::time::Duration = std::time::Duration::from_secs(3);
 
 fn prepare_instructions(config: &Config) -> (Context, crate::instructions::Loaded) {
     prepare_with(
         config,
         GLOBAL_WAIT,
         PROJECT_WAIT,
+        MEMORY_WAIT,
         Arc::new(instruction_context),
         |_, cx, path| crate::instructions::read_global(cx, path),
         |config, cx, read| crate::instructions::load_project(cx, &config.cwd, read.as_ref()),
+        |config, cx, home| {
+            let mut loaded = crate::instructions::Loaded::default();
+            loaded.load_memory(cx, &config.cwd, home);
+            loaded
+        },
     )
 }
 
-/// The instructions in two parts, each read on a thread of its own within its wait: first the
-/// global file, then the project's own files, which are compared with it. A part that does not
-/// end in time is abandoned: what it brings later is dropped, nothing of it is sent, and a notice
-/// says so. The other part is kept whatever the first one did.
+/// The instructions in three parts, each read on a thread of its own within its wait: first the
+/// global file, then the project's own files (compared with it), and finally project memory. A
+/// part that does not end in time is abandoned: what it brings later is dropped, nothing of it is
+/// sent, and a notice says so. The other parts are kept whatever one of them did.
 ///
 /// Which file is the global one, and the user's folders, are looked up once, in the first part and
-/// on its time: a path that does not answer there is not touched again in this opening. The second
-/// part, and a session left without either, go on with what was resolved.
+/// on its time: a path that does not answer there is not touched again in this opening. The later
+/// parts, and a session left without any of them, go on with what was resolved.
+#[allow(clippy::too_many_arguments)]
 fn prepare_with(
     config: &Config,
     global_wait: std::time::Duration,
     project_wait: std::time::Duration,
+    memory_wait: std::time::Duration,
     context: ContextOf,
     read_global: impl FnOnce(&Config, &Context, &std::path::Path) -> crate::instructions::GlobalRead + Send + 'static,
     load_project: impl FnOnce(&Config, &Context, Option<crate::instructions::GlobalRead>) -> crate::instructions::Loaded
     + Send
     + 'static,
+    load_memory: impl FnOnce(&Config, &Context, &std::path::Path) -> crate::instructions::Loaded + Send + 'static,
 ) -> (Context, crate::instructions::Loaded) {
     use crate::instructions::{Loaded, Note, NoteKind};
 
@@ -218,6 +230,22 @@ fn prepare_with(
     loaded.project = project.project;
     loaded.notes.extend(project.notes);
     loaded.long.extend(project.long);
+    if let Some(home) = config.claude_home.clone() {
+        let chosen = config.clone();
+        let mem_cx = context_of(config);
+        let mem_home = home.clone();
+        match within(memory_wait, move || load_memory(&chosen, &mem_cx, &mem_home)) {
+            Some(memory) => {
+                loaded.project.push_str(&memory.project);
+                loaded.notes.extend(memory.notes);
+                loaded.long.extend(memory.long);
+            }
+            None => {
+                let path = crate::instructions::memory_file(&config.cwd, &home).unwrap_or_else(|| config.cwd.clone());
+                loaded.notes.push(Note { path, size: 0, kind: NoteKind::MemoryTimedOut });
+            }
+        }
+    }
     (cx, loaded)
 }
 
@@ -357,6 +385,8 @@ struct Inner {
     handover: Mutex<Option<BoundHandover>>,
     id: String,
     config: Config,
+    /// Filesystem directory identity of `config.cwd` captured when this session opened (Blocker 7).
+    cwd_id: Option<String>,
     /// The key in use and the client made for it (`keys`).
     keys: Mutex<crate::session::keys::Keys>,
     key_loader: Option<KeyLoader>,
@@ -368,6 +398,12 @@ struct Inner {
     events: Events,
     turn: Mutex<Turn>,
     state: Arc<Mutex<State>>,
+    /// Cancelled once when the session closes or is replaced, aborting in-flight title and
+    /// manual summary requests immediately.
+    close_cancel: CancellationToken,
+    /// Notified whenever `state.running` transitions to `false`, so close can wait boundedly for
+    /// a cancelled turn's last writes before flushing and releasing the history writer.
+    turn_done: Condvar,
     file: Option<Arc<History>>,
     undo: Arc<crate::undo::Undo>,
     subagents: Option<Arc<crate::subagents::Subagents>>,
@@ -411,9 +447,17 @@ struct State {
     answered: bool,
     /// The window moves the tab to another model: automatic work waits for it.
     switching: bool,
+    /// A pending model pick was invalidated: the session stays suspended for automatic and new
+    /// requests until the window clears it on a valid choice.
+    selection_invalid: bool,
 }
 
 impl State {
+    /// Automatic work waits while a model switch is pending or an invalidated pick awaits a choice.
+    pub(super) fn suspended(&self) -> bool {
+        self.switching || self.selection_invalid
+    }
+
     /// Starts a turn: its cancel token.
     fn start(&mut self) -> CancellationToken {
         let cancel = CancellationToken::new();
@@ -636,6 +680,7 @@ impl Events {
 /// machine but uses this same account. A new prompt gets a new account.
 pub(crate) struct Budget {
     events: Events,
+    state: Arc<Mutex<State>>,
     denied: AtomicBool,
     pub(crate) background_deferred: AtomicBool,
     pub(crate) weak: std::sync::atomic::AtomicU32,
@@ -648,8 +693,18 @@ impl std::fmt::Debug for Budget {
 }
 
 impl Budget {
-    fn new(events: Events) -> Self {
-        Self { events, denied: Default::default(), background_deferred: Default::default(), weak: Default::default() }
+    fn new(events: Events, state: Arc<Mutex<State>>) -> Self {
+        Self {
+            events,
+            state,
+            denied: Default::default(),
+            background_deferred: Default::default(),
+            weak: Default::default(),
+        }
+    }
+
+    pub(crate) fn suspended(&self) -> bool {
+        self.state.lock().unwrap().suspended()
     }
 
     pub(crate) fn check(&self) -> anyhow::Result<()> {
@@ -661,6 +716,9 @@ impl Budget {
     }
 
     pub(crate) fn background_call(&self) -> Result<(), String> {
+        if self.suspended() {
+            return Err("Paused.".into());
+        }
         if !self.events.calls.spare() {
             self.background_deferred.store(true, Ordering::Release);
             return Err("No spare calls for a background summary.".into());
@@ -724,7 +782,7 @@ impl Session {
     /// A session kept in memory only, with the given history.
     pub fn open(id: impl Into<String>, config: Config, history: Conversation, wake: Wake) -> anyhow::Result<Session> {
         anyhow::ensure!(crate::redact::Redactor::can_hide(&config.api_key), crate::redact::RESERVED_KEY);
-        Self::with_store(id.into(), config, history, None, wake, false, None)
+        Self::with_store(id.into(), config, history, None, wake, false, None, &std::collections::HashSet::new())
     }
 
     /// A session kept in a JSONL file: read back if it exists, every change appended to it.
@@ -738,6 +796,7 @@ impl Session {
         let id = id.into();
         let (history, conversation) =
             History::open(file, &id, &config.cwd, &config.model, crate::redact::Redactor::new(&config.api_key))?;
+        let history = history.with_endpoint(config.endpoint_name.clone(), config.endpoint_id.clone());
         Self::with_history(id, config, history, conversation, wake, false, None)
     }
 
@@ -759,6 +818,7 @@ impl Session {
             writer,
             crate::redact::Redactor::new(&config.api_key),
         )?;
+        let history = history.with_endpoint(config.endpoint_name.clone(), config.endpoint_id.clone());
         Self::with_history(id, config, history, conversation, wake, false, None)
     }
 
@@ -770,14 +830,55 @@ impl Session {
         wake: Wake,
         key_loader: Option<KeyLoader>,
     ) -> anyhow::Result<Session> {
+        Self::open_tab_mode(id, config, file, wake, key_loader, true, false)
+    }
+
+    /// Opens an existing history file for a tab without ever creating a blank file if missing,
+    /// optionally requiring a real OS exclusive lock (`strict_lock`, used by folder moves).
+    pub fn open_tab_existing(
+        id: String,
+        config: Config,
+        file: &std::path::Path,
+        wake: Wake,
+        key_loader: Option<KeyLoader>,
+        strict_lock: bool,
+    ) -> anyhow::Result<Session> {
+        Self::open_tab_mode(id, config, Some(file), wake, key_loader, false, strict_lock)
+    }
+
+    fn open_tab_mode(
+        id: String,
+        config: Config,
+        file: Option<&std::path::Path>,
+        wake: Wake,
+        key_loader: Option<KeyLoader>,
+        create: bool,
+        strict_lock: bool,
+    ) -> anyhow::Result<Session> {
         anyhow::ensure!(crate::redact::Redactor::can_hide(&config.api_key), crate::redact::RESERVED_KEY);
         match file {
             Some(file) => {
                 let redactor = crate::redact::Redactor::new(&config.api_key);
-                let (history, conversation) = History::open(file, &id, &config.cwd, &config.model, redactor)?;
+                let (history, conversation) = if strict_lock {
+                    History::open_existing_strict(file, &id, &config.cwd, &config.model, redactor)?
+                } else if create {
+                    History::open(file, &id, &config.cwd, &config.model, redactor)?
+                } else {
+                    History::open_existing(file, &id, &config.cwd, &config.model, redactor)?
+                };
+                let history = history.with_endpoint(config.endpoint_name.clone(), config.endpoint_id.clone());
                 Self::with_history(id, config, history, conversation, wake, true, key_loader)
             }
-            None => Self::with_store(id, config, Conversation::empty(), None, wake, true, key_loader),
+            None => Self::with_store(
+                id,
+                config,
+                Conversation::empty(),
+                None,
+                wake,
+                true,
+                key_loader,
+                &std::collections::HashSet::new(),
+            ),
         }
     }
 
@@ -796,7 +897,16 @@ impl Session {
         if file.writer_status().is_ok() {
             Self::recover_results(&file, &mut conversation)?;
         }
-        Self::with_store(id, config, conversation, Some(file), wake, defer_client, key_loader)
+        Self::with_store(
+            id,
+            config,
+            conversation,
+            Some(file),
+            wake,
+            defer_client,
+            key_loader,
+            &std::collections::HashSet::new(),
+        )
     }
 
     fn recover_results(history: &History, conversation: &mut Conversation) -> anyhow::Result<()> {
@@ -823,7 +933,6 @@ impl Session {
     }
 
     /// Changes models while retaining the writer. A failed rebuild leaves the old session usable.
-    /// Changes models while retaining the writer. A failed rebuild leaves the old session usable.
     /// `key_loader` reads the key of the endpoint chosen: the new session's key, client and
     /// redaction all come from it, so nothing of the endpoint before remains.
     pub fn reopen_file(
@@ -833,43 +942,92 @@ impl Session {
         key_loader: Option<KeyLoader>,
     ) -> anyhow::Result<Session> {
         anyhow::ensure!(crate::redact::Redactor::can_hide(&config.api_key), crate::redact::RESERVED_KEY);
-        let file = self.inner.file.as_ref().ok_or_else(|| anyhow::anyhow!("The session has no history file."))?;
-        // The call budget goes along: what was used, and that Stop holds.
-        config.calls = Some(self.inner.calls.clone());
+        // Exhaustively destructure Inner so any new field forces an explicit carry/wait/drop choice.
+        let Inner {
+            caller: _,          // dropped: replacement tab session is always a parent session
+            handover: _,        // dropped: bound handover belongs to the old session's destination
+            id,                 // carried: same session id
+            config: old_config, // carried below: capture_scope, command_output, refused_reasoning
+            cwd_id: old_cwd_id, // compared against new folder's identity before carrying bash approvals
+            keys: _,            // dropped: rebuilt for the new endpoint/key
+            key_loader: _,      // dropped: replaced by incoming key_loader
+            used: _,            // carried via file.replace_writer's merged redactor
+            store: _,           // carried via history file reload
+            tools: old_tools,   // carried: running shells handed over + bash_approvals.remembered copied
+            events: _,          // dropped: old pane's event channel ends with old port
+            turn: _,            // dropped: switch_model requires !state.running
+            state: _,           // carried/waited for via switch_model's exhaustive State destructuring
+            close_cancel: _,    // dropped: old session's in-flight title is cancelled on replacement
+            turn_done: _,       // dropped: switch_model requires !state.running
+            file,               // carried via file.replace_writer
+            undo: _,            // carried: staged undo reloaded from history file
+            subagents: _,       // waited for: window waits for active children before switching
+            temp_undo: _,       // dropped: file-backed sessions always have temp_undo == false
+            titling: _,         // dropped: derived from file.title().is_some() in with_store
+            notes: _,           // carried by Meter::inherit_notices -> inherit_instruction_notes
+            streamed_saved: _,   // dropped: switch_model requires !state.running
+            unsaved,             // carried: copied to replacement session below
+            calls,               // carried: shared call budget and Stop flag via config.calls
+            effective_window: _, // recomputed for destination endpoint/model
+        } = &*self.inner;
+        let file = file.as_ref().ok_or_else(|| anyhow::anyhow!("The session has no history file."))?;
+        config.calls = Some(calls.clone());
         let cwd = config.cwd.clone();
         let model = config.model.clone();
         let catalogue = config.catalogue().to_owned();
-        config.capture_scope.clone_from(&self.inner.config.capture_scope);
-        config.command_output.clone_from(&self.inner.config.command_output);
-        config.refused_reasoning.clone_from(&self.inner.config.refused_reasoning);
+        config.capture_scope.clone_from(&old_config.capture_scope);
+        config.command_output.clone_from(&old_config.command_output);
+        config.refused_reasoning.clone_from(&old_config.refused_reasoning);
         // No wake or publication can slip between the final save and opening the file again.
         let incoming = config.api_key.clone();
         let deferred = key_loader.is_some() && incoming.is_empty();
+        let same_folder_path = cwd == old_config.cwd;
         let session = self
-            .switch_model(&incoming, deferred, || {
+            .switch_model(&incoming, deferred, same_folder_path, |skip_live| {
                 file.replace_writer(
                     &model,
                     &cwd,
+                    config.endpoint_name.clone(),
+                    config.endpoint_id.clone(),
                     crate::redact::Redactor::new(&config.api_key),
                     |history, conversation| {
                         history.set_catalogue(&catalogue);
                         Self::with_store(
-                            self.inner.id.clone(),
+                            id.clone(),
                             config,
                             conversation,
                             Some(Arc::new(history)),
                             wake,
                             key_loader.is_some(),
                             key_loader,
+                            skip_live,
                         )
                     },
                 )
                 .map_err(|e| e.to_string())
             })
             .map_err(anyhow::Error::msg)?;
-        session.inner.bash_approvals().lock().unwrap().remembered =
-            self.inner.bash_approvals().lock().unwrap().remembered.clone();
-        *session.inner.unsaved.lock().unwrap() = self.inner.unsaved.lock().unwrap().clone();
+        // Blocker 7: carry in-memory remembered bash approvals ONLY when BOTH path AND the stored
+        // filesystem directory identity captured when the old session opened match the new folder
+        // (fail closed if identity is unavailable or if the directory at that path was replaced).
+        let same_folder = cwd == old_config.cwd
+            && old_cwd_id
+                .as_deref()
+                .zip(claude_switch_core::config::permission_folder_key(&cwd).as_deref())
+                .is_some_and(|(a, b)| a == b);
+        if same_folder {
+            session.inner.bash_approvals().lock().unwrap().remembered =
+                old_tools.cx.bash_approvals.as_ref().unwrap().lock().unwrap().remembered.clone();
+        }
+        *session.inner.unsaved.lock().unwrap() = unsaved.lock().unwrap().clone();
+        // Section 5: persist explicit endpoint/model selection on switch so reopening after an
+        // API error or undo stays on the selected service.
+        let endpoint_changed = session.inner.config.model != old_config.model
+            || session.inner.config.endpoint_name != old_config.endpoint_name
+            || session.inner.config.endpoint_id != old_config.endpoint_id;
+        if endpoint_changed && let Some(file) = &session.inner.file {
+            let _ = file.record_endpoint_selection();
+        }
         Ok(session)
     }
 
@@ -931,7 +1089,13 @@ impl Session {
         let known = records.len();
         if self.inner.config.wake {
             crate::news::legacy(&mut conversation, &mut records);
-            self.inner.tools.context().shells.restore(cx, self.inner.store.clone(), records, known);
+            self.inner.tools.context().shells.restore(
+                cx,
+                self.inner.store.clone(),
+                records,
+                known,
+                &std::collections::HashSet::new(),
+            );
         }
         let title = file.title();
         self.inner.store.reload(
@@ -964,6 +1128,7 @@ impl Session {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn with_store(
         id: String,
         mut config: Config,
@@ -972,6 +1137,7 @@ impl Session {
         wake: Wake,
         defer_client: bool,
         key_loader: Option<KeyLoader>,
+        skip_live: &std::collections::HashSet<String>,
     ) -> anyhow::Result<Session> {
         // What the session loads by itself (instructions, skills) is checked against the tools'
         // rules, so the context comes first.
@@ -1047,6 +1213,7 @@ impl Session {
             .capture_scope
             .get_or_insert_with(|| crate::tools::capture_space::session_scope(file.as_deref().map(History::path)));
         let mut cx = cx
+            .with_session_id(id.clone(), config.child)
             .with_capture_scope(scope)
             .with_read_images(config.supports_pictures())
             .with_undo(undo.clone())
@@ -1064,7 +1231,11 @@ impl Session {
         if let Some((parent_undo, anchor)) = &config.parent_undo {
             cx = cx.with_parent_undo(parent_undo.clone(), anchor.clone());
         }
-        cx.shells.mask_output(used.clone());
+        if let Some((parent_shells, task_call, task_launch)) = &config.child_shells {
+            cx = cx.with_child_shells(parent_shells.clone(), task_call.clone(), task_launch.clone());
+        } else {
+            cx.shells.mask_output(used.clone());
+        }
         cx.read_files.clone_from(&config.read_files);
         // Read before the context is the tools': through its checks, and before it is moved.
         let skills = crate::skills::load(&cx, &config.cwd, config.claude_home.as_deref(), config.own_folder.as_deref());
@@ -1105,7 +1276,7 @@ impl Session {
         tools = tools.without(&config.tools_without);
         let tools = Arc::new(tools);
         if config.wake && writable {
-            tools.context().shells.restore(tools.context(), store.clone(), records, known);
+            tools.context().shells.restore(tools.context(), store.clone(), records, known, skip_live);
         }
         if let Some(s) = &subagents {
             let events = events.clone();
@@ -1143,9 +1314,11 @@ impl Session {
         }
         let state = Arc::new(Mutex::new(state));
         let titling = Arc::new(AtomicBool::new(file.as_ref().is_some_and(|f| f.title().is_some())));
+        let cwd_id = claude_switch_core::config::permission_folder_key(&config.cwd);
         let inner = Arc::new(Inner {
             id,
             config,
+            cwd_id,
             keys: Mutex::new(crate::session::keys::Keys {
                 capture: client.clone().map(|client| Arc::new(crate::compaction::Capture::new(client, used.clone()))),
                 client,
@@ -1156,9 +1329,11 @@ impl Session {
             used,
             store,
             tools,
-            turn: Mutex::new(Turn { budget: Arc::new(Budget::new(events.clone())), verified: None }),
+            turn: Mutex::new(Turn { budget: Arc::new(Budget::new(events.clone(), state.clone())), verified: None }),
             events,
             state,
+            close_cancel: CancellationToken::new(),
+            turn_done: Condvar::new(),
             file,
             undo,
             temp_undo,
@@ -1172,12 +1347,14 @@ impl Session {
             caller,
             effective_window,
         });
-        let this = Arc::downgrade(&inner);
-        inner.tools.context().shells.set_notify(Arc::new(move || {
-            let Some(inner) = this.upgrade() else { return };
-            inner.events.push([Event::Shells]);
-            inner.wake_soon();
-        }));
+        if !inner.config.child {
+            let this = Arc::downgrade(&inner);
+            inner.tools.context().shells.set_notify(Arc::new(move || {
+                let Some(inner) = this.upgrade() else { return };
+                inner.events.push([Event::Shells]);
+                inner.wake_soon();
+            }));
+        }
         Ok(Session { inner, owner: true })
     }
 
@@ -1279,9 +1456,13 @@ impl Session {
         let messages = conversation.messages();
         let at = messages.iter().position(|m| m.id.as_deref() == Some(message_id));
         let staged = self.inner.undo.stage(message_id, &prompts, files)?;
-        // The subagents the undone turns started go with them.
-        if let (Some(at), Some(children)) = (at, &self.inner.subagents) {
-            children.discard_from(at);
+        // The subagents the undone turns started go with them, along with any background shells
+        // they started (including after a model switch or MCP restart).
+        if let Some(at) = at {
+            if let Some(children) = &self.inner.subagents {
+                children.discard_from(at);
+            }
+            self.inner.tools.context().shells.kill_undone_child_shells(&messages[at..]);
         }
         Ok(staged)
     }
@@ -1302,6 +1483,7 @@ impl Session {
         }
         confirmed(self.staged().as_ref())?;
         let left = self.inner.undo.redo(restore_files);
+        self.inner.tools.context().shells.clear_undone_launches();
         // News waited while the undo was staged.
         self.inner.wake_soon();
         left
@@ -1402,6 +1584,26 @@ impl Session {
         Ok(self.version())
     }
 
+    /// Preflight for an in-place same-file replacement (model switch, folder move, or MCP restart),
+    /// which preserves any staged undo across the rebuild.
+    /// When `carry_calls` is true (same-folder model switch), running background MCP/worker calls
+    /// are carried across the rebuild instead of blocking it.
+    pub fn prepare_switch(&self, carry_calls: bool) -> Result<(), String> {
+        let (state, _) = self.action_state().map_err(|e| e.to_string())?;
+        if state.running || !state.asking.is_empty() {
+            return Err("Wait for the turn to finish.".into());
+        }
+        if !carry_calls && self.has_running_calls() {
+            return Err("Wait for the background tool call to finish.".into());
+        }
+        self.flush_results()
+    }
+
+    /// Whether any background MCP/worker call is currently running on this session.
+    pub fn has_running_calls(&self) -> bool {
+        self.inner.tools.context().shells.has_running_calls()
+    }
+
     /// A deterministic worker wait for the offscreen handover tests.
     #[cfg(feature = "fake")]
     pub fn fake_worker(&self, job: &str) -> impl FnOnce() + use<> {
@@ -1420,6 +1622,33 @@ impl Session {
         move || {
             tx.send(()).unwrap();
         }
+    }
+
+    /// A deterministic, cancellable worker wait for randomised and lifecycle tests.
+    #[cfg(feature = "fake")]
+    pub fn fake_worker_cancellable(&self, job: &str) -> (String, Box<dyn FnOnce() + Send>) {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let cancel = CancellationToken::new();
+        let wait_cancel = cancel.clone();
+        let report = format!("REPORT_{job}");
+        let id = self.inner.tools.context().shells.add_call(
+            "",
+            ("w".into(), "result".into(), serde_json::json!({"job":job})),
+            0,
+            cancel,
+            move |_| async move {
+                tokio::select! {
+                    _ = wait_cancel.cancelled() => ("cancelled".into(), true),
+                    _ = rx => (report, false),
+                }
+            },
+        );
+        (
+            id,
+            Box::new(move || {
+                let _ = tx.send(());
+            }),
+        )
     }
 
     #[cfg(feature = "fake")]
@@ -1530,9 +1759,9 @@ impl Session {
         self.inner.file.clone()
     }
 
-    /// The session's background shells, oldest first.
-    pub fn shells(&self) -> Vec<crate::tools::shells::ShellInfo> {
-        self.inner.tools.context().shells.list()
+    /// The exact path of the history file owned by this session (never rebuilt from folder marks).
+    pub fn history_path(&self) -> Option<std::path::PathBuf> {
+        self.inner.file.as_ref().map(|h| h.path().to_path_buf())
     }
 
     /// True when finished background work still waits to be delivered to the model (for example
@@ -1549,9 +1778,46 @@ impl Session {
         self.inner.may_wake(&state) && self.inner.undo.staged().is_none()
     }
 
-    /// Ends every background shell that still runs.
+    /// True when this session owns a real OS exclusive writer lock on its history file.
+    pub fn has_exclusive_lock(&self) -> bool {
+        self.inner.file.as_ref().is_some_and(|h| h.has_exclusive_lock())
+    }
+
+    /// Simulates an unsupported-lock filesystem (`Writer::Active` without an OS lock) for tests.
+    #[cfg(any(test, feature = "fake"))]
+    pub fn drop_lock_for_test(&self) {
+        if let Some(h) = &self.inner.file {
+            h.drop_lock_for_test();
+        }
+    }
+
+    #[cfg(any(test, feature = "fake"))]
+    pub fn fail_reopen_for_test(&self, fail: bool) {
+        if let Some(h) = &self.inner.file {
+            h.fail_reopen_for_test(fail);
+        }
+    }
+
+    /// The session's background shells, oldest first. A subagent sees only its own entries;
+    /// the parent (and user panel) sees all.
+    pub fn shells(&self) -> Vec<crate::tools::shells::ShellInfo> {
+        self.inner.tools.context().shells.list_for(self.inner.shell_owner_filter())
+    }
+
+    /// Ends every background shell that still runs (for a child, only its own entries).
     pub fn end_shells(&self) {
-        self.inner.tools.context().shells.end_all();
+        self.inner.tools.context().shells.end_all_for(self.inner.shell_owner_filter());
+    }
+
+    /// The active fingerprint of configured MCP server `name`, used to bind persisted "Always"
+    /// MCP grants to the exact server definition (B20).
+    pub fn server_fingerprint(&self, name: &str) -> Option<String> {
+        if let Some(m) = &self.inner.config.shared_mcp
+            && let Some(s) = m.snapshot().into_iter().find(|s| s.spec.name == name)
+        {
+            return Some(s.spec.fingerprint());
+        }
+        self.inner.config.mcp_servers.iter().find(|s| s.name == name).map(crate::mcp::ServerSpec::fingerprint)
     }
 
     /// The tools offered to the model, by name; the MCP servers' are known once they started.
@@ -1581,19 +1847,41 @@ impl Session {
     }
 
     /// No wake or publication can slip between the final save and opening
-    /// the file again. On failure the old session retains ownership. Running
-    /// background shells/calls and live MCP connections carry over into the
-    /// reopened session so model changes work while background calls run.
+    /// the file again. Running background shell commands (and, for same-folder
+    /// model switches, running MCP/worker calls and live matching MCP connections)
+    /// are handed over to the replacement while the source ledger stays sealed.
+    /// On failure the old session retains ownership and its running work.
     fn switch_model(
         &self,
         incoming: &crate::Secret,
         deferred: bool,
-        open: impl FnOnce() -> Result<Session, String>,
+        carry_calls: bool,
+        open: impl FnOnce(&std::collections::HashSet<String>) -> Result<Session, String>,
     ) -> Result<Session, String> {
         let (mut state, _) = self.action_state().map_err(|e| e.to_string())?;
-        if state.running || !state.asking.is_empty() {
+        // Exhaustively destructure State so any new field forces an explicit carry/wait/drop choice.
+        let State {
+            running,              // waited for: checked below
+            cancel: _,            // dropped: no turn is running
+            idle_summary: _,      // waited for: window waits while live.writing()
+            suggestion_cancel: _, // dropped: old session's in-flight suggestion is cancelled below
+            stop_generation: _,   // dropped: fresh stop generation on replacement
+            queue: _,             // dropped: no turn is running / empty at rest
+            asking,               // waited for: checked below
+            quiet,                // carried: copied to replacement after redirect_running
+            handing_over: _,      // waited for: window waits while live.writing()
+            closed: _,            // dropped: old session is marked closed once open succeeds
+            answered: _,          // dropped: no turn is running
+            switching: _,         // carried by window's Meter::transfer_to into replacement
+            selection_invalid: _, // carried by window's Meter::transfer_to into replacement
+        } = &*state;
+        if *running || !asking.is_empty() {
             return Err("Wait for the turn to finish.".into());
         }
+        if self.has_active_children() {
+            return Err("Wait for the subagents to finish.".into());
+        }
+        let quiet = *quiet;
         let shells = &self.inner.tools.context().shells;
         let mut sealed = shells.sealed.lock().unwrap();
         self.protect_key(incoming);
@@ -1604,8 +1892,10 @@ impl Session {
         if !deferred {
             self.inner.save_news()?;
         }
+        let running_work = if carry_calls { shells.running_same_session() } else { shells.running_commands() };
+        let skip_live: std::collections::HashSet<String> = running_work.iter().map(|b| b.id().to_owned()).collect();
         let _edit = self.inner.undo.edits.lock().unwrap();
-        let next = match open() {
+        let next = match open(&skip_live) {
             Ok(next) => next,
             Err(error) => {
                 // The saved notice still belongs to the old session. It can
@@ -1616,15 +1906,24 @@ impl Session {
                 return Err(error);
             }
         };
-        next.keep_out(&self.inner.redactor());
-        if let (Some(old), Some(new)) = (&self.inner.config.shared_mcp, &next.inner.config.shared_mcp) {
+        if carry_calls
+            && let (Some(old), Some(new)) = (&self.inner.config.shared_mcp, &next.inner.config.shared_mcp)
+        {
             new.inherit(old);
         }
-        shells.adopt_same_session(next.inner.tools.context());
-        next.inner.state.lock().unwrap().quiet = state.quiet;
+        // Redirect running work on the same history file while next.state.quiet is still true
+        // and source is sealed, keeping launch identity, capture references, and read offsets.
+        shells.redirect_running(next.inner.tools.context(), running_work);
+        next.inner.state.lock().unwrap().quiet = quiet;
         *sealed = true;
         state.closed = true;
-        next.inner.wake_soon();
+        std::mem::take(&mut state.suggestion_cancel).cancel();
+        self.inner.close_cancel.cancel();
+        drop(sealed);
+        drop(state);
+        if let Some(s) = &self.inner.subagents {
+            s.close_all(true);
+        }
         Ok(next)
     }
 
@@ -1640,6 +1939,9 @@ impl Session {
     /// notice before its first prompt, with its own copy of the output.
     pub fn handover_to(&self, basis: u64, next: &Session) -> Result<(), String> {
         let mut state = self.inner.at_rest().ok_or("Wait for the turn to finish.")?;
+        if self.has_active_children() {
+            return Err("Wait for the subagents to finish.".into());
+        }
         self.writer_status()?;
         next.writer_status()?;
         if self.version() != basis || self.inner.undo.staged().is_some() {
@@ -1663,6 +1965,12 @@ impl Session {
         shells.adopt_running(next.inner.tools.context(), running);
         *sealed = true;
         state.closed = true;
+        self.inner.close_cancel.cancel();
+        drop(sealed);
+        drop(state);
+        if let Some(s) = &self.inner.subagents {
+            s.close_all(true);
+        }
         Ok(())
     }
 
@@ -1695,6 +2003,18 @@ impl Session {
         self.inner.subagents.as_ref().map(|s| s.list()).unwrap_or_default()
     }
 
+    /// Whether any subagent of this session is waiting, running, or asking.
+    pub fn has_active_children(&self) -> bool {
+        self.inner.subagents.as_ref().is_some_and(|s| s.has_active())
+    }
+
+    /// Stops all active subagents of this session without pausing or stopping the parent turn.
+    pub fn stop_children(&self) {
+        if let Some(s) = &self.inner.subagents {
+            s.stop_all();
+        }
+    }
+
     /// A subagent's session, to show its conversation.
     pub fn child(&self, id: &str) -> Option<Arc<Session>> {
         self.inner.subagents.as_ref()?.session(id)
@@ -1710,6 +2030,13 @@ impl Session {
 
     pub fn answer_child_card(&self, child: &str, call: &str, policy: Option<&str>, answer: Answer) -> bool {
         self.inner.subagents.as_ref().is_some_and(|s| s.answer_card(child, call, policy, answer))
+    }
+
+    pub fn allow_child_by_rule(&self, child: &str, call: &str) -> bool {
+        self.inner
+            .subagents
+            .as_ref()
+            .is_some_and(|s| s.finish_card(child, call, |session| session.allow_pending_by_rule(call)))
     }
 
     /// How many subagents may run at once.
@@ -1766,11 +2093,20 @@ impl Session {
             self.inner.titling.store(false, Ordering::Release);
             return;
         }
+        let stop_cancel = state.idle_summary.clone();
         drop(state);
         let inner = self.inner.clone();
         let titling = self.inner.titling.clone();
+        let close_cancel = self.inner.close_cancel.clone();
         let weak = Arc::downgrade(&inner);
         crate::runtime::get().spawn(async move {
+            if close_cancel.is_cancelled() {
+                return;
+            }
+            if stop_cancel.is_cancelled() {
+                titling.store(false, Ordering::SeqCst);
+                return;
+            }
             // Its own client, outside the conversation's: under the session's name, this one-off
             // history would end the gateway's kept process and its cache. With the key in use,
             // as the turn's own request has it; a key not there yet is tried again later.
@@ -1781,11 +2117,27 @@ impl Session {
                     return;
                 }
             };
-            let Ok(client) = provider::build(&config) else { return };
-            let ask = Message::user().with_text(inner.redactor().text(&prompt).into_owned());
-            drop(inner);
-            let Ok((reply, _)) = client.provider.complete(&client.model, TITLER, &[ask], &[]).await else {
+            if close_cancel.is_cancelled() {
                 return;
+            }
+            if stop_cancel.is_cancelled() {
+                titling.store(false, Ordering::SeqCst);
+                return;
+            }
+            let Ok(client) = provider::build(&config) else { return };
+            let asks = [Message::user().with_text(inner.redactor().text(&prompt).into_owned())];
+            drop(inner);
+            let reply = tokio::select! {
+                biased;
+                _ = close_cancel.cancelled() => return,
+                _ = stop_cancel.cancelled() => {
+                    titling.store(false, Ordering::SeqCst);
+                    return;
+                }
+                res = client.provider.complete(&client.model, TITLER, &asks, &[]) => match res {
+                    Ok((reply, _)) => reply,
+                    Err(_) => return,
+                },
             };
             // Only the session that asked still holds its file: one that was replaced on a model
             // change, or that another program wrote to, stays as it is.
@@ -1794,6 +2146,7 @@ impl Session {
             let state = inner.state.lock().unwrap();
             let file = inner.file.as_ref();
             if !state.closed
+                && !stop_cancel.is_cancelled()
                 && file.is_some_and(|file| file.is_current().unwrap_or(false) && file.set_title(&title).is_ok())
             {
                 drop(state);
@@ -1989,6 +2342,11 @@ impl Session {
     pub(crate) fn used_keys(&self) -> crate::redact::Redactor {
         self.inner.redactor()
     }
+
+    #[cfg(test)]
+    pub(crate) fn tools_context_for_test(&self) -> Arc<Context> {
+        self.inner.tools.context().clone()
+    }
     /// Called by the opening worker before publishing a saved-key tab.
     pub fn prepare_credentials(&self) -> Result<Config, String> {
         self.inner.prepare()
@@ -2030,7 +2388,8 @@ impl Session {
             return Ok(false);
         }
         let (mut state, _) = action?;
-        if state.closed || (idle_only && (state.running || !self.inner.may_continue(&state))) {
+        if state.closed || state.selection_invalid || (idle_only && (state.running || !self.inner.may_continue(&state)))
+        {
             return Ok(false);
         }
         match (self.staged().as_ref(), confirmed) {
@@ -2077,10 +2436,54 @@ impl Session {
 
     /// Answers the card only if its displayed policy still matches the pending decision.
     pub fn answer_card(&self, id: &str, policy: Option<&str>, answer: Answer, on_answer: impl FnOnce()) -> bool {
+        self.finish_card(id, policy, answer, false, on_answer)
+    }
+
+    /// A rule changed while the approval step was paused. Recheck the original
+    /// request under the same state lock as a click, never the displayed text.
+    pub fn allow_pending_by_rule(&self, id: &str) -> bool {
+        self.finish_card(id, self.bash_approval_label(id), Answer::Once, true, || {})
+    }
+
+    fn finish_card(
+        &self,
+        id: &str,
+        policy: Option<&str>,
+        answer: Answer,
+        by_rule: bool,
+        on_answer: impl FnOnce(),
+    ) -> bool {
         let mut state = self.inner.state.lock().unwrap();
         let Some(at) = state.asking.iter().position(|a| a == id) else { return false };
         let scope = {
-            let _rules = self.inner.config.rules.read().unwrap();
+            let config = &self.inner.config;
+            let rules = config.rules.read().unwrap();
+            if by_rule {
+                if config.refuse_tools || config.unattended.is_some() {
+                    return false;
+                }
+                let Some(call) =
+                    crate::approval::pending(&self.inner.store.snapshot()).into_iter().find(|a| a.id == id)
+                else {
+                    return false;
+                };
+                let server_fps: Vec<(&str, String)> =
+                    config.mcp_servers.iter().map(|s| (s.name.as_str(), s.fingerprint())).collect();
+                if !rules.allows_call(
+                    &config.cwd,
+                    &call.name,
+                    &call.input,
+                    server_fps.iter().map(|(s, fp)| (*s, fp.as_str())),
+                ) {
+                    return false;
+                }
+                if call.name == crate::tools::bash::NAME && policy.is_none() {
+                    return false;
+                }
+                if matches!(call.name.as_str(), "Write" | "Edit") {
+                    self.inner.tools.cx.folder_calls().lock().unwrap().insert(id.into());
+                }
+            }
             let mut approvals = self.inner.bash_approvals().lock().unwrap();
             let scope = approvals.waiting.get(id);
             if scope.map(crate::bash_approval::Scope::label) != policy
@@ -2134,7 +2537,8 @@ impl Session {
             if answer == Answer::ForSession && !approvals.remembered.contains(&scope) {
                 approvals.remembered.push(scope.clone());
             }
-            approvals.ready.insert(id.to_owned(), crate::bash_approval::Ready::ByAnswer(scope));
+            use crate::bash_approval::Ready;
+            approvals.ready.insert(id.to_owned(), if by_rule { Ready::ByRule(scope) } else { Ready::ByAnswer(scope) });
         }
         on_answer();
         if !state.asking.is_empty() {
@@ -2171,39 +2575,50 @@ impl Session {
     /// An automatic idle writer can overlap a later turn. Stop cancels both,
     /// even if a new prompt immediately reopens automatic admission.
     pub fn idle_summary_cancel(&self) -> CancellationToken {
-        self.inner.state.lock().unwrap().idle_summary.clone()
+        let state = self.inner.state.lock().unwrap();
+        if state.closed { self.inner.close_cancel.clone() } else { state.idle_summary.clone() }
+    }
+
+    /// Cancelled when this session closes (tab close, app exit, or replacement), so in-flight
+    /// manual summary requests abort immediately.
+    pub fn close_cancel(&self) -> CancellationToken {
+        self.inner.close_cancel.clone()
     }
 
     /// Stops the running turn, or leaves the calls that wait for an answer unrun. Messages waiting
     /// behind the turn come back as [`Event::Unsent`]. Work that runs then waits for the user's
     /// next saved message (`Shells::pause_running`); so does all automatic work (`Calls::stopped`).
     pub fn stop(&self) {
-        std::mem::take(&mut self.inner.state.lock().unwrap().idle_summary).cancel();
         if self.inner.config.wake {
             self.inner.tools.context().shells.pause_running();
         }
+        let asking = {
+            let mut state = self.inner.state.lock().unwrap();
+            std::mem::take(&mut state.idle_summary).cancel();
+            std::mem::take(&mut state.suggestion_cancel).cancel();
+            state.stop_generation = state.stop_generation.wrapping_add(1);
+            if let Some(cancel) = &state.cancel {
+                cancel.cancel();
+            }
+            if self.inner.caller == Caller::Parent {
+                self.inner.calls.stopped.store(true, Ordering::Release);
+            }
+            state.quiet = true;
+            let unsent: Vec<_> = state.queue.drain(..).map(Submission::unsent).collect();
+            let asking = !std::mem::take(&mut state.asking).is_empty() && !state.running;
+            if asking {
+                state.running = true;
+            }
+            if !unsent.is_empty() {
+                self.inner.events.queue(Event::Unsent(unsent));
+            }
+            asking
+        };
+        // Stop children AFTER cancelling `state.cancel` and setting `calls.stopped` so a
+        // racing `Subagents::start` cannot slip in between `stop_all()` and `cancel.cancel()`.
         if let Some(s) = &self.inner.subagents {
             s.stop_all();
         }
-        let mut state = self.inner.state.lock().unwrap();
-        std::mem::take(&mut state.suggestion_cancel).cancel();
-        state.stop_generation = state.stop_generation.wrapping_add(1);
-        if let Some(cancel) = &state.cancel {
-            cancel.cancel();
-        }
-        if self.inner.caller == Caller::Parent {
-            self.inner.calls.stopped.store(true, Ordering::Release);
-        }
-        state.quiet = true;
-        let unsent: Vec<_> = state.queue.drain(..).map(Submission::unsent).collect();
-        let asking = !std::mem::take(&mut state.asking).is_empty() && !state.running;
-        if asking {
-            state.running = true;
-        }
-        if !unsent.is_empty() {
-            self.inner.events.queue(Event::Unsent(unsent));
-        }
-        drop(state);
         self.inner.events.wake();
         if asking {
             let inner = self.inner.clone();
@@ -2285,8 +2700,52 @@ impl Session {
 
     /// The window is moving the tab to another model (`pending`): automatic work waits for it.
     pub fn switching(&self, pending: bool) {
-        self.inner.state.lock().unwrap().switching = pending;
-        if !pending {
+        let wake = {
+            let mut state = self.inner.state.lock().unwrap();
+            state.switching = pending;
+            !state.suspended()
+        };
+        if wake {
+            self.inner.wake_soon();
+        }
+    }
+
+    /// The tab's pending model pick was invalidated (`invalid`): keep the session suspended for
+    /// automatic and new requests until the user chooses a destination again.
+    pub fn selection_invalid(&self, invalid: bool) {
+        let (unsent, wake) = {
+            let mut state = self.inner.state.lock().unwrap();
+            state.selection_invalid = invalid;
+            if invalid {
+                std::mem::take(&mut state.idle_summary).cancel();
+                let unsent: Vec<_> = state.queue.drain(..).map(Submission::unsent).collect();
+                (unsent, false)
+            } else {
+                (Vec::new(), !state.suspended())
+            }
+        };
+        if !unsent.is_empty() {
+            self.inner.events.queue(Event::Unsent(unsent));
+            self.inner.events.wake();
+        }
+        if wake {
+            self.inner.wake_soon();
+        }
+    }
+
+    /// Whether the session is suspended by a pending model switch or an invalidated selection.
+    pub fn is_suspended(&self) -> bool {
+        self.inner.state.lock().unwrap().suspended()
+    }
+
+    /// Whether an invalidated model pick is suspending this session.
+    pub fn is_selection_invalid(&self) -> bool {
+        self.inner.state.lock().unwrap().selection_invalid
+    }
+
+    /// Rechecks pending background completions once a replacement session's gate is settled.
+    pub fn recheck_wake(&self) {
+        if !self.is_suspended() {
             self.inner.wake_soon();
         }
     }
@@ -2448,20 +2907,109 @@ impl Session {
         self.inner.own_config().map(|_| ())
     }
 
-    pub(crate) fn resume_on(&self, anchor: Option<String>) {
-        self.inner.tools.context().resume_on(anchor);
+    pub(crate) fn resume_on(&self, anchor: Option<String>, child_call: Option<(String, Option<String>)>) {
+        let cx = self.inner.tools.context();
+        cx.resume_on(anchor);
+        if let Some((call, launch)) = child_call {
+            cx.set_child_call(call, launch);
+        }
     }
 
-    /// A subagent the undo made final is over. Its turn stops and it shows no conversation.
+    /// A subagent the undo made final is over. Its turn stops and its own background work ends.
     pub(crate) fn discard_child(&self) {
         self.stop();
-        self.inner.state.lock().unwrap().closed = true;
+        self.close_owned(true);
+    }
+
+    pub(crate) fn close_child(&self, background: bool) {
+        self.close_owned(background);
     }
 
     /// A number that changes whenever the conversation does, so the window rebuilds its view
     /// only then.
     pub fn version(&self) -> u64 {
         self.inner.store.version()
+    }
+
+    pub(crate) fn is_closed(&self) -> bool {
+        self.inner.state.lock().unwrap().closed
+    }
+
+    /// Explicitly closes this session so a background worker still holding an `Arc<Session>`
+    /// cannot wake it or keep its background commands, calls, or subagents alive after its tab
+    /// is closed. Runs the unified close sequence with blocking work off the caller thread.
+    pub fn close(&self) {
+        if !self.owner {
+            return;
+        }
+        self.close_owned(true);
+    }
+
+    /// Unified close sequence used by tab close, app exit, update restart, and Drop:
+    /// 1. Stop accepting new work (late registrations are refused and ended).
+    /// 2. Cancel requests in progress (idle summary, active turn, in-flight title; window cancels
+    ///    manual summary jobs and side questions).
+    /// 3. End children.
+    /// 4. End still-running process trees and MCP calls (leaving already-exited commands draining).
+    /// 5. Bounded drain of ended/interrupted commands.
+    /// 6. Checkpoint owned commands (whether parent was idle or busy) and save idle news.
+    /// 7. Seal the ledger.
+    /// 8. Release the history writer.
+    ///
+    /// When `background` is true, steps 4-8 run on a tracked blocking worker (`wait_closing`)
+    /// so nothing blocks the window thread. Successful replacements already set `state.closed`
+    /// and moved live work, so they return immediately.
+    fn close_owned(&self, background: bool) {
+        let (was_closed, was_running, had_asks) = {
+            let mut state = self.inner.state.lock().unwrap();
+            let was_closed = state.closed;
+            let was_running = state.running;
+            let had_asks = !std::mem::take(&mut state.asking).is_empty();
+            state.closed = true;
+            // Step 2: cancel requests in progress (summary, active turn, in-flight title).
+            // Never call close_asks() here: ordinary close preserves unanswered parent permission
+            // questions in history for reopen (only explicit Stop writes interrupted results).
+            self.inner.close_cancel.cancel();
+            std::mem::take(&mut state.idle_summary).cancel();
+            std::mem::take(&mut state.suggestion_cancel).cancel();
+            if let Some(cancel) = &state.cancel {
+                cancel.cancel();
+            }
+            // A closing child parked without a running turn (e.g. waiting on an ask) must still
+            // deliver a final Idle event so its driver task in Subagents::run_child always exits.
+            if self.inner.config.child && !was_running && !was_closed {
+                self.inner.events.queue(Event::Idle(End::Stopped));
+            }
+            (was_closed, was_running, had_asks)
+        };
+        if self.inner.config.child && !was_running && !was_closed {
+            self.inner.events.wake();
+        }
+        if was_closed {
+            // Successful replacements (switch_model / handover_to) already moved live work
+            // and sealed/closed this session; repeated close()/Drop is a no-op.
+            return;
+        }
+        // Register the closing path synchronously before spawning the background close worker so
+        // an immediate reopen waits for close to flush and release the writer instead of reading
+        // an incomplete or read-only history.
+        let closing_path = self.inner.file.as_ref().map(|f| crate::history::ClosingPath::enter(f.path()));
+        // Step 1: stop accepting new work before ending children or draining.
+        // A child shares its parent's `shells` ledger and never closes or seals it.
+        if !self.inner.config.child {
+            self.inner.tools.context().shells.begin_close();
+        }
+        // Step 3: end children (running and finished) with the same unified close sequence.
+        if let Some(s) = &self.inner.subagents {
+            s.close_all(background);
+        }
+        let inner = self.inner.clone();
+        let finish = move || inner.finish_close(was_running, had_asks, closing_path);
+        if background {
+            crate::tools::shells::run_closing(finish);
+        } else {
+            finish();
+        }
     }
 }
 
@@ -2470,39 +3018,133 @@ impl Drop for Session {
         if !self.owner {
             return;
         }
-        let mut state = self.inner.state.lock().unwrap();
-        state.closed = true;
-        if let Some(cancel) = &state.cancel {
-            cancel.cancel();
+        self.close_owned(false);
+    }
+}
+
+/// Maximum time close waits for a cancelled running turn's last writes before releasing the writer.
+const TURN_CLOSE_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
+/// Maximum time close waits for OS process-tree termination before proceeding to seal and release
+/// the history writer, so a stuck process end never holds the writer indefinitely.
+const KILL_CLOSE_WAIT: std::time::Duration = std::time::Duration::from_millis(500);
+
+fn interrupt_bounded(items: Vec<Arc<crate::tools::shells::Background>>, limit: std::time::Duration) {
+    let mut commands = Vec::new();
+    for item in items {
+        if item.is_command() {
+            item.mark_interrupted();
+            commands.push(item);
+        } else {
+            item.interrupt();
         }
-        if let Some(s) = &self.inner.subagents {
-            s.stop_all();
-        }
-        if !state.running
-            && let Some(file) = &self.inner.file
-        {
-            // An idle turn may still be waking the window. It has finished writing, so a
-            // reopen can claim ownership now even if that task still holds the last Inner.
-            let shells = &self.inner.tools.context().shells;
-            let mut sealed = shells.sealed.lock().unwrap();
-            if !*sealed && self.inner.config.wake && file.writer_status().is_ok() {
-                // A command whose process ended may still be draining its output. Its final
-                // record is written before the ledger is sealed and the writer let go.
-                sealed = shells.drain_ended(sealed, DRAIN);
-                if !*sealed {
-                    shells.checkpoint_commands();
-                    if state.asking.is_empty() && file.current() == Current::Same {
-                        let _ = self.inner.save_news();
-                    }
-                }
+    }
+    if commands.is_empty() {
+        return;
+    }
+    let done = Arc::new((Mutex::new(false), Condvar::new()));
+    let signal = done.clone();
+    if std::thread::Builder::new()
+        .name("cs-shell-interrupt".into())
+        .spawn(move || {
+            for item in commands {
+                item.interrupt();
             }
-            *sealed = true;
-            file.close_writer();
+            *signal.0.lock().unwrap() = true;
+            signal.1.notify_all();
+        })
+        .is_err()
+    {
+        return;
+    }
+    let deadline = std::time::Instant::now() + limit;
+    let mut finished = done.0.lock().unwrap();
+    while !*finished {
+        let now = std::time::Instant::now();
+        if now >= deadline {
+            break;
         }
+        let (guard, _) = done.1.wait_timeout(finished, deadline - now).unwrap_or_else(|e| e.into_inner());
+        finished = guard;
     }
 }
 
 impl Inner {
+    /// Steps 4-8 of the unified close sequence: end process trees/calls (bounded), wait boundedly
+    /// for a cancelled turn's last writes, bounded drain, flush/checkpoint owned commands (idle or
+    /// busy), seal, and release the writer. `_closing_path` drops last to wake any waiting reopen.
+    fn finish_close(&self, was_running: bool, had_asks: bool, _closing_path: Option<crate::history::ClosingPath>) {
+        if self.config.child {
+            // A child shares its parent's `shells` ledger: only wait boundedly for its own turn
+            // writes, flush its child history, and release its child file writer.
+            if was_running {
+                let deadline = std::time::Instant::now() + TURN_CLOSE_WAIT;
+                let mut state = self.state.lock().unwrap();
+                while state.running {
+                    let now = std::time::Instant::now();
+                    if now >= deadline {
+                        break;
+                    }
+                    let (guard, _) =
+                        self.turn_done.wait_timeout(state, deadline - now).unwrap_or_else(|e| e.into_inner());
+                    state = guard;
+                }
+            }
+            let _ = self.store.flush_results();
+            if let Some(file) = &self.file {
+                file.close_writer();
+            }
+            return;
+        }
+        let shells = &self.tools.context().shells;
+        let mut sealed = shells.sealed.lock().unwrap();
+        if !*sealed {
+            // Step 4: end still-running process trees and MCP calls without holding `sealed`,
+            // while leaving already-exited commands to drain their final output in Step 5.
+            let to_interrupt = shells.running_to_interrupt();
+            if !to_interrupt.is_empty() || was_running {
+                drop(sealed);
+                if !to_interrupt.is_empty() {
+                    interrupt_bounded(to_interrupt, KILL_CLOSE_WAIT);
+                }
+                // Wait boundedly for a cancelled running turn to finish its last history writes
+                // before flushing, checkpointing, sealing, and releasing the writer.
+                if was_running {
+                    let deadline = std::time::Instant::now() + TURN_CLOSE_WAIT;
+                    let mut state = self.state.lock().unwrap();
+                    while state.running {
+                        let now = std::time::Instant::now();
+                        if now >= deadline {
+                            break;
+                        }
+                        let (guard, _) =
+                            self.turn_done.wait_timeout(state, deadline - now).unwrap_or_else(|e| e.into_inner());
+                        state = guard;
+                    }
+                }
+                sealed = shells.sealed.lock().unwrap();
+            }
+            if !*sealed && self.config.wake && self.file.as_ref().is_some_and(|f| f.writer_status().is_ok()) {
+                // Step 5: bounded drain of exited/interrupted commands.
+                sealed = shells.drain_ended(sealed, DRAIN);
+                if !*sealed {
+                    // Step 6: flush pending tool/work writes, checkpoint owned commands whether
+                    // the parent was idle or busy, and save idle news.
+                    let _ = self.store.flush_results();
+                    shells.checkpoint_commands();
+                    if !was_running && !had_asks && self.file.as_ref().is_some_and(|f| f.current() == Current::Same) {
+                        let _ = self.save_news();
+                    }
+                }
+            }
+            // Step 7: seal the ledger.
+            *sealed = true;
+        }
+        drop(sealed);
+        // Step 8: release the writer before dropping `_closing_path`.
+        if let Some(file) = &self.file {
+            file.close_writer();
+        }
+    }
     fn bash_approvals(&self) -> &Arc<Mutex<crate::bash_approval::Approvals>> {
         self.tools.cx.bash_approvals.as_ref().unwrap()
     }
@@ -2545,6 +3187,17 @@ impl Inner {
     }
 
     /// Saves a message that starts a turn and tells of it; ends the turn when it cannot be saved.
+    fn gather_delay(&self) -> std::time::Duration {
+        #[cfg(any(test, feature = "fake"))]
+        {
+            self.config.gather_delay.unwrap_or(GATHER)
+        }
+        #[cfg(not(any(test, feature = "fake")))]
+        {
+            GATHER
+        }
+    }
+
     /// `None`: a turn that only tells of background work that ended, saved alone.
     async fn enter(&self, submission: Option<Submission>) -> bool {
         // Both a submission and a wake enter on a worker. Register the
@@ -2554,7 +3207,7 @@ impl Inner {
         if binding.is_some() {
             destination = self.own_config().ok();
             if destination.is_none() {
-                tokio::time::sleep(GATHER).await;
+                tokio::time::sleep(self.gather_delay()).await;
                 destination = self.own_config().ok();
             }
         }
@@ -2571,7 +3224,7 @@ impl Inner {
         if load_failed {
             // One more gather interval for a transient credential-store failure.
             // Stop, undo and handover still take precedence over an automatic wake.
-            tokio::time::sleep(GATHER).await;
+            tokio::time::sleep(self.gather_delay()).await;
             if !self.may_wake(&self.state.lock().unwrap()) || self.undo.staged().is_some() {
                 self.finish(End::Stopped, None);
                 return false;
@@ -2584,7 +3237,9 @@ impl Inner {
         let Some(submission) = submission else {
             self.turn.lock().unwrap().verified = None;
             // A turn that only tells of background work that ended: saved alone, as it is.
-            return match self.save_news() {
+            // On the worker thread we may wait on `keys` so a concurrent side-question/title
+            // credential lookup cannot falsely look like a key change and silence the session.
+            return match self.save_news_waiting() {
                 Ok(()) if self.store.delivery().get().unwrap().last_notice => true,
                 Ok(()) => {
                     // The key changed again before collection. Never infer without the notice.
@@ -2600,7 +3255,7 @@ impl Inner {
         // A handover's first message releases what a handover may. Background work that ended is
         // told of before the words of the user, in one write.
         let delivery = if submission.own { Delivery::User } else { Delivery::Automatic };
-        let notice = self.take_news(false, delivery);
+        let notice = self.take_news_waiting(false, delivery);
         // Check after any wait and immediately before the checkpoint becomes
         // a submission. A refusal returns the same id for explicit review.
         let mut verified = None;
@@ -2650,7 +3305,8 @@ impl Inner {
                     self.calls.reset();
                 }
                 // Per-turn compaction state survives permission pauses but not a new submission.
-                *self.turn.lock().unwrap() = Turn { budget: Arc::new(Budget::new(self.events.clone())), verified };
+                *self.turn.lock().unwrap() =
+                    Turn { budget: Arc::new(Budget::new(self.events.clone(), self.state.clone())), verified };
                 self.events.uncounted.store(0, Ordering::Relaxed);
                 if let Some(routing) = &self.config.chatgpt_turn {
                     routing.clear();
@@ -2673,13 +3329,18 @@ impl Inner {
         (!state.running && state.asking.is_empty() && !state.closed).then_some(state)
     }
 
+    fn shell_owner_filter(&self) -> Option<&str> {
+        self.config.child.then_some(self.id.as_str())
+    }
+
     /// Background work that ended and the conversation does not tell the model of.
     fn has_news(&self) -> bool {
         let current = self.store.delivery();
         let scan = current.get().unwrap();
         // Compaction can install a notice during the gather delay. The next
         // inference already has it, but still needs to start if allowed.
-        scan.last_notice || !self.tools.context().shells.pending(scan, Delivery::Automatic).is_empty()
+        scan.last_notice
+            || !self.tools.context().shells.pending_for(scan, Delivery::Automatic, self.shell_owner_filter()).is_empty()
     }
 
     /// Whether background work that ended may go to the model now without the user.
@@ -2702,9 +3363,10 @@ impl Inner {
         if !self.config.wake || !self.has_news() {
             return;
         }
+        let delay = self.gather_delay();
         let this = Arc::downgrade(self);
         crate::runtime::get().spawn(async move {
-            tokio::time::sleep(GATHER).await;
+            tokio::time::sleep(delay).await;
             let Some(inner) = this.upgrade() else { return };
             let cancel = {
                 // Not at rest: the running turn takes the news, or the one after the answer does.
@@ -2732,18 +3394,50 @@ impl Inner {
             || self.keys.try_lock().is_ok_and(|keys| keys.now.is_some() && self.calls.credentials.current(&keys))
     }
 
+    /// Worker-thread notice collection waits briefly if another background request (e.g. side
+    /// question or title) holds `keys`, rather than mistaking mutex contention for a key change.
+    fn notice_key_ready_waiting(&self) -> bool {
+        if self.key_loader.is_none() {
+            return true;
+        }
+        let keys = self.keys.lock().unwrap();
+        keys.now.is_some() && self.calls.credentials.current(&keys)
+    }
+
     /// The message about what ended in the background and the conversation does not tell of yet.
     fn take_news(&self, steered: bool, delivery: Delivery) -> Option<Message> {
         if !self.config.wake || !self.notice_key_ready() {
             return None;
         }
-        self.tools.context().shells.news(self.store.delivery().get().unwrap(), steered, delivery)
+        self.tools.context().shells.news_for(
+            self.store.delivery().get().unwrap(),
+            steered,
+            delivery,
+            self.shell_owner_filter(),
+        )
+    }
+
+    fn take_news_waiting(&self, steered: bool, delivery: Delivery) -> Option<Message> {
+        if !self.config.wake || !self.notice_key_ready_waiting() {
+            return None;
+        }
+        self.tools.context().shells.news_for(
+            self.store.delivery().get().unwrap(),
+            steered,
+            delivery,
+            self.shell_owner_filter(),
+        )
     }
 
     /// Saves that message, as the next one of the user would have it saved before it: the model
     /// reads it with the next message.
     fn save_news(&self) -> Result<(), String> {
         self.take_news(false, Delivery::Automatic)
+            .map_or(Ok(()), |m| self.store.append(m).map_err(|e| format!("Could not save the message: {e}")))
+    }
+
+    fn save_news_waiting(&self) -> Result<(), String> {
+        self.take_news_waiting(false, Delivery::Automatic)
             .map_or(Ok(()), |m| self.store.append(m).map_err(|e| format!("Could not save the message: {e}")))
     }
 
@@ -2756,6 +3450,7 @@ impl Inner {
         state.running = false;
         state.cancel = None;
         state.quiet = true;
+        self.turn_done.notify_all();
         let unsent: Vec<_> = lost.into_iter().chain(state.queue.drain(..).map(Submission::unsent)).collect();
         // Queued under the lock: a message sent from now on starts its turn after them.
         if !unsent.is_empty() {
@@ -2789,7 +3484,10 @@ impl Inner {
                 // Calls wait for an answer: the turn is paused, not over (`turn` set the state).
                 return;
             };
-            if end == End::Stopped && !crate::approval::pending(&self.store.snapshot()).is_empty() {
+            if end == End::Stopped
+                && !self.state.lock().unwrap().closed
+                && !crate::approval::pending(&self.store.snapshot()).is_empty()
+            {
                 self.close_asks().await;
             }
 
@@ -2806,7 +3504,11 @@ impl Inner {
                 // Messages the turn took and could not save: they come back, and the ones behind
                 // them too, so that none overtakes another.
                 let mut unsent: Vec<_> = self.events.steering.lock().unwrap().drain(..).collect();
-                if !unsent.is_empty() || cancel.is_cancelled() || self.store.has_unsaved_results() {
+                if !unsent.is_empty()
+                    || cancel.is_cancelled()
+                    || state.selection_invalid
+                    || self.store.has_unsaved_results()
+                {
                     unsent.extend(state.queue.drain(..).map(Submission::unsent));
                 }
                 if !unsent.is_empty() {
@@ -2825,6 +3527,7 @@ impl Inner {
                 } else {
                     state.running = false;
                     state.cancel = None;
+                    self.turn_done.notify_all();
                 }
                 // Queued with the state already settled and still held: whoever wakes on Idle sees
                 // the session no longer running (when nothing was queued), and a message sent now
@@ -2919,6 +3622,7 @@ impl Inner {
             cwd: self.config.cwd.clone(),
             refuse: self.config.refuse_tools,
             tools: self.tools.clone(),
+            servers: self.config.mcp_servers.iter().map(|s| (s.name.clone(), s.fingerprint())).collect(),
             bash: self.bash_approvals().clone(),
             folder_calls: self.tools.cx.folder_calls(),
             unattended: self.config.unattended.clone(),
@@ -2939,6 +3643,9 @@ impl Inner {
             }
             let keys = session.redactor();
             let state = &mut *state.lock().unwrap();
+            if state.selection_invalid {
+                return Vec::new();
+            }
             // A queued handover must pass through enter's destination check.
             let count = state.queue.iter().take_while(|p| p.own).count();
             let prompts: Vec<_> = state
@@ -2957,16 +3664,18 @@ impl Inner {
         });
         let this = self.clone();
         let news: crate::steer::News = Arc::new(move || {
-            if verified.is_none() && this.key_loader.is_some() && !this.notice_key_ready() {
+            if verified.is_none() && this.key_loader.is_some() && !this.notice_key_ready_waiting() {
                 let _ = this.client();
             }
-            let mut state = this.state.lock().unwrap();
-            if std::mem::take(&mut state.answered) {
-                return None;
+            {
+                let mut state = this.state.lock().unwrap();
+                if std::mem::take(&mut state.answered) {
+                    return None;
+                }
             }
             // What it tells of is told once the message is in the conversation (`Shells::pending`);
             // stopped before that, it is told again.
-            this.take_news(true, Delivery::Automatic)
+            this.take_news_waiting(true, Delivery::Automatic)
         });
         // The date and the branch may have changed while the turn ran, as long as it ran: told
         // again after the message, where a message that starts a turn has its note.
@@ -3043,6 +3752,7 @@ impl Inner {
                     state.asking = asks.iter().map(|a| a.id.clone()).collect();
                     state.running = false;
                     state.cancel = None;
+                    self.turn_done.notify_all();
                     // A sender observing the pause and a reader draining the asks see the same
                     // transition. A new turn cannot overtake the complete batch of asks.
                     self.events.queue_all(asks.into_iter().map(|a| Event::Ask {
@@ -3689,12 +4399,14 @@ mod instruction_startup_tests {
             &config,
             std::time::Duration::ZERO,
             std::time::Duration::from_secs(3),
+            std::time::Duration::from_secs(3),
             Arc::new(instruction_context),
             move |_, _, _| {
                 let _ = blocked.recv();
                 Default::default()
             },
             project,
+            |_, _, _| Default::default(),
         );
         release.send(()).unwrap();
         assert_eq!(loaded.notes, [Note { path: global, size: 0, kind: NoteKind::TimedOut }]);
@@ -3721,6 +4433,7 @@ mod instruction_startup_tests {
             &config,
             std::time::Duration::from_millis(20),
             std::time::Duration::from_secs(3),
+            std::time::Duration::from_secs(3),
             counting(&lookups),
             move |_, _, _| {
                 let _ = entered.send(());
@@ -3728,6 +4441,7 @@ mod instruction_startup_tests {
                 Default::default()
             },
             project,
+            |_, _, _| Default::default(),
         );
         worker_entered.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
         assert_eq!(lookups.load(Ordering::SeqCst), 1, "looked up once: what did not answer is not asked again");
@@ -3756,12 +4470,14 @@ mod instruction_startup_tests {
             &config,
             std::time::Duration::from_secs(3),
             std::time::Duration::ZERO,
+            std::time::Duration::from_secs(3),
             counting(&lookups),
             read_global,
             move |_, _, _| {
                 let _ = blocked.recv();
                 unreachable!("abandoned")
             },
+            |_, _, _| Default::default(),
         );
         release.send(()).unwrap();
         assert_eq!(
@@ -3795,16 +4511,62 @@ mod instruction_startup_tests {
             &config,
             std::time::Duration::from_secs(3),
             std::time::Duration::ZERO,
+            std::time::Duration::from_secs(3),
             Arc::new(instruction_context),
             read_global,
             move |_, _, _| {
                 let _ = blocked.recv();
                 unreachable!("abandoned")
             },
+            |_, _, _| Default::default(),
         );
         release.send(()).unwrap();
         assert_eq!(loaded.notes, [Note { path: work.clone(), size: 0, kind: NoteKind::ProjectTimedOut }]);
         std::fs::remove_dir_all(work).unwrap();
+    }
+
+    /// Project memory has its own time limit after project instructions finish: a stalled or slow
+    /// memory check omits only memory and preserves both global and project instructions.
+    #[test]
+    fn a_slow_memory_read_keeps_global_and_project_instructions() {
+        let root = std::env::temp_dir().join(format!("cs-preparing-memory-{}", uuid::Uuid::new_v4()));
+        let work = root.join("work");
+        let home = root.join("home");
+        std::fs::create_dir_all(&work).unwrap();
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::write(work.join("AGENTS.md"), "Project fixture.").unwrap();
+        let global = work.join("global.md");
+        std::fs::write(&global, "Global fixture.").unwrap();
+        let mut config = tab_config(&work, Global::File(global));
+        config.claude_home = Some(home.clone());
+        let (release, blocked) = std::sync::mpsc::channel();
+        let (_, loaded) = prepare_with(
+            &config,
+            std::time::Duration::from_secs(3),
+            std::time::Duration::from_secs(3),
+            std::time::Duration::ZERO,
+            Arc::new(instruction_context),
+            read_global,
+            project,
+            move |_, _, _| {
+                let _ = blocked.recv();
+                unreachable!("abandoned")
+            },
+        );
+        release.send(()).unwrap();
+        let expected_path = instructions::memory_file(&work, &home).unwrap();
+        assert!(loaded.global.contains("Global fixture."), "global instructions must survive memory timeout");
+        assert!(loaded.project.contains("Project fixture."), "project instructions must survive memory timeout");
+        assert_eq!(loaded.notes, [Note { path: expected_path.clone(), size: 0, kind: NoteKind::MemoryTimedOut }]);
+        assert_eq!(
+            loaded.notes[0].text(),
+            format!(
+                "Project memory took too long to read. This session continues without it. {}",
+                expected_path.display()
+            )
+        );
+        assert!(instructions::key_comes_and_goes(&loaded.notes[0].key()));
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     /// A file left out, then read, then left out again: said again, as it was the first time.
@@ -3889,6 +4651,56 @@ mod instruction_startup_tests {
         let s = open();
         assert_eq!(notes(&s), [said(NoteKind::Unreadable)], "unreadable again");
         drop(s);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// Worker-thread notice saving must wait for brief `keys` mutex contention (such as a
+    /// concurrent side question or title lookup) instead of treating `WouldBlock` as a key change.
+    #[test]
+    fn background_wake_waits_for_keys_mutex_instead_of_silencing_session() {
+        use std::time::Duration;
+
+        let dir = std::env::temp_dir().join(format!("cs-keys-contend-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let history = dir.join("s.jsonl");
+        let mut config = Config::new(crate::Format::Anthropic, "http://127.0.0.1:1", crate::Secret::new(""), "sonnet");
+        config.cwd = dir.clone();
+        config.system_prompt = "Test".into();
+        config.claude_home = None;
+        config.wake = true;
+        let loader: crate::KeyLoader = Arc::new(|| Ok(crate::Secret::new("sk-ant-test-key-1234567890")));
+        let session = Session::open_tab("s".into(), config, Some(&history), Arc::new(|| {}), Some(loader))
+            .expect("open deferred session");
+        // Resolve the key once so `keys.now` is populated and current.
+        let _ = session.inner.own_config().expect("load key");
+        // Seed a completed background job whose notice is pending delivery.
+        let cancel = CancellationToken::new();
+        let _id = session.inner.tools.context().shells.add_call(
+            "",
+            ("w".into(), "result".into(), serde_json::json!({"job": "contended"})),
+            0,
+            cancel,
+            |_| async { ("REPORT_contended".into(), false) },
+        );
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while session.shells().iter().all(|s| s.ended.is_none()) {
+            assert!(std::time::Instant::now() < deadline, "test call did not finish");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        // Hold `keys` from another thread briefly while `save_news_waiting()` runs.
+        let guard = session.inner.keys.lock().unwrap();
+        let inner = session.inner.clone();
+        let handle = std::thread::spawn(move || inner.save_news_waiting());
+        std::thread::sleep(Duration::from_millis(30));
+        drop(guard);
+
+        handle.join().unwrap().expect("save_news_waiting must succeed");
+        assert!(
+            session.inner.store.delivery().get().unwrap().last_notice,
+            "worker-thread save_news_waiting must wait for keys mutex and save the pending notice"
+        );
+        drop(session);
         std::fs::remove_dir_all(dir).unwrap();
     }
 }

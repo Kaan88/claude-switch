@@ -77,6 +77,7 @@ pub(super) enum Hit {
     AllowOnce,
     AllowForSession,
     AlwaysAllow,
+    AlwaysWide,
     Reject,
     RejectField,
     RejectSend,
@@ -96,6 +97,7 @@ pub(super) enum FocusTarget {
     AllowOnce,
     AllowForSession,
     AlwaysAllow,
+    AlwaysWide,
     Reject,
     RejectField,
     FieldOption(usize, usize),
@@ -114,6 +116,7 @@ impl FocusTarget {
             Self::AllowOnce => Hit::AllowOnce,
             Self::AllowForSession => Hit::AllowForSession,
             Self::AlwaysAllow => Hit::AlwaysAllow,
+            Self::AlwaysWide => Hit::AlwaysWide,
             Self::Reject => Hit::Reject,
             Self::RejectField => Hit::RejectField,
             Self::FieldOption(field, choice) => Hit::FieldOption(field, choice),
@@ -1641,6 +1644,9 @@ impl Asks {
                     }
                     if !perm.save.is_empty() {
                         stops.push(FocusTarget::AlwaysAllow);
+                        if perm.native_scope.is_some() {
+                            stops.push(FocusTarget::AlwaysWide);
+                        }
                     }
                 }
                 stops.push(FocusTarget::Reject);
@@ -1832,7 +1838,7 @@ impl Asks {
                 self.focus = Some(FocusTarget::ToggleExpand);
                 Some(AskEvent::Redraw)
             }
-            (Ask::Permission(perm), Hit::AllowOnce | Hit::AllowForSession | Hit::AlwaysAllow)
+            (Ask::Permission(perm), Hit::AllowOnce | Hit::AllowForSession | Hit::AlwaysAllow | Hit::AlwaysWide)
                 if perm.incomplete || !self.painted.permission_scope_complete =>
             {
                 self.notice = Some(("Approval is disabled because the full scope could not be shown.".into(), true));
@@ -1841,6 +1847,9 @@ impl Asks {
             (Ask::Permission(_), Hit::AllowOnce) => self.send_permission(key, Decision::Once, None, now),
             (Ask::Permission(perm), Hit::AllowForSession) if perm.for_session => {
                 self.send_permission(key, Decision::ForSession, None, now)
+            }
+            (Ask::Permission(perm), Hit::AlwaysWide) if perm.native_scope.is_some() && !perm.save.is_empty() => {
+                self.send_permission(key, Decision::AlwaysWide, None, now)
             }
             (Ask::Permission(perm), Hit::AlwaysAllow) if !perm.save.is_empty() => {
                 self.send_permission(key, Decision::Always, None, now)

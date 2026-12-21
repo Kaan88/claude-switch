@@ -60,6 +60,8 @@ pub struct Tab {
     pub(crate) delete_after: Option<crate::handover_in_place::DeleteAfter>,
     /// The goal Switch keeps for the session this tab runs (`view::chat::goal`).
     pub goal: Option<claude_switch_core::goal::Goal>,
+    /// Goal state mirrored from a native tab's live meter (`Some(true)` active, `Some(false)` paused/met).
+    pub(crate) native_goal_ring: Option<bool>,
     /// A reminder for the goal is on the CLI's input, waiting to be seen there before Enter:
     /// where the transcript ended when it was typed, and the transcript's generation.
     pub(crate) goal_sending: Option<(u64, u64)>,
@@ -105,6 +107,16 @@ pub struct Tab {
     /// A native agent tab (`native_chat_tab`): its chat is drawn by `opencode_chat`'s pane over
     /// the agent's own link, and it is saved as its own row kind.
     pub native: Option<crate::native_chat_tab::NativeTab>,
+    /// Session ID of an existing native session currently opening in a background worker on this
+    /// placeholder tab (`native_chat_tab`). Gives the tab an explicit native identity before
+    /// `native` is populated so no OpenCode-vs-native check misclassifies it.
+    pub(crate) native_opening: Option<String>,
+    /// True once this native tab was opened from an existing history file or wrote its first turn.
+    pub(crate) native_had_history: bool,
+    /// Exact history file path owned by this native tab (never rebuilt from folder marks).
+    pub(crate) native_history_file: Option<PathBuf>,
+    /// Filesystem folder identity (`permission_folder_key`) captured when this native tab opened or moved.
+    pub(crate) native_folder_id: Option<String>,
     /// Chat saved behind the terminal. Its session can differ from the launch hint.
     pub parked_chat: Option<(crate::opencode_chat::types::Attach, Option<crate::opencode_chat::types::DraftText>)>,
     /// Chat scroll position belongs only to the session left for the terminal.
@@ -152,6 +164,8 @@ pub(crate) struct OpenCodeWork {
     pub unsaved_drafts: usize,
     pub answers: bool,
     pub parked: bool,
+    pub opencode_tabs: usize,
+    pub native_tabs: usize,
 }
 
 impl OpenCodeWork {
@@ -167,24 +181,48 @@ impl OpenCodeWork {
             total.unsaved_drafts += work.unsaved_drafts;
             total.answers |= work.answers;
             total.parked |= work.parked;
+            if work.any() {
+                if tab.is_native() {
+                    total.native_tabs += 1;
+                } else {
+                    total.opencode_tabs += 1;
+                }
+            }
             total
         })
     }
 
     pub fn close_warning(&self) -> String {
+        let native_only = self.native_tabs > 0 && self.opencode_tabs == 0;
         let mut parts = Vec::new();
         match self.unsent {
             0 => {}
+            1 if native_only => {
+                parts.push("This message has not been sent yet. Closing its tab discards it.".to_string());
+            }
             1 => parts.push("This message may not have reached OpenCode. Closing its tab discards it.".to_string()),
+            n if native_only => {
+                parts.push(format!("These {n} messages have not been sent yet. Closing their tabs discards them."));
+            }
             n => parts
                 .push(format!("These {n} messages may not have reached OpenCode. Closing their tabs discards them.")),
         }
         if self.answers {
-            parts.push("Closing discards unfinished OpenCode answers or rejection reasons.".into());
+            if native_only {
+                parts.push("Closing discards unfinished answers or rejection reasons.".into());
+            } else {
+                parts.push("Closing discards unfinished OpenCode answers or rejection reasons.".into());
+            }
         }
         match self.drafts {
             0 => {}
+            1 if native_only => {
+                parts.push("A native agent tab holds an unsent draft. Closing its tab discards it.".into());
+            }
             1 => parts.push("An OpenCode tab holds an unsent draft. Closing its tab discards it.".into()),
+            n if native_only => {
+                parts.push(format!("{n} native agent tabs hold unsent drafts. Closing their tabs discards them."));
+            }
             n => parts.push(format!("{n} OpenCode tabs hold unsent drafts. Closing their tabs discards them.")),
         }
         parts.join(" ")
@@ -320,12 +358,28 @@ impl Tab {
         })
     }
 
+    /// True when this tab is a native agent tab (either open or currently opening in a worker).
+    pub(crate) fn is_native(&self) -> bool {
+        self.native.is_some() || self.native_opening.is_some()
+    }
+
+    /// Session ID owned by this native tab, whether open or currently opening.
+    pub(crate) fn native_session_id(&self) -> Option<&str> {
+        self.native.as_ref().map(|n| n.session.as_str()).or(self.native_opening.as_deref())
+    }
+
     /// The OpenCode session id attached to this chat tab, if known and valid.
     pub fn opencode_chat_session(&self) -> Option<String> {
+        if self.is_native() {
+            return None;
+        }
         self.opencode_chat.as_ref()?.attach().session.filter(|s| crate::opencode_chat_tab::valid_id(s))
     }
 
     pub(crate) fn owns_opencode_chat(&self, sid: &str) -> bool {
+        if self.is_native() {
+            return false;
+        }
         self.opencode_chat.as_ref().is_some_and(|pane| {
             let attach = pane.attach();
             attach.session.as_deref() == Some(sid) || attach.planned_session.as_deref() == Some(sid)
@@ -340,7 +394,7 @@ impl Tab {
         let parked_draft = parked.and_then(|(_, d)| d.as_ref()).is_some_and(|d| d.has_content());
         let unsaved = live.is_some_and(|p| p.unsaved_pictures());
         let parked_answers = self.parked_answers.as_ref().is_some_and(|a| a.has_drafts());
-        OpenCodeWork {
+        let work = OpenCodeWork {
             unsent: live.map_or(0, |p| p.unsent_count()) + parked_unsent,
             drafts: usize::from(
                 unsaved || parked_draft || live.and_then(|p| p.draft()).is_some_and(|d| d.has_content()),
@@ -348,6 +402,17 @@ impl Tab {
             unsaved_drafts: usize::from(unsaved),
             answers: parked_answers || live.and_then(|p| p.answers()).is_some_and(|a| a.has_drafts()),
             parked: parked_unsent > 0 || parked_draft || parked_answers,
+            opencode_tabs: 0,
+            native_tabs: 0,
+        };
+        if work.any() {
+            OpenCodeWork {
+                native_tabs: usize::from(self.is_native()),
+                opencode_tabs: usize::from(!self.is_native()),
+                ..work
+            }
+        } else {
+            work
         }
     }
 
@@ -602,6 +667,7 @@ impl Tabs {
             handover_offer: None,
             delete_after: None,
             goal: None,
+            native_goal_ring: None,
             goal_sending: None,
             goal_over: Default::default(),
             goal_over_tried: None,
@@ -625,6 +691,10 @@ impl Tabs {
             opencode: None,
             opencode_chat: None,
             native: None,
+            native_opening: None,
+            native_had_history: false,
+            native_history_file: None,
+            native_folder_id: None,
             parked_chat: None,
             chat_anchor: None,
             parked_answers: None,
@@ -733,6 +803,13 @@ impl Tabs {
         self.list.iter().find(|t| t.session.as_deref() == Some(session) && eligible(t))
     }
 
+    /// Like [`by_session`](Self::by_session), also matching open or opening native agent tabs by their session id.
+    pub fn by_any_session(&self, session: &str, eligible: impl Fn(&Tab) -> bool) -> Option<&Tab> {
+        self.list
+            .iter()
+            .find(|t| (t.session.as_deref() == Some(session) || t.native_session_id() == Some(session)) && eligible(t))
+    }
+
     /// Moves tab `id` to just right of `anchor`; false if either is missing.
     pub fn place_after(&mut self, id: u64, anchor: u64) -> bool {
         let (Some(from), Some(_)) = (self.index(id), self.index(anchor)) else { return false };
@@ -839,12 +916,13 @@ pub fn draw(
     }
     labels.extend(tabs.list.iter().map(|t| {
         let ended = t.term.ended.is_some();
-        let title = match t.rename.as_deref().or_else(|| t.session.as_deref().and_then(|id| marks.name(id))) {
+        let sid = t.session.as_deref().or_else(|| t.native_session_id());
+        let title = match t.rename.as_deref().or_else(|| sid.and_then(|id| marks.name(id))) {
             Some(name) if ended => format!("{name}{ENDED_SUFFIX}").into(),
             Some(name) => Cow::Borrowed(name),
             None => t.title(),
         };
-        let handed = t.session.as_deref().is_some_and(|id| marks.handed_over_to(id).is_some());
+        let handed = sid.is_some_and(|id| marks.handed_over_to(id).is_some());
         let title = if handed { format!("{title}{HANDED_OVER}").into() } else { title };
         let title = if t.memory.asleep().is_some() { format!("{title}{ASLEEP}").into() } else { title };
         (t.id, title, ended)
@@ -933,15 +1011,15 @@ pub fn draw(
         // A goal Switch keeps for the tab's session: a ring while it runs, a faint one while it
         // is paused or met (the tooltip has the counter and the goal).
         if tw >= 36.0
-            && let Some(goal) = tabs.get(*id).and_then(|t| t.goal.as_ref())
+            && let Some(active) = tabs.get(*id).and_then(|t| t.goal.as_ref().map(|g| g.active()).or(t.native_goal_ring))
         {
-            let ink = if goal.active() { pal.accent } else { pal.muted };
+            let ink = if active { pal.accent } else { pal.muted };
             let ink = mdshared_ui::tokens::legible(ink, under, 3.0);
             // Keep a gap between the goal and the upper-right waiting badge.
             let ring = goal_ring(gx, x + tw, waiting);
             p.rbox(ring, 4.0, ink);
             p.rbox(ring.inset(1.5), 2.5, under);
-            if goal.active() {
+            if active {
                 p.rbox(ring.inset(3.0), 1.0, ink);
             }
         }
@@ -1090,5 +1168,79 @@ mod tests {
         assert_eq!(fit_ended_title(title, 30.0, measure), title);
         assert_eq!(fit_ended_title(title, 12.0, measure), "Çok… (ended)");
         assert_eq!(fit_ended_title(title, 8.0, measure), "(ended)");
+    }
+
+    #[test]
+    fn native_tab_uses_scout_icon_reduced_when_motion_off_and_repaints_only_icon_square() {
+        use mdshared_text::Bitmap;
+        use mdshared_ui::gfx::Gfx;
+        use std::time::Instant;
+
+        let pal = mdshared_ui::theme::DARK;
+        let under = pal.bar;
+        let render = |working: bool, motion: bool, elapsed_ms: u64| -> Bitmap {
+            let mut act = activity::Activity::default();
+            act.elapsed = std::time::Duration::from_millis(elapsed_ms);
+            let phase = act.phase(motion);
+            let mark = activity::Mark {
+                icon: activity::Icon::Native,
+                x: 24.0,
+                y: 24.0,
+                top: 0.0,
+                under,
+                ink: pal.accent,
+                working,
+                background: false,
+                waiting: false,
+            };
+            let mut gfx = Gfx::new();
+            let mut bmp = Bitmap::new(48, 48);
+            let mut p = Painter::new(&mut bmp, &mut gfx, 1.0);
+            p.fill(Rect::new(0.0, 0.0, 48.0, 48.0), [10, 20, 30]);
+            mark.paint(&mut p, &pal, phase);
+            act.marks.push((1, mark));
+            // Hidden or paused stops the animation timer completely.
+            assert!(act.deadline(Instant::now(), false).is_none());
+            act.paused = true;
+            assert!(act.deadline(Instant::now(), true).is_none());
+            bmp
+        };
+
+        let idle = render(false, true, 0);
+        let work_a = render(true, true, 400);
+        let work_b = render(true, true, 950);
+        let reduced = render(true, false, 0);
+        let reduced_later = render(true, false, 750);
+
+        assert_ne!(idle.pixels, work_a.pixels, "working Scout differs from idle");
+        assert_ne!(work_a.pixels, work_b.pixels, "8-frame Scout animates across 1.5 s loop");
+        assert_ne!(idle.pixels, reduced.pixels, "reduced working Scout differs from idle");
+        assert_eq!(reduced.pixels, reduced_later.pixels, "reduced Scout is static when Animations are off");
+
+        // Repaint touches ONLY the 16x16 icon square, leaving surrounding sentinel pixels untouched.
+        let mut act = activity::Activity::default();
+        act.elapsed = std::time::Duration::from_millis(375);
+        let mark = activity::Mark {
+            icon: activity::Icon::Native,
+            x: 24.0,
+            y: 24.0,
+            top: 0.0,
+            under,
+            ink: pal.accent,
+            working: true,
+            background: false,
+            waiting: false,
+        };
+        act.marks.push((1, mark));
+        let bounds = act.bounds().unwrap();
+        let mut gfx = Gfx::new();
+        let mut bmp = Bitmap::new(48, 48);
+        let mut p = Painter::new(&mut bmp, &mut gfx, 1.0);
+        let sentinel = [11, 22, 33];
+        p.fill(Rect::new(0.0, 0.0, 48.0, 48.0), sentinel);
+        assert!(act.repaint(&mut p, &pal, bounds, |_| {}));
+        // Corner pixel (2, 2) is outside the 16x16 icon square (16..32, 16..32) and must stay untouched (BGRA).
+        let corner = (2 * 48 + 2) * 4;
+        assert_eq!(&bmp.pixels[corner..corner + 3], &[sentinel[2], sentinel[1], sentinel[0]]);
     }
 }

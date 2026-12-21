@@ -932,8 +932,1545 @@ fn replacing_a_pending_pick_holds_a_goal_until_an_explicit_choice() {
     assert!(f.st.native_lives[&id].endpoint.as_ref().is_some_and(|e| e.base_url == replacement.url));
     assert!(f.a.model_requests().iter().all(|r| !r.json().to_string().contains(goal)));
     assert!(f.b.model_requests().is_empty());
-    assert!(replacement.model_requests().iter().any(|r| r.json().to_string().contains(goal)));
+    let goal_sends = replacement
+        .model_requests()
+        .iter()
+        .filter(|r| r.json()["messages"].to_string().contains("Work toward this goal"))
+        .count();
+    assert_eq!(goal_sends, 1, "goal must be submitted exactly once after reselection");
     assert!(keys(&replacement).iter().all(|k| k == KB2));
+}
+
+#[test]
+fn reselecting_current_endpoint_runs_held_goal_once_and_invalid_controls_do_not_hang() {
+    let (release, gate) = std::sync::mpsc::channel();
+    let replies = vec![
+        fake::Reply::Gate(gate, Box::new(fake::anthropic_turn(&["First done."], &[], Tokens::default()))),
+        fake::anthropic_turn(&["Goal finished on A."], &[], Tokens::default()),
+        fake::anthropic_turn(&[r#"{"verdict":"met","reason":"Done on A.","changed":true}"#], &[], Tokens::default()),
+        fake::anthropic_turn(&["Title on A"], &[], Tokens::default()),
+    ];
+    let mut f = fixture_with("reselect-current-goal", replies, script("B"), &|_, _| {});
+    let id = f.id;
+    let pick = |f: &mut Fixture, provider: String| {
+        f.st.tabs.get_mut(id).unwrap().opencode_chat.as_mut().unwrap().pick_native_model(ModelRef {
+            provider,
+            id: "sonnet".into(),
+            variant: None,
+        });
+    };
+    let (a, b) = (f.a_name.clone(), f.b_name.clone());
+    f.say(id, "Keep A busy");
+    wait(&mut f, "A in flight", |f| f.asked() == 1);
+    pick(&mut f, b);
+    let goal = "Goal run on current endpoint after reselection";
+    f.st.set_native_goal(id, goal);
+
+    let replacement = FakeModel::start(script("replacement"));
+    let origin = claude_switch_agent::providers::origin(&replacement.url).unwrap();
+    f.keys.save_at("Keys fixture B", Some(&origin), KB2).unwrap();
+    f.st.config.native_agent.endpoints[1].base_url = replacement.url.clone();
+    f.st.save_config();
+    f.st.check_native_points(Instant::now());
+
+    release.send(()).unwrap();
+    f.turn_ends(id);
+    assert_eq!(f.a.model_requests().len(), 1, "nothing runs on A while selection is invalid");
+
+    // Reselect A (the endpoint the tab is already on): goal runs exactly once on A.
+    pick(&mut f, a);
+    wait(&mut f, "goal finishes on A after reselection", |f| {
+        f.st.tabs
+            .get(id)
+            .and_then(|t| t.opencode_chat.as_ref())
+            .and_then(|p| p.attention_status())
+            .and_then(|s| s.native_goal.as_ref())
+            .is_some_and(|g| g.title == "Goal · Met")
+    });
+    let goal_sends =
+        f.a.model_requests()
+            .iter()
+            .filter(|r| r.json()["messages"].to_string().contains("Work toward this goal"))
+            .count();
+    assert_eq!(goal_sends, 1, "goal must be submitted exactly once on A after reselection");
+    assert!(f.b.model_requests().is_empty() && replacement.model_requests().is_empty());
+}
+
+#[test]
+fn mcp_restart_waits_for_pending_switch_and_applies_on_destination() {
+    use super::super::SwitchKey;
+    let (release, gate) = std::sync::mpsc::channel();
+    let mut replies = script("A");
+    replies[0] = fake::Reply::Gate(gate, Box::new(fake::anthropic_turn(&["Done."], &[], Tokens::default())));
+    let mut f = fixture_with("mcp-pending-switch", replies, script("B"), &|_, _| {});
+    let id = f.id;
+    std::fs::write(f.dir.join(".mcp.json"), r#"{"mcpServers":{"fixture":{"command":"stand-in"}}}"#).unwrap();
+    let server = claude_switch_core::config::project_mcp(&f.dir).pop().unwrap();
+    let pick = |f: &mut Fixture, provider: String| {
+        f.st.tabs.get_mut(id).unwrap().opencode_chat.as_mut().unwrap().pick_native_model(ModelRef {
+            provider,
+            id: "sonnet".into(),
+            variant: None,
+        });
+    };
+    let original = f.st.native_session(id).unwrap();
+    let meter = f.st.native_meter(id).unwrap();
+    f.say(id, "Keep A busy");
+    wait(&mut f, "A in flight", |f| f.asked() == 1);
+    meter.allow_mcp.lock().unwrap().push((server.name.clone(), server.fingerprint()));
+    let b = f.b_name.clone();
+    pick(&mut f, b.clone());
+    let goal = "Goal meant for B with MCP";
+    f.st.set_native_goal(id, goal);
+    assert!(f.st.native_goal_active(id));
+
+    let replacement = FakeModel::start(vec![
+        fake::anthropic_turn(&["Worked on the goal."], &[], Tokens::default()),
+        fake::anthropic_turn(&[r#"{"verdict":"met","reason":"Done.","changed":true}"#], &[], Tokens::default()),
+        fake::anthropic_turn(&["Title"], &[], Tokens::default()),
+    ]);
+    let origin = claude_switch_agent::providers::origin(&replacement.url).unwrap();
+    f.keys.save_at("Keys fixture B", Some(&origin), KB2).unwrap();
+    f.st.config.native_agent.endpoints[1].base_url = replacement.url.clone();
+    f.st.save_config();
+    f.st.check_native_points(Instant::now());
+    assert!(meter.switch.lock().unwrap().is_none());
+
+    // Pick replacement B again before A finishes, while its credential lookup stays in flight.
+    pick(&mut f, b.clone());
+    let endpoint = f.st.endpoint(&b).unwrap();
+    let load = super::loader(&f.roots, &endpoint);
+    let (key_release, key_gate) = std::sync::mpsc::channel();
+    let key_job = mdshared_app::job::Job::start(
+        || {},
+        move |_, _| {
+            key_gate.recv().unwrap();
+            load()
+        },
+    )
+    .unwrap();
+    *meter.switch_key.lock().unwrap() = Some(SwitchKey { endpoint, job: key_job });
+
+    release.send(()).unwrap();
+    f.turn_ends(id);
+    for _ in 0..5 {
+        f.st.drain_opencode_chats(Instant::now());
+        std::thread::sleep(Duration::from_millis(15));
+    }
+    assert!(
+        std::sync::Arc::ptr_eq(&original, &f.st.native_session(id).unwrap()),
+        "allow_native_mcp must not reopen A while B's switch is pending"
+    );
+    assert_eq!(f.a.model_requests().len(), 1, "A must not run the goal while B's credential is loading");
+    assert!(meter.switch.lock().unwrap().is_some(), "pending switch must not be lost");
+    assert_eq!(meter.allow_mcp.lock().unwrap().len(), 1, "MCP approval must stay queued until B");
+
+    key_release.send(()).unwrap();
+    wait(&mut f, "goal runs and finishes on B", |f| {
+        f.st.tabs
+            .get(id)
+            .and_then(|t| t.opencode_chat.as_ref())
+            .and_then(|p| p.attention_status())
+            .and_then(|s| s.native_goal.as_ref())
+            .is_some_and(|g| g.title == "Goal · Met")
+    });
+    assert!(f.st.native_lives[&id].endpoint.as_ref().is_some_and(|e| e.base_url == replacement.url));
+    assert_eq!(f.a.model_requests().len(), 1);
+    assert!(f.b.model_requests().is_empty());
+    let goal_sends = replacement
+        .model_requests()
+        .iter()
+        .filter(|r| r.json()["messages"].to_string().contains("Work toward this goal"))
+        .count();
+    assert_eq!(goal_sends, 1, "goal must be submitted exactly once on B");
+    assert!(
+        f.st.native_session(id).unwrap().mcp().iter().any(|s| s.name == "fixture"),
+        "queued MCP approval must survive the switch and apply on B"
+    );
+}
+
+#[test]
+fn invalidated_selection_holds_deferred_title_after_goal_clear_and_stop_drops_it() {
+    for mode in ["clear-reselect-b", "clear-reselect-a", "stop-reselect-a"] {
+        let (release, gate) = std::sync::mpsc::channel();
+        let mut replies = script("A");
+        replies[0] = fake::Reply::Gate(gate, Box::new(fake::anthropic_turn(&["Round one."], &[], Tokens::default())));
+        let mut f = fixture_with(&format!("title-invalid-{mode}"), replies, script("B"), &|_, _| {});
+        let id = f.id;
+        let pick = |f: &mut Fixture, provider: String| {
+            f.st.tabs.get_mut(id).unwrap().opencode_chat.as_mut().unwrap().pick_native_model(ModelRef {
+                provider,
+                id: "sonnet".into(),
+                variant: None,
+            });
+        };
+        let (a, b) = (f.a_name.clone(), f.b_name.clone());
+        let goal = "First turn secret goal";
+        f.st.set_native_goal(id, goal);
+        wait(&mut f, "goal round one in flight on A", |f| f.a.model_requests().len() == 1);
+        pick(&mut f, b.clone());
+
+        let replacement = FakeModel::start(vec![fake::anthropic_turn(&["Replacement title"], &[], Tokens::default())]);
+        let origin = claude_switch_agent::providers::origin(&replacement.url).unwrap();
+        f.keys.save_at("Keys fixture B", Some(&origin), KB2).unwrap();
+        f.st.config.native_agent.endpoints[1].base_url = replacement.url.clone();
+        f.st.save_config();
+        f.st.check_native_points(Instant::now());
+
+        release.send(()).unwrap();
+        f.turn_ends(id);
+        assert_eq!(f.a.model_requests().len(), 1, "{mode}: no review or title while invalid");
+
+        if mode.starts_with("clear") {
+            f.st.set_native_goal(id, "");
+        } else {
+            f.st.tabs.get_mut(id).unwrap().opencode_chat.as_mut().unwrap().send_stop();
+        }
+        for _ in 0..8 {
+            f.st.drain_opencode_chats(Instant::now());
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(
+            f.a.model_requests().len(),
+            1,
+            "{mode}: clearing or stopping the goal while invalid must not send the deferred title to A"
+        );
+        assert!(f.st.native_session(id).unwrap().title().is_none());
+
+        let next = if mode == "clear-reselect-b" { b } else { a };
+        pick(&mut f, next);
+        if mode == "stop-reselect-a" {
+            for _ in 0..8 {
+                f.st.drain_opencode_chats(Instant::now());
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            assert_eq!(f.a.model_requests().len(), 1, "Stop must still drop the deferred title");
+            assert!(f.st.native_session(id).unwrap().title().is_none());
+        } else {
+            wait(&mut f, "deferred title sent after valid choice", |f| {
+                f.st.native_session(id).is_some_and(|s| s.title().is_some())
+            });
+            if mode == "clear-reselect-b" {
+                assert_eq!(f.a.model_requests().len(), 1, "A must never get the title");
+                assert_eq!(replacement.model_requests().len(), 1, "replacement B gets the deferred title");
+            } else {
+                assert_eq!(f.a.model_requests().len(), 2, "A gets the deferred title after reselection");
+            }
+        }
+    }
+}
+
+#[test]
+fn usage_limit_while_invalid_requires_model_choice_and_respects_schedule() {
+    use crate::native_chat::limit;
+    let (release, gate) = std::sync::mpsc::channel();
+    let later = limit::now() + 3600;
+    let exhausted = fake::Reply::status(
+        402,
+        serde_json::json!({"error":{"type":"billing_error","message":format!("Usage limit reached |{later}"),"resets_at":later}}),
+    );
+    let replies = vec![
+        fake::Reply::Gate(gate, Box::new(exhausted)),
+        fake::anthropic_turn(&["Continued."], &[], Tokens::default()),
+        fake::anthropic_turn(&["Title"], &[], Tokens::default()),
+    ];
+    let mut f = fixture_with("limit-invalid", replies, script("B"), &|_, _| {});
+    let id = f.id;
+    let pick = |f: &mut Fixture, provider: String| {
+        f.st.tabs.get_mut(id).unwrap().opencode_chat.as_mut().unwrap().pick_native_model(ModelRef {
+            provider,
+            id: "sonnet".into(),
+            variant: None,
+        });
+    };
+    let (a, b) = (f.a_name.clone(), f.b_name.clone());
+    f.say(id, "Hit usage limit");
+    wait(&mut f, "A in flight", |f| f.asked() == 1);
+    pick(&mut f, b);
+
+    let replacement = FakeModel::start(script("replacement"));
+    let origin = claude_switch_agent::providers::origin(&replacement.url).unwrap();
+    f.keys.save_at("Keys fixture B", Some(&origin), KB2).unwrap();
+    f.st.config.native_agent.endpoints[1].base_url = replacement.url.clone();
+    f.st.save_config();
+    f.st.check_native_points(Instant::now());
+
+    release.send(()).unwrap();
+    f.turn_ends(id);
+    wait(&mut f, "limit offer shown", |f| {
+        f.st.tabs
+            .get(id)
+            .and_then(|t| t.opencode_chat.as_ref())
+            .and_then(|p| p.attention_status())
+            .is_some_and(|s| s.native_limit.is_some())
+    });
+
+    let now = Instant::now();
+    f.st.choose_native_limit(id, limit::TRY, now);
+    assert!(
+        f.st.toasts.find(|t| t.to_ascii_lowercase().contains("model")).is_some(),
+        "choosing Try again while invalid must say a model must be chosen first"
+    );
+    f.st.choose_native_limit(id, limit::ARM, now);
+    for _ in 0..5 {
+        f.st.drain_opencode_chats(Instant::now());
+        std::thread::sleep(Duration::from_millis(15));
+    }
+    assert_eq!(f.a.model_requests().len(), 1, "nothing sent while invalid");
+
+    // Reselect A: must NOT run at once because Try again while invalid cannot leave ready set.
+    pick(&mut f, a.clone());
+    for _ in 0..8 {
+        f.st.drain_opencode_chats(Instant::now());
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(f.a.model_requests().len(), 1, "reselecting A must not fire a stale Try again at once");
+
+    // Arm a schedule once valid, invalidate again with a due deadline: authorization and account
+    // check must wait until selection is valid again, and Cancel while invalid still works.
+    f.st.choose_native_limit(id, limit::ARM, Instant::now());
+    let meter = f.st.native_meter(id).unwrap();
+    assert!(meter.limit.lock().unwrap().scheduled.is_some());
+    meter.invalidate_selection();
+    {
+        let mut l = meter.limit.lock().unwrap();
+        l.deadline = Some(Instant::now() - Duration::from_secs(1));
+    }
+    f.st.check_native_points(Instant::now());
+    assert!(!meter.limit.lock().unwrap().ready, "scheduled authorization must wait while selection is invalid");
+    assert_eq!(f.st.native_cold_deadline(), None, "expired limit deadline must not spin while suspended");
+    assert_eq!(f.a.model_requests().len(), 1);
+    // Cancel works while invalid without hanging.
+    f.st.choose_native_limit(id, limit::CANCEL, Instant::now());
+    assert!(!meter.limit.lock().unwrap().waiting());
+    assert_eq!(f.a.model_requests().len(), 1);
+    pick(&mut f, a);
+}
+
+#[test]
+fn background_completion_wakes_once_after_model_switch_and_mcp_restart() {
+    for mode in ["switch", "mcp", "switch-after-stop", "switch-after-failure", "reopened-tab"] {
+        let say = |text: &str| fake::anthropic_turn(&[text], &[], Tokens::default());
+        let a_replies = if mode == "switch-after-failure" {
+            vec![
+                say("First."),
+                say("Title"),
+                fake::error(true, 401, "authentication_error", "Failed turn"),
+                say("Unexpected on A."),
+            ]
+        } else {
+            vec![say("Started."), say("Title"), say("Handled on A."), say("Extra A.")]
+        };
+        let b_replies = vec![say("Handled on B."), say("Extra B.")];
+        let mut f = fixture_with(&format!("bg-wake-{mode}"), a_replies, b_replies, &|_, _| {});
+        let id = f.id;
+        let pick = |f: &mut Fixture, provider: String| {
+            f.st.tabs.get_mut(id).unwrap().opencode_chat.as_mut().unwrap().pick_native_model(ModelRef {
+                provider,
+                id: "sonnet".into(),
+                variant: None,
+            });
+        };
+        let b = f.b_name.clone();
+        f.say(id, "Start work");
+        f.turn_ends(id);
+        wait(&mut f, "title settled", |f| f.st.native_session(id).is_some_and(|s| s.title().is_some()));
+        let baseline_a = f.a.model_requests().len();
+
+        let old = f.st.native_session(id).unwrap();
+        let finish = old.fake_worker("mcp-job");
+        wait(&mut f, "background job tracked", |f| {
+            f.st.native_meter(id).is_some_and(|m| m.jobs.load(std::sync::atomic::Ordering::Relaxed))
+        });
+
+        match mode {
+            "switch" => {
+                pick(&mut f, b.clone());
+                f.st.drain_opencode_chats(Instant::now());
+                assert!(
+                    std::sync::Arc::ptr_eq(&old, &f.st.native_session(id).unwrap()),
+                    "switch must wait for the background MCP job"
+                );
+                finish();
+                wait(&mut f, "switched to B after job ended", |f| {
+                    f.st.native_lives[&id].endpoint.as_ref().is_some_and(|e| e.base_url == f.b.url)
+                });
+                let deadline = Instant::now() + Duration::from_secs(4);
+                while !f.b.model_requests().iter().any(|r| r.json()["messages"].to_string().contains("REPORT_mcp-job"))
+                {
+                    assert!(Instant::now() < deadline, "B wakes automatically for the completed job");
+                    std::thread::sleep(Duration::from_millis(20));
+                    f.st.take_native_handovers();
+                    f.st.drain_opencode_chats(Instant::now());
+                }
+                f.turn_ends(id);
+                let since = Instant::now();
+                wait(&mut f, "no second wake on B", |_| since.elapsed() >= Duration::from_millis(800));
+                let b_wakes =
+                    f.b.model_requests()
+                        .iter()
+                        .filter(|r| r.json()["messages"].to_string().contains("REPORT_mcp-job"))
+                        .count();
+                assert_eq!(b_wakes, 1, "B must wake exactly once for the completed job");
+                assert_eq!(f.a.model_requests().len(), baseline_a, "A must not wake while switching to B");
+            }
+            "mcp" => {
+                std::fs::write(f.dir.join(".mcp.json"), r#"{"mcpServers":{"fixture":{"command":"stand-in"}}}"#)
+                    .unwrap();
+                let server = claude_switch_core::config::project_mcp(&f.dir).pop().unwrap();
+                let mark = server.fingerprint();
+                f.st.native_meter(id).unwrap().allow_mcp.lock().unwrap().push((server.name, mark));
+                f.st.check_native_points(Instant::now());
+                assert!(
+                    std::sync::Arc::ptr_eq(&old, &f.st.native_session(id).unwrap()),
+                    "MCP restart must wait for the background job"
+                );
+                finish();
+                wait(&mut f, "MCP restart replaced the session", |f| {
+                    f.st.native_session(id).is_some_and(|s| {
+                        !std::sync::Arc::ptr_eq(&old, &s) && s.mcp().iter().any(|m| m.name == "fixture")
+                    })
+                });
+                assert_eq!(f.a.model_requests().len(), baseline_a, "old session must not wake before MCP restart");
+                let deadline = Instant::now() + Duration::from_secs(4);
+                while !f.a.model_requests()[baseline_a..]
+                    .iter()
+                    .any(|r| r.json()["messages"].to_string().contains("REPORT_mcp-job"))
+                {
+                    assert!(Instant::now() < deadline, "restarted session wakes for the completed job");
+                    std::thread::sleep(Duration::from_millis(20));
+                    f.st.take_native_handovers();
+                    f.st.drain_opencode_chats(Instant::now());
+                }
+                f.turn_ends(id);
+                let since = Instant::now();
+                wait(&mut f, "no second wake after MCP restart", |_| since.elapsed() >= Duration::from_millis(800));
+                let wakes = f.a.model_requests()[baseline_a..]
+                    .iter()
+                    .filter(|r| r.json()["messages"].to_string().contains("REPORT_mcp-job"))
+                    .count();
+                assert_eq!(wakes, 1, "restarted session must wake exactly once");
+            }
+            "switch-after-stop" | "switch-after-failure" => {
+                if mode == "switch-after-stop" {
+                    f.st.tabs.get_mut(id).unwrap().opencode_chat.as_mut().unwrap().send_stop();
+                    f.st.drain_opencode_chats(Instant::now());
+                } else {
+                    f.say(id, "Fail turn");
+                    f.turn_ends(id);
+                    assert_eq!(f.a.model_requests().len(), baseline_a + 1, "turn must have failed without retry");
+                }
+                pick(&mut f, b.clone());
+                finish();
+                wait(&mut f, "switched to B", |f| {
+                    f.st.native_lives[&id].endpoint.as_ref().is_some_and(|e| e.base_url == f.b.url)
+                });
+                let since = Instant::now();
+                wait(&mut f, "wake delay after hold", |_| since.elapsed() >= Duration::from_millis(900));
+                assert!(
+                    f.b.model_requests().is_empty(),
+                    "{mode}: B must keep the quiet/stop hold and not wake (a_reqs={}, b_reqs={:?})",
+                    f.a.model_requests().len(),
+                    f.b.model_requests().iter().map(|r| r.json().to_string()).collect::<Vec<_>>()
+                );
+            }
+            "reopened-tab" => {
+                let native = f.st.tabs.get(id).unwrap().native.clone().unwrap();
+                let dir = f.dir.clone();
+                finish();
+                wait(&mut f, "job finished", |_| old.shells().iter().any(|s| s.ended.is_some()));
+                old.stop();
+                drop(old);
+                f.st.close_tab_now(id);
+                let reopened = f.st.open_native_agent_tab(&dir, Some(native), None).unwrap();
+                wait(&mut f, "reopened tab ready", |f| f.ready(reopened));
+                let since = Instant::now();
+                wait(&mut f, "reopened tab stays quiet", |_| since.elapsed() >= Duration::from_millis(900));
+                assert_eq!(f.a.model_requests().len(), baseline_a, "a tab truly reopened from disk must stay quiet");
+            }
+            _ => unreachable!(),
+        }
+    }
+}
+
+#[test]
+fn model_switch_and_mcp_restart_wait_for_in_flight_handover() {
+    use crate::opencode_chat::types::SendState;
+    for mode in ["switch-succeeded", "switch-failed", "mcp-waits"] {
+        let (release, gate) = std::sync::mpsc::channel();
+        let say = |text: &str| fake::anthropic_turn(&[text], &[], Tokens::default());
+        let summary_reply = if mode == "switch-failed" {
+            fake::error(true, 401, "authentication_error", "Summary failed")
+        } else {
+            say(r#"{"goal":"Keep this handover summary"}"#)
+        };
+        let a_replies = vec![
+            say("Initial work."),
+            say("Title"),
+            fake::Reply::Gate(gate, Box::new(summary_reply)),
+            say("Continued on A."),
+            say("Title 2"),
+        ];
+        let mut f = fixture_with(&format!("handover-switch-{mode}"), a_replies, script("B"), &|_, _| {});
+        let id = f.id;
+        let pick = |f: &mut Fixture, provider: String| {
+            f.st.tabs.get_mut(id).unwrap().opencode_chat.as_mut().unwrap().pick_native_model(ModelRef {
+                provider,
+                id: "sonnet".into(),
+                variant: None,
+            });
+        };
+        let b = f.b_name.clone();
+        f.say(id, "Work to hand over");
+        f.turn_ends(id);
+        wait(&mut f, "title settled", |f| f.st.native_session(id).is_some_and(|s| s.title().is_some()));
+        let old_session_id = f.st.tabs.get(id).unwrap().native.as_ref().unwrap().session.clone();
+
+        f.st.start_native_handover(id);
+        wait(&mut f, "handover summary in flight", |f| f.a.model_requests().len() >= 3);
+        assert!(f.st.native_writing(id));
+
+        if mode == "mcp-waits" {
+            std::fs::write(f.dir.join(".mcp.json"), r#"{"mcpServers":{"fixture":{"command":"stand-in"}}}"#).unwrap();
+            let server = claude_switch_core::config::project_mcp(&f.dir).pop().unwrap();
+            let mark = server.fingerprint();
+            f.st.native_meter(id).unwrap().allow_mcp.lock().unwrap().push((server.name, mark));
+        } else {
+            pick(&mut f, b.clone());
+        }
+        for _ in 0..5 {
+            f.st.drain_opencode_chats(Instant::now());
+            std::thread::sleep(Duration::from_millis(15));
+        }
+        assert!(
+            f.st.native_writing(id),
+            "{mode}: model switch or MCP restart must not replace Live and drop the in-flight handover"
+        );
+        assert_eq!(f.st.tabs.get(id).unwrap().native.as_ref().unwrap().endpoint, f.a_name);
+
+        release.send(()).unwrap();
+        wait(&mut f, "handover finished", |f| !f.st.native_writing(id));
+        match mode {
+            "switch-succeeded" => {
+                wait(&mut f, "switched to B after handover", |f| {
+                    f.st.native_lives[&id].endpoint.as_ref().is_some_and(|e| e.base_url == f.b.url)
+                });
+                let new_session_id = f.st.tabs.get(id).unwrap().native.as_ref().unwrap().session.clone();
+                assert_ne!(new_session_id, old_session_id, "handover must open a new session");
+                let status = f.st.tabs.get(id).unwrap().opencode_chat.as_ref().unwrap().attention_status().unwrap();
+                assert!(
+                    status
+                        .outgoing
+                        .iter()
+                        .any(|o| o.state == SendState::Held && o.text.full.contains("Keep this handover summary")),
+                    "handover summary must be kept held, never silently dropped: {:?}",
+                    status.outgoing
+                );
+                assert!(f.b.model_requests().is_empty(), "held handover must wait for user review on B");
+            }
+            "switch-failed" => {
+                wait(&mut f, "failed handover releases switch to B", |f| {
+                    f.st.native_lives[&id].endpoint.as_ref().is_some_and(|e| e.base_url == f.b.url)
+                });
+                assert_eq!(f.st.tabs.get(id).unwrap().native.as_ref().unwrap().session, old_session_id);
+            }
+            "mcp-waits" => {
+                wait(&mut f, "new session opened with MCP applied", |f| {
+                    f.st.tabs.get(id).unwrap().native.as_ref().unwrap().session != old_session_id
+                        && f.st.native_session(id).is_some_and(|s| s.mcp().iter().any(|m| m.name == "fixture"))
+                });
+            }
+            _ => unreachable!(),
+        }
+    }
+}
+
+#[test]
+fn running_background_shell_survives_model_switch_and_mcp_restart() {
+    use claude_switch_agent::Answer;
+    use claude_switch_agent::tools::shells::Ending;
+
+    let cmd = |trigger: &str| {
+        if cfg!(windows) {
+            format!(
+                "Write-Output ('SHELL_LIVE_' + 'START'); while (!(Test-Path '{trigger}')) {{ Start-Sleep -Milliseconds 50 }}; Write-Output ('SHELL_LIVE_' + 'DONE'); exit 0"
+            )
+        } else {
+            format!(
+                "printf 'SHELL_LIVE_%s\\n' START; while [ ! -e '{trigger}' ]; do sleep 0.05; done; printf 'SHELL_LIVE_%s\\n' DONE; exit 0"
+            )
+        }
+    };
+
+    for mode in ["switch-finish", "mcp-finish", "switch-killshell", "switch-stop"] {
+        let say = |text: &str| fake::anthropic_turn(&[text], &[], Tokens::default());
+        let trigger = format!("go_{mode}");
+        let start_bash = fake::anthropic_turn(
+            &[],
+            &[Call(
+                "call_bg",
+                "Bash",
+                serde_json::json!({"command": cmd(&trigger), "run_in_background": true, "description": "bg test"}),
+            )],
+            Tokens::default(),
+        );
+        let read_out = || {
+            fake::anthropic_turn(
+                &[],
+                &[Call("call_out", "BashOutput", serde_json::json!({"bash_id": "bash_1"}))],
+                Tokens::default(),
+            )
+        };
+        let kill_it = fake::anthropic_turn(
+            &[],
+            &[Call("call_kill", "KillShell", serde_json::json!({"shell_id": "bash_1"}))],
+            Tokens::default(),
+        );
+        let a_replies = if mode == "mcp-finish" {
+            vec![
+                start_bash,
+                say("Started."),
+                say("Title"),
+                read_out(),
+                say("Read ok."),
+                say("Woke on A."),
+                say("Extra"),
+            ]
+        } else {
+            vec![start_bash, say("Started."), say("Title"), say("Extra A")]
+        };
+        let b_replies = match mode {
+            "switch-finish" => vec![read_out(), say("Read on B."), say("Woke on B."), say("Extra B")],
+            "switch-killshell" => vec![kill_it, say("Killed on B."), say("Extra B")],
+            _ => vec![say("Unexpected wake on B.")],
+        };
+        let mut f = fixture_with(&format!("bg-shell-{mode}"), a_replies, b_replies, &|_, _| {});
+        let id = f.id;
+        let pick = |f: &mut Fixture, provider: String| {
+            f.st.tabs.get_mut(id).unwrap().opencode_chat.as_mut().unwrap().pick_native_model(ModelRef {
+                provider,
+                id: "sonnet".into(),
+                variant: None,
+            });
+        };
+        let b = f.b_name.clone();
+        f.say(id, "Start background shell");
+        // Approve the Bash tool call once it asks.
+        wait(&mut f, "bash started and foreground turn ended", |f| {
+            let s = f.st.native_session(id).unwrap();
+            if let Some(status) =
+                f.st.tabs.get(id).and_then(|t| t.opencode_chat.as_ref()).and_then(|p| p.attention_status())
+            {
+                for ask in &status.asks {
+                    if let crate::opencode_chat::types::Ask::Permission(p) = ask {
+                        s.answer(&p.key.id, Answer::Once);
+                    }
+                }
+            }
+            !s.is_running() && s.shells().iter().any(|sh| sh.id == "bash_1" && sh.ended.is_none())
+        });
+        f.turn_ends(id);
+        wait(&mut f, "title settled", |f| f.st.native_session(id).is_some_and(|s| s.title().is_some()));
+        let old = f.st.native_session(id).unwrap();
+        let baseline_a = f.a.model_requests().len();
+
+        if mode == "switch-stop" {
+            f.st.tabs.get_mut(id).unwrap().opencode_chat.as_mut().unwrap().send_stop();
+            f.st.drain_opencode_chats(Instant::now());
+        }
+
+        if mode == "mcp-finish" {
+            std::fs::write(f.dir.join(".mcp.json"), r#"{"mcpServers":{"fixture":{"command":"stand-in"}}}"#).unwrap();
+            let server = claude_switch_core::config::project_mcp(&f.dir).pop().unwrap();
+            let mark = server.fingerprint();
+            f.st.native_meter(id).unwrap().allow_mcp.lock().unwrap().push((server.name, mark));
+            wait(&mut f, "MCP restart replaced session immediately", |f| {
+                f.st.native_session(id)
+                    .is_some_and(|s| !std::sync::Arc::ptr_eq(&old, &s) && s.mcp().iter().any(|m| m.name == "fixture"))
+            });
+        } else {
+            pick(&mut f, b.clone());
+            wait(&mut f, "switch to B completed without waiting for running shell", |f| {
+                f.st.native_lives[&id].endpoint.as_ref().is_some_and(|e| e.base_url == f.b.url)
+            });
+        }
+        // Drop old handle so old Session::Drop runs immediately if it wasn't already dropped.
+        drop(old);
+
+        // Must NOT have been killed or produced a false "lost" wake.
+        let since = Instant::now();
+        wait(&mut f, "no false lost wake", |_| since.elapsed() >= Duration::from_millis(800));
+        let next = f.st.native_session(id).unwrap();
+        assert!(
+            next.shells().iter().any(|sh| sh.id == "bash_1" && sh.ended.is_none()),
+            "{mode}: background shell must still be running after replacement: {:?}",
+            next.shells()
+        );
+        if mode == "mcp-finish" {
+            assert_eq!(f.a.model_requests().len(), baseline_a, "no false lost wake on MCP restart");
+        } else {
+            assert!(f.b.model_requests().is_empty(), "{mode}: no false lost wake on B");
+        }
+
+        match mode {
+            "switch-finish" | "mcp-finish" => {
+                // Verify BashOutput tool_result (not the whole conversation) reads live output.
+                let bash_output_results = |reqs: &[fake::Recorded]| -> Vec<String> {
+                    reqs.iter()
+                        .flat_map(|r| r.json()["messages"].as_array().cloned().unwrap_or_default())
+                        .flat_map(|m| m["content"].as_array().cloned().unwrap_or_default())
+                        .filter(|b| b["type"] == "tool_result" && b["tool_use_id"] == "call_out")
+                        .map(|b| b["content"].to_string())
+                        .collect()
+                };
+                let completion_notices = |reqs: &[fake::Recorded]| -> Vec<String> {
+                    reqs.iter()
+                        .filter_map(|r| {
+                            let msgs = r.json()["messages"].as_array()?.clone();
+                            let last = msgs.last()?;
+                            let text = last["content"].to_string();
+                            text.contains("<task-notification>").then_some(text)
+                        })
+                        .collect()
+                };
+                let before_read =
+                    if mode == "mcp-finish" { f.a.model_requests().len() } else { f.b.model_requests().len() };
+                f.say(id, "Check shell output");
+                f.turn_ends(id);
+                let reqs = if mode == "mcp-finish" { f.a.model_requests() } else { f.b.model_requests() };
+                let results = bash_output_results(&reqs[before_read..]);
+                assert!(
+                    results.iter().any(|res| res.contains("SHELL_LIVE_START")),
+                    "{mode}: BashOutput tool_result on replacement must read live shell output: {results:?}"
+                );
+                // Now let the real command finish and verify its completion notice wakes the replacement once.
+                let before_wake = reqs.len();
+                std::fs::write(f.dir.join(&trigger), "go").unwrap();
+                wait(&mut f, "replacement woke with real shell completion", |f| {
+                    let reqs = if mode == "mcp-finish" { f.a.model_requests() } else { f.b.model_requests() };
+                    completion_notices(&reqs[before_wake..]).iter().any(|n| n.contains("SHELL_LIVE_DONE"))
+                });
+                f.turn_ends(id);
+                let since = Instant::now();
+                wait(&mut f, "no duplicate wake", |_| since.elapsed() >= Duration::from_millis(800));
+                let reqs = if mode == "mcp-finish" { f.a.model_requests() } else { f.b.model_requests() };
+                let wakes =
+                    completion_notices(&reqs[before_wake..]).iter().filter(|n| n.contains("SHELL_LIVE_DONE")).count();
+                assert_eq!(wakes, 1, "{mode}: real completion notice must wake replacement exactly once");
+                assert!(
+                    next.shells().iter().any(|sh| sh.id == "bash_1" && matches!(sh.ended, Some((Ending::Exit(0), _)))),
+                    "{mode}: real Exit(0) recorded on replacement"
+                );
+            }
+            "switch-killshell" => {
+                f.say(id, "Kill the background shell");
+                f.turn_ends(id);
+                assert!(
+                    next.shells().iter().any(|sh| sh.id == "bash_1" && matches!(sh.ended, Some((Ending::Killed, _)))),
+                    "KillShell on replacement must kill the handed-over shell: {:?}",
+                    next.shells()
+                );
+                let count = f.b.model_requests().len();
+                let since = Instant::now();
+                wait(&mut f, "KillShell causes no wake", |_| since.elapsed() >= Duration::from_millis(800));
+                assert_eq!(f.b.model_requests().len(), count, "KillShell must not wake B");
+            }
+            "switch-stop" => {
+                std::fs::write(f.dir.join(&trigger), "go").unwrap();
+                wait(&mut f, "stopped shell finished", |_| {
+                    next.shells().iter().any(|sh| sh.id == "bash_1" && matches!(sh.ended, Some((Ending::Exit(0), _))))
+                });
+                let since = Instant::now();
+                wait(&mut f, "Stop hold prevents wake on B", |_| since.elapsed() >= Duration::from_millis(900));
+                assert!(f.b.model_requests().is_empty(), "Stop hold must prevent wake on B");
+            }
+            _ => unreachable!(),
+        }
+    }
+}
+
+#[test]
+fn switch_waiting_for_summary_shows_composer_bar_and_cancels() {
+    let (release, gate) = std::sync::mpsc::channel();
+    let say = |text: &str| fake::anthropic_turn(&[text], &[], Tokens::default());
+    let a_replies = vec![
+        say("Initial."),
+        say("Title"),
+        fake::Reply::Gate(gate, Box::new(say(r#"{"goal":"Summary done"}"#))),
+        say("Continued on A."),
+        say("Title 2"),
+    ];
+    let mut f = fixture_with("switch-summary-cancel", a_replies, script("B"), &|_, _| {});
+    let id = f.id;
+    let b = f.b_name.clone();
+    f.say(id, "Start");
+    f.turn_ends(id);
+    wait(&mut f, "title settled", |f| f.st.native_session(id).is_some_and(|s| s.title().is_some()));
+
+    f.st.start_native_handover(id);
+    wait(&mut f, "summary in flight", |f| f.a.model_requests().len() >= 3);
+    f.st.tabs.get_mut(id).unwrap().opencode_chat.as_mut().unwrap().pick_native_model(ModelRef {
+        provider: b,
+        id: "sonnet".into(),
+        variant: None,
+    });
+    f.st.drain_opencode_chats(Instant::now());
+    let status = f.st.tabs.get(id).unwrap().opencode_chat.as_ref().unwrap().attention_status().unwrap();
+    assert!(status.native_switch_waiting, "composer must show that the model switch is waiting for the summary");
+    assert_eq!(status.notice.as_deref(), Some(crate::native_chat::WAITS_FOR_SUMMARY));
+
+    // Cancel from the composer action: pending switch is cleared and tab stays on A after handover.
+    f.st.cancel_native_switch(id);
+    f.st.drain_opencode_chats(Instant::now());
+    let status = f.st.tabs.get(id).unwrap().opencode_chat.as_ref().unwrap().attention_status().unwrap();
+    assert!(!status.native_switch_waiting);
+    assert!(f.st.native_meter(id).unwrap().switch.lock().unwrap().is_none());
+
+    release.send(()).unwrap();
+    wait(&mut f, "handover finished", |f| !f.st.native_writing(id));
+    assert_eq!(f.st.tabs.get(id).unwrap().native.as_ref().unwrap().endpoint, f.a_name);
+    assert!(f.b.model_requests().is_empty());
+}
+
+#[test]
+fn closed_tab_explicitly_closes_session_while_slow_summary_worker_runs() {
+    let (release, gate) = std::sync::mpsc::channel();
+    let say = |text: &str| fake::anthropic_turn(&[text], &[], Tokens::default());
+    let a_replies = vec![
+        say("Initial."),
+        say("Title"),
+        fake::Reply::Gate(gate, Box::new(say(r#"{"goal":"Slow summary"}"#))),
+        say("Unexpected wake on closed tab"),
+    ];
+    let mut f = fixture_with("close-slow-summary", a_replies, script("B"), &|_, _| {});
+    let id = f.id;
+    f.say(id, "Work");
+    f.turn_ends(id);
+    wait(&mut f, "title settled", |f| f.st.native_session(id).is_some_and(|s| s.title().is_some()));
+
+    let session = f.st.native_session(id).unwrap();
+    let finish = session.fake_worker("late-job");
+    f.st.start_native_handover(id);
+    wait(&mut f, "slow summary worker in flight", |f| f.a.model_requests().len() >= 3);
+    let before_close = f.a.model_requests().len();
+
+    // Close the tab while the slow summary worker still holds Arc<Session> (so Drop hasn't run).
+    f.st.close_tab_now(id);
+    assert!(session.automatic().is_err(), "closed tab must explicitly close its session");
+    finish();
+    let since = Instant::now();
+    while since.elapsed() < Duration::from_millis(900) {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(
+        f.a.model_requests().len(),
+        before_close,
+        "closed tab's session must not wake while a slow summary worker still holds Arc<Session>"
+    );
+    let _ = release.send(());
+}
+
+#[test]
+fn mcp_only_restart_keeps_armed_usage_limit_continuation() {
+    use crate::native_chat::limit;
+    let later = limit::now() + 3600;
+    let exhausted = fake::Reply::status(
+        402,
+        serde_json::json!({"error":{"type":"billing_error","message":format!("Usage limit reached |{later}"),"resets_at":later}}),
+    );
+    let a_replies = vec![exhausted, fake::anthropic_turn(&["Continued."], &[], Tokens::default())];
+    let mut f = fixture_with("mcp-keeps-limit", a_replies, script("B"), &|_, _| {});
+    let id = f.id;
+    f.say(id, "Hit limit");
+    f.turn_ends(id);
+    wait(&mut f, "limit offer shown", |f| {
+        f.st.tabs
+            .get(id)
+            .and_then(|t| t.opencode_chat.as_ref())
+            .and_then(|p| p.attention_status())
+            .is_some_and(|s| s.native_limit.is_some())
+    });
+    f.st.choose_native_limit(id, limit::ARM, Instant::now());
+    f.st.drain_opencode_chats(Instant::now());
+    assert!(f.st.tabs.get(id).unwrap().native.as_ref().unwrap().scheduled.is_some());
+
+    let old = f.st.native_session(id).unwrap();
+    std::fs::write(f.dir.join(".mcp.json"), r#"{"mcpServers":{"fixture":{"command":"stand-in"}}}"#).unwrap();
+    let server = claude_switch_core::config::project_mcp(&f.dir).pop().unwrap();
+    let mark = server.fingerprint();
+    f.st.native_meter(id).unwrap().allow_mcp.lock().unwrap().push((server.name, mark));
+    wait(&mut f, "MCP restart completed", |f| {
+        f.st.native_session(id)
+            .is_some_and(|s| !std::sync::Arc::ptr_eq(&old, &s) && s.mcp().iter().any(|m| m.name == "fixture"))
+    });
+    f.st.drain_opencode_chats(Instant::now());
+    assert!(
+        f.st.tabs.get(id).unwrap().native.as_ref().unwrap().scheduled.is_some(),
+        "MCP-only restart must keep native.scheduled"
+    );
+    let status = f.st.tabs.get(id).unwrap().opencode_chat.as_ref().unwrap().attention_status().unwrap();
+    assert!(
+        status.native_limit.as_ref().is_some_and(|l| l.armed),
+        "MCP-only restart must keep the armed usage-limit continuation: {:?}",
+        status.native_limit
+    );
+}
+
+#[test]
+fn handover_waits_for_running_subagent_and_includes_its_result() {
+    use claude_switch_agent::Answer;
+    use claude_switch_agent::subagents::ChildState;
+    use claude_switch_core::compact::AutoHandover;
+
+    for mode in ["finish", "cancel", "stop", "automatic"] {
+        let (release_child, child_gate) = std::sync::mpsc::channel();
+        let say = |text: &str| fake::anthropic_turn(&[text], &[], Tokens::default());
+        let start_child = fake::anthropic_turn(
+            &[],
+            &[Call(
+                "task_bg",
+                "Task",
+                serde_json::json!({"description": "bg child", "prompt": "Check details", "run_in_background": true}),
+            )],
+            Tokens::default(),
+        );
+        let ask_bash = || {
+            fake::anthropic_turn(
+                &[],
+                &[Call("child_bash", "Bash", serde_json::json!({"command": "echo CHILD_HELPER"}))],
+                Tokens::default(),
+            )
+        };
+        let a_replies = match mode {
+            "finish" => vec![
+                start_child,
+                ask_bash(),
+                ask_bash(),
+                say("Started child."),
+                fake::Reply::Gate(child_gate, Box::new(say("SUBAGENT_FINAL_RESULT_42"))),
+                say(r#"{"goal":"Handover summary text"}"#),
+                say("Continued in new session."),
+                say("New title"),
+                say("Extra"),
+            ],
+            "cancel" => vec![
+                start_child,
+                ask_bash(),
+                ask_bash(),
+                say("Started child."),
+                fake::Reply::Gate(child_gate, Box::new(say("SUBAGENT_CANCEL_RESULT"))),
+                say("Parent heard child after cancel."),
+                say("Title"),
+                say("Extra"),
+            ],
+            "stop" => vec![
+                start_child,
+                ask_bash(),
+                ask_bash(),
+                say("Started child."),
+                fake::Reply::Gate(child_gate, Box::new(say("NEVER_REACHED"))),
+                say(r#"{"goal":"Handover after stop"}"#),
+                say("Continued after stop."),
+                say("New title"),
+                say("Extra"),
+            ],
+            _ => {
+                let high = Tokens { input: 250_000, ..Tokens::default() };
+                let compact_reply = || fake::anthropic_turn(&[r#"{"goal":"Auto compacted summary."}"#], &[], high);
+                vec![
+                    start_child,
+                    ask_bash(),
+                    ask_bash(),
+                    say("Started child."),
+                    fake::Reply::Gate(child_gate, Box::new(say("SUBAGENT_AUTO_RESULT"))),
+                    compact_reply(),
+                    compact_reply(),
+                    compact_reply(),
+                    compact_reply(),
+                    compact_reply(),
+                ]
+            }
+        };
+        let mut f = fixture_with(&format!("handover-subagent-{mode}"), a_replies, script("B"), &|_, _| {});
+        let id = f.id;
+        let old_session_id = f.st.tabs.get(id).unwrap().native.as_ref().unwrap().session.clone();
+        f.say(id, "Start background helper");
+        wait(&mut f, "parent and child both ask Bash", |f| {
+            f.st.native_session(id)
+                .is_some_and(|s| s.is_asking() && s.children().iter().any(|c| c.state == ChildState::Asking))
+        });
+        f.st.native_session(id).unwrap().answer("child_bash", Answer::Reject);
+        wait(&mut f, "parent idle and child still asking", |f| {
+            f.st.native_session(id).is_some_and(|s| {
+                !s.is_running() && !s.is_asking() && s.children().iter().any(|c| c.state == ChildState::Asking)
+            })
+        });
+        let child_id = f.st.native_session(id).unwrap().children()[0].id.clone();
+        f.st.native_session(id).unwrap().answer_child(&child_id, "child_bash", Answer::Reject);
+        wait(&mut f, "child running and blocked on gate", |f| {
+            f.a.model_requests().len() >= 5
+                && f.st.native_session(id).is_some_and(|s| s.children().iter().any(|c| c.state == ChildState::Running))
+        });
+        let old = f.st.native_session(id).unwrap();
+
+        if mode == "automatic" {
+            f.st.config.compact.auto = AutoHandover::Automatic;
+            f.st.native_meter(id).unwrap().tokens.store(250_000, std::sync::atomic::Ordering::Relaxed);
+            f.st.native_meter(id).unwrap().full.store(true, std::sync::atomic::Ordering::Relaxed);
+            f.st.check_native_points(Instant::now());
+            let since = Instant::now();
+            wait(&mut f, "automatic summary waits while child runs", |_| since.elapsed() >= Duration::from_millis(400));
+            assert!(!f.st.native_writing(id), "automatic summary must not start while a background subagent is active");
+            release_child.send(()).unwrap();
+            wait(&mut f, "child finished and automatic compaction summary really completed", |f| {
+                f.st.native_session(id).is_some_and(|s| {
+                    !s.has_active_children()
+                        && s.shown().iter().any(|x| {
+                            matches!(
+                                &x.kind,
+                                claude_switch_agent::shown::ShownKind::Compacted(t)
+                                    if t.contains("Auto compacted summary.")
+                            )
+                        })
+                })
+            });
+            assert!(!f.st.native_writing(id));
+            assert_eq!(f.st.native_meter(id).unwrap().tokens.load(std::sync::atomic::Ordering::Relaxed), 0);
+            continue;
+        }
+
+        // Ask to hand over while the background subagent is running.
+        f.st.start_native_handover(id);
+        f.st.drain_opencode_chats(Instant::now());
+        let since = Instant::now();
+        wait(&mut f, "handover waits while child runs", |_| since.elapsed() >= Duration::from_millis(500));
+        assert_eq!(
+            f.st.tabs.get(id).unwrap().native.as_ref().unwrap().session,
+            old_session_id,
+            "{mode}: handover must wait while a background subagent is active"
+        );
+        assert!(
+            old.children().iter().any(|c| c.state == ChildState::Running),
+            "{mode}: running subagent must not be stopped by handover: {:?}",
+            old.children()
+        );
+        let status = f.st.tabs.get(id).unwrap().opencode_chat.as_ref().unwrap().attention_status().unwrap();
+        assert!(status.native_handover_waiting, "{mode}: composer must visibly show handover waiting on subagents");
+        assert!(
+            f.st.native_tab_menu_items(id)
+                .iter()
+                .any(|item| item.id == crate::native_chat_tab::NATIVE_HANDOVER && !item.enabled),
+            "{mode}: handover menu item must be disabled while waiting"
+        );
+        // Direct Session::handover_to must also refuse while children are active.
+        assert!(
+            old.handover_to(old.version(), &old).is_err(),
+            "{mode}: direct Session::handover_to must refuse while subagents are active"
+        );
+
+        match mode {
+            "finish" => {
+                let reqs_before_release = f.a.model_requests().len();
+                release_child.send(()).unwrap();
+                wait(&mut f, "handover completed into new session after child finished", |f| {
+                    f.st.tabs.get(id).unwrap().native.as_ref().unwrap().session != old_session_id
+                        && f.a.model_requests().len() > reqs_before_release + 1
+                });
+                f.turn_ends(id);
+                let later: Vec<String> = f.a.model_requests()[reqs_before_release..]
+                    .iter()
+                    .map(|r| r.json()["messages"].to_string())
+                    .collect();
+                assert!(
+                    later.iter().any(|m| m.contains("SUBAGENT_FINAL_RESULT_42")),
+                    "new session's handover turn must include the finished subagent's result: {later:?}"
+                );
+            }
+            "cancel" => {
+                f.st.cancel_native_handover(id);
+                f.st.drain_opencode_chats(Instant::now());
+                let status = f.st.tabs.get(id).unwrap().opencode_chat.as_ref().unwrap().attention_status().unwrap();
+                assert!(!status.native_handover_waiting, "Cancel must clear the waiting handover bar");
+                assert!(old.children().iter().any(|c| c.state == ChildState::Running));
+                release_child.send(()).unwrap();
+                wait(&mut f, "child finished and woke same session after cancel", |f| {
+                    f.a.model_requests()
+                        .iter()
+                        .any(|r| r.json()["messages"].to_string().contains("SUBAGENT_CANCEL_RESULT"))
+                });
+                assert_eq!(
+                    f.st.tabs.get(id).unwrap().native.as_ref().unwrap().session,
+                    old_session_id,
+                    "cancelling handover keeps the original session"
+                );
+            }
+            "stop" => {
+                f.st.stop_native_children(id);
+                let _ = release_child.send(());
+                wait(&mut f, "handover completed after stopping subagent", |f| {
+                    f.st.tabs.get(id).unwrap().native.as_ref().unwrap().session != old_session_id
+                        && !f.st.native_writing(id)
+                });
+                assert!(
+                    old.children().iter().any(|c| c.state == ChildState::Stopped),
+                    "Stop subagents must stop the running child: {:?}",
+                    old.children()
+                );
+            }
+            _ => unreachable!(),
+        }
+    }
+}
+
+#[test]
+fn closing_tab_during_slow_handover_summary_ends_background_shell_and_records_it() {
+    use claude_switch_agent::Answer;
+    use claude_switch_agent::tools::shells::Ending;
+
+    let (release_summary, summary_gate) = std::sync::mpsc::channel();
+    let say = |text: &str| fake::anthropic_turn(&[text], &[], Tokens::default());
+    let shell_cmd = if cfg!(windows) {
+        "Write-Output ('BEFORE_CLOSE_' + 'OUTPUT'); Set-Content -Path 'started' -Value '1'; \
+         Start-Sleep -Milliseconds 1500; Set-Content -Path 'escaped_marker' -Value '1'"
+    } else {
+        "printf 'BEFORE_CLOSE_%s\\n' OUTPUT; touch started; sleep 1.5; touch escaped_marker"
+    };
+    let start_bash = fake::anthropic_turn(
+        &[],
+        &[Call(
+            "call_bg",
+            "Bash",
+            serde_json::json!({"command": shell_cmd, "run_in_background": true, "description": "slow bg"}),
+        )],
+        Tokens::default(),
+    );
+    let a_replies = vec![
+        start_bash,
+        say("Started bg."),
+        say("Title"),
+        fake::Reply::Gate(summary_gate, Box::new(say(r#"{"goal":"Slow handover"}"#))),
+        say("Unexpected"),
+    ];
+    let mut f = fixture_with("close-during-slow-summary", a_replies, script("B"), &|_, _| {});
+    let id = f.id;
+    let session_id = f.st.tabs.get(id).unwrap().native.as_ref().unwrap().session.clone();
+    let dir = f.dir.clone();
+    let roots = match &f.st.source {
+        crate::source::Source::Real(r) => r.clone(),
+        crate::source::Source::Demo => unreachable!(),
+    };
+    let history_path = claude_switch_core::config::native_history(&roots, &dir, &session_id);
+
+    f.say(id, "Start background work");
+    wait(&mut f, "bg shell running and turn ended", |f| {
+        let s = f.st.native_session(id).unwrap();
+        if let Some(status) =
+            f.st.tabs.get(id).and_then(|t| t.opencode_chat.as_ref()).and_then(|p| p.attention_status())
+        {
+            for ask in &status.asks {
+                if let crate::opencode_chat::types::Ask::Permission(p) = ask {
+                    s.answer(&p.key.id, Answer::Once);
+                }
+            }
+        }
+        !s.is_running()
+            && dir.join("started").exists()
+            && s.shells().iter().any(|sh| sh.id == "bash_1" && sh.ended.is_none())
+    });
+    f.turn_ends(id);
+    wait(&mut f, "title settled", |f| f.st.native_session(id).is_some_and(|s| s.title().is_some()));
+
+    let held_session = f.st.native_session(id).unwrap();
+    f.st.start_native_handover(id);
+    wait(&mut f, "slow handover summary in flight", |f| f.a.model_requests().len() >= 4);
+
+    // Close the tab while the slow handover summary worker still holds Arc<Session> (and we hold held_session).
+    f.st.close_tab_now(id);
+
+    // The background shell must be ended promptly even though Drop has NOT run on held_session.
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < deadline {
+        if held_session.shells().iter().any(|sh| sh.id == "bash_1" && sh.ended.is_some()) {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(
+        held_session.shells().iter().any(|sh| sh.id == "bash_1" && sh.ended.is_some()),
+        "closing a tab during a slow handover summary must end its running background shell: {:?}",
+        held_session.shells()
+    );
+    // Give the original 1.5s sleep enough time to prove the process tree actually died.
+    std::thread::sleep(Duration::from_millis(1800));
+    assert!(
+        !dir.join("escaped_marker").exists(),
+        "background shell process tree must not keep running after tab close"
+    );
+
+    // Reopen the history file while the summary worker still holds held_session: writer is free and end is recorded.
+    claude_switch_agent::tools::shells::wait_closing(Duration::from_secs(5));
+    let mut cfg = claude_switch_agent::Config::new(
+        claude_switch_agent::Format::Anthropic,
+        &f.a.url,
+        claude_switch_agent::Secret::new("k"),
+        "sonnet",
+    );
+    cfg.cwd = dir.clone();
+    cfg.claude_home = None;
+    let reopened =
+        claude_switch_agent::Session::open_file(&session_id, cfg, &history_path, std::sync::Arc::new(|| ())).unwrap();
+    assert!(
+        reopened.shells().iter().any(|sh| sh.id == "bash_1" && matches!(sh.ended, Some((Ending::Lost, _)))),
+        "reopened session must record the interrupted background shell: {:?}",
+        reopened.shells()
+    );
+    drop(reopened);
+    let _ = release_summary.send(());
+    drop(held_session);
+}
+
+#[test]
+fn closing_busy_tab_and_app_exit_preserve_background_output() {
+    use claude_switch_agent::Answer;
+    use claude_switch_agent::tools::shells::Ending;
+
+    for mode in ["tab-close", "app-exit"] {
+        let (release_turn, turn_gate) = std::sync::mpsc::channel();
+        let say = |text: &str| fake::anthropic_turn(&[text], &[], Tokens::default());
+        let shell_cmd = if cfg!(windows) {
+            "Write-Output ('BUSY_WINDOW_' + 'OUTPUT'); Set-Content -Path 'busy_started' -Value '1'; Start-Sleep -Seconds 30"
+        } else {
+            "printf 'BUSY_WINDOW_%s\\n' OUTPUT; touch busy_started; sleep 30"
+        };
+        let start_bash = fake::anthropic_turn(
+            &[],
+            &[Call(
+                "call_bg",
+                "Bash",
+                serde_json::json!({"command": shell_cmd, "run_in_background": true, "description": "busy window bg"}),
+            )],
+            Tokens::default(),
+        );
+        let a_replies =
+            vec![start_bash, say("Started."), say("Title"), fake::Reply::Gate(turn_gate, Box::new(say("Busy reply.")))];
+        let mut f = fixture_with(&format!("busy-close-{mode}"), a_replies, script("B"), &|_, _| {});
+        let id = f.id;
+        let session_id = f.st.tabs.get(id).unwrap().native.as_ref().unwrap().session.clone();
+        let dir = f.dir.clone();
+        let roots = match &f.st.source {
+            crate::source::Source::Real(r) => r.clone(),
+            crate::source::Source::Demo => unreachable!(),
+        };
+        let history_path = claude_switch_core::config::native_history(&roots, &dir, &session_id);
+
+        f.say(id, "Start background shell");
+        wait(&mut f, "bg shell started", |f| {
+            let s = f.st.native_session(id).unwrap();
+            if let Some(status) =
+                f.st.tabs.get(id).and_then(|t| t.opencode_chat.as_ref()).and_then(|p| p.attention_status())
+            {
+                for ask in &status.asks {
+                    if let crate::opencode_chat::types::Ask::Permission(p) = ask {
+                        s.answer(&p.key.id, Answer::Once);
+                    }
+                }
+            }
+            !s.is_running()
+                && dir.join("busy_started").exists()
+                && s.shells().iter().any(|sh| sh.id == "bash_1" && sh.ended.is_none())
+        });
+        f.turn_ends(id);
+        wait(&mut f, "title settled", |f| f.st.native_session(id).is_some_and(|s| s.title().is_some()));
+
+        // Start a second turn so the parent tab is actively busy when closed.
+        let held = f.st.native_session(id).unwrap();
+        f.say(id, "Busy question");
+        wait(&mut f, "busy turn in flight", |f| f.a.model_requests().len() >= 4 && held.is_running());
+
+        if mode == "tab-close" {
+            f.st.close_tab_now(id);
+        } else {
+            f.st.close_all_native_tabs();
+        }
+        claude_switch_agent::tools::shells::wait_closing(Duration::from_secs(5));
+
+        let raw = std::fs::read_to_string(&history_path).unwrap();
+        assert!(
+            raw.contains("BUSY_WINDOW_OUTPUT"),
+            "{mode}: closing a busy tab must checkpoint background shell output into history: {raw}"
+        );
+        let mut cfg = claude_switch_agent::Config::new(
+            claude_switch_agent::Format::Anthropic,
+            &f.a.url,
+            claude_switch_agent::Secret::new("k"),
+            "sonnet",
+        );
+        cfg.cwd = dir.clone();
+        cfg.claude_home = None;
+        let reopened =
+            claude_switch_agent::Session::open_file(&session_id, cfg, &history_path, std::sync::Arc::new(|| ()))
+                .unwrap();
+        assert!(
+            reopened.shells().iter().any(|sh| sh.id == "bash_1" && matches!(sh.ended, Some((Ending::Lost, _)))),
+            "{mode}: reopened session must record Lost ending: {:?}",
+            reopened.shells()
+        );
+        drop(reopened);
+        let _ = release_turn.send(());
+        drop(held);
+    }
+}
+
+#[test]
+fn requested_handover_survives_child_ending_before_parent_and_beats_goal() {
+    use claude_switch_agent::Answer;
+    use claude_switch_agent::subagents::ChildState;
+
+    let say = |text: &str| fake::anthropic_turn(&[text], &[], Tokens::default());
+    let start_child = fake::anthropic_turn(
+        &[],
+        &[Call(
+            "task_bg",
+            "Task",
+            serde_json::json!({"description": "bg child", "prompt": "Check details", "run_in_background": true}),
+        )],
+        Tokens::default(),
+    );
+    let ask_bash = || {
+        fake::anthropic_turn(
+            &[],
+            &[Call("both_bash", "Bash", serde_json::json!({"command": "echo BOTH_ASK"}))],
+            Tokens::default(),
+        )
+    };
+    let a_replies = vec![
+        start_child,
+        ask_bash(),
+        ask_bash(),
+        say("CHILD_FINISHED_FIRST"),
+        say("Parent done after ask."),
+        say(r#"{"goal":"Handover won before goal"}"#),
+        say("Continued in new session."),
+        say("New title"),
+        say("Unexpected extra"),
+    ];
+    let mut f = fixture_with("handover-child-first", a_replies, script("B"), &|_, _| {});
+    let id = f.id;
+    let old_session_id = f.st.tabs.get(id).unwrap().native.as_ref().unwrap().session.clone();
+
+    // Set an active goal so we also prove the requested handover goes before automatic goal review/continuation.
+    f.st.set_native_goal(id, "Keep going until finished");
+    f.say(id, "Start child and parent ask");
+    wait(&mut f, "parent and child both asking Bash", |f| {
+        f.st.native_session(id)
+            .is_some_and(|s| s.is_asking() && s.children().iter().any(|c| c.state == ChildState::Asking))
+    });
+
+    // Request handover twice while BOTH the parent permission question and the child are active.
+    f.st.start_native_handover(id);
+    f.st.start_native_handover(id);
+    f.st.drain_opencode_chats(Instant::now());
+    assert!(
+        f.st.tabs
+            .get(id)
+            .unwrap()
+            .opencode_chat
+            .as_ref()
+            .unwrap()
+            .attention_status()
+            .is_some_and(|s| s.native_handover_waiting),
+        "requested handover must enter waiting state"
+    );
+
+    // Let the child finish FIRST while the parent's permission ask is still open.
+    let child_id = f.st.native_session(id).unwrap().children()[0].id.clone();
+    f.st.native_session(id).unwrap().answer_child(&child_id, "both_bash", Answer::Reject);
+    wait(&mut f, "child ended while parent still asking", |f| {
+        f.st.native_session(id).is_some_and(|s| !s.has_active_children() && s.is_asking())
+    });
+    f.st.check_native_points(Instant::now());
+    f.st.drain_opencode_chats(Instant::now());
+    assert!(
+        f.st.tabs
+            .get(id)
+            .unwrap()
+            .opencode_chat
+            .as_ref()
+            .unwrap()
+            .attention_status()
+            .is_some_and(|s| s.native_handover_waiting),
+        "requested handover must remain pending after child ends while parent permission ask is still open"
+    );
+
+    // Now answer the parent's permission ask: parent finishes, and the handover must start once
+    // BEFORE any automatic goal review/continuation. Once the new session accepts the handover
+    // prompt, the carried goal goes on in the new session.
+    f.st.native_session(id).unwrap().answer("both_bash", Answer::Reject);
+    wait(&mut f, "handover completed into new session", |f| {
+        f.st.tabs.get(id).unwrap().native.as_ref().unwrap().session != old_session_id && !f.st.native_writing(id)
+    });
+    let new_session_id = f.st.tabs.get(id).unwrap().native.as_ref().unwrap().session.clone();
+    f.turn_ends(id);
+    wait(&mut f, "carried goal reviewed in new session", |f| {
+        f.a.model_requests().iter().any(|r| r.json()["system"].to_string().contains("Review progress only"))
+    });
+    let reqs = f.a.model_requests();
+    let handover_turn_idx = reqs
+        .iter()
+        .position(|r| {
+            let j = r.json();
+            j["tools"].as_array().is_some_and(|t| !t.is_empty())
+                && j["messages"].to_string().contains("Handover won before goal")
+        })
+        .expect("new session must send the handover turn");
+    assert!(
+        !reqs[..=handover_turn_idx].iter().any(|r| r.json()["system"].to_string().contains("Review progress only")),
+        "requested handover must go before automatic goal review/continuation"
+    );
+    let first_review_idx = reqs
+        .iter()
+        .position(|r| r.json()["system"].to_string().contains("Review progress only"))
+        .expect("carried goal must continue with review in the new session");
+    assert!(first_review_idx > handover_turn_idx, "goal review must run only after the handover turn");
+    assert_eq!(f.st.marks.goal(&old_session_id), Some("Keep going until finished"));
+    assert_eq!(f.st.marks.goal(&new_session_id), Some("Keep going until finished"));
+    let summary_calls = reqs
+        .iter()
+        .filter(|r| {
+            let j = r.json();
+            j["tools"].as_array().is_none_or(|t| t.is_empty())
+                && !j["system"].to_string().contains("short title")
+                && j["messages"].to_string().contains("Start child and parent ask")
+        })
+        .count();
+    assert_eq!(summary_calls, 1, "requested handover must start exactly once, got {summary_calls}");
+    assert!(
+        reqs.iter().any(|r| r.json()["messages"].to_string().contains("CHILD_FINISHED_FIRST")),
+        "new session's handover turn must include the finished child's result"
+    );
+}
+
+#[test]
+fn model_switch_waiting_for_child_shows_bar_and_cancels() {
+    use claude_switch_agent::Answer;
+    use claude_switch_agent::subagents::ChildState;
+
+    let (release_child, child_gate) = std::sync::mpsc::channel();
+    let say = |text: &str| fake::anthropic_turn(&[text], &[], Tokens::default());
+    let start_child = fake::anthropic_turn(
+        &[],
+        &[Call(
+            "task_bg",
+            "Task",
+            serde_json::json!({"description": "bg child", "prompt": "Check details", "run_in_background": true}),
+        )],
+        Tokens::default(),
+    );
+    let ask_bash = || {
+        fake::anthropic_turn(
+            &[],
+            &[Call("child_bash", "Bash", serde_json::json!({"command": "echo CHILD_HELPER"}))],
+            Tokens::default(),
+        )
+    };
+    let a_replies = vec![
+        start_child,
+        ask_bash(),
+        ask_bash(),
+        say("Started child."),
+        fake::Reply::Gate(child_gate, Box::new(say("CHILD_DONE_FOR_SWITCH"))),
+        say("Parent heard child on A."),
+        say("Title"),
+    ];
+    let mut f = fixture_with("switch-waits-child", a_replies, script("B"), &|_, _| {});
+    let id = f.id;
+    let b = f.b_name.clone();
+    f.say(id, "Start background helper");
+    wait(&mut f, "parent and child both ask Bash", |f| {
+        f.st.native_session(id)
+            .is_some_and(|s| s.is_asking() && s.children().iter().any(|c| c.state == ChildState::Asking))
+    });
+    f.st.native_session(id).unwrap().answer("child_bash", Answer::Reject);
+    wait(&mut f, "parent idle and child still asking", |f| {
+        f.st.native_session(id).is_some_and(|s| {
+            !s.is_running() && !s.is_asking() && s.children().iter().any(|c| c.state == ChildState::Asking)
+        })
+    });
+    let child_id = f.st.native_session(id).unwrap().children()[0].id.clone();
+    f.st.native_session(id).unwrap().answer_child(&child_id, "child_bash", Answer::Reject);
+    wait(&mut f, "child running and blocked on gate", |f| {
+        f.a.model_requests().len() >= 5
+            && f.st.native_session(id).is_some_and(|s| s.children().iter().any(|c| c.state == ChildState::Running))
+    });
+
+    // Pick model B while only the background child is running.
+    f.st.tabs.get_mut(id).unwrap().opencode_chat.as_mut().unwrap().pick_native_model(ModelRef {
+        provider: b,
+        id: "sonnet".into(),
+        variant: None,
+    });
+    f.st.drain_opencode_chats(Instant::now());
+    let status = f.st.tabs.get(id).unwrap().opencode_chat.as_ref().unwrap().attention_status().unwrap();
+    assert!(status.native_switch_waiting, "model switch waiting on a child must show the waiting bar");
+    assert_eq!(status.notice.as_deref(), Some(crate::native_chat::WAITS_FOR_CHILDREN));
+
+    // Cancel from the composer action: switch clears and tab stays on A after child ends.
+    f.st.cancel_native_switch(id);
+    f.st.drain_opencode_chats(Instant::now());
+    let status = f.st.tabs.get(id).unwrap().opencode_chat.as_ref().unwrap().attention_status().unwrap();
+    assert!(!status.native_switch_waiting);
+    assert!(f.st.native_meter(id).unwrap().switch.lock().unwrap().is_none());
+
+    release_child.send(()).unwrap();
+    wait(&mut f, "child finished on A", |f| {
+        f.a.model_requests().iter().any(|r| r.json()["messages"].to_string().contains("CHILD_DONE_FOR_SWITCH"))
+    });
+    assert_eq!(f.st.tabs.get(id).unwrap().native.as_ref().unwrap().endpoint, f.a_name);
+    assert!(f.b.model_requests().is_empty());
+}
+
+#[test]
+fn held_draft_does_not_delay_mcp_restart() {
+    use crate::opencode_chat::types::{SendState, Unsent};
+
+    let mut f = fixture("held-mcp-restart", "A", "B");
+    let id = f.id;
+    let old = f.st.native_session(id).unwrap();
+    let held_text = "Held draft kept across MCP restart";
+    f.st.tabs
+        .get_mut(id)
+        .unwrap()
+        .opencode_chat
+        .as_mut()
+        .unwrap()
+        .hold_native_messages(vec![Unsent::new("held_mcp_1", held_text)]);
+    f.st.drain_opencode_chats(Instant::now());
+    assert!(
+        f.st.tabs
+            .get(id)
+            .unwrap()
+            .opencode_chat
+            .as_ref()
+            .unwrap()
+            .attention_status()
+            .is_some_and(|s| s.outgoing.iter().any(|o| o.text.full == held_text && o.state == SendState::Held)),
+        "held draft must be visible before MCP restart"
+    );
+
+    std::fs::write(f.dir.join(".mcp.json"), r#"{"mcpServers":{"fixture":{"command":"stand-in"}}}"#).unwrap();
+    let server = claude_switch_core::config::project_mcp(&f.dir).pop().unwrap();
+    let mark = server.fingerprint();
+    f.st.native_meter(id).unwrap().allow_mcp.lock().unwrap().push((server.name, mark));
+    wait(&mut f, "MCP restart completes without waiting on Held draft", |f| {
+        f.st.native_session(id)
+            .is_some_and(|s| !std::sync::Arc::ptr_eq(&old, &s) && s.mcp().iter().any(|m| m.name == "fixture"))
+    });
+    f.st.drain_opencode_chats(Instant::now());
+    let outgoing = &f.st.tabs.get(id).unwrap().opencode_chat.as_ref().unwrap().attention_status().unwrap().outgoing;
+    assert!(
+        outgoing.iter().any(|o| o.text.full == held_text && o.state == SendState::Held),
+        "Held draft must be carried across the MCP restart: {outgoing:?}"
+    );
 }
 
 #[test]
@@ -1045,4 +2582,1008 @@ fn saved_replacement_for_search_is_unbound_and_leaves_the_endpoint_alone() {
     assert!(secret::read_unbound(&f.roots, &name).unwrap().as_deref() == Some(KA2));
     assert!(f.st.info.is_none() && f.st.toasts.current().any(|(_, t)| t == "The key is saved."));
     assert!(!changed.load(std::sync::atomic::Ordering::Acquire));
+}
+
+#[test]
+fn finished_subagent_shell_shows_in_shells_panel_and_survives_switch_and_mcp_restart() {
+    use claude_switch_agent::Answer;
+    use claude_switch_agent::subagents::ChildState;
+
+    for mode in ["switch", "mcp-restart"] {
+        let say = |text: &str| fake::anthropic_turn(&[text], &[], Tokens::default());
+        let cmd = if cfg!(windows) {
+            "Write-Output ('PANEL_CHILD_' + 'OUT'); Set-Content -Path 'started' -Value '1'; while (-not (Test-Path 'release')) { Start-Sleep -Milliseconds 50 }"
+        } else {
+            "printf 'PANEL_CHILD_%s\\n' OUT; touch started; while [ ! -f release ]; do sleep 0.05; done"
+        };
+        let start_child = fake::anthropic_turn(
+            &[],
+            &[Call("t1", "Task", serde_json::json!({"description": "bg child", "prompt": "Start shell"}))],
+            Tokens::default(),
+        );
+        let child_bash = fake::anthropic_turn(
+            &[],
+            &[Call(
+                "cb1",
+                "Bash",
+                serde_json::json!({"command": cmd, "run_in_background": true, "description": "child bg"}),
+            )],
+            Tokens::default(),
+        );
+        let a_replies =
+            vec![start_child, child_bash, say("Child done."), say("Parent done."), say("Title"), say("Woke on A.")];
+        let b_replies = vec![say("Woke on B.")];
+        let mut f = fixture_with(&format!("child-panel-{mode}"), a_replies, b_replies, &|_, _| {});
+        let id = f.id;
+        let dir = f.dir.clone();
+
+        f.say(id, "Run subagent with background shell");
+        wait(&mut f, "finished child and running child shell in Shells panel", |f| {
+            let s = f.st.native_session(id).unwrap();
+            for c in s.children() {
+                for ask in &c.asks {
+                    s.answer_child(&c.id, &ask.id, Answer::Once);
+                }
+            }
+            let panel_has_shell =
+                f.st.tabs
+                    .get(id)
+                    .and_then(|t| t.opencode_chat.as_ref())
+                    .and_then(|p| p.attention_status())
+                    .is_some_and(|st| st.panels.shells.iter().any(|sh| sh.id == "bash_1" && sh.ended.is_none()));
+            !s.is_running()
+                && dir.join("started").exists()
+                && s.children().iter().any(|c| c.state == ChildState::Done)
+                && panel_has_shell
+        });
+        wait(&mut f, "title settled", |f| f.st.native_session(id).is_some_and(|s| s.title().is_some()));
+
+        let before = f.st.native_session(id).unwrap();
+        if mode == "switch" {
+            f.st.tabs.get_mut(id).unwrap().opencode_chat.as_mut().unwrap().pick_native_model(ModelRef {
+                provider: f.b_name.clone(),
+                id: "sonnet".into(),
+                variant: None,
+            });
+            f.st.switch_native_models();
+            wait(&mut f, "switched to B", |f| {
+                f.st.tabs.get(id).unwrap().native.as_ref().unwrap().endpoint == f.b_name
+                    && f.st.native_session(id).is_some_and(|s| !std::sync::Arc::ptr_eq(&s, &before))
+                    && f.ready(id)
+            });
+        } else {
+            std::fs::write(dir.join(".mcp.json"), r#"{"mcpServers":{"fixture":{"command":"stand-in"}}}"#).unwrap();
+            let server = claude_switch_core::config::project_mcp(&dir).pop().unwrap();
+            let mark = server.fingerprint();
+            f.st.native_meter(id).unwrap().allow_mcp.lock().unwrap().push((server.name, mark));
+            f.st.check_native_points(Instant::now());
+            wait(&mut f, "rebuilt for MCP", |f| {
+                f.st.native_session(id).is_some_and(|s| !std::sync::Arc::ptr_eq(&s, &before)) && f.ready(id)
+            });
+        }
+
+        // The finished subagent's shell must still be running and visible in the Shells panel.
+        f.st.drain_opencode_chats(Instant::now());
+        let shells =
+            f.st.tabs
+                .get(id)
+                .unwrap()
+                .opencode_chat
+                .as_ref()
+                .unwrap()
+                .attention_status()
+                .unwrap()
+                .panels
+                .shells
+                .clone();
+        assert!(
+            shells.iter().any(|sh| sh.id == "bash_1" && sh.ended.is_none()),
+            "{mode}: carried child shell must remain listed in Shells panel: {shells:?}"
+        );
+
+        // Ending the shell now must wake the replacement session once.
+        let reqs_before = if mode == "switch" { f.b.model_requests().len() } else { f.a.model_requests().len() };
+        std::fs::write(dir.join("release"), "1").unwrap();
+        wait(&mut f, "replacement woke once on child shell end", |f| {
+            let count = if mode == "switch" { f.b.model_requests().len() } else { f.a.model_requests().len() };
+            count > reqs_before && f.st.native_session(id).is_some_and(|s| !s.is_running())
+        });
+        let count = if mode == "switch" { f.b.model_requests().len() } else { f.a.model_requests().len() };
+        assert_eq!(count, reqs_before + 1, "{mode}: carried child shell must wake replacement once");
+    }
+}
+
+#[test]
+fn close_cancels_in_flight_title_and_manual_summary_immediately() {
+    let (release_title, title_gate) = std::sync::mpsc::channel();
+    let (release_summary, summary_gate) = std::sync::mpsc::channel();
+    let say = |text: &str| fake::anthropic_turn(&[text], &[], Tokens::default());
+    let a_replies = vec![
+        say("First reply."),
+        fake::Reply::Gate(title_gate, Box::new(say("Slow title"))),
+        fake::Reply::Gate(summary_gate, Box::new(say("Slow manual summary"))),
+    ];
+    let mut f = fixture_with("close-cancel-title-summary", a_replies, script("B"), &|_, _| {});
+    let id = f.id;
+    f.say(id, "Hello");
+    f.turn_ends(id);
+    // Title request is now in flight (blocked on title_gate).
+    wait(&mut f, "title request reached model", |f| f.a.model_requests().len() >= 2);
+    // Start a manual handover summary (blocked on summary_gate).
+    f.st.start_native_handover(id);
+    wait(&mut f, "manual summary request reached model", |f| f.a.model_requests().len() >= 3);
+    let session = f.st.native_session(id).unwrap();
+    let close_cancel = session.close_cancel();
+    assert!(!close_cancel.is_cancelled());
+
+    // Closing the tab must cancel both in-flight requests immediately without waiting for either gate.
+    f.st.close_tab_now(id);
+    assert!(close_cancel.is_cancelled(), "close must cancel close_cancel token immediately");
+    assert!(f.st.tabs.get(id).is_none());
+    // Release gates afterwards to ensure neither orphaned task touches the closed session/title.
+    let _ = release_title.send(());
+    let _ = release_summary.send(());
+    std::thread::sleep(Duration::from_millis(150));
+    assert!(session.title().is_none(), "cancelled title must not land after close");
+    drop(session);
+}
+
+#[test]
+fn sending_prompt_while_asking_clears_stale_parent_permission_card() {
+    use crate::opencode_chat::types::Ask;
+
+    let ask_one = fake::anthropic_turn(
+        &[],
+        &[Call("ask_1", "Bash", serde_json::json!({"command": "echo ONE", "description": "first"}))],
+        Tokens::default(),
+    );
+    let ask_two = fake::anthropic_turn(
+        &[],
+        &[Call("ask_2", "Bash", serde_json::json!({"command": "echo TWO", "description": "second"}))],
+        Tokens::default(),
+    );
+    let mut f = fixture_with("send-clears-ask", vec![ask_one, ask_two], script("B"), &|_, _| {});
+    let id = f.id;
+    f.say(id, "First prompt");
+    wait(&mut f, "first permission ask shown", |f| {
+        f.st.tabs
+            .get(id)
+            .and_then(|t| t.opencode_chat.as_ref())
+            .and_then(|p| p.attention_status())
+            .is_some_and(|s| s.asks.iter().any(|a| matches!(a, Ask::Permission(p) if p.key.id == "ask_1")))
+    });
+
+    // Sending a second prompt interrupts ask_1 and opens ask_2; ask_1 must not linger in status.asks.
+    f.say(id, "Second prompt");
+    wait(&mut f, "second permission ask shown", |f| {
+        f.st.tabs
+            .get(id)
+            .and_then(|t| t.opencode_chat.as_ref())
+            .and_then(|p| p.attention_status())
+            .is_some_and(|s| s.asks.iter().any(|a| matches!(a, Ask::Permission(p) if p.key.id == "ask_2")))
+    });
+    let ask_ids: Vec<String> =
+        f.st.tabs
+            .get(id)
+            .unwrap()
+            .opencode_chat
+            .as_ref()
+            .unwrap()
+            .attention_status()
+            .unwrap()
+            .asks
+            .iter()
+            .filter_map(|a| match a {
+                Ask::Permission(p) => Some(p.key.id.clone()),
+                Ask::Form(_) => None,
+            })
+            .collect();
+    assert_eq!(ask_ids, vec!["ask_2".to_owned()], "stale interrupted ask_1 must be cleared on send");
+}
+
+#[test]
+fn reopened_tab_lists_restored_shells_in_panel_immediately() {
+    use claude_switch_agent::Answer;
+
+    let say = |text: &str| fake::anthropic_turn(&[text], &[], Tokens::default());
+    let cmd = if cfg!(windows) {
+        "Write-Output ('PANEL_RESTORE_' + 'OUT'); Set-Content -Path 'started' -Value '1'; Start-Sleep -Seconds 30"
+    } else {
+        "printf 'PANEL_RESTORE_%s\\n' OUT; touch started; sleep 30"
+    };
+    let start_bash = fake::anthropic_turn(
+        &[],
+        &[Call("b1", "Bash", serde_json::json!({"command": cmd, "run_in_background": true, "description": "bg"}))],
+        Tokens::default(),
+    );
+    let mut f =
+        fixture_with("reopen-panel-shells", vec![start_bash, say("Started."), say("Title")], script("B"), &|_, _| {});
+    let id = f.id;
+    let dir = f.dir.clone();
+    let saved_tab = f.st.tabs.get(id).unwrap().native.clone().unwrap();
+
+    f.say(id, "Start bg");
+    wait(&mut f, "bg started", |f| {
+        let s = f.st.native_session(id).unwrap();
+        if let Some(status) =
+            f.st.tabs.get(id).and_then(|t| t.opencode_chat.as_ref()).and_then(|p| p.attention_status())
+        {
+            for ask in &status.asks {
+                if let crate::opencode_chat::types::Ask::Permission(p) = ask {
+                    s.answer(&p.key.id, Answer::Once);
+                }
+            }
+        }
+        !s.is_running() && dir.join("started").exists()
+    });
+    f.st.close_tab_now(id);
+    let reopened = f.st.open_native_agent_tab(&dir, Some(saved_tab), None).unwrap();
+    wait(&mut f, "reopened ready", |f| f.ready(reopened));
+    let shells =
+        f.st.tabs
+            .get(reopened)
+            .unwrap()
+            .opencode_chat
+            .as_ref()
+            .unwrap()
+            .attention_status()
+            .unwrap()
+            .panels
+            .shells
+            .clone();
+    assert!(
+        shells.iter().any(|sh| sh.id == "bash_1"),
+        "reopened tab must populate Shells panel immediately on construction: {shells:?}"
+    );
+}
+
+#[test]
+fn handover_does_not_start_while_selection_is_invalid() {
+    let (release_turn, turn_gate) = std::sync::mpsc::channel();
+    let say = |text: &str| fake::anthropic_turn(&[text], &[], Tokens::default());
+    let a_replies = vec![
+        fake::Reply::Gate(turn_gate, Box::new(say("Turn on A finished."))),
+        say(r#"{"goal":"Must not run while invalid"}"#),
+    ];
+    let mut f = fixture_with("handover-while-invalid", a_replies, script("B"), &|_, _| {});
+    let id = f.id;
+    let old_sid = f.st.tabs.get(id).unwrap().native.as_ref().unwrap().session.clone();
+
+    // Start a turn on A, pick B, queue a handover while A runs, then invalidate B in Settings.
+    f.say(id, "Run on A");
+    wait(&mut f, "turn on A in flight", |f| {
+        f.a.model_requests().len() == 1 && f.st.native_session(id).is_some_and(|s| s.is_running())
+    });
+    f.st.tabs.get_mut(id).unwrap().opencode_chat.as_mut().unwrap().pick_native_model(ModelRef {
+        provider: f.b_name.clone(),
+        id: "sonnet".into(),
+        variant: None,
+    });
+    f.st.switch_native_models();
+    f.st.start_native_handover(id);
+    assert!(f.st.native_lives[&id].handover_waiting);
+
+    // Replace B in Settings so the pending selection becomes invalid while A is still running.
+    f.keys.remove_queued("Keys fixture B").unwrap();
+    f.keys.save_at("Keys fixture B", Some(&f.origin_a), KA2).unwrap();
+    f.st.config.native_agent.endpoints[1].base_url = f.a.url.clone();
+    f.st.save_config();
+    f.st.check_native_points(Instant::now());
+    assert!(f.st.native_meter(id).unwrap().is_selection_invalid());
+
+    // Let A finish. Neither the waiting handover nor a fresh start_native_handover may fire while invalid.
+    let _ = release_turn.send(());
+    wait(&mut f, "A finished", |f| f.st.native_session(id).is_some_and(|s| !s.is_running()));
+    f.st.start_native_handover(id);
+    let since = Instant::now();
+    while since.elapsed() < Duration::from_millis(250) {
+        f.st.take_native_handovers();
+        f.st.check_native_points(Instant::now());
+        f.st.drain_opencode_chats(Instant::now());
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(!f.st.native_lives[&id].writing_summary(), "handover must not start writing while selection is invalid");
+    assert!(f.st.native_lives[&id].handover_waiting, "handover stays waiting until a valid pick is made");
+    assert_eq!(f.a.model_requests().len(), 1, "no summary request may be sent to A while selection is invalid");
+    assert_eq!(f.b.model_requests().len(), 0);
+    assert_eq!(f.st.tabs.get(id).unwrap().native.as_ref().unwrap().session, old_sid);
+}
+
+#[test]
+fn model_switch_succeeds_during_staged_undo_and_routes_next_prompt_to_picked_endpoint() {
+    let say = |text: &str| fake::anthropic_turn(&[text], &[], Tokens::default());
+    let mut f = fixture_with(
+        "switch-during-staged-undo",
+        vec![say("Reply A1."), say("Title A")],
+        vec![say("Reply B2.")],
+        &|_, _| {},
+    );
+    let id = f.id;
+    f.say(id, "First on A");
+    f.turn_ends(id);
+    wait(&mut f, "title settled", |f| f.st.native_session(id).is_some_and(|s| s.title().is_some()));
+
+    let first_id =
+        f.st.native_session(id)
+            .unwrap()
+            .shown()
+            .into_iter()
+            .find_map(|s| {
+                matches!(s.kind, claude_switch_agent::shown::ShownKind::Prompt(_)).then_some(s.message_id).flatten()
+            })
+            .unwrap();
+    f.st.native_session(id).unwrap().stage_undo(&first_id, false).unwrap();
+    assert!(f.st.native_session(id).unwrap().staged().is_some());
+
+    // Picking B while an undo is staged must switch to B (preserving the staged undo) instead of
+    // dropping the pick and leaving the tab on A.
+    let before = f.st.native_session(id).unwrap();
+    f.st.tabs.get_mut(id).unwrap().opencode_chat.as_mut().unwrap().pick_native_model(ModelRef {
+        provider: f.b_name.clone(),
+        id: "sonnet".into(),
+        variant: None,
+    });
+    f.st.switch_native_models();
+    wait(&mut f, "switched to B during staged undo", |f| {
+        f.st.tabs.get(id).unwrap().native.as_ref().unwrap().endpoint == f.b_name
+            && f.st.native_session(id).is_some_and(|s| !std::sync::Arc::ptr_eq(&s, &before))
+    });
+    assert!(f.st.native_session(id).unwrap().staged().is_some(), "staged undo must be carried across the model switch");
+    let a_before = f.a.model_requests().len();
+    f.st.native_session(id).unwrap().redo(false).unwrap();
+    f.say(id, "Second on B");
+    f.turn_ends(id);
+    assert_eq!(f.a.model_requests().len(), a_before, "prompt after switch must not go to A");
+    assert_eq!(f.b.model_requests().len(), 1, "prompt after switch must go to picked endpoint B");
+}
+
+#[test]
+fn handover_completion_does_not_bypass_pending_switch_invalidation() {
+    let (release_summary, summary_gate) = std::sync::mpsc::channel();
+    let say = |text: &str| fake::anthropic_turn(&[text], &[], Tokens::default());
+    let c = FakeModel::start(vec![say("Unexpected reply on C.")]);
+    let origin_c = claude_switch_agent::providers::origin(&c.url).unwrap();
+    let a_replies = vec![
+        say("First reply on A."),
+        say("Title A"),
+        fake::Reply::Gate(summary_gate, Box::new(say(r#"{"goal":"Handover summary"}"#))),
+        say("Handover continued on A."),
+    ];
+    let mut f = fixture_with("handover-switch-invalidate", a_replies, script("B"), &|_, _| {});
+    let id = f.id;
+    f.say(id, "First on A");
+    f.turn_ends(id);
+    wait(&mut f, "title settled", |f| f.st.native_session(id).is_some_and(|s| s.title().is_some()));
+
+    // Start a handover summary on A; while it writes, pick B (which waits for the handover).
+    f.st.start_native_handover(id);
+    wait(&mut f, "summary in flight", |f| f.a.model_requests().len() >= 3);
+    f.st.tabs.get_mut(id).unwrap().opencode_chat.as_mut().unwrap().pick_native_model(ModelRef {
+        provider: f.b_name.clone(),
+        id: "sonnet".into(),
+        variant: None,
+    });
+    assert!(f.st.native_meter(id).unwrap().switch.lock().unwrap().is_some());
+
+    // Replace B in Settings with C, then let the handover finish and run take_native_handovers()
+    // BEFORE switch_native_models() (exact tick order). The carried pending pick must still be
+    // invalidated rather than silently switching to C.
+    f.keys.remove_queued("Keys fixture B").unwrap();
+    f.keys.save_at("Keys fixture B", Some(&origin_c), KB2).unwrap();
+    f.st.config.native_agent.endpoints[1].base_url = c.url.clone();
+    f.st.save_config();
+    let _ = release_summary.send(());
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while f.st.native_lives.get(&id).and_then(|l| l.handover.as_ref()).is_some_and(|(j, _)| j.running()) {
+        assert!(Instant::now() < deadline, "handover job did not finish");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    f.st.take_native_handovers();
+    f.st.check_native_points(Instant::now());
+    f.st.drain_opencode_chats(Instant::now());
+
+    assert!(
+        f.st.native_meter(id).unwrap().is_selection_invalid(),
+        "pending switch to replaced B carried across handover must be invalidated"
+    );
+    assert_ne!(
+        f.st.native_lives[&id].endpoint.as_ref().map(|e| e.base_url.as_str()),
+        Some(c.url.as_str()),
+        "tab must not silently switch to replaced server C"
+    );
+    assert!(c.model_requests().is_empty(), "replaced server C must receive zero requests");
+}
+
+#[test]
+fn followup_and_parent_tool_result_keep_background_child_question_form() {
+    use crate::opencode_chat::types::{Ask, Command};
+
+    let (release_followup, followup_gate) = std::sync::mpsc::channel();
+    let followup_gate = std::sync::Mutex::new(Some(followup_gate));
+    let parent_step = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let child_step = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let ps = parent_step.clone();
+    let cs = child_step.clone();
+
+    let mut f = fixture_with("child-form-followup", Vec::new(), script("B"), &|_, _| {});
+    let id = f.id;
+    f.a.set_handler(move |rec| {
+        let j = rec.json();
+        let sys = j["system"].to_string();
+        if sys.contains("short title") {
+            return fake::anthropic_turn(&["Tab title"], &[], Tokens::default());
+        }
+        if sys.contains("subagent") {
+            match cs.fetch_add(1, std::sync::atomic::Ordering::SeqCst) {
+                0 => fake::anthropic_turn(
+                    &[],
+                    &[Call(
+                        "q_shared",
+                        "AskUserQuestion",
+                        serde_json::json!({
+                            "questions": [{
+                                "header": "Mode",
+                                "question": "Which mode should the child use?",
+                                "options": [
+                                    {"label": "Fast", "description": "Quick run"},
+                                    {"label": "Full", "description": "Thorough run"}
+                                ],
+                                "multiSelect": false
+                            }]
+                        }),
+                    )],
+                    Tokens::default(),
+                ),
+                _ => fake::anthropic_turn(&["Child received form answer."], &[], Tokens::default()),
+            }
+        } else {
+            match ps.fetch_add(1, std::sync::atomic::Ordering::SeqCst) {
+                0 => fake::anthropic_turn(
+                    &[],
+                    &[Call(
+                        "task_q",
+                        "Task",
+                        serde_json::json!({
+                            "description": "question child",
+                            "prompt": "Ask user via form",
+                            "run_in_background": true
+                        }),
+                    )],
+                    Tokens::default(),
+                ),
+                1 => fake::anthropic_turn(&["Started background child."], &[], Tokens::default()),
+                // Follow-up turn emits a parent ToolResult with the SAME call id "q_shared",
+                // then pauses at followup_gate so we can inspect asks mid-turn.
+                2 => fake::anthropic_turn(
+                    &[],
+                    &[Call("q_shared", "Glob", serde_json::json!({"pattern": "*.none"}))],
+                    Tokens::default(),
+                ),
+                3 => {
+                    if let Some(gate) = followup_gate.lock().unwrap().take() {
+                        fake::Reply::Gate(
+                            gate,
+                            Box::new(fake::anthropic_turn(&["Follow-up done."], &[], Tokens::default())),
+                        )
+                    } else {
+                        fake::anthropic_turn(&["Follow-up done."], &[], Tokens::default())
+                    }
+                }
+                _ => fake::anthropic_turn(&["Noted."], &[], Tokens::default()),
+            }
+        }
+    });
+
+    // 1. Start the background child; wait until parent is idle and the child's Ask::Form is open.
+    f.say(id, "Launch background child");
+    wait(&mut f, "parent idle and child question form open", |f| {
+        let parent_idle = f.st.native_session(id).is_some_and(|s| !s.is_running() && !s.is_asking());
+        let has_form =
+            f.st.tabs.get(id).and_then(|t| t.opencode_chat.as_ref()).and_then(|p| p.attention_status()).is_some_and(
+                |s| {
+                    s.asks
+                        .iter()
+                        .any(|a| matches!(a, Ask::Form(form) if form.subagent.is_some() && form.key.id == "q_shared"))
+                },
+            );
+        parent_idle && has_form
+    });
+    let child_form_key =
+        f.st.tabs
+            .get(id)
+            .unwrap()
+            .opencode_chat
+            .as_ref()
+            .unwrap()
+            .attention_status()
+            .unwrap()
+            .asks
+            .iter()
+            .find_map(|a| match a {
+                Ask::Form(form) if form.subagent.is_some() && form.key.id == "q_shared" => Some(form.key.clone()),
+                _ => None,
+            })
+            .unwrap();
+
+    // 2. Send a follow-up prompt on the parent while the background child's question form is open.
+    f.say(id, "Follow-up on parent");
+    f.st.drain_opencode_chats(Instant::now());
+    let has_child_form = |st: &AppState| {
+        st.tabs
+            .get(id)
+            .and_then(|t| t.opencode_chat.as_ref())
+            .and_then(|p| p.attention_status())
+            .is_some_and(|s| {
+                s.asks
+                    .iter()
+                    .any(|a| matches!(a, Ask::Form(form) if form.key.session == child_form_key.session && form.key.id == "q_shared"))
+            })
+    };
+    assert!(
+        has_child_form(&f.st),
+        "sending a follow-up message must NOT hide an open question form of a background child"
+    );
+
+    // 3. Wait until the parent's follow-up turn runs its Glob tool (emitting Event::ToolResult with id "q_shared").
+    wait(&mut f, "parent follow-up ran Glob with same id", |_| {
+        parent_step.load(std::sync::atomic::Ordering::SeqCst) >= 4
+    });
+    assert!(
+        has_child_form(&f.st),
+        "a parent ToolResult with the same call id must NOT hide a background child's open question form"
+    );
+
+    // 4. Release the follow-up turn and submit FormReply through NativePort; self.forms must still
+    //    hold the child's questions so the answer reaches the child and completes it.
+    let _ = release_followup.send(());
+    let live_key =
+        f.st.tabs
+            .get(id)
+            .unwrap()
+            .opencode_chat
+            .as_ref()
+            .unwrap()
+            .attention_status()
+            .unwrap()
+            .asks
+            .iter()
+            .find_map(|a| match a {
+                Ask::Form(form) if form.key.session == child_form_key.session && form.key.id == "q_shared" => {
+                    Some(form.key.clone())
+                }
+                _ => None,
+            })
+            .expect("child form must still be present");
+    let mut answer = serde_json::Map::new();
+    answer.insert("q0".into(), serde_json::json!("Fast"));
+    assert!(
+        f.st.tabs
+            .get_mut(id)
+            .unwrap()
+            .opencode_chat
+            .as_mut()
+            .unwrap()
+            .send_port_command(Command::FormReply { key: live_key, answer })
+    );
+    wait(&mut f, "child finished after answering preserved form", |f| {
+        f.st.native_session(id).is_some_and(|s| !s.is_running() && !s.has_active_children())
+    });
+}
+
+#[test]
+fn handover_on_empty_tab_refuses_immediately_with_visible_reason() {
+    let mut f = fixture("handover-empty-tab", "A", "B");
+    let id = f.id;
+    let old_sid = f.st.tabs.get(id).unwrap().native.as_ref().unwrap().session.clone();
+    f.st.toasts.clear();
+    f.st.start_native_handover(id);
+    assert!(
+        f.st.toasts.find(|t| t == "Nothing to hand over yet.").is_some(),
+        "empty-tab handover must refuse immediately with a visible toast"
+    );
+    assert!(!f.st.native_lives[&id].writing(), "empty-tab handover must not spawn a summary job");
+    assert!(!f.st.native_lives[&id].handover_waiting);
+    assert!(f.st.info.is_none(), "empty-tab handover must not leave an error banner");
+    assert_eq!(f.st.tabs.get(id).unwrap().native.as_ref().unwrap().session, old_sid);
+    assert_eq!(f.asked(), 0);
+}
+
+#[test]
+fn cancel_native_handover_stops_in_flight_handover_summary() {
+    let (release_summary, summary_gate) = std::sync::mpsc::channel();
+    let say = |text: &str| fake::anthropic_turn(&[text], &[], Tokens::default());
+    let a_replies = vec![
+        say("First reply."),
+        say("Title A"),
+        fake::Reply::Gate(summary_gate, Box::new(say(r#"{"goal":"Cancelled summary"}"#))),
+        say("Should never continue."),
+    ];
+    let mut f = fixture_with("cancel-in-flight-handover", a_replies, script("B"), &|_, _| {});
+    let id = f.id;
+    let old_sid = f.st.tabs.get(id).unwrap().native.as_ref().unwrap().session.clone();
+
+    f.say(id, "First prompt");
+    f.turn_ends(id);
+    wait(&mut f, "title settled", |f| f.st.native_session(id).is_some_and(|s| s.title().is_some()));
+
+    f.st.start_native_handover(id);
+    wait(&mut f, "handover summary in flight", |f| f.a.model_requests().len() >= 3 && f.st.native_lives[&id].writing());
+
+    // Cancel while the handover summary is actively writing.
+    f.st.cancel_native_handover(id);
+    assert!(!f.st.native_lives[&id].writing(), "cancel must drop in-flight handover job");
+    assert!(!f.st.native_lives[&id].handover_waiting);
+
+    // Release the summary server reply and tick: no new session may open.
+    let _ = release_summary.send(());
+    let since = Instant::now();
+    while since.elapsed() < Duration::from_millis(200) {
+        f.st.take_native_handovers();
+        f.st.check_native_points(Instant::now());
+        f.st.drain_opencode_chats(Instant::now());
+        std::thread::sleep(Duration::from_millis(15));
+    }
+    assert_eq!(
+        f.st.tabs.get(id).unwrap().native.as_ref().unwrap().session,
+        old_sid,
+        "cancelled in-flight handover must not open a new session"
+    );
+}
+
+#[test]
+fn model_switch_and_mcp_restart_wait_for_undrained_running_mcp_call() {
+    let say = |text: &str| fake::anthropic_turn(&[text], &[], Tokens::default());
+    let mut f = fixture_with(
+        "undrained-mcp-call-switch",
+        vec![say("Ready."), say("Title")],
+        vec![say("Woke on B with report.")],
+        &|_, _| {},
+    );
+    let id = f.id;
+    let b = f.b_name.clone();
+    f.say(id, "Prime session");
+    f.turn_ends(id);
+    wait(&mut f, "title settled", |f| f.st.native_session(id).is_some_and(|s| s.title().is_some()));
+
+    let old_session = f.st.native_session(id).unwrap();
+    // Register a running MCP worker call WITHOUT draining NativePort (`meter.jobs` is still false!).
+    let (call_id, finish) = old_session.fake_worker_cancellable("job_undrained");
+    assert!(!call_id.is_empty());
+    assert!(!f.st.native_meter(id).unwrap().jobs.load(std::sync::atomic::Ordering::Relaxed));
+
+    // Immediately pick model B and run check_native_points/switch_native_models before any drain:
+    // the switch MUST wait for the running MCP call rather than replacing the session and dropping it.
+    f.st.tabs.get_mut(id).unwrap().opencode_chat.as_mut().unwrap().pick_native_model(ModelRef {
+        provider: b.clone(),
+        id: "sonnet".into(),
+        variant: None,
+    });
+    f.st.check_native_points(Instant::now());
+    assert!(
+        std::sync::Arc::ptr_eq(&f.st.native_session(id).unwrap(), &old_session),
+        "model switch must wait for an undrained running MCP call"
+    );
+
+    // Finish the MCP call: now the switch completes onto B and wakes once with the report.
+    finish();
+    wait(&mut f, "switched to B and delivered MCP report", |f| {
+        f.st.tabs.get(id).unwrap().native.as_ref().unwrap().endpoint == b
+            && f.b.model_requests().iter().any(|r| r.json()["messages"].to_string().contains("REPORT_job_undrained"))
+    });
+    assert_eq!(f.b.model_requests().len(), 1);
+}
+
+#[test]
+fn repicking_current_model_after_switch_does_not_strand_switch_sends() {
+    use super::super::tests::{dispatch_send, stage_send};
+
+    let say = |text: &str| fake::anthropic_turn(&[text], &[], Tokens::default());
+    let mut f = fixture_with(
+        "repick-keeps-switch-sends",
+        vec![say("Ready on A."), say("Title")],
+        vec![say("Answered on B."), say("Title B")],
+        &|_, _| {},
+    );
+    let id = f.id;
+    let b = f.b_name.clone();
+    f.say(id, "Prime A");
+    f.turn_ends(id);
+    wait(&mut f, "title settled", |f| f.st.native_session(id).is_some_and(|s| s.title().is_some()));
+
+    // Block the switch to B with a running MCP call, pick B, and submit a prompt meant for B.
+    let old_session = f.st.native_session(id).unwrap();
+    let (_call_id, finish) = old_session.fake_worker_cancellable("job_repick");
+    let target = ModelRef { provider: b.clone(), id: "sonnet".into(), variant: None };
+    f.st.tabs.get_mut(id).unwrap().opencode_chat.as_mut().unwrap().pick_native_model(target.clone());
+    f.st.drain_opencode_chats(Instant::now());
+    stage_send(&mut f.st, id, "Prompt meant for B");
+    dispatch_send(&mut f.st, id);
+    assert!(!f.st.native_meter(id).unwrap().switch_sends.lock().unwrap().is_empty());
+
+    // Finish the MCP call and complete the switch to B WITHOUT draining the new B pane yet.
+    finish();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while f.st.tabs.get(id).unwrap().native.as_ref().unwrap().endpoint != b {
+        assert!(Instant::now() < deadline, "switch to B did not complete");
+        f.st.check_native_points(Instant::now());
+        std::thread::sleep(Duration::from_millis(10));
+    }
+
+    // Re-pick the exact same model (B/sonnet) before the new pane drains its carried switch_sends.
+    f.st.tabs.get_mut(id).unwrap().opencode_chat.as_mut().unwrap().pick_native_model(target);
+    wait(&mut f, "prompt meant for B is sent on B rather than stranded Held", |f| {
+        f.b.model_requests().iter().any(|r| r.json()["messages"].to_string().contains("Prompt meant for B"))
+    });
+    f.turn_ends(id);
+    assert!(
+        f.st.tabs.get(id).unwrap().opencode_chat.as_ref().unwrap().attention_status().unwrap().outgoing.is_empty(),
+        "prompt must not remain stranded in outgoing"
+    );
+}
+
+#[test]
+fn switch_sends_wait_across_staged_undo_and_resume_after_redo() {
+    use super::super::tests::{dispatch_send, stage_send};
+    use crate::opencode_chat::types::SendState;
+
+    let say = |text: &str| fake::anthropic_turn(&[text], &[], Tokens::default());
+    let mut f = fixture_with(
+        "switch-sends-staged-undo",
+        vec![say("Ready on A."), say("Title"), say("Unexpected on A.")],
+        vec![say("Answered on B."), say("Title B"), say("Unexpected on B.")],
+        &|_, _| {},
+    );
+    let id = f.id;
+    let a = f.a_name.clone();
+    let b = f.b_name.clone();
+    f.say(id, "Prime A");
+    f.turn_ends(id);
+    wait(&mut f, "title settled", |f| f.st.native_session(id).is_some_and(|s| s.title().is_some()));
+
+    // Block the switch to B with a running MCP call, pick B, and submit a prompt meant for B.
+    let old_session = f.st.native_session(id).unwrap();
+    let (_call_id, finish) = old_session.fake_worker_cancellable("job_undo_switch");
+    let target = ModelRef { provider: b.clone(), id: "sonnet".into(), variant: None };
+    f.st.tabs.get_mut(id).unwrap().opencode_chat.as_mut().unwrap().pick_native_model(target);
+    f.st.drain_opencode_chats(Instant::now());
+    stage_send(&mut f.st, id, "Prompt after staged undo");
+    dispatch_send(&mut f.st, id);
+    assert!(!f.st.native_meter(id).unwrap().switch_sends.lock().unwrap().is_empty());
+
+    // Stage an undo on Prime A before the switch completes.
+    let first_id = old_session
+        .shown()
+        .into_iter()
+        .find_map(|s| {
+            matches!(s.kind, claude_switch_agent::shown::ShownKind::Prompt(_)).then_some(s.message_id).flatten()
+        })
+        .expect("Prime A message id");
+    old_session.stage_undo(&first_id, false).expect("stage undo");
+
+    // Finish the MCP call and let the switch to B complete while undo is still staged.
+    finish();
+    wait(&mut f, "switch to B completed", |f| f.st.tabs.get(id).unwrap().native.as_ref().unwrap().endpoint == b);
+    for _ in 0..5 {
+        f.st.drain_opencode_chats(Instant::now());
+        f.st.check_native_points(Instant::now());
+        std::thread::sleep(Duration::from_millis(15));
+    }
+
+    // While undo is staged, the carried switch_send must wait (neither committing the undo nor
+    // dropping from switch_sends with UndoRequired).
+    let b_session = f.st.native_session(id).unwrap();
+    assert!(b_session.staged().is_some(), "staged undo must not be committed automatically");
+    assert!(
+        !f.b.model_requests().iter().any(|r| r.json()["messages"].to_string().contains("Prompt after staged undo")),
+        "prompt must wait while undo is staged"
+    );
+
+    // Choosing Redo clears the staged undo and automatically sends the waiting prompt on B.
+    b_session.redo(false).expect("redo");
+    wait(&mut f, "waiting switch_send sent on B after Redo", |f| {
+        f.b.model_requests().iter().any(|r| r.json()["messages"].to_string().contains("Prompt after staged undo"))
+    });
+    f.turn_ends(id);
+    assert!(
+        f.st.tabs.get(id).unwrap().opencode_chat.as_ref().unwrap().attention_status().unwrap().outgoing.is_empty(),
+        "prompt must not remain stranded in outgoing after Redo"
+    );
+
+    // Second scenario: an MCP call delays switching from B to A, a prompt meant for A is
+    // submitted, an undo is staged, the switch to A completes, and then the user switches again
+    // to B before pressing Redo. Redo must NOT send the prompt meant for A to B; it stays Held.
+    let b_session = f.st.native_session(id).unwrap();
+    let (_call_id2, finish2) = b_session.fake_worker_cancellable("job_undo_switch_2");
+    f.st.tabs.get_mut(id).unwrap().opencode_chat.as_mut().unwrap().pick_native_model(ModelRef {
+        provider: a.clone(),
+        id: "sonnet".into(),
+        variant: None,
+    });
+    f.st.drain_opencode_chats(Instant::now());
+    stage_send(&mut f.st, id, "Prompt meant only for A");
+    dispatch_send(&mut f.st, id);
+    let undo_id2 = b_session
+        .shown()
+        .into_iter()
+        .find_map(|s| {
+            matches!(s.kind, claude_switch_agent::shown::ShownKind::Prompt(_)).then_some(s.message_id).flatten()
+        })
+        .expect("prompt message id for second staged undo");
+    b_session.stage_undo(&undo_id2, false).expect("stage undo 2");
+    finish2();
+    wait(&mut f, "switch to A completed", |f| f.st.tabs.get(id).unwrap().native.as_ref().unwrap().endpoint == a);
+    for _ in 0..5 {
+        f.st.drain_opencode_chats(Instant::now());
+        f.st.check_native_points(Instant::now());
+        std::thread::sleep(Duration::from_millis(15));
+    }
+    assert!(f.st.native_session(id).unwrap().staged().is_some(), "undo must stay staged on A");
+
+    // Switch again from A back to B before pressing Redo.
+    f.st.tabs.get_mut(id).unwrap().opencode_chat.as_mut().unwrap().pick_native_model(ModelRef {
+        provider: b.clone(),
+        id: "sonnet".into(),
+        variant: None,
+    });
+    f.st.drain_opencode_chats(Instant::now());
+    wait(&mut f, "second switch back to B completed", |f| {
+        f.st.tabs.get(id).unwrap().native.as_ref().unwrap().endpoint == b
+    });
+
+    // Redo on B must not send the prompt that was meant for A; it must stay Held.
+    f.st.native_session(id).unwrap().redo(false).expect("redo after second switch");
+    for _ in 0..10 {
+        f.st.drain_opencode_chats(Instant::now());
+        f.st.check_native_points(Instant::now());
+        std::thread::sleep(Duration::from_millis(15));
+    }
+    assert!(
+        !f.b.model_requests().iter().any(|r| r.json()["messages"].to_string().contains("Prompt meant only for A")),
+        "Redo must not send a prompt meant for A to B after a second switch"
+    );
+    assert!(
+        !f.a.model_requests().iter().any(|r| r.json()["messages"].to_string().contains("Prompt meant only for A")),
+        "prompt meant for A must not have been sent while undo was staged"
+    );
+    let outgoing = &f.st.tabs.get(id).unwrap().opencode_chat.as_ref().unwrap().attention_status().unwrap().outgoing;
+    assert!(
+        outgoing.iter().any(|o| o.text.full == "Prompt meant only for A" && o.state == SendState::Held),
+        "prompt meant for A must remain Held after switching to B and Redo, got {outgoing:?}"
+    );
+}
+
+#[test]
+fn same_tab_handover_carries_active_goal_reviews_and_continues_next_round() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let mut f = fixture_with("same-tab-goal-carry", Vec::new(), script("B"), &|_, _| {});
+    let reviews = Arc::new(AtomicUsize::new(0));
+    let reviews_for_handler = reviews.clone();
+    f.a.set_handler(move |rec| {
+        let j = rec.json();
+        let sys = j["system"].to_string();
+        let msgs = j["messages"].to_string();
+        let say = |t: &str| fake::anthropic_turn(&[t], &[], Tokens::default());
+        if sys.contains("short title") || sys.contains("You name chat sessions.") {
+            say("Handover goal title")
+        } else if sys.contains("Review progress only") {
+            let n = reviews_for_handler.fetch_add(1, Ordering::AcqRel);
+            if n == 0 {
+                say(r#"{"verdict":"not_met","reason":"Need round 2","changed":true}"#)
+            } else {
+                say(r#"{"verdict":"met","reason":"All steps complete","changed":true}"#)
+            }
+        } else if sys.contains("Summarize only")
+            || msgs.contains("Write a checkpoint for the model that will continue this task.")
+            || msgs.contains("Return only a JSON object of eight Markdown strings:")
+        {
+            say(r#"{"goal":"Continue active goal in replacement session"}"#)
+        } else if msgs.contains("Continue toward the user's goal") {
+            say("Finished round 2 of the carried goal.")
+        } else if msgs.contains("Continue active goal in replacement session") {
+            say("Answered handover turn in replacement session.")
+        } else {
+            say("Finished initial turn before handover.")
+        }
+    });
+
+    let id = f.id;
+    let old_session_id = f.st.tabs.get(id).unwrap().native.as_ref().unwrap().session.clone();
+    f.say(id, "Start initial work");
+    f.turn_ends(id);
+    wait(&mut f, "initial title written before handover basis", |f| {
+        f.st.native_session(id).is_some_and(|s| s.title().is_some())
+    });
+
+    // Activate goal on idle tab and trigger manual same-tab handover before goal sends anything on the old session.
+    f.st.set_native_goal(id, "Finish all steps");
+    assert!(f.st.native_goal_active(id));
+    f.st.start_native_handover(id);
+
+    wait(&mut f, "handover replaced tab with new session", |f| {
+        f.st.tabs.get(id).unwrap().native.as_ref().unwrap().session != old_session_id && !f.st.native_writing(id)
+    });
+    let new_session_id = f.st.tabs.get(id).unwrap().native.as_ref().unwrap().session.clone();
+
+    // Wait for the new session to answer the handover, run goal review, send round 2, and reach Met.
+    wait(&mut f, "carried goal reviewed, continued round 2, and reached Met", |f| {
+        f.st.native_goal_note(id).as_deref() == Some("Met")
+            && !f.st.native_goal_active(id)
+            && f.st.native_session(id).is_some_and(|s| !s.is_running())
+    });
+
+    let reqs = f.a.model_requests();
+    let handover_turn_idx = reqs
+        .iter()
+        .position(|r| {
+            let j = r.json();
+            j["tools"].as_array().is_some_and(|t| !t.is_empty())
+                && j["messages"].to_string().contains("Continue active goal in replacement session")
+        })
+        .expect("new session must send the handover prompt");
+    let first_review_idx = reqs
+        .iter()
+        .position(|r| r.json()["system"].to_string().contains("Review progress only"))
+        .expect("goal review must run in the new session");
+    let next_round_idx = reqs
+        .iter()
+        .position(|r| r.json()["messages"].to_string().contains("Continue toward the user's goal"))
+        .expect("goal review must trigger the next continuation round in the new session");
+
+    assert!(first_review_idx > handover_turn_idx, "goal review must run only after handover in the new session");
+    assert!(next_round_idx > first_review_idx, "continuation round must follow the first goal review");
+    assert_eq!(f.st.marks.goal(&old_session_id), Some("Finish all steps"), "original session keeps its saved goal");
+    assert_eq!(f.st.marks.goal(&new_session_id), Some("Finish all steps"), "new session records the carried goal");
+}
+
+#[test]
+fn same_tab_handover_goal_respects_stop_cancel_and_existing_dest_goal() {
+    let mut f = fixture_with("same-tab-goal-guards", script("A"), script("B"), &|_, _| {});
+    let id = f.id;
+    let session = f.st.native_session(id).unwrap();
+    let dest_id = f.st.tabs.get(id).unwrap().native.as_ref().unwrap().session.clone();
+
+    // 1. Unrelated prompt (or cancelled handover whose submission id is never accepted) does not install the goal.
+    f.st.compact.pending_native_handovers.insert(
+        dest_id.clone(),
+        crate::compact_dialog::PendingNativeHandover {
+            source_id: "ses_old_source_1".into(),
+            saved_doc: None,
+            same_tab_active_goal: Some("Carried goal".into()),
+            submission_id: Some("msg_handover_exact".into()),
+        },
+    );
+    f.st.native_meter(id).unwrap().accepted_sends.lock().unwrap().push("msg_unrelated".into());
+    f.st.check_native_points(Instant::now());
+    assert!(f.st.compact.pending_native_handovers.contains_key(&dest_id));
+    assert!(f.st.marks.goal(&dest_id).is_none());
+    assert!(!f.st.native_goal_active(id));
+
+    // 2. Destination already has a goal: accepting the handover submission leaves the destination's goal untouched.
+    f.st.set_native_goal(id, "Existing destination goal");
+    f.st.native_meter(id).unwrap().accepted_sends.lock().unwrap().push("msg_handover_exact".into());
+    f.st.check_native_points(Instant::now());
+    assert!(!f.st.compact.pending_native_handovers.contains_key(&dest_id));
+    assert_eq!(f.st.marks.goal(&dest_id), Some("Existing destination goal"));
+
+    // 3. Stop pressed before settlement: goal is installed paused without clearing Stop.
+    f.st.set_native_goal(id, "");
+    f.st.marks.clear_goal(&dest_id);
+    session.stop();
+    assert!(session.is_stopped());
+    f.st.compact.pending_native_handovers.insert(
+        dest_id.clone(),
+        crate::compact_dialog::PendingNativeHandover {
+            source_id: "ses_old_source_2".into(),
+            saved_doc: None,
+            same_tab_active_goal: Some("Paused after Stop".into()),
+            submission_id: Some("msg_handover_stop".into()),
+        },
+    );
+    f.st.native_meter(id).unwrap().accepted_sends.lock().unwrap().push("msg_handover_stop".into());
+    f.st.check_native_points(Instant::now());
+    assert!(session.is_stopped(), "settling a handover goal must never clear Stop");
+    assert!(!f.st.native_goal_active(id), "carried goal must stay paused after Stop");
+    assert_eq!(f.st.marks.goal(&dest_id), Some("Paused after Stop"));
 }

@@ -99,7 +99,7 @@ impl fmt::Debug for RequestGuard {
 /// characters a token (docs/NATIVE-AGENT-PLAN.md, "The owner's gateway").
 pub const MIN_MAX_TOKENS: i32 = 32_000;
 
-pub(crate) fn effective_window(window: Option<u64>) -> u64 {
+pub fn effective_window(window: Option<u64>) -> u64 {
     window.unwrap_or(64_000)
 }
 
@@ -118,8 +118,11 @@ pub struct Config {
     pub provider: Option<crate::providers::Choice>,
     /// The gateway's address, with or without `/v1` (both are accepted).
     pub base_url: String,
-    /// Local endpoint label, used only as part of the opaque reasoning identity.
+    /// Local endpoint label, recorded in native history and used for reasoning identity.
     pub endpoint_name: Option<String>,
+    /// Stable fingerprint of the configured endpoint service, recorded in native history so
+    /// reopening detects if an endpoint name was repointed to a different service (B17).
+    pub endpoint_id: Option<String>,
     pub api_key: Secret,
     /// The model id as the gateway lists it (`sonnet[1m]`, `gpt-6.2-sol`, ...).
     pub model: String,
@@ -196,6 +199,10 @@ pub struct Config {
     pub(crate) calls: Option<std::sync::Arc<crate::session::Calls>>,
     /// A subagent's: its parent's servers, shared.
     pub(crate) shared_mcp: Option<std::sync::Arc<crate::mcp::Mcp>>,
+    /// A subagent's: its parent's background-work ledger, parent Task call id, and the Task
+    /// message's launch identity, so background commands started by a subagent belong to the
+    /// conversation, carry over across replacements, and match their exact launching prompt on undo.
+    pub(crate) child_shells: Option<(std::sync::Arc<crate::tools::shells::Shells>, String, Option<String>)>,
     pub(crate) capture_scope: Option<Vec<uuid::Uuid>>,
     pub(crate) command_output: Option<crate::redact::CommandOutput>,
     pub(crate) parent_undo: Option<(std::sync::Arc<crate::undo::Undo>, String)>,
@@ -211,6 +218,9 @@ pub struct Config {
     /// Tests: a provider's requests go to this address instead of its own.
     #[cfg(any(test, feature = "fake"))]
     pub reroute: Option<String>,
+    /// Tests: override the 500 ms background-wake gather delay so silence windows cover wakes fast.
+    #[cfg(any(test, feature = "fake"))]
+    pub gather_delay: Option<std::time::Duration>,
 }
 
 impl Config {
@@ -236,6 +246,7 @@ impl Config {
             summary_cancel: None,
             summary_budget: None,
             endpoint_name: None,
+            endpoint_id: None,
             effort: Effort::High,
             max_turns: DEFAULT_MAX_TURNS,
             wake_turns: DEFAULT_WAKE_TURNS,
@@ -263,6 +274,7 @@ impl Config {
             mcp_servers: Vec::new(),
             calls: None,
             shared_mcp: None,
+            child_shells: None,
             capture_scope: None,
             command_output: None,
             parent_undo: None,
@@ -272,6 +284,8 @@ impl Config {
             search: None,
             #[cfg(any(test, feature = "fake"))]
             reroute: None,
+            #[cfg(any(test, feature = "fake"))]
+            gather_delay: None,
         }
     }
 

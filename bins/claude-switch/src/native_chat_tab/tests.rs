@@ -1030,9 +1030,37 @@ fn a_question_marks_the_tab_and_its_seen_mark_is_kept_over_a_restart() {
 }
 
 #[test]
+fn native_switch_resumes_the_waiting_call_and_covers_the_next_call() {
+    let call = |id, command: &str| {
+        fake::anthropic_turn(&[], &[fake::Call(id, "Bash", serde_json::json!({"command":command}))], Tokens::default())
+    };
+    let model = FakeModel::start(vec![
+        call("first", "echo first"),
+        call("next", "cd sub; echo second"),
+        fake::anthropic_turn(&["Done."], &[], Tokens::default()),
+    ]);
+    let (mut st, id, _) = tab_with_history("live-rules", &model);
+    let session = live_session(&st, id);
+    std::fs::create_dir_all(session.cwd().join("sub")).unwrap();
+    session.send("Run the two commands");
+    wait(&mut st, "permission", |_| session.is_asking());
+    st.toggle_native_all_tools(id);
+    wait(&mut st, "same turn continued", |_| model.model_requests().len() >= 3);
+    assert!(!session.is_asking());
+    let request = model.model_requests()[2].json();
+    assert!(request["messages"].as_array().unwrap().iter().any(|message| {
+        message["content"].as_array().into_iter().flatten().any(|block| {
+            block["type"] == "tool_result"
+                && block["tool_use_id"] == "next"
+                && block["content"].to_string().contains("second")
+        })
+    }));
+}
+
+#[test]
 fn always_is_kept_for_the_folder_and_reaches_its_other_tabs() {
     use claude_switch_agent::command_safety::Shell;
-    use claude_switch_core::config::{NativeRule, NativeRuleKind};
+    use claude_switch_core::config::{NativeCommandMatch, NativeRule, NativeRuleKind, permission_folder_key};
     let model = FakeModel::start(Vec::new());
     let mut st = AppState::new(Source::Demo, None, Default::default());
     st.config.native_agent.endpoints = vec![endpoint(&model.url)];
@@ -1046,18 +1074,37 @@ fn always_is_kept_for_the_folder_and_reaches_its_other_tabs() {
     };
     assert!(!allows(&st, b, "Bash", &build));
     // What the port does on Always: the rule is in its own session and waits for the window.
-    st.native_lives[&a].meter.always.lock().unwrap().push((true, vec!["cargo build".into()]));
+    st.native_lives[&a].meter.always.lock().unwrap().push((
+        NativeRuleKind::Command,
+        vec![("cargo build".into(), NativeCommandMatch::Prefix)],
+        None,
+    ));
     st.check_native_points(Instant::now());
     let rule = NativeRule {
         folder: Some(dir.to_str().unwrap().into()),
+        folder_id: permission_folder_key(&dir),
         kind: NativeRuleKind::Command,
         pattern: "cargo build".into(),
+        match_kind: NativeCommandMatch::Prefix,
+        fingerprint: None,
+        disabled: false,
     };
     assert_eq!(st.config.native_agent.rules, vec![rule]);
     assert!(allows(&st, b, "Bash", &build), "the other tab in the folder has it");
     let elsewhere = folder("always-elsewhere");
     let c = st.open_native_agent_tab(&elsewhere, None, None).unwrap();
     assert!(!st.native_lives[&c].rules.read().unwrap().allows(&elsewhere, Shell::here(), "Bash", &build));
+
+    let tool = "mcp__browse__click";
+    assert!(!allows(&st, a, tool, &serde_json::Value::Null));
+    st.toggle_native_all_tools(a);
+    assert!(allows(&st, b, tool, &serde_json::Value::Null));
+    assert!(!allows(&st, c, tool, &serde_json::Value::Null));
+    let command = serde_json::json!({"command":"cd sub; git merge release-038"});
+    assert!(allows(&st, b, "Bash", &command));
+    assert!(!allows(&st, c, "Bash", &command));
+    st.toggle_native_all_tools(b);
+    assert!(!allows(&st, a, tool, &serde_json::Value::Null));
 
     // The tab's switch: edits inside the folder, this tab only, kept with its row.
     let edit = serde_json::json!({"file_path": "notes.md"});
@@ -1169,6 +1216,14 @@ fn held_open_with(fake: FakeModel, fail_first: bool, handover: bool, restore: Op
         fn drain_with_switch_blocked(&self, blocked: &dyn Fn() -> bool) -> Vec<Update> {
             self.0.drain_with_switch_blocked(blocked)
         }
+
+        fn native_unsent(&self) -> Vec<crate::opencode_chat::types::Unsent> {
+            self.0.native_unsent()
+        }
+
+        fn native_is_held(&self, id: &str) -> bool {
+            self.0.native_is_held(id)
+        }
     }
 
     let scratch = crate::testing::Scratch::created("cs-native-pending-model");
@@ -1214,6 +1269,7 @@ fn held_open_with(fake: FakeModel, fail_first: bool, handover: bool, restore: Op
             meter.clone(),
             model.clone(),
             st.native_models().into_iter().map(|(_, _, m)| m).collect(),
+            Vec::new(),
             {
                 let meter = meter.clone();
                 let session_id = native.session.clone();
@@ -1278,7 +1334,10 @@ fn held_open_with(fake: FakeModel, fail_first: bool, handover: bool, restore: Op
         pane.arm_handover();
     }
     let id = st.show_native_tab(dir, Box::new(pane), native);
-    st.native_lives.insert(id, Live { meter, endpoint: Some(endpoint), ..Live::default() });
+    st.native_lives.insert(
+        id,
+        Live::for_preparing(meter, Some(endpoint), None, None, claude_switch_agent::rules::Rules::default().shared()),
+    );
     HeldOpen { st, id, fake, port, release, woken, pick, _scratch: scratch }
 }
 
@@ -1504,6 +1563,59 @@ fn startup_only_defers_the_drain_when_the_pending_model_can_switch() {
 }
 
 #[test]
+fn restored_held_messages_survive_model_pick_while_reopened_tab_connects() {
+    use crate::opencode_chat::types::{SendState, Unsent};
+
+    let fake = FakeModel::start(Vec::new());
+    let scratch = crate::testing::Scratch::created("cs-native-startup-held");
+    let roots = claude_switch_core::Roots { home: scratch.join("home"), appdata: scratch.join("appdata") };
+    std::fs::create_dir_all(roots.config_file().parent().unwrap()).unwrap();
+    let dir = scratch.join("work");
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut st = AppState::new(Source::Real(roots.clone()), None, Default::default());
+    st.win_file.restore_tabs = crate::winfile::RestoreTabs::Always;
+    let mut ep = endpoint(&fake.url);
+    ep.models.push(NativeModel { id: "opus".into(), context_window: None, manual_window: false, efforts: Vec::new() });
+    st.config.native_agent.endpoints = vec![ep.clone()];
+    st.save_config();
+
+    let native = NativeTab {
+        scheduled: None,
+        session: "ses_startup_held".into(),
+        endpoint: ep.name.clone(),
+        model: "sonnet".into(),
+        effort: None,
+        edits: false,
+        auto: false,
+        network: false,
+    };
+    let restored =
+        Unsent { id: "msg_restored_held".into(), text: "Keep this restored held prompt".into(), cancelling: false };
+    let id = st.open_native_agent_tab_with_unsent(&dir, Some(native), None, vec![restored.clone()]).unwrap();
+    // Pick another model immediately while the reopened tab is still connecting (before its first drain).
+    st.tabs.get_mut(id).unwrap().opencode_chat.as_mut().unwrap().pick_native_model(ModelRef {
+        provider: ep.name.clone(),
+        id: "opus".into(),
+        variant: None,
+    });
+    wait(&mut st, "switched to opus after opening", |st| {
+        st.tabs.get(id).and_then(|t| t.native.as_ref()).is_some_and(|n| n.model == "opus")
+    });
+    for _ in 0..5 {
+        st.drain_opencode_chats(Instant::now());
+        std::thread::sleep(Duration::from_millis(15));
+    }
+    let status = st.tabs.get(id).unwrap().opencode_chat.as_ref().unwrap().attention_status().unwrap();
+    assert!(
+        status.outgoing.iter().any(|o| o.id == restored.id && o.state == SendState::Held && o.text == restored.text),
+        "restored Held message must survive a model pick while connecting: {:?}",
+        status.outgoing
+    );
+    let saved = crate::resume_tabs::saved_text(&st.tabs);
+    assert!(saved.contains("Keep this restored held prompt"), "autosave must keep the restored message: {saved}");
+}
+
+#[test]
 fn a_startup_model_choice_keeps_the_instruction_notice_in_the_transcript() {
     let mut tab = held_open(false, false);
     let old = tab.st.native_meter(tab.id).unwrap();
@@ -1604,6 +1716,7 @@ fn a_model_picked_while_a_handover_tab_opens_takes_its_first_message_with_its_ow
             meter.clone(),
             model.clone(),
             st.native_models().into_iter().map(|(_, _, m)| m).collect(),
+            Vec::new(),
             {
                 let (opened, on_a, roots, model) = (native.clone(), on_a.clone(), roots.clone(), model.clone());
                 let dir = dir.clone();
@@ -1643,6 +1756,14 @@ fn a_model_picked_while_a_handover_tab_opens_takes_its_first_message_with_its_ow
         fn drain_with_switch_blocked(&self, blocked: &dyn Fn() -> bool) -> Vec<Update> {
             self.0.drain_with_switch_blocked(blocked)
         }
+
+        fn native_unsent(&self) -> Vec<crate::opencode_chat::types::Unsent> {
+            self.0.native_unsent()
+        }
+
+        fn native_is_held(&self, id: &str) -> bool {
+            self.0.native_is_held(id)
+        }
     }
     let attach = Attach { folder: dir.clone(), planned_session: Some(native.session.clone()), ..Attach::default() };
     let mut pane = crate::view::opencode::OpenCodePane::with_attach(
@@ -1653,7 +1774,16 @@ fn a_model_picked_while_a_handover_tab_opens_takes_its_first_message_with_its_ow
     pane.set_native();
     pane.arm_handover();
     let id = st.show_native_tab(dir.clone(), Box::new(pane), native);
-    st.native_lives.insert(id, Live { meter, endpoint: Some(on_a), key_changed: Some(key_flag), ..Live::default() });
+    st.native_lives.insert(
+        id,
+        Live::for_preparing(
+            meter,
+            Some(on_a),
+            Some(key_flag),
+            None,
+            claude_switch_agent::rules::Rules::default().shared(),
+        ),
+    );
 
     // The user picks B's model while the tab opens, then the opening ends.
     let pick = ModelRef { provider: b_name.clone(), id: "sonnet".into(), variant: None };
@@ -1740,9 +1870,10 @@ fn the_picker_moves_the_tab_to_another_model_and_effort_once_idle() {
     *st.native_lives[&id].meter.switch.lock().unwrap() = Some(pick.clone());
     // Model switches proceed even while background jobs run: running calls carry over.
     st.native_lives[&id].meter.idle.store(true, Ordering::Relaxed);
-    st.native_lives[&id].meter.jobs.store(true, Ordering::Relaxed);
+    let (_call_id, finish_job) = st.native_session(id).unwrap().fake_worker_cancellable("picker_job");
     st.check_native_points(Instant::now());
     assert_eq!(st.tabs.get(id).unwrap().native.as_ref().unwrap().model, "opus");
+    finish_job();
     let native = st.tabs.get(id).unwrap().native.clone().unwrap();
     assert_eq!((native.effort.as_deref(), native.session.as_str()), (Some("max"), session.as_str()), "same session");
     let pane = st.tabs.get_mut(id).unwrap().opencode_chat.as_mut().unwrap();
@@ -1810,6 +1941,52 @@ fn the_palette_offers_no_opencode_terminal_for_a_native_tab() {
 }
 
 #[test]
+fn native_row_moves_working_folder_without_losing_history() {
+    use crate::state::{MenuKind, Target};
+    use mdshared_ui::gfx::Rect;
+    let model = FakeModel::start(vec![
+        fake::anthropic_turn(&["Original reply."], &[], Tokens::default()),
+        fake::anthropic_turn(&["Moved."], &[], Tokens::default()),
+    ]);
+    let (mut st, id, file) = tab_with_history("move-native", &model);
+    let session = st.tabs.get(id).unwrap().native.as_ref().unwrap().session.clone();
+    st.hits = vec![(Rect::new(0., 0., 100., 30.), Target::Tab(id))];
+    st.offscreen_mouse(
+        (900., 600.),
+        mdshared_ui::host::Event::Press { x: 10., y: 10., button: mdshared_ui::host::Button::Right, clicks: 1 },
+    );
+    assert!(matches!(st.menu.take(),Some((MenuKind::Tab(t),_)) if t==id));
+    seed_turn(&mut st, id, "Remember this turn");
+    st.close_tab_now(id);
+    st.config.show_opencode_sessions = false;
+    let scan = st.source.scan(&st.config, &mut claude_switch_core::sessions::ScanCache::default());
+    st.apply_scan(scan);
+    let entry = st.entry_of(&session).expect("native session in list");
+    st.row_menu(entry, Rect::default());
+    let (MenuKind::Row, menu) = st.menu.take().unwrap() else { panic!() };
+    assert!(menu.items.iter().any(|i| i.label == "Continue in another folder…"));
+    assert!(menu.items.iter().any(|i| i.label == "Hand over…"));
+    assert!(menu.items.iter().any(|i| i.label == "Delete session…"));
+    assert!(st.rename_session(&session, "Moved session"));
+    let new = folder("new-working-folder");
+    std::fs::write(new.join("AGENTS.md"), "New folder instructions").unwrap();
+    st.continue_in_folder(Instant::now(), &session, &new);
+    st.drain_native_open_jobs();
+    let tab = st.tabs.list.iter().find(|t| t.native.as_ref().is_some_and(|n| n.session == session)).unwrap();
+    let id = tab.id;
+    assert_eq!(tab.folder.as_ref(), Some(&new));
+    assert_eq!(st.native_transcript(&session), Some(file));
+    opened(&mut st, id);
+    assert_eq!(live_session(&st, id).cwd(), new);
+    seed_turn(&mut st, id, "Continue");
+    let request = model.model_requests().last().unwrap().json().to_string();
+    assert!(request.contains("Remember this turn") && request.contains("New folder instructions"));
+    let row = st.sessions.iter().find(|s| s.id == session).unwrap();
+    assert_eq!(st.title_of(row), "Moved session");
+    assert_eq!(row.cwd, new);
+}
+
+#[test]
 fn native_sessions_are_listed_searched_and_opened_from_the_list() {
     let model = FakeModel::start(vec![fake::anthropic_turn(&["Done."], &[], Tokens::default())]);
     let (mut st, id, _) = tab_with_history("listed", &model);
@@ -1817,21 +1994,24 @@ fn native_sessions_are_listed_searched_and_opened_from_the_list() {
     let folder = st.tabs.get(id).unwrap().folder.clone().unwrap();
     seed_turn(&mut st, id, "Fix the parser in the lexer module");
     st.close_tab_now(id);
-    st.load_native_history();
-    wait(&mut st, "the index", |st| {
-        st.collect_opencode_history();
-        st.oc_history.is_native(&session)
-    });
-    let row = st.oc_history.rows.iter().find(|(s, _)| s.id == session).cloned().unwrap();
-    assert_eq!(row.0.title, "Fix the parser in the lexer module");
-    assert_eq!(row.1, folder);
-    // The palette lists it as native.
-    let entries = st.oc_history.merge_palette(Vec::new(), Vec::new());
-    let hint = format!("Native · {}", claude_switch_core::sessions::folder_name(&folder));
-    assert!(entries.iter().any(|e| e.hint == hint), "{:?}", entries.iter().map(|e| &e.hint).collect::<Vec<_>>());
-    // Opened from the list, it is a native tab on that session again.
-    let choice = st.oc_history.choice(&row);
-    st.open_history(choice);
+    st.config.show_opencode_sessions = false;
+    let scan = st.source.scan(&st.config, &mut claude_switch_core::sessions::ScanCache::default());
+    st.apply_scan(scan);
+    let row = st.sessions.iter().find(|s| s.id == session).cloned().unwrap();
+    assert!(row.is_native());
+    assert_eq!(row.title, "Fix the parser in the lexer module");
+    assert_eq!(row.cwd, folder);
+    // The palette lists it as native even when OpenCode sessions are hidden.
+    st.open_palette();
+    let palette_entry = st
+        .palette_sessions
+        .iter()
+        .find_map(|(&k, id)| (id == &session).then_some(k))
+        .expect("native session in palette");
+    // Opened from the palette/list, it is a native tab on that session again.
+    st.palette = None;
+    st.command(Instant::now(), palette_entry, None);
+    st.drain_native_open_jobs();
     let tab = st.tabs.list.iter().find(|t| t.native.as_ref().is_some_and(|n| n.session == session)).expect("reopened");
     assert_eq!(tab.native.as_ref().unwrap().model, "sonnet");
 }
@@ -1873,6 +2053,7 @@ fn the_sessions_picker_opens_a_saved_session_or_a_new_one_in_a_tab_of_its_own() 
         Instant::now(),
         vec![crate::opencode_chat_tab::HostAction::OpenSession(Some(target.clone()))],
     );
+    st.drain_native_open_jobs();
     let opened = st.tabs.list.iter().find(|t| t.native.as_ref().is_some_and(|n| n.session == other)).expect("opened");
     assert_eq!(opened.folder.as_deref(), Some(folder.as_path()));
     // Again: the tab that has it shows, no second one.
@@ -2186,7 +2367,7 @@ fn native_goal_menu_edit_pause_restore_clear() {
     st.config.native_agent.endpoints = vec![endpoint(&model.url)];
     let dir = folder("goal");
     let id = st.open_native_agent_tab(&dir, None, None).unwrap();
-    assert_eq!(st.native_tab_menu_items(id)[0].label, "Set goal…");
+    assert!(st.native_tab_menu_items(id).iter().any(|i| i.label == "Set goal…"));
     st.set_goal(Instant::now(), id, "first goal");
     assert!(st.native_goal_active(id));
     st.toggle_goal(id);
@@ -2251,13 +2432,23 @@ fn native_goal_stale_controls_do_not_toggle_or_clear_a_changed_state() {
     st.config.native_agent.endpoints = vec![endpoint(&model.url)];
     let id = st.open_native_agent_tab(&folder("stale"), None, None).unwrap();
     st.set_goal(Instant::now(), id, "first");
-    let action = st.native_tab_menu_items(id)[1].id - crate::tabcontrols::GOAL;
+    let pause_item = st
+        .native_tab_menu_items(id)
+        .into_iter()
+        .find(|i| i.label.starts_with("Pause goal"))
+        .expect("Pause goal menu item");
+    let action = pause_item.id - crate::tabcontrols::GOAL;
     st.native_lives[&id].meter.goal.lock().unwrap().as_mut().unwrap().pause("Met");
     st.goal_chosen(id, action);
     assert!(!st.native_goal_active(id));
     st.goal_chosen(id, 2);
     assert!(!st.native_goal(id).unwrap().is_empty());
-    let resume = st.native_tab_menu_items(id)[1].id - crate::tabcontrols::GOAL;
+    let resume_item = st
+        .native_tab_menu_items(id)
+        .into_iter()
+        .find(|i| i.label.starts_with("Resume goal"))
+        .expect("Resume goal menu item");
+    let resume = resume_item.id - crate::tabcontrols::GOAL;
     st.goal_chosen(id, resume);
     st.goal_chosen(id, resume);
     assert!(st.native_goal_active(id));
@@ -2773,11 +2964,13 @@ fn completing_a_key_save_invalidates_only_tabs_with_that_credential_and_origin()
     ] {
         st.native_lives.insert(
             id,
-            Live {
-                endpoint: Some(Endpoint { name: name.into(), base_url: address.into(), ..Default::default() }),
-                key_changed: Some(Arc::default()),
-                ..Default::default()
-            },
+            Live::for_preparing(
+                Arc::default(),
+                Some(Endpoint { name: name.into(), base_url: address.into(), ..Default::default() }),
+                Some(Arc::default()),
+                None,
+                claude_switch_agent::rules::Rules::default().shared(),
+            ),
         );
     }
     st.native_key_saved("Fixture", "https://fixture.invalid", "");
@@ -3897,4 +4090,27 @@ fn model_switch_via_composer_succeeds_while_background_mcp_call_runs_and_new_mod
     assert_eq!(deliveries, 1, "worker completion must be delivered exactly once");
     drop(next);
     st.close_tab_now(id);
+}
+
+#[test]
+fn locate_exact_native_file_accepts_only_ses_and_uuid_ids() {
+    let scratch = crate::testing::Scratch::created("cs-native-id-check");
+    let roots = claude_switch_core::Roots { home: scratch.join("home"), appdata: scratch.join("appdata") };
+
+    assert!(super::locate_exact_native_file(&roots, "ses_valid_123").is_ok());
+    assert!(super::locate_exact_native_file(&roots, "11111111-0000-0000-0000-000000000000").is_ok());
+
+    for bad in [
+        "opencode_123",
+        "plain-id",
+        "ses_",
+        "{11111111-0000-0000-0000-000000000000}",
+        "11111111000000000000000000000000",
+        "../escape",
+    ] {
+        assert!(
+            super::locate_exact_native_file(&roots, bad).is_err(),
+            "locate_exact_native_file must reject non-native id {bad:?}"
+        );
+    }
 }

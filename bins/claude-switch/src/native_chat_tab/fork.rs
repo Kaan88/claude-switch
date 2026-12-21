@@ -55,7 +55,7 @@ impl AppState {
             }
             return;
         };
-        let source = native_history(roots, &folder, &old.session);
+        let source = native_history(roots, self.marks.native_origin(&old.session).unwrap_or(&folder), &old.session);
         let target = native_history(roots, &folder, &native.session);
         // The endpoint the tab opened on: the fork opens on it, or not at all.
         let Some(opened) = self.native_lives.get(&tab).and_then(|live| live.endpoint.clone()) else { return };

@@ -18,7 +18,7 @@ use std::time::{Duration, Instant};
 
 use claude_switch_agent::compaction::Written;
 use claude_switch_core::compact::{AutoHandover, HardPoint};
-use claude_switch_core::config::{Endpoint, NativeFormat, NativeRule, NativeRuleKind};
+use claude_switch_core::config::{Endpoint, NativeCommandMatch, NativeFormat, NativeRule, NativeRuleKind};
 use mdshared_app::job::Job;
 
 use crate::native_chat::CompactionOutcome;
@@ -43,6 +43,7 @@ pub(crate) struct SwitchKey {
 /// out all change together; a demo's fork (`preview`) is given; otherwise it opens for its tab on
 /// `file` or in memory, and builds its client on its first turn's worker, with the saved key read
 /// there.
+#[allow(clippy::too_many_arguments)]
 fn session_for_tab(
     native: &NativeTab,
     file: Option<&Path>,
@@ -51,14 +52,32 @@ fn session_for_tab(
     key_loader: Option<claude_switch_agent::KeyLoader>,
     previous: Option<&claude_switch_agent::Session>,
     preview: Option<claude_switch_agent::Session>,
+    create: bool,
+    strict_lock: bool,
 ) -> Result<claude_switch_agent::Session, String> {
     if let Some(preview) = preview {
         return Ok(preview);
     }
     match previous {
-        Some(previous) => previous.reopen_file(config, wake, key_loader).map_err(|e| e.to_string()),
-        None => claude_switch_agent::Session::open_tab(native.session.clone(), config, file, wake, key_loader)
+        Some(previous) => {
+            if strict_lock && !previous.has_exclusive_lock() {
+                return Err("Exclusive file locking is required for this operation and could not be acquired.".into());
+            }
+            previous.reopen_file(config, wake, key_loader).map_err(|e| e.to_string())
+        }
+        None => match file {
+            Some(path) if !create || strict_lock => claude_switch_agent::Session::open_tab_existing(
+                native.session.clone(),
+                config,
+                path,
+                wake,
+                key_loader,
+                strict_lock,
+            )
             .map_err(|e| e.to_string()),
+            _ => claude_switch_agent::Session::open_tab(native.session.clone(), config, file, wake, key_loader)
+                .map_err(|e| e.to_string()),
+        },
     }
 }
 
@@ -71,7 +90,10 @@ const HANDOVER_UNDO: &str = "Handover waits for Redo or the next message.";
 const HANDOVER_DESTINATION: &str = "Handover held because the destination changed. Review it before sending.";
 /// What a native tab keeps while it is open: its chat's meter, whether the handover was offered,
 /// and the handover or compaction summary being written.
-#[derive(Default)]
+///
+/// Deliberately NOT `Default`: every `Live` around a running session MUST be constructed through
+/// [`Live::from_session`] so `rules` and `key_changed` are taken directly from that `Session`
+/// (B1: prevents a tab's window handle from ever diverging from the running agent's shared handles).
 pub(crate) struct Live {
     meter: Arc<crate::native_chat::Meter>,
     /// The endpoint actually used to open this pane.
@@ -86,6 +108,8 @@ pub(crate) struct Live {
     offered: bool,
     /// The handover summary being written, and the session's version it is written from.
     handover: Option<SummaryJob>,
+    /// True when a requested handover is waiting for active subagents to finish.
+    handover_waiting: bool,
     /// The compaction summary being written (M5 L1), and the session's version it is written from.
     compaction: Option<SummaryJob>,
     /// Why the automatic compaction started. None for a summary the user asked for.
@@ -93,6 +117,10 @@ pub(crate) struct Live {
     retry: Option<Retry>,
     /// The next compaction check, when the cache goes cold or a retry is due.
     cold_at: Option<Instant>,
+    /// Session-only "All tools" fallback when the folder's filesystem identity is unavailable (Blocker 7).
+    session_all_tools: bool,
+    /// Session-only "Always" grants when the folder's filesystem identity is unavailable (Blocker 7).
+    session_only_rules: Vec<NativeRule>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -109,8 +137,68 @@ struct Retry {
 }
 
 impl Live {
-    fn writing(&self) -> bool {
+    /// Builds `Live` around an already-created `Session`, taking EVERY shared handle (`rules` and
+    /// `key_changed`) directly from `session` so window updates always reach the live agent (B1).
+    fn from_session(
+        session: &claude_switch_agent::Session,
+        meter: Arc<crate::native_chat::Meter>,
+        endpoint: Option<Endpoint>,
+        saved_key: bool,
+        handover_changed: Option<Arc<AtomicBool>>,
+    ) -> Self {
+        Self {
+            meter,
+            endpoint,
+            key_changed: saved_key.then(|| session.key_change_flag()),
+            handover_changed,
+            goal_revision: None,
+            rules: session.rules().clone(),
+            offered: false,
+            handover: None,
+            handover_waiting: false,
+            compaction: None,
+            compaction_point: None,
+            retry: None,
+            cold_at: None,
+            session_all_tools: false,
+            session_only_rules: Vec::new(),
+        }
+    }
+
+    /// Builds `Live` for a `Preparing` pane whose `Session` has not been created yet, using the
+    /// exact `rules` and `key_changed` handles already captured by `Preparing`'s opening closure.
+    fn for_preparing(
+        meter: Arc<crate::native_chat::Meter>,
+        endpoint: Option<Endpoint>,
+        key_changed: Option<Arc<AtomicBool>>,
+        handover_changed: Option<Arc<AtomicBool>>,
+        rules: claude_switch_agent::rules::SharedRules,
+    ) -> Self {
+        Self {
+            meter,
+            endpoint,
+            key_changed,
+            handover_changed,
+            goal_revision: None,
+            rules,
+            offered: false,
+            handover: None,
+            handover_waiting: false,
+            compaction: None,
+            compaction_point: None,
+            retry: None,
+            cold_at: None,
+            session_all_tools: false,
+            session_only_rules: Vec::new(),
+        }
+    }
+
+    fn writing_summary(&self) -> bool {
         self.handover.is_some() || self.compaction.is_some()
+    }
+
+    pub(crate) fn writing(&self) -> bool {
+        self.writing_summary() || self.handover_waiting
     }
 
     fn compaction_failed(&mut self, point: CompactionPoint, now: Instant) {
@@ -263,6 +351,7 @@ pub(crate) fn agent_config_at(
         (None, NativeFormat::Responses) => Config::new(Format::Responses, e.base_url.clone(), key, model),
     };
     c.endpoint_name = Some(e.name.clone());
+    c.endpoint_id = Some(e.identity_fingerprint());
     c.context_window = e.models.iter().find(|m| m.id == model).and_then(|m| m.context_window);
     // A subagent may run on another model of the same endpoint (E10).
     c.subagent_models = e.models.iter().map(|m| m.id.clone()).filter(|m| m != model).collect();
@@ -289,25 +378,161 @@ fn default_model(st: &AppState) -> Option<(String, String)> {
 }
 
 impl AppState {
-    /// The rules a native tab in `folder` runs by: Settings' rules for that folder and for every
-    /// folder, and the tab's own switch.
-    pub(crate) fn native_rules(&self, folder: &Path, native: &NativeTab) -> claude_switch_agent::rules::Rules {
-        let (commands, paths) = self.config.native_agent.rules_for(folder);
-        let mut rules = claude_switch_agent::rules::Rules::new(&commands, &paths, native.edits);
-        rules.all_tools = self.native_all_tools_in(folder);
+    /// Helper to construct `(Rules, uncertain_commands)` off-thread from a `NativeAgent` config
+    /// snapshot without touching `AppState`.
+    fn build_native_rules_from(
+        native_agent: &claude_switch_core::config::NativeAgent,
+        folder: &Path,
+        native: &NativeTab,
+        private_folders: &[PathBuf],
+    ) -> (claude_switch_agent::rules::Rules, Vec<String>) {
+        let (commands, paths) = native_agent.rules_for(folder);
+        let (mut rules, mut uncertain) =
+            claude_switch_agent::rules::Rules::new_checked_with_kind(&commands, &paths, native.edits);
+        // Also scan legacy folder-scoped command rules (no `folder_id` yet) matching `folder`
+        // solely to switch off overly broad/uncertain ones for review (never activating them!).
+        for r in native_agent
+            .rules
+            .iter()
+            .filter(|r| !r.disabled && r.kind == NativeRuleKind::Command && r.matches_legacy_folder_path(folder))
+        {
+            if claude_switch_agent::rules::is_uncertain_rule_with_kind(&r.pattern, r.match_kind)
+                && !uncertain.contains(&r.pattern)
+            {
+                uncertain.push(r.pattern.clone());
+            }
+        }
+        for r in native_agent.rules.iter().filter(|r| !r.disabled && r.folder.is_some() && r.holds_in(folder)) {
+            match r.kind {
+                // Only load MCP grants bound to a server fingerprint; unbound legacy grants
+                // require reconfirmation so replacing a server never inherits old grants (B20).
+                NativeRuleKind::McpTool => {
+                    if let Some(fp) = r.fingerprint.as_ref().filter(|s| !s.is_empty()) {
+                        rules.mcp_tools.push((r.pattern.clone(), fp.clone()));
+                    }
+                }
+                NativeRuleKind::McpServer => {
+                    if let Some(fp) = r.fingerprint.as_ref().filter(|s| !s.is_empty()) {
+                        rules.mcp_servers.push((r.pattern.clone(), fp.clone()));
+                    }
+                }
+                NativeRuleKind::Shell => rules.shell |= r.pattern == "*",
+                NativeRuleKind::AllTools => rules.all_tools |= r.pattern == "*",
+                _ => {}
+            }
+        }
         rules.auto = native.auto && claude_switch_agent::sandbox::available().is_ok();
         rules.auto_network = native.network;
-        rules.private = self.native_private_folders().iter().map(|p| p.to_string_lossy().into_owned()).collect();
-        rules
+        rules.private = private_folders.iter().map(|p| p.to_string_lossy().into_owned()).collect();
+        (rules, uncertain)
+    }
+
+    /// The rules a native tab in `folder` runs by: Settings' active (non-disabled) rules for that
+    /// folder and for every folder, and the tab's own switch. Switches off any overly wide/uncertain
+    /// saved command rules non-destructively (Blocker 13) and ignores MCP grants that lack a server
+    /// fingerprint (B20). Returns `(rules, uncertain_commands)`.
+    pub(crate) fn native_rules_checked(
+        &self,
+        folder: &Path,
+        native: &NativeTab,
+    ) -> (claude_switch_agent::rules::Rules, Vec<String>) {
+        let private = self.native_private_folders();
+        Self::build_native_rules_from(&self.config.native_agent, folder, native, &private)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn native_rules(&self, folder: &Path, native: &NativeTab) -> claude_switch_agent::rules::Rules {
+        self.native_rules_checked(folder, native).0
+    }
+
+    #[cfg(test)]
+    pub(crate) fn native_live_rules(&self, tab_id: u64) -> Option<claude_switch_agent::rules::SharedRules> {
+        self.native_lives.get(&tab_id).map(|l| l.rules.clone())
+    }
+
+    /// Switches off uncertain saved command rules for `folder` WITHOUT deleting them and WITHOUT
+    /// touching rules belonging to any other folder (Blocker 13). Switched-off rules remain visible
+    /// in Settings › Native agent so the user can review or remove them.
+    fn note_disabled_uncertain_rules(&mut self, folder: &Path, uncertain: Vec<String>) {
+        if uncertain.is_empty() {
+            return;
+        }
+        let mut newly_disabled = Vec::new();
+        for r in &mut self.config.native_agent.rules {
+            if !r.disabled
+                && r.kind == NativeRuleKind::Command
+                && (r.holds_in(folder) || r.matches_legacy_folder_path(folder))
+                && claude_switch_agent::rules::is_uncertain_rule_with_kind(&r.pattern, r.match_kind)
+            {
+                r.disabled = true;
+                newly_disabled.push(r.pattern.clone());
+            }
+        }
+        if newly_disabled.is_empty() {
+            return;
+        }
+        newly_disabled.sort();
+        newly_disabled.dedup();
+        self.save_config();
+        self.warn(
+            "Switched off uncertain saved command rules",
+            format!(
+                "Switched off saved command rule(s) that were too broad to enforce automatically: {}. Review or remove them in Settings › Native agent.",
+                newly_disabled.join(", ")
+            ),
+        );
+    }
+
+    /// Applies session-only permission grants (used when a folder's filesystem identity is
+    /// unavailable) onto a live `Rules` struct.
+    fn apply_session_only_rules(
+        rules: &mut claude_switch_agent::rules::Rules,
+        session_all_tools: bool,
+        session_only_rules: &[NativeRule],
+    ) {
+        if session_all_tools {
+            rules.all_tools = true;
+        }
+        for r in session_only_rules {
+            match r.kind {
+                NativeRuleKind::Command => {
+                    rules.add_command_with_kind(&r.pattern, r.match_kind);
+                }
+                NativeRuleKind::Path => rules.add_path(&r.pattern),
+                NativeRuleKind::Shell => rules.shell |= r.pattern == "*",
+                NativeRuleKind::AllTools => rules.all_tools |= r.pattern == "*",
+                NativeRuleKind::McpTool => {
+                    if let Some(fp) = r.fingerprint.as_ref().filter(|s| !s.is_empty()) {
+                        rules.mcp_tools.push((r.pattern.clone(), fp.clone()));
+                    }
+                }
+                NativeRuleKind::McpServer => {
+                    if let Some(fp) = r.fingerprint.as_ref().filter(|s| !s.is_empty()) {
+                        rules.mcp_servers.push((r.pattern.clone(), fp.clone()));
+                    }
+                }
+            }
+        }
     }
 
     /// Gives every open native tab its rules again, after Settings or a tab's switch changed.
     pub(crate) fn sync_native_rules(&mut self) {
+        let mut disabled_per_folder: Vec<(PathBuf, Vec<String>)> = Vec::new();
         for (id, live) in &self.native_lives {
             let Some(tab) = self.tabs.get(*id) else { continue };
             let (Some(native), Some(folder)) = (&tab.native, &tab.folder) else { continue };
-            *live.rules.write().unwrap() = self.native_rules(folder, native);
+            let (mut rules, uncertain) = self.native_rules_checked(folder, native);
+            if !uncertain.is_empty() {
+                disabled_per_folder.push((folder.clone(), uncertain));
+            }
+            Self::apply_session_only_rules(&mut rules, live.session_all_tools, &live.session_only_rules);
+            *live.rules.write().unwrap() = rules;
+            live.meter.rules_changed.store(true, Ordering::Release);
         }
+        for (folder, uncertain) in disabled_per_folder {
+            self.note_disabled_uncertain_rules(&folder, uncertain);
+        }
+        self.opencode_chat_wake()();
     }
 
     /// The MCP servers that may run in `folder` and those still waiting for `/mcp allow`.
@@ -437,19 +662,74 @@ impl AppState {
         self.sync_native_search();
     }
 
-    /// Keeps in Settings what "Always" saved in the native tabs, for their folders, and gives the
-    /// other tabs in the same folder the new rules.
+    /// Keeps in Settings what "Always" saved in the native tabs, for their folders (with each
+    /// folder's filesystem identity and explicit command match kind — Blocker 7 / Step 4), and
+    /// gives the other tabs in the same folder the new rules. When the folder's filesystem identity
+    /// cannot be obtained, keeps the grant for this session only and explains why.
     fn keep_native_always(&mut self) {
         let mut added = false;
+        let mut session_only_notice = false;
+        let mut pending: Vec<(u64, PathBuf, Vec<crate::native_chat::PendingRule>)> = Vec::new();
         for (id, live) in &self.native_lives {
             let saved = std::mem::take(&mut *live.meter.always.lock().unwrap());
-            let Some(folder) = self.tabs.get(*id).and_then(|t| t.folder.as_ref()).and_then(|f| f.to_str()) else {
+            if saved.is_empty() {
+                continue;
+            }
+            let Some(folder) = self.tabs.get(*id).and_then(|t| t.folder.clone()) else {
                 continue;
             };
-            for (command, patterns) in saved {
-                let kind = if command { NativeRuleKind::Command } else { NativeRuleKind::Path };
-                for pattern in patterns {
-                    let rule = NativeRule { folder: Some(folder.to_owned()), kind, pattern };
+            pending.push((*id, folder, saved));
+        }
+        for (tab_id, folder, saved) in pending {
+            let Some(folder_str) = folder.to_str() else { continue };
+            let folder_id = claude_switch_core::config::permission_folder_key(&folder);
+            for (kind, patterns, fingerprint) in saved {
+                for (pattern, match_kind) in patterns {
+                    if kind == NativeRuleKind::Command
+                        && claude_switch_agent::rules::is_uncertain_rule_with_kind(&pattern, match_kind)
+                    {
+                        continue;
+                    }
+                    if matches!(kind, NativeRuleKind::McpServer | NativeRuleKind::McpTool)
+                        && fingerprint.as_deref().is_none_or(str::is_empty)
+                    {
+                        continue;
+                    }
+                    let Some(fid) = folder_id.clone() else {
+                        // Blocker 7: no filesystem folder identity -> session-only grant, NEVER persist!
+                        if let Some(live) = self.native_lives.get_mut(&tab_id) {
+                            let session_rule = NativeRule {
+                                folder: Some(folder_str.to_owned()),
+                                folder_id: None,
+                                kind,
+                                pattern,
+                                match_kind,
+                                fingerprint: fingerprint.clone(),
+                                disabled: false,
+                            };
+                            if !live.session_only_rules.contains(&session_rule) {
+                                live.session_only_rules.push(session_rule);
+                            }
+                        }
+                        session_only_notice = true;
+                        continue;
+                    };
+                    // Upgrade any legacy folder rule (`folder_id: None`) for this same path/kind/pattern.
+                    self.config.native_agent.rules.retain(|r| {
+                        !(r.folder_id.is_none()
+                            && r.kind == kind
+                            && r.pattern == pattern
+                            && r.matches_legacy_folder_path(&folder))
+                    });
+                    let rule = NativeRule {
+                        folder: Some(folder_str.to_owned()),
+                        folder_id: Some(fid),
+                        kind,
+                        pattern,
+                        match_kind,
+                        fingerprint: fingerprint.clone(),
+                        disabled: false,
+                    };
                     if !self.config.native_agent.rules.contains(&rule) {
                         self.config.native_agent.rules.push(rule);
                         added = true;
@@ -460,6 +740,13 @@ impl AppState {
         if added {
             self.save_config();
             self.sync_native_rules();
+        }
+        if session_only_notice {
+            self.note(
+                "Allowed for this session only",
+                "Could not read a stable filesystem identity for this folder, so the permission applies only to this session and was not saved to Settings."
+                    .into(),
+            );
         }
     }
 
@@ -504,20 +791,17 @@ impl AppState {
                         .is_some_and(|old| current.iter().any(|e| old.fits(e)))
                 {
                     *choice = None;
-                    live.meter.selection_invalid.store(true, Ordering::Release);
-                    live.meter.switch_key.lock().unwrap().take();
-                    live.meter.switch_sends.lock().unwrap().clear();
-                    if let Some(session) = live.meter.session() {
-                        session.switching(false);
-                    }
+                    live.meter.invalidate_selection();
                     self.opencode_chat_wake()();
                 }
                 destinations.clone_from(current);
             }
             drop(destinations);
-            // Background calls carry over into the reopened session, so only an active turn,
-            // pending ask, or staged send holds the switch.
+            // Background calls carry over into the reopened session on same-session model
+            // switches, while an in-flight handover or compaction summary, active turn,
+            // subagents, pending ask, or staged send still hold the switch.
             if choice.is_none()
+                || live.writing()
                 || !(live.meter.idle.load(Ordering::Relaxed) || live.meter.opened_for_switch.load(Ordering::Relaxed))
                 || !live.meter.session_at_rest()
                 || self.model_switch_blocked(*id, live)
@@ -568,17 +852,17 @@ impl AppState {
                         .outgoing
                         .iter()
                         .any(|o| o.id == id && o.state == crate::opencode_chat::types::SendState::Held)
-                })
+                }) || pane.port_is_held(id)
             };
-            sends.iter().any(|id| !held(id)) || pane.attach().unsent.iter().any(|u| !held(&u.id))
+            sends.iter().any(|(id, _)| !held(id)) || pane.attach().unsent.iter().any(|u| !held(&u.id))
         })
     }
 
-    fn native_switch_blocked(&self, id: u64) -> bool {
-        self.tabs.get(id).and_then(|tab| tab.opencode_chat.as_ref()).is_some_and(|pane| pane.native_switch_blocked())
+    pub(crate) fn switch_native_model(&mut self, id: u64, m: ModelRef) -> Result<(), String> {
+        self.switch_native_model_kind(id, m, false)
     }
 
-    fn switch_native_model(&mut self, id: u64, m: ModelRef) -> Result<(), String> {
+    fn switch_native_model_kind(&mut self, id: u64, m: ModelRef, mcp_only: bool) -> Result<(), String> {
         if self.source.is_demo() {
             return Err("The demo keeps one model.".into());
         }
@@ -618,7 +902,7 @@ impl AppState {
             }
             prepared = Some(key);
         }
-        session.prepare_history_read()?;
+        session.prepare_switch(!mcp_only)?;
         let tab = self.tabs.get(id).ok_or("The tab was closed.")?;
         let (old, folder) = (tab.native.clone().ok_or("Not a native tab.")?, tab.folder.clone().ok_or("No folder.")?);
         let (draft, unsent) = tab.opencode_chat.as_ref().map(|p| (p.draft(), p.attach().unsent)).unwrap_or_default();
@@ -626,7 +910,7 @@ impl AppState {
         let carried_cost =
             tab.opencode_chat.as_ref().and_then(|old| old.attention_status()).map(|s| s.panels.context.clone());
         let native = NativeTab {
-            scheduled: None,
+            scheduled: if mcp_only { old.scheduled.clone() } else { None },
             endpoint: endpoint.name.clone(),
             model: m.id.clone(),
             effort: m.variant.clone(),
@@ -636,7 +920,15 @@ impl AppState {
         if let Some(key) = prepared {
             session.protect_key(&key);
         }
-        let (mut pane, live) = self.native_pane_with_session(
+        let queued_mcp = self.native_lives.get(&id).and_then(|old| {
+            (old.meter.switch.lock().unwrap().is_none() && !old.meter.is_selection_invalid())
+                .then(|| std::mem::take(&mut *old.meter.allow_mcp.lock().unwrap()))
+                .filter(|names| !names.is_empty())
+        });
+        if let Some(names) = queued_mcp {
+            self.apply_mcp_approvals(&folder, &names);
+        }
+        let (pane, live) = self.native_pane_with_session(
             &folder,
             &native,
             draft,
@@ -647,49 +939,142 @@ impl AppState {
             None,
             carried_cost,
         )?;
-        let meter = &live.meter;
-        if let Some(live) = self.native_lives.get(&id)
-            && let Some(mut goal) = live.meter.goal.lock().unwrap().take()
-        {
+        let kind = if mcp_only {
+            crate::native_chat::ReplaceKind::McpRestart
+        } else {
             let reviewer = if self.config.native_agent.goal_reviewer.is_none() {
-                meter.session().map(|s| s.reviewer())
+                live.meter.session().map(|s| Box::new(s.reviewer()))
             } else {
                 None
             };
-            let new_version = meter.session().map(|s| s.version());
-            goal.switched(reviewer, new_version);
-            *meter.goal.lock().unwrap() = Some(goal);
-            self.opencode_chat_wake()();
+            crate::native_chat::ReplaceKind::ModelSwitch { reviewer }
+        };
+        self.replace_native_tab(id, native, pane, live, kind)
+    }
+
+    /// One replacement path for every in-place native tab rebuild (model switch, startup switch,
+    /// credential rebind, MCP restart, folder move, handover, and Clear). Exhaustively
+    /// destructures `Live` and transfers `Meter` via `Meter::transfer_to` so new fields cannot be
+    /// silently dropped.
+    pub(crate) fn replace_native_tab(
+        &mut self,
+        id: u64,
+        native: NativeTab,
+        mut pane: Box<dyn ChatPane>,
+        live: Live,
+        kind: crate::native_chat::ReplaceKind,
+    ) -> Result<(), String> {
+        self.record_lowered_windows();
+        let is_handover = matches!(kind, crate::native_chat::ReplaceKind::Handover);
+        let is_clear = matches!(kind, crate::native_chat::ReplaceKind::Clear);
+        let keep_ui_state = !is_handover && !is_clear;
+        let recheck_wake = !is_handover && !is_clear;
+        let keep_session_grants = matches!(
+            kind,
+            crate::native_chat::ReplaceKind::ModelSwitch { .. } | crate::native_chat::ReplaceKind::McpRestart
+        );
+        let moved_folder = match &kind {
+            crate::native_chat::ReplaceKind::FolderMove { folder } => Some(folder.clone()),
+            _ => None,
+        };
+        let mut live = live;
+        if let Some(old_live) = self.native_lives.remove(&id) {
+            let Live {
+                meter: old_meter,    // transferred exhaustively via Meter::transfer_to
+                endpoint: _,         // dropped: new Live holds the destination endpoint
+                key_changed: _,      // dropped: new Live holds the new session's key_changed flag
+                handover_changed: _, // waited for: only active while handover is writing
+                goal_revision: _,    // dropped: recomputed on next mask_native_goals() pass
+                rules: _,            // dropped: new Live builds fresh SharedRules from Settings
+                offered: _,          // dropped: handover point re-evaluated for the new model/session
+                handover,            // waited for on switches/handovers; dropped on Clear
+                handover_waiting,    // waited for on switches/handovers; dropped on Clear
+                compaction,          // waited for on switches/handovers; dropped on Clear
+                compaction_point: _, // waited for: only Some while compaction is writing
+                retry: _,            // dropped: compaction backoff belongs to the old model/endpoint
+                cold_at: _,          // dropped: recomputed from carried tokens and idle_since
+                session_all_tools,   // carried on same-folder ModelSwitch/McpRestart; dropped on FolderMove/Handover/Clear
+                session_only_rules,  // carried on same-folder ModelSwitch/McpRestart; dropped on FolderMove/Handover/Clear
+            } = old_live;
+            debug_assert!(is_clear || (handover.is_none() && compaction.is_none() && !handover_waiting));
+            let old_session = is_clear.then(|| old_meter.session()).flatten();
+            old_meter.transfer_to(&live.meter, kind);
+            if let Some(old_session) = old_session {
+                let owned_lock = old_session.has_exclusive_lock();
+                old_session.close();
+                if owned_lock {
+                    self.native_locked.remove(old_session.id());
+                }
+            }
+            if keep_session_grants {
+                live.session_all_tools = session_all_tools;
+                live.session_only_rules = session_only_rules;
+                // Put session-only grants into the replacement session's rules BEFORE it can wake
+                // and run any queued call (review-4 item 8).
+                if live.session_all_tools || !live.session_only_rules.is_empty() {
+                    Self::apply_session_only_rules(
+                        &mut live.rules.write().unwrap(),
+                        live.session_all_tools,
+                        &live.session_only_rules,
+                    );
+                }
+            }
         }
-        // The same conversation, reopened on another model or endpoint: what its last turn left in
-        // the meter comes along, the token count and since when it is idle. So a summary that
-        // waited for the cache to go cold keeps waiting, by the new endpoint's window and wait,
-        // instead of being forgotten until the next turn.
-        if let Some(old) = self.native_lives.get(&id) {
-            *live.meter.switch_sends.lock().unwrap() = std::mem::take(&mut *old.meter.switch_sends.lock().unwrap());
-            live.meter.title_waits.store(old.meter.title_waits.swap(false, Ordering::AcqRel), Ordering::Release);
-            live.meter.tokens.store(old.meter.tokens.load(Ordering::Relaxed), Ordering::Relaxed);
-            *live.meter.idle_since.lock().unwrap() = *old.meter.idle_since.lock().unwrap();
-            *live.meter.allow_mcp.lock().unwrap() = std::mem::take(&mut *old.meter.allow_mcp.lock().unwrap());
-            live.meter.compact.store(old.meter.compact.load(Ordering::Relaxed), Ordering::Relaxed);
+        let next_session = live.meter.session();
+        if keep_ui_state
+            && pane.handover_armed()
+            && let Some(new_id) = pane.handover_id()
+            && let Some(pending) = self.compact.pending_native_handovers.get_mut(&native.session)
+        {
+            let already_accepted = pending
+                .submission_id
+                .as_deref()
+                .is_some_and(|want| live.meter.accepted_sends.lock().unwrap().iter().any(|got| got == want));
+            if !already_accepted {
+                pending.submission_id = Some(new_id);
+            }
         }
         let tab = self.tabs.get_mut(id).ok_or("The tab was closed.")?;
-        let mut ui_state = tab.opencode_chat.as_mut().and_then(|old| old.take_ui_state());
-        let anchor = ui_state.as_mut().and_then(|u| u.anchor.take()).or_else(|| tab.chat_anchor.take());
-        if let Some(ui_state) = ui_state {
-            pane.restore_ui_state(ui_state, true);
+        if keep_ui_state {
+            let mut ui_state = tab.opencode_chat.as_mut().and_then(|old| old.take_ui_state());
+            let anchor = ui_state.as_mut().and_then(|u| u.anchor.take()).or_else(|| tab.chat_anchor.take());
+            if let Some(ui_state) = ui_state {
+                pane.restore_ui_state(ui_state, true);
+            }
+            tab.chat_anchor = anchor;
+            pane.restore_anchor(&mut tab.chat_anchor);
+        } else {
+            if let Some(old) = tab.opencode_chat.as_mut() {
+                old.cancel_side_question();
+            }
+            tab.chat_anchor = None;
+            if is_clear {
+                tab.attention = crate::attention::TabAttention::default();
+                tab.native_goal_ring = None;
+                tab.native_had_history = false;
+            }
         }
-        tab.chat_anchor = anchor;
-        pane.restore_anchor(&mut tab.chat_anchor);
+        if let Some(folder) = moved_folder {
+            tab.label = crate::opencode_tab::label(&folder);
+            tab.native_folder_id = claude_switch_core::config::permission_folder_key(&folder);
+            tab.folder = Some(folder);
+        }
+        tab.native_history_file = next_session.as_ref().and_then(|s| s.history_path());
+        if is_handover {
+            tab.native_had_history = next_session.as_ref().is_some_and(|s| s.version() > 0);
+        }
         tab.opencode_chat = Some(pane);
         tab.native = Some(native);
         self.native_lives.insert(id, live);
+        if recheck_wake && let Some(session) = next_session {
+            session.recheck_wake();
+        }
         self.autosave_soon(Instant::now());
         self.opencode_chat_wake()();
         Ok(())
     }
 
-    fn native_session(&self, id: u64) -> Option<Arc<claude_switch_agent::Session>> {
+    pub(crate) fn native_session(&self, id: u64) -> Option<Arc<claude_switch_agent::Session>> {
         self.native_lives.get(&id)?.meter.session()
     }
 
@@ -705,6 +1090,81 @@ impl AppState {
             session.flush_results()?;
         }
         Ok(())
+    }
+
+    /// Explicitly closes a native tab's session before dropping its tab so a slow summary worker
+    /// still holding an `Arc<Session>` cannot let it wake or keep its background work running.
+    pub(crate) fn close_native_tab(&mut self, id: u64) {
+        if let Some(pane) = self.tabs.get_mut(id).and_then(|t| t.opencode_chat.as_mut()) {
+            pane.cancel_side_question();
+        }
+        if let Some(live) = self.native_lives.remove(&id)
+            && let Some(session) = live.meter.session()
+        {
+            let owned_lock = session.has_exclusive_lock();
+            session.close();
+            if owned_lock {
+                self.native_locked.remove(session.id());
+            }
+        }
+    }
+
+    /// Closes every open native tab's session on app exit or update restart, cancelling in-flight
+    /// summary jobs and side questions and ending owned background work even if a slow worker
+    /// still holds an `Arc<Session>`.
+    pub(crate) fn close_all_native_tabs(&mut self) {
+        for tab in &mut self.tabs.list {
+            if let Some(pane) = tab.opencode_chat.as_mut() {
+                pane.cancel_side_question();
+            }
+        }
+        for (_, live) in self.native_lives.drain() {
+            if let Some(session) = live.meter.session() {
+                session.close();
+            }
+        }
+    }
+
+    /// Cancels a pending model switch (for example from the composer's waiting-on-summary bar).
+    pub(crate) fn cancel_native_switch(&mut self, id: u64) {
+        let Some(live) = self.native_lives.get(&id) else { return };
+        let session = {
+            let mut switch = live.meter.switch.lock().unwrap();
+            *switch = None;
+            live.meter.switch_key.lock().unwrap().take();
+            live.meter.switch_sends.lock().unwrap().clear();
+            live.meter.session()
+        };
+        if let Some(session) = session {
+            session.switching(false);
+        }
+        self.opencode_chat_wake()();
+    }
+
+    /// Stops all active subagents on a native tab (for example from the handover-waiting bar).
+    pub(crate) fn stop_native_children(&mut self, id: u64) {
+        if let Some(session) = self.native_session(id) {
+            session.stop_children();
+        }
+        self.opencode_chat_wake()();
+    }
+
+    /// Cancels a requested handover that is waiting for active subagents to finish.
+    pub(crate) fn cancel_native_handover(&mut self, id: u64) {
+        if let Some(live) = self.native_lives.get_mut(&id) {
+            live.handover_waiting = false;
+            live.meter.handover_waiting.store(false, Ordering::Release);
+            // Dropping the Job cancels its worker token and prevents take_written_native_handovers
+            // from opening a new session after the user cancelled.
+            let _ = live.handover.take();
+            live.handover_changed = None;
+            live.meter.writing.store(live.writing_summary(), Ordering::Release);
+        }
+        if let Some(session) = self.native_session(id) {
+            session.handing_over(false);
+        }
+        self.switch_native_models();
+        self.opencode_chat_wake()();
     }
 
     /// Settings' MCP list starts as a copy of OpenCode's local servers, once (E5); after that
@@ -728,6 +1188,32 @@ impl AppState {
         self.save_config();
     }
 
+    fn apply_mcp_approvals(&mut self, folder: &Path, names: &[(String, String)]) -> bool {
+        if claude_switch_core::config::permission_folder_key(folder).is_none() {
+            self.note(
+                "Project MCP server was not saved",
+                "Could not read a stable filesystem identity for this folder, so project MCP server approvals cannot be saved permanently."
+                    .into(),
+            );
+            return false;
+        }
+        let mut allowed = false;
+        for (name, mark) in names {
+            if self.config.native_agent.allow_mcp(folder, name, mark) {
+                allowed = true;
+            } else {
+                self.note(
+                    &format!("{name} was not started"),
+                    "Its entry in .mcp.json changed after you allowed it. Type /mcp to see it again.".into(),
+                );
+            }
+        }
+        if allowed {
+            self.save_config();
+        }
+        allowed
+    }
+
     /// Keeps what `/mcp allow` allowed in the native tabs, and starts each such tab's session
     /// again once its turn is over, so the server runs.
     fn allow_native_mcp(&mut self) {
@@ -735,9 +1221,11 @@ impl AppState {
         for (id, live) in &self.native_lives {
             let mut names = live.meter.allow_mcp.lock().unwrap();
             if !names.is_empty()
+                && !live.meter.is_suspended()
+                && !live.writing()
                 && live.meter.idle.load(Ordering::Relaxed)
                 && live.meter.session_at_rest()
-                && !self.native_switch_blocked(*id)
+                && !self.model_switch_blocked(*id, live)
             {
                 due.push((*id, std::mem::take(&mut *names)));
             }
@@ -745,21 +1233,9 @@ impl AppState {
         for (id, names) in due {
             let Some(tab) = self.tabs.get(id) else { continue };
             let Some(folder) = tab.folder.clone() else { continue };
-            let mut allowed = false;
-            for (name, mark) in &names {
-                if self.config.native_agent.allow_mcp(&folder, name, mark) {
-                    allowed = true;
-                } else {
-                    self.note(
-                        &format!("{name} was not started"),
-                        "Its entry in .mcp.json changed after you allowed it. Type /mcp to see it again.".into(),
-                    );
-                }
-            }
-            if !allowed {
+            if !self.apply_mcp_approvals(&folder, &names) {
                 continue;
             }
-            self.save_config();
             if let Err(why) = self.bound_endpoint(&self.native_lives[&id]) {
                 self.error("The MCP server was not started", why);
                 continue;
@@ -808,6 +1284,52 @@ impl AppState {
         self.autosave_soon(Instant::now());
     }
 
+    pub(crate) fn toggle_native_all_tools(&mut self, id: u64) {
+        let Some(folder) = self.tabs.get(id).and_then(|t| t.folder.clone()) else { return };
+        let Some(path) = folder.to_str() else { return };
+        let had_session = self.native_lives.get(&id).is_some_and(|l| l.session_all_tools);
+        let rules = &mut self.config.native_agent.rules;
+        let before = rules.len();
+        rules.retain(|r| r.kind != NativeRuleKind::AllTools || !r.holds_in(&folder));
+        let turned_off = rules.len() != before || had_session;
+        if turned_off {
+            if let Some(live) = self.native_lives.get_mut(&id) {
+                live.session_all_tools = false;
+            }
+            if rules.len() != before {
+                self.save_config();
+            }
+            self.sync_native_rules();
+            return;
+        }
+        // Turning ON: require a real filesystem folder identity to persist; otherwise grant for
+        // this session only with a clear explanation (Blocker 7).
+        let Some(fid) = claude_switch_core::config::permission_folder_key(&folder) else {
+            if let Some(live) = self.native_lives.get_mut(&id) {
+                live.session_all_tools = true;
+            }
+            self.sync_native_rules();
+            self.note(
+                "Allowed for this session only",
+                "Could not read a stable filesystem identity for this folder, so All tools applies only to this session and was not saved to Settings."
+                    .into(),
+            );
+            return;
+        };
+        rules.retain(|r| !(r.kind == NativeRuleKind::AllTools && r.matches_legacy_folder_path(&folder)));
+        rules.push(NativeRule {
+            folder: Some(path.into()),
+            folder_id: Some(fid),
+            kind: NativeRuleKind::AllTools,
+            pattern: "*".into(),
+            match_kind: NativeCommandMatch::Prefix,
+            fingerprint: None,
+            disabled: false,
+        });
+        self.save_config();
+        self.sync_native_rules();
+    }
+
     /// The tab's switch for edits inside its folder.
     pub(crate) fn toggle_native_edits(&mut self, id: u64) {
         let Some(native) = self.tabs.get_mut(id).and_then(|t| t.native.as_mut()) else { return };
@@ -838,15 +1360,45 @@ impl AppState {
         saved: Option<NativeTab>,
         draft: Option<DraftText>,
     ) -> Result<u64, String> {
-        self.open_native_agent_tab_with_unsent(folder, saved, draft, Vec::new())
+        self.open_native_agent_tab_exact(folder, None, saved, draft, Vec::new(), false, false)
     }
 
+    #[cfg(test)]
     pub(crate) fn open_native_agent_tab_with_unsent(
         &mut self,
         folder: &Path,
         saved: Option<NativeTab>,
         draft: Option<DraftText>,
         unsent: Vec<crate::opencode_chat::types::Unsent>,
+    ) -> Result<u64, String> {
+        self.open_native_agent_tab_exact(folder, None, saved, draft, unsent, false, false)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn open_native_agent_tab_exact(
+        &mut self,
+        folder: &Path,
+        exact_file: Option<PathBuf>,
+        saved: Option<NativeTab>,
+        draft: Option<DraftText>,
+        unsent: Vec<crate::opencode_chat::types::Unsent>,
+        sync_open: bool,
+        require_writer: bool,
+    ) -> Result<u64, String> {
+        self.open_native_agent_tab_exact_mode(folder, exact_file, saved, draft, unsent, sync_open, require_writer, true)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn open_native_agent_tab_exact_mode(
+        &mut self,
+        folder: &Path,
+        exact_file: Option<PathBuf>,
+        saved: Option<NativeTab>,
+        draft: Option<DraftText>,
+        unsent: Vec<crate::opencode_chat::types::Unsent>,
+        sync_open: bool,
+        require_writer: bool,
+        allow_create: bool,
     ) -> Result<u64, String> {
         if let Some(saved) = &saved
             && let Some(tab) =
@@ -880,7 +1432,23 @@ impl AppState {
             }
         };
         let keep_composer = draft.is_none();
-        let (mut pane, live) = self.native_pane(folder, &native, draft, unsent, false, None, None)?;
+        let had_existing = exact_file.as_ref().is_some_and(|p| p.is_file());
+        let (mut pane, live) = self.native_pane_full_mode(
+            folder,
+            exact_file.clone(),
+            &native,
+            draft,
+            unsent,
+            false,
+            None,
+            None,
+            None,
+            None,
+            sync_open,
+            require_writer,
+            true,
+            allow_create,
+        )?;
         let saved_anchor = if let Some(mut ui_state) = self.native_ui_memory.remove(&native.session) {
             let anchor = ui_state.anchor.take();
             pane.restore_ui_state(ui_state, keep_composer);
@@ -888,8 +1456,12 @@ impl AppState {
         } else {
             None
         };
+        let live_file = live.meter.session().and_then(|s| s.history_path()).or(exact_file);
         let id = self.show_native_tab(folder.to_path_buf(), pane, native);
         if let Some(tab) = self.tabs.get_mut(id) {
+            tab.native_had_history = had_existing;
+            tab.native_history_file = live_file;
+            tab.native_folder_id = claude_switch_core::config::permission_folder_key(folder);
             tab.chat_anchor = saved_anchor;
             if let Some(pane) = tab.opencode_chat.as_mut() {
                 pane.restore_anchor(&mut tab.chat_anchor);
@@ -899,53 +1471,2078 @@ impl AppState {
         Ok(id)
     }
 
-    /// "In native agent" in the handover preview (roadmap M5 L2): a new native tab in the session's
-    /// folder that sends the handover as its first message once ready, beside the source's tab.
-    pub(crate) fn continue_in_native(
+    /// "In native agent" in the handover preview (roadmap M5 L2): opens a new native tab in the
+    /// session's folder that sends the handover as its first message once ready, beside the
+    /// source's tab. Switch changes nothing about the original automatically (no archive, no
+    /// deletion, no moved pin); both sessions are linked, and an active goal is copied (and the
+    /// original's paused) once the destination's send gate accepts its first prompt.
+    pub(crate) fn continue_in_native_target(
         &mut self,
         session: &claude_switch_core::Session,
         text: &str,
+        target: Option<(String, String)>,
+        new_name: Option<&str>,
+        saved: Option<PathBuf>,
     ) -> Result<u64, String> {
-        let id = self.open_native_agent_tab(&session.cwd, None, Some(text.into()))?;
-        if let Some(pane) = self.tabs.get_mut(id).and_then(|t| t.opencode_chat.as_mut()) {
-            pane.arm_handover();
-        }
-        if let Some(source) = self.tabs.by_session(&session.id, |t| t.id != id).map(|t| t.id) {
-            self.tabs.place_after(id, source);
-        }
-        self.autosave_soon(std::time::Instant::now());
-        Ok(id)
-    }
-
-    /// A saved native session, in its tab: reopened on the endpoint that has `model` (else the
-    /// first with a model), with its conversation from the file.
-    pub(crate) fn open_native_session(
-        &mut self,
-        folder: &Path,
-        session: String,
-        model: Option<String>,
-    ) -> Result<u64, String> {
-        let endpoints = &self.config.native_agent.endpoints;
-        let (endpoint, model) = model
-            .as_ref()
-            .and_then(|m| endpoints.iter().find(|e| e.models.iter().any(|x| x.id == *m)).map(|e| (e, m.clone())))
-            .or_else(|| endpoints.iter().find_map(|e| Some((e, e.models.first()?.id.clone()))))
-            .ok_or("No endpoint of Settings › Native agent has a model read.")?;
-        let native = NativeTab {
+        let (endpoint, model) = match target {
+            Some(pair) => pair,
+            None => default_model(self).ok_or("No endpoint of Settings › Native agent has a model read.")?,
+        };
+        let new_id = crate::opencode_chat::new_session_id();
+        let preset = NativeTab {
             scheduled: None,
-            session,
-            endpoint: endpoint.name.clone(),
+            session: new_id.clone(),
+            endpoint,
             model,
             edits: false,
             effort: None,
             auto: false,
             network: false,
         };
-        self.open_native_agent_tab(folder, Some(native), None)
+        let effective_cwd = self.effective_native_folder(&session.id, &session.cwd);
+        let id = self.open_native_agent_tab(&effective_cwd, Some(preset), Some(text.into()))?;
+        if let crate::source::Source::Real(roots) = &self.source {
+            let roots = roots.clone();
+            if self.marks_read_only {
+                self.close_tab_now(id);
+                return Err("Session marks are read-only; could not record handover provenance.".into());
+            }
+            if let Err(e) = self.refresh_marks() {
+                self.close_tab_now(id);
+                return Err(e);
+            }
+            let old = self.marks.clone();
+            let file = claude_switch_core::config::native_history(&roots, &effective_cwd, &new_id);
+            let from = self.title_of(session).to_owned();
+            let linked = self.marks.set_handover_from(&new_id, &from)
+                && self.marks.set_parent(&new_id, &session.id)
+                && self.marks.set_handed_over_to(&session.id, &new_id);
+            if !linked {
+                self.marks = old;
+                self.close_tab_now(id);
+                return Err("Could not record the new session's handover provenance.".into());
+            }
+            if let Some(name) = new_name.filter(|n| !n.trim().is_empty()) {
+                self.marks.rename(&new_id, &file, name);
+            }
+            if let Err(e) = self.marks.save(&roots) {
+                self.marks = old;
+                self.close_tab_now(id);
+                return Err(format!("Could not save handover provenance: {e}"));
+            }
+        } else {
+            let from = self.title_of(session).to_owned();
+            let _ = self.marks.set_handover_from(&new_id, &from);
+            let _ = self.marks.set_parent(&new_id, &session.id);
+            let _ = self.marks.set_handed_over_to(&session.id, &new_id);
+        }
+        let submission_id =
+            self.tabs.get_mut(id).and_then(|t| t.opencode_chat.as_mut()).and_then(|pane| pane.arm_handover());
+        self.compact.pending_native_handovers.insert(
+            new_id,
+            crate::compact_dialog::PendingNativeHandover {
+                source_id: session.id.clone(),
+                saved_doc: saved,
+                same_tab_active_goal: None,
+                submission_id,
+            },
+        );
+        if let Some(source) = self.tabs.by_any_session(&session.id, |t| t.id != id).map(|t| t.id) {
+            self.tabs.place_after(id, source);
+        }
+        self.autosave_soon(std::time::Instant::now());
+        Ok(id)
+    }
+
+    /// Single source preparation path for ALL native handover entry points (tab menu, row menu,
+    /// and details pane) (B12): checks any open native tab's session via `prepare_history_read()`,
+    /// propagating staged-undo / running / flush errors instead of discarding them, and returns
+    /// `(session, open_tab_id, prepared_version)`.
+    pub(crate) fn prepare_native_handover_source(
+        &self,
+        id: &str,
+        tab: Option<u64>,
+        fallback: Option<claude_switch_core::Session>,
+    ) -> Result<(claude_switch_core::Session, Option<u64>, Option<u64>), String> {
+        let open_tab = tab
+            .filter(|&tid| self.tabs.get(tid).and_then(|t| t.native.as_ref()).is_some_and(|n| n.session == id))
+            .or_else(|| self.native_tab_of(id).map(|t| t.id));
+        let mut prepared_version = None;
+        if let Some(tid) = open_tab
+            && let Some(live) = self.native_lives.get(&tid)
+            && let Some(session) = live.meter.session()
+        {
+            prepared_version = Some(session.prepare_history_read()?);
+        }
+        if let Some(tid) = open_tab
+            && let Some(t) = self.tabs.get(tid)
+            && let Some(native) = t.native.as_ref()
+        {
+            let fallback_folder = t.folder.clone().unwrap_or_default();
+            let effective_folder = self.effective_native_folder(&native.session, &fallback_folder);
+            // Path of an open session is ALWAYS taken from its own `History`, never rebuilt (Blocker 4).
+            let live_file = self.native_session(tid).and_then(|s| s.history_path());
+            if let Some(&i) = self.by_id.get(&native.session) {
+                let mut s = self.sessions[i].clone();
+                if let Some(file) = live_file {
+                    s.file = file;
+                }
+                if !effective_folder.as_os_str().is_empty() {
+                    s.cwd = effective_folder;
+                }
+                if s.model.is_none() && !native.model.is_empty() {
+                    s.model = Some(native.model.clone());
+                }
+                if s.endpoint.is_none() && !native.endpoint.is_empty() {
+                    s.endpoint = Some(native.endpoint.clone());
+                }
+                return Ok((s, Some(tid), prepared_version));
+            }
+            if let Some(file) = live_file
+                && let Some(mut s) = claude_switch_core::sessions::read_transcript(&file)
+            {
+                s.kind = claude_switch_core::SessionKind::Native;
+                if s.model.is_none() && !native.model.is_empty() {
+                    s.model = Some(native.model.clone());
+                }
+                if s.endpoint.is_none() && !native.endpoint.is_empty() {
+                    s.endpoint = Some(native.endpoint.clone());
+                }
+                if !effective_folder.as_os_str().is_empty() {
+                    s.cwd = effective_folder;
+                }
+                return Ok((s, Some(tid), prepared_version));
+            }
+            if let Some(mut s) = fallback {
+                if let Some(file) = self.native_session(tid).and_then(|s| s.history_path()) {
+                    s.file = file;
+                }
+                if !effective_folder.as_os_str().is_empty() {
+                    s.cwd = effective_folder;
+                }
+                return Ok((s, Some(tid), prepared_version));
+            }
+            if self.source.is_demo() {
+                return Ok((
+                    claude_switch_core::Session {
+                        id: native.session.clone(),
+                        kind: claude_switch_core::SessionKind::Native,
+                        file: PathBuf::new(),
+                        cwd: effective_folder,
+                        title: t.rename.clone().unwrap_or_else(|| native.model.clone()),
+                        last_prompt: String::new(),
+                        grouping: Default::default(),
+                        turn_ended: true,
+                        answered: true,
+                        transcript_ms: crate::list::now_ms(),
+                        branch: None,
+                        last_active_ms: crate::list::now_ms(),
+                        last_app: claude_switch_core::App::Cli,
+                        desktop_id: None,
+                        desktop_account: None,
+                        archived: false,
+                        worker: false,
+                        bytes: 0,
+                        owner_uuid: None,
+                        model: (!native.model.is_empty()).then(|| native.model.clone()),
+                        endpoint: (!native.endpoint.is_empty()).then(|| native.endpoint.clone()),
+                        endpoint_id: None,
+                    },
+                    Some(tid),
+                    prepared_version,
+                ));
+            }
+            return Err("Send at least one turn before handing over this native session.".into());
+        }
+        if let Some(mut s) = fallback.or_else(|| self.by_id.get(id).and_then(|&i| self.sessions.get(i)).cloned()) {
+            let effective_folder = self.effective_native_folder(id, &s.cwd);
+            if !effective_folder.as_os_str().is_empty() {
+                s.cwd = effective_folder;
+            }
+            return Ok((s, None, prepared_version));
+        }
+        Err("Send at least one turn before handing over this native session.".into())
+    }
+
+    /// Verifies that the handover source (Claude tab or native session) is still valid and
+    /// ready before sending text to any summary writer (B12).
+    pub(crate) fn verify_handover_source(
+        &mut self,
+        tab: Option<u64>,
+        id: &str,
+        expected_version: Option<u64>,
+        is_native: bool,
+    ) -> Result<(), String> {
+        if is_native || tab.is_some_and(|tid| self.tabs.get(tid).is_some_and(|t| t.native.is_some())) {
+            let open_tab = tab.or_else(|| self.native_tab_of(id).map(|t| t.id));
+            if let Some(tid) = open_tab {
+                let Some(native) = self.tabs.get(tid).and_then(|t| t.native.as_ref()) else {
+                    return Err("The tab's session changed or closed. Nothing was sent.".into());
+                };
+                if native.session != id {
+                    return Err("The tab's session changed. Nothing was sent.".into());
+                }
+                if let Some(live) = self.native_lives.get(&tid)
+                    && let Some(session) = live.meter.session()
+                {
+                    let version = session.prepare_history_read()?;
+                    if let Some(expected) = expected_version
+                        && version != expected
+                    {
+                        return Err(
+                            "The conversation changed after handover preparation. Reopen the handover to include the latest turns."
+                                .into(),
+                        );
+                    }
+                }
+            }
+            return Ok(());
+        }
+        if let Some(tid) = tab
+            && self.recheck_tab_identity(tid).as_deref() != Some(id)
+        {
+            return Err("The terminal's session changed or could not be verified. Nothing was sent.".into());
+        }
+        Ok(())
+    }
+}
+
+/// Base item ID for the native endpoint chooser menu (B17).
+pub(crate) const NATIVE_ENDPOINT_BASE: u32 = 100_300;
+const NATIVE_ENDPOINT_HEADER: u32 = 100_299;
+
+/// Lightweight placeholder port shown while an existing native session is resolved and loaded
+/// on a background worker thread (L11). Displays "Opening the native agent…" and keeps drafts
+/// and held messages intact while the window stays responsive.
+struct WaitingPort {
+    unsent: Vec<crate::opencode_chat::types::Unsent>,
+    sent_connecting: std::sync::atomic::AtomicBool,
+}
+
+impl WaitingPort {
+    fn new(unsent: Vec<crate::opencode_chat::types::Unsent>) -> Self {
+        Self { unsent, sent_connecting: std::sync::atomic::AtomicBool::new(false) }
+    }
+}
+
+impl crate::opencode_chat::types::Port for WaitingPort {
+    fn send(&self, _: crate::opencode_chat::types::Command) -> bool {
+        false
+    }
+
+    fn drain(&self) -> Vec<crate::opencode_chat::types::Update> {
+        if !self.sent_connecting.swap(true, Ordering::AcqRel) {
+            vec![crate::opencode_chat::types::Update::Status(Box::new(crate::opencode_chat::types::Status {
+                link: crate::opencode_chat::types::LinkState::Connecting,
+                ..Default::default()
+            }))]
+        } else {
+            Vec::new()
+        }
+    }
+
+    fn native_unsent(&self) -> Vec<crate::opencode_chat::types::Unsent> {
+        self.unsent.clone()
+    }
+
+    fn native_is_held(&self, id: &str) -> bool {
+        self.unsent.iter().any(|u| u.id == id && !u.cancelling)
+    }
+}
+
+/// Native session waiting in the queue for the user to choose which configured endpoint should
+/// receive it (Blocker 1: multiple competing restored tabs wait in order; cancelling keeps the
+/// restored entry and draft for the next start).
+#[derive(Clone, Debug)]
+pub(crate) struct PendingNativeEndpoint {
+    pub(crate) reason: String,
+    pub(crate) title: Option<String>,
+    pub(crate) folder: PathBuf,
+    pub(crate) file: Option<PathBuf>,
+    pub(crate) session: String,
+    pub(crate) candidates: Vec<(String, String)>,
+    pub(crate) allow_unwritten: bool,
+    pub(crate) require_writer: bool,
+    /// When `Some`, choosing an endpoint completes a closed-session move into this folder.
+    pub(crate) move_to: Option<(PathBuf, PathBuf)>,
+    /// Optional restored tab template (with folder grants already filtered by folder identity).
+    pub(crate) template: Option<NativeTab>,
+    /// Full saved restore entry so cancelling or failure retains the tab and draft for next start.
+    pub(crate) restore_entry: Option<Box<crate::resume_tabs::Entry>>,
+    pub(crate) draft: Option<DraftText>,
+    pub(crate) unsent: Vec<crate::opencode_chat::types::Unsent>,
+    pub(crate) native_requests: crate::attention::RequestMarks,
+    pub(crate) restore_active: bool,
+    pub(crate) toast_on_open: Option<String>,
+    /// Visible composer error notice (e.g. failed/timed-out picture) carried across endpoint choice (B3b).
+    pub(crate) opening_notice: Option<String>,
+}
+
+impl PendingNativeEndpoint {
+    /// Returns a durable recovery row for `rows_to_save` even for non-restore pickers that have
+    /// no `restore_entry` yet (B3a).
+    pub(crate) fn save_entry(&self) -> Option<crate::resume_tabs::Entry> {
+        if let Some(entry) = self.restore_entry.as_deref() {
+            return Some(entry.clone());
+        }
+        if self.draft.as_ref().is_some_and(DraftText::has_content) || !self.unsent.is_empty() {
+            let mut entry = crate::resume_tabs::Entry::native_draft_recovery(
+                self.folder.clone(),
+                self.session.clone(),
+                self.file.clone(),
+                self.template.clone(),
+                self.draft.clone(),
+                self.unsent.clone(),
+            );
+            entry.active = self.restore_active;
+            return Some(entry);
+        }
+        None
+    }
+}
+
+/// Owned inputs for the single off-thread native session resolver (`resolve_native_session_off_thread`).
+struct NativeResolveInput {
+    roots: Option<claude_switch_core::Roots>,
+    endpoints: Vec<Endpoint>,
+    marks_fallback: claude_switch_core::marks::Marks,
+    ambiguous_hint: bool,
+    session: String,
+    explicit_file: Option<PathBuf>,
+    requested_folder: PathBuf,
+    override_folder: bool,
+    allow_unwritten: bool,
+    saved_grant_folder: Option<PathBuf>,
+    saved_grant_folder_id: Option<String>,
+    explicit_endpoint: Option<String>,
+    model_hint: Option<String>,
+    demo_meta: Option<(Option<String>, Option<String>, Option<String>)>,
+    verify_recorded_endpoint: bool,
+}
+
+/// Resolved plan and loaded history returned together by `resolve_native_session_off_thread`.
+pub(crate) struct ResolvedNativeOpen {
+    /// Exact validated transcript file on disk (`None` ONLY for demonstrably unwritten tabs or demo).
+    pub(crate) file: Option<PathBuf>,
+    /// File stamp captured from the same open handle that read `history`.
+    pub(crate) stamp: Option<claude_switch_core::sessions::Stamp>,
+    /// Current effective working folder.
+    pub(crate) folder: PathBuf,
+    /// Verified configured endpoint name and model (recorded pair taken together).
+    pub(crate) endpoint: String,
+    pub(crate) model: String,
+    /// True ONLY when saved folder AND saved filesystem folder identity both match `folder`.
+    pub(crate) keep_folder_grants: bool,
+    /// Loaded effective history read on the worker alongside the file stamp.
+    pub(crate) history: Option<claude_switch_core::native_history::EffectiveHistory>,
+}
+
+pub(crate) enum NativeOpenIssue {
+    Refused(String),
+    AskEndpoint {
+        reason: String,
+        file: Option<PathBuf>,
+        folder: PathBuf,
+        keep_folder_grants: bool,
+        candidates: Vec<(String, String)>,
+    },
+}
+
+struct NativeOpenReady {
+    resolved: ResolvedNativeOpen,
+    session: claude_switch_agent::Session,
+    endpoint: Endpoint,
+    saved_key: bool,
+    meter: Arc<crate::native_chat::Meter>,
+    window: Option<u64>,
+    waiting_mcp: Vec<(String, String, String)>,
+    private_folders: Vec<PathBuf>,
+    uncertain_rules: Vec<String>,
+}
+
+enum NativeOpenWorkerResult {
+    Ready(Box<NativeOpenReady>),
+    AskEndpoint {
+        reason: String,
+        file: Option<PathBuf>,
+        folder: PathBuf,
+        keep_folder_grants: bool,
+        candidates: Vec<(String, String)>,
+    },
+    Refused(String),
+}
+
+/// Maximum time a finished native open waits for pending placeholder picture work to settle (B3b).
+const OPENING_PICTURE_WAIT: Duration = Duration::from_secs(10);
+const OPENING_PICTURE_TIMEOUT: &str = "A picture took too long to prepare. Remove or repaste it.";
+
+/// An in-flight background worker opening an existing native session off the window thread (L11).
+pub(crate) struct NativeOpenJob {
+    pub(crate) tab_id: u64,
+    pub(crate) session: String,
+    pub(crate) explicit_file: Option<PathBuf>,
+    pub(crate) allow_unwritten: bool,
+    pub(crate) require_writer: bool,
+    pub(crate) move_to: Option<(PathBuf, PathBuf)>,
+    pub(crate) template: Option<NativeTab>,
+    pub(crate) restore_entry: Option<Box<crate::resume_tabs::Entry>>,
+    pub(crate) draft: Option<DraftText>,
+    pub(crate) unsent: Vec<crate::opencode_chat::types::Unsent>,
+    pub(crate) native_requests: crate::attention::RequestMarks,
+    pub(crate) restore_active: bool,
+    pub(crate) toast_on_open: Option<String>,
+    pub(crate) opening_notice: Option<String>,
+    /// Held worker result while placeholder picture preparation settles, with the start of wait (B3b).
+    finished: Option<(NativeOpenWorkerResult, Instant)>,
+    job: Job<NativeOpenWorkerResult>,
+}
+
+/// Merges incoming draft, unsent messages, and restore metadata from a second open request into
+/// an already-running [`NativeOpenJob`] so nothing is dropped while opening, while never
+/// duplicating a draft already present in the live placeholder composer or held drafts (review-5/6).
+#[allow(clippy::too_many_arguments)]
+fn merge_open_job_work(
+    existing: &mut NativeOpenJob,
+    live_draft: Option<&DraftText>,
+    live_unsent: &[crate::opencode_chat::types::Unsent],
+    explicit_file: Option<PathBuf>,
+    template: Option<NativeTab>,
+    restore_entry: Option<Box<crate::resume_tabs::Entry>>,
+    draft: Option<DraftText>,
+    unsent: Vec<crate::opencode_chat::types::Unsent>,
+    native_requests: crate::attention::RequestMarks,
+    restore_active: bool,
+    toast_on_open: Option<String>,
+) {
+    if existing.explicit_file.is_none() {
+        existing.explicit_file = explicit_file;
+    }
+    if existing.template.is_none() {
+        existing.template = template;
+    }
+    if existing.toast_on_open.is_none() {
+        existing.toast_on_open = toast_on_open;
+    }
+    existing.restore_active |= restore_active;
+    for (key, seen) in native_requests {
+        existing.native_requests.entry(key).and_modify(|old| *old |= seen).or_insert(seen);
+    }
+    let matches_any_draft = |prompt: &crate::opencode_chat::types::PromptText,
+                             existing_draft: Option<&DraftText>,
+                             existing_unsent: &[crate::opencode_chat::types::Unsent]| {
+        live_draft.is_some_and(|d| d.has_content() && d.prompt == *prompt)
+            || existing_draft.is_some_and(|d| d.has_content() && d.prompt == *prompt)
+            || live_unsent.iter().any(|u| u.is_draft() && u.text == *prompt)
+            || existing_unsent.iter().any(|u| u.is_draft() && u.text == *prompt)
+    };
+    for msg in unsent {
+        if existing.unsent.iter().any(|u| u.id == msg.id) || live_unsent.iter().any(|u| u.id == msg.id) {
+            continue;
+        }
+        if msg.is_draft() && matches_any_draft(&msg.text, existing.draft.as_ref(), &existing.unsent) {
+            continue;
+        }
+        existing.unsent.push(msg);
+    }
+    if let Some(incoming_draft) = draft.filter(DraftText::has_content) {
+        if matches_any_draft(&incoming_draft.prompt, existing.draft.as_ref(), &existing.unsent) {
+            // Identical to live composer, existing draft, or a held draft: do not duplicate.
+        } else if existing.draft.as_ref().is_none_or(|d| !d.has_content())
+            && live_draft.is_none_or(|d| !d.has_content())
+        {
+            existing.draft = Some(incoming_draft);
+        } else {
+            existing.unsent.push(crate::opencode_chat::types::Unsent::draft(incoming_draft.prompt));
+        }
+    }
+    if let Some(mut incoming_entry) = restore_entry {
+        if let Some(kept) = existing.restore_entry.as_deref_mut() {
+            crate::resume_tabs::merge_native_work(kept, &mut incoming_entry);
+        } else {
+            existing.restore_entry = Some(incoming_entry);
+        }
+    }
+}
+
+/// Shared disk-level resolution of exact native file and effective folder (used by the opener
+/// worker AND `compact_cli::load`).
+pub(crate) fn resolve_native_file_and_folder(
+    roots: &claude_switch_core::Roots,
+    id: &str,
+    fallback_folder: &Path,
+) -> Result<(PathBuf, PathBuf), String> {
+    let (ambiguous, partial) = claude_switch_core::sessions::ambiguous_native_ids(roots);
+    if partial || ambiguous.contains(&id.to_ascii_lowercase()) {
+        return Err(
+            "Multiple native transcripts share this session id (or native folders could not be read). Resolve the duplicate before opening."
+                .into(),
+        );
+    }
+    let file = locate_exact_native_file(roots, id)?
+        .ok_or_else(|| "This session's history file is no longer on disk.".to_owned())?;
+    let folder = claude_switch_core::marks::Marks::load(roots)
+        .ok()
+        .and_then(|m| m.folder(id).map(PathBuf::from))
+        .unwrap_or_else(|| fallback_folder.to_path_buf());
+    Ok((file, folder))
+}
+
+/// Native session ids accepted by `native_of` and transcript lookup: `ses_<alnum/_/-...>` or a
+/// canonical hyphenated UUID (older/test native snapshots), and nothing else.
+pub(crate) fn valid_native_session_id(id: &str) -> bool {
+    claude_switch_core::native_lock::valid_native_id(id) || is_hyphenated_uuid(id)
+}
+
+fn is_hyphenated_uuid(id: &str) -> bool {
+    let b = id.as_bytes();
+    b.len() == 36
+        && b[8] == b'-'
+        && b[13] == b'-'
+        && b[18] == b'-'
+        && b[23] == b'-'
+        && b.iter().enumerate().all(|(i, c)| matches!(i, 8 | 13 | 18 | 23) || c.is_ascii_hexdigit())
+}
+
+/// Locates the unique existing `<id>.jsonl` file under `roots`'s native directory.
+/// Fails closed if native folders cannot be read or if more than one bucket holds `<id>.jsonl` (B5, Blocker 7).
+fn locate_exact_native_file(roots: &claude_switch_core::Roots, id: &str) -> Result<Option<PathBuf>, String> {
+    if !valid_native_session_id(id) {
+        return Err("Invalid native session id.".into());
+    }
+    let root = roots.config_file().with_file_name("native");
+    let dirs = match std::fs::read_dir(&root) {
+        Ok(d) => d,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(format!("Could not read native sessions folder: {e}")),
+    };
+    let target_name = format!("{id}.jsonl");
+    let mut found: Vec<PathBuf> = Vec::new();
+    for entry in dirs {
+        let entry = entry.map_err(|e| format!("Could not read native sessions folder: {e}"))?;
+        let Ok(ft) = entry.file_type() else {
+            return Err("Could not verify native session folders.".into());
+        };
+        if !ft.is_dir() {
+            continue;
+        }
+        let candidate = entry.path().join(&target_name);
+        match std::fs::symlink_metadata(&candidate) {
+            Ok(meta) if meta.is_file() => {
+                found.push(candidate);
+                if found.len() > 1 {
+                    return Err(
+                        "Multiple native transcripts share this session id. Resolve the duplicate before opening."
+                            .into(),
+                    );
+                }
+            }
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(format!("Could not inspect native transcript: {e}")),
+        }
+    }
+    Ok(found.into_iter().next())
+}
+
+/// ONE single off-thread function that resolves and reads an existing native session:
+/// exact file, file stamp, effective folder (from fresh disk marks), folder-grant identity,
+/// recorded `(endpoint, endpoint_id, model)` verified strictly together, and loaded effective
+/// history (Blockers 2, 3, 4, L11).
+fn resolve_native_session_off_thread(input: NativeResolveInput) -> Result<ResolvedNativeOpen, NativeOpenIssue> {
+    let id_lower = input.session.to_ascii_lowercase();
+    if input.ambiguous_hint {
+        return Err(NativeOpenIssue::Refused(
+            "Multiple native transcripts share this session id. Resolve the duplicate before opening.".into(),
+        ));
+    }
+
+    // 1. Resolve exact file on disk and verify uniqueness (Blocker 3: never recreate a deleted file).
+    let (exact_file, disk_marks) = match &input.roots {
+        Some(roots) => {
+            let (ambiguous, partial) = claude_switch_core::sessions::ambiguous_native_ids(roots);
+            if partial || ambiguous.contains(&id_lower) {
+                return Err(NativeOpenIssue::Refused(
+                    "Multiple native transcripts share this session id (or native folders could not be read). Resolve the duplicate before opening."
+                        .into(),
+                ));
+            }
+            let located = locate_exact_native_file(roots, &input.session).map_err(NativeOpenIssue::Refused)?;
+            let exact = if let Some(explicit) = &input.explicit_file {
+                match std::fs::symlink_metadata(explicit) {
+                    Ok(meta) if meta.is_file() && !meta.file_type().is_symlink() => Some(explicit.clone()),
+                    Ok(_) => {
+                        return Err(NativeOpenIssue::Refused(format!(
+                            "Transcript is not a regular file: {}",
+                            explicit.display()
+                        )));
+                    }
+                    Err(_) => {
+                        return Err(NativeOpenIssue::Refused(
+                            "This session's history file is no longer on disk.".into(),
+                        ));
+                    }
+                }
+            } else if let Some(found) = located {
+                Some(found)
+            } else if input.allow_unwritten {
+                None
+            } else {
+                return Err(NativeOpenIssue::Refused("This session's history file is no longer on disk.".into()));
+            };
+            let disk_marks = claude_switch_core::marks::Marks::load(roots).ok();
+            (exact, disk_marks)
+        }
+        None => (None, None),
+    };
+
+    // 2. Resolve effective folder: fresh disk marks ALWAYS win over stale in-memory marks!
+    let folder = if input.override_folder {
+        input.requested_folder.clone()
+    } else if let Some(moved) = disk_marks.as_ref().and_then(|m| m.folder(&input.session)).filter(|s| !s.is_empty()) {
+        PathBuf::from(moved)
+    } else if let Some(moved) = input.marks_fallback.folder(&input.session).filter(|s| !s.is_empty()) {
+        PathBuf::from(moved)
+    } else {
+        input.requested_folder.clone()
+    };
+
+    // 3. Check whether saved folder permissions may travel: requires BOTH path AND stored folder
+    //    filesystem identity to match `folder` (Blocker 7).
+    let keep_folder_grants = input.saved_grant_folder.as_deref().is_some_and(|saved_path| {
+        if input.roots.is_none() {
+            return saved_path == folder;
+        }
+        let Some(current_id) = claude_switch_core::config::permission_folder_key(&folder) else {
+            return false;
+        };
+        let Some(saved_id) = input.saved_grant_folder_id.as_deref() else {
+            return false;
+        };
+        saved_path == folder && saved_id == current_id
+    });
+
+    // 4. Read exact file ONCE with its stamp through `native_history::read`.
+    //    Unreadable history is REFUSED (never silently treated as absent metadata — Blocker 2!).
+    let (stamp, loaded_history, rec_ep, rec_id, rec_model, has_conversation) = if let Some(file) = &exact_file {
+        let meta = std::fs::symlink_metadata(file)
+            .map_err(|e| NativeOpenIssue::Refused(format!("The conversation history could not be read: {e}")))?;
+        if !meta.is_file() || meta.file_type().is_symlink() {
+            return Err(NativeOpenIssue::Refused(
+                "The conversation history could not be read: expected a regular file.".into(),
+            ));
+        }
+        let f = std::fs::File::open(file)
+            .map_err(|e| NativeOpenIssue::Refused(format!("The conversation history could not be read: {e}")))?;
+        let stamp = claude_switch_core::sessions::Stamp::of_file(&f).ok_or_else(|| {
+            NativeOpenIssue::Refused("The conversation history could not be verified on disk.".into())
+        })?;
+        let eff = claude_switch_core::native_history::read(&f, || false)
+            .map_err(|e| NativeOpenIssue::Refused(format!("The conversation history could not be read: {e}")))?;
+        if meta.len() > 0 && eff.valid_lines == 0 {
+            return Err(NativeOpenIssue::Refused(
+                "The conversation history could not be read: the file is damaged or not a valid transcript.".into(),
+            ));
+        }
+        let ep = eff.latest_endpoint.endpoint.clone();
+        let eid = eff.latest_endpoint.endpoint_id.clone();
+        let model = eff.latest_endpoint.model.clone();
+        let has_conv = eff.saw_conversation_record;
+        (Some(stamp), Some(eff), ep, eid, model, has_conv)
+    } else if let Some((ep, eid, model)) = input.demo_meta {
+        (None, None, ep, eid, model, false)
+    } else {
+        (None, None, None, None, None, false)
+    };
+
+    // Blocker 2: recorded model from history wins over caller/saved-tab hints on automatic open;
+    // when the user explicitly chose `(endpoint, model)` from the picker (`!verify_recorded_endpoint`),
+    // honor the explicit pick.
+    let model =
+        if input.verify_recorded_endpoint { rec_model.or(input.model_hint) } else { input.model_hint.or(rec_model) };
+    let endpoints = &input.endpoints;
+
+    if endpoints.is_empty() {
+        if input.roots.is_none() {
+            return Ok(ResolvedNativeOpen {
+                file: exact_file,
+                stamp,
+                folder,
+                endpoint: input.explicit_endpoint.or(rec_ep).unwrap_or_else(|| "Gateway".to_owned()),
+                model: model.unwrap_or_else(|| "claude-sonnet-4-6".to_owned()),
+                keep_folder_grants,
+                history: loaded_history,
+            });
+        }
+        return Err(NativeOpenIssue::Refused("No endpoint of Settings › Native agent has a model read.".into()));
+    }
+
+    let all_candidates = |preferred_model: Option<&str>| -> Vec<(String, String)> {
+        let mut matching: Vec<(String, String)> = Vec::new();
+        if let Some(m) = preferred_model {
+            for e in endpoints {
+                if e.models.iter().any(|x| x.id == m) {
+                    matching.push((e.name.clone(), m.to_owned()));
+                }
+            }
+        }
+        if !matching.is_empty() {
+            return matching;
+        }
+        endpoints.iter().flat_map(|e| e.models.iter().map(move |m| (e.name.clone(), m.id.clone()))).collect()
+    };
+
+    let ask = |reason: String, preferred: Option<&str>| -> NativeOpenIssue {
+        let candidates = all_candidates(preferred);
+        if candidates.is_empty() {
+            NativeOpenIssue::Refused("No endpoint of Settings › Native agent has a model read.".into())
+        } else {
+            NativeOpenIssue::AskEndpoint {
+                reason,
+                file: exact_file.clone(),
+                folder: folder.clone(),
+                keep_folder_grants,
+                candidates,
+            }
+        }
+    };
+
+    // 5. Strict endpoint + service fingerprint verification (Blocker 2).
+    if let Some(ep_name) = rec_ep {
+        let target_ep = if input.verify_recorded_endpoint {
+            if let Some(explicit) = input.explicit_endpoint.as_deref()
+                && explicit != ep_name
+            {
+                return Err(ask(
+                    format!(
+                        "Saved tab endpoint \u{201c}{explicit}\u{201d} differs from history endpoint \u{201c}{ep_name}\u{201d}. Choose an endpoint:"
+                    ),
+                    model.as_deref(),
+                ));
+            }
+            ep_name
+        } else {
+            input.explicit_endpoint.unwrap_or(ep_name)
+        };
+        if let Some(e) = endpoints.iter().find(|e| e.name == target_ep) {
+            // Blocker 2: existing history MUST prove its service identity via fingerprint!
+            let id_matches = if !input.verify_recorded_endpoint || input.roots.is_none() {
+                true
+            } else {
+                rec_id.as_deref() == Some(e.identity_fingerprint().as_str())
+            };
+            let chosen_model = match model.as_deref() {
+                Some(m) if e.models.iter().any(|x| x.id == m) => Some(m.to_owned()),
+                None => e.models.first().map(|x| x.id.clone()),
+                Some(_) => None,
+            };
+            if id_matches && let Some(m) = chosen_model {
+                return Ok(ResolvedNativeOpen {
+                    file: exact_file,
+                    stamp,
+                    folder,
+                    endpoint: e.name.clone(),
+                    model: m,
+                    keep_folder_grants,
+                    history: loaded_history,
+                });
+            }
+            let reason = if !id_matches {
+                if rec_id.is_none() {
+                    format!(
+                        "History for \u{201c}{target_ep}\u{201d} has no service fingerprint to verify. Choose an endpoint:"
+                    )
+                } else {
+                    format!(
+                        "Endpoint \u{201c}{target_ep}\u{201d} now points to a different service. Choose an endpoint:"
+                    )
+                }
+            } else {
+                format!("Endpoint \u{201c}{target_ep}\u{201d} no longer lists this model. Choose an endpoint:")
+            };
+            return Err(ask(reason, model.as_deref()));
+        }
+        return Err(ask(
+            format!("Original endpoint \u{201c}{target_ep}\u{201d} is no longer configured. Choose an endpoint:"),
+            model.as_deref(),
+        ));
+    }
+
+    // Legacy history with conversation records but NO recorded endpoint / fingerprint: endpoint
+    // cannot be proved, so ALWAYS ask rather than guessing or trusting a saved endpoint name (Blocker 2).
+    if has_conversation && input.verify_recorded_endpoint && input.roots.is_some() {
+        return Err(ask(
+            "This history has no recorded endpoint fingerprint. Choose an endpoint:".into(),
+            model.as_deref(),
+        ));
+    }
+
+    // Unwritten new draft (or empty 0-turn metadata-only file / demo): explicit endpoint allowed.
+    if let Some(explicit) = input.explicit_endpoint {
+        if let Some(e) = endpoints.iter().find(|e| e.name == explicit) {
+            let chosen_model = match model.as_deref() {
+                Some(m) if e.models.iter().any(|x| x.id == m) => Some(m.to_owned()),
+                None => e.models.first().map(|x| x.id.clone()),
+                Some(_) => None,
+            };
+            if let Some(m) = chosen_model {
+                return Ok(ResolvedNativeOpen {
+                    file: exact_file,
+                    stamp,
+                    folder,
+                    endpoint: e.name.clone(),
+                    model: m,
+                    keep_folder_grants,
+                    history: loaded_history,
+                });
+            }
+        }
+        return Err(ask(
+            format!("Endpoint \u{201c}{explicit}\u{201d} is no longer configured. Choose an endpoint:"),
+            model.as_deref(),
+        ));
+    }
+
+    if let Some(m) = model.as_deref() {
+        let matching: Vec<_> = endpoints.iter().filter(|e| e.models.iter().any(|x| x.id == m)).collect();
+        if matching.len() == 1 {
+            return Ok(ResolvedNativeOpen {
+                file: exact_file,
+                stamp,
+                folder,
+                endpoint: matching[0].name.clone(),
+                model: m.to_owned(),
+                keep_folder_grants,
+                history: loaded_history,
+            });
+        }
+        let reason = if matching.len() > 1 {
+            format!(
+                "Multiple endpoints offer \u{201c}{m}\u{201d} and this history has no recorded endpoint. Choose one:"
+            )
+        } else {
+            format!("No configured endpoint lists \u{201c}{m}\u{201d}. Choose an endpoint:")
+        };
+        return Err(ask(reason, Some(m)));
+    }
+    let with_models: Vec<_> = endpoints.iter().filter(|e| !e.models.is_empty()).collect();
+    if with_models.len() == 1 {
+        return Ok(ResolvedNativeOpen {
+            file: exact_file,
+            stamp,
+            folder,
+            endpoint: with_models[0].name.clone(),
+            model: with_models[0].models[0].id.clone(),
+            keep_folder_grants,
+            history: loaded_history,
+        });
+    }
+    if with_models.is_empty() {
+        return Err(NativeOpenIssue::Refused("No endpoint of Settings › Native agent has a model read.".into()));
+    }
+    Err(ask("This history has no recorded endpoint. Choose an endpoint:".into(), None))
+}
+
+impl AppState {
+    /// Current effective working folder for native session `id`: live tab folder -> fresh
+    /// disk `marks.folder(id)` -> in-memory `marks.folder(id)` -> indexed session `cwd` -> `fallback`.
+    pub(crate) fn effective_native_folder(&self, id: &str, fallback: &Path) -> PathBuf {
+        if let Some(folder) =
+            self.native_tab_of(id).and_then(|t| t.folder.clone()).filter(|p| !p.as_os_str().is_empty())
+        {
+            return folder;
+        }
+        if let crate::source::Source::Real(roots) = &self.source
+            && let Ok(disk_marks) = claude_switch_core::marks::Marks::load(roots)
+            && let Some(moved) = disk_marks.folder(id).filter(|s| !s.is_empty())
+        {
+            return PathBuf::from(moved);
+        }
+        if let Some(moved) = self.marks.folder(id).filter(|s| !s.is_empty()) {
+            return PathBuf::from(moved);
+        }
+        if let Some(&i) = self.by_id.get(id)
+            && !self.sessions[i].cwd.as_os_str().is_empty()
+        {
+            return self.sessions[i].cwd.clone();
+        }
+        fallback.to_path_buf()
+    }
+
+    /// Enqueues a native endpoint choice and shows the picker ONLY when no other `NativeEndpoint`
+    /// menu is already active (Blocker 1: competing restored tabs wait in order).
+    fn enqueue_native_endpoint_picker(&mut self, pending: PendingNativeEndpoint) {
+        self.pending_native_endpoints.push_back(pending);
+        self.show_next_native_endpoint_picker();
+    }
+
+    fn show_next_native_endpoint_picker(&mut self) {
+        if matches!(self.menu, Some((crate::state::MenuKind::NativeEndpoint, _))) {
+            return;
+        }
+        let Some(front) = self.pending_native_endpoints.front() else { return };
+        // Item 6: identify each queued endpoint question with its session title and folder.
+        let folder_name = claude_switch_core::sessions::folder_name(&front.folder);
+        let header = match front.title.as_deref().filter(|t| !t.trim().is_empty()) {
+            Some(title) => format!("{title} ({folder_name}) — {}", front.reason),
+            None => format!("{folder_name} · {} — {}", front.session, front.reason),
+        };
+        let mut items = vec![mdshared_ui::menu::Item::new(NATIVE_ENDPOINT_HEADER, header).enabled(false)];
+        for (i, (ep, m)) in front.candidates.iter().enumerate() {
+            items.push(mdshared_ui::menu::Item::new(NATIVE_ENDPOINT_BASE + i as u32, format!("{ep} · {m}")));
+        }
+        let anchor = mdshared_ui::gfx::Rect::new(self.mouse.0, self.mouse.1, 0.0, 0.0);
+        self.menu = Some((
+            crate::state::MenuKind::NativeEndpoint,
+            mdshared_ui::menu::Menu::new(items, 0.0, 0.0, false).around(anchor),
+        ));
+    }
+
+    /// Saves a failed or cancelled native open/picker entry when it carries a restore row or any
+    /// draft/attachments typed while "Opening" was shown (B3). Always informs the user at once if
+    /// a picture failed or timed out during opening so it is known it must be pasted again (review-6).
+    #[allow(clippy::too_many_arguments)]
+    fn keep_failed_native_open(
+        &mut self,
+        restore_entry: Option<Box<crate::resume_tabs::Entry>>,
+        folder: &Path,
+        file: Option<PathBuf>,
+        session: String,
+        template: Option<NativeTab>,
+        draft: Option<DraftText>,
+        unsent: Vec<crate::opencode_chat::types::Unsent>,
+        opening_notice: Option<&str>,
+        reason: &str,
+        is_move: bool,
+        cancel: bool,
+    ) {
+        let mut draft = draft;
+        let has_unavailable =
+            draft.as_ref().is_some_and(|d| d.prompt.unavailable) || unsent.iter().any(|u| u.text.unavailable);
+        if opening_notice.is_some() && !has_unavailable {
+            draft.get_or_insert_with(DraftText::default).prompt.unavailable = true;
+        }
+        if let Some(mut entry) = restore_entry {
+            entry.set_native_work(draft, unsent);
+            self.restore_native_failed(&entry, reason, true);
+        } else if draft.is_some() || !unsent.is_empty() {
+            let entry = crate::resume_tabs::Entry::native_draft_recovery(
+                folder.to_path_buf(),
+                session,
+                file,
+                template,
+                draft,
+                unsent,
+            );
+            self.restore_native_failed(&entry, reason, true);
+        } else if !cancel {
+            if is_move {
+                self.error("The session was not moved", reason.to_owned());
+            } else {
+                self.error("The session was not opened", reason.to_owned());
+            }
+        }
+    }
+
+    /// Cancels the active `MenuKind::NativeEndpoint` choice: keeps any restored entry or text
+    /// typed during opening in failed-restore recovery for the next start, then advances to the
+    /// next queued entry (Blocker 1, B3).
+    pub(crate) fn cancel_native_endpoint_picker(&mut self) {
+        let Some(pending) = self.pending_native_endpoints.pop_front() else { return };
+        self.keep_failed_native_open(
+            pending.restore_entry,
+            &pending.folder,
+            pending.file,
+            pending.session,
+            pending.template,
+            pending.draft,
+            pending.unsent,
+            pending.opening_notice.as_deref(),
+            "endpoint choice cancelled",
+            pending.move_to.is_some(),
+            true,
+        );
+        self.show_next_native_endpoint_picker();
+    }
+
+    /// Handles a user selection from [`crate::state::MenuKind::NativeEndpoint`] across open,
+    /// restore, copy, and closed-session move by resuming through the ONE shared worker opener
+    /// (`start_native_open_job` with `verify_recorded_endpoint: false`) (Item 4).
+    pub(crate) fn choose_native_endpoint(&mut self, item_id: u32) {
+        let Some(pending) = self.pending_native_endpoints.pop_front() else { return };
+        let Some((endpoint, model)) =
+            item_id.checked_sub(NATIVE_ENDPOINT_BASE).and_then(|i| pending.candidates.get(i as usize)).cloned()
+        else {
+            self.keep_failed_native_open(
+                pending.restore_entry,
+                &pending.folder,
+                pending.file,
+                pending.session,
+                pending.template,
+                pending.draft,
+                pending.unsent,
+                pending.opening_notice.as_deref(),
+                "endpoint choice cancelled",
+                pending.move_to.is_some(),
+                true,
+            );
+            self.show_next_native_endpoint_picker();
+            return;
+        };
+
+        let is_move = pending.move_to.is_some();
+        let target_folder =
+            pending.move_to.as_ref().map(|(_, dst)| dst.clone()).unwrap_or_else(|| pending.folder.clone());
+        let saved_grant_folder = pending.template.as_ref().map(|_| target_folder.clone());
+        let saved_grant_folder_id =
+            saved_grant_folder.as_deref().and_then(claude_switch_core::config::permission_folder_key);
+        let mut template = pending.template;
+        if let Some(t) = template.as_mut() {
+            t.endpoint = endpoint.clone();
+            t.model = model.clone();
+        }
+        let opening_notice = pending.opening_notice;
+        match self.start_native_open_job(
+            pending.session.clone(),
+            &target_folder,
+            pending.file.clone(),
+            is_move,
+            pending.allow_unwritten,
+            pending.require_writer,
+            saved_grant_folder,
+            saved_grant_folder_id,
+            Some(endpoint),
+            Some(model),
+            pending.move_to,
+            template.clone(),
+            pending.restore_entry.clone(),
+            pending.draft.clone(),
+            pending.unsent.clone(),
+            pending.native_requests,
+            pending.restore_active,
+            pending.toast_on_open,
+            false,
+        ) {
+            Ok(tab_id) => {
+                if let Some(notice) = opening_notice {
+                    if let Some(job) = self.native_open_jobs.iter_mut().find(|j| j.tab_id == tab_id) {
+                        job.opening_notice = Some(notice.clone());
+                    }
+                    if let Some(pane) = self.tabs.get_mut(tab_id).and_then(|t| t.opencode_chat.as_mut()) {
+                        pane.set_composer_notice(&notice);
+                    }
+                }
+            }
+            Err(why) => {
+                self.keep_failed_native_open(
+                    pending.restore_entry,
+                    &target_folder,
+                    pending.file,
+                    pending.session,
+                    template,
+                    pending.draft,
+                    pending.unsent,
+                    opening_notice.as_deref(),
+                    &why,
+                    is_move,
+                    false,
+                );
+            }
+        }
+        self.show_next_native_endpoint_picker();
+    }
+
+    /// Starts opening an existing native session on a background worker thread (L11):
+    /// immediately opens a responsive tab showing "Opening" in the strip (zero disk I/O on the
+    /// window thread) and resolves exact file, stamp, effective folder, endpoint + model, and
+    /// loaded history together off-thread.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn start_native_open_job(
+        &mut self,
+        session_id: String,
+        requested_folder: &Path,
+        explicit_file: Option<PathBuf>,
+        override_folder: bool,
+        allow_unwritten: bool,
+        require_writer: bool,
+        saved_grant_folder: Option<PathBuf>,
+        saved_grant_folder_id: Option<String>,
+        explicit_endpoint: Option<String>,
+        model_hint: Option<String>,
+        move_to: Option<(PathBuf, PathBuf)>,
+        template: Option<NativeTab>,
+        restore_entry: Option<Box<crate::resume_tabs::Entry>>,
+        draft: Option<DraftText>,
+        unsent: Vec<crate::opencode_chat::types::Unsent>,
+        native_requests: crate::attention::RequestMarks,
+        restore_active: bool,
+        toast_on_open: Option<String>,
+        verify_recorded_endpoint: bool,
+    ) -> Result<u64, String> {
+        // Already open in a tab? Adopt any incoming draft/unsent and show it immediately.
+        if let Some(tab) = self.tabs.list.iter().find(|t| t.native.as_ref().is_some_and(|n| n.session == session_id)) {
+            let id = tab.id;
+            if let Some(pane) = self.tabs.get_mut(id).and_then(|t| t.opencode_chat.as_mut()) {
+                pane.adopt_native_work(draft, unsent);
+            }
+            if restore_active {
+                self.restore.active = Some(id);
+            }
+            self.show_tab(id);
+            return Ok(id);
+        }
+        // Already opening in an in-flight worker? Never focus a closed placeholder: drop any
+        // dead job for this session first, then merge into a live placeholder and focus it (review-6).
+        if let Some(pos) = self.native_open_jobs.iter().position(|j| j.session == session_id) {
+            let id = self.native_open_jobs[pos].tab_id;
+            if self.tabs.get(id).is_none() {
+                let mut dead = self.native_open_jobs.remove(pos);
+                dead.job.cancel();
+                if let Some((NativeOpenWorkerResult::Ready(ready), _)) = dead.finished.take() {
+                    ready.session.close();
+                }
+            } else {
+                let (live_draft, live_unsent) = self
+                    .tabs
+                    .get(id)
+                    .and_then(|t| t.opencode_chat.as_ref())
+                    .map(|p| (p.draft(), p.attach().unsent))
+                    .unwrap_or_default();
+                if let Some(pane) = self.tabs.get_mut(id).and_then(|t| t.opencode_chat.as_mut()) {
+                    pane.adopt_native_work(draft.clone(), unsent.clone());
+                }
+                let existing = &mut self.native_open_jobs[pos];
+                merge_open_job_work(
+                    existing,
+                    live_draft.as_ref(),
+                    &live_unsent,
+                    explicit_file,
+                    template,
+                    restore_entry,
+                    draft,
+                    unsent,
+                    native_requests,
+                    restore_active,
+                    toast_on_open,
+                );
+                self.show_tab(id);
+                if restore_active {
+                    self.restore.active = Some(id);
+                }
+                return Ok(id);
+            }
+        }
+
+        // Demo mode has no disk files; resolve immediately in-memory.
+        let crate::source::Source::Real(roots) = &self.source else {
+            let demo_meta = self.by_id.get(&session_id).map(|&i| {
+                let s = &self.sessions[i];
+                (s.endpoint.clone(), s.endpoint_id.clone(), s.model.clone())
+            });
+            let resolved = resolve_native_session_off_thread(NativeResolveInput {
+                roots: None,
+                endpoints: self.config.native_agent.endpoints.clone(),
+                marks_fallback: self.marks.clone(),
+                ambiguous_hint: self.ambiguous_ids.contains(&session_id.to_ascii_lowercase()),
+                session: session_id.clone(),
+                explicit_file,
+                requested_folder: requested_folder.to_path_buf(),
+                override_folder,
+                allow_unwritten,
+                saved_grant_folder,
+                saved_grant_folder_id,
+                explicit_endpoint,
+                model_hint,
+                demo_meta,
+                verify_recorded_endpoint,
+            });
+            return match resolved {
+                Ok(r) => {
+                    let mut nat = template.unwrap_or(NativeTab {
+                        scheduled: None,
+                        session: session_id,
+                        endpoint: r.endpoint.clone(),
+                        model: r.model.clone(),
+                        edits: false,
+                        effort: None,
+                        auto: false,
+                        network: false,
+                    });
+                    if !r.keep_folder_grants {
+                        nat.edits = false;
+                        nat.auto = false;
+                        nat.network = false;
+                    }
+                    nat.endpoint = r.endpoint;
+                    nat.model = r.model;
+                    let id = self.open_native_agent_tab_exact_mode(
+                        &r.folder,
+                        r.file,
+                        Some(nat),
+                        draft,
+                        unsent,
+                        false,
+                        require_writer,
+                        allow_unwritten,
+                    )?;
+                    self.tabs.get_mut(id).unwrap().attention.restore_requests(native_requests);
+                    if restore_active {
+                        self.restore.active = Some(id);
+                    }
+                    if let Some(msg) = toast_on_open {
+                        self.toast(msg, Instant::now());
+                    }
+                    Ok(id)
+                }
+                Err(NativeOpenIssue::AskEndpoint { reason, file, folder, keep_folder_grants, candidates }) => {
+                    let mut tpl = template;
+                    if let Some(t) = tpl.as_mut()
+                        && !keep_folder_grants
+                    {
+                        t.edits = false;
+                        t.auto = false;
+                        t.network = false;
+                    }
+                    let title = self
+                        .by_id
+                        .get(&session_id)
+                        .and_then(|&i| self.sessions.get(i))
+                        .map(|s| self.title_of(s).to_owned())
+                        .filter(|t| !t.trim().is_empty());
+                    self.enqueue_native_endpoint_picker(PendingNativeEndpoint {
+                        reason: reason.clone(),
+                        title,
+                        folder,
+                        file,
+                        session: session_id,
+                        candidates,
+                        allow_unwritten,
+                        require_writer,
+                        move_to,
+                        template: tpl,
+                        restore_entry,
+                        draft,
+                        unsent,
+                        native_requests,
+                        restore_active,
+                        toast_on_open,
+                        opening_notice: None,
+                    });
+                    Err(reason)
+                }
+                Err(NativeOpenIssue::Refused(why)) => Err(why),
+            };
+        };
+
+        // Real mode: open a responsive placeholder tab showing "Opening…" immediately on the
+        // window thread (ZERO disk I/O), and run resolution + Session/History loading on a worker!
+        let roots = roots.clone();
+        self.import_native_mcp();
+        let label = self
+            .by_id
+            .get(&session_id)
+            .and_then(|&i| self.sessions.get(i))
+            .map(|s| self.title_of(s).to_owned())
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| format!("Opening · {}", claude_switch_core::sessions::folder_name(requested_folder)));
+        let color = self.pal().muted;
+        let before = self.tabs.active;
+        let tab_id = self.tabs.open(NewTab { label, color, session: None, account: None }, Term::empty(self.grid));
+        let wake = self.opencode_chat_wake();
+        let attach = Attach {
+            folder: requested_folder.to_path_buf(),
+            planned_session: Some(session_id.clone()),
+            ..Attach::default()
+        };
+        let mut placeholder = crate::view::opencode::OpenCodePane::with_attach(
+            Box::new(WaitingPort::new(unsent.clone())),
+            attach,
+            draft.clone().unwrap_or_default(),
+        );
+        placeholder.set_picture_wake(wake.clone());
+        placeholder.set_native();
+        let private_folders = self.native_private_folders();
+        placeholder.enable_files(private_folders.clone());
+        {
+            let tab = self.tabs.get_mut(tab_id).unwrap();
+            tab.folder = Some(requested_folder.to_path_buf());
+            tab.native_opening = Some(session_id.clone());
+            tab.opencode_chat = Some(Box::new(placeholder));
+        }
+        if restore_active {
+            self.restore.active = Some(tab_id);
+        }
+        self.report_switch(before);
+        self.see_shown();
+
+        let explicit_file_for_job = explicit_file.clone();
+        let input = NativeResolveInput {
+            roots: Some(roots.clone()),
+            endpoints: self.config.native_agent.endpoints.clone(),
+            marks_fallback: self.marks.clone(),
+            ambiguous_hint: self.ambiguous_ids.contains(&session_id.to_ascii_lowercase()),
+            session: session_id.clone(),
+            explicit_file,
+            requested_folder: requested_folder.to_path_buf(),
+            override_folder,
+            allow_unwritten,
+            saved_grant_folder,
+            saved_grant_folder_id,
+            explicit_endpoint,
+            model_hint,
+            demo_meta: None,
+            verify_recorded_endpoint,
+        };
+        let native_agent_cfg = self.config.native_agent.clone();
+        let global_instructions = crate::dialogs::native_global(&self.config.native_instructions);
+        let env_remove = self.native_env_remove();
+        let template_for_worker = template.clone();
+        let session_wake: claude_switch_agent::Wake = wake.clone();
+        let job_wake = self.wake_fn();
+        let worker_session_id = session_id.clone();
+        let worker = Job::start(job_wake, move |_, _| {
+            let resolved = match resolve_native_session_off_thread(input) {
+                Ok(r) => r,
+                Err(NativeOpenIssue::AskEndpoint { reason, file, folder, keep_folder_grants, candidates }) => {
+                    return NativeOpenWorkerResult::AskEndpoint {
+                        reason,
+                        file,
+                        folder,
+                        keep_folder_grants,
+                        candidates,
+                    };
+                }
+                Err(NativeOpenIssue::Refused(why)) => return NativeOpenWorkerResult::Refused(why),
+            };
+            if !resolved.folder.is_dir() {
+                return NativeOpenWorkerResult::Refused(format!(
+                    "{} is not an available folder.",
+                    resolved.folder.display()
+                ));
+            }
+            let Some(endpoint) = native_agent_cfg.endpoints.iter().find(|e| e.name == resolved.endpoint).cloned()
+            else {
+                return NativeOpenWorkerResult::Refused(format!(
+                    "The endpoint {} is no longer in Settings › Native agent.",
+                    resolved.endpoint
+                ));
+            };
+            let mut nat = template_for_worker.unwrap_or(NativeTab {
+                scheduled: None,
+                session: worker_session_id.clone(),
+                endpoint: resolved.endpoint.clone(),
+                model: resolved.model.clone(),
+                edits: false,
+                effort: None,
+                auto: false,
+                network: false,
+            });
+            if !resolved.keep_folder_grants {
+                nat.edits = false;
+                nat.auto = false;
+                nat.network = false;
+            }
+            nat.endpoint = resolved.endpoint.clone();
+            nat.model = resolved.model.clone();
+
+            let saved_key = !endpoint.chatgpt && endpoint.key_env.is_none();
+            let key_loader = saved_key.then(|| keys::loader(&roots, &endpoint));
+            let source = crate::source::Source::Real(roots.clone());
+            let mut config = if saved_key {
+                if let Err(why) = check_endpoint_address(&endpoint) {
+                    return NativeOpenWorkerResult::Refused(why);
+                }
+                agent_config_at(&endpoint, String::new(), &nat.model, nat.effort.as_deref())
+            } else {
+                match config_for(&source, &endpoint, &nat.model, nat.effort.as_deref()) {
+                    Ok(c) => c,
+                    Err(why) => return NativeOpenWorkerResult::Refused(why),
+                }
+            };
+            config.cwd = resolved.folder.clone();
+            let (built_rules, uncertain_rules) =
+                Self::build_native_rules_from(&native_agent_cfg, &resolved.folder, &nat, &private_folders);
+            config.rules = built_rules.shared();
+            config.shell_env_remove = env_remove;
+            config.private_folders = private_folders.clone();
+            config.claude_home = Some(roots.home.clone());
+            config.own_folder = Some(claude_switch_core::config::native_folder(&roots));
+            config.global = global_instructions;
+
+            let (run, waiting) = native_agent_cfg.mcp_for(&resolved.folder);
+            let settings_list = &native_agent_cfg.mcp;
+            config.mcp_servers = run
+                .into_iter()
+                .map(|s| {
+                    let from_settings = settings_list.iter().any(|x| x.enabled && *x == s);
+                    let quiet = if from_settings && claude_switch_core::config::is_browse(&s) {
+                        claude_switch_core::config::BROWSE_READING.iter().map(|t| (*t).to_owned()).collect()
+                    } else {
+                        Vec::new()
+                    };
+                    let mut spec = claude_switch_agent::mcp::ServerSpec {
+                        name: s.name,
+                        command: s.command,
+                        args: s.args,
+                        env: s.env,
+                        quiet,
+                        patience: None,
+                        jobs: false,
+                    };
+                    if crate::cc_update::is_bridge(&spec.name, &spec.command) {
+                        wait_in_background(&mut spec);
+                    }
+                    spec
+                })
+                .collect();
+            config.search = search_provider(&source, &native_agent_cfg);
+
+            let meter = Arc::new(crate::native_chat::Meter::for_endpoint(&endpoint, &native_agent_cfg.endpoints));
+            let mut writer = Self::native_writer(&roots, true, meter.clone());
+            if let Some(var) = endpoint.key_env.clone() {
+                let key = config.api_key.clone();
+                writer = writer.while_current(move || std::env::var(&var).is_ok_and(|v| v == key.expose()));
+            }
+            config.compaction = Some(writer);
+
+            let target_file = resolved
+                .file
+                .clone()
+                .unwrap_or_else(|| claude_switch_core::config::native_history(&roots, &resolved.folder, &nat.session));
+            let create = resolved.file.is_none() && allow_unwritten;
+            let session = match session_for_tab(
+                &nat,
+                Some(&target_file),
+                config.clone(),
+                session_wake,
+                key_loader.clone(),
+                None,
+                None,
+                create,
+                require_writer,
+            ) {
+                Ok(s) => s,
+                Err(why) => return NativeOpenWorkerResult::Refused(why),
+            };
+            if require_writer && !session.has_exclusive_lock() {
+                return NativeOpenWorkerResult::Refused(
+                    "Exclusive file locking is required for this operation and could not be acquired.".into(),
+                );
+            }
+            if saved_key {
+                let _ = session.key_change_flag();
+            }
+            let loaded = if key_loader.is_some() {
+                match session.prepare_credentials() {
+                    Ok(c) => Some(c),
+                    Err(why) => return NativeOpenWorkerResult::Refused(why),
+                }
+            } else {
+                None
+            };
+            let mut limits =
+                crate::native_chat::limit::Limit::open(loaded.as_ref().unwrap_or(&config), &nat, &session, false);
+            if loaded.is_some() {
+                limits.defer_identity(&nat);
+            }
+            *meter.limit.lock().unwrap() = limits;
+            let window = config.context_window;
+            let waiting_mcp: Vec<_> =
+                waiting.into_iter().map(|s| (s.name.clone(), s.shown(), s.fingerprint())).collect();
+            NativeOpenWorkerResult::Ready(Box::new(NativeOpenReady {
+                resolved,
+                session,
+                endpoint,
+                saved_key,
+                meter,
+                window,
+                waiting_mcp,
+                private_folders,
+                uncertain_rules,
+            }))
+        })
+        .map_err(|e| format!("Could not start the session opener: {e}"))?;
+
+        self.native_open_jobs.push(NativeOpenJob {
+            tab_id,
+            session: session_id,
+            explicit_file: explicit_file_for_job,
+            allow_unwritten,
+            require_writer,
+            move_to,
+            template,
+            restore_entry,
+            draft,
+            unsent,
+            native_requests,
+            restore_active,
+            toast_on_open,
+            opening_notice: None,
+            finished: None,
+            job: worker,
+        });
+        Ok(tab_id)
+    }
+
+    /// Earliest deadline by which a finished native open holding for pending picture preparation
+    /// must time out so opening can never hang (B3b).
+    pub(crate) fn native_open_deadline(&self) -> Option<Instant> {
+        self.native_open_jobs.iter().filter_map(|j| j.finished.as_ref().map(|(_, at)| *at + OPENING_PICTURE_WAIT)).min()
+    }
+
+    /// Returns the single saved row for an in-flight native open job (including active-tab state,
+    /// live draft and pictures, and non-restore opens) so generic OpenCode serialization never
+    /// writes native-opening placeholders (review-6 point 1).
+    pub(crate) fn native_open_job_save_entry(&self, job: &NativeOpenJob) -> Option<crate::resume_tabs::Entry> {
+        let tab_alive = self.tabs.get(job.tab_id).is_some();
+        let is_active = self.tabs.active == Some(job.tab_id);
+        let (draft, unsent, _) =
+            self.capture_opening_work(job.tab_id, job.draft.clone(), job.unsent.clone(), job.opening_notice.clone());
+        if let Some(mut entry) = job.restore_entry.as_deref().cloned() {
+            entry.set_native_work(draft, unsent);
+            if tab_alive {
+                entry.active = is_active;
+            }
+            return Some(entry);
+        }
+        if tab_alive || draft.is_some() || !unsent.is_empty() {
+            let folder = self
+                .tabs
+                .get(job.tab_id)
+                .and_then(|t| t.folder.clone())
+                .or_else(|| job.move_to.as_ref().map(|(_, dst)| dst.clone()))
+                .unwrap_or_default();
+            if !folder.is_absolute() {
+                return None;
+            }
+            let file = job
+                .explicit_file
+                .clone()
+                .or_else(|| self.by_id.get(&job.session).map(|&i| self.sessions[i].file.clone()));
+            let mut entry = crate::resume_tabs::Entry::native_draft_recovery(
+                folder,
+                job.session.clone(),
+                file,
+                job.template.clone(),
+                draft,
+                unsent,
+            );
+            entry.active = is_active;
+            return Some(entry);
+        }
+        None
+    }
+
+    /// Collects completed off-thread native session opens on the window thread (L11).
+    /// When the placeholder composer still has in-flight picture work (`unsaved_pictures()`),
+    /// holds the finished worker result until that work settles or `OPENING_PICTURE_WAIT` elapses
+    /// so images pasted during opening are never silently dropped for any outcome (B3b).
+    /// If the placeholder tab was closed while waiting, drops the held result with no picker and
+    /// nothing opened (review-6 point 3).
+    pub(crate) fn take_native_open_jobs(&mut self, now: Instant) -> bool {
+        if self.native_open_jobs.is_empty() {
+            return false;
+        }
+        let mut changed = false;
+        let mut remaining = Vec::with_capacity(self.native_open_jobs.len());
+        for mut job in std::mem::take(&mut self.native_open_jobs) {
+            if job.finished.is_none() {
+                if !job.job.running() {
+                    let result = job.job.take().unwrap_or_else(|| {
+                        NativeOpenWorkerResult::Refused("The session opener stopped unexpectedly.".into())
+                    });
+                    job.finished = Some((result, now));
+                } else if self.tabs.get(job.tab_id).is_none() {
+                    // User closed the placeholder tab while it was opening: cancel worker.
+                    job.job.cancel();
+                    changed = true;
+                    continue;
+                } else {
+                    remaining.push(job);
+                    continue;
+                }
+            }
+            if self.tabs.get(job.tab_id).is_none() {
+                // Placeholder tab was closed while holding a finished result: drop cleanly with
+                // no endpoint picker and nothing opened.
+                if let Some((NativeOpenWorkerResult::Ready(ready), _)) = job.finished.take() {
+                    ready.session.close();
+                }
+                changed = true;
+                continue;
+            }
+            if let Some((_, finished_at)) = &job.finished
+                && let Some(pane) = self.tabs.get_mut(job.tab_id).and_then(|t| t.opencode_chat.as_mut())
+            {
+                let _ = pane.drain(now);
+                if pane.unsaved_pictures() {
+                    if now.saturating_duration_since(*finished_at) < OPENING_PICTURE_WAIT {
+                        remaining.push(job);
+                        continue;
+                    }
+                    pane.fail_pending_pictures(OPENING_PICTURE_TIMEOUT);
+                }
+            }
+            changed = true;
+            let (result, _) = job.finished.take().unwrap();
+            self.finish_native_open_job(
+                now,
+                job.tab_id,
+                job.session,
+                job.explicit_file,
+                job.allow_unwritten,
+                job.require_writer,
+                job.move_to,
+                job.template,
+                job.restore_entry,
+                job.draft,
+                job.unsent,
+                job.native_requests,
+                job.restore_active,
+                job.toast_on_open,
+                job.opening_notice,
+                result,
+            );
+        }
+        self.native_open_jobs = remaining;
+        changed
+    }
+
+    /// Captures the live composer draft (text + attachments), unsent messages, and any visible
+    /// composer error notice from an opening placeholder tab BEFORE any outcome (`Ready`,
+    /// `AskEndpoint`, `Refused`) is handled (B3, B3b). When the placeholder is still alive, an
+    /// empty composer intentionally stays empty (`None`) rather than restoring an older saved draft.
+    fn capture_opening_work(
+        &self,
+        tab_id: u64,
+        fallback_draft: Option<DraftText>,
+        fallback_unsent: Vec<crate::opencode_chat::types::Unsent>,
+        fallback_notice: Option<String>,
+    ) -> (Option<DraftText>, Vec<crate::opencode_chat::types::Unsent>, Option<String>) {
+        if let Some(pane) = self.tabs.get(tab_id).and_then(|t| t.opencode_chat.as_ref()) {
+            let live_draft = pane.draft().filter(DraftText::has_content);
+            let live_unsent = pane.attach().unsent;
+            let live_notice = pane.composer_notice().or(fallback_notice);
+            (live_draft, live_unsent, live_notice)
+        } else {
+            (fallback_draft.filter(DraftText::has_content), fallback_unsent, fallback_notice)
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn finish_native_open_job(
+        &mut self,
+        now: Instant,
+        tab_id: u64,
+        session_id: String,
+        explicit_file: Option<PathBuf>,
+        allow_unwritten: bool,
+        require_writer: bool,
+        move_to: Option<(PathBuf, PathBuf)>,
+        template: Option<NativeTab>,
+        mut restore_entry: Option<Box<crate::resume_tabs::Entry>>,
+        draft: Option<DraftText>,
+        unsent: Vec<crate::opencode_chat::types::Unsent>,
+        native_requests: crate::attention::RequestMarks,
+        restore_active: bool,
+        toast_on_open: Option<String>,
+        opening_notice: Option<String>,
+        result: NativeOpenWorkerResult,
+    ) {
+        let tab_alive = self.tabs.get(tab_id).is_some();
+        // B3: take the live placeholder composer's current state (including newly typed text,
+        // attachments, picture error notice, or an intentional clear) ONCE before handling ANY outcome.
+        let (draft, unsent, opening_notice) = self.capture_opening_work(tab_id, draft, unsent, opening_notice);
+        if let Some(entry) = restore_entry.as_mut() {
+            entry.set_native_work(draft.clone(), unsent.clone());
+        }
+        match result {
+            NativeOpenWorkerResult::Ready(ready) => {
+                let NativeOpenReady {
+                    resolved,
+                    session,
+                    endpoint,
+                    saved_key,
+                    meter,
+                    window,
+                    waiting_mcp,
+                    private_folders,
+                    uncertain_rules,
+                } = *ready;
+                if !tab_alive {
+                    session.close();
+                    return;
+                }
+                self.note_disabled_uncertain_rules(&resolved.folder, uncertain_rules);
+                let mut native = template.unwrap_or(NativeTab {
+                    scheduled: None,
+                    session: session_id.clone(),
+                    endpoint: resolved.endpoint.clone(),
+                    model: resolved.model.clone(),
+                    edits: false,
+                    effort: None,
+                    auto: false,
+                    network: false,
+                });
+                if !resolved.keep_folder_grants {
+                    native.edits = false;
+                    native.auto = false;
+                    native.network = false;
+                }
+                native.endpoint = resolved.endpoint.clone();
+                native.model = resolved.model.clone();
+                if let Some((old_folder, target_folder)) = &move_to
+                    && old_folder != target_folder
+                {
+                    let file_for_marks = session
+                        .history_path()
+                        .or_else(|| resolved.file.clone())
+                        .or_else(|| self.by_id.get(&session_id).map(|&i| self.sessions[i].file.clone()))
+                        .unwrap_or_default();
+                    let origin = self.marks.native_origin(&session_id).unwrap_or(old_folder).to_owned();
+                    if self.marks_read_only
+                        || !self
+                            .edit_marks(|st| st.marks.move_native(&session_id, &file_for_marks, &origin, target_folder))
+                    {
+                        session.close();
+                        self.close_tab_now(tab_id);
+                        let why = if self.marks_read_only {
+                            "Session marks are read-only right now; cannot persist the folder change."
+                        } else {
+                            "Could not save the folder change."
+                        };
+                        let has_work = restore_entry.is_some()
+                            || draft.is_some()
+                            || !unsent.is_empty()
+                            || opening_notice.is_some();
+                        if has_work || self.marks_read_only {
+                            self.keep_failed_native_open(
+                                restore_entry,
+                                old_folder,
+                                (!file_for_marks.as_os_str().is_empty()).then_some(file_for_marks),
+                                session_id,
+                                Some(native),
+                                draft,
+                                unsent,
+                                opening_notice.as_deref(),
+                                why,
+                                true,
+                                false,
+                            );
+                        }
+                        return;
+                    }
+                    if let Some(&idx) = self.by_id.get(&session_id) {
+                        self.sessions[idx].cwd = target_folder.clone();
+                        self.all_groups = claude_switch_core::sessions::group_by_folder(&self.sessions);
+                        self.rebuild_view();
+                    }
+                }
+
+                *meter.goal.lock().unwrap() =
+                    self.marks.goal(&native.session).map(crate::native_chat::goal::Goal::restored);
+                let wake = self.opencode_chat_wake();
+                let model = ModelRef {
+                    provider: endpoint.name.clone(),
+                    id: native.model.clone(),
+                    variant: native.effort.clone(),
+                };
+                let models = self.native_models();
+                let sessions = self.native_lister(&resolved.folder);
+                let history_file = session.history_path().or(resolved.file.clone());
+                let had_history =
+                    resolved.history.as_ref().is_some_and(|h| h.saw_conversation_record || h.valid_lines > 0)
+                        || resolved.stamp.is_some()
+                        || session.version() > 0;
+                let live = Live::from_session(&session, meter.clone(), Some(endpoint.clone()), saved_key, None);
+                let port = crate::native_chat::NativePort::new(session, model, window, meter.clone(), wake.clone())
+                    .with_unsent(unsent)
+                    .with_models(models)
+                    .with_sessions(sessions)
+                    .with_mcp_waiting(waiting_mcp);
+                let attach = Attach {
+                    folder: resolved.folder.clone(),
+                    planned_session: Some(native.session.clone()),
+                    ..Attach::default()
+                };
+                let mut pane =
+                    crate::view::opencode::OpenCodePane::with_attach(Box::new(port), attach, draft.unwrap_or_default());
+                pane.set_picture_wake(wake.clone());
+                pane.set_native();
+                pane.enable_files(private_folders);
+                if let Some(notice) = opening_notice {
+                    pane.set_composer_notice(&notice);
+                }
+                let label = self
+                    .by_id
+                    .get(&native.session)
+                    .and_then(|&i| self.sessions.get(i))
+                    .map(|s| self.title_of(s).to_owned())
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or_else(|| {
+                        let who = if native.model.is_empty() { "Native agent" } else { native.model.as_str() };
+                        format!("{who} · {}", claude_switch_core::sessions::folder_name(&resolved.folder))
+                    });
+                let folder_id = claude_switch_core::config::permission_folder_key(&resolved.folder);
+                if let Some(tab) = self.tabs.get_mut(tab_id) {
+                    tab.label = label;
+                    tab.folder = Some(resolved.folder);
+                    tab.native_opening = None;
+                    tab.native = Some(native);
+                    tab.native_had_history = had_history;
+                    tab.native_history_file = history_file;
+                    tab.native_folder_id = folder_id;
+                    tab.opencode_chat = Some(Box::new(pane));
+                    tab.attention.restore_requests(native_requests);
+                }
+                self.native_lives.insert(tab_id, live);
+                // B1: reapply current Settings and tab rules immediately upon publishing so any
+                // rule/switch change made while the worker was opening takes effect at once.
+                self.sync_native_rules();
+                if restore_active {
+                    self.restore.active = Some(tab_id);
+                }
+                if let Some(msg) = toast_on_open {
+                    self.toast(msg, now);
+                }
+                self.autosave_soon(now);
+                wake();
+            }
+            NativeOpenWorkerResult::AskEndpoint { reason, file, folder, keep_folder_grants, candidates } => {
+                if !tab_alive {
+                    return;
+                }
+                self.close_tab_now(tab_id);
+                let mut tpl = template;
+                if let Some(t) = tpl.as_mut()
+                    && !keep_folder_grants
+                {
+                    t.edits = false;
+                    t.auto = false;
+                    t.network = false;
+                }
+                let title = self
+                    .by_id
+                    .get(&session_id)
+                    .and_then(|&i| self.sessions.get(i))
+                    .map(|s| self.title_of(s).to_owned())
+                    .filter(|t| !t.trim().is_empty());
+                self.enqueue_native_endpoint_picker(PendingNativeEndpoint {
+                    reason,
+                    title,
+                    folder,
+                    file,
+                    session: session_id,
+                    candidates,
+                    allow_unwritten,
+                    require_writer,
+                    move_to,
+                    template: tpl,
+                    restore_entry,
+                    draft,
+                    unsent,
+                    native_requests,
+                    restore_active,
+                    toast_on_open,
+                    opening_notice,
+                });
+            }
+            NativeOpenWorkerResult::Refused(why) => {
+                if !tab_alive {
+                    return;
+                }
+                let folder = self
+                    .tabs
+                    .get(tab_id)
+                    .and_then(|t| t.folder.clone())
+                    .or_else(|| move_to.as_ref().map(|(_, dst)| dst.clone()))
+                    .or_else(|| self.by_id.get(&session_id).map(|&i| self.sessions[i].cwd.clone()))
+                    .unwrap_or_default();
+                let file =
+                    explicit_file.or_else(|| self.by_id.get(&session_id).map(|&i| self.sessions[i].file.clone()));
+                self.close_tab_now(tab_id);
+                self.keep_failed_native_open(
+                    restore_entry,
+                    &folder,
+                    file,
+                    session_id,
+                    template,
+                    draft,
+                    unsent,
+                    opening_notice.as_deref(),
+                    &why,
+                    move_to.is_some(),
+                    false,
+                );
+            }
+        }
+    }
+
+    /// Pumps all in-flight native open workers to completion (tests only).
+    #[cfg(test)]
+    pub(crate) fn drain_native_open_jobs(&mut self) {
+        let deadline = Instant::now() + Duration::from_secs(15);
+        while !self.native_open_jobs.is_empty() && Instant::now() < deadline {
+            self.take_native_open_jobs(Instant::now());
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn wait_native_open_workers_done(&self) {
+        let deadline = Instant::now() + Duration::from_secs(15);
+        while self.native_open_jobs.iter().any(|j| j.job.running()) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    /// A saved native session, in its tab: opens immediately with "Opening" while the single
+    /// off-thread worker resolves exact file, effective folder, endpoint + fingerprint, and loads
+    /// history (L11).
+    pub(crate) fn open_native_session(
+        &mut self,
+        folder: &Path,
+        session: String,
+        model: Option<String>,
+    ) -> Result<u64, String> {
+        self.start_native_open_job(
+            session,
+            folder,
+            None,
+            false,
+            false,
+            false,
+            None,
+            None,
+            None,
+            model,
+            None,
+            None,
+            None,
+            None,
+            Vec::new(),
+            Default::default(),
+            false,
+            None,
+            true,
+        )
+    }
+
+    /// Like [`Self::open_native_session`], driving the real off-thread worker to completion and
+    /// returning `Ok(tab_id)` once the session is loaded or `Err(reason)` if refused or awaiting
+    /// endpoint selection.
+    #[cfg(test)]
+    pub(crate) fn open_native_session_sync(
+        &mut self,
+        folder: &Path,
+        session: String,
+        model: Option<String>,
+    ) -> Result<u64, String> {
+        let id = self.open_native_session(folder, session.clone(), model)?;
+        self.drain_native_open_jobs();
+        if self.tabs.get(id).is_some_and(|t| t.native.as_ref().is_some_and(|n| n.session == session)) {
+            Ok(id)
+        } else if let Some(front) = self.pending_native_endpoints.iter().find(|p| p.session == session) {
+            Err(front.reason.clone())
+        } else {
+            Err(self
+                .info
+                .as_ref()
+                .map(|i| i.message().to_owned())
+                .unwrap_or_else(|| "The session was not opened.".into()))
+        }
+    }
+
+    /// Restores a saved native tab row through the single off-thread session opener (Blockers 1–3, L11):
+    /// refuses to recreate a deleted history (`allow_unwritten = hasHistory == Some(false)`),
+    /// queues competing endpoint choices in `pending_native_endpoints`, and keeps drafts on
+    /// refusal or cancellation.
+    pub(crate) fn restore_native_via_resolver(
+        &mut self,
+        item: crate::resume_tabs::Entry,
+        native: NativeTab,
+        draft: Option<DraftText>,
+        unsent: Vec<crate::opencode_chat::types::Unsent>,
+    ) -> Result<Option<u64>, String> {
+        let unresolved = native.endpoint.is_empty() || native.model.is_empty();
+        let allow_unwritten = !unresolved && item.native_has_history == Some(false);
+        let explicit_file = item.native_history_file.clone();
+        let saved_cwd = item.cwd.clone();
+        let saved_folder_id = item.native_folder_id.clone();
+        let explicit_endpoint = (!native.endpoint.is_empty()).then(|| native.endpoint.clone());
+        let model_hint = (!native.model.is_empty()).then(|| native.model.clone());
+        let requests = item.native_requests.clone();
+        let active = item.active;
+        let session = native.session.clone();
+        let template = (!unresolved).then_some(native);
+        match self.start_native_open_job(
+            session,
+            &saved_cwd,
+            explicit_file,
+            false,
+            allow_unwritten,
+            false,
+            (!unresolved).then(|| saved_cwd.clone()),
+            saved_folder_id,
+            explicit_endpoint,
+            model_hint,
+            None,
+            template,
+            Some(Box::new(item)),
+            draft,
+            unsent,
+            requests,
+            active,
+            None,
+            true,
+        ) {
+            Ok(id) => Ok(Some(id)),
+            Err(_) if matches!(self.menu, Some((crate::state::MenuKind::NativeEndpoint, _))) => Ok(None),
+            Err(why) => Err(why),
+        }
+    }
+
+    /// Moves a closed native session to `target_folder` through the single off-thread session
+    /// opener with strict exclusive lock verification (Blockers 6, L11).
+    pub(crate) fn move_closed_native_session(&mut self, _now: Instant, id: &str, target_folder: &Path) {
+        let Some(&i) = self.by_id.get(id) else { return };
+        if !self.sessions[i].is_native() {
+            return;
+        }
+        if !self.source.is_demo() && !target_folder.is_dir() {
+            return self.warn("Folder not found", target_folder.display().to_string());
+        }
+        let file = self.sessions[i].file.clone();
+        let current = self.sessions[i].cwd.clone();
+        let model = self.sessions[i].model.clone();
+        if let Err(why) = self.start_native_open_job(
+            id.to_owned(),
+            target_folder,
+            (!self.source.is_demo()).then_some(file),
+            true,
+            false,
+            true,
+            Some(current.clone()),
+            None,
+            None,
+            model,
+            Some((current, target_folder.to_path_buf())),
+            None,
+            None,
+            None,
+            Vec::new(),
+            Default::default(),
+            false,
+            None,
+            true,
+        ) && !matches!(self.menu, Some((crate::state::MenuKind::NativeEndpoint, _)))
+        {
+            self.error("The session was not moved", why);
+        }
     }
 
     /// The `/sessions` picker of native tab `tab_id` chose `target`, or a new session (`None`): a
-    /// new one starts on the tab's endpoint, model and switch; a saved one opens in its own tab.
+    /// new one starts on the tab's endpoint, model and switch; a saved one opens in its own tab
+    /// through the single session-open resolver (Cause C, B10).
     pub(crate) fn open_from_native_picker(
         &mut self,
         tab_id: u64,
@@ -959,16 +3556,13 @@ impl AppState {
                 self.open_native_agent_tab(&folder, Some(fresh), None)
             }
             Some(target) => {
-                let model = match &self.source {
-                    crate::source::Source::Real(roots) => crate::list::native::last_model(
-                        &claude_switch_core::config::native_history(roots, &folder, &target.id),
-                    ),
-                    crate::source::Source::Demo => None,
-                };
-                self.open_native_session(&folder, target.id, model)
+                let _ = self.refresh_marks();
+                let effective_folder = self.effective_native_folder(&target.id, &folder);
+                self.open_native_session(&effective_folder, target.id, None)
             }
         };
         match opened {
+            Err(_) if self.menu.as_ref().is_some_and(|(k, _)| *k == crate::state::MenuKind::NativeEndpoint) => {}
             Err(why) => self.error("The session was not opened", why),
             Ok(_) => {
                 if let Some(pane) = self.tabs.get_mut(tab_id).and_then(|t| t.opencode_chat.as_mut()) {
@@ -978,12 +3572,163 @@ impl AppState {
         }
     }
 
+    /// Opens a copy of a native session from history: creates a fresh `ses_...` id with the
+    /// source's effective conversation history (replaying undo/compaction, omitting live work),
+    /// writes it under its own writer lock, records parent lineage, and opens it in a native tab (L4).
+    pub fn copy_native_session(&mut self, now: Instant, id: &str) {
+        let Some(source) = self.by_id.get(id).and_then(|&i| self.sessions.get(i)).filter(|s| s.is_native()).cloned()
+        else {
+            return;
+        };
+        if self.ambiguous_ids.contains(&id.to_ascii_lowercase()) {
+            self.warn(
+                "Could not copy session",
+                "Multiple native transcripts share this session id. Nothing was copied.".into(),
+            );
+            return;
+        }
+        let title = self.title_of(&source).to_owned();
+        let copy_title = format!("{title} · copy");
+        let new_id = crate::opencode_chat::new_session_id();
+        if self.source.is_demo() {
+            let mut copy = source.clone();
+            copy.id = new_id.clone();
+            copy.title = copy_title.clone();
+            copy.grouping.parent = Some(source.id.clone());
+            self.marks.set_parent(&new_id, &source.id);
+            self.marks.rename(&new_id, &copy.file, &copy_title);
+            self.sessions.insert(0, copy);
+            self.by_id = self.sessions.iter().enumerate().map(|(i, s)| (s.id.clone(), i)).collect();
+            self.rebuild_view();
+            if let Err(why) = self.open_native_session(&source.cwd, new_id, source.model) {
+                self.error("Could not open copy", why);
+            } else {
+                self.toast(format!("Opened a copy of \u{201c}{title}\u{201d}"), now);
+            }
+            return;
+        }
+        let crate::source::Source::Real(roots) = &self.source else { return };
+        if self.compact.copy_job.is_some() {
+            return;
+        }
+        let roots = roots.clone();
+        // If open in this window, validate readiness and get its exact `History` path (Blocker 4).
+        let open_live = if let Some(tab_id) = self.native_tab_of(id).map(|t| t.id) {
+            if let Err(why) = self.prepare_native_handover_source(id, Some(tab_id), Some(source.clone())) {
+                self.warn("Could not copy session", why);
+                return;
+            }
+            let file = self.native_session(tab_id).and_then(|s| s.history_path());
+            let folder = self.tabs.get(tab_id).and_then(|t| t.folder.clone()).unwrap_or_else(|| source.cwd.clone());
+            file.map(|f| (f, folder))
+        } else {
+            None
+        };
+        // Run exact-file/folder resolution, closed-session lock acquisition, and effective-history
+        // copy off the window thread (Blockers 2–4, L11).
+        if let Ok(job) = Job::start(self.wake_fn(), move |_, _| {
+            let (source_file, cwd, open_in_window) = if let Some((file, folder)) = open_live {
+                (file, folder, true)
+            } else {
+                let (file, folder) = resolve_native_file_and_folder(&roots, &source.id, &source.cwd)?;
+                (file, folder, false)
+            };
+            let target = claude_switch_core::config::native_history(&roots, &cwd, &new_id);
+            let _source_lock = if open_in_window {
+                None
+            } else {
+                Some(claude_switch_core::native_lock::try_lock(&source_file).map_err(|e| e.to_string())?)
+            };
+            claude_switch_agent::history::History::copy_effective(
+                &source_file,
+                &target,
+                &new_id,
+                &source.id,
+                &cwd,
+                source.model.as_deref(),
+            )
+            .map_err(|err| format!("Could not write the copy: {err}"))?;
+            drop(_source_lock);
+            Ok(crate::compact_dialog::NativeCopyDone { source, title, copy_title, new_id, cwd, target })
+        }) {
+            self.compact.copy_job = Some(job);
+        } else {
+            self.error("Could not copy session", "Could not start the copy worker.".into());
+        }
+    }
+
+    /// Completes an off-thread native "Open a copy" worker on the window thread (L11).
+    pub(crate) fn take_native_copy_job(&mut self, now: Instant) -> bool {
+        let Some(job) = &self.compact.copy_job else { return false };
+        match crate::state::poll_job(job) {
+            crate::state::PollJob::Done(Ok(done)) => {
+                self.compact.copy_job = None;
+                let mut copy_session = done.source.clone();
+                copy_session.id = done.new_id.clone();
+                copy_session.file = done.target.clone();
+                copy_session.cwd = done.cwd.clone();
+                copy_session.title = done.copy_title.clone();
+                copy_session.grouping.parent = Some(done.source.id.clone());
+                let _ = self.marks.set_parent(&done.new_id, &done.source.id);
+                self.marks.rename(&done.new_id, &done.target, &done.copy_title);
+                self.save_marks();
+                self.sessions.insert(0, copy_session);
+                self.by_id = self.sessions.iter().enumerate().map(|(i, s)| (s.id.clone(), i)).collect();
+                self.all_groups = claude_switch_core::sessions::group_by_folder(&self.sessions);
+                self.rebuild_view();
+                match self.open_native_session(&done.cwd, done.new_id, done.source.model) {
+                    Ok(_) => self.toast(format!("Opened a copy of \u{201c}{}\u{201d}", done.title), now),
+                    Err(_) if self.menu.as_ref().is_some_and(|(k, _)| *k == crate::state::MenuKind::NativeEndpoint) => {
+                    }
+                    Err(why) => self.error("Could not open copy", why),
+                }
+                true
+            }
+            crate::state::PollJob::Done(Err(why)) => {
+                self.compact.copy_job = None;
+                self.warn("Could not copy session", why);
+                true
+            }
+            crate::state::PollJob::Panicked => {
+                self.compact.copy_job = None;
+                self.error("Could not copy session", "The copy worker stopped unexpectedly.".into());
+                true
+            }
+            crate::state::PollJob::Pending => false,
+        }
+    }
+
+    pub(crate) fn native_transcript(&self, id: &str) -> Option<PathBuf> {
+        // Blocker 4: for an open session, ALWAYS use its own `History::path()`, never rebuild.
+        if let Some(path) =
+            self.native_tab_of(id).and_then(|t| self.native_session(t.id)).and_then(|s| s.history_path())
+        {
+            return Some(path);
+        }
+        if let Some(&i) = self.by_id.get(id)
+            && self.sessions[i].is_native()
+            && self.sessions[i].file.is_file()
+        {
+            return Some(self.sessions[i].file.clone());
+        }
+        let crate::source::Source::Real(roots) = &self.source else { return None };
+        locate_exact_native_file(roots, id).ok().flatten()
+    }
+
     /// Lists the saved native sessions of `folder` for a tab's `/sessions` picker, newest first.
     fn native_lister(&self, folder: &Path) -> Option<crate::native_chat::Lister> {
         let crate::source::Source::Real(roots) = &self.source else { return None };
         let (roots, folder) = (roots.clone(), folder.to_path_buf());
+        let fallback_marks = self.marks.clone();
         Some(Arc::new(move || {
-            crate::list::native::index(&roots).into_iter().filter(|r| r.folder == folder).map(|r| r.summary).collect()
+            // Read current marks from disk on each invocation so sessions moved in or out of
+            // `folder` after this tab opened are never listed under their stale folder (B10).
+            let marks = claude_switch_core::marks::Marks::load(&roots).unwrap_or_else(|_| fallback_marks.clone());
+            crate::list::native::index(&roots)
+                .into_iter()
+                .filter(|r| marks.folder(&r.summary.id).map(Path::new).unwrap_or(&r.folder) == folder)
+                .map(|r| r.summary)
+                .collect()
         }))
     }
 
@@ -994,6 +3739,26 @@ impl AppState {
             .iter()
             .find(|e| e.name == name)
             .cloned()
+            .or_else(|| {
+                (self.source.is_demo() && name == "Gateway").then(|| Endpoint {
+                    name: "Gateway".into(),
+                    format: NativeFormat::Anthropic,
+                    base_url: "http://demo.invalid".into(),
+                    models: vec![
+                        claude_switch_core::config::NativeModel {
+                            id: "claude-sonnet-4-6".into(),
+                            context_window: Some(200_000),
+                            ..Default::default()
+                        },
+                        claude_switch_core::config::NativeModel {
+                            id: "gpt-5.4".into(),
+                            context_window: Some(272_000),
+                            ..Default::default()
+                        },
+                    ],
+                    ..Default::default()
+                })
+            })
             .ok_or_else(|| format!("The endpoint {name} is no longer in Settings › Native agent."))
     }
 
@@ -1030,10 +3795,15 @@ impl AppState {
         self.opencode_chat_wake()();
     }
 
-    /// Reconcile marks on the window thread after publication or a key change.
+    /// Reconcile marks on the window thread after publication or a key change, and mirror the
+    /// native goal ring state onto each tab for the tab strip.
     fn mask_native_goals(&mut self) {
         let mut save = false;
-        for live in self.native_lives.values_mut() {
+        for (&id, live) in &mut self.native_lives {
+            let ring = live.meter.goal.lock().unwrap().as_ref().map(|g| g.active);
+            if let Some(tab) = self.tabs.get_mut(id) {
+                tab.native_goal_ring = ring;
+            }
             let Some(session) = live.meter.session() else { continue };
             let revision = session.mask_revision();
             if live.goal_revision == Some(revision) {
@@ -1063,7 +3833,7 @@ impl AppState {
         draft: Option<DraftText>,
         unsent: Vec<crate::opencode_chat::types::Unsent>,
         handover: bool,
-        summary: Option<(&Written, Arc<AtomicBool>)>,
+        summary: Option<(&Written, Arc<AtomicBool>, bool)>,
         previous: Option<&claude_switch_agent::Session>,
     ) -> Result<NativeParts, String> {
         self.native_pane_with_session(folder, native, draft, unsent, handover, summary, previous, None, None)
@@ -1077,12 +3847,86 @@ impl AppState {
         folder: &Path,
         native: &NativeTab,
         draft: Option<DraftText>,
-        mut unsent: Vec<crate::opencode_chat::types::Unsent>,
+        unsent: Vec<crate::opencode_chat::types::Unsent>,
         handover: bool,
-        summary: Option<(&Written, Arc<AtomicBool>)>,
+        summary: Option<(&Written, Arc<AtomicBool>, bool)>,
         previous: Option<&claude_switch_agent::Session>,
         preview: Option<claude_switch_agent::Session>,
         carried_cost: Option<crate::opencode_chat::panels::ContextUsage>,
+    ) -> Result<NativeParts, String> {
+        self.native_pane_full_mode(
+            folder,
+            None,
+            native,
+            draft,
+            unsent,
+            handover,
+            summary,
+            previous,
+            preview,
+            carried_cost,
+            false,
+            false,
+            true,
+            true,
+        )
+    }
+
+    /// Full pane constructor accepting an exact validated `exact_file` (never reconstructing from
+    /// `cwd` for existing opens), `sync_open` (load history synchronously), `require_writer`
+    /// (refuse read-only sessions for moves), and `reuse_prompt` (false when changing folders so
+    /// the new folder's instructions and project memory load fresh).
+    #[allow(clippy::too_many_arguments)]
+    fn native_pane_full(
+        &mut self,
+        folder: &Path,
+        exact_file: Option<PathBuf>,
+        native: &NativeTab,
+        draft: Option<DraftText>,
+        unsent: Vec<crate::opencode_chat::types::Unsent>,
+        handover: bool,
+        summary: Option<(&Written, Arc<AtomicBool>, bool)>,
+        previous: Option<&claude_switch_agent::Session>,
+        preview: Option<claude_switch_agent::Session>,
+        sync_open: bool,
+        require_writer: bool,
+        reuse_prompt: bool,
+    ) -> Result<NativeParts, String> {
+        self.native_pane_full_mode(
+            folder,
+            exact_file,
+            native,
+            draft,
+            unsent,
+            handover,
+            summary,
+            previous,
+            preview,
+            None,
+            sync_open,
+            require_writer,
+            reuse_prompt,
+            true,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn native_pane_full_mode(
+        &mut self,
+        folder: &Path,
+        exact_file: Option<PathBuf>,
+        native: &NativeTab,
+        draft: Option<DraftText>,
+        mut unsent: Vec<crate::opencode_chat::types::Unsent>,
+        handover: bool,
+        summary: Option<(&Written, Arc<AtomicBool>, bool)>,
+        previous: Option<&claude_switch_agent::Session>,
+        preview: Option<claude_switch_agent::Session>,
+        carried_cost: Option<crate::opencode_chat::panels::ContextUsage>,
+        sync_open: bool,
+        require_writer: bool,
+        reuse_prompt: bool,
+        allow_create: bool,
     ) -> Result<NativeParts, String> {
         let endpoint = self.endpoint(&native.endpoint)?;
         let saved_key = !endpoint.chatgpt && endpoint.key_env.is_none() && !self.source.is_demo();
@@ -1100,7 +3944,13 @@ impl AppState {
         };
         config.context_window = self.effective_window_for(&endpoint, &native.model);
         config.cwd = folder.to_path_buf();
-        config.rules = self.native_rules(folder, native).shared();
+        #[cfg(test)]
+        {
+            config.gather_delay = self.test_gather_delay;
+        }
+        let (built_rules, uncertain_rules) = self.native_rules_checked(folder, native);
+        config.rules = built_rules.shared();
+        self.note_disabled_uncertain_rules(folder, uncertain_rules);
         config.shell_env_remove = self.native_env_remove();
         config.private_folders = self.native_private_folders();
         // The user's global instructions and skills; the demo reads nobody's files.
@@ -1110,8 +3960,9 @@ impl AppState {
             config.own_folder = Some(claude_switch_core::config::native_folder(roots));
             config.global = crate::dialogs::native_global(&self.config.native_instructions);
         }
-        // The same conversation on another model: the prompt it opened with, read where it was.
-        if let Some(previous) = previous {
+        // The same conversation on another model in the same folder: reuse the prompt it opened
+        // with; moving to a DIFFERENT folder (`!reuse_prompt`) loads the new folder's instructions.
+        if reuse_prompt && let Some(previous) = previous {
             previous.reuse_prompt(&mut config);
         }
         self.import_native_mcp();
@@ -1136,12 +3987,17 @@ impl AppState {
         // demo's fork, or a handover's (running work and servers move into it at once) is made
         // here.
         let file = match &self.source {
-            crate::source::Source::Real(roots) => {
-                Some(claude_switch_core::config::native_history(roots, folder, &native.session))
-            }
+            crate::source::Source::Real(roots) => Some(exact_file.unwrap_or_else(|| {
+                claude_switch_core::config::native_history(
+                    roots,
+                    self.marks.native_origin(&native.session).unwrap_or(folder),
+                    &native.session,
+                )
+            })),
             crate::source::Source::Demo => None,
         };
-        let background = file.is_some() && previous.is_none() && preview.is_none() && !handover && summary.is_none();
+        let background =
+            !sync_open && file.is_some() && previous.is_none() && preview.is_none() && !handover && summary.is_none();
         let opening_model =
             ModelRef { provider: endpoint.name.clone(), id: native.model.clone(), variant: native.effort.clone() };
         let limit_native = native.clone();
@@ -1164,6 +4020,7 @@ impl AppState {
         // key, the client and what keeps the key out change together from the first request.
         let key_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let flag = key_flag.clone();
+        let opening_unsent = unsent.clone();
         // Callable more than once.
         let make = move |previous: Option<&claude_switch_agent::Session>,
                          preview: Option<claude_switch_agent::Session>|
@@ -1176,7 +4033,12 @@ impl AppState {
                 key_loader.clone(),
                 previous,
                 preview,
+                allow_create,
+                require_writer,
             )?;
+            if require_writer && !session.has_exclusive_lock() {
+                return Err("Exclusive file locking is required for this operation and could not be acquired.".into());
+            }
             session.share_key_change_flag(flag.clone());
             // Preparing publishes the session only after this opening worker
             // has registered the credential. Dispatch rechecks the binding.
@@ -1209,11 +4071,15 @@ impl AppState {
         };
         let port: Box<dyn Port> = if background {
             let again = make.clone();
-            let port =
-                preparing::Preparing::start(wake.clone(), meter.clone(), opening_model, opening_models, move || {
-                    again(None, None)
-                })
-                .map_err(|e| e.to_string())?;
+            let port = preparing::Preparing::start(
+                wake.clone(),
+                meter.clone(),
+                opening_model,
+                opening_models,
+                opening_unsent,
+                move || again(None, None),
+            )
+            .map_err(|e| e.to_string())?;
             wake();
             Box::new(port)
         } else {
@@ -1234,12 +4100,12 @@ impl AppState {
         pane.set_native();
         pane.enable_files(private_folders);
         let mut pane: Box<dyn ChatPane> = Box::new(pane);
-        let handover_changed = summary.as_ref().map(|(_, flag)| flag.clone());
-        if let Some((summary, invalidated)) = summary {
+        let handover_changed = summary.as_ref().map(|(_, flag, _)| flag.clone());
+        if let Some((summary, invalidated, arm)) = summary {
             // A handover goes on by itself only where it was written for: the new session must
             // be the same destination, or it stays in the outgoing list for review.
             let session = meter.session().ok_or("The new session was closed.")?;
-            if session.can_arm_summary(summary) {
+            if arm && session.can_arm_summary(summary) {
                 let record = crate::opencode_chat::types::Unsent::handover(summary.text.clone());
                 let live = Arc::downgrade(&meter);
                 let opened = endpoint.clone();
@@ -1271,22 +4137,62 @@ impl AppState {
         if self.window_focused {
             pane.focus(Instant::now(), true);
         }
-        Ok((pane, Live { meter, endpoint: Some(endpoint), key_changed, handover_changed, rules, ..Live::default() }))
+        let live = if let Some(session) = meter.session() {
+            Live::from_session(&session, meter, Some(endpoint), saved_key, handover_changed)
+        } else {
+            Live::for_preparing(meter, Some(endpoint), key_changed, handover_changed, rules)
+        };
+        Ok((pane, live))
     }
 
-    /// The native tab's menu: no terminal, picker or flip, as OpenCode's has.
+    /// The native tab's menu: matches Claude Code tabs where applicable, plus native controls.
     pub(crate) fn native_tab_menu_items(&self, id: u64) -> Vec<mdshared_ui::menu::Item<u32>> {
         use crate::text_hint::TextHint as _;
         use mdshared_ui::menu::Item;
         let writing = self.native_lives.get(&id).is_some_and(Live::writing);
-        let native = self.tabs.get(id).and_then(|t| t.native.as_ref());
-        let mut items = self.goal_tab_items(id, crate::tabcontrols::GOAL);
+        let tab = self.tabs.get(id);
+        let native = tab.and_then(|t| t.native.as_ref());
+        let folder = tab.and_then(|t| t.folder.as_deref());
+        let point_hint = tab
+            .and_then(|t| t.auto.point)
+            .map_or_else(|| "setting".to_owned(), crate::auto_handover::point_short_label);
+        let ready = native.is_some();
+        let mut items = vec![
+            Item::new(crate::tabcontrols::COMPACT, "Hand over as…").enabled(ready && !writing),
+            Item::new(crate::tabcontrols::HANDOVER_POINT, "Hand over at…").text_hint(point_hint).enabled(ready),
+            Item::new(NATIVE_COMPACT, "Compact this conversation").enabled(ready && !writing && !self.source.is_demo()),
+            Item::new(NATIVE_HANDOVER, "Hand over to a new session")
+                .enabled(ready && !writing && !self.source.is_demo()),
+            Item::new(NATIVE_MOVE_FOLDER, "Continue in another folder…").enabled(ready && folder.is_some() && !writing),
+            Item::new(crate::tabcontrols::OPEN_FOLDER, "Open working folder")
+                .enabled(self.tab_folder(id).is_some())
+                .sep(),
+            Item::new(crate::tabcontrols::FIND, "Find…").hint("Ctrl+Shift+F"),
+        ];
+        let mut goal = self.goal_tab_items(id, crate::tabcontrols::GOAL);
+        if let Some(first) = goal.first_mut() {
+            first.separator_before = true;
+        }
+        items.extend(goal);
         items.extend([
-            Item::new(NATIVE_WORKTREE, "New native tab in a worktree…").enabled(self.tab_folder(id).is_some()),
-            Item::new(NATIVE_COMPACT, "Compact this conversation").enabled(!writing && !self.source.is_demo()),
-            Item::new(NATIVE_HANDOVER, "Hand over to a new session").enabled(!writing && !self.source.is_demo()),
+            Item::new(NATIVE_WORKTREE, "New native tab in a worktree…")
+                .enabled(ready && self.tab_folder(id).is_some())
+                .sep(),
             Item::new(NATIVE_EDITS, "Allow edits in this folder without asking")
-                .checked(native.is_some_and(|n| n.edits)),
+                .enabled(ready)
+                .checked(native.is_some_and(|n| n.edits))
+                .sep(),
+            Item::new(NATIVE_ALL_TOOLS, "Allow all tools in this folder without asking")
+                .enabled(ready && folder.and_then(Path::to_str).is_some())
+                .checked(
+                    self.native_lives.get(&id).is_some_and(|l| l.session_all_tools)
+                        || folder.is_some_and(|f| {
+                            self.config.native_agent.rules.iter().any(|r| {
+                                !r.disabled && r.kind == NativeRuleKind::AllTools && r.pattern == "*" && r.holds_in(f)
+                            })
+                        }),
+                ),
+            Item::new(100_040, "Commands can run unasked outside any sandbox.").enabled(false),
         ]);
         items.extend(auto_menu(
             claude_switch_agent::sandbox::available(),
@@ -1294,14 +4200,207 @@ impl AppState {
             native.is_some_and(|n| n.network),
         ));
         items.extend([
-            Item::new(crate::tabcontrols::OPEN_FOLDER, "Open working folder")
-                .enabled(self.tab_folder(id).is_some())
-                .sep(),
             Item::new(crate::tabcontrols::RENAME, "Rename tab…").sep(),
             Item::new(crate::tabcontrols::CLOSE, "Close").text_hint("ends its turn"),
             Item::new(crate::tabcontrols::CLOSE_OTHERS, "Close others").enabled(self.tabs.list.len() > 1),
         ]);
         items
+    }
+
+    /// Returns true if any background shell (including ordinary non-MCP shells) or subagent is
+    /// still running in native tab `tab_id` (B8).
+    fn native_tab_has_background_work(&self, tab_id: u64) -> bool {
+        if self
+            .tabs
+            .get(tab_id)
+            .and_then(|t| t.opencode_chat.as_ref())
+            .is_some_and(|p| p.running() || p.background_running())
+        {
+            return true;
+        }
+        if let Some(session) = self.native_session(tab_id) {
+            if session.shells().iter().any(|s| s.ended.is_none()) {
+                return true;
+            }
+            if session.children().iter().any(|c| c.ended_ms.is_none()) {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Moves an open native tab to `folder` (Blockers 5, 6, 7): only while completely idle and
+    /// holding a real OS exclusive lock; saves the mark FIRST, then swaps through
+    /// [`Self::replace_native_tab`] (`ReplaceKind::FolderMove`). If replacement fails, `reopen_file`
+    /// never closes the old writer, so restoring the saved mark leaves the old tab, pane, draft,
+    /// side question, and live writer 100% untouched.
+    pub(crate) fn move_open_native_tab(&mut self, now: Instant, tab_id: u64, folder: &Path) {
+        if !self.source.is_demo() && !folder.is_dir() {
+            return self.warn("Folder not found", folder.display().to_string());
+        }
+        let Some(live) = self.native_lives.get(&tab_id) else { return };
+        if live.writing()
+            || !live.meter.idle.load(Ordering::Relaxed)
+            || live.meter.has_running_calls()
+            || !live.meter.session_at_rest()
+            || self.model_switch_blocked(tab_id, live)
+            || self.native_tab_has_background_work(tab_id)
+        {
+            return self.warn(
+                "Wait for the tab to be idle",
+                "Finish the current turn and background work (including running shells) before changing the working folder."
+                    .into(),
+            );
+        }
+        let Some(tab) = self.tabs.get(tab_id) else { return };
+        let (Some(native), Some(old_folder)) = (tab.native.clone(), tab.folder.clone()) else { return };
+        if old_folder == folder {
+            return;
+        }
+        if self.marks_read_only {
+            return self.error(
+                "Could not change folder",
+                "Session marks are read-only right now; cannot persist the folder change.".into(),
+            );
+        }
+        if self.ambiguous_ids.contains(&native.session.to_ascii_lowercase()) {
+            return self.warn(
+                "Duplicate session id",
+                "Multiple native transcripts share this session id. Nothing was moved.".into(),
+            );
+        }
+        let old_session = self.native_session(tab_id);
+        let exact_file = if let crate::source::Source::Real(roots) = &self.source {
+            let Some(session) = &old_session else {
+                return self.warn(
+                    "Wait for the tab to finish opening",
+                    "Finish opening this session before changing the working folder.".into(),
+                );
+            };
+            // Blocker 6: require a REAL OS exclusive lock (never the unsupported-FS fallback).
+            if !session.has_exclusive_lock() {
+                return self.error(
+                    "Could not change folder",
+                    "Exclusive file locking is not active on this session; cannot move without exclusive ownership."
+                        .into(),
+                );
+            }
+            let (ambiguous, partial) = claude_switch_core::sessions::ambiguous_native_ids(roots);
+            if partial || ambiguous.contains(&native.session.to_ascii_lowercase()) {
+                return self.warn(
+                    "Duplicate session id",
+                    "Multiple native transcripts share this session id (or native folders could not be read). Nothing was moved."
+                        .into(),
+                );
+            }
+            if let Err(why) = session.prepare_history_read() {
+                return self.error("Could not change folder", why);
+            }
+            // Blocker 4: always use the live session's exact `History::path()`, never rebuild.
+            match session.history_path() {
+                Some(path) => Some(path),
+                None => return self.error("Could not change folder", "This session has no history file.".into()),
+            }
+        } else {
+            None
+        };
+        // Validate endpoint identity and full client config BEFORE touching marks or writer.
+        if !self.source.is_demo() {
+            let endpoint = match self.bound_endpoint(&self.native_lives[&tab_id]).cloned() {
+                Ok(e) => e,
+                Err(why) => return self.error("Could not change folder", why),
+            };
+            if let Err(why) = config_for(&self.source, &endpoint, &native.model, native.effort.as_deref()) {
+                return self.error("Could not change folder", why);
+            }
+        }
+
+        // Clear folder-specific tab permissions so folder A's grants NEVER travel to folder B (B9).
+        let next_native = NativeTab { edits: false, auto: false, network: false, ..native.clone() };
+        let origin = self.marks.native_origin(&native.session).unwrap_or(&old_folder).to_owned();
+        // Read draft/unsent/handover NON-DESTRUCTIVELY while the old pane stays live.
+        let (draft, unsent, handover) = {
+            let tab = self.tabs.get(tab_id).unwrap();
+            let draft = tab.opencode_chat.as_ref().and_then(|p| p.draft());
+            let unsent = tab.opencode_chat.as_ref().map(|p| p.attach().unsent).unwrap_or_default();
+            let handover = tab.opencode_chat.as_ref().is_some_and(|p| p.handover_armed());
+            (draft, unsent, handover)
+        };
+
+        // Blocker 5: save the mark FIRST before touching the writer or tab. If mark persistence
+        // fails, neither the tab nor its writer was touched at all!
+        let prev_folder = self.marks.folder(&next_native.session).map(str::to_owned);
+        let prev_origin = self.marks.native_origin(&next_native.session).map(Path::to_path_buf);
+        let saved_mark_file = if let Some(file) = &exact_file {
+            if !self.edit_marks(|st| st.marks.move_native(&next_native.session, file, &origin, folder)) {
+                return;
+            }
+            Some(file.clone())
+        } else {
+            None
+        };
+
+        // Transfer exclusive writer atomically via `previous = old_session.as_deref()`.
+        // `History::replace_writer` closes `old.writer` ONLY AFTER the replacement succeeds; on
+        // failure, revert the mark explicitly and leave the old tab + writer 100% untouched.
+        let built = self.native_pane_full_mode(
+            folder,
+            exact_file,
+            &next_native,
+            draft,
+            unsent,
+            handover,
+            None,
+            old_session.as_deref(),
+            None,
+            None,
+            true,
+            true,
+            false,
+            false,
+        );
+        match built {
+            Ok((pane, new_live)) => {
+                if let Err(why) = self.replace_native_tab(
+                    tab_id,
+                    next_native.clone(),
+                    pane,
+                    new_live,
+                    crate::native_chat::ReplaceKind::FolderMove { folder: folder.to_path_buf() },
+                ) {
+                    if let Some(file) = &saved_mark_file {
+                        let _ = self.edit_marks(|st| {
+                            st.marks.revert_native_move(
+                                &next_native.session,
+                                file,
+                                prev_folder.as_deref(),
+                                prev_origin.as_deref(),
+                            )
+                        });
+                    }
+                    return self.error("Could not reopen in the new folder", why);
+                }
+                if let Some(&i) = self.by_id.get(&next_native.session) {
+                    self.sessions[i].cwd = folder.to_path_buf();
+                    self.all_groups = claude_switch_core::sessions::group_by_folder(&self.sessions);
+                    self.rebuild_view();
+                }
+                self.toast(format!("Continued in {}", claude_switch_core::sessions::folder_name(folder)), now);
+            }
+            Err(why) => {
+                if let Some(file) = &saved_mark_file {
+                    let _ = self.edit_marks(|st| {
+                        st.marks.revert_native_move(
+                            &next_native.session,
+                            file,
+                            prev_folder.as_deref(),
+                            prev_origin.as_deref(),
+                        )
+                    });
+                }
+                self.error("Could not reopen in the new folder", why);
+            }
+        }
     }
 
     fn native_writer(
@@ -1401,35 +4500,33 @@ impl AppState {
     /// Claude (Haiku) on the current account. When neither writes it (no Claude account in Switch,
     /// no Claude Code), the tab's own model does; its endpoint already has the conversation.
     fn native_summary_job(&self, id: u64, in_place: bool, automatic: bool) -> Result<Option<SummaryJob>, String> {
-        let tab = self.tabs.get(id).ok_or("The tab was closed.")?;
-        let native = tab.native.clone().ok_or("Not a native tab.")?;
-        let folder = tab.folder.clone().ok_or("The tab has no folder.")?;
+        let _tab = self.tabs.get(id).ok_or("The tab was closed.")?;
         let crate::source::Source::Real(roots) = &self.source else {
             return Err("The demo writes no summary.".into());
         };
-        let basis = self.native_session(id).ok_or("The tab was closed.")?.prepare_history_read()?;
-        let file = claude_switch_core::config::native_history(roots, &folder, &native.session);
+        let owner = self.native_session(id).ok_or("The tab was closed.")?;
+        let basis = owner.prepare_history_read()?;
+        // Blocker 4: ALWAYS read from the live session's own `History` path, never rebuild from folder marks!
+        let file = owner.history_path().ok_or("The session has no history file.")?;
         let live = self.native_lives.get(&id).ok_or("The native tab was closed.")?;
         // The file's own end: another window's record since makes a summary wait.
-        if self
-            .native_session(id)
-            .and_then(|session| session.history_file())
-            .is_some_and(|history| !history.is_current().unwrap_or(false))
-        {
+        if owner.history_file().is_some_and(|history| !history.is_current().unwrap_or(false)) {
             live.meter.history_changed.store(true, Ordering::Relaxed);
             self.opencode_chat_wake()();
             return Ok(None);
         }
         let writer = Self::native_writer(roots, automatic, live.meter.clone());
-        let owner = self.native_session(id).ok_or("The tab was closed.")?;
         let variable = self.bound_endpoint(live)?.key_env.clone();
-        let signal = automatic.then(|| owner.idle_summary_cancel());
+        // Automatic summaries cancel on both Stop and Session::close; manual requested handovers
+        // survive Stop (`stop_blocks_automatic_summaries_and_a_requested_handover_goes_on`) and
+        // cancel on close.
+        let signal = if automatic { owner.idle_summary_cancel() } else { owner.close_cancel() };
         let guard = signal.clone();
         // Policy checks this immediately before each request, including retries.
-        let writer = writer.while_current(move || !guard.as_ref().is_some_and(|s| s.is_cancelled()));
+        let writer = writer.while_current(move || !guard.is_cancelled());
         let job = Job::start(self.wake_fn(), move |cancel, _| {
             use claude_switch_agent::compaction::{SUMMARY_FAILED, WRITER_CHANGED};
-            let stopped = || cancel.cancelled() || signal.as_ref().is_some_and(|s| s.is_cancelled());
+            let stopped = || cancel.cancelled() || signal.is_cancelled();
             for _ in 0..2 {
                 if stopped() {
                     return Err("Stopped.".into());
@@ -1441,7 +4538,7 @@ impl AppState {
                         .map_err(|e| format!("The conversation's file could not be read: {e}"))?;
                 let snapshot = owner.summary_snapshot()?;
                 let mut own = snapshot.owner().clone();
-                own.summary_cancel = signal.clone();
+                own.summary_cancel = Some(signal.clone());
                 let mut attempt = writer.clone();
                 // A changed environment key can see only the outside transcript.
                 if let Some(var) = variable.clone() {
@@ -1467,29 +4564,114 @@ impl AppState {
 
     /// Writes the handover of native tab `id` with the handover writer in Settings, off the window
     /// thread; it continues in the same tab once written ([`Self::take_native_handovers`]).
+    /// If the session is not yet at rest (parent running, permission ask open, or subagent active),
+    /// queues `handover_waiting` until `session_at_rest()` really succeeds or the user cancels.
     pub(crate) fn start_native_handover(&mut self, id: u64) {
-        if self.handover_waits_for_undo(id) {
+        if self.native_lives.get(&id).is_some_and(Live::writing) {
             return;
         }
-        if self.native_lives.get(&id).is_some_and(Live::writing) {
+        if self.handover_waits_for_undo(id) {
             return;
         }
         if self.source.is_demo() {
             self.toast("The demo writes no handover.".into(), Instant::now());
             return;
         }
+        if self.native_lives.get(&id).is_some_and(|l| l.meter.is_selection_invalid()) {
+            self.toast(HANDOVER_DESTINATION.into(), Instant::now());
+            return;
+        }
+        if self.native_session(id).is_some_and(|s| s.conversation().messages().is_empty() && !s.is_running()) {
+            self.toast("Nothing to hand over yet.".into(), Instant::now());
+            return;
+        }
+        let not_at_rest = !self.native_lives.get(&id).is_some_and(|l| l.meter.session_at_rest());
+        if not_at_rest && let Some(s) = self.native_session(id) {
+            s.handing_over(true);
+            let has_children = s.has_active_children();
+            let Some(live) = self.native_lives.get_mut(&id) else {
+                return;
+            };
+            live.handover_waiting = true;
+            live.meter.handover_waiting.store(true, Ordering::Release);
+            let msg = if has_children {
+                crate::native_chat::HANDOVER_WAITS_FOR_CHILDREN
+            } else {
+                crate::native_chat::HANDOVER_WAITS_FOR_TURN
+            };
+            self.toast(msg.into(), Instant::now());
+            self.opencode_chat_wake()();
+            return;
+        }
+        self.try_start_handover_now(id, false);
+    }
+
+    fn try_start_handover_now(&mut self, id: u64, from_waiting: bool) {
+        if self.native_lives.get(&id).is_some_and(Live::writing_summary) {
+            return;
+        }
+        if self.native_lives.get(&id).is_some_and(|l| l.meter.is_selection_invalid()) {
+            return;
+        }
+        if !self.native_lives.get(&id).is_some_and(|l| l.meter.session_at_rest()) {
+            return;
+        }
+        if self.native_session(id).is_some_and(|s| s.staged().is_some()) {
+            if !from_waiting {
+                self.handover_waits_for_undo(id);
+            }
+            return;
+        }
         match self.native_summary_job(id, false, false) {
-            Ok(None) => {}
+            Ok(None) => {
+                if let Some(live) = self.native_lives.get_mut(&id) {
+                    live.handover_waiting = false;
+                    live.meter.handover_waiting.store(false, Ordering::Release);
+                }
+                if let Some(s) = self.native_session(id) {
+                    s.handing_over(false);
+                }
+            }
             Ok(Some(summary)) => {
                 if let Some(s) = self.native_session(id) {
                     s.handing_over(true);
                 }
-                let live = self.native_lives.entry(id).or_default();
+                let Some(live) = self.native_lives.get_mut(&id) else {
+                    return;
+                };
+                live.handover_waiting = false;
+                live.meter.handover_waiting.store(false, Ordering::Release);
                 live.handover_changed = Some(Arc::default());
                 live.handover = Some(summary);
+                live.meter.writing.store(true, Ordering::Release);
                 self.toast("Writing the handover…".into(), Instant::now());
             }
-            Err(why) => self.error("The handover was not written", why),
+            Err(why) => {
+                // If a turn, ask, child, or staged undo raced with our check, keep the requested
+                // handover pending rather than dropping it.
+                let transient = !self.native_lives.get(&id).is_some_and(|l| l.meter.session_at_rest())
+                    || self.native_session(id).is_some_and(|s| s.staged().is_some())
+                    || why == "Wait for the turn to finish."
+                    || why == "A staged undo waits for Redo or the next message.";
+                if transient && let Some(s) = self.native_session(id) {
+                    s.handing_over(true);
+                    let Some(live) = self.native_lives.get_mut(&id) else {
+                        return;
+                    };
+                    live.handover_waiting = true;
+                    live.meter.handover_waiting.store(true, Ordering::Release);
+                    self.opencode_chat_wake()();
+                    return;
+                }
+                if let Some(live) = self.native_lives.get_mut(&id) {
+                    live.handover_waiting = false;
+                    live.meter.handover_waiting.store(false, Ordering::Release);
+                }
+                if let Some(s) = self.native_session(id) {
+                    s.handing_over(false);
+                }
+                self.error("The handover was not written", why);
+            }
         }
     }
 
@@ -1531,16 +4713,19 @@ impl AppState {
             self.opencode_chat_wake()();
             return;
         }
-        // An automatic compaction is automatic work: it starts only while that is admitted.
-        if point.is_some() && session.automatic().is_err() {
+        // An automatic compaction is automatic work: it starts only while that is admitted and no subagents run.
+        if point.is_some() && (session.automatic().is_err() || session.has_active_children()) {
             return;
         }
         match self.native_summary_job(id, true, point.is_some()) {
             Ok(None) => {}
             Ok(Some(summary)) => {
-                let live = self.native_lives.entry(id).or_default();
+                let Some(live) = self.native_lives.get_mut(&id) else {
+                    return;
+                };
                 live.compaction = Some(summary);
                 live.compaction_point = point;
+                live.meter.writing.store(true, Ordering::Release);
                 if point.is_none() {
                     self.toast("Compacting this conversation…".into(), now);
                 }
@@ -1591,6 +4776,7 @@ impl AppState {
         for id in &compacted {
             let Some(live) = self.native_lives.get_mut(id) else { continue };
             let Some((job, basis)) = live.compaction.take() else { continue };
+            live.meter.writing.store(live.writing_summary(), Ordering::Release);
             let result = match job.take() {
                 Some(Ok(text)) => Ok((text, basis)),
                 Some(Err(why)) => Err(format!("The conversation was not compacted: {why}")),
@@ -1619,10 +4805,14 @@ impl AppState {
             }
             self.check_native_points(now);
         }
-        !compacted.is_empty()
-            | self.take_written_native_handovers()
-            | self.take_native_forks()
-            | self.take_native_worktrees()
+        let handovers = self.take_written_native_handovers();
+        if handovers {
+            let now = Instant::now();
+            self.drain_opencode_chat_updates(now);
+            self.check_native_points(now);
+            self.opencode_chat_wake()();
+        }
+        !compacted.is_empty() | handovers | self.take_native_forks() | self.take_native_worktrees()
     }
 
     fn take_written_native_handovers(&mut self) -> bool {
@@ -1640,7 +4830,13 @@ impl AppState {
             .map(|(id, _)| *id)
             .collect();
         for id in &done {
-            let Some((job, basis)) = self.native_lives.get_mut(id).and_then(|l| l.handover.take()) else { continue };
+            let Some((job, basis)) = self.native_lives.get_mut(id).and_then(|l| {
+                let taken = l.handover.take();
+                l.meter.writing.store(l.writing_summary(), Ordering::Release);
+                taken
+            }) else {
+                continue;
+            };
             let source = self.native_session(*id);
             if self.handover_waits_for_undo(*id) {
                 if let Some(s) = source {
@@ -1686,7 +4882,8 @@ impl AppState {
     /// Native tab `id` goes on in a new session with the handover `summary` as its first message,
     /// written from the conversation as it was at `basis`.
     fn continue_native_here(&mut self, id: u64, summary: Written, basis: u64) -> Result<(), String> {
-        if self.bound_endpoint(self.native_lives.get(&id).ok_or("The native tab was closed.")?).is_err() {
+        let old_live = self.native_lives.get(&id).ok_or("The native tab was closed.")?;
+        if old_live.meter.is_selection_invalid() || self.bound_endpoint(old_live).is_err() {
             if let Some(pane) = self.tabs.get_mut(id).and_then(|t| t.opencode_chat.as_mut()) {
                 pane.hold_handover(Some(summary.text), HANDOVER_DESTINATION);
                 self.autosave_soon(Instant::now());
@@ -1696,7 +4893,30 @@ impl AppState {
         }
         let tab = self.tabs.get(id).ok_or("The tab was closed.")?;
         let (old, folder) = (tab.native.clone().ok_or("Not a native tab.")?, tab.folder.clone().ok_or("No folder.")?);
+        let old_session_id = old.session.clone();
+        let old_title = self
+            .by_id
+            .get(&old_session_id)
+            .and_then(|&i| self.sessions.get(i))
+            .map(|s| self.title_of(s).to_owned())
+            .or_else(|| tab.rename.clone())
+            .unwrap_or_else(|| tab.label.clone());
+        let same_tab_active_goal =
+            self.native_goal_active(id).then(|| self.native_goal(id)).flatten().filter(|g| !g.is_empty());
         let native = NativeTab { scheduled: None, session: crate::opencode_chat::new_session_id(), ..old };
+        let switching_endpoint = self
+            .native_lives
+            .get(&id)
+            .is_some_and(|l| l.meter.switch.lock().unwrap().as_ref().is_some_and(|m| m.provider != native.endpoint));
+        let queued_mcp = self.native_lives.get(&id).and_then(|old| {
+            (!old.meter.is_suspended())
+                .then(|| std::mem::take(&mut *old.meter.allow_mcp.lock().unwrap()))
+                .filter(|names| !names.is_empty())
+        });
+        if let Some(names) = queued_mcp {
+            self.apply_mcp_approvals(&folder, &names);
+        }
+        let tab = self.tabs.get(id).ok_or("The tab was closed.")?;
         // The messages held in the old pane go along, less those its session recorded since.
         let mut unsent = tab.opencode_chat.as_ref().map(|pane| pane.attach().unsent).unwrap_or_default();
         if let Some(source) = self.native_session(id) {
@@ -1708,21 +4928,29 @@ impl AppState {
         }
         // The handover is sent by itself, once the pane is ready; the draft stays out of its way.
         let invalidated = self.native_lives[&id].handover_changed.clone().unwrap_or_default();
-        let (pane, live) =
-            match self.native_pane(&folder, &native, None, unsent, false, Some((&summary, invalidated)), None) {
-                Ok(parts) => parts,
-                Err(why) => {
-                    if let Some(pane) = self.tabs.get_mut(id).and_then(|tab| tab.opencode_chat.as_mut()) {
-                        pane.hold_handover(Some(summary.text), &format!("Handover held. {why}"));
-                        self.autosave_soon(Instant::now());
-                        return Ok(());
-                    }
-                    return Err(why);
+        let (pane, live) = match self.native_pane(
+            &folder,
+            &native,
+            None,
+            unsent,
+            false,
+            Some((&summary, invalidated, !switching_endpoint)),
+            None,
+        ) {
+            Ok(parts) => parts,
+            Err(why) => {
+                if let Some(pane) = self.tabs.get_mut(id).and_then(|tab| tab.opencode_chat.as_mut()) {
+                    pane.hold_handover(Some(summary.text), &format!("Handover held. {why}"));
+                    self.autosave_soon(Instant::now());
+                    return Ok(());
                 }
-            };
+                return Err(why);
+            }
+        };
         // Sent by itself only in a session that is the destination it was written for; else it
         // waits in the outgoing list for review.
-        let sends = live.meter.session().is_some_and(|session| session.can_arm_summary(&summary));
+        let sends =
+            !switching_endpoint && live.meter.session().is_some_and(|session| session.can_arm_summary(&summary));
         // Running work and its servers move into the new session now. What could not move holds
         // the handover as well: a written summary is never dropped without a word.
         let next = live.meter.session().ok_or("The new tab was closed.")?;
@@ -1739,12 +4967,25 @@ impl AppState {
             }
             return Err(why);
         }
-        let tab = self.tabs.get_mut(id).ok_or("The tab was closed.")?;
-        tab.opencode_chat = Some(pane);
-        tab.native = Some(native);
-        self.native_lives.insert(id, live);
+        let dest_id = native.session.clone();
+        let submission_id = pane.handover_id();
+        self.replace_native_tab(id, native, pane, live, crate::native_chat::ReplaceKind::Handover)?;
+        if !self.marks_read_only {
+            let _ = self.marks.set_handover_from(&dest_id, &old_title);
+            let _ = self.marks.set_parent(&dest_id, &old_session_id);
+            let _ = self.marks.set_handed_over_to(&old_session_id, &dest_id);
+            self.save_marks();
+        }
+        self.compact.pending_native_handovers.insert(
+            dest_id,
+            crate::compact_dialog::PendingNativeHandover {
+                source_id: old_session_id,
+                saved_doc: None,
+                same_tab_active_goal,
+                submission_id,
+            },
+        );
         let now = Instant::now();
-        self.autosave_soon(now);
         self.toast(
             if sends {
                 "Opened a new session. The earlier conversation stays in its file."
@@ -1757,13 +4998,105 @@ impl AppState {
         Ok(())
     }
 
+    /// Observes native handover destination tabs whose handover submission was just accepted by the
+    /// send gate: copies an active source goal (pausing the original's goal with a note, unless
+    /// the destination already has a goal) and settles any saved handover note. Unrelated prompts
+    /// never settle a handover (review-4 item 5).
+    fn settle_native_handover_sends(&mut self) {
+        let accepted: Vec<(u64, String, Vec<String>)> = self
+            .native_lives
+            .iter()
+            .filter_map(|(&tab_id, live)| {
+                let ids = std::mem::take(&mut *live.meter.accepted_sends.lock().unwrap());
+                if ids.is_empty() {
+                    return None;
+                }
+                let session_id = self.tabs.get(tab_id)?.native.as_ref()?.session.clone();
+                Some((tab_id, session_id, ids))
+            })
+            .collect();
+        for (tab_id, dest_id, accepted_ids) in accepted {
+            let matches = self
+                .compact
+                .pending_native_handovers
+                .get(&dest_id)
+                .and_then(|p| p.submission_id.as_deref())
+                .is_some_and(|want| accepted_ids.iter().any(|got| got == want));
+            if !matches {
+                continue;
+            }
+            let Some(pending) = self.compact.pending_native_handovers.remove(&dest_id) else {
+                continue;
+            };
+            if let (crate::source::Source::Real(roots), Some(saved)) = (&self.source, pending.saved_doc.as_deref()) {
+                claude_switch_core::compact::mark_opened(roots, saved);
+            }
+            self.copy_active_goal_on_handover(
+                &pending.source_id,
+                &dest_id,
+                Some(tab_id),
+                None,
+                pending.same_tab_active_goal.as_deref(),
+            );
+        }
+        // Drop entries for destination tabs that were closed before accepting a prompt.
+        let open_ids: std::collections::HashSet<&str> =
+            self.tabs.list.iter().filter_map(|t| t.native.as_ref().map(|n| n.session.as_str())).collect();
+        let closed: Vec<String> = self
+            .compact
+            .pending_native_handovers
+            .keys()
+            .filter(|id| !open_ids.contains(id.as_str()))
+            .cloned()
+            .collect();
+        for id in closed {
+            if let Some(pending) = self.compact.pending_native_handovers.remove(&id)
+                && let (crate::source::Source::Real(roots), Some(saved)) = (&self.source, pending.saved_doc.as_deref())
+            {
+                let _ = claude_switch_core::compact::mark_unopened(roots, saved);
+            }
+        }
+    }
+
     /// The handover point (Settings › Handovers: when and whether) for each native tab: offered
     /// once, or compacted in place, when the context passes it or the model says the conversation
     /// is full.
     pub(crate) fn check_native_points(&mut self, now: Instant) {
+        self.take_native_open_jobs(now);
         self.apply_native_window_edits(now);
         self.native_lives.retain(|id, _| self.tabs.get(*id).is_some_and(|t| t.native.is_some()));
         self.record_lowered_windows();
+        // Mirror each live native session's exact history path and written status onto its Tab
+        // so saved-tab snapshots always know whether the file existed (Blocker 3, Blocker 4).
+        for (&id, live) in &self.native_lives {
+            if let Some(session) = live.meter.session()
+                && let Some(tab) = self.tabs.get_mut(id)
+            {
+                if let Some(path) = session.history_path() {
+                    tab.native_history_file = Some(path);
+                }
+                if session.version() > 0 {
+                    tab.native_had_history = true;
+                }
+            }
+        }
+        self.settle_native_handover_sends();
+        let mut ready_handovers = Vec::new();
+        for (id, live) in &self.native_lives {
+            live.meter.writing.store(live.writing_summary(), Ordering::Release);
+            live.meter.handover_waiting.store(live.handover_waiting, Ordering::Release);
+            if live.handover_waiting
+                && !live.writing_summary()
+                && !live.meter.is_selection_invalid()
+                && live.meter.session_at_rest()
+                && !live.meter.session().is_some_and(|s| s.staged().is_some())
+            {
+                ready_handovers.push(*id);
+            }
+        }
+        for id in ready_handovers {
+            self.try_start_handover_now(id, true);
+        }
         self.keep_native_always();
         self.switch_native_models();
         self.mask_native_goals();
@@ -1778,7 +5111,10 @@ impl AppState {
             if live.meter.endpoint_changed.swap(endpoint.is_none(), Ordering::AcqRel) != endpoint.is_none() {
                 self.opencode_chat_wake()();
             }
-            if live.writing() || !live.meter.idle.load(Ordering::Relaxed) || live.meter.session().is_none() {
+            if live.writing()
+                || !live.meter.idle.load(Ordering::Relaxed)
+                || live.meter.session().is_none_or(|s| s.has_active_children())
+            {
                 continue;
             }
             if live.meter.history_changed.load(Ordering::Relaxed) {
@@ -1804,7 +5140,7 @@ impl AppState {
             let window = endpoint.or(live.endpoint.as_ref()).and_then(|e| self.effective_window_for(e, &native.model));
             let tokens = live.meter.tokens.load(Ordering::Relaxed);
             let full = live.meter.full.load(Ordering::Relaxed);
-            let point = threshold(prefs.auto_point, window);
+            let point = threshold(tab.auto.effective_point(prefs.auto_point), window);
             let at_point = full || tokens > 0 && point.is_some_and(|p| tokens >= p);
             // The cold-cache rule (the Magic Context research): on a tab whose history is cached
             // between turns, an automatic summary may land early, from half the point, once the
@@ -1874,7 +5210,12 @@ impl AppState {
     pub(crate) fn native_cold_deadline(&self) -> Option<Instant> {
         self.native_lives
             .values()
-            .filter_map(|l| l.cold_at.into_iter().chain(l.meter.limit.lock().unwrap().deadline).min())
+            .filter_map(|l| {
+                let limit_deadline = (!l.meter.is_suspended() && !l.writing() && l.meter.idle.load(Ordering::Relaxed))
+                    .then(|| l.meter.limit.lock().unwrap().deadline)
+                    .flatten();
+                l.cold_at.into_iter().chain(limit_deadline).min()
+            })
             .chain(self.native_window_edit_deadline())
             .min()
     }
@@ -2031,7 +5372,16 @@ impl AppState {
     }
 
     fn show_native_tab(&mut self, folder: PathBuf, pane: Box<dyn ChatPane>, native: NativeTab) -> u64 {
-        let label = crate::opencode_tab::label(&folder);
+        let label = self
+            .by_id
+            .get(&native.session)
+            .and_then(|&i| self.sessions.get(i))
+            .map(|s| self.title_of(s).to_owned())
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| {
+                let who = if native.model.is_empty() { "Native agent" } else { native.model.as_str() };
+                format!("{who} · {}", claude_switch_core::sessions::folder_name(&folder))
+            });
         let color = self.pal().muted;
         let before = self.tabs.active;
         let new = NewTab { label, color, session: None, account: None };
@@ -2063,11 +5413,13 @@ fn wait_in_background(bridge: &mut claude_switch_agent::mcp::ServerSpec) {
 pub(crate) const NATIVE_HANDOVER: u32 = 100_030;
 /// "Compact this conversation" in a native tab's menu.
 pub(crate) const NATIVE_COMPACT: u32 = 100_032;
+pub(crate) const NATIVE_ALL_TOOLS: u32 = 100_039;
 /// The tab's switch: Write and Edit run without asking anywhere inside its folder.
 pub(crate) const NATIVE_EDITS: u32 = 100_031;
 pub(crate) const NATIVE_AUTO: u32 = 100_033;
 pub(crate) const NATIVE_NETWORK: u32 = 100_034;
 pub(crate) const NATIVE_WORKTREE: u32 = 100_035;
+pub(crate) const NATIVE_MOVE_FOLDER: u32 = 100_041;
 
 fn auto_menu(availability: Result<(), String>, auto: bool, network: bool) -> Vec<mdshared_ui::menu::Item<u32>> {
     use mdshared_ui::menu::Item;
@@ -2097,5 +5449,7 @@ fn past(point: HardPoint, tokens: u64, window: Option<u64>) -> bool {
     threshold(point, window).is_some_and(|t| tokens >= t)
 }
 
+#[cfg(test)]
+mod random_tests;
 #[cfg(test)]
 mod tests;

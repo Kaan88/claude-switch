@@ -1298,10 +1298,36 @@ fn questions_show_as_a_form_and_the_answers_go_back_to_the_model() {
 }
 
 #[test]
+fn sending_during_permission_replaces_the_cancelled_card() {
+    let dir = tempfile_dir("replace-card");
+    let model = FakeModel::start(vec![
+        fake::anthropic_turn(&[], &[Call("old", "Bash", json!({"command":"echo old"}))], Tokens::default()),
+        fake::anthropic_turn(&[], &[Call("new", "Bash", json!({"command":"echo new"}))], Tokens::default()),
+        answer("Done."),
+    ]);
+    let mut pane = open(&model, &dir);
+    pane.send(1, "first", "First");
+    pane.until("old card", |p| !p.status.asks.is_empty());
+    pane.send(2, "second", "Second");
+    pane.until("new card", |p| p.status.asks.iter().any(|a| a.key().id == "new"));
+    assert_eq!(pane.status.asks.len(), 1);
+    let key = pane.status.asks[0].key().clone();
+    assert!(pane.port.send(Command::Permission { key, decision: Decision::Reject, message: None }));
+    pane.until("done", |p| p.status.asks.is_empty() && p.status.run == RunState::Idle);
+}
+
+#[test]
 fn always_saves_a_rule_and_the_same_command_then_runs_without_asking() {
     let dir = tempfile_dir("always");
     let model = FakeModel::start(vec![
-        fake::anthropic_turn(&[], &[Call("b1", "Bash", json!({"command": "echo one && echo two"}))], Tokens::default()),
+        fake::anthropic_turn(
+            &[],
+            &[
+                Call("b1", "Bash", json!({"command": "echo one && echo two"})),
+                Call("queued", "Bash", json!({"command":"echo queued"})),
+            ],
+            Tokens::default(),
+        ),
         fake::anthropic_turn(&[], &[Call("b2", "Bash", json!({"command": "echo three"}))], Tokens::default()),
         answer("Echoed."),
     ]);
@@ -1309,6 +1335,7 @@ fn always_saves_a_rule_and_the_same_command_then_runs_without_asking() {
     pane.send(1, "msg-1", "Echo");
     pane.until("asked", |p| !p.status.asks.is_empty());
     let Ask::Permission(ask) = pane.status.asks[0].clone() else { panic!() };
+    assert_eq!(pane.status.asks.len(), 2);
     assert_eq!(ask.save, vec!["echo".to_owned()], "Always offers the command's start");
     assert!(pane.port.send(Command::Permission { key: ask.key, decision: Decision::Always, message: None }));
     pane.until("done", |p| {
@@ -1317,7 +1344,10 @@ fn always_saves_a_rule_and_the_same_command_then_runs_without_asking() {
     });
     assert_eq!(pane.status.answers.processed, 1, "the second echo did not ask");
     let meter = pane.port.inner.lock().unwrap().meter.clone();
-    assert_eq!(*meter.always.lock().unwrap(), vec![(true, vec!["echo".to_owned()])]);
+    assert_eq!(
+        *meter.always.lock().unwrap(),
+        vec![(NativeRuleKind::Command, vec![("echo".to_owned(), NativeCommandMatch::Prefix)], None)]
+    );
 }
 
 #[test]
@@ -1367,6 +1397,14 @@ fn a_dangerous_command_offers_no_always() {
     pane.until("asked", |p| !p.status.asks.is_empty());
     let Ask::Permission(ask) = &pane.status.asks[0] else { panic!() };
     assert!(ask.save.is_empty());
+    {
+        let inner = pane.port.inner.lock().unwrap();
+        inner.session.rules().write().unwrap().all_tools = true;
+        inner.meter.rules_changed.store(true, std::sync::atomic::Ordering::Release);
+    }
+    pane.drain();
+    assert_eq!(pane.status.asks.len(), 1, "a dangerous call still needs an answer");
+    assert!(pane.port.inner.lock().unwrap().session.is_asking());
 }
 
 #[test]
@@ -2085,7 +2123,7 @@ fn native_goal_holds_review_and_continuation_while_selection_is_invalid() {
     start_goal(&p, "reviewer", 5);
     p.until("round one in flight", |_| !model.model_requests().is_empty());
     let current = p.status.model.clone().unwrap();
-    p.port.inner.lock().unwrap().meter.selection_invalid.store(true, std::sync::atomic::Ordering::Release);
+    p.port.inner.lock().unwrap().session.selection_invalid(true);
     release.send(()).unwrap();
     p.until("round one ended", |p| p.status.run == RunState::Idle);
     for _ in 0..5 {

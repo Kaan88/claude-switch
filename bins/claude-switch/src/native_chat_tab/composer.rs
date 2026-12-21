@@ -4,7 +4,7 @@
 use std::path::Path;
 use std::time::Instant;
 
-use claude_switch_core::config::{NativeRule, NativeRuleKind};
+use claude_switch_core::config::{NativeCommandMatch, NativeRule, NativeRuleKind};
 
 use super::NativeTab;
 use crate::dialogs::{Dialog, Pending};
@@ -18,7 +18,7 @@ impl AppState {
             .native_agent
             .rules
             .iter()
-            .any(|r| r.kind == NativeRuleKind::AllTools && r.pattern == "*" && r.holds_in(folder))
+            .any(|r| !r.disabled && r.kind == NativeRuleKind::AllTools && r.pattern == "*" && r.holds_in(folder))
     }
 
     pub(crate) fn native_mode(&self, tab: &Tab) -> NativeMode {
@@ -28,7 +28,9 @@ impl AppState {
         if native.auto && claude_switch_agent::sandbox::available().is_ok() {
             return NativeMode::Auto;
         }
-        if tab.folder.as_deref().is_some_and(|f| self.native_all_tools_in(f)) {
+        if self.native_lives.get(&tab.id).is_some_and(|l| l.session_all_tools)
+            || tab.folder.as_deref().is_some_and(|f| self.native_all_tools_in(f))
+        {
             return NativeMode::AllTools;
         }
         if native.edits {
@@ -63,20 +65,45 @@ impl AppState {
             return;
         }
         let mut config_changed = false;
+        let had_session = self.native_lives.get(&id).is_some_and(|l| l.session_all_tools);
         let rules = &mut self.config.native_agent.rules;
-        let had_all = rules.iter().any(|r| r.kind == NativeRuleKind::AllTools && r.holds_in(&folder));
+        let had_all = rules.iter().any(|r| !r.disabled && r.kind == NativeRuleKind::AllTools && r.holds_in(&folder));
         if mode == NativeMode::AllTools {
-            if !had_all && let Some(path) = folder.to_str() {
-                rules.push(NativeRule {
-                    folder: Some(path.into()),
-                    kind: NativeRuleKind::AllTools,
-                    pattern: "*".into(),
-                });
+            if !had_all && !had_session {
+                if let (Some(path), Some(fid)) =
+                    (folder.to_str(), claude_switch_core::config::permission_folder_key(&folder))
+                {
+                    rules.retain(|r| !(r.kind == NativeRuleKind::AllTools && r.matches_legacy_folder_path(&folder)));
+                    rules.push(NativeRule {
+                        folder: Some(path.into()),
+                        folder_id: Some(fid),
+                        kind: NativeRuleKind::AllTools,
+                        pattern: "*".into(),
+                        match_kind: NativeCommandMatch::Prefix,
+                        fingerprint: None,
+                        disabled: false,
+                    });
+                    config_changed = true;
+                } else {
+                    if let Some(live) = self.native_lives.get_mut(&id) {
+                        live.session_all_tools = true;
+                    }
+                    self.note(
+                        "Allowed for this session only",
+                        "Could not read a stable filesystem identity for this folder, so All tools applies only to this session and was not saved to Settings."
+                            .into(),
+                    );
+                }
+            }
+        } else {
+            if had_session && let Some(live) = self.native_lives.get_mut(&id) {
+                live.session_all_tools = false;
+            }
+            let before = rules.len();
+            rules.retain(|r| r.kind != NativeRuleKind::AllTools || !r.holds_in(&folder));
+            if rules.len() != before {
                 config_changed = true;
             }
-        } else if had_all {
-            rules.retain(|r| r.kind != NativeRuleKind::AllTools || !r.holds_in(&folder));
-            config_changed = true;
         }
         if let Some(native) = self.tabs.get_mut(id).and_then(|t| t.native.as_mut()) {
             match mode {
@@ -286,45 +313,5 @@ impl AppState {
         }
         self.native_lives.insert(id, live);
         self.autosave_soon(Instant::now());
-    }
-
-    /// Opens the existing Handover dialog (`Dialog::Compact`) for native tab `id`.
-    pub(crate) fn open_native_handover_dialog(&mut self, id: u64) {
-        let Some(tab) = self.tabs.get(id) else { return };
-        let Some(native) = tab.native.clone() else { return };
-        let Some(folder) = tab.folder.clone() else { return };
-        let title = tab.opencode_chat.as_ref().and_then(|p| p.title()).map(str::to_owned);
-        let session = match &self.source {
-            crate::source::Source::Real(roots) => {
-                let file = claude_switch_core::config::native_history(roots, &folder, &native.session);
-                match claude_switch_core::sessions::read_transcript(&file) {
-                    Some(session) => session,
-                    None => {
-                        self.warn("Nothing to hand over yet", "Send a message in this conversation first.".into());
-                        return;
-                    }
-                }
-            }
-            crate::source::Source::Demo => claude_switch_core::Session {
-                id: native.session.clone(),
-                title: title.unwrap_or_else(|| "Native session".into()),
-                last_prompt: String::new(),
-                grouping: Default::default(),
-                turn_ended: true,
-                transcript_ms: 0,
-                cwd: folder.clone(),
-                branch: None,
-                last_active_ms: 0,
-                bytes: 0,
-                last_app: claude_switch_core::App::Cli,
-                desktop_id: None,
-                desktop_account: None,
-                archived: false,
-                worker: false,
-                file: folder.join(format!("{}.jsonl", native.session)),
-                owner_uuid: None,
-            },
-        };
-        self.ask_compact_for_native_tab(session, id);
     }
 }

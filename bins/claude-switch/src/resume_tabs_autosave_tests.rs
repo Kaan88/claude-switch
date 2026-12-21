@@ -73,6 +73,9 @@ fn row(id: &str) -> Entry {
         handover_continue_in: None,
         native: None,
         native_requests: Default::default(),
+        native_has_history: None,
+        native_history_file: None,
+        native_folder_id: None,
     }
 }
 
@@ -151,7 +154,7 @@ fn restoring_private_and_owner_native_rows_keeps_both_drafts_and_each_held_messa
     let native = |draft: &str, id: &str, text: &str| {
         serde_json::json!({
             "kind": "native", "folder": file.parent().unwrap(), "active": false,
-            "session": A, "endpoint": "Test", "model": "sonnet", "draft": draft,
+            "session": A, "endpoint": "Test", "model": "sonnet", "hasHistory": false, "draft": draft,
             "unsent": [{"id": "common", "text": "shared"}, {"id": id, "text": text}],
         })
     };
@@ -179,7 +182,8 @@ fn restoring_private_and_owner_native_rows_keeps_both_drafts_and_each_held_messa
     app.load_tab_restore();
     assert_eq!(app.restore.pending.len(), 1);
     app.next_restore_tab(Instant::now());
-    let native: Vec<_> = app.tabs.list.iter().filter(|t| t.native.is_some()).map(|t| t.id).collect();
+    let native: Vec<_> =
+        app.tabs.list.iter().filter(|t| t.native.is_some() || t.native_opening.is_some()).map(|t| t.id).collect();
     assert_eq!(native.len(), 1);
     // The native tab's session opens on a worker; its held prompts are adopted once it is ready.
     let deadline = Instant::now() + std::time::Duration::from_secs(30);
@@ -188,12 +192,76 @@ fn restoring_private_and_owner_native_rows_keeps_both_drafts_and_each_held_messa
         std::thread::sleep(std::time::Duration::from_millis(20));
         app.drain_opencode_chats(Instant::now());
     }
+    assert!(app.tabs.get(native[0]).unwrap().native.is_some());
     let pane = app.tabs.get(native[0]).unwrap().opencode_chat.as_ref().unwrap();
     assert_eq!(pane.draft().unwrap().prompt.full, "owner draft");
     let mut held: Vec<_> = pane.attach().unsent.into_iter().map(|u| u.text.full).collect();
     held.sort();
     assert_eq!(held, ["owner held", "reader draft", "reader held", "shared"]);
     assert!(model.model_requests().is_empty());
+}
+
+#[test]
+fn merge_native_work_does_not_apply_other_folder_id_to_unverified_grants() {
+    let cwd = std::path::PathBuf::from(crate::testing::native("C:/project"));
+    let mut kept = Entry::native(
+        cwd.clone(),
+        false,
+        crate::native_chat_tab::NativeTab {
+            scheduled: None,
+            session: "ses_merge_grants_1".into(),
+            endpoint: "Test".into(),
+            model: "sonnet".into(),
+            edits: true,
+            effort: None,
+            auto: false,
+            network: false,
+        },
+        Default::default(),
+        0,
+    );
+    kept.native_folder_id = None;
+    let mut other = Entry::native(
+        cwd,
+        false,
+        crate::native_chat_tab::NativeTab {
+            scheduled: None,
+            session: "ses_merge_grants_1".into(),
+            endpoint: "Test".into(),
+            model: "sonnet".into(),
+            edits: false,
+            effort: None,
+            auto: false,
+            network: false,
+        },
+        Default::default(),
+        0,
+    );
+    other.native_folder_id = Some("vol:12345".into());
+
+    super::super::merge_native_work(&mut kept, &mut other);
+    assert!(
+        kept.native_folder_id.is_none(),
+        "merging must not lend other snapshot's folder identity to kept snapshot's unverified permissions"
+    );
+
+    // Also verify native_of accepts ses_ and UUID ids and rejects other OpenCode-style ids.
+    for good in ["ses_valid_123", A] {
+        let json = serde_json::json!([{
+            "kind": "native", "folder": crate::testing::native("C:/project"), "active": false,
+            "session": good, "endpoint": "Test", "model": "sonnet",
+        }])
+        .to_string();
+        assert_eq!(decode(&json).len(), 1, "native_of must accept {good:?}");
+    }
+    for bad in ["opencode_123", "plain-id", "ses_", "{11111111-0000-0000-0000-000000000000}"] {
+        let json = serde_json::json!([{
+            "kind": "native", "folder": crate::testing::native("C:/project"), "active": false,
+            "session": bad, "endpoint": "Test", "model": "sonnet",
+        }])
+        .to_string();
+        assert!(decode(&json).is_empty(), "native_of must reject non-native id {bad:?}");
+    }
 }
 
 #[test]

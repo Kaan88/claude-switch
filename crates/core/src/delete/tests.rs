@@ -300,3 +300,128 @@ fn a_folder_with_names_too_long_for_the_recycle_bin_is_removed_whole() {
     super::remove_for_good(&root).unwrap();
     assert!(!root.exists());
 }
+
+#[test]
+fn native_delete_acquires_exclusive_writer_lock_before_checking_also() {
+    let t = TempDir::new("delete-native-lock-order");
+    let roots = t.roots();
+    let config = config_with(&roots, &[]);
+    let native_id = "ses_b3_lock_order";
+    let file = crate::config::native_history(&roots, Path::new("C:\\work"), native_id);
+    put(&file, "{\"type\":\"user\"}\n");
+    let bin = FolderBin::new(t.0.join("bin"), t.0.clone());
+
+    let mut checked = false;
+    let out = delete_unattended(&roots, &config, native_id, &file, &bin, || {
+        checked = true;
+        // Exclusive writer lock MUST already be held BEFORE `also()` inspects anything!
+        assert!(crate::native_lock::try_lock(&file).is_err(), "native writer lock must be acquired before also() runs");
+        Ok(())
+    })
+    .unwrap();
+    assert!(checked);
+    assert!(out.folder_error.is_none());
+    assert!(!file.exists());
+}
+
+#[test]
+fn native_delete_covers_agents_undo_and_parts_and_reports_every_sidecar_failure() {
+    let t = TempDir::new("delete-native-sidecars");
+    let roots = t.roots();
+    let config = config_with(&roots, &[]);
+    let native_id = "ses_b4_sidecars";
+    let file = crate::config::native_history(&roots, Path::new("C:\\work"), native_id);
+    put(&file, "{\"type\":\"user\"}\n");
+    let undo_dir = file.with_extension("undo");
+    let agents_dir = file.with_extension("agents");
+    let parts_file = file.with_extension("parts");
+    put(&undo_dir.join("u1.bin"), "undo");
+    put(&agents_dir.join("sub1.jsonl"), "{\"type\":\"assistant\"}\n");
+    put(&parts_file, "parts");
+
+    // 1. A held `.parts` lock blocks deletion without touching any file.
+    let parts_lock = crate::util::lock_beside_until(
+        &parts_file,
+        std::time::Instant::now() + std::time::Duration::from_millis(50),
+        || true,
+    )
+    .ok()
+    .expect("lock .parts");
+    let bin = FolderBin::new(t.0.join("bin1"), t.0.clone());
+    let err = delete_unattended(&roots, &config, native_id, &file, &bin, || Ok(())).unwrap_err();
+    assert!(err.to_string().contains("summary cache"), "{err}");
+    assert!(file.is_file() && undo_dir.is_dir() && agents_dir.is_dir() && parts_file.is_file());
+    drop(parts_lock);
+
+    // 1b. B4 completed: even when `.parts` does NOT exist yet on disk, a held `.parts` lock
+    // (e.g. a handover reader just starting to build the summary cache) STILL blocks deletion!
+    let native_id_new_parts = "ses_b4_parts_not_yet_created";
+    let file_np = crate::config::native_history(&roots, Path::new("C:\\work"), native_id_new_parts);
+    put(&file_np, "{\"type\":\"user\"}\n");
+    let parts_np = file_np.with_extension("parts");
+    assert!(!parts_np.exists());
+    let parts_np_lock = crate::util::lock_beside_until(
+        &parts_np,
+        std::time::Instant::now() + std::time::Duration::from_millis(50),
+        || true,
+    )
+    .ok()
+    .expect("lock not-yet-created .parts");
+    let bin_np = FolderBin::new(t.0.join("bin_np"), t.0.clone());
+    let err_np = delete_unattended(&roots, &config, native_id_new_parts, &file_np, &bin_np, || Ok(())).unwrap_err();
+    assert!(err_np.to_string().contains("summary cache"), "{err_np}");
+    assert!(file_np.is_file(), "must not delete while a handover reader holds the .parts lock");
+    drop(parts_np_lock);
+
+    // 2. A refused `.agents` sidecar is reported in folder_error (never silently discarded).
+    let mut partial_bin = FolderBin::new(t.0.join("bin2"), t.0.clone());
+    partial_bin.refuse = Some(format!("{native_id}.agents"));
+    let out = delete(&roots, &config, native_id, &file, &partial_bin, || Ok(())).unwrap();
+    assert!(
+        out.folder_error.as_deref().is_some_and(|e| e.contains("refused")),
+        "expected agents failure reported, got {:?}",
+        out.folder_error
+    );
+    assert!(!file.exists() && !undo_dir.exists() && !parts_file.exists() && agents_dir.is_dir());
+
+    // 3. Permanent deletion removes transcript + .undo + .agents + .parts cleanly.
+    let native_id2 = "ses_b4_permanent";
+    let file2 = crate::config::native_history(&roots, Path::new("C:\\work"), native_id2);
+    put(&file2, "{\"type\":\"user\"}\n");
+    let undo2 = file2.with_extension("undo");
+    let agents2 = file2.with_extension("agents");
+    let parts2 = file2.with_extension("parts");
+    put(&undo2.join("u.bin"), "undo");
+    put(&agents2.join("sub.jsonl"), "{}\n");
+    put(&parts2, "parts");
+    let bin3 = FolderBin::new(t.0.join("bin3"), t.0.clone());
+    let out2 = delete_permanently(&roots, &config, native_id2, &file2, &bin3, || Ok(())).unwrap();
+    assert!(out2.permanent);
+    assert!(out2.folder_error.is_none(), "{:?}", out2.folder_error);
+    assert!(!file2.exists() && !undo2.exists() && !agents2.exists() && !parts2.exists());
+    assert_eq!(bin3.removed_permanently().len(), 4);
+}
+
+#[test]
+fn native_delete_refuses_ambiguous_ids_and_claude_uuids() {
+    let t = TempDir::new("delete-native-ambiguous");
+    let roots = t.roots();
+    let config = config_with(&roots, &[]);
+    let native_id = "ses_b5_duplicate";
+    let f1 = crate::config::native_history(&roots, Path::new("C:\\work-a"), native_id);
+    let f2 = crate::config::native_history(&roots, Path::new("C:\\work-b"), native_id);
+    put(&f1, "{\"type\":\"user\"}\n");
+    put(&f2, "{\"type\":\"user\"}\n");
+    let bin = FolderBin::new(t.0.join("bin"), t.0.clone());
+
+    let err = delete_unattended(&roots, &config, native_id, &f1, &bin, || Ok(())).unwrap_err();
+    assert!(err.to_string().contains("same session id"), "{err}");
+    assert!(f1.is_file() && f2.is_file() && bin.moved().is_empty());
+
+    // Claude UUID placed under native/ is rejected by valid_native_id & plan_native.
+    assert!(!crate::native_lock::valid_native_id(ID));
+    let bogus = crate::config::native_history(&roots, Path::new("C:\\work-a"), ID);
+    put(&bogus, "{\"type\":\"user\"}\n");
+    let err = delete_unattended(&roots, &config, ID, &bogus, &bin, || Ok(())).unwrap_err();
+    assert!(bogus.is_file() && bin.moved().is_empty(), "err={err}");
+}

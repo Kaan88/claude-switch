@@ -603,3 +603,89 @@ fn records_with_a_time_but_no_turn_do_not_start_a_successor() {
     assert!(plan.ready.is_empty());
     assert_eq!(plan.kept[0].reason, KeepReason::SuccessorNeverStarted);
 }
+
+/// Cause B (Decision + Blocker 3): Automatic handed-over cleanup NEVER touches native originals
+/// or native successors; and for Claude-to-Claude handovers, the final guard re-verifies that the
+/// successor still exists and proves delivery (refusing if the successor was removed or replaced).
+#[test]
+fn cause_b_cleanup_never_deletes_native_and_blocker3_claude_guard_rechecks_successor() {
+    // 1. Native original / native successor is NEVER planned or recycled by automatic cleanup.
+    let f = Fixture::new("ho-native-never-auto-delete");
+    let orig_id = "ses_b_orig";
+    let succ_id = "ses_b_succ";
+    let cwd = f.roots.home.join("project");
+    std::fs::create_dir_all(&cwd).unwrap();
+    let orig_file = crate::config::native_history(&f.roots, &cwd, orig_id);
+    let succ_file = crate::config::native_history(&f.roots, &cwd, succ_id);
+    std::fs::create_dir_all(orig_file.parent().unwrap()).unwrap();
+    let handover_prompt = "Continue native work from summary.";
+    std::fs::write(
+        &orig_file,
+        format!(
+            "{}\n{}\n",
+            json!({"type":"user","version":"claude-switch-native","sessionId":orig_id,"message":{"role":"user","content":[{"type":"text","text":"First turn"}]}}),
+            json!({"type":"assistant","version":"claude-switch-native","sessionId":orig_id,"message":{"role":"assistant","content":[{"type":"text","text":"First reply"}]}}),
+        ),
+    )
+    .unwrap();
+    std::fs::write(
+        &succ_file,
+        format!(
+            "{}\n{}\n",
+            json!({"type":"user","version":"claude-switch-native","sessionId":succ_id,"message":{"role":"user","content":[{"type":"text","text":handover_prompt}]}}),
+            json!({"type":"assistant","version":"claude-switch-native","sessionId":succ_id,"message":{"role":"assistant","content":[{"type":"text","text":"Continued."}]}}),
+        ),
+    )
+    .unwrap();
+    let mut marks = Marks::default();
+    assert!(marks.set_handed_over_to(orig_id, succ_id));
+    let cov = Coverage::capture(&orig_file, std::fs::metadata(&orig_file).unwrap().len(), succ_id, false)
+        .unwrap()
+        .for_prompt(handover_prompt);
+    assert!(marks.set_handed_over_coverage(orig_id, &cov));
+    f.save_marks(&mut marks);
+    let entries = vec![
+        Entry { id: orig_id.into(), file: orig_file.clone() },
+        Entry { id: succ_id.into(), file: succ_file.clone() },
+    ];
+    let rep = cleanup(&f.roots, &f.config, &entries, &set(&[]), &set(&[]), &set(&[]), &f.bin, false);
+    assert!(rep.removed.is_empty(), "automatic cleanup must NEVER delete native sessions");
+    assert!(orig_file.exists());
+
+    // 2. Claude `stop_sequence` confirms delivery in `prompt_delivered`.
+    let f2 = Fixture::new("ho-stop-sequence");
+    let claude_succ = f2.write_session(
+        B,
+        &[
+            json!({"type":"user","uuid":"u1","timestamp":"2026-12-14T10:02:00Z","message":{"role":"user","content":handover_prompt}}).to_string(),
+            json!({"type":"assistant","uuid":"a1","timestamp":"2026-12-14T10:02:05Z","message":{"role":"assistant","stop_reason":"stop_sequence","content":[{"type":"text","text":"Done."}]}}).to_string(),
+        ],
+    );
+    assert!(
+        prompt_delivered(&claude_succ.file, &prompt_digest(handover_prompt)),
+        "Claude stop_sequence must confirm handover delivery"
+    );
+
+    // 3. Blocker 3: Claude-to-Claude cleanup rechecks the successor inside the final guard
+    // under lock (if the successor's prompt no longer matches or disappears, deletion is refused).
+    let f3 = Fixture::new("ho-blocker3-final-guard");
+    let orig3 = f3.write_session(A, &[turn("user", "u1", "2026-12-14T10:00:00Z")]);
+    let succ3 = f3.write_session(
+        B,
+        &[
+            json!({"type":"user","uuid":"u1","timestamp":"2026-12-14T10:02:00Z","message":{"role":"user","content":"Different prompt"}}).to_string(),
+            json!({"type":"assistant","uuid":"a1","timestamp":"2026-12-14T10:02:05Z","message":{"role":"assistant","stop_reason":"end_turn","content":[{"type":"text","text":"Reply"}]}}).to_string(),
+        ],
+    );
+    let mut marks3 = Marks::default();
+    assert!(marks3.set_handed_over_to(A, B));
+    assert!(marks3.set_parent(B, A));
+    let cov3 = Coverage::capture(&orig3.file, std::fs::metadata(&orig3.file).unwrap().len(), B, false)
+        .unwrap()
+        .for_prompt(handover_prompt);
+    assert!(marks3.set_handed_over_coverage(A, &cov3));
+    f3.save_marks(&mut marks3);
+    let rep3 = cleanup(&f3.roots, &f3.config, &[orig3.clone(), succ3], &set(&[]), &set(&[]), &set(&[]), &f3.bin, false);
+    assert!(rep3.removed.is_empty(), "mismatched successor prompt must block Claude cleanup");
+    assert!(orig3.file.exists());
+}

@@ -71,8 +71,16 @@ fn paint(st: &mut AppState, (w, h): (f32, f32), scale: f32) -> (Bitmap, Vec<(Rec
     p.fill(Rect::new(0.0, 0.0, w, h), theme::DARK.page);
     let mut hits = Vec::new();
     let (hover, tip) = (st.hover, st.tip.shown().cloned());
-    let mut d =
-        super::super::Draw { hits: &mut hits, hover, pressed: None, pal: theme::DARK, radius: 9.0, shadow: 0.0 };
+    let mut d = super::super::Draw {
+        hits: &mut hits,
+        hover,
+        pressed: None,
+        pal: theme::DARK,
+        radius: 9.0,
+        shadow: 0.0,
+        scout_phase: None,
+        scout_rects: Vec::new(),
+    };
     match &mut st.dialog {
         Some(Dialog::NewSession(picker)) => picker.draw(&mut d, &mut p, w, h),
         _ => panic!("expected the New session dialog"),

@@ -247,6 +247,9 @@ Focus for this summary: {focus}"
                         text.to_owned()
                     };
                     messages.push(Message::user().with_text(text));
+                    if stopped() || writer.summary_cancel.as_ref().is_some_and(|c| c.is_cancelled()) {
+                        return Err(ProviderError::RequestFailed("Stopped.".into()));
+                    }
                     self.public.check_request().map_err(ProviderError::RequestFailed)?;
                     let answer = crate::runtime::get().block_on(async {
                         let complete = capture.client.provider.complete(&model, &system, &messages, &tools);

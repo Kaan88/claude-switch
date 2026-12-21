@@ -24,6 +24,8 @@ pub struct Policy {
     /// Live tool provider, consulted per call to bind execution to the offered server/search
     /// snapshot and verify that quiet MCP approval still belongs to the unchanged server.
     pub tools: std::sync::Arc<crate::tools::Tools>,
+    /// Fallback `(server_name, server_fingerprint)` pairs when `tools` has no live MCP handle.
+    pub servers: Vec<(String, String)>,
     pub(crate) bash: std::sync::Arc<std::sync::Mutex<crate::bash_approval::Approvals>>,
     /// Where a Write or Edit a rule allowed is noted, so its path is checked again before it writes.
     pub folder_calls: std::sync::Arc<std::sync::Mutex<HashSet<String>>>,
@@ -59,9 +61,15 @@ impl ToolApproval<Loaded> for Policy {
                 Ok(call) if self.tools.bind_and_check_quiet(&r.id, &call.name) => ApprovalDecision::Allow,
                 Ok(call) if ASKING.contains(&call.name.as_ref()) || call.name.starts_with(crate::mcp::PREFIX) => {
                     let input = serde_json::Value::Object(call.arguments.clone().unwrap_or_default());
-                    let shell = crate::command_safety::Shell::here();
                     let rules = self.rules.read().unwrap();
-                    let allowed = rules.allows(&self.cwd, shell, &call.name, &input);
+                    let live_servers = self.tools.active_server_fingerprints();
+                    let servers = live_servers.as_deref().unwrap_or(&self.servers);
+                    let allowed = rules.allows_call(
+                        &self.cwd,
+                        &call.name,
+                        &input,
+                        servers.iter().map(|(s, fp)| (s.as_str(), fp.as_str())),
+                    );
                     if call.name == bash::NAME {
                         let scope = match crate::bash_approval::Scope::new(&self.cwd, &rules, &input) {
                             Ok(scope) => scope,

@@ -170,6 +170,20 @@ impl Chip {
         matches!(self.state, State::Unavailable)
     }
 
+    pub(super) fn is_failed(&self) -> bool {
+        matches!(self.state, State::Failed)
+    }
+
+    pub(super) fn fail_if_pending(&mut self) -> bool {
+        if self.picture().is_none() && !matches!(self.state, State::Unavailable | State::Failed) {
+            self.state = State::Failed;
+            self.bytes = 0;
+            self.charge = None;
+            return true;
+        }
+        false
+    }
+
     pub(super) fn restored(pic: &Picture) -> Self {
         let bytes = pic.bytes().map_or(0, <[u8]>::len);
         Self {
@@ -437,7 +451,45 @@ impl Composer {
     }
 
     pub(in crate::view::opencode) fn unsaved_pictures(&self) -> bool {
-        self.pictures.iter().any(|p| p.picture().is_none() && !p.is_unavailable()) || self.recall.has_unsaved_pictures()
+        self.pictures.iter().any(|p| p.picture().is_none() && !matches!(p.state, State::Unavailable | State::Failed))
+            || self.recall.has_unsaved_pictures()
+    }
+
+    /// Marks any still-loading picture tasks as failed with `reason` so opening cannot hang if a
+    /// clipboard/image worker never settles (B3b). Returns `true` when any pending picture failed.
+    pub(in crate::view::opencode) fn fail_pending_pictures(&mut self, reason: &str) -> bool {
+        let mut changed = false;
+        for chip in &mut self.pictures {
+            if chip.picture().is_none() && !matches!(chip.state, State::Unavailable | State::Failed) {
+                chip.state = State::Failed;
+                chip.bytes = 0;
+                chip.charge = None;
+                changed = true;
+            }
+        }
+        if self.recall.fail_pending_pictures() {
+            changed = true;
+        }
+        if changed {
+            self.limit_notice = Some(reason.into());
+            self.cards.invalidate();
+        }
+        changed
+    }
+
+    #[cfg(test)]
+    pub(in crate::view::opencode) fn inject_pending_picture(
+        &mut self,
+        bytes: usize,
+    ) -> std::sync::mpsc::Sender<Result<Picture, &'static str>> {
+        let (tx, rx) = std::sync::mpsc::channel::<Result<Picture, &'static str>>();
+        let task = Task::start(Lane::Preview, self.wake.clone(), move || {
+            let pic = rx.recv().map_err(|_| FAILED)??;
+            Ok((pic, Thumbnail { rgba: vec![255, 0, 0, 255], w: 1, h: 1 }))
+        })
+        .expect("start test picture task");
+        self.append_chip(Chip { returned: None, bytes, charge: None, state: State::Preparing(task) });
+        tx
     }
 
     pub(in crate::view::opencode) fn picture_issue(&self) -> Option<&'static str> {
@@ -475,6 +527,63 @@ mod tests {
             assert!(Instant::now() < deadline, "{:?}", c.limit_notice());
             std::thread::yield_now();
         }
+    }
+
+    #[test]
+    fn failed_picture_is_not_unsaved_and_handover_bar_stays_visible_with_staged_undo() {
+        use crate::opencode_chat::panels::{Child, ChildState};
+        use crate::opencode_chat::types::RevertInfo;
+        use crate::view::opencode::composer::{ACT_REDO, NATIVE, state_infobar};
+
+        let mut c = Composer::new(Default::default());
+        let (tx, task) = Task::controlled();
+        c.read_picture(false, |_| Ok(Some(LoadingPicture { bytes: 128, task })));
+        assert!(c.unsaved_pictures(), "in-flight clipboard picture is unsaved");
+        tx.send(Err("Bad image")).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !c.collect_pictures() {
+            assert!(Instant::now() < deadline);
+            std::thread::yield_now();
+        }
+        assert!(!c.unsaved_pictures(), "a failed picture must not stay unsaved or block a finished handover");
+        assert_eq!(c.picture_issue(), Some(FAILED));
+
+        let mut status = Status {
+            link: LinkState::Ready { version: "native".into() },
+            revert: Some(RevertInfo {
+                message_id: "m1".into(),
+                part_id: None,
+                snapshot: None,
+                hidden_messages: 1,
+                files: Vec::new(),
+            }),
+            native_handover_waiting: true,
+            ..Default::default()
+        };
+        let bar = state_infobar(&status, true).expect("infobar must show");
+        assert_eq!(bar.title(), "Handover waiting");
+        assert!(bar.actions().iter().any(|a| a.id == ACT_REDO && a.label == "Redo"));
+        assert!(
+            bar.actions().iter().any(|a| a.id == NATIVE + crate::native_chat::CANCEL_HANDOVER),
+            "Cancel handover must stay visible while undo is staged: {:?}",
+            bar.actions()
+        );
+        std::sync::Arc::make_mut(&mut status.panels.children).push(Child {
+            id: "c1".into(),
+            parent: "p1".into(),
+            name: "general-purpose".into(),
+            title: "worker".into(),
+            model: None,
+            state: ChildState::Running,
+            started: 0,
+            ended: None,
+        });
+        let bar = state_infobar(&status, true).expect("infobar with active child");
+        assert!(
+            bar.actions().iter().any(|a| a.id == NATIVE + crate::native_chat::STOP_HANDOVER_CHILDREN),
+            "Stop subagents must also stay visible while undo is staged: {:?}",
+            bar.actions()
+        );
     }
 
     #[test]
