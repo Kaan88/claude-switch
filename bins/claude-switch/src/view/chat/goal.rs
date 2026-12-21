@@ -1827,43 +1827,90 @@ impl AppState {
 
     /// Switch's own handover took the session on as `new`: in the tab `to`, the goal goes on
     /// there with its counter at nought, and the old session no longer has it.
+    /// Unified handover goal transfer called ONLY after delivery is verified (B14, B15):
+    /// - Persists the goal onto `new` in `marks` even if the destination tab was already closed.
+    /// - Clears the source goal on `old` ONLY if the source goal has not been changed since launch.
+    /// - Updates live Claude or Native tab state when either tab is open.
+    pub(crate) fn transfer_handover_goal(
+        &mut self,
+        old: &str,
+        new: &str,
+        to: Option<u64>,
+        handover: Option<&goal::Handover>,
+        snapshot: Option<&crate::compact_open::CarriedGoal>,
+    ) {
+        self.goal_next = None;
+        let same = |goal: &Goal| goal.session.eq_ignore_ascii_case(old);
+        let current_source_goal = self.current_session_goal(old);
+        let source_unchanged = match (snapshot, &current_source_goal) {
+            (Some(snap), Some(cur)) => cur == &snap.source_goal_at_launch,
+            (Some(_), None) => false,
+            (None, _) => true,
+        };
+        let carried_text = snapshot
+            .map(|s| s.text.clone())
+            .or_else(|| current_source_goal.clone());
+        let Some(goal_text) = carried_text.filter(|t| !t.is_empty()) else {
+            return;
+        };
+
+        // Determine whether destination already has its own goal set meanwhile.
+        let dest_has_goal = self.marks.goal(new).is_some_and(|g| !g.is_empty())
+            || to.is_some_and(|id| {
+                self.tabs.get(id).is_some_and(|t| t.goal.is_some())
+                    || self.native_goal(id).is_some_and(|g| !g.is_empty())
+            });
+
+        // Capture any Claude Goal struct on the source tab before clearing it.
+        let kept_claude_goal = self.tabs.list.iter().find_map(|tab| tab.goal.as_ref().filter(|g| same(g)).cloned());
+
+        // Clear source goal ONLY when source still holds the same goal captured at launch.
+        let mut marks_changed = false;
+        if source_unchanged {
+            for tab in &mut self.tabs.list {
+                if tab.goal.as_ref().is_some_and(same) {
+                    tab.goal = None;
+                }
+            }
+            if let Some(src_id) = self.native_tab_of(old).map(|t| t.id) {
+                self.clear_native_tab_goal(src_id);
+            }
+            marks_changed |= self.marks.clear_goal(old);
+        }
+
+        if !dest_has_goal {
+            let dest_is_native = claude_switch_core::native_lock::valid_native_id(new)
+                || to.is_some_and(|id| self.tabs.get(id).is_some_and(|t| t.native.is_some()));
+            if dest_is_native {
+                marks_changed |= self.marks.set_native_goal(new, &goal_text);
+                if let Some(tab_id) = to {
+                    self.set_native_tab_goal(tab_id, goal_text.clone());
+                }
+            } else {
+                let carried = match kept_claude_goal {
+                    Some(goal) => goal.carried(new, handover),
+                    None => Goal::restored(&goal_text, new),
+                };
+                if let Some(tab_id) = to
+                    && let Some(tab) = self.tabs.get_mut(tab_id)
+                    && tab.goal.is_none()
+                {
+                    tab.goal = carried;
+                    tab.goal_over = Over::None;
+                    tab.goal_sending = None;
+                }
+                marks_changed |= self.marks.set_goal(new, &goal_text);
+            }
+        }
+        if marks_changed && !self.marks_read_only {
+            self.save_marks();
+        }
+    }
+
     /// `handover` is what the handover told the new session: only a goal whose text its document
     /// names may take a status from that session's first turn.
     pub(crate) fn carry_goal(&mut self, old: &str, new: &str, to: u64, handover: Option<&goal::Handover>) {
-        self.goal_next = None;
-        let same = |goal: &Goal| goal.session.eq_ignore_ascii_case(old);
-        let kept = self.tabs.list.iter().find_map(|tab| tab.goal.as_ref().filter(|goal| same(goal)).cloned());
-        let native_source_tab = self.native_tab_of(old).map(|t| t.id);
-        let native_text = native_source_tab.and_then(|id| self.native_goal(id)).filter(|t| !t.is_empty());
-        let carried = match kept {
-            Some(goal) => goal.carried(new, handover),
-            // No Claude tab had it (from a native tab, the list, or the command line).
-            None => native_text.as_deref().or_else(|| self.marks.goal(old)).and_then(|text| Goal::restored(text, new)),
-        };
-        for tab in &mut self.tabs.list {
-            if tab.goal.as_ref().is_some_and(same) {
-                tab.goal = None;
-            }
-        }
-        if let Some(src_id) = native_source_tab {
-            self.clear_native_tab_goal(src_id);
-        }
-        // A goal set for the destination while the handover ran wins over the carried one.
-        let mut text = carried.as_ref().map(|goal| goal.text.clone());
-        if let Some(tab) = self.tabs.get_mut(to).filter(|_| carried.is_some())
-            && tab.goal.is_none()
-        {
-            tab.goal = carried;
-            tab.goal_over = Over::None;
-            tab.goal_sending = None;
-        } else if self.tabs.get(to).is_some_and(|tab| tab.goal.is_some()) {
-            text = None;
-        }
-        // This window's marks change even when they cannot be saved (see `goal_persist`).
-        let cleared = self.marks.clear_goal(old);
-        if (text.is_some_and(|text| self.marks.set_goal(new, &text)) | cleared) && !self.marks_read_only {
-            self.save_marks();
-        }
+        self.transfer_handover_goal(old, new, Some(to), handover, None);
     }
 
     fn goal_items(&self, id: u64) -> Vec<Item<u32>> {

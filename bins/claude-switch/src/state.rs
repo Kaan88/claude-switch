@@ -267,6 +267,8 @@ pub struct AppState {
     pub desktop_job: Option<mdshared_app::job::Job<Result<String, String>>>,
     pub(crate) desktop_approval: Option<crate::actions::DesktopApproval>,
     pub desktop_folder_open: Option<(std::path::PathBuf, String, claude_switch_core::App, bool)>,
+    /// Pending handover saved note awaiting completion of a Windows Desktop launch (B11).
+    pub(crate) desktop_handover: Option<crate::actions::DesktopHandoverPending>,
     /// A launch refused because the running check could not read everything, for "Check again".
     pub(crate) check_again: Option<crate::actions::OpenIntent>,
     /// Failures of shell calls (`shell_open`), shown until dismissed, apart from `info`.
@@ -541,6 +543,7 @@ impl AppState {
             desktop_job: None,
             desktop_approval: None,
             desktop_folder_open: None,
+            desktop_handover: None,
             check_again: None,
             shell_notice: Default::default(),
             // Under test every AppState has a queue of its own: one test's shell failure is

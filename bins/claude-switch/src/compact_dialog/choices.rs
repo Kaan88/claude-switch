@@ -115,8 +115,11 @@ impl Compact {
             self.agent_focus = self.agent;
             self.load_agents(st);
         }
-        if choice == Choice::NativeTarget && !self.session.is_native() && !self.delete_original_explicit {
-            self.delete_original = false;
+        if choice == Choice::NativeTarget {
+            self.native_target_focus = 0;
+            if !self.session.is_native() && !self.delete_original_explicit {
+                self.delete_original = false;
+            }
         }
         self.scroll = match choice {
             Choice::Model => self.model,
@@ -201,6 +204,27 @@ impl Compact {
             _ => {}
         }
         true
+    }
+
+    pub(super) fn native_target_key(&mut self, key: &KeyName) -> Option<u32> {
+        let count = self.count();
+        if count == 0 {
+            return None;
+        }
+        let last = count - 1;
+        self.native_target_focus = match key {
+            KeyName::Home => 0,
+            KeyName::End => last,
+            KeyName::Up => self.native_target_focus.saturating_sub(1),
+            KeyName::Down => (self.native_target_focus + 1).min(last),
+            KeyName::PageUp => self.native_target_focus.saturating_sub(PAGE),
+            KeyName::PageDown => (self.native_target_focus + PAGE).min(last),
+            KeyName::Enter | KeyName::Space => return Some(OPTION + self.native_target_focus as u32),
+            _ => return None,
+        };
+        self.scroll =
+            self.scroll.min(self.native_target_focus).max((self.native_target_focus + 1).saturating_sub(PAGE));
+        None
     }
 
     pub(super) fn agent_key(&mut self, key: &KeyName) -> Option<u32> {

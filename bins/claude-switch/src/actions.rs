@@ -46,6 +46,21 @@ pub(crate) struct OpenIntent {
 }
 
 /// Carries the approved transcript owner to the handoff worker while the index keeps polling.
+/// Outcome of launching an external/tab target, keeping asynchronous Windows Desktop launches
+/// distinct from real launch failures (B11).
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum LaunchOutcome {
+    Started(Option<u64>),
+    PendingDesktop,
+}
+
+/// Handover preview state waiting on an asynchronous Windows Desktop launch to complete (B11).
+#[derive(Clone, Debug)]
+pub(crate) struct DesktopHandoverPending {
+    pub(crate) saved: Option<PathBuf>,
+    pub(crate) delete_original: bool,
+}
+
 #[derive(Clone)]
 pub(crate) struct DesktopApproval {
     pub(crate) session: String,
@@ -1652,6 +1667,21 @@ impl AppState {
         done: String,
         folder: Option<(&Path, App, bool)>,
     ) -> Result<Option<u64>, ()> {
+        match self.start_launch_outcome(now, l, approval, account, done, folder) {
+            Ok(LaunchOutcome::Started(tab)) => Ok(tab),
+            Ok(LaunchOutcome::PendingDesktop) | Err(()) => Err(()),
+        }
+    }
+
+    pub(crate) fn start_launch_outcome(
+        &mut self,
+        now: Instant,
+        l: &Launch,
+        approval: Option<ResumeApproval>,
+        account: Option<&str>,
+        done: String,
+        folder: Option<(&Path, App, bool)>,
+    ) -> Result<LaunchOutcome, ()> {
         if !self.source.is_demo() && crate::run::needs_desktop_worker(l) {
             if self.desktop_job.is_some() {
                 self.warn("Desktop handoff pending", "Wait for the current handoff to finish.".into());
@@ -1679,12 +1709,15 @@ impl AppState {
                 stamp,
                 crate::run::native_program_worker,
             );
+            if self.desktop_job.is_none() {
+                return Err(());
+            }
             self.desktop_folder_open = self
                 .desktop_job
                 .as_ref()
                 .and(folder.zip(account))
                 .map(|((cwd, app, by_owner), slug)| (cwd.to_owned(), slug.to_owned(), app, by_owner));
-            return Err(());
+            return Ok(LaunchOutcome::PendingDesktop);
         }
         let in_tab = self.cli_in_tabs() && l.place == Place::Terminal;
         self.info = None;
@@ -1705,7 +1738,7 @@ impl AppState {
                     let done = if self.source.is_demo() { format!("{done} (demo: nothing started)") } else { done };
                     self.toast(done, now);
                 }
-                Ok(tab)
+                Ok(LaunchOutcome::Started(tab))
             }
             Err(e) => {
                 self.error("Could not start it", format!("{}: {e}", l.program.display()));
@@ -1814,15 +1847,50 @@ impl AppState {
         }
         self.desktop_approval = None;
         let folder = self.desktop_folder_open.take();
+        let handover = self.desktop_handover.take();
         match self.desktop_job.take().and_then(|job| job.take()) {
             Some(Ok(done)) => {
-                self.toast(done, now);
+                if let Some(pending) = handover {
+                    if let (crate::source::Source::Real(roots), Some(saved)) = (&self.source, pending.saved.as_deref())
+                    {
+                        claude_switch_core::compact::mark_opened(roots, saved);
+                    }
+                    if let Some(Dialog::Compact(dialog)) = &self.dialog
+                        && dialog.saved.as_deref() == pending.saved.as_deref()
+                        && let Some(Dialog::Compact(mut dialog)) = self.dialog.take()
+                    {
+                        dialog.settle_desktop_opened(self);
+                    }
+                    let msg = if pending.delete_original {
+                        format!("{done} {}", crate::compact_dialog::DESKTOP_KEEPS)
+                    } else {
+                        done
+                    };
+                    self.toast(msg, now);
+                } else {
+                    self.toast(done, now);
+                }
                 if let Some((cwd, account, app, by_owner)) = folder {
                     self.remember_open(&cwd, &account, app, by_owner);
                 }
             }
-            Some(Err(error)) => self.error("Desktop handoff", error),
-            None => self.error("Desktop handoff", "The handoff worker stopped.".into()),
+            Some(Err(error)) => {
+                if handover.is_some()
+                    && let Some(Dialog::Compact(dialog)) = &mut self.dialog
+                {
+                    dialog.set_desktop_error(error.clone());
+                }
+                self.error("Desktop handoff", error);
+            }
+            None => {
+                let error = "The handoff worker stopped.".to_owned();
+                if handover.is_some()
+                    && let Some(Dialog::Compact(dialog)) = &mut self.dialog
+                {
+                    dialog.set_desktop_error(error.clone());
+                }
+                self.error("Desktop handoff", error);
+            }
         }
         true
     }

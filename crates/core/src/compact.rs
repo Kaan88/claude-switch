@@ -94,14 +94,21 @@ struct Turn {
 enum Work {
     Answer(String),
     Tool(String),
+    Notice(String),
     Failure(String),
 }
 
 impl Work {
     fn text(&self) -> &str {
         match self {
-            Self::Answer(text) | Self::Tool(text) | Self::Failure(text) => text,
+            Self::Answer(text) | Self::Tool(text) | Self::Notice(text) | Self::Failure(text) => text,
         }
+    }
+
+    /// True for entries permitted by the external-writer consent notice (assistant text and fixed
+    /// tool categories only — never raw tool diagnostics or program notices).
+    fn consented(&self) -> bool {
+        matches!(self, Self::Answer(_) | Self::Tool(_))
     }
 }
 
@@ -109,7 +116,7 @@ impl Turn {
     fn answers(&self) -> impl DoubleEndedIterator<Item = &str> + Clone {
         self.work.iter().filter_map(|work| match work {
             Work::Answer(text) => Some(text.as_str()),
-            Work::Tool(_) | Work::Failure(_) => None,
+            Work::Tool(_) | Work::Notice(_) | Work::Failure(_) => None,
         })
     }
 }
@@ -174,11 +181,11 @@ impl Handover {
                     turns.push(Turn { prompt: Some((time, cut_prompt(&text))), ..Turn::default() });
                 }
                 // The native agent's notice that background work ended, which the model never
-                // read: work of the turn it ended in, not the user's words.
+                // read: kept apart from fixed tool categories so external-writer consent omits it.
                 Entry::Notice(text) => {
                     let safe = without_reminders(&text);
                     if !safe.is_empty() {
-                        turn.work.push(Work::Tool(format!("Notice from the program, not from the user:\n{safe}")));
+                        turn.work.push(Work::Notice(format!("Notice from the program, not from the user:\n{safe}")));
                     }
                 }
                 Entry::Assistant(markdown) => {
@@ -259,7 +266,7 @@ impl Handover {
     /// needs the verbatim appendix in the rendered document.
     pub fn native(mut self, in_place: bool) -> Self {
         for turn in &mut self.turns {
-            turn.work.retain(|w| !matches!(w, Work::Failure(_)));
+            turn.work.retain(Work::consented);
         }
         self.summary_only = in_place;
         self
@@ -308,7 +315,12 @@ impl Handover {
     }
 
     /// Prefer turn boundaries, but split a turn that exceeds the hard per-part budget.
-    fn visit_parts<E>(&self, budget: usize, mut visit: impl FnMut(&str, bool) -> Result<(), E>) -> Result<(), E> {
+    fn visit_parts<E>(
+        &self,
+        budget: usize,
+        consented_only: bool,
+        mut visit: impl FnMut(&str, bool) -> Result<(), E>,
+    ) -> Result<(), E> {
         let budget = budget.clamp(6, 48_000);
         let weight = |c| match c {
             '\n' | '\r' | '\t' | '"' | '\\' | '\u{8}' | '\u{c}' => 2,
@@ -319,10 +331,15 @@ impl Handover {
         let mut chars = 0;
         let mut sent = false;
         for turn in &self.turns {
-            if turn.work.is_empty() {
+            let text = || {
+                turn.work
+                    .iter()
+                    .filter(|w| !consented_only || w.consented())
+                    .map(Work::text)
+            };
+            if text().next().is_none() {
                 continue;
             }
-            let text = || turn.work.iter().map(Work::text);
             let len = text().map(|s| s.chars().map(weight).sum::<usize>() + 4).sum::<usize>();
             if !part.is_empty() && chars + len > budget {
                 visit(&part, true)?;
@@ -373,6 +390,28 @@ impl Handover {
         &self,
         focus: &str,
         budget: usize,
+        summarize: impl FnMut(&str) -> Result<String, String>,
+    ) -> Result<String, String> {
+        self.make_inner(focus, budget, false, summarize)
+    }
+
+    /// Like [`Self::make`], but sends only assistant text, focus and fixed tool categories to the
+    /// external summary writer (omitting raw tool diagnostics and program notices), while still
+    /// appending the local verbatim appendix on transfer handovers (B13).
+    pub fn make_consented(
+        &self,
+        focus: &str,
+        budget: usize,
+        summarize: impl FnMut(&str) -> Result<String, String>,
+    ) -> Result<String, String> {
+        self.make_inner(focus, budget, true, summarize)
+    }
+
+    fn make_inner(
+        &self,
+        focus: &str,
+        budget: usize,
+        consented_only: bool,
         mut summarize: impl FnMut(&str) -> Result<String, String>,
     ) -> Result<String, String> {
         let mut summarize = |input: &str| {
@@ -411,7 +450,7 @@ impl Handover {
             }
             Ok(())
         };
-        self.visit_parts(budget, visit)?;
+        self.visit_parts(budget, consented_only, visit)?;
         // A partial level might get a sibling later. Folding it now would
         // spend a merge request which a one-shot handover never makes.
         if background {

@@ -552,8 +552,17 @@ impl AppState {
         Ok(())
     }
 
-    fn native_session(&self, id: u64) -> Option<Arc<claude_switch_agent::Session>> {
+    pub(crate) fn native_session(&self, id: u64) -> Option<Arc<claude_switch_agent::Session>> {
         self.native_lives.get(&id)?.meter.session()
+    }
+
+    pub(crate) fn set_native_tab_goal(&mut self, id: u64, goal: String) {
+        if let Some(live) = self.native_lives.get(&id) {
+            *live.meter.goal.lock().unwrap() = Some(crate::native_chat::goal::Goal::restored(&goal));
+        }
+        if let Some(tab) = self.tabs.get_mut(id) {
+            tab.native_goal_ring = Some(false);
+        }
     }
 
     /// The tab whose open session is `session`.
@@ -796,132 +805,180 @@ impl AppState {
             auto: false,
             network: false,
         };
-        // Carry any goal from the source session (open native tab, open Claude tab, or marks)
-        // onto the new native tab before `native_pane` reads `marks.goal(&new_id)`.
-        let carried_goal = self
-            .native_tab_of(&session.id)
-            .and_then(|t| self.native_goal(t.id))
-            .filter(|g| !g.is_empty())
-            .or_else(|| {
-                self.tabs.list.iter().find_map(|t| {
-                    t.goal.as_ref().filter(|g| g.session.eq_ignore_ascii_case(&session.id)).map(|g| g.text.clone())
-                })
-            })
-            .or_else(|| self.marks.goal(&session.id).map(str::to_owned));
-        let staged_goal = carried_goal.as_deref().is_some_and(|g| self.marks.set_native_goal(&new_id, g));
-        let id = match self.open_native_agent_tab(&session.cwd, Some(preset), Some(text.into())) {
-            Ok(id) => id,
-            Err(e) => {
-                if staged_goal {
-                    self.marks.clear_goal(&new_id);
-                }
-                return Err(e);
-            }
-        };
-        if let Some(pane) = self.tabs.get_mut(id).and_then(|t| t.opencode_chat.as_mut()) {
-            pane.arm_handover();
-        }
-        if staged_goal {
-            if let Some(t) = self.tabs.get_mut(id) {
-                t.native_goal_ring = Some(false);
-            }
-            let cleared_source = self.marks.clear_goal(&session.id);
-            if let Some(src_native_id) = self.native_tab_of(&session.id).filter(|t| t.id != id).map(|t| t.id) {
-                if let Some(live) = self.native_lives.get(&src_native_id) {
-                    *live.meter.goal.lock().unwrap() = None;
-                }
-                if let Some(t) = self.tabs.get_mut(src_native_id) {
-                    t.native_goal_ring = None;
-                }
-            }
-            for t in &mut self.tabs.list {
-                if t.goal.as_ref().is_some_and(|g| g.session.eq_ignore_ascii_case(&session.id)) {
-                    t.goal = None;
-                }
-            }
-            if (staged_goal || cleared_source) && !self.marks_read_only {
-                self.save_marks();
-            }
-        }
-        if let Some(source) = self.tabs.by_any_session(&session.id, |t| t.id != id).map(|t| t.id) {
-            self.tabs.place_after(id, source);
-        }
+        // Snapshot the source goal without clearing it yet: ownership transfers ONLY after
+        // verified handover delivery in `complete_handover_delivery` (B14, B15).
+        let carried_goal = self.current_session_goal(&session.id).map(|text| crate::compact_open::CarriedGoal {
+            source_goal_at_launch: text.clone(),
+            text,
+        });
+        let id = self.open_native_agent_tab(&session.cwd, Some(preset), Some(text.into()))?;
         if let crate::source::Source::Real(roots) = &self.source {
             let pin_file = claude_switch_core::config::native_history(roots, &session.cwd, &new_id);
             let from = self.title_of(session).to_owned();
-            self.track_native_handover(id, new_id, pin_file, session, &from, new_name, text, saved, delete);
+            if let Err(e) = self.track_native_handover(
+                id,
+                new_id,
+                pin_file,
+                session,
+                &from,
+                new_name,
+                text,
+                saved,
+                delete,
+                carried_goal.clone(),
+            ) {
+                self.close_tab_now(id);
+                return Err(e);
+            }
+            // Provisionally mark the destination tab's ring while delivery is pending; source
+            // keeps its own goal until `complete_handover_delivery` confirms the prompt.
+            if carried_goal.is_some()
+                && let Some(t) = self.tabs.get_mut(id)
+            {
+                t.native_goal_ring = Some(false);
+            }
+        } else if carried_goal.is_some() {
+            // Demo mode has no disk scan to trigger `finish_launched_handovers`.
+            self.transfer_handover_goal(
+                &session.id,
+                &new_id,
+                Some(id),
+                Some(&claude_switch_core::goal::Handover::new(text, text.to_owned())),
+                carried_goal.as_ref(),
+            );
+        }
+        if let Some(pane) = self.tabs.get_mut(id).and_then(|t| t.opencode_chat.as_mut()) {
+            pane.arm_handover();
+        }
+        if let Some(source) = self.tabs.by_any_session(&session.id, |t| t.id != id).map(|t| t.id) {
+            self.tabs.place_after(id, source);
         }
         self.autosave_soon(std::time::Instant::now());
         Ok(id)
     }
 
-    /// Flushes a live native tab's history and returns its [`Session`] for the handover dialog.
-    pub(crate) fn prepare_native_tab_handover(&self, tab: u64) -> Option<claude_switch_core::Session> {
-        let t = self.tabs.get(tab)?;
-        let native = t.native.as_ref()?;
-        if let Some(live) = self.native_lives.get(&tab)
+    /// Single source preparation path for ALL native handover entry points (tab menu, row menu,
+    /// and details pane) (B12): checks any open native tab's session via `prepare_history_read()`,
+    /// propagating staged-undo / running / flush errors instead of discarding them, and returns
+    /// `(session, open_tab_id, prepared_version)`.
+    pub(crate) fn prepare_native_handover_source(
+        &self,
+        id: &str,
+        tab: Option<u64>,
+        fallback: Option<claude_switch_core::Session>,
+    ) -> Result<(claude_switch_core::Session, Option<u64>, Option<u64>), String> {
+        let open_tab = tab
+            .filter(|&tid| self.tabs.get(tid).and_then(|t| t.native.as_ref()).is_some_and(|n| n.session == id))
+            .or_else(|| self.native_tab_of(id).map(|t| t.id));
+        let mut prepared_version = None;
+        if let Some(tid) = open_tab
+            && let Some(live) = self.native_lives.get(&tid)
             && let Some(session) = live.meter.session()
         {
-            let _ = session.prepare_history_read();
+            prepared_version = Some(session.prepare_history_read()?);
         }
-        if let Some(&i) = self.by_id.get(&native.session) {
-            return Some(self.sessions[i].clone());
-        }
-        let folder = t.folder.clone().unwrap_or_default();
-        if let Some(file) = self.native_transcript(&native.session)
-            && let Some(mut s) = claude_switch_core::sessions::read_transcript(&file)
+        if let Some(tid) = open_tab
+            && let Some(t) = self.tabs.get(tid)
+            && let Some(native) = t.native.as_ref()
         {
-            s.kind = claude_switch_core::SessionKind::Native;
-            if s.model.is_none() && !native.model.is_empty() {
-                s.model = Some(native.model.clone());
+            let folder = t.folder.clone().unwrap_or_default();
+            if let Some(file) = self.native_transcript(&native.session)
+                && let Some(mut s) = claude_switch_core::sessions::read_transcript(&file)
+            {
+                s.kind = claude_switch_core::SessionKind::Native;
+                if s.model.is_none() && !native.model.is_empty() {
+                    s.model = Some(native.model.clone());
+                }
+                if s.endpoint.is_none() && !native.endpoint.is_empty() {
+                    s.endpoint = Some(native.endpoint.clone());
+                }
+                if s.cwd.as_os_str().is_empty() {
+                    s.cwd = folder;
+                }
+                return Ok((s, Some(tid), prepared_version));
             }
-            if s.endpoint.is_none() && !native.endpoint.is_empty() {
-                s.endpoint = Some(native.endpoint.clone());
+            if let Some(&i) = self.by_id.get(&native.session) {
+                return Ok((self.sessions[i].clone(), Some(tid), prepared_version));
             }
-            if s.cwd.as_os_str().is_empty() {
-                s.cwd = folder;
+            if let Some(s) = fallback {
+                return Ok((s, Some(tid), prepared_version));
             }
-            return Some(s);
+            if self.source.is_demo() {
+                return Ok((
+                    claude_switch_core::Session {
+                        id: native.session.clone(),
+                        kind: claude_switch_core::SessionKind::Native,
+                        file: PathBuf::new(),
+                        cwd: folder,
+                        title: t.rename.clone().unwrap_or_else(|| native.model.clone()),
+                        last_prompt: String::new(),
+                        grouping: Default::default(),
+                        turn_ended: true,
+                        transcript_ms: crate::list::now_ms(),
+                        branch: None,
+                        last_active_ms: crate::list::now_ms(),
+                        last_app: claude_switch_core::App::Cli,
+                        desktop_id: None,
+                        desktop_account: None,
+                        archived: false,
+                        worker: false,
+                        bytes: 0,
+                        owner_uuid: None,
+                        model: (!native.model.is_empty()).then(|| native.model.clone()),
+                        endpoint: (!native.endpoint.is_empty()).then(|| native.endpoint.clone()),
+                    },
+                    Some(tid),
+                    prepared_version,
+                ));
+            }
+            return Err("Send at least one turn before handing over this native session.".into());
         }
-        self.source.is_demo().then(|| claude_switch_core::Session {
-            id: native.session.clone(),
-            kind: claude_switch_core::SessionKind::Native,
-            file: PathBuf::new(),
-            cwd: folder,
-            title: t.rename.clone().unwrap_or_else(|| native.model.clone()),
-            last_prompt: String::new(),
-            grouping: Default::default(),
-            turn_ended: true,
-            transcript_ms: crate::list::now_ms(),
-            branch: None,
-            last_active_ms: crate::list::now_ms(),
-            last_app: claude_switch_core::App::Cli,
-            desktop_id: None,
-            desktop_account: None,
-            archived: false,
-            worker: false,
-            bytes: 0,
-            owner_uuid: None,
-            model: (!native.model.is_empty()).then(|| native.model.clone()),
-            endpoint: (!native.endpoint.is_empty()).then(|| native.endpoint.clone()),
-        })
+        if let Some(s) = fallback.or_else(|| self.by_id.get(id).and_then(|&i| self.sessions.get(i)).cloned()) {
+            return Ok((s, None, prepared_version));
+        }
+        Err("Send at least one turn before handing over this native session.".into())
     }
 
-    /// Verifies that `tab` still runs session `id` before starting a handover (supporting both
-    /// Claude tabs via `recheck_tab_identity` and open native agent tabs).
-    pub(crate) fn verify_handover_source_tab(&mut self, tab: u64, id: &str) -> bool {
-        if let Some(native) = self.tabs.get(tab).and_then(|t| t.native.as_ref()) {
-            if native.session != id {
-                return false;
+    /// Verifies that the handover source (Claude tab or native session) is still valid and
+    /// ready before sending text to any summary writer (B12).
+    pub(crate) fn verify_handover_source(
+        &mut self,
+        tab: Option<u64>,
+        id: &str,
+        expected_version: Option<u64>,
+        is_native: bool,
+    ) -> Result<(), String> {
+        if is_native || tab.is_some_and(|tid| self.tabs.get(tid).is_some_and(|t| t.native.is_some())) {
+            let open_tab = tab.or_else(|| self.native_tab_of(id).map(|t| t.id));
+            if let Some(tid) = open_tab {
+                let Some(native) = self.tabs.get(tid).and_then(|t| t.native.as_ref()) else {
+                    return Err("The tab's session changed or closed. Nothing was sent.".into());
+                };
+                if native.session != id {
+                    return Err("The tab's session changed. Nothing was sent.".into());
+                }
+                if let Some(live) = self.native_lives.get(&tid)
+                    && let Some(session) = live.meter.session()
+                {
+                    let version = session.prepare_history_read()?;
+                    if let Some(expected) = expected_version
+                        && version != expected
+                    {
+                        return Err(
+                            "The conversation changed after handover preparation. Reopen the handover to include the latest turns."
+                                .into(),
+                        );
+                    }
+                }
             }
-            if let Some(live) = self.native_lives.get(&tab)
-                && let Some(session) = live.meter.session()
-            {
-                let _ = session.prepare_history_read();
-            }
-            return true;
+            return Ok(());
         }
-        self.recheck_tab_identity(tab).as_deref() == Some(id)
+        if let Some(tid) = tab
+            && self.recheck_tab_identity(tid).as_deref() != Some(id)
+        {
+            return Err("The terminal's session changed or could not be verified. Nothing was sent.".into());
+        }
+        Ok(())
     }
 
     /// A saved native session, in its tab: reopened on the endpoint that has `model` (else the
@@ -1898,7 +1955,40 @@ impl AppState {
         }
         let tab = self.tabs.get(id).ok_or("The tab was closed.")?;
         let (old, folder) = (tab.native.clone().ok_or("Not a native tab.")?, tab.folder.clone().ok_or("No folder.")?);
-        let native = NativeTab { scheduled: None, session: crate::opencode_chat::new_session_id(), ..old };
+        let carried_goal = self.current_session_goal(&old.session).map(|text| crate::compact_open::CarriedGoal {
+            source_goal_at_launch: text.clone(),
+            text,
+        });
+        let parent_session = self
+            .by_id
+            .get(&old.session)
+            .and_then(|&i| self.sessions.get(i))
+            .cloned()
+            .or_else(|| {
+                self.native_transcript(&old.session).map(|file| claude_switch_core::Session {
+                    id: old.session.clone(),
+                    kind: claude_switch_core::SessionKind::Native,
+                    file,
+                    cwd: folder.clone(),
+                    title: tab.rename.clone().unwrap_or_else(|| old.model.clone()),
+                    last_prompt: String::new(),
+                    grouping: Default::default(),
+                    turn_ended: true,
+                    transcript_ms: crate::list::now_ms(),
+                    branch: None,
+                    last_active_ms: crate::list::now_ms(),
+                    last_app: claude_switch_core::App::Cli,
+                    desktop_id: None,
+                    desktop_account: None,
+                    archived: false,
+                    worker: false,
+                    bytes: 0,
+                    owner_uuid: None,
+                    model: Some(old.model.clone()),
+                    endpoint: Some(old.endpoint.clone()),
+                })
+            });
+        let native = NativeTab { scheduled: None, session: crate::opencode_chat::new_session_id(), ..old.clone() };
         // The messages held in the old pane go along, less those its session recorded since.
         let mut unsent = tab.opencode_chat.as_ref().map(|pane| pane.attach().unsent).unwrap_or_default();
         if let Some(source) = self.native_session(id) {
@@ -1922,6 +2012,32 @@ impl AppState {
                     return Err(why);
                 }
             };
+        // Record provenance and staged goal transfer through the same unified completion pipeline
+        // used by "Hand over as… → Native agent" BEFORE committing the pane replacement (B15).
+        if let (crate::source::Source::Real(roots), Some(parent)) = (&self.source, parent_session.as_ref()) {
+            let pin_file = claude_switch_core::config::native_history(roots, &folder, &native.session);
+            let from = self.title_of(parent).to_owned();
+            if let Err(why) = self.track_native_handover(
+                id,
+                native.session.clone(),
+                pin_file,
+                parent,
+                &from,
+                None,
+                &summary.text,
+                None,
+                None,
+                carried_goal.clone(),
+            ) {
+                drop(live);
+                if let Some(pane) = self.tabs.get_mut(id).and_then(|tab| tab.opencode_chat.as_mut()) {
+                    pane.hold_handover(Some(summary.text), &format!("Handover held. {why}"));
+                    self.autosave_soon(Instant::now());
+                    return Ok(());
+                }
+                return Err(why);
+            }
+        }
         // Sent by itself only in a session that is the destination it was written for; else it
         // waits in the outgoing list for review.
         let sends = live.meter.session().is_some_and(|session| session.can_arm_summary(&summary));
@@ -1933,6 +2049,9 @@ impl AppState {
             .ok_or_else(|| "The tab was closed.".to_owned())
             .and_then(|source| source.handover_to(basis, &next));
         if let Err(why) = moved {
+            if let Some(job) = self.compact.launched.remove(&native.session) {
+                self.drop_unwritten_launch(&native.session, job);
+            }
             drop((live, next));
             if let Some(pane) = self.tabs.get_mut(id).and_then(|tab| tab.opencode_chat.as_mut()) {
                 pane.hold_handover(Some(summary.text), &format!("Handover held. {why}"));
@@ -1944,6 +2063,9 @@ impl AppState {
         let tab = self.tabs.get_mut(id).ok_or("The tab was closed.")?;
         tab.opencode_chat = Some(pane);
         tab.native = Some(native);
+        if carried_goal.is_some() {
+            tab.native_goal_ring = Some(false);
+        }
         self.native_lives.insert(id, live);
         let now = Instant::now();
         self.autosave_soon(now);

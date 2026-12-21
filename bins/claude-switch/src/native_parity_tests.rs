@@ -954,7 +954,9 @@ fn b1_native_handover_requires_exact_prompt_delivery_and_rolls_back_metadata_or_
         handover_text,
         Some(saved.clone()),
         Some(("Original".into(), orig_stamp)),
-    );
+        None,
+    )
+    .unwrap();
     rescan(&mut st);
     st.finish_launched_handovers();
     drain_deletes(&mut st);
@@ -987,7 +989,9 @@ fn b1_native_handover_requires_exact_prompt_delivery_and_rolls_back_metadata_or_
         handover_text,
         Some(saved.clone()),
         Some(("Original".into(), orig_stamp)),
-    );
+        None,
+    )
+    .unwrap();
     rescan(&mut st);
     st.finish_launched_handovers();
     drain_deletes(&mut st);
@@ -1014,7 +1018,9 @@ fn b1_native_handover_requires_exact_prompt_delivery_and_rolls_back_metadata_or_
         handover_text,
         Some(saved.clone()),
         Some(("Original".into(), orig_stamp)),
-    );
+        None,
+    )
+    .unwrap();
     rescan(&mut st);
     st.finish_launched_handovers();
     drain_deletes(&mut st);
@@ -1054,7 +1060,9 @@ fn b2_delayed_handover_delete_refuses_when_successor_missing_or_original_mutated
         prompt,
         None,
         Some(("Orig A".into(), stamp_a)),
-    );
+        None,
+    )
+    .unwrap();
     st.finish_launched_handovers();
     assert_eq!(st.compact.left_deletes.len(), 1);
     // Now delete successor before releasing orig_a.
@@ -1085,7 +1093,9 @@ fn b2_delayed_handover_delete_refuses_when_successor_missing_or_original_mutated
         prompt,
         None,
         Some(("Orig B".into(), stamp_b)),
-    );
+        None,
+    )
+    .unwrap();
     st.finish_launched_handovers();
     assert_eq!(st.compact.left_deletes.len(), 1);
     let orig_bytes = std::fs::read_to_string(&orig_b_file).unwrap();
@@ -1183,4 +1193,352 @@ fn b6_native_handover_delete_original_starts_unticked_and_requires_explicit_opt_
         !dlg_claude.delete_original,
         "switching to Native target without explicit opt-in must reset delete_original to unticked"
     );
+}
+
+#[test]
+fn b11_desktop_handover_pending_is_not_failure_and_settles_on_completion() {
+    let (scratch, roots, mut st) = real_app("cs-b11-desktop-pending");
+    let project = scratch.join("proj");
+    std::fs::create_dir_all(&project).unwrap();
+    let native_id = "ses_b11_desktop";
+    write_production_native_transcript(&roots, &project, native_id, &[("Start", "Done")], "claude-sonnet-4-6");
+    rescan(&mut st);
+
+    let saved = claude_switch_core::compact::save_unopened(&roots, native_id, "## Goal\n\nPaste into Desktop.")
+        .unwrap();
+    let session = st.sessions[st.by_id[native_id]].clone();
+    st.ask_compact_session(session, false);
+    let Some(crate::dialogs::Dialog::Compact(mut dialog)) = st.dialog.take() else { panic!() };
+    dialog.enter_preview_for_test("## Goal\n\nPaste into Desktop.".into());
+    dialog.saved = Some(saved.clone());
+    st.dialog = Some(crate::dialogs::Dialog::Compact(dialog));
+
+    // Simulate a pending Windows Desktop handover job that succeeds.
+    st.desktop_handover =
+        Some(crate::actions::DesktopHandoverPending { saved: Some(saved.clone()), delete_original: true });
+    st.desktop_job = Some(
+        mdshared_app::job::Job::start(st.wake_fn(), |_, _| {
+            Ok("Opened Claude Desktop as Main — handover copied to clipboard; paste it into a new chat.".into())
+        })
+        .unwrap(),
+    );
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !st.take_desktop_job(Instant::now()) && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(st.dialog.is_none(), "successful Desktop worker closes the preview dialog");
+    assert!(
+        claude_switch_core::compact::unopened(&roots).unwrap().is_empty(),
+        "successful Desktop worker settles the unopened saved handover"
+    );
+    assert!(
+        st.toasts.find(|t| t.contains("paste it into a new chat")).is_some(),
+        "toast must clearly tell user to paste into a new chat"
+    );
+
+    // Simulate a genuine Desktop worker failure: saved handover stays unopened for recovery.
+    let saved2 =
+        claude_switch_core::compact::save_unopened(&roots, native_id, "## Goal\n\nRetry after Desktop fail.").unwrap();
+    let session2 = st.sessions[st.by_id[native_id]].clone();
+    st.ask_compact_session(session2, false);
+    let Some(crate::dialogs::Dialog::Compact(mut dialog2)) = st.dialog.take() else { panic!() };
+    dialog2.enter_preview_for_test("## Goal\n\nRetry after Desktop fail.".into());
+    dialog2.saved = Some(saved2.clone());
+    st.dialog = Some(crate::dialogs::Dialog::Compact(dialog2));
+    st.desktop_handover =
+        Some(crate::actions::DesktopHandoverPending { saved: Some(saved2.clone()), delete_original: false });
+    st.desktop_job = Some(
+        mdshared_app::job::Job::start(st.wake_fn(), |_, _| Err("Claude Desktop failed to launch.".into())).unwrap(),
+    );
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !st.take_desktop_job(Instant::now()) && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(st.dialog.is_some(), "genuine Desktop failure keeps preview open for recovery");
+    assert_eq!(
+        claude_switch_core::compact::unopened(&roots).unwrap(),
+        [(native_id.to_owned(), saved2)],
+        "genuine Desktop failure keeps saved handover unopened"
+    );
+}
+
+#[test]
+fn b12_staged_undo_blocks_handover_from_tab_row_and_details() {
+    use claude_switch_agent::fake::{self, FakeModel, Tokens};
+    let (scratch, roots, mut st) = real_app("cs-b12-staged-undo");
+    let project = scratch.join("proj");
+    std::fs::create_dir_all(&project).unwrap();
+    let fake = FakeModel::start(vec![fake::anthropic_turn(&["Reply 1"], &[], Tokens::default())]);
+    st.config.native_agent.endpoints.push(config::Endpoint {
+        name: "LocalGW".into(),
+        base_url: format!("{}/v1", fake.url),
+        format: config::NativeFormat::Anthropic,
+        models: vec![config::NativeModel { id: "claude-sonnet-4-6".into(), ..Default::default() }],
+        ..Default::default()
+    });
+    let native_id = "ses_b12_undo";
+    write_production_native_transcript(&roots, &project, native_id, &[("First prompt", "Reply 1")], "claude-sonnet-4-6");
+    rescan(&mut st);
+
+    let tab_id = st.open_native_session(&project, native_id.into(), Some("claude-sonnet-4-6".into())).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while st.native_session(tab_id).is_none() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let session = st.native_session(tab_id).expect("native session loaded");
+    let prompt_id = session.shown().into_iter().find_map(|item| item.message_id).expect("prompt message id");
+    session.stage_undo(&prompt_id, false).unwrap();
+
+    // 1. Tab menu entry point must block with reason.
+    st.ask_tab_compact(tab_id, None);
+    assert!(st.dialog.is_none(), "staged undo must block tab-menu handover");
+    assert!(st.info.as_ref().is_some_and(|i| i.message().contains("undo")), "{:?}", st.info);
+    st.info = None;
+
+    // 2. History row menu entry point must block with reason.
+    let s = st.sessions[st.by_id[native_id]].clone();
+    st.ask_compact_session(s, false);
+    assert!(st.dialog.is_none(), "staged undo must block row-menu handover");
+    assert!(st.info.as_ref().is_some_and(|i| i.message().contains("undo")), "{:?}", st.info);
+    st.info = None;
+
+    // 3. Details pane entry point (`ask_compact`) must block with reason.
+    st.select(native_id);
+    st.ask_compact(false);
+    assert!(st.dialog.is_none(), "staged undo must block details-pane handover");
+    assert!(st.info.as_ref().is_some_and(|i| i.message().contains("undo")), "{:?}", st.info);
+
+    // 4. After unstaging undo (`redo`), handover opens cleanly.
+    session.redo(false).unwrap();
+    st.info = None;
+    st.ask_tab_compact(tab_id, None);
+    assert!(matches!(st.dialog, Some(crate::dialogs::Dialog::Compact(_))), "unstaged undo allows handover");
+    st.close_tab_now(tab_id);
+}
+
+#[test]
+fn b13_consented_summary_writer_strips_tool_failures_and_program_notices() {
+    let scratch = crate::testing::Scratch::created("cs-b13-consent");
+    let file = scratch.join("ses_b13.jsonl");
+    let secret_diag = "SECRET_DIAGNOSTIC_PATH_C:\\private\\keys.pem";
+    let secret_notice = "SECRET_WORKER_NOTICE_TOKEN_999";
+    let lines = [
+        serde_json::json!({"type": "user", "message": {"role": "user", "content": "Inspect the repo"}}),
+        serde_json::json!({
+            "type": "assistant",
+            "message": {
+                "role": "assistant",
+                "content": [
+                    {"type": "text", "text": "Checking files now."},
+                    {"type": "tool_use", "id": "t1", "name": "Read", "input": {"file_path": "src/main.rs"}}
+                ]
+            }
+        }),
+        serde_json::json!({
+            "type": "user",
+            "message": {
+                "role": "user",
+                "content": [{"type": "tool_result", "tool_use_id": "t1", "is_error": true, "content": secret_diag}]
+            }
+        }),
+        serde_json::json!({
+            "type": "user",
+            "isMeta": true,
+            "message": {"role": "user", "content": format!("<task-notification>{secret_notice}</task-notification>")}
+        }),
+        serde_json::json!({
+            "type": "assistant",
+            "message": {"role": "assistant", "content": [{"type": "text", "text": "Finished check."}]}
+        }),
+    ];
+    let body = lines.iter().map(|v| format!("{v}\n")).collect::<String>();
+    std::fs::write(&file, body).unwrap();
+    let session = claude_switch_core::sessions::read_transcript(&file).unwrap();
+    let handover = claude_switch_core::compact::Handover::read(session, "B13".into()).unwrap();
+
+    let mut sent_inputs = Vec::new();
+    let rendered = handover
+        .make_consented("Keep it tight", claude_switch_core::compact::PART_CHARS, |input| {
+            sent_inputs.push(input.to_owned());
+            Ok(r#"{"goal":"Check repo","stands":"Done"}"#.to_owned())
+        })
+        .unwrap();
+    let joined = sent_inputs.join("\n");
+    assert!(joined.contains("Checking files now."), "assistant text is included");
+    assert!(joined.contains("Tool Read"), "fixed tool category is included");
+    assert!(!joined.contains(secret_diag), "failed tool diagnostic must NOT be sent to consented writer");
+    assert!(!joined.contains(secret_notice), "program notice must NOT be sent to consented writer");
+    assert!(rendered.contains("Inspect the repo"), "local verbatim user-prompt appendix stays attached locally");
+}
+
+#[test]
+fn b14_native_handover_keeps_source_goal_until_verified_delivery_and_refuses_read_only_marks() {
+    let (scratch, roots, mut st) = real_app("cs-b14-goal-delivery");
+    let project = scratch.join("proj");
+    std::fs::create_dir_all(&project).unwrap();
+    st.config.native_agent.endpoints.push(config::Endpoint {
+        name: "GW".into(),
+        base_url: "http://127.0.0.1:9".into(),
+        format: config::NativeFormat::Anthropic,
+        models: vec![config::NativeModel { id: "claude-sonnet-4-6".into(), ..Default::default() }],
+        ..Default::default()
+    });
+    let src_id = "ses_b14_src";
+    write_production_native_transcript(&roots, &project, src_id, &[("Work", "Reply")], "claude-sonnet-4-6");
+    rescan(&mut st);
+    assert!(st.marks.set_native_goal(src_id, "Ship B14 cleanly"));
+    st.marks.save(&roots).unwrap();
+    let src_session = st.sessions[st.by_id[src_id]].clone();
+
+    // 1. Read-only marks must fail closed BEFORE arming any handover tab!
+    st.marks_read_only = true;
+    let err = st
+        .continue_in_native_target(
+            &src_session,
+            "## Goal\n\nContinue B14.",
+            Some(("GW".into(), "claude-sonnet-4-6".into())),
+            None,
+            None,
+            None,
+        )
+        .unwrap_err();
+    assert!(err.contains("read-only"), "{err}");
+    assert!(st.tabs.list.is_empty(), "failed tracking must close provisional tab");
+    assert_eq!(st.marks.goal(src_id), Some("Ship B14 cleanly"), "source goal stays intact on refusal");
+    st.marks_read_only = false;
+
+    // 2. Writable marks: opening destination tab MUST NOT prematurely clear source goal.
+    let dest_tab = st
+        .continue_in_native_target(
+            &src_session,
+            "## Goal\n\nContinue B14.",
+            Some(("GW".into(), "claude-sonnet-4-6".into())),
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+    let dest_id = st.tabs.get(dest_tab).unwrap().native.as_ref().unwrap().session.clone();
+    assert_eq!(
+        st.marks.goal(src_id),
+        Some("Ship B14 cleanly"),
+        "source goal must NOT be cleared before delivery is verified"
+    );
+    assert_eq!(st.marks.goal(&dest_id), None, "destination goal must NOT be persisted before delivery");
+
+    // 3. Closing destination tab with metadata-only file rolls back and preserves source goal.
+    st.close_tab_now(dest_tab);
+    write_production_native_transcript(&roots, &project, &dest_id, &[], "claude-sonnet-4-6");
+    rescan(&mut st);
+    st.finish_launched_handovers();
+    assert_eq!(st.marks.goal(src_id), Some("Ship B14 cleanly"), "source goal stays after failed/metadata-only start");
+    assert_eq!(st.marks.handed_over_to(src_id), None, "link rolled back on metadata-only start");
+}
+
+#[test]
+fn b15_handover_goal_persists_if_dest_tab_closed_and_never_clobbers_changed_source_goal() {
+    let (scratch, roots, mut st) = real_app("cs-b15-goal-completion");
+    let project = scratch.join("proj");
+    std::fs::create_dir_all(&project).unwrap();
+    let prompt = "## Goal\n\nContinue B15.";
+
+    // Case A: destination tab closes before scan, but exact prompt WAS delivered -> goal persists in marks.
+    let src_a = "ses_b15_src_a";
+    write_production_native_transcript(&roots, &project, src_a, &[("Work A", "Done A")], "claude-sonnet-4-6");
+    let dst_a = "ses_b15_dst_a";
+    let dst_a_file =
+        write_production_native_transcript(&roots, &project, dst_a, &[(prompt, "Continuing A")], "claude-sonnet-4-6");
+    rescan(&mut st);
+    st.marks.set_native_goal(src_a, "Goal A");
+    st.marks.save(&roots).unwrap();
+    let src_a_session = st.sessions[st.by_id[src_a]].clone();
+    st.track_native_handover(
+        9999, // closed/nonexistent tab id
+        dst_a.into(),
+        dst_a_file,
+        &src_a_session,
+        "Src A",
+        None,
+        prompt,
+        None,
+        None,
+        Some(crate::compact_open::CarriedGoal { text: "Goal A".into(), source_goal_at_launch: "Goal A".into() }),
+    )
+    .unwrap();
+    st.finish_launched_handovers();
+    assert_eq!(st.marks.goal(dst_a), Some("Goal A"), "goal must persist on successor even if destination tab closed");
+    assert_eq!(st.marks.goal(src_a), None, "unchanged source goal is cleared once transferred");
+
+    // Case B: source goal is edited while handover is in flight -> newer source goal MUST NOT be cleared!
+    let src_b = "ses_b15_src_b";
+    write_production_native_transcript(&roots, &project, src_b, &[("Work B", "Done B")], "claude-sonnet-4-6");
+    let dst_b = "ses_b15_dst_b";
+    let dst_b_file =
+        write_production_native_transcript(&roots, &project, dst_b, &[(prompt, "Continuing B")], "claude-sonnet-4-6");
+    rescan(&mut st);
+    st.marks.set_native_goal(src_b, "Goal V1");
+    st.marks.save(&roots).unwrap();
+    let src_b_session = st.sessions[st.by_id[src_b]].clone();
+    st.track_native_handover(
+        9998,
+        dst_b.into(),
+        dst_b_file,
+        &src_b_session,
+        "Src B",
+        None,
+        prompt,
+        None,
+        None,
+        Some(crate::compact_open::CarriedGoal { text: "Goal V1".into(), source_goal_at_launch: "Goal V1".into() }),
+    )
+    .unwrap();
+    // User edits source goal while delivery is pending.
+    st.marks.set_native_goal(src_b, "Goal V2");
+    st.marks.save(&roots).unwrap();
+    st.finish_launched_handovers();
+    assert_eq!(st.marks.goal(dst_b), Some("Goal V1"), "successor receives the goal carried at launch");
+    assert_eq!(st.marks.goal(src_b), Some("Goal V2"), "newer source goal must NOT be cleared or clobbered");
+}
+
+#[test]
+fn b16_native_target_picker_keyboard_down_enter_picks_highlighted_second_target() {
+    use mdshared_ui::keys::{KeyName, Mods};
+    let (scratch, roots, mut st) = real_app("cs-b16-keyboard");
+    let project = scratch.join("proj");
+    std::fs::create_dir_all(&project).unwrap();
+    st.config.native_agent.endpoints.push(config::Endpoint {
+        name: "FirstEP".into(),
+        base_url: "http://127.0.0.1:9".into(),
+        format: config::NativeFormat::Anthropic,
+        models: vec![config::NativeModel { id: "model-first".into(), ..Default::default() }],
+        ..Default::default()
+    });
+    st.config.native_agent.endpoints.push(config::Endpoint {
+        name: "SecondEP".into(),
+        base_url: "http://127.0.0.1:9".into(),
+        format: config::NativeFormat::Anthropic,
+        models: vec![config::NativeModel { id: "model-second".into(), ..Default::default() }],
+        ..Default::default()
+    });
+    let native_id = "ses_b16_kbd";
+    write_production_native_transcript(&roots, &project, native_id, &[("Hi", "Hello")], "model-first");
+    rescan(&mut st);
+
+    let session = st.sessions[st.by_id[native_id]].clone();
+    st.ask_compact_session(session, false);
+    let Some(crate::dialogs::Dialog::Compact(mut dlg)) = st.dialog.take() else { panic!() };
+    dlg.enter_preview_for_test("## Goal\n\nSend to second target.".into());
+    assert!(dlg.click(&mut st, Instant::now(), crate::compact_dialog::NATIVE, 0.0));
+    assert_eq!(dlg.native_target_focus, 0);
+
+    // Press Down once: focus moves to index 1 even though scroll stays 0 (fewer than a page of items).
+    assert_eq!(dlg.key(&KeyName::Down, Mods::default(), None), None);
+    assert_eq!(dlg.native_target_focus, 1, "Down must move native_target_focus to the second target");
+
+    // Press Enter: dispatches OPTION + 1 (SecondEP / model-second), NOT FirstEP / model-first!
+    let action = dlg.key(&KeyName::Enter, Mods::default(), None).expect("Enter selects focused target");
+    let _ = dlg.click(&mut st, Instant::now(), action, 0.0);
+    let opened = st.tabs.list.last().and_then(|t| t.native.as_ref()).expect("native tab opened");
+    assert_eq!(opened.endpoint, "SecondEP", "Enter must dispatch the visibly selected second endpoint");
+    assert_eq!(opened.model, "model-second", "Enter must dispatch the visibly selected second model");
 }

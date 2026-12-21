@@ -386,7 +386,7 @@ impl Compact {
                 Some(Choice::Account) => (self.accounts[i].1.as_str().into(), self.account == i),
                 Some(Choice::NativeTarget) => {
                     let (ep, model) = &self.native_targets[i];
-                    (format!("{model} · {ep}").into(), false)
+                    (format!("{model} · {ep}").into(), self.native_target_focus == i)
                 }
                 Some(Choice::Agent) => unreachable!(),
                 None => (self.history[i].file_name().and_then(|n| n.to_str()).unwrap_or("Handover").into(), false),
