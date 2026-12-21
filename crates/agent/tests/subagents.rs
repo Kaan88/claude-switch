@@ -1110,3 +1110,184 @@ fn subagent_cannot_read_or_kill_parent_or_sibling_shells() {
     drop(s);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn undo_with_reused_task_call_id_keeps_surviving_child_shell() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let dir = std::env::temp_dir().join(format!("cs-agent-sub-reused-undo-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let bg_cmd = |ready: &str, release: &str, done: &str| {
+        if cfg!(windows) {
+            format!(
+                "Set-Content -Path '{ready}' -Value '1'; \
+                 while (!(Test-Path '{release}')) {{ Start-Sleep -Milliseconds 30 }}; \
+                 Set-Content -Path '{done}' -Value '1'"
+            )
+        } else {
+            format!("touch {ready}; while [ ! -e {release} ]; do sleep 0.03; done; touch {done}")
+        }
+    };
+    let cmd1 = bg_cmd("ready_1", "release_1", "survived_1");
+    let cmd1_late = bg_cmd("ready_1b", "release_1b", "survived_1b");
+    let cmd2 = bg_cmd("ready_2", "release_2", "escaped_2");
+
+    let (release_child1b, child1b_gate) = mpsc::channel::<()>();
+    let child1b_gate = std::sync::Mutex::new(Some(child1b_gate));
+
+    let parent_step = Arc::new(AtomicUsize::new(0));
+    let c1_step = Arc::new(AtomicUsize::new(0));
+    let c1b_step = Arc::new(AtomicUsize::new(0));
+    let c2_step = Arc::new(AtomicUsize::new(0));
+
+    let model = FakeModel::start_dynamic(move |rec| {
+        let j = rec.json();
+        let body = j["messages"].to_string();
+        let is_child = j["system"].to_string().contains("subagent");
+        if is_child && body.contains("CHILD_ONE_A") {
+            match c1_step.fetch_add(1, Ordering::SeqCst) {
+                0 => fake::anthropic_turn(
+                    &[],
+                    &[Call("b_c1", "Bash", json!({"command": cmd1, "run_in_background": true}))],
+                    Tokens::default(),
+                ),
+                _ => fake::anthropic_turn(&["Child 1A done."], &[], Tokens::default()),
+            }
+        } else if is_child && body.contains("CHILD_ONE_B") {
+            match c1b_step.fetch_add(1, Ordering::SeqCst) {
+                0 => {
+                    if let Some(gate) = child1b_gate.lock().unwrap().take() {
+                        fake::Reply::Gate(
+                            gate,
+                            Box::new(fake::anthropic_turn(
+                                &[],
+                                &[Call("b_c1b", "Bash", json!({"command": cmd1_late, "run_in_background": true}))],
+                                Tokens::default(),
+                            )),
+                        )
+                    } else {
+                        fake::anthropic_turn(&["Child 1B unexpected."], &[], Tokens::default())
+                    }
+                }
+                _ => fake::anthropic_turn(&["Child 1B done."], &[], Tokens::default()),
+            }
+        } else if is_child && body.contains("CHILD_TWO") {
+            match c2_step.fetch_add(1, Ordering::SeqCst) {
+                0 => fake::anthropic_turn(
+                    &[],
+                    &[Call("b_c2", "Bash", json!({"command": cmd2, "run_in_background": true}))],
+                    Tokens::default(),
+                ),
+                _ => fake::anthropic_turn(&["Child 2 done."], &[], Tokens::default()),
+            }
+        } else {
+            match parent_step.fetch_add(1, Ordering::SeqCst) {
+                // Prompt 1 launches both Child 1A (foreground) and Child 1B (background) using call id "call_dup".
+                0 => fake::anthropic_turn(
+                    &[],
+                    &[Call("call_dup", "Task", json!({"description": "child 1A", "prompt": "CHILD_ONE_A"}))],
+                    Tokens::default(),
+                ),
+                1 => fake::anthropic_turn(
+                    &[],
+                    &[Call(
+                        "call_dup_bg",
+                        "Task",
+                        json!({"description": "child 1B", "prompt": "CHILD_ONE_B", "run_in_background": true}),
+                    )],
+                    Tokens::default(),
+                ),
+                2 => fake::anthropic_turn(&["Prompt 1 done."], &[], Tokens::default()),
+                // Prompt 2 reuses BOTH provider call ids ("call_dup" and "call_dup_bg")!
+                3 => fake::anthropic_turn(
+                    &[],
+                    &[Call("call_dup", "Task", json!({"description": "child 2", "prompt": "CHILD_TWO"}))],
+                    Tokens::default(),
+                ),
+                4 => fake::anthropic_turn(
+                    &[],
+                    &[Call("call_dup_bg", "Glob", json!({"pattern": "*.none"}))],
+                    Tokens::default(),
+                ),
+                _ => fake::anthropic_turn(&["Prompt 2 done."], &[], Tokens::default()),
+            }
+        }
+    });
+
+    let mut config = Config::new(Format::Anthropic, &model.url, Secret::new("k"), "sonnet");
+    config.cwd = dir.clone();
+    config.claude_home = None;
+    let (tx, rx) = mpsc::channel();
+    let tx = std::sync::Mutex::new(tx);
+    let wake = Arc::new(move || {
+        let _ = tx.lock().unwrap().send(());
+    });
+    let file = dir.join("parent.jsonl");
+    let s = Arc::new(Session::open_file("parent", config, &file, wake).unwrap());
+
+    let approve_children = |sess: &Session| {
+        for c in sess.children() {
+            for ask in &c.asks {
+                sess.answer_child(&c.id, &ask.id, Answer::Once);
+            }
+        }
+    };
+
+    // Prompt 1: Child 1A starts bash_1 immediately; Child 1B stays gated in the background.
+    let _p1 = s.send("prompt one");
+    until(&s, &rx, "prompt 1 idle with bash_1 running", |events, sess| {
+        approve_children(sess);
+        idle(events, sess) && dir.join("ready_1").exists()
+    });
+
+    // Prompt 2: reuses call ids "call_dup" (launching Child 2 -> bash_2) and "call_dup_bg".
+    let p2 = s.send("prompt two");
+    until(&s, &rx, "prompt 2 idle with bash_2 running", |events, sess| {
+        approve_children(sess);
+        idle(events, sess) && dir.join("ready_2").exists()
+    });
+
+    // Now release Child 1B (launched by Prompt 1 under "call_dup_bg") AFTER Prompt 2 reused "call_dup_bg".
+    // Child 1B starts bash_3, which must carry Prompt 1's launch identity rather than Prompt 2's.
+    release_child1b.send(()).unwrap();
+    until(&s, &rx, "child 1B finishes and starts bash_3", |_, sess| {
+        approve_children(sess);
+        dir.join("ready_1b").exists()
+            && sess.children().iter().any(|c| c.title == "child 1B" && c.state == ChildState::Done)
+            && !sess.is_running()
+    });
+
+    // Undo ONLY Prompt 2: Child 2's bash_2 must be ended, while BOTH Prompt 1 shells (bash_1 and bash_3) MUST survive!
+    s.stage_undo(&p2, false).unwrap();
+    claude_switch_agent::tools::shells::wait_closing(Duration::from_secs(5));
+
+    std::fs::write(dir.join("release_1"), "1").unwrap();
+    std::fs::write(dir.join("release_1b"), "1").unwrap();
+    std::fs::write(dir.join("release_2"), "1").unwrap();
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while (!dir.join("survived_1").exists() || !dir.join("survived_1b").exists()) && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    std::thread::sleep(Duration::from_millis(200));
+
+    assert!(
+        dir.join("survived_1").exists(),
+        "undoing Prompt 2 must NOT kill Prompt 1's child shell even when call_dup was reused: {:?}",
+        s.shells()
+    );
+    assert!(
+        dir.join("survived_1b").exists(),
+        "undoing Prompt 2 must NOT kill Prompt 1's late-starting child shell when call_dup_bg was reused: {:?}",
+        s.shells()
+    );
+    assert!(
+        !dir.join("escaped_2").exists(),
+        "undoing Prompt 2 MUST still kill Prompt 2's own child shell: {:?}",
+        s.shells()
+    );
+    drop(s);
+    let _ = std::fs::remove_dir_all(&dir);
+}

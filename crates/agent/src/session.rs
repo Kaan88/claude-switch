@@ -1046,8 +1046,8 @@ impl Session {
         if let Some((parent_undo, anchor)) = &config.parent_undo {
             cx = cx.with_parent_undo(parent_undo.clone(), anchor.clone());
         }
-        if let Some((parent_shells, task_call)) = &config.child_shells {
-            cx = cx.with_child_shells(parent_shells.clone(), task_call.clone());
+        if let Some((parent_shells, task_call, task_launch)) = &config.child_shells {
+            cx = cx.with_child_shells(parent_shells.clone(), task_call.clone(), task_launch.clone());
         } else {
             cx.shells.mask_output(used.clone());
         }
@@ -2412,11 +2412,11 @@ impl Session {
         self.inner.own_config().map(|_| ())
     }
 
-    pub(crate) fn resume_on(&self, anchor: Option<String>, child_call: Option<String>) {
+    pub(crate) fn resume_on(&self, anchor: Option<String>, child_call: Option<(String, Option<String>)>) {
         let cx = self.inner.tools.context();
         cx.resume_on(anchor);
-        if let Some(call) = child_call {
-            cx.set_child_call(call);
+        if let Some((call, launch)) = child_call {
+            cx.set_child_call(call, launch);
         }
     }
 

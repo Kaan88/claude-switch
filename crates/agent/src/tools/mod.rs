@@ -62,8 +62,8 @@ pub struct Context {
     anchor: Mutex<Option<String>>,
     parent_anchor: Mutex<Option<String>>,
     /// When this context belongs to a subagent sharing its parent's `shells` ledger, holds the
-    /// parent Task call id that launched (or resumed) this subagent.
-    child_call: Mutex<Option<String>>,
+    /// parent Task call id and launch identity that started (or resumed) this subagent.
+    child_call: Mutex<Option<(String, Option<String>)>>,
     /// Stable session id of the session that owns this tool context (parent or child).
     session_id: String,
     /// True when this tool context belongs to a subagent; restricts shell access to own entries.
@@ -144,17 +144,22 @@ impl Context {
         self
     }
 
-    pub(crate) fn with_child_shells(mut self, shells: Arc<shells::Shells>, call: String) -> Context {
+    pub(crate) fn with_child_shells(
+        mut self,
+        shells: Arc<shells::Shells>,
+        call: String,
+        launch: Option<String>,
+    ) -> Context {
         self.shells = shells;
-        *self.child_call.lock().unwrap() = Some(call);
+        *self.child_call.lock().unwrap() = Some((call, launch));
         self
     }
 
-    pub(crate) fn set_child_call(&self, call: String) {
-        *self.child_call.lock().unwrap() = Some(call);
+    pub(crate) fn set_child_call(&self, call: String, launch: Option<String>) {
+        *self.child_call.lock().unwrap() = Some((call, launch));
     }
 
-    pub(crate) fn child_call(&self) -> Option<String> {
+    pub(crate) fn child_call(&self) -> Option<(String, Option<String>)> {
         self.child_call.lock().unwrap().clone()
     }
 

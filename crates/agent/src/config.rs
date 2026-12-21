@@ -196,10 +196,10 @@ pub struct Config {
     pub(crate) calls: Option<std::sync::Arc<crate::session::Calls>>,
     /// A subagent's: its parent's servers, shared.
     pub(crate) shared_mcp: Option<std::sync::Arc<crate::mcp::Mcp>>,
-    /// A subagent's: its parent's background-work ledger and parent Task call id, so background
-    /// commands started by a subagent belong to the conversation and carry over across model
-    /// switches, MCP restarts, and handovers.
-    pub(crate) child_shells: Option<(std::sync::Arc<crate::tools::shells::Shells>, String)>,
+    /// A subagent's: its parent's background-work ledger, parent Task call id, and the Task
+    /// message's launch identity, so background commands started by a subagent belong to the
+    /// conversation, carry over across replacements, and match their exact launching prompt on undo.
+    pub(crate) child_shells: Option<(std::sync::Arc<crate::tools::shells::Shells>, String, Option<String>)>,
     pub(crate) capture_scope: Option<Vec<uuid::Uuid>>,
     pub(crate) command_output: Option<crate::redact::CommandOutput>,
     pub(crate) parent_undo: Option<(std::sync::Arc<crate::undo::Undo>, String)>,

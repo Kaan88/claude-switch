@@ -1271,7 +1271,7 @@ impl Shells {
     /// Register each execution under its own ID and its launching message,
     /// even when the provider has reused an earlier tool request ID.
     /// Returns `false` (and ends `shell`) if the ledger is already closing or sealed.
-    fn register(&self, shell: &Arc<Background>, id: String) -> bool {
+    fn register(&self, shell: &Arc<Background>, id: String, explicit_launch: Option<String>) -> bool {
         let gate = self.sealed.lock().unwrap();
         if *gate || self.is_closing() {
             drop(gate);
@@ -1280,7 +1280,8 @@ impl Shells {
         }
         let _ = shell.id.set(id);
         *shell.hide.lock().unwrap() = self.keeps_out();
-        if let Some(launch) = self.store.get().and_then(|s| s.launch_message(shell.call())) {
+        if let Some(launch) = explicit_launch.or_else(|| self.store.get().and_then(|s| s.launch_message(shell.call())))
+        {
             let _ = shell.launch.set(launch);
         }
         self.list.lock().unwrap().push(shell.clone());
@@ -1293,10 +1294,10 @@ impl Shells {
     /// Lists a subagent's background run, started by the Task call `call`, under its own ID. The
     /// start is a record of the ledger at once, and the run is known by its launching message: an
     /// answer that comes before the step's tool responses are saved is kept (`Background::launch`).
-    pub(crate) fn agent(self: &Arc<Self>, title: String, call: &str) -> Arc<Background> {
+    pub(crate) fn agent(self: &Arc<Self>, title: String, call: &str, launch: Option<String>) -> Arc<Background> {
         // Each execution, including a resume, has its own durable work ID.
         let work = Arc::new(Background::new(title, call, self.session_id(), Work::Agent, None));
-        self.register(&work, format!("agent_{}", uuid::Uuid::new_v4().simple()));
+        self.register(&work, format!("agent_{}", uuid::Uuid::new_v4().simple()), launch);
         work
     }
 
@@ -1321,15 +1322,24 @@ impl Shells {
             Work::Gone { call: false, wait: None },
             None,
         ));
-        self.register(&b, id);
+        self.register(&b, id, None);
         b
     }
 
     /// Lists the work, giving it its ID. Returns `None` if the session is closing/sealed.
     fn add(self: &Arc<Self>, shell: &Arc<Background>, limit: Option<Duration>) -> Option<String> {
+        self.add_with_launch(shell, limit, None)
+    }
+
+    fn add_with_launch(
+        self: &Arc<Self>,
+        shell: &Arc<Background>,
+        limit: Option<Duration>,
+        launch: Option<String>,
+    ) -> Option<String> {
         let kind = if shell.is_call() { "call" } else { "bash" };
         let id = format!("{kind}_{}", self.next.fetch_add(1, Ordering::Relaxed) + 1);
-        if !self.register(shell, id.clone()) {
+        if !self.register(shell, id.clone(), launch) {
             return None;
         }
         if let Some(limit) = limit {
@@ -1360,13 +1370,16 @@ impl Shells {
         if self.is_closing() || *self.sealed.lock().unwrap() {
             return Err("The session is closed.".into());
         }
-        let child_call = cx.child_call();
-        let effective_call = child_call.as_deref().unwrap_or(call);
+        let child_info = cx.child_call();
+        let (effective_call, explicit_launch, from_child) = match &child_info {
+            Some((task_call, launch)) => (task_call.as_str(), launch.clone(), true),
+            None => (call, None, false),
+        };
         let shell = spawn(cx, effective_call, command, description, cmd, sandboxed)?;
-        if child_call.is_some() {
+        if from_child {
             shell.from_child.store(true, Ordering::Release);
         }
-        let Some(id) = self.add(&shell, None) else {
+        let Some(id) = self.add_with_launch(&shell, None, explicit_launch) else {
             return Err("The session is closed.".into());
         };
         let hear = if cx.wake { format!(" {WILL_HEAR}") } else { String::new() };
@@ -1606,7 +1619,10 @@ impl Shells {
                 b.from_child.load(Ordering::Acquire)
                     && !b.imported.load(Ordering::Acquire)
                     && b.ending().is_none()
-                    && (b.launch.get().is_some_and(|l| launches.contains(l)) || calls.contains(b.call()))
+                    && match b.launch.get() {
+                        Some(l) => launches.contains(l),
+                        None => calls.contains(b.call()),
+                    }
             })
             .cloned()
             .collect();
