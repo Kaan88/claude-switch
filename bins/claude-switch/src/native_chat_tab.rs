@@ -4276,15 +4276,37 @@ impl AppState {
             first.separator_before = true;
         }
         items.extend(goal);
-        let auto_on = native.is_some_and(|n| n.auto);
-        items.extend([
+        items.push(
             Item::new(NATIVE_WORKTREE, "New native tab in a worktree…")
                 .enabled(ready && self.tab_folder(id).is_some())
                 .sep(),
+        );
+        let mut mode_items = self.native_mode_menu_items(id);
+        if let Some(first) = mode_items.first_mut() {
+            first.separator_before = true;
+        }
+        items.extend(mode_items);
+        items.extend([
+            Item::new(crate::tabcontrols::RENAME, "Rename tab…").sep(),
+            Item::new(crate::tabcontrols::CLOSE, "Close").text_hint("ends its turn"),
+            Item::new(crate::tabcontrols::CLOSE_OTHERS, "Close others").enabled(self.tabs.list.len() > 1),
+        ]);
+        items
+    }
+
+    /// The native tab's permission-mode menu items, shared by the tab context menu and the
+    /// composer's Mode button so both show the exact same wording, notes, and row identifiers.
+    pub(crate) fn native_mode_menu_items(&self, id: u64) -> Vec<mdshared_ui::menu::Item<u32>> {
+        use mdshared_ui::menu::Item;
+        let tab = self.tabs.get(id);
+        let native = tab.and_then(|t| t.native.as_ref());
+        let folder = tab.and_then(|t| t.folder.as_deref());
+        let ready = native.is_some();
+        let auto_on = native.is_some_and(|n| n.auto);
+        let mut items = vec![
             Item::new(NATIVE_EDITS, "Allow edits in this folder without asking")
                 .enabled(ready)
-                .checked(native.is_some_and(|n| n.edits))
-                .sep(),
+                .checked(native.is_some_and(|n| n.edits)),
             Item::new(NATIVE_ALL_TOOLS, "Allow all tools in this folder without asking")
                 .enabled(ready && folder.and_then(Path::to_str).is_some())
                 .checked(
@@ -4295,7 +4317,7 @@ impl AppState {
                             })
                         }),
                 ),
-        ]);
+        ];
         if auto_on {
             items.push(
                 Item::new(NATIVE_NOTE_ALL_TOOLS_1, "While auto mode is on, commands still run inside the sandbox.")
@@ -4315,12 +4337,18 @@ impl AppState {
             auto_on,
             native.is_some_and(|n| n.network),
         ));
-        items.extend([
-            Item::new(crate::tabcontrols::RENAME, "Rename tab…").sep(),
-            Item::new(crate::tabcontrols::CLOSE, "Close").text_hint("ends its turn"),
-            Item::new(crate::tabcontrols::CLOSE_OTHERS, "Close others").enabled(self.tabs.list.len() > 1),
-        ]);
         items
+    }
+
+    /// Opens the tab's permission-mode menu anchored to the composer's Mode button (or overflow).
+    pub(crate) fn open_native_mode_menu(&mut self, id: u64, anchor: mdshared_ui::gfx::Rect) {
+        let items = self.native_mode_menu_items(id);
+        if !items.is_empty() {
+            self.menu = Some((
+                crate::state::MenuKind::Tab(id),
+                mdshared_ui::menu::Menu::new(items, 0.0, 0.0, false).around(anchor),
+            ));
+        }
     }
 
     /// Returns true if any background shell (including ordinary non-MCP shells) or subagent is

@@ -123,7 +123,6 @@ pub(super) enum PickerKind {
     Sessions,
     Model,
     Effort,
-    Mode,
     Overflow,
     Agent,
 }
@@ -134,7 +133,6 @@ enum PickerChoice {
     Picture,
     Session(Option<String>),
     Model(ModelRef),
-    Mode(NativeMode),
     Overflow(OverflowItem),
     Agent(String),
     Empty,
@@ -182,6 +180,7 @@ pub(super) enum ComposerAction {
     OpenTasks,
     OpenGoal { text: Option<String>, from_editor: bool },
     ToggleDetails,
+    OpenModeMenu([i32; 4]),
     PickMode(NativeMode),
     Undo,
     Redo,
@@ -1124,13 +1123,23 @@ impl Composer {
         picker.cascade = cascade;
     }
 
+    fn mode_menu_anchor(&self) -> [i32; 4] {
+        let r = self
+            .hits
+            .iter()
+            .rev()
+            .find_map(|(r, h)| (*h == ToolbarHit::Mode).then_some(*r))
+            .or_else(|| self.hits.iter().rev().find_map(|(r, h)| (*h == ToolbarHit::Overflow).then_some(*r)))
+            .unwrap_or_else(|| Rect::new(self.layout.toolbar.x, self.layout.toolbar.y, 120.0, CHIP_H));
+        [r.x.round() as i32, r.y.round() as i32, r.w.round() as i32, r.h.round() as i32]
+    }
+
     pub fn open_picker(&mut self, kind: PickerKind, status: &Status) -> bool {
         let hit = match kind {
             PickerKind::Attach => ToolbarHit::Attach,
             PickerKind::Sessions => ToolbarHit::Commands,
             PickerKind::Model => ToolbarHit::Model,
             PickerKind::Effort => ToolbarHit::Effort,
-            PickerKind::Mode => ToolbarHit::Mode,
             PickerKind::Overflow => ToolbarHit::Overflow,
             PickerKind::Agent => ToolbarHit::Agent,
         };
@@ -1160,7 +1169,6 @@ impl Composer {
             PickerKind::Sessions => build_sessions_cascade(anchor, status, None, None),
             PickerKind::Model => build_model_cascade(status, anchor),
             PickerKind::Effort => native_bar::build_effort_cascade(status, anchor),
-            PickerKind::Mode => native_bar::build_mode_cascade(&self.native_prefs, anchor),
             PickerKind::Overflow => {
                 native_bar::build_overflow_cascade(&self.overflow_items, status, &self.native_prefs, anchor)
             }
@@ -1452,8 +1460,10 @@ impl Composer {
                         return ComposerAction::Redraw;
                     }
                     ToolbarHit::Mode => {
-                        self.open_picker(PickerKind::Mode, status);
-                        return ComposerAction::Redraw;
+                        self.slash.close();
+                        self.editor.close_menu();
+                        self.picker = None;
+                        return ComposerAction::OpenModeMenu(self.mode_menu_anchor());
                     }
                     ToolbarHit::Overflow => {
                         self.open_picker(PickerKind::Overflow, status);
@@ -1960,7 +1970,6 @@ impl Composer {
                 match choice {
                     PickerChoice::Session(_) => ComposerAction::NewSession,
                     PickerChoice::Model(model) => ComposerAction::PickModel(model),
-                    PickerChoice::Mode(mode) => ComposerAction::PickMode(mode),
                     PickerChoice::Overflow(item) => match item {
                         OverflowItem::Model => {
                             self.open_picker(PickerKind::Model, status);
@@ -1971,10 +1980,7 @@ impl Composer {
                             ComposerAction::Redraw
                         }
                         OverflowItem::Context => ComposerAction::OpenContext,
-                        OverflowItem::Mode => {
-                            self.open_picker(PickerKind::Mode, status);
-                            ComposerAction::Redraw
-                        }
+                        OverflowItem::Mode => ComposerAction::OpenModeMenu(self.mode_menu_anchor()),
                         OverflowItem::Handover => ComposerAction::Handover,
                         OverflowItem::Compact => ComposerAction::Compact { raw: None, cleanup: DraftCleanup::Keep },
                         OverflowItem::Clear => ComposerAction::Clear { from_editor: false },
@@ -2353,8 +2359,10 @@ impl Composer {
                 if from_editor {
                     self.clear_if_slash_token("/permissions");
                 }
-                self.open_picker(PickerKind::Mode, status);
-                ComposerAction::Redraw
+                self.slash.close();
+                self.editor.close_menu();
+                self.picker = None;
+                ComposerAction::OpenModeMenu(self.mode_menu_anchor())
             }
             SlashDispatch::Permissions(Some(arg)) => {
                 match resolve_permissions_arg(&arg, self.native_prefs.auto_available) {

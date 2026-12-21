@@ -108,6 +108,7 @@ pub enum PaneEvent {
         prompt: String,
         draft: DraftText,
     },
+    OpenModeMenu([i32; 4]),
     PickMode(NativeMode),
     Handover,
     Clear {
@@ -2225,6 +2226,7 @@ impl OpenCodePane {
                 self.panel.toggle();
                 Some(PaneEvent::Redraw)
             }
+            ComposerAction::OpenModeMenu(anchor) => Some(PaneEvent::OpenModeMenu(anchor)),
             ComposerAction::PickMode(mode) => {
                 self.composer.native_prefs.mode = mode;
                 Some(PaneEvent::PickMode(mode))
@@ -3773,6 +3775,7 @@ fn pane_event_to_outcome(ev: Option<PaneEvent>, save: bool, checkpoint_send: boo
             PaneEvent::WorkerJob(job, dir) => out.actions.push(HostAction::ShowWorkerJob(job, dir)),
             PaneEvent::DiffComment(location) => out.actions.push(HostAction::DiffComment(location)),
             PaneEvent::Fork { prompt, draft } => out.actions.push(HostAction::Fork { prompt, draft }),
+            PaneEvent::OpenModeMenu(anchor) => out.actions.push(HostAction::OpenModeMenu(anchor)),
             PaneEvent::PickMode(mode) => out.actions.push(HostAction::PickMode(mode)),
             PaneEvent::Handover => out.actions.push(HostAction::Handover),
             PaneEvent::Clear { from_editor } => out.actions.push(HostAction::Clear { from_editor }),

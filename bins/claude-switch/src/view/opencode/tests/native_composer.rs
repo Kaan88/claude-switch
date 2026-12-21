@@ -178,24 +178,13 @@ fn native_composer_effort_mode_context_details_handover_and_clear_actions() {
         "expected effort change command, got {cmds:?}"
     );
 
-    // Mode picker without auto_available offers 3 rows (Ask, Edits, AllTools).
+    // Mode button opens the host's permission-mode menu (same menu, wording and IDs as the tab
+    // context menu) instead of a duplicate composer cascade.
     draw_at(&mut pane, 1100, 640, true);
     let mode_r = pane.composer.hit_rect(ToolbarHit::Mode).unwrap();
-    let _ = pane.pointer_press(mode_r.cx(), mode_r.cy(), Button::Left, 1, Mods::default(), Instant::now());
-    assert_eq!(pane.composer.picker_kind(), Some(PickerKind::Mode));
-    assert_eq!(pane.composer.picker_visible_count(), 3);
-    draw_at(&mut pane, 1100, 640, true);
-    let (all_rect, _) = pane.composer.picker_row(2);
-    let ev = pane.pointer_press(all_rect.cx(), all_rect.cy(), Button::Left, 1, Mods::default(), Instant::now());
-    assert_eq!(ev, Some(PaneEvent::PickMode(NativeMode::AllTools)));
-
-    // With auto_available=true, Mode picker offers 4 rows including Auto mode.
-    pane.composer.native_prefs.auto_available = true;
-    draw_at(&mut pane, 1100, 640, true);
-    let mode_r = pane.composer.hit_rect(ToolbarHit::Mode).unwrap();
-    let _ = pane.pointer_press(mode_r.cx(), mode_r.cy(), Button::Left, 1, Mods::default(), Instant::now());
-    assert_eq!(pane.composer.picker_visible_count(), 4);
-    let _ = pane.key(Some(&KeyName::Escape), Mods::default(), None, false, Instant::now());
+    let ev = pane.pointer_press(mode_r.cx(), mode_r.cy(), Button::Left, 1, Mods::default(), Instant::now());
+    assert!(matches!(ev, Some(PaneEvent::OpenModeMenu(_))), "expected OpenModeMenu event, got {ev:?}");
+    assert_eq!(pane.composer.picker_kind(), None);
 
     // Handover and Clear emit their events.
     draw_at(&mut pane, 1100, 640, true);
@@ -337,6 +326,82 @@ fn native_clear_asks_before_stopping_work_and_starts_fresh_session() {
     // Handover opens the existing Compact dialog via the unified tab handover path.
     st.ask_tab_compact(id, None);
     assert!(matches!(st.dialog, Some(crate::dialogs::Dialog::Compact(_))));
+}
+
+#[test]
+fn native_mode_button_opens_mains_tab_mode_menu() {
+    use crate::native_chat_tab::{NATIVE_ALL_TOOLS, NATIVE_AUTO, NATIVE_EDITS};
+
+    let mut st = crate::state::AppState::demo();
+    let dir = crate::testing::Scratch::created("cs-native-mode-menu");
+    let mut status = native_status();
+    status.session = Some("sess-mode".into());
+    status.link = LinkState::Ready { version: "native".into() };
+    let (mut pane, _port) = make_native_pane(status);
+    draw_at(&mut pane, 1100, 640, true);
+    let mode_r = pane.composer.hit_rect(ToolbarHit::Mode).expect("Mode chip");
+    let ev = pane.pointer_press(mode_r.cx(), mode_r.cy(), Button::Left, 1, Mods::default(), Instant::now());
+    let Some(PaneEvent::OpenModeMenu([x, y, w, h])) = ev else {
+        panic!("expected OpenModeMenu from Mode chip click, got {ev:?}");
+    };
+
+    let t = crate::tabs::NewTab { label: "Native".into(), color: [0; 3], session: None, account: None };
+    let id = st.tabs.open(t, crate::term::Term::empty((10, 10)));
+    let tab = st.tabs.get_mut(id).unwrap();
+    tab.folder = Some(dir.to_path_buf());
+    tab.opencode = Some(dir.to_path_buf());
+    tab.native = Some(crate::native_chat_tab::NativeTab {
+        scheduled: None,
+        session: "sess-mode".into(),
+        endpoint: "Demo".into(),
+        model: "claude-sonnet-5-5".into(),
+        edits: false,
+        effort: None,
+        auto: false,
+        network: false,
+    });
+    tab.opencode_chat = Some(Box::new(pane));
+    st.tabs.active = Some(id);
+
+    // Opening the composer's Mode menu uses main's MenuKind::Tab(id) with the exact same rows,
+    // wording, notes, and row IDs as the tab context menu's permission section.
+    let mode_items = st.native_mode_menu_items(id);
+    let tab_items = st.native_tab_menu_items(id);
+    let start = tab_items.iter().position(|i| i.id == NATIVE_EDITS).expect("NATIVE_EDITS in tab menu");
+    let tab_slice = &tab_items[start..start + mode_items.len()];
+    assert_eq!(
+        mode_items.iter().map(|i| (i.id, i.label.as_str(), i.enabled, i.checked)).collect::<Vec<_>>(),
+        tab_slice.iter().map(|i| (i.id, i.label.as_str(), i.enabled, i.checked)).collect::<Vec<_>>(),
+        "Mode button menu must match main's tab menu wording, state, and row IDs exactly"
+    );
+    assert!(mode_items.iter().any(|i| i.id == NATIVE_EDITS && i.label == "Allow edits in this folder without asking"));
+    assert!(
+        mode_items
+            .iter()
+            .any(|i| i.id == NATIVE_ALL_TOOLS && i.label == "Allow all tools in this folder without asking")
+    );
+    assert!(mode_items.iter().any(|i| i.id == NATIVE_AUTO));
+    #[cfg(windows)]
+    {
+        let auto_row = mode_items.iter().find(|i| i.id == NATIVE_AUTO).unwrap();
+        assert!(!auto_row.enabled, "Windows auto mode stays locked while WINDOWS_AUTO_MODE_APPROVED is false");
+    }
+
+    st.open_native_mode_menu(id, mdshared_ui::gfx::Rect::new(x as f32, y as f32, w as f32, h as f32));
+    assert!(matches!(st.menu, Some((crate::state::MenuKind::Tab(tid), _)) if tid == id));
+
+    // Selecting rows from that MenuKind::Tab(id) menu toggles edits and all-tools through main's
+    // own tab_menu_chosen path.
+    let now = Instant::now();
+    st.tab_menu_chosen(now, id, NATIVE_EDITS);
+    assert_eq!(st.native_mode(st.tabs.get(id).unwrap()), NativeMode::Edits);
+    st.tab_menu_chosen(now, id, NATIVE_ALL_TOOLS);
+    assert_eq!(st.native_mode(st.tabs.get(id).unwrap()), NativeMode::AllTools);
+    assert!(st.native_all_tools_in(&dir));
+    st.tab_menu_chosen(now, id, NATIVE_ALL_TOOLS);
+    assert_eq!(st.native_mode(st.tabs.get(id).unwrap()), NativeMode::Edits);
+    st.tab_menu_chosen(now, id, NATIVE_EDITS);
+    assert_eq!(st.native_mode(st.tabs.get(id).unwrap()), NativeMode::Ask);
 }
 
 fn prompt_item(
@@ -502,9 +567,9 @@ fn native_slash_commands_with_args_choices_validation_and_attachments() {
     assert!(pane.panel_is_open());
 
     // 4. /permissions with and without args.
-    let _ = send_line(&mut pane, "/permissions");
-    assert_eq!(pane.composer.picker_kind(), Some(PickerKind::Mode));
-    let _ = pane.key(Some(&KeyName::Escape), Mods::default(), None, false, now);
+    let ev = send_line(&mut pane, "/permissions");
+    assert!(matches!(ev, Some(PaneEvent::OpenModeMenu(_))), "expected OpenModeMenu from /permissions, got {ev:?}");
+    assert_eq!(pane.composer.picker_kind(), None);
     assert_eq!(send_line(&mut pane, "/permissions edits"), Some(PaneEvent::PickMode(NativeMode::Edits)));
     assert_eq!(send_line(&mut pane, "/permissions all"), Some(PaneEvent::PickMode(NativeMode::AllTools)));
     let _ = send_line(&mut pane, "/permissions invalid");

@@ -3,7 +3,7 @@
 //! terminal control, and folds remaining chips into an overflow menu at narrow widths.
 
 use mdshared_ui::gfx::{Face, Painter, Rect};
-use mdshared_ui::menu::{Item, MarkedItem};
+use mdshared_ui::menu::Item;
 use mdshared_ui::submenu::{Cascade, MarkedNode};
 use mdshared_ui::theme::Palette;
 
@@ -38,15 +38,6 @@ impl NativeMode {
             Self::Auto => "Auto ▾",
         }
     }
-
-    pub fn menu_label(self) -> &'static str {
-        match self {
-            Self::Ask => "Ask before edits and tools",
-            Self::Edits => "Allow edits in this folder",
-            Self::AllTools => "Allow all tools in this folder",
-            Self::Auto => "Auto mode",
-        }
-    }
 }
 
 /// Host preferences and live native tab state reflected in the native composer bar.
@@ -67,7 +58,10 @@ impl Default for NativeComposerPrefs {
             own_commands: Vec::new(),
             pins: Vec::new(),
             mode: NativeMode::Ask,
-            auto_available: claude_switch_agent::sandbox::available().is_ok(),
+            auto_available: !matches!(
+                claude_switch_agent::sandbox::cached_availability(),
+                claude_switch_agent::sandbox::Availability::Unavailable(_)
+            ),
             prompt_suggestions: false,
         }
     }
@@ -172,34 +166,6 @@ pub(super) fn build_effort_cascade(status: &Status, anchor: Rect) -> Cascade<Pic
     Cascade::new_marked(nodes, anchor).min_width(160.0).keys_cancel_wait(true)
 }
 
-pub(super) fn build_mode_cascade(prefs: &NativeComposerPrefs, anchor: Rect) -> Cascade<PickerChoice> {
-    use crate::text_hint::TextHint as _;
-    let mut nodes = vec![
-        MarkedNode::new(
-            Item::new(PickerChoice::Mode(NativeMode::Ask), NativeMode::Ask.menu_label())
-                .radio(prefs.mode == NativeMode::Ask),
-        ),
-        MarkedNode::new(
-            Item::new(PickerChoice::Mode(NativeMode::Edits), NativeMode::Edits.menu_label())
-                .radio(prefs.mode == NativeMode::Edits),
-        ),
-        MarkedNode::new(
-            Item::new(PickerChoice::Mode(NativeMode::AllTools), NativeMode::AllTools.menu_label())
-                .text_hint("outside any sandbox")
-                .radio(prefs.mode == NativeMode::AllTools),
-        ),
-    ];
-    if prefs.auto_available || prefs.mode == NativeMode::Auto {
-        nodes.push(MarkedNode::new(
-            Item::new(PickerChoice::Mode(NativeMode::Auto), NativeMode::Auto.menu_label())
-                .text_hint("sandboxed commands")
-                .enabled(prefs.auto_available)
-                .radio(prefs.mode == NativeMode::Auto),
-        ));
-    }
-    Cascade::new_marked(nodes, anchor).min_width(250.0).keys_cancel_wait(true)
-}
-
 pub(super) fn build_overflow_cascade(
     items: &[OverflowItem],
     status: &Status,
@@ -220,12 +186,10 @@ pub(super) fn build_overflow_cascade(
             OverflowItem::Context => {
                 MarkedNode::new(Item::new(PickerChoice::Overflow(item.clone()), native_context_label(status)))
             }
-            OverflowItem::Mode => {
-                let children = build_mode_children(prefs);
-                let label = format!("Mode: {}", prefs.mode.chip_label().trim_end_matches(" ▾"));
-                let item: MarkedItem<PickerChoice> = Item::new(PickerChoice::Empty, label).into();
-                MarkedNode::submenu(item, children)
-            }
+            OverflowItem::Mode => MarkedNode::new(Item::new(
+                PickerChoice::Overflow(item.clone()),
+                format!("Mode: {}", prefs.mode.chip_label().trim_end_matches(" ▾")),
+            )),
             OverflowItem::Handover => MarkedNode::new(Item::new(PickerChoice::Overflow(item.clone()), HANDOVER_LABEL)),
             OverflowItem::Compact => MarkedNode::new(Item::new(PickerChoice::Overflow(item.clone()), COMPACT_LABEL)),
             OverflowItem::Clear => MarkedNode::new(Item::new(PickerChoice::Overflow(item.clone()), "Clear")),
@@ -242,34 +206,6 @@ pub(super) fn build_overflow_cascade(
         nodes.push(MarkedNode::new(Item::new(PickerChoice::Empty, "No hidden controls").enabled(false)));
     }
     Cascade::new_marked(nodes, anchor).min_width(200.0).keys_cancel_wait(true)
-}
-
-fn build_mode_children(prefs: &NativeComposerPrefs) -> Vec<MarkedNode<PickerChoice>> {
-    use crate::text_hint::TextHint as _;
-    let mut nodes = vec![
-        MarkedNode::new(
-            Item::new(PickerChoice::Mode(NativeMode::Ask), NativeMode::Ask.menu_label())
-                .radio(prefs.mode == NativeMode::Ask),
-        ),
-        MarkedNode::new(
-            Item::new(PickerChoice::Mode(NativeMode::Edits), NativeMode::Edits.menu_label())
-                .radio(prefs.mode == NativeMode::Edits),
-        ),
-        MarkedNode::new(
-            Item::new(PickerChoice::Mode(NativeMode::AllTools), NativeMode::AllTools.menu_label())
-                .text_hint("outside any sandbox")
-                .radio(prefs.mode == NativeMode::AllTools),
-        ),
-    ];
-    if prefs.auto_available || prefs.mode == NativeMode::Auto {
-        nodes.push(MarkedNode::new(
-            Item::new(PickerChoice::Mode(NativeMode::Auto), NativeMode::Auto.menu_label())
-                .text_hint("sandboxed commands")
-                .enabled(prefs.auto_available)
-                .radio(prefs.mode == NativeMode::Auto),
-        ));
-    }
-    nodes
 }
 
 impl Composer {
@@ -318,7 +254,7 @@ impl Composer {
                     PlannedChip {
                         label,
                         width,
-                        kind: PlannedKind::State(ToolbarHit::Mode, self.picker_kind() == Some(PickerKind::Mode)),
+                        kind: PlannedKind::State(ToolbarHit::Mode, false),
                         overflow: OverflowItem::Mode,
                         is_own: false,
                     }

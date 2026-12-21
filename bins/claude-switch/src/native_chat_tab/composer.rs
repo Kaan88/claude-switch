@@ -4,7 +4,7 @@
 use std::path::Path;
 use std::time::Instant;
 
-use claude_switch_core::config::{NativeCommandMatch, NativeRule, NativeRuleKind};
+use claude_switch_core::config::NativeRuleKind;
 
 use super::NativeTab;
 use crate::dialogs::{Dialog, Pending};
@@ -25,7 +25,7 @@ impl AppState {
         let Some(native) = tab.native.as_ref() else {
             return NativeMode::Ask;
         };
-        if native.auto && claude_switch_agent::sandbox::available().is_ok() {
+        if native.auto {
             return NativeMode::Auto;
         }
         if self.native_lives.get(&tab.id).is_some_and(|l| l.session_all_tools)
@@ -45,7 +45,10 @@ impl AppState {
             own_commands: self.config.chat.commands.clone(),
             pins: self.win_file.chat_pins.clone(),
             mode: self.native_mode(tab),
-            auto_available: claude_switch_agent::sandbox::available().is_ok(),
+            auto_available: !matches!(
+                claude_switch_agent::sandbox::cached_availability(),
+                claude_switch_agent::sandbox::Availability::Unavailable(_)
+            ),
             prompt_suggestions: self.config.chat.prompt_suggestions,
         }
     }
@@ -57,79 +60,36 @@ impl AppState {
     }
 
     pub(crate) fn set_native_mode(&mut self, id: u64, mode: NativeMode) {
-        let Some(folder) = self.tabs.get(id).and_then(|t| t.folder.clone()) else { return };
-        if mode == NativeMode::Auto
-            && let Err(why) = claude_switch_agent::sandbox::available()
-        {
-            self.warn("Auto mode is unavailable", why);
+        let Some((folder, edits_on, auto_on)) = self
+            .tabs
+            .get(id)
+            .and_then(|t| Some((t.folder.clone()?, t.native.as_ref()?.edits, t.native.as_ref()?.auto)))
+        else {
             return;
-        }
-        let mut config_changed = false;
-        let had_session = self.native_lives.get(&id).is_some_and(|l| l.session_all_tools);
-        let rules = &mut self.config.native_agent.rules;
-        let had_all = rules.iter().any(|r| !r.disabled && r.kind == NativeRuleKind::AllTools && r.holds_in(&folder));
-        if mode == NativeMode::AllTools {
-            if !had_all && !had_session {
-                if let (Some(path), Some(fid)) =
-                    (folder.to_str(), claude_switch_core::config::permission_folder_key(&folder))
-                {
-                    rules.retain(|r| !(r.kind == NativeRuleKind::AllTools && r.matches_legacy_folder_path(&folder)));
-                    rules.push(NativeRule {
-                        folder: Some(path.into()),
-                        folder_id: Some(fid),
-                        kind: NativeRuleKind::AllTools,
-                        pattern: "*".into(),
-                        match_kind: NativeCommandMatch::Prefix,
-                        fingerprint: None,
-                        disabled: false,
-                    });
-                    config_changed = true;
-                } else {
-                    if let Some(live) = self.native_lives.get_mut(&id) {
-                        live.session_all_tools = true;
-                    }
-                    self.note(
-                        "Allowed for this session only",
-                        "Could not read a stable filesystem identity for this folder, so All tools applies only to this session and was not saved to Settings."
-                            .into(),
-                    );
-                }
-            }
-        } else {
-            if had_session && let Some(live) = self.native_lives.get_mut(&id) {
-                live.session_all_tools = false;
-            }
-            let before = rules.len();
-            rules.retain(|r| r.kind != NativeRuleKind::AllTools || !r.holds_in(&folder));
-            if rules.len() != before {
-                config_changed = true;
+        };
+        let all_on =
+            self.native_lives.get(&id).is_some_and(|l| l.session_all_tools) || self.native_all_tools_in(&folder);
+        let want_edits = mode == NativeMode::Edits;
+        let want_all = mode == NativeMode::AllTools;
+        let want_auto = mode == NativeMode::Auto;
+        if want_auto && !auto_on {
+            if let claude_switch_agent::sandbox::Availability::Unavailable(why) =
+                claude_switch_agent::sandbox::cached_availability()
+                && !claude_switch_agent::sandbox::is_retryable_availability_error(&why)
+            {
+                self.note("Auto mode is not available", why);
+                return;
             }
         }
-        if let Some(native) = self.tabs.get_mut(id).and_then(|t| t.native.as_mut()) {
-            match mode {
-                NativeMode::Ask => {
-                    native.edits = false;
-                    native.auto = false;
-                }
-                NativeMode::Edits => {
-                    native.edits = true;
-                    native.auto = false;
-                }
-                NativeMode::AllTools => {
-                    native.edits = false;
-                    native.auto = false;
-                }
-                NativeMode::Auto => {
-                    native.edits = false;
-                    native.auto = true;
-                }
-            }
+        if all_on != want_all {
+            self.toggle_native_all_tools(id);
         }
-        if config_changed {
-            self.save_config();
+        if edits_on != want_edits {
+            self.toggle_native_edits(id);
         }
-        self.sync_native_rules();
-        self.autosave_soon(Instant::now());
+        if auto_on != want_auto {
+            self.toggle_native_auto(id);
+        }
     }
 
     pub(crate) fn toggle_native_pin(&mut self, tab_id: u64, name: String) {
