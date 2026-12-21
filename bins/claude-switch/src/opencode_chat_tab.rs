@@ -129,11 +129,16 @@ pub trait ChatPane {
     ) {
     }
     fn open_find(&mut self) {}
+    #[cfg(test)]
+    fn send_stop(&mut self) {
+        unreachable!()
+    }
     fn take_side_question(&mut self) -> Option<crate::view::opencode::btw::SideQuestion> {
         None
     }
 
     fn restore_side_question(&mut self, _side: crate::view::opencode::btw::SideQuestion) {}
+    fn cancel_side_question(&mut self) {}
     fn fork_preview(&self, _id: String, _prompt: &str) -> Option<claude_switch_agent::Session> {
         None
     }
@@ -156,10 +161,8 @@ pub trait ChatPane {
     fn switching_blocked(&self) -> bool {
         self.awaiting_checkpoint()
     }
-    fn native_switch_blocked(&self) -> bool {
-        self.switching_blocked()
-            || self.attention_status().is_some_and(|status| !status.outgoing.is_empty())
-            || self.unsent_count() > 0
+    fn port_is_held(&self, _id: &str) -> bool {
+        false
     }
     fn arm_handover(&mut self) {}
     fn arm_native_handover(&mut self, _record: Unsent) {}
@@ -1400,6 +1403,15 @@ impl AppState {
                             self.autosave_soon(now);
                         }
                     }
+                }
+                HostAction::NativeAction(item) if item == crate::native_chat::CANCEL_SWITCH => {
+                    self.cancel_native_switch(tab_id);
+                }
+                HostAction::NativeAction(item) if item == crate::native_chat::STOP_HANDOVER_CHILDREN => {
+                    self.stop_native_children(tab_id);
+                }
+                HostAction::NativeAction(item) if item == crate::native_chat::CANCEL_HANDOVER => {
+                    self.cancel_native_handover(tab_id);
                 }
                 HostAction::NativeAction(item) if !matches!(item, 3..=5) => self.goal_chosen(tab_id, item),
                 HostAction::NativeAction(item) => self.choose_native_limit(tab_id, item, now),

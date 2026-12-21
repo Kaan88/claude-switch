@@ -212,6 +212,7 @@ impl Limit {
         match item {
             TRY if self.scheduled.is_none() => self.ready = true,
             ARM if self.scheduled.is_none() => {
+                self.ready = false;
                 let now = now();
                 self.scheduled = self.at.filter(|at| *at > now && *at <= now + MAX_WAIT).and_then(|at| self.choice(at));
                 self.deadline = self.scheduled.as_ref().map(|_| Instant::now());
@@ -299,6 +300,10 @@ mod tests {
         assert!(l.waiting() && l.deadline.is_none() && l.scheduled.is_none() && !l.ready);
         l.choose(TRY);
         assert!(l.ready);
+        l.at = Some(now() + 3600);
+        l.choose(ARM);
+        assert!(!l.ready, "arming a schedule clears ready");
+        assert!(l.scheduled.is_some());
     }
 
     #[test]

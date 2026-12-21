@@ -2106,6 +2106,33 @@ fn native_goal_waits_for_permission_and_stop_pauses_it() {
     assert_eq!(model.model_requests().len(), 1);
 }
 
+#[test]
+fn native_goal_holds_review_and_continuation_while_selection_is_invalid() {
+    let (release, gate) = mpsc::channel();
+    let model = FakeModel::start(vec![
+        Reply::Gate(gate, Box::new(answer("first round"))),
+        answer(r#"{"verdict":"not_met","reason":"keep going","changed":true}"#),
+        answer("second round"),
+        answer(r#"{"verdict":"met","reason":"done","changed":true}"#),
+    ]);
+    let mut p = open(&model, &tempfile_dir("goal-invalid-review"));
+    start_goal(&p, "reviewer", 5);
+    p.until("round one in flight", |_| !model.model_requests().is_empty());
+    let current = p.status.model.clone().unwrap();
+    p.port.inner.lock().unwrap().session.selection_invalid(true);
+    release.send(()).unwrap();
+    p.until("round one ended", |p| p.status.run == RunState::Idle);
+    for _ in 0..5 {
+        p.drain();
+        std::thread::sleep(Duration::from_millis(15));
+    }
+    assert_eq!(model.model_requests().len(), 1, "no goal review or continuation while selection is invalid");
+    assert!(p.status.native_goal.as_ref().is_some_and(|g| g.active));
+    assert!(p.port.send(Command::Model(current)));
+    p.until("met after choosing again", |p| p.status.native_goal.as_ref().is_some_and(|g| g.title == "Goal · Met"));
+    assert_eq!(model.model_requests().len(), 4);
+}
+
 fn usage_stop(reset: Option<i64>) -> Reply {
     Reply::status(402, json!({"error":{"type":"billing_error","message":"Usage limit reached","resets_at":reset}}))
 }

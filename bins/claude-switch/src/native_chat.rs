@@ -92,7 +92,10 @@ pub struct Meter {
     pub opened_for_switch: std::sync::atomic::AtomicBool,
     /// Calls of MCP servers do (a worker's job): a model pick waits for them.
     pub jobs: std::sync::atomic::AtomicBool,
-    /// Rules added to this session awaiting persistence by the window.
+    /// A handover or compaction summary is being written: a model pick waits for it.
+    pub(crate) writing: std::sync::atomic::AtomicBool,
+    /// A requested handover is waiting for active subagents to finish.
+    pub(crate) handover_waiting: std::sync::atomic::AtomicBool,
     /// Rules saved by "Always" in this tab: `(kind, patterns, optional_mcp_fingerprint)` (B20).
     pub always: Mutex<Vec<PendingRule>>,
     /// Revisit the next batch even if a switch changed between approval and event delivery.
@@ -128,6 +131,16 @@ pub struct Meter {
     notices: Mutex<TranscriptNotices>,
 }
 
+/// How a live native tab is being replaced in place.
+pub(crate) enum ReplaceKind {
+    /// Model or endpoint switch (including startup switch and credential rebind).
+    ModelSwitch { reviewer: Option<Box<claude_switch_agent::Config>> },
+    /// Same-endpoint, same-model restart after `/mcp allow`.
+    McpRestart,
+    /// Handover into a new session on the same tab.
+    Handover,
+}
+
 impl Meter {
     pub(crate) fn for_endpoint(
         opened: &claude_switch_core::config::Endpoint,
@@ -136,8 +149,151 @@ impl Meter {
         Self { opened: Some(opened.clone()), destinations: Mutex::new(choices.to_vec()), ..Self::default() }
     }
 
+    /// Transfers every piece of `self` to `next` on a live tab replacement.
+    /// Exhaustively destructured so any new `Meter` field fails to compile until decided.
+    pub(crate) fn transfer_to(&self, next: &Self, kind: ReplaceKind) {
+        use std::sync::atomic::Ordering;
+        let Self {
+            limit,                 // carried on McpRestart; dropped on ModelSwitch/Handover (account/model specific)
+            goal,                  // carried on ModelSwitch/McpRestart (with switched reviewer); dropped on Handover
+            title_waits,           // carried on ModelSwitch/McpRestart; dropped on Handover (new session titles itself)
+            writer,                // carried on ModelSwitch/McpRestart; dropped on Handover (old session usage)
+            endpoint_changed: _,   // dropped: recomputed for the new Live's bound endpoint
+            history_changed: _,    // dropped: verified fresh by prepare_history_read
+            tokens,                // carried on ModelSwitch/McpRestart; dropped on Handover (fresh context)
+            full: _,               // dropped: re-evaluated on the new model's context window
+            idle: _,               // dropped: recomputed on the new pane's first drain
+            opened_for_switch: _,  // dropped: startup deferral flag for the replaced Preparing port
+            jobs: _,               // waited for: replacements wait while meter.jobs is true
+            writing: _,            // waited for: replacements wait while live.writing() is true
+            handover_waiting: _,   // waited for: replacements wait while live.writing() is true
+            always,                // carried defensively (keep_native_always drains beforehand)
+            rules_changed: _,      // dropped: recomputed for the replacement tab's folder & rules
+            switch,                // carried and synced onto next.session()
+            selection_invalid,     // carried and synced onto next.session()
+            opened: _,             // dropped: next holds the destination endpoint
+            destinations,          // carried when pending_switch is Some so Settings replacements invalidate it
+            switch_key,            // carried: any pending credential lookup travels with switch
+            switch_sends,          // carried on ModelSwitch/McpRestart; dropped on Handover
+            allow_mcp,             // carried (any valid switch/handover already applied them before opening)
+            compact,               // carried on ModelSwitch/McpRestart; dropped on Handover
+            session: _,            // dropped: old session is closed by reopen_file/handover_to
+            opening_keys: _,       // dropped: already protected on old session and merged into file redactor
+            idle_since,            // carried on ModelSwitch/McpRestart; dropped on Handover
+            compacted: _,          // waited for: replacements wait while live.writing()
+            compaction_outcome: _, // waited for: replacements wait while live.writing()
+            notices: _,            // carried on ModelSwitch/McpRestart via inherit_notices in native_pane_with_session
+        } = self;
+
+        // Carry pending selection and invalid-selection gate under the unified switch -> session lock order.
+        let pending_switch = switch.lock().unwrap().take();
+        let pending_key = switch_key.lock().unwrap().take();
+        let old_destinations = pending_switch.as_ref().map(|_| destinations.lock().unwrap().clone());
+        let invalid = self.is_selection_invalid();
+        selection_invalid.store(false, Ordering::Release);
+        let next_session = {
+            let mut next_switch = next.switch.lock().unwrap();
+            let slot = next.session.lock().unwrap();
+            *next_switch = pending_switch.clone();
+            if let Some(old_dests) = old_destinations {
+                *next.destinations.lock().unwrap() = old_dests;
+            }
+            *next.switch_key.lock().unwrap() = pending_key;
+            next.selection_invalid.store(invalid, Ordering::Release);
+            slot.upgrade()
+        };
+        if let Some(session) = next_session {
+            if invalid {
+                session.selection_invalid(true);
+            }
+            if pending_switch.is_some() {
+                session.switching(true);
+            }
+        }
+
+        next.always.lock().unwrap().append(&mut *always.lock().unwrap());
+        *next.allow_mcp.lock().unwrap() = std::mem::take(&mut *allow_mcp.lock().unwrap());
+
+        match kind {
+            ReplaceKind::ModelSwitch { reviewer } => {
+                if let Some(mut g) = goal.lock().unwrap().take() {
+                    g.switched(reviewer.map(|c| *c));
+                    *next.goal.lock().unwrap() = Some(g);
+                }
+                *next.switch_sends.lock().unwrap() = std::mem::take(&mut *switch_sends.lock().unwrap());
+                next.title_waits.store(title_waits.swap(false, Ordering::AcqRel), Ordering::Release);
+                let usage = std::mem::take(&mut *writer.lock().unwrap());
+                if usage != Default::default() {
+                    next.writer.lock().unwrap().add(usage);
+                }
+                next.tokens.store(tokens.load(Ordering::Relaxed), Ordering::Relaxed);
+                *next.idle_since.lock().unwrap() = *idle_since.lock().unwrap();
+                next.compact.store(compact.load(Ordering::Relaxed), Ordering::Relaxed);
+            }
+            ReplaceKind::McpRestart => {
+                *next.limit.lock().unwrap() = std::mem::take(&mut *limit.lock().unwrap());
+                if let Some(mut g) = goal.lock().unwrap().take() {
+                    g.switched(None);
+                    *next.goal.lock().unwrap() = Some(g);
+                }
+                *next.switch_sends.lock().unwrap() = std::mem::take(&mut *switch_sends.lock().unwrap());
+                next.title_waits.store(title_waits.swap(false, Ordering::AcqRel), Ordering::Release);
+                let usage = std::mem::take(&mut *writer.lock().unwrap());
+                if usage != Default::default() {
+                    next.writer.lock().unwrap().add(usage);
+                }
+                next.tokens.store(tokens.load(Ordering::Relaxed), Ordering::Relaxed);
+                *next.idle_since.lock().unwrap() = *idle_since.lock().unwrap();
+                next.compact.store(compact.load(Ordering::Relaxed), Ordering::Relaxed);
+            }
+            ReplaceKind::Handover => {}
+        }
+    }
+
+    pub(crate) fn is_selection_invalid(&self) -> bool {
+        let slot = self.session.lock().unwrap();
+        match slot.upgrade() {
+            Some(session) => session.is_selection_invalid(),
+            None => self.selection_invalid.load(std::sync::atomic::Ordering::Acquire),
+        }
+    }
+
+    pub(crate) fn is_suspended(&self) -> bool {
+        self.switch.lock().unwrap().is_some()
+            || self.selection_invalid.load(std::sync::atomic::Ordering::Acquire)
+            || self.session().is_some_and(|session| session.is_suspended())
+    }
+
+    pub(crate) fn invalidate_selection(&self) {
+        self.switch_key.lock().unwrap().take();
+        self.switch_sends.lock().unwrap().clear();
+        let session = {
+            let slot = self.session.lock().unwrap();
+            self.selection_invalid.store(true, std::sync::atomic::Ordering::Release);
+            slot.upgrade()
+        };
+        if let Some(session) = session {
+            session.selection_invalid(true);
+            session.switching(false);
+        }
+    }
+
+    pub(crate) fn pick_before_ready(&self, model: ModelRef) {
+        let session = {
+            let mut switch = self.switch.lock().unwrap();
+            let slot = self.session.lock().unwrap();
+            *switch = Some(model);
+            self.selection_invalid.store(false, std::sync::atomic::Ordering::Release);
+            slot.upgrade()
+        };
+        if let Some(session) = session {
+            session.switching(true);
+            session.selection_invalid(false);
+        }
+    }
+
     pub(crate) fn submission_endpoint(&self, pending: bool) -> Option<claude_switch_core::config::Endpoint> {
-        if self.selection_invalid.load(std::sync::atomic::Ordering::Acquire) {
+        if self.is_selection_invalid() {
             return None;
         }
         if pending && let Some(choice) = self.switch.lock().unwrap().as_ref() {
@@ -161,7 +317,8 @@ impl Meter {
     }
 
     pub(crate) fn session_at_rest(&self) -> bool {
-        self.session().is_some_and(|session| !session.is_running() && !session.is_asking())
+        self.session()
+            .is_some_and(|session| !session.is_running() && !session.is_asking() && !session.has_active_children())
     }
 
     pub(crate) fn inherit_notices(&self, previous: &Self) {
@@ -208,6 +365,20 @@ pub const COMPACTING: &str = "Writing a summary to compact this conversation, wi
 /// Said when a model is picked while calls of MCP servers run in the background.
 pub const WAITS_FOR_JOBS: &str =
     "The model changes once the background calls in the Shells panel have ended: they would end with this session.";
+/// Said when a model is picked while a handover or compaction summary is being written.
+pub const WAITS_FOR_SUMMARY: &str = "The model changes once the summary finishes.";
+/// Said when a model is picked while only background subagents are still running.
+pub const WAITS_FOR_CHILDREN: &str = "The model changes once running subagents finish.";
+/// Said when a handover is requested while background subagents are still running.
+pub const HANDOVER_WAITS_FOR_CHILDREN: &str = "The handover starts once running subagents finish.";
+/// Said when a handover is requested while the current turn or permission question is still open.
+pub const HANDOVER_WAITS_FOR_TURN: &str = "The handover starts once the current turn finishes.";
+/// Composer `NativeAction` id for cancelling a pending model switch waiting on a summary.
+pub(crate) const CANCEL_SWITCH: u32 = 9;
+/// Composer `NativeAction` id for stopping active subagents while a handover waits on them.
+pub(crate) const STOP_HANDOVER_CHILDREN: u32 = 10;
+/// Composer `NativeAction` id for cancelling a handover waiting on active subagents.
+pub(crate) const CANCEL_HANDOVER: u32 = 11;
 /// Said once a compaction that was asked for (`/compact` or the menu) has landed. An automatic one
 /// is quiet: the muted line alone.
 pub const COMPACTED: &str =
@@ -405,7 +576,15 @@ impl NativePort {
             for key in pending.drain(..) {
                 session.protect_key(&key);
             }
-            *meter.session.lock().unwrap() = Arc::downgrade(&session);
+            let switch = meter.switch.lock().unwrap();
+            let mut slot = meter.session.lock().unwrap();
+            if meter.selection_invalid.load(std::sync::atomic::Ordering::Acquire) {
+                session.selection_invalid(true);
+            }
+            if switch.is_some() {
+                session.switching(true);
+            }
+            *slot = Arc::downgrade(&session);
         }
         let mut status = Status {
             link: LinkState::Ready { version: "native".into() },
@@ -471,6 +650,7 @@ impl NativePort {
         };
         inner.turn_diff();
         inner.mcp_panel();
+        inner.shells();
         inner.load_commands();
         NativePort { inner: Mutex::new(inner), wake }
     }
@@ -508,6 +688,27 @@ impl Port for NativePort {
     fn fork_preview(&self, id: String, prompt: &str) -> Option<Session> {
         self.inner.lock().unwrap().session.fork_preview(id, prompt, self.wake.clone())
     }
+
+    fn native_unsent(&self) -> Vec<Unsent> {
+        self.inner
+            .lock()
+            .unwrap()
+            .status
+            .outgoing
+            .iter()
+            .map(|o| Unsent { id: o.id.clone(), text: o.text.clone(), cancelling: o.state.is_cancelling() })
+            .collect()
+    }
+
+    fn native_is_held(&self, id: &str) -> bool {
+        self.inner
+            .lock()
+            .unwrap()
+            .status
+            .outgoing
+            .iter()
+            .any(|o| o.id == id && matches!(o.state, SendState::Held | SendState::Draft))
+    }
 }
 
 impl Inner {
@@ -543,7 +744,7 @@ impl Inner {
     }
 
     fn changing_endpoint(&self) -> bool {
-        if self.meter.selection_invalid.load(std::sync::atomic::Ordering::Acquire) {
+        if self.session.is_selection_invalid() {
             return true;
         }
         self.meter.switch.lock().unwrap().as_ref().is_some_and(|next| {
@@ -560,7 +761,7 @@ impl Inner {
         if self.changing_endpoint() {
             let generated = text.handover;
             self.set_outgoing(&id, text, SendState::Held);
-            if generated || self.meter.selection_invalid.load(std::sync::atomic::Ordering::Acquire) {
+            if generated || self.session.is_selection_invalid() {
                 return true;
             }
             let mut sends = self.meter.switch_sends.lock().unwrap();
@@ -659,6 +860,17 @@ impl Inner {
         }
         let state = if idle { SendState::Sending } else { SendState::Queued };
         self.set_outgoing(&id, text, state);
+        if idle && (!self.status.asks.is_empty() || !self.forms.is_empty()) {
+            // Sending a new prompt while paused on unanswered parent asks interrupts them
+            // (`Session::send_with_id` calls `close_asks()` without emitting `Event::Idle`),
+            // so clear stale parent ask cards immediately while keeping active child asks.
+            self.status.asks.retain(|a| match a {
+                Ask::Permission(p) => p.subagent.is_some(),
+                Ask::Form(_) => false,
+            });
+            self.forms.clear();
+            self.status_changed = true;
+        }
         self.start_turn();
         true
     }
@@ -1175,7 +1387,6 @@ impl Inner {
                 }
             }
             Command::Model(m) => {
-                self.meter.selection_invalid.store(false, std::sync::atomic::Ordering::Release);
                 const WAIT: &str = "The model changes once this turn is over.";
                 let shown = self.status.model.as_ref() == Some(&m);
                 let rebinding = self.meter.endpoint_changed.load(std::sync::atomic::Ordering::Relaxed);
@@ -1196,16 +1407,27 @@ impl Inner {
                 if queued {
                     self.meter.limit.lock().unwrap().clear();
                     self.session.switching(true);
+                    self.meter.selection_invalid.store(false, std::sync::atomic::Ordering::Release);
+                    self.session.selection_invalid(false);
                     if self.session.is_running() || self.session.is_asking() {
                         self.notice(WAIT);
                     } else if self.meter.jobs.load(std::sync::atomic::Ordering::Relaxed) {
                         self.notice(WAITS_FOR_JOBS);
+                    } else if self.meter.writing.load(std::sync::atomic::Ordering::Acquire) {
+                        self.notice(WAITS_FOR_SUMMARY);
+                    } else if self.session.has_active_children() {
+                        self.notice(WAITS_FOR_CHILDREN);
                     }
                 } else {
                     self.meter.switch_key.lock().unwrap().take();
                     self.meter.switch_sends.lock().unwrap().clear();
+                    self.meter.selection_invalid.store(false, std::sync::atomic::Ordering::Release);
                     self.session.switching(false);
-                    if matches!(self.status.notice.as_deref(), Some(WAIT | WAITS_FOR_JOBS)) {
+                    self.session.selection_invalid(false);
+                    if matches!(
+                        self.status.notice.as_deref(),
+                        Some(WAIT | WAITS_FOR_JOBS | WAITS_FOR_SUMMARY | WAITS_FOR_CHILDREN)
+                    ) {
                         self.status.notice = None;
                         self.status_changed = true;
                     }
@@ -1322,7 +1544,18 @@ impl Inner {
         match e {
             Event::Text { message, text } => self.stream(message, text, false),
             Event::Reasoning { message, text } => self.stream(message, text, true),
-            Event::ToolCall { .. } | Event::ToolResult { .. } => {}
+            Event::ToolCall { .. } => {}
+            Event::ToolResult { id, .. } => {
+                let before = self.status.asks.len();
+                self.status.asks.retain(|a| match a {
+                    Ask::Permission(p) => p.subagent.is_some() || p.key.id != id,
+                    Ask::Form(f) => f.key.id != id,
+                });
+                self.forms.retain(|k, _| k.id != id);
+                if self.status.asks.len() != before {
+                    self.status_changed = true;
+                }
+            }
             Event::Taken(id) => {
                 self.status.outgoing.retain(|o| o.id != id);
                 self.status_changed = true;
@@ -1634,7 +1867,7 @@ impl Inner {
             }
         }
         // Only a successful writer transfer gives a new pane these IDs.
-        if self.meter.switch.lock().unwrap().is_none() {
+        if !self.session.is_suspended() && self.meter.switch.lock().unwrap().is_none() {
             let sends = std::mem::take(&mut *self.meter.switch_sends.lock().unwrap());
             for id in sends {
                 self.send_held(&id);
@@ -1724,7 +1957,7 @@ impl Inner {
                 self.status_changed = true;
             }
         }
-        let invalid = self.meter.selection_invalid.load(std::sync::atomic::Ordering::Acquire);
+        let invalid = self.session.is_selection_invalid();
         if self.selection_warning != invalid {
             const PICK: &str = "The selected endpoint changed. Choose a model again. Messages are held until then.";
             self.selection_warning = invalid;
@@ -1739,11 +1972,36 @@ impl Inner {
             && self.status.asks.is_empty()
             && !self.status.panels.children.iter().any(|c| c.state.active());
         let switching = self.meter.switch.lock().unwrap().is_some();
-        self.advance_limit(idle && !switching);
+        let waiting_for_summary = switching && self.meter.writing.load(std::sync::atomic::Ordering::Acquire);
+        let waiting_for_children = switching
+            && !waiting_for_summary
+            && !self.session.is_running()
+            && !self.session.is_asking()
+            && !self.meter.jobs.load(std::sync::atomic::Ordering::Relaxed)
+            && self.session.has_active_children();
+        let switch_waiting = waiting_for_summary || waiting_for_children;
+        if self.status.native_switch_waiting != switch_waiting {
+            self.status.native_switch_waiting = switch_waiting;
+            if !switch_waiting && matches!(self.status.notice.as_deref(), Some(WAITS_FOR_SUMMARY | WAITS_FOR_CHILDREN))
+            {
+                self.status.notice = None;
+            }
+            self.status_changed = true;
+        }
+        let handover_waiting = self.meter.handover_waiting.load(std::sync::atomic::Ordering::Acquire);
+        if self.status.native_handover_waiting != handover_waiting {
+            self.status.native_handover_waiting = handover_waiting;
+            self.status_changed = true;
+        }
+        let suspended = switching
+            || handover_waiting
+            || self.meter.writing.load(std::sync::atomic::Ordering::Acquire)
+            || self.session.is_suspended();
+        self.advance_limit(idle && !suspended);
         self.advance_goal(
-            !switching && idle && self.status.run == RunState::Idle && self.status.native_limit.is_none(),
+            !suspended && idle && self.status.run == RunState::Idle && self.status.native_limit.is_none(),
         );
-        if !switching
+        if !suspended
             && !self.goal_may_call()
             && self.meter.title_waits.swap(false, std::sync::atomic::Ordering::AcqRel)
         {

@@ -444,7 +444,17 @@ impl OpenCodePane {
             self.panel.observe_order(&self.status.panels);
             changed = true;
         }
-        let updates = self.port.drain_with_switch_blocked(&|| self.native_switch_blocked());
+        let updates = self.port.drain_with_switch_blocked(&|| {
+            self.switching_blocked()
+                || self.attach().unsent.iter().any(|u| {
+                    !self
+                        .status
+                        .outgoing
+                        .iter()
+                        .any(|o| o.id == u.id && matches!(o.state, SendState::Held | SendState::Draft))
+                        && !self.port.native_is_held(&u.id)
+                })
+        });
         if updates.is_empty() {
             return changed;
         }
@@ -625,6 +635,15 @@ impl OpenCodePane {
                 existing.cancelling |= u.cancelling;
             } else {
                 unsent.push(u.clone());
+            }
+        }
+        if self.native {
+            for u in self.port.native_unsent() {
+                if let Some(existing) = unsent.iter_mut().find(|existing| existing.id == u.id) {
+                    existing.cancelling |= u.cancelling;
+                } else {
+                    unsent.push(u);
+                }
             }
         }
         Attach {
@@ -3550,6 +3569,10 @@ impl ChatPane for OpenCodePane {
             self.ui.pointer_lost();
         }
     }
+    #[cfg(test)]
+    fn send_stop(&mut self) {
+        let _ = self.port.send(Command::Stop);
+    }
     fn take_side_question(&mut self) -> Option<btw::SideQuestion> {
         Some(std::mem::take(&mut self.side_question))
     }
@@ -3559,8 +3582,15 @@ impl ChatPane for OpenCodePane {
         side.rect = Rect::default();
         self.side_question = side;
     }
+    fn cancel_side_question(&mut self) {
+        self.side_question.job = None;
+    }
     fn fork_preview(&self, id: String, prompt: &str) -> Option<claude_switch_agent::Session> {
         self.port.fork_preview(id, prompt)
+    }
+
+    fn port_is_held(&self, id: &str) -> bool {
+        self.port.native_is_held(id)
     }
 
     fn draft_notice(&mut self, text: &str) {

@@ -899,6 +899,7 @@ impl AppState {
                 st.end();
             }
         }
+        self.close_all_native_tabs();
         // Handovers left unopened are no longer this window's: the next start offers them.
         if let crate::source::Source::Real(roots) = &self.source {
             claude_switch_core::compact::release_owner(roots);

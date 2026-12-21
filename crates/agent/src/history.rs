@@ -5,11 +5,11 @@
 //! for. Messages the user never sees, and changes to earlier messages, are records of a type of our
 //! own (`native-agent`) that the transcript reader skips.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs::{File, OpenOptions};
 use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, LazyLock, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
 use oi_kit_agent::operation::ConversationEffect;
@@ -506,6 +506,69 @@ impl State {
     }
 }
 
+static CLOSING_PATHS: LazyLock<(Mutex<HashMap<PathBuf, usize>>, Condvar)> =
+    LazyLock::new(|| (Mutex::new(HashMap::new()), Condvar::new()));
+
+/// Maximum time an opening worker waits for an in-process session close on the same history file
+/// before falling through to `LockedWriter::acquire`.
+const CLOSE_WAIT: Duration = Duration::from_secs(5);
+
+fn close_key(path: &Path) -> PathBuf {
+    if let Ok(canon) = std::fs::canonicalize(path) {
+        return canon;
+    }
+    if let (Some(parent), Some(name)) = (path.parent(), path.file_name())
+        && let Ok(canon_parent) = std::fs::canonicalize(parent)
+    {
+        return canon_parent.join(name);
+    }
+    path.to_path_buf()
+}
+
+/// Registers an in-process session close for a history file path so an immediate reopen waits
+/// off the window thread for close to finish releasing the writer instead of opening read-only.
+pub(crate) struct ClosingPath {
+    key: PathBuf,
+}
+
+impl ClosingPath {
+    pub(crate) fn enter(path: &Path) -> Self {
+        let key = close_key(path);
+        let (lock, _) = &*CLOSING_PATHS;
+        *lock.lock().unwrap().entry(key.clone()).or_insert(0) += 1;
+        Self { key }
+    }
+}
+
+impl Drop for ClosingPath {
+    fn drop(&mut self) {
+        let (lock, cv) = &*CLOSING_PATHS;
+        let mut map = lock.lock().unwrap();
+        if let Some(count) = map.get_mut(&self.key) {
+            *count = count.saturating_sub(1);
+            if *count == 0 {
+                map.remove(&self.key);
+                cv.notify_all();
+            }
+        }
+    }
+}
+
+fn wait_for_close(path: &Path, limit: Duration) {
+    let key = close_key(path);
+    let (lock, cv) = &*CLOSING_PATHS;
+    let deadline = Instant::now() + limit;
+    let mut map = lock.lock().unwrap();
+    while map.get(&key).copied().unwrap_or(0) > 0 {
+        let now = Instant::now();
+        if now >= deadline {
+            break;
+        }
+        let (guard, _) = cv.wait_timeout(map, deadline - now).unwrap_or_else(|e| e.into_inner());
+        map = guard;
+    }
+}
+
 impl History {
     /// Copies a native transcript's effective conversation history (replaying any `cut` and
     /// `replace` operations, omitting live work ledgers and undone turns) into a new session file
@@ -697,6 +760,7 @@ impl History {
         model: &str,
         redactor: crate::redact::Redactor,
     ) -> io::Result<(History, Conversation)> {
+        wait_for_close(path, CLOSE_WAIT);
         match LockedWriter::acquire(path) {
             Ok(writer) => Self::with_writer(path, session_id, cwd, model, writer, redactor),
             Err(error) => {
@@ -826,6 +890,11 @@ impl History {
         recover: impl FnOnce(&History, &mut Conversation) -> anyhow::Result<()>,
     ) -> anyhow::Result<Option<Conversation>> {
         let mut old = self.state.lock().unwrap();
+        if matches!(old.writer, Writer::Busy(_)) {
+            drop(old);
+            wait_for_close(&self.path, CLOSE_WAIT);
+            old = self.state.lock().unwrap();
+        }
         match old.writer {
             Writer::Active(_) => return Ok(None),
             Writer::Closed => old.writer.check()?,

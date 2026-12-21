@@ -1145,6 +1145,245 @@ fn a_failed_model_switch_rechecks_waiting_news() {
 }
 
 #[test]
+fn invalid_selection_gate_suspends_all_automatic_sends_until_cleared() {
+    let model =
+        FakeModel::start(vec![turn(&[start("b", &after("a", "ok", 0))]), say("running"), say("woke"), say("title")]);
+    let mut t = open(&model, &folder("invalid-gate"));
+    t.s.send("start");
+    t.turns(1);
+    let summary_cancel = t.s.idle_summary_cancel();
+    assert!(!summary_cancel.is_cancelled());
+
+    // Enter switching, then invalidate and clear switching: the gate stays closed.
+    t.s.switching(true);
+    t.s.selection_invalid(true);
+    t.s.switching(false);
+    assert!(summary_cancel.is_cancelled(), "invalidation cancels in-flight idle summaries");
+    assert!(t.s.is_suspended() && t.s.is_selection_invalid());
+    assert!(t.s.automatic().is_err());
+    assert!(t.s.begin_review().is_err());
+    assert!(!t.s.send_if_idle("goal"));
+    assert!(!t.s.try_send_with_id("staged".into(), "staged", None).unwrap());
+    assert!(!t.s.try_send_handover_with_id("handover".into(), "handover", None).unwrap());
+    t.s.name_itself();
+
+    // Background completion arrives while invalid: must not wake the session.
+    t.go("a");
+    t.ended(1);
+    t.calm();
+    assert_eq!(t.wakes(), 0);
+    assert_eq!(model.model_requests().len(), 2, "no wake, title, or automatic send while invalid");
+
+    // Clearing invalidation reopens the single gate: waiting news wakes and title runs.
+    t.s.selection_invalid(false);
+    assert!(!t.s.is_suspended());
+    t.turns(2);
+    assert_eq!(t.wakes(), 1);
+    t.s.name_itself();
+    t.until("title", |t| t.s.title().is_some());
+    assert_eq!(model.model_requests().len(), 4);
+}
+
+#[test]
+fn invalid_selection_lets_running_turn_finish_holds_queue_and_controls_do_not_hang() {
+    let (release, gate) = std::sync::mpsc::channel();
+    let model = FakeModel::start(vec![fake::Reply::Gate(gate, Box::new(say("running turn done"))), say("side answer")]);
+    let mut t = open(&model, &folder("invalid-running"));
+    t.s.send("first turn");
+    t.until("first in flight", |_| model.model_requests().len() == 1);
+    let queued = t.s.send("queued while running");
+
+    t.s.selection_invalid(true);
+    release.send(()).unwrap();
+    t.turns(1);
+    assert!(
+        t.events.iter().any(|e| matches!(e, Event::Unsent(items) if items.iter().any(|i| i.id == queued))),
+        "queued prompt must be returned unsent when selection becomes invalid"
+    );
+    assert_eq!(model.model_requests().len(), 1, "queued prompt must not run on A");
+
+    // Side question, Stop and closing do not hang while invalid.
+    assert_eq!(t.s.side_question("Quick check".into()).run().unwrap().text, "side answer");
+    t.s.stop();
+    drop(t);
+}
+
+#[test]
+fn background_shell_ending_during_reopen_file_wakes_replacement_once() {
+    let model_a = FakeModel::start(vec![turn(&[start("b1", &after("go", "ENDED_DURING_SWITCH", 0))]), say("running")]);
+    let model_b = FakeModel::start(vec![say("handled on B"), say("unexpected second wake")]);
+    let dir = folder("reopen-during-exit");
+    let mut t = open(&model_a, &dir);
+    t.s.send("start");
+    t.turns(1);
+    assert!(t.s.shells().iter().any(|s| s.id == "bash_1" && s.ended.is_none()));
+
+    // Trigger the shell exit right as reopen_file runs (raced with replacement).
+    let trigger_dir = dir.clone();
+    let racer = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(10));
+        let _ = std::fs::write(trigger_dir.join("go"), "go");
+    });
+
+    let (tx, rx) = mpsc::channel();
+    let tx = std::sync::Mutex::new(tx);
+    let wake = Arc::new(move || {
+        let _ = tx.lock().unwrap().send(());
+    });
+    let mut next_config = Config::new(Format::Anthropic, &model_b.url, Secret::new("synthetic-wake-key-b"), "sonnet");
+    next_config.cwd = dir.clone();
+    next_config.claude_home = None;
+    let next = t.s.reopen_file(next_config, wake, None).unwrap();
+    drop(t);
+    racer.join().unwrap();
+
+    let mut next_tab = Tab { s: next, woke: rx, events: Vec::new(), dir: dir.clone(), hold: "AskUserQuestion" };
+    next_tab.s.recheck_wake();
+    next_tab.turns(1);
+    assert_eq!(next_tab.wakes(), 1, "replacement must wake exactly once for the command ending during switch");
+    assert!(
+        next_tab.s.shells().iter().any(|s| s.id == "bash_1" && matches!(s.ended, Some((Ending::Exit(0), _)))),
+        "real Exit(0) must be recorded instead of Lost: {:?}",
+        next_tab.s.shells()
+    );
+    assert!(
+        model_b.model_requests()[0].json()["messages"].to_string().contains("ENDED_DURING_SWITCH"),
+        "replacement must receive the command's real output"
+    );
+    next_tab.calm();
+    assert_eq!(model_b.model_requests().len(), 1, "no duplicate wake on B");
+    assert_eq!(model_a.model_requests().len(), 2, "old session must not wake");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn background_shell_keeps_identity_capture_and_read_ranges_across_reopen_file() {
+    // Emit markers dynamically so the Bash command text never contains the literal marker strings.
+    let script = if cfg!(windows) {
+        "Write-Output ('FIRST_PART_' + 'MARKER'); \
+         Set-Content -Path 'ready1' -Value '1'; \
+         while (!(Test-Path 'go1')) { Start-Sleep -Milliseconds 30 }; \
+         1..500 | ForEach-Object { Write-Output ('padA_' + $_ + '_' + ('a' * 60)) }; \
+         Write-Output ('MIDDLE_LOG_' + 'MARKER'); \
+         1..500 | ForEach-Object { Write-Output ('padB_' + $_ + '_' + ('b' * 60)) }; \
+         Set-Content -Path 'ready2' -Value '1'; \
+         while (!(Test-Path 'go2')) { Start-Sleep -Milliseconds 30 }; \
+         Write-Output ('FINAL_EXIT_' + 'MARKER'); exit 0"
+    } else {
+        "printf 'FIRST_PART_%s\\n' MARKER; \
+         touch ready1; \
+         while [ ! -e go1 ]; do sleep 0.03; done; \
+         i=0; while [ $i -lt 500 ]; do printf 'padA_%d_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\\n' $i; i=$((i+1)); done; \
+         printf 'MIDDLE_LOG_%s\\n' MARKER; \
+         i=0; while [ $i -lt 500 ]; do printf 'padB_%d_bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\\n' $i; i=$((i+1)); done; \
+         touch ready2; \
+         while [ ! -e go2 ]; do sleep 0.03; done; \
+         printf 'FINAL_EXIT_%s\\n' MARKER; exit 0"
+    };
+    let read_all = |id: &str| turn(&[Call(id, "BashOutput", json!({"bash_id": "bash_1"}))]);
+    let read_filter =
+        |id: &str, pat: &str| turn(&[Call(id, "BashOutput", json!({"bash_id": "bash_1", "filter": pat}))]);
+    let model_a =
+        FakeModel::start(vec![turn(&[start("b1", script)]), say("Started."), read_all("r1"), say("Read first part.")]);
+    let model_b = FakeModel::start(vec![
+        read_filter("r2", "MIDDLE_LOG_MARKER"),
+        say("Filtered."),
+        read_filter("r3", "FIRST_PART_MARKER"),
+        say("Re-read from start."),
+        say("Fresh prompt."),
+        say("Unexpected wake after undo of launch."),
+    ]);
+    let dir = folder("reopen-identity");
+    let mut t = open(&model_a, &dir);
+    t.s.send("start");
+    t.turns(1);
+    t.until("shell produced first part", |_| dir.join("ready1").exists());
+
+    // First BashOutput advances the read offset past FIRST_PART_MARKER before the model switch.
+    t.s.send("read1");
+    t.turns(2);
+
+    // Switch models on the same history file while bash_1 is still running.
+    let (tx, rx) = mpsc::channel();
+    let tx = std::sync::Mutex::new(tx);
+    let wake = Arc::new(move || {
+        let _ = tx.lock().unwrap().send(());
+    });
+    let mut next_config = Config::new(Format::Anthropic, &model_b.url, Secret::new("synthetic-id-key-b"), "sonnet");
+    next_config.cwd = dir.clone();
+    next_config.claude_home = None;
+    let next = t.s.reopen_file(next_config, wake, None).unwrap();
+    drop(t);
+    let mut next_tab = Tab { s: next, woke: rx, events: Vec::new(), dir: dir.clone(), hold: "AskUserQuestion" };
+
+    // Produce >60KB with MIDDLE_LOG_MARKER in the middle (outside retained head+tail preview).
+    std::fs::write(dir.join("go1"), "go").unwrap();
+    next_tab.until("shell produced large middle output", |_| dir.join("ready2").exists());
+
+    // 1. Full capture log must remain available to BashOutput (not degraded to retained preview).
+    next_tab.s.send("filter");
+    next_tab.turns(1);
+    let tool_out = |req_idx: usize, call_id: &str| -> String {
+        model_b.model_requests()[req_idx].json()["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .flat_map(|m| m["content"].as_array().into_iter().flatten())
+            .filter(|b| b["type"] == "tool_result" && b["tool_use_id"] == call_id)
+            .map(|b| b["content"].to_string())
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    let filtered = tool_out(1, "r2");
+    assert!(
+        filtered.contains("MIDDLE_LOG_MARKER"),
+        "full capture log must be searchable after reopen_file: {filtered}"
+    );
+    assert!(
+        !filtered.contains("The full command log is unavailable here"),
+        "reopen_file must not degrade BashOutput to retained preview: {filtered}"
+    );
+
+    // 2. Undoing read1 must restore the earlier read range (byte 0), not clamp to transferred_read.
+    let shown = next_tab.s.shown();
+    let read1_prompt = shown.iter().rfind(|s| matches!(&s.kind, ShownKind::Prompt(p) if p == "read1")).unwrap();
+    next_tab.s.stage_undo(read1_prompt.message_id.as_ref().unwrap(), false).unwrap();
+    let boundary = next_tab.s.undo_boundary().unwrap();
+    next_tab.s.try_send("read_again", Some(&boundary)).unwrap();
+    next_tab.turns(2);
+    let reread = tool_out(3, "r3");
+    assert!(
+        reread.contains("FIRST_PART_MARKER"),
+        "undoing read1 after reopen_file must restore byte-0 read range: {reread}"
+    );
+    assert!(
+        !reread.contains("The full command log is unavailable here"),
+        "reread after undo must still use the full capture log: {reread}"
+    );
+
+    // 3. Undoing the prompt that launched bash_1 must prevent its completion from waking the agent.
+    let shown = next_tab.s.shown();
+    let start_prompt = shown.iter().find(|s| matches!(&s.kind, ShownKind::Prompt(p) if p == "start")).unwrap();
+    next_tab.s.stage_undo(start_prompt.message_id.as_ref().unwrap(), false).unwrap();
+    let boundary = next_tab.s.undo_boundary().unwrap();
+    next_tab.s.try_send("fresh", Some(&boundary)).unwrap();
+    next_tab.turns(3);
+    let reqs_before_exit = model_b.model_requests().len();
+    std::fs::write(dir.join("go2"), "go").unwrap();
+    next_tab.until("undone shell exited", |tab| {
+        tab.s.shells().iter().any(|s| s.id == "bash_1" && matches!(s.ended, Some((Ending::Exit(0), _))))
+    });
+    next_tab.calm();
+    assert_eq!(
+        model_b.model_requests().len(),
+        reqs_before_exit,
+        "completion of a shell whose launching prompt was undone must not wake the agent"
+    );
+    drop(next_tab);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn title_consumes_a_call_and_cannot_exceed_the_limit() {
     for limit in [1, 2] {
         let model = FakeModel::start(vec![say("ok"), say("title")]);
@@ -1160,4 +1399,29 @@ fn title_consumes_a_call_and_cannot_exceed_the_limit() {
         assert!(t.s.automatic().is_err());
         assert_eq!(model.model_requests().len(), limit as usize);
     }
+}
+
+#[test]
+fn stop_cancels_in_flight_title_request() {
+    let (release_title, title_gate) = std::sync::mpsc::channel();
+    let model = FakeModel::start(vec![
+        say("ok"),
+        fake::Reply::Gate(title_gate, Box::new(say("Late title"))),
+        say("second"),
+        say("Real title"),
+    ]);
+    let mut t = open(&model, &folder("stop-title"));
+    t.s.send("first");
+    t.turns(1);
+    t.s.name_itself();
+    t.until("title request reached model", |_| model.model_requests().len() >= 2);
+    t.s.stop();
+    let _ = release_title.send(());
+    t.calm();
+    assert!(t.s.title().is_none(), "in-flight title cancelled by Stop must not land");
+    // A later user turn lifts Stop and can still title the conversation.
+    t.s.send("second");
+    t.turns(2);
+    t.s.name_itself();
+    t.until("title landed after next prompt", |t| t.s.title().as_deref() == Some("Real title"));
 }

@@ -1210,6 +1210,14 @@ fn held_open_with(fake: FakeModel, fail_first: bool, handover: bool, restore: Op
         fn drain_with_switch_blocked(&self, blocked: &dyn Fn() -> bool) -> Vec<Update> {
             self.0.drain_with_switch_blocked(blocked)
         }
+
+        fn native_unsent(&self) -> Vec<crate::opencode_chat::types::Unsent> {
+            self.0.native_unsent()
+        }
+
+        fn native_is_held(&self, id: &str) -> bool {
+            self.0.native_is_held(id)
+        }
     }
 
     let scratch = crate::testing::Scratch::created("cs-native-pending-model");
@@ -1255,6 +1263,7 @@ fn held_open_with(fake: FakeModel, fail_first: bool, handover: bool, restore: Op
             meter.clone(),
             model.clone(),
             st.native_models().into_iter().map(|(_, _, m)| m).collect(),
+            Vec::new(),
             {
                 let meter = meter.clone();
                 let session_id = native.session.clone();
@@ -1545,6 +1554,59 @@ fn startup_only_defers_the_drain_when_the_pending_model_can_switch() {
 }
 
 #[test]
+fn restored_held_messages_survive_model_pick_while_reopened_tab_connects() {
+    use crate::opencode_chat::types::{SendState, Unsent};
+
+    let fake = FakeModel::start(Vec::new());
+    let scratch = crate::testing::Scratch::created("cs-native-startup-held");
+    let roots = claude_switch_core::Roots { home: scratch.join("home"), appdata: scratch.join("appdata") };
+    std::fs::create_dir_all(roots.config_file().parent().unwrap()).unwrap();
+    let dir = scratch.join("work");
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut st = AppState::new(Source::Real(roots.clone()), None, Default::default());
+    st.win_file.restore_tabs = crate::winfile::RestoreTabs::Always;
+    let mut ep = endpoint(&fake.url);
+    ep.models.push(NativeModel { id: "opus".into(), context_window: None, manual_window: false, efforts: Vec::new() });
+    st.config.native_agent.endpoints = vec![ep.clone()];
+    st.save_config();
+
+    let native = NativeTab {
+        scheduled: None,
+        session: "ses_startup_held".into(),
+        endpoint: ep.name.clone(),
+        model: "sonnet".into(),
+        effort: None,
+        edits: false,
+        auto: false,
+        network: false,
+    };
+    let restored =
+        Unsent { id: "msg_restored_held".into(), text: "Keep this restored held prompt".into(), cancelling: false };
+    let id = st.open_native_agent_tab_with_unsent(&dir, Some(native), None, vec![restored.clone()]).unwrap();
+    // Pick another model immediately while the reopened tab is still connecting (before its first drain).
+    st.tabs.get_mut(id).unwrap().opencode_chat.as_mut().unwrap().pick_native_model(ModelRef {
+        provider: ep.name.clone(),
+        id: "opus".into(),
+        variant: None,
+    });
+    wait(&mut st, "switched to opus after opening", |st| {
+        st.tabs.get(id).and_then(|t| t.native.as_ref()).is_some_and(|n| n.model == "opus")
+    });
+    for _ in 0..5 {
+        st.drain_opencode_chats(Instant::now());
+        std::thread::sleep(Duration::from_millis(15));
+    }
+    let status = st.tabs.get(id).unwrap().opencode_chat.as_ref().unwrap().attention_status().unwrap();
+    assert!(
+        status.outgoing.iter().any(|o| o.id == restored.id && o.state == SendState::Held && o.text == restored.text),
+        "restored Held message must survive a model pick while connecting: {:?}",
+        status.outgoing
+    );
+    let saved = crate::resume_tabs::saved_text(&st.tabs);
+    assert!(saved.contains("Keep this restored held prompt"), "autosave must keep the restored message: {saved}");
+}
+
+#[test]
 fn a_startup_model_choice_keeps_the_instruction_notice_in_the_transcript() {
     let mut tab = held_open(false, false);
     let old = tab.st.native_meter(tab.id).unwrap();
@@ -1645,6 +1707,7 @@ fn a_model_picked_while_a_handover_tab_opens_takes_its_first_message_with_its_ow
             meter.clone(),
             model.clone(),
             st.native_models().into_iter().map(|(_, _, m)| m).collect(),
+            Vec::new(),
             {
                 let (opened, on_a, roots, model) = (native.clone(), on_a.clone(), roots.clone(), model.clone());
                 let dir = dir.clone();
@@ -1683,6 +1746,14 @@ fn a_model_picked_while_a_handover_tab_opens_takes_its_first_message_with_its_ow
         }
         fn drain_with_switch_blocked(&self, blocked: &dyn Fn() -> bool) -> Vec<Update> {
             self.0.drain_with_switch_blocked(blocked)
+        }
+
+        fn native_unsent(&self) -> Vec<crate::opencode_chat::types::Unsent> {
+            self.0.native_unsent()
+        }
+
+        fn native_is_held(&self, id: &str) -> bool {
+            self.0.native_is_held(id)
         }
     }
     let attach = Attach { folder: dir.clone(), planned_session: Some(native.session.clone()), ..Attach::default() };

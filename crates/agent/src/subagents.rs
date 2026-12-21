@@ -262,6 +262,12 @@ impl Subagents {
         self.children.lock().unwrap().iter().any(|c| !c.run.lock().unwrap().asks.is_empty())
     }
 
+    pub fn has_active(&self) -> bool {
+        self.children.lock().unwrap().iter().any(|c| {
+            matches!(c.run.lock().unwrap().state, ChildState::Waiting | ChildState::Running | ChildState::Asking)
+        })
+    }
+
     pub fn list(&self) -> Vec<ChildInfo> {
         self.children
             .lock()
@@ -350,6 +356,18 @@ impl Subagents {
             c.stop.store(true, Ordering::SeqCst);
             if let Some(s) = c.session.get() {
                 s.stop();
+            }
+        }
+        self.place.notify_waiters();
+    }
+
+    /// Closes every retained child session (running and finished) using the same unified close
+    /// sequence, ending any background shells or work owned by the children.
+    pub fn close_all(&self, background: bool) {
+        for c in self.children.lock().unwrap().iter() {
+            c.stop.store(true, Ordering::SeqCst);
+            if let Some(s) = c.session.get() {
+                s.close_child(background);
             }
         }
         self.place.notify_waiters();
@@ -564,6 +582,7 @@ impl Subagents {
             }
             config.wake = false;
             config.parent_undo = child.anchor.as_ref().map(|anchor| (self.undo.clone(), anchor.clone()));
+            config.child_shells = Some((self.shells.clone(), child.call.clone()));
 
             let wake: crate::session::Wake = {
                 let woke = woke.clone();
@@ -584,7 +603,7 @@ impl Subagents {
             used.clone()
         };
         session.keep_out(&used);
-        session.resume_on(child.anchor.clone());
+        session.resume_on(child.anchor.clone(), Some(child.call.clone()));
         child.run.lock().unwrap().state = ChildState::Running;
         self.changed();
         if child.stop.load(Ordering::SeqCst) {
@@ -640,6 +659,9 @@ impl Subagents {
                     End::Failed { message, .. } => Err(format!("The subagent failed: {message}")),
                 };
             }
+            if session.is_closed() && !session.is_running() {
+                return Err("The subagent was stopped.".into());
+            }
             notified.await;
         }
     }
@@ -647,7 +669,7 @@ impl Subagents {
 
 impl Drop for Subagents {
     fn drop(&mut self) {
-        self.stop_all();
+        self.close_all(true);
     }
 }
 

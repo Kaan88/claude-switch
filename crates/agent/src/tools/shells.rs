@@ -63,6 +63,8 @@ pub struct Shells {
     redactor: OnceLock<Arc<Mutex<crate::redact::Redactor>>>,
     // Serializes publication with a model change or transfer to a new session.
     pub(crate) sealed: Mutex<bool>,
+    /// True once a real close has started; late registrations are refused and ended.
+    closing: AtomicBool,
     list: Mutex<Vec<Arc<Background>>>,
     next: AtomicU64,
     /// Told when something starts or ends.
@@ -107,6 +109,10 @@ pub(crate) struct Background {
     call: String,
     launch: OnceLock<String>,
     destination: Mutex<Option<Weak<Shells>>>,
+    /// True only when handed over into another conversation (`handover_to`), not a same-file replacement.
+    imported: AtomicBool,
+    /// True when started by a subagent on its parent's ledger; undo of the launching prompt ends it.
+    from_child: AtomicBool,
     transferred_read: AtomicUsize,
     /// Number of saved user submissions required to lift Stop for this run.
     resume_at: AtomicU64,
@@ -122,6 +128,7 @@ pub(crate) struct Background {
     /// Bound before the first write, including for foreground commands.
     hide: Mutex<Option<Arc<Mutex<crate::redact::Redactor>>>>,
     killed: AtomicBool,
+    interrupted: AtomicBool,
     expired: AtomicBool,
     end: Mutex<Option<(Ending, i64)>>,
     ended: tokio::sync::Notify,
@@ -336,6 +343,8 @@ impl Background {
             call: call.to_owned(),
             launch: OnceLock::new(),
             destination: Mutex::default(),
+            imported: AtomicBool::new(false),
+            from_child: AtomicBool::new(false),
             transferred_read: AtomicUsize::new(0),
             resume_at: AtomicU64::new(0),
             started_ms: now_ms(),
@@ -347,6 +356,7 @@ impl Background {
             restored_log: None,
             hide: Mutex::new(None),
             killed: AtomicBool::new(false),
+            interrupted: AtomicBool::new(false),
             expired: AtomicBool::new(false),
             end: Mutex::default(),
             ended: tokio::sync::Notify::new(),
@@ -428,6 +438,20 @@ impl Background {
     /// Ends it on purpose: the model is not told.
     pub(crate) fn kill(&self) {
         self.killed.store(true, Ordering::SeqCst);
+        self.stop();
+    }
+
+    pub(crate) fn is_command(&self) -> bool {
+        matches!(self.work, Work::Command(_))
+    }
+
+    pub(crate) fn mark_interrupted(&self) {
+        self.interrupted.store(true, Ordering::SeqCst);
+    }
+
+    /// Ends it because its owning session closed: records Ending::Lost (preserving capture/preview).
+    pub(crate) fn interrupt(&self) {
+        self.mark_interrupted();
         self.stop();
     }
 
@@ -528,6 +552,7 @@ impl Background {
         let ending = match ending {
             _ if self.killed.load(Ordering::SeqCst) => Ending::Killed,
             _ if self.expired.load(Ordering::SeqCst) => Ending::Expired,
+            _ if self.interrupted.load(Ordering::SeqCst) => Ending::Lost,
             e => e,
         };
         self.release(&[], true);
@@ -643,7 +668,7 @@ impl Background {
             let mut capture = capture.lock().unwrap();
             let pending = capture.pending(&keys, running);
             let complete_log = saved.as_ref().is_none_or(|p| p.end() <= capture.total());
-            let here = self.destination.lock().unwrap().is_none();
+            let here = !self.imported.load(Ordering::Acquire);
             if complete_log
                 && here
                 && let Some((text, to)) = capture.try_preview_at(read, filter, pending)
@@ -878,7 +903,7 @@ impl Shells {
     fn save_work(&self, item: &Background, checkpoint: bool) {
         if let Some(store) = self.store.get() {
             let mut record = item.record(store.answered().offset(item.id()), checkpoint);
-            if item.destination.lock().unwrap().is_some() {
+            if item.imported.load(Ordering::Acquire) {
                 record.call.clear();
                 record.launch = None;
                 record.capture = None;
@@ -950,7 +975,7 @@ impl Shells {
             .iter()
             .filter(|b| {
                 (b.call().is_empty()
-                    || b.destination.lock().unwrap().is_some()
+                    || b.imported.load(Ordering::Acquire)
                     || b.launch.get().map_or_else(|| scan.calls.contains(b.call()), |id| scan.launches.contains(id)))
                     && (delivery != Delivery::Automatic || !self.paused(b))
                     && !scan.told.contains(b.id())
@@ -975,7 +1000,25 @@ impl Shells {
         (!ended.is_empty()).then(|| crate::news::message(&ended, steered, scan))
     }
 
-    pub(crate) fn restore(&self, cx: &Context, store: crate::store::Store, records: Vec<Record>, known: usize) {
+    /// Running shell commands currently owned by this session (not MCP calls or subagents).
+    pub(crate) fn running_commands(&self) -> Vec<Arc<Background>> {
+        self.list
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|b| b.ending().is_none() && !b.is_call() && !matches!(b.work, Work::Agent))
+            .cloned()
+            .collect()
+    }
+
+    pub(crate) fn restore(
+        &self,
+        cx: &Context,
+        store: crate::store::Store,
+        records: Vec<Record>,
+        known: usize,
+        skip_live: &std::collections::HashSet<String>,
+    ) {
         let _ = self.store.set(store);
         // Commands and calls share a counter. Child runs (including resumes)
         // have their own UUIDs. Preserve launch order and key by the full ID.
@@ -994,6 +1037,9 @@ impl Shells {
             }
         }
         for (record, imported) in latest {
+            if skip_live.contains(&record.id) {
+                continue;
+            }
             self.install(cx, record, imported);
         }
     }
@@ -1077,8 +1123,36 @@ impl Shells {
         running
     }
 
+    /// Redirects running commands to a replacement session on the same history file.
+    /// Keeps launch identity, capture references, and read offsets intact.
+    pub(crate) fn redirect_running(&self, cx: &Context, running: Vec<Arc<Background>>) {
+        let target = &cx.shells;
+        target.next.fetch_max(self.next.load(Ordering::Relaxed), Ordering::Relaxed);
+        if running.is_empty() {
+            return;
+        }
+        let mut source = self.list.lock().unwrap();
+        let mut dest = target.list.lock().unwrap();
+        for b in running {
+            if let Some(capture) = &b.capture {
+                capture.lock().unwrap().hand_over(&cx.command_output);
+            }
+            if let Some(preview) = b.saved_preview.lock().unwrap().as_mut() {
+                preview.hide(&cx.command_output);
+            }
+            *b.destination.lock().unwrap() = Some(Arc::downgrade(target));
+            *b.hide.lock().unwrap() = target.keeps_out();
+            source.retain(|old| !Arc::ptr_eq(old, &b));
+            dest.push(b);
+        }
+        drop(dest);
+        drop(source);
+        target.notify();
+    }
+
     /// The source gate is still held. Redirect existing waiters only after the
     /// destination saved every record, so a failed handover leaves them intact.
+    /// Marks each handed-over command as imported from another conversation.
     pub(crate) fn adopt_running(&self, cx: &Context, running: Vec<Arc<Background>>) {
         let target = &cx.shells;
         let answered = self.store.get().map(crate::store::Store::answered);
@@ -1101,6 +1175,7 @@ impl Shells {
             }
             let resume = if self.paused(&b) { target.users() + 1 } else { 0 };
             b.resume_at.store(resume, Ordering::Release);
+            b.imported.store(true, Ordering::Release);
             *b.destination.lock().unwrap() = Some(Arc::downgrade(target));
             *b.hide.lock().unwrap() = target.keeps_out();
             source.retain(|old| !Arc::ptr_eq(old, &b));
@@ -1111,10 +1186,25 @@ impl Shells {
         target.notify();
     }
 
+    /// Stops accepting new background work. Late registrations are refused and ended immediately.
+    pub(crate) fn begin_close(&self) {
+        self.closing.store(true, Ordering::Release);
+    }
+
+    pub(crate) fn is_closing(&self) -> bool {
+        self.closing.load(Ordering::Acquire)
+    }
+
     /// Register each execution under its own ID and its launching message,
     /// even when the provider has reused an earlier tool request ID.
-    fn register(&self, shell: &Arc<Background>, id: String) {
+    /// Returns `false` (and ends `shell`) if the ledger is already closing or sealed.
+    fn register(&self, shell: &Arc<Background>, id: String) -> bool {
         let gate = self.sealed.lock().unwrap();
+        if *gate || self.is_closing() {
+            drop(gate);
+            close_items(vec![shell.clone()], true);
+            return false;
+        }
         let _ = shell.id.set(id);
         *shell.hide.lock().unwrap() = self.keeps_out();
         if let Some(launch) = self.store.get().and_then(|s| s.launch_message(shell.call())) {
@@ -1124,6 +1214,7 @@ impl Shells {
         self.save(shell);
         drop(gate);
         self.notify();
+        true
     }
 
     /// Lists a subagent's background run, started by the Task call `call`, under its own ID. The
@@ -1155,11 +1246,13 @@ impl Shells {
         b
     }
 
-    /// Lists the work, giving it its ID.
-    fn add(self: &Arc<Self>, shell: &Arc<Background>, limit: Option<Duration>) -> String {
+    /// Lists the work, giving it its ID. Returns `None` if the session is closing/sealed.
+    fn add(self: &Arc<Self>, shell: &Arc<Background>, limit: Option<Duration>) -> Option<String> {
         let kind = if shell.is_call() { "call" } else { "bash" };
         let id = format!("{kind}_{}", self.next.fetch_add(1, Ordering::Relaxed) + 1);
-        self.register(shell, id.clone());
+        if !self.register(shell, id.clone()) {
+            return None;
+        }
         if let Some(limit) = limit {
             let shell = Arc::downgrade(shell);
             crate::runtime::get().spawn(async move {
@@ -1172,7 +1265,7 @@ impl Shells {
                 }
             });
         }
-        id
+        Some(id)
     }
 
     /// Starts `command` in the background and answers with its id.
@@ -1185,8 +1278,18 @@ impl Shells {
         cmd: Command,
         sandboxed: bool,
     ) -> Output {
-        let shell = spawn(cx, call, command, description, cmd, sandboxed)?;
-        let id = self.add(&shell, None);
+        if self.is_closing() || *self.sealed.lock().unwrap() {
+            return Err("The session is closed.".into());
+        }
+        let child_call = cx.child_call();
+        let effective_call = child_call.as_deref().unwrap_or(call);
+        let shell = spawn(cx, effective_call, command, description, cmd, sandboxed)?;
+        if child_call.is_some() {
+            shell.from_child.store(true, Ordering::Release);
+        }
+        let Some(id) = self.add(&shell, None) else {
+            return Err("The session is closed.".into());
+        };
         let hear = if cx.wake { format!(" {WILL_HEAR}") } else { String::new() };
         Ok(format!("{STARTED}{id}. Read its output with BashOutput and end it with KillShell.{hear}"))
     }
@@ -1199,7 +1302,9 @@ impl Shells {
         limit: Duration,
         step: Option<&crate::store::Loaded>,
     ) -> String {
-        let id = self.add(shell, Some(limit));
+        let Some(id) = self.add(shell, Some(limit)) else {
+            return "The session is closed.".into();
+        };
         let (so_far, range) = if let Some((text, note, to)) = shell.command_preview(0) {
             (output_with_note(text, &note), Some(0..to))
         } else {
@@ -1239,7 +1344,9 @@ impl Shells {
         let title = crate::news::call_title(&server, &tool, &input);
         let work = Arc::new(Background::new(title, call, Work::Call { cancel, server, connection, tool, input }, None));
         *work.hide.lock().unwrap() = self.keeps_out();
-        let id = self.add(&work, Some(CALL_MOVED_LIMIT));
+        let Some(id) = self.add(&work, Some(CALL_MOVED_LIMIT)) else {
+            return String::new();
+        };
         let shells = Arc::downgrade(self);
         let answer = answer(work.clone());
         crate::runtime::get().spawn(async move {
@@ -1374,13 +1481,140 @@ impl Shells {
         };
         list.iter().filter(of).cloned().collect()
     }
+
+    /// Every unfinished item owned by this session, to end on a real close.
+    pub(crate) fn running_for_close(&self) -> Vec<Arc<Background>> {
+        self.list.lock().unwrap().iter().filter(|b| b.ending().is_none()).cloned().collect()
+    }
+
+    /// Running items whose process/call has not already exited, to interrupt during close
+    /// before bounded draining. Already-exited (`draining`) commands are left to finish draining.
+    pub(crate) fn running_to_interrupt(&self) -> Vec<Arc<Background>> {
+        self.list.lock().unwrap().iter().filter(|b| b.ending().is_none() && !b.draining()).cloned().collect()
+    }
+
+    /// Ends running background shells started by subagents whose launching prompt is being undone,
+    /// including commands carried over across a model switch or MCP restart.
+    pub(crate) fn kill_undone_child_shells(&self, undone: &[oi_kit_provider_types::conversation::message::Message]) {
+        use oi_kit_provider_types::conversation::message::MessageContent;
+        let mut launches = std::collections::HashSet::new();
+        let mut calls = std::collections::HashSet::new();
+        for m in undone {
+            if let Some(launch) = crate::news::launch(m) {
+                launches.insert(launch);
+            }
+            for content in &m.content {
+                if let MessageContent::ToolRequest(r) = content {
+                    calls.insert(r.id.clone());
+                }
+            }
+        }
+        if launches.is_empty() && calls.is_empty() {
+            return;
+        }
+        let doomed: Vec<Arc<Background>> = self
+            .list
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|b| {
+                b.from_child.load(Ordering::Acquire)
+                    && !b.imported.load(Ordering::Acquire)
+                    && b.ending().is_none()
+                    && (b.launch.get().is_some_and(|l| launches.contains(l)) || calls.contains(b.call()))
+            })
+            .cloned()
+            .collect();
+        if doomed.is_empty() {
+            return;
+        }
+        for b in &doomed {
+            b.killed.store(true, Ordering::SeqCst);
+        }
+        close_items(doomed, true);
+    }
+}
+
+impl std::fmt::Debug for Shells {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Shells")
+    }
+}
+
+static CLOSING: (Mutex<usize>, Condvar) = (Mutex::new(0), Condvar::new());
+
+/// Runs a session-close continuation on a blocking worker tracked by [`wait_closing`],
+/// so tab close / app exit never blocks the window thread.
+pub(crate) fn run_closing(f: impl FnOnce() + Send + 'static) {
+    *CLOSING.0.lock().unwrap() += 1;
+    crate::runtime::get().spawn_blocking(move || {
+        struct Done;
+        impl Drop for Done {
+            fn drop(&mut self) {
+                let mut count = CLOSING.0.lock().unwrap();
+                *count = count.saturating_sub(1);
+                if *count == 0 {
+                    CLOSING.1.notify_all();
+                }
+            }
+        }
+        let _done = Done;
+        f();
+    });
+}
+
+/// Ends unfinished work collected by late registration or drop. When `background` is true,
+/// process-tree termination runs on a tracked blocking worker so the window thread never waits.
+pub(crate) fn close_items(items: Vec<Arc<Background>>, background: bool) {
+    if items.is_empty() {
+        return;
+    }
+    let mut blocking = Vec::new();
+    for item in items {
+        if matches!(item.work, Work::Command(_)) {
+            blocking.push(item);
+        } else {
+            item.kill();
+        }
+    }
+    if blocking.is_empty() {
+        return;
+    }
+    if !background {
+        for item in blocking {
+            item.kill();
+        }
+        return;
+    }
+    run_closing(move || {
+        for item in blocking {
+            item.kill();
+        }
+    });
+}
+
+/// Waits up to `limit` for background close workers started by [`crate::Session::close`]
+/// or [`Shells::drop`] to finish before process exit.
+pub fn wait_closing(limit: Duration) {
+    let deadline = Instant::now() + limit;
+    let mut count = CLOSING.0.lock().unwrap();
+    while *count > 0 {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            break;
+        }
+        let (guard, timeout) = CLOSING.1.wait_timeout(count, left).unwrap_or_else(|e| e.into_inner());
+        count = guard;
+        if timeout.timed_out() {
+            break;
+        }
+    }
 }
 
 impl Drop for Shells {
     fn drop(&mut self) {
-        for shell in self.list.lock().unwrap().iter() {
-            shell.kill();
-        }
+        // Never block the dropping (e.g., window) thread waiting on OS process reaping.
+        close_items(self.running_for_close(), true);
     }
 }
 
