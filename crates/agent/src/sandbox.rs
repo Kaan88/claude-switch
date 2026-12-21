@@ -211,6 +211,18 @@ impl SandboxRefusal {
 pub struct PreparedCommand {
     pub command: Command,
     pub launcher_status: Option<PathBuf>,
+    /// Parent-allocated container ledger record path on Windows, settled only after the job
+    /// is confirmed ended and the container is confirmed gone.
+    pub container_record: Option<PathBuf>,
+}
+
+/// Settles a Windows container tracking record after the outer job is confirmed ended.
+/// Removes the record only when the container is confirmed gone; otherwise leaves it for recovery.
+pub(crate) fn settle_container_record(path: &Path) {
+    #[cfg(windows)]
+    windows::settle_container_record(path);
+    #[cfg(not(windows))]
+    let _ = path;
 }
 
 impl Sandbox {
@@ -477,7 +489,7 @@ pub fn prepare_command(sandbox: &Sandbox, cmd: Command) -> Result<PreparedComman
     #[cfg(not(windows))]
     {
         imp::command(sandbox, cmd)
-            .map(|command| PreparedCommand { command, launcher_status: None })
+            .map(|command| PreparedCommand { command, launcher_status: None, container_record: None })
             .map_err(|reason| SandboxRefusal::Preparation { reason })
     }
 }
@@ -786,7 +798,7 @@ mod override_tests {
         }
         {
             let _guard = testing::SandboxOverride::ready_with_launcher(|_sb, cmd| {
-                Ok(PreparedCommand { command: cmd, launcher_status: None })
+                Ok(PreparedCommand { command: cmd, launcher_status: None, container_record: None })
             });
             assert!(available().is_ok());
             let sb = Sandbox::for_folder(&std::env::temp_dir(), true);

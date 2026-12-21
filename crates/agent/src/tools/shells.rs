@@ -106,6 +106,7 @@ pub(crate) struct SandboxRun {
     pub platform: crate::sandbox::SandboxPlatform,
     pub network: bool,
     pub launcher_status: Option<std::path::PathBuf>,
+    pub container_record: Option<std::path::PathBuf>,
     pub unattended: bool,
     pub cwd: std::path::PathBuf,
     pub command: String,
@@ -807,6 +808,11 @@ pub(crate) fn spawn(
         let waited = tree.wait();
         // What it left running ends with it, so the output pipe closes. Drained once here.
         let end_result = tree.drain_end(END_DRAIN_LIMIT);
+        if end_result == super::bash::EndResult::Ended
+            && let Some(record) = waiting.sandbox_run.lock().unwrap().as_mut().and_then(|r| r.container_record.take())
+        {
+            crate::sandbox::settle_container_record(&record);
+        }
         let pipe_drained = pipe_done_rx.recv_timeout(PIPE_DRAIN_LIMIT).is_ok();
         if pipe_drained {
             let _ = collect.join();
@@ -2047,6 +2053,7 @@ mod tests {
             platform: crate::sandbox::SandboxPlatform::Windows,
             network: false,
             launcher_status: Some(status.clone()),
+            container_record: None,
             unattended: false,
             cwd: dir.path().to_path_buf(),
             command: "git commit -m test".into(),

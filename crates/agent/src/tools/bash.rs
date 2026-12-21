@@ -166,6 +166,7 @@ pub(crate) async fn run_in_step(
         platform: crate::sandbox::SandboxPlatform::current(),
         network: s.network,
         launcher_status: prepared.launcher_status,
+        container_record: prepared.container_record,
         unattended: cx.unattended,
         cwd: cwd.clone(),
         command: command.clone(),
@@ -450,7 +451,7 @@ fn prepared(
     }
     match sandbox {
         Some(s) => crate::sandbox::prepare_command(s, cmd),
-        None => Ok(crate::sandbox::PreparedCommand { command: cmd, launcher_status: None }),
+        None => Ok(crate::sandbox::PreparedCommand { command: cmd, launcher_status: None, container_record: None }),
     }
 }
 
@@ -1487,7 +1488,7 @@ mod failure_note_tests {
                     flag.store(true, std::sync::atomic::Ordering::SeqCst);
                 }
                 std::thread::sleep(std::time::Duration::from_millis(150));
-                Ok(crate::sandbox::PreparedCommand { command: cmd, launcher_status: None })
+                Ok(crate::sandbox::PreparedCommand { command: cmd, launcher_status: None, container_record: None })
             });
 
             let sb = crate::sandbox::Sandbox::for_folder(dir.path(), false);

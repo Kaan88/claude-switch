@@ -56,6 +56,7 @@ use windows_sys::Win32::System::Threading::{
 const LEDGER_SUBDIR: &str = r"claude-switch\mxc-active";
 const LOCK_FILE_NAME: &str = ".recovery.lock";
 pub(super) const MAX_RECORDS_PER_PASS: usize = 16;
+pub(super) const MAX_PASSES_PER_START: usize = 8;
 pub(super) const MAX_UNRESOLVED_RECORDS: usize = 8;
 
 /// Three-state process/SID liveness check. Only `Dead` permits cleanup; `Unknown` leaves it alone.
@@ -102,9 +103,10 @@ pub(crate) struct RecoverySummary {
 }
 
 impl RecoverySummary {
-    /// Total unresolved records that could not be safely cleaned or proven active.
+    /// Total unresolved failure records that could not be safely cleaned or proven active.
+    /// Records waiting for a later bounded pass (`deferred_cap`) are NOT failures.
     pub(crate) fn unresolved(&self) -> usize {
-        self.unknown_skipped + self.rejected_invalid + self.failed + self.deferred_cap + self.stale_tmp
+        self.unknown_skipped + self.rejected_invalid + self.failed + self.stale_tmp
     }
 
     pub(crate) fn health_error(&self) -> Option<String> {
@@ -139,6 +141,13 @@ impl ContainerGuard {
     /// and flushes it to disk. Tracking is mandatory: an `Err` means the caller
     /// must immediately terminate the child and refuse execution.
     pub(super) fn track_child(child_pid: u32) -> std::result::Result<Self, String> {
+        Self::track_child_at(child_pid, None)
+    }
+
+    /// Like [`Self::track_child`], writing to a parent-allocated record path inside
+    /// `mxc-active` when valid so the parent can settle the record after a confirmed
+    /// job end (cancellation or timeout).
+    pub(super) fn track_child_at(child_pid: u32, preferred_path: Option<&Path>) -> std::result::Result<Self, String> {
         let dir = ledger_dir().ok_or_else(|| "Cannot locate LOCALAPPDATA for container tracking.".to_owned())?;
         let (sid, moniker, child_start_ft) = inspect_container_child(child_pid)
             .ok_or_else(|| "Cannot inspect sandbox container identity for tracking.".to_owned())?;
@@ -156,8 +165,11 @@ impl ContainerGuard {
         if !validate_record_shape(&record) {
             return Err("Invalid sandbox container ownership metadata.".into());
         }
-        let path = write_record(&dir, &record)
-            .map_err(|e| format!("Cannot persist sandbox container tracking record: {e}"))?;
+        let path = match preferred_path.filter(|p| is_valid_ledger_record_path(&dir, p)) {
+            Some(target) => write_record_to(&dir, target, &record),
+            None => write_record(&dir, &record),
+        }
+        .map_err(|e| format!("Cannot persist sandbox container tracking record: {e}"))?;
         Ok(Self { record_path: path, moniker, sid })
     }
 
@@ -245,13 +257,107 @@ pub(crate) fn check_health_for_launch() -> std::result::Result<(), String> {
     Ok(())
 }
 
-/// Runs one bounded, per-user-locked recovery pass for inactive containers recorded by Switch.
+/// Result of parent-side record settlement after a confirmed job end.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SettleOutcome {
+    AlreadyGone,
+    Settled,
+    Retained,
+}
+
+/// Allocates a unique record path inside `%LOCALAPPDATA%\claude-switch\mxc-active\`
+/// for one parent-prepared command so the parent can settle it if the job is
+/// cancelled or timed out before the launcher runs `guard.finish()`.
+pub(super) fn allocate_record_path() -> Option<PathBuf> {
+    let dir = ledger_dir()?;
+    fs::create_dir_all(&dir).ok()?;
+    Some(dir.join(format!("{}-{}.json", std::process::id(), uuid::Uuid::new_v4())))
+}
+
+/// Settles one container tracking record on the parent after the outer job has been
+/// confirmed ended (`EndResult::Ended`). Removes the record ONLY if launcher, child,
+/// and container SID processes are confirmed `Dead` AND both the AppContainer mapping
+/// and package directory are confirmed `Absent`; otherwise leaves the record on disk
+/// for startup recovery.
+pub(crate) fn settle_record_after_job_end(record_path: &Path) -> SettleOutcome {
+    settle_record_with_retries(record_path, &SystemOps, 16, std::time::Duration::from_millis(25))
+}
+
+pub(super) fn settle_record_with_retries(
+    record_path: &Path,
+    ops: &dyn RecoveryOps,
+    max_attempts: usize,
+    delay: std::time::Duration,
+) -> SettleOutcome {
+    if !record_path.exists() {
+        return SettleOutcome::AlreadyGone;
+    }
+    let Ok(bytes) = fs::read(record_path) else {
+        return if !record_path.exists() { SettleOutcome::AlreadyGone } else { SettleOutcome::Retained };
+    };
+    let Ok(record) = serde_json::from_slice::<ContainerRecord>(&bytes) else {
+        return SettleOutcome::Retained;
+    };
+    if !validate_record_shape(&record)
+        || ops.derive_sid(&record.moniker).is_none_or(|derived| !derived.eq_ignore_ascii_case(&record.sid))
+    {
+        return SettleOutcome::Retained;
+    }
+    for attempt in 0..max_attempts.max(1) {
+        let gone = ops.process_state(record.launcher_pid, record.launcher_start_ft) == ProcessState::Dead
+            && ops.process_state(record.child_pid, record.child_start_ft) == ProcessState::Dead
+            && ops.any_process_with_sid(&record.sid) == ProcessState::Dead
+            && ops.mapping_state(&record.sid) == MappingState::Absent
+            && ops.package_state(&record.moniker) == MappingState::Absent;
+        if gone {
+            return match fs::remove_file(record_path) {
+                Ok(()) => SettleOutcome::Settled,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => SettleOutcome::AlreadyGone,
+                Err(_) => SettleOutcome::Retained,
+            };
+        }
+        if attempt + 1 < max_attempts && !delay.is_zero() {
+            std::thread::sleep(delay);
+        }
+    }
+    SettleOutcome::Retained
+}
+
+/// Runs bounded, per-user-locked recovery steps for inactive containers recorded by Switch.
 /// Never deletes package directories recursively and never touches unrelated containers or scratch.
 pub(crate) fn recover_abandoned() -> RecoverySummary {
     let Some(ledger) = ledger_dir() else {
         return RecoverySummary { ledger_unreadable: true, ..Default::default() };
     };
-    recover_in_with_limit(&ledger, &SystemOps, MAX_RECORDS_PER_PASS)
+    recover_bounded(&ledger, &SystemOps, MAX_RECORDS_PER_PASS, MAX_PASSES_PER_START)
+}
+
+/// Runs up to `max_passes` bounded passes of at most `max_records_per_pass` records each,
+/// stopping as soon as nothing remains waiting or a pass makes no cleaning progress.
+pub(super) fn recover_bounded(
+    ledger_dir: &Path,
+    ops: &dyn RecoveryOps,
+    max_records_per_pass: usize,
+    max_passes: usize,
+) -> RecoverySummary {
+    let mut total = RecoverySummary::default();
+    for _ in 0..max_passes.max(1) {
+        let pass = recover_in_with_limit(ledger_dir, ops, max_records_per_pass);
+        total.inspected += pass.inspected;
+        total.cleaned += pass.cleaned;
+        total.active_skipped += pass.active_skipped;
+        total.unknown_skipped += pass.unknown_skipped;
+        total.rejected_invalid += pass.rejected_invalid;
+        total.failed += pass.failed;
+        total.stale_tmp += pass.stale_tmp;
+        total.deferred_cap = pass.deferred_cap;
+        total.locked_out |= pass.locked_out;
+        total.ledger_unreadable |= pass.ledger_unreadable;
+        if pass.deferred_cap == 0 || pass.cleaned == 0 || pass.locked_out || pass.ledger_unreadable {
+            break;
+        }
+    }
+    total
 }
 
 pub(super) fn ledger_dir() -> Option<PathBuf> {
@@ -302,19 +408,36 @@ pub(super) fn validate_record_shape(record: &ContainerRecord) -> bool {
         && record.child_pid != 0
 }
 
+fn is_valid_ledger_record_path(dir: &Path, path: &Path) -> bool {
+    if path.parent() != Some(dir) {
+        return false;
+    }
+    let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+        return false;
+    };
+    name.ends_with(".json") && name != LOCK_FILE_NAME && Path::new(name).components().count() == 1
+}
+
 pub(super) fn write_record(dir: &Path, record: &ContainerRecord) -> std::io::Result<PathBuf> {
+    let target = dir.join(format!("{}-{}.json", record.launcher_pid, uuid::Uuid::new_v4()));
+    write_record_to(dir, &target, record)
+}
+
+fn write_record_to(dir: &Path, target: &Path, record: &ContainerRecord) -> std::io::Result<PathBuf> {
     fs::create_dir_all(dir)?;
-    let name = format!("{}-{}.json", record.launcher_pid, uuid::Uuid::new_v4());
+    let name = target
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or_else(|| std::io::Error::other("invalid container record filename"))?;
     let tmp = dir.join(format!("{name}.tmp"));
-    let final_path = dir.join(name);
     let data = serde_json::to_vec(record).map_err(std::io::Error::other)?;
     {
         let mut file = File::create(&tmp)?;
         file.write_all(&data)?;
         file.sync_all()?;
     }
-    fs::rename(&tmp, &final_path)?;
-    Ok(final_path)
+    fs::rename(&tmp, target)?;
+    Ok(target.to_path_buf())
 }
 
 /// Exclusive per-user file lock backed by Windows `LockFileEx`, automatically released

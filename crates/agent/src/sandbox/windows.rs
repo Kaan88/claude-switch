@@ -34,6 +34,7 @@ pub(super) const UNAPPROVED_REASON: &str = "Auto mode is not available on Window
 pub const FLAG: &str = "--native-mxc";
 const REQUEST: &str = "CLAUDE_SWITCH_MXC_REQUEST";
 const STATUS_FILE: &str = "CLAUDE_SWITCH_MXC_STATUS";
+const RECORD_FILE: &str = "CLAUDE_SWITCH_MXC_RECORD";
 type Result<T> = std::result::Result<T, String>;
 
 /// Explicit sandbox launch snapshot passed from Switch (before environment filtering) to the
@@ -501,15 +502,21 @@ fn align_sandbox_powershell_temp(argv: &mut [String]) {
 /// Both Bash and Shells use this wrapper. The original filtered environment
 /// travels to the launcher. Its request is never passed on to the workload.
 pub(super) fn command(sandbox: &Sandbox, cmd: Command) -> Result<Command> {
-    prepare_command_inner(sandbox, cmd, None)
+    prepare_command_inner(sandbox, cmd, None, None)
 }
 
 /// Like [`command`], attaching a trusted parent-owned status file under Switch's denied
-/// state folder so launcher failures have verified provenance separate from command output.
+/// state folder and a parent-tracked recovery ledger path so launcher failures have verified
+/// provenance and cancelled/timed-out jobs can settle confirmed-gone container records.
 pub(super) fn prepare_command(sandbox: &Sandbox, cmd: Command) -> Result<super::PreparedCommand> {
     let status_path = allocate_status_path();
-    let command = prepare_command_inner(sandbox, cmd, status_path.as_deref())?;
-    Ok(super::PreparedCommand { command, launcher_status: status_path })
+    let record_path = recovery::allocate_record_path();
+    let command = prepare_command_inner(sandbox, cmd, status_path.as_deref(), record_path.as_deref())?;
+    Ok(super::PreparedCommand { command, launcher_status: status_path, container_record: record_path })
+}
+
+pub(super) fn settle_container_record(path: &Path) {
+    let _ = recovery::settle_record_after_job_end(path);
 }
 
 fn allocate_status_path() -> Option<PathBuf> {
@@ -519,7 +526,12 @@ fn allocate_status_path() -> Option<PathBuf> {
     Some(dir.join(format!("status-{}.txt", uuid::Uuid::new_v4().simple())))
 }
 
-fn prepare_command_inner(sandbox: &Sandbox, cmd: Command, status_path: Option<&Path>) -> Result<Command> {
+fn prepare_command_inner(
+    sandbox: &Sandbox,
+    cmd: Command,
+    status_path: Option<&Path>,
+    record_path: Option<&Path>,
+) -> Result<Command> {
     recovery::check_health_for_launch()?;
     let [folder, extras @ ..] = sandbox.writable.as_slice() else {
         return Err("MXC needs a project folder.".into());
@@ -575,6 +587,11 @@ fn prepare_command_inner(sandbox: &Sandbox, cmd: Command, status_path: Option<&P
         wrapper.env(STATUS_FILE, status_path);
     } else {
         wrapper.env_remove(STATUS_FILE);
+    }
+    if let Some(record_path) = record_path {
+        wrapper.env(RECORD_FILE, record_path);
+    } else {
+        wrapper.env_remove(RECORD_FILE);
     }
     // The parent sends one byte only after installing the outer job. EOF
     // before that byte means the parent died or job setup failed.
@@ -651,7 +668,8 @@ fn run() -> Result<i32> {
         format!("ProcessContainer could not start ({:?}, {operation}, {status}).", e.code)
     })?;
     let child_pid = child.id();
-    let guard = match recovery::ContainerGuard::track_child(child_pid) {
+    let preferred_record = std::env::var_os(RECORD_FILE).filter(|v| !v.is_empty()).map(PathBuf::from);
+    let guard = match recovery::ContainerGuard::track_child_at(child_pid, preferred_record.as_deref()) {
         Ok(guard) => guard,
         Err(why) => {
             recovery::abort_untracked_child(child_pid);
@@ -686,7 +704,8 @@ fn environment_from(
     let mut out = Vec::new();
     for (k, v) in vars {
         let key = unicode(&k)?;
-        if [REQUEST, STATUS_FILE, "TMPDIR"].iter().any(|name| key.eq_ignore_ascii_case(name)) || is_secret_env_var(key)
+        if [REQUEST, STATUS_FILE, RECORD_FILE, "TMPDIR"].iter().any(|name| key.eq_ignore_ascii_case(name))
+            || is_secret_env_var(key)
         {
             continue;
         }

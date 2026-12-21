@@ -782,7 +782,8 @@ fn recovery_cleans_only_verified_dead_owned_containers_and_handles_unknown_claim
     );
     assert!(summary.health_error().is_none());
 
-    // Bounded work per start (F18) + too many unresolved records switches auto mode off (F19).
+    // Records waiting because of the per-pass limit (deferred_cap) are NOT failures and must
+    // NEVER lock out auto mode; only real unresolved failures (>= MAX_UNRESOLVED_RECORDS) switch it off.
     let capped_ledger = root.path().join("capped-ledger");
     std::fs::create_dir_all(&capped_ledger).unwrap();
     for i in 0..10u32 {
@@ -791,9 +792,149 @@ fn recovery_cleans_only_verified_dead_owned_containers_and_handles_unknown_claim
     let capped = recovery::recover_in_with_limit(&capped_ledger, &ops, 4);
     assert_eq!(capped.inspected, 4);
     assert_eq!(capped.deferred_cap, 6);
-    assert_eq!(capped.unresolved(), 10);
-    let msg = capped.health_error().expect("too many unresolved records must switch auto mode off");
+    assert_eq!(capped.unresolved(), 4);
+    assert!(capped.health_error().is_none(), "4 real failures below threshold must not lock out");
+    let capped_full = recovery::recover_in_with_limit(&capped_ledger, &ops, 16);
+    assert_eq!(capped_full.unresolved(), 10);
+    let msg = capped_full.health_error().expect("10 real invalid records must switch auto mode off");
     assert!(msg.contains("switched off") && msg.contains("10 unresolved"), "{msg}");
+
+    // Bounded multi-step recovery cleans many dead records across steps without locking out,
+    // and leaves remaining deferred records without error if more than max_passes*max_per_pass exist.
+    let multi_ledger = root.path().join("multi-ledger");
+    std::fs::create_dir_all(&multi_ledger).unwrap();
+    let mut multi_sids = HashMap::new();
+    let mut multi_maps = HashMap::new();
+    let mut multi_pkgs = HashMap::new();
+    for i in 0..40u32 {
+        let moniker = format!("sandbox.{{22222222-2222-3333-4444-{i:012x}}}");
+        let sid = format!("S-1-15-2-{}", 2000 + i);
+        recovery::write_record(
+            &multi_ledger,
+            &recovery::ContainerRecord {
+                moniker: moniker.clone(),
+                sid: sid.clone(),
+                launcher_pid: 1000 + i,
+                launcher_start_ft: 1000 + u64::from(i),
+                child_pid: 2000 + i,
+                child_start_ft: 2000 + u64::from(i),
+            },
+        )
+        .unwrap();
+        multi_sids.insert(moniker.clone(), sid.clone());
+        multi_maps.insert(sid, recovery::MappingState::Present);
+        multi_pkgs.insert(moniker, recovery::MappingState::Present);
+    }
+    let multi_ops = FakeOps {
+        sids: multi_sids,
+        proc_states: HashMap::new(),
+        sid_states: HashMap::new(),
+        fail_delete: HashSet::new(),
+        keep_pkg_after_delete: HashSet::new(),
+        mappings: RefCell::new(multi_maps),
+        packages: RefCell::new(multi_pkgs),
+        deleted: RefCell::new(Vec::new()),
+    };
+    // First bounded call with 2 passes of 8 cleans 16 and leaves 24 deferred — NO lockout!
+    let step1 = recovery::recover_bounded(&multi_ledger, &multi_ops, 8, 2);
+    assert_eq!(step1.cleaned, 16);
+    assert_eq!(step1.deferred_cap, 24);
+    assert_eq!(step1.unresolved(), 0);
+    assert!(step1.health_error().is_none(), "deferred records must never trigger auto-mode lockout");
+    // Next bounded call cleans the remaining 24 in 3 passes.
+    let step2 = recovery::recover_bounded(&multi_ledger, &multi_ops, 8, 4);
+    assert_eq!(step2.cleaned, 24);
+    assert_eq!(step2.deferred_cap, 0);
+    assert_eq!(step2.unresolved(), 0);
+    assert!(step2.health_error().is_none());
+
+    // Parent-side record settlement removes the record ONLY when processes are Dead and both
+    // mapping and package are Absent; otherwise retains it for recovery.
+    let settle_dir = root.path().join("settle-ledger");
+    std::fs::create_dir_all(&settle_dir).unwrap();
+    let gone_moniker = "sandbox.{33333333-2222-3333-4444-555555555551}";
+    let gone_sid = "S-1-15-2-3001";
+    let gone_rec = recovery::write_record(
+        &settle_dir,
+        &recovery::ContainerRecord {
+            moniker: gone_moniker.into(),
+            sid: gone_sid.into(),
+            launcher_pid: 310,
+            launcher_start_ft: 3100,
+            child_pid: 311,
+            child_start_ft: 3110,
+        },
+    )
+    .unwrap();
+    let still_present_moniker = "sandbox.{33333333-2222-3333-4444-555555555552}";
+    let still_present_sid = "S-1-15-2-3002";
+    let present_rec = recovery::write_record(
+        &settle_dir,
+        &recovery::ContainerRecord {
+            moniker: still_present_moniker.into(),
+            sid: still_present_sid.into(),
+            launcher_pid: 320,
+            launcher_start_ft: 3200,
+            child_pid: 321,
+            child_start_ft: 3210,
+        },
+    )
+    .unwrap();
+    let alive_moniker = "sandbox.{33333333-2222-3333-4444-555555555553}";
+    let alive_sid = "S-1-15-2-3003";
+    let alive_rec = recovery::write_record(
+        &settle_dir,
+        &recovery::ContainerRecord {
+            moniker: alive_moniker.into(),
+            sid: alive_sid.into(),
+            launcher_pid: 330,
+            launcher_start_ft: 3300,
+            child_pid: 331,
+            child_start_ft: 3310,
+        },
+    )
+    .unwrap();
+    let settle_ops = FakeOps {
+        sids: HashMap::from([
+            (gone_moniker.into(), gone_sid.into()),
+            (still_present_moniker.into(), still_present_sid.into()),
+            (alive_moniker.into(), alive_sid.into()),
+        ]),
+        proc_states: HashMap::from([((331, 3310), recovery::ProcessState::Alive)]),
+        sid_states: HashMap::new(),
+        fail_delete: HashSet::new(),
+        keep_pkg_after_delete: HashSet::new(),
+        mappings: RefCell::new(HashMap::from([
+            (gone_sid.into(), recovery::MappingState::Absent),
+            (still_present_sid.into(), recovery::MappingState::Present),
+            (alive_sid.into(), recovery::MappingState::Absent),
+        ])),
+        packages: RefCell::new(HashMap::from([
+            (gone_moniker.into(), recovery::MappingState::Absent),
+            (still_present_moniker.into(), recovery::MappingState::Absent),
+            (alive_moniker.into(), recovery::MappingState::Absent),
+        ])),
+        deleted: RefCell::new(Vec::new()),
+    };
+    assert_eq!(
+        recovery::settle_record_with_retries(&gone_rec, &settle_ops, 1, Duration::ZERO),
+        recovery::SettleOutcome::Settled
+    );
+    assert!(!gone_rec.exists());
+    assert_eq!(
+        recovery::settle_record_with_retries(&gone_rec, &settle_ops, 1, Duration::ZERO),
+        recovery::SettleOutcome::AlreadyGone
+    );
+    assert_eq!(
+        recovery::settle_record_with_retries(&present_rec, &settle_ops, 1, Duration::ZERO),
+        recovery::SettleOutcome::Retained
+    );
+    assert!(present_rec.exists(), "record must stay when mapping is still Present");
+    assert_eq!(
+        recovery::settle_record_with_retries(&alive_rec, &settle_ops, 1, Duration::ZERO),
+        recovery::SettleOutcome::Retained
+    );
+    assert!(alive_rec.exists(), "record must stay when container process is still Alive");
 
     // Per-user exclusive lock prevents overlapping recovery passes (F18).
     let lock = recovery::UserRecoveryLock::try_acquire(&capped_ledger).unwrap().expect("acquire first lock");
@@ -835,11 +976,13 @@ fn environment_strips_tmpdir_and_request_and_keeps_platform_temp_vars() {
             (OsString::from("LOCALAPPDATA"), OsString::from(r"C:\Users\u\AppData\Local")),
             (OsString::from("TMPDIR"), OsString::from(r"C:\host\tmpdir")),
             (OsString::from(REQUEST), OsString::from("secret")),
+            (OsString::from(RECORD_FILE), OsString::from(r"C:\Users\u\AppData\Local\claude-switch\mxc-active\1.json")),
         ]
     };
     let env = environment_from(base(), Path::new(r"C:\Users\u\AppData\Local\Temp")).unwrap();
     assert!(!env.iter().any(|(k, _)| k.eq_ignore_ascii_case("TMPDIR")));
     assert!(!env.iter().any(|(k, _)| k.eq_ignore_ascii_case(REQUEST)));
+    assert!(!env.iter().any(|(k, _)| k.eq_ignore_ascii_case(RECORD_FILE)));
     assert!(env.iter().any(|(k, v)| k == "TEMP" && v == r"C:\Users\u\AppData\Local\Temp"));
     assert!(env.iter().any(|(k, v)| k == "TMP" && v == r"C:\Users\u\AppData\Local\Temp"));
 
@@ -1362,7 +1505,8 @@ fn cancellation(cwd: &Path) {
         r#"$p=Start-Process powershell.exe -NoNewWindow -ArgumentList '-NoProfile -Command Start-Sleep 90' -PassThru; Set-Content -Encoding ascii child.pid $p.Id; $p.WaitForExit()"#,
     );
     cmd.current_dir(cwd);
-    let mut wrapped = command(&Sandbox::for_folder(cwd, false), cmd).unwrap();
+    let prepared = prepare_command(&Sandbox::for_folder(cwd, false), cmd).unwrap();
+    let mut wrapped = prepared.command;
     wrapped.stdout(Stdio::piped()).stderr(Stdio::piped());
     // The tree starts the launcher in its job and then releases it; the pipes stay open with it.
     let (tree, _pipes) = crate::tools::bash::tree::Tree::spawn(wrapped, true).unwrap();
@@ -1383,9 +1527,17 @@ fn cancellation(cwd: &Path) {
         let process = OpenProcess(PROCESS_SYNCHRONIZE, 0, pid);
         assert!(!process.is_null());
         assert_eq!(WaitForSingleObject(process, 0), WAIT_TIMEOUT);
-        tree.end();
+        let ended_job = tree.drain_end(Duration::from_secs(2));
         let ended = WaitForSingleObject(process, 5000);
         CloseHandle(process);
         assert_eq!(ended, WAIT_OBJECT_0);
+        assert_eq!(ended_job, crate::tools::bash::EndResult::Ended);
+    }
+    if let Some(status_path) = prepared.launcher_status {
+        let _ = std::fs::remove_file(status_path);
+    }
+    if let Some(record_path) = prepared.container_record {
+        crate::sandbox::settle_container_record(&record_path);
+        assert!(!record_path.exists(), "cancelled command record must settle cleanly: {}", record_path.display());
     }
 }

@@ -119,7 +119,7 @@ pub(super) fn run_ps_with_extra(
     for &(k, v) in extra_env {
         cmd.env(k, v);
     }
-    let (mut final_cmd, status_file, lease) = match sandbox {
+    let (mut final_cmd, status_file, record_file, lease) = match sandbox {
         Some(network) => {
             let lease = match crate::tools::sandbox_budget::global().try_acquire() {
                 Ok(lease) => lease,
@@ -136,7 +136,7 @@ pub(super) fn run_ps_with_extra(
                 }
             };
             match prepare_command(&Sandbox::for_folder_with_extra(cwd, network, extra_writable), cmd) {
-                Ok(prepared) => (prepared.command, prepared.launcher_status, Some(lease)),
+                Ok(prepared) => (prepared.command, prepared.launcher_status, prepared.container_record, Some(lease)),
                 Err(err) => {
                     return PsRun {
                         exit_code: None,
@@ -150,7 +150,7 @@ pub(super) fn run_ps_with_extra(
                 }
             }
         }
-        None => (cmd, None, None),
+        None => (cmd, None, None, None),
     };
     final_cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
 
@@ -181,7 +181,10 @@ pub(super) fn run_ps_with_extra(
         }
     };
 
-    let (exit_code, timed_out, stdout, mut stderr) = drain_tree_with_deadline(&tree, &mut pipes, timeout);
+    let (exit_code, timed_out, ended_cleanly, stdout, mut stderr) = drain_tree_with_deadline(&tree, &mut pipes, timeout);
+    if ended_cleanly && let Some(path) = record_file {
+        crate::sandbox::settle_container_record(&path);
+    }
     drop(lease);
     let launcher_status = status_file.and_then(|path| {
         let text = std::fs::read_to_string(&path).ok().map(|s| s.trim().to_owned()).filter(|s| !s.is_empty());
@@ -231,7 +234,7 @@ pub(super) fn run_program_with_extra(
     for &(k, v) in extra_env {
         cmd.env(k, v);
     }
-    let (mut final_cmd, status_file, lease) = match sandbox {
+    let (mut final_cmd, status_file, record_file, lease) = match sandbox {
         Some(network) => {
             let lease = match crate::tools::sandbox_budget::global().try_acquire() {
                 Ok(lease) => lease,
@@ -248,7 +251,7 @@ pub(super) fn run_program_with_extra(
                 }
             };
             match prepare_command(&Sandbox::for_folder_with_extra(cwd, network, extra_writable), cmd) {
-                Ok(prepared) => (prepared.command, prepared.launcher_status, Some(lease)),
+                Ok(prepared) => (prepared.command, prepared.launcher_status, prepared.container_record, Some(lease)),
                 Err(err) => {
                     return PsRun {
                         exit_code: None,
@@ -262,7 +265,7 @@ pub(super) fn run_program_with_extra(
                 }
             }
         }
-        None => (cmd, None, None),
+        None => (cmd, None, None, None),
     };
     final_cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
     let spawn_res = if let Some(ref lease) = lease {
@@ -291,7 +294,10 @@ pub(super) fn run_program_with_extra(
             };
         }
     };
-    let (exit_code, timed_out, stdout, mut stderr) = drain_tree_with_deadline(&tree, &mut pipes, timeout);
+    let (exit_code, timed_out, ended_cleanly, stdout, mut stderr) = drain_tree_with_deadline(&tree, &mut pipes, timeout);
+    if ended_cleanly && let Some(path) = record_file {
+        crate::sandbox::settle_container_record(&path);
+    }
     drop(lease);
     let launcher_status = status_file.and_then(|path| {
         let text = std::fs::read_to_string(&path).ok().map(|s| s.trim().to_owned()).filter(|s| !s.is_empty());
@@ -323,7 +329,7 @@ fn drain_tree_with_deadline(
     tree: &crate::tools::bash::tree::Tree,
     pipes: &mut crate::tools::bash::Pipes,
     timeout: Duration,
-) -> (Option<i32>, bool, String, String) {
+) -> (Option<i32>, bool, bool, String, String) {
     let out_pipe = pipes.stdout.take();
     let err_pipe = pipes.stderr.take();
     std::thread::scope(|s| {
@@ -347,15 +353,15 @@ fn drain_tree_with_deadline(
         while !tree.has_exited() {
             if Instant::now() >= deadline {
                 timed_out = true;
-                tree.end();
                 break;
             }
             std::thread::sleep(Duration::from_millis(20));
         }
         let exit_code = if timed_out { None } else { tree.wait().ok() };
+        let ended_cleanly = tree.drain_end(Duration::from_secs(2)) == crate::tools::bash::EndResult::Ended;
         let stdout = out_t.join().unwrap_or_default();
         let stderr = err_t.join().unwrap_or_default();
-        (exit_code, timed_out, stdout, stderr)
+        (exit_code, timed_out, ended_cleanly, stdout, stderr)
     })
 }
 
@@ -746,7 +752,11 @@ fn limits_and_stop() {
         let expected_procs = lease.per_slot_processes();
         let (tree, mut pipes) = crate::tools::bash::tree::Tree::spawn(wrapped, true).unwrap();
         let (procs, mem) = tree.query_limits().unwrap();
-        let (exit_code, timed_out, stdout, stderr) = drain_tree_with_deadline(&tree, &mut pipes, DEFAULT_CMD_TIMEOUT);
+        let (exit_code, timed_out, ended_cleanly, stdout, stderr) =
+            drain_tree_with_deadline(&tree, &mut pipes, DEFAULT_CMD_TIMEOUT);
+        if ended_cleanly && let Some(record_path) = prepared.container_record {
+            crate::sandbox::settle_container_record(&record_path);
+        }
         drop(lease);
         if let Some(status_path) = prepared.launcher_status {
             let _ = std::fs::remove_file(status_path);
@@ -806,7 +816,11 @@ fn limits_and_stop() {
         // Launcher (1) + contained PowerShell (1) + at most 2 children = cap of 4.
         let tight = crate::tools::bash::tree::JobLimits { max_processes: 4, max_memory_bytes: 2 * 1024 * 1024 * 1024 };
         let (tree, mut pipes) = crate::tools::bash::tree::Tree::spawn_with_limits(wrapped, true, Some(tight)).unwrap();
-        let (exit_code, timed_out, stdout, stderr) = drain_tree_with_deadline(&tree, &mut pipes, DEFAULT_CMD_TIMEOUT);
+        let (exit_code, timed_out, ended_cleanly, stdout, stderr) =
+            drain_tree_with_deadline(&tree, &mut pipes, DEFAULT_CMD_TIMEOUT);
+        if ended_cleanly && let Some(record_path) = prepared.container_record {
+            crate::sandbox::settle_container_record(&record_path);
+        }
         if let Some(status_path) = prepared.launcher_status {
             let _ = std::fs::remove_file(status_path);
         }
@@ -906,7 +920,12 @@ fn limits_and_stop() {
                     && !gh.is_null()
                     && WaitForSingleObject(ch, 0) == WAIT_TIMEOUT
                     && WaitForSingleObject(gh, 0) == WAIT_TIMEOUT;
-                tree.end();
+                let ended = tree.drain_end(Duration::from_secs(2));
+                if ended == crate::tools::bash::EndResult::Ended
+                    && let Some(ref rec) = prepared.container_record
+                {
+                    crate::sandbox::settle_container_record(rec);
+                }
                 let c_dead = !ch.is_null() && WaitForSingleObject(ch, 5000) == WAIT_OBJECT_0;
                 let g_dead = !gh.is_null() && WaitForSingleObject(gh, 5000) == WAIT_OBJECT_0;
                 if !ch.is_null() {
