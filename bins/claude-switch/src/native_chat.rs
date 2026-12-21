@@ -315,6 +315,13 @@ impl Meter {
             .is_some_and(|session| !session.is_running() && !session.is_asking() && !session.has_active_children())
     }
 
+    /// Authoritative check for running background MCP/worker calls: reads the live session's
+    /// ledger directly when attached so switches never see a stale cached `jobs` flag.
+    pub(crate) fn has_running_calls(&self) -> bool {
+        self.session()
+            .map_or_else(|| self.jobs.load(std::sync::atomic::Ordering::Relaxed), |session| session.has_running_calls())
+    }
+
     pub(crate) fn inherit_notices(&self, previous: &Self) {
         if let (Some(session), Some(old)) = (self.session(), previous.session()) {
             session.inherit_instruction_notes(&old);
@@ -1326,18 +1333,18 @@ impl Inner {
                 const WAIT: &str = "The model changes once this turn is over.";
                 let shown = self.status.model.as_ref() == Some(&m);
                 let rebinding = self.meter.endpoint_changed.load(std::sync::atomic::Ordering::Relaxed);
-                let queued = {
+                let (queued, cancelled_switch) = {
                     let mut pending = self.meter.switch.lock().unwrap();
                     if pending.as_ref().is_some_and(|old| old.provider != m.provider) {
                         self.meter.switch_key.lock().unwrap().take();
                         self.meter.switch_sends.lock().unwrap().clear();
                     }
                     if shown && (pending.is_some() || !rebinding) {
-                        *pending = None;
-                        false
+                        let had_pending = pending.take().is_some();
+                        (false, had_pending)
                     } else {
                         *pending = Some(m);
-                        true
+                        (true, false)
                     }
                 };
                 if queued {
@@ -1347,7 +1354,7 @@ impl Inner {
                     self.session.selection_invalid(false);
                     if self.session.is_running() || self.session.is_asking() {
                         self.notice(WAIT);
-                    } else if self.meter.jobs.load(std::sync::atomic::Ordering::Relaxed) {
+                    } else if self.meter.has_running_calls() {
                         self.notice(WAITS_FOR_JOBS);
                     } else if self.meter.writing.load(std::sync::atomic::Ordering::Acquire) {
                         self.notice(WAITS_FOR_SUMMARY);
@@ -1356,7 +1363,9 @@ impl Inner {
                     }
                 } else {
                     self.meter.switch_key.lock().unwrap().take();
-                    self.meter.switch_sends.lock().unwrap().clear();
+                    if cancelled_switch {
+                        self.meter.switch_sends.lock().unwrap().clear();
+                    }
                     self.meter.selection_invalid.store(false, std::sync::atomic::Ordering::Release);
                     self.session.switching(false);
                     self.session.selection_invalid(false);
@@ -1661,6 +1670,7 @@ impl Inner {
     /// counted them: from nothing again, as after a compaction. Kept, a later turn whose calls
     /// the gateway sums would be held at the old size by it.
     fn undone(&mut self) {
+        self.meter.switch_sends.lock().unwrap().clear();
         self.meter.tokens.store(0, std::sync::atomic::Ordering::Relaxed);
         self.meter.full.store(false, std::sync::atomic::Ordering::Relaxed);
         let context = &mut self.status.panels.context;
@@ -1805,7 +1815,12 @@ impl Inner {
             }
         }
         // Only a successful writer transfer gives a new pane these IDs.
-        if !self.session.is_suspended() && self.meter.switch.lock().unwrap().is_none() {
+        // Wait while an undo is staged so a switch completion neither collides with
+        // UndoRequired nor strands the held prompt if the user chooses Redo.
+        if !self.session.is_suspended()
+            && self.meter.switch.lock().unwrap().is_none()
+            && self.session.staged().is_none()
+        {
             let sends = std::mem::take(&mut *self.meter.switch_sends.lock().unwrap());
             for id in sends {
                 self.send_held(&id);

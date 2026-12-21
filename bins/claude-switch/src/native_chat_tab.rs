@@ -390,7 +390,7 @@ impl AppState {
             // summary must finish before replacing Live so its result is never dropped.
             if choice.is_none()
                 || live.writing()
-                || live.meter.jobs.load(Ordering::Relaxed)
+                || live.meter.has_running_calls()
                 || !(live.meter.idle.load(Ordering::Relaxed) || live.meter.opened_for_switch.load(Ordering::Relaxed))
                 || !live.meter.session_at_rest()
                 || self.model_switch_blocked(*id, live)
@@ -652,10 +652,16 @@ impl AppState {
         if let Some(live) = self.native_lives.get_mut(&id) {
             live.handover_waiting = false;
             live.meter.handover_waiting.store(false, Ordering::Release);
+            // Dropping the Job cancels its worker token and prevents take_written_native_handovers
+            // from opening a new session after the user cancelled.
+            let _ = live.handover.take();
+            live.handover_changed = None;
+            live.meter.writing.store(live.writing_summary(), Ordering::Release);
         }
         if let Some(session) = self.native_session(id) {
             session.handing_over(false);
         }
+        self.switch_native_models();
         self.opencode_chat_wake()();
     }
 
@@ -709,7 +715,7 @@ impl AppState {
                 && !live.meter.is_suspended()
                 && !live.writing()
                 && live.meter.idle.load(Ordering::Relaxed)
-                && !live.meter.jobs.load(Ordering::Relaxed)
+                && !live.meter.has_running_calls()
                 && live.meter.session_at_rest()
                 && !self.model_switch_blocked(*id, live)
             {
@@ -1050,6 +1056,10 @@ impl AppState {
             config_for(&self.source, &endpoint, &native.model, native.effort.as_deref())?
         };
         config.cwd = folder.to_path_buf();
+        #[cfg(test)]
+        {
+            config.gather_delay = self.test_gather_delay;
+        }
         config.rules = self.native_rules(folder, native).shared();
         config.shell_env_remove = self.native_env_remove();
         config.private_folders = self.native_private_folders();
@@ -1462,6 +1472,10 @@ impl AppState {
         }
         if self.native_lives.get(&id).is_some_and(|l| l.meter.is_selection_invalid()) {
             self.toast(HANDOVER_DESTINATION.into(), Instant::now());
+            return;
+        }
+        if self.native_session(id).is_some_and(|s| s.conversation().messages().is_empty() && !s.is_running()) {
+            self.toast("Nothing to hand over yet.".into(), Instant::now());
             return;
         }
         let not_at_rest = !self.native_lives.get(&id).is_some_and(|l| l.meter.session_at_rest());
