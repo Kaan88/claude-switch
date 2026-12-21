@@ -433,6 +433,9 @@ pub struct Facts<'a> {
     /// agents the terminal's list does not show): their IDs and the transcript offsets where they
     /// started.
     pub mcp: &'a [(&'a str, u64)],
+    /// Worker jobs whose bridge state file already says finished while the transcript's MCP task
+    /// is still running (no `<task-notification>` arrived): `(job_id, state_word)`.
+    pub finished_jobs: &'a [(&'a str, &'a str)],
     /// The send gate would take a message now: the CLI's input rests idle and nothing holds it.
     pub idle: bool,
     /// Why the send gate would not take a reminder now (a card waits, a draft, a queued send, a
@@ -1143,9 +1146,10 @@ impl Goal {
     }
 
     /// What background work holds the reminder: the goal's open tasks `mcp` and the facts.
-    fn work<'a>(f: &Facts<'_>, mcp: &BTreeSet<(&'a str, u64)>) -> Work<'a> {
+    fn work<'a>(f: &Facts<'a>, mcp: &BTreeSet<(&'a str, u64)>) -> Work<'a> {
         Work {
             tasks: mcp.iter().copied().collect(),
+            finished_jobs: f.finished_jobs,
             agents: f.agents,
             shells: f.background,
             process: f.work_hold.is_some(),
@@ -1164,7 +1168,7 @@ impl Goal {
         f: &Facts<'_>,
         now: Instant,
     ) -> bool {
-        if mcp.is_empty() && f.scanning && !f.background && !f.agents {
+        if mcp.is_empty() && work.finished_jobs.is_empty() && f.scanning && !f.background && !f.agents {
             return false;
         }
         let mut backoff = Backoff::at(self.backoff.take(), work, end, now, f.wall);

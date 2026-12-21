@@ -4635,3 +4635,48 @@ fn a_shell_that_runs_for_hours_never_pauses_the_goal() {
         offset += 100;
     }
 }
+
+#[test]
+fn finished_worker_job_without_task_notification_nudges_waiting_goal_immediately() {
+    use claude_switch_core::bridge::{Job, State as BridgeState};
+    let mut f = live();
+    set(&mut f);
+    first_went(&mut f);
+    let mut task = mcp_task(50, "k_n3o_1");
+    task.job = "job_n3o_1-build".into();
+    f.tab().pane.as_mut().unwrap().model.mcp_tasks = vec![task];
+    // While the bridge still reports the job running, the goal waits quietly (no nudge yet).
+    let mut job = Job {
+        id: "job_n3o_1-build".into(),
+        label: Some("builder".into()),
+        worker: Some("agy-neon-edit".into()),
+        model: None,
+        effort: None,
+        effort_default: false,
+        directory: std::path::PathBuf::new(),
+        dir: std::path::PathBuf::new(),
+        state: BridgeState::Running,
+        owner_gone: false,
+        started_ms: 1_000,
+        running_ms: Some(1_000),
+        finished_ms: None,
+        last_event_ms: None,
+        last_tool: None,
+        in_flight: None,
+        waiting: None,
+        owner: Some(1),
+        child_pid: None,
+        saved_ms: 1_000,
+        log: std::path::PathBuf::new(),
+    };
+    f.app.workers.jobs = vec![job.clone()];
+    tick(&mut f, SECOND);
+    assert!(f.writes().is_empty(), "running worker job holds quietly before 20 minutes");
+    // Now the bridge state file says Done, but Claude Code never wrote a <task-notification>.
+    job.state = BridgeState::Done;
+    job.finished_ms = Some(5_000);
+    f.app.workers.jobs = vec![job];
+    tick(&mut f, SECOND);
+    let text = nudge_pasted(&mut f);
+    assert!(text.contains("worker job job_n3o_1-build finished (Done)") && text.contains("still waiting"), "{text}");
+}

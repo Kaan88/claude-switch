@@ -453,6 +453,7 @@ impl AppState {
                         if time("check_workers_folder", || self.check_workers_folder()) {
                             cx.request_redraw_all();
                         }
+                        time("poll_workers", || self.poll_workers());
                         if time("check_copy_deletes", || self.check_copy_deletes(now)) {
                             cx.request_redraw_all();
                         }

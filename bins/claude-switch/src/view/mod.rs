@@ -473,6 +473,13 @@ impl Pane {
         self.named_ms = Some(self.named_ms.map_or(at, |was| was.max(at)));
     }
 
+    pub(crate) fn has_running_worker_tasks(&self) -> bool {
+        self.model
+            .mcp_tasks
+            .iter()
+            .any(|m| m.status == claude_switch_core::transcript::McpStatus::Running && !m.job.is_empty())
+    }
+
     /// Tests: see `named_ms`.
     #[cfg(test)]
     pub(crate) fn named_ms(&self) -> Option<i64> {

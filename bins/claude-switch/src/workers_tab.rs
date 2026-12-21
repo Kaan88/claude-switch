@@ -674,9 +674,15 @@ impl AppState {
         self.poll_workers();
     }
 
-    /// The feed timer's turn for the Workers tab: read again while it shows.
+    /// The feed timer's turn for the Workers tab: read again while it shows, or while an active
+    /// Claude goal is waiting on open worker MCP tasks whose notifications might never arrive.
     pub fn poll_workers(&mut self) -> bool {
-        if !self.tabs.workers_shown() {
+        let needed = self.tabs.workers_shown()
+            || self.tabs.list.iter().any(|t| {
+                t.goal.as_ref().is_some_and(claude_switch_core::goal::Goal::active)
+                    && t.pane.as_ref().is_some_and(crate::view::Pane::has_running_worker_tasks)
+            });
+        if !needed {
             return false;
         }
         let wake = Arc::new(self.wake_fn());

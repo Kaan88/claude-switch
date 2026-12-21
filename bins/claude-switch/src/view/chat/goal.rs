@@ -1340,10 +1340,26 @@ impl AppState {
                 facts.hold = self.goal_hold(id, now, window_allows_writes);
             }
         }
+        let finished_owned: Vec<(String, String)> = if facts.loaded {
+            pane.model
+                .mcp_tasks
+                .iter()
+                .filter(|task| task.status == McpStatus::Running && goal.holds_mcp(&task.id, task.tool.offset))
+                .filter_map(|task| {
+                    let job = self.workers.jobs.iter().find(|j| j.id == task.job && !j.live())?;
+                    Some((task.job.clone(), job.state_word().to_owned()))
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let finished_refs: Vec<(&str, &str)> =
+            finished_owned.iter().map(|(id, state)| (id.as_str(), state.as_str())).collect();
         let tab = self.tabs.get_mut(id).unwrap();
         let (Some(goal), Some(pane)) = (&mut tab.goal, &tab.pane) else { return Step::Wait };
         let mcp = if facts.loaded { open_tasks(pane).collect::<Vec<_>>() } else { Vec::new() };
         facts.mcp = &mcp;
+        facts.finished_jobs = &finished_refs;
         if !carrying && facts.session.is_some_and(|s| !s.eq_ignore_ascii_case(&goal.session)) {
             return Step::Gone;
         }

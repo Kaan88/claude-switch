@@ -8,16 +8,17 @@ enum Class {
     Notice,
     Agent,
     Message,
-    Result,
 }
 fn class(item: &Item) -> Class {
     match &item.kind {
         ItemKind::Tool { name, .. } if name == "Agent" => Class::Agent,
-        ItemKind::Notice { kind: NoticeKind::TaskNotification, .. } => Class::Result,
         ItemKind::Tool { .. }
         | ItemKind::Notice { kind: NoticeKind::Thought, .. }
         | ItemKind::Assistant { thought: true, .. } => Class::Activity,
-        ItemKind::Notice { kind: NoticeKind::ApiError | NoticeKind::Interrupted, .. } => Class::Message,
+        ItemKind::Notice {
+            kind: NoticeKind::ApiError | NoticeKind::Interrupted | NoticeKind::TaskNotification,
+            ..
+        } => Class::Message,
         ItemKind::Notice { .. } => Class::Notice,
         _ => Class::Message,
     }
@@ -58,7 +59,6 @@ impl Rows<'_> {
                         row.message_time = None;
                     }
                 }
-                Class::Result => continue,
                 Class::Agent => {
                     let ItemKind::Tool { subagent, summary, state, .. } = &item.kind else { unreachable!() };
                     let agent = children.iter().find(|c| Some(&c.id) == subagent.as_ref());
