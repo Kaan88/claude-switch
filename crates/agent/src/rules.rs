@@ -1382,24 +1382,6 @@ fn join(words: &[String]) -> String {
     shlex::try_join(words.iter().map(String::as_str)).unwrap_or_else(|_| words.join(" "))
 }
 
-/// Unified project-protection check shared by `Write` and `Edit` authorization and
-/// write-boundary revalidation. Returns `Ok(rel)` only when `path` resolves inside `cwd`
-/// and does not touch protected project metadata or worktree Git internals.
-pub(crate) fn check_unprotected_project_write(cwd: &Path, path: &str, auto_mode: bool) -> Result<String, String> {
-    let rel = inside(cwd, path).ok_or_else(|| {
-        format!(
-            "{path} leads outside the working folder (or through an unresolvable link), so it was not written. \
-             Ask again with a path inside the folder."
-        )
-    })?;
-    if is_protected_write_rel(cwd, &rel, auto_mode) {
-        return Err(format!(
-            "{path} targets protected project metadata ({rel}), so it was not written without explicit approval."
-        ));
-    }
-    Ok(rel)
-}
-
 pub(crate) fn is_protected_write_rel(cwd: &Path, rel: &str, auto_mode: bool) -> bool {
     let lower = rel.to_ascii_lowercase();
     let top = lower.split('/').next().unwrap_or_default();
