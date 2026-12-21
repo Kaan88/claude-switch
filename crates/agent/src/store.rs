@@ -68,6 +68,17 @@ pub struct Loaded {
 }
 
 impl Loaded {
+    #[cfg(test)]
+    pub(crate) fn for_test() -> Self {
+        Self {
+            point: None,
+            current: Arc::default(),
+            reads: Default::default(),
+            id: "test".into(),
+            conversation: Conversation::empty(),
+        }
+    }
+
     pub(crate) fn projected(&self, redact: &crate::redact::Redactor) -> Option<Self> {
         Some(Self {
             point: self.point,

@@ -35,10 +35,15 @@ pub(crate) use native_instructions::global as native_global;
 pub(crate) use native_page::NATIVE_AGENT;
 pub(crate) use native_page::Read as NativeRead;
 pub(crate) use native_page::key_jobs::{finish as finish_key_jobs, startup as start_key_jobs};
+pub(crate) use native_page::{AutoCheckError, AutoCheckRequest};
 pub(crate) use pages::Settings;
 
 pub(crate) fn refresh_native_endpoint_rows(st: &mut AppState, before: &[claude_switch_core::config::Endpoint]) {
     native_page::refresh_after_save(st, before);
+}
+
+pub(crate) fn refresh_native_page(st: &mut AppState) {
+    native_page::refresh_open(st);
 }
 
 pub(crate) const TERMINAL: &str = "Terminal";
@@ -1323,6 +1328,8 @@ mod tests {
                 native_page::ADD,
                 native_page::ADD_CHATGPT,
                 native_page::GOAL_REVIEWER,
+                native_page::AUTO_TAB,
+                native_page::AUTO_WRITABLE_ADD,
                 native_instructions::SOURCE,
                 native_instructions::CREATE,
                 native_instructions::SKILLS,
@@ -1339,26 +1346,101 @@ mod tests {
             &[],
             &[SET_TRAY, SET_CLOSE_TO_TRAY],
         ];
-        assert_eq!(pages().len(), expected.len());
-        for (index, ids) in expected.iter().enumerate() {
-            if pages()[index].0 == crate::workers_page::WORKERS {
-                continue;
+        {
+            let _sb_none = claude_switch_agent::sandbox::testing::SandboxOverride::none();
+            let shows_auto_tab = match claude_switch_agent::sandbox::cached_availability() {
+                claude_switch_agent::sandbox::Availability::Unchecked => true,
+                claude_switch_agent::sandbox::Availability::Unavailable(why) => {
+                    claude_switch_agent::sandbox::is_retryable_availability_error(&why)
+                }
+                claude_switch_agent::sandbox::Availability::Ready => false,
+            };
+            let shows_auto_writable = native_page::auto_mode_offered();
+            assert_eq!(pages().len(), expected.len());
+            for (index, ids) in expected.iter().enumerate() {
+                if pages()[index].0 == crate::workers_page::WORKERS {
+                    continue;
+                }
+                prepare_page(&mut st, index);
+                let form = page_form(&st, index);
+                // Mica, Acrylic and the terminal opacity over them are Windows' own, and so is the
+                // console window a CLI session can open in instead of a tab. Auto-mode rows follow
+                // whether auto mode is offered on this build and whether the sandbox check is pending.
+                let ids: Vec<u32> = ids
+                    .iter()
+                    .copied()
+                    .filter(|id| {
+                        cfg!(windows) || ![SET_BACKDROP, terminal_appearance::OPACITY, SET_EMBEDDED].contains(id)
+                    })
+                    .filter(|id| shows_auto_tab || *id != native_page::AUTO_TAB)
+                    .filter(|id| shows_auto_writable || *id != native_page::AUTO_WRITABLE_ADD)
+                    .collect();
+                assert_eq!(form.rows().iter().filter_map(Row::id).collect::<Vec<_>>(), ids);
             }
-            prepare_page(&mut st, index);
-            let form = page_form(&st, index);
-            // Mica, Acrylic and the terminal opacity over them are Windows' own, and so is the
-            // console window a CLI session can open in instead of a tab.
-            let ids: Vec<u32> = ids
-                .iter()
-                .copied()
-                .filter(|id| cfg!(windows) || ![SET_BACKDROP, terminal_appearance::OPACITY, SET_EMBEDDED].contains(id))
-                .collect();
-            assert_eq!(form.rows().iter().filter_map(Row::id).collect::<Vec<_>>(), ids);
         }
         assert_eq!(
             expected.iter().flat_map(|ids| ids.iter()).collect::<std::collections::HashSet<_>>().len(),
             expected.iter().map(|ids| ids.len()).sum::<usize>(),
         );
+
+        // Cover both locked and offered Native agent page states regardless of platform or
+        // whether WINDOWS_AUTO_MODE_APPROVED is flipped.
+        let native_index = pages().iter().position(|(name, _)| *name == native_page::NATIVE_AGENT).unwrap();
+        prepare_page(&mut st, native_index);
+        let native_expected = expected[native_index];
+        let expected_native = |has_tab: bool, has_add: bool| -> Vec<u32> {
+            native_expected
+                .iter()
+                .copied()
+                .filter(|id| has_tab || *id != native_page::AUTO_TAB)
+                .filter(|id| has_add || *id != native_page::AUTO_WRITABLE_ADD)
+                .collect()
+        };
+        let native_ids = |st: &AppState, offered: bool| -> Vec<u32> {
+            native_page::rows_with_auto_offered(st, offered).iter().filter_map(Row::id).collect()
+        };
+
+        // Locked build, no saved writable folders: hides AUTO_TAB and AUTO_WRITABLE_ADD.
+        {
+            let _sb = claude_switch_agent::sandbox::testing::SandboxOverride::unavailable(
+                "Auto mode is not available on Windows yet",
+            );
+            assert_eq!(native_ids(&st, false), expected_native(false, false));
+        }
+        // Locked build with a saved folder: shows Remove so it can still be cleaned up, not Add.
+        {
+            let _sb = claude_switch_agent::sandbox::testing::SandboxOverride::unavailable(
+                "Auto mode is not available on Windows yet",
+            );
+            let mut with_saved = AppState::new(Source::Demo, Some(true), WindowFile::default());
+            with_saved.config.native_agent.auto_writable.push("C:\\cache\\cargo".into());
+            prepare_page(&mut with_saved, native_index);
+            let ids = native_ids(&with_saved, false);
+            assert!(ids.contains(&native_page::AUTO_WRITABLE_REMOVE));
+            assert!(!ids.contains(&native_page::AUTO_WRITABLE_ADD));
+        }
+        // Offered build, sandbox Ready: shows AUTO_WRITABLE_ADD (no Check button when ready).
+        {
+            let _sb = claude_switch_agent::sandbox::testing::SandboxOverride::availability(
+                claude_switch_agent::sandbox::Availability::Ready,
+            );
+            assert_eq!(native_ids(&st, true), expected_native(false, true));
+        }
+        // Offered build, sandbox Unchecked (Windows with approval flag true before first check):
+        // shows both AUTO_TAB ("Check") and AUTO_WRITABLE_ADD.
+        {
+            let _sb = claude_switch_agent::sandbox::testing::SandboxOverride::availability(
+                claude_switch_agent::sandbox::Availability::Unchecked,
+            );
+            assert_eq!(native_ids(&st, true), expected_native(true, true));
+        }
+        // Offered build where sandbox check failed permanently: still shows AUTO_WRITABLE_ADD.
+        {
+            let _sb = claude_switch_agent::sandbox::testing::SandboxOverride::unavailable(
+                "Windows sandbox policy check failed: outside file was modified",
+            );
+            assert_eq!(native_ids(&st, true), expected_native(false, true));
+        }
     }
 
     #[test]

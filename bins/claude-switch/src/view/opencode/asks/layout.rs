@@ -382,9 +382,14 @@ pub(super) fn permission_choice_rows(perm: &PermissionAsk, inner_w: f32, scale: 
             rows.push((label, desc, metrics));
         }
     } else if !perm.save.is_empty() {
+        let title = if perm.for_session && perm.message.as_deref().is_some_and(|m| m.contains("outside the sandbox")) {
+            "Always run outside the sandbox"
+        } else {
+            "Always allow"
+        };
         let (scope, complete) = save_scope_text(&perm.save, text_w, scale);
-        let metrics = measure_choice("Always allow", &scope, text_w, scale);
-        rows.push(("Always allow".into(), scope, metrics));
+        let metrics = measure_choice(title, &scope, text_w, scale);
+        rows.push((title.into(), scope, metrics));
         scope_complete = complete;
     }
     rows.push(("Reject".into(), String::new(), measure_choice("Reject", "", text_w, scale)));

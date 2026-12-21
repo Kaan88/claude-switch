@@ -15,6 +15,13 @@ const LINES: usize = 2_000;
 const FILTER_BYTES: u64 = 1024 * 1024;
 const RETENTION: Duration = Duration::from_secs(7 * 24 * 3600);
 
+#[cfg(all(test, windows))]
+pub(crate) fn save_probe_for_test(dir: &Path, text: &str) -> PathBuf {
+    let mut capture = Capture::in_dir(dir, dir, budget::COMMAND).unwrap();
+    capture.push(text.as_bytes());
+    capture.path.clone()
+}
+
 pub(super) struct Capture {
     file: Option<File>,
     path: PathBuf,
@@ -878,6 +885,24 @@ pub(super) fn existing_roots() -> impl Iterator<Item = PathBuf> {
         .into_iter()
         .filter_map(Result::ok)
         .filter_map(|root| fs::canonicalize(check_private_dir(&root).ok()?).ok())
+}
+
+/// Every output-storage root Switch may use (primary and fallback), from the exact production
+/// path functions, so the Windows sandbox deny list covers both even before creation.
+#[cfg(windows)]
+pub(crate) fn privacy_roots() -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    let primary = root();
+    if primary.is_absolute() {
+        out.push(primary);
+    }
+    if let Ok(fallback) = fallback_root()
+        && fallback.is_absolute()
+        && !out.contains(&fallback)
+    {
+        out.push(fallback);
+    }
+    out
 }
 
 fn fallback_root() -> io::Result<PathBuf> {

@@ -92,13 +92,39 @@ pub struct ServerInfo {
     pub state: ServerState,
 }
 
+/// Owns an MCP server's [`Tree`] and guarantees non-blocking background reaping on every
+/// exit path (failed connect, timeout cancellation, reconnect replacement, and final drop; B2).
+struct ReapedTree(Option<Tree>);
+
+impl ReapedTree {
+    fn new(tree: Tree) -> Self {
+        Self(Some(tree))
+    }
+
+    fn running(&self) -> bool {
+        self.0.as_ref().is_some_and(Tree::running)
+    }
+
+    fn request_end(&self) -> Result<(), String> {
+        self.0.as_ref().map_or(Ok(()), Tree::request_end)
+    }
+}
+
+impl Drop for ReapedTree {
+    fn drop(&mut self) {
+        if let Some(tree) = self.0.take() {
+            tree.reap_async();
+        }
+    }
+}
+
 // A pending call holds the process even after its original pane closes.
 struct Connection {
     // oi-kit binds its client to the session used for list_tools. Handover
     // changes the conversation, but the transport keeps that identity.
     session: String,
     client: McpClient,
-    _process: Tree,
+    _process: ReapedTree,
     /// Its own, for as long as the process lives: background work and a call match on it, so
     /// two servers under one name (the old one and its replacement) are never taken for each other.
     id: u64,
@@ -369,7 +395,7 @@ impl Mcp {
             s.client.clone()
         };
         if let Some(old) = old {
-            old._process.end();
+            let _ = old._process.request_end();
         }
         let attempt =
             tokio::time::timeout(START_LIMIT, transport(spec, &self.cwd, &self.session, &self.env_remove)).await;
@@ -707,6 +733,7 @@ async fn transport(
     // Started here, not by oi-kit, so that one owner holds the process from its start to its end
     // also when it fails to answer or dies early.
     let (process, pipes) = Tree::spawn(command, false).map_err(|e| e.to_string())?;
+    let process = ReapedTree::new(process);
     let (Some(stdin), Some(stdout), Some(stderr)) = (pipes.stdin, pipes.stdout, pipes.stderr) else {
         return Err("its pipes could not be opened".into());
     };
@@ -730,7 +757,7 @@ async fn transport(
     let client = match McpClient::connect(pipes, ctx).await {
         Ok(client) => client,
         Err(e) => {
-            process.end();
+            let _ = process.request_end();
             let said = tokio::task::spawn_blocking(move || said.join().unwrap_or_default()).await.unwrap_or_default();
             return Err(if said.trim().is_empty() { e.to_string() } else { format!("{e}: {}", said.trim()) });
         }
@@ -839,5 +866,71 @@ mod tests {
             Value::Object(in_key_order(schema)).to_string(),
             r#"{"properties":{"a":{"anyOf":[{"description":"d","type":"null"},{"title":"t","type":"integer"}]},"b":{"enum":["two","one"],"type":"string"}},"required":["zeta","alpha"],"type":"object"}"#
         );
+    }
+
+    /// B2: every MCP server Tree drop (failed connect, replacement, final drop) must reap the
+    /// Unix child asynchronously without blocking the caller and without leaving a zombie.
+    #[cfg(unix)]
+    #[test]
+    fn mcp_reaped_tree_and_failed_connect_leave_no_zombie() {
+        use std::time::Instant;
+
+        fn wait_reaped(pid: i32) {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while Instant::now() < deadline {
+                // SAFETY: signal 0 only checks whether PID exists (including as a zombie).
+                let rc = unsafe { libc::kill(pid, 0) };
+                if rc != 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH) {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(15));
+            }
+            let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).unwrap_or_default();
+            panic!("process {pid} was not reaped within 5s (zombie leak, B2); /proc/stat={stat}");
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let pid_file_1 = dir.path().join("p1.pid");
+        let pid_file_2 = dir.path().join("p2.pid");
+        let spawn_holder = |pid_file: &std::path::Path| {
+            let mut cmd = std::process::Command::new("sh");
+            cmd.args(["-c", &format!("echo $$ > '{}'; exec sleep 60", pid_file.display())]);
+            let (tree, _pipes) = Tree::spawn(cmd, false).unwrap();
+            let dl = Instant::now() + Duration::from_secs(5);
+            let pid: i32 = loop {
+                if let Ok(s) = std::fs::read_to_string(pid_file)
+                    && let Ok(n) = s.trim().parse()
+                {
+                    break n;
+                }
+                assert!(Instant::now() < dl, "child did not write pid");
+                std::thread::sleep(Duration::from_millis(10));
+            };
+            (ReapedTree::new(tree), pid)
+        };
+
+        // 1. Replacement + final drop: drop returns quickly (non-blocking) and leaves no zombie.
+        let (mut slot, pid1) = spawn_holder(&pid_file_1);
+        let (replacement, pid2) = spawn_holder(&pid_file_2);
+        let t0 = Instant::now();
+        let _ = slot.request_end();
+        slot = replacement;
+        assert!(t0.elapsed() < Duration::from_millis(500), "replacement drop blocked UI thread");
+        wait_reaped(pid1);
+        drop(slot);
+        wait_reaped(pid2);
+
+        // 2. Failed MCP transport connect (server writes invalid handshake and exits/hangs).
+        let fail_pid_file = dir.path().join("fail.pid");
+        let spec = ServerSpec {
+            name: "bad-mcp".into(),
+            command: "sh".into(),
+            args: vec!["-c".into(), format!("echo $$ > '{}'; echo not-json; exit 1", fail_pid_file.display())],
+            ..ServerSpec::default()
+        };
+        let err = crate::runtime::get().block_on(transport(&spec, dir.path(), "s1", &[]));
+        assert!(err.is_err(), "invalid MCP server must fail connect");
+        let fail_pid: i32 = std::fs::read_to_string(&fail_pid_file).unwrap().trim().parse().unwrap();
+        wait_reaped(fail_pid);
     }
 }

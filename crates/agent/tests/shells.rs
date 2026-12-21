@@ -135,3 +135,119 @@ fn background_commands_have_no_interactive_input() {
     let out = read(&cx, &id, None).to_ascii_lowercase();
     assert!(out.contains("without interactive input") || out.contains("noninteractive"), "{out}");
 }
+
+#[test]
+fn stop_ends_foreground_command_with_descendants_while_background_shell_continues() {
+    use claude_switch_agent::fake::{self, Call, FakeModel, Tokens};
+    use claude_switch_agent::{Config, End, Event, Format, Secret, Session};
+    use oi_kit_provider_types::conversation::Conversation;
+    use std::sync::mpsc;
+
+    let dir = tempfile::tempdir().unwrap();
+    let bg_done = dir.path().join("bg-done.txt");
+    let fg_pid_file = dir.path().join("fg-child.pid");
+    let fg_done = dir.path().join("fg-done.txt");
+    #[cfg(windows)]
+    let bg_cmd = format!("Start-Sleep -Seconds 3; Set-Content -Path '{}' -Value bg-ok", bg_done.display());
+    #[cfg(not(windows))]
+    let bg_cmd = format!("sleep 3; echo bg-ok > '{}'", bg_done.display());
+    #[cfg(windows)]
+    let fg_cmd = format!(
+        "$p = Start-Process powershell.exe -NoNewWindow -ArgumentList '-NoProfile -Command \"Start-Sleep 60; Set-Content ''{}'' bad\"' -PassThru; Set-Content -Encoding ascii '{}' $p.Id; $p.WaitForExit()",
+        fg_done.display(),
+        fg_pid_file.display()
+    );
+    #[cfg(not(windows))]
+    let fg_cmd =
+        format!("(sleep 60 && echo bad > '{}') & echo $! > '{}'; wait", fg_done.display(), fg_pid_file.display());
+
+    let model = FakeModel::start(vec![
+        fake::anthropic_turn(
+            &[],
+            &[Call("bg", "Bash", json!({"command": bg_cmd, "run_in_background": true, "description": "bg"}))],
+            Tokens::default(),
+        ),
+        fake::anthropic_turn(&[], &[Call("fg", "Bash", json!({"command": fg_cmd}))], Tokens::default()),
+        fake::anthropic_turn(&["done"], &[], Tokens::default()),
+    ]);
+    let (tx, rx) = mpsc::channel();
+    let tx = std::sync::Mutex::new(tx);
+    let mut config = Config::new(Format::Anthropic, &model.url, Secret::new("k"), "sonnet");
+    config.cwd = dir.path().to_path_buf();
+    config.wake = true;
+    let session = Session::open(
+        "stop-shells",
+        config,
+        Conversation::empty(),
+        Arc::new(move || {
+            let _ = tx.lock().unwrap().send(());
+        }),
+    )
+    .unwrap();
+    session.rules().write().unwrap().add_command("");
+    // Allow both calls without asking by answering once when prompted.
+    session.send("go");
+    let deadline = Instant::now() + Duration::from_secs(25);
+    let mut answered_bg = false;
+    let mut answered_fg = false;
+    while !fg_pid_file.is_file() {
+        for ev in session.drain() {
+            if let Event::Ask { id, .. } = ev {
+                if id == "bg" && !answered_bg {
+                    answered_bg = true;
+                    session.answer("bg", claude_switch_agent::Answer::Once);
+                } else if id == "fg" && !answered_fg {
+                    answered_fg = true;
+                    session.answer("fg", claude_switch_agent::Answer::Once);
+                }
+            }
+        }
+        assert!(Instant::now() < deadline, "foreground child did not start");
+        let _ = rx.recv_timeout(Duration::from_millis(50));
+    }
+    let fg_pid: u32 = std::fs::read_to_string(&fg_pid_file).unwrap().trim().parse().unwrap();
+
+    // Press Stop: foreground command and its descendant must end; background shell follows existing rule (keeps running).
+    session.stop();
+    let mut stopped = false;
+    while !stopped {
+        for ev in session.drain() {
+            if matches!(ev, Event::Idle(End::Stopped)) {
+                stopped = true;
+            }
+        }
+        assert!(Instant::now() < deadline, "session did not stop");
+        let _ = rx.recv_timeout(Duration::from_millis(50));
+    }
+    assert!(!fg_done.exists(), "foreground descendant should have been ended by Stop");
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::Foundation::{CloseHandle, WAIT_OBJECT_0};
+        use windows_sys::Win32::System::Threading::{OpenProcess, PROCESS_SYNCHRONIZE, WaitForSingleObject};
+        // SAFETY: synchronize-only check on the PID spawned by this test.
+        unsafe {
+            let h = OpenProcess(PROCESS_SYNCHRONIZE, 0, fg_pid);
+            if !h.is_null() {
+                assert_eq!(WaitForSingleObject(h, 3000), WAIT_OBJECT_0, "foreground descendant survived Stop");
+                CloseHandle(h);
+            }
+        }
+    }
+    #[cfg(unix)]
+    {
+        let end = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < end {
+            // SAFETY: signal 0 checks process existence only.
+            if unsafe { libc::kill(fg_pid as i32, 0) } != 0 {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert_ne!(unsafe { libc::kill(fg_pid as i32, 0) }, 0, "foreground descendant survived Stop");
+    }
+
+    // Background shell continues after Stop and finishes on its own (its notice waits for the user's next message).
+    until("background shell finishes after Stop", || bg_done.is_file());
+    assert_eq!(std::fs::read_to_string(&bg_done).unwrap().trim(), "bg-ok");
+    assert!(!session.is_running(), "background completion after Stop must not auto-start a turn");
+}

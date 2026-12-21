@@ -1,7 +1,8 @@
 //! Asking first: Write, Edit and Bash wait for the user's answer unless a saved rule covers the
 //! call (`crate::rules`); reads run unasked (docs/NATIVE-AGENT-PLAN.md, section 5).
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, Mutex};
 
 use anyhow::Result;
 use async_trait::async_trait;
@@ -9,6 +10,7 @@ use oi_kit_agent::tool_approval::{ApprovalDecision, ToolApproval};
 use oi_kit_provider_types::conversation::Conversation;
 use oi_kit_provider_types::conversation::message::{ActionRequiredData, MessageContent, ToolRequest};
 
+use crate::command_safety::Shell;
 use crate::store::Loaded;
 use crate::tools::{ASKING, bash};
 
@@ -26,9 +28,11 @@ pub struct Policy {
     pub tools: std::sync::Arc<crate::tools::Tools>,
     /// Fallback `(server_name, server_fingerprint)` pairs when `tools` has no live MCP handle.
     pub servers: Vec<(String, String)>,
-    pub(crate) bash: std::sync::Arc<std::sync::Mutex<crate::bash_approval::Approvals>>,
+    pub(crate) bash: Arc<Mutex<crate::bash_approval::Approvals>>,
     /// Where a Write or Edit a rule allowed is noted, so its path is checked again before it writes.
-    pub folder_calls: std::sync::Arc<std::sync::Mutex<HashSet<String>>>,
+    pub folder_calls: Arc<Mutex<HashSet<String>>>,
+    /// Cached one-line ask reason per waiting call id, reused by the window without re-analyzing.
+    pub reasons: Arc<Mutex<HashMap<String, String>>>,
     /// Nobody is there to ask: what would ask is declined here, in the same step, with this reason,
     /// and `declined` is told. The turn never pauses.
     pub unattended: Option<crate::config::Unattended>,
@@ -41,6 +45,18 @@ impl Policy {
         let reason = (unattended.0)(name, &input);
         (self.declined)(Pending { id: id.to_owned(), name: name.to_owned(), input });
         ApprovalDecision::Deny { reason }
+    }
+
+    fn set_reason(&self, id: &str, reason: Option<String>) {
+        let mut map = self.reasons.lock().unwrap();
+        match reason {
+            Some(why) => {
+                map.insert(id.to_owned(), why);
+            }
+            None => {
+                map.remove(id);
+            }
+        }
     }
 }
 
@@ -55,33 +71,71 @@ impl ToolApproval<Loaded> for Policy {
         if self.refuse {
             return Ok(requests.iter().map(|_| ApprovalDecision::Deny { reason: REFUSED.to_owned() }).collect());
         }
-        Ok(requests
-            .iter()
-            .map(|r| match &r.tool_call {
+        let mut decisions = Vec::with_capacity(requests.len());
+        for r in requests {
+            let decision = match &r.tool_call {
                 Ok(call) if self.tools.bind_and_check_quiet(&r.id, &call.name) => ApprovalDecision::Allow,
+                Ok(call) if matches!(call.name.as_ref(), "Read" | "Grep" | "Glob") => {
+                    let input = serde_json::Value::Object(call.arguments.clone().unwrap_or_default());
+                    let reason = self.rules.read().unwrap().ask_reason(&self.cwd, Shell::here(), &call.name, &input);
+                    if reason.is_some() {
+                        self.set_reason(&r.id, reason);
+                        self.ask(&r.id, &call.name, input)
+                    } else {
+                        self.set_reason(&r.id, None);
+                        ApprovalDecision::Allow
+                    }
+                }
                 Ok(call) if ASKING.contains(&call.name.as_ref()) || call.name.starts_with(crate::mcp::PREFIX) => {
                     let input = serde_json::Value::Object(call.arguments.clone().unwrap_or_default());
-                    let rules = self.rules.read().unwrap();
+                    // B7: snapshot rules briefly and drop the shared lock BEFORE any filesystem walk.
+                    let (rules, rev) = {
+                        let guard = self.rules.read().unwrap();
+                        (guard.clone(), self.rules.revision())
+                    };
+                    let project_ready = if rules.auto && call.name == bash::NAME && !bash::outside(&input) {
+                        let cwd = self.cwd.clone();
+                        tokio::task::spawn_blocking(move || crate::rules::project_ready_for_auto(&cwd))
+                            .await
+                            .unwrap_or(false)
+                    } else {
+                        true
+                    };
                     let live_servers = self.tools.active_server_fingerprints();
                     let servers = live_servers.as_deref().unwrap_or(&self.servers);
-                    let allowed = rules.allows_call(
+                    let (allowed, reason) = rules.decide_call_with_project_ready(
                         &self.cwd,
+                        Shell::here(),
                         &call.name,
                         &input,
                         servers.iter().map(|(s, fp)| (s.as_str(), fp.as_str())),
+                        project_ready,
                     );
                     if call.name == bash::NAME {
-                        let scope = match crate::bash_approval::Scope::new(&self.cwd, &rules, &input) {
+                        let scope = match crate::bash_approval::Scope::new_at(&self.cwd, &rules, rev, &input) {
                             Ok(scope) => scope,
-                            Err(reason) => return ApprovalDecision::Deny { reason },
+                            Err(reason) => {
+                                decisions.push(ApprovalDecision::Deny { reason });
+                                continue;
+                            }
                         };
                         let mut approvals = self.bash.lock().unwrap();
                         approvals.ready.remove(&r.id);
                         approvals.waiting.remove(&r.id);
-                        if allowed || (rules.auto && self.unattended.is_none() && approvals.remembered.contains(&scope))
-                        {
+                        if scope.is_outside_in_auto() && approvals.declined_outside.contains(&scope.key()) {
+                            decisions.push(ApprovalDecision::Deny {
+                                reason: "The user already declined running this command outside the sandbox in this \
+                                         turn. Do not ask again; continue without it or explain what could not be \
+                                         done."
+                                    .to_owned(),
+                            });
+                            continue;
+                        }
+                        if allowed || (rules.auto && self.unattended.is_none() && approvals.is_remembered(&scope)) {
                             approvals.ready.insert(r.id.clone(), crate::bash_approval::Ready::ByRule(scope));
-                            return ApprovalDecision::Allow;
+                            self.set_reason(&r.id, None);
+                            decisions.push(ApprovalDecision::Allow);
+                            continue;
                         }
                         if self.unattended.is_none() {
                             approvals.waiting.insert(r.id.clone(), scope);
@@ -91,15 +145,18 @@ impl ToolApproval<Loaded> for Policy {
                         if call.name == "Write" || call.name == "Edit" {
                             self.folder_calls.lock().unwrap().insert(r.id.clone());
                         }
+                        self.set_reason(&r.id, None);
                         ApprovalDecision::Allow
                     } else {
-                        drop(rules);
+                        self.set_reason(&r.id, reason);
                         self.ask(&r.id, &call.name, input)
                     }
                 }
                 _ => ApprovalDecision::Allow,
-            })
-            .collect())
+            };
+            decisions.push(decision);
+        }
+        Ok(decisions)
     }
 }
 
@@ -149,4 +206,82 @@ pub fn pending(conversation: &Conversation) -> Vec<Pending> {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    /// B7: `Policy::check` drops the `LiveRules` read guard before running `project_ready_for_auto`
+    /// on a blocking worker, so settings writes are never blocked behind a filesystem walk.
+    #[test]
+    fn approval_check_drops_rules_lock_before_project_scan() {
+        let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_time().build().unwrap();
+        rt.block_on(async {
+            let dir = tempfile::tempdir().unwrap();
+            let _sb = crate::sandbox::testing::SandboxOverride::availability(crate::sandbox::Availability::Ready);
+            let rules = crate::rules::SharedRules::default();
+            rules.write().unwrap().auto = true;
+            let policy = Arc::new(Policy {
+                cwd: dir.path().to_path_buf(),
+                rules: rules.clone(),
+                bash: Arc::default(),
+                folder_calls: Arc::default(),
+                reasons: Arc::default(),
+                servers: Vec::new(),
+                quiet: Vec::new(),
+                refuse: false,
+                unattended: None,
+                declined: Box::new(|_| {}),
+            });
+            let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+            let (release_tx, release_rx) = std::sync::mpsc::channel();
+            let release_rx = std::sync::Mutex::new(release_rx);
+            crate::rules::set_project_ready_hook(Some(Arc::new(move || {
+                let _ = entered_tx.send(());
+                release_rx
+                    .lock()
+                    .unwrap()
+                    .recv_timeout(Duration::from_secs(3))
+                    .expect("rules write lock must succeed while project scan runs");
+            })));
+            struct HookReset;
+            impl Drop for HookReset {
+                fn drop(&mut self) {
+                    crate::rules::set_project_ready_hook(None);
+                }
+            }
+            let _reset = HookReset;
+
+            let msg = oi_kit_provider_types::conversation::message::Message::assistant().with_tool_request(
+                "call-b7",
+                Ok(rmcp::model::CallToolRequestParams::new(bash::NAME.to_owned())
+                    .with_arguments(serde_json::json!({"command": "echo ok"}).as_object().unwrap().clone())),
+            );
+            let req = match msg.content.into_iter().next().unwrap() {
+                MessageContent::ToolRequest(r) => r,
+                _ => unreachable!(),
+            };
+
+            let policy_task = policy.clone();
+            let check_handle = tokio::spawn(async move {
+                let loaded = Loaded::for_test();
+                let conv = Conversation::empty();
+                policy_task.check(&loaded, &conv, &[&req]).await.unwrap()
+            });
+
+            entered_rx.recv_timeout(Duration::from_secs(3)).expect("project scan did not start");
+            // While `project_ready_for_auto` is paused in flight, writing `LiveRules` MUST NOT block.
+            {
+                let mut guard = rules.write().unwrap();
+                guard.auto_network = true;
+            }
+            release_tx.send(()).unwrap();
+
+            let decisions = check_handle.await.unwrap();
+            assert!(matches!(decisions.as_slice(), [ApprovalDecision::Allow]));
+        });
+    }
 }

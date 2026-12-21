@@ -50,6 +50,7 @@ impl AppState {
                     pane.draft_notice(NOTICE);
                     let id = self.show_native_tab(folder, pane, native);
                     self.native_lives.insert(id, live);
+                    self.sync_native_rules();
                 }
                 Err(why) => self.error("Could not open the fork", why),
             }

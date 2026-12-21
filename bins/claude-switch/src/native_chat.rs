@@ -113,6 +113,8 @@ pub struct Meter {
     pub(crate) accepted_sends: Mutex<Vec<String>>,
     /// Rules saved by "Always" in this tab: `(kind, patterns, optional_mcp_fingerprint)` (B20).
     pub always: Mutex<Vec<PendingRule>>,
+    /// Separate "always run outside the sandbox" command prefixes saved from refusal cards (C2).
+    pub always_outside: Mutex<Vec<String>>,
     /// Revisit the next batch even if a switch changed between approval and event delivery.
     pub rules_changed: std::sync::atomic::AtomicBool,
     /// The model and effort the picker chose; the window moves the tab to it once its turn is
@@ -181,43 +183,44 @@ impl Meter {
         use std::sync::atomic::Ordering;
         let Self {
             limit,                 // carried on McpRestart/FolderMove; dropped on ModelSwitch/Handover/Clear
-            goal, // carried on ModelSwitch/McpRestart/FolderMove (with switched reviewer); dropped on Handover/Clear
-            title_waits, // carried on ModelSwitch/McpRestart/FolderMove; dropped on Handover/Clear
+            goal,                  // carried on ModelSwitch/McpRestart/FolderMove (with switched reviewer); dropped on Handover/Clear
+            title_waits,           // carried on ModelSwitch/McpRestart/FolderMove; dropped on Handover/Clear
             prompt_suggestions: _, // set from current chat preference on next
-            suggest_waits, // carried on ModelSwitch/McpRestart/FolderMove; dropped on Handover/Clear
-            writer, // carried on ModelSwitch/McpRestart/FolderMove; dropped on Handover/Clear
-            endpoint_changed: _, // dropped: recomputed for the new Live's bound endpoint
-            history_changed: _, // dropped: verified fresh by prepare_history_read
-            tokens, // carried on ModelSwitch/McpRestart/FolderMove; dropped on Handover/Clear
-            full: _, // dropped: re-evaluated on the new model's context window
-            lowered_window: _, // recorded against the original endpoint/model before replacement; recomputed on next
-            window_version: _, // starts fresh for destination endpoint/model
-            window_override: _, // recomputed from destination settings
-            idle: _, // dropped: recomputed on the new pane's first drain
-            opened_for_switch: _, // dropped: startup deferral flag for the replaced Preparing port
-            jobs: _, // carried inside Session::reopen_file for ModelSwitch; waited for on FolderMove/Handover
-            writing: _, // waited for on switches/handovers; dropped on Clear
-            handover_waiting: _, // waited for on switches/handovers; dropped on Clear
-            accepted_sends, // carried on ModelSwitch/McpRestart/FolderMove; dropped on Handover/Clear
-            always, // carried defensively (keep_native_always drains beforehand; dropped on FolderMove)
-            rules_changed: _, // dropped: recomputed for the replacement tab's folder & rules
-            switch, // carried on non-Clear replacements and synced onto next.session()
-            selection_invalid, // carried on non-Clear replacements and synced onto next.session()
-            opened: _, // dropped: next holds the destination endpoint
-            destinations, // carried when pending_switch is Some so Settings replacements invalidate it
-            switch_key, // carried on non-Clear replacements with switch
-            switch_sends, // carried on ModelSwitch/McpRestart/FolderMove; dropped on Handover/Clear
-            allow_mcp, // carried on same-folder replacements; dropped on FolderMove
-            mcp_waiting: _, // rebuilt for the destination folder on next
-            compact, // carried on ModelSwitch/McpRestart/FolderMove; dropped on Handover/Clear
-            session: _, // dropped: old session is closed by reopen_file/handover_to/Clear
-            opening_keys: _, // dropped: already protected on old session and merged into file redactor
-            pending_mcp: _, // rebuilt from current settings for destination folder on next
-            pending_search: _, // rebuilt from current settings on next
-            idle_since, // carried on ModelSwitch/McpRestart/FolderMove; dropped on Handover/Clear
-            compacted: _, // waited for on switches/handovers; dropped on Clear
+            suggest_waits,         // carried on ModelSwitch/McpRestart/FolderMove; dropped on Handover/Clear
+            writer,                // carried on ModelSwitch/McpRestart/FolderMove; dropped on Handover/Clear
+            endpoint_changed: _,   // dropped: recomputed for the new Live's bound endpoint
+            history_changed: _,    // dropped: verified fresh by prepare_history_read
+            tokens,                // carried on ModelSwitch/McpRestart/FolderMove; dropped on Handover/Clear
+            full: _,               // dropped: re-evaluated on the new model's context window
+            lowered_window: _,     // recorded against the original endpoint/model before replacement; recomputed on next
+            window_version: _,     // starts fresh for destination endpoint/model
+            window_override: _,    // recomputed from destination settings
+            idle: _,               // dropped: recomputed on the new pane's first drain
+            opened_for_switch: _,  // dropped: startup deferral flag for the replaced Preparing port
+            jobs: _,               // carried inside Session::reopen_file for ModelSwitch; waited for on FolderMove/Handover
+            writing: _,            // waited for on switches/handovers; dropped on Clear
+            handover_waiting: _,   // waited for on switches/handovers; dropped on Clear
+            accepted_sends,        // carried on ModelSwitch/McpRestart/FolderMove; dropped on Handover/Clear
+            always,                // carried defensively (keep_native_always drains beforehand; dropped on FolderMove)
+            always_outside,        // carried defensively (keep_native_always drains beforehand; dropped on FolderMove)
+            rules_changed: _,      // dropped: recomputed for the replacement tab's folder & rules
+            switch,                // carried on non-Clear replacements and synced onto next.session()
+            selection_invalid,     // carried on non-Clear replacements and synced onto next.session()
+            opened: _,             // dropped: next holds the destination endpoint
+            destinations,          // carried when pending_switch is Some so Settings replacements invalidate it
+            switch_key,            // carried on non-Clear replacements with switch
+            switch_sends,          // carried on ModelSwitch/McpRestart/FolderMove; dropped on Handover/Clear
+            allow_mcp,             // carried on same-folder replacements; dropped on FolderMove
+            mcp_waiting: _,        // rebuilt for the destination folder on next
+            compact,               // carried on ModelSwitch/McpRestart/FolderMove; dropped on Handover/Clear
+            session: _,            // dropped: old session is closed by reopen_file/handover_to/Clear
+            opening_keys: _,       // dropped: already protected on old session and merged into file redactor
+            pending_mcp: _,        // rebuilt from current settings for destination folder on next
+            pending_search: _,     // rebuilt from current settings on next
+            idle_since,            // carried on ModelSwitch/McpRestart/FolderMove; dropped on Handover/Clear
+            compacted: _,          // waited for on switches/handovers; dropped on Clear
             compaction_outcome: _, // waited for on switches/handovers; dropped on Clear
-            notices: _, // carried on ModelSwitch/McpRestart via inherit_notices in native_pane_full_mode
+            notices: _,            // carried on ModelSwitch/McpRestart via inherit_notices in native_pane_full_mode
         } = self;
 
         // Carry pending selection and invalid-selection gate under the unified switch -> session lock order.
@@ -258,10 +261,12 @@ impl Meter {
 
         if !matches!(kind, ReplaceKind::FolderMove { .. }) {
             next.always.lock().unwrap().append(&mut *always.lock().unwrap());
+            next.always_outside.lock().unwrap().append(&mut *always_outside.lock().unwrap());
             *next.allow_mcp.lock().unwrap() = std::mem::take(&mut *allow_mcp.lock().unwrap());
         } else {
             // Folder-scoped pending approvals never travel into a different working folder.
             always.lock().unwrap().clear();
+            always_outside.lock().unwrap().clear();
             allow_mcp.lock().unwrap().clear();
         }
 
@@ -568,9 +573,19 @@ struct Inner {
     pictures: BTreeMap<String, Vec<claude_switch_core::transcript::Picture>>,
     /// The questions of each call shown as a form, by call id.
     forms: std::collections::HashMap<AskKey, Vec<Question>>,
+    /// Call IDs of active refusal cards whose "Always" saves an outside-sandbox prefix rule (C2).
+    outside_asks: std::collections::HashSet<String>,
     /// Explicit `(pattern, match_kind)` computed for each pending bash permission card, keyed by
     /// `(session, call_id)` so `ask_revision` bumps in `refresh_bash_asks` never lose it (Step 4).
     ask_command_kinds: std::collections::HashMap<(String, String), Vec<(String, NativeCommandMatch)>>,
+    /// The Bash sandbox/network policy label shown on each pending permission card, keyed by
+    /// `(session, call_id)` so reason text in `PermissionAsk::message` does not interfere with
+    /// policy matching in `Session::answer_card`.
+    ask_policy: std::collections::HashMap<(String, String), String>,
+    /// Short one-line safety reason why a call still asks, keyed by `(session, call_id)`.
+    ask_reason: std::collections::HashMap<(String, String), String>,
+    /// Last `LiveRules::version()` reflected in waiting cards' cached ask reasons.
+    rules_version: u64,
     ask_revision: u64,
     /// The custom commands of `~/.claude/commands` and the folder's `.claude/commands`, read when
     /// the tab opens and after each turn.
@@ -764,6 +779,7 @@ impl NativePort {
             status.panels.context.estimated = recorded_estimated;
         }
         let home = session.claude_home().map(Path::to_path_buf);
+        let rules_version = session.rules().version();
         let mut inner = Inner {
             session,
             model_lookup: None,
@@ -784,7 +800,11 @@ impl NativePort {
             live: Vec::new(),
             running: Vec::new(),
             forms: Default::default(),
+            outside_asks: Default::default(),
             ask_command_kinds: Default::default(),
+            ask_policy: Default::default(),
+            ask_reason: Default::default(),
+            rules_version,
             ask_revision: 0,
             pictures: BTreeMap::new(),
             early: Vec::new(),
@@ -1107,10 +1127,28 @@ impl Inner {
     }
 
     /// "Always" for call `id`: what its card offered to save goes into the session's rules now and
-    /// to the window, which keeps it in Settings. MCP grants are bound to the active server's
-    /// fingerprint (B20), and unconstrained runner prefixes are rejected (B18).
-    fn always(&self, ask: PermissionAsk, wide: bool) {
+    /// to the window, which keeps it in Settings. Outside-sandbox refusal cards save strictly to
+    /// the separate outside-sandbox rule list, never to ordinary allow rules (C2). MCP grants are
+    /// bound to the active server's fingerprint (B20), and unconstrained runner prefixes are
+    /// rejected (B18).
+    fn always(&self, ask: PermissionAsk, wide: bool, outside: bool) {
         if ask.save.is_empty() {
+            return;
+        }
+        if outside {
+            let mut saved = Vec::new();
+            {
+                let mut rules = self.session.rules().write().unwrap();
+                for pattern in &ask.save {
+                    if rules.add_outside_command(pattern) {
+                        saved.push(pattern.clone());
+                    }
+                }
+            }
+            if !saved.is_empty() {
+                self.meter.always_outside.lock().unwrap().extend(saved);
+                self.meter.rules_changed.store(true, std::sync::atomic::Ordering::Release);
+            }
             return;
         }
         let mut rules = self.session.rules().write().unwrap();
@@ -1204,10 +1242,24 @@ impl Inner {
             }
             return;
         }
-        let save_with_kind = if masked || subagent.is_some() {
+        let auto_outside = name == claude_switch_agent::tools::bash::NAME
+            && claude_switch_agent::tools::bash::outside(&input)
+            && self.session.rules().read().unwrap().auto;
+        let save_with_kind: Vec<(String, NativeCommandMatch)> = if masked || subagent.is_some() {
             // A subagent's card offers no Always: the rule would be the tab's, decided on a
             // call the user may not be reading closely.
             Vec::new()
+        } else if auto_outside {
+            // C2: a refusal card offers "Always run outside the sandbox" for one non-shell prefix,
+            // stored separately from ordinary allow rules.
+            let prefixes = claude_switch_agent::rules::Rules::would_save_outside(
+                claude_switch_agent::command_safety::Shell::here(),
+                &input,
+            );
+            if !prefixes.is_empty() {
+                self.outside_asks.insert(id.clone());
+            }
+            prefixes.into_iter().map(|p| (p, NativeCommandMatch::Prefix)).collect()
         } else {
             claude_switch_agent::rules::Rules::would_save_with_kind(
                 self.session.cwd(),
@@ -1244,6 +1296,40 @@ impl Inner {
             && name == claude_switch_agent::tools::bash::NAME
             && !resources.is_empty()
             && self.session.rules().read().unwrap().auto;
+        if self.status.asks.is_empty() {
+            self.rules_version = self.session.rules().version();
+        }
+        let reason = if session == self.session.id() {
+            self.session.ask_reason(&id)
+        } else {
+            self.session.child(session).and_then(|s| s.ask_reason(&id))
+        }
+        .map(|why| self.session.mask_text(&why));
+        if let Some(why) = &reason {
+            self.ask_reason.insert((key.session.clone(), key.id.clone()), why.clone());
+        }
+        let policy = if name == claude_switch_agent::tools::bash::NAME {
+            let label = if session == self.session.id() {
+                self.session.bash_approval_label(&id)
+            } else {
+                self.session.child(session).and_then(|s| s.bash_approval_label(&id))
+            };
+            if let Some(l) = label {
+                self.ask_policy.insert((key.session.clone(), key.id.clone()), l.to_owned());
+            }
+            label
+        } else {
+            None
+        };
+        let message = compose_permission_message(policy, reason.as_deref()).or_else(|| {
+            for_session.then(|| {
+                if claude_switch_agent::tools::bash::outside(&input) {
+                    "Auto mode needs your approval to run this command outside the sandbox.".into()
+                } else {
+                    "Auto mode needs your approval before running this command.".into()
+                }
+            })
+        });
         self.status.asks.push(Ask::Permission(PermissionAsk {
             key,
             subagent,
@@ -1252,13 +1338,7 @@ impl Inner {
             resources,
             save,
             for_session,
-            message: for_session.then(|| {
-                if claude_switch_agent::tools::bash::outside(&input) {
-                    "Auto mode needs your approval to run this command outside the sandbox.".into()
-                } else {
-                    "Auto mode needs your approval before running this command.".into()
-                }
-            }),
+            message,
             incomplete: false,
         }));
         self.status_changed = true;
@@ -1350,6 +1430,8 @@ impl Inner {
             Ask::Form(f) => f.key.id != id || f.key.session != session,
         });
         self.ask_command_kinds.retain(|(s, i), _| i != id || s != session);
+        self.ask_policy.retain(|(s, i), _| i != id || s != session);
+        self.ask_reason.retain(|(s, i), _| i != id || s != session);
         if session == self.session.id() && !self.session.is_asking() {
             self.start_turn();
         }
@@ -1441,17 +1523,22 @@ impl Inner {
                     Some(reason) => Answer::RejectWith(reason),
                     None => Answer::Reject,
                 };
-                let policy = (card.action == "bash").then_some(card.message.as_deref()).flatten();
+                let policy = (card.action == "bash")
+                    .then(|| self.ask_policy.get(&(key.session.clone(), key.id.clone())).map(String::as_str))
+                    .flatten()
+                    .or_else(|| (card.action == "bash").then_some(card.message.as_deref()).flatten());
+                let is_outside = self.outside_asks.contains(&key.id);
                 let accepted = if key.session == self.session.id() {
                     self.session.answer_card(&key.id, policy, answer, || {
                         if matches!(decision, Decision::Always | Decision::AlwaysWide) {
-                            self.always(card.clone(), decision == Decision::AlwaysWide);
+                            self.always(card.clone(), decision == Decision::AlwaysWide, is_outside);
                         }
                     })
                 } else {
                     self.session.answer_child_card(&key.session, &key.id, policy, answer)
                 };
                 if accepted {
+                    self.outside_asks.remove(&key.id);
                     self.remove_answered(&key.session, &key.id);
                 } else {
                     self.refresh_bash_asks();
@@ -2119,17 +2206,72 @@ impl Inner {
     }
 
     fn refresh_bash_asks(&mut self) {
+        let current_rules_version = self.session.rules().version();
+        if current_rules_version != self.rules_version {
+            self.rules_version = current_rules_version;
+            if !self.status.asks.is_empty() {
+                self.session.refresh_ask_reasons();
+                let mut child_ids = std::collections::HashSet::new();
+                for ask in &self.status.asks {
+                    if let Ask::Permission(p) = ask
+                        && p.key.session != self.session.id()
+                    {
+                        child_ids.insert(p.key.session.clone());
+                    }
+                }
+                for cid in child_ids {
+                    if let Some(child) = self.session.child(&cid) {
+                        child.refresh_ask_reasons();
+                    }
+                }
+            }
+        }
         for ask in &mut self.status.asks {
             let Ask::Permission(ask) = ask else { continue };
+            let k = (ask.key.session.clone(), ask.key.id.clone());
             let label = if ask.key.session == self.session.id() {
                 self.session.bash_approval_label(&ask.key.id)
             } else {
                 self.session.child(&ask.key.session).and_then(|s| s.bash_approval_label(&ask.key.id))
             };
-            if let Some(label) = label
-                && ask.message.as_deref() != Some(label)
-            {
-                ask.message = Some(label.to_owned());
+            let fresh_reason = if ask.key.session == self.session.id() {
+                self.session.ask_reason(&ask.key.id)
+            } else {
+                self.session.child(&ask.key.session).and_then(|s| s.ask_reason(&ask.key.id))
+            }
+            .map(|why| self.session.mask_text(&why));
+            let policy_changed = match label {
+                Some(l) => self.ask_policy.get(&k).map(String::as_str) != Some(l),
+                None => self.ask_policy.contains_key(&k),
+            };
+            let reason_changed = self.ask_reason.get(&k) != fresh_reason.as_ref();
+            let expected = compose_permission_message(label, fresh_reason.as_deref());
+            let message_stale =
+                (label.is_some() || fresh_reason.is_some() || reason_changed) && ask.message != expected;
+            if policy_changed || reason_changed || message_stale {
+                if let Some(l) = label
+                    && !l.contains("outside the sandbox")
+                    && self.outside_asks.remove(&ask.key.id)
+                {
+                    ask.save.clear();
+                }
+                match label {
+                    Some(l) => {
+                        self.ask_policy.insert(k.clone(), l.to_owned());
+                    }
+                    None => {
+                        self.ask_policy.remove(&k);
+                    }
+                }
+                match &fresh_reason {
+                    Some(why) => {
+                        self.ask_reason.insert(k, why.clone());
+                    }
+                    None => {
+                        self.ask_reason.remove(&k);
+                    }
+                }
+                ask.message = expected;
                 self.ask_revision += 1;
                 ask.key.revision = self.ask_revision;
                 self.status_changed = true;
@@ -2952,6 +3094,15 @@ fn files_named(paths: &[PathBuf], cwd: &Path) -> String {
 
 /// The model's questions as the pane's form: one field per question, keyed `q0`, `q1`, ..., each
 /// with its choices and room for the user's own answer.
+fn compose_permission_message(policy: Option<&str>, reason: Option<&str>) -> Option<String> {
+    match (reason, policy) {
+        (Some(why), Some(label)) => Some(format!("{why} {label}")),
+        (Some(why), None) => Some(why.to_owned()),
+        (None, Some(label)) => Some(label.to_owned()),
+        (None, None) => None,
+    }
+}
+
 fn form_ask(key: AskKey, questions: &[Question]) -> FormAsk {
     let fields = questions
         .iter()

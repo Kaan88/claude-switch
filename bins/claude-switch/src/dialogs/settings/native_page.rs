@@ -63,6 +63,9 @@ const RESET_LEARNED: u32 = 100;
 /// A saved rule's Remove: `RULE + its place`, for the first `SHOWN_RULES`.
 const RULE: u32 = 17000;
 const SHOWN_RULES: usize = 1024;
+/// A saved "always run outside the sandbox" rule's Remove: `OUTSIDE_RULE + its place`.
+const OUTSIDE_RULE: u32 = 14050;
+const SHOWN_OUTSIDE_RULES: usize = 300;
 /// An MCP server's rows: `MCP_FIRST + MCP_STRIDE * place + part`, up to `SHOWN_MCP`.
 const MCP_FIRST: u32 = 14400;
 const MCP_STRIDE: u32 = 10;
@@ -78,6 +81,11 @@ const ALLOWED: u32 = 15100;
 /// The browser switch: Browse in Switch's MCP list, on or off.
 pub(super) const BROWSER: u32 = 15095;
 pub(super) const GOAL_REVIEWER: u32 = 15097;
+pub(super) const AUTO_TAB: u32 = 15098;
+pub(super) const AUTO_NETWORK_TAB: u32 = 15099;
+pub(super) const AUTO_WRITABLE_ADD: u32 = 15420;
+pub(super) const AUTO_WRITABLE_REMOVE: u32 = 15421;
+const SHOWN_AUTO_WRITABLE: usize = 64;
 const SHOWN_ALLOWED: usize = 300;
 
 /// A search provider's rows (M5 L9): `SEARCH_FIRST + place * SEARCH_STRIDE + part`.
@@ -107,7 +115,19 @@ pub(super) enum Done {
 /// How long the browser has to finish a ChatGPT sign-in.
 const SIGN_IN_LIMIT: std::time::Duration = std::time::Duration::from_secs(300);
 
+pub(crate) enum AutoCheckError {
+    Unavailable(String),
+    Folder(String),
+}
+
+pub(crate) struct AutoCheckRequest {
+    pub(crate) tab_id: Option<u64>,
+    pub(crate) folder: Option<std::path::PathBuf>,
+    pub(crate) generation: u64,
+}
+
 type WindowEdits = HashMap<(usize, String), (Instant, Option<u64>)>;
+type AutoCheckJob = (AutoCheckRequest, Job<Result<(), AutoCheckError>>);
 
 /// The page's state that is not a setting.
 #[derive(Default)]
@@ -151,6 +171,9 @@ pub(crate) struct Read {
     pub(super) files: native_instructions::Files,
     /// The running read or test: the endpoint's name and its job.
     pub(super) job: Option<(String, Job<Done>)>,
+    /// Background auto-mode availability and folder preflight check (tied to tab + folder; B7).
+    pub(crate) auto_check: Option<AutoCheckJob>,
+    pub(crate) auto_check_generation: u64,
     revoking: Vec<Job<Result<(), String>>>,
     model_job_endpoint: Option<(Endpoint, usize)>,
     credentials: key_jobs::Queue,
@@ -182,7 +205,7 @@ pub(super) fn owns(id: u32) -> bool {
         || id >= FIRST
         || (RULE..RULE + SHOWN_RULES as u32).contains(&id)
         || (MCP_FIRST..=BROWSER).contains(&id)
-        || id == GOAL_REVIEWER
+        || matches!(id, GOAL_REVIEWER | AUTO_TAB | AUTO_NETWORK_TAB)
         || (ALLOWED..ALLOWED + SHOWN_ALLOWED as u32).contains(&id)
         || (SEARCH_FIRST..=ADD_SEARCH).contains(&id)
         || native_instructions::owns(id)
@@ -232,7 +255,24 @@ fn reviewers(st: &AppState) -> Vec<(String, String)> {
         .collect()
 }
 
+/// Whether auto mode is offered on this build at all (not locked behind Windows rollout approval).
+/// A machine where the sandbox check has not run yet or failed still counts as offered.
+pub(super) fn auto_mode_offered() -> bool {
+    #[cfg(windows)]
+    {
+        claude_switch_agent::sandbox::note_included()
+    }
+    #[cfg(not(windows))]
+    {
+        true
+    }
+}
+
 pub(super) fn rows(st: &AppState) -> Vec<Row> {
+    rows_with_auto_offered(st, auto_mode_offered())
+}
+
+pub(super) fn rows_with_auto_offered(st: &AppState, auto_offered: bool) -> Vec<Row> {
     let page = &st.native_page;
     let models = reviewers(st);
     let labels: Vec<_> = models.iter().map(|(e, m)| format!("{e} · {m}")).collect();
@@ -278,8 +318,9 @@ pub(super) fn rows(st: &AppState) -> Vec<Row> {
     }
     rows.extend(native_providers::add_rows(st));
     rows.push(Row::choice(GOAL_REVIEWER, "Goal reviewer", &names, selected).help("Use the tab’s endpoint."));
+    rows.extend(auto_mode_rows(st, auto_offered));
     rows.extend(native_instructions::rows(st));
-    rows.extend(rule_rows(st));
+    rows.extend(rule_rows(st, auto_offered));
     rows.extend(mcp_rows(st));
     rows.extend(search_rows(st));
     rows
@@ -908,45 +949,169 @@ fn sign_out(st: &mut AppState, name: &str) {
     st.native_page.signed_in.remove(name);
 }
 
+fn active_native_tab(st: &AppState) -> Option<(u64, bool, bool)> {
+    let id = st.tabs.active?;
+    let native = st.tabs.get(id)?.native.as_ref()?;
+    Some((id, native.auto, native.network))
+}
+
+fn auto_mode_rows(st: &AppState, auto_offered: bool) -> Vec<Row> {
+    let active = active_native_tab(st).map(|(_, auto, network)| (auto, network));
+    let mut rows = auto_mode_rows_for(
+        claude_switch_agent::sandbox::cached_availability(),
+        st.native_page.auto_check.is_some(),
+        active,
+    );
+    rows.extend(auto_writable_rows_for(&st.config.native_agent.auto_writable, auto_offered));
+    rows
+}
+
+fn auto_writable_rows_for(folders: &[String], offered: bool) -> Vec<Row> {
+    if !offered && folders.is_empty() {
+        return Vec::new();
+    }
+    let mut rows = vec![Row::header("Folders that commands may also write to in auto mode")];
+    if folders.is_empty() {
+        rows.push(Row::header(
+            "None yet — add build-cache folders (such as Cargo, npm, or pip caches) outside the project.",
+        ));
+    } else {
+        for (i, folder) in folders.iter().enumerate().take(SHOWN_AUTO_WRITABLE) {
+            rows.push(Row::action(AUTO_WRITABLE_REMOVE + i as u32, folder.clone(), "Remove"));
+        }
+    }
+    if offered {
+        rows.push(
+            Row::action(AUTO_WRITABLE_ADD, "Allow an extra folder in auto mode", "Add folder…")
+                .help("Never a drive root, a private folder, or a parent of one."),
+        );
+    }
+    rows
+}
+
+fn auto_mode_rows_for(
+    availability: claude_switch_agent::sandbox::Availability,
+    checking: bool,
+    active_native: Option<(bool, bool)>,
+) -> Vec<Row> {
+    use claude_switch_agent::sandbox::Availability;
+    let mut rows = vec![Row::header("Auto mode")];
+    if checking {
+        rows.push(Row::header("Checking auto mode availability…"));
+        return rows;
+    }
+    match availability {
+        Availability::Unavailable(reason) => {
+            if claude_switch_agent::sandbox::is_retryable_availability_error(&reason) {
+                rows.push(Row::action(AUTO_TAB, reason, "Retry"));
+            } else {
+                rows.push(Row::header(reason));
+            }
+        }
+        Availability::Unchecked => match active_native {
+            Some((auto, _)) => {
+                let help = if cfg!(windows) {
+                    "Off by default and off after restore. Switching it on runs a one-time sandbox check. \
+                     Existing hard links in the project or extra writable folders pointing outside are not blocked."
+                } else {
+                    "Off by default and off after restore. Switching it on runs a one-time sandbox check."
+                };
+                rows.push(Row::toggle(AUTO_TAB, "Auto mode for this tab", auto).help(help));
+            }
+            None => {
+                rows.push(Row::action(AUTO_TAB, "Off by default per tab; switch on in a tab’s ⋯ menu", "Check"));
+            }
+        },
+        Availability::Ready => match active_native {
+            Some((auto, network)) => {
+                let help = if cfg!(windows) {
+                    "Runs commands in a sandbox without asking. Off by default and off after restore. \
+                     Existing hard links in the project or extra writable folders pointing outside are not blocked."
+                } else {
+                    "Runs commands in a sandbox without asking. Off by default and off after restore."
+                };
+                rows.push(Row::toggle(AUTO_TAB, "Auto mode for this tab", auto).help(help));
+                if auto {
+                    rows.push(
+                        Row::toggle(AUTO_NETWORK_TAB, "Allow network access in auto mode", network)
+                            .help("Lets sandboxed commands connect to the network and localhost."),
+                    );
+                }
+            }
+            None => {
+                rows.push(Row::header("Available: off by default, switch it on per tab in the tab’s ⋯ menu"));
+            }
+        },
+    }
+    rows
+}
+
 /// The saved rules, newest last, each with Remove.
-fn rule_rows(st: &AppState) -> Vec<Row> {
+fn rule_rows(st: &AppState, auto_offered: bool) -> Vec<Row> {
     let rules = &st.config.native_agent.rules;
     let mut rows = vec![Row::header("Saved rules")];
     if rules.is_empty() {
         rows.push(Row::header("None yet: Always on a question saves one here"));
+    } else {
+        for (i, r) in rules.iter().enumerate().take(SHOWN_RULES) {
+            let base_what = match r.kind {
+                NativeRuleKind::Command => {
+                    if r.match_kind == claude_switch_core::config::NativeCommandMatch::Exact {
+                        format!("Exact command: {}", r.pattern)
+                    } else {
+                        format!("Command rule: {}", r.pattern)
+                    }
+                }
+                NativeRuleKind::McpTool => format!("MCP tool {}", r.pattern),
+                NativeRuleKind::McpServer => format!("Every tool from {}", r.pattern),
+                NativeRuleKind::Shell => "All shell commands".into(),
+                NativeRuleKind::AllTools => "All tools".into(),
+                NativeRuleKind::Path => format!("Edits of {}", r.pattern),
+            };
+            let what = if r.disabled { format!("{base_what} (disabled)") } else { base_what };
+            let place = match &r.folder {
+                Some(f) => format!("In {f}"),
+                None => "In every folder".to_owned(),
+            };
+            let help = if r.disabled {
+                format!("{place} · Switched off (uncertain rule — review or remove)")
+            } else if r.folder.is_some() && r.folder_id.is_none() {
+                format!("{place} · Needs one-time confirmation to bind folder identity")
+            } else {
+                place
+            };
+            rows.push(Row::action(RULE + i as u32, what, "Remove").help(help));
+        }
+        if rules.len() > SHOWN_RULES {
+            rows.push(Row::header(format!("{} more not shown", rules.len() - SHOWN_RULES)));
+        }
+    }
+    rows.extend(outside_rule_rows_for(&st.config.native_agent.outside_sandbox_rules, auto_offered));
+    rows
+}
+
+/// Separate saved rules allowing specific non-shell prefixes outside auto mode's sandbox (C2).
+fn outside_rule_rows_for(outside: &[claude_switch_core::config::NativeOutsideRule], offered: bool) -> Vec<Row> {
+    if !offered && outside.is_empty() {
+        return Vec::new();
+    }
+    let mut rows = vec![Row::header("Always run outside the sandbox")];
+    if outside.is_empty() {
+        rows.push(Row::header(
+            "None yet — created only by clicking Always on a sandbox refusal card (never for shells or interpreters).",
+        ));
         return rows;
     }
-    for (i, r) in rules.iter().enumerate().take(SHOWN_RULES) {
-        let base_what = match r.kind {
-            NativeRuleKind::Command => {
-                if r.match_kind == claude_switch_core::config::NativeCommandMatch::Exact {
-                    format!("Exact command: {}", r.pattern)
-                } else {
-                    format!("Command rule: {}", r.pattern)
-                }
-            }
-            NativeRuleKind::McpTool => format!("MCP tool {}", r.pattern),
-            NativeRuleKind::McpServer => format!("Every tool from {}", r.pattern),
-            NativeRuleKind::Shell => "All shell commands".into(),
-            NativeRuleKind::AllTools => "All tools".into(),
-            NativeRuleKind::Path => format!("Edits of {}", r.pattern),
-        };
-        let what = if r.disabled { format!("{base_what} (disabled)") } else { base_what };
+    for (i, r) in outside.iter().enumerate().take(SHOWN_OUTSIDE_RULES) {
+        let what = format!("Commands starting with {} (outside sandbox)", r.pattern);
         let place = match &r.folder {
             Some(f) => format!("In {f}"),
             None => "In every folder".to_owned(),
         };
-        let help = if r.disabled {
-            format!("{place} · Switched off (uncertain rule — review or remove)")
-        } else if r.folder.is_some() && r.folder_id.is_none() {
-            format!("{place} · Needs one-time confirmation to bind folder identity")
-        } else {
-            place
-        };
-        rows.push(Row::action(RULE + i as u32, what, "Remove").help(help));
+        rows.push(Row::action(OUTSIDE_RULE + i as u32, what, "Remove").help(place));
     }
-    if rules.len() > SHOWN_RULES {
-        rows.push(Row::header(format!("{} more not shown", rules.len() - SHOWN_RULES)));
+    if outside.len() > SHOWN_OUTSIDE_RULES {
+        rows.push(Row::header(format!("{} more not shown", outside.len() - SHOWN_OUTSIDE_RULES)));
     }
     rows
 }
@@ -987,6 +1152,40 @@ pub(super) fn apply(st: &mut AppState, id: u32, value: Option<Value>) {
             };
             save(st);
         }
+        (AUTO_TAB, Some(Value::Bool(_))) => {
+            if let Some((id, _, _)) = active_native_tab(st) {
+                st.toggle_native_auto(id);
+            }
+        }
+        (AUTO_TAB, None) => {
+            let _ = claude_switch_agent::sandbox::clear_retryable_availability();
+            let active_tab = active_native_tab(st).map(|(id, _, _)| id);
+            st.start_native_auto_check(active_tab);
+        }
+        (AUTO_NETWORK_TAB, Some(Value::Bool(_))) => {
+            if let Some((id, _, _)) = active_native_tab(st) {
+                st.toggle_native_network(id);
+            }
+        }
+        (AUTO_WRITABLE_ADD, None) => {
+            if !st.source.is_demo() {
+                let proxy = st.proxy.clone();
+                mdshared_ui::platform::pick_folder_async(None, move |folder| {
+                    if let Some(folder) = folder
+                        && let Some(proxy) = proxy
+                        && let Ok(proxy) = proxy.lock()
+                    {
+                        proxy.send(crate::state::Msg::AutoWritableFolderPicked(folder));
+                    }
+                });
+            }
+            return;
+        }
+        (id, None) if (AUTO_WRITABLE_REMOVE..AUTO_WRITABLE_REMOVE + SHOWN_AUTO_WRITABLE as u32).contains(&id) => {
+            st.remove_auto_writable_folder((id - AUTO_WRITABLE_REMOVE) as usize);
+            refresh(st);
+            return;
+        }
         (id, value) if (native_providers::PICK..native_providers::ADD_ROWS_END).contains(&id) => {
             if !native_providers::new_change(st, id, value) {
                 return;
@@ -1015,6 +1214,15 @@ pub(super) fn apply(st: &mut AppState, id: u32, value: Option<Value>) {
                 return;
             }
             st.config.native_agent.rules.remove(i);
+            save(st);
+            st.sync_native_rules();
+        }
+        (id, None) if (OUTSIDE_RULE..OUTSIDE_RULE + SHOWN_OUTSIDE_RULES as u32).contains(&id) => {
+            let i = (id - OUTSIDE_RULE) as usize;
+            if i >= st.config.native_agent.outside_sandbox_rules.len() {
+                return;
+            }
+            st.config.native_agent.outside_sandbox_rules.remove(i);
             save(st);
             st.sync_native_rules();
         }
@@ -1318,7 +1526,53 @@ pub(crate) fn take_job(st: &mut AppState) -> bool {
         }
         revoked = true;
     }
-    revoked | key_jobs::take(st) | take_endpoint_job(st)
+    revoked | key_jobs::take(st) | take_endpoint_job(st) | take_auto_check_job(st)
+}
+
+pub(crate) fn refresh_open(st: &mut AppState) {
+    refresh(st);
+}
+
+fn take_auto_check_job(st: &mut AppState) -> bool {
+    let Some(result) = st.native_page.auto_check.as_ref().and_then(|(_, job)| job.finished()) else {
+        return false;
+    };
+    let (req, _) = st.native_page.auto_check.take().unwrap();
+    // B7: apply result ONLY if the generation, tab, and tab's folder are still current.
+    if req.generation != st.native_page.auto_check_generation {
+        refresh(st);
+        return true;
+    }
+    if let Some(id) = req.tab_id {
+        let still_current = st.tabs.get(id).is_some_and(|t| t.native.is_some() && t.folder == req.folder);
+        if !still_current {
+            refresh(st);
+            return true;
+        }
+    }
+    match result {
+        Some(Ok(())) => {
+            if let Some(id) = req.tab_id
+                && let Some(native) = st.tabs.get_mut(id).and_then(|t| t.native.as_mut())
+            {
+                native.auto = true;
+                st.sync_native_rules();
+                st.opencode_chat_wake()();
+                st.autosave_soon(Instant::now());
+            }
+        }
+        Some(Err(AutoCheckError::Folder(why))) => {
+            st.note("Auto mode cannot run in this folder", why);
+        }
+        Some(Err(AutoCheckError::Unavailable(why))) => {
+            st.note("Auto mode is not available", why);
+        }
+        None => {
+            st.note("Auto mode is not available", "The sandbox check did not finish.".into());
+        }
+    }
+    refresh(st);
+    true
 }
 
 fn take_endpoint_job(st: &mut AppState) -> bool {
@@ -2061,5 +2315,68 @@ mod tests {
         apply(&mut st, id(0, URL), Some(Value::Text("http://127.0.0.1:9999".into())));
         assert_eq!(st.config.native_agent.learned_window(&st.config.native_agent.endpoints[0], &model_id), None);
         assert!(st.config.native_agent.learned_windows.is_empty());
+    }
+
+    #[test]
+    fn auto_mode_settings_rows_cover_all_states_and_reasons() {
+        use claude_switch_agent::sandbox::Availability;
+        for reason in [
+            "Auto mode is not available on Windows yet",
+            "Windows is too old for auto mode (ProcessContainer unavailable)",
+            "Windows sandbox policy check failed: outside file was modified",
+        ] {
+            let rows = auto_mode_rows_for(Availability::Unavailable(reason.into()), false, Some((false, false)));
+            assert!(rows.iter().all(|r| r.id().is_none()), "permanent reason must not offer retry: {reason}");
+            assert!(rows.len() == 2);
+        }
+        for retryable in [
+            "Windows sandbox launch check timed out (slow start on this PC); click Retry to check again.",
+            "Windows sandbox launch check could not run because Windows PowerShell is restricted by system policy; click Retry.",
+            "Sign in to Windows to load your user profile",
+        ] {
+            let rows = auto_mode_rows_for(Availability::Unavailable(retryable.into()), false, Some((false, false)));
+            assert!(rows.iter().any(|r| r.id() == Some(AUTO_TAB)), "retryable reason must offer Retry: {retryable}");
+        }
+        let checking = auto_mode_rows_for(Availability::Unchecked, true, Some((false, false)));
+        assert!(checking.iter().all(|r| r.id().is_none()));
+
+        let unchecked_tab = auto_mode_rows_for(Availability::Unchecked, false, Some((false, false)));
+        assert!(unchecked_tab.iter().any(|r| r.id() == Some(AUTO_TAB)));
+        assert!(!unchecked_tab.iter().any(|r| r.id() == Some(AUTO_NETWORK_TAB)));
+
+        let ready_off = auto_mode_rows_for(Availability::Ready, false, Some((false, false)));
+        assert!(ready_off.iter().any(|r| r.id() == Some(AUTO_TAB)));
+        assert!(!ready_off.iter().any(|r| r.id() == Some(AUTO_NETWORK_TAB)));
+
+        let ready_on = auto_mode_rows_for(Availability::Ready, false, Some((true, false)));
+        assert!(ready_on.iter().any(|r| r.id() == Some(AUTO_TAB)));
+        assert!(ready_on.iter().any(|r| r.id() == Some(AUTO_NETWORK_TAB)));
+    }
+
+    #[test]
+    fn auto_writable_and_outside_rules_hide_when_locked_unless_entries_are_saved() {
+        // Locked (not offered) with no saved entries: neither section is shown.
+        assert!(auto_writable_rows_for(&[], false).is_empty());
+        assert!(outside_rule_rows_for(&[], false).is_empty());
+
+        // Locked (not offered) with saved entries: still shows Remove rows so the user can clean
+        // them up, without offering Add folder.
+        let saved_folders = vec!["C:\\cache\\cargo".to_owned()];
+        let locked_saved = auto_writable_rows_for(&saved_folders, false);
+        assert!(locked_saved.iter().any(|r| r.id() == Some(AUTO_WRITABLE_REMOVE)));
+        assert!(!locked_saved.iter().any(|r| r.id() == Some(AUTO_WRITABLE_ADD)));
+
+        let saved_rules =
+            vec![claude_switch_core::config::NativeOutsideRule { folder: None, pattern: "windows-ci".into() }];
+        let locked_outside = outside_rule_rows_for(&saved_rules, false);
+        assert!(locked_outside.iter().any(|r| r.id() == Some(OUTSIDE_RULE)));
+
+        // Offered (unlocked build): shows Add folder and headers even with no saved entries.
+        let offered_empty = auto_writable_rows_for(&[], true);
+        assert!(offered_empty.iter().any(|r| r.id() == Some(AUTO_WRITABLE_ADD)));
+        let offered_saved = auto_writable_rows_for(&saved_folders, true);
+        assert!(offered_saved.iter().any(|r| r.id() == Some(AUTO_WRITABLE_REMOVE)));
+        assert!(offered_saved.iter().any(|r| r.id() == Some(AUTO_WRITABLE_ADD)));
+        assert!(!outside_rule_rows_for(&[], true).is_empty());
     }
 }

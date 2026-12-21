@@ -458,6 +458,14 @@ pub struct LearnedWindow {
     pub window: u64,
 }
 
+/// A saved rule that allows one command prefix to run outside auto mode's sandbox.
+/// Separate from ordinary allow rules (`Rule`) and created only from a refusal card.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OutsideRule {
+    pub folder: Option<String>,
+    pub pattern: String,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Default)]
 pub struct NativeAgent {
     /// Endpoint and model for tool-free goal reviews. None follows the tab.
@@ -466,6 +474,11 @@ pub struct NativeAgent {
     /// Context limits learned from provider refusals, stored apart from `Model.context_window`.
     pub learned_windows: Vec<LearnedWindow>,
     pub rules: Vec<Rule>,
+    /// Separate saved rules allowing specific non-shell command prefixes outside auto mode's sandbox.
+    pub outside_sandbox_rules: Vec<OutsideRule>,
+    /// Extra folders (such as external build caches) that auto mode may also write to.
+    /// Empty by default; each entry is validated before saving and before launch.
+    pub auto_writable: Vec<String>,
     pub mcp: Vec<McpServer>,
     /// OpenCode's servers were read into `mcp` once; they are not read again.
     pub mcp_imported: bool,
@@ -768,10 +781,42 @@ impl NativeAgent {
                 });
             }
         }
+        let mut auto_writable: Vec<String> = Vec::new();
+        for f in v["autoWritable"].as_array().into_iter().flatten().take(64) {
+            let Some(raw) = f.as_str().map(str::trim).filter(|s| !s.is_empty() && s.len() <= MAX_PATTERN) else {
+                continue;
+            };
+            if !std::path::Path::new(raw).is_absolute() {
+                continue;
+            }
+            let key = crate::sessions::folder_key(std::path::Path::new(raw));
+            if !auto_writable.iter().any(|existing| crate::sessions::folder_key(std::path::Path::new(existing)) == key)
+            {
+                auto_writable.push(raw.to_owned());
+            }
+        }
+        let mut outside_sandbox_rules: Vec<OutsideRule> = Vec::new();
+        for r in v["outsideSandboxRules"].as_array().into_iter().flatten().take(MAX_RULES) {
+            let Some(pattern) =
+                r["pattern"].as_str().map(str::trim).filter(|p| !p.is_empty() && p.len() <= MAX_PATTERN)
+            else {
+                continue;
+            };
+            let folder = r["folder"].as_str().filter(|f| std::path::Path::new(f).is_absolute()).map(str::to_owned);
+            if r["folder"].is_string() && folder.is_none() {
+                continue;
+            }
+            let rule = OutsideRule { folder, pattern: pattern.to_owned() };
+            if !outside_sandbox_rules.contains(&rule) {
+                outside_sandbox_rules.push(rule);
+            }
+        }
         NativeAgent {
             endpoints,
             learned_windows,
             rules,
+            outside_sandbox_rules,
+            auto_writable,
             mcp,
             mcp_imported: v["mcpImported"] == true,
             mcp_allowed,
@@ -894,6 +939,16 @@ impl NativeAgent {
         (commands, paths)
     }
 
+    /// Saved "always run outside the sandbox" command prefixes that apply to `folder`.
+    pub fn outside_sandbox_rules_for(&self, folder: &std::path::Path) -> Vec<String> {
+        let key = crate::sessions::folder_key(folder);
+        self.outside_sandbox_rules
+            .iter()
+            .filter(|r| r.folder.as_deref().is_none_or(|f| crate::sessions::folder_key(std::path::Path::new(f)) == key))
+            .map(|r| r.pattern.clone())
+            .collect()
+    }
+
     pub(super) fn json(&self) -> Value {
         let endpoints: Vec<Value> = self
             .endpoints
@@ -972,8 +1027,11 @@ impl NativeAgent {
             .iter()
             .map(|p| json!({"name": p.name, "kind": p.kind.name(), "baseUrl": p.base_url, "keyEnv": p.key_env}))
             .collect();
+        let outside_rules: Vec<Value> =
+            self.outside_sandbox_rules.iter().map(|r| json!({"folder": r.folder, "pattern": r.pattern})).collect();
         json!({
-            "endpoints": endpoints, "learnedWindows": learned, "rules": rules, "mcp": mcp,
+            "endpoints": endpoints, "learnedWindows": learned, "rules": rules,
+            "outsideSandboxRules": outside_rules, "autoWritable": self.auto_writable, "mcp": mcp,
             "mcpImported": self.mcp_imported, "mcpAllowed": allowed, "chatgptHostId": self.chatgpt_host_id,
             "search": search, "searchDefault": self.search_default, "goalReviewer": self.goal_reviewer,
         })

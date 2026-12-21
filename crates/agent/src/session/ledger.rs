@@ -855,13 +855,10 @@ fn explicit_close_drains_exited_command_off_thread_and_checkpoints_busy_tab() {
     }
     s.close();
     // Late registration after close() must be refused and not leak a running command.
+    let cx = s.inner.tools.context();
+    let gate = crate::tools::shells::LaunchGate::new(cx, cx.shells.stop_epoch(), None, None, None);
     assert!(
-        s.inner
-            .tools
-            .context()
-            .shells
-            .start(s.inner.tools.context(), "late", "echo late", None, bash::shell("echo late"), false, None)
-            .is_err(),
+        cx.shells.start(cx, "late", "echo late", None, bash::shell("echo late"), None, &gate).is_err(),
         "late shell registration after Session::close() must be refused"
     );
     crate::tools::shells::wait_closing(Duration::from_secs(5));
