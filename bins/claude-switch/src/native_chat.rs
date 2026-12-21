@@ -70,6 +70,9 @@ type ModelLookup = mdshared_app::job::Job<Vec<ModelInfo>>;
 
 /// What the tab reads of its chat without the pane: the context in use and how the last turn
 /// ended, for the handover point (N8).
+/// A saved "Always" approval queued from the agent thread: `(kind, patterns, optional server fingerprint)`.
+pub type PendingRule = (NativeRuleKind, Vec<String>, Option<String>);
+
 #[derive(Default)]
 pub struct Meter {
     pub(crate) limit: Mutex<limit::Limit>,
@@ -91,7 +94,7 @@ pub struct Meter {
     pub jobs: std::sync::atomic::AtomicBool,
     /// Rules added to this session awaiting persistence by the window.
     /// Rules saved by "Always" in this tab: `(kind, patterns, optional_mcp_fingerprint)` (B20).
-    pub always: Mutex<Vec<(NativeRuleKind, Vec<String>, Option<String>)>>,
+    pub always: Mutex<Vec<PendingRule>>,
     /// Revisit the next batch even if a switch changed between approval and event delivery.
     pub rules_changed: std::sync::atomic::AtomicBool,
     /// The model and effort the picker chose; the window moves the tab to it once its turn is

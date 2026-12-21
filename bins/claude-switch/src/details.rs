@@ -59,9 +59,11 @@ pub fn draw(st: &mut AppState, p: &mut Painter, area: Rect) {
     let offset = st.details_scroll.offset;
     let mut y = area.y + 22.0 - offset;
     if s.is_native() {
-        let running = st.row_flags(&s).running;
-        let frame = if running { crate::scout_icon::Frame::Reduced } else { crate::scout_icon::Frame::Idle };
-        crate::scout_icon::draw(p, Rect::new(x, y - 8.0, 16.0, 16.0), pal.page, frame);
+        let working = st.row_flags(&s).working;
+        let icon_rect = Rect::new(x, y - 8.0, 16.0, 16.0);
+        let visible = st.dialog.is_none() && st.palette.is_none();
+        let frame = st.tabs.activity.scout_frame(working, visible, icon_rect);
+        crate::scout_icon::draw(p, icon_rect, pal.page, frame);
         p.text(Face::Semibold, 12.0, x + 22.0, y, "Native agent", pal.accent, (w - 22.0).max(0.0));
         y += 20.0;
     }
@@ -87,12 +89,8 @@ pub fn draw(st: &mut AppState, p: &mut Painter, area: Rect) {
                 // Only infer an endpoint for legacy history when EXACTLY ONE configured endpoint
                 // offers the model; never guess the first configured service (B17).
                 s.model.as_deref().and_then(|m| {
-                    let mut matches = st
-                        .config
-                        .native_agent
-                        .endpoints
-                        .iter()
-                        .filter(|e| e.models.iter().any(|x| x.id == m));
+                    let mut matches =
+                        st.config.native_agent.endpoints.iter().filter(|e| e.models.iter().any(|x| x.id == m));
                     let first = matches.next()?;
                     matches.next().is_none().then(|| first.name.clone())
                 })

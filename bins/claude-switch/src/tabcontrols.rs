@@ -427,12 +427,20 @@ impl AppState {
                 .map(|a| crate::auto_handover::account_limits(&a.cli_dir, model))
                 .unwrap_or_default()
         };
-        let window = if is_native {
-            let native_window =
-                tab.opencode_chat.as_ref().and_then(|p| p.attention_status()).and_then(|s| s.panels.context.limit);
-            claude_switch_agent::config::effective_window(native_window)
+        let native_window = is_native.then(|| {
+            tab.opencode_chat.as_ref().and_then(|p| p.attention_status()).and_then(|s| s.panels.context.limit)
+        });
+        let window = if let Some(nw) = native_window {
+            claude_switch_agent::config::effective_window(nw)
         } else {
             crate::auto_handover::model_window(model, context, &limits)
+        };
+        let threshold_at = |pt: HardPoint| -> u64 {
+            if is_native {
+                claude_switch_agent::compaction::threshold(pt, Some(window)).unwrap_or(window)
+            } else {
+                crate::auto_handover::point(model, context, &limits, pt).1
+            }
         };
         let window_label = crate::auto_handover::tokens_label(window);
         let model_name =
@@ -452,7 +460,7 @@ impl AppState {
             let short = crate::auto_handover::point_short_label(global);
             match global {
                 HardPoint::Tokens(t) => {
-                    let (_, capped) = crate::auto_handover::point(model, context, &limits, global);
+                    let capped = threshold_at(global);
                     if t > capped {
                         format!("{short}, stops at {}", crate::auto_handover::tokens_label(capped))
                     } else {
@@ -476,7 +484,7 @@ impl AppState {
                         saw_tokens = true;
                         items.push(Item::new(HANDOVER_MENU_HEADING, "A fixed number of tokens").sep().heading());
                     }
-                    let (_, at) = crate::auto_handover::point(model, context, &limits, point);
+                    let at = threshold_at(point);
                     let hint = if t > at {
                         format!("stops at {}", crate::auto_handover::tokens_label(at))
                     } else {
@@ -499,7 +507,7 @@ impl AppState {
                                 .heading(),
                         );
                     }
-                    let (_, at) = crate::auto_handover::point(model, context, &limits, point);
+                    let at = threshold_at(point);
                     items.push(
                         Item::new(item_id, format!("{p}% of {model_possessive} context"))
                             .text_hint(crate::auto_handover::tokens_label(at))
@@ -508,7 +516,7 @@ impl AppState {
                     );
                 }
                 HardPoint::Claude => {
-                    let (_, at) = crate::auto_handover::point(model, context, &limits, HardPoint::Claude);
+                    let at = threshold_at(HardPoint::Claude);
                     items.push(
                         Item::new(item_id, "Just before Claude Code would compact")
                             .text_hint(crate::auto_handover::tokens_label(at))

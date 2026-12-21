@@ -488,6 +488,128 @@ impl State {
 }
 
 impl History {
+    /// Copies a native transcript's effective conversation history (replaying any `cut` and
+    /// `replace` operations, omitting live work ledgers and undone turns) into a new session file
+    /// under its own exclusive writer lock. Refuses to overwrite an existing destination (L4).
+    pub fn copy_effective(
+        source: &Path,
+        target: &Path,
+        session_id: &str,
+        parent_session_id: &str,
+        cwd: &Path,
+        fallback_model: Option<&str>,
+    ) -> io::Result<()> {
+        let dir = target.parent().ok_or_else(|| io::Error::other("The copy has no history folder."))?;
+        std::fs::create_dir_all(dir)?;
+        // Acquire the destination's own writer lock before touching the destination path so
+        // unsupported-lock filesystems fail closed and concurrent writers are excluded.
+        let _writer_lock = LockedWriter::acquire(target)?;
+        if target.exists() {
+            return Err(io::Error::new(io::ErrorKind::AlreadyExists, "The copy destination already exists."));
+        }
+        let mut src = File::open(source)?;
+        let mut work = Vec::new();
+        let mut users = 0;
+        let mut calls = [0; 4];
+        let mut digest = ring::digest::Context::new(&ring::digest::SHA256);
+        let loaded = read(&mut src, &mut work, &mut users, &mut calls, &mut digest, source, false)?;
+
+        // Extract latest model and endpoint metadata from the source journal so the copy keeps
+        // its endpoint identity (B17) without guessing.
+        let mut model = fallback_model.unwrap_or_default().to_owned();
+        let mut endpoint_name: Option<String> = None;
+        let mut endpoint_id: Option<String> = None;
+        src.rewind()?;
+        for line in BufReader::new(&src).lines() {
+            let Ok(line) = line else { break };
+            let Ok(val) = serde_json::from_str::<Value>(&line) else { continue };
+            if let Some(m) = val["message"]["model"].as_str().filter(|m| !m.is_empty()) {
+                model = m.to_owned();
+            }
+            if let Some(ep) = val["nativeEndpoint"].as_str().filter(|s| !s.is_empty()) {
+                endpoint_name = Some(ep.to_owned());
+            }
+            if let Some(eid) = val["nativeEndpointId"].as_str().filter(|s| !s.is_empty()) {
+                endpoint_id = Some(eid.to_owned());
+            }
+        }
+
+        let temporary = dir.join(format!(".copy-{}.tmp", uuid::Uuid::new_v4()));
+        let mut output = OpenOptions::new().write(true).create_new(true).open(&temporary)?;
+        let cwd_str = cwd.to_string_lossy().into_owned();
+        let result = (|| {
+            if let Some((date, branch)) = &loaded.environment {
+                let mut env_rec = json!({
+                    "type": OWN_TYPE,
+                    "op": "initial-environment",
+                    "date": date,
+                    "branch": branch,
+                    "sessionId": session_id,
+                    "parentSessionId": parent_session_id,
+                });
+                if let Some(name) = &endpoint_name {
+                    env_rec["nativeEndpoint"] = json!(name);
+                }
+                if let Some(id) = &endpoint_id {
+                    env_rec["nativeEndpointId"] = json!(id);
+                }
+                serde_json::to_writer(&mut output, &env_rec).map_err(io::Error::other)?;
+                output.write_all(b"\n")?;
+            } else if endpoint_name.is_some() || endpoint_id.is_some() {
+                let mut env_rec = json!({
+                    "type": OWN_TYPE,
+                    "op": "initial-environment",
+                    "date": now().split('T').next().unwrap_or_default(),
+                    "branch": Value::Null,
+                    "sessionId": session_id,
+                    "parentSessionId": parent_session_id,
+                });
+                if let Some(name) = &endpoint_name {
+                    env_rec["nativeEndpoint"] = json!(name);
+                }
+                if let Some(id) = &endpoint_id {
+                    env_rec["nativeEndpointId"] = json!(id);
+                }
+                serde_json::to_writer(&mut output, &env_rec).map_err(io::Error::other)?;
+                output.write_all(b"\n")?;
+            }
+            let mut parent_uuid: Option<String> = None;
+            for msg in loaded.conversation.messages() {
+                let uuid = uuid::Uuid::new_v4().to_string();
+                let rec = format_record(
+                    session_id,
+                    &cwd_str,
+                    &model,
+                    endpoint_name.as_deref(),
+                    endpoint_id.as_deref(),
+                    msg,
+                    None,
+                    &uuid,
+                    parent_uuid.as_deref(),
+                );
+                serde_json::to_writer(&mut output, &rec).map_err(io::Error::other)?;
+                output.write_all(b"\n")?;
+                parent_uuid = Some(uuid);
+            }
+            serde_json::to_writer(
+                &mut output,
+                &json!({
+                    "type": OWN_TYPE,
+                    "op": FORK_PREFIX,
+                    "sessionId": session_id,
+                    "parentSessionId": parent_session_id,
+                }),
+            )
+            .map_err(io::Error::other)?;
+            output.write_all(b"\n")?;
+            output.sync_all()
+        })();
+        drop(output);
+        let result = result.and_then(|()| std::fs::hard_link(&temporary, target));
+        let _ = std::fs::remove_file(temporary);
+        result
+    }
+
     /// Copies the journal up to the selected prompt, using the history as it was when that
     /// prompt arrived. A later compaction or undo must not rewrite the new session's prefix.
     pub fn fork_before(source: &Path, target: &Path, session: &str, prompt: &str) -> io::Result<()> {
@@ -1016,66 +1138,91 @@ impl History {
     }
 
     fn record(&self, message: &Message, usage: Option<&ProviderUsage>, uuid: &str, parent: Option<&str>) -> Value {
-        let mut native = serde_json::to_value(message).expect("a message serializes");
-        let native_obj = native.as_object_mut().unwrap();
-        let timestamp = timestamp(message.created);
-        let hidden = !message.metadata.user_visible || !message.metadata.agent_visible;
-        let error = message.content.iter().any(|c| matches!(c, MessageContent::Error(_)));
-        if hidden {
-            return json!({"type": OWN_TYPE, "uuid": uuid, "parentUuid": parent, "timestamp": timestamp,
-                          "sessionId": self.session_id, "native": native});
-        }
-        let mut blocks = Vec::new();
-        let mut kept = Vec::new();
-        for content in &message.content {
-            match claude_block(content) {
-                Some(block) => {
-                    kept.push(json!({"cc": blocks.len()}));
-                    blocks.push(block);
-                }
-                None => kept.push(serde_json::to_value(content).expect("content serializes")),
-            }
-        }
-        native_obj.insert("content".into(), Value::Array(kept));
-        let role = if message.role == Role::Assistant { "assistant" } else { "user" };
-        let mut body = json!({"role": role, "content": blocks});
-        if error {
-            // Claude Code's own shape for a failed call, which its readers skip as an answer.
-            let text: Vec<String> =
-                message.content.iter().filter_map(|c| c.as_error().map(|e| e.message.clone())).collect();
-            body["content"] = json!([{"type": "text", "text": format!("API Error: {}", text.join("\n"))}]);
-        }
-        if role == "assistant" {
-            body["model"] = json!(self.model);
-            if let Some(id) = &message.id {
-                body["id"] = json!(id);
-            }
-            if let Some(u) = usage.filter(|u| crate::event::counted(u)) {
-                body["usage"] = claude_usage(u);
-            }
-        }
-        let mut record = json!({
-            "type": role, "uuid": uuid, "parentUuid": parent, "timestamp": timestamp,
-            "sessionId": self.session_id, "cwd": self.cwd, "isSidechain": false, "userType": "external",
-            "version": "claude-switch-native", "message": body, "native": native,
-        });
-        if role == "assistant" {
-            if let Some(name) = &self.endpoint_name {
-                record["nativeEndpoint"] = json!(name);
-            }
-            if let Some(id) = &self.endpoint_id {
-                record["nativeEndpointId"] = json!(id);
-            }
-        }
-        if crate::news::is_news(message) {
-            // As Claude Code marks one: Switch's readers do not take it for the user's words.
-            record["origin"] = json!({"kind": "task-notification"});
-        }
-        if error {
-            record["isApiErrorMessage"] = json!(true);
-        }
-        record
+        format_record(
+            &self.session_id,
+            &self.cwd,
+            &self.model,
+            self.endpoint_name.as_deref(),
+            self.endpoint_id.as_deref(),
+            message,
+            usage,
+            uuid,
+            parent,
+        )
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn format_record(
+    session_id: &str,
+    cwd: &str,
+    model: &str,
+    endpoint_name: Option<&str>,
+    endpoint_id: Option<&str>,
+    message: &Message,
+    usage: Option<&ProviderUsage>,
+    uuid: &str,
+    parent: Option<&str>,
+) -> Value {
+    let mut native = serde_json::to_value(message).expect("a message serializes");
+    let native_obj = native.as_object_mut().unwrap();
+    let timestamp = timestamp(message.created);
+    let hidden = !message.metadata.user_visible || !message.metadata.agent_visible;
+    let error = message.content.iter().any(|c| matches!(c, MessageContent::Error(_)));
+    if hidden {
+        return json!({"type": OWN_TYPE, "uuid": uuid, "parentUuid": parent, "timestamp": timestamp,
+                      "sessionId": session_id, "native": native});
+    }
+    let mut blocks = Vec::new();
+    let mut kept = Vec::new();
+    for content in &message.content {
+        match claude_block(content) {
+            Some(block) => {
+                kept.push(json!({"cc": blocks.len()}));
+                blocks.push(block);
+            }
+            None => kept.push(serde_json::to_value(content).expect("content serializes")),
+        }
+    }
+    native_obj.insert("content".into(), Value::Array(kept));
+    let role = if message.role == Role::Assistant { "assistant" } else { "user" };
+    let mut body = json!({"role": role, "content": blocks});
+    if error {
+        // Claude Code's own shape for a failed call, which its readers skip as an answer.
+        let text: Vec<String> =
+            message.content.iter().filter_map(|c| c.as_error().map(|e| e.message.clone())).collect();
+        body["content"] = json!([{"type": "text", "text": format!("API Error: {}", text.join("\n"))}]);
+    }
+    if role == "assistant" {
+        body["model"] = json!(model);
+        if let Some(id) = &message.id {
+            body["id"] = json!(id);
+        }
+        if let Some(u) = usage.filter(|u| crate::event::counted(u)) {
+            body["usage"] = claude_usage(u);
+        }
+    }
+    let mut record = json!({
+        "type": role, "uuid": uuid, "parentUuid": parent, "timestamp": timestamp,
+        "sessionId": session_id, "cwd": cwd, "isSidechain": false, "userType": "external",
+        "version": "claude-switch-native", "message": body, "native": native,
+    });
+    if role == "assistant" {
+        if let Some(name) = endpoint_name {
+            record["nativeEndpoint"] = json!(name);
+        }
+        if let Some(id) = endpoint_id {
+            record["nativeEndpointId"] = json!(id);
+        }
+    }
+    if crate::news::is_news(message) {
+        // As Claude Code marks one: Switch's readers do not take it for the user's words.
+        record["origin"] = json!({"kind": "task-notification"});
+    }
+    if error {
+        record["isApiErrorMessage"] = json!(true);
+    }
+    record
 }
 
 fn now() -> String {
@@ -2056,6 +2203,55 @@ mod admission_tests {
         assert_eq!(history.current(), Current::Same, "the confirmed time is ours: nothing is compared again");
         assert!(history.state.lock().unwrap().verification.is_none());
         drop(history);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// L4: `History::copy_effective` copies only effective conversation history (excluding undone
+    /// `cut` turns and live `work` ledgers), preserves `initial-environment` and endpoint identity,
+    /// writes under a fresh session ID and its own lock, and refuses to overwrite an existing file.
+    #[test]
+    fn l4_copy_effective_excludes_undone_turns_preserves_metadata_and_refuses_existing() {
+        let dir = std::env::temp_dir().join(format!("cs-history-copy-{}", uuid::Uuid::new_v4()));
+        let src = dir.join("ses_orig.jsonl");
+        let dst = dir.join("ses_copy.jsonl");
+        let (history, _) = History::open(&src, "ses_orig", &dir, "claude-sonnet-4-6", Default::default()).unwrap();
+        let history = history.with_endpoint(Some("MyGateway".into()), Some("ep_fp_123".into()));
+        let mut env = crate::prompt::Environment {
+            date: "2026-12-21".into(),
+            branch: Some("feat/copy-test".into()),
+            ..crate::prompt::Environment::here(&dir)
+        };
+        history.remember_environment(&mut env).unwrap();
+
+        let kept_u = Message::user().with_id("u_keep").with_text("Keep this prompt");
+        let kept_a = Message::assistant().with_id("a_keep").with_text("Keep this reply");
+        let undone_u = Message::user().with_id("u_drop").with_text("Secret undone prompt");
+        let undone_a = Message::assistant().with_id("a_drop").with_text("Secret undone reply");
+        history.message(&kept_u, None).unwrap();
+        history.message(&kept_a, None).unwrap();
+        history.message(&undone_u, None).unwrap();
+        history.message(&undone_a, None).unwrap();
+        history.cut("u_drop").unwrap();
+        drop(history);
+
+        History::copy_effective(&src, &dst, "ses_copy", "ses_orig", &dir, Some("claude-sonnet-4-6")).unwrap();
+        // Refuses overwriting an existing destination.
+        assert!(History::copy_effective(&src, &dst, "ses_copy", "ses_orig", &dir, Some("claude-sonnet-4-6")).is_err());
+
+        let raw = std::fs::read_to_string(&dst).unwrap();
+        assert!(raw.contains("Keep this prompt"));
+        assert!(raw.contains("Keep this reply"));
+        assert!(!raw.contains("Secret undone prompt"), "undone turns must not be copied");
+        assert!(!raw.contains("Secret undone reply"), "undone replies must not be copied");
+        assert!(raw.contains("feat/copy-test"), "branch metadata must survive copy");
+        assert!(raw.contains("MyGateway"), "endpoint name must survive copy");
+        assert!(raw.contains("ep_fp_123"), "endpoint id must survive copy");
+        assert!(raw.contains("\"parentSessionId\":\"ses_orig\""), "parent link must be recorded");
+
+        // The copy opens cleanly with its own independent writer lock and exact effective turns.
+        let (copy_hist, conv) = History::open(&dst, "ses_copy", &dir, "claude-sonnet-4-6", Default::default()).unwrap();
+        assert_eq!(conv.messages().len(), 2);
+        drop(copy_hist);
         std::fs::remove_dir_all(dir).unwrap();
     }
 }

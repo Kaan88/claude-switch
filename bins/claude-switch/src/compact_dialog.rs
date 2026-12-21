@@ -120,6 +120,10 @@ pub struct Cache {
     /// Handovers left unopened by an earlier run were looked for (once, after the first scan).
     pub unopened_offered: bool,
     pub history: Option<(String, Vec<PathBuf>)>,
+    /// Handover history listing running off the window thread (L11).
+    pub(crate) history_job: Option<(String, Job<Option<Vec<PathBuf>>>)>,
+    /// Precomputed source-prefix SHA-256 coverage boundary from `Compact::load`'s worker (L11).
+    pub(crate) prepared_coverage: Option<(String, claude_switch_core::handed_over::Coverage)>,
     /// Settings › Handovers' agent choice: (name, label), read when that page opens.
     pub settings_agents: Vec<(String, String)>,
     pub auto: crate::auto_handover::Watcher,
@@ -131,7 +135,11 @@ pub struct Cache {
 }
 
 pub(crate) enum Update {
-    Loaded(Option<std::sync::Arc<compact::Handover>>, Result<Vec<String>, String>),
+    Loaded(
+        Option<std::sync::Arc<compact::Handover>>,
+        Option<claude_switch_core::handed_over::Coverage>,
+        Result<Vec<String>, String>,
+    ),
     Preview(String),
     Agents(String, Vec<agents::Agent>),
 }
@@ -345,10 +353,31 @@ impl AppState {
     }
 
     pub fn load_handover_history(&mut self, id: &str) {
-        self.compact.history = match &self.source {
-            Source::Real(roots) => compact::list(roots, id).ok().map(|files| (id.into(), files)),
-            Source::Demo => None,
-        };
+        if let Some((_, old)) = self.compact.history_job.take() {
+            old.cancel();
+        }
+        match &self.source {
+            Source::Real(roots) => {
+                // Keep cached result if we already listed this session id; otherwise list off the
+                // window thread so selecting sessions never blocks input on cold storage (L11).
+                if self.compact.history.as_ref().is_some_and(|(cached, _)| cached == id) {
+                    return;
+                }
+                self.compact.history = None;
+                let roots = roots.clone();
+                let target = id.to_owned();
+                let target_for_worker = target.clone();
+                if let Ok(job) = Job::start(self.wake_fn(), move |cancel, _| {
+                    if cancel.cancelled() {
+                        return None;
+                    }
+                    compact::list(&roots, &target_for_worker).ok()
+                }) {
+                    self.compact.history_job = Some((target, job));
+                }
+            }
+            Source::Demo => self.compact.history = None,
+        }
     }
 
     pub fn ask_compact(&mut self, history: bool) {
@@ -479,6 +508,22 @@ impl AppState {
 
     pub fn take_compact_jobs(&mut self) -> bool {
         let mut changed = false;
+        if let Some((id, job)) = &self.compact.history_job {
+            match poll_job(job) {
+                PollJob::Done(files) => {
+                    let id = id.clone();
+                    self.compact.history_job = None;
+                    if self.selected.as_deref() == Some(id.as_str()) {
+                        self.compact.history = files.map(|f| (id, f));
+                        changed = true;
+                    }
+                }
+                PollJob::Panicked => {
+                    self.compact.history_job = None;
+                }
+                PollJob::Pending => {}
+            }
+        }
         if let Some(job) = &self.compact.offers_job {
             match poll_job(job) {
                 PollJob::Done(offers) => {
@@ -556,7 +601,10 @@ impl Compact {
         let suggested_name = names::suggest(&name);
         let mut new_name = crate::fieldmouse::undoable();
         new_name.set_text(&suggested_name);
-        let session_agent = claude_switch_core::sessions::agent_setting(&session.file);
+        // Claude Code `agent-setting` scans up to 64 MiB and only applies to Claude transcripts;
+        // skip it completely for native sessions (L11).
+        let session_agent =
+            if session.is_native() { None } else { claude_switch_core::sessions::agent_setting(&session.file) };
         let native_targets: Vec<(String, String)> = st
             .config
             .native_agent
@@ -696,21 +744,27 @@ impl Compact {
         let models = (!refresh).then(|| st.compact.models.clone()).flatten();
         self.message = None;
         self.job = Job::start(st.wake_fn(), move |cancel, _| {
-            let data = if read {
-                Some(
-                    compact::Handover::read_cancel(session, name, || cancel.cancelled())
-                        .map(|data| data.with_goal(goal.as_deref()))
-                        .map(std::sync::Arc::new)
-                        .map_err(|e| format!("Could not read the transcript: {e}"))?,
-                )
+            let (data, coverage) = if read {
+                let path = session.file.clone();
+                let data = compact::Handover::read_cancel(session, name, || cancel.cancelled())
+                    .map(|data| data.with_goal(goal.as_deref()))
+                    .map(std::sync::Arc::new)
+                    .map_err(|e| format!("Could not read the transcript: {e}"))?;
+                // Precompute source-prefix SHA-256 coverage off the window thread (L11).
+                let coverage = if cancel.cancelled() {
+                    None
+                } else {
+                    claude_switch_core::handed_over::Coverage::capture(&path, data.basis(), "", false)
+                };
+                (Some(data), coverage)
             } else {
-                None
+                (None, None)
             };
             let models = match program {
                 Some(program) => models.map_or_else(|| runner::list(&program, || cancel.cancelled()), Ok),
                 None => Ok(Vec::new()),
             };
-            Ok(Update::Loaded(data, models))
+            Ok(Update::Loaded(data, coverage, models))
         })
         .map_err(|_| self.error("Could not start the handover worker.".into()))
         .ok();
@@ -718,7 +772,10 @@ impl Compact {
 
     fn apply(&mut self, st: &mut AppState, result: Result<Update, String>) {
         match result {
-            Ok(Update::Loaded(data, models)) => {
+            Ok(Update::Loaded(data, coverage, models)) => {
+                if let Some(cov) = coverage {
+                    st.compact.prepared_coverage = Some((self.session.id.clone(), cov));
+                }
                 if let Some(data) = data {
                     let picked = data.chosen_focus(&st.config.compact);
                     self.focus.set(picked.1.clone());

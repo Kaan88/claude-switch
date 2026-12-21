@@ -107,7 +107,7 @@ struct Retry {
 }
 
 impl Live {
-    fn writing(&self) -> bool {
+    pub(crate) fn writing(&self) -> bool {
         self.handover.is_some() || self.compaction.is_some()
     }
 
@@ -323,6 +323,7 @@ impl AppState {
         (rules, dropped)
     }
 
+    #[cfg(test)]
     pub(crate) fn native_rules(&self, folder: &Path, native: &NativeTab) -> claude_switch_agent::rules::Rules {
         self.native_rules_checked(folder, native).0
     }
@@ -334,9 +335,10 @@ impl AppState {
         let mut uniq = dropped;
         uniq.sort();
         uniq.dedup();
-        self.config.native_agent.rules.retain(|r| {
-            !(r.kind == NativeRuleKind::Command && claude_switch_agent::rules::runs_anything(&r.pattern))
-        });
+        self.config
+            .native_agent
+            .rules
+            .retain(|r| !(r.kind == NativeRuleKind::Command && claude_switch_agent::rules::runs_anything(&r.pattern)));
         self.save_config();
         self.warn(
             "Dropped unsafe saved command rules",
@@ -381,12 +383,8 @@ impl AppState {
                     {
                         continue;
                     }
-                    let rule = NativeRule {
-                        folder: Some(folder.to_owned()),
-                        kind,
-                        pattern,
-                        fingerprint: fingerprint.clone(),
-                    };
+                    let rule =
+                        NativeRule { folder: Some(folder.to_owned()), kind, pattern, fingerprint: fingerprint.clone() };
                     if !self.config.native_agent.rules.contains(&rule) {
                         self.config.native_agent.rules.push(rule);
                         added = true;
@@ -869,10 +867,9 @@ impl AppState {
         };
         // Snapshot the source goal without clearing it yet: ownership transfers ONLY after
         // verified handover delivery in `complete_handover_delivery` (B14, B15).
-        let carried_goal = self.current_session_goal(&session.id).map(|text| crate::compact_open::CarriedGoal {
-            source_goal_at_launch: text.clone(),
-            text,
-        });
+        let carried_goal = self
+            .current_session_goal(&session.id)
+            .map(|text| crate::compact_open::CarriedGoal { source_goal_at_launch: text.clone(), text });
         let id = self.open_native_agent_tab(&session.cwd, Some(preset), Some(text.into()))?;
         if let crate::source::Source::Real(roots) = &self.source {
             let pin_file = claude_switch_core::config::native_history(roots, &session.cwd, &new_id);
@@ -1065,7 +1062,11 @@ enum EndpointResolution {
 }
 
 impl AppState {
-    fn recorded_native_identity(&self, folder: &Path, session: &str) -> (Option<String>, Option<String>, Option<String>) {
+    fn recorded_native_identity(
+        &self,
+        folder: &Path,
+        session: &str,
+    ) -> (Option<String>, Option<String>, Option<String>) {
         if let Some(&i) = self.by_id.get(session) {
             let s = &self.sessions[i];
             if s.endpoint.is_some() || s.endpoint_id.is_some() || s.model.is_some() {
@@ -1109,10 +1110,7 @@ impl AppState {
             if !matching.is_empty() {
                 return matching;
             }
-            endpoints
-                .iter()
-                .flat_map(|e| e.models.iter().map(move |m| (e.name.clone(), m.id.clone())))
-                .collect()
+            endpoints.iter().flat_map(|e| e.models.iter().map(move |m| (e.name.clone(), m.id.clone()))).collect()
         };
 
         // 1. Transcript recorded its endpoint identity: verify it still exists, points to the
@@ -1137,7 +1135,9 @@ impl AppState {
                 return EndpointResolution::Ask { reason, candidates: all_candidates(model.as_deref()) };
             }
             return EndpointResolution::Ask {
-                reason: format!("Original endpoint \u{201c}{ep_name}\u{201d} is no longer configured. Choose an endpoint:"),
+                reason: format!(
+                    "Original endpoint \u{201c}{ep_name}\u{201d} is no longer configured. Choose an endpoint:"
+                ),
                 candidates: all_candidates(model.as_deref()),
             };
         }
@@ -1150,7 +1150,9 @@ impl AppState {
                 return EndpointResolution::Exact(matching[0].name.clone(), m.to_owned());
             }
             let reason = if matching.len() > 1 {
-                format!("Multiple endpoints offer \u{201c}{m}\u{201d} and this history has no recorded endpoint. Choose one:")
+                format!(
+                    "Multiple endpoints offer \u{201c}{m}\u{201d} and this history has no recorded endpoint. Choose one:"
+                )
             } else {
                 format!("No configured endpoint lists \u{201c}{m}\u{201d}. Choose an endpoint:")
             };
@@ -1267,7 +1269,9 @@ impl AppState {
         sync_open: bool,
     ) -> Result<u64, String> {
         if self.ambiguous_ids.contains(&session.to_ascii_lowercase()) {
-            return Err("Multiple native transcripts share this session id. Resolve the duplicate before opening.".into());
+            return Err(
+                "Multiple native transcripts share this session id. Resolve the duplicate before opening.".into()
+            );
         }
         if let crate::source::Source::Real(roots) = &self.source {
             let (ambiguous, partial) = claude_switch_core::sessions::ambiguous_native_ids(roots);
@@ -1288,18 +1292,11 @@ impl AppState {
                 }
                 let mut items = vec![mdshared_ui::menu::Item::new(NATIVE_ENDPOINT_HEADER, &reason).enabled(false)];
                 for (i, (ep, m)) in candidates.iter().enumerate() {
-                    items.push(mdshared_ui::menu::Item::new(
-                        NATIVE_ENDPOINT_BASE + i as u32,
-                        format!("{ep} · {m}"),
-                    ));
+                    items.push(mdshared_ui::menu::Item::new(NATIVE_ENDPOINT_BASE + i as u32, format!("{ep} · {m}")));
                 }
                 let anchor = mdshared_ui::gfx::Rect::new(self.mouse.0, self.mouse.1, 0.0, 0.0);
-                self.pending_native_endpoint = Some(PendingNativeEndpoint {
-                    folder: folder.to_path_buf(),
-                    session,
-                    candidates,
-                    sync_open,
-                });
+                self.pending_native_endpoint =
+                    Some(PendingNativeEndpoint { folder: folder.to_path_buf(), session, candidates, sync_open });
                 self.menu = Some((
                     crate::state::MenuKind::NativeEndpoint,
                     mdshared_ui::menu::Menu::new(items, 0.0, 0.0, false).around(anchor),
@@ -1356,6 +1353,107 @@ impl AppState {
                     pane.session_chosen();
                 }
             }
+        }
+    }
+
+    /// Opens a copy of a native session from history: creates a fresh `ses_...` id with the
+    /// source's effective conversation history (replaying undo/compaction, omitting live work),
+    /// writes it under its own writer lock, records parent lineage, and opens it in a native tab (L4).
+    pub fn copy_native_session(&mut self, now: Instant, id: &str) {
+        let Some(source) = self.by_id.get(id).and_then(|&i| self.sessions.get(i)).filter(|s| s.is_native()).cloned()
+        else {
+            return;
+        };
+        if self.ambiguous_ids.contains(&id.to_ascii_lowercase()) {
+            self.warn(
+                "Could not copy session",
+                "Multiple native transcripts share this session id. Nothing was copied.".into(),
+            );
+            return;
+        }
+        let title = self.title_of(&source).to_owned();
+        let copy_title = format!("{title} · copy");
+        let new_id = crate::opencode_chat::new_session_id();
+        if self.source.is_demo() {
+            let mut copy = source.clone();
+            copy.id = new_id.clone();
+            copy.title = copy_title.clone();
+            copy.grouping.parent = Some(source.id.clone());
+            self.marks.set_parent(&new_id, &source.id);
+            self.marks.rename(&new_id, &copy.file, &copy_title);
+            self.sessions.insert(0, copy);
+            self.by_id = self.sessions.iter().enumerate().map(|(i, s)| (s.id.clone(), i)).collect();
+            self.rebuild_view();
+            if let Err(why) = self.open_native_session(&source.cwd, new_id, source.model) {
+                self.error("Could not open copy", why);
+            } else {
+                self.toast(format!("Opened a copy of \u{201c}{title}\u{201d}"), now);
+            }
+            return;
+        }
+        let crate::source::Source::Real(roots) = &self.source else { return };
+        let roots = roots.clone();
+        let (ambiguous, scan_incomplete) = claude_switch_core::sessions::ambiguous_native_ids(&roots);
+        if scan_incomplete || ambiguous.contains(&id.to_ascii_lowercase()) {
+            self.warn(
+                "Could not copy session",
+                if scan_incomplete {
+                    "Could not verify that this native session id is unique. Nothing was copied.".into()
+                } else {
+                    "Multiple native transcripts share this session id. Nothing was copied.".into()
+                },
+            );
+            return;
+        }
+        // If open in this window, ensure no turn/background work or staged undo is pending and
+        // flush history before copying. If closed, take a real source writer lock so no concurrent
+        // writer mutates the source while reading its effective history.
+        let _source_lock = if let Some(tab_id) = self.native_tab_of(id).map(|t| t.id) {
+            if let Err(why) = self.prepare_native_handover_source(id, Some(tab_id), Some(source.clone())) {
+                self.warn("Could not copy session", why);
+                return;
+            }
+            None
+        } else {
+            match claude_switch_core::native_lock::try_lock(&source.file) {
+                Ok(guard) => Some(guard),
+                Err(why) => {
+                    self.warn("Could not copy session", why.to_string());
+                    return;
+                }
+            }
+        };
+        let cwd = source.cwd.clone();
+        let target = claude_switch_core::config::native_history(&roots, &cwd, &new_id);
+        if let Err(err) = claude_switch_agent::history::History::copy_effective(
+            &source.file,
+            &target,
+            &new_id,
+            &source.id,
+            &cwd,
+            source.model.as_deref(),
+        ) {
+            self.error("Could not copy session", format!("Could not write the copy: {err}"));
+            return;
+        }
+        drop(_source_lock);
+        let mut copy_session = source.clone();
+        copy_session.id = new_id.clone();
+        copy_session.file = target.clone();
+        copy_session.cwd = cwd.clone();
+        copy_session.title = copy_title.clone();
+        copy_session.grouping.parent = Some(source.id.clone());
+        let _ = self.marks.set_parent(&new_id, &source.id);
+        self.marks.rename(&new_id, &target, &copy_title);
+        self.save_marks();
+        self.sessions.insert(0, copy_session);
+        self.by_id = self.sessions.iter().enumerate().map(|(i, s)| (s.id.clone(), i)).collect();
+        self.all_groups = claude_switch_core::sessions::group_by_folder(&self.sessions);
+        self.rebuild_view();
+        match self.open_native_session(&cwd, new_id, source.model) {
+            Ok(_) => self.toast(format!("Opened a copy of \u{201c}{title}\u{201d}"), now),
+            Err(_) if self.menu.as_ref().is_some_and(|(k, _)| *k == crate::state::MenuKind::NativeEndpoint) => {}
+            Err(why) => self.error("Could not open copy", why),
         }
     }
 
@@ -1807,7 +1905,12 @@ impl AppState {
     /// Returns true if any background shell (including ordinary non-MCP shells) or subagent is
     /// still running in native tab `tab_id` (B8).
     fn native_tab_has_background_work(&self, tab_id: u64) -> bool {
-        if self.tabs.get(tab_id).and_then(|t| t.opencode_chat.as_ref()).is_some_and(|p| p.running() || p.background_running()) {
+        if self
+            .tabs
+            .get(tab_id)
+            .and_then(|t| t.opencode_chat.as_ref())
+            .is_some_and(|p| p.running() || p.background_running())
+        {
             return true;
         }
         if let Some(session) = self.native_session(tab_id) {
@@ -2000,18 +2103,9 @@ impl AppState {
         handover: bool,
         side: Option<crate::view::opencode::btw::SideQuestion>,
     ) {
-        if let Ok((mut restored, live)) = self.native_pane_full(
-            old_folder,
-            Some(origin),
-            old_native,
-            draft,
-            unsent,
-            handover,
-            None,
-            None,
-            None,
-            true,
-        ) {
+        if let Ok((mut restored, live)) =
+            self.native_pane_full(old_folder, Some(origin), old_native, draft, unsent, handover, None, None, None, true)
+        {
             if let Some(side) = side {
                 restored.restore_side_question(side);
             }
@@ -2420,40 +2514,34 @@ impl AppState {
         }
         let tab = self.tabs.get(id).ok_or("The tab was closed.")?;
         let (old, folder) = (tab.native.clone().ok_or("Not a native tab.")?, tab.folder.clone().ok_or("No folder.")?);
-        let carried_goal = self.current_session_goal(&old.session).map(|text| crate::compact_open::CarriedGoal {
-            source_goal_at_launch: text.clone(),
-            text,
+        let carried_goal = self
+            .current_session_goal(&old.session)
+            .map(|text| crate::compact_open::CarriedGoal { source_goal_at_launch: text.clone(), text });
+        let parent_session = self.by_id.get(&old.session).and_then(|&i| self.sessions.get(i)).cloned().or_else(|| {
+            self.native_transcript(&old.session).map(|file| claude_switch_core::Session {
+                id: old.session.clone(),
+                kind: claude_switch_core::SessionKind::Native,
+                file,
+                cwd: folder.clone(),
+                title: tab.rename.clone().unwrap_or_else(|| old.model.clone()),
+                last_prompt: String::new(),
+                grouping: Default::default(),
+                turn_ended: true,
+                transcript_ms: crate::list::now_ms(),
+                branch: None,
+                last_active_ms: crate::list::now_ms(),
+                last_app: claude_switch_core::App::Cli,
+                desktop_id: None,
+                desktop_account: None,
+                archived: false,
+                worker: false,
+                bytes: 0,
+                owner_uuid: None,
+                model: Some(old.model.clone()),
+                endpoint: Some(old.endpoint.clone()),
+                endpoint_id: None,
+            })
         });
-        let parent_session = self
-            .by_id
-            .get(&old.session)
-            .and_then(|&i| self.sessions.get(i))
-            .cloned()
-            .or_else(|| {
-                self.native_transcript(&old.session).map(|file| claude_switch_core::Session {
-                    id: old.session.clone(),
-                    kind: claude_switch_core::SessionKind::Native,
-                    file,
-                    cwd: folder.clone(),
-                    title: tab.rename.clone().unwrap_or_else(|| old.model.clone()),
-                    last_prompt: String::new(),
-                    grouping: Default::default(),
-                    turn_ended: true,
-                    transcript_ms: crate::list::now_ms(),
-                    branch: None,
-                    last_active_ms: crate::list::now_ms(),
-                    last_app: claude_switch_core::App::Cli,
-                    desktop_id: None,
-                    desktop_account: None,
-                    archived: false,
-                    worker: false,
-                    bytes: 0,
-                    owner_uuid: None,
-                    model: Some(old.model.clone()),
-                    endpoint: Some(old.endpoint.clone()),
-                    endpoint_id: None,
-                })
-            });
         let native = NativeTab { scheduled: None, session: crate::opencode_chat::new_session_id(), ..old.clone() };
         // The messages held in the old pane go along, less those its session recorded since.
         let mut unsent = tab.opencode_chat.as_ref().map(|pane| pane.attach().unsent).unwrap_or_default();

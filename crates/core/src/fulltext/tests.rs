@@ -454,3 +454,63 @@ fn search_keeps_the_question_after_reminders_with_similar_or_self_closing_tags()
         assert_eq!(hits.shown.iter().map(|h| h.line.as_str()).collect::<Vec<_>>(), [QUESTION]);
     }
 }
+
+/// L5: Conversation search replays native `cut` (undo) and `replace` (compaction) operations so
+/// undone or superseded text is never returned by `In conversations` search.
+#[test]
+fn l5_native_cut_and_replace_exclude_undone_and_superseded_turns() {
+    use serde_json::json;
+    let u1 = format!(
+        "{}\n",
+        json!({
+            "type": "user", "version": "claude-switch-native",
+            "native": {"id": "u1"},
+            "message": {"role": "user", "content": [{"type": "text", "text": "Keep alpha turn"}]}
+        })
+    );
+    let u2 = format!(
+        "{}\n",
+        json!({
+            "type": "user", "version": "claude-switch-native",
+            "native": {"id": "u2"},
+            "message": {"role": "user", "content": [{"type": "text", "text": "Undone secretbeta turn"}]}
+        })
+    );
+    let cut_offset = (u1.len() + u2.len()) as u64;
+    let cut = format!(
+        "{}\n",
+        json!({
+            "type": "native-agent", "op": "cut", "before": "u2", "replacesAt": cut_offset
+        })
+    );
+    let after_cut = format!("{u1}{u2}{cut}");
+
+    let mut kept = Hits::default();
+    Query::new("alpha").unwrap().scan(after_cut.as_bytes(), || false, |h| kept = h.clone()).unwrap();
+    assert_eq!(kept.shown.len(), 1);
+
+    Query::new("secretbeta")
+        .unwrap()
+        .scan(after_cut.as_bytes(), || false, |h| panic!("found undone native turn: {h:?}"))
+        .unwrap();
+
+    // Compaction replacement supersedes earlier turns too, when replacesAt matches its byte offset.
+    let replace_offset = after_cut.len() as u64;
+    let replace = format!(
+        "{}\n",
+        json!({
+            "type": "native-agent", "op": "replace", "replacesAt": replace_offset,
+            "conversation": [
+                {"id": "c1", "role": "assistant", "metadata": {"userVisible": true}, "content": [{"text": "Compacted gamma summary"}]}
+            ]
+        })
+    );
+    let after_replace = format!("{after_cut}{replace}");
+    Query::new("alpha")
+        .unwrap()
+        .scan(after_replace.as_bytes(), || false, |h| panic!("found superseded pre-compaction turn: {h:?}"))
+        .unwrap();
+    let mut compacted = Hits::default();
+    Query::new("gamma").unwrap().scan(after_replace.as_bytes(), || false, |h| compacted = h.clone()).unwrap();
+    assert_eq!(compacted.shown.len(), 1);
+}

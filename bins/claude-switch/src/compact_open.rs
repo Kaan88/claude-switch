@@ -392,12 +392,20 @@ impl AppState {
             request = request.expecting_marks(marks);
         }
         if let Some((covered_bytes, skill_tail)) = open.coverage_basis {
-            let coverage = claude_switch_core::handed_over::Coverage::capture(
-                &open.session.file,
-                covered_bytes,
-                &request.id,
-                skill_tail,
-            );
+            let coverage = self
+                .compact
+                .prepared_coverage
+                .as_ref()
+                .filter(|(id, cov)| id.eq_ignore_ascii_case(&open.session.id) && cov.covered_bytes == covered_bytes)
+                .map(|(_, cov)| cov.with_successor(&request.id, skill_tail))
+                .or_else(|| {
+                    claude_switch_core::handed_over::Coverage::capture(
+                        &open.session.file,
+                        covered_bytes,
+                        &request.id,
+                        skill_tail,
+                    )
+                });
             request = request.with_coverage(coverage);
         }
         let id = request.id.clone();
@@ -541,15 +549,12 @@ impl AppState {
         if let Ok(tab) = result {
             let expected_prompt = (!request.handover.prompt.is_empty())
                 .then(|| claude_switch_core::handed_over::prompt_digest(&request.handover.prompt));
-            let original_canonical = request
-                .coverage
-                .as_ref()
-                .map(|c| c.file.clone())
-                .or_else(|| self.by_id.get(&request.parent).and_then(|&i| std::fs::canonicalize(&self.sessions[i].file).ok()));
-            let carried_goal = self.current_session_goal(&request.parent).map(|text| CarriedGoal {
-                source_goal_at_launch: text.clone(),
-                text,
+            let original_canonical = request.coverage.as_ref().map(|c| c.file.clone()).or_else(|| {
+                self.by_id.get(&request.parent).and_then(|&i| std::fs::canonicalize(&self.sessions[i].file).ok())
             });
+            let carried_goal = self
+                .current_session_goal(&request.parent)
+                .map(|text| CarriedGoal { source_goal_at_launch: text.clone(), text });
             self.compact.launched.insert(
                 request.id.clone(),
                 LaunchFollow {
@@ -704,11 +709,18 @@ impl AppState {
         if let Some(name) = new_name.filter(|n| !n.trim().is_empty()) {
             self.marks.rename(&new_id, &pin_file, name);
         }
-        let expected_prompt =
-            (!text.is_empty()).then(|| claude_switch_core::handed_over::prompt_digest(text));
+        let expected_prompt = (!text.is_empty()).then(|| claude_switch_core::handed_over::prompt_digest(text));
         let original_canonical = std::fs::canonicalize(&parent.file).ok();
         let coverage = delete.as_ref().and_then(|(_, stamp)| {
-            claude_switch_core::handed_over::Coverage::capture(&parent.file, stamp.covered_bytes(), &new_id, false)
+            let covered_bytes = stamp.covered_bytes();
+            self.compact
+                .prepared_coverage
+                .as_ref()
+                .filter(|(id, cov)| id.eq_ignore_ascii_case(&parent.id) && cov.covered_bytes == covered_bytes)
+                .map(|(_, cov)| cov.with_successor(&new_id, false))
+                .or_else(|| {
+                    claude_switch_core::handed_over::Coverage::capture(&parent.file, covered_bytes, &new_id, false)
+                })
                 .map(|cov| cov.for_prompt(text))
         });
         if let Some(cov) = &coverage {
@@ -800,10 +812,7 @@ impl AppState {
             .launched
             .iter()
             .filter_map(|(id, job)| {
-                self.by_id
-                    .get(id)
-                    .filter(|&&i| self.sessions[i].file == job.file && delivered(job))
-                    .map(|_| id.clone())
+                self.by_id.get(id).filter(|&&i| self.sessions[i].file == job.file && delivered(job)).map(|_| id.clone())
             })
             .collect();
         for id in ready {
@@ -837,8 +846,7 @@ impl AppState {
             .tabs
             .get(job.tab)
             .filter(|tab| {
-                tab.session.as_deref() == Some(id.as_str())
-                    || tab.native.as_ref().is_some_and(|n| n.session == id)
+                tab.session.as_deref() == Some(id.as_str()) || tab.native.as_ref().is_some_and(|n| n.session == id)
             })
             .map(|t| t.id);
         self.transfer_handover_goal(&job.parent, &id, target_tab, Some(&job.goal), job.carried_goal.as_ref());
@@ -922,10 +930,9 @@ impl AppState {
                 continue;
             }
             if self.original_unchanged(&item.id, item.stamp) {
-                let canonical = item
-                    .original_canonical
-                    .clone()
-                    .or_else(|| self.by_id.get(&item.id).and_then(|&i| std::fs::canonicalize(&self.sessions[i].file).ok()));
+                let canonical = item.original_canonical.clone().or_else(|| {
+                    self.by_id.get(&item.id).and_then(|&i| std::fs::canonicalize(&self.sessions[i].file).ok())
+                });
                 let handover_proof = Some(crate::delete::HandoverDeleteProof {
                     coverage,
                     successor_id: item.successor_id.clone(),

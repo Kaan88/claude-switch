@@ -69,6 +69,9 @@ impl AppState {
                     busy.insert(id.to_ascii_lowercase());
                 }
             }
+            if let Some(n) = &t.native {
+                busy.insert(n.session.to_ascii_lowercase());
+            }
             if let Some(ip) = &t.in_place {
                 busy.insert(ip.from_session.to_ascii_lowercase());
                 if let Some(link) = &ip.linked {
@@ -101,7 +104,10 @@ impl AppState {
         }
         let Source::Real(roots) = &self.source else { return };
         let open_tab_ids = self.handed_over_busy_tabs();
-        let running_lower: HashSet<String> = self.running_ids.iter().map(|s| s.to_ascii_lowercase()).collect();
+        let mut running_lower: HashSet<String> = self.running_ids.iter().map(|s| s.to_ascii_lowercase()).collect();
+        for id in self.native_locked.keys() {
+            running_lower.insert(id.to_ascii_lowercase());
+        }
 
         let mut skip_keys = HashMap::new();
         for s in &self.sessions {

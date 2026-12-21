@@ -269,10 +269,7 @@ fn read_inner(file: &Path, stamp: Stamp, lines: &Lines) -> Option<(Session, Titl
         };
         take(&mut cwd, "cwd");
         take(&mut branch, "gitBranch");
-        if branch.is_none()
-            && kind == Some("claude-switch-native")
-            && str_field(&v, "op") == Some("initial-environment")
-        {
+        if branch.is_none() && kind == Some("native-agent") && str_field(&v, "op") == Some("initial-environment") {
             branch = str_field(&v, "branch").map(str::to_string);
         }
         take(&mut entrypoint, "entrypoint");

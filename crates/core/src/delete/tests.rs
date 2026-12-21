@@ -315,10 +315,7 @@ fn native_delete_acquires_exclusive_writer_lock_before_checking_also() {
     let out = delete_unattended(&roots, &config, native_id, &file, &bin, || {
         checked = true;
         // Exclusive writer lock MUST already be held BEFORE `also()` inspects anything!
-        assert!(
-            crate::native_lock::try_lock(&file).is_err(),
-            "native writer lock must be acquired before also() runs"
-        );
+        assert!(crate::native_lock::try_lock(&file).is_err(), "native writer lock must be acquired before also() runs");
         Ok(())
     })
     .unwrap();

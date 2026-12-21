@@ -166,6 +166,7 @@ impl AppState {
         if anim.animates()
             && !anim.group_due(WINDOW, now)
             && !self.tabs.activity.paused
+            && self.tabs.activity.surface_scouts.is_empty()
             && self.tabs.activity.repaint(p, self.pal(), damage, |p| windowlook::draw_tip(self, p, window))
         {
             anim.keep_group(WINDOW);

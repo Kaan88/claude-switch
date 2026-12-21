@@ -1286,9 +1286,8 @@ fn a_new_tab_handovers_original_waits_until_no_tab_runs_it() {
             serde_json::json!({"type": "assistant", "message": {"role": "assistant", "stop_reason": "end_turn", "content": [{"type": "text", "text": "Ready."}]}}),
         ),
     );
-    let coverage2 = claude_switch_core::handed_over::Coverage::capture(&r.transcript, 1, NEW, false)
-        .unwrap()
-        .for_prompt(prompt);
+    let coverage2 =
+        claude_switch_core::handed_over::Coverage::capture(&r.transcript, 1, NEW, false).unwrap().for_prompt(prompt);
     r.st.compact.left_deletes.push(crate::compact_open::LeftDelete {
         id: ID.into(),
         name: "Old".into(),

@@ -50,7 +50,7 @@ pub struct ArchiveDialog {
     scope: Scope,
     folders: Vec<(String, String)>,
     folder: usize,
-    ids: Vec<String>,
+    pub(crate) ids: Vec<String>,
     bytes: u64,
 }
 
@@ -172,9 +172,19 @@ impl AppState {
         let now = now_ms();
         let before = self.marks.clone();
         let mut n = 0;
+        let mut newly_locked = Vec::new();
         for id in &d.ids {
             let Some(s) = self.by_id.get(id).map(|&i| &self.sessions[i]) else { continue };
             if busy.contains(&id.to_ascii_lowercase()) || !self.can_archive(s) {
+                continue;
+            }
+            // Recheck native writer lock live at archive commit so sessions opened elsewhere
+            // after the preview was built are skipped (L1).
+            if !self.source.is_demo()
+                && s.is_native()
+                && let Some(owner) = claude_switch_core::native_lock::lock_owner(&s.file)
+            {
+                newly_locked.push((s.id.clone(), owner));
                 continue;
             }
             let modified =
@@ -182,6 +192,9 @@ impl AppState {
             if modified != 0 && d.scope.matches(s, now, modified) && self.marks.archive(id, &s.file, Some(now)) {
                 n += 1;
             }
+        }
+        for (id, owner) in newly_locked {
+            self.native_locked.insert(id, owner);
         }
         if n == 0 {
             self.warn("Nothing archived", "No previewed session is still eligible.".into());

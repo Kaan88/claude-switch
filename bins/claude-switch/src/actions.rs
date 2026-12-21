@@ -180,9 +180,9 @@ pub const DESKTOP_WARNING: &str =
 const ACCOUNT_BASE: u32 = 50_000;
 const SESSION_BASE: u32 = 100_000;
 /// Menu ids of "Open as…": `OPEN_AS_BASE + account index * 2 + (0 CLI, 1 Desktop)`.
-const OPEN_AS_BASE: u32 = 1_000;
+pub(crate) const OPEN_AS_BASE: u32 = 1_000;
 /// Menu ids of "Open in JSON mode as…": `OPEN_JSON_AS_BASE + account index`.
-const OPEN_JSON_AS_BASE: u32 = 1_200;
+pub(crate) const OPEN_JSON_AS_BASE: u32 = 1_200;
 
 /// The commands that act on the selected session (or its row or folder) of the Sessions list.
 pub fn on_selected_session(id: u32) -> bool {
@@ -412,6 +412,13 @@ impl AppState {
                 self.search.select_all();
             }
             OPEN_CLI | OPEN_DESKTOP => {
+                if self.selected_session().is_some_and(claude_switch_core::Session::is_native) {
+                    self.warn(
+                        "Not available for native sessions",
+                        "Open in CLI and Open in Desktop are for Claude Code sessions. Press Enter to open in a native tab.".into(),
+                    );
+                    return;
+                }
                 let app = if id == OPEN_CLI { App::Cli } else { App::Desktop };
                 let account = self.current().slug.clone();
                 if let Some(s) = self.selected.clone() {
@@ -419,8 +426,12 @@ impl AppState {
                 }
             }
             OPEN_COPY => {
-                if let Some(s) = self.selected.clone() {
-                    self.open_copy(now, &s);
+                if let Some(s) = self.selected_session().cloned() {
+                    if s.is_native() {
+                        self.copy_native_session(now, &s.id);
+                    } else {
+                        self.open_copy(now, &s.id);
+                    }
                 }
             }
             MOVE_FOLDER => {
@@ -450,18 +461,30 @@ impl AppState {
             }
             OPEN_JSON => {
                 if let Some(s) = self.selected_session() {
+                    if s.is_native() {
+                        self.warn("Not available for native sessions", "JSON mode is for Claude Code sessions.".into());
+                        return;
+                    }
                     let id = s.id.clone();
                     let account = self.folder_open(&s.cwd, s.last_app).0.to_owned();
                     self.open_json(now, &id, account);
                 }
             }
             OPEN_JSON_CLI => {
+                if self.selected_session().is_some_and(claude_switch_core::Session::is_native) {
+                    self.warn("Not available for native sessions", "JSON mode is for Claude Code sessions.".into());
+                    return;
+                }
                 let account = self.current().slug.clone();
                 if let Some(s) = self.selected.clone() {
                     self.open_json(now, &s, account);
                 }
             }
             OPEN_JSON_AS => {
+                if self.selected_session().is_some_and(claude_switch_core::Session::is_native) {
+                    self.warn("Not available for native sessions", "JSON mode is for Claude Code sessions.".into());
+                    return;
+                }
                 if self.selected.is_some() {
                     let anchor = anchor.unwrap_or(Rect::new(self.mouse.0, self.mouse.1, 0.0, 0.0));
                     self.menu = Some((
@@ -471,6 +494,10 @@ impl AppState {
                 }
             }
             x if (OPEN_JSON_AS_BASE..OPEN_JSON_AS_BASE + 200).contains(&x) => {
+                if self.selected_session().is_some_and(claude_switch_core::Session::is_native) {
+                    self.warn("Not available for native sessions", "JSON mode is for Claude Code sessions.".into());
+                    return;
+                }
                 if let (Some(a), Some(s)) =
                     (self.config.accounts.get((x - OPEN_JSON_AS_BASE) as usize), self.selected.clone())
                 {
@@ -479,6 +506,13 @@ impl AppState {
                 }
             }
             x if (OPEN_AS_BASE..OPEN_AS_BASE + 200).contains(&x) => {
+                if self.selected_session().is_some_and(claude_switch_core::Session::is_native) {
+                    self.warn(
+                        "Not available for native sessions",
+                        "Open as account is for Claude Code sessions.".into(),
+                    );
+                    return;
+                }
                 let k = ((x - OPEN_AS_BASE) / 2) as usize;
                 let app = if (x - OPEN_AS_BASE).is_multiple_of(2) { App::Cli } else { App::Desktop };
                 if let (Some(a), Some(s)) = (self.config.accounts.get(k), self.selected.clone()) {
@@ -2011,9 +2045,24 @@ impl AppState {
     pub fn open_palette(&mut self) {
         let mut session_entries = std::collections::HashMap::new();
         let missing = self.desktop_missing();
+        let native_selected =
+            !self.terminal_shown() && self.selected_session().is_some_and(claude_switch_core::Session::is_native);
         let mut entries: Vec<Entry> = self
             .keymap
             .entries()
+            .filter(|e| {
+                !(native_selected
+                    && matches!(
+                        e.id,
+                        OPEN_CLI
+                            | OPEN_DESKTOP
+                            | OPEN_AS
+                            | OPEN_JSON
+                            | OPEN_JSON_CLI
+                            | OPEN_JSON_AS
+                            | crate::delete::COPY_DELETE
+                    ))
+            })
             .map(|e| if missing && e.id == NEW_DESKTOP { e.enabled(false).text_hint("not installed") } else { e })
             .map(|e| e.group(0))
             .collect();
@@ -2137,6 +2186,7 @@ impl AppState {
         let mut items = if s.is_native() {
             vec![
                 Item::new(OPEN_LAST, "Open in native tab"),
+                Item::new(OPEN_COPY, "Open a copy"),
                 Item::new(MOVE_FOLDER, "Continue in another folder…"),
                 Item::new(crate::compact_dialog::COMMAND, crate::compact_dialog::LABEL),
                 Item::new(RENAME, "Rename").hint("F2").sep(),

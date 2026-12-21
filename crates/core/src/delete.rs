@@ -1164,9 +1164,8 @@ fn delete_as(
             if !crate::native_lock::valid_native_id(id) {
                 return Err(Refusal::Invalid("That session id is not valid. Nothing was deleted.".into()));
             }
-            let canonical_before = std::fs::canonicalize(file).map_err(|e| {
-                Refusal::Io(format!("Could not read {}: {e}. Nothing was deleted.", file.display()))
-            })?;
+            let canonical_before = std::fs::canonicalize(file)
+                .map_err(|e| Refusal::Io(format!("Could not read {}: {e}. Nothing was deleted.", file.display())))?;
             let root = native_root(roots).filter(|r| in_native_root(&canonical_before, r)).ok_or_else(|| {
                 Refusal::Invalid(format!(
                     "{} is not in the native sessions folder. Nothing was deleted.",
@@ -1190,8 +1189,9 @@ fn delete_as(
             // Coordinate with any concurrent summary-parts writer before deleting `.parts`.
             let mut parts_locks = Vec::new();
             for extra in &plan.extra_files {
-                let held = crate::util::lock_beside_until(extra, std::time::Instant::now(), || true)
-                    .map_err(|_| Refusal::Invalid("A summary cache writer is using this session. Try again in a moment.".into()))?;
+                let held = crate::util::lock_beside_until(extra, std::time::Instant::now(), || true).map_err(|_| {
+                    Refusal::Invalid("A summary cache writer is using this session. Try again in a moment.".into())
+                })?;
                 parts_locks.push(held);
             }
             also().map_err(Refusal::Invalid)?;

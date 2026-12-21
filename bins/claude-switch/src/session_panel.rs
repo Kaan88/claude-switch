@@ -34,7 +34,7 @@ pub struct Suggestion {
 struct Hit {
     id: String,
     native: bool,
-    running: bool,
+    working: bool,
     title: String,
     hint: String,
 }
@@ -62,7 +62,7 @@ impl Picker {
             let hint = if s.last_prompt.is_empty() { where_ } else { format!("{where_}  ·  {}", s.last_prompt) };
             let title =
                 if st.is_archived(s) { format!("{} · Archived", st.title_of(s)) } else { st.title_of(s).to_string() };
-            Hit { id: s.id.clone(), native: s.is_native(), running: st.row_flags(s).running, title, hint }
+            Hit { id: s.id.clone(), native: s.is_native(), working: st.row_flags(s).working, title, hint }
         })
         .collect();
         self.selected = 0;
@@ -455,7 +455,7 @@ impl Panel {
                 Some(Hit {
                     id: id.clone(),
                     native: s.is_native(),
-                    running: st.row_flags(s).running,
+                    working: st.row_flags(s).working,
                     title: st.title_of(s).to_string(),
                     hint,
                 })
@@ -471,6 +471,18 @@ impl Panel {
 
     fn has_field(&self) -> bool {
         !matches!(self.mode, Mode::Working | Mode::MeaningWorking { .. } | Mode::Answer { .. })
+    }
+
+    /// Refreshes live working state on picker hits so Quick Switcher's Scout icon reacts
+    /// immediately when a native turn starts or finishes while the picker stays open (L12).
+    pub(crate) fn refresh_working(&mut self, st: &AppState) {
+        let Some(picker) = self.picker() else { return };
+        for hit in &mut picker.hits {
+            if hit.native {
+                hit.working =
+                    st.by_id.get(&hit.id).and_then(|&i| st.sessions.get(i)).is_some_and(|s| st.row_flags(s).working);
+            }
+        }
     }
 
     fn picker(&mut self) -> Option<&mut Picker> {
@@ -497,8 +509,9 @@ fn draw_hits(d: &mut Draw<'_>, p: &mut Painter, s: &Picker, x: f32, top: f32, w:
             p.rbox(r, 5.0, under);
         }
         let text_x = if hit.native {
-            let frame = if hit.running { crate::scout_icon::Frame::Reduced } else { crate::scout_icon::Frame::Idle };
-            crate::scout_icon::draw(p, Rect::new(r.x + 8.0, r.cy() - 8.0, 16.0, 16.0), under, frame);
+            let icon_rect = Rect::new(r.x + 8.0, r.cy() - 8.0, 16.0, 16.0);
+            let frame = d.scout_frame(hit.working, icon_rect);
+            crate::scout_icon::draw(p, icon_rect, under, frame);
             r.x + 30.0
         } else {
             r.x + 9.0

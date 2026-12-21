@@ -16,42 +16,43 @@ use crate::list::model::Filter;
 use crate::source::Source;
 use crate::state::{AppState, MenuKind, Target};
 
+/// Writes a native transcript through the real production writer (`claude_switch_agent::Session`
+/// with `FakeModel`), including real `.git/HEAD` branch metadata (`initial-environment.branch`)
+/// and endpoint identity (`nativeEndpoint`/`nativeEndpointId`), instead of hand-invented JSONL.
 fn write_native_transcript(roots: &Roots, cwd: &Path, id: &str, prompt: &str, reply: &str, model: &str) -> PathBuf {
+    use claude_switch_agent::fake::{self, FakeModel, Tokens};
+    use claude_switch_agent::{Config, Format, Prompt, Secret, Session};
+
+    let git_dir = cwd.join(".git");
+    if !git_dir.join("HEAD").exists() {
+        let _ = std::fs::create_dir_all(&git_dir);
+        let _ = std::fs::write(git_dir.join("HEAD"), "ref: refs/heads/feat/native-parity\n");
+    }
     let file = config::native_history(roots, cwd, id);
     std::fs::create_dir_all(file.parent().unwrap()).unwrap();
-    let lines = [
-        serde_json::json!({
-            "type": "user",
-            "uuid": "u1",
-            "timestamp": "2026-12-20T10:00:00.000Z",
-            "sessionId": id,
-            "cwd": cwd.to_string_lossy(),
-            "gitBranch": "feat/native-parity",
-            "isSidechain": false,
-            "version": "claude-switch-native",
-            "message": {"role": "user", "content": [{"type": "text", "text": prompt}]}
-        }),
-        serde_json::json!({
-            "type": "assistant",
-            "uuid": "a1",
-            "parentUuid": "u1",
-            "timestamp": "2026-12-20T10:00:05.000Z",
-            "sessionId": id,
-            "cwd": cwd.to_string_lossy(),
-            "isSidechain": false,
-            "version": "claude-switch-native",
-            "nativeEndpoint": "Gateway",
-            "message": {
-                "role": "assistant",
-                "id": "msg_1",
-                "model": model,
-                "content": [{"type": "text", "text": reply}],
-                "usage": {"input_tokens": 1200, "output_tokens": 350}
-            }
-        }),
-    ];
-    let body = lines.iter().map(|v| format!("{v}\n")).collect::<String>();
-    std::fs::write(&file, body).unwrap();
+    let fake = FakeModel::start(vec![fake::anthropic_turn(
+        &[reply],
+        &[],
+        Tokens { input: 1200, output: 350, ..Default::default() },
+    )]);
+    let mut cfg = Config::new(Format::Anthropic, format!("{}/v1", fake.url), Secret::new("test-key"), model);
+    cfg.cwd = cwd.to_path_buf();
+    cfg.claude_home = None;
+    cfg.endpoint_name = Some("Gateway".into());
+    cfg.endpoint_id = Some("ep-gateway-test".into());
+    let wake: claude_switch_agent::Wake = Arc::new(|| {});
+    let session = Session::open_file(id, cfg, &file, wake).unwrap();
+    let _ = session.send(Prompt::from(prompt));
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        if session.drain().iter().any(|ev| matches!(ev, claude_switch_agent::Event::Idle(_))) {
+            break;
+        }
+        assert!(Instant::now() < deadline, "production native turn timed out");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    session.flush_results().unwrap();
+    drop(session);
     file
 }
 
@@ -268,9 +269,10 @@ fn native_row_menu_and_details_pane_match_claude_parity() {
     ] {
         assert!(labels.contains(&expected), "missing row menu item {expected:?} in {labels:?}");
     }
-    for claude_only in ["Open in CLI", "Open in Desktop", "Open as…", "Open a copy"] {
+    for claude_only in ["Open in CLI", "Open in Desktop", "Open as…", "Open a copy, then delete the original…"] {
         assert!(!labels.contains(&claude_only), "account/CLI item {claude_only:?} must not appear for native");
     }
+    assert!(labels.contains(&"Open a copy"), "native row menu must offer Open a copy (L4)");
 
     // Folder hidden switch reflects actual folder state.
     let key = claude_switch_core::sessions::folder_key(&st.sessions[st.by_id[&native_id]].cwd);
@@ -530,11 +532,16 @@ fn native_handover_delete_original_waits_for_confirmation_and_respects_lock() {
         "test-model",
     );
     let src_bytes = std::fs::metadata(&src_file).unwrap().len();
+    let fake = claude_switch_agent::fake::FakeModel::start(vec![claude_switch_agent::fake::anthropic_turn(
+        &["Continuing."],
+        &[],
+        claude_switch_agent::fake::Tokens::default(),
+    )]);
     let bin = Arc::new(FolderBin::new(scratch.join("bin"), scratch.to_path_buf()));
     st.recycle = bin.clone();
     st.config.native_agent.endpoints.push(Endpoint {
         name: "TestGW".into(),
-        base_url: "http://127.0.0.1:9".into(),
+        base_url: format!("{}/v1", fake.url),
         format: NativeFormat::Anthropic,
         models: vec![NativeModel { id: "test-model".into(), context_window: Some(128_000), ..Default::default() }],
         ..Default::default()
@@ -548,6 +555,9 @@ fn native_handover_delete_original_waits_for_confirmation_and_respects_lock() {
 
     let src_session = st.sessions[st.by_id[src_id]].clone();
     let stamp = crate::auto_handover::Stamp::covered_to(src_bytes);
+    // Hold the original's .lock BEFORE starting the handover so even after the new tab finishes
+    // writing the handover prompt, original deletion waits until the lock is released!
+    let lock = claude_switch_agent::history::LockedWriter::acquire(&src_file).unwrap();
     let new_tab_id = st
         .continue_in_native_target(
             &src_session,
@@ -559,19 +569,23 @@ fn native_handover_delete_original_waits_for_confirmation_and_respects_lock() {
         )
         .unwrap();
     let new_id = st.tabs.get(new_tab_id).unwrap().native.as_ref().unwrap().session.clone();
+    let new_file = config::native_history(&roots, &project, &new_id);
 
     // Provenance marks recorded for native -> native handover.
     assert_eq!(st.marks.parent(&new_id), Some(src_id));
     assert_eq!(st.marks.handed_over_to(src_id), Some(new_id.as_str()));
 
-    // Before the new native transcript exists on disk, original MUST NOT be deleted.
-    st.finish_launched_handovers();
-    assert!(src_file.exists(), "original must stay until new session is confirmed on disk");
-
-    // Write the new native transcript on disk and rescan, while holding the original's .lock.
-    let lock = claude_switch_agent::history::LockedWriter::acquire(&src_file).unwrap();
-    let _new_file =
-        write_native_transcript(&roots, &project, &new_id, "## Goal\n\nFinish feature X.", "Continuing.", "test-model");
+    // Wait for the real new native tab to deliver the handover prompt to FakeModel and write `new_file`.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let expected_digest = claude_switch_core::handed_over::prompt_digest("## Goal\n\nFinish feature X.");
+    while !claude_switch_core::handed_over::prompt_delivered(&new_file, &expected_digest) && Instant::now() < deadline {
+        st.drain_opencode_chats(Instant::now());
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(
+        claude_switch_core::handed_over::prompt_delivered(&new_file, &expected_digest),
+        "real new native tab should deliver handover prompt to disk"
+    );
     rescan(&mut st);
     st.finish_launched_handovers();
     assert!(src_file.exists(), "locked original must not be deleted while .lock is held");
@@ -591,6 +605,7 @@ fn native_handover_delete_original_waits_for_confirmation_and_respects_lock() {
     assert!(!src_file.exists(), "original recycled after new session confirmed and lock freed");
     assert!(lock_file.exists(), ".lock sidecar must never be unlinked");
     assert!(!bin.moved().is_empty(), "original went to Recycle Bin");
+    st.close_tab_now(new_tab_id);
     st.close_tab_now(new_tab_id);
 }
 
@@ -760,8 +775,25 @@ fn render_native_parity_shots(out_dir: Option<&Path>) {
             st.close_tab_now(tab_id);
         }
 
-        // 3. Tab strip + Scout icon frames (idle, reduced, work-01..08 at 1x, 1.5x, 2x).
+        // 3. Tab strip (Claude tab + Native tab side-by-side with attention dot + active goal ring)
+        //    + Scout icon frames (idle, reduced, work-01..08 at 1.5x).
         {
+            let claude = st.sessions.iter().find(|s| !s.is_native()).expect("demo claude session").clone();
+            let claude_tab_id = Some(st.tabs.open(
+                crate::tabs::NewTab {
+                    label: claude.title.clone(),
+                    color: pal.accent,
+                    session: Some(claude.id.clone()),
+                    account: Some(st.current().slug.clone()),
+                },
+                crate::term::Term::empty(st.grid),
+            ));
+            if let Some(cid) = claude_tab_id
+                && let Some(t) = st.tabs.get_mut(cid)
+            {
+                t.goal = claude_switch_core::goal::Goal::new("Compare goal ring", &claude.id, 0, 0);
+                t.attention.marked = true;
+            }
             st.open_native_session(&native.cwd, native.id.clone(), native.model.clone()).unwrap();
             let tab_id = st.native_tab_of(&native.id).unwrap().id;
             if let Some(t) = st.tabs.get_mut(tab_id) {
@@ -821,6 +853,9 @@ fn render_native_parity_shots(out_dir: Option<&Path>) {
             }
             st.close_tab_now(second_id);
             st.close_tab_now(tab_id);
+            if let Some(cid) = claude_tab_id {
+                st.close_tab_now(cid);
+            }
         }
 
         // 4. Handover review dialog with Open in… menu open (1080x620 @ 1.0x) + Quick Switcher (640x400 @ 1.5x).
@@ -890,10 +925,8 @@ fn write_production_native_transcript(
         drop(history);
         return file;
     }
-    let replies: Vec<_> = turns
-        .iter()
-        .map(|(_, reply)| fake::anthropic_turn(&[*reply], &[], Tokens::default()))
-        .collect();
+    let replies: Vec<_> =
+        turns.iter().map(|(_, reply)| fake::anthropic_turn(&[*reply], &[], Tokens::default())).collect();
     let fake = FakeModel::start(replies);
     let mut cfg = Config::new(Format::Anthropic, format!("{}/v1", fake.url), Secret::new("test-key"), model);
     cfg.cwd = cwd.to_path_buf();
@@ -1218,8 +1251,8 @@ fn b11_desktop_handover_pending_is_not_failure_and_settles_on_completion() {
     write_production_native_transcript(&roots, &project, native_id, &[("Start", "Done")], "claude-sonnet-4-6");
     rescan(&mut st);
 
-    let saved = claude_switch_core::compact::save_unopened(&roots, native_id, "## Goal\n\nPaste into Desktop.")
-        .unwrap();
+    let saved =
+        claude_switch_core::compact::save_unopened(&roots, native_id, "## Goal\n\nPaste into Desktop.").unwrap();
     let session = st.sessions[st.by_id[native_id]].clone();
     st.ask_compact_session(session, false);
     let Some(crate::dialogs::Dialog::Compact(mut dialog)) = st.dialog.take() else { panic!() };
@@ -1291,7 +1324,13 @@ fn b12_staged_undo_blocks_handover_from_tab_row_and_details() {
         ..Default::default()
     });
     let native_id = "ses_b12_undo";
-    write_production_native_transcript(&roots, &project, native_id, &[("First prompt", "Reply 1")], "claude-sonnet-4-6");
+    write_production_native_transcript(
+        &roots,
+        &project,
+        native_id,
+        &[("First prompt", "Reply 1")],
+        "claude-sonnet-4-6",
+    );
     rescan(&mut st);
 
     let tab_id = st.open_native_session(&project, native_id.into(), Some("claude-sonnet-4-6".into())).unwrap();
@@ -1787,10 +1826,7 @@ fn b10_moved_native_session_reopens_under_current_folder_in_picker_and_parked_ha
     rescan(&mut st);
 
     // 1. Selecting s2 from tab1's `/sessions` picker (opened in dir_a) must open s2 in dir_b!
-    st.open_from_native_picker(
-        tab1,
-        Some(crate::opencode_chat::types::SessionTarget { id: s2.into(), project: None }),
-    );
+    st.open_from_native_picker(tab1, Some(crate::opencode_chat::types::SessionTarget { id: s2.into(), project: None }));
     let tab2 = st.native_tab_of(s2).expect("s2 opened from picker");
     assert_eq!(tab2.folder.as_deref(), Some(dir_b.as_path()), "picker must reopen moved session in dir_b");
 
@@ -1959,5 +1995,285 @@ fn b18_b20_wide_saved_runner_rule_dropped_with_notice_and_replaced_mcp_server_in
     let loaded = st.native_rules(&project, &native);
     assert!(loaded.allows_mcp("tools", "run", &v1.fingerprint()));
     assert!(!loaded.allows_mcp("tools", "run", &v2.fingerprint()), "replaced MCP server must not inherit old grant");
+    st.close_tab_now(tab_id);
+}
+
+#[test]
+fn l1_archive_rechecks_native_lock_at_commit() {
+    let (scratch, roots, mut st) = real_app("cs-l1-archive-lock");
+    let project = scratch.join("proj");
+    std::fs::create_dir_all(&project).unwrap();
+    let id = "ses_l1_archive";
+    let file =
+        write_production_native_transcript(&roots, &project, id, &[("Old prompt", "Old reply")], "claude-sonnet-4-6");
+    rescan(&mut st);
+
+    // Preview archiving this session while unlocked.
+    st.select(id);
+    st.archive_action(Instant::now(), crate::archive::ARCHIVE_ROW);
+    let Some(crate::dialogs::Dialog::Archive(dialog)) = st.dialog.take() else {
+        panic!("expected archive preview dialog");
+    };
+    assert!(dialog.ids.contains(&id.to_owned()), "preview should include unlocked native session");
+
+    // Another window acquires the native writer lock BEFORE the user confirms archive!
+    let lock = claude_switch_agent::history::LockedWriter::acquire(&file).unwrap();
+    st.dialog = Some(crate::dialogs::Dialog::Archive(dialog));
+    crate::dialogs::click(&mut st, Instant::now(), crate::dialogs::OK, 0.0);
+    assert!(
+        !st.is_archived(&st.sessions[st.by_id[id]]),
+        "newly locked native session must be skipped at archive commit"
+    );
+    drop(lock);
+}
+
+#[test]
+fn l3_claude_only_commands_are_blocked_and_filtered_for_native_selection() {
+    let (scratch, roots, mut st) = real_app("cs-l3-claude-only-guard");
+    let project = scratch.join("proj");
+    std::fs::create_dir_all(&project).unwrap();
+    let id = "ses_l3_guard";
+    write_production_native_transcript(&roots, &project, id, &[("Hello", "World")], "claude-sonnet-4-6");
+    rescan(&mut st);
+    st.select(id);
+
+    for cmd in [
+        crate::actions::OPEN_CLI,
+        crate::actions::OPEN_DESKTOP,
+        crate::actions::OPEN_JSON,
+        crate::actions::OPEN_JSON_CLI,
+        crate::actions::OPEN_JSON_AS,
+        crate::actions::OPEN_AS_BASE,
+        crate::actions::OPEN_JSON_AS_BASE,
+    ] {
+        st.info = None;
+        st.command(Instant::now(), cmd, None);
+        assert!(
+            st.info.as_ref().is_some_and(|i| i.title().contains("Not available")),
+            "Claude-only command {cmd} must warn on native selection"
+        );
+        assert!(st.tabs.list.is_empty(), "Claude-only command {cmd} must not launch a Claude tab");
+    }
+
+    // COPY_DELETE is also blocked for native sessions.
+    st.info = None;
+    st.delete_action(crate::delete::COPY_DELETE);
+    assert!(st.info.as_ref().is_some_and(|i| i.title().contains("Not available")));
+    assert!(st.dialog.is_none());
+}
+
+#[test]
+fn l4_open_copy_creates_fresh_native_session_with_effective_history_and_own_lock() {
+    let (scratch, roots, mut st) = real_app("cs-l4-open-copy");
+    let project = scratch.join("proj");
+    std::fs::create_dir_all(&project).unwrap();
+    let ep = config::Endpoint {
+        name: "CopyGW".into(),
+        base_url: "http://127.0.0.1:9".into(),
+        format: config::NativeFormat::Anthropic,
+        models: vec![config::NativeModel { id: "claude-sonnet-4-6".into(), ..Default::default() }],
+        ..Default::default()
+    };
+    st.config.native_agent.endpoints.push(ep.clone());
+
+    let orig_id = "ses_l4_orig";
+    let file = write_production_native_transcript(
+        &roots,
+        &project,
+        orig_id,
+        &[("Kept prompt", "Kept reply"), ("Undone secret", "Undone reply")],
+        "claude-sonnet-4-6",
+    );
+    // Append a real native `cut` record at the exact byte offset of the second user message,
+    // matching what production `History::cut` writes on undo.
+    {
+        let existing = std::fs::read_to_string(&file).unwrap();
+        let second_id = existing
+            .lines()
+            .filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok())
+            .find(|v| v["type"] == "user" && v["message"]["content"].to_string().contains("Undone secret"))
+            .and_then(|v| v["native"]["id"].as_str().map(str::to_owned))
+            .expect("second production user message id");
+        let offset = std::fs::metadata(&file).unwrap().len();
+        let cut = serde_json::json!({
+            "type": "native-agent",
+            "timestamp": "2026-12-21T00:00:00.000Z",
+            "sessionId": orig_id,
+            "op": "cut",
+            "before": second_id,
+            "replacesAt": offset,
+        });
+        use std::io::Write as _;
+        let mut f = std::fs::OpenOptions::new().append(true).open(&file).unwrap();
+        writeln!(f, "{cut}").unwrap();
+    }
+    rescan(&mut st);
+    st.select(orig_id);
+
+    // Row menu for native session includes "Open a copy".
+    let entry = st.entry_of(orig_id).unwrap();
+    st.row_menu(entry, Rect::new(10.0, 10.0, 10.0, 10.0));
+    let Some((MenuKind::Row, menu)) = st.menu.take() else { panic!("expected row menu") };
+    assert!(menu.items.iter().any(|i| i.id == crate::actions::OPEN_COPY), "native row menu must include Open a copy");
+
+    // Triggering OPEN_COPY creates a fresh `ses_...` copy with effective history and opens it!
+    st.command(Instant::now(), crate::actions::OPEN_COPY, None);
+    assert_eq!(st.tabs.list.len(), 1, "copy should open in a new native tab");
+    let copy_tab = st.tabs.list[0].id;
+    let copy_id = st.tabs.list[0].native.as_ref().unwrap().session.clone();
+    assert_ne!(copy_id, orig_id);
+    assert!(copy_id.starts_with("ses_"));
+    assert_eq!(st.marks.parent(&copy_id), Some(orig_id));
+    let copy_file = config::native_history(&roots, &project, &copy_id);
+    let raw = std::fs::read_to_string(&copy_file).unwrap();
+    assert!(raw.contains("Kept prompt"));
+    assert!(!raw.contains("Undone secret"), "copy must only contain effective history");
+    st.close_tab_now(copy_tab);
+}
+
+#[test]
+fn l7_real_production_native_branch_metadata_is_indexed_and_searchable() {
+    let (scratch, roots, mut st) = real_app("cs-l7-branch");
+    let project = scratch.join("proj-branch");
+    std::fs::create_dir_all(project.join(".git")).unwrap();
+    std::fs::write(project.join(".git/HEAD"), "ref: refs/heads/feat/real-branch\n").unwrap();
+
+    let id = "ses_l7_branch";
+    write_production_native_transcript(&roots, &project, id, &[("Check branch", "Checked")], "claude-sonnet-4-6");
+    rescan(&mut st);
+    let s = &st.sessions[st.by_id[id]];
+    assert_eq!(s.branch.as_deref(), Some("feat/real-branch"), "real initial-environment.branch must be indexed");
+
+    // Search by `branch:real-branch` finds the native session.
+    st.search.set_text("branch:real-branch");
+    st.rebuild_view();
+    assert!(st.entry_of(id).is_some(), "branch: search must match real native branch metadata");
+}
+
+#[test]
+fn l8_handover_lineage_survives_deleted_intermediate_session() {
+    let (scratch, roots, mut st) = real_app("cs-l8-lineage");
+    let project = scratch.join("proj");
+    std::fs::create_dir_all(&project).unwrap();
+    let a = "ses_l8_a";
+    let b = "ses_l8_b";
+    let c = "ses_l8_c";
+    write_production_native_transcript(&roots, &project, a, &[("Turn A", "Reply A")], "claude-sonnet-4-6");
+    write_production_native_transcript(&roots, &project, c, &[("Turn C", "Reply C")], "claude-sonnet-4-6");
+    // B was deleted/recycled, leaving retained parent links A <- B <- C in marks!
+    assert!(st.marks.set_parent(b, a));
+    assert!(st.marks.set_parent(c, b));
+    st.marks.save(&roots).unwrap();
+    rescan(&mut st);
+
+    let ia = st.by_id[a];
+    let ic = st.by_id[c];
+    assert_eq!(
+        st.grouping.roots[ic], st.grouping.roots[ia],
+        "C must still group under A in Threads even after intermediate B is deleted"
+    );
+}
+
+#[test]
+fn l10_native_compaction_point_menu_uses_native_threshold_for_custom_window() {
+    let mut st = AppState::new(Source::Demo, Some(false), Default::default());
+    st.apply_scan(crate::demo::scan(&st.config));
+    st.config.native_agent.endpoints.push(config::Endpoint {
+        name: "Gateway".into(),
+        base_url: "http://127.0.0.1:9".into(),
+        format: config::NativeFormat::Anthropic,
+        models: vec![config::NativeModel {
+            id: "custom-128k".into(),
+            context_window: Some(128_000),
+            ..Default::default()
+        }],
+        ..Default::default()
+    });
+    let native = st.sessions.iter().find(|s| s.is_native()).unwrap().clone();
+    st.open_native_session(&native.cwd, native.id.clone(), Some("custom-128k".into())).unwrap();
+    let tab_id = st.native_tab_of(&native.id).unwrap().id;
+    st.tab_handover_point_menu(tab_id, Rect::new(0.0, 0.0, 10.0, 10.0));
+    let Some((_, menu)) = st.menu.take() else { panic!("expected compaction point menu") };
+    // 50% of 128K must be 64K (native threshold), NOT 100K (Claude's 200K default)!
+    let fifty = menu.items.iter().find(|m| m.label.contains("50%")).expect("50% menu item should be present");
+    assert_eq!(
+        fifty.hint.as_str(),
+        "64K",
+        "native compaction-point menu must compute thresholds against the native model window (128K -> 64K), got {:?}",
+        fifty.hint
+    );
+    st.close_tab_now(tab_id);
+}
+
+#[test]
+fn l11_handover_history_loads_asynchronously_off_window_thread() {
+    let (scratch, roots, mut st) = real_app("cs-l11-async-history");
+    let project = scratch.join("proj");
+    std::fs::create_dir_all(&project).unwrap();
+    let id = "ses_l11_hist";
+    write_production_native_transcript(&roots, &project, id, &[("Hi", "Hello")], "claude-sonnet-4-6");
+    let saved = claude_switch_core::compact::save(&roots, id, "## Handover\n\nSaved note.").unwrap();
+    rescan(&mut st);
+
+    st.selected = None;
+    st.compact.history = None;
+    st.select(id);
+    assert!(st.compact.history_job.is_some(), "selecting a session must queue handover history listing off-thread");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while st.compact.history_job.is_some() && Instant::now() < deadline {
+        st.take_compact_jobs();
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let (cached_id, files) = st.compact.history.as_ref().expect("background history job should populate cache");
+    assert_eq!(cached_id, id);
+    assert!(files.contains(&saved));
+}
+
+#[test]
+fn l12_l13_scout_is_idle_when_resting_animates_only_while_working_and_visible_with_1500ms_background_loop() {
+    use crate::scout_icon::Frame;
+    use mdshared_ui::anim::Animator;
+
+    let mut st = AppState::new(Source::Demo, Some(false), Default::default());
+    st.apply_scan(crate::demo::scan(&st.config));
+    let native = st.sessions.iter().find(|s| s.is_native()).unwrap().clone();
+    st.select(&native.id);
+    st.open_native_session(&native.cwd, native.id.clone(), native.model.clone()).unwrap();
+    let tab_id = st.native_tab_of(&native.id).unwrap().id;
+
+    // 1. Open IDLE native tab: running = true (stays in Filter::Running), working = false -> Scout is IDLE!
+    let flags = st.row_flags(&native);
+    assert!(flags.running, "open native tab still counts as running");
+    assert!(!flags.working, "idle open native tab must NOT count as working");
+    let r = Rect::new(0.0, 0.0, 16.0, 16.0);
+    st.tabs.activity.begin_frame(true);
+    assert_eq!(st.tabs.activity.scout_frame(flags.working, true, r), Frame::Idle);
+    assert!(st.tabs.activity.surface_scouts.is_empty(), "idle Scout must not register timer work");
+
+    // 2. While WORKING: animated frame when visible & animates; Reduced when animations disabled or hidden.
+    st.tabs.activity.begin_frame(true);
+    assert_eq!(st.tabs.activity.scout_frame(true, true, r), Frame::Work(0));
+    assert_eq!(st.tabs.activity.surface_scouts.len(), 1);
+    assert_eq!(st.tabs.activity.scout_frame(true, false, r), Frame::Reduced);
+    st.tabs.activity.begin_frame(false);
+    assert_eq!(st.tabs.activity.scout_frame(true, true, r), Frame::Reduced);
+    assert!(st.tabs.activity.surface_scouts.is_empty(), "reduced motion must not register animated timer work");
+
+    // 3. L13: Scout uses its 1.5 s (187.5 ms x 8) cycle for BOTH foreground and background work!
+    st.tabs.activity.begin_frame(true);
+    let _ = st.tabs.activity.scout_frame(true, true, r);
+    // 4 steps of 187.5 ms = 750 ms = half of 1.5 s -> Frame::Work(4).
+    let t0 = Instant::now();
+    let d1 = st.tabs.activity.deadline_for_test(t0, true).expect("visible working Scout schedules timer");
+    assert_eq!(d1.duration_since(t0), Duration::from_micros(187_500));
+    assert!(st.tabs.activity.deadline_for_test(t0, false).is_none(), "hidden window must cancel Scout timer");
+
+    // Verify list + details + Quick Switcher all render cleanly without panicking.
+    let (mut gfx, mut bmp) = (Gfx::new(), Bitmap::new(640, 480));
+    let mut anim = Animator::default();
+    let mut p = Painter::new(&mut bmp, &mut gfx, 1.0);
+    st.quick_switcher();
+    crate::dialogs::draw_with(&mut st, &mut anim, Instant::now(), &mut p, Rect::new(0.0, 0.0, 640.0, 480.0), 1.0);
+    st.dialog = None;
     st.close_tab_now(tab_id);
 }

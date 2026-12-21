@@ -472,7 +472,7 @@ fn row(
     }
     let line3 = if snippets.is_some() { rr.bottom() - 10.0 } else { rr.y + 48.0 };
     // The account's dot for Claude sessions (with a running ring); for native sessions, Scout
-    // (idle when resting, reduced working mark when running).
+    // (idle when resting, animated 1.5 s loop while working and visible, reduced when animations off; L12).
     if s.is_native() {
         let under = if selected {
             pal.on
@@ -481,8 +481,10 @@ fn row(
         } else {
             pal.pane
         };
-        let frame = if flags.running { crate::scout_icon::Frame::Reduced } else { crate::scout_icon::Frame::Idle };
-        crate::scout_icon::draw(p, Rect::new(rr.x + 5.0, line1 - 8.0, 16.0, 16.0), under, frame);
+        let icon_rect = Rect::new(rr.x + 5.0, line1 - 8.0, 16.0, 16.0);
+        let visible = st.dialog.is_none() && st.palette.is_none();
+        let frame = st.tabs.activity.scout_frame(flags.working, visible, icon_rect);
+        crate::scout_icon::draw(p, icon_rect, under, frame);
     } else {
         let account = row_account(st, s);
         let c = account.as_deref().map_or(pal.accent, |acct| st.account_color(acct));

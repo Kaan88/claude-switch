@@ -601,11 +601,8 @@ impl NativeAgent {
             if folder.is_none() && (r["folder"].is_string() || !matches!(kind, RuleKind::Command | RuleKind::Path)) {
                 continue;
             }
-            let fingerprint = r["fingerprint"]
-                .as_str()
-                .map(str::trim)
-                .filter(|s| !s.is_empty() && s.len() <= 128)
-                .map(str::to_owned);
+            let fingerprint =
+                r["fingerprint"].as_str().map(str::trim).filter(|s| !s.is_empty() && s.len() <= 128).map(str::to_owned);
             let rule = Rule { folder, kind, pattern: pattern.to_owned(), fingerprint };
             if !rules.contains(&rule) {
                 rules.push(rule);
@@ -970,7 +967,12 @@ mod tests {
         let saved = NativeAgent {
             endpoints: Vec::new(),
             rules: vec![
-                Rule { folder: Some(folder.into()), kind: RuleKind::Command, pattern: "cargo build".into(), fingerprint: None },
+                Rule {
+                    folder: Some(folder.into()),
+                    kind: RuleKind::Command,
+                    pattern: "cargo build".into(),
+                    fingerprint: None,
+                },
                 Rule {
                     folder: Some(folder.into()),
                     kind: RuleKind::McpTool,

@@ -171,6 +171,24 @@ impl Coverage {
         self
     }
 
+    /// Clones a precomputed coverage boundary (captured on a background worker) and binds it to
+    /// `successor` and `skill_tail` without re-hashing on the window thread (L11).
+    pub fn with_successor(&self, successor: &str, skill_tail: bool) -> Self {
+        let successor_norm = if crate::launch::validate_session_id(successor).is_ok() {
+            successor.to_ascii_lowercase()
+        } else {
+            successor.to_owned()
+        };
+        Self {
+            successor: successor_norm,
+            file: self.file.clone(),
+            covered_bytes: self.covered_bytes,
+            digest: self.digest.clone(),
+            skill_tail,
+            prompt_digest: None,
+        }
+    }
+
     /// Verifies that `file` is the same canonical transcript, its first `covered_bytes` still
     /// match `digest`, and anything appended past `covered_bytes` is only bookkeeping (or a
     /// skill's closing tail when `skill_tail` is set). Returns the verified handle stamp.
@@ -519,13 +537,19 @@ fn answered_prompt(file: &Path) -> Option<String> {
     prompt.filter(|_| answered)
 }
 
-fn file_in_account_projects(file: &Path, projects_roots: &[PathBuf]) -> bool {
+fn file_in_allowed_root(file: &Path, projects_roots: &[PathBuf], roots: Option<&Roots>) -> bool {
     let Ok(meta) = std::fs::symlink_metadata(file) else { return false };
     if !meta.is_file() || is_link(&meta) {
         return false;
     }
     let Ok(canonical) = std::fs::canonicalize(file) else { return false };
-    in_account_projects(&canonical, projects_roots)
+    if in_account_projects(&canonical, projects_roots) {
+        return true;
+    }
+    // Support native history transcripts under `<settings>/native/` (L9).
+    roots.is_some_and(|r| {
+        crate::delete::native_root(r).is_some_and(|root| crate::delete::in_native_root(&canonical, &root))
+    })
 }
 
 fn successor_started(
@@ -553,6 +577,20 @@ fn successor_started(
 /// Evaluates all handed-over sessions in `entries` and classifies each as ready to recycle or
 /// kept (with the reason).
 pub fn plan(
+    config: &Config,
+    entries: &[Entry],
+    marks: &Marks,
+    running_ids: &HashSet<String>,
+    open_tab_ids: &HashSet<String>,
+    ambiguous_ids: &HashSet<String>,
+) -> Plan {
+    plan_with_roots(None, config, entries, marks, running_ids, open_tab_ids, ambiguous_ids)
+}
+
+/// Like [`plan`], also permitting native history transcripts under `roots` and skipping any
+/// native transcript currently held by a writer lock (L9).
+pub fn plan_with_roots(
+    roots: Option<&Roots>,
     config: &Config,
     entries: &[Entry],
     marks: &Marks,
@@ -589,7 +627,9 @@ pub fn plan(
             out.kept.push(keep(KeepReason::Pinned));
             continue;
         }
-        if running.contains(&o_key) {
+        if running.contains(&o_key)
+            || (crate::native_lock::valid_native_id(&entry.id) && crate::native_lock::lock_owner(&entry.file).is_some())
+        {
             out.kept.push(keep(KeepReason::OriginalRunning));
             continue;
         }
@@ -597,7 +637,7 @@ pub fn plan(
             out.kept.push(keep(KeepReason::OriginalOpenInTab));
             continue;
         }
-        if !file_in_account_projects(&entry.file, &projects_roots) {
+        if !file_in_allowed_root(&entry.file, &projects_roots, roots) {
             out.kept.push(keep(KeepReason::OutsideAccountRoot));
             continue;
         }
@@ -618,10 +658,13 @@ pub fn plan(
                 })
         });
 
-        // Condition 1: the successor's tab has ended (not running and not open/sleeping in a tab).
+        // Condition 1: the successor's tab has ended (not running, not locked natively, and not open).
+        let successor_native_locked = by_id.get(&s_key).is_some_and(|e| {
+            crate::native_lock::valid_native_id(&e.id) && crate::native_lock::lock_owner(&e.file).is_some()
+        });
         let reason = if successor_handed_over {
             ReadyReason::SuccessorHandedOver
-        } else if !running.contains(&s_key) && !open_tabs.contains(&s_key) {
+        } else if !running.contains(&s_key) && !open_tabs.contains(&s_key) && !successor_native_locked {
             ReadyReason::SuccessorEnded
         } else {
             out.kept.push(keep(KeepReason::SuccessorActive));
@@ -674,7 +717,7 @@ pub fn cleanup(
         Ok(m) => m,
         Err(_) => return Report::default(),
     };
-    let planned = plan(config, entries, &marks, running_ids, open_tab_ids, ambiguous_ids);
+    let planned = plan_with_roots(Some(roots), config, entries, &marks, running_ids, open_tab_ids, ambiguous_ids);
     let projects_roots = account_projects_roots(config);
     let mut report = Report { kept: planned.kept, ..Report::default() };
 
@@ -699,8 +742,8 @@ pub fn cleanup(
                 return Err("the handover transcripts no longer prove the original is safe to recycle".into());
             }
             let saved_roots = account_projects_roots(&saved_config);
-            if !file_in_account_projects(&item.file, &projects_roots)
-                || !file_in_account_projects(&item.file, &saved_roots)
+            if !file_in_allowed_root(&item.file, &projects_roots, Some(roots))
+                || !file_in_allowed_root(&item.file, &saved_roots, Some(roots))
             {
                 return Err("transcript is outside configured account folders".into());
             }
@@ -715,6 +758,11 @@ pub fn cleanup(
                 return Err("its handover coverage boundary changed".into());
             }
             if item.reason == ReadyReason::SuccessorEnded {
+                if crate::native_lock::valid_native_id(&item.successor_id)
+                    && crate::native_lock::lock_owner(&item.successor_file).is_some()
+                {
+                    return Err("its native successor is open or running".into());
+                }
                 let (running, gap) = crate::running::scan_explained(roots, config);
                 if let Some(gap) = gap {
                     return Err(format!("the running-session check was incomplete ({gap})"));

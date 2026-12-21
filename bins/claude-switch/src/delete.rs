@@ -226,6 +226,13 @@ impl AppState {
 
     pub fn delete_action(&mut self, action: u32) {
         let Some(s) = self.selected_session().cloned() else { return };
+        if s.is_native() && action == COPY_DELETE {
+            self.warn(
+                "Not available for native sessions",
+                "Use Open a copy or Delete session for native sessions.".into(),
+            );
+            return;
+        }
         if let Some(block) = self.delete_block(&s.id) {
             self.warn("Not deleted", block_text(block));
             return;

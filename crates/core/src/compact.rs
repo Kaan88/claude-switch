@@ -331,12 +331,7 @@ impl Handover {
         let mut chars = 0;
         let mut sent = false;
         for turn in &self.turns {
-            let text = || {
-                turn.work
-                    .iter()
-                    .filter(|w| !consented_only || w.consented())
-                    .map(Work::text)
-            };
+            let text = || turn.work.iter().filter(|w| !consented_only || w.consented()).map(Work::text);
             if text().next().is_none() {
                 continue;
             }

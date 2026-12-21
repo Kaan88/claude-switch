@@ -603,3 +603,62 @@ fn records_with_a_time_but_no_turn_do_not_start_a_successor() {
     assert!(plan.ready.is_empty());
     assert_eq!(plan.kept[0].reason, KeepReason::SuccessorNeverStarted);
 }
+
+/// L9: Handed-over housekeeping supports native sessions under `<settings>/native/`, verifying
+/// native writer locks and native completion before recycling the original.
+#[test]
+fn l9_native_handed_over_cleanup_checks_locks_and_recycles_eligible_original() {
+    let f = Fixture::new("ho-native-l9");
+    let orig_id = "ses_l9_orig";
+    let succ_id = "ses_l9_succ";
+    let cwd = f.roots.home.join("project");
+    std::fs::create_dir_all(&cwd).unwrap();
+    let orig_file = crate::config::native_history(&f.roots, &cwd, orig_id);
+    let succ_file = crate::config::native_history(&f.roots, &cwd, succ_id);
+    std::fs::create_dir_all(orig_file.parent().unwrap()).unwrap();
+    let handover_prompt = "Continue native work from summary.";
+    std::fs::write(
+        &orig_file,
+        format!(
+            "{}\n{}\n",
+            json!({"type":"user","version":"claude-switch-native","sessionId":orig_id,"message":{"role":"user","content":[{"type":"text","text":"First turn"}]}}),
+            json!({"type":"assistant","version":"claude-switch-native","sessionId":orig_id,"message":{"role":"assistant","content":[{"type":"text","text":"First reply"}]}}),
+        ),
+    )
+    .unwrap();
+    std::fs::write(
+        &succ_file,
+        format!(
+            "{}\n{}\n",
+            json!({"type":"user","version":"claude-switch-native","sessionId":succ_id,"message":{"role":"user","content":[{"type":"text","text":handover_prompt}]}}),
+            json!({"type":"assistant","version":"claude-switch-native","sessionId":succ_id,"message":{"role":"assistant","content":[{"type":"text","text":"Continued."}]}}),
+        ),
+    )
+    .unwrap();
+
+    let mut marks = Marks::default();
+    assert!(marks.set_handed_over_to(orig_id, succ_id));
+    let cov = Coverage::capture(&orig_file, std::fs::metadata(&orig_file).unwrap().len(), succ_id, false)
+        .unwrap()
+        .for_prompt(handover_prompt);
+    assert!(marks.set_handed_over_coverage(orig_id, &cov));
+    f.save_marks(&mut marks);
+
+    let entries = vec![
+        Entry { id: orig_id.into(), file: orig_file.clone() },
+        Entry { id: succ_id.into(), file: succ_file.clone() },
+    ];
+
+    // While successor holds its native writer lock, cleanup MUST keep the original.
+    let succ_lock = crate::native_lock::try_lock(&succ_file).unwrap();
+    let rep_locked = cleanup(&f.roots, &f.config, &entries, &set(&[]), &set(&[]), &set(&[]), &f.bin, false);
+    assert!(rep_locked.removed.is_empty(), "must not recycle while native successor is locked");
+    assert!(orig_file.exists());
+    drop(succ_lock);
+
+    // Once unlocked, cleanup recycles the native original under `<settings>/native/`.
+    let rep_ok = cleanup(&f.roots, &f.config, &entries, &set(&[]), &set(&[]), &set(&[]), &f.bin, false);
+    assert_eq!(rep_ok.removed.len(), 1, "eligible native original should be recycled: {:?}", rep_ok.failed);
+    assert_eq!(rep_ok.removed[0].id, orig_id);
+    assert!(!orig_file.exists(), "native original should have moved to the Recycle Bin");
+}

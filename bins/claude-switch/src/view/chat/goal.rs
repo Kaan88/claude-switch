@@ -1847,9 +1847,7 @@ impl AppState {
             (Some(_), None) => false,
             (None, _) => true,
         };
-        let carried_text = snapshot
-            .map(|s| s.text.clone())
-            .or_else(|| current_source_goal.clone());
+        let carried_text = snapshot.map(|s| s.text.clone()).or_else(|| current_source_goal.clone());
         let Some(goal_text) = carried_text.filter(|t| !t.is_empty()) else {
             return;
         };

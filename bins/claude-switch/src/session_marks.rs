@@ -52,24 +52,28 @@ impl AppState {
     }
 
     pub fn row_flags(&self, s: &Session) -> Flags {
-        let (running, waiting) = if s.is_native() {
+        let (running, working, waiting) = if s.is_native() {
             if let Some(tab) = self.native_tab_of(&s.id) {
+                let working =
+                    tab.opencode_chat.as_ref().is_some_and(|chat| chat.running() || chat.background_running())
+                        || self.native_lives.get(&tab.id).is_some_and(crate::native_chat_tab::Live::writing);
                 let waiting = tab.opencode_chat.as_ref().is_some_and(|chat| {
                     chat.attention_status().is_some_and(|st| !st.asks.is_empty())
                         || (!chat.running() && !chat.background_running() && s.turn_ended)
                 });
-                (true, waiting)
+                (true, working, waiting)
             } else {
                 let locked = self.native_locked.contains_key(&s.id);
-                (locked, locked && s.turn_ended)
+                (locked, locked && !s.turn_ended, locked && s.turn_ended)
             }
         } else {
             let running =
                 self.running_ids.contains(&s.id) || self.tabs.by_session(&s.id, |tab| tab.term.running()).is_some();
-            (running, running && s.turn_ended)
+            (running, running && !s.turn_ended, running && s.turn_ended)
         };
         Flags {
             running,
+            working,
             waiting,
             pinned: self.marks.pinned(&s.id),
             unseen: self.marks.unseen(&s.id, s.transcript_ms),

@@ -206,8 +206,7 @@ pub fn valid_path(glob: &str) -> bool {
 pub fn runs_anything(prefix: &str) -> bool {
     let words = split(prefix);
     let Some(program) = words.first() else { return true };
-    RUNNERS.contains(&program_name(program).as_str())
-        && words[1..].iter().all(|w| w.starts_with('-'))
+    RUNNERS.contains(&program_name(program).as_str()) && words[1..].iter().all(|w| w.starts_with('-'))
 }
 
 /// Whether a plain command's program is one of [`LEAVE_SANDBOX`], or a runner wrapping one.
@@ -243,10 +242,7 @@ impl Rules {
         }
         let server_list: Vec<(&'a str, &'a str)> = servers.into_iter().collect();
         mcp_call(name, server_list.iter().map(|(s, _)| *s)).is_some_and(|(s, t)| {
-            server_list
-                .iter()
-                .find(|(sn, _)| *sn == s)
-                .is_some_and(|(_, fp)| self.allows_mcp(s, t, fp))
+            server_list.iter().find(|(sn, _)| *sn == s).is_some_and(|(_, fp)| self.allows_mcp(s, t, fp))
         })
     }
 
@@ -255,10 +251,7 @@ impl Rules {
             return false;
         }
         self.mcp_servers.iter().any(|(s, fp)| s == server && fp == fingerprint)
-            || self
-                .mcp_tools
-                .iter()
-                .any(|(p, fp)| fp == fingerprint && p.rsplit_once('/') == Some((server, tool)))
+            || self.mcp_tools.iter().any(|(p, fp)| fp == fingerprint && p.rsplit_once('/') == Some((server, tool)))
     }
 
     /// Rules from their saved text: command prefixes and path globs. Ones that do not read or
@@ -774,11 +767,8 @@ mod tests {
         // 2. Unconstrained runners are rejected on BOTH saving (`would_save`) AND loading (`new_checked` / `add_command`).
         assert!(Rules::would_save(&cwd, Shell::Bash, "Bash", &bash_call("python")).is_empty());
         assert!(Rules::would_save(&cwd, Shell::Bash, "Bash", &bash_call("bash -c")).is_empty());
-        let (loaded, dropped) = Rules::new_checked(
-            &["python".into(), "bash -c".into(), "cargo test".into()],
-            &[],
-            false,
-        );
+        let (loaded, dropped) =
+            Rules::new_checked(&["python".into(), "bash -c".into(), "cargo test".into()], &[], false);
         assert_eq!(dropped, vec!["python".to_owned(), "bash -c".to_owned()]);
         assert!(!loaded.allows(&cwd, Shell::Bash, "Bash", &bash_call("python evil.py")));
         assert!(loaded.allows(&cwd, Shell::Bash, "Bash", &bash_call("cargo test --lib")));
