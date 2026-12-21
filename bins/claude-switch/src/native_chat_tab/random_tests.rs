@@ -1932,6 +1932,13 @@ fn run_sequence_inner(
                 {
                     handover_summary_held = true;
                 }
+                if fault == Some(Fault::Rule3DropAskOnClose) {
+                    let dl = Instant::now() + Duration::from_secs(5);
+                    while open_asks(&st, id).iter().all(|(_, _, is_child)| *is_child) && Instant::now() < dl {
+                        tick(&mut st);
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                }
                 let parent_asks_before: Vec<(String, bool)> = if !stopped_quiet {
                     open_asks(&st, id)
                         .into_iter()
