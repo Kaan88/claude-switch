@@ -43,6 +43,10 @@ pub enum ShownKind {
 
 /// The shown pieces of `conversation`, in order. Tool results are put on their calls.
 pub fn shown(conversation: &Conversation) -> Vec<Shown> {
+    shown_with_pictures(conversation, true)
+}
+
+pub(crate) fn shown_with_pictures(conversation: &Conversation, include_pictures: bool) -> Vec<Shown> {
     let mut results = std::collections::HashMap::new();
     let mut calls = std::collections::HashMap::new();
     for (i, message) in conversation.messages().iter().enumerate() {
@@ -109,7 +113,11 @@ pub fn shown(conversation: &Conversation) -> Vec<Shown> {
                     MessageContent::Text(t) if !t.text.is_empty() => {
                         text.push(crate::steer::unwrap(&t.text).to_owned())
                     }
-                    MessageContent::Image(p) => pictures.push((p.mime_type.clone(), p.data.clone())),
+                    MessageContent::Image(p) => {
+                        if include_pictures {
+                            pictures.push((p.mime_type.clone(), p.data.clone()));
+                        }
+                    }
                     _ => continue,
                 }
                 first.get_or_insert(j);

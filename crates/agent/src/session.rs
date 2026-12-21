@@ -1451,8 +1451,21 @@ impl Session {
     /// The kept pieces that are still to show: those whose message is stored now, or whose
     /// anchor is gone, are taken out. With the notice that goes with them.
     pub fn unsaved(&self) -> (Vec<crate::unsaved::Unsaved>, Option<String>) {
+        self.read_unsaved(&mut self.inner.unsaved.lock().unwrap())
+    }
+
+    /// Read the visible pieces without removing obsolete entries from the desktop's buffer.
+    pub fn preview_unsaved(&self) -> (Vec<crate::unsaved::Unsaved>, Option<String>) {
+        let mut kept = self.inner.unsaved.lock().unwrap().clone();
+        self.read_unsaved(&mut kept)
+    }
+
+    pub fn staged_message_id(&self) -> Option<String> {
+        self.inner.undo.staged_message_id()
+    }
+
+    fn read_unsaved(&self, kept: &mut crate::unsaved::Kept) -> (Vec<crate::unsaved::Unsaved>, Option<String>) {
         let store = &self.inner.store;
-        let mut kept = self.inner.unsaved.lock().unwrap();
         let keys = self.inner.redactor();
         let mut pieces = kept.prune(&|id| store.holds(id)).to_vec();
         // Prune by the original id, but position a hidden message at the
@@ -2102,6 +2115,11 @@ impl Session {
         self.masked(text).into_owned()
     }
 
+    /// Mask a growing buffer, keeping a possible partial key out until more text arrives.
+    pub fn mask_stream_text(&self, text: &str) -> String {
+        self.redactor().stream_prefix(text)
+    }
+
     fn submit(&self, submission: Submission, confirmed: Option<&UndoBoundary>) -> Result<bool, ActionError> {
         self.submit_inner(submission, confirmed, false)
     }
@@ -2641,9 +2659,18 @@ impl Session {
 
     /// The conversation as the window shows it.
     pub fn shown(&self) -> Vec<crate::shown::Shown> {
+        self.shown_with_pictures(true)
+    }
+
+    /// The text of the displayed conversation without copies of inline picture data.
+    pub fn shown_text(&self) -> Vec<crate::shown::Shown> {
+        self.shown_with_pictures(false)
+    }
+
+    fn shown_with_pictures(&self, pictures: bool) -> Vec<crate::shown::Shown> {
         use crate::shown::ShownKind::*;
         let keys = self.inner.redactor();
-        let mut shown = crate::shown::shown(&self.conversation());
+        let mut shown = crate::shown::shown_with_pictures(&self.conversation(), pictures);
         for item in &mut shown {
             let mask = |t: &mut String| {
                 if let std::borrow::Cow::Owned(clean) = keys.text(t) {

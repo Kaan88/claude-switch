@@ -360,6 +360,11 @@ impl Redactor {
         Cow::Owned(out)
     }
 
+    pub(crate) fn stream_prefix(&self, text: &str) -> String {
+        let ready = OutputMask::default().release(self, text.as_bytes(), false);
+        String::from_utf8(ready).expect("redaction keeps UTF-8 text")
+    }
+
     /// A persisted preview uses the same byte offsets as its archive.
     pub(crate) fn output(&self, text: &mut String) {
         if !self.is_empty() {

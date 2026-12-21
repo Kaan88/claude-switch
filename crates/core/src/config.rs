@@ -33,6 +33,8 @@ mod native_agent;
 mod native_instructions;
 mod native_providers;
 mod notifications;
+mod remote;
+pub use remote::Remote;
 mod terminal;
 pub mod theme;
 mod updates;
@@ -347,6 +349,7 @@ fn parse(roots: &Roots, file: Value, damaged: bool) -> Config {
         idle_tabs: IdleTabs::read(&file["idleTabs"]),
         native_agent: NativeAgent::read(&file["nativeAgent"]).with_providers(&file["nativeProviders"]),
         native_instructions: NativeInstructions::read(&file["nativeInstructions"]),
+        remote: Remote::read(&file["remote"]),
         show_archived,
         show_workers,
         show_usage: !damaged && flag("showUsage", true),
@@ -599,6 +602,7 @@ fn config_value(config: &Config) -> Value {
         "nativeAgent": config.native_agent.json(),
         "nativeProviders": config.native_agent.providers_json(),
         "nativeInstructions": config.native_instructions.json(),
+        "remote": config.remote.json(),
         "showArchived": config.show_archived,
         "showWorkers": config.show_workers,
         "showUsage": config.show_usage,
