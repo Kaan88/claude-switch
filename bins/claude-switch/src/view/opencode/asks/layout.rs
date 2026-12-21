@@ -367,7 +367,13 @@ pub(super) fn permission_choice_rows(perm: &PermissionAsk, inner_w: f32, scale: 
     };
     push(&mut rows, Hit::AllowOnce, FocusTarget::AllowOnce, "Allow once".into(), String::new());
     if perm.for_session {
-        push(&mut rows, Hit::AllowForSession, FocusTarget::AllowForSession, "Allow for this session".into(), String::new());
+        let session_label = match &perm.native_scope {
+            Some(crate::opencode_chat::types::NativeScope::OutsideFolder { display, .. }) => {
+                format!("Allow edits in {} for this session", escape_visible(display))
+            }
+            _ => "Allow for this session".into(),
+        };
+        push(&mut rows, Hit::AllowForSession, FocusTarget::AllowForSession, session_label, String::new());
     }
     let mut scope_complete = true;
     if let Some(native) = &perm.native_scope {
@@ -426,6 +432,17 @@ pub(super) fn permission_choice_rows(perm: &PermissionAsk, inner_w: f32, scale: 
                     FocusTarget::AlwaysAllow,
                     "Always allow web search".into(),
                     String::new(),
+                );
+            }
+            NativeScope::OutsideFolder { display, .. } => {
+                let (scope, complete) = save_scope_text(&perm.save, text_w, scale);
+                scope_complete = complete;
+                push(
+                    &mut rows,
+                    Hit::AlwaysAllow,
+                    FocusTarget::AlwaysAllow,
+                    format!("Always allow edits in {}", escape_visible(display)),
+                    scope,
                 );
             }
         }

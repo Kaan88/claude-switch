@@ -532,6 +532,7 @@ pub enum NativeScope {
     Mcp { server: String, tool: String },
     WebFetch { domain: String },
     WebSearch,
+    OutsideFolder { folder: String, display: String },
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PermissionAsk {

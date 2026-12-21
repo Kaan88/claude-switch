@@ -403,6 +403,18 @@ impl AppState {
                 uncertain.push(r.pattern.clone());
             }
         }
+        rules.private = private_folders.iter().map(|p| p.to_string_lossy().into_owned()).collect();
+        rules.readable = private_folders
+            .iter()
+            .flat_map(|d| [Some(d.clone()), std::fs::canonicalize(d).ok()])
+            .flatten()
+            .flat_map(|d| {
+                [
+                    d.join(claude_switch_agent::instructions::OWN_FILE),
+                    d.join(claude_switch_agent::instructions::OWN_SKILLS),
+                ]
+            })
+            .collect();
         for r in native_agent.rules.iter().filter(|r| !r.disabled && r.folder.is_some() && r.holds_in(folder)) {
             match r.kind {
                 // Only load MCP grants bound to a server fingerprint; unbound legacy grants
@@ -423,6 +435,9 @@ impl AppState {
                     rules.add_web_domain(&r.pattern);
                 }
                 NativeRuleKind::WebSearch => rules.web_search |= r.pattern == "*",
+                NativeRuleKind::WriteFolder => {
+                    rules.add_allowed_folder(Path::new(&r.pattern));
+                }
                 _ => {}
             }
         }
@@ -436,18 +451,6 @@ impl AppState {
             .auto_writable
             .iter()
             .filter_map(|p| claude_switch_agent::sandbox::validate_extra_writable_folder(Path::new(p)).ok())
-            .collect();
-        rules.private = private_folders.iter().map(|p| p.to_string_lossy().into_owned()).collect();
-        rules.readable = private_folders
-            .iter()
-            .flat_map(|d| [Some(d.clone()), std::fs::canonicalize(d).ok()])
-            .flatten()
-            .flat_map(|d| {
-                [
-                    d.join(claude_switch_agent::instructions::OWN_FILE),
-                    d.join(claude_switch_agent::instructions::OWN_SKILLS),
-                ]
-            })
             .collect();
         (rules, uncertain)
     }
@@ -540,6 +543,9 @@ impl AppState {
                     rules.add_web_domain(&r.pattern);
                 }
                 NativeRuleKind::WebSearch => rules.web_search |= r.pattern == "*",
+                NativeRuleKind::WriteFolder => {
+                    rules.add_allowed_folder(Path::new(&r.pattern));
+                }
             }
         }
     }
@@ -629,6 +635,8 @@ impl AppState {
             };
             pending.push((*id, folder, saved, session_only, saved_outside));
         }
+        let private_folders = self.native_private_folders();
+        let env = claude_switch_agent::path_policy::EnvView::process();
         for (tab_id, folder, saved, session_only, saved_outside) in pending {
             let Some(folder_str) = folder.to_str() else { continue };
             if !session_only.is_empty()
@@ -636,13 +644,24 @@ impl AppState {
             {
                 for (kind, patterns, fingerprint) in session_only {
                     for (pattern, match_kind) in patterns {
-                        let pattern = if kind == NativeRuleKind::WebDomain {
-                            let Some(norm) = claude_switch_agent::rules::normalize_web_domain(&pattern) else {
-                                continue;
-                            };
-                            norm
-                        } else {
-                            pattern
+                        let pattern = match kind {
+                            NativeRuleKind::WebDomain => {
+                                let Some(norm) = claude_switch_agent::rules::normalize_web_domain(&pattern) else {
+                                    continue;
+                                };
+                                norm
+                            }
+                            NativeRuleKind::WriteFolder => {
+                                let Some(valid) = claude_switch_agent::path_policy::validate_write_folder(
+                                    Path::new(&pattern),
+                                    &private_folders,
+                                    &env,
+                                ) else {
+                                    continue;
+                                };
+                                valid.to_string_lossy().into_owned()
+                            }
+                            _ => pattern,
                         };
                         let session_rule = NativeRule {
                             folder: Some(folder_str.to_owned()),
@@ -667,13 +686,24 @@ impl AppState {
                     {
                         continue;
                     }
-                    let pattern = if kind == NativeRuleKind::WebDomain {
-                        let Some(norm) = claude_switch_agent::rules::normalize_web_domain(&pattern) else {
-                            continue;
-                        };
-                        norm
-                    } else {
-                        pattern
+                    let pattern = match kind {
+                        NativeRuleKind::WebDomain => {
+                            let Some(norm) = claude_switch_agent::rules::normalize_web_domain(&pattern) else {
+                                continue;
+                            };
+                            norm
+                        }
+                        NativeRuleKind::WriteFolder => {
+                            let Some(valid) = claude_switch_agent::path_policy::validate_write_folder(
+                                Path::new(&pattern),
+                                &private_folders,
+                                &env,
+                            ) else {
+                                continue;
+                            };
+                            valid.to_string_lossy().into_owned()
+                        }
+                        _ => pattern,
                     };
                     if matches!(kind, NativeRuleKind::McpServer | NativeRuleKind::McpTool)
                         && fingerprint.as_deref().is_none_or(str::is_empty)

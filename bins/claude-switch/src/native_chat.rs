@@ -1048,6 +1048,11 @@ impl Inner {
                 rules.web_search = true;
                 (NativeRuleKind::WebSearch, vec![("*".into(), NativeCommandMatch::Prefix)], None)
             }
+            Some(NativeScope::OutsideFolder { folder, .. }) => {
+                let Some(canonical) = rules.add_allowed_folder(Path::new(&folder)) else { return };
+                let text = canonical.to_string_lossy().into_owned();
+                (NativeRuleKind::WriteFolder, vec![(text, NativeCommandMatch::Prefix)], None)
+            }
             _ if ask.action == "bash" => {
                 let pairs: Vec<(String, NativeCommandMatch)> = self
                     .ask_command_kinds
@@ -1098,6 +1103,11 @@ impl Inner {
             Some(NativeScope::WebSearch) => {
                 rules.web_search = true;
                 (NativeRuleKind::WebSearch, vec![("*".into(), NativeCommandMatch::Prefix)], None)
+            }
+            Some(NativeScope::OutsideFolder { folder, .. }) => {
+                let Some(canonical) = rules.add_allowed_folder(Path::new(&folder)) else { return };
+                let text = canonical.to_string_lossy().into_owned();
+                (NativeRuleKind::WriteFolder, vec![(text, NativeCommandMatch::Prefix)], None)
             }
             _ => return,
         };
@@ -1170,6 +1180,15 @@ impl Inner {
         if name == claude_switch_agent::tools::bash::NAME && !save_with_kind.is_empty() {
             self.ask_command_kinds.insert((key.session.clone(), key.id.clone()), save_with_kind);
         }
+        let reason = if session == self.session.id() {
+            self.session.ask_reason(&id)
+        } else {
+            self.session.child(session).and_then(|s| s.ask_reason(&id))
+        }
+        .map(|why| self.session.mask_text(&why));
+        if let Some(why) = &reason {
+            self.ask_reason.insert((key.session.clone(), key.id.clone()), why.clone());
+        }
         let native_scope = if !masked && subagent.is_none() && name.starts_with(claude_switch_agent::mcp::PREFIX) {
             claude_switch_agent::rules::mcp_call(&name, self.session.mcp().iter().map(|s| s.name.as_str())).map(
                 |(server, tool)| {
@@ -1190,6 +1209,20 @@ impl Inner {
         } else if !masked && subagent.is_none() && name == "WebSearch" {
             save = vec!["*".into()];
             Some(NativeScope::WebSearch)
+        } else if !masked
+            && subagent.is_none()
+            && matches!(name.as_str(), "Write" | "Edit")
+            && reason.as_deref() == Some("Writes outside the working folder.")
+        {
+            let private = self.session.rules().read().unwrap().private.clone();
+            claude_switch_agent::rules::Rules::would_save_outside_folder(self.session.cwd(), &input, &private).map(
+                |folder| {
+                    let display = short_folder_name(&folder);
+                    let folder_str = folder.to_string_lossy().into_owned();
+                    save = vec![folder_str.clone()];
+                    NativeScope::OutsideFolder { folder: folder_str, display }
+                },
+            )
         } else {
             None
         };
@@ -1202,19 +1235,13 @@ impl Inner {
             && name == claude_switch_agent::tools::bash::NAME
             && !resources.is_empty()
             && self.session.rules().read().unwrap().auto;
-        let for_session =
-            bash_for_session || matches!(native_scope, Some(NativeScope::WebFetch { .. } | NativeScope::WebSearch));
+        let for_session = bash_for_session
+            || matches!(
+                native_scope,
+                Some(NativeScope::WebFetch { .. } | NativeScope::WebSearch | NativeScope::OutsideFolder { .. })
+            );
         if self.status.asks.is_empty() {
             self.rules_version = self.session.rules().version();
-        }
-        let reason = if session == self.session.id() {
-            self.session.ask_reason(&id)
-        } else {
-            self.session.child(session).and_then(|s| s.ask_reason(&id))
-        }
-        .map(|why| self.session.mask_text(&why));
-        if let Some(why) = &reason {
-            self.ask_reason.insert((key.session.clone(), key.id.clone()), why.clone());
         }
         let policy = if name == claude_switch_agent::tools::bash::NAME {
             let label = if session == self.session.id() {
@@ -2043,6 +2070,13 @@ impl Inner {
                 {
                     ask.save.clear();
                 }
+                if matches!(ask.native_scope, Some(NativeScope::OutsideFolder { .. }))
+                    && fresh_reason.as_deref() != Some("Writes outside the working folder.")
+                {
+                    ask.save.clear();
+                    ask.native_scope = None;
+                    ask.for_session = false;
+                }
                 match label {
                     Some(l) => {
                         self.ask_policy.insert(k.clone(), l.to_owned());
@@ -2840,6 +2874,20 @@ fn files_named(paths: &[PathBuf], cwd: &Path) -> String {
         [one] => name(one),
         [a, b] => format!("{} and {}", name(a), name(b)),
         more => format!("{} files", more.len()),
+    }
+}
+
+fn short_folder_name(folder: &Path) -> String {
+    let raw = folder
+        .file_name()
+        .and_then(|n| n.to_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| folder.to_str().unwrap_or("folder"));
+    if raw.chars().count() > 28 {
+        let cut: String = raw.chars().take(27).collect();
+        format!("{cut}…")
+    } else {
+        raw.to_owned()
     }
 }
 

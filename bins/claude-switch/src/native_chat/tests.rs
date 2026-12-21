@@ -2940,3 +2940,69 @@ fn web_fetch_card_offers_session_and_domain_always_and_ip_literal_offers_neither
         vec![(NativeRuleKind::WebDomain, vec![("example.invalid".into(), NativeCommandMatch::Prefix)], None)]
     );
 }
+
+#[test]
+fn outside_folder_edit_card_offers_session_and_always_and_skips_protected_files() {
+    let root = tempfile_dir("outside-edit-card");
+    let project = root.join("project");
+    let shared = root.join("shared-docs");
+    let sub = shared.join("nested");
+    std::fs::create_dir_all(&project).unwrap();
+    std::fs::create_dir_all(&sub).unwrap();
+    let file_a = shared.join("a.txt");
+    let file_b = sub.join("b.txt");
+    let mcp_file = shared.join(".mcp.json");
+
+    let model = FakeModel::start(vec![
+        fake::anthropic_turn(
+            &[],
+            &[Call("w1", "Write", json!({"file_path": file_a.to_string_lossy(), "content": "one"}))],
+            None,
+        ),
+        fake::anthropic_turn(
+            &[],
+            &[Call("w2", "Write", json!({"file_path": file_b.to_string_lossy(), "content": "two"}))],
+            None,
+        ),
+        fake::anthropic_turn(
+            &[],
+            &[Call("w3", "Write", json!({"file_path": mcp_file.to_string_lossy(), "content": "{}"}))],
+            None,
+        ),
+        fake::anthropic_turn(&["Done."], &[], None),
+    ]);
+    let mut pane = open(&model, &project);
+    pane.send(1, "m1", "Write outside");
+    pane.until("w1 asks", |p| !p.status.asks.is_empty());
+    let Ask::Permission(ask1) = pane.status.asks[0].clone() else { panic!() };
+    let canonical_shared = claude_switch_agent::path_policy::strip_verbatim(shared.canonicalize().unwrap());
+    let canonical_str = canonical_shared.to_string_lossy().into_owned();
+    assert_eq!(
+        ask1.native_scope,
+        Some(NativeScope::OutsideFolder { folder: canonical_str.clone(), display: "shared-docs".into() })
+    );
+    assert!(ask1.for_session);
+    assert_eq!(ask1.save, vec![canonical_str.clone()]);
+
+    // Click "Allow edits in shared-docs for this session": w2 in nested subdir runs without asking;
+    // w3 (.mcp.json inside shared-docs) STILL asks and offers no OutsideFolder scope!
+    assert!(pane.port.send(Command::Permission { key: ask1.key, decision: Decision::ForSession, message: None }));
+    pane.until("w3 asks", |p| {
+        p.status.asks.iter().any(|a| matches!(a, Ask::Permission(card) if card.key.id == "w3"))
+    });
+    assert_eq!(std::fs::read_to_string(&file_a).unwrap(), "one");
+    assert_eq!(std::fs::read_to_string(&file_b).unwrap(), "two");
+    let Ask::Permission(ask3) = pane.status.asks[0].clone() else { panic!() };
+    assert_eq!(ask3.native_scope, None, ".mcp.json must not offer OutsideFolder");
+    assert!(!ask3.for_session);
+    {
+        let inner = pane.port.inner.lock().unwrap();
+        assert!(inner.meter.always.lock().unwrap().is_empty());
+        assert_eq!(
+            *inner.meter.session_only.lock().unwrap(),
+            vec![(NativeRuleKind::WriteFolder, vec![(canonical_str, NativeCommandMatch::Prefix)], None)]
+        );
+    }
+    assert!(pane.port.send(Command::Permission { key: ask3.key, decision: Decision::Reject, message: None }));
+    pane.until("idle", |p| p.status.run == RunState::Idle);
+}

@@ -374,8 +374,9 @@ impl Context {
             ));
         }
         let temps = if allow_temp { crate::path_policy::temp_roots(&env) } else { Vec::new() };
+        let valid_allowed = crate::path_policy::filter_valid_allowed_folders(&allowed_folders, &self.private, &env);
         let Some((root, rel)) =
-            crate::path_policy::inside_allowed_with_temps(&self.cwd, &allowed_folders, &temps, &expanded_str)
+            crate::path_policy::inside_allowed_with_temps(&self.cwd, &valid_allowed, &temps, &expanded_str)
         else {
             return Err(format!(
                 "{raw_path} now leads outside the working folder (a link changed after it was allowed), so it was \

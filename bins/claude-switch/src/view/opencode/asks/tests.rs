@@ -2574,4 +2574,31 @@ fn web_fetch_and_web_search_permission_rows_show_session_and_always_choices() {
             ("Reject", Hit::Reject),
         ]
     );
+
+    let outside = PermissionAsk {
+        key: AskKey { session: "s1".into(), id: "of1".into(), revision: 1 },
+        subagent: None,
+        native_scope: Some(NativeScope::OutsideFolder {
+            folder: r"C:\work\shared-lib".into(),
+            display: "shared-lib".into(),
+        }),
+        action: "write".into(),
+        resources: vec![r"C:\work\shared-lib\lib.rs".into()],
+        save: vec![r"C:\work\shared-lib".into()],
+        for_session: true,
+        message: Some("Writes outside the working folder.".into()),
+        incomplete: false,
+    };
+    let choices = layout::permission_choice_rows(&outside, 440.0, 1.0);
+    assert!(choices.scope_complete);
+    let labels: Vec<(&str, Hit)> = choices.rows.iter().map(|r| (r.label.as_str(), r.hit)).collect();
+    assert_eq!(
+        labels,
+        vec![
+            ("Allow once", Hit::AllowOnce),
+            ("Allow edits in shared-lib for this session", Hit::AllowForSession),
+            ("Always allow edits in shared-lib", Hit::AlwaysAllow),
+            ("Reject", Hit::Reject),
+        ]
+    );
 }

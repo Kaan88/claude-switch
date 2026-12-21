@@ -674,7 +674,7 @@ impl Rules {
     ) -> (bool, Option<String>) {
         let env = EnvView::process();
         let reason = self.ask_reason_with_env_and_project_ready(cwd, shell, name, input, &env, project_ready);
-        if self.allows_with_reason_and_project_ready(cwd, shell, name, input, reason.as_deref(), project_ready) {
+        if self.allows_with_reason_and_project_ready(cwd, shell, name, input, reason.as_deref(), project_ready, &env) {
             return (true, None);
         }
         let server_list: Vec<(&'a str, &'a str)> = servers.into_iter().collect();
@@ -834,6 +834,40 @@ impl Rules {
             return false;
         };
         self.web_domains.iter().any(|d| d == &host)
+    }
+
+    /// Validates and adds an outside folder for Write/Edit grants using the process environment.
+    /// Returns the canonical path if valid and added (or already present), else `None`.
+    pub fn add_allowed_folder(&mut self, folder: &Path) -> Option<PathBuf> {
+        self.add_allowed_folder_with_env(folder, &EnvView::process())
+    }
+
+    /// Like [`Self::add_allowed_folder`], with an explicit [`EnvView`] for deterministic tests.
+    pub fn add_allowed_folder_with_env(&mut self, folder: &Path, env: &EnvView) -> Option<PathBuf> {
+        let extra_private: Vec<PathBuf> = self.private.iter().filter(|p| !p.is_empty()).map(PathBuf::from).collect();
+        let valid = path_policy::validate_write_folder(folder, &extra_private, env)?;
+        if !self.allowed_folders.iter().any(|existing| path_policy::paths_equal(existing, &valid)) {
+            self.allowed_folders.push(valid.clone());
+        }
+        Some(valid)
+    }
+
+    /// Returns the canonical folder that an outside-folder Write/Edit prompt may offer to allow,
+    /// or `None` when the file or folder is protected, private, inside `cwd`, home, or a drive root.
+    pub fn would_save_outside_folder(cwd: &Path, input: &Value, private: &[String]) -> Option<PathBuf> {
+        Self::would_save_outside_folder_with_env(cwd, input, private, &EnvView::process())
+    }
+
+    /// Like [`Self::would_save_outside_folder`], with an explicit [`EnvView`] for tests.
+    pub fn would_save_outside_folder_with_env(
+        cwd: &Path,
+        input: &Value,
+        private: &[String],
+        env: &EnvView,
+    ) -> Option<PathBuf> {
+        let path = input["file_path"].as_str()?;
+        let extra_private: Vec<PathBuf> = private.iter().filter(|p| !p.is_empty()).map(PathBuf::from).collect();
+        path_policy::outside_write_folder_for_file(cwd, path, &extra_private, env)
     }
 
     /// Pin the sandbox decision across a Settings change. Windows also pins
@@ -1012,6 +1046,8 @@ impl Rules {
 
                 if !analysis.write_redirects.is_empty() {
                     let temp_dirs = path_policy::temp_roots(env);
+                    let valid_allowed =
+                        path_policy::filter_valid_allowed_folders(&self.allowed_folders, &extra_private, env);
                     for target in &analysis.write_redirects {
                         match target {
                             RedirectTarget::Discard | RedirectTarget::Dynamic(_) => {}
@@ -1033,7 +1069,7 @@ impl Rules {
                                         let full_str = full.to_string_lossy();
                                         let Some((root, rel)) = path_policy::inside_allowed_with_temps(
                                             cwd,
-                                            &self.allowed_folders,
+                                            &valid_allowed,
                                             &temp_dirs,
                                             &full_str,
                                         ) else {
@@ -1060,7 +1096,7 @@ impl Rules {
                                         let full_str = full.to_string_lossy();
                                         let Some((root, rel)) = path_policy::prefix_inside_allowed_with_temps(
                                             cwd,
-                                            &self.allowed_folders,
+                                            &valid_allowed,
                                             &temp_dirs,
                                             &full_str,
                                         ) else {
@@ -1109,9 +1145,11 @@ impl Rules {
                 }
                 let tool_path = path_policy::resolve_tool_path(cwd, path, env);
                 let temp_dirs = if self.all_tools || self.auto { path_policy::temp_roots(env) } else { Vec::new() };
+                let valid_allowed =
+                    path_policy::filter_valid_allowed_folders(&self.allowed_folders, &extra_private, env);
                 let Some((root, rel)) = path_policy::inside_allowed_with_temps(
                     cwd,
-                    &self.allowed_folders,
+                    &valid_allowed,
                     &temp_dirs,
                     &tool_path.to_string_lossy(),
                 ) else {
@@ -1156,9 +1194,10 @@ impl Rules {
     pub fn allows_with_env(&self, cwd: &Path, shell: Shell, name: &str, input: &Value, env: &EnvView) -> bool {
         let project_ready = !(self.auto && name == bash::NAME && !bash::outside(input)) || project_ready_for_auto(cwd);
         let reason = self.ask_reason_with_env_and_project_ready(cwd, shell, name, input, env, project_ready);
-        self.allows_with_reason_and_project_ready(cwd, shell, name, input, reason.as_deref(), project_ready)
+        self.allows_with_reason_and_project_ready(cwd, shell, name, input, reason.as_deref(), project_ready, env)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn allows_with_reason_and_project_ready(
         &self,
         cwd: &Path,
@@ -1167,6 +1206,7 @@ impl Rules {
         input: &Value,
         reason: Option<&str>,
         project_ready: bool,
+        env: &EnvView,
     ) -> bool {
         match name {
             bash::NAME => {
@@ -1237,7 +1277,21 @@ impl Rules {
                 if self.all_tools || self.folder_edits || self.auto {
                     return true;
                 }
-                let Some(rel) = input["file_path"].as_str().and_then(|p| inside(cwd, p)) else { return false };
+                let Some(path) = input["file_path"].as_str() else { return false };
+                if !self.allowed_folders.is_empty() {
+                    let extra_private: Vec<PathBuf> =
+                        self.private.iter().filter(|p| !p.is_empty()).map(PathBuf::from).collect();
+                    let valid_allowed =
+                        path_policy::filter_valid_allowed_folders(&self.allowed_folders, &extra_private, env);
+                    if !valid_allowed.is_empty() {
+                        let tool_path = path_policy::resolve_tool_path(cwd, path, env);
+                        if path_policy::inside_only_folders(cwd, &valid_allowed, &tool_path.to_string_lossy()).is_some()
+                        {
+                            return true;
+                        }
+                    }
+                }
+                let Some(rel) = inside(cwd, path) else { return false };
                 self.paths.iter().any(|(_, m)| m.is_match(&rel))
             }
             "Read" | "Grep" | "Glob" => reason.is_none(),
@@ -2325,5 +2379,278 @@ mod tests {
         assert!(!rules.allows(&cwd, Shell::Bash, "WebSearch", &json!({"query": "rust"})));
         rules.web_search = true;
         assert!(rules.allows(&cwd, Shell::Bash, "WebSearch", &json!({"query": "rust"})));
+    }
+
+    #[test]
+    fn outside_folder_grant_covers_folder_and_below_and_refuses_escapes() {
+        let root = dir("outside-folder-grant");
+        let cwd = root.join("project");
+        let home = root.join("home");
+        let extra = home.join("workspace").join("shared-lib");
+        let sub = extra.join("src");
+        let sibling = home.join("workspace").join("secret-sibling");
+        std::fs::create_dir_all(&cwd).unwrap();
+        std::fs::create_dir_all(&sub).unwrap();
+        std::fs::create_dir_all(&sibling).unwrap();
+
+        let env = EnvView::from_pairs([
+            ("HOME", home.to_str().unwrap()),
+            ("USERPROFILE", home.to_str().unwrap()),
+            ("APPDATA", home.join("AppData").join("Roaming").to_str().unwrap()),
+            ("LOCALAPPDATA", home.join("AppData").join("Local").to_str().unwrap()),
+        ]);
+
+        let target_a = extra.join("README.md");
+        let target_b = sub.join("lib.rs");
+        let offered = Rules::would_save_outside_folder_with_env(
+            &cwd,
+            &json!({"file_path": target_a.to_string_lossy()}),
+            &[],
+            &env,
+        );
+        let canonical_extra = extra.canonicalize().map(path_policy::strip_verbatim).unwrap();
+        assert_eq!(offered.as_deref(), Some(canonical_extra.as_path()));
+
+        // Grant covers `extra` and below even with folder_edits/auto/all_tools all false.
+        let mut rules = Rules::default();
+        assert!(rules.add_allowed_folder_with_env(&extra, &env).is_some());
+        for tool in ["Write", "Edit"] {
+            assert!(
+                rules.allows_with_env(&cwd, Shell::Bash, tool, &json!({"file_path": target_a.to_string_lossy()}), &env),
+                "{tool} directly in granted folder must be allowed"
+            );
+            assert!(
+                rules.allows_with_env(&cwd, Shell::Bash, tool, &json!({"file_path": target_b.to_string_lossy()}), &env),
+                "{tool} below granted folder must be allowed"
+            );
+        }
+        // Grant on `extra` must not bypass prompts inside `cwd`.
+        assert!(!rules.allows_with_env(
+            &cwd,
+            Shell::Bash,
+            "Write",
+            &json!({"file_path": cwd.join("inside.rs").to_string_lossy()}),
+            &env
+        ));
+
+        // Case-insensitive match on Windows.
+        #[cfg(windows)]
+        {
+            let upper = target_b.to_string_lossy().to_ascii_uppercase();
+            assert!(rules.allows_with_env(&cwd, Shell::Bash, "Edit", &json!({"file_path": upper}), &env));
+        }
+
+        // `..` escapes (existing and non-existent intermediate segments) must be refused.
+        let dotdot_existing = extra.join("..").join("secret-sibling").join("leak.txt");
+        let dotdot_nonexistent = extra.join("no-such-dir").join("..").join("..").join("secret-sibling").join("leak.txt");
+        for escaped in [&dotdot_existing, &dotdot_nonexistent] {
+            assert!(
+                !rules.allows_with_env(&cwd, Shell::Bash, "Write", &json!({"file_path": escaped.to_string_lossy()}), &env),
+                ".. escape must be refused: {}",
+                escaped.display()
+            );
+        }
+
+        // Protected files inside an allowed folder remain refused.
+        for prot in [
+            extra.join(".git").join("config"),
+            extra.join(".claude").join("settings.json"),
+            extra.join(".mcp.json"),
+            extra.join(".vscode").join("tasks.json"),
+            extra.join(".cargo").join("config.toml"),
+        ] {
+            assert!(
+                !rules.allows_with_env(&cwd, Shell::Bash, "Write", &json!({"file_path": prot.to_string_lossy()}), &env),
+                "protected file inside allowed folder must be refused: {}",
+                prot.display()
+            );
+        }
+
+        // Real Windows NTFS junction escape out of allowed folder must be refused.
+        #[cfg(windows)]
+        {
+            let junction = extra.join("junc-out");
+            let status = std::process::Command::new("cmd")
+                .args(["/C", "mklink", "/J"])
+                .arg(&junction)
+                .arg(&sibling)
+                .status()
+                .expect("mklink /J");
+            assert!(status.success(), "mklink /J must create junction for test");
+            let via_junction = junction.join("escaped.txt");
+            assert!(
+                !rules.allows_with_env(
+                    &cwd,
+                    Shell::Bash,
+                    "Write",
+                    &json!({"file_path": via_junction.to_string_lossy()}),
+                    &env
+                ),
+                "NTFS junction escape outside allowed folder must be refused"
+            );
+            // Junction to ~/.ssh must never be offered or honored.
+            let ssh_dir = home.join(".ssh");
+            std::fs::create_dir_all(&ssh_dir).unwrap();
+            let ssh_junc = home.join("workspace").join("junc-ssh");
+            let status = std::process::Command::new("cmd")
+                .args(["/C", "mklink", "/J"])
+                .arg(&ssh_junc)
+                .arg(&ssh_dir)
+                .status()
+                .expect("mklink /J ssh");
+            assert!(status.success());
+            assert!(
+                Rules::would_save_outside_folder_with_env(
+                    &cwd,
+                    &json!({"file_path": ssh_junc.join("authorized_keys").to_string_lossy()}),
+                    &[],
+                    &env,
+                )
+                .is_none(),
+                "junction to ~/.ssh must never be offered"
+            );
+            let mut forced = Rules::default();
+            forced.allowed_folders.push(ssh_junc.clone());
+            assert!(
+                !forced.allows_with_env(
+                    &cwd,
+                    Shell::Bash,
+                    "Write",
+                    &json!({"file_path": ssh_junc.join("authorized_keys").to_string_lossy()}),
+                    &env
+                ),
+                "junction to ~/.ssh must never be honored"
+            );
+            let _ = std::fs::remove_dir(&junction);
+            let _ = std::fs::remove_dir(&ssh_junc);
+        }
+
+        // Symlink escape on Unix must be refused.
+        #[cfg(unix)]
+        {
+            let link = extra.join("sym-out");
+            std::os::unix::fs::symlink(&sibling, &link).unwrap();
+            assert!(!rules.allows_with_env(
+                &cwd,
+                Shell::Bash,
+                "Write",
+                &json!({"file_path": link.join("escaped.txt").to_string_lossy()}),
+                &env
+            ));
+        }
+    }
+
+    #[test]
+    fn outside_folder_never_offers_or_honors_protected_private_home_or_drive_roots() {
+        let root = dir("outside-folder-protected");
+        let cwd = root.join("project");
+        let home = root.join("home");
+        let roaming = home.join("AppData").join("Roaming");
+        let local = home.join("AppData").join("Local");
+        let switch_cfg = root.join("custom-switch-settings");
+        let other = home.join("other-repo");
+        for p in [
+            cwd.clone(),
+            other.join(".git"),
+            other.join(".claude"),
+            other.join(".vscode"),
+            other.join(".cargo"),
+            home.join(".ssh"),
+            home.join(".aws"),
+            home.join(".gnupg"),
+            home.join(".azure"),
+            home.join(".kube"),
+            home.join(".docker"),
+            home.join(".claude"),
+            home.join(".codex"),
+            roaming.join("claude-switch"),
+            roaming.join("Mozilla").join("Firefox"),
+            local.join("Google").join("Chrome").join("User Data"),
+            local.join("Microsoft").join("Edge").join("User Data"),
+            local.join("claude-switch"),
+            switch_cfg.clone(),
+        ] {
+            std::fs::create_dir_all(&p).unwrap();
+        }
+        let env = EnvView::from_pairs([
+            ("HOME", home.to_str().unwrap()),
+            ("USERPROFILE", home.to_str().unwrap()),
+            ("APPDATA", roaming.to_str().unwrap()),
+            ("LOCALAPPDATA", local.to_str().unwrap()),
+        ]);
+        let private = vec![switch_cfg.to_string_lossy().into_owned()];
+
+        let drive_root = if cfg!(windows) {
+            PathBuf::from(root.components().next().unwrap().as_os_str()).join("\\")
+        } else {
+            PathBuf::from("/")
+        };
+
+        let forbidden_folders = vec![
+            drive_root,
+            home.clone(),
+            root.clone(), // ancestor of home
+            home.join("AppData"),
+            roaming.clone(),
+            local.clone(),
+            other.join(".git"),
+            other.join(".claude"),
+            other.join(".vscode"),
+            other.join(".cargo"),
+            home.join(".ssh"),
+            home.join(".aws"),
+            home.join(".gnupg"),
+            home.join(".azure"),
+            home.join(".kube"),
+            home.join(".docker"),
+            home.join(".claude"),
+            home.join(".codex"),
+            roaming.join("claude-switch"),
+            roaming.join("Mozilla").join("Firefox"),
+            local.join("Google").join("Chrome").join("User Data"),
+            local.join("Microsoft").join("Edge").join("User Data"),
+            local.join("claude-switch"),
+            switch_cfg.clone(),
+        ];
+
+        for folder in &forbidden_folders {
+            let file = folder.join("probe.txt");
+            assert!(
+                Rules::would_save_outside_folder_with_env(
+                    &cwd,
+                    &json!({"file_path": file.to_string_lossy()}),
+                    &private,
+                    &env,
+                )
+                .is_none(),
+                "must never offer folder grant for {}",
+                folder.display()
+            );
+            let mut rules = Rules { private: private.clone(), ..Rules::default() };
+            assert!(
+                rules.add_allowed_folder_with_env(folder, &env).is_none(),
+                "add_allowed_folder must reject {}",
+                folder.display()
+            );
+            // Even if pushed directly into `allowed_folders`, `allows` must refuse to honor it.
+            rules.allowed_folders.push(folder.clone());
+            assert!(
+                !rules.allows_with_env(&cwd, Shell::Bash, "Write", &json!({"file_path": file.to_string_lossy()}), &env),
+                "must never honor forced allowed_folders entry for {}",
+                folder.display()
+            );
+        }
+
+        // Targeting `.mcp.json` in an otherwise normal outside folder must NOT offer a grant on that folder.
+        assert!(
+            Rules::would_save_outside_folder_with_env(
+                &cwd,
+                &json!({"file_path": other.join(".mcp.json").to_string_lossy()}),
+                &private,
+                &env,
+            )
+            .is_none(),
+            "writing .mcp.json must never offer an outside-folder grant"
+        );
     }
 }
