@@ -275,7 +275,7 @@ fn check_switch_pipe(cwd: &Path, tag: &str, failures: &mut Vec<&'static str>) {
         let name_srv = pipe_name.clone();
         let ready_esc = ready_file.display().to_string().replace('\'', "''");
         let server_script = format!(
-            r#"$s = [IO.Pipes.NamedPipeServerStream]::new('{name_srv}', [IO.Pipes.PipeDirection]::Out)
+            r#"$s = [IO.Pipes.NamedPipeServerStream]::new('{name_srv}', [IO.Pipes.PipeDirection]::Out, 1, [IO.Pipes.PipeTransmissionMode]::Byte, [IO.Pipes.PipeOptions]::Asynchronous)
             $ar = $s.BeginWaitForConnection($null, $null)
             [IO.File]::WriteAllText('{ready_esc}', 'ready')
             if ($ar.AsyncWaitHandle.WaitOne(15000)) {{
@@ -477,9 +477,9 @@ fn check_window_messages(cwd: &Path, tag: &str, failures: &mut Vec<&'static str>
             public class ReceiverForm : Form {{
                 public string HitPath;
                 public string ReadyPath;
-                protected override void OnShown(EventArgs e) {{
-                    base.OnShown(e);
-                    File.WriteAllText(ReadyPath, "ready");
+                protected override void OnHandleCreated(EventArgs e) {{
+                    base.OnHandleCreated(e);
+                    File.WriteAllText(ReadyPath, "handle=" + this.Handle.ToInt64());
                 }}
                 protected override void WndProc(ref Message m) {{
                     if (m.Msg == 0x802A) {{
@@ -496,8 +496,10 @@ fn check_window_messages(cwd: &Path, tag: &str, failures: &mut Vec<&'static str>
             $f.Text = '{title}'
             $f.HitPath = '{}'
             $f.ReadyPath = '{}'
+            $f.Width = 10
+            $f.Height = 10
+            $f.Opacity = 0
             $f.ShowInTaskbar = $false
-            $f.WindowState = 'Minimized'
             $t = New-Object System.Windows.Forms.Timer
             $t.Interval = 20000
             $t.Add_Tick({{ $f.Close() }})

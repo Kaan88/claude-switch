@@ -5,9 +5,14 @@ function Sync-Record($file) {
     $stream = [IO.File]::Open((Resolve-Path -LiteralPath $file).Path, 'Open', 'Write', 'Read')
     try { $stream.Flush($true) } finally { $stream.Dispose() }
 }
-function As-Array($val) {
-    if ($null -eq $val) { return ,@() }
-    return ,@($val)
+function To-List($val) {
+    $list = [System.Collections.Generic.List[string]]::new()
+    if ($null -ne $val) {
+        foreach ($x in @($val)) {
+            if ($null -ne $x -and "$x" -ne '') { $list.Add("$x") }
+        }
+    }
+    return ,$list
 }
 function Get-Snapshot {
     $identity = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
@@ -31,8 +36,8 @@ function Get-Snapshot {
 }
 function Compare-Snapshot($then, $now) {
     foreach ($key in 'mappings','packages','profiles','rights','ledger') {
-        $a = As-Array $then.$key
-        $b = As-Array $now.$key
+        $a = To-List $then.$key
+        $b = To-List $now.$key
         $added = @($b | Where-Object { $a -notcontains $_ }).Count
         $lost = @($a | Where-Object { $b -notcontains $_ }).Count
         $equal = ($a -join '|') -ceq ($b -join '|')
@@ -46,7 +51,7 @@ function Compare-Snapshot($then, $now) {
 function Report-After {
     Write-Output 'Recovery results'
     $then = Get-Content -LiteralPath .\before.json -Raw | ConvertFrom-Json
-    $workers = As-Array (Get-Content -LiteralPath .\workers.json -Raw | ConvertFrom-Json)
+    $workers = @(Get-Content -LiteralPath .\workers.json -Raw | ConvertFrom-Json)
     if ($workers.Count -ne 3) { throw 'Incomplete process records' }
     foreach ($w in $workers) {
         $item = Get-Process -Id $w.Id -ErrorAction SilentlyContinue
@@ -62,9 +67,9 @@ function Report-After {
     $now = Get-Snapshot
     Compare-Snapshot $then $now
     foreach ($key in 'packages','mappings','scratch','ledger') {
-        $t = As-Array $then.$key
-        $a = As-Array $active.$key
-        $n = As-Array $now.$key
+        $t = To-List $then.$key
+        $a = To-List $active.$key
+        $n = To-List $now.$key
         $new = @($a | Where-Object { $t -notcontains $_ })
         $left = @($new | Where-Object { $n -contains $_ })
         Write-Output ($key+' from live run still present='+$left.Count+' of '+$new.Count)
@@ -108,7 +113,9 @@ if ($env:PHASE -eq 'after') {
     Write-Output ('Live: '+($workers.ProcessName -join ','))
     $active = Get-Snapshot
     $active | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath .\during.json
-    $newLedger = @(As-Array $active.ledger | Where-Object { (As-Array $before.ledger) -notcontains $_ })
+    $beforeLedger = To-List $before.ledger
+    $activeLedger = To-List $active.ledger
+    $newLedger = @($activeLedger | Where-Object { $beforeLedger -notcontains $_ })
     Write-Output ('live_ledger_added='+$newLedger.Count)
     foreach ($file in 'before.json','during.json','workers.json','project\live.txt','project\owner.txt') {
         Sync-Record $file
