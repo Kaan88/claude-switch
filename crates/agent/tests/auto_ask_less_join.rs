@@ -276,13 +276,15 @@ fn both_switches_on_keeps_commands_in_sandbox_and_questions_have_one_true_reason
     assert_eq!(sandbox_launches.load(Ordering::SeqCst), 0, "with auto=off, sandbox launcher must not run");
     s_off.close();
 
-    // 3. Both switches ON: leaving the sandbox, docker, Read .env, and Write outside each ask
-    //    with ONE true non-empty reason and never start the sandbox launcher.
+    // 3. Both switches ON: leaving the sandbox, docker, Read .env, and Write outside (outside both
+    //    `cwd` and the process temp root) each ask with ONE true non-empty reason and never start
+    //    the sandbox launcher.
+    let outside_write = Path::new(env!("CARGO_MANIFEST_DIR")).join("cs-join-outside-must-not-exist.txt");
     for (id, tool, input, expected_substr) in [
         ("ask_out", "Bash", json!({"command": plain_cmd, "outside_sandbox": true}), "outside the sandbox"),
         ("ask_docker", "Bash", json!({"command": "docker ps"}), "outside the sandbox"),
         ("ask_env", "Read", json!({"file_path": ".env"}), ".env"),
-        ("ask_write", "Write", json!({"file_path": "../outside.txt", "content": "x"}), "outside"),
+        ("ask_write", "Write", json!({"file_path": outside_write.to_string_lossy(), "content": "x"}), "outside"),
     ] {
         sandbox_launches.store(0, Ordering::SeqCst);
         let m = FakeModel::start(vec![
