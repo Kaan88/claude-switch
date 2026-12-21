@@ -294,12 +294,28 @@ pub fn permission_folder_key(path: &std::path::Path) -> Option<String> {
     (!key.is_empty()).then_some(key)
 }
 
+/// How a saved command rule matches invocations (Blocker 7 / Step 4: stored explicitly, never guessed).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum CommandMatch {
+    /// Prefix match for known safe prefixes (or legacy multi-word exact command).
+    #[default]
+    Prefix,
+    /// Exact full-command match approved verbatim; rejects extra or different arguments.
+    Exact,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Rule {
     /// The folder it holds in; `None`: every folder.
     pub folder: Option<String>,
+    /// Filesystem directory identity (`permission_folder_key`) captured when this folder-scoped
+    /// rule was saved. BOTH `folder` and `folder_id` must match the target folder at use time
+    /// (Blocker 7). Legacy folder rules with `folder_id: None` ask once and are then stored with it.
+    pub folder_id: Option<String>,
     pub kind: RuleKind,
     pub pattern: String,
+    /// Explicit match mode for [`RuleKind::Command`] rules, stored rather than guessed.
+    pub match_kind: CommandMatch,
     /// Required server fingerprint for [`RuleKind::McpServer`] and [`RuleKind::McpTool`] grants so
     /// replacing a server behind the same name invalidates old call authorizations (B20).
     pub fingerprint: Option<String>,
@@ -309,12 +325,35 @@ pub struct Rule {
 }
 
 impl Rule {
-    /// Whether it holds in `folder` using canonical platform folder identity (B19).
-    /// Fails closed when either folder cannot be resolved.
+    /// Whether it holds in `folder` using BOTH its saved path scope AND its stored filesystem
+    /// directory identity (Blocker 7). Older folder-scoped rules with `folder_id: None` return
+    /// `false` so they ask once before being stored with their identity.
     pub fn holds_in(&self, folder: &std::path::Path) -> bool {
         let Some(rule_folder) = self.folder.as_deref() else {
             return true;
         };
+        let Some(saved_id) = self.folder_id.as_deref().filter(|s| !s.is_empty()) else {
+            return false;
+        };
+        let Some(current_id) = permission_folder_key(folder) else {
+            return false;
+        };
+        let Some(path_id) = permission_folder_key(std::path::Path::new(rule_folder)) else {
+            return false;
+        };
+        current_id == saved_id && path_id == saved_id
+    }
+
+    /// True when this is a legacy folder-scoped rule (`folder_id: None`) whose path currently
+    /// resolves to the same directory as `folder` (used to detect uncertain legacy rules or upgrade
+    /// once re-approved, NEVER to auto-authorize calls).
+    pub fn matches_legacy_folder_path(&self, folder: &std::path::Path) -> bool {
+        let Some(rule_folder) = self.folder.as_deref() else {
+            return false;
+        };
+        if self.folder_id.is_some() {
+            return false;
+        }
         let Some(a) = permission_folder_key(std::path::Path::new(rule_folder)) else {
             return false;
         };
@@ -383,6 +422,8 @@ impl McpServer {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AllowedMcp {
     pub folder: String,
+    /// Filesystem directory identity captured when this project MCP server was allowed (Blocker 7).
+    pub folder_id: Option<String>,
     pub name: String,
     pub fingerprint: String,
 }
@@ -613,10 +654,16 @@ impl NativeAgent {
             if folder.is_none() && (r["folder"].is_string() || !matches!(kind, RuleKind::Command | RuleKind::Path)) {
                 continue;
             }
+            let folder_id =
+                r["folderId"].as_str().map(str::trim).filter(|s| !s.is_empty() && s.len() <= 256).map(str::to_owned);
+            let match_kind = match r["match"].as_str() {
+                Some("exact") => CommandMatch::Exact,
+                _ => CommandMatch::Prefix,
+            };
             let fingerprint =
                 r["fingerprint"].as_str().map(str::trim).filter(|s| !s.is_empty() && s.len() <= 128).map(str::to_owned);
             let disabled = r["disabled"] == true;
-            let rule = Rule { folder, kind, pattern: pattern.to_owned(), fingerprint, disabled };
+            let rule = Rule { folder, folder_id, kind, pattern: pattern.to_owned(), match_kind, fingerprint, disabled };
             if !rules.contains(&rule) {
                 rules.push(rule);
             }
@@ -640,8 +687,14 @@ impl NativeAgent {
             if !std::path::Path::new(folder).is_absolute() {
                 continue;
             }
-            let a =
-                AllowedMcp { folder: folder.to_owned(), name: name.to_owned(), fingerprint: fingerprint.to_owned() };
+            let folder_id =
+                a["folderId"].as_str().map(str::trim).filter(|s| !s.is_empty() && s.len() <= 256).map(str::to_owned);
+            let a = AllowedMcp {
+                folder: folder.to_owned(),
+                folder_id,
+                name: name.to_owned(),
+                fingerprint: fingerprint.to_owned(),
+            };
             if !mcp_allowed.contains(&a) {
                 mcp_allowed.push(a);
             }
@@ -703,6 +756,7 @@ impl NativeAgent {
                 self.mcp_allowed.iter().any(|a| {
                     a.name == s.name
                         && a.fingerprint == fp
+                        && a.folder_id.as_deref() == Some(folder_key)
                         && permission_folder_key(std::path::Path::new(&a.folder)).as_deref() == Some(folder_key)
                 })
             });
@@ -712,29 +766,36 @@ impl NativeAgent {
     }
 
     /// Allows the project server `name` of `folder` as the user was shown it (`fingerprint`):
-    /// false when `.mcp.json` has changed it since, so it is shown again.
+    /// false when `.mcp.json` has changed it since or when `folder`'s filesystem identity cannot
+    /// be read (Blocker 7).
     pub fn allow_mcp(&mut self, folder: &std::path::Path, name: &str, fingerprint: &str) -> bool {
         let Some(folder_key) = permission_folder_key(folder) else { return false };
         let Some(s) = project_mcp(folder).into_iter().find(|s| s.name == name) else { return false };
         if s.fingerprint() != fingerprint {
             return false;
         }
-        let a = AllowedMcp { folder: folder.display().to_string(), name: s.name.clone(), fingerprint: s.fingerprint() };
+        let a = AllowedMcp {
+            folder: folder.display().to_string(),
+            folder_id: Some(folder_key.clone()),
+            name: s.name.clone(),
+            fingerprint: s.fingerprint(),
+        };
         self.mcp_allowed.retain(|x| {
             !(x.name == a.name
-                && permission_folder_key(std::path::Path::new(&x.folder)).as_deref() == Some(folder_key.as_str()))
+                && (x.folder_id.as_deref() == Some(folder_key.as_str())
+                    || permission_folder_key(std::path::Path::new(&x.folder)).as_deref() == Some(folder_key.as_str())))
         });
         self.mcp_allowed.push(a);
         true
     }
 
-    /// The active (non-disabled) rules that hold in `folder`, as command rules and path globs.
-    pub fn rules_for(&self, folder: &std::path::Path) -> (Vec<String>, Vec<String>) {
+    /// The active (non-disabled) rules that hold in `folder`, as `(command, match_kind)` and path globs.
+    pub fn rules_for(&self, folder: &std::path::Path) -> (Vec<(String, CommandMatch)>, Vec<String>) {
         let mut commands = Vec::new();
         let mut paths = Vec::new();
         for r in self.rules.iter().filter(|r| !r.disabled && r.holds_in(folder)) {
             match r.kind {
-                RuleKind::Command => commands.push(r.pattern.clone()),
+                RuleKind::Command => commands.push((r.pattern.clone(), r.match_kind)),
                 RuleKind::Path => paths.push(r.pattern.clone()),
                 _ => {}
             }
@@ -772,6 +833,15 @@ impl NativeAgent {
                     RuleKind::Path => "path",
                 };
                 let mut obj = json!({"folder": r.folder, "kind": kind, "pattern": r.pattern});
+                if let Some(fid) = &r.folder_id {
+                    obj["folderId"] = json!(fid);
+                }
+                if r.kind == RuleKind::Command {
+                    obj["match"] = json!(match r.match_kind {
+                        CommandMatch::Exact => "exact",
+                        CommandMatch::Prefix => "prefix",
+                    });
+                }
                 if let Some(fp) = &r.fingerprint {
                     obj["fingerprint"] = json!(fp);
                 }
@@ -793,7 +863,13 @@ impl NativeAgent {
         let allowed: Vec<Value> = self
             .mcp_allowed
             .iter()
-            .map(|a| json!({"folder": a.folder, "name": a.name, "fingerprint": a.fingerprint}))
+            .map(|a| {
+                let mut obj = json!({"folder": a.folder, "name": a.name, "fingerprint": a.fingerprint});
+                if let Some(fid) = &a.folder_id {
+                    obj["folderId"] = json!(fid);
+                }
+                obj
+            })
             .collect();
         let search: Vec<Value> = self
             .search
@@ -980,48 +1056,61 @@ mod tests {
         std::fs::create_dir_all(&work_dir).unwrap();
         std::fs::create_dir_all(&other_dir).unwrap();
         let folder = work_dir.to_str().unwrap();
+        let work_id = permission_folder_key(&work_dir);
         let saved = NativeAgent {
             endpoints: Vec::new(),
             rules: vec![
                 Rule {
                     folder: Some(folder.into()),
+                    folder_id: work_id.clone(),
                     kind: RuleKind::Command,
                     pattern: "cargo build".into(),
+                    match_kind: CommandMatch::Prefix,
                     fingerprint: None,
                     disabled: false,
                 },
                 Rule {
                     folder: Some(folder.into()),
+                    folder_id: work_id.clone(),
                     kind: RuleKind::McpTool,
                     pattern: "browse/click".into(),
+                    match_kind: CommandMatch::Prefix,
                     fingerprint: Some("fp-browse-v1".into()),
                     disabled: false,
                 },
                 Rule {
                     folder: Some(folder.into()),
+                    folder_id: work_id.clone(),
                     kind: RuleKind::McpServer,
                     pattern: "workers".into(),
+                    match_kind: CommandMatch::Prefix,
                     fingerprint: Some("fp-workers-v1".into()),
                     disabled: false,
                 },
                 Rule {
                     folder: Some(folder.into()),
+                    folder_id: work_id.clone(),
                     kind: RuleKind::Shell,
                     pattern: "*".into(),
+                    match_kind: CommandMatch::Prefix,
                     fingerprint: None,
                     disabled: false,
                 },
                 Rule {
                     folder: Some(folder.into()),
+                    folder_id: work_id.clone(),
                     kind: RuleKind::AllTools,
                     pattern: "*".into(),
+                    match_kind: CommandMatch::Prefix,
                     fingerprint: None,
                     disabled: false,
                 },
                 Rule {
                     folder: None,
+                    folder_id: None,
                     kind: RuleKind::Path,
                     pattern: "docs/**".into(),
+                    match_kind: CommandMatch::Prefix,
                     fingerprint: None,
                     disabled: false,
                 },
@@ -1030,14 +1119,18 @@ mod tests {
         };
         assert_eq!(NativeAgent::read(&saved.json()), saved);
         let here = saved.rules_for(&work_dir);
-        assert_eq!(here, (vec!["cargo build".to_owned()], vec!["docs/**".to_owned()]));
+        assert_eq!(here, (vec![("cargo build".to_owned(), CommandMatch::Prefix)], vec!["docs/**".to_owned()]));
         let other = saved.rules_for(&other_dir);
         assert_eq!(other, (Vec::new(), vec!["docs/**".to_owned()]));
         // Nonexistent folder fails closed for folder-scoped rules (B19).
         let missing = dir.0.join("does-not-exist");
         assert!(!saved.rules[0].holds_in(&missing), "unresolved folder must fail closed");
+        // Legacy rule without `folderId` reads without error and does NOT match until confirmed (Blocker 7).
         let old = NativeAgent::read(&json!({"rules":[{"folder":folder,"kind":"command","pattern":"cargo build"}]}));
-        assert_eq!(old.rules, saved.rules[..1]);
+        assert_eq!(old.rules.len(), 1);
+        assert_eq!(old.rules[0].folder_id, None);
+        assert!(!old.rules[0].holds_in(&work_dir), "legacy rule without folderId must not auto-apply");
+        assert!(old.rules[0].matches_legacy_folder_path(&work_dir));
         let odd = json!({"rules": [
             {"folder": null, "kind": "shell", "pattern": "x"},
             {"folder": "relative/path", "kind": "command", "pattern": "ls"},
@@ -1060,8 +1153,10 @@ mod tests {
         }
         let rule = Rule {
             folder: Some(upper.to_str().unwrap().into()),
+            folder_id: permission_folder_key(&upper),
             kind: RuleKind::AllTools,
             pattern: "*".into(),
+            match_kind: CommandMatch::Prefix,
             fingerprint: None,
             disabled: false,
         };
@@ -1201,7 +1296,12 @@ mod mcp_tests {
         });
         n.mcp_imported = true;
         let folder = if cfg!(windows) { r"C:\w\app" } else { "/w/app" };
-        n.mcp_allowed.push(AllowedMcp { folder: folder.into(), name: "db".into(), fingerprint: "00ff".into() });
+        n.mcp_allowed.push(AllowedMcp {
+            folder: folder.into(),
+            folder_id: Some("id-test-1".into()),
+            name: "db".into(),
+            fingerprint: "00ff".into(),
+        });
         assert_eq!(NativeAgent::read(&n.json()), n);
     }
 

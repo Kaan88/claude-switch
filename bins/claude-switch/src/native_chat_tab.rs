@@ -16,7 +16,7 @@ use std::time::{Duration, Instant};
 
 use claude_switch_agent::compaction::Written;
 use claude_switch_core::compact::{AutoHandover, HardPoint};
-use claude_switch_core::config::{Endpoint, NativeFormat, NativeRule, NativeRuleKind};
+use claude_switch_core::config::{Endpoint, NativeCommandMatch, NativeFormat, NativeRule, NativeRuleKind};
 use mdshared_app::job::Job;
 
 use crate::native_chat::CompactionOutcome;
@@ -111,6 +111,10 @@ pub(crate) struct Live {
     retry: Option<Retry>,
     /// The next compaction check, when the cache goes cold or a retry is due.
     cold_at: Option<Instant>,
+    /// Session-only "All tools" fallback when the folder's filesystem identity is unavailable (Blocker 7).
+    session_all_tools: bool,
+    /// Session-only "Always" grants when the folder's filesystem identity is unavailable (Blocker 7).
+    session_only_rules: Vec<NativeRule>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -322,7 +326,23 @@ impl AppState {
         native: &NativeTab,
     ) -> (claude_switch_agent::rules::Rules, Vec<String>) {
         let (commands, paths) = self.config.native_agent.rules_for(folder);
-        let (mut rules, uncertain) = claude_switch_agent::rules::Rules::new_checked(&commands, &paths, native.edits);
+        let (mut rules, mut uncertain) =
+            claude_switch_agent::rules::Rules::new_checked_with_kind(&commands, &paths, native.edits);
+        // Also scan legacy folder-scoped command rules (no `folder_id` yet) matching `folder`
+        // solely to switch off overly broad/uncertain ones for review (never activating them!).
+        for r in self
+            .config
+            .native_agent
+            .rules
+            .iter()
+            .filter(|r| !r.disabled && r.kind == NativeRuleKind::Command && r.matches_legacy_folder_path(folder))
+        {
+            if claude_switch_agent::rules::is_uncertain_rule_with_kind(&r.pattern, r.match_kind)
+                && !uncertain.contains(&r.pattern)
+            {
+                uncertain.push(r.pattern.clone());
+            }
+        }
         for r in
             self.config.native_agent.rules.iter().filter(|r| !r.disabled && r.folder.is_some() && r.holds_in(folder))
         {
@@ -366,8 +386,8 @@ impl AppState {
         for r in &mut self.config.native_agent.rules {
             if !r.disabled
                 && r.kind == NativeRuleKind::Command
-                && r.holds_in(folder)
-                && claude_switch_agent::rules::is_uncertain_rule(&r.pattern)
+                && (r.holds_in(folder) || r.matches_legacy_folder_path(folder))
+                && claude_switch_agent::rules::is_uncertain_rule_with_kind(&r.pattern, r.match_kind)
             {
                 r.disabled = true;
                 newly_disabled.push(r.pattern.clone());
@@ -394,9 +414,32 @@ impl AppState {
         for (id, live) in &self.native_lives {
             let Some(tab) = self.tabs.get(*id) else { continue };
             let (Some(native), Some(folder)) = (&tab.native, &tab.folder) else { continue };
-            let (rules, uncertain) = self.native_rules_checked(folder, native);
+            let (mut rules, uncertain) = self.native_rules_checked(folder, native);
             if !uncertain.is_empty() {
                 disabled_per_folder.push((folder.clone(), uncertain));
+            }
+            if live.session_all_tools {
+                rules.all_tools = true;
+            }
+            for r in &live.session_only_rules {
+                match r.kind {
+                    NativeRuleKind::Command => {
+                        rules.add_command_with_kind(&r.pattern, r.match_kind);
+                    }
+                    NativeRuleKind::Path => rules.add_path(&r.pattern),
+                    NativeRuleKind::Shell => rules.shell |= r.pattern == "*",
+                    NativeRuleKind::AllTools => rules.all_tools |= r.pattern == "*",
+                    NativeRuleKind::McpTool => {
+                        if let Some(fp) = r.fingerprint.as_ref().filter(|s| !s.is_empty()) {
+                            rules.mcp_tools.push((r.pattern.clone(), fp.clone()));
+                        }
+                    }
+                    NativeRuleKind::McpServer => {
+                        if let Some(fp) = r.fingerprint.as_ref().filter(|s| !s.is_empty()) {
+                            rules.mcp_servers.push((r.pattern.clone(), fp.clone()));
+                        }
+                    }
+                }
             }
             *live.rules.write().unwrap() = rules;
             live.meter.rules_changed.store(true, Ordering::Release);
@@ -407,18 +450,32 @@ impl AppState {
         self.opencode_chat_wake()();
     }
 
-    /// Keeps in Settings what "Always" saved in the native tabs, for their folders, and gives the
-    /// other tabs in the same folder the new rules.
+    /// Keeps in Settings what "Always" saved in the native tabs, for their folders (with each
+    /// folder's filesystem identity and explicit command match kind — Blocker 7 / Step 4), and
+    /// gives the other tabs in the same folder the new rules. When the folder's filesystem identity
+    /// cannot be obtained, keeps the grant for this session only and explains why.
     fn keep_native_always(&mut self) {
         let mut added = false;
+        let mut session_only_notice = false;
+        let mut pending: Vec<(u64, PathBuf, Vec<crate::native_chat::PendingRule>)> = Vec::new();
         for (id, live) in &self.native_lives {
             let saved = std::mem::take(&mut *live.meter.always.lock().unwrap());
-            let Some(folder) = self.tabs.get(*id).and_then(|t| t.folder.as_ref()).and_then(|f| f.to_str()) else {
+            if saved.is_empty() {
+                continue;
+            }
+            let Some(folder) = self.tabs.get(*id).and_then(|t| t.folder.clone()) else {
                 continue;
             };
+            pending.push((*id, folder, saved));
+        }
+        for (tab_id, folder, saved) in pending {
+            let Some(folder_str) = folder.to_str() else { continue };
+            let folder_id = claude_switch_core::config::permission_folder_key(&folder);
             for (kind, patterns, fingerprint) in saved {
-                for pattern in patterns {
-                    if kind == NativeRuleKind::Command && claude_switch_agent::rules::is_uncertain_rule(&pattern) {
+                for (pattern, match_kind) in patterns {
+                    if kind == NativeRuleKind::Command
+                        && claude_switch_agent::rules::is_uncertain_rule_with_kind(&pattern, match_kind)
+                    {
                         continue;
                     }
                     if matches!(kind, NativeRuleKind::McpServer | NativeRuleKind::McpTool)
@@ -426,10 +483,38 @@ impl AppState {
                     {
                         continue;
                     }
+                    let Some(fid) = folder_id.clone() else {
+                        // Blocker 7: no filesystem folder identity -> session-only grant, NEVER persist!
+                        if let Some(live) = self.native_lives.get_mut(&tab_id) {
+                            let session_rule = NativeRule {
+                                folder: Some(folder_str.to_owned()),
+                                folder_id: None,
+                                kind,
+                                pattern,
+                                match_kind,
+                                fingerprint: fingerprint.clone(),
+                                disabled: false,
+                            };
+                            if !live.session_only_rules.contains(&session_rule) {
+                                live.session_only_rules.push(session_rule);
+                            }
+                        }
+                        session_only_notice = true;
+                        continue;
+                    };
+                    // Upgrade any legacy folder rule (`folder_id: None`) for this same path/kind/pattern.
+                    self.config.native_agent.rules.retain(|r| {
+                        !(r.folder_id.is_none()
+                            && r.kind == kind
+                            && r.pattern == pattern
+                            && r.matches_legacy_folder_path(&folder))
+                    });
                     let rule = NativeRule {
-                        folder: Some(folder.to_owned()),
+                        folder: Some(folder_str.to_owned()),
+                        folder_id: Some(fid),
                         kind,
                         pattern,
+                        match_kind,
                         fingerprint: fingerprint.clone(),
                         disabled: false,
                     };
@@ -443,6 +528,13 @@ impl AppState {
         if added {
             self.save_config();
             self.sync_native_rules();
+        }
+        if session_only_notice {
+            self.note(
+                "Allowed for this session only",
+                "Could not read a stable filesystem identity for this folder, so the permission applies only to this session and was not saved to Settings."
+                    .into(),
+            );
         }
     }
 
@@ -648,10 +740,15 @@ impl AppState {
         kind: crate::native_chat::ReplaceKind,
     ) -> Result<(), String> {
         let recheck_wake = !matches!(kind, crate::native_chat::ReplaceKind::Handover);
+        let keep_session_grants = matches!(
+            kind,
+            crate::native_chat::ReplaceKind::ModelSwitch { .. } | crate::native_chat::ReplaceKind::McpRestart
+        );
         let moved_folder = match &kind {
             crate::native_chat::ReplaceKind::FolderMove { folder } => Some(folder.clone()),
             _ => None,
         };
+        let mut live = live;
         if let Some(old_live) = self.native_lives.remove(&id) {
             let Live {
                 meter: old_meter,    // transferred exhaustively via Meter::transfer_to
@@ -667,9 +764,15 @@ impl AppState {
                 compaction_point: _, // waited for: only Some while compaction is writing
                 retry: _,            // dropped: compaction backoff belongs to the old model/endpoint
                 cold_at: _,          // dropped: recomputed from carried tokens and idle_since
+                session_all_tools,   // carried on same-folder ModelSwitch/McpRestart; dropped on FolderMove/Handover
+                session_only_rules,  // carried on same-folder ModelSwitch/McpRestart; dropped on FolderMove/Handover
             } = old_live;
             debug_assert!(handover.is_none() && compaction.is_none() && !handover_waiting);
             old_meter.transfer_to(&live.meter, kind);
+            if keep_session_grants {
+                live.session_all_tools = session_all_tools;
+                live.session_only_rules = session_only_rules;
+            }
         }
         let tab = self.tabs.get_mut(id).ok_or("The tab was closed.")?;
         if let Some(side) = tab.opencode_chat.as_mut().and_then(|old| old.take_side_question()) {
@@ -797,6 +900,14 @@ impl AppState {
     }
 
     fn apply_mcp_approvals(&mut self, folder: &Path, names: &[(String, String)]) -> bool {
+        if claude_switch_core::config::permission_folder_key(folder).is_none() {
+            self.note(
+                "Project MCP server was not saved",
+                "Could not read a stable filesystem identity for this folder, so project MCP server approvals cannot be saved permanently."
+                    .into(),
+            );
+            return false;
+        }
         let mut allowed = false;
         for (name, mark) in names {
             if self.config.native_agent.allow_mcp(folder, name, mark) {
@@ -891,20 +1002,47 @@ impl AppState {
     }
 
     pub(crate) fn toggle_native_all_tools(&mut self, id: u64) {
-        let Some(folder) = self.tabs.get(id).and_then(|t| t.folder.as_deref()) else { return };
+        let Some(folder) = self.tabs.get(id).and_then(|t| t.folder.clone()) else { return };
         let Some(path) = folder.to_str() else { return };
+        let had_session = self.native_lives.get(&id).is_some_and(|l| l.session_all_tools);
         let rules = &mut self.config.native_agent.rules;
         let before = rules.len();
-        rules.retain(|r| r.kind != NativeRuleKind::AllTools || !r.holds_in(folder));
-        if rules.len() == before {
-            rules.push(NativeRule {
-                folder: Some(path.into()),
-                kind: NativeRuleKind::AllTools,
-                pattern: "*".into(),
-                fingerprint: None,
-                disabled: false,
-            });
+        rules.retain(|r| r.kind != NativeRuleKind::AllTools || !r.holds_in(&folder));
+        let turned_off = rules.len() != before || had_session;
+        if turned_off {
+            if let Some(live) = self.native_lives.get_mut(&id) {
+                live.session_all_tools = false;
+            }
+            if rules.len() != before {
+                self.save_config();
+            }
+            self.sync_native_rules();
+            return;
         }
+        // Turning ON: require a real filesystem folder identity to persist; otherwise grant for
+        // this session only with a clear explanation (Blocker 7).
+        let Some(fid) = claude_switch_core::config::permission_folder_key(&folder) else {
+            if let Some(live) = self.native_lives.get_mut(&id) {
+                live.session_all_tools = true;
+            }
+            self.sync_native_rules();
+            self.note(
+                "Allowed for this session only",
+                "Could not read a stable filesystem identity for this folder, so All tools applies only to this session and was not saved to Settings."
+                    .into(),
+            );
+            return;
+        };
+        rules.retain(|r| !(r.kind == NativeRuleKind::AllTools && r.matches_legacy_folder_path(&folder)));
+        rules.push(NativeRule {
+            folder: Some(path.into()),
+            folder_id: Some(fid),
+            kind: NativeRuleKind::AllTools,
+            pattern: "*".into(),
+            match_kind: NativeCommandMatch::Prefix,
+            fingerprint: None,
+            disabled: false,
+        });
         self.save_config();
         self.sync_native_rules();
     }
@@ -3461,13 +3599,14 @@ impl AppState {
                 .sep(),
             Item::new(NATIVE_ALL_TOOLS, "Allow all tools in this folder without asking")
                 .enabled(folder.and_then(Path::to_str).is_some())
-                .checked(folder.is_some_and(|f| {
-                    self.config
-                        .native_agent
-                        .rules
-                        .iter()
-                        .any(|r| r.kind == NativeRuleKind::AllTools && r.pattern == "*" && r.holds_in(f))
-                })),
+                .checked(
+                    self.native_lives.get(&id).is_some_and(|l| l.session_all_tools)
+                        || folder.is_some_and(|f| {
+                            self.config.native_agent.rules.iter().any(|r| {
+                                !r.disabled && r.kind == NativeRuleKind::AllTools && r.pattern == "*" && r.holds_in(f)
+                            })
+                        }),
+                ),
             Item::new(100_040, "Commands can run unasked outside any sandbox.").enabled(false),
         ]);
         items.extend(auto_menu(

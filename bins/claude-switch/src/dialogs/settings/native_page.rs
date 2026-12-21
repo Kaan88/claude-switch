@@ -887,7 +887,13 @@ fn rule_rows(st: &AppState) -> Vec<Row> {
     }
     for (i, r) in rules.iter().enumerate().take(SHOWN_RULES) {
         let base_what = match r.kind {
-            NativeRuleKind::Command => format!("Command rule: {}", r.pattern),
+            NativeRuleKind::Command => {
+                if r.match_kind == claude_switch_core::config::NativeCommandMatch::Exact {
+                    format!("Exact command: {}", r.pattern)
+                } else {
+                    format!("Command rule: {}", r.pattern)
+                }
+            }
             NativeRuleKind::McpTool => format!("MCP tool {}", r.pattern),
             NativeRuleKind::McpServer => format!("Every tool from {}", r.pattern),
             NativeRuleKind::Shell => "All shell commands".into(),
@@ -899,8 +905,13 @@ fn rule_rows(st: &AppState) -> Vec<Row> {
             Some(f) => format!("In {f}"),
             None => "In every folder".to_owned(),
         };
-        let help =
-            if r.disabled { format!("{place} · Switched off (uncertain rule — review or remove)") } else { place };
+        let help = if r.disabled {
+            format!("{place} · Switched off (uncertain rule — review or remove)")
+        } else if r.folder.is_some() && r.folder_id.is_none() {
+            format!("{place} · Needs one-time confirmation to bind folder identity")
+        } else {
+            place
+        };
         rows.push(Row::action(RULE + i as u32, what, "Remove").help(help));
     }
     if rules.len() > SHOWN_RULES {
@@ -1689,6 +1700,7 @@ mod tests {
 
         st.config.native_agent.mcp_allowed.push(claude_switch_core::config::AllowedMcp {
             folder: "/p".into(),
+            folder_id: None,
             name: "x".into(),
             fingerprint: "f".into(),
         });

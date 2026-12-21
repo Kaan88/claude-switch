@@ -1592,6 +1592,8 @@ fn b8_move_open_native_tab_refuses_while_ordinary_background_shell_runs() {
         kind: config::NativeRuleKind::AllTools,
         pattern: "*".into(),
         folder: Some(dir_a.display().to_string()),
+        folder_id: config::permission_folder_key(&dir_a),
+        match_kind: config::NativeCommandMatch::Prefix,
         fingerprint: None,
         disabled: false,
     });
@@ -1878,25 +1880,32 @@ fn b18_b20_wide_saved_runner_rule_dropped_with_notice_and_replaced_mcp_server_in
         ..Default::default()
     };
     assert_ne!(v1.fingerprint(), v2.fingerprint());
+    let proj_fid = config::permission_folder_key(&project);
     st.config.native_agent.rules.push(config::NativeRule {
         folder: Some(project.display().to_string()),
+        folder_id: proj_fid.clone(),
         kind: config::NativeRuleKind::Command,
         pattern: "python".into(),
+        match_kind: config::NativeCommandMatch::Prefix,
         fingerprint: None,
         disabled: false,
     });
     st.config.native_agent.rules.push(config::NativeRule {
         folder: Some(project.display().to_string()),
+        folder_id: proj_fid.clone(),
         kind: config::NativeRuleKind::McpServer,
         pattern: "tools".into(),
+        match_kind: config::NativeCommandMatch::Prefix,
         fingerprint: Some(v1.fingerprint()),
         disabled: false,
     });
     // Also include a legacy unbound MCP rule with fingerprint: None — must NOT authorize calls!
     st.config.native_agent.rules.push(config::NativeRule {
         folder: Some(project.display().to_string()),
+        folder_id: proj_fid,
         kind: config::NativeRuleKind::McpTool,
         pattern: "tools/run".into(),
+        match_kind: config::NativeCommandMatch::Prefix,
         fingerprint: None,
         disabled: false,
     });
@@ -2809,7 +2818,9 @@ fn cause_d_old_config_with_mixed_rules_disables_uncertain_without_deleting_or_to
     std::fs::create_dir_all(&folder_b).unwrap();
     std::fs::create_dir_all(roots.config_file().parent().unwrap()).unwrap();
 
-    // Write a legacy config.json (no `disabled` field at all) with mixed rules across two folders.
+    // Write a config.json (no `disabled` field at all) with mixed rules across two folders.
+    let fid_a = config::permission_folder_key(&folder_a).unwrap();
+    let fid_b = config::permission_folder_key(&folder_b).unwrap();
     let legacy_json = serde_json::json!({
         "nativeAgent": {
             "endpoints": [{
@@ -2819,11 +2830,11 @@ fn cause_d_old_config_with_mixed_rules_disables_uncertain_without_deleting_or_to
                 "models": [{"id": "test-model"}]
             }],
             "rules": [
-                {"folder": folder_a, "kind": "command", "pattern": "python"},
-                {"folder": folder_a, "kind": "command", "pattern": "python --version"},
-                {"folder": folder_a, "kind": "command", "pattern": "cargo test"},
-                {"folder": folder_a, "kind": "command", "pattern": "git-lfs -X fetch"},
-                {"folder": folder_b, "kind": "command", "pattern": "bash -c"}
+                {"folder": folder_a, "folderId": fid_a, "kind": "command", "pattern": "python"},
+                {"folder": folder_a, "folderId": fid_a, "kind": "command", "pattern": "python --version"},
+                {"folder": folder_a, "folderId": fid_a, "kind": "command", "pattern": "cargo test"},
+                {"folder": folder_a, "folderId": fid_a, "kind": "command", "pattern": "git-lfs -X fetch"},
+                {"folder": folder_b, "folderId": fid_b, "kind": "command", "pattern": "bash -c"}
             ]
         }
     });
@@ -3400,4 +3411,276 @@ fn step3_blocker5_blocker6_open_move_requires_real_lock_and_restores_marks_on_re
     assert_eq!(st.marks.folder(id), None, "unsupported-lock move must refuse before mutating marks");
 
     st.close_tab_now(tab_id);
+}
+
+/// Step 4 (Blocker 7): Replacing a directory at the same path (simulating removable-drive swap or
+/// recreated project folder) invalidates saved folder rules, saved tab grants (`edits`), and
+/// saved project MCP approvals because both path AND stored filesystem `folder_id` must match.
+#[test]
+fn step4_blocker7_replaced_directory_at_same_path_invalidates_rules_tab_grants_and_mcp() {
+    use claude_switch_agent::command_safety::Shell;
+
+    let (scratch, roots, mut st) = real_app("cs-step4-b7-replaced-dir");
+    let proj = scratch.join("project");
+    let proj_old = scratch.join("project-old");
+    std::fs::create_dir_all(&proj).unwrap();
+    let ep = config::Endpoint {
+        name: "PermGW".into(),
+        base_url: "http://127.0.0.1:19701".into(),
+        format: config::NativeFormat::Anthropic,
+        models: vec![config::NativeModel { id: "test-model".into(), ..Default::default() }],
+        ..Default::default()
+    };
+    st.config.native_agent.endpoints.push(ep.clone());
+    let mcp_json = serde_json::json!({"mcpServers": {"srv": {"command": "echo", "args": ["ok"]}}});
+    std::fs::write(proj.join(".mcp.json"), mcp_json.to_string()).unwrap();
+
+    let id = "ses_s4_b7_replaced";
+    write_production_native_transcript_for(&roots, &proj, id, &[("Init", "Ready")], "test-model", Some(&ep));
+    rescan(&mut st);
+
+    let tab_id = st.open_native_session_sync(&proj, id.into(), Some("test-model".into())).unwrap();
+    let old_fid = config::permission_folder_key(&proj).expect("original folder_id");
+
+    // Grant: (1) AllTools, (2) Command `cargo test`, (3) project MCP `srv`, (4) tab `edits = true`.
+    st.toggle_native_all_tools(tab_id);
+    st.native_lives[&tab_id].meter.always.lock().unwrap().push((
+        config::NativeRuleKind::Command,
+        vec![("cargo test".into(), config::NativeCommandMatch::Prefix)],
+        None,
+    ));
+    st.check_native_points(Instant::now());
+    let (_, waiting) = st.config.native_agent.mcp_for(&proj);
+    assert_eq!(waiting.len(), 1);
+    let fp = waiting[0].fingerprint();
+    assert!(st.config.native_agent.allow_mcp(&proj, "srv", &fp));
+    st.tabs.get_mut(tab_id).unwrap().native.as_mut().unwrap().edits = true;
+    let saved_tabs = crate::resume_tabs::saved_text(&st.tabs);
+    assert!(saved_tabs.contains("\"folderId\""), "saved tab must persist folderId: {saved_tabs}");
+    st.close_tab_now(tab_id);
+
+    // Sanity: before replacement, all grants hold in `proj`.
+    assert!(st.config.native_agent.rules.iter().all(|r| r.holds_in(&proj)));
+    assert_eq!(st.config.native_agent.mcp_for(&proj).0.len(), 1);
+
+    // Replace `proj` with a brand-new directory at the EXACT same path!
+    // Keeping `proj-old` alive guarantees a distinct OS directory identity on every filesystem.
+    std::fs::rename(&proj, &proj_old).unwrap();
+    std::fs::create_dir_all(&proj).unwrap();
+    std::fs::write(proj.join(".mcp.json"), mcp_json.to_string()).unwrap();
+    let new_fid = config::permission_folder_key(&proj).expect("new folder_id");
+    assert_ne!(old_fid, new_fid, "replaced directory must have a distinct filesystem identity");
+
+    // 1. Saved rules MUST NOT hold in the replaced directory!
+    assert!(
+        st.config.native_agent.rules.iter().all(|r| !r.holds_in(&proj)),
+        "old folder rules must NOT follow a reused path onto a replaced directory"
+    );
+    // 2. Project MCP approval MUST NOT hold in the replaced directory!
+    let (run_after, waiting_after) = st.config.native_agent.mcp_for(&proj);
+    assert!(run_after.is_empty(), "old project MCP approval must NOT auto-start on a replaced directory");
+    assert_eq!(waiting_after.len(), 1);
+
+    // 3. Restoring the saved tab MUST drop `edits = true` because `folderId` no longer matches!
+    crate::resume_tabs::restore_native_rows(&mut st, &saved_tabs);
+    let restored = st.native_tab_of(id).expect("tab restored");
+    assert!(!restored.native.as_ref().unwrap().edits, "saved tab edits grant must NOT follow reused path");
+    let rules = st.native_rules(&proj, restored.native.as_ref().unwrap());
+    assert!(!rules.all_tools);
+    assert!(!rules.allows(&proj, Shell::Bash, "Bash", &serde_json::json!({"command": "cargo test --lib"})));
+    let restored_id = restored.id;
+    st.close_tab_now(restored_id);
+}
+
+/// Step 4 (Blocker 7): Older saved rules without `folderId` do NOT auto-apply; once re-approved
+/// on that folder they are upgraded and persisted with `folderId`, and then apply cleanly.
+#[test]
+fn step4_blocker7_legacy_rule_without_folder_id_asks_once_and_stores_identity_on_reapproval() {
+    use claude_switch_agent::command_safety::Shell;
+
+    let (scratch, roots, mut st) = real_app("cs-step4-b7-legacy");
+    let proj = scratch.join("proj");
+    std::fs::create_dir_all(&proj).unwrap();
+    let ep = config::Endpoint {
+        name: "LegGW".into(),
+        base_url: "http://127.0.0.1:19702".into(),
+        format: config::NativeFormat::Anthropic,
+        models: vec![config::NativeModel { id: "test-model".into(), ..Default::default() }],
+        ..Default::default()
+    };
+    st.config.native_agent.endpoints.push(ep.clone());
+    // Legacy rule from an older build: `folder_id: None`.
+    st.config.native_agent.rules.push(config::NativeRule {
+        folder: Some(proj.display().to_string()),
+        folder_id: None,
+        kind: config::NativeRuleKind::Command,
+        pattern: "cargo test".into(),
+        match_kind: config::NativeCommandMatch::Prefix,
+        fingerprint: None,
+        disabled: false,
+    });
+    let id = "ses_s4_b7_legacy";
+    write_production_native_transcript_for(&roots, &proj, id, &[("Hi", "Hello")], "test-model", Some(&ep));
+    rescan(&mut st);
+
+    let tab_id = st.open_native_session_sync(&proj, id.into(), Some("test-model".into())).unwrap();
+    let native = st.tabs.get(tab_id).unwrap().native.clone().unwrap();
+    let before = st.native_rules(&proj, &native);
+    assert!(
+        !before.allows(&proj, Shell::Bash, "Bash", &serde_json::json!({"command": "cargo test --lib"})),
+        "legacy rule without folderId must NOT silently authorize before reconfirmation"
+    );
+
+    // User approves "Always" once -> upgrades legacy rule in place with `folder_id`!
+    st.native_lives[&tab_id].meter.always.lock().unwrap().push((
+        config::NativeRuleKind::Command,
+        vec![("cargo test".into(), config::NativeCommandMatch::Prefix)],
+        None,
+    ));
+    st.check_native_points(Instant::now());
+    assert_eq!(st.config.native_agent.rules.len(), 1, "legacy rule upgraded without duplicating");
+    assert_eq!(st.config.native_agent.rules[0].folder_id, config::permission_folder_key(&proj));
+    let after = st.native_rules(&proj, &native);
+    assert!(after.allows(&proj, Shell::Bash, "Bash", &serde_json::json!({"command": "cargo test --lib"})));
+    st.close_tab_now(tab_id);
+}
+
+/// Step 4 (Blocker 7): When filesystem folder identity is unavailable, persistent grants are
+/// refused with a clear explanation, no zombie rule is added to Settings, and a session-only grant
+/// works for the current tab.
+#[test]
+fn step4_blocker7_unavailable_folder_identity_allows_session_only_with_explanation_and_no_zombie_rule() {
+    let (scratch, roots, mut st) = real_app("cs-step4-b7-noid");
+    let proj = scratch.join("ephemeral-proj");
+    std::fs::create_dir_all(&proj).unwrap();
+    let ep = config::Endpoint {
+        name: "NoIdGW".into(),
+        base_url: "http://127.0.0.1:19703".into(),
+        format: config::NativeFormat::Anthropic,
+        models: vec![config::NativeModel { id: "test-model".into(), ..Default::default() }],
+        ..Default::default()
+    };
+    st.config.native_agent.endpoints.push(ep.clone());
+    let id = "ses_s4_b7_noid";
+    write_production_native_transcript_for(&roots, &proj, id, &[("Hi", "Hello")], "test-model", Some(&ep));
+    rescan(&mut st);
+
+    let tab_id = st.open_native_session_sync(&proj, id.into(), Some("test-model".into())).unwrap();
+    // Make folder identity unavailable (missing folder) while the tab is open.
+    std::fs::remove_dir_all(&proj).unwrap();
+    assert_eq!(config::permission_folder_key(&proj), None);
+
+    // 1. Toggling All tools grants ONLY for this session, appends NO zombie rule, and explains why!
+    st.info = None;
+    st.toggle_native_all_tools(tab_id);
+    assert!(st.config.native_agent.rules.is_empty(), "must NOT append a zombie persistent rule without folder_id");
+    assert!(st.native_lives[&tab_id].rules.read().unwrap().all_tools, "session-only grant must work for this tab");
+    assert!(
+        st.info.as_ref().is_some_and(|i| i.title().contains("this session only") && i.message().contains("identity")),
+        "must explain why only a session grant was allowed: {:?}",
+        st.info
+    );
+    // Toggling again turns the session-only grant back off cleanly.
+    st.toggle_native_all_tools(tab_id);
+    assert!(!st.native_lives[&tab_id].rules.read().unwrap().all_tools);
+
+    // 2. "Always" from the agent thread also stays session-only without persisting to Settings!
+    st.info = None;
+    st.native_lives[&tab_id].meter.always.lock().unwrap().push((
+        config::NativeRuleKind::Command,
+        vec![("cargo test".into(), config::NativeCommandMatch::Prefix)],
+        None,
+    ));
+    st.check_native_points(Instant::now());
+    assert!(st.config.native_agent.rules.is_empty(), "Always without folder_id must NOT save to Settings");
+    assert!(
+        st.info.as_ref().is_some_and(|i| i.title().contains("this session only")),
+        "Always without folder_id must notify user: {:?}",
+        st.info
+    );
+    st.close_tab_now(tab_id);
+}
+
+/// Step 4 (Match kind stored, never guessed): Exact commands approved by the user are persisted
+/// with `match: "exact"` and matched verbatim without guessing from spelling; unparseable legacy
+/// rules are rejected as uncertain rather than whitespace-split.
+#[test]
+fn step4_exact_command_match_kind_stored_and_honored_without_guessing() {
+    use claude_switch_agent::command_safety::Shell;
+    use claude_switch_agent::rules::{Rules, is_uncertain_rule_with_kind};
+    use claude_switch_core::config::{NativeAgent, NativeCommandMatch, NativeRule, NativeRuleKind};
+
+    let scratch = crate::testing::Scratch::created("cs-step4-exact-match");
+    let proj = scratch.join("proj");
+    std::fs::create_dir_all(&proj).unwrap();
+
+    // 1. `would_save_with_kind` explicitly tags unknown 1-word tools and full commands as `Exact`,
+    //    and known safe prefixes (`cargo test`) as `Prefix`.
+    assert_eq!(
+        Rules::would_save_with_kind(&proj, Shell::Bash, "Bash", &serde_json::json!({"command": "my-custom-tool"})),
+        vec![("my-custom-tool".into(), NativeCommandMatch::Exact)]
+    );
+    assert_eq!(
+        Rules::would_save_with_kind(
+            &proj,
+            Shell::Bash,
+            "Bash",
+            &serde_json::json!({"command": "my-custom-tool --status"})
+        ),
+        vec![("my-custom-tool --status".into(), NativeCommandMatch::Exact)]
+    );
+    assert_eq!(
+        Rules::would_save_with_kind(&proj, Shell::Bash, "Bash", &serde_json::json!({"command": "cargo test --lib"})),
+        vec![("cargo test".into(), NativeCommandMatch::Prefix)]
+    );
+
+    // 2. Round-trip `"match": "exact"` through `NativeAgent::json()` -> `NativeAgent::read()`,
+    //    including a command (`cargo test`) whose spelling WOULD look like a prefix if guessed!
+    let fid = config::permission_folder_key(&proj);
+    let na = NativeAgent {
+        rules: vec![
+            NativeRule {
+                folder: Some(proj.display().to_string()),
+                folder_id: fid.clone(),
+                kind: NativeRuleKind::Command,
+                pattern: "my-custom-tool".into(),
+                match_kind: NativeCommandMatch::Exact,
+                fingerprint: None,
+                disabled: false,
+            },
+            NativeRule {
+                folder: Some(proj.display().to_string()),
+                folder_id: fid,
+                kind: NativeRuleKind::Command,
+                pattern: "cargo test".into(),
+                match_kind: NativeCommandMatch::Exact,
+                fingerprint: None,
+                disabled: false,
+            },
+        ],
+        ..Default::default()
+    };
+    let json = na.json();
+    assert_eq!(json["rules"][0]["match"], "exact");
+    assert_eq!(json["rules"][1]["match"], "exact");
+    let reloaded = NativeAgent::read(&json);
+    assert_eq!(reloaded.rules, na.rules);
+
+    let (cmds, paths) = reloaded.rules_for(&proj);
+    let (rules, uncertain) = Rules::new_checked_with_kind(&cmds, &paths, false);
+    assert!(uncertain.is_empty());
+    assert!(rules.allows(&proj, Shell::Bash, "Bash", &serde_json::json!({"command": "my-custom-tool"})));
+    assert!(
+        !rules.allows(&proj, Shell::Bash, "Bash", &serde_json::json!({"command": "my-custom-tool --extra"})),
+        "Exact rule must reject extra arguments"
+    );
+    assert!(rules.allows(&proj, Shell::Bash, "Bash", &serde_json::json!({"command": "cargo test"})));
+    assert!(
+        !rules.allows(&proj, Shell::Bash, "Bash", &serde_json::json!({"command": "cargo test --lib"})),
+        "Exact `cargo test` must NOT widen into a prefix match from its spelling"
+    );
+
+    // 3. Unparseable quoting is NEVER whitespace-split; it is rejected as uncertain!
+    assert!(is_uncertain_rule_with_kind("cargo 'unterminated", NativeCommandMatch::Prefix));
+    assert!(is_uncertain_rule_with_kind("cargo 'unterminated", NativeCommandMatch::Exact));
 }

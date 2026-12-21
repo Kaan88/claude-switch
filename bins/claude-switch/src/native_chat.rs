@@ -31,7 +31,7 @@ use claude_switch_agent::subagents::ChildState as SubState;
 use claude_switch_agent::tools::question::{self, Question};
 use claude_switch_agent::tools::shells::Ending;
 use claude_switch_agent::undo::{FileChange, Staged};
-use claude_switch_core::config::NativeRuleKind;
+use claude_switch_core::config::{NativeCommandMatch, NativeRuleKind};
 use serde_json::Value;
 use std::path::{Path, PathBuf};
 
@@ -70,8 +70,9 @@ type ModelLookup = mdshared_app::job::Job<Vec<ModelInfo>>;
 
 /// What the tab reads of its chat without the pane: the context in use and how the last turn
 /// ended, for the handover point (N8).
-/// A saved "Always" approval queued from the agent thread: `(kind, patterns, optional server fingerprint)`.
-pub type PendingRule = (NativeRuleKind, Vec<String>, Option<String>);
+/// A saved "Always" approval queued from the agent thread:
+/// `(kind, patterns with explicit match kind, optional server fingerprint)`.
+pub type PendingRule = (NativeRuleKind, Vec<(String, NativeCommandMatch)>, Option<String>);
 
 #[derive(Default)]
 pub struct Meter {
@@ -467,6 +468,8 @@ struct Inner {
     pictures: BTreeMap<String, Vec<claude_switch_core::transcript::Picture>>,
     /// The questions of each call shown as a form, by call id.
     forms: std::collections::HashMap<AskKey, Vec<Question>>,
+    /// Explicit `(pattern, match_kind)` computed for each pending bash permission card (Step 4).
+    ask_command_kinds: std::collections::HashMap<AskKey, Vec<(String, NativeCommandMatch)>>,
     ask_revision: u64,
     /// The custom commands of `~/.claude/commands` and the folder's `.claude/commands`, read when
     /// the tab opens and after each turn.
@@ -639,6 +642,7 @@ impl NativePort {
             live: Vec::new(),
             running: Vec::new(),
             forms: Default::default(),
+            ask_command_kinds: Default::default(),
             ask_revision: 0,
             pictures: BTreeMap::new(),
             early: Vec::new(),
@@ -951,24 +955,34 @@ impl Inner {
             Some(NativeScope::Mcp { server, .. }) if wide => {
                 let Some(fp) = self.session.server_fingerprint(&server) else { return };
                 rules.mcp_servers.push((server.clone(), fp.clone()));
-                (NativeRuleKind::McpServer, vec![server], Some(fp))
+                (NativeRuleKind::McpServer, vec![(server, NativeCommandMatch::Prefix)], Some(fp))
             }
             Some(NativeScope::Mcp { server, .. }) => {
                 let Some(fp) = self.session.server_fingerprint(&server) else { return };
-                for p in &ask.save {
-                    rules.mcp_tools.push((p.clone(), fp.clone()));
-                }
-                (NativeRuleKind::McpTool, ask.save, Some(fp))
+                let items: Vec<_> = ask
+                    .save
+                    .into_iter()
+                    .map(|p| {
+                        rules.mcp_tools.push((p.clone(), fp.clone()));
+                        (p, NativeCommandMatch::Prefix)
+                    })
+                    .collect();
+                (NativeRuleKind::McpTool, items, Some(fp))
             }
             Some(NativeScope::Shell) if wide => {
                 rules.shell = true;
-                (NativeRuleKind::Shell, vec!["*".into()], None)
+                (NativeRuleKind::Shell, vec![("*".into(), NativeCommandMatch::Prefix)], None)
             }
             _ if ask.action == "bash" => {
+                let pairs: Vec<(String, NativeCommandMatch)> = self
+                    .ask_command_kinds
+                    .get(&ask.key)
+                    .cloned()
+                    .unwrap_or_else(|| ask.save.into_iter().map(|p| (p, NativeCommandMatch::Exact)).collect());
                 let mut kept = Vec::new();
-                for p in ask.save {
-                    if rules.add_command(&p) {
-                        kept.push(p);
+                for (p, mk) in pairs {
+                    if rules.add_command_with_kind(&p, mk) {
+                        kept.push((p, mk));
                     }
                 }
                 if kept.is_empty() {
@@ -977,10 +991,15 @@ impl Inner {
                 (NativeRuleKind::Command, kept, None)
             }
             _ => {
-                for p in &ask.save {
-                    rules.add_path(p)
-                }
-                (NativeRuleKind::Path, ask.save, None)
+                let items: Vec<_> = ask
+                    .save
+                    .into_iter()
+                    .map(|p| {
+                        rules.add_path(&p);
+                        (p, NativeCommandMatch::Prefix)
+                    })
+                    .collect();
+                (NativeRuleKind::Path, items, None)
             }
         };
         drop(rules);
@@ -1022,18 +1041,22 @@ impl Inner {
             }
             return;
         }
-        let mut save = if masked || subagent.is_some() {
+        let save_with_kind = if masked || subagent.is_some() {
             // A subagent's card offers no Always: the rule would be the tab's, decided on a
             // call the user may not be reading closely.
             Vec::new()
         } else {
-            claude_switch_agent::rules::Rules::would_save(
+            claude_switch_agent::rules::Rules::would_save_with_kind(
                 self.session.cwd(),
                 claude_switch_agent::command_safety::Shell::here(),
                 &name,
                 &input,
             )
         };
+        let mut save: Vec<String> = save_with_kind.iter().map(|(p, _)| p.clone()).collect();
+        if name == claude_switch_agent::tools::bash::NAME && !save_with_kind.is_empty() {
+            self.ask_command_kinds.insert(key.clone(), save_with_kind);
+        }
         let native_scope = if !masked && subagent.is_none() && name.starts_with(claude_switch_agent::mcp::PREFIX) {
             claude_switch_agent::rules::mcp_call(&name, self.session.mcp().iter().map(|s| s.name.as_str())).map(
                 |(server, tool)| {
@@ -1165,6 +1188,7 @@ impl Inner {
             Ask::Permission(p) => p.key.id != id || p.key.session != session,
             Ask::Form(f) => f.key.id != id || f.key.session != session,
         });
+        self.ask_command_kinds.retain(|k, _| k.id != id || k.session != session);
         if session == self.session.id() && !self.session.is_asking() {
             self.start_turn();
         }

@@ -8,6 +8,7 @@ use std::ops::{Deref, DerefMut};
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, LockResult, Mutex, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard, Weak};
 
+use claude_switch_core::config::NativeCommandMatch as CommandMatch;
 use globset::GlobMatcher;
 use serde_json::Value;
 
@@ -72,7 +73,7 @@ impl Drop for RulesWrite<'_> {
 
 #[derive(Debug, Clone, Default)]
 pub struct Rules {
-    commands: Vec<Vec<String>>,
+    commands: Vec<(Vec<String>, CommandMatch)>,
     paths: Vec<(String, GlobMatcher)>,
     /// Write and Edit run unasked anywhere inside the tab's folder (the tab's own switch).
     pub folder_edits: bool,
@@ -331,7 +332,7 @@ const POWERSHELL_CMDLETS: &[&str] = &[
 /// with nothing pinned after it, while still permitting safe exact info invocations (`python --version`)
 /// and pinned scripts (`python script.py --fast`) (B18, Blocker 13).
 pub fn runs_anything(prefix: &str) -> bool {
-    let words = split(prefix);
+    let Some(words) = split_strict(prefix) else { return true };
     let Some(program) = words.first() else { return true };
     let prog = program_name(program);
     if RUNNERS.contains(&prog.as_str()) {
@@ -349,15 +350,26 @@ pub fn runs_anything(prefix: &str) -> bool {
 }
 
 /// Whether a saved command rule is too broad / uncertain to enforce automatically and should be
-/// switched off (not deleted) for user review in Settings › Native agent (Blocker 13).
+/// switched off (not deleted) for user review in Settings › Native agent (Blocker 13, Step 4).
 pub fn is_uncertain_rule(pattern: &str) -> bool {
-    let words = split(pattern);
+    is_uncertain_rule_with_kind(pattern, CommandMatch::Prefix)
+}
+
+/// Like [`is_uncertain_rule`], taking the stored [`CommandMatch`]:
+/// - Unparseable shell quoting (`shlex::split == None`) is ALWAYS uncertain (never whitespace-split).
+/// - Unconstrained runners (`runs_anything`) are ALWAYS uncertain even if marked `Exact`.
+/// - Explicitly approved `Exact` commands (including 1-word unknown tools like `my-tool`) are safe
+///   because they only match verbatim with zero extra arguments.
+/// - Legacy/Prefix bare 1-word unknown commands are uncertain and switched off for review.
+pub fn is_uncertain_rule_with_kind(pattern: &str, kind: CommandMatch) -> bool {
+    let Some(words) = split_strict(pattern) else { return true };
     if words.is_empty() || runs_anything(pattern) {
         return true;
     }
+    if kind == CommandMatch::Exact {
+        return false;
+    }
     let prog = program_name(&words[0]);
-    // A bare 1-word rule for a multi-command tool (`git`, `cargo`, `docker`) or an unknown
-    // program (e.g. `my-wrapper`) saved by an older version is uncertain: disable for review.
     words.len() == 1 && !SAFE_ONE_WORD.contains(&prog.as_str()) && !is_powershell_cmdlet(&words[0])
 }
 
@@ -416,10 +428,21 @@ impl Rules {
     /// are too wide or uncertain (`is_uncertain_rule`) so callers can disable them non-destructively
     /// and notify the user (B18, Blocker 13).
     pub fn new_checked(commands: &[String], paths: &[String], folder_edits: bool) -> (Rules, Vec<String>) {
+        let pairs: Vec<(String, CommandMatch)> = commands.iter().map(|c| (c.clone(), CommandMatch::Prefix)).collect();
+        Self::new_checked_with_kind(&pairs, paths, folder_edits)
+    }
+
+    /// Loads command rules carrying their persisted [`CommandMatch`] (`Exact` vs `Prefix`) so
+    /// match mode is honored directly rather than guessed from command spelling (Step 4).
+    pub fn new_checked_with_kind(
+        commands: &[(String, CommandMatch)],
+        paths: &[String],
+        folder_edits: bool,
+    ) -> (Rules, Vec<String>) {
         let mut rules = Rules { folder_edits, ..Rules::default() };
         let mut uncertain = Vec::new();
-        for c in commands {
-            if !rules.add_command(c) && !c.trim().is_empty() && is_uncertain_rule(c) {
+        for (c, kind) in commands {
+            if !rules.add_command_with_kind(c, *kind) && !c.trim().is_empty() && is_uncertain_rule_with_kind(c, *kind) {
                 uncertain.push(c.clone());
             }
         }
@@ -433,20 +456,28 @@ impl Rules {
         Arc::new(LiveRules { rules: RwLock::new(self), ..Default::default() })
     }
 
-    /// Adds a command rule. Returns `false` and refuses to install it if empty or if
-    /// [`is_uncertain_rule`] rejects it as an unconstrained runner or bare unknown prefix (B18, Blocker 13).
-    pub fn add_command(&mut self, prefix: &str) -> bool {
-        if is_uncertain_rule(prefix) {
+    /// Adds a command rule with an explicit [`CommandMatch`]. Returns `false` if empty,
+    /// unparseable, or rejected by [`is_uncertain_rule_with_kind`].
+    pub fn add_command_with_kind(&mut self, prefix: &str, kind: CommandMatch) -> bool {
+        if is_uncertain_rule_with_kind(prefix, kind) {
             return false;
         }
-        let words = split(prefix);
+        let Some(words) = split_strict(prefix) else {
+            return false;
+        };
         if words.is_empty() {
             return false;
         }
-        if !self.commands.contains(&words) {
-            self.commands.push(words);
+        let entry = (words, kind);
+        if !self.commands.contains(&entry) {
+            self.commands.push(entry);
         }
         true
+    }
+
+    /// Adds a command rule using [`CommandMatch::Prefix`] (or exact for multi-word legacy rules).
+    pub fn add_command(&mut self, prefix: &str) -> bool {
+        self.add_command_with_kind(prefix, CommandMatch::Prefix)
     }
 
     pub fn add_path(&mut self, glob: &str) {
@@ -529,23 +560,25 @@ impl Rules {
         }
     }
 
-    /// What "Always" would save for this call: command prefixes or a path glob. Empty when no
-    /// rule may cover it, so the window offers no Always.
-    pub fn would_save(cwd: &Path, shell: Shell, name: &str, input: &Value) -> Vec<String> {
+    /// What "Always" would save for this call: command patterns with explicit [`CommandMatch`]
+    /// (`Prefix` or `Exact`) or path globs. Empty when no rule may cover it.
+    pub fn would_save_with_kind(cwd: &Path, shell: Shell, name: &str, input: &Value) -> Vec<(String, CommandMatch)> {
         match name {
             bash::NAME => {
                 let Some(script) = input["command"].as_str() else { return Vec::new() };
                 let checked = command_safety::check(shell, script);
                 let Some(commands) = checked.commands.filter(|_| !checked.dangerous) else { return Vec::new() };
-                let mut out: Vec<String> = Vec::new();
+                let mut out: Vec<(String, CommandMatch)> = Vec::new();
                 for words in &commands {
-                    let prefix = join(&prefix_of(words));
+                    let (kept, kind) = prefix_of_kind(words);
+                    let pattern = join(&kept);
                     // Never offer or save an unconstrained runner or uncertain rule (B18, Blocker 13).
-                    if is_uncertain_rule(&prefix) {
+                    if is_uncertain_rule_with_kind(&pattern, kind) {
                         return Vec::new();
                     }
-                    if !out.contains(&prefix) {
-                        out.push(prefix);
+                    let item = (pattern, kind);
+                    if !out.contains(&item) {
+                        out.push(item);
                     }
                 }
                 out
@@ -554,12 +587,18 @@ impl Rules {
                 let Some(rel) = input["file_path"].as_str().and_then(|p| inside(cwd, p)) else { return Vec::new() };
                 // The saved text is a glob, so names with `*`, `?` or `[` in them are escaped.
                 match rel.rsplit_once('/') {
-                    Some((dir, _)) => vec![format!("{}/**", globset::escape(dir))],
-                    None => vec![globset::escape(&rel)],
+                    Some((dir, _)) => vec![(format!("{}/**", globset::escape(dir)), CommandMatch::Prefix)],
+                    None => vec![(globset::escape(&rel), CommandMatch::Prefix)],
                 }
             }
             _ => Vec::new(),
         }
+    }
+
+    /// What "Always" would save for this call: command prefixes or a path glob. Empty when no
+    /// rule may cover it, so the window offers no Always.
+    pub fn would_save(cwd: &Path, shell: Shell, name: &str, input: &Value) -> Vec<String> {
+        Self::would_save_with_kind(cwd, shell, name, input).into_iter().map(|(p, _)| p).collect()
     }
 }
 
@@ -615,16 +654,18 @@ const WITH_COMMANDS: &[&str] = &[
     "svn",
 ];
 
-/// The words a saved rule keeps of a command (Blocker 13):
+/// The words and explicit [`CommandMatch`] a saved rule keeps of a command (Blocker 13, Step 4):
 /// - Known runners (`RUNNERS`) and runner subcommands (`uv run`, `pnpm dlx`, `docker exec`, ...)
-///   keep the exact full command.
-/// - Known subcommand tools (`WITH_COMMANDS`) with a safe non-runner subcommand keep `[prog, sub]`.
-/// - Known safe single-word tools (`SAFE_ONE_WORD`) and built-in PowerShell cmdlets keep `[prog]`.
-/// - Everything UNKNOWN is ONLY saved as an exact full command (`words.to_vec()`).
-fn prefix_of(words: &[String]) -> Vec<String> {
+///   keep the exact full command (`CommandMatch::Exact`).
+/// - Known subcommand tools (`WITH_COMMANDS`) with a safe non-runner subcommand keep `[prog, sub]`
+///   (`CommandMatch::Prefix`).
+/// - Known safe single-word tools (`SAFE_ONE_WORD`) and built-in PowerShell cmdlets keep `[prog]`
+///   (`CommandMatch::Prefix`).
+/// - Everything UNKNOWN is ONLY saved as an exact full command (`CommandMatch::Exact`).
+fn prefix_of_kind(words: &[String]) -> (Vec<String>, CommandMatch) {
     let program = program_name(&words[0]);
     if RUNNERS.contains(&program.as_str()) {
-        return words.to_vec();
+        return (words.to_vec(), CommandMatch::Exact);
     }
     if WITH_COMMANDS.contains(&program.as_str()) {
         // `git status` keeps its subcommand; runner subcommands (`uv run`, `pnpm dlx`, ...) and
@@ -634,17 +675,17 @@ fn prefix_of(words: &[String]) -> Vec<String> {
                 if is_subcommand(sub)
                     && !RUNNER_SUBCOMMANDS.iter().any(|(p, s)| *p == program && *s == sub.as_str()) =>
             {
-                words[..2].to_vec()
+                (words[..2].to_vec(), CommandMatch::Prefix)
             }
-            Some(_) => words.to_vec(),
-            None => words[..1].to_vec(),
+            Some(_) => (words.to_vec(), CommandMatch::Exact),
+            None => (words[..1].to_vec(), CommandMatch::Prefix),
         };
     }
     if SAFE_ONE_WORD.contains(&program.as_str()) || is_powershell_cmdlet(&words[0]) {
-        return words[..1].to_vec();
+        return (words[..1].to_vec(), CommandMatch::Prefix);
     }
-    // Unknown command: NEVER truncate to a 1-word prefix; save only as exact full command!
-    words.to_vec()
+    // Unknown command: NEVER truncate to a 1-word prefix; save explicitly as Exact full command!
+    (words.to_vec(), CommandMatch::Exact)
 }
 
 /// Whether `rule` may match as a command prefix (known safe 1-word command, built-in PowerShell
@@ -717,11 +758,13 @@ fn same_program(shell: Shell, w: &str, p: &str) -> bool {
     }
 }
 
-fn matches_command(shell: Shell, words: &[String], rule: &[String]) -> bool {
-    if allows_prefix_match(rule) {
-        starts_with(shell, words, rule)
-    } else {
-        words.len() == rule.len() && starts_with(shell, words, rule)
+fn matches_command(shell: Shell, words: &[String], (rule, kind): &(Vec<String>, CommandMatch)) -> bool {
+    match kind {
+        CommandMatch::Exact => words.len() == rule.len() && starts_with(shell, words, rule),
+        CommandMatch::Prefix if allows_prefix_match(rule) => starts_with(shell, words, rule),
+        // Legacy saved rules without an explicit `"match"` field that are multi-word exact forms
+        // (e.g. `python --version`, `git-lfs -X fetch`) only ever match verbatim.
+        CommandMatch::Prefix => words.len() == rule.len() && starts_with(shell, words, rule),
     }
 }
 
@@ -743,8 +786,8 @@ fn has_folder(word: &str) -> bool {
     word.contains(['/', '\\'])
 }
 
-fn split(text: &str) -> Vec<String> {
-    shlex::split(text).unwrap_or_else(|| text.split_whitespace().map(str::to_owned).collect())
+fn split_strict(text: &str) -> Option<Vec<String>> {
+    shlex::split(text)
 }
 
 fn join(words: &[String]) -> String {

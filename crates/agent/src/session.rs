@@ -296,6 +296,8 @@ struct Inner {
     handover: Mutex<Option<BoundHandover>>,
     id: String,
     config: Config,
+    /// Filesystem directory identity of `config.cwd` captured when this session opened (Blocker 7).
+    cwd_id: Option<String>,
     /// The key in use and the client made for it (`keys`).
     keys: Mutex<crate::session::keys::Keys>,
     key_loader: Option<KeyLoader>,
@@ -834,6 +836,7 @@ impl Session {
             handover: _,        // dropped: bound handover belongs to the old session's destination
             id,                 // carried: same session id
             config: old_config, // carried below: capture_scope, command_output, refused_reasoning
+            cwd_id: old_cwd_id, // compared against new folder's identity before carrying bash approvals
             keys: _,            // dropped: rebuilt for the new endpoint/key
             key_loader: _,      // dropped: replaced by incoming key_loader
             used: _,            // carried via file.replace_writer's merged redactor
@@ -888,7 +891,15 @@ impl Session {
                 .map_err(|e| e.to_string())
             })
             .map_err(anyhow::Error::msg)?;
-        if cwd == old_config.cwd {
+        // Blocker 7: carry in-memory remembered bash approvals ONLY when BOTH path AND the stored
+        // filesystem directory identity captured when the old session opened match the new folder
+        // (fail closed if identity is unavailable or if the directory at that path was replaced).
+        let same_folder = cwd == old_config.cwd
+            && old_cwd_id
+                .as_deref()
+                .zip(claude_switch_core::config::permission_folder_key(&cwd).as_deref())
+                .is_some_and(|(a, b)| a == b);
+        if same_folder {
             session.inner.bash_approvals().lock().unwrap().remembered =
                 old_tools.cx.bash_approvals.as_ref().unwrap().lock().unwrap().remembered.clone();
         }
@@ -1175,9 +1186,11 @@ impl Session {
         }
         let state = Arc::new(Mutex::new(state));
         let titling = Arc::new(AtomicBool::new(file.as_ref().is_some_and(|f| f.title().is_some())));
+        let cwd_id = claude_switch_core::config::permission_folder_key(&config.cwd);
         let inner = Arc::new(Inner {
             id,
             config,
+            cwd_id,
             keys: Mutex::new(crate::session::keys::Keys {
                 capture: client.clone().map(|client| Arc::new(crate::compaction::Capture::new(client, used.clone()))),
                 client,

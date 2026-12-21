@@ -1060,7 +1060,7 @@ fn native_switch_resumes_the_waiting_call_and_covers_the_next_call() {
 #[test]
 fn always_is_kept_for_the_folder_and_reaches_its_other_tabs() {
     use claude_switch_agent::command_safety::Shell;
-    use claude_switch_core::config::{NativeRule, NativeRuleKind};
+    use claude_switch_core::config::{NativeCommandMatch, NativeRule, NativeRuleKind, permission_folder_key};
     let model = FakeModel::start(Vec::new());
     let mut st = AppState::new(Source::Demo, None, Default::default());
     st.config.native_agent.endpoints = vec![endpoint(&model.url)];
@@ -1074,12 +1074,18 @@ fn always_is_kept_for_the_folder_and_reaches_its_other_tabs() {
     };
     assert!(!allows(&st, b, "Bash", &build));
     // What the port does on Always: the rule is in its own session and waits for the window.
-    st.native_lives[&a].meter.always.lock().unwrap().push((NativeRuleKind::Command, vec!["cargo build".into()], None));
+    st.native_lives[&a].meter.always.lock().unwrap().push((
+        NativeRuleKind::Command,
+        vec![("cargo build".into(), NativeCommandMatch::Prefix)],
+        None,
+    ));
     st.check_native_points(Instant::now());
     let rule = NativeRule {
         folder: Some(dir.to_str().unwrap().into()),
+        folder_id: permission_folder_key(&dir),
         kind: NativeRuleKind::Command,
         pattern: "cargo build".into(),
+        match_kind: NativeCommandMatch::Prefix,
         fingerprint: None,
         disabled: false,
     };
