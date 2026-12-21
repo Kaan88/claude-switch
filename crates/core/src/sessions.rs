@@ -719,8 +719,6 @@ fn scan_cached(
             }
         }
     }
-    next.set_ambiguous_ids(collect_ambiguous(paths_by_id));
-
     // The desktop records, oldest activity first so that a newer record of the same transcript wins.
     let mut records: Vec<(String, Value)> = Vec::new();
     let mut seen_desktop = HashSet::new();
@@ -770,38 +768,68 @@ fn scan_cached(
     // Skipped for `scan_without_owners` (used only for Claude account Import).
     if read_owners {
         let native_base = roots.config_file().with_file_name("native");
-        if let Ok(dirs) = std::fs::read_dir(&native_base) {
-            for dir in dirs.flatten() {
-                let Ok(ft) = dir.file_type() else { continue };
-                if !ft.is_dir() || ft.is_symlink() {
-                    continue;
+        match std::fs::symlink_metadata(&native_base) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(_) => next.mark_partial(),
+            Ok(_) => match std::fs::read_dir(&native_base) {
+                Err(_) => next.mark_partial(),
+                Ok(dirs) => {
+                    for dir in dirs {
+                        let Ok(dir) = dir else {
+                            next.mark_partial();
+                            continue;
+                        };
+                        let Ok(ft) = dir.file_type() else {
+                            next.mark_partial();
+                            continue;
+                        };
+                        if !ft.is_dir() || ft.is_symlink() {
+                            continue;
+                        }
+                        let Ok(files) = std::fs::read_dir(dir.path()) else {
+                            next.mark_partial();
+                            continue;
+                        };
+                        for file in files {
+                            let Ok(file) = file else {
+                                next.mark_partial();
+                                continue;
+                            };
+                            let Ok(ft) = file.file_type() else {
+                                next.mark_partial();
+                                continue;
+                            };
+                            if !ft.is_file() || ft.is_symlink() {
+                                continue;
+                            }
+                            let path = file.path();
+                            if !path.extension().is_some_and(|e| e == "jsonl") {
+                                continue;
+                            }
+                            if let Some(stem) = path.file_stem().and_then(|s| s.to_str())
+                                && crate::native_lock::valid_native_id(stem)
+                            {
+                                paths_by_id.entry(stem.to_ascii_lowercase()).or_default().push(path.clone());
+                            }
+                            let Some((mut s, from)) = cached.transcript(path, next, false) else { continue };
+                            if s.cwd.as_os_str().is_empty()
+                                || !crate::native_lock::valid_native_id(&s.id)
+                                || crate::naming::is_private_folder(&s.cwd)
+                            {
+                                continue;
+                            }
+                            s.kind = SessionKind::Native;
+                            s.worker = false;
+                            s.archived = false;
+                            s.owner_uuid = None;
+                            found.entry(s.id.clone()).or_insert((s, from));
+                        }
+                    }
                 }
-                let Ok(files) = std::fs::read_dir(dir.path()) else { continue };
-                for file in files.flatten() {
-                    let Ok(ft) = file.file_type() else { continue };
-                    if !ft.is_file() || ft.is_symlink() {
-                        continue;
-                    }
-                    let path = file.path();
-                    if !path.extension().is_some_and(|e| e == "jsonl") {
-                        continue;
-                    }
-                    let Some((mut s, from)) = cached.transcript(path, next, false) else { continue };
-                    if s.cwd.as_os_str().is_empty()
-                        || !crate::native_lock::valid_native_id(&s.id)
-                        || crate::naming::is_private_folder(&s.cwd)
-                    {
-                        continue;
-                    }
-                    s.kind = SessionKind::Native;
-                    s.worker = false;
-                    s.archived = false;
-                    s.owner_uuid = None;
-                    found.entry(s.id.clone()).or_insert((s, from));
-                }
-            }
+            },
         }
     }
+    next.set_ambiguous_ids(collect_ambiguous(paths_by_id));
 
     let mut sessions: Vec<Session> =
         found.into_values().map(|(s, _)| s).filter(|s| !crate::naming::is_private_folder(&s.cwd)).collect();
@@ -834,6 +862,63 @@ fn collect_ambiguous(paths_by_id: HashMap<String, Vec<PathBuf>>) -> HashSet<Stri
         }
     }
     ambiguous
+}
+
+/// Scans `<settings>/native/<folder>/*.jsonl` and returns all lowercase native session ids that
+/// exist at more than one distinct physical transcript path, together with a `partial` flag when
+/// any existing native folder could not be read.
+pub fn ambiguous_native_ids(roots: &Roots) -> (HashSet<String>, bool) {
+    let mut paths_by_id: HashMap<String, Vec<PathBuf>> = HashMap::new();
+    let mut partial = false;
+    let native_base = roots.config_file().with_file_name("native");
+    match std::fs::symlink_metadata(&native_base) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return (HashSet::new(), false),
+        Err(_) => return (HashSet::new(), true),
+        Ok(_) => {}
+    }
+    let Ok(dirs) = std::fs::read_dir(&native_base) else {
+        return (HashSet::new(), true);
+    };
+    for dir in dirs {
+        let Ok(dir) = dir else {
+            partial = true;
+            continue;
+        };
+        let Ok(ft) = dir.file_type() else {
+            partial = true;
+            continue;
+        };
+        if !ft.is_dir() || ft.is_symlink() {
+            continue;
+        }
+        let Ok(files) = std::fs::read_dir(dir.path()) else {
+            partial = true;
+            continue;
+        };
+        for file in files {
+            let Ok(file) = file else {
+                partial = true;
+                continue;
+            };
+            let Ok(ft) = file.file_type() else {
+                partial = true;
+                continue;
+            };
+            if !ft.is_file() || ft.is_symlink() {
+                continue;
+            }
+            let path = file.path();
+            if !path.extension().is_some_and(|e| e == "jsonl") {
+                continue;
+            }
+            if let Some(stem) = path.file_stem().and_then(|s| s.to_str())
+                && crate::native_lock::valid_native_id(stem)
+            {
+                paths_by_id.entry(stem.to_ascii_lowercase()).or_default().push(path);
+            }
+        }
+    }
+    (collect_ambiguous(paths_by_id), partial)
 }
 
 /// Scans every account's `projects` folder (deduplicating shared links) and returns all lowercase

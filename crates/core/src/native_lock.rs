@@ -11,27 +11,44 @@ use std::path::Path;
 /// Maximum byte length of a native session id.
 pub const MAX_ID_LEN: usize = 256;
 
-/// Valid native session id: non-empty, bounded, ASCII alphanumeric plus `_` and `-`.
+/// Valid native session id: starts with `ses_`, non-empty suffix, bounded, ASCII alphanumeric plus
+/// `_` and `-`. Never accepts Claude UUIDs or arbitrary filenames.
 pub fn valid_native_id(id: &str) -> bool {
-    !id.is_empty() && id.len() <= MAX_ID_LEN && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+    id.starts_with("ses_")
+        && id.len() > 4
+        && id.len() <= MAX_ID_LEN
+        && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
 }
 
 /// Exclusive writer lock held over a native transcript's `.lock` sidecar.
 pub struct NativeLock {
-    _file: Option<File>,
+    _file: File,
 }
 
 #[cfg(not(windows))]
 impl Drop for NativeLock {
     fn drop(&mut self) {
-        if let Some(file) = &self._file {
-            let _ = file.unlock();
-        }
+        let _ = self._file.unlock();
+    }
+}
+
+/// Maps a lock error from `lock_file` into a user-facing refusal. Always fails closed when
+/// locking is unavailable (e.g. `Unsupported` or `ENOLCK`) so destructive operations never proceed
+/// without an exclusive writer lock.
+fn map_lock_error(error: &io::Error, file: &mut File) -> String {
+    if error.kind() == io::ErrorKind::WouldBlock {
+        let owner = read_owner(file);
+        let detail = if owner.is_empty() { String::new() } else { format!(" ({owner})") };
+        format!("This session is in use by another writer{detail}. Close it there first.")
+    } else if locking_unsupported(error) {
+        "File locking is not available on this filesystem; cannot safely modify or delete this session.".into()
+    } else {
+        format!("Could not lock the session: {error}. Nothing was changed.")
     }
 }
 
 /// Acquires the exclusive writer lock for `transcript` without blocking. Returns an error naming
-/// the current lock owner when another writer holds it.
+/// the current lock owner when another writer holds it, or refusing if locking is unavailable.
 pub fn try_lock(transcript: &Path) -> Result<NativeLock, String> {
     let sidecar = transcript.with_extension("lock");
     let mut file = OpenOptions::new()
@@ -42,14 +59,8 @@ pub fn try_lock(transcript: &Path) -> Result<NativeLock, String> {
         .open(&sidecar)
         .map_err(|e| format!("Could not open the session lock: {e}. Nothing was changed."))?;
     match lock_file(&file) {
-        Ok(()) => Ok(NativeLock { _file: Some(file) }),
-        Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
-            let owner = read_owner(&mut file);
-            let detail = if owner.is_empty() { String::new() } else { format!(" ({owner})") };
-            Err(format!("This session is in use by another writer{detail}. Close it there first."))
-        }
-        Err(e) if locking_unsupported(&e) => Ok(NativeLock { _file: None }),
-        Err(e) => Err(format!("Could not lock the session: {e}. Nothing was changed.")),
+        Ok(()) => Ok(NativeLock { _file: file }),
+        Err(e) => Err(map_lock_error(&e, &mut file)),
     }
 }
 
@@ -125,4 +136,32 @@ fn locking_unsupported(error: &io::Error) -> bool {
         }
     }
     false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn valid_native_id_requires_ses_prefix_and_rejects_uuids() {
+        assert!(valid_native_id("ses_abc123"));
+        assert!(!valid_native_id("ses_"));
+        assert!(!valid_native_id("11111111-2222-4333-8444-555555555555"));
+        assert!(!valid_native_id("../ses_escape"));
+    }
+
+    #[test]
+    fn unsupported_lock_errors_fail_closed() {
+        let dir = crate::util::testing::TempDir::new("native-lock-unsupported");
+        let path = dir.0.join("ses_x.lock");
+        let mut f = OpenOptions::new().read(true).write(true).create(true).truncate(false).open(&path).unwrap();
+        let err = io::Error::new(io::ErrorKind::Unsupported, "no locks");
+        let msg = map_lock_error(&err, &mut f);
+        assert!(msg.contains("locking is not available"), "unexpected message: {msg}");
+        #[cfg(unix)]
+        {
+            let enolck = io::Error::from_raw_os_error(libc::ENOLCK);
+            assert!(map_lock_error(&enolck, &mut f).contains("locking is not available"));
+        }
+    }
 }

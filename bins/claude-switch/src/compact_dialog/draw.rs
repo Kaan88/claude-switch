@@ -332,10 +332,14 @@ impl Compact {
         w + 24.0
     }
 
-    /// "Delete the original session afterwards" (Alt+D), on each time the dialog opens.
+    /// "Delete the original session afterwards" (Alt+D), stating exact destinations where it applies.
     fn draw_delete_box(&self, d: &mut Draw<'_>, p: &mut Painter, row: Rect) {
-        let label =
-            format!("{} (to the Recycle Bin, not when opened in another tool)  ·  Alt+D", crate::delete::CHECKBOX);
+        let full = format!(
+            "{} (Recycle Bin: CLI & native agent only; kept for Desktop, OpenCode, Codex, ChatGPT)  ·  Alt+D",
+            crate::delete::CHECKBOX
+        );
+        let short = format!("{} (CLI & native only)  ·  Alt+D", crate::delete::CHECKBOX);
+        let label = if p.measure(Face::Ui, FONT, &full) <= row.w - 24.0 { full } else { short };
         let box_ = Rect::new(row.x, row.cy() - 8.0, 16.0, 16.0);
         let hot = d.hover == Some(Target::Dialog(DELETE_ORIGINAL));
         p.frame(

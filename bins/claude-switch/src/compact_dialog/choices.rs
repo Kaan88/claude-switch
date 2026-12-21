@@ -115,6 +115,9 @@ impl Compact {
             self.agent_focus = self.agent;
             self.load_agents(st);
         }
+        if choice == Choice::NativeTarget && !self.session.is_native() && !self.delete_original_explicit {
+            self.delete_original = false;
+        }
         self.scroll = match choice {
             Choice::Model => self.model,
             Choice::Account => self.account,

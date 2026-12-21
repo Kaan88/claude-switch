@@ -855,3 +855,332 @@ fn render_native_parity_shots(out_dir: Option<&Path>) {
         }
     }
 }
+
+/// Writes a real native history file through the production `claude_switch_agent::Session`
+/// (or `History::open` for zero-turn metadata-only files), releasing the writer lock before returning.
+fn write_production_native_transcript(
+    roots: &Roots,
+    cwd: &Path,
+    id: &str,
+    turns: &[(&str, &str)],
+    model: &str,
+) -> PathBuf {
+    use claude_switch_agent::fake::{self, FakeModel, Tokens};
+    use claude_switch_agent::{Config, Format, Prompt, Secret, Session};
+
+    let file = config::native_history(roots, cwd, id);
+    std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+    if turns.is_empty() {
+        let (history, _) =
+            claude_switch_agent::history::History::open(&file, id, cwd, model, Default::default()).unwrap();
+        drop(history);
+        return file;
+    }
+    let replies: Vec<_> = turns
+        .iter()
+        .map(|(_, reply)| fake::anthropic_turn(&[*reply], &[], Tokens::default()))
+        .collect();
+    let fake = FakeModel::start(replies);
+    let mut cfg = Config::new(Format::Anthropic, format!("{}/v1", fake.url), Secret::new("test-key"), model);
+    cfg.cwd = cwd.to_path_buf();
+    cfg.claude_home = None;
+    let wake: claude_switch_agent::Wake = Arc::new(|| {});
+    let session = Session::open_file(id, cfg, &file, wake).unwrap();
+    for (prompt, _) in turns {
+        let _ = session.send(Prompt::from(*prompt));
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let mut ended = false;
+            for ev in session.drain() {
+                if matches!(ev, claude_switch_agent::Event::Idle(_)) {
+                    ended = true;
+                }
+            }
+            if ended {
+                break;
+            }
+            assert!(Instant::now() < deadline, "production native turn timed out");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+    session.flush_results().unwrap();
+    drop(session);
+    file
+}
+
+fn drain_deletes(st: &mut AppState) {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !st.delete_jobs.is_empty() && Instant::now() < deadline {
+        st.take_delete_jobs(Instant::now());
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(st.delete_jobs.is_empty(), "delete worker timed out");
+}
+
+#[test]
+fn b1_native_handover_requires_exact_prompt_delivery_and_rolls_back_metadata_or_unrelated_turns() {
+    let (scratch, roots, mut st) = real_app("cs-b1-delivery");
+    let project = scratch.join("proj");
+    std::fs::create_dir_all(&project).unwrap();
+    let orig_id = "ses_b1_orig";
+    let orig_file = write_production_native_transcript(
+        &roots,
+        &project,
+        orig_id,
+        &[("Original work", "Original answer")],
+        "claude-sonnet-4-6",
+    );
+    let bin = Arc::new(FolderBin::new(scratch.join("bin"), scratch.to_path_buf()));
+    st.recycle = bin.clone();
+    rescan(&mut st);
+    st.marks.pin(orig_id, &orig_file, true);
+    st.marks.save(&roots).unwrap();
+
+    let handover_text = "## Goal\n\nContinue exact B1 handover prompt.";
+    let saved = claude_switch_core::compact::save_unopened(&roots, orig_id, handover_text).unwrap();
+    let orig_stamp = crate::auto_handover::stamp(&orig_file).unwrap();
+
+    // Case 1: New native tab writes ONLY `initial-environment` (zero turns), then closes.
+    let succ_meta_id = "ses_b1_meta_only";
+    let succ_meta_file = write_production_native_transcript(&roots, &project, succ_meta_id, &[], "claude-sonnet-4-6");
+    let orig_session = st.sessions[st.by_id[orig_id]].clone();
+    st.track_native_handover(
+        9001,
+        succ_meta_id.into(),
+        succ_meta_file.clone(),
+        &orig_session,
+        "Original",
+        Some("Continued"),
+        handover_text,
+        Some(saved.clone()),
+        Some(("Original".into(), orig_stamp)),
+    );
+    rescan(&mut st);
+    st.finish_launched_handovers();
+    drain_deletes(&mut st);
+    assert!(orig_file.is_file(), "metadata-only successor must NEVER delete original");
+    assert!(st.marks.pinned(orig_id), "metadata-only successor must NEVER move pin");
+    assert!(!st.marks.pinned(succ_meta_id));
+    assert_eq!(st.marks.handed_over_to(orig_id), None, "closed undelivered tab must roll back link");
+    assert_eq!(
+        claude_switch_core::compact::unopened(&roots).unwrap(),
+        [(orig_id.to_owned(), saved.clone())],
+        "saved handover note must stay unopened"
+    );
+
+    // Case 2: New native tab writes an UNRELATED user+assistant turn, then closes.
+    let succ_other_id = "ses_b1_unrelated";
+    let succ_other_file = write_production_native_transcript(
+        &roots,
+        &project,
+        succ_other_id,
+        &[("Something completely different", "Sure, unrelated answer")],
+        "claude-sonnet-4-6",
+    );
+    st.track_native_handover(
+        9002,
+        succ_other_id.into(),
+        succ_other_file.clone(),
+        &orig_session,
+        "Original",
+        Some("Continued"),
+        handover_text,
+        Some(saved.clone()),
+        Some(("Original".into(), orig_stamp)),
+    );
+    rescan(&mut st);
+    st.finish_launched_handovers();
+    drain_deletes(&mut st);
+    assert!(orig_file.is_file(), "unrelated turn must NEVER delete original");
+    assert!(st.marks.pinned(orig_id), "unrelated turn must NEVER move pin");
+    assert_eq!(st.marks.handed_over_to(orig_id), None, "unrelated tab closing must roll back link");
+
+    // Case 3: New native tab delivers the EXACT handover prompt and receives a production native reply.
+    let succ_ok_id = "ses_b1_delivered";
+    let succ_ok_file = write_production_native_transcript(
+        &roots,
+        &project,
+        succ_ok_id,
+        &[(handover_text, "Understood, continuing B1 handover.")],
+        "claude-sonnet-4-6",
+    );
+    st.track_native_handover(
+        9003,
+        succ_ok_id.into(),
+        succ_ok_file.clone(),
+        &orig_session,
+        "Original",
+        Some("Continued"),
+        handover_text,
+        Some(saved.clone()),
+        Some(("Original".into(), orig_stamp)),
+    );
+    rescan(&mut st);
+    st.finish_launched_handovers();
+    drain_deletes(&mut st);
+    assert!(!orig_file.exists(), "verified delivery must recycle original");
+    assert!(st.marks.pinned(succ_ok_id), "verified delivery moves pin to successor");
+    assert!(claude_switch_core::compact::unopened(&roots).unwrap().is_empty(), "verified delivery retires saved note");
+}
+
+#[test]
+fn b2_delayed_handover_delete_refuses_when_successor_missing_or_original_mutated_equal_length() {
+    let (scratch, roots, mut st) = real_app("cs-b2-reverify");
+    let project = scratch.join("proj");
+    std::fs::create_dir_all(&project).unwrap();
+    let prompt = "## Goal\n\nContinue B2.";
+
+    // Part A: successor disappears before delayed delete runs.
+    let orig_a = "ses_b2_orig_a";
+    let orig_a_file =
+        write_production_native_transcript(&roots, &project, orig_a, &[("Work A", "Answer A")], "claude-sonnet-4-6");
+    let succ_a = "ses_b2_succ_a";
+    let succ_a_file =
+        write_production_native_transcript(&roots, &project, succ_a, &[(prompt, "Ready A")], "claude-sonnet-4-6");
+    let bin = Arc::new(FolderBin::new(scratch.join("bin"), scratch.to_path_buf()));
+    st.recycle = bin.clone();
+    rescan(&mut st);
+    let stamp_a = crate::auto_handover::stamp(&orig_a_file).unwrap();
+    let orig_a_session = st.sessions[st.by_id[orig_a]].clone();
+    // Hold source running so deletion waits in left_deletes.
+    st.running_ids.insert(orig_a.into());
+    st.track_native_handover(
+        9101,
+        succ_a.into(),
+        succ_a_file.clone(),
+        &orig_a_session,
+        "Orig A",
+        None,
+        prompt,
+        None,
+        Some(("Orig A".into(), stamp_a)),
+    );
+    st.finish_launched_handovers();
+    assert_eq!(st.compact.left_deletes.len(), 1);
+    // Now delete successor before releasing orig_a.
+    std::fs::remove_file(&succ_a_file).unwrap();
+    st.running_ids.remove(orig_a);
+    assert!(st.delete_left_originals());
+    drain_deletes(&mut st);
+    assert!(orig_a_file.is_file(), "original must be kept when successor disappeared");
+
+    // Part B: original bytes are altered at EQUAL length (e.g. "Work B" -> "Work Z") before delayed delete runs.
+    let orig_b = "ses_b2_orig_b";
+    let orig_b_file =
+        write_production_native_transcript(&roots, &project, orig_b, &[("Work B", "Answer B")], "claude-sonnet-4-6");
+    let succ_b = "ses_b2_succ_b";
+    let succ_b_file =
+        write_production_native_transcript(&roots, &project, succ_b, &[(prompt, "Ready B")], "claude-sonnet-4-6");
+    rescan(&mut st);
+    let stamp_b = crate::auto_handover::stamp(&orig_b_file).unwrap();
+    let orig_b_session = st.sessions[st.by_id[orig_b]].clone();
+    st.running_ids.insert(orig_b.into());
+    st.track_native_handover(
+        9102,
+        succ_b.into(),
+        succ_b_file.clone(),
+        &orig_b_session,
+        "Orig B",
+        None,
+        prompt,
+        None,
+        Some(("Orig B".into(), stamp_b)),
+    );
+    st.finish_launched_handovers();
+    assert_eq!(st.compact.left_deletes.len(), 1);
+    let orig_bytes = std::fs::read_to_string(&orig_b_file).unwrap();
+    let mutated = orig_bytes.replacen("Work B", "Work Z", 1);
+    assert_eq!(orig_bytes.len(), mutated.len(), "mutation must keep identical byte length");
+    std::fs::write(&orig_b_file, mutated).unwrap();
+    st.running_ids.remove(orig_b);
+    assert!(st.delete_left_originals());
+    drain_deletes(&mut st);
+    assert!(orig_b_file.is_file(), "original must be kept when prefix bytes changed at equal length");
+}
+
+#[test]
+fn b5_ambiguous_native_id_is_detected_by_scan_and_refused_for_open_move_and_delete() {
+    let (scratch, roots, mut st) = real_app("cs-b5-ambiguous-ui");
+    let p1 = scratch.join("proj-a");
+    let p2 = scratch.join("proj-b");
+    let dest = scratch.join("proj-c");
+    std::fs::create_dir_all(&p1).unwrap();
+    std::fs::create_dir_all(&p2).unwrap();
+    std::fs::create_dir_all(&dest).unwrap();
+    let dup = "ses_b5_same_id";
+    let f1 = write_production_native_transcript(&roots, &p1, dup, &[("In A", "Reply A")], "claude-sonnet-4-6");
+    let f2 = write_production_native_transcript(&roots, &p2, dup, &[("In B", "Reply B")], "claude-sonnet-4-6");
+    let bin = Arc::new(FolderBin::new(scratch.join("bin"), scratch.to_path_buf()));
+    st.recycle = bin;
+
+    rescan(&mut st);
+    assert!(st.ambiguous_ids.contains(dup), "scan_cached must flag duplicate native IDs across folders");
+
+    // Refuse open
+    assert!(st.open_native_session(&p1, dup.into(), None).is_err(), "ambiguous native id must not open");
+    assert!(st.tabs.list.is_empty());
+
+    // Refuse move
+    st.continue_in_folder(Instant::now(), dup, &dest);
+    assert_eq!(st.marks.folder(dup), None, "ambiguous native id must not move");
+
+    // Refuse delete
+    st.select(dup);
+    st.delete_action(crate::delete::DELETE_ROW);
+    assert!(st.dialog.is_none(), "ambiguous native id must not open delete confirmation");
+    assert!(f1.is_file() && f2.is_file());
+}
+
+#[test]
+fn b6_native_handover_delete_original_starts_unticked_and_requires_explicit_opt_in() {
+    let (scratch, roots, mut st) = real_app("cs-b6-unticked");
+    let project = scratch.join("proj");
+    std::fs::create_dir_all(&project).unwrap();
+    let native_id = "ses_b6_native";
+    write_production_native_transcript(&roots, &project, native_id, &[("Hi", "Hello")], "claude-sonnet-4-6");
+
+    let claude_id = "bbbbbbbb-0000-4000-8000-0000000000b6";
+    let claude_file = roots.primary_cli_dir().join("projects").join("C--proj").join(format!("{claude_id}.jsonl"));
+    std::fs::create_dir_all(claude_file.parent().unwrap()).unwrap();
+    std::fs::write(
+        &claude_file,
+        format!(
+            "{}\n{}\n",
+            serde_json::json!({"type": "user", "sessionId": claude_id, "cwd": project, "message": {"role": "user", "content": "Hello Claude"}}),
+            serde_json::json!({"type": "assistant", "sessionId": claude_id, "cwd": project, "message": {"role": "assistant", "stop_reason": "end_turn", "content": [{"type": "text", "text": "Hi"}]}}),
+        ),
+    )
+    .unwrap();
+
+    st.config.native_agent.endpoints.push(config::Endpoint {
+        name: "GW".into(),
+        base_url: "http://127.0.0.1:9".into(),
+        format: config::NativeFormat::Anthropic,
+        models: vec![
+            config::NativeModel { id: "claude-sonnet-4-6".into(), ..Default::default() },
+            config::NativeModel { id: "claude-opus-4-6".into(), ..Default::default() },
+        ],
+        ..Default::default()
+    });
+    rescan(&mut st);
+
+    // 1. Handover FROM a native session starts with delete_original = false (unlike Claude CLI).
+    let native_session = st.sessions[st.by_id[native_id]].clone();
+    st.ask_compact_session(native_session, false);
+    let Some(crate::dialogs::Dialog::Compact(dlg_native)) = st.dialog.take() else { panic!("expected Compact dialog") };
+    assert!(!dlg_native.delete_original, "native source handover must start with delete_original unticked");
+
+    // 2. Handover FROM a Claude session INTO Native resets delete_original to false unless explicitly toggled.
+    let claude_session = st.sessions[st.by_id[claude_id]].clone();
+    st.ask_compact_session(claude_session, false);
+    let Some(crate::dialogs::Dialog::Compact(mut dlg_claude)) = st.dialog.take() else {
+        panic!("expected Compact dialog")
+    };
+    assert!(dlg_claude.delete_original, "Claude source inherits config default for Claude CLI");
+    dlg_claude.enter_preview_for_test("## Goal\n\nMove to native.".into());
+    assert!(dlg_claude.click(&mut st, Instant::now(), crate::compact_dialog::NATIVE, 0.0));
+    assert!(
+        !dlg_claude.delete_original,
+        "switching to Native target without explicit opt-in must reset delete_original to unticked"
+    );
+}

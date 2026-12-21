@@ -97,9 +97,8 @@ pub type PipeReply = std::sync::mpsc::Sender<Result<crate::handover_pipe::Outcom
 pub struct Cache {
     pub(crate) launched: std::collections::HashMap<String, crate::compact_open::LaunchFollow>,
     /// Originals of handovers into a new tab, to go to the Recycle Bin once no tab runs them any
-    /// more (the source tab usually still does when the new session starts): (id, name, what the
-    /// summary covered).
-    pub(crate) left_deletes: Vec<(String, String, crate::auto_handover::Stamp)>,
+    /// more and the exact handover delivery and coverage are re-verified under lock.
+    pub(crate) left_deletes: Vec<crate::compact_open::LeftDelete>,
     /// Checks of a tab's new session for being a copy to another account (`account_copy`).
     pub(crate) copy_checks: Vec<crate::account_copy::CopyCheck>,
     /// Paid summaries that could not be written. Retry the file save on exit, never the send.
@@ -220,8 +219,11 @@ pub struct Compact {
     job: Option<Work>,
     saving: Option<mpsc::Receiver<Result<Option<()>, String>>>,
     message: Option<(String, bool)>,
-    /// "Delete the original session afterwards": off each time the dialog opens.
+    /// "Delete the original session afterwards": off for native sources, on for Claude CLI unless
+    /// targeting a native session without explicit opt-in.
     pub(crate) delete_original: bool,
+    /// True once the user explicitly toggled `delete_original` in this dialog.
+    pub(crate) delete_original_explicit: bool,
     /// Where the review's “More ▾” was drawn, when Copy and Save as… were folded into it.
     more_at: Option<Rect>,
     /// Where "Open in… ▾" was drawn, when it was not folded into More.
@@ -542,7 +544,8 @@ impl Compact {
             .iter()
             .flat_map(|e| e.models.iter().map(move |m| (e.name.clone(), m.id.clone())))
             .collect();
-        let desktop = if st.source.is_demo() { session.is_native() } else { cfg!(windows) && !st.desktop_missing() };
+        let is_native_source = session.is_native();
+        let desktop = if st.source.is_demo() { is_native_source } else { cfg!(windows) && !st.desktop_missing() };
         let mut this = Self {
             source_tab,
             in_place: false,
@@ -588,8 +591,9 @@ impl Compact {
             job: None,
             saving: None,
             message: None,
-            // On by default (owner, 2026-12-07): a handover must not leave a duplicate.
-            delete_original: true,
+            // Starts unticked for native sources (B6); ticked for Claude CLI.
+            delete_original: !is_native_source,
+            delete_original_explicit: false,
             more_at: None,
             open_in_at: None,
             generating: false,
@@ -1121,7 +1125,10 @@ impl Compact {
             self.saved = Some(saved.clone());
             self.arrived = Some(saved);
         }
-        let delete = if self.delete_original && !st.source.is_demo() {
+        // For handovers to a native agent from a Claude session, require an explicit opt-in
+        // rather than silently inheriting the Claude CLI default checkbox (B6).
+        let should_delete = self.delete_original && (self.session.is_native() || self.delete_original_explicit);
+        let delete = if should_delete && !st.source.is_demo() {
             self.data.as_ref().map(|d| (self.name.clone(), crate::auto_handover::Stamp::covered_to(d.basis())))
         } else {
             None
@@ -1134,7 +1141,7 @@ impl Compact {
             self.saved.clone(),
             delete,
         )?;
-        if self.delete_original && st.source.is_demo() {
+        if self.delete_original && (!should_delete || st.source.is_demo()) {
             st.toast(NATIVE_KEEPS.into(), Instant::now());
         }
         Ok(())
@@ -1373,6 +1380,7 @@ impl Compact {
             }
             DELETE_ORIGINAL if self.phase == Phase::Preview && self.choice.is_none() && self.import.is_none() => {
                 self.delete_original = !self.delete_original;
+                self.delete_original_explicit = true;
             }
             JSON_BOX if self.phase == Phase::Preview && self.choice.is_none() && self.json_enabled() => {
                 self.json = !self.json;

@@ -2295,6 +2295,22 @@ impl AppState {
         if let Some(&i) = self.by_id.get(id)
             && self.sessions[i].is_native()
         {
+            if self.ambiguous_ids.contains(&id.to_ascii_lowercase()) {
+                return self.warn(
+                    "Duplicate session id",
+                    "Multiple native transcripts share this session id. Nothing was moved.".into(),
+                );
+            }
+            if let crate::source::Source::Real(roots) = &self.source {
+                let (ambiguous, partial) = claude_switch_core::sessions::ambiguous_native_ids(roots);
+                if partial || ambiguous.contains(&id.to_ascii_lowercase()) {
+                    return self.warn(
+                        "Duplicate session id",
+                        "Multiple native transcripts share this session id (or native folders could not be read). Nothing was moved."
+                            .into(),
+                    );
+                }
+            }
             if !folder.is_dir() {
                 return self.warn("Folder not found", folder.display().to_string());
             }

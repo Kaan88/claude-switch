@@ -41,6 +41,16 @@ pub struct CarryCopy {
     pub copy_file: PathBuf,
 }
 
+/// Proof of handover delivery and original transcript coverage, re-verified under the writer/delete
+/// lock right before recycling the original session.
+#[derive(Clone, Debug)]
+pub struct HandoverDeleteProof {
+    pub coverage: claude_switch_core::handed_over::Coverage,
+    pub successor_id: String,
+    pub successor_file: PathBuf,
+    pub expected_prompt_digest: String,
+}
+
 /// Identity and coverage invariants re-verified under the delete lock right before moving anything.
 #[derive(Clone, Debug, Default)]
 pub struct DeleteGuard {
@@ -51,6 +61,8 @@ pub struct DeleteGuard {
     /// files can change without either transcript changing.
     pub account_copy: Option<AccountCopyProof>,
     pub carry_copy: Option<CarryCopy>,
+    /// Verified handover coverage and successor delivery proof (rechecked under lock).
+    pub handover_proof: Option<HandoverDeleteProof>,
 }
 
 #[derive(Clone, Debug)]
@@ -288,7 +300,7 @@ impl AppState {
                  open in a tab then, it is kept.",
             );
         } else if s.is_native() {
-            text.push_str("Its transcript and undo data are moved to the Recycle Bin.");
+            text.push_str("Its transcript, undo data, and subagent records are moved to the Recycle Bin.");
         } else {
             text.push_str("Its transcript and its own folder (subagents, tool results) are moved to the Recycle Bin.");
         }
@@ -546,6 +558,41 @@ impl AppState {
                     };
                     if !ok {
                         return Err("The original has turns the handover does not cover. Nothing was deleted.".into());
+                    }
+                }
+                if let Some(proof) = &guard.handover_proof {
+                    if !proof.coverage.successor.eq_ignore_ascii_case(&proof.successor_id)
+                        || proof
+                            .successor_file
+                            .file_stem()
+                            .and_then(|s| s.to_str())
+                            .is_none_or(|stem| !stem.eq_ignore_ascii_case(&proof.successor_id))
+                    {
+                        return Err(
+                            "The handover successor identity does not match its recorded transcript. Nothing was deleted."
+                                .into(),
+                        );
+                    }
+                    proof.coverage.verify(&worker_file).map_err(|_| {
+                        "The original transcript changed since the handover was prepared. Nothing was deleted."
+                            .to_owned()
+                    })?;
+                    let succ_meta = std::fs::symlink_metadata(&proof.successor_file).map_err(|_| {
+                        "The handover successor transcript is no longer on disk. Nothing was deleted.".to_owned()
+                    })?;
+                    if !succ_meta.is_file() || succ_meta.file_type().is_symlink() {
+                        return Err(
+                            "The handover successor transcript is no longer a plain file. Nothing was deleted.".into(),
+                        );
+                    }
+                    if !claude_switch_core::handed_over::prompt_delivered(
+                        &proof.successor_file,
+                        &proof.expected_prompt_digest,
+                    ) {
+                        return Err(
+                            "The exact handover text could not be verified in the successor transcript. Nothing was deleted."
+                                .into(),
+                        );
                     }
                 }
                 if let Some(carry) = &guard.carry_copy {

@@ -746,6 +746,24 @@ fn a_pending_pin_survives_restart_and_retries_only_for_the_expected_transcript()
     r.kept();
 }
 
+fn new_tab_request_with_prompt(r: &Real, program_ok: bool, prompt: &str) -> crate::compact_open::NewHandover {
+    let mut req = new_tab_request(r, program_ok);
+    req.pin_file = r.root.join(format!("{NEW}.jsonl"));
+    req.handover = claude_switch_core::goal::Handover::new(prompt, prompt.to_owned());
+    let stamp = crate::auto_handover::stamp(&r.transcript).unwrap();
+    req.coverage = claude_switch_core::handed_over::Coverage::capture(&r.transcript, stamp.covered_bytes(), NEW, false)
+        .map(|cov| cov.for_prompt(prompt));
+    req
+}
+
+fn delivered_turn(prompt: &str) -> String {
+    format!(
+        "{}\n{}\n",
+        serde_json::json!({"type": "user", "message": {"role": "user", "content": prompt}}),
+        serde_json::json!({"type": "assistant", "message": {"role": "assistant", "stop_reason": "end_turn", "content": [{"type": "text", "text": "Ready."}]}}),
+    )
+}
+
 #[test]
 fn a_new_tab_handover_moves_the_pin_and_a_failed_start_moves_it_back() {
     let mut r = pinned_old("pin-new-tab", true);
@@ -756,13 +774,14 @@ fn a_new_tab_handover_moves_the_pin_and_a_failed_start_moves_it_back() {
     assert!(saved_entries(&r).get(NEW).is_none(), "nothing is left of the session that never started");
     r.kept();
 
-    let request = new_tab_request(&r, true);
+    let prompt = "Continue in new tab.";
+    let request = new_tab_request_with_prompt(&r, true, prompt);
+    let file = request.pin_file.clone();
     r.st.open_handover_tab(request).unwrap();
     assert!(Marks::load(&r.roots).unwrap().pinned(ID), "a running shell has written no Claude session");
     r.st.compact.launched.get_mut(NEW).unwrap().delete =
         Some(("original".into(), crate::auto_handover::stamp(&r.transcript).unwrap()));
-    let file = r.root.join("new.jsonl");
-    put(&file, "{\"type\":\"user\"}\n");
+    put(&file, &delivered_turn(prompt));
     let mut scan = crate::demo::scan(&r.st.config);
     scan.sessions = r.st.sessions.clone();
     scan.sessions.push(session(&r.st, NEW, &file));
@@ -923,13 +942,14 @@ fn a_new_tab_that_ends_after_writing_its_session_still_moves_the_pin_on_the_scan
 #[test]
 fn a_new_tab_that_ends_after_writing_its_session_still_deletes_the_original_on_the_scan() {
     let mut r = pinned_old("delete-ended-written", true);
-    let request = new_tab_request(&r, true);
+    let prompt = "Continue after tab ended.";
+    let request = new_tab_request_with_prompt(&r, true, prompt);
     let file = request.pin_file.clone();
     r.st.open_handover_tab(request).unwrap();
     let tab = r.st.compact.launched[NEW].tab;
     r.st.compact.launched.get_mut(NEW).unwrap().delete =
         Some(("original".into(), crate::auto_handover::stamp(&r.transcript).unwrap()));
-    put(&file, "{\"type\":\"user\"}\n");
+    put(&file, &delivered_turn(prompt));
     drop(r.st.tabs.close(tab));
     r.st.finish_launched_handovers();
     r.kept();
@@ -1224,7 +1244,29 @@ fn an_adopted_account_copy_deletes_the_original_only_as_it_was_checked() {
 fn a_new_tab_handovers_original_waits_until_no_tab_runs_it() {
     let mut r = real("left-delete");
     let stamp = crate::auto_handover::stamp(&r.transcript).unwrap();
-    r.st.compact.left_deletes.push((ID.into(), "Old".into(), stamp));
+    let prompt = "Continue work from handover.";
+    let successor = r.transcript.with_file_name(format!("{NEW}.jsonl"));
+    put(
+        &successor,
+        &format!(
+            "{}\n{}\n",
+            serde_json::json!({"type": "user", "message": {"role": "user", "content": prompt}}),
+            serde_json::json!({"type": "assistant", "message": {"role": "assistant", "stop_reason": "end_turn", "content": [{"type": "text", "text": "Ready."}]}}),
+        ),
+    );
+    let coverage = claude_switch_core::handed_over::Coverage::capture(&r.transcript, stamp.covered_bytes(), NEW, false)
+        .unwrap()
+        .for_prompt(prompt);
+    r.st.compact.left_deletes.push(crate::compact_open::LeftDelete {
+        id: ID.into(),
+        name: "Old".into(),
+        stamp,
+        original_canonical: std::fs::canonicalize(&r.transcript).ok(),
+        coverage: Some(coverage),
+        successor_id: NEW.into(),
+        successor_file: successor,
+        expected_prompt_digest: Some(claude_switch_core::handed_over::prompt_digest(prompt)),
+    });
     r.st.running_ids.insert(ID.into());
     assert!(!r.st.delete_left_originals());
     r.kept();
@@ -1235,7 +1277,28 @@ fn a_new_tab_handovers_original_waits_until_no_tab_runs_it() {
     assert!(r.st.compact.left_deletes.is_empty());
     // One with a turn past what the summary covered is kept.
     let mut r = real("left-delete-changed");
-    r.st.compact.left_deletes.push((ID.into(), "Old".into(), crate::auto_handover::Stamp::covered_to(1)));
+    let successor2 = r.transcript.with_file_name(format!("{NEW}.jsonl"));
+    put(
+        &successor2,
+        &format!(
+            "{}\n{}\n",
+            serde_json::json!({"type": "user", "message": {"role": "user", "content": prompt}}),
+            serde_json::json!({"type": "assistant", "message": {"role": "assistant", "stop_reason": "end_turn", "content": [{"type": "text", "text": "Ready."}]}}),
+        ),
+    );
+    let coverage2 = claude_switch_core::handed_over::Coverage::capture(&r.transcript, 1, NEW, false)
+        .unwrap()
+        .for_prompt(prompt);
+    r.st.compact.left_deletes.push(crate::compact_open::LeftDelete {
+        id: ID.into(),
+        name: "Old".into(),
+        stamp: crate::auto_handover::Stamp::covered_to(1),
+        original_canonical: std::fs::canonicalize(&r.transcript).ok(),
+        coverage: Some(coverage2),
+        successor_id: NEW.into(),
+        successor_file: successor2,
+        expected_prompt_digest: Some(claude_switch_core::handed_over::prompt_digest(prompt)),
+    });
     assert!(r.st.delete_left_originals());
     r.kept();
 }

@@ -539,6 +539,13 @@ impl AppState {
             }
         }
         if let Ok(tab) = result {
+            let expected_prompt = (!request.handover.prompt.is_empty())
+                .then(|| claude_switch_core::handed_over::prompt_digest(&request.handover.prompt));
+            let original_canonical = request
+                .coverage
+                .as_ref()
+                .map(|c| c.file.clone())
+                .or_else(|| self.by_id.get(&request.parent).and_then(|&i| std::fs::canonicalize(&self.sessions[i].file).ok()));
             self.compact.launched.insert(
                 request.id.clone(),
                 LaunchFollow {
@@ -550,6 +557,9 @@ impl AppState {
                     delete: None,
                     earlier,
                     earlier_coverage,
+                    expected_prompt,
+                    original_canonical,
+                    coverage: request.coverage,
                 },
             );
         } else {
@@ -605,12 +615,32 @@ pub(crate) struct LaunchFollow {
     /// The session `parent` was handed over to before this launch, put back if it never starts.
     earlier: Option<String>,
     earlier_coverage: Option<claude_switch_core::handed_over::Coverage>,
+    /// SHA-256 prompt digest that must be proven delivered in `file` before settling or deleting.
+    pub(crate) expected_prompt: Option<String>,
+    /// Canonical path of the original transcript captured when the handover was prepared.
+    original_canonical: Option<PathBuf>,
+    /// Cryptographic coverage boundary captured for the original transcript.
+    coverage: Option<claude_switch_core::handed_over::Coverage>,
+}
+
+/// A deferred original-session deletion waiting for the source tab/lock to release, carrying full
+/// successor and coverage proof so every invariant is re-verified under lock before recycling.
+#[derive(Clone, Debug)]
+pub(crate) struct LeftDelete {
+    pub(crate) id: String,
+    pub(crate) name: String,
+    pub(crate) stamp: crate::auto_handover::Stamp,
+    pub(crate) original_canonical: Option<PathBuf>,
+    pub(crate) coverage: Option<claude_switch_core::handed_over::Coverage>,
+    pub(crate) successor_id: String,
+    pub(crate) successor_file: PathBuf,
+    pub(crate) expected_prompt_digest: Option<String>,
 }
 
 impl AppState {
     /// Records provenance and tracks a handover opened in a new native agent tab so pin moves,
-    /// `handedOverTo` links, and "Delete the original session afterwards" wait until the new
-    /// native transcript is confirmed on disk.
+    /// `handedOverTo` links, and "Delete the original session afterwards" wait until the exact
+    /// handover prompt is proven delivered in the new native transcript on disk.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn track_native_handover(
         &mut self,
@@ -646,11 +676,15 @@ impl AppState {
         if let Some(name) = new_name.filter(|n| !n.trim().is_empty()) {
             self.marks.rename(&new_id, &pin_file, name);
         }
-        if let Some((_, stamp)) = &delete
-            && let Some(cov) =
-                claude_switch_core::handed_over::Coverage::capture(&parent.file, stamp.covered_bytes(), &new_id, false)
-        {
-            let _ = self.marks.set_handed_over_coverage(&parent.id, &cov.for_prompt(text));
+        let expected_prompt =
+            (!text.is_empty()).then(|| claude_switch_core::handed_over::prompt_digest(text));
+        let original_canonical = std::fs::canonicalize(&parent.file).ok();
+        let coverage = delete.as_ref().and_then(|(_, stamp)| {
+            claude_switch_core::handed_over::Coverage::capture(&parent.file, stamp.covered_bytes(), &new_id, false)
+                .map(|cov| cov.for_prompt(text))
+        });
+        if let Some(cov) = &coverage {
+            let _ = self.marks.set_handed_over_coverage(&parent.id, cov);
         }
         if self.marks.save(&roots).is_err() {
             self.marks = old;
@@ -667,6 +701,9 @@ impl AppState {
                 delete,
                 earlier,
                 earlier_coverage,
+                expected_prompt,
+                original_canonical,
+                coverage,
             },
         );
     }
@@ -677,28 +714,50 @@ impl AppState {
         if self.marks_read_only {
             return;
         }
+        // Settle post-restart pending pins for sessions no longer tracked in `compact.launched`,
+        // verifying the recorded handover prompt digest when one was stored.
         for s in &self.sessions {
-            if self.marks.awaits_handover_pin(&s.id, &s.file)
-                && let Err(e) = self.marks.finish_handover_pin(&roots, &s.id, &s.file)
+            if self.compact.launched.contains_key(&s.id) {
+                continue;
+            }
+            if !self.marks.awaits_handover_pin(&s.id, &s.file) {
+                continue;
+            }
+            let expected = self
+                .marks
+                .parent(&s.id)
+                .and_then(|p| self.marks.handed_over_coverage(p))
+                .filter(|c| c.successor.eq_ignore_ascii_case(&s.id))
+                .and_then(|c| c.prompt_digest);
+            if let Some(digest) = expected
+                && !claude_switch_core::handed_over::prompt_delivered(&s.file, &digest)
             {
+                continue;
+            }
+            if let Err(e) = self.marks.finish_handover_pin(&roots, &s.id, &s.file) {
                 self.error("Could not save the handover pin", e.to_string());
                 return; // A later scan retries with fresh marks.
             }
         }
-        // A tab that ended after Claude Code (or the native agent) wrote the new transcript stays
-        // for the scan that lists it (below): its deletion of the original is then done or
-        // reported, not dropped.
+        let delivered = |job: &LaunchFollow| -> bool {
+            match &job.expected_prompt {
+                Some(digest) => claude_switch_core::handed_over::prompt_delivered(&job.file, digest),
+                None => job.file.exists(),
+            }
+        };
+        // A tab that ended without delivering the expected handover prompt (including writing only
+        // metadata or an unrelated conversation) is rolled back so no ghost link/pin or deletion happens.
         let ended: Vec<_> = self
             .compact
             .launched
             .iter()
             .filter(|(id, job)| {
-                !self.tabs.get(job.tab).is_some_and(|tab| {
+                let tab_alive = self.tabs.get(job.tab).is_some_and(|tab| {
                     (tab.session.as_deref() == Some(id.as_str())
                         && (tab.term.running() || tab.stream.as_ref().is_some_and(|st| st.waiting.is_some())))
                         || tab.native.as_ref().is_some_and(|n| n.session == id.as_str())
-                }) && !job.file.exists()
-                    && !self.by_id.contains_key(*id)
+                });
+                !tab_alive && !delivered(job) && (job.expected_prompt.is_some() || !self.by_id.contains_key(*id))
             })
             .map(|(id, _)| id.clone())
             .collect();
@@ -711,11 +770,21 @@ impl AppState {
             .launched
             .iter()
             .filter_map(|(id, job)| {
-                self.by_id.get(id).filter(|&&i| self.sessions[i].file == job.file).map(|_| id.clone())
+                self.by_id
+                    .get(id)
+                    .filter(|&&i| self.sessions[i].file == job.file && delivered(job))
+                    .map(|_| id.clone())
             })
             .collect();
         for id in ready {
             let Some(job) = self.compact.launched.remove(&id) else { continue };
+            if self.marks.awaits_handover_pin(&id, &job.file)
+                && let Err(e) = self.marks.finish_handover_pin(&roots, &id, &job.file)
+            {
+                self.compact.launched.insert(id, job);
+                self.error("Could not save the handover pin", e.to_string());
+                return;
+            }
             if let Some(saved) = &job.saved {
                 compact::mark_opened(&roots, saved);
             }
@@ -727,35 +796,106 @@ impl AppState {
                 self.carry_goal(&job.parent, &id, job.tab, Some(&job.goal));
             }
             if let Some((name, stamp)) = job.delete {
-                self.compact.left_deletes.push((job.parent.clone(), name, stamp));
+                self.compact.left_deletes.push(LeftDelete {
+                    id: job.parent.clone(),
+                    name,
+                    stamp,
+                    original_canonical: job.original_canonical,
+                    coverage: job.coverage,
+                    successor_id: id,
+                    successor_file: job.file,
+                    expected_prompt_digest: job.expected_prompt,
+                });
             }
         }
         self.delete_left_originals();
     }
 
     /// The originals of new-tab handovers whose tabs have moved off them (closed or switched):
-    /// to the Recycle Bin if they hold nothing past what the summary covered, else kept, said
-    /// once. While a tab still runs one it waits, silently. True when something was said.
+    /// to the Recycle Bin only if the exact handover prompt is still proven delivered in the
+    /// exact successor, that successor still exists, and the original is unchanged since the
+    /// handover (all rechecked under the writer/delete lock). While a tab still runs one it waits,
+    /// silently. True when something was said.
     pub(crate) fn delete_left_originals(&mut self) -> bool {
         if self.compact.left_deletes.is_empty() {
             return false;
         }
         let mut said = false;
-        for (id, name, stamp) in std::mem::take(&mut self.compact.left_deletes) {
-            if !self.by_id.contains_key(&id) {
+        for item in std::mem::take(&mut self.compact.left_deletes) {
+            if !self.by_id.contains_key(&item.id) {
                 continue;
             }
-            if matches!(self.delete_block(&id), Some("Running" | "Open in a tab")) {
-                self.compact.left_deletes.push((id, name, stamp));
+            if matches!(self.delete_block(&item.id), Some("Running" | "Open in a tab")) {
+                self.compact.left_deletes.push(item);
                 continue;
             }
-            if self.original_unchanged(&id, stamp) {
-                let canonical = self.by_id.get(&id).and_then(|&i| std::fs::canonicalize(&self.sessions[i].file).ok());
-                let guard = crate::delete::DeleteGuard { canonical, coverage: Some(stamp), ..Default::default() };
+            let Some(coverage) = item.coverage.clone() else {
+                self.report_delete(
+                    std::time::Instant::now(),
+                    &item.name,
+                    crate::delete::Deleted::Kept(
+                        "original transcript coverage could not be verified. Nothing was deleted.".into(),
+                    ),
+                    Some("The handover session started."),
+                );
+                said = true;
+                continue;
+            };
+            let Some(digest) = item.expected_prompt_digest.clone() else {
+                self.report_delete(
+                    std::time::Instant::now(),
+                    &item.name,
+                    crate::delete::Deleted::Kept(
+                        "the handover prompt digest was not recorded. Nothing was deleted.".into(),
+                    ),
+                    Some("The handover session started."),
+                );
+                said = true;
+                continue;
+            };
+            if item.successor_id.is_empty() || !item.successor_file.is_file() {
+                self.report_delete(
+                    std::time::Instant::now(),
+                    &item.name,
+                    crate::delete::Deleted::Kept("the handover successor transcript is no longer on disk.".into()),
+                    Some("The handover session started."),
+                );
+                said = true;
+                continue;
+            }
+            if !claude_switch_core::handed_over::prompt_delivered(&item.successor_file, &digest) {
+                self.report_delete(
+                    std::time::Instant::now(),
+                    &item.name,
+                    crate::delete::Deleted::Kept(
+                        "the exact handover text could not be verified in the successor transcript.".into(),
+                    ),
+                    Some("The handover session started."),
+                );
+                said = true;
+                continue;
+            }
+            if self.original_unchanged(&item.id, item.stamp) {
+                let canonical = item
+                    .original_canonical
+                    .clone()
+                    .or_else(|| self.by_id.get(&item.id).and_then(|&i| std::fs::canonicalize(&self.sessions[i].file).ok()));
+                let handover_proof = Some(crate::delete::HandoverDeleteProof {
+                    coverage,
+                    successor_id: item.successor_id.clone(),
+                    successor_file: item.successor_file.clone(),
+                    expected_prompt_digest: digest,
+                });
+                let guard = crate::delete::DeleteGuard {
+                    canonical,
+                    coverage: Some(item.stamp),
+                    handover_proof,
+                    ..Default::default()
+                };
                 self.start_delete_guarded(
                     std::time::Instant::now(),
-                    &id,
-                    name,
+                    &item.id,
+                    item.name,
                     true,
                     Some("The handover session started."),
                     guard,
@@ -763,7 +903,7 @@ impl AppState {
             } else {
                 self.report_delete(
                     std::time::Instant::now(),
-                    &name,
+                    &item.name,
                     crate::delete::Deleted::Kept("the original has turns the handover does not cover.".into()),
                     Some("The handover session started."),
                 );
@@ -775,15 +915,16 @@ impl AppState {
 }
 
 impl AppState {
-    /// The new tab ended (or was closed) and Claude Code never wrote the expected transcript: no
+    /// The new tab ended (or was closed) without delivering the expected handover prompt: no
     /// process is left to write it, so the reservation would only stay as a "ghost": a pending
-    /// pin and a link to a session that never existed, the original marked "Handed over" for
-    /// good. Its whole entry goes and the original gets back its earlier link, as after a failed
-    /// start; the original keeps its pin and, when its delete was asked for, is kept with a
-    /// notice. A transcript already on disk, or a session with that ID found elsewhere, is left to
-    /// the scan as before (owner, 2026-12-01: the 0.1.9 review's "ghost pin").
+    /// pin and a link to a session that never received the handover. Its whole entry goes and the
+    /// original gets back its earlier link, keeping its pin and original file.
     fn drop_unwritten_launch(&mut self, id: &str, job: LaunchFollow) {
-        if job.file.exists() || self.by_id.contains_key(id) {
+        let confirmed = match &job.expected_prompt {
+            Some(digest) => claude_switch_core::handed_over::prompt_delivered(&job.file, digest),
+            None => job.file.exists() || self.by_id.contains_key(id),
+        };
+        if confirmed {
             return;
         }
         if let (Source::Real(roots), Some(saved)) = (&self.source, job.saved.as_deref()) {

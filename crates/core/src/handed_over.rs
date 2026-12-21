@@ -151,8 +151,13 @@ impl Coverage {
         if after.size() < covered_bytes {
             return None;
         }
+        let successor_norm = if crate::launch::validate_session_id(successor).is_ok() {
+            successor.to_ascii_lowercase()
+        } else {
+            successor.to_owned()
+        };
         Some(Self {
-            successor: successor.to_ascii_lowercase(),
+            successor: successor_norm,
             file: canonical,
             covered_bytes,
             digest,
@@ -342,8 +347,16 @@ pub struct Report {
     pub failed: Vec<Failed>,
 }
 
-fn prompt_digest(text: &str) -> String {
+pub fn prompt_digest(text: &str) -> String {
     hex_lower(&crate::duplicates::value_digest(&Value::String(text.replace("\r\n", "\n"))))
+}
+
+/// True when `file` is a regular, non-symlink transcript whose first effective user prompt matches
+/// `expected_digest` (computed via [`prompt_digest`]) and has received a non-error assistant reply.
+/// Understands both Claude Code transcripts and native agent transcripts (replaying native `cut`
+/// and `replace` operations).
+pub fn prompt_delivered(file: &Path, expected_digest: &str) -> bool {
+    answered_prompt(file).is_some_and(|digest| digest.eq_ignore_ascii_case(expected_digest))
 }
 
 fn message_text(content: &Value) -> Option<String> {
@@ -358,8 +371,10 @@ fn message_text(content: &Value) -> Option<String> {
         .map(|texts| texts.join("\n"))
 }
 
-/// The first actual prompt, once Claude has answered it. A local-command envelope can appear
+/// The first actual prompt, once the model has answered it. A local-command envelope can appear
 /// before the handover. The first prompt after that must be the one sent with the handover.
+/// Replays native `cut` and `replace` operations so undone prompts never count as delivered, and
+/// accepts non-error native assistant answers (`version == "claude-switch-native"`).
 fn answered_prompt(file: &Path) -> Option<String> {
     let meta = std::fs::symlink_metadata(file).ok()?;
     if !meta.is_file() || is_link(&meta) {
@@ -373,9 +388,8 @@ fn answered_prompt(file: &Path) -> Option<String> {
     let mut reader = BufReader::new((&f).take(MAX_TRANSCRIPT.saturating_add(1)));
     let mut line = Vec::new();
     let mut total = 0u64;
-    let mut prompt = None;
-    let mut answered = false;
-    let mut skipped_clear = false;
+    let mut records: Vec<Value> = Vec::new();
+    let mut is_native = false;
     loop {
         line.clear();
         let n = reader.read_until(b'\n', &mut line).ok()?;
@@ -396,12 +410,68 @@ fn answered_prompt(file: &Path) -> Option<String> {
         if !v.is_object() {
             return None;
         }
-        if v["isSidechain"] == true || v["isMeta"] == true {
+        if v["type"] == "claude-switch-native" {
+            is_native = true;
+            match v["op"].as_str() {
+                Some("cut") => {
+                    if let Some(id) = v["before"].as_str()
+                        && let Some(i) = records.iter().position(|r| r["native"]["id"].as_str() == Some(id))
+                    {
+                        records.truncate(i);
+                    }
+                }
+                Some("replace") => {
+                    records.clear();
+                    for msg in v["conversation"].as_array().into_iter().flatten() {
+                        let role = msg["role"].as_str().unwrap_or_default();
+                        let text: Vec<&str> = msg["content"]
+                            .as_array()
+                            .into_iter()
+                            .flatten()
+                            .filter_map(|c| (c["type"] == "text").then(|| c["text"].as_str()).flatten())
+                            .collect();
+                        let mut rec = serde_json::json!({
+                            "type": role,
+                            "version": "claude-switch-native",
+                            "message": { "role": role, "content": text.iter().map(|t| serde_json::json!({"type": "text", "text": t})).collect::<Vec<_>>() },
+                            "native": msg,
+                        });
+                        if msg["metadata"]["userVisible"] == false || msg["metadata"]["agentVisible"] == false {
+                            rec["isMeta"] = serde_json::json!(true);
+                        }
+                        records.push(rec);
+                    }
+                }
+                _ => {}
+            }
+            continue;
+        }
+        if v["version"] == "claude-switch-native" {
+            is_native = true;
+        }
+        records.push(v);
+    }
+    let same_handle = Stamp::of_file(&f) == Some(before);
+    let path_meta = std::fs::symlink_metadata(file).ok()?;
+    if !path_meta.is_file() || is_link(&path_meta) {
+        return None;
+    }
+    let reopened = File::open(file).ok()?;
+    let same_path = Stamp::of_file(&reopened) == Some(before);
+    if !same_handle || !same_path || total != before.size() {
+        return None;
+    }
+
+    let mut prompt = None;
+    let mut answered = false;
+    let mut skipped_clear = false;
+    for v in &records {
+        if v["isSidechain"] == true || v["isMeta"] == true || v["origin"]["kind"] == "task-notification" {
             continue;
         }
         let content = &v["message"]["content"];
         match v["type"].as_str()? {
-            "last-prompt" if crate::records::kind(&v) == crate::records::Kind::Conversation => return None,
+            "last-prompt" if crate::records::kind(v) == crate::records::Kind::Conversation => return None,
             "user" if !answered => {
                 if content.as_array().is_some_and(|blocks| {
                     !blocks.is_empty() && blocks.iter().all(|block| block["type"] == "tool_result")
@@ -432,7 +502,8 @@ fn answered_prompt(file: &Path) -> Option<String> {
                 if prompt.is_some()
                     && v["isApiErrorMessage"] != true
                     && v["isCompactSummary"] != true
-                    && v["message"]["stop_reason"] == "end_turn" =>
+                    && (v["message"]["stop_reason"] == "end_turn"
+                        || (is_native && v["version"] == "claude-switch-native")) =>
             {
                 answered |= content.as_str().is_some_and(|text| !text.trim().is_empty())
                     || content.as_array().is_some_and(|blocks| {
@@ -444,16 +515,6 @@ fn answered_prompt(file: &Path) -> Option<String> {
             }
             _ => {}
         }
-    }
-    let same_handle = Stamp::of_file(&f) == Some(before);
-    let path_meta = std::fs::symlink_metadata(file).ok()?;
-    if !path_meta.is_file() || is_link(&path_meta) {
-        return None;
-    }
-    let reopened = File::open(file).ok()?;
-    let same_path = Stamp::of_file(&reopened) == Some(before);
-    if !same_handle || !same_path || total != before.size() {
-        return None;
     }
     prompt.filter(|_| answered)
 }

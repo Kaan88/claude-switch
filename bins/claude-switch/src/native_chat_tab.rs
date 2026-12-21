@@ -932,6 +932,18 @@ impl AppState {
         session: String,
         model: Option<String>,
     ) -> Result<u64, String> {
+        if self.ambiguous_ids.contains(&session.to_ascii_lowercase()) {
+            return Err("Multiple native transcripts share this session id. Resolve the duplicate before opening.".into());
+        }
+        if let crate::source::Source::Real(roots) = &self.source {
+            let (ambiguous, partial) = claude_switch_core::sessions::ambiguous_native_ids(roots);
+            if partial || ambiguous.contains(&session.to_ascii_lowercase()) {
+                return Err(
+                    "Multiple native transcripts share this session id (or native folders could not be read). Resolve the duplicate before opening."
+                        .into(),
+                );
+            }
+        }
         let endpoints = &self.config.native_agent.endpoints;
         let found = model
             .as_ref()
