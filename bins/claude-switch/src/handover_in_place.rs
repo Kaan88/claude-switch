@@ -1890,8 +1890,7 @@ Keep going.",
                 account: st.config.accounts.first().map(|a| a.name.clone()),
             };
             let tab = st.tabs.open(new, crate::term::Term::empty((8, 4)));
-            let mut seen = Seen::default();
-            seen.source_digest = Some(source_digest);
+            let seen = Seen { source_digest: Some(source_digest), ..Default::default() };
             {
                 let t = st.tabs.get_mut(tab).unwrap();
                 t.resume_id = Some(NEW_ID.into());
