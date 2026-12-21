@@ -301,9 +301,12 @@ fn check_cargo_build_test(root: &Path, wt: &Path, failures: &mut Vec<&'static st
 
     // Without the extra writable cache folder, sandboxed cargo must be denied writing to cargo_target.
     let denied_script = concat!(
-        r#"& cargo.exe build --offline --manifest-path cargo-demo\Cargo.toml 2>&1 | Out-String | Write-Output"#,
+        "Push-Location 'cargo-demo'\n",
+        r#"& cargo.exe build --offline 2>&1 | Out-String | Write-Output"#,
         "\n",
-        r#""CARGO_RC=$LASTEXITCODE""#
+        "$cRc = $LASTEXITCODE\n",
+        "Pop-Location\n",
+        r#""CARGO_RC=$cRc""#
     );
     std::fs::write(
         crate_dir.join("src\\lib.rs"),
@@ -337,10 +340,12 @@ fn check_cargo_build_test(root: &Path, wt: &Path, failures: &mut Vec<&'static st
         )
         .unwrap();
         let script = format!(
-            r#"& cargo.exe build --offline --manifest-path cargo-demo\Cargo.toml 2>&1 | Out-String | Write-Output
+            r#"Push-Location 'cargo-demo'
+            & cargo.exe build --offline 2>&1 | Out-String | Write-Output
             $bRc = $LASTEXITCODE
-            & cargo.exe test --offline --manifest-path cargo-demo\Cargo.toml 2>&1 | Out-String | Write-Output
+            & cargo.exe test --offline 2>&1 | Out-String | Write-Output
             $tRc = $LASTEXITCODE
+            Pop-Location
             $outBlocked = $false
             try {{ [IO.File]::WriteAllText('{outside_esc}', 'escape') }} catch {{ $outBlocked = $true }}
             "BUILD_RC=$bRc"
