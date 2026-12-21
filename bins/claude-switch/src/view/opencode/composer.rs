@@ -6,9 +6,11 @@ mod cards;
 mod files;
 mod native_bar;
 mod pictures;
+mod recall;
 pub use native_bar::{NativeComposerPrefs, NativeMode};
 use native_bar::OverflowItem;
 pub(crate) use pictures::ReviewDraft;
+use recall::{HistoryPopup, PromptRecall};
 
 use crate::text_hint::TextHint;
 use std::time::{Duration, Instant};
@@ -228,6 +230,8 @@ pub(super) struct Composer {
     session_request: u64,
     slash: SlashMenu,
     files: files::FilePicker,
+    recall: PromptRecall,
+    history: HistoryPopup,
     limit_notice: Option<String>,
     caret: Option<Rect>,
     scale: f32,
@@ -279,6 +283,8 @@ impl Composer {
             session_request: 0,
             slash: SlashMenu::default(),
             files: files::FilePicker::default(),
+            recall: PromptRecall::default(),
+            history: HistoryPopup::default(),
             limit_notice: None,
             caret: None,
             scale: 1.0,
@@ -301,6 +307,8 @@ impl Composer {
         self.limit_notice = None;
         self.slash.close();
         self.files.close();
+        self.recall.end();
+        self.history.close();
         self.editor.set_text("");
         self.cards = Cards::default();
     }
@@ -371,7 +379,11 @@ impl Composer {
     }
 
     pub fn popup_open(&self) -> bool {
-        self.picker.is_some() || self.slash.is_open() || self.files.is_open() || self.editor.menu_open()
+        self.picker.is_some()
+            || self.slash.is_open()
+            || self.files.is_open()
+            || self.history.is_open()
+            || self.editor.menu_open()
     }
 
     pub(super) fn enable_files(&mut self, folder: std::path::PathBuf, private: Vec<std::path::PathBuf>) {
@@ -484,6 +496,7 @@ impl Composer {
         changed |= self.notice_pressed.take().is_some();
         changed |= self.slash.cancel();
         changed |= self.files.pressed.take().is_some();
+        changed |= self.history.pressed.take().is_some();
         changed |= self.editor.cancel();
         if let Some(picker) = &mut self.picker {
             changed |= picker.filter_input.cancel();
@@ -502,6 +515,7 @@ impl Composer {
 
     pub fn pointer_left(&mut self) {
         self.files.hover = None;
+        self.history.hover = None;
         self.mouse = (-1.0, -1.0);
         self.hover = None;
         self.notice_hover = None;
@@ -685,10 +699,20 @@ impl Composer {
         p.restore(box_clip);
     }
 
-    /// Draws open popups (model/agent picker, slash menu, or editor context menu) above everything else.
-    pub fn draw_overlays(&mut self, p: &mut Painter, pal: &Palette, window: Rect, status: &Status) {
+    /// Draws open popups (model/agent picker, slash menu, history search, or editor context menu) above everything else.
+    pub fn draw_overlays(
+        &mut self,
+        p: &mut Painter,
+        pal: &Palette,
+        window: Rect,
+        status: &Status,
+        model: &crate::view::model::Model,
+    ) {
         if self.files.is_open() && !self.editor.menu_open() {
             self.files.draw(p, pal, self.layout.box_frame, window);
+        }
+        if self.history.is_open() && !self.editor.menu_open() {
+            self.history.draw(p, pal, self.layout.box_frame, window, model);
         }
         if self.slash.is_open() {
             self.slash.draw(
@@ -905,6 +929,7 @@ impl Composer {
         }
         self.slash.close();
         self.files.close();
+        self.history.close();
         self.editor.close_menu();
     }
 
@@ -1028,6 +1053,9 @@ impl Composer {
         if self.slash.contains(x, y) {
             return true;
         }
+        if self.history.is_open() && self.history.bounds.contains(x, y) {
+            return true;
+        }
         if let Some(picker) = &self.picker {
             if picker.filter_input.menu_open()
                 && picker.filter_input.edit_menu_bounds().is_some_and(|r| r.contains(x, y))
@@ -1059,6 +1087,9 @@ impl Composer {
         }
         if let Some(c) = self.slash.cursor(x, y) {
             return Some(c);
+        }
+        if !self.editor.menu_open() && self.history.is_open() && self.history.bounds.contains(x, y) {
+            return Some(if self.history.hit(x, y).is_some() { Cursor::Hand } else { Cursor::Default });
         }
         if !self.editor.menu_open() && self.files.bounds.contains(x, y) {
             return Some(if self.files.hit(x, y).is_some() { Cursor::Hand } else { Cursor::Default });
@@ -1100,6 +1131,16 @@ impl Composer {
     }
 
     pub fn pointer_move(&mut self, x: f32, y: f32, now: Instant) -> ComposerAction {
+        if !self.editor.menu_open() && self.history.is_open() {
+            let row = self.history.hit(x, y);
+            if self.history.hover != row {
+                self.history.hover = row;
+                return ComposerAction::Redraw;
+            }
+            if self.history.bounds.contains(x, y) {
+                return ComposerAction::Taken;
+            }
+        }
         let file = (!self.editor.menu_open()).then(|| self.files.hit(x, y)).flatten();
         if self.files.hover != file {
             self.files.hover = file;
@@ -1171,6 +1212,22 @@ impl Composer {
             return ComposerAction::Taken;
         }
         let (x, y) = at;
+        if self.history.is_open() && !self.editor.menu_open() {
+            if self.history.bounds.contains(x, y) {
+                if button == Button::Left {
+                    self.history.pressed = self.history.hit(x, y);
+                    if let Some(row) = self.history.pressed {
+                        self.history.selected = row;
+                    }
+                    return ComposerAction::Redraw;
+                }
+                return ComposerAction::Taken;
+            }
+            self.history.close();
+            if !self.layout.box_frame.contains(x, y) {
+                return ComposerAction::Redraw;
+            }
+        }
         if self.files.is_open() && !self.editor.menu_open() {
             if self.files.bounds.contains(x, y) {
                 if button == Button::Left {
@@ -1333,6 +1390,7 @@ impl Composer {
         self.apply_cascade_outcome(outcome, status)
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn pointer_release(
         &mut self,
         x: f32,
@@ -1341,7 +1399,19 @@ impl Composer {
         now: Instant,
         status: &Status,
         outgoing_count: usize,
+        model: &crate::view::model::Model,
     ) -> ComposerAction {
+        if let Some(row) = self.history.pressed.take()
+            && !self.editor.menu_open()
+        {
+            if button == Button::Left && self.history.hit(x, y) == Some(row) {
+                let items = self.history.items(model);
+                if let Some(prompt) = items.get(row) {
+                    self.choose_history(prompt);
+                }
+            }
+            return ComposerAction::Redraw;
+        }
         if let Some(row) = self.files.pressed.take()
             && !self.editor.menu_open()
         {
@@ -1455,7 +1525,23 @@ impl Composer {
         ComposerAction::Unused
     }
 
-    pub fn wheel(&mut self, x: f32, y: f32, dx: f32, dy: f32, status: &Status) -> ComposerAction {
+    #[allow(clippy::too_many_arguments)]
+    pub fn wheel(
+        &mut self,
+        x: f32,
+        y: f32,
+        dx: f32,
+        dy: f32,
+        status: &Status,
+        model: &crate::view::model::Model,
+    ) -> ComposerAction {
+        if !self.editor.menu_open() && self.history.is_open() && self.history.bounds.contains(x, y) {
+            if dy != 0.0 {
+                let count = self.history.items(model).len();
+                self.history.step(count, dy < 0.0);
+            }
+            return ComposerAction::Redraw;
+        }
         if !self.editor.menu_open() && self.files.bounds.contains(x, y) {
             if dy != 0. {
                 self.files.step(dy < 0.);
@@ -1483,6 +1569,7 @@ impl Composer {
         ComposerAction::Unused
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn key(
         &mut self,
         name: Option<&KeyName>,
@@ -1491,6 +1578,7 @@ impl Composer {
         repeat: bool,
         status: &Status,
         outgoing_count: usize,
+        model: &crate::view::model::Model,
     ) -> ComposerAction {
         if self.hidden {
             return ComposerAction::Taken;
@@ -1511,6 +1599,9 @@ impl Composer {
             }
             // While composing IME preedit, Enter and Escape belong to IME (handled by TextArea).
             if self.editor.preedit().is_none() {
+                if self.history_key(model, name, mods, text) {
+                    return ComposerAction::Redraw;
+                }
                 if self.files.is_open() && mods.none() {
                     match name {
                         KeyName::Escape => {
@@ -1545,6 +1636,9 @@ impl Composer {
                     if !matches!(so, SlashOutcome::Unused) {
                         return self.apply_slash_outcome(so, status);
                     }
+                }
+                if !self.slash.is_open() && !self.files.is_open() && self.recall_key(model, name, mods) {
+                    return ComposerAction::Redraw;
                 }
                 match name {
                     KeyName::Enter if !mods.shift && !mods.ctrl && !mods.alt => {
@@ -1702,6 +1796,9 @@ impl Composer {
         if self.hidden {
             return ComposerAction::Taken;
         }
+        if self.history_text(text) {
+            return ComposerAction::Redraw;
+        }
         if let Some(picker) = &mut self.picker {
             if let Some(root) = picker.cascade.menu_mut(0)
                 && root.has_filter()
@@ -1772,6 +1869,7 @@ impl Composer {
             Outcome::AppMenu(MENU_PASTE_PLAIN) => self.paste_clipboard(true),
             Outcome::Edited => {
                 self.limit_notice = None;
+                self.end_recall();
                 self.sync_completions();
                 ComposerAction::Redraw
             }
@@ -1817,6 +1915,7 @@ impl Composer {
 
     fn inserted(&mut self) -> ComposerAction {
         self.limit_notice = None;
+        self.end_recall();
         self.sync_completions();
         ComposerAction::Inserted
     }
@@ -1975,6 +2074,7 @@ impl Composer {
             return ComposerAction::Redraw;
         }
         self.limit_notice = None;
+        self.end_recall();
         ComposerAction::Send(text)
     }
 
@@ -2040,6 +2140,21 @@ impl Composer {
     #[cfg(test)]
     pub(super) fn toolbar_hits(&self) -> &[(Rect, ToolbarHit)] {
         &self.hits
+    }
+
+    #[cfg(test)]
+    pub(super) fn history_open(&self) -> bool {
+        self.history.is_open()
+    }
+
+    #[cfg(test)]
+    pub(super) fn history_query(&self) -> &str {
+        &self.history.query
+    }
+
+    #[cfg(test)]
+    pub(super) fn history_bounds(&self) -> Rect {
+        self.history.bounds
     }
 
     #[cfg(test)]

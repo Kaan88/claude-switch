@@ -311,3 +311,116 @@ fn native_clear_asks_before_stopping_work_and_starts_fresh_session() {
     st.open_native_handover_dialog(id);
     assert!(matches!(st.dialog, Some(crate::dialogs::Dialog::Compact(_))));
 }
+
+fn prompt_item(offset: u64, text: &str, synthetic: bool) -> (claude_switch_core::transcript::ItemId, claude_switch_core::transcript::Item) {
+    (
+        claude_switch_core::transcript::ItemId { offset, block: 0 },
+        claude_switch_core::transcript::Item {
+            timestamp: None,
+            kind: claude_switch_core::transcript::ItemKind::Prompt {
+                text: text.into(),
+                uuid: Some(format!("m{offset}")),
+                pastes: Vec::new(),
+                pictures: Vec::new(),
+                synthetic,
+                queued: false,
+            },
+        },
+    )
+}
+
+#[test]
+fn native_composer_up_down_recalls_prompts_and_preserves_draft() {
+    let mut status = native_status();
+    status.session = Some("sess-recall".into());
+    status.has_earlier = true;
+    let (mut pane, port) = make_native_pane(status);
+    port.push(crate::opencode_chat::types::Update::Items {
+        reset: true,
+        upsert: vec![
+            prompt_item(10, "first prompt", false),
+            prompt_item(20, "synthetic notice", true),
+            prompt_item(30, "second prompt", false),
+            prompt_item(40, "second prompt", false),
+        ],
+        remove: Vec::new(),
+        message_ids: Default::default(),
+    });
+    pane.drain();
+    draw_at(&mut pane, 1100, 640, true);
+
+    // Type a draft, then browse Up/Down through earlier prompts (skipping synthetic & adjacent dupes).
+    let now = Instant::now();
+    pane.text("my unfinished draft", now);
+    assert_eq!(pane.composer.text(), "my unfinished draft");
+
+    pane.key(Some(&KeyName::Up), Mods::default(), None, false, now);
+    assert_eq!(pane.composer.text(), "second prompt");
+
+    pane.key(Some(&KeyName::Up), Mods::default(), None, false, now);
+    assert_eq!(pane.composer.text(), "first prompt");
+
+    // Pressing Up at the oldest loaded prompt triggers Command::Earlier.
+    pane.key(Some(&KeyName::Up), Mods::default(), None, false, now);
+    assert!(port.take_commands().iter().any(|c| matches!(c, Command::Earlier)));
+    port.push(crate::opencode_chat::types::Update::Items {
+        reset: false,
+        upsert: vec![prompt_item(5, "older page prompt", false)],
+        remove: Vec::new(),
+        message_ids: Default::default(),
+    });
+    pane.drain();
+    assert_eq!(pane.composer.text(), "older page prompt");
+
+    // Pressing Down steps forward and restores the exact saved draft.
+    pane.key(Some(&KeyName::Down), Mods::default(), None, false, now);
+    assert_eq!(pane.composer.text(), "first prompt");
+    pane.key(Some(&KeyName::Down), Mods::default(), None, false, now);
+    assert_eq!(pane.composer.text(), "second prompt");
+    pane.key(Some(&KeyName::Down), Mods::default(), None, false, now);
+    assert_eq!(pane.composer.text(), "my unfinished draft");
+
+    // Escape during recall also restores the saved draft.
+    pane.key(Some(&KeyName::Up), Mods::default(), None, false, now);
+    assert_eq!(pane.composer.text(), "second prompt");
+    pane.key(Some(&KeyName::Escape), Mods::default(), None, false, now);
+    assert_eq!(pane.composer.text(), "my unfinished draft");
+}
+
+#[test]
+fn native_composer_ctrl_r_searches_prompts_and_fills_without_sending() {
+    let mut status = native_status();
+    status.session = Some("sess-ctrl-r".into());
+    let (mut pane, port) = make_native_pane(status);
+    port.push(crate::opencode_chat::types::Update::Items {
+        reset: true,
+        upsert: vec![
+            prompt_item(10, "fix the push bug", false),
+            prompt_item(20, "run the tests", false),
+            prompt_item(30, "push tags to remote", false),
+        ],
+        remove: Vec::new(),
+        message_ids: Default::default(),
+    });
+    pane.drain();
+    draw_at(&mut pane, 1100, 640, true);
+
+    let now = Instant::now();
+    let ctrl = Mods { ctrl: true, ..Mods::default() };
+    pane.key(Some(&KeyName::Char('r')), ctrl, None, false, now);
+    assert!(pane.composer.history_open());
+    draw_at(&mut pane, 1100, 640, true);
+    assert!(pane.composer.history_bounds().h > 0.0);
+
+    // Filter by "push", press Ctrl+R again to move to the older match, Enter fills without sending.
+    pane.key(Some(&KeyName::Char('p')), Mods::default(), Some("p"), false, now);
+    pane.key(Some(&KeyName::Char('u')), Mods::default(), Some("u"), false, now);
+    pane.key(Some(&KeyName::Char('s')), Mods::default(), Some("s"), false, now);
+    pane.key(Some(&KeyName::Char('h')), Mods::default(), Some("h"), false, now);
+    assert_eq!(pane.composer.history_query(), "push");
+    pane.key(Some(&KeyName::Char('r')), ctrl, None, false, now);
+    pane.key(Some(&KeyName::Enter), Mods::default(), None, false, now);
+    assert!(!pane.composer.history_open());
+    assert_eq!(pane.composer.text(), "fix the push bug");
+    assert!(port.take_commands().is_empty(), "Enter in Ctrl+R fills the draft without sending");
+}

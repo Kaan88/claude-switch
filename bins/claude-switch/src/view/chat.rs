@@ -22,7 +22,7 @@ pub(super) mod question;
 mod queued;
 #[cfg(test)]
 pub(crate) mod readme_shots;
-mod recall;
+pub(in crate::view) mod recall;
 mod rename;
 mod rich_clean;
 mod rich_paste;

@@ -487,6 +487,9 @@ impl OpenCodePane {
                             self.model.earlier_version = self.model.earlier_version.wrapping_add(1);
                         }
                     }
+                    if self.composer.advance_recall(&self.model, self.window_focused) {
+                        self.flush_earlier();
+                    }
                     changed = true;
                 }
                 Update::Status(st) => {
@@ -994,6 +997,9 @@ impl OpenCodePane {
             // One line each, such as several instruction files; a long list is cut, not the chat.
             lines.extend(message.lines().take(4).map(|l| (l.to_owned(), false)));
         }
+        if self.model.agent.is_none() && self.composer.recall_waiting() {
+            lines.push(("Loading earlier prompts…".into(), false));
+        }
         if self.model.agent.is_none()
             && let Some(message) = self.composer.limit_notice()
         {
@@ -1294,7 +1300,7 @@ impl OpenCodePane {
         }
         if self.model.agent.is_none() {
             self.side_question.draw(p, pal);
-            self.composer.draw_overlays(p, pal, area, &self.status);
+            self.composer.draw_overlays(p, pal, area, &self.status, &self.model);
         }
         self.panel.draw_overlays(p, pal, area, &self.status.panels, diff, now, motion);
         self.ui.draw_overlay(p, pal, area, &self.model, self.mouse, 10.);
@@ -2933,7 +2939,7 @@ impl OpenCodePane {
         }
 
         let outgoing_count = self.outgoing_count();
-        let comp = self.composer.pointer_release(x, y, button, now, &self.status, outgoing_count);
+        let comp = self.composer.pointer_release(x, y, button, now, &self.status, outgoing_count, &self.model);
         if comp.taken() {
             return self.handle_composer_action(comp, now);
         }
@@ -2992,7 +2998,7 @@ impl OpenCodePane {
             let ev = self.asks.wheel(x, y, dy);
             return self.handle_ask_event(ev);
         }
-        let comp = self.composer.wheel(x, y, dx, dy, &self.status);
+        let comp = self.composer.wheel(x, y, dx, dy, &self.status, &self.model);
         if comp.taken() {
             return self.handle_composer_action(comp, now);
         }
@@ -3110,10 +3116,11 @@ impl OpenCodePane {
             return Some(PaneEvent::Redraw);
         }
 
-        // 2. Composer popup (model/agent picker, slash menu, or editor context menu).
+        // 2. Composer popup (model/agent picker, slash menu, history search, or editor context menu).
         if self.composer.popup_open() {
             let outgoing_count = self.outgoing_count();
-            let act = self.composer.key(name, mods, text, repeat, &self.status, outgoing_count);
+            let act = self.composer.key(name, mods, text, repeat, &self.status, outgoing_count, &self.model);
+            self.flush_earlier();
             return self.handle_composer_action(act, now);
         }
 
@@ -3239,7 +3246,8 @@ impl OpenCodePane {
         }
         // 7. Composer editor.
         let outgoing_count = self.outgoing_count();
-        let act = self.composer.key(name, mods, text, repeat, &self.status, outgoing_count);
+        let act = self.composer.key(name, mods, text, repeat, &self.status, outgoing_count, &self.model);
+        self.flush_earlier();
         if act.taken() {
             return self.handle_composer_action(act, now);
         }

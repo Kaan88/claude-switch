@@ -21,7 +21,7 @@ struct Browsing {
 }
 
 /// A prompt the user typed, as Up and Ctrl+R offer it.
-pub(super) fn prompt_text(item: &Item) -> Option<&str> {
+pub(in crate::view) fn prompt_text(item: &Item) -> Option<&str> {
     text(item)
 }
 
@@ -32,7 +32,7 @@ fn text(item: &Item) -> Option<&str> {
     }
 }
 
-fn step(items: &BTreeMap<ItemId, Item>, current: Option<ItemId>, up: bool) -> Option<(ItemId, &str)> {
+pub(in crate::view) fn step(items: &BTreeMap<ItemId, Item>, current: Option<ItemId>, up: bool) -> Option<(ItemId, &str)> {
     let previous = current.and_then(|id| items.get(&id)).and_then(text).map(str::trim);
     let different = |(&id, item)| {
         let next = text(item)?;
