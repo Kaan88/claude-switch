@@ -1008,7 +1008,11 @@ fn failed_launch(cwd: &Path) {
         let _ = std::fs::remove_file(&status_path);
         assert!(status_txt.contains("LOCALAPPDATA"), "expected trusted launcher status reason: {status_txt}");
     }
-    assert!(String::from_utf8_lossy(&output.stderr).contains("MXC needs LOCALAPPDATA"));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("MXC command failed:") && stderr.contains("LOCALAPPDATA"),
+        "expected launcher failure mentioning LOCALAPPDATA, got: {stderr}"
+    );
     assert!(!marker.exists());
     println!("Missing required environment stopped launch without running the command");
 }
