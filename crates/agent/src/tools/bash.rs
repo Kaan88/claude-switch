@@ -413,13 +413,60 @@ pub(crate) mod tree {
         CreateToolhelp32Snapshot, TH32CS_SNAPTHREAD, THREADENTRY32, Thread32First, Thread32Next,
     };
     use windows_sys::Win32::System::JobObjects::{
-        AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
-        JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation, SetInformationJobObject,
-        TerminateJobObject,
+        AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_ACTIVE_PROCESS, JOB_OBJECT_LIMIT_JOB_MEMORY,
+        JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
+        SetInformationJobObject, TerminateJobObject,
     };
+    use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
     use windows_sys::Win32::System::Threading::{
         CREATE_NO_WINDOW, CREATE_SUSPENDED, OpenThread, ResumeThread, THREAD_SUSPEND_RESUME,
     };
+
+    /// Maximum concurrent processes allowed in one sandboxed Windows command job
+    /// (launcher + container shell + parallel compiler/linker/test workers).
+    pub(crate) const SANDBOX_ACTIVE_PROCESS_LIMIT: u32 = 256;
+    const GIB: u64 = 1024 * 1024 * 1024;
+    const SANDBOX_MEMORY_CAP_BYTES: u64 = 16 * GIB;
+    const SANDBOX_MEMORY_FLOOR_BYTES: u64 = 2 * GIB;
+
+    /// Whole-job resource limits enforced across the outer job and MXC's nested inner job.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub(crate) struct JobLimits {
+        pub max_processes: u32,
+        pub max_memory_bytes: usize,
+    }
+
+    impl JobLimits {
+        /// Generous defaults for real Cargo/npm/Python/Git builds while stopping fork bombs
+        /// and runaway memory allocations before they exhaust the host.
+        pub(crate) fn for_sandbox() -> Self {
+            Self {
+                max_processes: SANDBOX_ACTIVE_PROCESS_LIMIT,
+                max_memory_bytes: sandbox_memory_limit_bytes(total_physical_memory_bytes()),
+            }
+        }
+    }
+
+    fn total_physical_memory_bytes() -> u64 {
+        let mut status = MEMORYSTATUSEX { dwLength: std::mem::size_of::<MEMORYSTATUSEX>() as u32, ..Default::default() };
+        // SAFETY: `status.dwLength` is initialized to the exact struct size.
+        if unsafe { GlobalMemoryStatusEx(&mut status) } != 0 && status.ullTotalPhys > 0 {
+            status.ullTotalPhys
+        } else {
+            8 * GIB
+        }
+    }
+
+    /// 75% of physical RAM, floored at 2 GiB (when RAM allows) and capped at 16 GiB.
+    pub(crate) fn sandbox_memory_limit_bytes(total_phys: u64) -> usize {
+        let three_quarters = total_phys.saturating_mul(3) / 4;
+        let target = if total_phys >= SANDBOX_MEMORY_FLOOR_BYTES {
+            three_quarters.clamp(SANDBOX_MEMORY_FLOOR_BYTES, SANDBOX_MEMORY_CAP_BYTES)
+        } else {
+            three_quarters.max(512 * 1024 * 1024)
+        };
+        usize::try_from(target).unwrap_or(usize::MAX)
+    }
 
     /// The shell and everything it starts run in one Job Object, ended together.
     pub struct Tree {
@@ -429,7 +476,16 @@ pub(crate) mod tree {
 
     impl Tree {
         pub fn spawn(cmd: Command, sandboxed: bool) -> io::Result<(Tree, super::Pipes)> {
-            let job = new_job()?;
+            let limits = sandboxed.then(JobLimits::for_sandbox);
+            Self::spawn_with_limits(cmd, sandboxed, limits)
+        }
+
+        pub(crate) fn spawn_with_limits(
+            cmd: Command,
+            sandboxed: bool,
+            limits: Option<JobLimits>,
+        ) -> io::Result<(Tree, super::Pipes)> {
+            let job = new_job(limits)?;
             let mut child = spawn_assigned(cmd, job.as_raw_handle())?;
             start_workload(&mut child, sandboxed)?;
             let pipes = super::Pipes::of(&mut child);
@@ -440,6 +496,26 @@ pub(crate) mod tree {
         #[cfg(test)]
         pub(crate) fn id(&self) -> u32 {
             self.child.lock().unwrap().as_ref().expect("live launcher").id()
+        }
+
+        #[cfg(test)]
+        pub(crate) fn query_limits(&self) -> io::Result<(u32, usize)> {
+            use windows_sys::Win32::System::JobObjects::QueryInformationJobObject;
+            let mut info = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+            // SAFETY: `self.job` is a live job handle and `info` matches the queried class.
+            let ok = unsafe {
+                QueryInformationJobObject(
+                    self.job.as_raw_handle(),
+                    JobObjectExtendedLimitInformation,
+                    std::ptr::from_mut(&mut info).cast(),
+                    std::mem::size_of_val(&info) as u32,
+                    std::ptr::null_mut(),
+                )
+            };
+            if ok == 0 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok((info.BasicLimitInformation.ActiveProcessLimit, info.JobMemoryLimit))
         }
 
         pub fn wait(&self) -> std::io::Result<i32> {
@@ -484,7 +560,7 @@ pub(crate) mod tree {
         Ok(())
     }
 
-    fn new_job() -> io::Result<OwnedHandle> {
+    fn new_job(limits: Option<JobLimits>) -> io::Result<OwnedHandle> {
         // SAFETY: the job is owned here and the information buffer has the required size and type.
         unsafe {
             let job = CreateJobObjectW(std::ptr::null(), std::ptr::null());
@@ -494,6 +570,12 @@ pub(crate) mod tree {
             let job = OwnedHandle::from_raw_handle(job);
             let mut info = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
             info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+            if let Some(limits) = limits {
+                info.BasicLimitInformation.LimitFlags |=
+                    JOB_OBJECT_LIMIT_ACTIVE_PROCESS | JOB_OBJECT_LIMIT_JOB_MEMORY;
+                info.BasicLimitInformation.ActiveProcessLimit = limits.max_processes;
+                info.JobMemoryLimit = limits.max_memory_bytes;
+            }
             if SetInformationJobObject(
                 job.as_raw_handle(),
                 JobObjectExtendedLimitInformation,
@@ -559,11 +641,74 @@ pub(crate) mod tree {
     }
 
     #[cfg(test)]
-    #[test]
-    fn a_process_cannot_start_if_job_assignment_fails() {
-        let mut cmd = Command::new("cmd.exe");
-        cmd.args(["/D", "/C", "exit 0"]);
-        let error = spawn_assigned(cmd, std::ptr::null_mut()).unwrap_err();
-        assert_eq!(error.raw_os_error(), Some(windows_sys::Win32::Foundation::ERROR_INVALID_HANDLE as i32));
+    mod tests {
+        use super::*;
+        use windows_sys::Win32::System::JobObjects::{
+            JOB_OBJECT_UILIMIT_READCLIPBOARD, JOBOBJECT_BASIC_UI_RESTRICTIONS, JobObjectBasicUIRestrictions,
+        };
+
+        #[test]
+        fn a_process_cannot_start_if_job_assignment_fails() {
+            let mut cmd = Command::new("cmd.exe");
+            cmd.args(["/D", "/C", "exit 0"]);
+            let error = spawn_assigned(cmd, std::ptr::null_mut()).unwrap_err();
+            assert_eq!(error.raw_os_error(), Some(windows_sys::Win32::Foundation::ERROR_INVALID_HANDLE as i32));
+        }
+
+        #[test]
+        fn sandbox_memory_limit_scales_with_physical_ram_and_caps_at_16_gib() {
+            assert_eq!(sandbox_memory_limit_bytes(4 * GIB), 3 * GIB as usize);
+            assert_eq!(sandbox_memory_limit_bytes(8 * GIB), 6 * GIB as usize);
+            assert_eq!(sandbox_memory_limit_bytes(16 * GIB), 12 * GIB as usize);
+            assert_eq!(sandbox_memory_limit_bytes(32 * GIB), 16 * GIB as usize);
+            assert_eq!(sandbox_memory_limit_bytes(64 * GIB), 16 * GIB as usize);
+            assert_eq!(sandbox_memory_limit_bytes(2 * GIB), 2 * GIB as usize);
+        }
+
+        #[test]
+        fn limited_outer_job_stacks_with_nested_ui_job_and_enforces_process_cap() {
+            let defaults = JobLimits::for_sandbox();
+            assert_eq!(defaults.max_processes, SANDBOX_ACTIVE_PROCESS_LIMIT);
+            assert!(defaults.max_memory_bytes >= 512 * 1024 * 1024);
+
+            // Mirror MXC's nested UiJobObject inside Switch's limited outer job.
+            let outer = new_job(Some(defaults)).unwrap();
+            let inner = new_job(None).unwrap();
+            let ui = JOBOBJECT_BASIC_UI_RESTRICTIONS { UIRestrictionsClass: JOB_OBJECT_UILIMIT_READCLIPBOARD };
+            // SAFETY: valid job handle and matching UI restrictions struct.
+            assert_ne!(
+                unsafe {
+                    SetInformationJobObject(
+                        inner.as_raw_handle(),
+                        JobObjectBasicUIRestrictions,
+                        std::ptr::from_ref(&ui).cast(),
+                        std::mem::size_of_val(&ui) as u32,
+                    )
+                },
+                0
+            );
+            let mut cmd = Command::new("cmd.exe");
+            cmd.args(["/D", "/C", "exit 0"]);
+            let mut child = cmd.creation_flags(CREATE_NO_WINDOW | CREATE_SUSPENDED).spawn().unwrap();
+            // SAFETY: both job handles and child handle are live.
+            assert_ne!(unsafe { AssignProcessToJobObject(outer.as_raw_handle(), child.as_raw_handle()) }, 0);
+            assert_ne!(unsafe { AssignProcessToJobObject(inner.as_raw_handle(), child.as_raw_handle()) }, 0);
+            resume(&child).unwrap();
+            assert!(child.wait().unwrap().success());
+
+            // Verify query_limits reports configured sandbox limits.
+            let mut probe_cmd = Command::new("cmd.exe");
+            probe_cmd.args(["/D", "/C", "exit 0"]);
+            let (tree, _) = Tree::spawn_with_limits(probe_cmd, false, Some(defaults)).unwrap();
+            assert_eq!(tree.query_limits().unwrap(), (defaults.max_processes, defaults.max_memory_bytes));
+            assert_eq!(tree.wait().unwrap(), 0);
+
+            // Verify ActiveProcessLimit = 1 prevents the shell from spawning any child process.
+            let tight = JobLimits { max_processes: 1, max_memory_bytes: 512 * 1024 * 1024 };
+            let mut fork_cmd = Command::new("cmd.exe");
+            fork_cmd.args(["/D", "/C", "cmd.exe /D /C exit 0"]);
+            let (tree, _) = Tree::spawn_with_limits(fork_cmd, false, Some(tight)).unwrap();
+            assert_ne!(tree.wait().unwrap(), 0, "active process limit of 1 must block spawning a child");
+        }
     }
 }
