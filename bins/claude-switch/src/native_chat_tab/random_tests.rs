@@ -93,6 +93,7 @@ enum EventKind {
     Undo,
     Redo,
     Stop,
+    Clear,
     TabCloseImmediateReopen,
     AppExitAndRestart,
 }
@@ -1239,6 +1240,7 @@ fn run_sequence_inner(
                 EventKind::McpRestart,
                 EventKind::HandoverRequest,
                 EventKind::Stop,
+                EventKind::Clear,
                 EventKind::TabCloseImmediateReopen,
                 EventKind::AppExitAndRestart,
             ];
@@ -1956,6 +1958,98 @@ fn run_sequence_inner(
                         ),
                         &trace,
                     );
+                }
+            }
+            EventKind::Clear => {
+                if !selection_invalid {
+                    let old_session_id =
+                        st.tabs.get(id).and_then(|t| t.native.as_ref()).map(|n| n.session.clone()).unwrap_or_default();
+                    let running_shells_before: Vec<String> = shells
+                        .iter()
+                        .filter(|s| {
+                            !s.released && !s.killed_by_close_or_undo && dir.join(format!("started_{}", s.tag)).exists()
+                        })
+                        .map(|s| s.tag.clone())
+                        .collect();
+                    st.dialog = None;
+                    st.ask_native_clear(id, false);
+                    if let Some(crate::dialogs::Dialog::Confirm {
+                        then: crate::dialogs::Pending::NativeClear { session, from_editor, snapshot, .. },
+                        ..
+                    }) = st.dialog.take()
+                    {
+                        st.confirm_native_clear(id, &session, from_editor, &snapshot);
+                        let new_session_id = st
+                            .tabs
+                            .get(id)
+                            .and_then(|t| t.native.as_ref())
+                            .map(|n| n.session.clone())
+                            .unwrap_or_default();
+                        if new_session_id != old_session_id {
+                            for h in &mut handovers {
+                                if *h == HandoverState::Pending {
+                                    *h = HandoverState::Cancelled;
+                                }
+                            }
+                            for p in &mut prompts {
+                                p.fate = PromptFate::BeforeHandover;
+                            }
+                            for sh in &mut shells {
+                                sh.before_handover = true;
+                                if !sh.released && running_shells_before.contains(&sh.tag) {
+                                    sh.killed_by_close_or_undo = true;
+                                }
+                            }
+                            for m in &mut mcps {
+                                m.before_handover = true;
+                                if !m.released {
+                                    m.killed_by_close = true;
+                                    m.finish = None;
+                                }
+                            }
+                            for sub in &mut subagents {
+                                sub.released = true;
+                                if let Some(tx) = sub.release.take() {
+                                    let _ = tx.send(());
+                                }
+                            }
+                            answered_asks.clear();
+                            let clear_deadline = Instant::now() + Duration::from_secs(15);
+                            while !tab_ready(&st, id) {
+                                if Instant::now() >= clear_deadline {
+                                    fail("Clear: fresh tab never became ready", &trace);
+                                }
+                                std::thread::sleep(Duration::from_millis(10));
+                                tick(&mut st);
+                            }
+                            let fresh = st.native_session(id).unwrap();
+                            if let Err(err) = fresh.writer_status() {
+                                fail(&format!("Clear: fresh session ended read-only: {err}"), &trace);
+                            }
+                            if !fresh.shells().is_empty() {
+                                fail("Rule 2: Clear carried running shells into the fresh session", &trace);
+                            }
+                            for tag in &running_shells_before {
+                                let _ = std::fs::write(dir.join(format!("end_{tag}")), "1");
+                            }
+                            if !running_shells_before.is_empty() {
+                                std::thread::sleep(Duration::from_millis(80));
+                                for tag in &running_shells_before {
+                                    if dir.join(format!("escaped_{tag}")).exists() {
+                                        fail(&format!("Rule 2: Clear shell {tag} kept running after Clear!"), &trace);
+                                    }
+                                }
+                            }
+                            chosen_endpoint =
+                                st.tabs.get(id).and_then(|t| t.native.as_ref()).map(|n| n.endpoint.clone()).unwrap();
+                            chosen_url = url_for_name(&chosen_endpoint, &b_url);
+                            selection_invalid = false;
+                            stopped_quiet = false;
+                            reopened_quiet = false;
+                            handover_held_quiet = false;
+                            last_session_id = new_session_id;
+                        }
+                    }
                 }
             }
             EventKind::TabCloseImmediateReopen | EventKind::AppExitAndRestart => {
