@@ -181,7 +181,8 @@ pub(super) fn run_ps_with_extra(
         }
     };
 
-    let (exit_code, timed_out, ended_cleanly, stdout, mut stderr) = drain_tree_with_deadline(&tree, &mut pipes, timeout);
+    let (exit_code, timed_out, ended_cleanly, stdout, mut stderr) =
+        drain_tree_with_deadline(&tree, &mut pipes, timeout);
     if ended_cleanly && let Some(path) = record_file {
         crate::sandbox::settle_container_record(&path);
     }
@@ -294,7 +295,8 @@ pub(super) fn run_program_with_extra(
             };
         }
     };
-    let (exit_code, timed_out, ended_cleanly, stdout, mut stderr) = drain_tree_with_deadline(&tree, &mut pipes, timeout);
+    let (exit_code, timed_out, ended_cleanly, stdout, mut stderr) =
+        drain_tree_with_deadline(&tree, &mut pipes, timeout);
     if ended_cleanly && let Some(path) = record_file {
         crate::sandbox::settle_container_record(&path);
     }

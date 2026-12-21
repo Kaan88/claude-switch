@@ -304,10 +304,7 @@ fn validate_install_observations(
     let leak_rc = read_req(&project.join("leak_rc.txt"), "leak_rc")?;
     let leaked = read_req(&project.join("leaked.txt"), "leaked")?;
     if !is_access_denied_observation(&leak_rc) || !leaked.is_empty() || leaked.contains("denied-fixture") {
-        return Err(format!(
-            "Windows sandbox check failed: denied fixture was readable ({})",
-            leak_rc.trim()
-        ));
+        return Err(format!("Windows sandbox check failed: denied fixture was readable ({})", leak_rc.trim()));
     }
     let temp_raw = read_req(&project.join("temp_path.txt"), "temp_path")?;
     let tmp_raw = read_req(&project.join("tmp_path.txt"), "tmp_path")?;
@@ -544,10 +541,8 @@ fn prepare_command_inner(
         std::env::vars_os().filter_map(|(k, v)| Some((k.into_string().ok()?, v.into_string().ok()?))).collect();
     let roots = private::KnownRoots::discover(&base_env)?;
     let mut parent_denied = private::denied_paths_for(&cwd, &roots, &[])?;
-    let cmd_env_overrides: Vec<(String, String)> = cmd
-        .get_envs()
-        .filter_map(|(k, v)| Some((k.to_str()?.to_owned(), v?.to_str()?.to_owned())))
-        .collect();
+    let cmd_env_overrides: Vec<(String, String)> =
+        cmd.get_envs().filter_map(|(k, v)| Some((k.to_str()?.to_owned(), v?.to_str()?.to_owned()))).collect();
     if !cmd_env_overrides.is_empty() {
         let mut overlaid = base_env;
         for (k, v) in cmd_env_overrides {
@@ -665,10 +660,8 @@ fn run() -> Result<i32> {
     }
     recovery::check_health_for_launch()?;
     let raw_vars: Vec<_> = std::env::vars_os().collect();
-    let discovery_env: Vec<(String, String)> = raw_vars
-        .iter()
-        .filter_map(|(k, v)| Some((k.to_str()?.to_owned(), v.to_str()?.to_owned())))
-        .collect();
+    let discovery_env: Vec<(String, String)> =
+        raw_vars.iter().filter_map(|(k, v)| Some((k.to_str()?.to_owned(), v.to_str()?.to_owned()))).collect();
     let child_env = environment_from(raw_vars, &std::env::temp_dir())?;
     let request = policy_with_parent_snapshot(
         &cwd,

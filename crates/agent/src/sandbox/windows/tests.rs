@@ -1205,11 +1205,8 @@ fn sandbox_container_request_injects_scoped_git_safe_directories_for_worktree() 
     ];
     inject_sandbox_git_safe_directories(&wt_local, &mut env);
 
-    let count: usize = env
-        .iter()
-        .find(|(k, _)| k == "GIT_CONFIG_COUNT")
-        .map(|(_, v)| v.parse().unwrap())
-        .expect("GIT_CONFIG_COUNT");
+    let count: usize =
+        env.iter().find(|(k, _)| k == "GIT_CONFIG_COUNT").map(|(_, v)| v.parse().unwrap()).expect("GIT_CONFIG_COUNT");
     assert!(count >= 4, "expected existing entry + worktree + gitdir + commondir/repo: {env:?}");
     // Preserves pre-existing entry at index 0.
     assert!(env.iter().any(|(k, v)| k == "GIT_CONFIG_KEY_0" && v == "core.autocrlf"));
@@ -1337,7 +1334,10 @@ fn parent_denied_snapshot_survives_env_filtering_and_launcher_only_tightens() {
     let denied = &req.filesystem.unwrap().denied_paths;
     for expected in [&custom_claude, &aws_file, &kube_file] {
         let norm = private::normalize_plain_path(&std::fs::canonicalize(expected).unwrap()).unwrap();
-        assert!(denied.iter().any(|p| p.eq_ignore_ascii_case(&norm)), "container denied_paths missing {norm}: {denied:?}");
+        assert!(
+            denied.iter().any(|p| p.eq_ignore_ascii_case(&norm)),
+            "container denied_paths missing {norm}: {denied:?}"
+        );
     }
 }
 
