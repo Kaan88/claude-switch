@@ -368,6 +368,8 @@ pub struct AppState {
     pub(crate) unread_tab: Option<u64>,
     /// The workers bridge's jobs (the Workers tab).
     pub workers: crate::workers_tab::WorkersTab,
+    /// Direct per-job reader (`bridge::Watch`) for verified worker launches of active Claude goals.
+    pub(crate) goal_jobs: crate::view::chat::goal::GoalJobWatch,
     /// A test call to OpenCode or claude-workers before Switch relies on it (`helpers_offer`).
     pub helper_probes: Vec<crate::helpers_offer::Probe>,
     /// Settings › Workers' tests, by worker.
@@ -615,6 +617,7 @@ impl AppState {
             feed_poll: None,
             unread_tab: None,
             workers: Default::default(),
+            goal_jobs: Default::default(),
             helper_probes: Vec::new(),
             worker_tests: Default::default(),
             helper_found: None,

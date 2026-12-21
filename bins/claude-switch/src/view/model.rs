@@ -1822,6 +1822,7 @@ mod tests {
             job: "job".into(),
             name: "server/tool".into(),
             worker_call: None,
+            worker_launch: false,
             status: McpStatus::Running,
             start_ms: None,
             end_ms: None,

@@ -674,25 +674,41 @@ impl AppState {
         self.poll_workers();
     }
 
-    /// The feed timer's turn for the Workers tab: read again while it shows, or while an active
-    /// Claude goal is waiting on open worker MCP tasks whose notifications might never arrive.
+    /// The feed timer's turn for the Workers tab and active Claude goals' verified worker launches.
+    /// The global Workers inventory is only polled while the Workers tab is shown; active goals
+    /// read their own verified job files directly via `GoalJobWatch`.
     pub fn poll_workers(&mut self) -> bool {
-        let needed = self.tabs.workers_shown()
-            || self.tabs.list.iter().any(|t| {
-                t.goal.as_ref().is_some_and(claude_switch_core::goal::Goal::active)
-                    && t.pane.as_ref().is_some_and(crate::view::Pane::has_running_worker_tasks)
-            });
-        if !needed {
-            return false;
+        let mut polled = false;
+        let mut goal_ids: Vec<String> = self
+            .tabs
+            .list
+            .iter()
+            .filter_map(|t| {
+                let goal = t.goal.as_ref().filter(|g| g.active())?;
+                let pane = t.pane.as_ref()?;
+                Some(pane.running_worker_job_ids(goal))
+            })
+            .flatten()
+            .collect();
+        goal_ids.sort();
+        goal_ids.dedup();
+        if !goal_ids.is_empty() {
+            let wake = Arc::new(self.wake_fn());
+            polled |= self.goal_jobs.poll(goal_ids, move || wake());
+        } else {
+            self.goal_jobs.clear();
         }
-        let wake = Arc::new(self.wake_fn());
-        self.workers.poll(move || wake());
-        true
+        if self.tabs.workers_shown() {
+            let wake = Arc::new(self.wake_fn());
+            self.workers.poll(move || wake());
+            polled = true;
+        }
+        polled
     }
 
     pub fn take_workers(&mut self) -> bool {
         let looked = self.workers.look.as_ref().is_some_and(|j| !j.running());
-        let mut changed = self.workers.take();
+        let mut changed = self.goal_jobs.take() | self.workers.take();
         if looked {
             let there = self.workers.available() && (self.source.is_demo() || self.config.helpers.workers_on());
             if there != self.tabs.workers_tab {

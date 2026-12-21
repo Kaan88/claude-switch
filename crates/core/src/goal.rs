@@ -13,7 +13,7 @@ use std::{
 mod background;
 mod waiting;
 use background::{Backoff, Work};
-pub use background::{FIRST as BACKGROUND_NUDGE_FIRST, MAX as BACKGROUND_NUDGE_MAX};
+pub use background::{FIRST as BACKGROUND_NUDGE_FIRST, JobOutcome, MAX as BACKGROUND_NUDGE_MAX};
 use waiting::Waiting;
 pub use waiting::{DEFAULT_MINUTES as DEFAULT_WAIT_MINUTES, MAX_MINUTES as MAX_WAIT_MINUTES};
 
@@ -434,9 +434,9 @@ pub struct Facts<'a> {
     /// agents the terminal's list does not show): their IDs and the transcript offsets where they
     /// started.
     pub mcp: &'a [(&'a str, u64)],
-    /// Worker jobs whose bridge state file already says finished while the transcript's MCP task
-    /// is still running (no `<task-notification>` arrived): `(job_id, state_word)`.
-    pub finished_jobs: &'a [(&'a str, &'a str)],
+    /// Verified worker jobs whose bridge state file has a recognized terminal outcome while the
+    /// transcript's MCP task is still running (no `<task-notification>` arrived).
+    pub finished_jobs: &'a [(&'a str, JobOutcome)],
     /// The send gate would take a message now: the CLI's input rests idle and nothing holds it.
     pub idle: bool,
     /// Why the send gate would not take a reminder now (a card waits, a draft, a queued send, a

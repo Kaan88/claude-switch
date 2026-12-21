@@ -88,6 +88,8 @@ pub struct CarriedMcp {
     /// What its `run` call named, read from the left transcript: the session that follows holds
     /// no `run` call, and the left transcript may soon be in the Recycle Bin.
     pub worker_call: Option<std::sync::Arc<crate::bridge::WorkerCall>>,
+    /// True only when the carried MCP task came from a verified `mcp__workers__run` call.
+    pub worker_launch: bool,
 }
 
 impl CarriedMcp {
@@ -463,9 +465,18 @@ impl Work {
             }
             Call::Mcp(worker_call) => {
                 if let Some((name, job, id)) = chat::result_text(content).find_map(mcp_start) {
+                    let worker_launch =
+                        worker_call.is_some() && crate::bridge::job_id(&format!("{job}.json")).is_some();
                     self.mcp.insert(
                         id.into(),
-                        CarriedMcp { job: job.into(), name: name.into(), start_ms: at, alive_ms: None, worker_call },
+                        CarriedMcp {
+                            job: job.into(),
+                            name: name.into(),
+                            start_ms: at,
+                            alive_ms: None,
+                            worker_call,
+                            worker_launch,
+                        },
                     );
                 }
             }

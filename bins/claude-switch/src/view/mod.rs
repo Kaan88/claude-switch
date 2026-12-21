@@ -473,11 +473,17 @@ impl Pane {
         self.named_ms = Some(self.named_ms.map_or(at, |was| was.max(at)));
     }
 
-    pub(crate) fn has_running_worker_tasks(&self) -> bool {
+    pub(crate) fn running_worker_job_ids(&self, goal: &claude_switch_core::goal::Goal) -> Vec<String> {
         self.model
             .mcp_tasks
             .iter()
-            .any(|m| m.status == claude_switch_core::transcript::McpStatus::Running && !m.job.is_empty())
+            .filter(|m| {
+                m.status == claude_switch_core::transcript::McpStatus::Running
+                    && m.worker_launch
+                    && goal.holds_mcp(&m.id, m.tool.offset)
+            })
+            .map(|m| m.job.clone())
+            .collect()
     }
 
     /// Tests: see `named_ms`.
@@ -536,6 +542,7 @@ impl Pane {
             job: "job".into(),
             name: "workers/run".into(),
             worker_call: None,
+            worker_launch: false,
             status: McpStatus::Running,
             start_ms,
             end_ms: None,
