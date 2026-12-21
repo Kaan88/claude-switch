@@ -320,6 +320,14 @@ mod tests {
         let why = st.switch_restart_allowed().expect_err(&format!("{label}: update restart must be blocked"));
         assert!(why.contains(expected_fragment), "{label}: restart text={why:?}");
         assert!(!why.contains("OpenCode"), "{label}: restart must not mention OpenCode: {why:?}");
+
+        // 5. Confirming close removes the tab and unblocks update restart once no work remains.
+        st.close_tab_now(target);
+        assert!(st.tabs.get(target).is_none(), "{label}: confirmed close removes tab");
+        assert!(
+            st.switch_restart_allowed().is_ok(),
+            "{label}: update restart should succeed once the only running tab is closed"
+        );
     }
 
     #[test]

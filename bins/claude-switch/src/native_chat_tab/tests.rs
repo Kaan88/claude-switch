@@ -3825,3 +3825,93 @@ fn extra_cost_write_failure_surfaces_error_instead_of_silently_discarding() {
         status.notice
     );
 }
+
+#[test]
+fn model_switch_via_composer_succeeds_while_background_mcp_call_runs_and_new_model_receives_completion() {
+    use claude_switch_agent::Answer;
+    use mdshared_ui::host::KeyPress;
+    use mdshared_ui::keys::{KeyName, Mods};
+    use std::fs;
+
+    let bridge = bridge_exe();
+    let say = |text: &str| fake::anthropic_turn(&[text], &[], Tokens::default());
+    let call = |id, tool, args| fake::anthropic_turn(&[], &[fake::Call(id, tool, args)], Tokens::default());
+    let model = FakeModel::start(vec![
+        call("run", "mcp__cliworkers__run", serde_json::json!({"label": "build", "prompt": "build"})),
+        say("Worker launched."),
+        say("Received worker completion on opus."),
+    ]);
+    let mut ep = endpoint(&model.url);
+    ep.models.push(NativeModel { id: "opus".into(), context_window: None, manual_window: false, efforts: Vec::new() });
+    let (mut st, id, _) = tab_with_endpoint("switch-mcp-call", ep);
+    let dir = st.tabs.get(id).unwrap().folder.clone().unwrap();
+    st.close_tab_now(id);
+    st.config.chat.prompt_suggestions = false;
+    st.config.native_agent.mcp.push(claude_switch_core::config::NativeMcpServer {
+        name: "cliworkers".into(),
+        enabled: true,
+        command: bridge.display().to_string(),
+        env: vec![("FAKE_JOBS".into(), dir.display().to_string())],
+        ..Default::default()
+    });
+    let id = st.open_native_agent_tab(&dir, None, None).unwrap();
+    opened(&mut st, id);
+    st.native_session(id).unwrap().history_file().unwrap().set_title("MCP switch").unwrap();
+    st.native_lives[&id].meter.prompt_suggestions.store(false, Ordering::Relaxed);
+
+    let old = st.native_session(id).unwrap();
+    old.send("Start worker.");
+    wait(&mut st, "cliworkers run ask", |st| {
+        st.drain_opencode_chats(Instant::now());
+        old.is_asking()
+    });
+    old.answer("run", Answer::Once);
+    wait(&mut st, "turn 1 ends with live MCP background call", |st| {
+        st.drain_opencode_chats(Instant::now());
+        !old.is_running() && model.model_requests().len() >= 2
+    });
+    assert!(
+        old.shells().iter().any(|s| s.ended.is_none() && s.is_call),
+        "must have a live is_call MCP background job running"
+    );
+    assert!(st.native_lives[&id].meter.jobs.load(Ordering::Relaxed), "meter.jobs must reflect live is_call work");
+    drop(old);
+
+    // Trigger model switch through the composer (`/model opus` + Enter), NOT by writing meter.switch.
+    let now = Instant::now();
+    let enter = KeyPress { name: Some(KeyName::Enter), mods: Mods::default(), text: None, repeat: false };
+    {
+        let pane = st.tabs.get_mut(id).unwrap().opencode_chat.as_mut().unwrap();
+        pane.text(now, "/model opus");
+        let _ = pane.key(now, &enter);
+    }
+    st.drain_opencode_chats(now);
+    st.check_native_points(now);
+    assert_eq!(
+        st.tabs.get(id).unwrap().native.as_ref().unwrap().model,
+        "opus",
+        "composer /model switch must succeed while an is_call MCP job runs"
+    );
+    let next = st.native_session(id).unwrap();
+    assert!(
+        next.shells().iter().any(|s| s.ended.is_none() && s.is_call),
+        "live is_call MCP wait must carry over into the switched session"
+    );
+
+    // Finish the bridge job -> the automatic wake turn runs on `opus` with exact delivery count 1.
+    fs::write(dir.join("job_1-build.done"), "UNIQUE_SWITCH_MCP_DONE").unwrap();
+    wait(&mut st, "opus receives worker completion", |st| {
+        st.drain_opencode_chats(Instant::now());
+        model.model_requests().len() >= 3 && !next.is_running()
+    });
+    let reqs = model.model_requests();
+    assert_eq!(reqs.len(), 3, "exact request count: 2 initial + 1 wake on opus");
+    assert_eq!(reqs[2].json()["model"].as_str(), Some("opus"), "wake request must target opus");
+    let deliveries: usize = reqs
+        .iter()
+        .map(|r| r.json()["messages"].to_string().matches("UNIQUE_SWITCH_MCP_DONE").count())
+        .sum();
+    assert_eq!(deliveries, 1, "worker completion must be delivered exactly once");
+    drop(next);
+    st.close_tab_now(id);
+}

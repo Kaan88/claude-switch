@@ -899,7 +899,7 @@ fn native_pasted_text_cards_survive_sending_and_reopen() {
     use std::time::Duration;
 
     use crate::native_chat::{Meter, NativePort};
-    use crate::opencode_chat::types::{Port, PromptText};
+    use crate::opencode_chat::types::Port;
     use claude_switch_agent::fake::{self, FakeModel, Tokens};
     use claude_switch_agent::{Config, Format, Secret, Session};
 
@@ -920,63 +920,82 @@ fn native_pasted_text_cards_survive_sending_and_reopen() {
     let full = format!("{prefix}{pasted_block}{suffix}");
     let expected_range = prefix.len()..(prefix.len() + pasted_block.len());
 
-    // 1. Send prompt with a paste card through NativePort backed by a JSONL file.
+    // 1. Exercise full composer -> paste card -> stage -> rollback/retry -> send -> NativePort -> JSONL.
     {
+        use crate::opencode_chat_tab::ChatPane;
+
         let (tx, rx) = mpsc::channel();
         let tx = std::sync::Mutex::new(tx);
         let wake: crate::opencode_chat_tab::Wake = Arc::new(move || {
             let _ = tx.lock().unwrap().send(());
         });
         let session = Session::open_file("native-paste-1", make_config(), &history_file, wake.clone()).unwrap();
+        session.history_file().unwrap().set_title("Paste persist").unwrap();
         let model_ref = ModelRef { provider: "Claude".into(), id: "sonnet".into(), variant: None };
-        let port = NativePort::new(session, model_ref, Some(200_000), Arc::new(Meter::default()), wake);
-        let _ = port.drain();
-        assert!(port.send(Command::Send {
-            operation: 1,
-            id: "msg-paste-1".into(),
-            text: PromptText { full: full.clone(), pastes: vec![expected_range.clone()], ..Default::default() },
-        }));
+        let ep = claude_switch_core::config::Endpoint {
+            name: "Claude".into(),
+            format: claude_switch_core::config::NativeFormat::Anthropic,
+            base_url: format!("{}/v1", server.url),
+            models: vec![claude_switch_core::config::NativeModel {
+                id: "sonnet".into(),
+                context_window: Some(200_000),
+                manual_window: false,
+                efforts: Vec::new(),
+            }],
+            ..Default::default()
+        };
+        let meter = Arc::new(Meter::for_endpoint(&ep, std::slice::from_ref(&ep)));
+        meter.prompt_suggestions.store(false, std::sync::atomic::Ordering::Relaxed);
+        let port = NativePort::new(session, model_ref, Some(200_000), meter, wake);
+        let mut pane = OpenCodePane::new(Box::new(port), scratch.to_path_buf(), String::new());
+        pane.set_native();
+        pane.drain();
+
+        let now = Instant::now();
+        pane.text(prefix, now);
+        let _ = pane.paste(pasted_block, None, now);
+        pane.text(suffix, now);
+        let composed = ChatPane::draft(&pane).expect("composed draft must exist");
+        assert_eq!(composed.prompt.full, full);
+        assert_eq!(composed.prompt.pastes, vec![expected_range.clone()], "composer creates paste card range");
+
+        // Simulate a failed checkpoint write and rollback -> paste card must survive put_back for retry.
+        pane.defer_checkpoint = true;
+        let _ = pane.key(Some(&KeyName::Enter), Mods::default(), None, false, now);
+        pane.defer_checkpoint = false;
+        pane.tag_staged_ops(1);
+        assert!(pane.rollback_staged_ops(1, "checkpoint failed"));
+        let recovered = ChatPane::draft(&pane).expect("rollback puts draft back");
+        assert_eq!(recovered.prompt.full, full);
+        assert_eq!(recovered.prompt.pastes, vec![expected_range.clone()], "paste card survives staging rollback");
+
+        // Retry send through composer Enter -> NativePort -> FakeModel.
+        let _ = pane.key(Some(&KeyName::Enter), Mods::default(), None, false, now);
 
         let deadline = Instant::now() + Duration::from_secs(10);
-        let mut items: BTreeMap<ItemId, Item> = BTreeMap::new();
         let mut idle = false;
         while Instant::now() < deadline {
-            for u in port.drain() {
-                match u {
-                    Update::Items { reset, upsert, remove, .. } => {
-                        if reset {
-                            items.clear();
-                        }
-                        for (id, item) in upsert {
-                            items.insert(id, item);
-                        }
-                        for id in remove {
-                            items.remove(&id);
-                        }
-                    }
-                    Update::Status(st)
-                        if st.run == RunState::Idle
-                            && items.values().any(|i| matches!(i.kind, ItemKind::Assistant { .. })) =>
-                    {
-                        idle = true;
-                    }
-                    _ => {}
-                }
-            }
-            if idle {
+            pane.drain();
+            if pane.status.run == RunState::Idle
+                && pane.model.items.values().any(|i| matches!(i.kind, ItemKind::Assistant { .. }))
+            {
+                idle = true;
                 break;
             }
             let _ = rx.recv_timeout(Duration::from_millis(50));
         }
         assert!(idle, "turn should finish");
-        let sent_pastes = items
+        assert_eq!(server.model_requests().len(), 1, "exact 1 model request after rollback + retry");
+        let sent_pastes = pane
+            .model
+            .items
             .values()
             .find_map(|i| match &i.kind {
                 ItemKind::Prompt { text, pastes, .. } if text == &full => Some(pastes.clone()),
                 _ => None,
             })
             .expect("sent prompt item should be present");
-        assert_eq!(sent_pastes, vec![expected_range.clone()], "paste card survives sending");
+        assert_eq!(sent_pastes, vec![expected_range.clone()], "paste card survives full composer send");
     }
 
     // 2. Reopen the session from the JSONL file and verify the paste card survives reopen.
