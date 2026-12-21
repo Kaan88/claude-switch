@@ -3983,14 +3983,34 @@ impl ChatPane for OpenCodePane {
     }
 
     fn adopt_native_work(&mut self, draft: Option<DraftText>, mut unsent: Vec<Unsent>) {
+        let live_prompt = self.composer.saved_draft().prompt.clone();
         let can_fill = !self.composer.saved_draft().has_content();
+        let existing_unsent = self.attach().unsent;
+        let has_held_draft = |prompt: &PromptText, extra: &[Unsent]| {
+            existing_unsent.iter().any(|u| u.is_draft() && u.text == *prompt)
+                || self.unadopted_unsent.iter().any(|u| u.is_draft() && u.text == *prompt)
+                || extra.iter().any(|u| u.is_draft() && u.text == *prompt)
+        };
+        // Drop duplicate incoming unsent records (same id, or draft matching live composer / held draft).
+        unsent.retain(|u| {
+            if existing_unsent.iter().any(|e| e.id == u.id) || self.unadopted_unsent.iter().any(|e| e.id == u.id) {
+                return false;
+            }
+            if u.is_draft() && ((!can_fill && u.text == live_prompt) || has_held_draft(&u.text, &[])) {
+                return false;
+            }
+            true
+        });
         let draft = draft
             .filter(DraftText::has_content)
             .or_else(|| if can_fill { Unsent::take_draft(&mut unsent) } else { None });
         if let Some(draft) = draft
             && (!can_fill || !self.composer.put_back(&draft.prompt))
         {
-            unsent.push(Unsent::draft(draft.prompt));
+            let same_as_live = !can_fill && draft.prompt == live_prompt;
+            if !same_as_live && !has_held_draft(&draft.prompt, &unsent) {
+                unsent.push(Unsent::draft(draft.prompt));
+            }
         }
         self.unadopted_unsent.extend(unsent);
         self.drain();

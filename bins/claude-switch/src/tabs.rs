@@ -107,6 +107,10 @@ pub struct Tab {
     /// A native agent tab (`native_chat_tab`): its chat is drawn by `opencode_chat`'s pane over
     /// the agent's own link, and it is saved as its own row kind.
     pub native: Option<crate::native_chat_tab::NativeTab>,
+    /// Session ID of an existing native session currently opening in a background worker on this
+    /// placeholder tab (`native_chat_tab`). Gives the tab an explicit native identity before
+    /// `native` is populated so no OpenCode-vs-native check misclassifies it.
+    pub(crate) native_opening: Option<String>,
     /// True once this native tab was opened from an existing history file or wrote its first turn.
     pub(crate) native_had_history: bool,
     /// Exact history file path owned by this native tab (never rebuilt from folder marks).
@@ -178,7 +182,7 @@ impl OpenCodeWork {
             total.answers |= work.answers;
             total.parked |= work.parked;
             if work.any() {
-                if tab.native.is_some() {
+                if tab.is_native() {
                     total.native_tabs += 1;
                 } else {
                     total.opencode_tabs += 1;
@@ -300,12 +304,28 @@ impl Tab {
         })
     }
 
+    /// True when this tab is a native agent tab (either open or currently opening in a worker).
+    pub(crate) fn is_native(&self) -> bool {
+        self.native.is_some() || self.native_opening.is_some()
+    }
+
+    /// Session ID owned by this native tab, whether open or currently opening.
+    pub(crate) fn native_session_id(&self) -> Option<&str> {
+        self.native.as_ref().map(|n| n.session.as_str()).or(self.native_opening.as_deref())
+    }
+
     /// The OpenCode session id attached to this chat tab, if known and valid.
     pub fn opencode_chat_session(&self) -> Option<String> {
+        if self.is_native() {
+            return None;
+        }
         self.opencode_chat.as_ref()?.attach().session.filter(|s| crate::opencode_chat_tab::valid_id(s))
     }
 
     pub(crate) fn owns_opencode_chat(&self, sid: &str) -> bool {
+        if self.is_native() {
+            return false;
+        }
         self.opencode_chat.as_ref().is_some_and(|pane| {
             let attach = pane.attach();
             attach.session.as_deref() == Some(sid) || attach.planned_session.as_deref() == Some(sid)
@@ -333,8 +353,8 @@ impl Tab {
         };
         if work.any() {
             OpenCodeWork {
-                native_tabs: usize::from(self.native.is_some()),
-                opencode_tabs: usize::from(self.native.is_none()),
+                native_tabs: usize::from(self.is_native()),
+                opencode_tabs: usize::from(!self.is_native()),
                 ..work
             }
         } else {
@@ -617,6 +637,7 @@ impl Tabs {
             opencode: None,
             opencode_chat: None,
             native: None,
+            native_opening: None,
             native_had_history: false,
             native_history_file: None,
             native_folder_id: None,
@@ -728,12 +749,11 @@ impl Tabs {
         self.list.iter().find(|t| t.session.as_deref() == Some(session) && eligible(t))
     }
 
-    /// Like [`by_session`](Self::by_session), also matching open native agent tabs by their session id.
+    /// Like [`by_session`](Self::by_session), also matching open or opening native agent tabs by their session id.
     pub fn by_any_session(&self, session: &str, eligible: impl Fn(&Tab) -> bool) -> Option<&Tab> {
-        self.list.iter().find(|t| {
-            (t.session.as_deref() == Some(session) || t.native.as_ref().is_some_and(|n| n.session == session))
-                && eligible(t)
-        })
+        self.list
+            .iter()
+            .find(|t| (t.session.as_deref() == Some(session) || t.native_session_id() == Some(session)) && eligible(t))
     }
 
     /// Moves tab `id` to just right of `anchor`; false if either is missing.
@@ -842,7 +862,7 @@ pub fn draw(
     }
     labels.extend(tabs.list.iter().map(|t| {
         let ended = t.term.ended.is_some();
-        let sid = t.session.as_deref().or_else(|| t.native.as_ref().map(|n| n.session.as_str()));
+        let sid = t.session.as_deref().or_else(|| t.native_session_id());
         let title = match t.rename.as_deref().or_else(|| sid.and_then(|id| marks.name(id))) {
             Some(name) if ended => format!("{name}{ENDED_SUFFIX}").into(),
             Some(name) => Cow::Borrowed(name),

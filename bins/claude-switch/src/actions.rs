@@ -2082,7 +2082,7 @@ impl AppState {
                 entries.push(Entry::new(OPEN_OPENCODE_CHAT, label).group(0));
             }
             // A native tab's session is not OpenCode's: it has no terminal to open.
-            if let Some(tab) = self.tabs.shown().filter(|t| t.is_opencode_chat() && t.native.is_none()) {
+            if let Some(tab) = self.tabs.shown().filter(|t| t.is_opencode_chat() && !t.is_native()) {
                 entries.push(
                     Entry::new(OPEN_OPENCODE_TERMINAL, "Open in terminal")
                         .enabled(tab.opencode_chat_session().is_some())
