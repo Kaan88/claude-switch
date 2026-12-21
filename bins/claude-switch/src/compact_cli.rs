@@ -716,15 +716,14 @@ pub fn load(roots: &Roots, args: Handoff) -> Result<Loaded, String> {
     let sessions = sessions::scan(roots, &config);
     let mut session = sessions.iter().find(|s| s.id == id).ok_or("The original session was not found.")?.clone();
     if session.is_native() {
-        let (ambiguous, partial) = sessions::ambiguous_native_ids(roots);
-        if partial || ambiguous.contains(&id.to_ascii_lowercase()) {
-            return Err(
-                "Multiple native transcripts share this session id (or native folders could not be read).".into()
-            );
-        }
+        let (file, folder) = crate::native_chat_tab::resolve_native_file_and_folder(roots, &id, &session.cwd)?;
+        session.file = file;
+        session.cwd = folder;
     }
     let marks = Marks::load(roots).map_err(|e| e.to_string())?;
-    if let Some(moved) = marks.folder(&session.id) {
+    if !session.is_native()
+        && let Some(moved) = marks.folder(&session.id)
+    {
         session.cwd = std::path::PathBuf::from(moved);
     }
     let from = names::displayed(&marks, &session).to_owned();

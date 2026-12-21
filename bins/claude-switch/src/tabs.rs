@@ -107,6 +107,12 @@ pub struct Tab {
     /// A native agent tab (`native_chat_tab`): its chat is drawn by `opencode_chat`'s pane over
     /// the agent's own link, and it is saved as its own row kind.
     pub native: Option<crate::native_chat_tab::NativeTab>,
+    /// True once this native tab was opened from an existing history file or wrote its first turn.
+    pub(crate) native_had_history: bool,
+    /// Exact history file path owned by this native tab (never rebuilt from folder marks).
+    pub(crate) native_history_file: Option<PathBuf>,
+    /// Filesystem folder identity (`permission_folder_key`) captured when this native tab opened or moved.
+    pub(crate) native_folder_id: Option<String>,
     /// Chat saved behind the terminal. Its session can differ from the launch hint.
     pub parked_chat: Option<(crate::opencode_chat::types::Attach, Option<crate::opencode_chat::types::DraftText>)>,
     /// Chat scroll position belongs only to the session left for the terminal.
@@ -611,6 +617,9 @@ impl Tabs {
             opencode: None,
             opencode_chat: None,
             native: None,
+            native_had_history: false,
+            native_history_file: None,
+            native_folder_id: None,
             parked_chat: None,
             chat_anchor: None,
             parked_answers: None,

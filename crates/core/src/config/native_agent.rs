@@ -151,8 +151,14 @@ impl Endpoint {
         let url = normalize_endpoint_url(&self.base_url);
         eat(b'u', &url);
         eat(b'c', if self.chatgpt { "chatgpt" } else { "key" });
+        if let Some(env) = &self.key_env {
+            eat(b'e', env);
+        }
         if let Some(p) = &self.provider {
             eat(b'p', &p.id);
+            if let Some(kn) = &p.key_name {
+                eat(b'n', kn);
+            }
             let mut pairs: Vec<_> = p.values.iter().collect();
             pairs.sort_by(|a, b| a.0.cmp(&b.0));
             for (k, v) in pairs {

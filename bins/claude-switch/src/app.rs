@@ -465,7 +465,13 @@ impl AppState {
                         self.host_menu(cx, kind, id);
                     }
                 }
-                KeyName::Escape | KeyName::Tab => self.menu = None,
+                KeyName::Escape | KeyName::Tab => {
+                    let was_native_endpoint = matches!(self.menu, Some((MenuKind::NativeEndpoint, _)));
+                    self.menu = None;
+                    if was_native_endpoint {
+                        self.cancel_native_endpoint_picker();
+                    }
+                }
                 _ => {}
             }
             return;
@@ -761,7 +767,11 @@ impl AppState {
         }
         if let Some((kind, menu)) = &self.menu {
             if !menu.contains(x, y) {
+                let was_native_endpoint = *kind == MenuKind::NativeEndpoint;
                 self.menu = None;
+                if was_native_endpoint {
+                    self.cancel_native_endpoint_picker();
+                }
             } else {
                 self.capture(Button::Left, PressOwner::Menu(*kind));
             }

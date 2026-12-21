@@ -717,11 +717,42 @@ impl Session {
         wake: Wake,
         key_loader: Option<KeyLoader>,
     ) -> anyhow::Result<Session> {
+        Self::open_tab_mode(id, config, file, wake, key_loader, true, false)
+    }
+
+    /// Opens an existing history file for a tab without ever creating a blank file if missing,
+    /// optionally requiring a real OS exclusive lock (`strict_lock`, used by folder moves).
+    pub fn open_tab_existing(
+        id: String,
+        config: Config,
+        file: &std::path::Path,
+        wake: Wake,
+        key_loader: Option<KeyLoader>,
+        strict_lock: bool,
+    ) -> anyhow::Result<Session> {
+        Self::open_tab_mode(id, config, Some(file), wake, key_loader, false, strict_lock)
+    }
+
+    fn open_tab_mode(
+        id: String,
+        config: Config,
+        file: Option<&std::path::Path>,
+        wake: Wake,
+        key_loader: Option<KeyLoader>,
+        create: bool,
+        strict_lock: bool,
+    ) -> anyhow::Result<Session> {
         anyhow::ensure!(crate::redact::Redactor::can_hide(&config.api_key), crate::redact::RESERVED_KEY);
         match file {
             Some(file) => {
                 let redactor = crate::redact::Redactor::new(&config.api_key);
-                let (history, conversation) = History::open(file, &id, &config.cwd, &config.model, redactor)?;
+                let (history, conversation) = if strict_lock {
+                    History::open_existing_strict(file, &id, &config.cwd, &config.model, redactor)?
+                } else if create {
+                    History::open(file, &id, &config.cwd, &config.model, redactor)?
+                } else {
+                    History::open_existing(file, &id, &config.cwd, &config.model, redactor)?
+                };
                 let history = history.with_endpoint(config.endpoint_name.clone(), config.endpoint_id.clone());
                 Self::with_history(id, config, history, conversation, wake, true, key_loader)
             }
@@ -1553,6 +1584,16 @@ impl Session {
     /// The history owned by this session, for checking the basis of a summary.
     pub fn history_file(&self) -> Option<Arc<History>> {
         self.inner.file.clone()
+    }
+
+    /// The exact path of the history file owned by this session (never rebuilt from folder marks).
+    pub fn history_path(&self) -> Option<std::path::PathBuf> {
+        self.inner.file.as_ref().map(|h| h.path().to_path_buf())
+    }
+
+    /// True when this session owns a real OS exclusive writer lock on its history file.
+    pub fn has_exclusive_lock(&self) -> bool {
+        self.inner.file.as_ref().is_some_and(|h| h.has_exclusive_lock())
     }
 
     /// The session's background shells, oldest first.

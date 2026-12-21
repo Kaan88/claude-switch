@@ -580,6 +580,7 @@ impl AppState {
                     | time("take_delete_jobs", || self.take_delete_jobs(cx.now()))
                     | time("take_claude_code_jobs", || crate::dialogs::take_claude_code_jobs(self))
                     | time("take_native_handovers", || self.take_native_handovers())
+                    | time("take_native_open_jobs", || self.take_native_open_jobs(cx.now()))
                     | time("cc_update_tick", || self.cc_update_tick(cx.now()))
                     | time("cc_after_event", || self.cc_after_event(cx.now()))
                     | time("shell_open_failures", || self.shell_open_failures());

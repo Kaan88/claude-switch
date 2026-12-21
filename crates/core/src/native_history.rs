@@ -148,6 +148,7 @@ pub struct EffectiveHistory {
     pub custom_title: Option<String>,
     pub ai_title: Option<String>,
     pub saw_conversation_record: bool,
+    pub valid_lines: usize,
 }
 
 /// Typed predicate: true when parsed JSON `v` belongs to a native agent transcript.
@@ -180,6 +181,7 @@ impl Accumulator {
             Ok(v) if v.is_object() => v,
             _ => return Ok(()),
         };
+        self.state.valid_lines += 1;
         let is_replace = value.get("type").and_then(Value::as_str) == Some(OWN_TYPE)
             && value.get("op").and_then(Value::as_str) == Some("replace");
         if !is_replace && !bounded_structure(bytes, STRUCTURE_BUDGET) {

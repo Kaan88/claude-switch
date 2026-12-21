@@ -273,8 +273,10 @@ pub struct AppState {
     pub desktop_folder_open: Option<(std::path::PathBuf, String, claude_switch_core::App, bool)>,
     /// Pending handover saved note awaiting completion of a Windows Desktop launch (B11).
     pub(crate) desktop_handover: Option<crate::actions::DesktopHandoverPending>,
-    /// Pending native session open awaiting explicit endpoint selection (B17).
-    pub(crate) pending_native_endpoint: Option<crate::native_chat_tab::PendingNativeEndpoint>,
+    /// Queue of native sessions awaiting explicit endpoint selection (Blocker 1: competing restores wait in order).
+    pub(crate) pending_native_endpoints: std::collections::VecDeque<crate::native_chat_tab::PendingNativeEndpoint>,
+    /// Background workers resolving and loading existing native sessions off the window thread (L11).
+    pub(crate) native_open_jobs: Vec<crate::native_chat_tab::NativeOpenJob>,
     /// A launch refused because the running check could not read everything, for "Check again".
     pub(crate) check_again: Option<crate::actions::OpenIntent>,
     /// Failures of shell calls (`shell_open`), shown until dismissed, apart from `info`.
@@ -550,7 +552,8 @@ impl AppState {
             desktop_approval: None,
             desktop_folder_open: None,
             desktop_handover: None,
-            pending_native_endpoint: None,
+            pending_native_endpoints: Default::default(),
+            native_open_jobs: Vec::new(),
             check_again: None,
             shell_notice: Default::default(),
             // Under test every AppState has a queue of its own: one test's shell failure is

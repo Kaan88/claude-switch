@@ -352,8 +352,6 @@ fn bug5_continue_in_folder_on_open_native_tab_stays_native() {
     std::fs::create_dir_all(&project).unwrap();
     std::fs::create_dir_all(&next).unwrap();
     let id = "ses_bug5_open_1";
-    let old_file =
-        write_production_native_transcript(&roots, &project, id, &[("Work in A", "Done in A.")], "test-model");
     st.config.native_agent.endpoints.push(Endpoint {
         name: "TestGW".into(),
         base_url: "http://127.0.0.1:9".into(),
@@ -361,10 +359,17 @@ fn bug5_continue_in_folder_on_open_native_tab_stays_native() {
         models: vec![NativeModel { id: "test-model".into(), context_window: Some(128_000), ..Default::default() }],
         ..Default::default()
     });
+    let old_file = write_production_native_transcript_for(
+        &roots,
+        &project,
+        id,
+        &[("Work in A", "Done in A.")],
+        "test-model",
+        Some(&st.config.native_agent.endpoints[0]),
+    );
     rescan(&mut st);
 
-    st.open_native_session(&project, id.into(), Some("test-model".into())).unwrap();
-    let tab_id = st.native_tab_of(id).expect("native tab opened").id;
+    let tab_id = st.open_native_session_sync(&project, id.into(), Some("test-model".into())).unwrap();
     let deadline = Instant::now() + Duration::from_secs(5);
     while !st.native_meter(tab_id).is_some_and(|m| m.idle.load(Ordering::Relaxed)) {
         st.drain_opencode_chats(Instant::now());
@@ -524,13 +529,6 @@ fn native_handover_archives_reversibly_only_on_delivery_and_never_deletes() {
     let project = scratch.join("proj");
     std::fs::create_dir_all(&project).unwrap();
     let src_id = "ses_ho_source_1";
-    let src_file = write_production_native_transcript(
-        &roots,
-        &project,
-        src_id,
-        &[("Build feature X", "Half done.")],
-        "test-model",
-    );
     let fake = claude_switch_agent::fake::FakeModel::start(vec![claude_switch_agent::fake::anthropic_turn(
         &["Continuing."],
         &[],
@@ -545,6 +543,14 @@ fn native_handover_archives_reversibly_only_on_delivery_and_never_deletes() {
         models: vec![NativeModel { id: "test-model".into(), context_window: Some(128_000), ..Default::default() }],
         ..Default::default()
     });
+    let src_file = write_production_native_transcript_for(
+        &roots,
+        &project,
+        src_id,
+        &[("Build feature X", "Half done.")],
+        "test-model",
+        Some(&st.config.native_agent.endpoints[0]),
+    );
     rescan(&mut st);
 
     // Compact storage accepts native ses_... session IDs.
@@ -992,12 +998,15 @@ fn render_native_parity_shots(out_dir: Option<&Path>) {
 
 /// Writes a real native history file through the production `claude_switch_agent::Session`
 /// (or `History::open` for zero-turn metadata-only files), releasing the writer lock before returning.
-fn write_production_native_transcript(
+/// Pass `Some(ep)` to record `nativeEndpoint` + `nativeEndpointId` just like live Switch does, or
+/// `None` to simulate a legacy transcript without endpoint identity.
+fn write_production_native_transcript_for(
     roots: &Roots,
     cwd: &Path,
     id: &str,
     turns: &[(&str, &str)],
     model: &str,
+    ep: Option<&config::Endpoint>,
 ) -> PathBuf {
     use claude_switch_agent::fake::{self, FakeModel, Tokens};
     use claude_switch_agent::{Config, Format, Prompt, Secret, Session};
@@ -1016,6 +1025,10 @@ fn write_production_native_transcript(
     let mut cfg = Config::new(Format::Anthropic, format!("{}/v1", fake.url), Secret::new("test-key"), model);
     cfg.cwd = cwd.to_path_buf();
     cfg.claude_home = None;
+    if let Some(ep) = ep {
+        cfg.endpoint_name = Some(ep.name.clone());
+        cfg.endpoint_id = Some(ep.identity_fingerprint());
+    }
     let wake: claude_switch_agent::Wake = Arc::new(|| {});
     let session = Session::open_file(id, cfg, &file, wake).unwrap();
     for (prompt, _) in turns {
@@ -1038,6 +1051,16 @@ fn write_production_native_transcript(
     session.flush_results().unwrap();
     drop(session);
     file
+}
+
+fn write_production_native_transcript(
+    roots: &Roots,
+    cwd: &Path,
+    id: &str,
+    turns: &[(&str, &str)],
+    model: &str,
+) -> PathBuf {
+    write_production_native_transcript_for(roots, cwd, id, turns, model, None)
 }
 
 fn drain_deletes(st: &mut AppState) {
@@ -1104,11 +1127,12 @@ fn b5_ambiguous_native_id_is_detected_by_scan_and_refused_for_open_move_and_dele
     assert!(st.ambiguous_ids.contains(dup), "scan_cached must flag duplicate native IDs across folders");
 
     // Refuse open
-    assert!(st.open_native_session(&p1, dup.into(), None).is_err(), "ambiguous native id must not open");
+    assert!(st.open_native_session_sync(&p1, dup.into(), None).is_err(), "ambiguous native id must not open");
     assert!(st.tabs.list.is_empty());
 
     // Refuse move
     st.continue_in_folder(Instant::now(), dup, &dest);
+    st.drain_native_open_jobs();
     assert_eq!(st.marks.folder(dup), None, "ambiguous native id must not move");
 
     // Refuse delete
@@ -1254,16 +1278,17 @@ fn b12_staged_undo_blocks_handover_from_tab_row_and_details() {
         ..Default::default()
     });
     let native_id = "ses_b12_undo";
-    write_production_native_transcript(
+    write_production_native_transcript_for(
         &roots,
         &project,
         native_id,
         &[("First prompt", "Reply 1")],
         "claude-sonnet-4-6",
+        Some(&st.config.native_agent.endpoints[0]),
     );
     rescan(&mut st);
 
-    let tab_id = st.open_native_session(&project, native_id.into(), Some("claude-sonnet-4-6".into())).unwrap();
+    let tab_id = st.open_native_session_sync(&project, native_id.into(), Some("claude-sonnet-4-6".into())).unwrap();
     let deadline = Instant::now() + Duration::from_secs(5);
     while st.native_session(tab_id).is_none() && Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(10));
@@ -1466,7 +1491,14 @@ fn b7_failed_open_tab_and_closed_session_move_preserve_pane_draft_and_marks() {
         ..Default::default()
     });
     let id = "ses_b7_open";
-    write_production_native_transcript(&roots, &dir_a, id, &[("Hello", "World")], "claude-sonnet-4-6");
+    write_production_native_transcript_for(
+        &roots,
+        &dir_a,
+        id,
+        &[("Hello", "World")],
+        "claude-sonnet-4-6",
+        Some(&st.config.native_agent.endpoints[0]),
+    );
     rescan(&mut st);
 
     let tab_id = st.open_native_session_sync(&dir_a, id.into(), Some("claude-sonnet-4-6".into())).unwrap();
@@ -1509,9 +1541,17 @@ fn b7_failed_open_tab_and_closed_session_move_preserve_pane_draft_and_marks() {
     // Closed-session move with broken endpoint must also refuse without mutating marks or session cwd.
     st.config.native_agent.endpoints[0].key_env = Some("CS_TEST_DEFINITELY_MISSING_KEY_B7".into());
     let closed_id = "ses_b7_closed";
-    write_production_native_transcript(&roots, &dir_a, closed_id, &[("Closed", "Done")], "claude-sonnet-4-6");
+    write_production_native_transcript_for(
+        &roots,
+        &dir_a,
+        closed_id,
+        &[("Closed", "Done")],
+        "claude-sonnet-4-6",
+        Some(&st.config.native_agent.endpoints[0]),
+    );
     rescan(&mut st);
     st.continue_in_folder(Instant::now(), closed_id, &dir_b);
+    st.drain_native_open_jobs();
     assert_eq!(st.marks.folder(closed_id), None, "failed closed move must not persist folder change");
     assert_eq!(st.sessions[st.by_id[closed_id]].cwd, dir_a, "failed closed move keeps original cwd");
 }
@@ -1556,7 +1596,14 @@ fn b8_move_open_native_tab_refuses_while_ordinary_background_shell_runs() {
         disabled: false,
     });
     let id = "ses_b8_shell";
-    write_production_native_transcript(&roots, &dir_a, id, &[("Init", "Ready")], "claude-sonnet-4-6");
+    write_production_native_transcript_for(
+        &roots,
+        &dir_a,
+        id,
+        &[("Init", "Ready")],
+        "claude-sonnet-4-6",
+        Some(&st.config.native_agent.endpoints[0]),
+    );
     rescan(&mut st);
 
     let tab_id = st.open_native_session_sync(&dir_a, id.into(), Some("claude-sonnet-4-6".into())).unwrap();
@@ -1619,7 +1666,14 @@ fn b9_moving_native_tab_clears_folder_edits_auto_and_network_grants() {
         ..Default::default()
     });
     let id = "ses_b9_grants";
-    write_production_native_transcript(&roots, &dir_a, id, &[("Edit A", "Done A")], "claude-sonnet-4-6");
+    write_production_native_transcript_for(
+        &roots,
+        &dir_a,
+        id,
+        &[("Edit A", "Done A")],
+        "claude-sonnet-4-6",
+        Some(&st.config.native_agent.endpoints[0]),
+    );
     rescan(&mut st);
 
     let tab_id = st.open_native_session_sync(&dir_a, id.into(), Some("claude-sonnet-4-6".into())).unwrap();
@@ -1662,8 +1716,22 @@ fn b10_moved_native_session_reopens_under_current_folder_in_picker_and_parked_ha
     });
     let s1 = "ses_b10_one";
     let s2 = "ses_b10_two";
-    write_production_native_transcript(&roots, &dir_a, s1, &[("S1", "R1")], "claude-sonnet-4-6");
-    let f2 = write_production_native_transcript(&roots, &dir_a, s2, &[("S2", "R2")], "claude-sonnet-4-6");
+    write_production_native_transcript_for(
+        &roots,
+        &dir_a,
+        s1,
+        &[("S1", "R1")],
+        "claude-sonnet-4-6",
+        Some(&st.config.native_agent.endpoints[0]),
+    );
+    let f2 = write_production_native_transcript_for(
+        &roots,
+        &dir_a,
+        s2,
+        &[("S2", "R2")],
+        "claude-sonnet-4-6",
+        Some(&st.config.native_agent.endpoints[0]),
+    );
     rescan(&mut st);
 
     // Open tab 1 in dir_a BEFORE s2 moves to dir_b.
@@ -1682,6 +1750,7 @@ fn b10_moved_native_session_reopens_under_current_folder_in_picker_and_parked_ha
 
     // 1. Selecting s2 from tab1's `/sessions` picker (opened in dir_a) must open s2 in dir_b!
     st.open_from_native_picker(tab1, Some(crate::opencode_chat::types::SessionTarget { id: s2.into(), project: None }));
+    st.drain_native_open_jobs();
     let tab2 = st.native_tab_of(s2).expect("s2 opened from picker");
     assert_eq!(tab2.folder.as_deref(), Some(dir_b.as_path()), "picker must reopen moved session in dir_b");
 
@@ -1745,14 +1814,14 @@ fn b17_recorded_endpoint_reopens_exact_service_and_ambiguous_or_repointed_histor
     assert_eq!(s.endpoint_id.as_deref(), Some(ep2_fp.as_str()), "production writer must record nativeEndpointId");
 
     // Reopening from history MUST select SecondProvider (NOT FirstProvider)!
-    let tab = st.open_native_session(&project, id_recorded.into(), Some("shared-model".into())).unwrap();
+    let tab = st.open_native_session_sync(&project, id_recorded.into(), Some("shared-model".into())).unwrap();
     assert_eq!(st.tabs.get(tab).unwrap().native.as_ref().unwrap().endpoint, "SecondProvider");
     st.close_tab_now(tab);
 
     // 2. If SecondProvider is repointed to a different service URL, reopening MUST ask instead of guessing!
     st.config.native_agent.endpoints[1].base_url = "http://127.0.0.1:29999".into();
     assert!(
-        st.open_native_session(&project, id_recorded.into(), Some("shared-model".into())).is_err(),
+        st.open_native_session_sync(&project, id_recorded.into(), Some("shared-model".into())).is_err(),
         "repointed endpoint must not silently reopen"
     );
     assert!(
@@ -1760,7 +1829,7 @@ fn b17_recorded_endpoint_reopens_exact_service_and_ambiguous_or_repointed_histor
         "repointed endpoint must open the NativeEndpoint chooser"
     );
     st.menu = None;
-    st.pending_native_endpoint = None;
+    st.pending_native_endpoints.clear();
     st.config.native_agent.endpoints[1].base_url = ep2.base_url.clone();
 
     // 3. Legacy history with NO recorded endpoint when TWO endpoints offer `shared-model` MUST ask!
@@ -1769,7 +1838,7 @@ fn b17_recorded_endpoint_reopens_exact_service_and_ambiguous_or_repointed_histor
     rescan(&mut st);
     assert_eq!(st.sessions[st.by_id[id_legacy]].endpoint, None);
     assert!(
-        st.open_native_session(&project, id_legacy.into(), Some("shared-model".into())).is_err(),
+        st.open_native_session_sync(&project, id_legacy.into(), Some("shared-model".into())).is_err(),
         "ambiguous legacy history must not guess FirstProvider"
     );
     assert!(st.tabs.list.is_empty(), "must not open a tab on a guessed endpoint");
@@ -1833,7 +1902,14 @@ fn b18_b20_wide_saved_runner_rule_dropped_with_notice_and_replaced_mcp_server_in
     });
 
     let id = "ses_b18_b20_ui";
-    write_production_native_transcript(&roots, &project, id, &[("Init", "Ready")], "claude-sonnet-4-6");
+    write_production_native_transcript_for(
+        &roots,
+        &project,
+        id,
+        &[("Init", "Ready")],
+        "claude-sonnet-4-6",
+        Some(&st.config.native_agent.endpoints[0]),
+    );
     rescan(&mut st);
 
     let tab_id = st.open_native_session_sync(&project, id.into(), Some("claude-sonnet-4-6".into())).unwrap();
@@ -1933,12 +2009,13 @@ fn l4_open_copy_creates_fresh_native_session_with_effective_history_and_own_lock
     st.config.native_agent.endpoints.push(ep.clone());
 
     let orig_id = "ses_l4_orig";
-    let file = write_production_native_transcript(
+    let file = write_production_native_transcript_for(
         &roots,
         &project,
         orig_id,
         &[("Kept prompt", "Kept reply"), ("Undone secret", "Undone reply")],
         "claude-sonnet-4-6",
+        Some(&ep),
     );
     // Append a real native `cut` record at the exact byte offset of the second user message,
     // matching what production `History::cut` writes on undo.
@@ -1982,6 +2059,7 @@ fn l4_open_copy_creates_fresh_native_session_with_effective_history_and_own_lock
         std::thread::sleep(Duration::from_millis(10));
     }
     assert!(st.compact.copy_job.is_none());
+    st.drain_native_open_jobs();
     assert_eq!(st.tabs.list.len(), 1, "copy should open in a new native tab");
     let copy_tab = st.tabs.list[0].id;
     let copy_id = st.tabs.list[0].native.as_ref().unwrap().session.clone();
@@ -2417,7 +2495,14 @@ fn cause_b_b12_staged_undo_after_preview_blocks_final_dispatch() {
         ..Default::default()
     });
     let id = "ses_cb_b12_dispatch";
-    write_production_native_transcript(&roots, &project, id, &[("Initial", "Done")], "test-model");
+    write_production_native_transcript_for(
+        &roots,
+        &project,
+        id,
+        &[("Initial", "Done")],
+        "test-model",
+        Some(&st.config.native_agent.endpoints[0]),
+    );
     rescan(&mut st);
 
     let tab_id = st.open_native_session_sync(&project, id.into(), Some("test-model".into())).unwrap();
@@ -2468,7 +2553,14 @@ fn cause_c_blocker7_recycle_bin_restore_of_moved_session_reopens_exact_file_with
         ..Default::default()
     });
     let id = "ses_cause_c_b7";
-    let file_in_a = write_production_native_transcript(&roots, &dir_a, id, &[("Remember A", "Reply A")], "test-model");
+    let file_in_a = write_production_native_transcript_for(
+        &roots,
+        &dir_a,
+        id,
+        &[("Remember A", "Reply A")],
+        "test-model",
+        Some(&st.config.native_agent.endpoints[0]),
+    );
     let expected_dup_in_b = config::native_history(&roots, &dir_b, id);
     rescan(&mut st);
 
@@ -2521,7 +2613,14 @@ fn cause_c_blocker9_immediate_handover_from_moved_tab_and_compact_cli_load_use_m
         ..Default::default()
     });
     let id = "ses_cause_c_b9";
-    write_production_native_transcript(&roots, &dir_a, id, &[("Work in A", "Done in A")], "test-model");
+    write_production_native_transcript_for(
+        &roots,
+        &dir_a,
+        id,
+        &[("Work in A", "Done in A")],
+        "test-model",
+        Some(&st.config.native_agent.endpoints[0]),
+    );
     rescan(&mut st);
 
     let tab_id = st.open_native_session_sync(&dir_a, id.into(), Some("test-model".into())).unwrap();
@@ -2675,8 +2774,9 @@ fn cause_c_blocker10_blocker12_restore_old_saved_tab_after_move_and_url_path_cas
     );
 
     st.menu = None;
-    st.pending_native_endpoint = None;
+    st.pending_native_endpoints.clear();
     st.continue_in_folder(Instant::now(), id, &dir_a);
+    st.drain_native_open_jobs();
     assert!(st.native_tab_of(id).is_none(), "repointed path-case endpoint must NOT silently move");
     assert!(
         st.menu.as_ref().is_some_and(|(k, _)| *k == crate::state::MenuKind::NativeEndpoint),
@@ -2731,7 +2831,14 @@ fn cause_d_old_config_with_mixed_rules_disables_uncertain_without_deleting_or_to
 
     let mut st = AppState::new(Source::Real(roots.clone()), None, Default::default());
     let id_a = "ses_cause_d_mixed_a";
-    write_production_native_transcript(&roots, &folder_a, id_a, &[("Check", "Ok")], "test-model");
+    write_production_native_transcript_for(
+        &roots,
+        &folder_a,
+        id_a,
+        &[("Check", "Ok")],
+        "test-model",
+        Some(&st.config.native_agent.endpoints[0]),
+    );
     rescan(&mut st);
 
     let tab_id = st.open_native_session_sync(&folder_a, id_a.into(), Some("test-model".into())).unwrap();
@@ -2815,4 +2922,336 @@ fn l12_scrolled_details_scout_does_not_animate_and_surface_redraw_is_targeted() 
         "scrolled-away Details Scout icon must NOT register for animation"
     );
     assert!(st.tabs.activity.deadline_for_test(Instant::now(), true).is_none());
+}
+
+/// Step 2 (Blocker 1): Two competing restored native tabs needing an endpoint choice wait in
+/// `pending_native_endpoints`; cancelling the first keeps its draft for the next start and
+/// advances the picker to the second tab.
+#[test]
+fn step2_blocker1_competing_restored_tabs_wait_in_queue_and_cancel_keeps_draft() {
+    let (scratch, roots, mut st) = real_app("cs-step2-b1-queue");
+    let project = scratch.join("proj");
+    std::fs::create_dir_all(&project).unwrap();
+    let ep = config::Endpoint {
+        name: "QueueGW".into(),
+        base_url: "http://127.0.0.1:19101".into(),
+        format: config::NativeFormat::Anthropic,
+        models: vec![config::NativeModel { id: "test-model".into(), ..Default::default() }],
+        ..Default::default()
+    };
+    st.config.native_agent.endpoints.push(ep.clone());
+    let id_a = "ses_s2_b1_alpha";
+    let id_b = "ses_s2_b1_beta";
+    write_production_native_transcript_for(&roots, &project, id_a, &[("Alpha", "Reply A")], "test-model", Some(&ep));
+    write_production_native_transcript_for(&roots, &project, id_b, &[("Beta", "Reply B")], "test-model", Some(&ep));
+    rescan(&mut st);
+
+    let tab_a = st.open_native_session_sync(&project, id_a.into(), Some("test-model".into())).unwrap();
+    let tab_b = st.open_native_session_sync(&project, id_b.into(), Some("test-model".into())).unwrap();
+    st.tabs.get_mut(tab_a).unwrap().opencode_chat.as_mut().unwrap().text(Instant::now(), "Draft Alpha");
+    st.tabs.get_mut(tab_b).unwrap().opencode_chat.as_mut().unwrap().text(Instant::now(), "Draft Beta");
+    let saved = crate::resume_tabs::saved_text(&st.tabs);
+    st.close_tab_now(tab_b);
+    st.close_tab_now(tab_a);
+
+    // Repoint the endpoint so BOTH restored tabs require an explicit choice.
+    st.config.native_agent.endpoints[0].base_url = "http://127.0.0.1:19102".into();
+    crate::resume_tabs::restore_native_rows(&mut st, &saved);
+    assert_eq!(st.pending_native_endpoints.len(), 2, "both competing restored tabs must wait in the queue");
+    assert!(matches!(st.menu, Some((MenuKind::NativeEndpoint, _))));
+    let first_id = st.pending_native_endpoints.front().unwrap().session.clone();
+    let second_id = st.pending_native_endpoints[1].session.clone();
+    let (first_draft, second_draft) =
+        if first_id == id_a { ("Draft Alpha", "Draft Beta") } else { ("Draft Beta", "Draft Alpha") };
+
+    // Cancel the first picker: its tab + draft MUST be preserved for the next start, and the
+    // second queued tab's picker MUST open immediately.
+    st.menu = None;
+    st.cancel_native_endpoint_picker();
+    assert_eq!(st.pending_native_endpoints.len(), 1, "second tab remains queued after first cancel");
+    assert!(matches!(st.menu, Some((MenuKind::NativeEndpoint, _))), "second tab picker opens immediately");
+    assert!(
+        st.restore.kept_native_drafts().iter().any(|(sid, d)| sid == &first_id && d.as_deref() == Some(first_draft)),
+        "cancelling first restored tab must keep its entry and draft for next start: {:?}",
+        st.restore.kept_native_drafts()
+    );
+
+    // Accept the second picker: second tab opens with its draft intact.
+    st.menu = None;
+    st.choose_native_endpoint(crate::native_chat_tab::NATIVE_ENDPOINT_BASE);
+    assert!(st.pending_native_endpoints.is_empty());
+    let opened = st.native_tab_of(&second_id).expect("second restored tab opened after choosing endpoint");
+    assert_eq!(
+        opened.opencode_chat.as_ref().and_then(|p| p.draft()).map(|d| d.prompt.full),
+        Some(second_draft.to_owned()),
+        "second restored tab must preserve its draft"
+    );
+    let opened_id = opened.id;
+    st.close_tab_now(opened_id);
+}
+
+/// Step 2 (Blocker 2): Unreadable/corrupt history is refused (never guessed), legacy history
+/// without fingerprint asks even with one endpoint, `key_env` changes invalidate the fingerprint,
+/// and the recorded model in history wins over a stale caller model hint.
+#[test]
+fn step2_blocker2_unreadable_legacy_key_env_and_recorded_model_wins() {
+    let (scratch, roots, mut st) = real_app("cs-step2-b2-strict");
+    let project = scratch.join("proj");
+    std::fs::create_dir_all(&project).unwrap();
+    let ep = config::Endpoint {
+        name: "StrictGW".into(),
+        base_url: "http://127.0.0.1:19201".into(),
+        format: config::NativeFormat::Anthropic,
+        models: vec![
+            config::NativeModel { id: "model-recorded".into(), ..Default::default() },
+            config::NativeModel { id: "model-stale".into(), ..Default::default() },
+        ],
+        ..Default::default()
+    };
+    st.config.native_agent.endpoints.push(ep.clone());
+
+    // 1. Corrupt/unreadable file is REFUSED (no tab, no endpoint picker).
+    let id_corrupt = "ses_s2_b2_corrupt";
+    let corrupt_file = config::native_history(&roots, &project, id_corrupt);
+    std::fs::create_dir_all(corrupt_file.parent().unwrap()).unwrap();
+    std::fs::write(&corrupt_file, "{{{not-valid-jsonl\n").unwrap();
+    assert!(st.open_native_session_sync(&project, id_corrupt.into(), None).is_err());
+    assert!(st.tabs.list.is_empty());
+    assert!(st.menu.is_none(), "corrupt history must be refused, not offered an endpoint picker");
+
+    // 2. Legacy history with conversation records and NO endpoint fingerprint asks EVEN WITH 1 endpoint!
+    let id_legacy = "ses_s2_b2_legacy_single";
+    write_production_native_transcript(&roots, &project, id_legacy, &[("Hi", "Hello")], "model-recorded");
+    assert!(st.open_native_session_sync(&project, id_legacy.into(), None).is_err());
+    assert!(matches!(st.menu, Some((MenuKind::NativeEndpoint, _))), "legacy history must ask");
+    st.menu = None;
+    st.pending_native_endpoints.clear();
+
+    // 3. Recorded history model wins over stale caller `model_hint`, AND `key_env` change asks!
+    let id_rec = "ses_s2_b2_recorded";
+    write_production_native_transcript_for(
+        &roots,
+        &project,
+        id_rec,
+        &[("Turn 1", "Reply 1")],
+        "model-recorded",
+        Some(&ep),
+    );
+    let tab = st.open_native_session_sync(&project, id_rec.into(), Some("model-stale".into())).unwrap();
+    assert_eq!(
+        st.tabs.get(tab).unwrap().native.as_ref().unwrap().model,
+        "model-recorded",
+        "recorded history model must win over stale caller model_hint"
+    );
+    st.close_tab_now(tab);
+
+    // Changing `key_env` changes `identity_fingerprint()` so reopening MUST ask.
+    let fp_before = st.config.native_agent.endpoints[0].identity_fingerprint();
+    st.config.native_agent.endpoints[0].key_env = Some("ALT_API_KEY".into());
+    assert_ne!(fp_before, st.config.native_agent.endpoints[0].identity_fingerprint());
+    assert!(st.open_native_session_sync(&project, id_rec.into(), None).is_err());
+    assert!(matches!(st.menu, Some((MenuKind::NativeEndpoint, _))), "key_env change must ask");
+    st.menu = None;
+    st.pending_native_endpoints.clear();
+}
+
+/// Step 2 (Blocker 3): Restoring a saved native tab whose history file was deleted NEVER recreates
+/// a blank file under the old id, keeps its draft in recovery, and notifies the user. Only a
+/// demonstrably unwritten tab (`hasHistory: false`) may create fresh.
+#[test]
+fn step2_blocker3_deleted_saved_tab_never_recreates_blank_history_and_keeps_draft() {
+    let (scratch, roots, mut st) = real_app("cs-step2-b3-deleted");
+    let project = scratch.join("proj");
+    std::fs::create_dir_all(&project).unwrap();
+    let ep = config::Endpoint {
+        name: "DelGW".into(),
+        base_url: "http://127.0.0.1:19301".into(),
+        format: config::NativeFormat::Anthropic,
+        models: vec![config::NativeModel { id: "test-model".into(), ..Default::default() }],
+        ..Default::default()
+    };
+    st.config.native_agent.endpoints.push(ep.clone());
+    let id = "ses_s2_b3_deleted";
+    let file = write_production_native_transcript_for(
+        &roots,
+        &project,
+        id,
+        &[("Real turn", "Reply")],
+        "test-model",
+        Some(&ep),
+    );
+    rescan(&mut st);
+
+    let tab = st.open_native_session_sync(&project, id.into(), Some("test-model".into())).unwrap();
+    st.tabs.get_mut(tab).unwrap().opencode_chat.as_mut().unwrap().text(Instant::now(), "Unsent draft before delete");
+    let saved = crate::resume_tabs::saved_text(&st.tabs);
+    assert!(saved.contains("\"hasHistory\":true"), "saved tab must record hasHistory: true: {saved}");
+    st.close_tab_now(tab);
+
+    // Delete the history file from disk (simulating deletion in another window), then restore!
+    std::fs::remove_file(&file).unwrap();
+    crate::resume_tabs::restore_native_rows(&mut st, &saved);
+    assert!(st.tabs.list.is_empty(), "deleted session must NOT open a blank replacement tab");
+    assert!(!file.exists(), "deleted session history file must NEVER be recreated");
+    assert!(
+        st.restore
+            .kept_native_drafts()
+            .iter()
+            .any(|(sid, d)| sid == id && d.as_deref() == Some("Unsent draft before delete")),
+        "deleted session draft must be kept in restore recovery: {:?}",
+        st.restore.kept_native_drafts()
+    );
+
+    // Legacy saved tab snapshot (no `hasHistory` / `historyFile` fields) with missing file ALSO refuses!
+    st.restore.clear_kept_and_deferred();
+    let mut legacy_rows: serde_json::Value = serde_json::from_str(&saved).unwrap();
+    let row = legacy_rows[0].as_object_mut().unwrap();
+    row.remove("hasHistory");
+    row.remove("historyFile");
+    row.insert("session".into(), serde_json::json!("ses_s2_b3_legacy_missing"));
+    row.insert("draft".into(), serde_json::json!("Legacy draft"));
+    let legacy_saved = legacy_rows.to_string();
+    let legacy_file = config::native_history(&roots, &project, "ses_s2_b3_legacy_missing");
+    crate::resume_tabs::restore_native_rows(&mut st, &legacy_saved);
+    assert!(st.tabs.list.is_empty());
+    assert!(!legacy_file.exists(), "legacy snapshot with missing history must NOT create a blank file");
+    assert!(
+        st.restore
+            .kept_native_drafts()
+            .iter()
+            .any(|(sid, d)| sid == "ses_s2_b3_legacy_missing" && d.as_deref() == Some("Legacy draft")),
+        "legacy snapshot draft must be preserved in recovery: {:?}",
+        st.restore.kept_native_drafts()
+    );
+
+    // Genuinely unwritten new native tab (`hasHistory: false` written by production `saved_text`)
+    // restores cleanly with its draft!
+    st.restore.clear_kept_and_deferred();
+    let fresh_tab = st.open_native_agent_tab(&project).unwrap();
+    let fresh_id = st.tabs.get(fresh_tab).unwrap().native.as_ref().unwrap().session.clone();
+    st.tabs.get_mut(fresh_tab).unwrap().opencode_chat.as_mut().unwrap().text(Instant::now(), "Brand new unsent draft");
+    let unwritten_saved = crate::resume_tabs::saved_text(&st.tabs);
+    assert!(
+        unwritten_saved.contains("\"hasHistory\":false"),
+        "new unsent tab writes hasHistory:false: {unwritten_saved}"
+    );
+    st.close_tab_now(fresh_tab);
+    crate::resume_tabs::restore_native_rows(&mut st, &unwritten_saved);
+    let new_tab = st.native_tab_of(&fresh_id).expect("unwritten draft tab restores cleanly");
+    assert_eq!(
+        new_tab.opencode_chat.as_ref().and_then(|p| p.draft()).map(|d| d.prompt.full),
+        Some("Brand new unsent draft".to_owned())
+    );
+    let new_tab_id = new_tab.id;
+    st.close_tab_now(new_tab_id);
+}
+
+/// Step 2 (Blocker 4): A restored moved native session whose `native_origin` mark is gone uses
+/// its live session's `History::path()` for handover/summary/transcript lookup without ever
+/// reconstructing a nonexistent path in the moved folder.
+#[test]
+fn step2_blocker4_restored_moved_session_uses_live_history_path_without_native_origin() {
+    let (scratch, roots, mut st) = real_app("cs-step2-b4-live-path");
+    let dir_a = scratch.join("folder-a");
+    let dir_b = scratch.join("folder-b");
+    std::fs::create_dir_all(&dir_a).unwrap();
+    std::fs::create_dir_all(&dir_b).unwrap();
+    let ep = config::Endpoint {
+        name: "PathGW".into(),
+        base_url: "http://127.0.0.1:19401".into(),
+        format: config::NativeFormat::Anthropic,
+        models: vec![config::NativeModel { id: "test-model".into(), ..Default::default() }],
+        ..Default::default()
+    };
+    st.config.native_agent.endpoints.push(ep.clone());
+    let id = "ses_s2_b4_moved";
+    let file_in_a = write_production_native_transcript_for(
+        &roots,
+        &dir_a,
+        id,
+        &[("Context in A", "Reply A")],
+        "test-model",
+        Some(&ep),
+    );
+    let bogus_in_b = config::native_history(&roots, &dir_b, id);
+    // Simulate missing `native_origin` mark (e.g. restored from Recycle Bin) with folder = dir_b.
+    st.marks.set_folder(id, &file_in_a, &dir_b);
+    st.marks.save(&roots).unwrap();
+    assert_eq!(st.marks.native_origin(id), None);
+    rescan(&mut st);
+
+    let tab_id = st.open_native_session_sync(&dir_b, id.into(), Some("test-model".into())).unwrap();
+    assert_eq!(st.native_transcript(id).as_deref(), Some(file_in_a.as_path()));
+    let (prepared, _, _) = st.prepare_native_handover_source(id, Some(tab_id), None).unwrap();
+    assert_eq!(prepared.file, file_in_a, "handover source must use live History::path()");
+    assert_eq!(prepared.cwd, dir_b, "handover source must use moved effective folder B");
+    assert!(!bogus_in_b.exists(), "must never reconstruct or create a file in folder B");
+    st.close_tab_now(tab_id);
+}
+
+/// Step 2 (L11): Opening a 40 MB real native history runs off the window thread: `open_native_session`
+/// returns immediately with a responsive "Opening" tab and completes when the worker finishes.
+#[test]
+fn step2_l11_opening_40mb_native_history_does_not_hold_window_thread() {
+    use claude_switch_agent::fake::{self, FakeModel, Tokens};
+    use claude_switch_agent::{Config, Format, Prompt, Secret, Session};
+
+    let (scratch, roots, mut st) = real_app("cs-step2-l11-40mb");
+    let project = scratch.join("proj");
+    std::fs::create_dir_all(&project).unwrap();
+    let ep = config::Endpoint {
+        name: "BigGW".into(),
+        base_url: "http://127.0.0.1:19501".into(),
+        format: config::NativeFormat::Anthropic,
+        models: vec![config::NativeModel { id: "test-model".into(), ..Default::default() }],
+        ..Default::default()
+    };
+    st.config.native_agent.endpoints.push(ep.clone());
+
+    let id = "ses_s2_l11_40mb";
+    let file = config::native_history(&roots, &project, id);
+    std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+    let fake = FakeModel::start(vec![
+        fake::anthropic_turn(&["Ack 1"], &[], Tokens::default()),
+        fake::anthropic_turn(&["Ack 2"], &[], Tokens::default()),
+    ]);
+    let mut cfg = Config::new(Format::Anthropic, format!("{}/v1", fake.url), Secret::new("k"), "test-model");
+    cfg.cwd = project.clone();
+    cfg.claude_home = None;
+    cfg.endpoint_name = Some(ep.name.clone());
+    cfg.endpoint_id = Some(ep.identity_fingerprint());
+    let session = Session::open_file(id, cfg, &file, Arc::new(|| {})).unwrap();
+    // Write 2 real production turns with 21 MB prompts each -> >42 MB JSONL on disk.
+    let big_chunk = "A".repeat(21 * 1024 * 1024);
+    for _ in 0..2 {
+        let _ = session.send(Prompt::from(big_chunk.clone()));
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while !session.drain().iter().any(|e| matches!(e, claude_switch_agent::Event::Idle(_))) {
+            assert!(Instant::now() < deadline, "40 MB production turn timed out");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+    session.flush_results().unwrap();
+    drop(session);
+    drop(big_chunk);
+    let len = std::fs::metadata(&file).unwrap().len();
+    assert!(len >= 40 * 1024 * 1024, "expected >= 40 MB real production history, got {len}");
+
+    // Opening MUST return promptly on the window thread without reading the 40 MB file synchronously!
+    let t0 = Instant::now();
+    let tab_id = st.open_native_session(&project, id.into(), None).unwrap();
+    let elapsed = t0.elapsed();
+    assert!(
+        elapsed < Duration::from_millis(150),
+        "opening a 40 MB history must not hold the window thread (took {elapsed:?})"
+    );
+    assert_eq!(st.native_open_jobs.len(), 1, "open work must run in native_open_jobs worker");
+    let pane = st.tabs.get(tab_id).and_then(|t| t.opencode_chat.as_ref()).expect("Opening tab present");
+    assert_eq!(pane.status().link, crate::opencode_chat::types::LinkState::Connecting);
+
+    // Worker completes and installs the live session cleanly.
+    st.drain_native_open_jobs();
+    assert!(st.native_open_jobs.is_empty());
+    assert!(st.native_session(tab_id).is_some(), "40 MB history loaded into live session");
+    st.close_tab_now(tab_id);
 }

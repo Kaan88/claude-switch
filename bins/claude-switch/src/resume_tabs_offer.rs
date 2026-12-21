@@ -149,6 +149,8 @@ impl AppState {
             .chain(&self.restore.kept)
             .chain(&self.restore.deferred)
             .chain(self.autosave.carried())
+            .chain(self.pending_native_endpoints.iter().filter_map(|p| p.restore_entry.as_deref()))
+            .chain(self.native_open_jobs.iter().filter_map(|j| j.restore_entry.as_deref()))
             .cloned();
         super::autosave::union(own, offer.chain(rest))
     }

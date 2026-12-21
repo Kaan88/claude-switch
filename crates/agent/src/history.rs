@@ -158,6 +158,11 @@ impl Drop for WriterFile {
 }
 
 impl LockedWriter {
+    /// True when this handle owns a real OS exclusive lock (not the unsupported-FS fallback).
+    pub fn has_lock(&self) -> bool {
+        self._lock.is_some()
+    }
+
     /// Acquires ownership before the transcript is opened or modified.
     pub fn acquire(path: &Path) -> io::Result<Self> {
         Self::acquire_mode(path, lock_writer, true)
@@ -751,6 +756,17 @@ impl History {
         result
     }
 
+    /// The exact file path owned by this `History`.
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// True when this `History` holds a real OS exclusive writer lock (not read-only, closed,
+    /// or the unsupported-filesystem fallback).
+    pub fn has_exclusive_lock(&self) -> bool {
+        matches!(&self.state.lock().unwrap().writer, Writer::Active(w) if w.has_lock())
+    }
+
     /// Reads the conversation, opening read-only if another writer owns the file. Only the
     /// writer may create the file or separate a line cut short by a crash from the next record.
     pub fn open(
@@ -760,11 +776,57 @@ impl History {
         model: &str,
         redactor: crate::redact::Redactor,
     ) -> io::Result<(History, Conversation)> {
+        Self::open_mode(path, session_id, cwd, model, redactor, true, false)
+    }
+
+    /// Opens an existing history file without ever creating a new file on disk if it is missing
+    /// (Blocker 3).
+    pub fn open_existing(
+        path: &Path,
+        session_id: &str,
+        cwd: &Path,
+        model: &str,
+        redactor: crate::redact::Redactor,
+    ) -> io::Result<(History, Conversation)> {
+        Self::open_mode(path, session_id, cwd, model, redactor, false, false)
+    }
+
+    /// Opens an existing history file requiring a real OS exclusive writer lock (Blocker 6).
+    pub fn open_existing_strict(
+        path: &Path,
+        session_id: &str,
+        cwd: &Path,
+        model: &str,
+        redactor: crate::redact::Redactor,
+    ) -> io::Result<(History, Conversation)> {
+        Self::open_mode(path, session_id, cwd, model, redactor, false, true)
+    }
+
+    fn open_mode(
+        path: &Path,
+        session_id: &str,
+        cwd: &Path,
+        model: &str,
+        redactor: crate::redact::Redactor,
+        create: bool,
+        strict_lock: bool,
+    ) -> io::Result<(History, Conversation)> {
+        if !create && !path.is_file() {
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                format!("The session's history file is no longer on disk: {}", path.display()),
+            ));
+        }
         wait_for_close(path, CLOSE_WAIT);
+        if strict_lock {
+            let writer = LockedWriter::acquire_strict(path)?;
+            return Self::open_locked(path, session_id, cwd, model, Writer::Active(writer), redactor, create);
+        }
         match LockedWriter::acquire(path) {
-            Ok(writer) => Self::with_writer(path, session_id, cwd, model, writer, redactor),
+            Ok(writer) => Self::open_locked(path, session_id, cwd, model, Writer::Active(writer), redactor, create),
             Err(error) => {
-                match Self::open_locked(path, session_id, cwd, model, Writer::Busy(error.to_string()), redactor) {
+                match Self::open_locked(path, session_id, cwd, model, Writer::Busy(error.to_string()), redactor, false)
+                {
                     Err(read) if read.kind() == io::ErrorKind::NotFound => Err(error),
                     other => other,
                 }
@@ -783,7 +845,7 @@ impl History {
         if path != writer.path {
             return Err(io::Error::other("The writer belongs to a different session file."));
         }
-        Self::open_locked(path, session_id, cwd, model, Writer::Active(writer), redactor)
+        Self::open_locked(path, session_id, cwd, model, Writer::Active(writer), redactor, true)
     }
 
     fn open_locked(
@@ -793,11 +855,12 @@ impl History {
         model: &str,
         writer: Writer,
         redactor: crate::redact::Redactor,
+        create: bool,
     ) -> io::Result<(History, Conversation)> {
         let active = matches!(writer, Writer::Active(_));
         let mut file = if active {
             // Older writers can still append without the lock. The OS must choose EOF at write time.
-            OpenOptions::new().read(true).append(true).create(true).open(path)?
+            OpenOptions::new().read(true).append(true).create(create).open(path)?
         } else {
             File::open(path)?
         };
