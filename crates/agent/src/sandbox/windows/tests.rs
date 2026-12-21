@@ -1436,7 +1436,7 @@ fn verify_installation_argv_avoids_nested_quotes_and_preserves_unicode() {
     }
     let decoded_bytes = base64::engine::general_purpose::STANDARD.decode(&argv[4]).unwrap();
     assert_eq!(decoded_bytes.len() % 2, 0);
-    let units: Vec<u16> = decoded_bytes.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
+    let units: Vec<u16> = decoded_bytes.as_chunks::<2>().0.iter().map(|&c| u16::from_le_bytes(c)).collect();
     let decoded = String::from_utf16(&units).unwrap();
     assert!(decoded.contains(r"..\private şifre\secret.txt"), "UTF-16LE script must preserve Turkish Unicode");
     assert!(!decoded.contains("%ERRORLEVEL%"), "must not rely on cmd.exe parse-time %ERRORLEVEL%");
