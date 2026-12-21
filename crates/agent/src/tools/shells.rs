@@ -107,6 +107,8 @@ pub(crate) struct Background {
     call: String,
     launch: OnceLock<String>,
     destination: Mutex<Option<Weak<Shells>>>,
+    /// True only when handed over into another conversation (`handover_to`), not a same-file replacement.
+    imported: AtomicBool,
     transferred_read: AtomicUsize,
     /// Number of saved user submissions required to lift Stop for this run.
     resume_at: AtomicU64,
@@ -336,6 +338,7 @@ impl Background {
             call: call.to_owned(),
             launch: OnceLock::new(),
             destination: Mutex::default(),
+            imported: AtomicBool::new(false),
             transferred_read: AtomicUsize::new(0),
             resume_at: AtomicU64::new(0),
             started_ms: now_ms(),
@@ -643,7 +646,7 @@ impl Background {
             let mut capture = capture.lock().unwrap();
             let pending = capture.pending(&keys, running);
             let complete_log = saved.as_ref().is_none_or(|p| p.end() <= capture.total());
-            let here = self.destination.lock().unwrap().is_none();
+            let here = !self.imported.load(Ordering::Acquire);
             if complete_log
                 && here
                 && let Some((text, to)) = capture.try_preview_at(read, filter, pending)
@@ -878,7 +881,7 @@ impl Shells {
     fn save_work(&self, item: &Background, checkpoint: bool) {
         if let Some(store) = self.store.get() {
             let mut record = item.record(store.answered().offset(item.id()), checkpoint);
-            if item.destination.lock().unwrap().is_some() {
+            if item.imported.load(Ordering::Acquire) {
                 record.call.clear();
                 record.launch = None;
                 record.capture = None;
@@ -950,7 +953,7 @@ impl Shells {
             .iter()
             .filter(|b| {
                 (b.call().is_empty()
-                    || b.destination.lock().unwrap().is_some()
+                    || b.imported.load(Ordering::Acquire)
                     || b.launch.get().map_or_else(|| scan.calls.contains(b.call()), |id| scan.launches.contains(id)))
                     && (delivery != Delivery::Automatic || !self.paused(b))
                     && !scan.told.contains(b.id())
@@ -1098,8 +1101,36 @@ impl Shells {
         running
     }
 
+    /// Redirects running commands to a replacement session on the same history file.
+    /// Keeps launch identity, capture references, and read offsets intact.
+    pub(crate) fn redirect_running(&self, cx: &Context, running: Vec<Arc<Background>>) {
+        let target = &cx.shells;
+        target.next.fetch_max(self.next.load(Ordering::Relaxed), Ordering::Relaxed);
+        if running.is_empty() {
+            return;
+        }
+        let mut source = self.list.lock().unwrap();
+        let mut dest = target.list.lock().unwrap();
+        for b in running {
+            if let Some(capture) = &b.capture {
+                capture.lock().unwrap().hand_over(&cx.command_output);
+            }
+            if let Some(preview) = b.saved_preview.lock().unwrap().as_mut() {
+                preview.hide(&cx.command_output);
+            }
+            *b.destination.lock().unwrap() = Some(Arc::downgrade(target));
+            *b.hide.lock().unwrap() = target.keeps_out();
+            source.retain(|old| !Arc::ptr_eq(old, &b));
+            dest.push(b);
+        }
+        drop(dest);
+        drop(source);
+        target.notify();
+    }
+
     /// The source gate is still held. Redirect existing waiters only after the
     /// destination saved every record, so a failed handover leaves them intact.
+    /// Marks each handed-over command as imported from another conversation.
     pub(crate) fn adopt_running(&self, cx: &Context, running: Vec<Arc<Background>>) {
         let target = &cx.shells;
         let answered = self.store.get().map(crate::store::Store::answered);
@@ -1122,6 +1153,7 @@ impl Shells {
             }
             let resume = if self.paused(&b) { target.users() + 1 } else { 0 };
             b.resume_at.store(resume, Ordering::Release);
+            b.imported.store(true, Ordering::Release);
             *b.destination.lock().unwrap() = Some(Arc::downgrade(target));
             *b.hide.lock().unwrap() = target.keeps_out();
             source.retain(|old| !Arc::ptr_eq(old, &b));

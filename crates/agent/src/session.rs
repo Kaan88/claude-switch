@@ -1574,10 +1574,9 @@ impl Session {
                 return Err(error);
             }
         };
-        // Hand running commands over while next.state.quiet is still true and source is sealed,
-        // so target.notify() refreshes panels without waking before the window installs the gate,
-        // and any command that finishes during replacement redirects cleanly to `next`.
-        shells.adopt_running(next.inner.tools.context(), running_shells);
+        // Redirect running commands on the same history file while next.state.quiet is still true
+        // and source is sealed, keeping launch identity, capture references, and read offsets.
+        shells.redirect_running(next.inner.tools.context(), running_shells);
         next.inner.state.lock().unwrap().quiet = quiet;
         *sealed = true;
         state.closed = true;
