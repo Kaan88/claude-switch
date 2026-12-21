@@ -660,19 +660,27 @@ impl Rules {
                     match target {
                         RedirectTarget::Discard => {}
                         RedirectTarget::Dynamic(_) => {
-                            return Some("Redirects output to an unresolved path.".into());
+                            if !self.auto {
+                                return Some("Redirects output to an unresolved path.".into());
+                            }
                         }
                         RedirectTarget::Path { text, cwd_hint } => {
                             let eff_cwd = effective_cwd(cwd, cwd_hint, shell, env);
                             let base_dir = match eff_cwd.as_deref() {
                                 Some(dir) => dir,
                                 None if !Path::new(text).is_absolute() && !text.starts_with('~') => {
-                                    return Some("Redirects output to an unresolved path.".into());
+                                    if !self.auto {
+                                        return Some("Redirects output to an unresolved path.".into());
+                                    }
+                                    continue;
                                 }
                                 None => cwd,
                             };
                             let Some(expanded) = path_policy::expand_shell_path(text, shell, base_dir, env) else {
-                                return Some("Redirects output to an unresolved path.".into());
+                                if !self.auto {
+                                    return Some("Redirects output to an unresolved path.".into());
+                                }
+                                continue;
                             };
                             if let Some(label) =
                                 path_policy::match_private(base_dir, &expanded, &extra_private, &[], env)
@@ -683,7 +691,12 @@ impl Rules {
                             let full_str = full.to_string_lossy();
                             let Some((root, rel)) = path_policy::inside_allowed(cwd, &self.allowed_folders, &full_str)
                             else {
-                                return Some("Redirects output outside the working folder.".into());
+                                // In auto mode the OS sandbox enforces outside write confinement;
+                                // outside auto mode (e.g. Allow all tools) an outside redirect asks.
+                                if !self.auto {
+                                    return Some("Redirects output outside the working folder.".into());
+                                }
+                                continue;
                             };
                             if let Some(prot) = path_policy::match_protected_relative(&rel) {
                                 return Some(format!("Redirects output to a protected file ({prot})."));
