@@ -292,6 +292,9 @@ impl AppState {
     pub(crate) fn native_rules(&self, folder: &Path, native: &NativeTab) -> claude_switch_agent::rules::Rules {
         let (commands, paths) = self.config.native_agent.rules_for(folder);
         let mut rules = claude_switch_agent::rules::Rules::new(&commands, &paths, native.edits);
+        for prefix in self.config.native_agent.outside_sandbox_rules_for(folder) {
+            rules.add_outside_command(&prefix);
+        }
         rules.auto = native.auto
             && matches!(
                 claude_switch_agent::sandbox::cached_availability(),
@@ -363,6 +366,7 @@ impl AppState {
         let mut added = false;
         for (id, live) in &self.native_lives {
             let saved = std::mem::take(&mut *live.meter.always.lock().unwrap());
+            let saved_outside = std::mem::take(&mut *live.meter.always_outside.lock().unwrap());
             let Some(folder) = self.tabs.get(*id).and_then(|t| t.folder.as_ref()).and_then(|f| f.to_str()) else {
                 continue;
             };
@@ -374,6 +378,19 @@ impl AppState {
                         self.config.native_agent.rules.push(rule);
                         added = true;
                     }
+                }
+            }
+            for pattern in saved_outside {
+                if claude_switch_agent::rules::is_shell_or_interpreter_prefix(&pattern) {
+                    continue;
+                }
+                let rule = claude_switch_core::config::NativeOutsideRule {
+                    folder: Some(folder.to_owned()),
+                    pattern,
+                };
+                if !self.config.native_agent.outside_sandbox_rules.contains(&rule) {
+                    self.config.native_agent.outside_sandbox_rules.push(rule);
+                    added = true;
                 }
             }
         }

@@ -91,6 +91,8 @@ pub struct Meter {
     /// What "Always" saved since the window last looked: command prefixes (`true`) or path
     /// globs, already in the session's rules; the window keeps them in Settings.
     pub always: Mutex<Vec<(bool, Vec<String>)>>,
+    /// Separate "always run outside the sandbox" command prefixes saved from refusal cards (C2).
+    pub always_outside: Mutex<Vec<String>>,
     /// The model and effort the picker chose; the window moves the tab to it once its turn is
     /// over.
     pub switch: Mutex<Option<ModelRef>>,
@@ -279,6 +281,8 @@ struct Inner {
     pictures: BTreeMap<String, Vec<claude_switch_core::transcript::Picture>>,
     /// The questions of each call shown as a form, by call id.
     forms: std::collections::HashMap<AskKey, Vec<Question>>,
+    /// Call IDs of active refusal cards whose "Always" saves an outside-sandbox prefix rule (C2).
+    outside_asks: std::collections::HashSet<String>,
     ask_revision: u64,
     /// The custom commands of `~/.claude/commands` and the folder's `.claude/commands`, read when
     /// the tab opens and after each turn.
@@ -443,6 +447,7 @@ impl NativePort {
             live: Vec::new(),
             running: Vec::new(),
             forms: Default::default(),
+            outside_asks: Default::default(),
             ask_revision: 0,
             pictures: BTreeMap::new(),
             early: Vec::new(),
@@ -705,9 +710,25 @@ impl Inner {
     }
 
     /// "Always" for call `id`: what its card offered to save goes into the session's rules now and
-    /// to the window, which keeps it in Settings.
-    fn always(&self, ask: PermissionAsk) {
+    /// to the window, which keeps it in Settings. Outside-sandbox refusal cards save strictly to
+    /// the separate outside-sandbox rule list, never to ordinary allow rules (C2).
+    fn always(&mut self, ask: PermissionAsk) {
         if ask.save.is_empty() {
+            return;
+        }
+        if self.outside_asks.remove(&ask.key.id) {
+            let mut saved = Vec::new();
+            {
+                let mut rules = self.session.rules().write().unwrap();
+                for pattern in &ask.save {
+                    if rules.add_outside_command(pattern) {
+                        saved.push(pattern.clone());
+                    }
+                }
+            }
+            if !saved.is_empty() {
+                self.meter.always_outside.lock().unwrap().extend(saved);
+            }
             return;
         }
         let command = ask.action == "bash";
@@ -754,15 +775,24 @@ impl Inner {
             }
             return;
         }
-        let auto_outside_windows = cfg!(windows)
-            && name == claude_switch_agent::tools::bash::NAME
+        let auto_outside = name == claude_switch_agent::tools::bash::NAME
             && claude_switch_agent::tools::bash::outside(&input)
             && self.session.rules().read().unwrap().auto;
-        let save = if masked || subagent.is_some() || auto_outside_windows {
+        let save = if masked || subagent.is_some() {
             // A subagent's card offers no Always: the rule would be the tab's, decided on a
-            // call the user may not be reading closely. On Windows, a saved rule cannot
-            // authorize leaving the sandbox in auto mode, so offer Once / For this session only.
+            // call the user may not be reading closely.
             Vec::new()
+        } else if auto_outside {
+            // C2: a refusal card offers "Always run outside the sandbox" for one non-shell prefix,
+            // stored separately from ordinary allow rules.
+            let prefixes = claude_switch_agent::rules::Rules::would_save_outside(
+                claude_switch_agent::command_safety::Shell::here(),
+                &input,
+            );
+            if !prefixes.is_empty() {
+                self.outside_asks.insert(id.clone());
+            }
+            prefixes
         } else {
             claude_switch_agent::rules::Rules::would_save(
                 self.session.cwd(),
@@ -974,15 +1004,19 @@ impl Inner {
                     None => Answer::Reject,
                 };
                 let policy = (card.action == "bash").then_some(card.message.as_deref()).flatten();
+                let mut save_always = false;
                 let accepted = if key.session == self.session.id() {
                     self.session.answer_card(&key.id, policy, answer, || {
-                        if decision == Decision::Always {
-                            self.always(card.clone());
-                        }
+                        save_always = decision == Decision::Always;
                     })
                 } else {
                     self.session.answer_child_card(&key.session, &key.id, policy, answer)
                 };
+                if save_always {
+                    self.always(card.clone());
+                } else if accepted {
+                    self.outside_asks.remove(&key.id);
+                }
                 if accepted {
                     self.remove_answered(&key.session, &key.id);
                 } else {
@@ -1504,6 +1538,9 @@ impl Inner {
             if let Some(label) = label
                 && ask.message.as_deref() != Some(label)
             {
+                if !label.contains("outside the sandbox") && self.outside_asks.remove(&ask.key.id) {
+                    ask.save.clear();
+                }
                 ask.message = Some(label.to_owned());
                 self.ask_revision += 1;
                 ask.key.revision = self.ask_revision;

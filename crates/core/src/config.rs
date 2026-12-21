@@ -43,7 +43,8 @@ pub use coordination::{sync_workers, usage_enabled, usage_permit, usage_permit_u
 pub use idle_tabs::{IdleTabs, SLEEP_CHOICES};
 pub use native_agent::{
     AllowedMcp, BROWSE_READING, COLD_CHOICES, EFFORTS as NATIVE_EFFORTS, Endpoint, Format as NativeFormat,
-    McpServer as NativeMcpServer, Model as NativeModel, NativeAgent, Rule as NativeRule, RuleKind as NativeRuleKind,
+    McpServer as NativeMcpServer, Model as NativeModel, NativeAgent, OutsideRule as NativeOutsideRule,
+    Rule as NativeRule, RuleKind as NativeRuleKind,
     SearchKind, SearchProvider, browse_plain, browse_server, chatgpt_secret, find_browse, is_browse, native_history,
     opencode_mcp, project_mcp, search_secret, valid_env,
 };

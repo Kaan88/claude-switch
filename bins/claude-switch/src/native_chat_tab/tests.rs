@@ -3044,3 +3044,38 @@ fn extra_writable_folders_default_empty_validate_and_sync_to_live_tabs() {
     assert!(st.config.native_agent.auto_writable.is_empty());
     assert!(st.native_lives[&id].rules.read().unwrap().auto_writable.is_empty());
 }
+
+#[test]
+fn outside_sandbox_rules_save_separately_sync_across_tabs_and_remove_cleanly() {
+    use claude_switch_agent::command_safety::Shell;
+    let _sb = claude_switch_agent::sandbox::testing::SandboxOverride::availability(
+        claude_switch_agent::sandbox::Availability::Ready,
+    );
+    let model = FakeModel::start(Vec::new());
+    let mut st = AppState::new(Source::Demo, None, Default::default());
+    st.config.native_agent.endpoints = vec![endpoint(&model.url)];
+    let dir = folder("outside-rules-tab");
+    let a = st.open_native_agent_tab(&dir, None, None).unwrap();
+    let b = st.open_native_agent_tab(&dir, None, None).unwrap();
+    st.toggle_native_auto(a);
+    st.toggle_native_auto(b);
+
+    let win_ci = serde_json::json!({"command": "windows-ci --wait test", "outside_sandbox": true});
+    assert!(!st.native_lives[&b].rules.read().unwrap().allows(&dir, Shell::here(), "Bash", &win_ci));
+
+    // Clicking Always on a refusal card pushes to meter.always_outside (never meter.always).
+    st.native_lives[&a].meter.always_outside.lock().unwrap().push("windows-ci".into());
+    st.native_lives[&a].meter.always_outside.lock().unwrap().push("powershell".into());
+    st.check_native_points(Instant::now());
+
+    // Stored separately from ordinary allow rules, and shells/interpreters are filtered out.
+    assert!(st.config.native_agent.rules.is_empty(), "ordinary rules must stay empty");
+    assert_eq!(st.config.native_agent.outside_sandbox_rules.len(), 1);
+    assert_eq!(st.config.native_agent.outside_sandbox_rules[0].pattern, "windows-ci");
+    assert!(st.native_lives[&b].rules.read().unwrap().allows(&dir, Shell::here(), "Bash", &win_ci));
+
+    // Removing the rule in Settings revokes it across open tabs at once.
+    st.config.native_agent.outside_sandbox_rules.clear();
+    st.sync_native_rules();
+    assert!(!st.native_lives[&b].rules.read().unwrap().allows(&dir, Shell::here(), "Bash", &win_ci));
+}

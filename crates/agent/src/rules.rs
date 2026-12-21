@@ -88,6 +88,8 @@ impl Drop for RulesWrite<'_> {
 #[derive(Debug, Clone, Default)]
 pub struct Rules {
     commands: Vec<Vec<String>>,
+    /// Separate saved prefixes that may run outside auto mode's sandbox (never shells/interpreters).
+    outside_commands: Vec<Vec<String>>,
     paths: Vec<(String, GlobMatcher)>,
     /// Write and Edit run unasked anywhere inside the tab's folder (the tab's own switch).
     pub folder_edits: bool,
@@ -211,6 +213,31 @@ pub fn valid_path(glob: &str) -> bool {
     globset::Glob::new(&glob.replace('\\', "/")).is_ok()
 }
 
+/// Additional Windows/host shells and script hosts that must never get a saved
+/// "always run outside the sandbox" prefix.
+const EXTRA_OUTSIDE_BLOCKED_RUNNERS: &[&str] = &[
+    "wscript",
+    "cscript",
+    "mshta",
+    "rundll32",
+    "regsvr32",
+    "wsl",
+    "git-bash",
+    "mintty",
+    "conhost",
+    "wt",
+    "pwsh-preview",
+];
+
+/// Whether a command prefix names a shell, interpreter, or generic command runner as such,
+/// which must NEVER be saved as an "always run outside the sandbox" rule (C2).
+pub fn is_shell_or_interpreter_prefix(prefix: &str) -> bool {
+    let words = split(prefix);
+    let Some(program) = words.first() else { return true };
+    let name = program_name(program);
+    RUNNERS.contains(&name.as_str()) || EXTRA_OUTSIDE_BLOCKED_RUNNERS.contains(&name.as_str())
+}
+
 /// Whether a command prefix would let anything run: a program that runs whatever it is given,
 /// with nothing after it that says what (`python`, `bash -c`).
 pub fn runs_anything(prefix: &str) -> bool {
@@ -253,6 +280,22 @@ impl Rules {
         }
     }
 
+    /// Adds a separate "always run outside the sandbox" command prefix (C2).
+    /// Returns `false` and ignores shells, interpreters, and empty prefixes.
+    pub fn add_outside_command(&mut self, prefix: &str) -> bool {
+        if is_shell_or_interpreter_prefix(prefix) {
+            return false;
+        }
+        let words = split(prefix);
+        if words.is_empty() {
+            return false;
+        }
+        if !self.outside_commands.contains(&words) {
+            self.outside_commands.push(words);
+        }
+        true
+    }
+
     pub fn add_path(&mut self, glob: &str) {
         let glob = glob.trim().replace('\\', "/");
         if glob.is_empty() || self.paths.iter().any(|(g, _)| *g == glob) {
@@ -277,13 +320,26 @@ impl Rules {
         match name {
             bash::NAME => {
                 let Some(script) = input["command"].as_str() else { return false };
-                // A saved command cannot authorize leaving the Windows sandbox.
-                if cfg!(windows) && self.auto && bash::outside(input) {
-                    return false;
-                }
                 let checked = command_safety::check(shell, script);
                 if checked.dangerous {
                     return false;
+                }
+                // In auto mode with `outside_sandbox: true`, ordinary allow rules NEVER authorize
+                // leaving the Windows sandbox; only an explicit separate outside-sandbox rule
+                // (never for shells or interpreters) can authorize it (C2).
+                if self.auto && bash::outside(input) {
+                    if let Some(commands) = &checked.commands
+                        && !commands.is_empty()
+                        && commands.iter().all(|words| {
+                            !words.first().is_none_or(|p| is_shell_or_interpreter_prefix(p))
+                                && self.outside_commands.iter().any(|prefix| starts_with(shell, words, prefix))
+                        })
+                    {
+                        return true;
+                    }
+                    if cfg!(windows) {
+                        return false;
+                    }
                 }
                 // Auto mode reads the plain commands when it can, and otherwise every word of the
                 // script (a redirection, say), so a program that leaves the sandbox always asks.
@@ -327,6 +383,26 @@ impl Rules {
                 .iter()
                 .any(|t| name.strip_prefix(t.as_str()).is_some_and(|rest| rest.is_empty() || rest.starts_with("__"))),
         }
+    }
+
+    /// What "Always run outside the sandbox" would save from a refusal card: exactly one
+    /// non-shell, non-interpreter command prefix (e.g. `windows-ci`, `linux-ci`, `cargo test`).
+    /// Empty for dangerous commands, compound pipelines, shells, or interpreters (C2).
+    pub fn would_save_outside(shell: Shell, input: &Value) -> Vec<String> {
+        if !bash::outside(input) {
+            return Vec::new();
+        }
+        let Some(script) = input["command"].as_str() else { return Vec::new() };
+        let checked = command_safety::check(shell, script);
+        let Some(commands) = checked.commands.filter(|c| !checked.dangerous && c.len() == 1) else {
+            return Vec::new();
+        };
+        let words = &commands[0];
+        if words.first().is_none_or(|p| is_shell_or_interpreter_prefix(p)) {
+            return Vec::new();
+        }
+        let prefix = join(&prefix_of(words));
+        if is_shell_or_interpreter_prefix(&prefix) { Vec::new() } else { vec![prefix] }
     }
 
     /// What "Always" would save for this call: command prefixes or a path glob. Empty when no
@@ -722,5 +798,50 @@ mod tests {
         assert!(ok("src/x.rs"));
         assert!(!ok(".mcp.json") && !ok(".claude/commands/x.md") && !ok(".Claude/agents/a.md"));
         assert!(!ok(".agents/skills/x/SKILL.md") && ok(".agentsx/y.md"));
+    }
+
+    #[test]
+    fn outside_sandbox_prefix_rules_are_separate_and_never_allow_shells_or_interpreters() {
+        let cwd = dir("outside-rules");
+        let shell = Shell::here();
+        let win_ci = json!({"command": "windows-ci --wait test -p claude-switch-agent", "outside_sandbox": true});
+        let lin_ci = json!({"command": "linux-ci --wait test -p claude-switch-agent", "outside_sandbox": true});
+
+        // Refusal card proposes one prefix for non-shell tools.
+        assert_eq!(Rules::would_save_outside(shell, &win_ci), vec!["windows-ci"]);
+        assert_eq!(Rules::would_save_outside(shell, &lin_ci), vec!["linux-ci"]);
+
+        // Shells, interpreters, and compound commands NEVER get an outside-sandbox prefix.
+        for blocked in [
+            "powershell -Command echo hi",
+            "pwsh -Command echo hi",
+            "cmd /c echo hi",
+            "bash -c 'echo hi'",
+            "sh -c 'echo hi'",
+            "python script.py",
+            "python3 -c 'print(1)'",
+            "node app.js",
+            "ruby run.rb",
+            "perl run.pl",
+            "wscript a.vbs",
+            "windows-ci --wait test && linux-ci --wait test",
+        ] {
+            let input = json!({"command": blocked, "outside_sandbox": true});
+            assert!(Rules::would_save_outside(shell, &input).is_empty(), "must refuse {blocked}");
+        }
+
+        // Ordinary allow rules do NOT authorize leaving the Windows sandbox; only the separate
+        // outside-sandbox list does, and add_outside_command refuses shells/interpreters too.
+        let mut rules = Rules::new(&["windows-ci".into()], &[], false);
+        rules.auto = true;
+        #[cfg(windows)]
+        assert!(!rules.allows(&cwd, shell, "Bash", &win_ci), "ordinary rule must not authorize outside_sandbox");
+
+        assert!(!rules.add_outside_command("powershell"));
+        assert!(!rules.add_outside_command("python"));
+        assert!(!rules.add_outside_command("bash -c"));
+        assert!(rules.add_outside_command("windows-ci"));
+        assert!(rules.allows(&cwd, shell, "Bash", &win_ci));
+        assert!(!rules.allows(&cwd, shell, "Bash", &lin_ci));
     }
 }

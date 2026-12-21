@@ -61,6 +61,9 @@ const MODEL: u32 = 20;
 /// A saved rule's Remove: `RULE + its place`, for the first `SHOWN_RULES`.
 const RULE: u32 = 13700;
 const SHOWN_RULES: usize = 300;
+/// A saved "always run outside the sandbox" rule's Remove: `OUTSIDE_RULE + its place`.
+const OUTSIDE_RULE: u32 = 14050;
+const SHOWN_OUTSIDE_RULES: usize = 300;
 /// An MCP server's rows: `MCP_FIRST + MCP_STRIDE * place + part`, up to `SHOWN_MCP`.
 const MCP_FIRST: u32 = 14400;
 const MCP_STRIDE: u32 = 10;
@@ -974,21 +977,46 @@ fn rule_rows(st: &AppState) -> Vec<Row> {
     let mut rows = vec![Row::header("Saved rules")];
     if rules.is_empty() {
         rows.push(Row::header("None yet: Always on a question saves one here"));
+    } else {
+        for (i, r) in rules.iter().enumerate().take(SHOWN_RULES) {
+            let what = match r.kind {
+                NativeRuleKind::Command => format!("Commands starting with {}", r.pattern),
+                NativeRuleKind::Path => format!("Edits of {}", r.pattern),
+            };
+            let place = match &r.folder {
+                Some(f) => format!("In {f}"),
+                None => "In every folder".to_owned(),
+            };
+            rows.push(Row::action(RULE + i as u32, what, "Remove").help(place));
+        }
+        if rules.len() > SHOWN_RULES {
+            rows.push(Row::header(format!("{} more not shown", rules.len() - SHOWN_RULES)));
+        }
+    }
+    rows.extend(outside_rule_rows(st));
+    rows
+}
+
+/// Separate saved rules allowing specific non-shell prefixes outside auto mode's sandbox (C2).
+fn outside_rule_rows(st: &AppState) -> Vec<Row> {
+    let outside = &st.config.native_agent.outside_sandbox_rules;
+    let mut rows = vec![Row::header("Always run outside the sandbox")];
+    if outside.is_empty() {
+        rows.push(Row::header(
+            "None yet — created only by clicking Always on a sandbox refusal card (never for shells or interpreters).",
+        ));
         return rows;
     }
-    for (i, r) in rules.iter().enumerate().take(SHOWN_RULES) {
-        let what = match r.kind {
-            NativeRuleKind::Command => format!("Commands starting with {}", r.pattern),
-            NativeRuleKind::Path => format!("Edits of {}", r.pattern),
-        };
+    for (i, r) in outside.iter().enumerate().take(SHOWN_OUTSIDE_RULES) {
+        let what = format!("Commands starting with {} (outside sandbox)", r.pattern);
         let place = match &r.folder {
             Some(f) => format!("In {f}"),
             None => "In every folder".to_owned(),
         };
-        rows.push(Row::action(RULE + i as u32, what, "Remove").help(place));
+        rows.push(Row::action(OUTSIDE_RULE + i as u32, what, "Remove").help(place));
     }
-    if rules.len() > SHOWN_RULES {
-        rows.push(Row::header(format!("{} more not shown", rules.len() - SHOWN_RULES)));
+    if outside.len() > SHOWN_OUTSIDE_RULES {
+        rows.push(Row::header(format!("{} more not shown", outside.len() - SHOWN_OUTSIDE_RULES)));
     }
     rows
 }
@@ -1089,6 +1117,15 @@ pub(super) fn apply(st: &mut AppState, id: u32, value: Option<Value>) {
                 return;
             }
             st.config.native_agent.rules.remove(i);
+            save(st);
+            st.sync_native_rules();
+        }
+        (id, None) if (OUTSIDE_RULE..OUTSIDE_RULE + SHOWN_OUTSIDE_RULES as u32).contains(&id) => {
+            let i = (id - OUTSIDE_RULE) as usize;
+            if i >= st.config.native_agent.outside_sandbox_rules.len() {
+                return;
+            }
+            st.config.native_agent.outside_sandbox_rules.remove(i);
             save(st);
             st.sync_native_rules();
         }
