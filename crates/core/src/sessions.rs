@@ -240,17 +240,13 @@ fn read_inner(file: &Path, stamp: Stamp, lines: &Lines) -> Option<(Session, Titl
             _ => {}
         }
     }
-    let (mut cwd, mut branch, mut entrypoint, mut model, mut endpoint, mut endpoint_id) =
-        (None::<String>, None::<String>, None::<String>, None::<String>, None::<String>, None::<String>);
-    let is_native_id = id.starts_with("ses_");
+    let (mut cwd, mut branch, mut entrypoint, mut model) =
+        (None::<String>, None::<String>, None::<String>, None::<String>);
     for line in lines.iter().rev() {
         let needed = (!is_session || cwd.is_none()) && contains(line, b"\"cwd\"")
             || (!is_session || entrypoint.is_none()) && contains(line, b"\"entrypoint\"")
-            || (!is_session || branch.is_none())
-                && (contains(line, b"\"gitBranch\"") || contains(line, b"\"initial-environment\""))
-            || model.is_none() && contains(line, b"\"model\"")
-            || endpoint.is_none() && contains(line, b"\"nativeEndpoint\"")
-            || endpoint_id.is_none() && contains(line, b"\"nativeEndpointId\"");
+            || (!is_session || branch.is_none()) && contains(line, b"\"gitBranch\"")
+            || model.is_none() && contains(line, b"\"model\"");
         if !needed {
             continue;
         }
@@ -269,25 +265,14 @@ fn read_inner(file: &Path, stamp: Stamp, lines: &Lines) -> Option<(Session, Titl
         };
         take(&mut cwd, "cwd");
         take(&mut branch, "gitBranch");
-        if branch.is_none() && kind == Some("native-agent") && str_field(&v, "op") == Some("initial-environment") {
-            branch = str_field(&v, "branch").map(str::to_string);
-        }
         take(&mut entrypoint, "entrypoint");
-        take(&mut endpoint, "nativeEndpoint");
-        take(&mut endpoint_id, "nativeEndpointId");
         if model.is_none()
             && kind == Some("assistant")
             && let Some(m) = v["message"]["model"].as_str().filter(|s| !s.is_empty())
         {
             model = Some(m.to_owned());
         }
-        if is_session
-            && cwd.is_some()
-            && entrypoint.is_some()
-            && branch.is_some()
-            && model.is_some()
-            && (!is_native_id || (endpoint.is_some() && endpoint_id.is_some()))
-        {
+        if is_session && cwd.is_some() && entrypoint.is_some() && branch.is_some() && model.is_some() {
             break;
         }
     }
@@ -319,8 +304,53 @@ fn read_inner(file: &Path, stamp: Stamp, lines: &Lines) -> Option<(Session, Titl
         file: file.to_path_buf(),
         owner_uuid: None,
         model,
-        endpoint,
-        endpoint_id,
+        endpoint: None,
+        endpoint_id: None,
+        id,
+    };
+    Some((session, from))
+}
+
+/// Reads a native transcript through the single typed [`crate::native_history`] reader so
+/// `branch`, `cwd`, coherent `(model, endpoint, endpoint_id)`, `last_prompt`, and `turn_ended`
+/// always reflect the effective history (Cause A, Blocker 11, L7).
+fn read_native_inner(file: &Path, f: &mut File, stamp: Stamp) -> Option<(Session, TitleFrom)> {
+    let id = file.file_stem()?.to_str()?.to_string();
+    let transcript_ms = stamp.modified_ms();
+    f.seek(SeekFrom::Start(0)).ok()?;
+    let eff = crate::native_history::read(f.take(stamp.size()), || false).ok()?;
+    if !eff.saw_conversation_record {
+        return None;
+    }
+    let (last_prompt, turn_ended) = eff.last_prompt_and_turn_ended();
+    let first_prompt = eff.first_prompt().map(|p| squeeze(&p, 80));
+    let (title, from) = match (eff.custom_title, eff.ai_title, first_prompt) {
+        (Some(t), _, _) => (squeeze(&t, 200), TitleFrom::Custom),
+        (None, Some(t), _) => (squeeze(&t, 200), TitleFrom::Ai),
+        (None, None, Some(t)) => (t, TitleFrom::Prompt),
+        _ => (id.chars().take(8).collect(), TitleFrom::Id),
+    };
+    let session = Session {
+        kind: SessionKind::Native,
+        title,
+        last_prompt,
+        grouping: Default::default(),
+        turn_ended,
+        transcript_ms,
+        cwd: eff.cwd.unwrap_or_default(),
+        branch: eff.branch,
+        last_active_ms: transcript_ms,
+        bytes: stamp.size(),
+        last_app: App::Cli,
+        desktop_id: None,
+        desktop_account: None,
+        archived: false,
+        worker: false,
+        file: file.to_path_buf(),
+        owner_uuid: None,
+        model: eff.latest_endpoint.model,
+        endpoint: eff.latest_endpoint.endpoint,
+        endpoint_id: eff.latest_endpoint.endpoint_id,
         id,
     };
     Some((session, from))

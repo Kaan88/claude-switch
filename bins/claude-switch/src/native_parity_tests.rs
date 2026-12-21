@@ -2277,3 +2277,261 @@ fn l12_l13_scout_is_idle_when_resting_animates_only_while_working_and_visible_wi
     st.dialog = None;
     st.close_tab_now(tab_id);
 }
+
+/// Cause A (Blocker 1, L4, L5, L6): Real production `Session` + `FakeModel` writes a delivered
+/// handover, then performs a real `stage_undo` + replacement prompt commit. The single typed
+/// `native_history` reader, `handed_over::prompt_delivered`, `fulltext`, `stats`, and
+/// `History::copy_effective` (with usage preserved!) must all agree that the undone handover is gone.
+#[test]
+fn cause_a_production_undo_of_delivered_handover_invalidates_delivery_search_stats_and_copy() {
+    use claude_switch_agent::fake::{self, FakeModel, Tokens};
+    use claude_switch_agent::{Config, Format, Prompt, Secret, Session};
+
+    let (scratch, roots, mut st) = real_app("cs-cause-a-undo");
+    let project = scratch.join("proj");
+    std::fs::create_dir_all(&project).unwrap();
+    let id = "ses_cause_a_undo";
+    let file = config::native_history(&roots, &project, id);
+    std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+
+    let handover_text = "Unique handover alpha prompt";
+    let replacement_text = "Brand new unrelated beta prompt";
+    let fake = FakeModel::start(vec![
+        fake::anthropic_turn(
+            &["Handover accepted alpha."],
+            &[],
+            Tokens { input: 600, output: 120, ..Default::default() },
+        ),
+        fake::anthropic_turn(&["New reply beta."], &[], Tokens { input: 300, output: 55, ..Default::default() }),
+    ]);
+    let mut cfg = Config::new(Format::Anthropic, format!("{}/v1", fake.url), Secret::new("test-key"), "shared-model");
+    cfg.cwd = project.clone();
+    cfg.claude_home = None;
+    cfg.endpoint_name = Some("EP-A".into());
+    cfg.endpoint_id = Some("ep-a-id".into());
+    let wake: claude_switch_agent::Wake = Arc::new(|| {});
+    let session = Session::open_file(id, cfg, &file, wake).unwrap();
+
+    // 1. Send handover prompt and wait for real assistant reply.
+    let _ = session.send(Prompt::from(handover_text));
+    let wait_idle = |s: &Session| {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            if s.drain().iter().any(|ev| matches!(ev, claude_switch_agent::Event::Idle(_))) {
+                break;
+            }
+            assert!(Instant::now() < deadline, "production turn timed out");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        s.flush_results().unwrap();
+    };
+    wait_idle(&session);
+
+    let handover_digest = claude_switch_core::handed_over::prompt_digest(handover_text);
+    assert!(
+        claude_switch_core::handed_over::prompt_delivered(&file, &handover_digest),
+        "delivered handover should be confirmed before undo"
+    );
+
+    // 2. Undo the handover exchange via real `stage_undo` and commit a different conversation!
+    let first_user_id = claude_switch_core::native_history::read_file(&file)
+        .unwrap()
+        .messages
+        .iter()
+        .find(|m| m.role == claude_switch_core::native_history::Role::User)
+        .and_then(|m| m.id.clone())
+        .expect("first user message id");
+    session.stage_undo(&first_user_id, false).unwrap();
+    let boundary = session.undo_boundary().expect("staged undo boundary");
+    session.try_send(Prompt::from(replacement_text), Some(&boundary)).unwrap();
+    wait_idle(&session);
+    drop(session);
+
+    // 3. After real production undo: delivery proof MUST return false!
+    assert!(
+        !claude_switch_core::handed_over::prompt_delivered(&file, &handover_digest),
+        "undone handover must NOT count as delivered"
+    );
+    let beta_digest = claude_switch_core::handed_over::prompt_digest(replacement_text);
+    assert!(
+        claude_switch_core::handed_over::prompt_delivered(&file, &beta_digest),
+        "replacement conversation should be the effective delivered prompt"
+    );
+
+    // 4. Fulltext search, stats, and sessions index all agree!
+    let q_old = claude_switch_core::fulltext::Query::new("alpha").unwrap();
+    q_old
+        .scan(
+            std::fs::File::open(&file).unwrap(),
+            || false,
+            |h| panic!("undone alpha text must not appear in fulltext search: {h:?}"),
+        )
+        .unwrap();
+    let stats = claude_switch_core::stats::read(&file, None, || false).unwrap().unwrap().stats;
+    assert_eq!(stats.turns, 1, "only the surviving turn should be counted");
+    assert_eq!(stats.output.count, 55, "stats should reflect surviving turn output tokens");
+
+    rescan(&mut st);
+    let indexed = &st.sessions[st.by_id[id]];
+    assert!(
+        indexed.last_prompt.contains("beta"),
+        "sessions index should show effective prompt, got {:?}",
+        indexed.last_prompt
+    );
+
+    // 5. History::copy_effective preserves surviving usage metadata and excludes undone alpha!
+    let copy_file = config::native_history(&roots, &project, "ses_cause_a_copy");
+    claude_switch_agent::history::History::copy_effective(
+        &file,
+        &copy_file,
+        "ses_cause_a_copy",
+        id,
+        &project,
+        Some("shared-model"),
+    )
+    .unwrap();
+    let copy_stats = claude_switch_core::stats::read(&copy_file, None, || false).unwrap().unwrap().stats;
+    assert_eq!(copy_stats.turns, 1);
+    assert_eq!(copy_stats.output.count, 55, "copy_effective must preserve assistant token usage (L4)");
+    let copy_raw = std::fs::read_to_string(&copy_file).unwrap();
+    assert!(!copy_raw.contains("alpha"), "undone turns must not be copied");
+}
+
+/// Cause A (Blocker 11): Two configured endpoints with the SAME model ID. Start a real session on
+/// Endpoint A, switch to Endpoint B via real `Session::reopen_file`, send a turn, close, and
+/// reopen from Sessions -> MUST reopen on Endpoint B, NEVER silently reverting to Endpoint A!
+#[test]
+fn cause_a_blocker11_switching_endpoints_with_same_model_reopens_on_second_endpoint() {
+    use claude_switch_agent::fake::{self, FakeModel, Tokens};
+    use claude_switch_agent::{Config, Format, Prompt, Secret, Session};
+
+    let (scratch, roots, mut st) = real_app("cs-cause-a-switch-ep");
+    let project = scratch.join("proj");
+    std::fs::create_dir_all(&project).unwrap();
+
+    let fake_a = FakeModel::start(vec![fake::anthropic_turn(&["Reply from A."], &[], Tokens::default())]);
+    let fake_b = FakeModel::start(vec![fake::anthropic_turn(&["Reply from B."], &[], Tokens::default())]);
+
+    let ep_a = config::Endpoint {
+        name: "EndpointA".into(),
+        base_url: format!("{}/v1", fake_a.url),
+        format: config::NativeFormat::Anthropic,
+        models: vec![config::NativeModel { id: "shared-model".into(), ..Default::default() }],
+        ..Default::default()
+    };
+    let ep_b = config::Endpoint {
+        name: "EndpointB".into(),
+        base_url: format!("{}/v1", fake_b.url),
+        format: config::NativeFormat::Anthropic,
+        models: vec![config::NativeModel { id: "shared-model".into(), ..Default::default() }],
+        ..Default::default()
+    };
+    st.config.native_agent.endpoints.push(ep_a.clone());
+    st.config.native_agent.endpoints.push(ep_b.clone());
+
+    let id = "ses_switch_ep_same_model";
+    let file = config::native_history(&roots, &project, id);
+    std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+    let wake: claude_switch_agent::Wake = Arc::new(|| {});
+
+    // 1. Start on EndpointA and complete turn 1.
+    let mut cfg_a = Config::new(Format::Anthropic, ep_a.base_url.clone(), Secret::new("key-a"), "shared-model");
+    cfg_a.cwd = project.clone();
+    cfg_a.claude_home = None;
+    cfg_a.endpoint_name = Some(ep_a.name.clone());
+    cfg_a.endpoint_id = Some(ep_a.identity_fingerprint());
+    let s1 = Session::open_file(id, cfg_a, &file, wake.clone()).unwrap();
+    let _ = s1.send(Prompt::from("Hello on A"));
+    let wait_idle = |s: &Session| {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            if s.drain().iter().any(|ev| matches!(ev, claude_switch_agent::Event::Idle(_))) {
+                break;
+            }
+            assert!(Instant::now() < deadline, "turn timed out");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        s.flush_results().unwrap();
+    };
+    wait_idle(&s1);
+
+    // 2. Switch the existing session to EndpointB (SAME model ID!) via real `Session::reopen_file`.
+    let mut cfg_b = Config::new(Format::Anthropic, ep_b.base_url.clone(), Secret::new("key-b"), "shared-model");
+    cfg_b.cwd = project.clone();
+    cfg_b.claude_home = None;
+    cfg_b.endpoint_name = Some(ep_b.name.clone());
+    cfg_b.endpoint_id = Some(ep_b.identity_fingerprint());
+    let s2 = s1.reopen_file(cfg_b, wake, None).unwrap();
+    let _ = s2.send(Prompt::from("Continue on B"));
+    wait_idle(&s2);
+    drop(s2);
+    drop(s1);
+
+    // 3. Scan and reopen from Sessions -> MUST resolve to EndpointB, NOT EndpointA!
+    rescan(&mut st);
+    let indexed = &st.sessions[st.by_id[id]];
+    assert_eq!(indexed.endpoint.as_deref(), Some("EndpointB"));
+    assert_eq!(indexed.endpoint_id.as_deref(), Some(ep_b.identity_fingerprint().as_str()));
+
+    let tab_id = st.open_native_session_sync(&project, id.into(), Some("shared-model".into())).unwrap();
+    let opened_ep = st.tabs.get(tab_id).unwrap().native.as_ref().unwrap().endpoint.clone();
+    assert_eq!(
+        opened_ep, "EndpointB",
+        "reopening after switching endpoints must select EndpointB, not revert to EndpointA"
+    );
+    st.close_tab_now(tab_id);
+}
+
+/// Cause A (Blocker 4): Real steering message sent before the first answer finishes MUST NOT
+/// prevent `native_history` / `handed_over::prompt_delivered` from confirming the handover.
+#[test]
+fn cause_a_steering_before_first_answer_still_confirms_delivery() {
+    use claude_switch_agent::fake::{self, FakeModel, Tokens};
+    use claude_switch_agent::{Config, Format, Prompt, Secret, Session};
+
+    let (scratch, roots, _st) = real_app("cs-cause-a-steer");
+    let project = scratch.join("proj");
+    std::fs::create_dir_all(&project).unwrap();
+    let id = "ses_cause_a_steer";
+    let file = config::native_history(&roots, &project, id);
+    std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+
+    // First response invokes a quick read tool so the turn stays running while a steering message
+    // is queued; second response answers both the handover and the steering note.
+    let target_file = project.join("note.txt");
+    std::fs::write(&target_file, "hello").unwrap();
+    let fake = FakeModel::start(vec![
+        fake::anthropic_turn(
+            &[],
+            &[fake::Call("c1", "Read", serde_json::json!({"file_path": target_file.to_string_lossy()}))],
+            Tokens::default(),
+        ),
+        fake::anthropic_turn(&["Completed handover with steering taken into account."], &[], Tokens::default()),
+    ]);
+    let mut cfg = Config::new(Format::Anthropic, format!("{}/v1", fake.url), Secret::new("test-key"), "shared-model");
+    cfg.cwd = project.clone();
+    cfg.claude_home = None;
+    let wake: claude_switch_agent::Wake = Arc::new(|| {});
+    let session = Session::open_file(id, cfg, &file, wake).unwrap();
+
+    let handover_text = "Handover prompt with steering";
+    let _ = session.send(Prompt::from(handover_text));
+    // Immediately queue a steering message before the first turn settles!
+    let _ = session.send(Prompt::from("Also double-check edge cases."));
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        if session.drain().iter().any(|ev| matches!(ev, claude_switch_agent::Event::Idle(_))) {
+            break;
+        }
+        assert!(Instant::now() < deadline, "steering turn timed out");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    session.flush_results().unwrap();
+    drop(session);
+
+    let digest = claude_switch_core::handed_over::prompt_digest(handover_text);
+    assert!(
+        claude_switch_core::handed_over::prompt_delivered(&file, &digest),
+        "steering message before first answer must NOT prevent handover delivery confirmation"
+    );
+}

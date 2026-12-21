@@ -768,6 +768,8 @@ impl Session {
                 file.replace_writer(
                     &model,
                     &cwd,
+                    config.endpoint_name.clone(),
+                    config.endpoint_id.clone(),
                     crate::redact::Redactor::new(&config.api_key),
                     |history, conversation| {
                         Self::with_store(

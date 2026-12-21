@@ -41,6 +41,7 @@ pub mod mcp_servers;
 pub mod meaning;
 mod merge;
 pub mod naming;
+pub mod native_history;
 pub mod native_lock;
 pub mod pastes;
 pub mod pieces;

@@ -417,6 +417,13 @@ pub(crate) fn read(
                             records.truncate(i);
                         }
                     }
+                    Some("visibility") => {
+                        if let Some(id) = value["message_id"].as_str()
+                            && value["user_visible"] == false
+                        {
+                            records.retain(|(_, r)| r["native"]["id"].as_str() != Some(id));
+                        }
+                    }
                     _ => {}
                 }
                 continue;

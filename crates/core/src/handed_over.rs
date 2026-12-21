@@ -391,8 +391,9 @@ fn message_text(content: &Value) -> Option<String> {
 
 /// The first actual prompt, once the model has answered it. A local-command envelope can appear
 /// before the handover. The first prompt after that must be the one sent with the handover.
-/// Replays native `cut` and `replace` operations so undone prompts never count as delivered, and
-/// accepts non-error native assistant answers (`version == "claude-switch-native"`).
+/// Native transcripts are verified exclusively through the single typed [`crate::native_history`]
+/// reader (Cause A, Blocker 1). Claude transcripts accept both `end_turn` and `stop_sequence` as
+/// well as follow-ups after an initial API error (Blocker 4).
 fn answered_prompt(file: &Path) -> Option<String> {
     let meta = std::fs::symlink_metadata(file).ok()?;
     if !meta.is_file() || is_link(&meta) {
@@ -406,14 +407,15 @@ fn answered_prompt(file: &Path) -> Option<String> {
     let mut reader = BufReader::new((&f).take(MAX_TRANSCRIPT.saturating_add(1)));
     let mut line = Vec::new();
     let mut total = 0u64;
-    let mut records: Vec<Value> = Vec::new();
-    let mut is_native = false;
+    let mut claude_records: Vec<Value> = Vec::new();
+    let mut native_acc: Option<crate::native_history::Accumulator> = None;
     loop {
         line.clear();
         let n = reader.read_until(b'\n', &mut line).ok()?;
         if n == 0 {
             break;
         }
+        let line_start = total;
         total = total.saturating_add(n as u64);
         if total > MAX_TRANSCRIPT {
             return None;
@@ -428,46 +430,18 @@ fn answered_prompt(file: &Path) -> Option<String> {
         if !v.is_object() {
             return None;
         }
-        if v["type"] == "claude-switch-native" {
-            is_native = true;
-            match v["op"].as_str() {
-                Some("cut") => {
-                    if let Some(id) = v["before"].as_str()
-                        && let Some(i) = records.iter().position(|r| r["native"]["id"].as_str() == Some(id))
-                    {
-                        records.truncate(i);
-                    }
-                }
-                Some("replace") => {
-                    records.clear();
-                    for msg in v["conversation"].as_array().into_iter().flatten() {
-                        let role = msg["role"].as_str().unwrap_or_default();
-                        let text: Vec<&str> = msg["content"]
-                            .as_array()
-                            .into_iter()
-                            .flatten()
-                            .filter_map(|c| (c["type"] == "text").then(|| c["text"].as_str()).flatten())
-                            .collect();
-                        let mut rec = serde_json::json!({
-                            "type": role,
-                            "version": "claude-switch-native",
-                            "message": { "role": role, "content": text.iter().map(|t| serde_json::json!({"type": "text", "text": t})).collect::<Vec<_>>() },
-                            "native": msg,
-                        });
-                        if msg["metadata"]["userVisible"] == false || msg["metadata"]["agentVisible"] == false {
-                            rec["isMeta"] = serde_json::json!(true);
-                        }
-                        records.push(rec);
-                    }
-                }
-                _ => {}
+        if native_acc.is_none() && crate::native_history::is_native_value(&v) {
+            let mut acc = crate::native_history::Accumulator::new();
+            for prev in claude_records.drain(..) {
+                acc.feed_value(prev, 0);
             }
-            continue;
+            native_acc = Some(acc);
         }
-        if v["version"] == "claude-switch-native" {
-            is_native = true;
+        if let Some(acc) = &mut native_acc {
+            acc.feed_value(v, line_start);
+        } else {
+            claude_records.push(v);
         }
-        records.push(v);
     }
     let same_handle = Stamp::of_file(&f) == Some(before);
     let path_meta = std::fs::symlink_metadata(file).ok()?;
@@ -480,10 +454,15 @@ fn answered_prompt(file: &Path) -> Option<String> {
         return None;
     }
 
+    if let Some(acc) = native_acc {
+        return acc.finish().first_delivered_prompt();
+    }
+
     let mut prompt = None;
     let mut answered = false;
+    let mut saw_error_since_prompt = false;
     let mut skipped_clear = false;
-    for v in &records {
+    for v in &claude_records {
         if v["isSidechain"] == true || v["isMeta"] == true || v["origin"]["kind"] == "task-notification" {
             continue;
         }
@@ -508,28 +487,36 @@ fn answered_prompt(file: &Path) -> Option<String> {
                 if leading.is_empty() || crate::prompt_clean::internal_prefix(leading) {
                     continue;
                 }
-                if leading.starts_with("[Request interrupted by user") || prompt.is_some() {
+                if prompt.is_none() {
+                    if leading.starts_with("[Request interrupted by user") {
+                        return None;
+                    }
+                    prompt = Some(prompt_digest(&crate::transcript::unwrap_pastes(
+                        &text,
+                        crate::transcript::PasteEnvelope::User,
+                    )));
+                } else if saw_error_since_prompt {
+                    // Follow-up after an initial API error does not invalidate the handover prompt.
+                    continue;
+                } else {
                     return None;
                 }
-                prompt = Some(prompt_digest(&crate::transcript::unwrap_pastes(
-                    &text,
-                    crate::transcript::PasteEnvelope::User,
-                )));
             }
-            "assistant"
-                if prompt.is_some()
-                    && v["isApiErrorMessage"] != true
-                    && v["isCompactSummary"] != true
-                    && (v["message"]["stop_reason"] == "end_turn"
-                        || (is_native && v["version"] == "claude-switch-native")) =>
-            {
-                answered |= content.as_str().is_some_and(|text| !text.trim().is_empty())
-                    || content.as_array().is_some_and(|blocks| {
-                        !blocks.iter().any(|block| block["type"] == "tool_use")
-                            && blocks.iter().any(|block| {
-                                block["type"] == "text" && block["text"].as_str().is_some_and(|t| !t.trim().is_empty())
-                            })
-                    });
+            "assistant" if prompt.is_some() && v["isCompactSummary"] != true => {
+                if v["isApiErrorMessage"] == true {
+                    saw_error_since_prompt = true;
+                    continue;
+                }
+                if matches!(v["message"]["stop_reason"].as_str(), Some("end_turn" | "stop_sequence")) {
+                    answered |= content.as_str().is_some_and(|text| !text.trim().is_empty())
+                        || content.as_array().is_some_and(|blocks| {
+                            !blocks.iter().any(|block| block["type"] == "tool_use")
+                                && blocks.iter().any(|block| {
+                                    block["type"] == "text"
+                                        && block["text"].as_str().is_some_and(|t| !t.trim().is_empty())
+                                })
+                        });
+                }
             }
             _ => {}
         }

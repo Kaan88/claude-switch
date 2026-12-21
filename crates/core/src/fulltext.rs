@@ -12,8 +12,9 @@ const CHUNK: usize = 64 * 1024;
 
 /// A scan can be interrupted between chunks, even inside an oversized record.
 /// Like the live reader, ignore unterminated lines (the writer may still be appending).
-/// Replays native `claude-switch-native` `cut` and `replace` operations so undone or superseded
-/// turns never leak into conversation search or details statistics (L5, L6).
+/// Replays native `native-agent` operations (`cut`, `replace`, `visibility`) via the single typed
+/// [`crate::native_history`] reader so undone, superseded, or hidden turns never leak into
+/// conversation search or details statistics (Cause A, L5, L6).
 pub(crate) fn records(
     input: impl io::Read,
     cancelled: impl Fn() -> bool,
@@ -23,23 +24,44 @@ pub(crate) fn records(
     let mut line = Vec::new();
     let mut over = false;
     let mut unreadable = None;
-    let mut native_mode = false;
-    let mut native_records: Vec<(LineKind, Value, Option<String>)> = Vec::new();
+    let mut native_acc: Option<crate::native_history::Accumulator> = None;
     let mut byte_offset: u64 = 0;
     let mut visit_line = |bytes: &[u8], line_offset: u64| {
-        const NATIVE_VER: &[u8] = b"\"claude-switch-native\"";
-        const NATIVE_OP: &[u8] = b"\"native-agent\"";
-        if !native_mode
-            && (bytes.windows(NATIVE_VER.len()).any(|w| w == NATIVE_VER)
-                || bytes.windows(NATIVE_OP.len()).any(|w| w == NATIVE_OP))
-        {
-            native_mode = true;
-        }
-        if native_mode {
-            if let Err(err) = record_native(bytes, line_offset, &mut native_records) {
+        if let Some(acc) = &mut native_acc {
+            if let Err(err) = acc.feed_line(bytes, line_offset) {
                 unreadable = Some(err);
             }
-        } else if let Err(err) = record(bytes, &mut visit) {
+            return;
+        }
+        // Typed JSON inspection (no raw marker-byte scanning) to detect native transcripts cleanly.
+        if !bytes.iter().all(u8::is_ascii_whitespace) {
+            if !bounded_structure(bytes, 65_536) {
+                // Allow oversized native `replace` snapshots to be parsed by `native_history`,
+                // while still rejecting pathological non-native JSON width.
+                if let Ok(value) = serde_json::from_slice::<Value>(bytes)
+                    && crate::native_history::is_native_value(&value)
+                {
+                    let mut acc = crate::native_history::Accumulator::new();
+                    acc.feed_value(value, line_offset);
+                    native_acc = Some(acc);
+                    return;
+                }
+                unreadable = Some(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "Conversation record exceeds the JSON structure budget",
+                ));
+                return;
+            }
+            if let Ok(value) = serde_json::from_slice::<Value>(bytes)
+                && crate::native_history::is_native_value(&value)
+            {
+                let mut acc = crate::native_history::Accumulator::new();
+                acc.feed_value(value, line_offset);
+                native_acc = Some(acc);
+                return;
+            }
+        }
+        if let Err(err) = record(bytes, &mut visit) {
             unreadable = Some(err);
         }
     };
@@ -79,107 +101,19 @@ pub(crate) fn records(
         let len = chunk.len();
         reader.consume(len);
     }
-    if unreadable.is_none() && native_mode && !cancelled() {
-        for (kind, msg, _) in &native_records {
+    if unreadable.is_none()
+        && let Some(acc) = native_acc
+        && !cancelled()
+    {
+        let eff = acc.finish();
+        for (kind, msg) in eff.visible_records() {
             if cancelled() {
                 break;
             }
-            visit(*kind, msg);
+            visit(kind, &msg);
         }
     }
     unreadable.map_or(Ok(()), Err)
-}
-
-/// Parses one line of a native transcript, replaying `cut` (undo) and `replace` (compaction)
-/// records in memory so only effective conversation history is emitted (L5, L6).
-fn record_native(bytes: &[u8], line_offset: u64, out: &mut Vec<(LineKind, Value, Option<String>)>) -> io::Result<()> {
-    if !bounded_structure(bytes, 65_536) {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "Conversation record exceeds the JSON structure budget",
-        ));
-    }
-    let Ok(value) = serde_json::from_slice::<Value>(bytes) else { return Ok(()) };
-    if value["type"] == "native-agent" {
-        if !crate::transcript::native_record_at(&value, line_offset) {
-            return Ok(());
-        }
-        match value["op"].as_str() {
-            Some("cut") => {
-                if let Some(before) = value["before"].as_str()
-                    && let Some(pos) = out.iter().position(|(_, _, nid)| nid.as_deref() == Some(before))
-                {
-                    out.truncate(pos);
-                }
-            }
-            Some("replace") => {
-                out.clear();
-                for msg in value["conversation"].as_array().into_iter().flatten() {
-                    if msg["metadata"]["userVisible"] == false {
-                        continue;
-                    }
-                    let role = msg["role"].as_str().unwrap_or_default();
-                    let kind = match role {
-                        "user" => LineKind::User,
-                        "assistant" => LineKind::Assistant,
-                        _ => continue,
-                    };
-                    let mut blocks = Vec::new();
-                    for item in msg["content"].as_array().into_iter().flatten() {
-                        if let Some(text) = item["text"].as_str() {
-                            blocks.push(serde_json::json!({"type": "text", "text": text}));
-                        } else if item["type"] == "toolRequest" || item["toolRequest"].is_object() {
-                            let id = item["id"].as_str().unwrap_or_default();
-                            blocks.push(serde_json::json!({"type": "tool_use", "id": id}));
-                        }
-                    }
-                    let native_id = msg["id"].as_str().map(str::to_owned);
-                    let mut message = serde_json::json!({"role": role, "content": blocks});
-                    if let Some(id) = &native_id {
-                        message["id"] = serde_json::json!(id);
-                    }
-                    if let Some(u) = msg["metadata"]["usage"].as_object() {
-                        let mut usage = serde_json::Map::new();
-                        if let Some(v) = u.get("inputTokens").and_then(Value::as_u64) {
-                            usage.insert("input_tokens".into(), serde_json::json!(v));
-                        }
-                        if let Some(v) = u.get("outputTokens").and_then(Value::as_u64) {
-                            usage.insert("output_tokens".into(), serde_json::json!(v));
-                        }
-                        if let Some(v) = u.get("cacheReadTokens").and_then(Value::as_u64) {
-                            usage.insert("cache_read_input_tokens".into(), serde_json::json!(v));
-                        }
-                        if let Some(v) = u.get("cacheWriteTokens").and_then(Value::as_u64) {
-                            usage.insert("cache_creation_input_tokens".into(), serde_json::json!(v));
-                        }
-                        if !usage.is_empty() {
-                            message["usage"] = Value::Object(usage);
-                        }
-                    }
-                    out.push((kind, message, native_id));
-                }
-            }
-            _ => {}
-        }
-        return Ok(());
-    }
-    let Some(kind) = line_kind(bytes) else { return Ok(()) };
-    if !matches!(kind, LineKind::User | LineKind::Assistant) {
-        return Ok(());
-    }
-    let expected = if kind == LineKind::User { "user" } else { "assistant" };
-    let message = &value["message"];
-    if value["type"] == expected
-        && (kind != LineKind::User || crate::prompt_clean::main_user(&value))
-        && ["isMeta", "isSidechain", "isCompactSummary", "isApiErrorMessage"].into_iter().all(|k| value[k] != true)
-        && value["parent_tool_use_id"].is_null()
-        && value["parentToolUseId"].is_null()
-        && message.is_object()
-    {
-        let native_id = value["native"]["id"].as_str().map(str::to_owned);
-        out.push((kind, message.clone(), native_id));
-    }
-    Ok(())
 }
 
 fn record(bytes: &[u8], visit: &mut impl FnMut(LineKind, &Value)) -> io::Result<()> {

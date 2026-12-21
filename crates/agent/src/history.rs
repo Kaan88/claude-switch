@@ -160,10 +160,24 @@ impl Drop for WriterFile {
 impl LockedWriter {
     /// Acquires ownership before the transcript is opened or modified.
     pub fn acquire(path: &Path) -> io::Result<Self> {
-        Self::acquire_with(path, lock_writer)
+        Self::acquire_mode(path, lock_writer, true)
+    }
+
+    /// Like [`Self::acquire`], but refuses filesystems where exclusive locking is unsupported
+    /// instead of falling back to an unlocked handle (L4).
+    pub fn acquire_strict(path: &Path) -> io::Result<Self> {
+        Self::acquire_mode(path, lock_writer, false)
     }
 
     fn acquire_with(path: &Path, lock: impl FnOnce(&File) -> io::Result<()>) -> io::Result<Self> {
+        Self::acquire_mode(path, lock, true)
+    }
+
+    fn acquire_mode(
+        path: &Path,
+        lock: impl FnOnce(&File) -> io::Result<()>,
+        allow_unsupported: bool,
+    ) -> io::Result<Self> {
         if let Some(dir) = path.parent() {
             std::fs::create_dir_all(dir)?;
         }
@@ -195,7 +209,11 @@ impl LockedWriter {
                     format!("This session is in use by another writer{detail}. Try again after it closes."),
                 ))
             }
-            Err(e) if locking_unsupported(&e) => Ok(Self { path: path.into(), _lock: None }),
+            Err(e) if allow_unsupported && locking_unsupported(&e) => Ok(Self { path: path.into(), _lock: None }),
+            Err(e) if locking_unsupported(&e) => Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "This folder does not support exclusive session file locks.",
+            )),
             Err(e) => Err(e),
         }
     }
@@ -501,9 +519,9 @@ impl History {
     ) -> io::Result<()> {
         let dir = target.parent().ok_or_else(|| io::Error::other("The copy has no history folder."))?;
         std::fs::create_dir_all(dir)?;
-        // Acquire the destination's own writer lock before touching the destination path so
-        // unsupported-lock filesystems fail closed and concurrent writers are excluded.
-        let _writer_lock = LockedWriter::acquire(target)?;
+        // Acquire a real exclusive destination lock before touching the destination path;
+        // refuse unsupported-lock filesystems instead of falling back to an unlocked writer (L4).
+        let _writer_lock = LockedWriter::acquire_strict(target)?;
         if target.exists() {
             return Err(io::Error::new(io::ErrorKind::AlreadyExists, "The copy destination already exists."));
         }
@@ -514,25 +532,21 @@ impl History {
         let mut digest = ring::digest::Context::new(&ring::digest::SHA256);
         let loaded = read(&mut src, &mut work, &mut users, &mut calls, &mut digest, source, false)?;
 
-        // Extract latest model and endpoint metadata from the source journal so the copy keeps
-        // its endpoint identity (B17) without guessing.
-        let mut model = fallback_model.unwrap_or_default().to_owned();
-        let mut endpoint_name: Option<String> = None;
-        let mut endpoint_id: Option<String> = None;
-        src.rewind()?;
-        for line in BufReader::new(&src).lines() {
-            let Ok(line) = line else { break };
-            let Ok(val) = serde_json::from_str::<Value>(&line) else { continue };
-            if let Some(m) = val["message"]["model"].as_str().filter(|m| !m.is_empty()) {
-                model = m.to_owned();
-            }
-            if let Some(ep) = val["nativeEndpoint"].as_str().filter(|s| !s.is_empty()) {
-                endpoint_name = Some(ep.to_owned());
-            }
-            if let Some(eid) = val["nativeEndpointId"].as_str().filter(|s| !s.is_empty()) {
-                endpoint_id = Some(eid.to_owned());
-            }
-        }
+        // Read coherent `(model, endpoint, endpoint_id)` and per-message usage from the single
+        // typed `native_history` reader (Cause A, Blocker 11, L4).
+        let eff = claude_switch_core::native_history::read_file(source)?;
+        let model = eff.latest_endpoint.model.clone().unwrap_or_else(|| fallback_model.unwrap_or_default().to_owned());
+        let endpoint_name = eff.latest_endpoint.endpoint.clone();
+        let endpoint_id = eff.latest_endpoint.endpoint_id.clone();
+        let usage_by_id: std::collections::HashMap<String, Value> = eff
+            .messages
+            .iter()
+            .filter_map(|m| {
+                let id = m.id.as_ref()?;
+                let u = m.message.get("usage").filter(|u| u.is_object())?;
+                Some((id.clone(), u.clone()))
+            })
+            .collect();
 
         let temporary = dir.join(format!(".copy-{}.tmp", uuid::Uuid::new_v4()));
         let mut output = OpenOptions::new().write(true).create_new(true).open(&temporary)?;
@@ -576,7 +590,7 @@ impl History {
             let mut parent_uuid: Option<String> = None;
             for msg in loaded.conversation.messages() {
                 let uuid = uuid::Uuid::new_v4().to_string();
-                let rec = format_record(
+                let mut rec = format_record(
                     session_id,
                     &cwd_str,
                     &model,
@@ -587,6 +601,13 @@ impl History {
                     &uuid,
                     parent_uuid.as_deref(),
                 );
+                if rec["type"] == "assistant"
+                    && rec["message"]["usage"].is_null()
+                    && let Some(id) = msg.id.as_deref()
+                    && let Some(u) = usage_by_id.get(id)
+                {
+                    rec["message"]["usage"] = u.clone();
+                }
                 serde_json::to_writer(&mut output, &rec).map_err(io::Error::other)?;
                 output.write_all(b"\n")?;
                 parent_uuid = Some(uuid);
@@ -834,6 +855,8 @@ impl History {
         &self,
         model: &str,
         cwd: &Path,
+        endpoint_name: Option<String>,
+        endpoint_id: Option<String>,
         redactor: crate::redact::Redactor,
         replace: impl FnOnce(History, Conversation) -> anyhow::Result<T>,
     ) -> anyhow::Result<T> {
@@ -849,7 +872,7 @@ impl History {
         }
         // The keys used before stay out under the new model, and the one given now from here on.
         self.redactor.lock().unwrap().also(&redactor);
-        let history = history.keeping_out(self.redactor.clone());
+        let history = history.keeping_out(self.redactor.clone()).with_endpoint(endpoint_name, endpoint_id);
         let new = replace(history, conversation)?;
         old.writer = Writer::Closed;
         Ok(new)
@@ -2252,6 +2275,9 @@ mod admission_tests {
         let (copy_hist, conv) = History::open(&dst, "ses_copy", &dir, "claude-sonnet-4-6", Default::default()).unwrap();
         assert_eq!(conv.messages().len(), 2);
         drop(copy_hist);
+        // L4: strict lock acquisition refuses unsupported locking instead of falling back.
+        let err = LockedWriter::acquire_mode(&dst, |_| Err(io::ErrorKind::Unsupported.into()), false);
+        assert!(err.is_err(), "strict lock acquisition must refuse unsupported locking");
         std::fs::remove_dir_all(dir).unwrap();
     }
 }
