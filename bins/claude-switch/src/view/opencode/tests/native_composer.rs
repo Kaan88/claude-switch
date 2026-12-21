@@ -334,8 +334,8 @@ fn native_clear_asks_before_stopping_work_and_starts_fresh_session() {
         &serde_json::Value::Null
     ));
 
-    // Handover opens the existing Compact dialog.
-    st.open_native_handover_dialog(id);
+    // Handover opens the existing Compact dialog via the unified tab handover path.
+    st.ask_tab_compact(id, None);
     assert!(matches!(st.dialog, Some(crate::dialogs::Dialog::Compact(_))));
 }
 
@@ -1779,7 +1779,8 @@ fn native_clear_warns_on_attachments_pending_pictures_unfinished_answers_and_rec
         "aborted clear must re-open updated confirmation dialog"
     );
 
-    // 3. Confirming with the refreshed unchanged snapshot succeeds and starts a fresh session.
+    // 3. If preparation fails (e.g. endpoint vanished before confirm), Clear leaves the original
+    //    session, pane, and unsent attachments recoverable.
     let Some(crate::dialogs::Dialog::Confirm {
         then: crate::dialogs::Pending::NativeClear { session: s2, from_editor: fe2, snapshot: snap2, .. },
         ..
@@ -1787,8 +1788,29 @@ fn native_clear_warns_on_attachments_pending_pictures_unfinished_answers_and_rec
     else {
         unreachable!();
     };
+    let saved_endpoints = std::mem::take(&mut st.config.native_agent.endpoints);
     st.confirm_native_clear(id, &s2, fe2, &snap2);
-    assert_ne!(st.tabs.get(id).unwrap().native.as_ref().unwrap().session, "sess-fresh");
+    assert_eq!(
+        st.tabs.get(id).unwrap().native.as_ref().unwrap().session,
+        "sess-fresh",
+        "failed Clear must keep original session intact"
+    );
+    assert!(
+        st.tabs.get(id).unwrap().opencode_chat.as_ref().unwrap().draft().is_some(),
+        "failed Clear must preserve unsent draft/attachments"
+    );
+    st.config.native_agent.endpoints = saved_endpoints;
+
+    // 4. Confirming with the refreshed unchanged snapshot succeeds through replace_native_tab(Clear),
+    //    resetting conversation-specific tab state (goal ring, anchor, history flag) and starting fresh.
+    st.tabs.get_mut(id).unwrap().native_goal_ring = Some(true);
+    st.tabs.get_mut(id).unwrap().native_had_history = true;
+    st.confirm_native_clear(id, &s2, fe2, &snap2);
+    let tab_after = st.tabs.get(id).unwrap();
+    assert_ne!(tab_after.native.as_ref().unwrap().session, "sess-fresh");
+    assert_eq!(tab_after.native_goal_ring, None, "Clear must reset goal ring via replace_native_tab");
+    assert!(!tab_after.native_had_history, "Clear must reset history flag via replace_native_tab");
+    assert!(tab_after.chat_anchor.is_none(), "Clear must reset scroll anchor");
 
     let _ = std::fs::remove_dir_all(&dir);
 }

@@ -1534,37 +1534,10 @@ impl Inner {
                 self.mcp_command(text.trim());
             }
             Command::Slash { operation, id, name, text, raw } => {
-                if let Some(command) = self.custom.iter().find(|c| c.name.eq_ignore_ascii_case(&name)) {
-                    let prompt = claude_switch_agent::commands::expand(command, &text);
-                    self.ack(operation);
-                    if !self.status.outgoing.iter().any(|o| o.id == id) {
-                        self.send_text(id, prompt.into(), None);
-                    }
-                } else if self.session.skills().iter().any(|s| s.name.eq_ignore_ascii_case(&name)) {
-                    self.ack(operation);
-                    if !self.status.outgoing.iter().any(|o| o.id == id) {
-                        self.send_text(id, raw.into(), None);
-                    }
-                } else {
-                    self.refuse(operation, &id, raw.into());
-                }
+                self.dispatch_slash(operation, id, &name, &text, raw.into());
             }
-            Command::NativeSlash { operation, id, name, text, mut prompt } => {
-                if let Some(command) = self.custom.iter().find(|c| c.name.eq_ignore_ascii_case(&name)) {
-                    prompt.full = claude_switch_agent::commands::expand(command, &text);
-                    prompt.pastes.clear();
-                    self.ack(operation);
-                    if !self.status.outgoing.iter().any(|o| o.id == id) {
-                        self.send_text(id, prompt, None);
-                    }
-                } else if self.session.skills().iter().any(|s| s.name.eq_ignore_ascii_case(&name)) {
-                    self.ack(operation);
-                    if !self.status.outgoing.iter().any(|o| o.id == id) {
-                        self.send_text(id, prompt, None);
-                    }
-                } else {
-                    self.refuse(operation, &id, prompt);
-                }
+            Command::NativeSlash { operation, id, name, text, prompt } => {
+                self.dispatch_slash(operation, id, &name, &text, prompt);
             }
             Command::Compact { operation, .. } => {
                 self.ack(operation);
@@ -1682,6 +1655,26 @@ impl Inner {
             Command::RefreshDiff => self.turn_diff(),
             // Nothing to retry, start or refresh.
             _ => {}
+        }
+    }
+
+    /// Normalizes both `Command::Slash` and `Command::NativeSlash` onto the single `send_text`
+    /// submission gate so custom commands and skills share admission, checkpoints and attachments.
+    fn dispatch_slash(&mut self, operation: u64, id: String, name: &str, text: &str, mut prompt: PromptText) {
+        if let Some(command) = self.custom.iter().find(|c| c.name.eq_ignore_ascii_case(name)) {
+            prompt.full = claude_switch_agent::commands::expand(command, text);
+            prompt.pastes.clear();
+            self.ack(operation);
+            if !self.status.outgoing.iter().any(|o| o.id == id) {
+                self.send_text(id, prompt, None);
+            }
+        } else if self.session.skills().iter().any(|s| s.name.eq_ignore_ascii_case(name)) {
+            self.ack(operation);
+            if !self.status.outgoing.iter().any(|o| o.id == id) {
+                self.send_text(id, prompt, None);
+            }
+        } else {
+            self.refuse(operation, &id, prompt);
         }
     }
 

@@ -783,7 +783,7 @@ impl OpenCodePane {
                     Command::SendCommitRevert { operation, id, text: record.text.clone(), expected }
                 }
                 StagedOpKind::Slash { name, text, .. } => {
-                    if self.native && !record.text.pictures.is_empty() {
+                    if self.native {
                         Command::NativeSlash { operation, id, name, text, prompt: record.text.clone() }
                     } else {
                         Command::Slash { operation, id, name, text, raw: record.text.full.clone() }

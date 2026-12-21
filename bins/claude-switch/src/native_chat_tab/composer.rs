@@ -303,15 +303,8 @@ impl AppState {
                 return;
             }
         };
-        if let Some(session) = self.native_session(id) {
-            session.stop();
+        if let Err(why) = self.replace_native_tab(id, fresh, pane, live, crate::native_chat::ReplaceKind::Clear) {
+            self.error("Could not start a fresh conversation", why);
         }
-        if let Some(tab) = self.tabs.get_mut(id) {
-            tab.opencode_chat = Some(pane);
-            tab.native = Some(fresh);
-            tab.attention = crate::attention::TabAttention::default();
-        }
-        self.native_lives.insert(id, live);
-        self.autosave_soon(Instant::now());
     }
 }
