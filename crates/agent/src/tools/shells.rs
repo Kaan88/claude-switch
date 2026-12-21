@@ -976,10 +976,13 @@ pub(crate) fn spawn(
         return Err(err);
     }
     // Takes the command, and with it the pipe's write ends: only the child holds them now.
-    let (tree, _) = tree::Tree::spawn(cmd, sandboxed).map_err(|e| {
-        capture.discard();
-        format!("Cannot start the shell: {e}")
-    })?;
+    let (tree, _) = match tree::Tree::spawn(cmd, sandboxed) {
+        Ok(spawned) => spawned,
+        Err(e) => {
+            capture.discard();
+            return Err(format!("Cannot start the shell: {e}"));
+        }
+    };
     let title = description.map(str::trim).filter(|d| !d.is_empty()).unwrap_or(command).to_owned();
     let mut bg = Background::new(title, call, cx.session_id().to_owned(), Work::Command(tree), Some(capture));
     bg.spawn_epoch = gate.spawn_epoch;
