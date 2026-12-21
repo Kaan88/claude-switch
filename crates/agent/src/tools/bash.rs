@@ -551,7 +551,7 @@ impl EndResult {
 #[cfg(unix)]
 pub(crate) mod tree {
     use std::os::unix::process::{CommandExt as _, ExitStatusExt as _};
-    use std::process::{Child, Command, ExitStatus};
+    use std::process::{Child, Command};
     #[cfg(test)]
     use std::sync::atomic::{AtomicU32, Ordering};
     use std::sync::{Mutex, OnceLock};
@@ -560,14 +560,18 @@ pub(crate) mod tree {
     use super::EndResult;
     use crate::orphans::Registration;
 
+    struct TreeState {
+        owned: Option<(Child, Registration)>,
+        end_requested: Option<Result<(), String>>,
+    }
+
     /// A process and what it starts: it leads a process group of its own, and ending the group
     /// ends them. The group's number is the process's, which the system gives to nobody else until
     /// the process is reaped; so it is signalled, taken off the helper's list and only then
     /// reaped, once, under one lock.
     pub struct Tree {
         pgid: i32,
-        owned: Mutex<Option<(Child, Registration)>>,
-        end_requested: OnceLock<Result<(), String>>,
+        state: Mutex<TreeState>,
         drained: OnceLock<EndResult>,
         #[cfg(test)]
         terminate_calls: AtomicU32,
@@ -589,8 +593,7 @@ pub(crate) mod tree {
             Ok((
                 Tree {
                     pgid: child.id() as i32,
-                    owned: Mutex::new(Some((child, registration))),
-                    end_requested: OnceLock::new(),
+                    state: Mutex::new(TreeState { owned: Some((child, registration)), end_requested: None }),
                     drained: OnceLock::new(),
                     #[cfg(test)]
                     terminate_calls: AtomicU32::new(0),
@@ -604,27 +607,29 @@ pub(crate) mod tree {
         /// Waits for the process, then ends what it left running.
         pub fn wait(&self) -> std::io::Result<i32> {
             loop {
-                if self.end_requested.get().is_some() {
-                    return Err(std::io::Error::other("ended"));
-                }
-                {
-                    let mut owned = self.owned.lock().unwrap();
-                    if owned.is_none() {
+                let finished = {
+                    let mut state = self.state.lock().unwrap();
+                    if state.end_requested.is_some() || state.owned.is_none() {
                         return Err(std::io::Error::other("ended"));
                     }
                     match self.exited() {
-                        Ok(false) => {}
-                        Ok(true) => {
-                            let status =
-                                self.finish(&mut owned).unwrap_or_else(|| Err(std::io::Error::other("ended")))?;
-                            return Ok(status.code().unwrap_or_else(|| 128 + status.signal().unwrap_or(0)));
-                        }
+                        Ok(false) => None,
+                        Ok(true) => Some(self.finish_locked(&mut state)),
                         Err(e) => {
                             // Reaped behind this program's back: the number may be another's now.
-                            *owned = None;
+                            state.owned = None;
                             return Err(e);
                         }
                     }
+                };
+                match finished {
+                    Some(Some((mut child, registration))) => {
+                        drop(registration);
+                        let status = child.wait()?;
+                        return Ok(status.code().unwrap_or_else(|| 128 + status.signal().unwrap_or(0)));
+                    }
+                    Some(None) => return Err(std::io::Error::other("ended")),
+                    None => {}
                 }
                 std::thread::sleep(std::time::Duration::from_millis(20));
             }
@@ -645,47 +650,50 @@ pub(crate) mod tree {
         }
 
         pub(crate) fn has_exited(&self) -> bool {
-            self.owned.lock().unwrap().is_none() || self.exited().unwrap_or(true)
+            let state = self.state.lock().unwrap();
+            state.owned.is_none() || self.exited().unwrap_or(true)
         }
 
-        fn finish(&self, owned: &mut Option<(Child, Registration)>) -> Option<std::io::Result<ExitStatus>> {
-            let (mut child, registration) = owned.take()?;
-            let _ = self.end_requested.get_or_init(|| {
+        fn finish_locked(&self, state: &mut TreeState) -> Option<(Child, Registration)> {
+            let (mut child, registration) = state.owned.take()?;
+            if state.end_requested.is_none() {
                 #[cfg(test)]
                 self.terminate_calls.fetch_add(1, Ordering::Relaxed);
                 // SAFETY: the group of a child that is not reaped yet, so the number is still its own.
                 unsafe { libc::killpg(self.pgid, libc::SIGKILL) };
                 let _ = child.kill();
-                Ok(())
-            });
-            drop(registration);
-            Some(child.wait())
+                state.end_requested = Some(Ok(()));
+            }
+            Some((child, registration))
         }
 
         /// Asks the process group to end without waiting. Idempotent.
         pub fn request_end(&self) -> Result<(), String> {
-            self.end_requested
-                .get_or_init(|| {
-                    #[cfg(test)]
-                    self.terminate_calls.fetch_add(1, Ordering::Relaxed);
-                    let mut owned = self.owned.lock().unwrap();
-                    if let Some((child, _)) = owned.as_mut() {
-                        // SAFETY: the group of a child that is not reaped yet, so the number is still its own.
-                        let rc = unsafe { libc::killpg(self.pgid, libc::SIGKILL) };
-                        let pg_err = if rc != 0 {
-                            let err = std::io::Error::last_os_error();
-                            (err.raw_os_error() != Some(libc::ESRCH)).then(|| err.to_string())
-                        } else {
-                            None
-                        };
-                        let _ = child.kill();
-                        if let Some(err) = pg_err {
-                            return Err(err);
-                        }
-                    }
-                    Ok(())
-                })
-                .clone()
+            let mut state = self.state.lock().unwrap();
+            if let Some(res) = &state.end_requested {
+                return res.clone();
+            }
+            #[cfg(test)]
+            self.terminate_calls.fetch_add(1, Ordering::Relaxed);
+            let res = if let Some((child, _)) = state.owned.as_mut() {
+                // SAFETY: the group of a child that is not reaped yet, so the number is still its own.
+                let rc = unsafe { libc::killpg(self.pgid, libc::SIGKILL) };
+                let pg_err = if rc != 0 {
+                    let err = std::io::Error::last_os_error();
+                    (err.raw_os_error() != Some(libc::ESRCH)).then(|| err.to_string())
+                } else {
+                    None
+                };
+                let _ = child.kill();
+                match pg_err {
+                    Some(err) => Err(err),
+                    None => Ok(()),
+                }
+            } else {
+                Ok(())
+            };
+            state.end_requested = Some(res.clone());
+            res
         }
 
         /// Ends the process group and reaps the leader once within `timeout`. Idempotent.
@@ -695,7 +703,7 @@ pub(crate) mod tree {
                     #[cfg(test)]
                     self.drain_calls.fetch_add(1, Ordering::Relaxed);
                     let term_res = self.request_end();
-                    let Some((mut child, registration)) = self.owned.lock().unwrap().take() else {
+                    let Some((mut child, registration)) = self.state.lock().unwrap().owned.take() else {
                         return match term_res {
                             Ok(()) => EndResult::Ended,
                             Err(e) => EndResult::TerminateFailed(e),
@@ -737,14 +745,13 @@ pub(crate) mod tree {
 
         /// Whether the process still runs, leaving it unreaped.
         pub fn running(&self) -> bool {
-            self.end_requested.get().is_none()
-                && self.owned.lock().unwrap().is_some()
-                && self.exited().ok() == Some(false)
+            let state = self.state.lock().unwrap();
+            state.end_requested.is_none() && state.owned.is_some() && self.exited().ok() == Some(false)
         }
 
         #[cfg(test)]
         pub fn owns(&self) -> bool {
-            self.owned.lock().unwrap().is_some()
+            self.state.lock().unwrap().owned.is_some()
         }
     }
 
@@ -800,6 +807,54 @@ pub(crate) mod tree {
             assert_eq!(tree.drain_end(Duration::from_secs(2)), EndResult::Ended);
             assert_eq!(tree.drain_end(Duration::from_secs(2)), EndResult::Ended);
             assert_eq!(tree.drain_calls.load(Ordering::Relaxed), 1);
+        }
+
+        /// B1: simultaneous natural exit (`wait`) and Stop (`request_end` + `drain_end`)
+        /// must never deadlock; single-lock ordering guarantees one winner and bounded completion.
+        #[test]
+        fn concurrent_natural_exit_and_request_end_never_deadlock() {
+            use std::sync::{Arc, Barrier, mpsc};
+
+            for _ in 0..40 {
+                let tree = Arc::new(sh("exit 0"));
+                // Wait until the process has actually exited (unreaped) so `wait()` enters the
+                // natural-exit path on the exact same instant `request_end()` runs.
+                let exited_deadline = Instant::now() + Duration::from_secs(5);
+                while !tree.exited().unwrap() {
+                    assert!(Instant::now() < exited_deadline, "child did not exit");
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                let barrier = Arc::new(Barrier::new(2));
+                let (tx1, rx1) = mpsc::channel();
+                let (tx2, rx2) = mpsc::channel();
+                let t1 = {
+                    let tree = tree.clone();
+                    let barrier = barrier.clone();
+                    std::thread::spawn(move || {
+                        barrier.wait();
+                        let waited = tree.wait();
+                        let drained = tree.drain_end(Duration::from_secs(2));
+                        let _ = tx1.send((waited.is_ok(), drained));
+                    })
+                };
+                let t2 = {
+                    let tree = tree.clone();
+                    let barrier = barrier.clone();
+                    std::thread::spawn(move || {
+                        barrier.wait();
+                        let res = tree.request_end();
+                        let _ = tx2.send(res);
+                    })
+                };
+                let (_, drained) = rx1.recv_timeout(Duration::from_secs(5)).expect("wait/drain deadlocked (B1)");
+                let req_res = rx2.recv_timeout(Duration::from_secs(5)).expect("request_end deadlocked (B1)");
+                t1.join().unwrap();
+                t2.join().unwrap();
+                assert!(req_res.is_ok(), "request_end failed: {req_res:?}");
+                assert_eq!(drained, EndResult::Ended);
+                assert!(!tree.owns(), "child must be reaped");
+                assert_eq!(tree.terminate_calls.load(Ordering::Relaxed), 1);
+            }
         }
     }
 }
