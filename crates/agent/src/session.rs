@@ -1534,6 +1534,14 @@ impl Session {
         self.inner.has_news()
     }
 
+    /// True only when finished background work waits AND an automatic wake turn is actually
+    /// permitted to deliver it (waking enabled, not quiet/stopped, not handing over, no staged
+    /// undo, within budget).
+    pub fn will_wake_for_news(&self) -> bool {
+        let state = self.inner.state.lock().unwrap();
+        self.inner.may_wake(&state) && self.inner.undo.staged().is_none()
+    }
+
     /// Ends every background shell that still runs.
     pub fn end_shells(&self) {
         self.inner.tools.context().shells.end_all();
@@ -1733,6 +1741,10 @@ impl Session {
     pub fn name_itself(&self) {
         let Some(file) = self.inner.file.clone() else { return };
         if file.writer_status().is_err() {
+            return;
+        }
+        if file.title().is_some() {
+            self.inner.titling.store(true, Ordering::SeqCst);
             return;
         }
         let Some(prompt) = first_prompt(&self.inner.store.snapshot()) else { return };
@@ -2666,6 +2678,8 @@ impl Inner {
                 // A staged undo waits for the user: a turn would make it final.
                 let Some(mut state) = inner.at_rest() else { return };
                 if !inner.may_wake(&state) || inner.undo.staged().is_some() {
+                    drop(state);
+                    inner.events.wake();
                     return;
                 }
                 inner.events.queue(Event::Woke);

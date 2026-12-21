@@ -1,5 +1,7 @@
 //! One bounded run of a native goal. A review belongs to one goal and one
 //! conversation version. Dropping it (pause, edit, Stop) discards late replies.
+use std::collections::BTreeSet;
+
 use super::{Inner, ShownKind, Wake};
 use claude_switch_agent::{Config, Session};
 use claude_switch_core::goal::{STATUS_INSTRUCTION, Signal};
@@ -62,12 +64,27 @@ fn evidence(text: &str, max: usize) -> String {
     text.chars().take(head).chain(marker.chars()).chain(text.chars().skip(n - (keep - head))).collect()
 }
 
+/// Snapshot of background work relevant to an active native goal.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct BackgroundWork {
+    /// Currently running work IDs (`shell:<id>` for background shells/calls, `child:<id>` for subagents).
+    running_ids: BTreeSet<String>,
+    /// True only when finished background news awaits delivery AND an automatic wake is permitted.
+    wake_pending: bool,
+    /// True when finished background news exists but automatic wake is NOT permitted, so a
+    /// `GOAL STATUS: WAITING` signal for that work must not hold the goal indefinitely.
+    unwoken_news: bool,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Waiting {
-    /// Quiet while tracked background work (shells, MCP/worker calls, subagents, live workers) runs.
-    Background(Option<String>),
-    /// Quiet because the model ended its reply with `GOAL STATUS: WAITING - <reason>`.
-    Signal(String),
+    /// Quiet while specific tracked goal work IDs run (or a permitted wake turn is about to deliver
+    /// their result). Remembers the conversation version of the answer that started the wait so
+    /// completion releases it once without re-parsing an old `GOAL STATUS: WAITING` line.
+    Work { reason: Option<String>, ids: BTreeSet<String>, answer_version: u64 },
+    /// Quiet because the model ended its reply with `GOAL STATUS: WAITING - <reason>` with no
+    /// tracked work running; wakes when a new turn finishes.
+    Signal { reason: String, answer_version: u64 },
 }
 
 pub(crate) struct Goal {
@@ -83,6 +100,15 @@ pub(crate) struct Goal {
     next: Option<String>,
     reviewer: Option<Config>,
     review: Option<(u64, Job<Option<Verdict>>)>,
+    /// Conversation version whose review was already started or completed (prevents duplicate
+    /// review calls across a model switch).
+    reviewed_version: Option<u64>,
+    /// Pre-existing long-running background shell IDs that were already running before this goal
+    /// started, so unrelated servers do not suppress review.
+    baseline_ids: BTreeSet<String>,
+    /// Conversation version whose `GOAL STATUS: WAITING` line was already consumed when its waited
+    /// work finished without a wake turn.
+    consumed_waiting_version: Option<u64>,
     waiting: Option<Waiting>,
     due: bool,
 }
@@ -113,6 +139,9 @@ impl Goal {
             next: None,
             reviewer: None,
             review: None,
+            reviewed_version: None,
+            baseline_ids: BTreeSet::new(),
+            consumed_waiting_version: None,
             waiting: None,
             due: false,
         }
@@ -131,15 +160,44 @@ impl Goal {
         }
     }
 
-    pub fn switched(&mut self, reviewer: Option<Config>) {
+    /// Records background shells already running when this goal starts so unrelated long-running
+    /// servers do not hold the goal from reviewing.
+    pub fn with_baseline_shells(mut self, session: &Session) -> Self {
+        self.baseline_ids = session
+            .shells()
+            .into_iter()
+            .filter(|s| s.ended.is_none())
+            .map(|s| format!("shell:{}", s.id))
+            .collect();
+        self
+    }
+
+    pub fn switched(&mut self, reviewer: Option<Config>, new_version: Option<u64>) {
         if !self.active {
             return;
         }
         if let Some(config) = reviewer {
             self.reviewer = Some(config);
         }
-        if self.review.take().is_some() {
-            self.due = true;
+        // Reopening the same conversation on another model creates a fresh Session whose version
+        // starts at 0 even though the conversation did not change. Rebind tracked versions so any
+        // valid in-flight review or consumed wait transfers cleanly without duplicating a review.
+        if let Some(version) = new_version {
+            if let Some((ver, _)) = &mut self.review {
+                *ver = version;
+            }
+            if self.reviewed_version.is_some() {
+                self.reviewed_version = Some(version);
+            }
+            if self.consumed_waiting_version.is_some() {
+                self.consumed_waiting_version = Some(version);
+            }
+            match &mut self.waiting {
+                Some(Waiting::Work { answer_version, .. }) | Some(Waiting::Signal { answer_version, .. }) => {
+                    *answer_version = version;
+                }
+                None => {}
+            }
         }
     }
 
@@ -184,8 +242,10 @@ impl Goal {
             "Goal · waiting for your answer".into()
         } else if let Some(waiting) = &self.waiting {
             match waiting {
-                Waiting::Background(Some(reason)) | Waiting::Signal(reason) => format!("Goal · waiting · {reason}"),
-                Waiting::Background(None) => "Goal · waiting for background work".into(),
+                Waiting::Work { reason: Some(reason), .. } | Waiting::Signal { reason, .. } => {
+                    format!("Goal · waiting · {reason}")
+                }
+                Waiting::Work { reason: None, .. } => "Goal · waiting for background work".into(),
             }
         } else if self.review.is_some() {
             format!("Goal · checking {} of {}", self.round, self.limit)
@@ -196,6 +256,11 @@ impl Goal {
     }
 
     fn check(&mut self, session: &Session, wake: Wake) {
+        let version = session.version();
+        if self.reviewed_version == Some(version) {
+            self.due = false;
+            return;
+        }
         let permit = match session.begin_review() {
             Ok(Some(permit)) => permit,
             Ok(None) => return,
@@ -238,28 +303,47 @@ impl Goal {
             },
         )
         .ok()
-        .map(|job| (session.version(), job));
+        .map(|job| (version, job));
         self.due = false;
         if self.review.is_none() {
             self.pause("Review failed")
         } else {
+            self.reviewed_version = Some(version);
             self.repeated = self.previous.as_ref() == Some(&result);
             self.previous = Some(result);
         }
     }
 
-    fn advance(&mut self, session: &Session, wake: Wake, background_running: bool) -> bool {
+    fn advance(&mut self, session: &Session, wake: Wake, bg: &BackgroundWork) -> bool {
         if !self.active {
             return false;
         }
+        // Drop baseline servers once they exit.
+        self.baseline_ids.retain(|id| bg.running_ids.contains(id));
+        let version = session.version();
+        let goal_work: BTreeSet<String> =
+            bg.running_ids.iter().filter(|id| !self.baseline_ids.contains(*id)).cloned().collect();
+
         match &self.waiting {
-            Some(Waiting::Background(_)) if background_running => return false,
-            Some(Waiting::Background(_)) => {
-                // Background work ended without starting a wake turn: evaluate now.
+            Some(Waiting::Work { ids, answer_version, .. }) => {
+                let still_running = ids.iter().any(|id| bg.running_ids.contains(id));
+                if still_running || bg.wake_pending {
+                    return false;
+                }
+                // Every waited dependency finished and no permitted wake turn owns continuation:
+                // release the wait once and mark this answer's WAITING signal consumed so it never
+                // re-enters Waiting::Signal and hangs forever.
+                self.consumed_waiting_version = Some(*answer_version);
                 self.waiting = None;
                 self.due = true;
             }
-            Some(Waiting::Signal(_)) => return false,
+            Some(Waiting::Signal { answer_version, .. }) => {
+                if *answer_version == version {
+                    return false;
+                }
+                self.waiting = None;
+                self.due = true;
+            }
             None => {}
         }
         if self.due {
@@ -269,24 +353,32 @@ impl Goal {
                 self.pause(&format!("Blocked · {why}"));
                 return false;
             }
-            if background_running {
+            let waiting_consumed = self.consumed_waiting_version == Some(version);
+            // An explicit MET signal is never suppressed by unrelated background servers.
+            if !matches!(signal, Some(Signal::Met)) && (!goal_work.is_empty() || bg.wake_pending) {
                 let reason = match signal {
-                    Some(Signal::Waiting(reason)) => Some(reason),
+                    Some(Signal::Waiting(reason)) if !waiting_consumed => Some(reason),
                     _ => None,
                 };
-                self.waiting = Some(Waiting::Background(reason));
+                self.waiting = Some(Waiting::Work { reason, ids: goal_work, answer_version: version });
                 self.due = false;
                 return false;
             }
-            if let Some(Signal::Waiting(reason)) = signal {
-                self.waiting = Some(Waiting::Signal(reason));
-                self.due = false;
-                return false;
+            if let Some(Signal::Waiting(reason)) = signal
+                && !waiting_consumed
+            {
+                if bg.unwoken_news {
+                    self.consumed_waiting_version = Some(version);
+                } else {
+                    self.waiting = Some(Waiting::Signal { reason, answer_version: version });
+                    self.due = false;
+                    return false;
+                }
             }
             self.check(session, wake);
         }
-        if let Some((version, job)) = &self.review {
-            if *version != session.version() {
+        if let Some((review_version, job)) = &self.review {
+            if *review_version != version {
                 self.pause("Conversation changed");
                 return false;
             }
@@ -334,11 +426,23 @@ impl Goal {
 
 impl Inner {
     pub(super) fn advance_goal(&mut self, idle: bool) {
-        let background_running = self.session.shells().iter().any(|s| s.ended.is_none())
-            || self.session.has_pending_news()
-            || self.status.panels.shells.iter().any(|s| s.state.active())
-            || self.status.panels.children.iter().any(|c| c.state.active())
-            || self.status.panels.workers.iter().any(crate::opencode_chat::panels::WorkerRun::live);
+        let mut running_ids = BTreeSet::new();
+        for s in self.session.shells() {
+            if s.ended.is_none() {
+                running_ids.insert(format!("shell:{}", s.id));
+            }
+        }
+        for c in self.status.panels.children.iter() {
+            if c.state.active() {
+                running_ids.insert(format!("child:{}", c.id));
+            }
+        }
+        let wake_pending = self.session.will_wake_for_news();
+        let bg = BackgroundWork {
+            running_ids,
+            wake_pending,
+            unwoken_news: self.session.has_pending_news() && !wake_pending,
+        };
         let mut guard = self.meter.goal.lock().unwrap();
         let mut sent = false;
         let line = guard.as_mut().map(|goal| {
@@ -349,7 +453,7 @@ impl Inner {
                 && !self.session.is_running()
                 && !self.session.is_asking()
             {
-                sent = goal.advance(&self.session, self.wake.clone(), background_running);
+                sent = goal.advance(&self.session, self.wake.clone(), &bg);
             }
             goal.note = self.session.mask_text(&goal.note);
             goal.line(!self.status.asks.is_empty())
@@ -385,5 +489,99 @@ mod tests {
         let piece = evidence(&format!("begin{}end", "界".repeat(10000)), 8000);
         assert!(piece.starts_with("begin") && piece.ends_with("end") && piece.contains("cut"));
         assert_eq!(piece.chars().count(), 8000);
+    }
+
+    #[test]
+    fn waiting_goal_releases_once_when_background_work_finishes_without_wake() {
+        use claude_switch_agent::fake::{self, FakeModel, Tokens};
+        use std::sync::Arc;
+        use std::time::{Duration, Instant};
+
+        let sleep_cmd = if cfg!(windows) { "ping -n 3 127.0.0.1" } else { "sleep 1" };
+        let model = FakeModel::start(vec![
+            fake::anthropic_turn(
+                &[],
+                &[fake::Call("bg1", "Bash", serde_json::json!({"command": sleep_cmd, "run_in_background": true}))],
+                Tokens::default(),
+            ),
+            fake::anthropic_turn(
+                &["Build launched.\n\nGOAL STATUS: WAITING - waiting for build"],
+                &[],
+                Tokens::default(),
+            ),
+            fake::anthropic_turn(
+                &[r#"{"verdict":"met","reason":"build finished","changed":true}"#],
+                &[],
+                Tokens::default(),
+            ),
+        ]);
+        let dir = std::env::temp_dir().join(format!("goal-wait-nowake-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut config = claude_switch_agent::Config::new(
+            claude_switch_agent::Format::Anthropic,
+            &model.url,
+            claude_switch_agent::Secret::new("k"),
+            "claude-sonnet-4-5",
+        );
+        config.cwd = dir.clone();
+        config.wake = false;
+        config.system_prompt = "Test.".into();
+        let wake: Wake = Arc::new(|| {});
+        let session = Session::open("goal-nowake", config.clone(), Default::default(), wake.clone()).unwrap();
+        let mut goal = Goal::start("Finish the build", 3, config).with_baseline_shells(&session);
+
+        // Kick off round 1.
+        let bg0 = BackgroundWork::default();
+        assert!(goal.advance(&session, wake.clone(), &bg0));
+        let deadline = Instant::now() + Duration::from_secs(15);
+        while !session.is_asking() {
+            assert!(Instant::now() < deadline, "waiting for bash ask");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        session.answer("bg1", claude_switch_agent::Answer::Once);
+        while session.is_running() || model.model_requests().len() < 2 {
+            assert!(Instant::now() < deadline, "waiting for round 1 to finish");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        session.drain();
+        goal.ended(true);
+
+        // Snapshot while the background shell is still running -> enters Waiting::Work.
+        let running: BTreeSet<String> = session
+            .shells()
+            .into_iter()
+            .filter(|s| s.ended.is_none())
+            .map(|s| format!("shell:{}", s.id))
+            .collect();
+        assert!(!running.is_empty(), "background shell must still be running");
+        let bg_running = BackgroundWork { running_ids: running, wake_pending: false, unwoken_news: false };
+        assert!(!goal.advance(&session, wake.clone(), &bg_running));
+        assert!(matches!(goal.waiting, Some(Waiting::Work { .. })));
+        assert_eq!(model.model_requests().len(), 2);
+
+        // Wait for the shell to finish. Because wake=false, will_wake_for_news() is false even
+        // though has_pending_news() is true.
+        while session.shells().iter().any(|s| s.ended.is_none()) {
+            assert!(Instant::now() < deadline, "waiting for background shell to end");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(session.has_pending_news(), "finished shell leaves pending news when wake=false");
+        assert!(!session.will_wake_for_news(), "wake=false must not claim a wake is pending");
+
+        // Advance once: releases Waiting::Work WITHOUT re-entering Waiting::Signal and starts review.
+        let bg_done = BackgroundWork { running_ids: BTreeSet::new(), wake_pending: false, unwoken_news: true };
+        goal.advance(&session, wake.clone(), &bg_done);
+        assert!(goal.waiting.is_none(), "must not re-enter Waiting::Signal after releasing Waiting::Work");
+        assert!(goal.review.is_some(), "review must start immediately once waited work ends");
+
+        while goal.active {
+            assert!(Instant::now() < deadline, "waiting for review verdict");
+            goal.advance(&session, wake.clone(), &bg_done);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(goal.note, "Met");
+        assert_eq!(model.model_requests().len(), 3, "exactly 2 round calls + 1 review call");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

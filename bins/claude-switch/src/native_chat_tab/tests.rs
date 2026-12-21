@@ -3001,6 +3001,8 @@ fn native_goal_asks_for_status_line_and_waits_quietly_without_spending_calls() {
         fake::anthropic_turn(&[r#"{"verdict":"met","reason":"verified","changed":true}"#], &[], Tokens::default()),
     ]);
     let (mut st, id, _) = tab_with_endpoint("goal-waiting-quiet", endpoint(&model.url));
+    st.native_session(id).unwrap().history_file().unwrap().set_title("Goal waiting quiet").unwrap();
+    st.native_lives[&id].meter.prompt_suggestions.store(false, Ordering::Relaxed);
     st.set_goal(Instant::now(), id, "Finish the release");
     wait(&mut st, "round 1 completes", |st| {
         st.drain_opencode_chats(Instant::now());
@@ -3044,7 +3046,7 @@ fn native_goal_asks_for_status_line_and_waits_quietly_without_spending_calls() {
 fn native_goal_stays_quiet_while_background_shell_runs_and_handles_blocked_without_review() {
     // Part A: background shell running holds the goal without spending review/continuation calls
     // and without counting as "no concrete progress".
-    let sleep_cmd = if cfg!(windows) { "ping -n 3 127.0.0.1" } else { "sleep 1" };
+    let sleep_cmd = if cfg!(windows) { "ping -n 4 127.0.0.1" } else { "sleep 1.5" };
     let model = FakeModel::start(vec![
         // Round 1 starts a background shell and answers without any GOAL STATUS line.
         fake::anthropic_turn(
@@ -3061,6 +3063,8 @@ fn native_goal_stays_quiet_while_background_shell_runs_and_handles_blocked_witho
         ),
     ]);
     let (mut st, id, _) = tab_with_endpoint("goal-bg-quiet", endpoint(&model.url));
+    st.native_session(id).unwrap().history_file().unwrap().set_title("Goal bg quiet").unwrap();
+    st.native_lives[&id].meter.prompt_suggestions.store(false, Ordering::Relaxed);
     st.set_goal(Instant::now(), id, "Run the background command");
     wait(&mut st, "round 1 asks to run shell", |st| {
         st.drain_opencode_chats(Instant::now());
@@ -3072,10 +3076,15 @@ fn native_goal_stays_quiet_while_background_shell_runs_and_handles_blocked_witho
         !st.native_session(id).unwrap().is_running() && model.model_requests().len() >= 2
     });
     // While the shell runs, no review or continuation request may be sent (still exactly 2 requests).
-    if st.native_session(id).unwrap().shells().iter().any(|s| s.ended.is_none()) {
-        st.drain_opencode_chats(Instant::now());
-        assert_eq!(model.model_requests().len(), 2, "no goal calls while background shell runs");
-    }
+    assert!(
+        st.native_session(id).unwrap().shells().iter().any(|s| s.ended.is_none()),
+        "background shell must still be running when checking quiet wait"
+    );
+    st.drain_opencode_chats(Instant::now());
+    assert_eq!(model.model_requests().len(), 2, "no goal calls while background shell runs");
+    let wait_bar =
+        st.tabs.get(id).unwrap().opencode_chat.as_ref().unwrap().attention_status().unwrap().native_goal.clone();
+    assert!(wait_bar.as_ref().is_some_and(|g| g.title.contains("waiting")), "{wait_bar:?}");
     // Wait for the background shell to finish, wake the session, and pause on BLOCKED without review.
     wait(&mut st, "goal pauses on BLOCKED after background wake", |st| {
         st.drain_opencode_chats(Instant::now());
@@ -3319,4 +3328,150 @@ fn undo_history_scroll_find_panel_and_cost_survive_model_change_and_reopen() {
     st.drain_opencode_chats(Instant::now());
     let ctx3 = &st.tabs.get(id3).unwrap().opencode_chat.as_ref().unwrap().attention_status().unwrap().panels.context;
     assert_eq!(ctx3.total_cost_nanos, cost_before, "cost must survive full restart reopen from JSONL");
+}
+
+#[test]
+fn native_goal_ignores_preexisting_background_server_and_completes() {
+    let long_cmd = if cfg!(windows) { "ping -n 30 127.0.0.1" } else { "sleep 30" };
+    let model = FakeModel::start(vec![
+        // Turn before the goal starts a long-running background server.
+        fake::anthropic_turn(
+            &[],
+            &[fake::Call("srv1", "Bash", serde_json::json!({"command": long_cmd, "run_in_background": true}))],
+            Tokens::default(),
+        ),
+        fake::anthropic_turn(&["Server running."], &[], Tokens::default()),
+        // Goal round 1 completes its task while the unrelated server keeps running.
+        fake::anthropic_turn(&["Fixed the bug and verified."], &[], Tokens::default()),
+        // Reviewer immediately runs without waiting on the unrelated server.
+        fake::anthropic_turn(&[r#"{"verdict":"met","reason":"bug fixed","changed":true}"#], &[], Tokens::default()),
+    ]);
+    let (mut st, id, _) = tab_with_endpoint("goal-baseline-server", endpoint(&model.url));
+    st.native_session(id).unwrap().history_file().unwrap().set_title("Baseline server").unwrap();
+    st.native_lives[&id].meter.prompt_suggestions.store(false, Ordering::Relaxed);
+
+    st.native_session(id).unwrap().send("Start the dev server.");
+    wait(&mut st, "server ask", |st| {
+        st.drain_opencode_chats(Instant::now());
+        st.native_session(id).unwrap().is_asking()
+    });
+    st.native_session(id).unwrap().answer("srv1", claude_switch_agent::Answer::Once);
+    wait(&mut st, "server running", |st| {
+        st.drain_opencode_chats(Instant::now());
+        !st.native_session(id).unwrap().is_running() && model.model_requests().len() >= 2
+    });
+    assert!(
+        st.native_session(id).unwrap().shells().iter().any(|s| s.ended.is_none()),
+        "pre-existing server must still be running"
+    );
+
+    st.set_goal(Instant::now(), id, "Fix the bug");
+    wait(&mut st, "goal reaches Met while baseline server still runs", |st| {
+        st.drain_opencode_chats(Instant::now());
+        !st.native_goal_active(id)
+    });
+    assert!(
+        st.native_session(id).unwrap().shells().iter().any(|s| s.ended.is_none()),
+        "baseline server should still be running after goal completed"
+    );
+    assert_eq!(model.model_requests().len(), 4);
+    let goal_bar =
+        st.tabs.get(id).unwrap().opencode_chat.as_ref().unwrap().attention_status().unwrap().native_goal.clone();
+    assert!(goal_bar.as_ref().is_some_and(|g| g.title.contains("Met")), "{goal_bar:?}");
+    st.close_tab_now(id);
+}
+
+#[test]
+fn native_goal_releases_wait_when_budget_blocks_automatic_wake() {
+    let sleep_cmd = if cfg!(windows) { "ping -n 3 127.0.0.1" } else { "sleep 1" };
+    let model = FakeModel::start(vec![
+        fake::anthropic_turn(
+            &[],
+            &[fake::Call("bg1", "Bash", serde_json::json!({"command": sleep_cmd, "run_in_background": true}))],
+            Tokens { input: 100, output: 20, ..Default::default() },
+        ),
+        fake::anthropic_turn(
+            &["Waiting on shell.\n\nGOAL STATUS: WAITING - waiting for shell"],
+            &[],
+            Tokens { input: 100, output: 20, ..Default::default() },
+        ),
+    ]);
+    let (mut st, id, _) = tab_with_endpoint("goal-budget-blocks-wake", endpoint(&model.url));
+    st.native_session(id).unwrap().history_file().unwrap().set_title("Budget wake").unwrap();
+    st.native_lives[&id].meter.prompt_suggestions.store(false, Ordering::Relaxed);
+
+    st.set_goal(Instant::now(), id, "Wait for shell");
+    wait(&mut st, "asks for shell", |st| {
+        st.drain_opencode_chats(Instant::now());
+        st.native_session(id).unwrap().is_asking()
+    });
+    st.native_session(id).unwrap().answer("bg1", claude_switch_agent::Answer::Once);
+    wait(&mut st, "round 1 finishes while shell runs", |st| {
+        st.drain_opencode_chats(Instant::now());
+        !st.native_session(id).unwrap().is_running() && model.model_requests().len() >= 2
+    });
+    assert!(
+        st.native_session(id).unwrap().shells().iter().any(|s| s.ended.is_none()),
+        "shell must still be running"
+    );
+    // Exhaust automatic budget so automatic wake is no longer permitted when the shell ends.
+    let s = st.native_session(id).unwrap();
+    while let Ok(Some(permit)) = s.begin_review() {
+        drop(permit);
+    }
+    assert!(s.budget_exhausted(), "budget must now be exhausted");
+    wait(&mut st, "goal exits wait cleanly once shell ends without permitted wake", |st| {
+        st.drain_opencode_chats(Instant::now());
+        !st.native_goal_active(id)
+    });
+    assert!(st.native_goal_exhausted(id), "goal must pause on exhausted budget instead of hanging");
+    assert_eq!(model.model_requests().len(), 2);
+}
+
+#[test]
+fn model_switch_during_inflight_goal_review_keeps_valid_review_without_duplicate_call() {
+    use crate::opencode_chat::types::ModelRef;
+
+    let (release, gate) = std::sync::mpsc::channel();
+    let model = FakeModel::start(vec![
+        fake::anthropic_turn(&["Completed the refactor."], &[], Tokens::default()),
+        fake::Reply::Gate(
+            gate,
+            Box::new(fake::anthropic_turn(
+                &[r#"{"verdict":"met","reason":"refactor verified","changed":true}"#],
+                &[],
+                Tokens::default(),
+            )),
+        ),
+    ]);
+    let mut ep = endpoint(&model.url);
+    ep.models.push(NativeModel { id: "opus".into(), context_window: None, manual_window: false, efforts: Vec::new() });
+    let (mut st, id, _) = tab_with_endpoint("goal-switch-review", ep);
+    st.config.chat.prompt_suggestions = false;
+    st.native_session(id).unwrap().history_file().unwrap().set_title("Review switch").unwrap();
+    st.native_lives[&id].meter.prompt_suggestions.store(false, Ordering::Relaxed);
+
+    st.set_goal(Instant::now(), id, "Complete the refactor");
+    wait(&mut st, "review request is in flight", |st| {
+        st.drain_opencode_chats(Instant::now());
+        model.model_requests().len() >= 2
+    });
+    assert_eq!(model.model_requests().len(), 2);
+    assert!(st.native_goal_active(id));
+
+    // Switch model while the review request is still in flight.
+    st.switch_native_model(id, ModelRef { provider: "Claude".into(), id: "opus".into(), variant: None }).unwrap();
+    st.drain_opencode_chats(Instant::now());
+    assert_eq!(model.model_requests().len(), 2, "switching model must not start a duplicate review");
+
+    // Release the original in-flight review; the switched tab accepts it and finishes as Met.
+    release.send(()).unwrap();
+    wait(&mut st, "goal finishes with original review", |st| {
+        st.drain_opencode_chats(Instant::now());
+        !st.native_goal_active(id)
+    });
+    assert_eq!(model.model_requests().len(), 2, "must spend exactly 1 review call total, not 2");
+    let goal_bar =
+        st.tabs.get(id).unwrap().opencode_chat.as_ref().unwrap().attention_status().unwrap().native_goal.clone();
+    assert!(goal_bar.as_ref().is_some_and(|g| g.title.contains("Met")), "{goal_bar:?}");
 }

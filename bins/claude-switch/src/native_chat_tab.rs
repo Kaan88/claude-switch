@@ -588,7 +588,8 @@ impl AppState {
             } else {
                 None
             };
-            goal.switched(reviewer);
+            let new_version = meter.session().map(|s| s.version());
+            goal.switched(reviewer, new_version);
             *meter.goal.lock().unwrap() = Some(goal);
             self.opencode_chat_wake()();
         }
