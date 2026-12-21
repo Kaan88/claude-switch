@@ -293,11 +293,93 @@ fn memory_key(folder: &Path) -> Option<String> {
     Some(folder.to_str()?.chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '-' }).collect())
 }
 
+/// Verifies that a Claude project directory derived via lossy `memory_key` (where e.g. `client-a`
+/// and `client_a` collide) unambiguously belongs to `folder` by checking recorded working
+/// directories in `sessions-index.json` and top-level `*.jsonl` transcripts (B21).
+/// Returns `true` only when at least one recorded `cwd` matches canonical `folder` and no
+/// recorded `cwd` points to a different project folder.
+fn project_dir_matches_folder(project_dir: &Path, folder: &Path) -> bool {
+    let Ok(expected) = std::fs::canonicalize(folder) else {
+        return false;
+    };
+    let mut matched = false;
+    let check_candidate = |raw: &str, matched: &mut bool| -> bool {
+        if raw.is_empty() {
+            return true;
+        }
+        let Ok(cand) = std::fs::canonicalize(raw) else {
+            // Unresolvable recorded cwd: cannot guarantee it isn't another project.
+            return false;
+        };
+        if cand == expected {
+            *matched = true;
+            true
+        } else {
+            false
+        }
+    };
+
+    // 1. Check `sessions-index.json` if present (`originalPath` or `entries[*].projectPath`).
+    let index_path = project_dir.join("sessions-index.json");
+    if let Ok(bytes) = std::fs::read(&index_path)
+        && let Ok(v) = serde_json::from_slice::<serde_json::Value>(&bytes)
+    {
+        if let Some(p) = v["originalPath"].as_str()
+            && !check_candidate(p, &mut matched)
+        {
+            return false;
+        }
+        if let Some(entries) = v["entries"].as_array() {
+            for e in entries {
+                if let Some(p) = e["projectPath"].as_str()
+                    && !check_candidate(p, &mut matched)
+                {
+                    return false;
+                }
+            }
+        }
+    }
+
+    // 2. Check recorded `"cwd"` fields in top-level `*.jsonl` transcripts inside `project_dir`.
+    let Ok(rd) = std::fs::read_dir(project_dir) else {
+        return matched;
+    };
+    for entry in rd.flatten() {
+        let path = entry.path();
+        if path.extension().and_then(|e| e.to_str()) != Some("jsonl") || !path.is_file() {
+            continue;
+        }
+        let Ok(file) = std::fs::File::open(&path) else { continue };
+        let reader = std::io::BufReader::new(file);
+        use std::io::BufRead as _;
+        for line in reader.lines().take(20).flatten() {
+            if !line.contains("\"cwd\"") {
+                continue;
+            }
+            if let Ok(v) = serde_json::from_str::<serde_json::Value>(&line)
+                && let Some(cwd) = v["cwd"].as_str()
+            {
+                if !check_candidate(cwd, &mut matched) {
+                    return false;
+                }
+                break;
+            }
+        }
+    }
+    matched
+}
+
 impl Loaded {
     /// Read only the index. Linked notes stay on disk until requested through Read.
     pub(crate) fn load_memory(&mut self, cx: &Context, folder: &Path, home: &Path) {
         let Some(key) = memory_key(folder) else { return };
-        let dir = home.join(".claude/projects").join(key).join("memory");
+        let project_dir = home.join(".claude/projects").join(key);
+        // Only attach project memory when the Claude project directory is positively and
+        // unambiguously identified as belonging to `folder` (B21).
+        if !project_dir_matches_folder(&project_dir, folder) {
+            return;
+        }
+        let dir = project_dir.join("memory");
         let path = dir.join("MEMORY.md");
         let opened = match open(cx, &path, Some(&dir)) {
             Ok(file) if file.real.parent() == std::fs::canonicalize(&dir).ok().as_deref() => file,
@@ -412,19 +494,27 @@ mod tests {
 
     #[test]
     fn project_memory_uses_the_claude_folder_key_and_caps_the_index() {
-        let folder = Path::new(r"C:\Users\kaank\Desktop\claude-switch");
-        let key = "C--Users-kaank-Desktop-claude-switch";
-        assert_eq!(memory_key(folder).as_deref(), Some(key));
+        assert_eq!(
+            memory_key(Path::new(r"C:\Users\kaank\Desktop\claude-switch")).as_deref(),
+            Some("C--Users-kaank-Desktop-claude-switch")
+        );
         let tree = Tree::new("memory");
+        let folder = tree.0.join("claude-switch");
+        std::fs::create_dir_all(&folder).unwrap();
+        let key = memory_key(&folder).unwrap();
         let read = || {
             let mut loaded = Loaded::default();
-            loaded.load_memory(&tree.cx(), folder, &tree.0);
+            loaded.load_memory(&tree.cx(), &folder, &tree.0);
             loaded
         };
         assert_eq!(read(), Loaded::default());
         let rel = format!(".claude/projects/{key}/memory/MEMORY.md");
         tree.file(&rel, "[Note](detail.md)");
         tree.file(&format!(".claude/projects/{key}/memory/detail.md"), "detail body");
+        tree.file(
+            &format!(".claude/projects/{key}/11111111-0000-4000-8000-000000000001.jsonl"),
+            &format!("{}\n", serde_json::json!({"type": "user", "cwd": folder})),
+        );
         let short = read();
         assert!(short.project.contains("[Note](detail.md)") && short.project.contains("Use Read"));
         assert!(!short.project.contains("detail body"));
@@ -584,6 +674,68 @@ mod tests {
             loaded.global.contains("日\n\n[") && !loaded.global.contains('\u{fffd}'),
             "{}",
             &loaded.global[loaded.global.len() - 80..]
+        );
+    }
+
+    #[test]
+    fn b21_project_memory_never_loads_from_colliding_or_unverified_project_key() {
+        let t = Tree::new("b21-memory-collision");
+        let home = t.0.join("home");
+        let client_hyphen = t.0.join("client-a");
+        let client_under = t.0.join("client_a");
+        std::fs::create_dir_all(&client_hyphen).unwrap();
+        std::fs::create_dir_all(&client_under).unwrap();
+
+        // Both `client-a` and `client_a` collapse to the exact same lossy Claude project key!
+        let key_hyphen = memory_key(&client_hyphen).unwrap();
+        let key_under = memory_key(&client_under).unwrap();
+        assert_eq!(key_hyphen, key_under, "setup must collide on lossy memory_key");
+
+        let proj_dir = home.join(".claude/projects").join(&key_hyphen);
+        let mem_file = proj_dir.join("memory/MEMORY.md");
+        std::fs::create_dir_all(mem_file.parent().unwrap()).unwrap();
+        std::fs::write(&mem_file, "SECRET_MEMORY_OF_CLIENT_HYPHEN").unwrap();
+
+        // 1. Unverified/empty project dir (no transcript or sessions-index identifying cwd):
+        //    NEITHER project loads MEMORY.md (fail closed!).
+        let mut loaded = Loaded::default();
+        loaded.load_memory(&t.cx(), &client_hyphen, &home);
+        assert!(
+            !loaded.project.contains("SECRET_MEMORY_OF_CLIENT_HYPHEN"),
+            "unattributed project directory must not load memory"
+        );
+
+        // 2. Attribute the project dir to `client-a` via a transcript's recorded `cwd`:
+        //    `client-a` loads it, while `client_a` MUST NOT!
+        std::fs::write(
+            proj_dir.join("11111111-0000-4000-8000-000000000001.jsonl"),
+            format!("{}\n", serde_json::json!({"type": "user", "cwd": client_hyphen})),
+        )
+        .unwrap();
+        let mut loaded_hyphen = Loaded::default();
+        loaded_hyphen.load_memory(&t.cx(), &client_hyphen, &home);
+        assert!(
+            loaded_hyphen.project.contains("SECRET_MEMORY_OF_CLIENT_HYPHEN"),
+            "verified owner `client-a` must load its own MEMORY.md"
+        );
+        let mut loaded_under = Loaded::default();
+        loaded_under.load_memory(&t.cx(), &client_under, &home);
+        assert!(
+            !loaded_under.project.contains("SECRET_MEMORY_OF_CLIENT_HYPHEN"),
+            "colliding sibling `client_a` must NOT load `client-a`'s MEMORY.md"
+        );
+
+        // 3. If transcripts from BOTH projects exist in the same colliding dir, it is ambiguous -> SKIP BOTH!
+        std::fs::write(
+            proj_dir.join("22222222-0000-4000-8000-000000000002.jsonl"),
+            format!("{}\n", serde_json::json!({"type": "user", "cwd": client_under})),
+        )
+        .unwrap();
+        let mut loaded_ambig = Loaded::default();
+        loaded_ambig.load_memory(&t.cx(), &client_hyphen, &home);
+        assert!(
+            !loaded_ambig.project.contains("SECRET_MEMORY_OF_CLIENT_HYPHEN"),
+            "ambiguous colliding directory must not load memory for either project"
         );
     }
 }

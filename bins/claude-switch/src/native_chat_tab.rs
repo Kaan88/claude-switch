@@ -289,14 +289,29 @@ fn default_model(st: &AppState) -> Option<(String, String)> {
 
 impl AppState {
     /// The rules a native tab in `folder` runs by: Settings' rules for that folder and for every
-    /// folder, and the tab's own switch.
-    pub(crate) fn native_rules(&self, folder: &Path, native: &NativeTab) -> claude_switch_agent::rules::Rules {
+    /// folder, and the tab's own switch. Drops any overly wide saved runner prefixes (B18) and
+    /// ignores MCP grants that lack a server fingerprint (B20). Returns `(rules, dropped_commands)`.
+    pub(crate) fn native_rules_checked(
+        &self,
+        folder: &Path,
+        native: &NativeTab,
+    ) -> (claude_switch_agent::rules::Rules, Vec<String>) {
         let (commands, paths) = self.config.native_agent.rules_for(folder);
-        let mut rules = claude_switch_agent::rules::Rules::new(&commands, &paths, native.edits);
+        let (mut rules, dropped) = claude_switch_agent::rules::Rules::new_checked(&commands, &paths, native.edits);
         for r in self.config.native_agent.rules.iter().filter(|r| r.folder.is_some() && r.holds_in(folder)) {
             match r.kind {
-                NativeRuleKind::McpTool => rules.mcp_tools.push(r.pattern.clone()),
-                NativeRuleKind::McpServer => rules.mcp_servers.push(r.pattern.clone()),
+                // Only load MCP grants bound to a server fingerprint; unbound legacy grants
+                // require reconfirmation so replacing a server never inherits old grants (B20).
+                NativeRuleKind::McpTool => {
+                    if let Some(fp) = r.fingerprint.as_ref().filter(|s| !s.is_empty()) {
+                        rules.mcp_tools.push((r.pattern.clone(), fp.clone()));
+                    }
+                }
+                NativeRuleKind::McpServer => {
+                    if let Some(fp) = r.fingerprint.as_ref().filter(|s| !s.is_empty()) {
+                        rules.mcp_servers.push((r.pattern.clone(), fp.clone()));
+                    }
+                }
                 NativeRuleKind::Shell => rules.shell |= r.pattern == "*",
                 NativeRuleKind::AllTools => rules.all_tools |= r.pattern == "*",
                 _ => {}
@@ -305,17 +320,45 @@ impl AppState {
         rules.auto = native.auto && claude_switch_agent::sandbox::available().is_ok();
         rules.auto_network = native.network;
         rules.private = self.native_private_folders().iter().map(|p| p.to_string_lossy().into_owned()).collect();
-        rules
+        (rules, dropped)
+    }
+
+    pub(crate) fn native_rules(&self, folder: &Path, native: &NativeTab) -> claude_switch_agent::rules::Rules {
+        self.native_rules_checked(folder, native).0
+    }
+
+    fn note_dropped_wide_rules(&mut self, dropped: Vec<String>) {
+        if dropped.is_empty() {
+            return;
+        }
+        let mut uniq = dropped;
+        uniq.sort();
+        uniq.dedup();
+        self.config.native_agent.rules.retain(|r| {
+            !(r.kind == NativeRuleKind::Command && claude_switch_agent::rules::runs_anything(&r.pattern))
+        });
+        self.save_config();
+        self.warn(
+            "Dropped unsafe saved command rules",
+            format!(
+                "Removed saved command rule(s) that were too broad to safely authorize arbitrary commands: {}. Re-approve specific commands if needed.",
+                uniq.join(", ")
+            ),
+        );
     }
 
     /// Gives every open native tab its rules again, after Settings or a tab's switch changed.
     pub(crate) fn sync_native_rules(&mut self) {
+        let mut dropped_all = Vec::new();
         for (id, live) in &self.native_lives {
             let Some(tab) = self.tabs.get(*id) else { continue };
             let (Some(native), Some(folder)) = (&tab.native, &tab.folder) else { continue };
-            *live.rules.write().unwrap() = self.native_rules(folder, native);
+            let (rules, dropped) = self.native_rules_checked(folder, native);
+            dropped_all.extend(dropped);
+            *live.rules.write().unwrap() = rules;
             live.meter.rules_changed.store(true, Ordering::Release);
         }
+        self.note_dropped_wide_rules(dropped_all);
         self.opencode_chat_wake()();
     }
 
@@ -328,9 +371,22 @@ impl AppState {
             let Some(folder) = self.tabs.get(*id).and_then(|t| t.folder.as_ref()).and_then(|f| f.to_str()) else {
                 continue;
             };
-            for (kind, patterns) in saved {
+            for (kind, patterns, fingerprint) in saved {
                 for pattern in patterns {
-                    let rule = NativeRule { folder: Some(folder.to_owned()), kind, pattern };
+                    if kind == NativeRuleKind::Command && claude_switch_agent::rules::runs_anything(&pattern) {
+                        continue;
+                    }
+                    if matches!(kind, NativeRuleKind::McpServer | NativeRuleKind::McpTool)
+                        && fingerprint.as_deref().is_none_or(str::is_empty)
+                    {
+                        continue;
+                    }
+                    let rule = NativeRule {
+                        folder: Some(folder.to_owned()),
+                        kind,
+                        pattern,
+                        fingerprint: fingerprint.clone(),
+                    };
                     if !self.config.native_agent.rules.contains(&rule) {
                         self.config.native_agent.rules.push(rule);
                         added = true;
@@ -694,7 +750,12 @@ impl AppState {
         let before = rules.len();
         rules.retain(|r| r.kind != NativeRuleKind::AllTools || !r.holds_in(folder));
         if rules.len() == before {
-            rules.push(NativeRule { folder: Some(path.into()), kind: NativeRuleKind::AllTools, pattern: "*".into() });
+            rules.push(NativeRule {
+                folder: Some(path.into()),
+                kind: NativeRuleKind::AllTools,
+                pattern: "*".into(),
+                fingerprint: None,
+            });
         }
         self.save_config();
         self.sync_native_rules();
@@ -1486,7 +1547,9 @@ impl AppState {
             config_for(&self.source, &endpoint, &native.model, native.effort.as_deref())?
         };
         config.cwd = folder.to_path_buf();
-        config.rules = self.native_rules(folder, native).shared();
+        let (built_rules, dropped_wide) = self.native_rules_checked(folder, native);
+        config.rules = built_rules.shared();
+        self.note_dropped_wide_rules(dropped_wide);
         config.shell_env_remove = self.native_env_remove();
         config.private_folders = self.native_private_folders();
         // The user's global instructions and skills; the demo reads nobody's files.

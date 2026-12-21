@@ -1433,6 +1433,12 @@ impl Session {
         self.inner.tools.context().shells.end_all();
     }
 
+    /// The active fingerprint of configured MCP server `name`, used to bind persisted "Always"
+    /// MCP grants to the exact server definition (B20).
+    pub fn server_fingerprint(&self, name: &str) -> Option<String> {
+        self.inner.config.mcp_servers.iter().find(|s| s.name == name).map(crate::mcp::ServerSpec::fingerprint)
+    }
+
     /// The tools offered to the model, by name; the MCP servers' are known once they started.
     pub fn tool_names(&self) -> Vec<String> {
         let mut names = self.inner.tools.names();
@@ -1843,11 +1849,13 @@ impl Session {
                 else {
                     return false;
                 };
+                let server_fps: Vec<(&str, String)> =
+                    config.mcp_servers.iter().map(|s| (s.name.as_str(), s.fingerprint())).collect();
                 if !rules.allows_call(
                     &config.cwd,
                     &call.name,
                     &call.input,
-                    config.mcp_servers.iter().map(|s| s.name.as_str()),
+                    server_fps.iter().map(|(s, fp)| (*s, fp.as_str())),
                 ) {
                     return false;
                 }
@@ -2677,7 +2685,7 @@ impl Inner {
             cwd: self.config.cwd.clone(),
             refuse: self.config.refuse_tools,
             quiet: crate::mcp::Mcp::quiet_names(&self.config.mcp_servers),
-            servers: self.config.mcp_servers.iter().map(|s| s.name.clone()).collect(),
+            servers: self.config.mcp_servers.iter().map(|s| (s.name.clone(), s.fingerprint())).collect(),
             bash: self.bash_approvals().clone(),
             folder_calls: self.tools.cx.folder_calls(),
             unattended: self.config.unattended.clone(),

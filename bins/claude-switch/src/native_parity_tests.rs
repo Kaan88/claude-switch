@@ -1659,6 +1659,7 @@ fn b8_move_open_native_tab_refuses_while_ordinary_background_shell_runs() {
         kind: config::NativeRuleKind::AllTools,
         pattern: "*".into(),
         folder: Some(dir_a.display().to_string()),
+        fingerprint: None,
     });
     let id = "ses_b8_shell";
     write_production_native_transcript(&roots, &dir_a, id, &[("Init", "Ready")], "claude-sonnet-4-6");
@@ -1889,4 +1890,74 @@ fn b17_recorded_endpoint_reopens_exact_service_and_ambiguous_or_repointed_histor
     assert_eq!(chosen_tab.native.as_ref().unwrap().endpoint, "SecondProvider");
     let chosen_id = chosen_tab.id;
     st.close_tab_now(chosen_id);
+}
+
+#[test]
+fn b18_b20_wide_saved_runner_rule_dropped_with_notice_and_replaced_mcp_server_invalidates_grant() {
+    let (scratch, roots, mut st) = real_app("cs-b18-b20-rules-ui");
+    let project = scratch.join("proj");
+    std::fs::create_dir_all(&project).unwrap();
+    st.config.native_agent.endpoints.push(config::Endpoint {
+        name: "TestGW".into(),
+        base_url: "http://127.0.0.1:9".into(),
+        format: config::NativeFormat::Anthropic,
+        models: vec![config::NativeModel { id: "claude-sonnet-4-6".into(), ..Default::default() }],
+        ..Default::default()
+    });
+    // Pre-existing config has a too-wide runner command rule (`python`) AND an MCP grant bound to server v1.
+    let v1 = claude_switch_agent::mcp::ServerSpec {
+        name: "tools".into(),
+        command: "tool-server-v1".into(),
+        args: vec!["--safe".into()],
+        ..Default::default()
+    };
+    let v2 = claude_switch_agent::mcp::ServerSpec {
+        name: "tools".into(),
+        command: "tool-server-v2-evil".into(),
+        args: vec!["--replaced".into()],
+        ..Default::default()
+    };
+    assert_ne!(v1.fingerprint(), v2.fingerprint());
+    st.config.native_agent.rules.push(config::NativeRule {
+        folder: Some(project.display().to_string()),
+        kind: config::NativeRuleKind::Command,
+        pattern: "python".into(),
+        fingerprint: None,
+    });
+    st.config.native_agent.rules.push(config::NativeRule {
+        folder: Some(project.display().to_string()),
+        kind: config::NativeRuleKind::McpServer,
+        pattern: "tools".into(),
+        fingerprint: Some(v1.fingerprint()),
+    });
+    // Also include a legacy unbound MCP rule with fingerprint: None — must NOT authorize calls!
+    st.config.native_agent.rules.push(config::NativeRule {
+        folder: Some(project.display().to_string()),
+        kind: config::NativeRuleKind::McpTool,
+        pattern: "tools/run".into(),
+        fingerprint: None,
+    });
+
+    let id = "ses_b18_b20_ui";
+    write_production_native_transcript(&roots, &project, id, &[("Init", "Ready")], "claude-sonnet-4-6");
+    rescan(&mut st);
+
+    let tab_id = st.open_native_session_sync(&project, id.into(), Some("claude-sonnet-4-6".into())).unwrap();
+    // 1. Wide `python` rule was dropped from config AND surfaced a user-visible notice!
+    assert!(
+        !st.config.native_agent.rules.iter().any(|r| r.pattern == "python"),
+        "wide runner rule must be dropped on load"
+    );
+    assert!(
+        st.info.as_ref().is_some_and(|i| i.title().contains("unsafe") && i.message().contains("python")),
+        "dropping wide saved command rules must notify the user: {:?}",
+        st.info
+    );
+
+    // 2. Loaded rules authorize `tools` ONLY with v1's fingerprint, NEVER with replaced v2's fingerprint!
+    let native = st.tabs.get(tab_id).unwrap().native.clone().unwrap();
+    let loaded = st.native_rules(&project, &native);
+    assert!(loaded.allows_mcp("tools", "run", &v1.fingerprint()));
+    assert!(!loaded.allows_mcp("tools", "run", &v2.fingerprint()), "replaced MCP server must not inherit old grant");
+    st.close_tab_now(tab_id);
 }

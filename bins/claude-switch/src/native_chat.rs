@@ -90,7 +90,8 @@ pub struct Meter {
     /// Calls of MCP servers do (a worker's job): a model pick waits for them.
     pub jobs: std::sync::atomic::AtomicBool,
     /// Rules added to this session awaiting persistence by the window.
-    pub always: Mutex<Vec<(NativeRuleKind, Vec<String>)>>,
+    /// Rules saved by "Always" in this tab: `(kind, patterns, optional_mcp_fingerprint)` (B20).
+    pub always: Mutex<Vec<(NativeRuleKind, Vec<String>, Option<String>)>>,
     /// Revisit the next batch even if a switch changed between approval and event delivery.
     pub rules_changed: std::sync::atomic::AtomicBool,
     /// The model and effort the picker chose; the window moves the tab to it once its turn is
@@ -712,40 +713,51 @@ impl Inner {
     }
 
     /// "Always" for call `id`: what its card offered to save goes into the session's rules now and
-    /// to the window, which keeps it in Settings.
+    /// to the window, which keeps it in Settings. MCP grants are bound to the active server's
+    /// fingerprint (B20), and unconstrained runner prefixes are rejected (B18).
     fn always(&self, ask: PermissionAsk, wide: bool) {
         if ask.save.is_empty() {
             return;
         }
         let mut rules = self.session.rules().write().unwrap();
-        let (kind, patterns) = match ask.native_scope {
+        let (kind, patterns, fingerprint) = match ask.native_scope {
             Some(NativeScope::Mcp { server, .. }) if wide => {
-                rules.mcp_servers.push(server.clone());
-                (NativeRuleKind::McpServer, vec![server])
+                let Some(fp) = self.session.server_fingerprint(&server) else { return };
+                rules.mcp_servers.push((server.clone(), fp.clone()));
+                (NativeRuleKind::McpServer, vec![server], Some(fp))
             }
-            Some(NativeScope::Mcp { .. }) => {
-                rules.mcp_tools.extend(ask.save.clone());
-                (NativeRuleKind::McpTool, ask.save)
+            Some(NativeScope::Mcp { server, .. }) => {
+                let Some(fp) = self.session.server_fingerprint(&server) else { return };
+                for p in &ask.save {
+                    rules.mcp_tools.push((p.clone(), fp.clone()));
+                }
+                (NativeRuleKind::McpTool, ask.save, Some(fp))
             }
             Some(NativeScope::Shell) if wide => {
                 rules.shell = true;
-                (NativeRuleKind::Shell, vec!["*".into()])
+                (NativeRuleKind::Shell, vec!["*".into()], None)
             }
             _ if ask.action == "bash" => {
-                for p in &ask.save {
-                    rules.add_command(p)
+                let mut kept = Vec::new();
+                for p in ask.save {
+                    if rules.add_command(&p) {
+                        kept.push(p);
+                    }
                 }
-                (NativeRuleKind::Command, ask.save)
+                if kept.is_empty() {
+                    return;
+                }
+                (NativeRuleKind::Command, kept, None)
             }
             _ => {
                 for p in &ask.save {
                     rules.add_path(p)
                 }
-                (NativeRuleKind::Path, ask.save)
+                (NativeRuleKind::Path, ask.save, None)
             }
         };
         drop(rules);
-        self.meter.always.lock().unwrap().push((kind, patterns));
+        self.meter.always.lock().unwrap().push((kind, patterns, fingerprint));
         self.meter.rules_changed.store(true, std::sync::atomic::Ordering::Release);
     }
 

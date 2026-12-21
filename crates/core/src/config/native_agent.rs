@@ -251,20 +251,65 @@ pub enum RuleKind {
     Path,
 }
 
+/// Canonical, filesystem-appropriate folder identity for permission grants and project MCP
+/// approvals, kept separate from [`crate::sessions::folder_key`] (display grouping) (B19).
+///
+/// Fails closed (`None`) when `path` is empty or cannot be canonicalized. Preserves exact case
+/// on case-sensitive Unix filesystems so `Project` and `project` never share grants; normalizes
+/// case and separators on Windows.
+pub fn permission_folder_key(path: &std::path::Path) -> Option<String> {
+    if path.as_os_str().is_empty() {
+        return None;
+    }
+    let real = std::fs::canonicalize(path).ok()?;
+    let raw = real.to_str()?;
+    #[cfg(windows)]
+    {
+        let stripped = raw
+            .strip_prefix(r"\\?\UNC\")
+            .map(|rest| format!(r"\\{rest}"))
+            .unwrap_or_else(|| raw.strip_prefix(r"\\?\").unwrap_or(raw).to_owned());
+        let mut s = stripped.replace('\\', "/").to_ascii_lowercase();
+        while s.len() > 3 && s.ends_with('/') {
+            s.pop();
+        }
+        Some(s)
+    }
+    #[cfg(not(windows))]
+    {
+        let mut s = raw.to_owned();
+        while s.len() > 1 && s.ends_with('/') {
+            s.pop();
+        }
+        Some(s)
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Rule {
     /// The folder it holds in; `None`: every folder.
     pub folder: Option<String>,
     pub kind: RuleKind,
     pub pattern: String,
+    /// Required server fingerprint for [`RuleKind::McpServer`] and [`RuleKind::McpTool`] grants so
+    /// replacing a server behind the same name invalidates old call authorizations (B20).
+    pub fingerprint: Option<String>,
 }
 
 impl Rule {
-    /// Whether it holds in `folder`.
+    /// Whether it holds in `folder` using canonical platform folder identity (B19).
+    /// Fails closed when either folder cannot be resolved.
     pub fn holds_in(&self, folder: &std::path::Path) -> bool {
-        self.folder
-            .as_ref()
-            .is_none_or(|f| crate::sessions::folder_key(std::path::Path::new(f)) == crate::sessions::folder_key(folder))
+        let Some(rule_folder) = self.folder.as_deref() else {
+            return true;
+        };
+        let Some(a) = permission_folder_key(std::path::Path::new(rule_folder)) else {
+            return false;
+        };
+        let Some(b) = permission_folder_key(folder) else {
+            return false;
+        };
+        a == b
     }
 }
 
@@ -556,7 +601,12 @@ impl NativeAgent {
             if folder.is_none() && (r["folder"].is_string() || !matches!(kind, RuleKind::Command | RuleKind::Path)) {
                 continue;
             }
-            let rule = Rule { folder, kind, pattern: pattern.to_owned() };
+            let fingerprint = r["fingerprint"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty() && s.len() <= 128)
+                .map(str::to_owned);
+            let rule = Rule { folder, kind, pattern: pattern.to_owned(), fingerprint };
             if !rules.contains(&rule) {
                 rules.push(rule);
             }
@@ -633,16 +683,18 @@ impl NativeAgent {
     pub fn mcp_for(&self, folder: &std::path::Path) -> (Vec<McpServer>, Vec<McpServer>) {
         let mut run: Vec<McpServer> = self.mcp.iter().filter(|s| s.enabled).cloned().collect();
         let mut waiting = Vec::new();
-        let key = crate::sessions::folder_key(folder);
+        let key = permission_folder_key(folder);
         for s in project_mcp(folder) {
             if run.iter().any(|x| x.name == s.name) {
                 continue;
             }
             let fp = s.fingerprint();
-            let allowed = self.mcp_allowed.iter().any(|a| {
-                a.name == s.name
-                    && a.fingerprint == fp
-                    && crate::sessions::folder_key(std::path::Path::new(&a.folder)) == key
+            let allowed = key.as_deref().is_some_and(|folder_key| {
+                self.mcp_allowed.iter().any(|a| {
+                    a.name == s.name
+                        && a.fingerprint == fp
+                        && permission_folder_key(std::path::Path::new(&a.folder)).as_deref() == Some(folder_key)
+                })
             });
             if allowed { run.push(s) } else { waiting.push(s) }
         }
@@ -652,12 +704,16 @@ impl NativeAgent {
     /// Allows the project server `name` of `folder` as the user was shown it (`fingerprint`):
     /// false when `.mcp.json` has changed it since, so it is shown again.
     pub fn allow_mcp(&mut self, folder: &std::path::Path, name: &str, fingerprint: &str) -> bool {
+        let Some(folder_key) = permission_folder_key(folder) else { return false };
         let Some(s) = project_mcp(folder).into_iter().find(|s| s.name == name) else { return false };
         if s.fingerprint() != fingerprint {
             return false;
         }
         let a = AllowedMcp { folder: folder.display().to_string(), name: s.name.clone(), fingerprint: s.fingerprint() };
-        self.mcp_allowed.retain(|x| !(x.name == a.name && x.folder == a.folder));
+        self.mcp_allowed.retain(|x| {
+            !(x.name == a.name
+                && permission_folder_key(std::path::Path::new(&x.folder)).as_deref() == Some(folder_key.as_str()))
+        });
         self.mcp_allowed.push(a);
         true
     }
@@ -705,7 +761,11 @@ impl NativeAgent {
                     RuleKind::AllTools => "allTools",
                     RuleKind::Path => "path",
                 };
-                json!({"folder": r.folder, "kind": kind, "pattern": r.pattern})
+                let mut obj = json!({"folder": r.folder, "kind": kind, "pattern": r.pattern});
+                if let Some(fp) = &r.fingerprint {
+                    obj["fingerprint"] = json!(fp);
+                }
+                obj
             })
             .collect();
         let mcp: Vec<Value> = self
@@ -901,24 +961,42 @@ mod tests {
 
     #[test]
     fn rules_round_trip_and_hold_in_their_folder() {
-        let folder = if cfg!(windows) { r"C:\work\app" } else { "/work/app" };
+        let dir = crate::util::testing::TempDir::new("native-rules-roundtrip");
+        let work_dir = dir.0.join("work").join("app");
+        let other_dir = dir.0.join("other");
+        std::fs::create_dir_all(&work_dir).unwrap();
+        std::fs::create_dir_all(&other_dir).unwrap();
+        let folder = work_dir.to_str().unwrap();
         let saved = NativeAgent {
             endpoints: Vec::new(),
             rules: vec![
-                Rule { folder: Some(folder.into()), kind: RuleKind::Command, pattern: "cargo build".into() },
-                Rule { folder: Some(folder.into()), kind: RuleKind::McpTool, pattern: "browse/click".into() },
-                Rule { folder: Some(folder.into()), kind: RuleKind::McpServer, pattern: "workers".into() },
-                Rule { folder: Some(folder.into()), kind: RuleKind::Shell, pattern: "*".into() },
-                Rule { folder: Some(folder.into()), kind: RuleKind::AllTools, pattern: "*".into() },
-                Rule { folder: None, kind: RuleKind::Path, pattern: "docs/**".into() },
+                Rule { folder: Some(folder.into()), kind: RuleKind::Command, pattern: "cargo build".into(), fingerprint: None },
+                Rule {
+                    folder: Some(folder.into()),
+                    kind: RuleKind::McpTool,
+                    pattern: "browse/click".into(),
+                    fingerprint: Some("fp-browse-v1".into()),
+                },
+                Rule {
+                    folder: Some(folder.into()),
+                    kind: RuleKind::McpServer,
+                    pattern: "workers".into(),
+                    fingerprint: Some("fp-workers-v1".into()),
+                },
+                Rule { folder: Some(folder.into()), kind: RuleKind::Shell, pattern: "*".into(), fingerprint: None },
+                Rule { folder: Some(folder.into()), kind: RuleKind::AllTools, pattern: "*".into(), fingerprint: None },
+                Rule { folder: None, kind: RuleKind::Path, pattern: "docs/**".into(), fingerprint: None },
             ],
             ..NativeAgent::default()
         };
         assert_eq!(NativeAgent::read(&saved.json()), saved);
-        let here = saved.rules_for(std::path::Path::new(folder));
+        let here = saved.rules_for(&work_dir);
         assert_eq!(here, (vec!["cargo build".to_owned()], vec!["docs/**".to_owned()]));
-        let other = saved.rules_for(std::path::Path::new(if cfg!(windows) { r"C:\other" } else { "/other" }));
+        let other = saved.rules_for(&other_dir);
         assert_eq!(other, (Vec::new(), vec!["docs/**".to_owned()]));
+        // Nonexistent folder fails closed for folder-scoped rules (B19).
+        let missing = dir.0.join("does-not-exist");
+        assert!(!saved.rules[0].holds_in(&missing), "unresolved folder must fail closed");
         let old = NativeAgent::read(&json!({"rules":[{"folder":folder,"kind":"command","pattern":"cargo build"}]}));
         assert_eq!(old.rules, saved.rules[..1]);
         let odd = json!({"rules": [
@@ -927,6 +1005,43 @@ mod tests {
             {"folder": null, "kind": "command", "pattern": "  "}
         ]});
         assert!(NativeAgent::read(&odd).rules.is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn b19_case_sensitive_folders_do_not_share_tool_or_mcp_grants() {
+        let dir = crate::util::testing::TempDir::new("b19-case-folders");
+        let upper = dir.0.join("Project");
+        let lower = dir.0.join("project");
+        std::fs::create_dir_all(&upper).unwrap();
+        std::fs::create_dir_all(&lower).unwrap();
+        // Skip only if the underlying mount is case-insensitive (e.g. macOS APFS default).
+        if std::fs::canonicalize(&upper).ok() == std::fs::canonicalize(&lower).ok() {
+            return;
+        }
+        let rule = Rule {
+            folder: Some(upper.to_str().unwrap().into()),
+            kind: RuleKind::AllTools,
+            pattern: "*".into(),
+            fingerprint: None,
+        };
+        assert!(rule.holds_in(&upper));
+        assert!(!rule.holds_in(&lower), "Project rule must NOT hold in distinct folder project");
+
+        // Project MCP startup approval must also stay isolated to `Project`, never `project`.
+        let mcp_json = serde_json::json!({"mcpServers": {"srv": {"command": "echo", "args": ["ok"]}}});
+        std::fs::write(upper.join(".mcp.json"), mcp_json.to_string()).unwrap();
+        std::fs::write(lower.join(".mcp.json"), mcp_json.to_string()).unwrap();
+        let mut na = NativeAgent::default();
+        let (_, waiting_upper) = na.mcp_for(&upper);
+        assert_eq!(waiting_upper.len(), 1);
+        let fp = waiting_upper[0].fingerprint();
+        assert!(na.allow_mcp(&upper, "srv", &fp));
+        let (run_upper, _) = na.mcp_for(&upper);
+        assert_eq!(run_upper.len(), 1);
+        let (run_lower, waiting_lower) = na.mcp_for(&lower);
+        assert!(run_lower.is_empty(), "MCP startup approval in Project must NOT authorize project");
+        assert_eq!(waiting_lower.len(), 1);
     }
 
     #[test]

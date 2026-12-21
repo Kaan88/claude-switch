@@ -91,8 +91,10 @@ pub struct Rules {
     pub tools: Vec<String>,
     pub all_tools: bool,
     pub shell: bool,
-    pub mcp_servers: Vec<String>,
-    pub mcp_tools: Vec<String>,
+    /// `(server_name, server_fingerprint)` grants (B20).
+    pub mcp_servers: Vec<(String, String)>,
+    /// `("server_name/tool_name", server_fingerprint)` grants (B20).
+    pub mcp_tools: Vec<(String, String)>,
 }
 
 /// Programs that run whatever their arguments say: "Always" keeps their whole command, never a
@@ -199,12 +201,13 @@ pub fn valid_path(glob: &str) -> bool {
 }
 
 /// Whether a command prefix would let anything run: a program that runs whatever it is given,
-/// with nothing after it that says what (`python`, `bash -c`).
+/// with nothing after it that says what (`python`, `bash -c`, `powershell -NoProfile -Command`),
+/// while still allowing pinned script invocations like `python script.py --fast` (B18).
 pub fn runs_anything(prefix: &str) -> bool {
     let words = split(prefix);
     let Some(program) = words.first() else { return true };
     RUNNERS.contains(&program_name(program).as_str())
-        && (words.len() == 1 || words.last().is_some_and(|w| w.starts_with('-')))
+        && words[1..].iter().all(|w| w.starts_with('-'))
 }
 
 /// Whether a plain command's program is one of [`LEAVE_SANDBOX`], or a runner wrapping one.
@@ -233,38 +236,71 @@ impl Rules {
         cwd: &Path,
         name: &'a str,
         input: &Value,
-        servers: impl Iterator<Item = &'a str>,
+        servers: impl IntoIterator<Item = (&'a str, &'a str)>,
     ) -> bool {
-        self.allows(cwd, Shell::here(), name, input)
-            || mcp_call(name, servers).is_some_and(|(s, t)| self.allows_mcp(s, t))
+        if self.allows(cwd, Shell::here(), name, input) {
+            return true;
+        }
+        let server_list: Vec<(&'a str, &'a str)> = servers.into_iter().collect();
+        mcp_call(name, server_list.iter().map(|(s, _)| *s)).is_some_and(|(s, t)| {
+            server_list
+                .iter()
+                .find(|(sn, _)| *sn == s)
+                .is_some_and(|(_, fp)| self.allows_mcp(s, t, fp))
+        })
     }
 
-    pub fn allows_mcp(&self, server: &str, tool: &str) -> bool {
-        self.mcp_servers.iter().any(|s| s == server)
-            || self.mcp_tools.iter().any(|p| p.rsplit_once('/') == Some((server, tool)))
+    pub fn allows_mcp(&self, server: &str, tool: &str, fingerprint: &str) -> bool {
+        if fingerprint.is_empty() {
+            return false;
+        }
+        self.mcp_servers.iter().any(|(s, fp)| s == server && fp == fingerprint)
+            || self
+                .mcp_tools
+                .iter()
+                .any(|(p, fp)| fp == fingerprint && p.rsplit_once('/') == Some((server, tool)))
     }
-    /// Rules from their saved text: command prefixes and path globs. Ones that do not read are
-    /// left out.
+
+    /// Rules from their saved text: command prefixes and path globs. Ones that do not read or
+    /// would authorize an unconstrained runner (`runs_anything`) are dropped (B18).
     pub fn new(commands: &[String], paths: &[String], folder_edits: bool) -> Rules {
+        Self::new_checked(commands, paths, folder_edits).0
+    }
+
+    /// Like [`Self::new`], returning any saved command rules that were dropped because they are
+    /// too wide (`runs_anything`) so callers can notify the user (B18).
+    pub fn new_checked(commands: &[String], paths: &[String], folder_edits: bool) -> (Rules, Vec<String>) {
         let mut rules = Rules { folder_edits, ..Rules::default() };
+        let mut dropped = Vec::new();
         for c in commands {
-            rules.add_command(c);
+            if !rules.add_command(c) && !c.trim().is_empty() && runs_anything(c) {
+                dropped.push(c.clone());
+            }
         }
         for p in paths {
             rules.add_path(p);
         }
-        rules
+        (rules, dropped)
     }
 
     pub fn shared(self) -> SharedRules {
         Arc::new(LiveRules { rules: RwLock::new(self), ..Default::default() })
     }
 
-    pub fn add_command(&mut self, prefix: &str) {
+    /// Adds a command prefix rule. Returns `false` and refuses to install it if empty or if
+    /// [`runs_anything`] rejects it as an unconstrained runner prefix (B18).
+    pub fn add_command(&mut self, prefix: &str) -> bool {
+        if runs_anything(prefix) {
+            return false;
+        }
         let words = split(prefix);
-        if !words.is_empty() && !self.commands.contains(&words) {
+        if words.is_empty() {
+            return false;
+        }
+        if !self.commands.contains(&words) {
             self.commands.push(words);
         }
+        true
     }
 
     pub fn add_path(&mut self, glob: &str) {
@@ -358,6 +394,10 @@ impl Rules {
                 let mut out: Vec<String> = Vec::new();
                 for words in &commands {
                     let prefix = join(&prefix_of(words));
+                    // Never offer or save an unconstrained runner prefix (`python`, `bash -c`, etc.) (B18).
+                    if runs_anything(&prefix) {
+                        return Vec::new();
+                    }
                     if !out.contains(&prefix) {
                         out.push(prefix);
                     }
@@ -465,23 +505,53 @@ fn program_name(word: &str) -> String {
     name
 }
 
+/// True when `word` is a PowerShell Verb-Noun cmdlet name (no path separator, no file extension,
+/// contains `-`, ASCII alphanumeric/hyphen). PowerShell resolves its own cmdlets and their
+/// `-Parameter` flags case-insensitively, whereas external executables & their options are
+/// compared literally per platform (B18).
+fn is_powershell_cmdlet(word: &str) -> bool {
+    !has_folder(word)
+        && !word.contains('.')
+        && word.contains('-')
+        && word.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
+        && !word.starts_with('-')
+        && !word.ends_with('-')
+}
+
+/// Compares program identity (word 0) according to platform semantics (B18):
+/// - Any path-qualified program matches only the same path (case-insensitive on Windows, exact on Unix).
+/// - PowerShell cmdlets (`Get-ChildItem`) compare case-insensitively in PowerShell.
+/// - On Windows, bare executable names compare case-insensitively and a bare name matches `<name>.exe`
+///   (never `.cmd`/`.bat`/`.ps1`/`.com`, which invoke different scripts/interpreters).
+/// - On Unix (case-sensitive), external executable names compare literally (`w == p`).
+fn same_program(shell: Shell, w: &str, p: &str) -> bool {
+    if has_folder(w) || has_folder(p) {
+        return if cfg!(windows) { w.eq_ignore_ascii_case(p) } else { w == p };
+    }
+    if shell == Shell::PowerShell && is_powershell_cmdlet(p) && is_powershell_cmdlet(w) {
+        return w.eq_ignore_ascii_case(p);
+    }
+    if cfg!(windows) {
+        let norm = |s: &str| {
+            let low = s.to_ascii_lowercase();
+            low.strip_suffix(".exe").map(str::to_owned).unwrap_or(low)
+        };
+        norm(w) == norm(p)
+    } else {
+        w == p
+    }
+}
+
 fn starts_with(shell: Shell, words: &[String], prefix: &[String]) -> bool {
     if prefix.len() > words.len() {
         return false;
     }
-    words.iter().zip(prefix).enumerate().all(|(i, (w, p))| match (i, shell) {
-        // A bare name matches a bare name only: `./git` or `C:\\tools\\git.cmd` runs another
-        // program than the `git` a rule names, and needs a rule that names that path.
-        (0, _) if has_folder(w) || has_folder(p) => {
-            if cfg!(windows) {
-                w.eq_ignore_ascii_case(p)
-            } else {
-                w == p
-            }
-        }
-        (0, _) => program_name(w) == program_name(p),
-        // PowerShell's own names are case-insensitive; arguments are compared as written.
-        (_, Shell::PowerShell) if p.starts_with('-') => w.eq_ignore_ascii_case(p),
+    let cmdlet = shell == Shell::PowerShell && prefix.first().is_some_and(|p| is_powershell_cmdlet(p));
+    words.iter().zip(prefix).enumerate().all(|(i, (w, p))| match i {
+        0 => same_program(shell, w, p),
+        // Only PowerShell cmdlet parameters are case-insensitive; external program options
+        // (e.g. `git -C` vs `git -c`) are always compared literally (B18).
+        _ if cmdlet && p.starts_with('-') => w.eq_ignore_ascii_case(p),
         _ => w == p,
     })
 }
@@ -575,13 +645,24 @@ mod tests {
 
     #[test]
     fn folder_grants_match_original_mcp_names_and_preserve_guards() {
-        let mut rules =
-            Rules { mcp_tools: vec!["Browse/click".into()], mcp_servers: vec!["workers".into()], ..Default::default() };
-        assert!(rules.allows_mcp("Browse", "click"));
-        assert!(!rules.allows_mcp("Browse", "click__other"));
-        assert!(!rules.allows_mcp("browse", "click"));
-        assert!(rules.allows_mcp("workers", "result"));
-        assert!(!rules.allows_mcp("workers__other", "result"));
+        let mut rules = Rules {
+            mcp_tools: vec![("Browse/click".into(), "fp-browse".into())],
+            mcp_servers: vec![("workers".into(), "fp-workers".into())],
+            ..Default::default()
+        };
+        assert!(rules.allows_mcp("Browse", "click", "fp-browse"));
+        assert!(!rules.allows_mcp("Browse", "click", "fp-replaced"), "replaced server fingerprint must not match");
+        assert!(!rules.allows_mcp("Browse", "click", ""), "empty fingerprint must fail closed");
+        assert!(!rules.allows_mcp("Browse", "click__other", "fp-browse"));
+        assert!(!rules.allows_mcp("browse", "click", "fp-browse"));
+        assert!(rules.allows_mcp("workers", "result", "fp-workers"));
+        assert!(!rules.allows_mcp("workers", "result", "fp-other-server"));
+        assert!(!rules.allows_mcp("workers__other", "result", "fp-workers"));
+        assert!(rules.allows_call(&dir("mcp-fp"), "mcp__workers__result", &Value::Null, [("workers", "fp-workers")]));
+        assert!(
+            !rules.allows_call(&dir("mcp-fp-changed"), "mcp__workers__result", &Value::Null, [("workers", "fp-new")]),
+            "replaced MCP server behind same name must not inherit saved grant (B20)"
+        );
         assert_eq!(mcp_call("mcp__a_b__run", ["a.b"].into_iter()), Some(("a.b", "run")));
         assert!(mcp_call("mcp__a_b__run", ["a.b", "a_b"].into_iter()).is_none());
         assert!(mcp_call("mcp__a__b__run", ["a", "a__b"].into_iter()).is_none());
@@ -661,8 +742,46 @@ mod tests {
         let cwd = dir("ps");
         let rules = Rules::new(&["cargo build".into(), "Get-ChildItem".into()], &[], false);
         let ok = |c: &str| rules.allows(&cwd, Shell::PowerShell, "Bash", &bash_call(c));
-        assert!(ok("cargo.exe build; get-childitem src"));
+        assert!(ok("get-childitem src"), "PowerShell cmdlets match case-insensitively");
+        #[cfg(windows)]
+        {
+            assert!(ok("cargo.exe build; get-childitem src"));
+            assert!(!ok("cargo.cmd build"), "different executable suffix (.cmd) must not match bare cargo");
+            assert!(!ok("cargo.ps1 build"), "different script suffix (.ps1) must not match bare cargo");
+        }
+        #[cfg(not(windows))]
+        {
+            assert!(!ok("cargo.exe build"), "Unix must preserve exact executable suffix");
+            assert!(!ok("Cargo build"), "Unix must preserve executable case");
+        }
         assert!(!ok("Remove-Item -Recurse -Force src"));
+    }
+
+    #[test]
+    fn b18_external_args_are_literal_and_wide_runner_rules_are_rejected_on_save_and_load() {
+        let cwd = dir("b18-rules");
+        // 1. External program dash options compare literally even in PowerShell (e.g. `git -C` != `git -c`).
+        let rules = Rules::new(&["git -C sub status".into()], &[], false);
+        assert!(rules.allows(&cwd, Shell::PowerShell, "Bash", &bash_call("git -C sub status")));
+        assert!(
+            !rules.allows(&cwd, Shell::PowerShell, "Bash", &bash_call("git -c sub status")),
+            "external program option case must be compared literally in PowerShell"
+        );
+        // PowerShell cmdlet flags remain case-insensitive.
+        let ps_rules = Rules::new(&["Get-ChildItem -Depth 1".into()], &[], false);
+        assert!(ps_rules.allows(&cwd, Shell::PowerShell, "Bash", &bash_call("get-childitem -depth 1")));
+
+        // 2. Unconstrained runners are rejected on BOTH saving (`would_save`) AND loading (`new_checked` / `add_command`).
+        assert!(Rules::would_save(&cwd, Shell::Bash, "Bash", &bash_call("python")).is_empty());
+        assert!(Rules::would_save(&cwd, Shell::Bash, "Bash", &bash_call("bash -c")).is_empty());
+        let (loaded, dropped) = Rules::new_checked(
+            &["python".into(), "bash -c".into(), "cargo test".into()],
+            &[],
+            false,
+        );
+        assert_eq!(dropped, vec!["python".to_owned(), "bash -c".to_owned()]);
+        assert!(!loaded.allows(&cwd, Shell::Bash, "Bash", &bash_call("python evil.py")));
+        assert!(loaded.allows(&cwd, Shell::Bash, "Bash", &bash_call("cargo test --lib")));
     }
 
     #[cfg(unix)]

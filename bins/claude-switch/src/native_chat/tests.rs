@@ -1344,7 +1344,7 @@ fn always_saves_a_rule_and_the_same_command_then_runs_without_asking() {
     });
     assert_eq!(pane.status.answers.processed, 1, "the second echo did not ask");
     let meter = pane.port.inner.lock().unwrap().meter.clone();
-    assert_eq!(*meter.always.lock().unwrap(), vec![(NativeRuleKind::Command, vec!["echo".to_owned()])]);
+    assert_eq!(*meter.always.lock().unwrap(), vec![(NativeRuleKind::Command, vec!["echo".to_owned()], None)]);
 }
 
 #[test]

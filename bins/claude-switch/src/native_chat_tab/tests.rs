@@ -1074,12 +1074,13 @@ fn always_is_kept_for_the_folder_and_reaches_its_other_tabs() {
     };
     assert!(!allows(&st, b, "Bash", &build));
     // What the port does on Always: the rule is in its own session and waits for the window.
-    st.native_lives[&a].meter.always.lock().unwrap().push((NativeRuleKind::Command, vec!["cargo build".into()]));
+    st.native_lives[&a].meter.always.lock().unwrap().push((NativeRuleKind::Command, vec!["cargo build".into()], None));
     st.check_native_points(Instant::now());
     let rule = NativeRule {
         folder: Some(dir.to_str().unwrap().into()),
         kind: NativeRuleKind::Command,
         pattern: "cargo build".into(),
+        fingerprint: None,
     };
     assert_eq!(st.config.native_agent.rules, vec![rule]);
     assert!(allows(&st, b, "Bash", &build), "the other tab in the folder has it");
