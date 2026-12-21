@@ -2054,7 +2054,16 @@ impl AppState {
     }
 
     fn show_native_tab(&mut self, folder: PathBuf, pane: Box<dyn ChatPane>, native: NativeTab) -> u64 {
-        let label = crate::opencode_tab::label(&folder);
+        let label = self
+            .by_id
+            .get(&native.session)
+            .and_then(|&i| self.sessions.get(i))
+            .map(|s| self.title_of(s).to_owned())
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| {
+                let who = if native.model.is_empty() { "Native agent" } else { native.model.as_str() };
+                format!("{who} · {}", claude_switch_core::sessions::folder_name(&folder))
+            });
         let color = self.pal().muted;
         let before = self.tabs.active;
         let new = NewTab { label, color, session: None, account: None };

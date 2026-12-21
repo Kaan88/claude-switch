@@ -298,6 +298,13 @@ fn native_tab_menu_has_full_parity_and_no_opencode_wording() {
     st.open_native_session(&native.cwd, native.id.clone(), native.model.clone()).unwrap();
     let tab_id = st.native_tab_of(&native.id).expect("native tab opened").id;
 
+    let tab = st.tabs.get(tab_id).unwrap();
+    assert!(
+        !tab.label.to_ascii_lowercase().contains("opencode") && !tab.title().to_ascii_lowercase().contains("opencode"),
+        "Bug 21: native tab title/label must never mention OpenCode: label={:?}, title={:?}",
+        tab.label,
+        tab.title()
+    );
     let items = st.native_tab_menu_items(tab_id);
     let labels: Vec<&str> = items.iter().map(|i| i.label.as_str()).collect();
     for expected in [
@@ -589,4 +596,214 @@ fn native_handover_delete_original_waits_for_confirmation_and_respects_lock() {
     assert!(lock_file.exists(), ".lock sidecar must never be unlinked");
     assert!(!bin.moved().is_empty(), "original went to Recycle Bin");
     st.close_tab_now(new_tab_id);
+}
+
+fn write_bmp_png(path: &Path, bmp: &Bitmap) {
+    let mut rgba = Vec::with_capacity(bmp.pixels.len());
+    for px in bmp.pixels.chunks_exact(4) {
+        rgba.extend_from_slice(&[px[2], px[1], px[0], 255]);
+    }
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).unwrap();
+    }
+    let file = std::fs::File::create(path).unwrap();
+    let mut enc = png::Encoder::new(std::io::BufWriter::new(file), bmp.width, bmp.height);
+    enc.set_color(png::ColorType::Rgba);
+    enc.set_depth(png::BitDepth::Eight);
+    let mut writer = enc.write_header().unwrap();
+    writer.write_image_data(&rgba).unwrap();
+}
+
+#[test]
+fn native_parity_offscreen_screenshots_light_and_dark() {
+    let out_dir = std::env::var_os("CS_PARITY_SHOTS").map(PathBuf::from);
+    render_native_parity_shots(out_dir.as_deref());
+}
+
+#[test]
+#[ignore = "writes light and dark offscreen screenshots into CS_PARITY_SHOTS or target/parity-shots"]
+fn write_native_parity_shots() {
+    let out_dir = std::env::var_os("CS_PARITY_SHOTS")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/parity-shots"));
+    render_native_parity_shots(Some(&out_dir));
+    eprintln!("Wrote native parity screenshots to: {}", out_dir.display());
+}
+
+fn render_native_parity_shots(out_dir: Option<&Path>) {
+    use crate::compact_dialog::OPEN_IN;
+    use claude_switch_core::config::{Endpoint, NativeFormat, NativeModel};
+    use mdshared_ui::anim::Animator;
+    use mdshared_ui::gfx::Face;
+    use mdshared_ui::menu::Menu;
+
+    for (theme_name, dark) in [("light", false), ("dark", true)] {
+        let mut st = AppState::new(Source::Demo, Some(dark), Default::default());
+        st.apply_scan(crate::demo::scan(&st.config));
+        st.config.native_agent.endpoints.push(Endpoint {
+            name: "Gateway".into(),
+            base_url: "http://127.0.0.1:9".into(),
+            format: NativeFormat::Anthropic,
+            models: vec![
+                NativeModel { id: "claude-sonnet-4-6".into(), context_window: Some(200_000), ..Default::default() },
+                NativeModel { id: "gpt-5.4".into(), context_window: Some(128_000), ..Default::default() },
+            ],
+            ..Default::default()
+        });
+        let native = st.sessions.iter().find(|s| s.is_native()).expect("demo native session").clone();
+        st.select(&native.id);
+        let pal = *st.pal();
+
+        // 1. Sessions list + Details pane (1280x760 @ 1.5x).
+        {
+            let scale = 1.5_f32;
+            let (w, h) = (1280.0_f32, 760.0_f32);
+            let (mut gfx, mut bmp) = (Gfx::new(), Bitmap::new((w * scale) as u32, (h * scale) as u32));
+            let mut anim = Animator::default();
+            let mut p = Painter::new(&mut bmp, &mut gfx, scale);
+            p.fill(Rect::new(0.0, 0.0, w, h), pal.page);
+            crate::list::draw_in(&mut st, &mut anim, &mut p, Rect::new(0.0, 0.0, 480.0, h));
+            p.fill(Rect::new(480.0, 0.0, 1.0, h), pal.line);
+            crate::details::draw(&mut st, &mut p, Rect::new(481.0, 0.0, w - 481.0, h));
+            assert!(bmp.pixels.iter().any(|&b| b != 0));
+            if let Some(dir) = &out_dir {
+                write_bmp_png(&dir.join(format!("list-details-{theme_name}.png")), &bmp);
+            }
+        }
+
+        // 2. Native row menu + Native tab menu (900x660 @ 1.5x).
+        {
+            let entry = st.entry_of(&native.id).expect("native row");
+            st.row_menu(entry, Rect::new(24.0, 44.0, 10.0, 10.0));
+            let Some((MenuKind::Row, mut row_menu)) = st.menu.take() else { panic!() };
+            st.open_native_session(&native.cwd, native.id.clone(), native.model.clone()).unwrap();
+            let tab_id = st.native_tab_of(&native.id).unwrap().id;
+            let tab_items = st.native_tab_menu_items(tab_id);
+            let mut tab_menu = Menu::new(tab_items, 460.0, 44.0, false).min_width(340.0);
+
+            let scale = 1.5_f32;
+            let (w, h) = (900.0_f32, 660.0_f32);
+            let (mut gfx, mut bmp) = (Gfx::new(), Bitmap::new((w * scale) as u32, (h * scale) as u32));
+            let mut p = Painter::new(&mut bmp, &mut gfx, scale);
+            let win = Rect::new(0.0, 0.0, w, h);
+            p.fill(win, pal.page);
+            p.text(Face::Semibold, 13.0, 24.0, 22.0, "Native row menu", pal.text, 400.0);
+            p.text(Face::Semibold, 13.0, 460.0, 22.0, "Native tab menu", pal.text, 400.0);
+            row_menu.draw_in(&mut p, &pal, win);
+            tab_menu.draw_in(&mut p, &pal, win);
+            if let Some(dir) = &out_dir {
+                write_bmp_png(&dir.join(format!("menus-{theme_name}.png")), &bmp);
+            }
+            st.close_tab_now(tab_id);
+        }
+
+        // 3. Tab strip + Scout icon frames (idle, reduced, work-01..08 at 1x, 1.5x, 2x).
+        {
+            st.open_native_session(&native.cwd, native.id.clone(), native.model.clone()).unwrap();
+            let tab_id = st.native_tab_of(&native.id).unwrap().id;
+            if let Some(t) = st.tabs.get_mut(tab_id) {
+                t.native_goal_ring = Some(true);
+                t.attention.marked = true;
+            }
+            let second = st.sessions.iter().filter(|s| s.is_native()).nth(1).expect("second demo native").clone();
+            st.open_native_session(&second.cwd, second.id.clone(), second.model.clone()).unwrap();
+            let second_id = st.native_tab_of(&second.id).unwrap().id;
+
+            let scale = 1.5_f32;
+            let (w, h) = (960.0_f32, 260.0_f32);
+            let (mut gfx, mut bmp) = (Gfx::new(), Bitmap::new((w * scale) as u32, (h * scale) as u32));
+            let mut anim = Animator::default();
+            let mut hits = Vec::new();
+            let look = crate::tabs::Look {
+                hover: None,
+                pressed: None,
+                chat: None,
+                terminal: None,
+                session_view: None,
+            };
+            {
+                let mut p = Painter::new(&mut bmp, &mut gfx, scale);
+                p.fill(Rect::new(0.0, 0.0, w, h), pal.page);
+                crate::tabs::draw(
+                    &mut p,
+                    &pal,
+                    &mut anim,
+                    (&mut st.tabs, &st.marks),
+                    Rect::new(0.0, 0.0, w, crate::tabs::STRIP_H),
+                    &look,
+                    &mut hits,
+                );
+                let frames = [
+                    ("idle", crate::scout_icon::Frame::Idle),
+                    ("reduced", crate::scout_icon::Frame::Reduced),
+                    ("w1", crate::scout_icon::Frame::Work(0)),
+                    ("w2", crate::scout_icon::Frame::Work(1)),
+                    ("w3", crate::scout_icon::Frame::Work(2)),
+                    ("w4", crate::scout_icon::Frame::Work(3)),
+                    ("w5", crate::scout_icon::Frame::Work(4)),
+                    ("w6", crate::scout_icon::Frame::Work(5)),
+                    ("w7", crate::scout_icon::Frame::Work(6)),
+                    ("w8", crate::scout_icon::Frame::Work(7)),
+                ];
+                p.text(Face::Semibold, 12.5, 20.0, 74.0, "Scout frames at 1.5x (24px native)", pal.text, 500.0);
+                for (i, (label, frame)) in frames.iter().enumerate() {
+                    let bx = 20.0 + i as f32 * 76.0;
+                    let card = Rect::new(bx, 96.0, 64.0, 56.0);
+                    p.frame(card, 6.0, pal.bar, pal.line);
+                    crate::scout_icon::draw(&mut p, Rect::new(card.cx() - 8.0, card.y + 10.0, 16.0, 16.0), pal.bar, *frame);
+                    p.text_center(Face::Ui, 11.0, Rect::new(card.x, card.y + 34.0, card.w, 16.0), label, pal.muted);
+                }
+            }
+            if let Some(dir) = &out_dir {
+                write_bmp_png(&dir.join(format!("tabs-scout-{theme_name}.png")), &bmp);
+            }
+            st.close_tab_now(second_id);
+            st.close_tab_now(tab_id);
+        }
+
+        // 4. Handover review dialog with Open in… menu open (1080x620 @ 1.0x) + Quick Switcher (640x400 @ 1.5x).
+        {
+            st.ask_compact_session(native.clone(), false);
+            let Some(crate::dialogs::Dialog::Compact(mut dialog)) = st.dialog.take() else { panic!() };
+            dialog.offers = crate::codex_open::Offers { codex: true, chatgpt: true };
+            dialog.enter_preview_for_test(
+                "## Goal\n\nContinue migrating native sessions with full parity.\n\n## Status\n\n- Sessions list unified\n- Tab menus & Scout icon wired\n".into(),
+            );
+            let (w, h) = (1080.0_f32, 620.0_f32);
+            let (mut gfx, mut bmp) = (Gfx::new(), Bitmap::new(w as u32, h as u32));
+            let mut hits = Vec::new();
+            let win = Rect::new(0.0, 0.0, w, h);
+            {
+                let mut p = Painter::new(&mut bmp, &mut gfx, 1.0);
+                p.fill(win, pal.page);
+                let mut draw = crate::dialogs::Draw::for_test(&mut hits, pal);
+                dialog.draw(&mut draw, &mut p, w, h);
+                assert!(dialog.click(&mut st, Instant::now(), OPEN_IN, 0.0));
+                if let Some((_, mut menu)) = st.menu.take() {
+                    menu.draw_in(&mut p, &pal, win);
+                }
+            }
+            if let Some(dir) = &out_dir {
+                write_bmp_png(&dir.join(format!("handover-open-in-{theme_name}.png")), &bmp);
+            }
+        }
+        {
+            st.quick_switcher();
+            let Some(crate::dialogs::Dialog::Session(mut panel)) = st.dialog.take() else { panic!() };
+            panel.text_input(&st, "Scout");
+            let scale = 1.5_f32;
+            let (w, h) = (640.0_f32, 420.0_f32);
+            let (mut gfx, mut bmp) = (Gfx::new(), Bitmap::new((w * scale) as u32, (h * scale) as u32));
+            let mut hits = Vec::new();
+            {
+                let mut p = Painter::new(&mut bmp, &mut gfx, scale);
+                p.fill(Rect::new(0.0, 0.0, w, h), pal.page);
+                let mut draw = crate::dialogs::Draw::for_test(&mut hits, pal);
+                panel.draw(&mut draw, &mut p, Rect::new(0.0, 0.0, w, h));
+            }
+            if let Some(dir) = &out_dir {
+                write_bmp_png(&dir.join(format!("switcher-{theme_name}.png")), &bmp);
+            }
+        }
+    }
 }
