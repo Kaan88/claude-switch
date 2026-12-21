@@ -309,7 +309,7 @@ mod tests {
         }
 
         // First call in the batch launches BEFORE settings change -> succeeds at rev1.
-        let (_, sb1) = parent.bash_execution("batch-1", batch_1.as_object().unwrap()).unwrap();
+        let sb1 = parent.bash_execution("batch-1", batch_1.as_object().unwrap()).unwrap().sandbox;
         assert_eq!(sb1.as_ref().map(|s| s.network), Some(true));
 
         // An unrelated settings change (adding a path rule) bumps revision, does NOT change Bash decision -> still allowed.

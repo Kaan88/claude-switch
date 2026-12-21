@@ -110,7 +110,9 @@ pub(crate) async fn run_in_step(
     step: Option<&crate::store::Loaded>,
 ) -> Output {
     let command = string(input, "command").ok_or("command is required.")?.to_string();
-    let (cwd, sandbox) = cx.bash_execution(request_id, input)?;
+    let grant = cx.bash_execution(request_id, input)?;
+    let cwd = grant.cwd.clone();
+    let sandbox = grant.sandbox.clone();
     let background = super::flag(input, "run_in_background") == Some(true);
     let timeout =
         Duration::from_millis(number(input, "timeout").unwrap_or(DEFAULT_TIMEOUT_MS).clamp(1_000, MAX_TIMEOUT_MS));
@@ -135,6 +137,9 @@ pub(crate) async fn run_in_step(
     } else {
         None
     };
+
+    // B6: re-check effective policy after waiting for a sandbox budget slot.
+    cx.recheck_bash_execution(&grant, input)?;
 
     // F23: run blocking sandbox preparation off the shared Tokio runtime, inside the command's
     // single time limit, and cancellable when the future is dropped.
@@ -161,6 +166,14 @@ pub(crate) async fn run_in_step(
             return Err(refusal.render(crate::sandbox::SandboxPlatform::current(), network, cx.unattended, repeated));
         }
     };
+
+    // B6: final authorization re-check right at launch commitment time (after slot wait AND prep).
+    if let Err(err) = cx.recheck_bash_execution(&grant, input) {
+        if let Some(status) = prepared.launcher_status {
+            let _ = std::fs::remove_file(status);
+        }
+        return Err(err);
+    }
 
     let sandbox_run = sandbox.as_ref().map(|s| super::shells::SandboxRun {
         platform: crate::sandbox::SandboxPlatform::current(),
@@ -1616,6 +1629,102 @@ mod failure_note_tests {
                 ran_on_blocking.load(std::sync::atomic::Ordering::SeqCst),
                 "preparation must execute on a blocking worker thread, not the shared runtime thread"
             );
+        });
+    }
+
+    /// B6: if settings change while waiting for a sandbox budget slot or during preparation,
+    /// the final launch-time recheck must reject stale authorization and never spawn the command.
+    #[test]
+    fn policy_change_while_waiting_for_slot_or_preparing_refuses_launch() {
+        let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_time().build().unwrap();
+        rt.block_on(async {
+            let dir = tempfile::tempdir().unwrap();
+            let marker = dir.path().join("must-not-run.txt");
+            let prep_entered = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let prep_flag = prep_entered.clone();
+            let _sb = crate::sandbox::testing::SandboxOverride::ready_with_launcher(move |_sb, cmd| {
+                prep_flag.store(true, std::sync::atomic::Ordering::SeqCst);
+                std::thread::sleep(std::time::Duration::from_millis(120));
+                Ok(crate::sandbox::PreparedCommand { command: cmd, launcher_status: None, container_record: None })
+            });
+
+            let shared_rules = crate::rules::SharedRules::default();
+            {
+                let mut w = shared_rules.write().unwrap();
+                w.auto = true;
+                w.auto_network = true;
+            }
+            let mut cx = crate::tools::Context::new(dir.path().to_path_buf()).require_bash_approval();
+            cx.bash_rules = Some(shared_rules.clone());
+
+            let cmd_text = if cfg!(windows) {
+                format!("[IO.File]::WriteAllText('{}', 'ran')", marker.display().to_string().replace('\'', "''"))
+            } else {
+                format!("echo ran > '{}'", marker.display())
+            };
+            let input_val = serde_json::json!({ "command": cmd_text });
+            let input_map = input_val.as_object().unwrap().clone();
+            let scope = {
+                let guard = shared_rules.read().unwrap();
+                crate::bash_approval::Scope::new_at(dir.path(), &guard, shared_rules.revision(), &input_val).unwrap()
+            };
+            cx.bash_approvals
+                .as_ref()
+                .unwrap()
+                .lock()
+                .unwrap()
+                .ready
+                .insert("req-b6".into(), crate::bash_approval::Ready::ByRule(scope));
+
+            // Occupy all budget slots so `bash::run` genuinely waits for a slot, then flip
+            // `auto_network = false` while waiting and release the slots.
+            let budget = super::super::sandbox_budget::global();
+            let max = budget.limits().max_concurrent;
+            let mut held = Vec::new();
+            for _ in 0..max {
+                if let Ok(l) = budget.try_acquire() {
+                    held.push(l);
+                }
+            }
+            let rules_changer = shared_rules.clone();
+            let changer = tokio::spawn(async move {
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                rules_changer.write().unwrap().auto_network = false;
+                drop(held);
+            });
+
+            let res = super::run(&cx, "req-b6", &input_map, &[]).await;
+            changer.await.unwrap();
+            let err = res.expect_err("changed policy during slot wait must refuse launch (B6)");
+            assert!(err.contains("request approval again"), "{err}");
+            assert!(!marker.exists(), "command must not have spawned after policy change");
+
+            // Also verify change DURING preparation (after slot acquired) refuses launch.
+            let scope2 = {
+                let guard = shared_rules.read().unwrap();
+                crate::bash_approval::Scope::new_at(dir.path(), &guard, shared_rules.revision(), &input_val).unwrap()
+            };
+            cx.bash_approvals
+                .as_ref()
+                .unwrap()
+                .lock()
+                .unwrap()
+                .ready
+                .insert("req-b6-prep".into(), crate::bash_approval::Ready::ByRule(scope2));
+            prep_entered.store(false, std::sync::atomic::Ordering::SeqCst);
+            let rules_changer2 = shared_rules.clone();
+            let entered2 = prep_entered.clone();
+            let changer2 = tokio::spawn(async move {
+                while !entered2.load(std::sync::atomic::Ordering::SeqCst) {
+                    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                }
+                rules_changer2.write().unwrap().auto = false;
+            });
+            let res2 = super::run(&cx, "req-b6-prep", &input_map, &[]).await;
+            changer2.await.unwrap();
+            let err2 = res2.expect_err("changed policy during preparation must refuse launch (B6)");
+            assert!(err2.contains("request approval again"), "{err2}");
+            assert!(!marker.exists(), "command must not have spawned after mid-prep policy change");
         });
     }
 }

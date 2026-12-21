@@ -107,6 +107,15 @@ pub(crate) fn barred(private: &[PathBuf], readable: &[PathBuf], path: &Path) -> 
     private.iter().any(|p| path.starts_with(p)) && (up || !readable.iter().any(|r| path.starts_with(r)))
 }
 
+/// Authorized Bash execution grant kept through slot acquisition and preparation so effective
+/// permissions can be re-checked right at launch commitment time (B6).
+#[derive(Debug)]
+pub(crate) struct BashExecutionGrant {
+    pub(crate) cwd: PathBuf,
+    pub(crate) sandbox: Option<crate::sandbox::Sandbox>,
+    scope: Option<(crate::bash_approval::Scope, bool)>,
+}
+
 impl Context {
     pub fn new(cwd: PathBuf) -> Context {
         Context {
@@ -201,8 +210,10 @@ impl Context {
         &self,
         request_id: &str,
         input: &JsonObject,
-    ) -> std::result::Result<(PathBuf, Option<crate::sandbox::Sandbox>), String> {
-        let Some(approvals) = &self.bash_approvals else { return Ok((self.cwd.clone(), None)) };
+    ) -> std::result::Result<BashExecutionGrant, String> {
+        let Some(approvals) = &self.bash_approvals else {
+            return Ok(BashExecutionGrant { cwd: self.cwd.clone(), sandbox: None, scope: None });
+        };
         let rules_guard = self.bash_rules.as_ref().map(|rules| (rules.read().unwrap(), rules.revision()));
         let ready = approvals.lock().unwrap().ready.remove(request_id).ok_or("This command needs a fresh approval.")?;
         let (scope, by_rule) = match ready {
@@ -210,7 +221,31 @@ impl Context {
             crate::bash_approval::Ready::ByRule(scope) => (scope, true),
         };
         let current = rules_guard.as_ref().map(|(r, rev)| (&**r, *rev));
-        scope.execution_checked(&self.cwd, &Value::Object(input.clone()), current, by_rule)
+        let (cwd, sandbox) =
+            scope.clone().execution_checked(&self.cwd, &Value::Object(input.clone()), current, by_rule)?;
+        Ok(BashExecutionGrant { cwd, sandbox, scope: Some((scope, by_rule)) })
+    }
+
+    /// Revalidates an already-authorized [`BashExecutionGrant`] at launch commitment time
+    /// (after waiting for a sandbox budget slot and after off-runtime preparation; B6).
+    pub(crate) fn recheck_bash_execution(
+        &self,
+        grant: &BashExecutionGrant,
+        input: &JsonObject,
+    ) -> std::result::Result<(), String> {
+        let Some((scope, by_rule)) = &grant.scope else {
+            return Ok(());
+        };
+        let rules_guard = self.bash_rules.as_ref().map(|rules| (rules.read().unwrap(), rules.revision()));
+        let current = rules_guard.as_ref().map(|(r, rev)| (&**r, *rev));
+        let (cwd, sandbox) =
+            scope.clone().execution_checked(&self.cwd, &Value::Object(input.clone()), current, *by_rule)?;
+        if cwd != grant.cwd || sandbox != grant.sandbox {
+            return Err("Settings changed before this command started and its effective permissions now differ; \
+                 request approval again."
+                .into());
+        }
+        Ok(())
     }
 
     pub(crate) fn folder_calls(&self) -> Arc<Mutex<std::collections::HashSet<String>>> {
