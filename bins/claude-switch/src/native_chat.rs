@@ -94,6 +94,8 @@ pub struct Meter {
     /// The model and effort the picker chose; the window moves the tab to it once its turn is
     /// over.
     pub switch: Mutex<Option<ModelRef>>,
+    /// A removed or replaced pick holds submissions until an explicit new choice.
+    pub(crate) selection_invalid: std::sync::atomic::AtomicBool,
     opened: Option<claude_switch_core::config::Endpoint>,
     pub(crate) destinations: Mutex<Vec<claude_switch_core::config::Endpoint>>,
     pub(crate) switch_key: Mutex<Option<crate::native_chat_tab::SwitchKey>>,
@@ -129,6 +131,9 @@ impl Meter {
     }
 
     pub(crate) fn submission_endpoint(&self, pending: bool) -> Option<claude_switch_core::config::Endpoint> {
+        if self.selection_invalid.load(std::sync::atomic::Ordering::Acquire) {
+            return None;
+        }
         if pending && let Some(choice) = self.switch.lock().unwrap().as_ref() {
             return self.destinations.lock().unwrap().iter().find(|e| e.name == choice.provider).cloned();
         }
@@ -248,6 +253,7 @@ struct Inner {
     status_changed: bool,
     notices_changed: bool,
     endpoint_warning: bool,
+    selection_warning: bool,
     history_warning: bool,
     was_read_only: bool,
     items: BTreeMap<ItemId, Item>,
@@ -427,6 +433,7 @@ impl NativePort {
             status_changed: true,
             notices_changed: false,
             endpoint_warning: false,
+            selection_warning: false,
             history_warning: false,
             was_read_only,
             items: BTreeMap::new(),
@@ -530,6 +537,9 @@ impl Inner {
     }
 
     fn changing_endpoint(&self) -> bool {
+        if self.meter.selection_invalid.load(std::sync::atomic::Ordering::Acquire) {
+            return true;
+        }
         self.meter.switch.lock().unwrap().as_ref().is_some_and(|next| {
             self.status.model.as_ref().is_none_or(|old| old.provider != next.provider)
                 || self.meter.endpoint_changed.load(std::sync::atomic::Ordering::Relaxed)
@@ -544,7 +554,7 @@ impl Inner {
         if self.changing_endpoint() {
             let generated = text.handover;
             self.set_outgoing(&id, text, SendState::Held);
-            if generated {
+            if generated || self.meter.selection_invalid.load(std::sync::atomic::Ordering::Acquire) {
                 return true;
             }
             let mut sends = self.meter.switch_sends.lock().unwrap();
@@ -1101,6 +1111,7 @@ impl Inner {
                 }
             }
             Command::Model(m) => {
+                self.meter.selection_invalid.store(false, std::sync::atomic::Ordering::Release);
                 const WAIT: &str = "The model changes once this turn is over.";
                 let shown = self.status.model.as_ref() == Some(&m);
                 let rebinding = self.meter.endpoint_changed.load(std::sync::atomic::Ordering::Relaxed);
@@ -1623,6 +1634,17 @@ impl Inner {
             if endpoint_changed {
                 self.notice(ENDPOINT_CHANGED);
             } else if self.status.notice.as_deref() == Some(ENDPOINT_CHANGED) {
+                self.status.notice = None;
+                self.status_changed = true;
+            }
+        }
+        let invalid = self.meter.selection_invalid.load(std::sync::atomic::Ordering::Acquire);
+        if self.selection_warning != invalid {
+            const PICK: &str = "The selected endpoint changed. Choose a model again. Messages are held until then.";
+            self.selection_warning = invalid;
+            if invalid {
+                self.notice(PICK);
+            } else if self.status.notice.as_deref() == Some(PICK) {
                 self.status.notice = None;
                 self.status_changed = true;
             }

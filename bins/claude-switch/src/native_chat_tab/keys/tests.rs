@@ -827,6 +827,53 @@ fn delayed_switch_holds_submissions_for_the_selected_endpoint() {
 }
 
 #[test]
+fn replacing_a_pending_pick_holds_new_prompts_until_an_explicit_choice() {
+    use super::super::tests::{dispatch_send, stage_send};
+    use crate::opencode_chat::types::SendState;
+    let (release, gate) = std::sync::mpsc::channel();
+    let mut replies = script("A");
+    replies[0] = fake::Reply::Gate(gate, Box::new(fake::anthropic_turn(&["Done."], &[], Tokens::default())));
+    let mut f = fixture_with("pending-replacement", replies, script("B"), &|_, _| {});
+    let id = f.id;
+    let pick = |f: &mut Fixture, provider: String| {
+        f.st.tabs.get_mut(id).unwrap().opencode_chat.as_mut().unwrap().pick_native_model(ModelRef {
+            provider,
+            id: "sonnet".into(),
+            variant: None,
+        });
+    };
+    f.say(id, "Keep A busy");
+    wait(&mut f, "A in flight", |f| f.asked() == 1);
+    let (a, b) = (f.a_name.clone(), f.b_name.clone());
+    let meter = f.st.native_meter(id).unwrap();
+    pick(&mut f, b);
+    assert!(meter.switch.lock().unwrap().is_some());
+
+    let replacement = FakeModel::start(script("replacement"));
+    let origin = claude_switch_agent::providers::origin(&replacement.url).unwrap();
+    f.keys.save_at("Keys fixture B", Some(&origin), KB2).unwrap();
+    f.st.config.native_agent.endpoints[1].base_url = replacement.url.clone();
+    f.st.save_config();
+    f.st.check_native_points(Instant::now());
+    let text = "Only for the original B";
+    stage_send(&mut f.st, id, text);
+    dispatch_send(&mut f.st, id);
+    assert!(meter.switch.lock().unwrap().is_none());
+    assert!(meter.switch_sends.lock().unwrap().is_empty());
+    release.send(()).unwrap();
+    f.turn_ends(id);
+    pick(&mut f, a);
+    assert!(meter.submission_endpoint(true).is_some());
+    f.st.drain_opencode_chats(Instant::now());
+    let status = f.st.tabs.get(id).unwrap().opencode_chat.as_ref().unwrap().attention_status().unwrap();
+    assert_eq!(status.outgoing.len(), 1);
+    assert_eq!(status.outgoing[0].state, SendState::Held);
+    assert_eq!(status.outgoing[0].text.full, text);
+    assert!(f.a.model_requests().iter().all(|r| !r.json().to_string().contains(text)));
+    assert!(f.b.model_requests().is_empty() && replacement.model_requests().is_empty());
+}
+
+#[test]
 fn same_name_replacement_holds_checkpointed_prompts_and_generated_handovers() {
     use super::super::tests::{dispatch_send, stage_send};
     use crate::opencode_chat::types::{SendState, Unsent};

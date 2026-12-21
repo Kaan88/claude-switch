@@ -362,8 +362,8 @@ impl AppState {
         let mut due = Vec::new();
         for (id, live) in &self.native_lives {
             let mut choice = live.meter.switch.lock().unwrap();
-            // A replacement during credential lookup also invalidates replay
-            // of prompts already dispatched to the pending switch.
+            // Invalidate the pick before refreshing the list. Neither the original
+            // tab nor a same-named replacement owns the next submission.
             let mut destinations = live.meter.destinations.lock().unwrap();
             let current = &self.config.native_agent.endpoints;
             if *destinations != *current {
@@ -373,7 +373,14 @@ impl AppState {
                         .find(|e| e.name == m.provider)
                         .is_some_and(|old| current.iter().any(|e| old.fits(e)))
                 {
+                    *choice = None;
+                    live.meter.selection_invalid.store(true, Ordering::Release);
+                    live.meter.switch_key.lock().unwrap().take();
                     live.meter.switch_sends.lock().unwrap().clear();
+                    if let Some(session) = live.meter.session() {
+                        session.switching(false);
+                    }
+                    self.opencode_chat_wake()();
                 }
                 destinations.clone_from(current);
             }
@@ -1299,6 +1306,7 @@ impl AppState {
                         .map_err(|e| format!("The conversation's file could not be read: {e}"))?;
                 let snapshot = owner.summary_snapshot()?;
                 let mut own = snapshot.owner().clone();
+                own.summary_cancel = signal.clone();
                 let mut attempt = writer.clone();
                 // A changed environment key can see only the outside transcript.
                 if let Some(var) = variable.clone() {

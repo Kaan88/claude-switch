@@ -201,7 +201,8 @@ pub(crate) struct Running {
 impl Running {
     fn writer_config(&self) -> Result<(Config, Arc<Capture>), String> {
         let (mut config, capture) = (self.current)()?;
-        config.summary = Some((self.budget.clone(), self.cancel.clone()));
+        config.summary_budget = Some(self.budget.clone());
+        config.summary_cancel = Some(self.cancel.clone());
         Ok((config, capture))
     }
 
@@ -211,7 +212,8 @@ impl Running {
     }
 
     fn evidence(data: Handover, config: &Config, used: Arc<std::sync::Mutex<Redactor>>, background: bool) -> Handover {
-        let (budget, cancel) = config.summary.clone().expect("running writer");
+        let budget = config.summary_budget.clone().expect("running writer");
+        let cancel = config.summary_cancel.clone().expect("running writer");
         data.native(true).with_parts(background, move |s| used.lock().unwrap().text(s).into_owned()).before_request(
             move || {
                 if cancel.is_cancelled() {

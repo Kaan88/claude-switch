@@ -175,7 +175,7 @@ fn request(
         };
         let messages = [ask];
         let complete = client.provider.complete(&model, system, &messages, &[]);
-        let (reply, usage) = if let Some((_, cancel)) = &config.summary {
+        let (reply, usage) = if let Some(cancel) = &config.summary_cancel {
             tokio::select! {
                 _=cancel.cancelled()=>return Err("Stopped.".into()),
                 result=complete=>result,
@@ -184,7 +184,7 @@ fn request(
             complete.await
         }
         .map_err(|e| clean_error(&e.to_string()))?;
-        if let Some((budget, _)) = &config.summary {
+        if let Some(budget) = &config.summary_budget {
             budget.usage(&usage);
         }
         Ok((reply.as_concat_text(), crate::Usage::from_provider(&usage, 1)))

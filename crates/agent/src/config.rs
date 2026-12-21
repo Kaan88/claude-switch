@@ -129,8 +129,10 @@ pub struct Config {
     pub context_window: Option<u64>,
     /// In-session summaries between model calls, for file-backed sessions.
     pub compaction: Option<crate::compaction::Policy>,
-    /// Set only on the private copy used by a running summary.
-    pub(crate) summary: Option<(std::sync::Arc<crate::session::Budget>, tokio_util::sync::CancellationToken)>,
+    /// Both automatic idle and mid-turn summaries can be stopped in flight.
+    pub summary_cancel: Option<tokio_util::sync::CancellationToken>,
+    /// Only mid-turn summaries charge the running turn.
+    pub(crate) summary_budget: Option<std::sync::Arc<crate::session::Budget>>,
     pub effort: Effort,
     /// Model calls since the last message the user wrote before a turn stops and asks
     /// (`budget`); a notice of background work does not start the count over. `0`: no limit.
@@ -231,7 +233,8 @@ impl Config {
             catalogue_provider: None,
             context_window: None,
             compaction: None,
-            summary: None,
+            summary_cancel: None,
+            summary_budget: None,
             endpoint_name: None,
             effort: Effort::High,
             max_turns: DEFAULT_MAX_TURNS,

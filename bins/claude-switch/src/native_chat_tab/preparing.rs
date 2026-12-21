@@ -64,6 +64,7 @@ impl Port for Preparing {
         match (&*state, command) {
             (State::Ready(port), command) => port.send(command),
             (_, Command::Model(model)) => {
+                self.meter.selection_invalid.store(false, Ordering::Release);
                 *self.meter.switch.lock().unwrap() = Some(model);
                 true
             }

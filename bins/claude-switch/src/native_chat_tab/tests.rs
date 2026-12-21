@@ -2664,7 +2664,7 @@ fn a_foreign_exchange_blocks_the_writer_until_the_tab_is_reopened() {
 /// Stop discards an automatic summary. A handover the user asked for goes on once its summary is
 /// written (wake-on-finish's rule): the tab is on the new session, which waits for the user.
 #[test]
-fn stop_during_an_idle_summary_prevents_the_writer_retry() {
+fn stop_cancels_an_in_flight_idle_summary_before_the_server_replies() {
     let (release, gate) = std::sync::mpsc::channel();
     let reply = |text: &str| fake::anthropic_turn(&[text], &[], Tokens::default());
     let model = FakeModel::start(vec![
@@ -2678,8 +2678,9 @@ fn stop_during_an_idle_summary_prevents_the_writer_retry() {
     st.check_native_points(Instant::now());
     wait(&mut st, "writer in flight", |_| model.model_requests().len() == 2);
     live_session(&st, id).stop();
-    release.send(()).unwrap();
+    // The server is still blocked. Only cancellation can finish the job.
     wait(&mut st, "writer stopped", |s| !s.native_writing(id));
+    release.send(()).unwrap();
     assert_eq!(model.model_requests().len(), 2);
 }
 
