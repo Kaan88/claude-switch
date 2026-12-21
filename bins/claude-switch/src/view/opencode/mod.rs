@@ -2227,10 +2227,7 @@ impl OpenCodePane {
                 Some(PaneEvent::Redraw)
             }
             ComposerAction::OpenModeMenu(anchor) => Some(PaneEvent::OpenModeMenu(anchor)),
-            ComposerAction::PickMode(mode) => {
-                self.composer.native_prefs.mode = mode;
-                Some(PaneEvent::PickMode(mode))
-            }
+            ComposerAction::PickMode(mode) => Some(PaneEvent::PickMode(mode)),
             ComposerAction::Compact { raw, cleanup } => {
                 if self.status.revert.is_some() {
                     self.composer

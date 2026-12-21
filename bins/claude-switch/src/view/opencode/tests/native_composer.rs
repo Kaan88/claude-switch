@@ -404,6 +404,77 @@ fn native_mode_button_opens_mains_tab_mode_menu() {
     assert_eq!(st.native_mode(st.tabs.get(id).unwrap()), NativeMode::Ask);
 }
 
+#[test]
+fn permissions_slash_args_match_mains_independent_mode_menu_and_preserve_auto() {
+    let mut st = crate::state::AppState::new(crate::source::Source::Demo, Some(true), Default::default());
+    let dir = crate::testing::Scratch::created("cs-b1-permissions");
+    let t = crate::tabs::NewTab { label: "Native".into(), color: [0; 3], session: None, account: None };
+    let id = st.tabs.open(t, crate::term::Term::empty((10, 10)));
+    let tab = st.tabs.get_mut(id).unwrap();
+    tab.folder = Some(dir.to_path_buf());
+    tab.native = Some(crate::native_chat_tab::NativeTab {
+        scheduled: None,
+        session: "sess-b1".into(),
+        endpoint: "Demo".into(),
+        model: "claude-sonnet-5-5".into(),
+        edits: false,
+        effort: None,
+        auto: true,
+        network: true,
+    });
+    st.tabs.active = Some(id);
+
+    // Granting All tools or Edits while Auto is on must NEVER turn Auto off.
+    st.set_native_mode(id, NativeMode::AllTools);
+    {
+        let native = st.tabs.get(id).unwrap().native.as_ref().unwrap();
+        assert!(native.auto, "/permissions all must not turn off Auto mode");
+        assert!(native.network, "/permissions all must preserve network setting while Auto stays on");
+        assert!(st.native_all_tools_in(&dir), "/permissions all must save the folder AllTools rule");
+        let rules = st.native_rules(&dir, native);
+        assert!(rules.auto && rules.all_tools, "live rules must keep Auto sandbox alongside AllTools");
+    }
+    st.set_native_mode(id, NativeMode::Edits);
+    {
+        let native = st.tabs.get(id).unwrap().native.as_ref().unwrap();
+        assert!(native.auto, "/permissions edits must not turn off Auto mode");
+        assert!(native.edits, "/permissions edits must turn Edits on");
+        assert!(st.native_all_tools_in(&dir), "/permissions edits must keep existing AllTools grant");
+    }
+
+    // Starting from AllTools on and Auto off, requesting Auto must NOT strip AllTools before
+    // preflight completes (or if Auto is unavailable).
+    st.toggle_native_auto(id);
+    assert!(!st.tabs.get(id).unwrap().native.as_ref().unwrap().auto);
+    assert!(st.native_all_tools_in(&dir));
+    st.set_native_mode(id, NativeMode::Auto);
+    assert!(st.native_all_tools_in(&dir), "/permissions auto must not drop AllTools before preflight succeeds");
+
+    // A pending Auto check is invalidated when the user chooses Ask.
+    let gen_before = st.native_page.auto_check_generation;
+    let fake_job = mdshared_app::job::Job::start(st.wake_fn(), |_, _| Ok(())).unwrap();
+    st.native_page.auto_check = Some((
+        crate::dialogs::AutoCheckRequest { tab_id: Some(id), folder: Some(dir.to_path_buf()), generation: gen_before },
+        fake_job,
+    ));
+    st.set_native_mode(id, NativeMode::Ask);
+    assert!(st.native_page.auto_check.is_none(), "/permissions ask must cancel pending Auto check");
+    assert_ne!(
+        st.native_page.auto_check_generation, gen_before,
+        "/permissions ask must bump auto_check_generation to invalidate in-flight preflight"
+    );
+    let native = st.tabs.get(id).unwrap().native.as_ref().unwrap();
+    assert!(!native.auto && !native.edits && !st.native_all_tools_in(&dir));
+
+    // Without a folder, All tools is ineligible (matching NATIVE_ALL_TOOLS in the menu) while
+    // Edits stays eligible (matching NATIVE_EDITS in the menu).
+    st.tabs.get_mut(id).unwrap().folder = None;
+    st.set_native_mode(id, NativeMode::AllTools);
+    assert!(!st.native_all_tools_in(&dir));
+    st.set_native_mode(id, NativeMode::Edits);
+    assert!(st.tabs.get(id).unwrap().native.as_ref().unwrap().edits);
+}
+
 fn prompt_item(
     offset: u64,
     text: &str,
