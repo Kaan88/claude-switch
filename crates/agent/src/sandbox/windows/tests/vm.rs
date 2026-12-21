@@ -2034,7 +2034,7 @@ fn wait_ledger_empty(ledger: &Path, timeout: Duration) -> usize {
     let deadline = Instant::now() + timeout;
     loop {
         let count = std::fs::read_dir(ledger)
-            .map(|rd| rd.flatten().filter(|e| e.file_name().to_string_lossy().starts_with("run-")).count())
+            .map(|rd| rd.flatten().filter(|e| e.file_name().to_string_lossy().ends_with(".json")).count())
             .unwrap_or(0);
         if count == 0 || Instant::now() >= deadline {
             return count;

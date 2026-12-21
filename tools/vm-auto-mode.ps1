@@ -525,6 +525,10 @@ $null = Invoke-SafeVmrun $Vmrun $SafeVmx @(
     $SafeBinary, 'C:\cs-check\mxc-tests.exe'
 ) -TimeoutSeconds 300
 
+if (-not (Ensure-GuestInteractiveSignIn $Vmrun $Vmcli $SafeVmx $GuestUser $ResolvedPass $OutDir)) {
+    throw "Interactive $GuestUser sign-in failed; user Classes hive is not loaded for MXC."
+}
+
 $GroupMap = @{
     'smoke' = @{
         Filter = 'sandbox::windows::tests::smoke'

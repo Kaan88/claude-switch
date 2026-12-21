@@ -757,15 +757,18 @@ impl RecoveryOps for SystemOps {
                 if info.session_id != our_session || info.process_id == 0 {
                     continue;
                 }
-                // Skip processes proven by the kernel to belong to a different user (e.g. DWM/SYSTEM).
-                if !info.p_user_sid.is_null() {
-                    match sid_to_string(info.p_user_sid) {
-                        Some(owner_sid) if !owner_sid.eq_ignore_ascii_case(&our_user_sid) => continue,
-                        Some(_) => {}
-                        None => {
-                            saw_unknown = true;
-                            continue;
-                        }
+                // Skip kernel/System/PPL processes with no user SID (System, csrss, smss, MsMpEng)
+                // and processes proven by the kernel to belong to a different user (DWM, SYSTEM,
+                // other accounts). Every user AppContainer process carries our user's SID in WTS.
+                if info.p_user_sid.is_null() {
+                    continue;
+                }
+                match sid_to_string(info.p_user_sid) {
+                    Some(owner_sid) if !owner_sid.eq_ignore_ascii_case(&our_user_sid) => continue,
+                    Some(_) => {}
+                    None => {
+                        saw_unknown = true;
+                        continue;
                     }
                 }
                 match inspect_process_sid(info.process_id) {
