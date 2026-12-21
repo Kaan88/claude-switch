@@ -579,6 +579,34 @@ cargo run --release -p claude-switch-agent --example cache_trial -- \
   --base-url http://gateway:8080 --model gemini-4-neon --key-env GATEWAY_KEY
 ```
 
+## Sessions list, details, handover, and Scout icon
+
+Native agent sessions live alongside Claude Code sessions in the Sessions list, details pane,
+conversation search, search by meaning, Quick Switcher, and command palette regardless of whether
+"Show OpenCode sessions" is enabled.
+
+- **List & filters:** Native sessions participate in All, Running, Waiting, Pinned, Unseen,
+  Hidden, and Archived filters, Recent/Projects/Threads/Topics grouping, pinning, hiding with undo,
+  multi-select archive, and lock-safe deletion to the Recycle Bin (`.jsonl`, `.undo/`, and `.parts`
+  are recycled while holding the one-writer `.lock`; `.lock` is never unlinked, and locked or open
+  sessions cannot be moved or deleted).
+- **Details & menus:** The details pane shows the model, endpoint, branch, timestamps, size,
+  conversation stats and cost estimate, status banners, conversation preview, Handovers history,
+  and Related sessions. Row and tab right-click menus match Claude sessions (omitting
+  Claude-account-only actions), including **Continue in another folder…** from both closed rows
+  and open native tabs (always reopening as a native tab).
+- **Handover:** Open or closed native sessions can hand over through the shared handover dialog to
+  a Claude Code tab (choosing account and agent), Claude Desktop (opens the chosen account with
+  the handover copied to the clipboard), Codex CLI, ChatGPT app, OpenCode, or another native
+  endpoint and model. When handing over to Claude Code or another native tab, "Delete the original
+  session afterwards" waits until the new transcript is confirmed on disk and the original's lock
+  is free.
+- **Scout icon:** Native tabs, list rows, details headers, and Quick Switcher hits display the
+  embedded Scout icon at 16, 24, or 32 device pixels (matching 100%, 150%, and 200% DPI without
+  smoothing) in light and dark themes. Working tabs animate Scout's 8-frame 1.5 s loop by
+  repainting only the icon square while the window is visible, and show the static reduced frame
+  when Animations are off.
+
 ## What is sent where
 
 - Each turn goes to the tab's endpoint. The header for claude-workers' gateway goes only to your own
