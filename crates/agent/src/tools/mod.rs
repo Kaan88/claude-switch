@@ -61,6 +61,9 @@ pub struct Context {
     /// The prompt whose turn the tools run in (its message id).
     anchor: Mutex<Option<String>>,
     parent_anchor: Mutex<Option<String>>,
+    /// When this context belongs to a subagent sharing its parent's `shells` ledger, holds the
+    /// parent Task call id that launched (or resumed) this subagent.
+    child_call: Mutex<Option<String>>,
     pub(crate) bash_approvals: Option<Arc<Mutex<crate::bash_approval::Approvals>>>,
     pub(crate) bash_rules: Option<crate::rules::SharedRules>,
     /// Write and Edit calls a rule let run unasked, by call id: checked again just before they
@@ -113,6 +116,7 @@ impl Context {
             undo: None,
             anchor: Mutex::default(),
             parent_anchor: Mutex::default(),
+            child_call: Mutex::default(),
             bash_approvals: None,
             bash_rules: None,
             folder_calls: Arc::default(),
@@ -132,6 +136,20 @@ impl Context {
     pub fn with_wake(mut self, wake: bool) -> Context {
         self.wake = wake;
         self
+    }
+
+    pub(crate) fn with_child_shells(mut self, shells: Arc<shells::Shells>, call: String) -> Context {
+        self.shells = shells;
+        *self.child_call.lock().unwrap() = Some(call);
+        self
+    }
+
+    pub(crate) fn set_child_call(&self, call: String) {
+        *self.child_call.lock().unwrap() = Some(call);
+    }
+
+    pub(crate) fn child_call(&self) -> Option<String> {
+        self.child_call.lock().unwrap().clone()
     }
 
     pub(crate) fn with_capture_scope(mut self, scope: &[uuid::Uuid]) -> Context {

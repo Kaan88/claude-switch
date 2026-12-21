@@ -111,6 +111,8 @@ pub(crate) struct Background {
     destination: Mutex<Option<Weak<Shells>>>,
     /// True only when handed over into another conversation (`handover_to`), not a same-file replacement.
     imported: AtomicBool,
+    /// True when started by a subagent on its parent's ledger; undo of the launching prompt ends it.
+    from_child: AtomicBool,
     transferred_read: AtomicUsize,
     /// Number of saved user submissions required to lift Stop for this run.
     resume_at: AtomicU64,
@@ -342,6 +344,7 @@ impl Background {
             launch: OnceLock::new(),
             destination: Mutex::default(),
             imported: AtomicBool::new(false),
+            from_child: AtomicBool::new(false),
             transferred_read: AtomicUsize::new(0),
             resume_at: AtomicU64::new(0),
             started_ms: now_ms(),
@@ -1278,7 +1281,12 @@ impl Shells {
         if self.is_closing() || *self.sealed.lock().unwrap() {
             return Err("The session is closed.".into());
         }
-        let shell = spawn(cx, call, command, description, cmd, sandboxed)?;
+        let child_call = cx.child_call();
+        let effective_call = child_call.as_deref().unwrap_or(call);
+        let shell = spawn(cx, effective_call, command, description, cmd, sandboxed)?;
+        if child_call.is_some() {
+            shell.from_child.store(true, Ordering::Release);
+        }
         let Some(id) = self.add(&shell, None) else {
             return Err("The session is closed.".into());
         };
@@ -1483,6 +1491,53 @@ impl Shells {
     /// before bounded draining. Already-exited (`draining`) commands are left to finish draining.
     pub(crate) fn running_to_interrupt(&self) -> Vec<Arc<Background>> {
         self.list.lock().unwrap().iter().filter(|b| b.ending().is_none() && !b.draining()).cloned().collect()
+    }
+
+    /// Ends running background shells started by subagents whose launching prompt is being undone,
+    /// including commands carried over across a model switch or MCP restart.
+    pub(crate) fn kill_undone_child_shells(&self, undone: &[oi_kit_provider_types::conversation::message::Message]) {
+        use oi_kit_provider_types::conversation::message::MessageContent;
+        let mut launches = std::collections::HashSet::new();
+        let mut calls = std::collections::HashSet::new();
+        for m in undone {
+            if let Some(launch) = crate::news::launch(m) {
+                launches.insert(launch);
+            }
+            for content in &m.content {
+                if let MessageContent::ToolRequest(r) = content {
+                    calls.insert(r.id.clone());
+                }
+            }
+        }
+        if launches.is_empty() && calls.is_empty() {
+            return;
+        }
+        let doomed: Vec<Arc<Background>> = self
+            .list
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|b| {
+                b.from_child.load(Ordering::Acquire)
+                    && !b.imported.load(Ordering::Acquire)
+                    && b.ending().is_none()
+                    && (b.launch.get().is_some_and(|l| launches.contains(l)) || calls.contains(b.call()))
+            })
+            .cloned()
+            .collect();
+        if doomed.is_empty() {
+            return;
+        }
+        for b in &doomed {
+            b.killed.store(true, Ordering::SeqCst);
+        }
+        close_items(doomed, true);
+    }
+}
+
+impl std::fmt::Debug for Shells {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Shells")
     }
 }
 

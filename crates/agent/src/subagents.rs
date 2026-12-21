@@ -579,6 +579,7 @@ impl Subagents {
             }
             config.wake = false;
             config.parent_undo = child.anchor.as_ref().map(|anchor| (self.undo.clone(), anchor.clone()));
+            config.child_shells = Some((self.shells.clone(), child.call.clone()));
 
             let wake: crate::session::Wake = {
                 let woke = woke.clone();
@@ -599,7 +600,7 @@ impl Subagents {
             used.clone()
         };
         session.keep_out(&used);
-        session.resume_on(child.anchor.clone());
+        session.resume_on(child.anchor.clone(), Some(child.call.clone()));
         child.run.lock().unwrap().state = ChildState::Running;
         self.changed();
         if child.stop.load(Ordering::SeqCst) {

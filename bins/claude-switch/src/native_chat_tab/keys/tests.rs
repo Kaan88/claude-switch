@@ -2563,3 +2563,112 @@ fn saved_replacement_for_search_is_unbound_and_leaves_the_endpoint_alone() {
     assert!(f.st.info.is_none() && f.st.toasts.current().any(|(_, t)| t == "The key is saved."));
     assert!(!changed.load(std::sync::atomic::Ordering::Acquire));
 }
+
+#[test]
+fn finished_subagent_shell_shows_in_shells_panel_and_survives_switch_and_mcp_restart() {
+    use claude_switch_agent::Answer;
+    use claude_switch_agent::subagents::ChildState;
+
+    for mode in ["switch", "mcp-restart"] {
+        let say = |text: &str| fake::anthropic_turn(&[text], &[], Tokens::default());
+        let cmd = if cfg!(windows) {
+            "Write-Output ('PANEL_CHILD_' + 'OUT'); Set-Content -Path 'started' -Value '1'; while (-not (Test-Path 'release')) { Start-Sleep -Milliseconds 50 }"
+        } else {
+            "printf 'PANEL_CHILD_%s\\n' OUT; touch started; while [ ! -f release ]; do sleep 0.05; done"
+        };
+        let start_child = fake::anthropic_turn(
+            &[],
+            &[Call("t1", "Task", serde_json::json!({"description": "bg child", "prompt": "Start shell"}))],
+            Tokens::default(),
+        );
+        let child_bash = fake::anthropic_turn(
+            &[],
+            &[Call(
+                "cb1",
+                "Bash",
+                serde_json::json!({"command": cmd, "run_in_background": true, "description": "child bg"}),
+            )],
+            Tokens::default(),
+        );
+        let a_replies =
+            vec![start_child, child_bash, say("Child done."), say("Parent done."), say("Title"), say("Woke on A.")];
+        let b_replies = vec![say("Woke on B.")];
+        let mut f = fixture_with(&format!("child-panel-{mode}"), a_replies, b_replies, &|_, _| {});
+        let id = f.id;
+        let dir = f.dir.clone();
+
+        f.say(id, "Run subagent with background shell");
+        wait(&mut f, "finished child and running child shell in Shells panel", |f| {
+            let s = f.st.native_session(id).unwrap();
+            for c in s.children() {
+                for ask in &c.asks {
+                    s.answer_child(&c.id, &ask.id, Answer::Once);
+                }
+            }
+            let panel_has_shell =
+                f.st.tabs
+                    .get(id)
+                    .and_then(|t| t.opencode_chat.as_ref())
+                    .and_then(|p| p.attention_status())
+                    .is_some_and(|st| st.panels.shells.iter().any(|sh| sh.id == "bash_1" && sh.ended.is_none()));
+            !s.is_running()
+                && dir.join("started").exists()
+                && s.children().iter().any(|c| c.state == ChildState::Done)
+                && panel_has_shell
+        });
+        wait(&mut f, "title settled", |f| f.st.native_session(id).is_some_and(|s| s.title().is_some()));
+
+        let before = f.st.native_session(id).unwrap();
+        if mode == "switch" {
+            f.st.tabs.get_mut(id).unwrap().opencode_chat.as_mut().unwrap().pick_native_model(ModelRef {
+                provider: f.b_name.clone(),
+                id: "sonnet".into(),
+                variant: None,
+            });
+            f.st.switch_native_models();
+            wait(&mut f, "switched to B", |f| {
+                f.st.tabs.get(id).unwrap().native.as_ref().unwrap().endpoint == f.b_name
+                    && f.st.native_session(id).is_some_and(|s| !std::sync::Arc::ptr_eq(&s, &before))
+                    && f.ready(id)
+            });
+        } else {
+            std::fs::write(dir.join(".mcp.json"), r#"{"mcpServers":{"fixture":{"command":"stand-in"}}}"#).unwrap();
+            let server = claude_switch_core::config::project_mcp(&dir).pop().unwrap();
+            let mark = server.fingerprint();
+            f.st.native_meter(id).unwrap().allow_mcp.lock().unwrap().push((server.name, mark));
+            f.st.check_native_points(Instant::now());
+            wait(&mut f, "rebuilt for MCP", |f| {
+                f.st.native_session(id).is_some_and(|s| !std::sync::Arc::ptr_eq(&s, &before)) && f.ready(id)
+            });
+        }
+
+        // The finished subagent's shell must still be running and visible in the Shells panel.
+        f.st.drain_opencode_chats(Instant::now());
+        let shells =
+            f.st.tabs
+                .get(id)
+                .unwrap()
+                .opencode_chat
+                .as_ref()
+                .unwrap()
+                .attention_status()
+                .unwrap()
+                .panels
+                .shells
+                .clone();
+        assert!(
+            shells.iter().any(|sh| sh.id == "bash_1" && sh.ended.is_none()),
+            "{mode}: carried child shell must remain listed in Shells panel: {shells:?}"
+        );
+
+        // Ending the shell now must wake the replacement session once.
+        let reqs_before = if mode == "switch" { f.b.model_requests().len() } else { f.a.model_requests().len() };
+        std::fs::write(dir.join("release"), "1").unwrap();
+        wait(&mut f, "replacement woke once on child shell end", |f| {
+            let count = if mode == "switch" { f.b.model_requests().len() } else { f.a.model_requests().len() };
+            count > reqs_before && f.st.native_session(id).is_some_and(|s| !s.is_running())
+        });
+        let count = if mode == "switch" { f.b.model_requests().len() } else { f.a.model_requests().len() };
+        assert_eq!(count, reqs_before + 1, "{mode}: carried child shell must wake replacement once");
+    }
+}

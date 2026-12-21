@@ -1041,7 +1041,11 @@ impl Session {
         if let Some((parent_undo, anchor)) = &config.parent_undo {
             cx = cx.with_parent_undo(parent_undo.clone(), anchor.clone());
         }
-        cx.shells.mask_output(used.clone());
+        if let Some((parent_shells, task_call)) = &config.child_shells {
+            cx = cx.with_child_shells(parent_shells.clone(), task_call.clone());
+        } else {
+            cx.shells.mask_output(used.clone());
+        }
         cx.read_files.clone_from(&config.read_files);
         // Read before the context is the tools': through its checks, and before it is moved.
         let skills = crate::skills::load(&cx, &config.cwd, config.claude_home.as_deref(), config.own_folder.as_deref());
@@ -1151,12 +1155,14 @@ impl Session {
             calls,
             caller,
         });
-        let this = Arc::downgrade(&inner);
-        inner.tools.context().shells.set_notify(Arc::new(move || {
-            let Some(inner) = this.upgrade() else { return };
-            inner.events.push([Event::Shells]);
-            inner.wake_soon();
-        }));
+        if !inner.config.child {
+            let this = Arc::downgrade(&inner);
+            inner.tools.context().shells.set_notify(Arc::new(move || {
+                let Some(inner) = this.upgrade() else { return };
+                inner.events.push([Event::Shells]);
+                inner.wake_soon();
+            }));
+        }
         Ok(Session { inner, owner: true })
     }
 
@@ -1258,9 +1264,13 @@ impl Session {
         let messages = conversation.messages();
         let at = messages.iter().position(|m| m.id.as_deref() == Some(message_id));
         let staged = self.inner.undo.stage(message_id, &prompts, files)?;
-        // The subagents the undone turns started go with them.
-        if let (Some(at), Some(children)) = (at, &self.inner.subagents) {
-            children.discard_from(at);
+        // The subagents the undone turns started go with them, along with any background shells
+        // they started (including after a model switch or MCP restart).
+        if let Some(at) = at {
+            if let Some(children) = &self.inner.subagents {
+                children.discard_from(at);
+            }
+            self.inner.tools.context().shells.kill_undone_child_shells(&messages[at..]);
         }
         Ok(staged)
     }
@@ -2323,8 +2333,12 @@ impl Session {
         self.inner.own_config().map(|_| ())
     }
 
-    pub(crate) fn resume_on(&self, anchor: Option<String>) {
-        self.inner.tools.context().resume_on(anchor);
+    pub(crate) fn resume_on(&self, anchor: Option<String>, child_call: Option<String>) {
+        let cx = self.inner.tools.context();
+        cx.resume_on(anchor);
+        if let Some(call) = child_call {
+            cx.set_child_call(call);
+        }
     }
 
     /// A subagent the undo made final is over. Its turn stops and its own background work ends.
@@ -2405,7 +2419,10 @@ impl Session {
         // an incomplete or read-only history.
         let closing_path = self.inner.file.as_ref().map(|f| crate::history::ClosingPath::enter(f.path()));
         // Step 1: stop accepting new work before ending children or draining.
-        self.inner.tools.context().shells.begin_close();
+        // A child shares its parent's `shells` ledger and never closes or seals it.
+        if !self.inner.config.child {
+            self.inner.tools.context().shells.begin_close();
+        }
         // Step 3: end children (running and finished) with the same unified close sequence.
         if let Some(s) = &self.inner.subagents {
             s.close_all(background);
@@ -2480,6 +2497,28 @@ impl Inner {
     /// for a cancelled turn's last writes, bounded drain, flush/checkpoint owned commands (idle or
     /// busy), seal, and release the writer. `_closing_path` drops last to wake any waiting reopen.
     fn finish_close(&self, was_running: bool, had_asks: bool, _closing_path: Option<crate::history::ClosingPath>) {
+        if self.config.child {
+            // A child shares its parent's `shells` ledger: only wait boundedly for its own turn
+            // writes, flush its child history, and release its child file writer.
+            if was_running {
+                let deadline = std::time::Instant::now() + TURN_CLOSE_WAIT;
+                let mut state = self.state.lock().unwrap();
+                while state.running {
+                    let now = std::time::Instant::now();
+                    if now >= deadline {
+                        break;
+                    }
+                    let (guard, _) =
+                        self.turn_done.wait_timeout(state, deadline - now).unwrap_or_else(|e| e.into_inner());
+                    state = guard;
+                }
+            }
+            let _ = self.store.flush_results();
+            if let Some(file) = &self.file {
+                file.close_writer();
+            }
+            return;
+        }
         let shells = &self.tools.context().shells;
         let mut sealed = shells.sealed.lock().unwrap();
         if !*sealed {

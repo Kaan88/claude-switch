@@ -196,6 +196,10 @@ pub struct Config {
     pub(crate) calls: Option<std::sync::Arc<crate::session::Calls>>,
     /// A subagent's: its parent's servers, shared.
     pub(crate) shared_mcp: Option<std::sync::Arc<crate::mcp::Mcp>>,
+    /// A subagent's: its parent's background-work ledger and parent Task call id, so background
+    /// commands started by a subagent belong to the conversation and carry over across model
+    /// switches, MCP restarts, and handovers.
+    pub(crate) child_shells: Option<(std::sync::Arc<crate::tools::shells::Shells>, String)>,
     pub(crate) capture_scope: Option<Vec<uuid::Uuid>>,
     pub(crate) command_output: Option<crate::redact::CommandOutput>,
     pub(crate) parent_undo: Option<(std::sync::Arc<crate::undo::Undo>, String)>,
@@ -263,6 +267,7 @@ impl Config {
             mcp_servers: Vec::new(),
             calls: None,
             shared_mcp: None,
+            child_shells: None,
             capture_scope: None,
             command_output: None,
             parent_undo: None,

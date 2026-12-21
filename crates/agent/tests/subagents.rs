@@ -704,16 +704,16 @@ fn resumed_child_refreshes_the_key_and_masks_both_keys_in_its_result() {
 }
 
 #[test]
-fn child_background_shell_ends_on_parent_close_handover_and_undo() {
-    for mode in ["close", "handover", "undo"] {
+fn child_background_shell_lifecycle_across_close_undo_switch_and_handover() {
+    for mode in ["close", "undo", "switch", "switch_then_undo", "handover"] {
         let dir = std::env::temp_dir().join(format!("cs-child-shell-{mode}-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
         let cmd = if cfg!(windows) {
-            "Set-Content -Path 'started' -Value '1'; Start-Sleep -Milliseconds 1500; Set-Content -Path 'escaped_marker' -Value '1'"
+            "Write-Output ('CHILD_BG_' + 'OUTPUT'); Set-Content -Path 'started' -Value '1'; while (-not (Test-Path 'release')) { Start-Sleep -Milliseconds 50 }; Set-Content -Path 'escaped_marker' -Value '1'"
         } else {
-            "touch started; sleep 1.5; touch escaped_marker"
+            "printf 'CHILD_BG_%s\\n' OUTPUT; touch started; while [ ! -f release ]; do sleep 0.05; done; touch escaped_marker"
         };
-        let model = FakeModel::start(vec![
+        let mut replies = vec![
             fake::anthropic_turn(
                 &[],
                 &[Call("t1", "Task", json!({"description": "bg child", "prompt": "Start bg shell"}))],
@@ -726,7 +726,21 @@ fn child_background_shell_ends_on_parent_close_handover_and_undo() {
             ),
             fake::anthropic_turn(&["Child finished."], &[], Tokens::default()),
             fake::anthropic_turn(&["Parent finished."], &[], Tokens::default()),
-        ]);
+        ];
+        if mode == "switch" {
+            replies.extend([
+                fake::anthropic_turn(&[], &[Call("r1", "BashOutput", json!({"bash_id": "bash_1"}))], Tokens::default()),
+                fake::anthropic_turn(&["Read child shell output."], &[], Tokens::default()),
+                fake::anthropic_turn(&[], &[Call("k1", "KillShell", json!({"shell_id": "bash_1"}))], Tokens::default()),
+                fake::anthropic_turn(&["Killed child shell."], &[], Tokens::default()),
+            ]);
+        } else if mode == "handover" {
+            replies.extend([
+                fake::anthropic_turn(&["Handover received."], &[], Tokens::default()),
+                fake::anthropic_turn(&["Child shell woke handover."], &[], Tokens::default()),
+            ]);
+        }
+        let model = FakeModel::start(replies);
         let mut config = Config::new(Format::Anthropic, &model.url, Secret::new("k"), "sonnet");
         config.cwd = dir.clone();
         config.claude_home = None;
@@ -748,35 +762,96 @@ fn child_background_shell_ends_on_parent_close_handover_and_undo() {
             }
             idle(events, s) && dir.join("started").exists() && s.children().iter().any(|c| c.state == ChildState::Done)
         });
-        // Hold Arc handles to both parent and finished child (simulating slow summary / child view)
-        // so Drop cannot run until after we assert the child's background shell ended.
+        // The finished subagent's background command belongs to the conversation and is listed on
+        // the parent's Shells list (which feeds the Shells panel).
+        assert!(
+            s.shells().iter().any(|sh| sh.id == "bash_1" && sh.ended.is_none()),
+            "{mode}: parent shells must list the finished child's running command: {:?}",
+            s.shells()
+        );
         let child_id = s.children()[0].id.clone();
         let held_child = s.child(&child_id).expect("retained finished child session");
-        assert!(
-            held_child.shells().iter().any(|sh| sh.id == "bash_1" && sh.ended.is_none()),
-            "{mode}: child's own background shell must be running before {mode}: {:?}",
-            held_child.shells()
-        );
 
         match mode {
-            "close" => s.close(),
+            "close" => {
+                s.close();
+                claude_switch_agent::tools::shells::wait_closing(Duration::from_secs(5));
+                std::fs::write(dir.join("release"), "1").unwrap();
+                std::thread::sleep(Duration::from_millis(300));
+                assert!(!dir.join("escaped_marker").exists(), "close must end the finished child's shell");
+            }
+            "undo" => {
+                s.stage_undo(&prompt_id, false).unwrap();
+                claude_switch_agent::tools::shells::wait_closing(Duration::from_secs(5));
+                std::fs::write(dir.join("release"), "1").unwrap();
+                std::thread::sleep(Duration::from_millis(300));
+                assert!(!dir.join("escaped_marker").exists(), "undo must end the finished child's shell");
+            }
+            "switch" => {
+                let mut next_cfg = config.clone();
+                next_cfg.model = "opus".into();
+                let next = s.reopen_file(next_cfg, wake.clone(), None).unwrap();
+                assert!(
+                    next.shells().iter().any(|sh| sh.id == "bash_1" && sh.ended.is_none()),
+                    "model switch must carry the finished child's shell: {:?}",
+                    next.shells()
+                );
+                next.send("read child shell");
+                let events = until(&next, &rx, "BashOutput on carried child shell", idle);
+                assert!(
+                    events.iter().any(|e| matches!(e, Event::ToolResult { id, output, .. } if id == "r1" && output.contains("CHILD_BG_OUTPUT"))),
+                    "BashOutput on replacement must read carried child shell output: {events:?}"
+                );
+                next.send("kill child shell");
+                until(&next, &rx, "KillShell on carried child shell", idle);
+                assert!(
+                    next.shells().iter().any(|sh| sh.id == "bash_1"
+                        && matches!(sh.ended, Some((claude_switch_agent::tools::shells::Ending::Killed, _)))),
+                    "KillShell on replacement must end carried child shell: {:?}",
+                    next.shells()
+                );
+                std::fs::write(dir.join("release"), "1").unwrap();
+                std::thread::sleep(Duration::from_millis(300));
+                assert!(!dir.join("escaped_marker").exists(), "killed carried child shell must not escape");
+                drop(next);
+            }
+            "switch_then_undo" => {
+                let mut next_cfg = config.clone();
+                next_cfg.model = "opus".into();
+                let next = s.reopen_file(next_cfg, wake.clone(), None).unwrap();
+                assert!(next.shells().iter().any(|sh| sh.id == "bash_1" && sh.ended.is_none()));
+                next.stage_undo(&prompt_id, false).unwrap();
+                claude_switch_agent::tools::shells::wait_closing(Duration::from_secs(5));
+                std::fs::write(dir.join("release"), "1").unwrap();
+                std::thread::sleep(Duration::from_millis(300));
+                assert!(
+                    !dir.join("escaped_marker").exists(),
+                    "undo of the launching prompt after a model switch must still end the child's shell"
+                );
+                drop(next);
+            }
             "handover" => {
                 let next_file = dir.join("next.jsonl");
                 let next = Session::open_file("next", config.clone(), &next_file, wake.clone()).unwrap();
                 s.handover_to(s.version(), &next).unwrap();
+                assert!(
+                    next.shells().iter().any(|sh| sh.id == "bash_1" && sh.ended.is_none()),
+                    "handover must carry the finished child's shell: {:?}",
+                    next.shells()
+                );
+                next.send("continue");
+                until(&next, &rx, "handover first turn", idle);
+                let reqs_before = model.model_requests().len();
+                std::fs::write(dir.join("release"), "1").unwrap();
+                until(&next, &rx, "carried child shell wakes handover", |_, sess| {
+                    !sess.is_running() && model.model_requests().len() > reqs_before
+                });
+                assert!(dir.join("escaped_marker").exists(), "carried child shell must finish in handover");
+                assert_eq!(model.model_requests().len(), reqs_before + 1, "carried child shell wakes once");
                 drop(next);
-            }
-            "undo" => {
-                s.stage_undo(&prompt_id, false).unwrap();
             }
             _ => unreachable!(),
         }
-        claude_switch_agent::tools::shells::wait_closing(Duration::from_secs(5));
-        std::thread::sleep(Duration::from_millis(1800));
-        assert!(
-            !dir.join("escaped_marker").exists(),
-            "{mode}: a finished child's own background shell must not survive parent {mode}"
-        );
         drop(held_child);
         drop(s);
         let _ = std::fs::remove_dir_all(&dir);
