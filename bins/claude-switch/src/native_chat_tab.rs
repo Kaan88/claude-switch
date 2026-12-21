@@ -605,8 +605,8 @@ impl AppState {
     }
 
     fn mcp_specs_from(
-        settings_list: &[claude_switch_core::config::McpServer],
-        run: Vec<claude_switch_core::config::McpServer>,
+        settings_list: &[claude_switch_core::config::NativeMcpServer],
+        run: Vec<claude_switch_core::config::NativeMcpServer>,
     ) -> Vec<claude_switch_agent::mcp::ServerSpec> {
         run.into_iter()
             .map(|s| {
@@ -651,7 +651,7 @@ impl AppState {
     fn native_mcp_for_preloaded(
         &self,
         folder_key: Option<&str>,
-        project_servers: &[claude_switch_core::config::McpServer],
+        project_servers: &[claude_switch_core::config::NativeMcpServer],
     ) -> (Vec<claude_switch_agent::mcp::ServerSpec>, Vec<(String, String, String)>) {
         let (run, waiting) = self.config.native_agent.mcp_for_preloaded(folder_key, project_servers);
         let specs = Self::mcp_specs_from(&self.config.native_agent.mcp, run);
@@ -2009,7 +2009,7 @@ struct NativeOpenReady {
     private_folders: Vec<PathBuf>,
     uncertain_rules: Vec<String>,
     folder_id: Option<String>,
-    project_mcp: Vec<claude_switch_core::config::McpServer>,
+    project_mcp: Vec<claude_switch_core::config::NativeMcpServer>,
 }
 
 enum NativeOpenWorkerResult {
@@ -5401,7 +5401,7 @@ impl AppState {
         session: &claude_switch_agent::Session,
         meter: &crate::native_chat::Meter,
         folder_key: Option<&str>,
-        project_mcp: &[claude_switch_core::config::McpServer],
+        project_mcp: &[claude_switch_core::config::NativeMcpServer],
     ) -> (Option<u64>, Vec<(String, String, String)>) {
         let current_ep = self.config.native_agent.endpoints.iter().find(|e| e.fits(opened)).cloned();
         if current_ep.is_none() && !self.source.is_demo() {

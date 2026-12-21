@@ -3588,8 +3588,7 @@ fn changed_mcp_server_loses_quiet_approval_and_pending_search_keeps_offered_prov
 #[test]
 fn replaced_mcp_server_never_inherits_pending_always_always_wide_or_rule_reconsideration() {
     use crate::native_chat::{Meter, NativePort};
-    use crate::opencode_chat::port::{Command, Decision, Port};
-    use crate::opencode_chat::types::{Ask, ModelRef};
+    use crate::opencode_chat::types::{Ask, Command, Decision, ModelRef, Port, Update};
     use claude_switch_agent::{Config, Format, Secret, Session};
 
     let bridge = bridge_exe();
@@ -3645,12 +3644,9 @@ fn replaced_mcp_server_never_inherits_pending_always_always_wide_or_rule_reconsi
     let meter = Arc::new(Meter::default());
     let mut port = NativePort::new(
         session.handle(),
-        meter.clone(),
         ModelRef { provider: "Demo".into(), id: "claude-sonnet-4-5".into(), variant: None },
-        Vec::new(),
-        Vec::new(),
         None,
-        None,
+        meter.clone(),
         Arc::new(|| {}),
     );
 
@@ -3658,7 +3654,7 @@ fn replaced_mcp_server_never_inherits_pending_always_always_wide_or_rule_reconsi
         let deadline = Instant::now() + Duration::from_secs(20);
         loop {
             for ev in port.drain() {
-                if let crate::opencode_chat::port::Update::Status(st) = ev
+                if let Update::Status(st) = ev
                     && let Some(Ask::Permission(p)) =
                         st.asks.iter().find(|a| matches!(a, Ask::Permission(p) if p.key.id == call_id))
                 {
@@ -4502,7 +4498,10 @@ fn locate_exact_native_file_accepts_only_ses_and_uuid_ids() {
 
 #[test]
 fn b4_reopen_via_worker_reconciles_learned_window_mcp_search_suggestions_ui_memory_and_cost_breakdown() {
-    use claude_switch_core::config::{Endpoint, McpServer, NativeFormat, NativeModel, SearchKind, SearchProvider};
+    use crate::opencode_chat::types::{Port, Update};
+    use claude_switch_core::config::{
+        Endpoint, NativeFormat, NativeMcpServer, NativeModel, SearchKind, SearchProvider,
+    };
 
     let scratch = crate::testing::Scratch::created("cs-b4-reopen-worker");
     let roots = claude_switch_core::Roots { home: scratch.join("home"), appdata: scratch.join("appdata") };
@@ -4526,7 +4525,7 @@ fn b4_reopen_via_worker_reconciles_learned_window_mcp_search_suggestions_ui_memo
 
     let mut st = AppState::new(crate::source::Source::Real(roots.clone()), None, Default::default());
     st.config.native_agent.endpoints.push(endpoint.clone());
-    st.config.native_agent.mcp.push(McpServer {
+    st.config.native_agent.mcp.push(NativeMcpServer {
         name: "old_srv".into(),
         command: "nonexistent-old-mcp".into(),
         args: Vec::new(),
@@ -4550,13 +4549,15 @@ fn b4_reopen_via_worker_reconciles_learned_window_mcp_search_suggestions_ui_memo
         cfg.cwd = project.clone();
         cfg.endpoint_name = Some("B4GW".into());
         cfg.endpoint_id = Some(endpoint.identity_fingerprint());
-        let s = claude_switch_agent::Session::open_file(session_id, &hist_file, cfg, Arc::new(|| {})).unwrap();
+        let s = claude_switch_agent::Session::open_file(session_id, cfg, &hist_file, Arc::new(|| {})).unwrap();
         s.record_cost_nanos(500).unwrap();
         s.close();
     }
 
-    // Seed saved same-process UI memory for this session.
-    st.native_ui_memory.insert(session_id.into(), crate::view::opencode::PaneUiState::default());
+    // Open once and close to seed real same-process `native_ui_memory` for this session.
+    let first_tab = st.open_native_session_sync(&project, session_id.into(), None).unwrap();
+    st.close_tab_now(first_tab);
+    assert!(st.native_ui_memory.contains_key(session_id), "closing native tab must save native_ui_memory");
 
     // Start the real off-thread history opener, wait for the worker to finish, and mutate Settings
     // BEFORE publication (`take_native_open_jobs`) runs on the window thread!
@@ -4565,10 +4566,10 @@ fn b4_reopen_via_worker_reconciles_learned_window_mcp_search_suggestions_ui_memo
 
     // Mutate Settings while the worker result is waiting for publication:
     // 1. Record a learned lower context window (128_000 vs provider's 1_000_000).
-    st.config.native_agent.record_learned_window(&endpoint, "claude-sonnet-4-5", 128_000);
+    st.config.native_agent.set_learned_window(&endpoint, "claude-sonnet-4-5", 128_000);
     // 2. Replace MCP server `old_srv` with `new_srv`.
     st.config.native_agent.mcp.clear();
-    st.config.native_agent.mcp.push(McpServer {
+    st.config.native_agent.mcp.push(NativeMcpServer {
         name: "new_srv".into(),
         command: "nonexistent-new-mcp".into(),
         args: Vec::new(),
@@ -4582,7 +4583,7 @@ fn b4_reopen_via_worker_reconciles_learned_window_mcp_search_suggestions_ui_memo
         base_url: "http://127.0.0.1:9".into(),
         key_env: None,
     });
-    st.config.native_agent.search_active = Some("B4Search".into());
+    st.config.native_agent.search_default = Some("B4Search".into());
     // 4. Turn prompt suggestions ON.
     st.config.chat.prompt_suggestions = true;
 
@@ -4591,7 +4592,7 @@ fn b4_reopen_via_worker_reconciles_learned_window_mcp_search_suggestions_ui_memo
 
     let live = st.native_lives.get(&tab_id).expect("tab published into native_lives");
     let session = live.meter.session().expect("session published");
-    assert_eq!(session.context_window(), Some(128_000), "reopened session must use learned context window (B4)");
+    assert_eq!(session.effective_window(), Some(128_000), "reopened session must use learned context window (B4)");
     assert!(
         live.meter.prompt_suggestions.load(Ordering::Relaxed),
         "reopened session must pick up prompt_suggestions preference (B4)"
@@ -4624,8 +4625,8 @@ fn b4_reopen_via_worker_reconciles_learned_window_mcp_search_suggestions_ui_memo
     )
     .with_context_cost(carried);
     let mut got_ctx = None;
-    for ev in crate::opencode_chat::port::Port::drain(&mut port2) {
-        if let crate::opencode_chat::port::Update::Status(s) = ev {
+    for ev in Port::drain(&mut port2) {
+        if let Update::Status(s) = ev {
             got_ctx = Some(s.panels.context);
         }
     }

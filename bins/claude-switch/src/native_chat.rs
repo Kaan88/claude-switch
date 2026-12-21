@@ -1314,13 +1314,18 @@ impl Inner {
         let native_scope = if !masked && subagent.is_none() && name.starts_with(claude_switch_agent::mcp::PREFIX) {
             let resolved = mcp_offer
                 .as_ref()
-                .and_then(|o| claude_switch_agent::rules::mcp_call(&name, std::iter::once(o.server.as_str())))
+                .and_then(|o| {
+                    claude_switch_agent::rules::mcp_call(&name, std::iter::once(o.server.as_str()))
+                        .map(|(server, tool)| (server.to_owned(), tool.to_owned()))
+                })
                 .or_else(|| {
-                    claude_switch_agent::rules::mcp_call(&name, self.session.mcp().iter().map(|s| s.name.as_str()))
+                    let live = self.session.mcp();
+                    claude_switch_agent::rules::mcp_call(&name, live.iter().map(|s| s.name.as_str()))
+                        .map(|(server, tool)| (server.to_owned(), tool.to_owned()))
                 });
             resolved.map(|(server, tool)| {
                 save = vec![format!("{server}/{tool}")];
-                NativeScope::Mcp { server: server.into(), tool: tool.into() }
+                NativeScope::Mcp { server, tool }
             })
         } else if name == claude_switch_agent::tools::bash::NAME
             && !save.is_empty()

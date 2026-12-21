@@ -329,7 +329,7 @@ mod tests {
             };
             let msg = oi_kit_provider_types::conversation::message::Message::assistant().with_tool_request(
                 "ws-deny",
-                Ok(oi_kit_provider_types::rmcp::model::CallToolRequestParams::new(crate::tools::search::NAME)
+                Ok(rmcp::model::CallToolRequestParams::new(crate::tools::search::NAME)
                     .with_arguments(serde_json::Map::new())),
             );
             let req = match msg.content.into_iter().next().unwrap() {
