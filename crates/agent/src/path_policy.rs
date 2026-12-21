@@ -775,6 +775,14 @@ fn expand_env_vars_partial(input: &str, shell: Shell, cwd: &Path, env: &EnvView)
     };
 
     while i < bytes.len() {
+        if shell == Shell::Bash
+            && (bytes[i] == b'`' || (matches!(bytes[i], b'<' | b'>') && bytes.get(i + 1) == Some(&b'(')))
+        {
+            return (out, true);
+        }
+        if shell == Shell::PowerShell && bytes[i] == b'@' && bytes.get(i + 1) == Some(&b'(') {
+            return (out, true);
+        }
         if bytes[i] == b'$' {
             if i + 1 >= bytes.len() {
                 out.push('$');

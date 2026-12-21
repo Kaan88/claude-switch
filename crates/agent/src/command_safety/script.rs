@@ -24,6 +24,7 @@ const MAX_SCRIPT_BYTES: usize = 64 * 1024;
 const MAX_DEPTH: usize = 48;
 const MAX_NESTED_SHELL_DEPTH: usize = 4;
 const MAX_WRAPPER_DEPTH: usize = 8;
+const MAX_TRACKED_VAR_BYTES: usize = 4 * 1024;
 
 /// Bounded, already-resolved working directory tracked across `cd` / `Set-Location` commands.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -184,7 +185,7 @@ fn analyze_bash(
         return;
     };
     let root = tree.root_node();
-    if root.has_error() || has_error_or_missing(root) {
+    if root.has_error() {
         out.unanalyzable = Some("Cannot analyze script: syntax error.".into());
         return;
     }
@@ -374,8 +375,33 @@ fn record_bash_assignment(
     if name.is_empty() {
         return;
     }
-    let val = node.child_by_field_name("value").and_then(|v| eval_bash_rhs(v, src, vars));
+    let val = match node.child_by_field_name("value") {
+        Some(v) => {
+            let op = src.get(name_node.end_byte()..v.start_byte()).map(str::trim).unwrap_or("");
+            let rhs = eval_bash_rhs(v, src, vars);
+            apply_var_assignment(vars.get(&name), op, rhs)
+        }
+        None => {
+            let op = src.get(name_node.end_byte()..node.end_byte()).map(str::trim).unwrap_or("");
+            apply_var_assignment(vars.get(&name), op, Some(String::new()))
+        }
+    };
     vars.insert(name, val);
+}
+
+fn apply_var_assignment(old: Option<&Option<String>>, op: &str, rhs: Option<String>) -> Option<String> {
+    match op {
+        "=" => rhs.filter(|s| s.len() <= MAX_TRACKED_VAR_BYTES),
+        "+=" => {
+            let Some(Some(prev)) = old else { return None };
+            let add = rhs?;
+            if prev.len().saturating_add(add.len()) > MAX_TRACKED_VAR_BYTES {
+                return None;
+            }
+            Some(format!("{prev}{add}"))
+        }
+        _ => None,
+    }
 }
 
 fn eval_bash_rhs(value: Node<'_>, src: &str, vars: &VarMap) -> Option<String> {
@@ -397,6 +423,9 @@ fn eval_bash_rhs(value: Node<'_>, src: &str, vars: &VarMap) -> Option<String> {
             let mut cursor = value.walk();
             for part in value.named_children(&mut cursor) {
                 out.push_str(&eval_bash_rhs(part, src, vars)?);
+                if out.len() > MAX_TRACKED_VAR_BYTES {
+                    return None;
+                }
             }
             Some(out)
         }
@@ -424,6 +453,9 @@ fn subst_bash_vars_inner(text: &str, vars: &VarMap, fail_on_invalidated: bool) -
     let bytes = text.as_bytes();
     let mut i = 0;
     while i < bytes.len() {
+        if out.len() > MAX_TRACKED_VAR_BYTES {
+            return None;
+        }
         if bytes[i] == b'\\' && i + 1 < bytes.len() {
             out.push('\\');
             let ch = text[i + 1..].chars().next()?;
@@ -468,6 +500,9 @@ fn subst_bash_vars_inner(text: &str, vars: &VarMap, fail_on_invalidated: bool) -
         let ch = text[i..].chars().next()?;
         out.push(ch);
         i += ch.len_utf8();
+    }
+    if out.len() > MAX_TRACKED_VAR_BYTES {
+        return None;
     }
     Some(out)
 }
@@ -1239,9 +1274,6 @@ fn handle_bash_file_redirect(node: Node<'_>, src: &str, cwd: &CwdState, vars: &V
 }
 
 fn bash_redirect_target(dest: Node<'_>, src: &str, cwd: &CwdState, vars: &VarMap) -> RedirectTarget {
-    if contains_kind(dest, &["command_substitution", "process_substitution", "arithmetic_expansion"]) {
-        return RedirectTarget::Dynamic(node_text(dest, src).to_owned());
-    }
     let text = extract_bash_word(dest, src, vars);
     let trimmed = text.trim();
     if trimmed == "/dev/null" || trimmed.eq_ignore_ascii_case("NUL") {
@@ -1345,7 +1377,7 @@ fn analyze_powershell(
         return;
     };
     let root = tree.root_node();
-    if root.has_error() || has_error_or_missing(root) {
+    if root.has_error() {
         out.unanalyzable = Some("Cannot analyze script: syntax error.".into());
         return;
     }
@@ -1925,8 +1957,15 @@ fn record_ps_assignment(
     };
     let Some(key) = ps_var_key(node_text(var_node, src)) else { return };
     // tree-sitter-powershell emits `assignement_operator` as a named child between LHS and RHS.
+    let op = children
+        .iter()
+        .skip(1)
+        .find(|c| matches!(c.kind(), "assignement_operator" | "assignment_operator"))
+        .map(|c| node_text(*c, src).trim())
+        .unwrap_or("=");
     let rhs = children.iter().skip(1).find(|c| !matches!(c.kind(), "assignement_operator" | "assignment_operator"));
-    let val = rhs.and_then(|rhs| eval_ps_expr_literal(*rhs, src, vars));
+    let rhs_val = rhs.and_then(|rhs| eval_ps_expr_literal(*rhs, src, vars));
+    let val = apply_var_assignment(vars.get(&key), op, rhs_val);
     vars.insert(key, val);
 }
 
@@ -2005,6 +2044,9 @@ fn subst_ps_vars_inner(text: &str, vars: &VarMap, fail_on_invalidated: bool) -> 
     let bytes = text.as_bytes();
     let mut i = 0;
     while i < bytes.len() {
+        if out.len() > MAX_TRACKED_VAR_BYTES {
+            return None;
+        }
         if bytes[i] == b'`' && i + 1 < bytes.len() {
             out.push('`');
             let ch = text[i + 1..].chars().next()?;
@@ -2053,6 +2095,9 @@ fn subst_ps_vars_inner(text: &str, vars: &VarMap, fail_on_invalidated: bool) -> 
         let ch = text[i..].chars().next()?;
         out.push(ch);
         i += ch.len_utf8();
+    }
+    if out.len() > MAX_TRACKED_VAR_BYTES {
+        return None;
     }
     Some(out)
 }
@@ -2473,10 +2518,6 @@ fn handle_powershell_redirection(node: Node<'_>, src: &str, cwd: &CwdState, vars
         }
         return;
     };
-    if contains_kind(file_node, &["sub_expression", "array_expression", "script_block_expression"]) {
-        out.write_redirects.push(RedirectTarget::Dynamic(node_text(file_node, src).trim().to_owned()));
-        return;
-    }
     let text = extract_ps_word(node_text(file_node, src), vars);
     let lower = text.trim().to_ascii_lowercase();
     if matches!(lower.as_str(), "$null" | "nul" | "nul:" | "/dev/null") {
@@ -2562,20 +2603,6 @@ fn merge_analysis(dst: &mut ScriptAnalysis, src: ScriptAnalysis) {
 
 fn node_text<'a>(node: Node<'_>, src: &'a str) -> &'a str {
     node.utf8_text(src.as_bytes()).unwrap_or("")
-}
-
-fn has_error_or_missing(root: Node<'_>) -> bool {
-    let mut stack = vec![root];
-    while let Some(node) = stack.pop() {
-        if node.is_error() || node.is_missing() {
-            return true;
-        }
-        let mut cursor = node.walk();
-        for child in node.children(&mut cursor) {
-            stack.push(child);
-        }
-    }
-    false
 }
 
 fn contains_kind(root: Node<'_>, kinds: &[&str]) -> bool {

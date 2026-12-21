@@ -631,10 +631,10 @@ impl Rules {
                 }
 
                 // Auto mode without broad grants ("Allow all tools" / shell-only off) keeps its
-                // exact earlier behavior: the OS sandbox contains complex/outside scripts, and
-                // non-plain scripts fall back to the word-level `LEAVE_SANDBOX` check.
+                // exact earlier decision (`check_plain_legacy`): the OS sandbox contains complex
+                // scripts, and non-plain scripts fall back to the word-level `LEAVE_SANDBOX` check.
                 if self.auto && !(self.all_tools || self.shell) {
-                    let checked = command_safety::check(shell, script);
+                    let checked = command_safety::check_plain_legacy(shell, script);
                     if checked.dangerous {
                         return Some("Contains a dangerous command.".into());
                     }
@@ -651,21 +651,6 @@ impl Rules {
                         || self.private.iter().any(|p| !p.is_empty() && script_mentions_path(script, p))
                     {
                         return Some("Touches a private location (Claude Switch settings).".into());
-                    }
-                    let private_matcher = PrivateMatcher::new(&extra_private, &[], env);
-                    if let Some(commands) = &checked.commands {
-                        for words in commands {
-                            for word in words {
-                                for candidate in path_candidates(word, word) {
-                                    if let ExpandedPath::Exact(expanded) | ExpandedPath::Prefix(expanded) =
-                                        path_policy::expand_shell_path_partial(&candidate, shell, cwd, env)
-                                        && let Some(label) = private_matcher.match_path(cwd, &expanded)
-                                    {
-                                        return Some(format!("Touches a private location ({label})."));
-                                    }
-                                }
-                            }
-                        }
                     }
                     return None;
                 }
@@ -893,18 +878,26 @@ impl Rules {
     fn allows_with_reason(&self, cwd: &Path, shell: Shell, name: &str, input: &Value, reason: Option<&str>) -> bool {
         match name {
             bash::NAME => {
-                if reason.is_some() {
+                if reason.is_none() {
+                    if self.auto && crate::sandbox::available().is_ok() {
+                        return true;
+                    }
+                    if self.shell || self.all_tools {
+                        return true;
+                    }
+                } else if !self.auto {
                     return false;
                 }
-                if self.auto && crate::sandbox::available().is_ok() {
-                    return true;
-                }
-                if self.shell || self.all_tools {
-                    return true;
+                if cfg!(windows) && self.auto && bash::outside(input) {
+                    return false;
                 }
                 // Saved command prefix/exact rules remain strictly plain commands.
                 let Some(script) = input["command"].as_str() else { return false };
-                let checked = command_safety::check(shell, script);
+                let checked = if self.auto && !(self.all_tools || self.shell) {
+                    command_safety::check_plain_legacy(shell, script)
+                } else {
+                    command_safety::check(shell, script)
+                };
                 if checked.dangerous {
                     return false;
                 }
@@ -1271,11 +1264,21 @@ fn search_pattern_indices(words: &[String]) -> Vec<usize> {
         "--exclude",
         "--exclude-dir",
     ];
-    const PS_VALUE_OPTS: &[&str] = &["-context", "-include", "-exclude", "-encoding"];
+    const PS_VALUE_OPTS: &[&str] = &["-path", "-literalpath", "-lp", "-context", "-include", "-exclude", "-encoding"];
 
     let is_ps_cmd = matches!(prog.as_str(), "select-string" | "sls");
+    // If an explicit pattern option appears anywhere before `--`, do not mistake an earlier
+    // positional filename (e.g. `Select-String .env -Pattern 'API_KEY'`) for the pattern.
+    let has_explicit_pattern = words[start..].iter().take_while(|w| w.as_str() != "--").any(|w| {
+        let low = w.to_ascii_lowercase();
+        matches!(w.as_str(), "-e" | "--regexp" | "-f" | "--file")
+            || w.starts_with("--regexp=")
+            || w.starts_with("-e=")
+            || (is_ps_cmd && (low == "-pattern" || low.starts_with("-pattern:")))
+            || (prog == "findstr" && low == "/c")
+    });
     let mut out = Vec::new();
-    let mut saw_pattern = false;
+    let mut saw_pattern = has_explicit_pattern;
     let mut after_double_dash = false;
     let mut i = start;
     while i < words.len() {
