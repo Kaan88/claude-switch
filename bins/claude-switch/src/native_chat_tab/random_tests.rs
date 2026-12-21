@@ -1898,14 +1898,15 @@ fn run_sequence_inner(
                     );
                 }
                 // Rule 4: observe > 2x gather_delay after Stop; nothing automatic may be admitted.
-                // Count by client-side admission on the stopped session (never by late server recording)
-                // and compare fake-server requests per server.
-                let stop_session = st.native_session(id);
+                // Count by client-side admission on the session Stop was actually sent to (captured
+                // above before settle_until, never a fresh session opened by a requested manual
+                // handover during settle_until) and compare fake-server requests per server.
+                let stop_session = stop_session.or_else(|| st.native_session(id));
                 let before_admitted = stop_session.as_ref().map_or(0, |s| s.admitted_calls().len());
                 let before_counts = pool.request_counts();
                 if fault == Some(Fault::Rule4WakeAfterStop) {
                     // Deliberate Rule 4 fault: fire an unrequested model turn right after Stop.
-                    if let Some(session) = st.native_session(id) {
+                    if let Some(session) = &stop_session {
                         session.send("ILLEGAL_POST_STOP_WAKE");
                     }
                 }
