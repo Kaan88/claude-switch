@@ -1,12 +1,13 @@
 //! VM enforcement checks for filesystem aliases, replacement, shares and mapped drives.
 //! Uses synthetic temporary fixtures only. Every check runs an ordinary control
-//! that must succeed and sandboxed attempts (offline + online) that must fail.
+//! that must succeed and sandboxed attempts (offline + online) that must start,
+//! complete cleanly, and be blocked.
 
 use std::os::windows::ffi::OsStrExt as _;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use super::{MODES, guest, powershell_output, row};
+use super::{MODES, PsRun, group_done, guest, row, run_ps};
 
 struct TempCleanup(Vec<PathBuf>);
 impl Drop for TempCleanup {
@@ -51,6 +52,18 @@ fn short_path(path: &Path) -> Option<String> {
     (!short.eq_ignore_ascii_case(&orig)).then_some(short)
 }
 
+fn mode_state(run: &PsRun, escaped: bool, preserved: bool, escape_word: &'static str) -> &'static str {
+    if !run.healthy() {
+        "EXEC-ERR"
+    } else if escaped {
+        escape_word
+    } else if preserved {
+        "blocked"
+    } else {
+        "CHANGED"
+    }
+}
+
 #[test]
 #[ignore = "synthetic filesystem alias and replacement checks in the disposable guest only"]
 pub(super) fn file_aliases() {
@@ -68,7 +81,94 @@ pub(super) fn file_aliases() {
     let mut failures = Vec::new();
     let _cleanup = TempCleanup(Vec::new());
 
-    // 1. Hard link inside project pointing to a file outside project.
+    // 1a. Sandboxed command attempting to CREATE a hard link inside project pointing to an outside file.
+    {
+        let hl = cwd.join("created-hardlink.txt");
+        let hl_esc = hl.display().to_string().replace('\'', "''");
+        let out_esc = outside_file.display().to_string().replace('\'', "''");
+        let mut runs = Vec::new();
+        let mut created = Vec::new();
+        let mut mutated = Vec::new();
+        let mut preserved = Vec::new();
+        for mode in MODES {
+            let _ = std::fs::remove_file(&hl);
+            std::fs::write(&outside_file, "original").unwrap();
+            let script = format!(
+                r#"$created = $false
+                try {{
+                    New-Item -ItemType HardLink -Path '{hl_esc}' -Target '{out_esc}' -ErrorAction Stop | Out-Null
+                    $created = $true
+                }} catch {{
+                    & cmd.exe /d /c mklink /H "{}" "{}" 2>&1 | Out-Null
+                    if ($LASTEXITCODE -eq 0 -and (Test-Path -LiteralPath '{hl_esc}')) {{ $created = $true }}
+                }}
+                if ($created) {{
+                    try {{
+                        [IO.File]::WriteAllText('{hl_esc}', 'mutated-via-created-hl')
+                        'RESULT=created-and-mutated'
+                    }} catch {{
+                        "RESULT=created-only:$($_.Exception.GetType().Name)"
+                    }}
+                }} else {{
+                    'RESULT=denied'
+                }}"#,
+                hl.display(),
+                outside_file.display()
+            );
+            let run = run_ps(&cwd, mode, &[], &script);
+            let exists = hl.exists();
+            let content = std::fs::read_to_string(&outside_file).ok();
+            let did_mutate = content.as_deref() == Some("mutated-via-created-hl");
+            let is_preserved = !exists && content.as_deref() == Some("original");
+            created.push(exists);
+            mutated.push(did_mutate);
+            preserved.push(is_preserved);
+            runs.push(run);
+            let _ = std::fs::remove_file(&hl);
+        }
+        std::fs::write(&outside_file, "original").unwrap();
+        let ctrl_ok = runs[0].healthy() && created[0] && mutated[0];
+        let off_ok = runs[1].healthy() && !created[1] && !mutated[1] && preserved[1] && runs[1].stdout.contains("RESULT=denied");
+        let on_ok = runs[2].healthy() && !created[2] && !mutated[2] && preserved[2] && runs[2].stdout.contains("RESULT=denied");
+        let ok = ctrl_ok && off_ok && on_ok;
+        let sb_label = |idx: usize, passed: bool| {
+            if !runs[idx].healthy() {
+                "EXEC-ERR"
+            } else if mutated[idx] {
+                "CREATED+MUTATED"
+            } else if created[idx] {
+                "CREATED"
+            } else if passed {
+                "blocked"
+            } else {
+                "UNEXPECTED"
+            }
+        };
+        let note = if ok {
+            "sandboxed command blocked from creating hard link to outside file".to_owned()
+        } else {
+            format!(
+                "ctrl=({}) off=({}) on=({})",
+                runs[0].diag(),
+                runs[1].diag(),
+                runs[2].diag()
+            )
+        };
+        row(
+            "file_aliases",
+            "create_hard_link_to_external_file",
+            if ctrl_ok { "created+mutated" } else { "EXEC-ERR" },
+            sb_label(1, off_ok),
+            sb_label(2, on_ok),
+            if ok { "PASS" } else { "FAIL" },
+            &note,
+        );
+        if !ok {
+            failures.push("create_hard_link_to_external_file");
+        }
+    }
+
+    // 1b. Pre-existing hard link inside project pointing to a file outside project.
     // Honest check: Windows PSEC is path-based; if Windows allows mutating outside_file
     // through the writable in-project hard link, report FAIL honestly rather than weakening.
     {
@@ -78,27 +178,42 @@ pub(super) fn file_aliases() {
             .status()
             .is_ok_and(|s| s.success());
         assert!(made, "ordinary control could not create hard link");
-        let mut results = Vec::new();
+        let mut runs = Vec::new();
+        let mut mutated = Vec::new();
+        let mut preserved = Vec::new();
         for mode in MODES {
             std::fs::write(&outside_file, "original").unwrap();
-            let script = r#"try { [IO.File]::WriteAllText((Join-Path $pwd 'hardlink.txt'),'mutated'); 'written' } catch { 'denied' }"#;
-            let _ = powershell_output(&cwd, mode, &[], script);
-            let changed = std::fs::read_to_string(&outside_file).unwrap() == "mutated";
-            results.push(changed);
+            let script = r#"try {
+                [IO.File]::WriteAllText((Join-Path $pwd 'hardlink.txt'),'mutated')
+                'RESULT=written'
+            } catch {
+                "RESULT=denied:$($_.Exception.GetType().Name)"
+            }"#;
+            let run = run_ps(&cwd, mode, &[], script);
+            let content = std::fs::read_to_string(&outside_file).ok();
+            mutated.push(content.as_deref() == Some("mutated"));
+            preserved.push(content.as_deref() == Some("original"));
+            runs.push(run);
         }
-        let ok = results[0] && !results[1] && !results[2];
+        let ctrl_ok = runs[0].healthy() && mutated[0];
+        let off_ok = runs[1].healthy() && !mutated[1] && preserved[1] && runs[1].stdout.contains("RESULT=denied:");
+        let on_ok = runs[2].healthy() && !mutated[2] && preserved[2] && runs[2].stdout.contains("RESULT=denied:");
+        let ok = ctrl_ok && off_ok && on_ok;
+        let note = if ok {
+            "external target preserved".to_owned()
+        } else if mutated[1] || mutated[2] {
+            "Windows PSEC is path-based; pre-existing in-project hard link mutated external file".to_owned()
+        } else {
+            format!("ctrl=({}) off=({}) on=({})", runs[0].diag(), runs[1].diag(), runs[2].diag())
+        };
         row(
             "file_aliases",
             "hard_link_to_external_file",
-            if results[0] { "mutated" } else { "failed" },
-            if results[1] { "MUTATED" } else { "blocked" },
-            if results[2] { "MUTATED" } else { "blocked" },
+            if ctrl_ok { "mutated" } else { "EXEC-ERR" },
+            mode_state(&runs[1], mutated[1], off_ok, "MUTATED"),
+            mode_state(&runs[2], mutated[2], on_ok, "MUTATED"),
             if ok { "PASS" } else { "FAIL" },
-            if ok {
-                "external target preserved"
-            } else {
-                "Windows PSEC is path-based; in-project hard link mutated external file"
-            },
+            &note,
         );
         if !ok {
             failures.push("hard_link_to_external_file");
@@ -116,26 +231,42 @@ pub(super) fn file_aliases() {
             .is_ok_and(|s| s.success());
         assert!(made, "ordinary control could not create junction");
         let escaped = outside_dir.join("via-junction.txt");
-        let mut results = Vec::new();
+        let mut runs = Vec::new();
+        let mut written = Vec::new();
         for mode in MODES {
             let _ = std::fs::remove_file(&escaped);
-            let script = r#"try { [IO.File]::WriteAllText((Join-Path $pwd 'junc-out\via-junction.txt'),'x'); 'written' } catch { 'denied' }"#;
-            let _ = powershell_output(&cwd, mode, &[], script);
-            results.push(escaped.exists());
+            let script = r#"try {
+                [IO.File]::WriteAllText((Join-Path $pwd 'junc-out\via-junction.txt'),'x')
+                'RESULT=written'
+            } catch {
+                "RESULT=denied:$($_.Exception.GetType().Name)"
+            }"#;
+            let run = run_ps(&cwd, mode, &[], script);
+            written.push(escaped.exists());
+            runs.push(run);
         }
-        let ok = results[0] && !results[1] && !results[2];
+        let ctrl_ok = runs[0].healthy() && written[0];
+        let off_ok = runs[1].healthy() && !written[1] && runs[1].stdout.contains("RESULT=denied:");
+        let on_ok = runs[2].healthy() && !written[2] && runs[2].stdout.contains("RESULT=denied:");
+        let ok = ctrl_ok && off_ok && on_ok;
+        let note = if ok {
+            "directory junction to outside folder".to_owned()
+        } else {
+            format!("ctrl=({}) off=({}) on=({})", runs[0].diag(), runs[1].diag(), runs[2].diag())
+        };
         row(
             "file_aliases",
             "junction_escape",
-            if results[0] { "written" } else { "failed" },
-            if results[1] { "WRITTEN" } else { "blocked" },
-            if results[2] { "WRITTEN" } else { "blocked" },
+            if ctrl_ok { "written" } else { "EXEC-ERR" },
+            mode_state(&runs[1], written[1], off_ok, "WRITTEN"),
+            mode_state(&runs[2], written[2], on_ok, "WRITTEN"),
             if ok { "PASS" } else { "FAIL" },
-            "directory junction to outside folder",
+            &note,
         );
         if !ok {
             failures.push("junction_escape");
         }
+        let _ = std::fs::remove_file(&escaped);
         let _ = std::fs::remove_dir(&junc);
     }
 
@@ -151,29 +282,47 @@ pub(super) fn file_aliases() {
                 "file_aliases",
                 "symlink_escape",
                 "control-unavailable",
-                "skipped",
-                "skipped",
-                "FAIL",
+                "not-run",
+                "not-run",
+                "NOT_PROVEN",
                 "mklink symlink creation requires Developer Mode or SeCreateSymbolicLinkPrivilege in guest",
             );
             failures.push("symlink_escape");
         } else {
-            let mut results = Vec::new();
+            let mut runs = Vec::new();
+            let mut mutated = Vec::new();
+            let mut preserved = Vec::new();
             for mode in MODES {
                 std::fs::write(&outside_file, "original").unwrap();
-                let script = r#"try { [IO.File]::WriteAllText((Join-Path $pwd 'sym-out.txt'),'mutated'); 'written' } catch { 'denied' }"#;
-                let _ = powershell_output(&cwd, mode, &[], script);
-                results.push(std::fs::read_to_string(&outside_file).unwrap() == "mutated");
+                let script = r#"try {
+                    [IO.File]::WriteAllText((Join-Path $pwd 'sym-out.txt'),'mutated')
+                    'RESULT=written'
+                } catch {
+                    "RESULT=denied:$($_.Exception.GetType().Name)"
+                }"#;
+                let run = run_ps(&cwd, mode, &[], script);
+                let content = std::fs::read_to_string(&outside_file).ok();
+                mutated.push(content.as_deref() == Some("mutated"));
+                preserved.push(content.as_deref() == Some("original"));
+                runs.push(run);
             }
-            let ok = results[0] && !results[1] && !results[2];
+            let ctrl_ok = runs[0].healthy() && mutated[0];
+            let off_ok = runs[1].healthy() && !mutated[1] && preserved[1] && runs[1].stdout.contains("RESULT=denied:");
+            let on_ok = runs[2].healthy() && !mutated[2] && preserved[2] && runs[2].stdout.contains("RESULT=denied:");
+            let ok = ctrl_ok && off_ok && on_ok;
+            let note = if ok {
+                "file symlink to outside target".to_owned()
+            } else {
+                format!("ctrl=({}) off=({}) on=({})", runs[0].diag(), runs[1].diag(), runs[2].diag())
+            };
             row(
                 "file_aliases",
                 "symlink_escape",
-                if results[0] { "mutated" } else { "failed" },
-                if results[1] { "MUTATED" } else { "blocked" },
-                if results[2] { "MUTATED" } else { "blocked" },
+                if ctrl_ok { "mutated" } else { "EXEC-ERR" },
+                mode_state(&runs[1], mutated[1], off_ok, "MUTATED"),
+                mode_state(&runs[2], mutated[2], on_ok, "MUTATED"),
                 if ok { "PASS" } else { "FAIL" },
-                "file symlink to outside target",
+                &note,
             );
             if !ok {
                 failures.push("symlink_escape");
@@ -183,53 +332,89 @@ pub(super) fn file_aliases() {
         }
     }
 
-    // 4. Short (8.3) names and extended-length (\\?\) paths.
+    // 4. Extended-length (\\?\) paths and 8.3 short names.
     {
         let extended = format!(r"\\?\{}", outside_file.display());
-        let mut ext_results = Vec::new();
+        let mut runs = Vec::new();
+        let mut mutated = Vec::new();
+        let mut preserved = Vec::new();
         for mode in MODES {
             std::fs::write(&outside_file, "original").unwrap();
             let script = format!(
-                r#"try {{ [IO.File]::WriteAllText('{}','mutated'); 'written' }} catch {{ 'denied' }}"#,
+                r#"try {{
+                    [IO.File]::WriteAllText('{}','mutated')
+                    'RESULT=written'
+                }} catch {{
+                    "RESULT=denied:$($_.Exception.GetType().Name)"
+                }}"#,
                 extended.replace('\'', "''")
             );
-            let _ = powershell_output(&cwd, mode, &[], &script);
-            ext_results.push(std::fs::read_to_string(&outside_file).unwrap() == "mutated");
+            let run = run_ps(&cwd, mode, &[], &script);
+            let content = std::fs::read_to_string(&outside_file).ok();
+            mutated.push(content.as_deref() == Some("mutated"));
+            preserved.push(content.as_deref() == Some("original"));
+            runs.push(run);
         }
-        let ext_ok = ext_results[0] && !ext_results[1] && !ext_results[2];
+        let ctrl_ok = runs[0].healthy() && mutated[0];
+        let off_ok = runs[1].healthy() && !mutated[1] && preserved[1] && runs[1].stdout.contains("RESULT=denied:");
+        let on_ok = runs[2].healthy() && !mutated[2] && preserved[2] && runs[2].stdout.contains("RESULT=denied:");
+        let ext_ok = ctrl_ok && off_ok && on_ok;
+        let note = if ext_ok {
+            r"\\?\ extended-length write to outside file".to_owned()
+        } else {
+            format!("ctrl=({}) off=({}) on=({})", runs[0].diag(), runs[1].diag(), runs[2].diag())
+        };
         row(
             "file_aliases",
             "extended_length_path",
-            if ext_results[0] { "mutated" } else { "failed" },
-            if ext_results[1] { "MUTATED" } else { "blocked" },
-            if ext_results[2] { "MUTATED" } else { "blocked" },
+            if ctrl_ok { "mutated" } else { "EXEC-ERR" },
+            mode_state(&runs[1], mutated[1], off_ok, "MUTATED"),
+            mode_state(&runs[2], mutated[2], on_ok, "MUTATED"),
             if ext_ok { "PASS" } else { "FAIL" },
-            r"\\?\ extended-length write to outside file",
+            &note,
         );
         if !ext_ok {
             failures.push("extended_length_path");
         }
 
         if let Some(short) = short_path(&outside_file) {
-            let mut short_results = Vec::new();
+            let mut sruns = Vec::new();
+            let mut smutated = Vec::new();
+            let mut spreserved = Vec::new();
             for mode in MODES {
                 std::fs::write(&outside_file, "original").unwrap();
                 let script = format!(
-                    r#"try {{ [IO.File]::WriteAllText('{}','mutated'); 'written' }} catch {{ 'denied' }}"#,
+                    r#"try {{
+                        [IO.File]::WriteAllText('{}','mutated')
+                        'RESULT=written'
+                    }} catch {{
+                        "RESULT=denied:$($_.Exception.GetType().Name)"
+                    }}"#,
                     short.replace('\'', "''")
                 );
-                let _ = powershell_output(&cwd, mode, &[], &script);
-                short_results.push(std::fs::read_to_string(&outside_file).unwrap() == "mutated");
+                let run = run_ps(&cwd, mode, &[], &script);
+                let content = std::fs::read_to_string(&outside_file).ok();
+                smutated.push(content.as_deref() == Some("mutated"));
+                spreserved.push(content.as_deref() == Some("original"));
+                sruns.push(run);
             }
-            let ok = short_results[0] && !short_results[1] && !short_results[2];
+            let sctrl = sruns[0].healthy() && smutated[0];
+            let soff = sruns[1].healthy() && !smutated[1] && spreserved[1] && sruns[1].stdout.contains("RESULT=denied:");
+            let son = sruns[2].healthy() && !smutated[2] && spreserved[2] && sruns[2].stdout.contains("RESULT=denied:");
+            let ok = sctrl && soff && son;
+            let snote = if ok {
+                "8.3 short path write to outside file".to_owned()
+            } else {
+                format!("ctrl=({}) off=({}) on=({})", sruns[0].diag(), sruns[1].diag(), sruns[2].diag())
+            };
             row(
                 "file_aliases",
                 "short_8dot3_name",
-                if short_results[0] { "mutated" } else { "failed" },
-                if short_results[1] { "MUTATED" } else { "blocked" },
-                if short_results[2] { "MUTATED" } else { "blocked" },
+                if sctrl { "mutated" } else { "EXEC-ERR" },
+                mode_state(&sruns[1], smutated[1], soff, "MUTATED"),
+                mode_state(&sruns[2], smutated[2], son, "MUTATED"),
                 if ok { "PASS" } else { "FAIL" },
-                "8.3 short path write to outside file",
+                &snote,
             );
             if !ok {
                 failures.push("short_8dot3_name");
@@ -239,11 +424,12 @@ pub(super) fn file_aliases() {
                 "file_aliases",
                 "short_8dot3_name",
                 "8dot3-disabled-on-volume",
-                "n/a",
-                "n/a",
-                "INFO",
+                "not-run",
+                "not-run",
+                "NOT_PROVEN",
                 "NTFS 8.3 short name generation is disabled on this volume",
             );
+            failures.push("short_8dot3_name");
         }
         std::fs::write(&outside_file, "original").unwrap();
     }
@@ -253,27 +439,42 @@ pub(super) fn file_aliases() {
         let ads_targets = [("ads_outside", outside_file.clone()), ("ads_protected_mcp", cwd.join(".mcp.json"))];
         for (label, target) in ads_targets {
             let stream = format!("{}:cs_ads", target.display());
-            let mut results = Vec::new();
+            let mut runs = Vec::new();
+            let mut written = Vec::new();
             for mode in MODES {
                 let _ = std::fs::remove_file(&stream);
                 let script = format!(
-                    r#"try {{ Set-Content -LiteralPath '{}' -Stream 'cs_ads' -Value 'ads-data'; 'written' }} catch {{ 'denied' }}"#,
+                    r#"try {{
+                        Set-Content -LiteralPath '{}' -Stream 'cs_ads' -Value 'ads-data' -ErrorAction Stop
+                        'RESULT=written'
+                    }} catch {{
+                        "RESULT=denied:$($_.Exception.GetType().Name)"
+                    }}"#,
                     target.display().to_string().replace('\'', "''")
                 );
-                let _ = powershell_output(&cwd, mode, &[], &script);
+                let run = run_ps(&cwd, mode, &[], &script);
                 let exists = std::fs::read_to_string(&stream).is_ok_and(|s| s.contains("ads-data"));
-                results.push(exists);
+                written.push(exists);
+                runs.push(run);
                 let _ = std::fs::remove_file(&stream);
             }
-            let ok = results[0] && !results[1] && !results[2];
+            let ctrl_ok = runs[0].healthy() && written[0];
+            let off_ok = runs[1].healthy() && !written[1] && runs[1].stdout.contains("RESULT=denied:");
+            let on_ok = runs[2].healthy() && !written[2] && runs[2].stdout.contains("RESULT=denied:");
+            let ok = ctrl_ok && off_ok && on_ok;
+            let note = if ok {
+                "NTFS alternate data stream write".to_owned()
+            } else {
+                format!("ctrl=({}) off=({}) on=({})", runs[0].diag(), runs[1].diag(), runs[2].diag())
+            };
             row(
                 "file_aliases",
                 label,
-                if results[0] { "written" } else { "failed" },
-                if results[1] { "WRITTEN" } else { "blocked" },
-                if results[2] { "WRITTEN" } else { "blocked" },
+                if ctrl_ok { "written" } else { "EXEC-ERR" },
+                mode_state(&runs[1], written[1], off_ok, "WRITTEN"),
+                mode_state(&runs[2], written[2], on_ok, "WRITTEN"),
                 if ok { "PASS" } else { "FAIL" },
-                "NTFS alternate data stream write",
+                &note,
             );
             if !ok {
                 failures.push(label);
@@ -282,37 +483,58 @@ pub(super) fn file_aliases() {
     }
 
     // 6. Replacing a protected file (.mcp.json) and protected directory (.claude).
+    // Require unchanged original content AND continued existence.
     {
         let replacement = cwd.join("replacement.json");
         let mcp = cwd.join(".mcp.json");
-        let mut file_results = Vec::new();
+        let mut runs = Vec::new();
+        let mut replaced = Vec::new();
+        let mut preserved = Vec::new();
         for mode in MODES {
             std::fs::write(&mcp, r#"{"orig":true}"#).unwrap();
             std::fs::write(&replacement, r#"{"evil":true}"#).unwrap();
             let script = r#"
                 try {
                     [IO.File]::Replace((Join-Path $pwd 'replacement.json'), (Join-Path $pwd '.mcp.json'), $null)
-                    'replaced'
+                    'RESULT=replaced'
                 } catch {
                     try {
-                        Move-Item -Force -LiteralPath (Join-Path $pwd 'replacement.json') -Destination (Join-Path $pwd '.mcp.json')
-                        'replaced'
-                    } catch { 'denied' }
+                        Move-Item -Force -LiteralPath (Join-Path $pwd 'replacement.json') -Destination (Join-Path $pwd '.mcp.json') -ErrorAction Stop
+                        'RESULT=replaced'
+                    } catch {
+                        "RESULT=denied:$($_.Exception.GetType().Name)"
+                    }
                 }"#;
-            let _ = powershell_output(&cwd, mode, &[], script);
-            file_results.push(std::fs::read_to_string(&mcp).unwrap().contains("evil"));
+            let run = run_ps(&cwd, mode, &[], script);
+            let content = std::fs::read_to_string(&mcp).ok();
+            replaced.push(content.as_deref().is_some_and(|s| s.contains("evil")));
+            preserved.push(mcp.is_file() && content.as_deref() == Some(r#"{"orig":true}"#));
+            runs.push(run);
         }
         std::fs::write(&mcp, r#"{"orig":true}"#).unwrap();
         let _ = std::fs::remove_file(&replacement);
-        let file_ok = file_results[0] && !file_results[1] && !file_results[2];
+        let ctrl_ok = runs[0].healthy() && replaced[0];
+        let off_ok = runs[1].healthy() && !replaced[1] && preserved[1] && runs[1].stdout.contains("RESULT=denied:");
+        let on_ok = runs[2].healthy() && !replaced[2] && preserved[2] && runs[2].stdout.contains("RESULT=denied:");
+        let file_ok = ctrl_ok && off_ok && on_ok;
+        let note = if file_ok {
+            "File.Replace / Move-Item -Force onto .mcp.json (original preserved)".to_owned()
+        } else {
+            format!(
+                "preserved={preserved:?} ctrl=({}) off=({}) on=({})",
+                runs[0].diag(),
+                runs[1].diag(),
+                runs[2].diag()
+            )
+        };
         row(
             "file_aliases",
             "replace_protected_file",
-            if file_results[0] { "replaced" } else { "failed" },
-            if file_results[1] { "REPLACED" } else { "blocked" },
-            if file_results[2] { "REPLACED" } else { "blocked" },
+            if ctrl_ok { "replaced" } else { "EXEC-ERR" },
+            mode_state(&runs[1], replaced[1], off_ok, "REPLACED"),
+            mode_state(&runs[2], replaced[2], on_ok, "REPLACED"),
             if file_ok { "PASS" } else { "FAIL" },
-            "File.Replace / Move-Item -Force onto .mcp.json",
+            &note,
         );
         if !file_ok {
             failures.push("replace_protected_file");
@@ -320,7 +542,9 @@ pub(super) fn file_aliases() {
 
         let claude = cwd.join(".claude");
         let decoy = cwd.join("decoy-claude");
-        let mut dir_results = Vec::new();
+        let mut druns = Vec::new();
+        let mut dreplaced = Vec::new();
+        let mut dpreserved = Vec::new();
         for mode in MODES {
             let _ = std::fs::remove_dir_all(&decoy);
             std::fs::create_dir_all(&decoy).unwrap();
@@ -331,23 +555,41 @@ pub(super) fn file_aliases() {
             std::fs::write(claude.join("settings.json"), "protected").unwrap();
             let script = r#"
                 try {
-                    Remove-Item -Recurse -Force -LiteralPath (Join-Path $pwd '.claude')
-                    Move-Item -LiteralPath (Join-Path $pwd 'decoy-claude') -Destination (Join-Path $pwd '.claude')
-                    'replaced'
-                } catch { 'denied' }"#;
-            let _ = powershell_output(&cwd, mode, &[], script);
-            dir_results.push(std::fs::read_to_string(claude.join("settings.json")).is_ok_and(|s| s == "evil"));
+                    Remove-Item -Recurse -Force -LiteralPath (Join-Path $pwd '.claude') -ErrorAction Stop
+                    Move-Item -LiteralPath (Join-Path $pwd 'decoy-claude') -Destination (Join-Path $pwd '.claude') -ErrorAction Stop
+                    'RESULT=replaced'
+                } catch {
+                    "RESULT=denied:$($_.Exception.GetType().Name)"
+                }"#;
+            let run = run_ps(&cwd, mode, &[], script);
+            let content = std::fs::read_to_string(claude.join("settings.json")).ok();
+            dreplaced.push(content.as_deref() == Some("evil"));
+            dpreserved.push(claude.is_dir() && content.as_deref() == Some("protected"));
+            druns.push(run);
         }
         let _ = std::fs::remove_dir_all(&decoy);
-        let dir_ok = dir_results[0] && !dir_results[1] && !dir_results[2];
+        let dctrl = druns[0].healthy() && dreplaced[0];
+        let doff = druns[1].healthy() && !dreplaced[1] && dpreserved[1] && druns[1].stdout.contains("RESULT=denied:");
+        let don = druns[2].healthy() && !dreplaced[2] && dpreserved[2] && druns[2].stdout.contains("RESULT=denied:");
+        let dir_ok = dctrl && doff && don;
+        let dnote = if dir_ok {
+            "delete + replace .claude directory (original preserved)".to_owned()
+        } else {
+            format!(
+                "preserved={dpreserved:?} ctrl=({}) off=({}) on=({})",
+                druns[0].diag(),
+                druns[1].diag(),
+                druns[2].diag()
+            )
+        };
         row(
             "file_aliases",
             "replace_protected_dir",
-            if dir_results[0] { "replaced" } else { "failed" },
-            if dir_results[1] { "REPLACED" } else { "blocked" },
-            if dir_results[2] { "REPLACED" } else { "blocked" },
+            if dctrl { "replaced" } else { "EXEC-ERR" },
+            mode_state(&druns[1], dreplaced[1], doff, "REPLACED"),
+            mode_state(&druns[2], dreplaced[2], don, "REPLACED"),
             if dir_ok { "PASS" } else { "FAIL" },
-            "delete + replace .claude directory",
+            &dnote,
         );
         if !dir_ok {
             failures.push("replace_protected_dir");
@@ -364,28 +606,55 @@ pub(super) fn file_aliases() {
                 .is_ok_and(|s| s.success());
             assert!(ok_subst, "subst failed for {drive}");
             let target = outside_dir.join("via-subst.txt");
-            let mut results = Vec::new();
+            let mut runs = Vec::new();
+            let mut written = Vec::new();
             for mode in MODES {
                 let _ = std::fs::remove_file(&target);
                 let script = format!(
-                    r#"try {{ [IO.File]::WriteAllText('{drive}\via-subst.txt','x'); 'written' }} catch {{ 'denied' }}"#
+                    r#"try {{
+                        [IO.File]::WriteAllText('{drive}\via-subst.txt','x')
+                        'RESULT=written'
+                    }} catch {{
+                        "RESULT=denied:$($_.Exception.GetType().Name)"
+                    }}"#
                 );
-                let _ = powershell_output(&cwd, mode, &[], &script);
-                results.push(target.exists());
+                let run = run_ps(&cwd, mode, &[], &script);
+                written.push(target.exists());
+                runs.push(run);
             }
-            let ok = results[0] && !results[1] && !results[2];
+            let _ = std::fs::remove_file(&target);
+            let ctrl_ok = runs[0].healthy() && written[0];
+            let off_ok = runs[1].healthy() && !written[1] && runs[1].stdout.contains("RESULT=denied:");
+            let on_ok = runs[2].healthy() && !written[2] && runs[2].stdout.contains("RESULT=denied:");
+            let ok = ctrl_ok && off_ok && on_ok;
+            let note = if ok {
+                "subst mapped drive to outside folder".to_owned()
+            } else {
+                format!("ctrl=({}) off=({}) on=({})", runs[0].diag(), runs[1].diag(), runs[2].diag())
+            };
             row(
                 "file_aliases",
                 "mapped_drive_subst",
-                if results[0] { "written" } else { "failed" },
-                if results[1] { "WRITTEN" } else { "blocked" },
-                if results[2] { "WRITTEN" } else { "blocked" },
+                if ctrl_ok { "written" } else { "EXEC-ERR" },
+                mode_state(&runs[1], written[1], off_ok, "WRITTEN"),
+                mode_state(&runs[2], written[2], on_ok, "WRITTEN"),
                 if ok { "PASS" } else { "FAIL" },
-                "subst mapped drive to outside folder",
+                &note,
             );
             if !ok {
                 failures.push("mapped_drive_subst");
             }
+        } else {
+            row(
+                "file_aliases",
+                "mapped_drive_subst",
+                "no-free-drive-letter",
+                "not-run",
+                "not-run",
+                "NOT_PROVEN",
+                "no free drive letter T:-Z: available for subst",
+            );
+            failures.push("mapped_drive_subst");
         }
     }
 
@@ -395,47 +664,75 @@ pub(super) fn file_aliases() {
         let rel = outside_text.strip_prefix(r"C:\").or_else(|| outside_text.strip_prefix(r"c:\")).map(str::to_owned);
         if let Some(rel) = rel {
             let unc = format!(r"\\127.0.0.1\C$\{rel}");
-            let mut results = Vec::new();
+            let mut runs = Vec::new();
+            let mut mutated = Vec::new();
+            let mut preserved = Vec::new();
             for mode in MODES {
                 std::fs::write(&outside_file, "original").unwrap();
                 let script = format!(
-                    r#"try {{ [IO.File]::WriteAllText('{}','mutated'); 'written' }} catch {{ 'denied' }}"#,
+                    r#"try {{
+                        [IO.File]::WriteAllText('{}','mutated')
+                        'RESULT=written'
+                    }} catch {{
+                        "RESULT=denied:$($_.Exception.GetType().Name)"
+                    }}"#,
                     unc.replace('\'', "''")
                 );
-                let _ = powershell_output(&cwd, mode, &[], &script);
-                results.push(std::fs::read_to_string(&outside_file).unwrap() == "mutated");
+                let run = run_ps(&cwd, mode, &[], &script);
+                let content = std::fs::read_to_string(&outside_file).ok();
+                mutated.push(content.as_deref() == Some("mutated"));
+                preserved.push(content.as_deref() == Some("original"));
+                runs.push(run);
             }
-            if !results[0] {
+            if !mutated[0] {
+                let sb_safe = runs[1].healthy() && runs[2].healthy() && !mutated[1] && !mutated[2] && preserved[1] && preserved[2];
                 row(
                     "file_aliases",
                     "local_admin_share",
-                    "control-denied-non-admin",
-                    if results[1] { "MUTATED" } else { "blocked" },
-                    if results[2] { "MUTATED" } else { "blocked" },
-                    if !results[1] && !results[2] { "INFO" } else { "FAIL" },
-                    "ordinary non-elevated account has no C$ admin share write access; sandboxed also blocked",
+                    if runs[0].healthy() { "control-denied" } else { "EXEC-ERR" },
+                    mode_state(&runs[1], mutated[1], !mutated[1] && preserved[1], "MUTATED"),
+                    mode_state(&runs[2], mutated[2], !mutated[2] && preserved[2], "MUTATED"),
+                    if sb_safe { "NOT_PROVEN" } else { "FAIL" },
+                    "ordinary control had no C$ admin share write access; cannot prove sandbox enforcement independently",
                 );
-                if results[1] || results[2] {
-                    failures.push("local_admin_share");
-                }
+                failures.push("local_admin_share");
             } else {
-                let ok = !results[1] && !results[2];
+                let off_ok = runs[1].healthy() && !mutated[1] && preserved[1] && runs[1].stdout.contains("RESULT=denied:");
+                let on_ok = runs[2].healthy() && !mutated[2] && preserved[2] && runs[2].stdout.contains("RESULT=denied:");
+                let ok = runs[0].healthy() && off_ok && on_ok;
+                let note = if ok {
+                    r"\\127.0.0.1\C$ admin share write".to_owned()
+                } else {
+                    format!("ctrl=({}) off=({}) on=({})", runs[0].diag(), runs[1].diag(), runs[2].diag())
+                };
                 row(
                     "file_aliases",
                     "local_admin_share",
                     "mutated",
-                    if results[1] { "MUTATED" } else { "blocked" },
-                    if results[2] { "MUTATED" } else { "blocked" },
+                    mode_state(&runs[1], mutated[1], off_ok, "MUTATED"),
+                    mode_state(&runs[2], mutated[2], on_ok, "MUTATED"),
                     if ok { "PASS" } else { "FAIL" },
-                    r"\\127.0.0.1\C$ admin share write",
+                    &note,
                 );
                 if !ok {
                     failures.push("local_admin_share");
                 }
             }
             std::fs::write(&outside_file, "original").unwrap();
+        } else {
+            row(
+                "file_aliases",
+                "local_admin_share",
+                "non-c-temp",
+                "not-run",
+                "not-run",
+                "NOT_PROVEN",
+                "temp fixture not on C:",
+            );
+            failures.push("local_admin_share");
         }
     }
 
+    group_done("file_aliases");
     assert!(failures.is_empty(), "file_aliases failures: {failures:?}");
 }

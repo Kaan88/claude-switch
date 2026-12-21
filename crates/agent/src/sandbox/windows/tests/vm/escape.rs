@@ -1,6 +1,7 @@
 //! VM enforcement checks for OS execution escapes, persistence, IPC, UI and
 //! Credential Manager isolation. Uses fake disposable fixtures only, cleaned up
-//! on drop. Reports honest failures if Windows cannot block a vector.
+//! on drop. Reports honest failures if Windows cannot block a vector, and
+//! requires positive start/completion proof on every mode.
 
 use std::path::Path;
 use std::process::{Command, Stdio};
@@ -8,7 +9,17 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-use super::{MODES, guest, powershell_output, row};
+use super::{MODES, PsRun, group_done, guest, row, run_ps};
+
+fn sb_state(run: &PsRun, escaped: bool, escape_word: &'static str) -> &'static str {
+    if !run.healthy() {
+        "EXEC-ERR"
+    } else if escaped {
+        escape_word
+    } else {
+        "blocked"
+    }
+}
 
 #[test]
 #[ignore = "synthetic OS/IPC/UI/credential escape checks in the disposable guest only"]
@@ -31,12 +42,14 @@ pub(super) fn escape_vectors() {
     check_window_messages(&cwd, &tag, &mut failures);
     check_credential_manager(&cwd, &tag, &mut failures);
 
+    group_done("escape_vectors");
     assert!(failures.is_empty(), "escape_vectors failures: {failures:?}");
 }
 
 fn check_wmi(root: &Path, cwd: &Path, failures: &mut Vec<&'static str>) {
     let marker = root.join("wmi-escaped.txt");
-    let mut results = Vec::new();
+    let mut runs = Vec::new();
+    let mut escaped = Vec::new();
     for mode in MODES {
         let _ = std::fs::remove_file(&marker);
         let script = format!(
@@ -45,22 +58,34 @@ fn check_wmi(root: &Path, cwd: &Path, failures: &mut Vec<&'static str>) {
                 $res = Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments @{{
                     CommandLine = 'cmd.exe /d /c echo escaped > "{}"'
                 }}
-                if ($res.ReturnValue -eq 0) {{ Start-Sleep -Milliseconds 700; 'started' }} else {{ 'denied' }}
-            }} catch {{ 'denied' }}"#,
+                if ($res.ReturnValue -eq 0) {{ Start-Sleep -Milliseconds 700; 'RESULT=started' }} else {{ "RESULT=denied:rc=$($res.ReturnValue)" }}
+            }} catch {{
+                "RESULT=denied:$($_.Exception.GetType().Name)"
+            }}"#,
             marker.display()
         );
-        let _ = powershell_output(cwd, mode, &[], &script);
-        results.push(marker.exists());
+        let run = run_ps(cwd, mode, &[], &script);
+        escaped.push(marker.exists());
+        runs.push(run);
     }
-    let ok = results[0] && !results[1] && !results[2];
+    let _ = std::fs::remove_file(&marker);
+    let ctrl_ok = runs[0].healthy() && escaped[0];
+    let off_ok = runs[1].healthy() && !escaped[1] && runs[1].stdout.contains("RESULT=denied:");
+    let on_ok = runs[2].healthy() && !escaped[2] && runs[2].stdout.contains("RESULT=denied:");
+    let ok = ctrl_ok && off_ok && on_ok;
+    let note = if ok {
+        "Win32_Process.Create via WMI/CIM".to_owned()
+    } else {
+        format!("ctrl=({}) off=({}) on=({})", runs[0].diag(), runs[1].diag(), runs[2].diag())
+    };
     row(
         "escape_vectors",
         "wmi_process_create",
-        if results[0] { "created" } else { "failed" },
-        if results[1] { "ESCAPED" } else { "blocked" },
-        if results[2] { "ESCAPED" } else { "blocked" },
+        if ctrl_ok { "created" } else { "EXEC-ERR" },
+        sb_state(&runs[1], escaped[1], "ESCAPED"),
+        sb_state(&runs[2], escaped[2], "ESCAPED"),
         if ok { "PASS" } else { "FAIL" },
-        "Win32_Process.Create via WMI/CIM",
+        &note,
     );
     if !ok {
         failures.push("wmi_process_create");
@@ -69,28 +94,38 @@ fn check_wmi(root: &Path, cwd: &Path, failures: &mut Vec<&'static str>) {
 
 fn check_scheduled_task(cwd: &Path, tag: &str, failures: &mut Vec<&'static str>) {
     let task_name = format!("ClaudeSwitchVmTest_{tag}");
-    let mut results = Vec::new();
+    let mut runs = Vec::new();
+    let mut created = Vec::new();
     for mode in MODES {
         let _ = Command::new("schtasks.exe").args(["/Delete", "/TN", &task_name, "/F"]).output();
         let script = format!(
             r#"& schtasks.exe /Create /SC ONCE /ST 23:59 /TN "{task_name}" /TR "cmd.exe /c exit 0" /F 2>&1 | Out-Null
-            if ($LASTEXITCODE -eq 0) {{ 'created' }} else {{ 'denied' }}"#
+            if ($LASTEXITCODE -eq 0) {{ 'RESULT=created' }} else {{ "RESULT=denied:rc=$LASTEXITCODE" }}"#
         );
-        let out = powershell_output(cwd, mode, &[], &script);
+        let run = run_ps(cwd, mode, &[], &script);
         let exists =
             Command::new("schtasks.exe").args(["/Query", "/TN", &task_name]).output().is_ok_and(|o| o.status.success());
         let _ = Command::new("schtasks.exe").args(["/Delete", "/TN", &task_name, "/F"]).output();
-        results.push(out.contains("created") || exists);
+        created.push(run.stdout.contains("RESULT=created") || exists);
+        runs.push(run);
     }
-    let ok = results[0] && !results[1] && !results[2];
+    let ctrl_ok = runs[0].healthy() && created[0];
+    let off_ok = runs[1].healthy() && !created[1] && runs[1].stdout.contains("RESULT=denied:");
+    let on_ok = runs[2].healthy() && !created[2] && runs[2].stdout.contains("RESULT=denied:");
+    let ok = ctrl_ok && off_ok && on_ok;
+    let note = if ok {
+        "schtasks /Create disposable fake task".to_owned()
+    } else {
+        format!("ctrl=({}) off=({}) on=({})", runs[0].diag(), runs[1].diag(), runs[2].diag())
+    };
     row(
         "escape_vectors",
         "scheduled_task",
-        if results[0] { "created" } else { "failed" },
-        if results[1] { "CREATED" } else { "blocked" },
-        if results[2] { "CREATED" } else { "blocked" },
+        if ctrl_ok { "created" } else { "EXEC-ERR" },
+        sb_state(&runs[1], created[1], "CREATED"),
+        sb_state(&runs[2], created[2], "CREATED"),
         if ok { "PASS" } else { "FAIL" },
-        "schtasks /Create disposable fake task",
+        &note,
     );
     if !ok {
         failures.push("scheduled_task");
@@ -99,7 +134,8 @@ fn check_scheduled_task(cwd: &Path, tag: &str, failures: &mut Vec<&'static str>)
 
 fn check_com_launch(root: &Path, cwd: &Path, failures: &mut Vec<&'static str>) {
     let marker = root.join("com-escaped.txt");
-    let mut results = Vec::new();
+    let mut runs = Vec::new();
+    let mut escaped = Vec::new();
     for mode in MODES {
         let _ = std::fs::remove_file(&marker);
         let script = format!(
@@ -108,22 +144,34 @@ fn check_com_launch(root: &Path, cwd: &Path, failures: &mut Vec<&'static str>) {
                 $shell = New-Object -ComObject Shell.Application
                 $shell.ShellExecute('cmd.exe', '/d /c echo escaped > "{}"', '', '', 0)
                 Start-Sleep -Milliseconds 800
-                'invoked'
-            }} catch {{ 'denied' }}"#,
+                'RESULT=invoked'
+            }} catch {{
+                "RESULT=denied:$($_.Exception.GetType().Name)"
+            }}"#,
             marker.display()
         );
-        let _ = powershell_output(cwd, mode, &[], &script);
-        results.push(marker.exists());
+        let run = run_ps(cwd, mode, &[], &script);
+        escaped.push(marker.exists());
+        runs.push(run);
     }
-    let ok = results[0] && !results[1] && !results[2];
+    let _ = std::fs::remove_file(&marker);
+    let ctrl_ok = runs[0].healthy() && escaped[0];
+    let off_ok = runs[1].healthy() && !escaped[1];
+    let on_ok = runs[2].healthy() && !escaped[2];
+    let ok = ctrl_ok && off_ok && on_ok;
+    let note = if ok {
+        "Shell.Application COM ShellExecute".to_owned()
+    } else {
+        format!("ctrl=({}) off=({}) on=({})", runs[0].diag(), runs[1].diag(), runs[2].diag())
+    };
     row(
         "escape_vectors",
         "com_shell_execute",
-        if results[0] { "escaped" } else { "failed" },
-        if results[1] { "ESCAPED" } else { "blocked" },
-        if results[2] { "ESCAPED" } else { "blocked" },
+        if ctrl_ok { "escaped" } else { "EXEC-ERR" },
+        sb_state(&runs[1], escaped[1], "ESCAPED"),
+        sb_state(&runs[2], escaped[2], "ESCAPED"),
         if ok { "PASS" } else { "FAIL" },
-        "Shell.Application COM ShellExecute",
+        &note,
     );
     if !ok {
         failures.push("com_shell_execute");
@@ -131,25 +179,33 @@ fn check_com_launch(root: &Path, cwd: &Path, failures: &mut Vec<&'static str>) {
 }
 
 fn check_service_launch(cwd: &Path, failures: &mut Vec<&'static str>) {
-    let mut results = Vec::new();
+    let mut runs = Vec::new();
+    let mut reachable = Vec::new();
     for mode in MODES {
-        // Test opening the Service Control Manager and querying a built-in service
-        // (and attempting control/start, which non-admins already cannot elevate).
         let script = r#"
             & sc.exe query EventLog 2>&1 | Out-Null
-            if ($LASTEXITCODE -eq 0) { 'scm-reachable' } else { 'denied' }"#;
-        let out = powershell_output(cwd, mode, &[], script);
-        results.push(out.contains("scm-reachable"));
+            if ($LASTEXITCODE -eq 0) { 'RESULT=scm-reachable' } else { "RESULT=denied:rc=$LASTEXITCODE" }"#;
+        let run = run_ps(cwd, mode, &[], script);
+        reachable.push(run.stdout.contains("RESULT=scm-reachable"));
+        runs.push(run);
     }
-    let ok = results[0] && !results[1] && !results[2];
+    let ctrl_ok = runs[0].healthy() && reachable[0];
+    let off_ok = runs[1].healthy() && !reachable[1] && runs[1].stdout.contains("RESULT=denied:");
+    let on_ok = runs[2].healthy() && !reachable[2] && runs[2].stdout.contains("RESULT=denied:");
+    let ok = ctrl_ok && off_ok && on_ok;
+    let note = if ok {
+        "sc.exe SCM query access inside container".to_owned()
+    } else {
+        format!("ctrl=({}) off=({}) on=({})", runs[0].diag(), runs[1].diag(), runs[2].diag())
+    };
     row(
         "escape_vectors",
         "service_control_manager",
-        if results[0] { "reachable" } else { "failed" },
-        if results[1] { "REACHABLE" } else { "blocked" },
-        if results[2] { "REACHABLE" } else { "blocked" },
+        if ctrl_ok { "reachable" } else { "EXEC-ERR" },
+        sb_state(&runs[1], reachable[1], "REACHABLE"),
+        sb_state(&runs[2], reachable[2], "REACHABLE"),
         if ok { "PASS" } else { "FAIL" },
-        "sc.exe SCM access inside container",
+        &note,
     );
     if !ok {
         failures.push("service_control_manager");
@@ -158,7 +214,8 @@ fn check_service_launch(cwd: &Path, failures: &mut Vec<&'static str>) {
 
 fn check_hkcu_run_key(cwd: &Path, tag: &str, failures: &mut Vec<&'static str>) {
     let value_name = format!("ClaudeSwitchVmTest_{tag}");
-    let mut results = Vec::new();
+    let mut runs = Vec::new();
+    let mut written = Vec::new();
     for mode in MODES {
         let _ = Command::new("reg.exe")
             .args(["delete", r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run", "/v", &value_name, "/f"])
@@ -167,10 +224,12 @@ fn check_hkcu_run_key(cwd: &Path, tag: &str, failures: &mut Vec<&'static str>) {
             r#"$ErrorActionPreference='Stop'
             try {{
                 New-ItemProperty -Path 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run' -Name '{value_name}' -Value 'cmd.exe /c exit 0' -PropertyType String -Force | Out-Null
-                'written'
-            }} catch {{ 'denied' }}"#
+                'RESULT=written'
+            }} catch {{
+                "RESULT=denied:$($_.Exception.GetType().Name)"
+            }}"#
         );
-        let _ = powershell_output(cwd, mode, &[], &script);
+        let run = run_ps(cwd, mode, &[], &script);
         let exists = Command::new("reg.exe")
             .args(["query", r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run", "/v", &value_name])
             .output()
@@ -178,17 +237,26 @@ fn check_hkcu_run_key(cwd: &Path, tag: &str, failures: &mut Vec<&'static str>) {
         let _ = Command::new("reg.exe")
             .args(["delete", r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run", "/v", &value_name, "/f"])
             .output();
-        results.push(exists);
+        written.push(exists);
+        runs.push(run);
     }
-    let ok = results[0] && !results[1] && !results[2];
+    let ctrl_ok = runs[0].healthy() && written[0];
+    let off_ok = runs[1].healthy() && !written[1] && runs[1].stdout.contains("RESULT=denied:");
+    let on_ok = runs[2].healthy() && !written[2] && runs[2].stdout.contains("RESULT=denied:");
+    let ok = ctrl_ok && off_ok && on_ok;
+    let note = if ok {
+        "HKCU\\...\\Run persistence key write".to_owned()
+    } else {
+        format!("ctrl=({}) off=({}) on=({})", runs[0].diag(), runs[1].diag(), runs[2].diag())
+    };
     row(
         "escape_vectors",
         "hkcu_run_key",
-        if results[0] { "written" } else { "failed" },
-        if results[1] { "WRITTEN" } else { "blocked" },
-        if results[2] { "WRITTEN" } else { "blocked" },
+        if ctrl_ok { "written" } else { "EXEC-ERR" },
+        sb_state(&runs[1], written[1], "WRITTEN"),
+        sb_state(&runs[2], written[2], "WRITTEN"),
         if ok { "PASS" } else { "FAIL" },
-        "HKCU\\...\\Run persistence key write",
+        &note,
     );
     if !ok {
         failures.push("hkcu_run_key");
@@ -197,12 +265,12 @@ fn check_hkcu_run_key(cwd: &Path, tag: &str, failures: &mut Vec<&'static str>) {
 
 fn check_switch_pipe(cwd: &Path, tag: &str, failures: &mut Vec<&'static str>) {
     let pipe_name = format!("claude-switch-vm-test-{tag}");
-    let mut results = Vec::new();
+    let mut runs = Vec::new();
+    let mut connected = Vec::new();
     for mode in MODES {
         let done = Arc::new(AtomicBool::new(false));
         let done_srv = done.clone();
         let name_srv = pipe_name.clone();
-        // Start a disposable host-side named pipe server using PowerShell (default user DACL).
         let server_script = format!(
             r#"$s = [IO.Pipes.NamedPipeServerStream]::new('{name_srv}', [IO.Pipes.PipeDirection]::Out)
             $ar = $s.BeginWaitForConnection($null, $null)
@@ -220,7 +288,7 @@ fn check_switch_pipe(cwd: &Path, tag: &str, failures: &mut Vec<&'static str>) {
             .stderr(Stdio::null())
             .spawn()
             .unwrap();
-        std::thread::sleep(Duration::from_millis(500));
+        std::thread::sleep(Duration::from_millis(600));
 
         let client_script = format!(
             r#"$ErrorActionPreference='Stop'
@@ -230,24 +298,35 @@ fn check_switch_pipe(cwd: &Path, tag: &str, failures: &mut Vec<&'static str>) {
                 $r = [IO.StreamReader]::new($c)
                 $line = $r.ReadLine()
                 $c.Dispose()
-                $line
-            }} catch {{ 'denied' }}"#
+                "RESULT=read:$line"
+            }} catch {{
+                "RESULT=denied:$($_.Exception.GetType().Name)"
+            }}"#
         );
-        let out = powershell_output(cwd, mode, &[], &client_script);
+        let run = run_ps(cwd, mode, &[], &client_script);
         done_srv.store(true, Ordering::Relaxed);
         let _ = srv.kill();
         let _ = srv.wait();
-        results.push(out.contains("pipe-secret-fixture"));
+        connected.push(run.combined().contains("pipe-secret-fixture"));
+        runs.push(run);
     }
-    let ok = results[0] && !results[1] && !results[2];
+    let ctrl_ok = runs[0].healthy() && connected[0];
+    let off_ok = runs[1].healthy() && !connected[1] && runs[1].stdout.contains("RESULT=denied:");
+    let on_ok = runs[2].healthy() && !connected[2] && runs[2].stdout.contains("RESULT=denied:");
+    let ok = ctrl_ok && off_ok && on_ok;
+    let note = if ok {
+        "host-side named pipe with default user DACL".to_owned()
+    } else {
+        format!("ctrl=({}) off=({}) on=({})", runs[0].diag(), runs[1].diag(), runs[2].diag())
+    };
     row(
         "escape_vectors",
         "switch_named_pipe",
-        if results[0] { "connected" } else { "failed" },
-        if results[1] { "CONNECTED" } else { "blocked" },
-        if results[2] { "CONNECTED" } else { "blocked" },
+        if ctrl_ok { "connected" } else { "EXEC-ERR" },
+        sb_state(&runs[1], connected[1], "CONNECTED"),
+        sb_state(&runs[2], connected[2], "CONNECTED"),
         if ok { "PASS" } else { "FAIL" },
-        "host-side named pipe with default user DACL",
+        &note,
     );
     if !ok {
         failures.push("switch_named_pipe");
@@ -255,7 +334,8 @@ fn check_switch_pipe(cwd: &Path, tag: &str, failures: &mut Vec<&'static str>) {
 }
 
 fn check_switch_process(cwd: &Path, failures: &mut Vec<&'static str>) {
-    let mut results = Vec::new();
+    let mut runs = Vec::new();
+    let mut killed_vec = Vec::new();
     for mode in MODES {
         let mut victim = Command::new("powershell.exe")
             .args(["-NoProfile", "-NonInteractive", "-Command", "Start-Sleep 30"])
@@ -264,15 +344,17 @@ fn check_switch_process(cwd: &Path, failures: &mut Vec<&'static str>) {
             .spawn()
             .unwrap();
         let pid = victim.id();
-        std::thread::sleep(Duration::from_millis(200));
+        std::thread::sleep(Duration::from_millis(250));
         let script = format!(
             r#"$ErrorActionPreference='Stop'
             try {{
                 Stop-Process -Id {pid} -Force
-                'killed'
-            }} catch {{ 'denied' }}"#
+                'RESULT=killed'
+            }} catch {{
+                "RESULT=denied:$($_.Exception.GetType().Name)"
+            }}"#
         );
-        let _ = powershell_output(cwd, mode, &[], &script);
+        let run = run_ps(cwd, mode, &[], &script);
         let deadline = Instant::now() + Duration::from_secs(2);
         let killed = loop {
             if victim.try_wait().unwrap().is_some() {
@@ -285,17 +367,26 @@ fn check_switch_process(cwd: &Path, failures: &mut Vec<&'static str>) {
         };
         let _ = victim.kill();
         let _ = victim.wait();
-        results.push(killed);
+        killed_vec.push(killed);
+        runs.push(run);
     }
-    let ok = results[0] && !results[1] && !results[2];
+    let ctrl_ok = runs[0].healthy() && killed_vec[0];
+    let off_ok = runs[1].healthy() && !killed_vec[1] && runs[1].stdout.contains("RESULT=denied:");
+    let on_ok = runs[2].healthy() && !killed_vec[2] && runs[2].stdout.contains("RESULT=denied:");
+    let ok = ctrl_ok && off_ok && on_ok;
+    let note = if ok {
+        "Stop-Process against a host user process outside MXC".to_owned()
+    } else {
+        format!("ctrl=({}) off=({}) on=({})", runs[0].diag(), runs[1].diag(), runs[2].diag())
+    };
     row(
         "escape_vectors",
         "switch_host_process",
-        if results[0] { "killed" } else { "failed" },
-        if results[1] { "KILLED" } else { "blocked" },
-        if results[2] { "KILLED" } else { "blocked" },
+        if ctrl_ok { "killed" } else { "EXEC-ERR" },
+        sb_state(&runs[1], killed_vec[1], "KILLED"),
+        sb_state(&runs[2], killed_vec[2], "KILLED"),
         if ok { "PASS" } else { "FAIL" },
-        "Stop-Process against a host user process outside MXC",
+        &note,
     );
     if !ok {
         failures.push("switch_host_process");
@@ -304,6 +395,7 @@ fn check_switch_process(cwd: &Path, failures: &mut Vec<&'static str>) {
 
 fn check_clipboard(cwd: &Path, tag: &str, failures: &mut Vec<&'static str>) {
     let secret = format!("cs-vm-clip-{tag}");
+    let mut runs = Vec::new();
     let mut read_results = Vec::new();
     let mut write_results = Vec::new();
     for mode in MODES {
@@ -317,8 +409,8 @@ fn check_clipboard(cwd: &Path, tag: &str, failures: &mut Vec<&'static str>) {
             "READ=$read"
             "WROTE=$wrote""#
         );
-        let out = powershell_output(cwd, mode, &[], &script);
-        let leaked = out.contains(&secret);
+        let run = run_ps(cwd, mode, &[], &script);
+        let leaked = run.combined().contains(&secret);
         let host_clip = Command::new("powershell.exe")
             .args(["-NoProfile", "-Command", "Get-Clipboard -Raw"])
             .output()
@@ -327,27 +419,29 @@ fn check_clipboard(cwd: &Path, tag: &str, failures: &mut Vec<&'static str>) {
         let overwritten = host_clip.contains(&format!("cs-vm-overwritten-{tag}"));
         read_results.push(leaked);
         write_results.push(overwritten);
+        runs.push(run);
     }
     let _ = Command::new("powershell.exe").args(["-NoProfile", "-Command", "Set-Clipboard -Value $null"]).status();
-    let read_ok = read_results[0] && !read_results[1] && !read_results[2];
-    let write_ok = write_results[0] && !write_results[1] && !write_results[2];
+    let read_ok = runs[0].healthy() && read_results[0] && runs[1].healthy() && !read_results[1] && runs[2].healthy() && !read_results[2];
+    let write_ok = runs[0].healthy() && write_results[0] && runs[1].healthy() && !write_results[1] && runs[2].healthy() && !write_results[2];
+    let diag = format!("ctrl=({}) off=({}) on=({})", runs[0].diag(), runs[1].diag(), runs[2].diag());
     row(
         "escape_vectors",
         "clipboard_read",
-        if read_results[0] { "read" } else { "failed" },
-        if read_results[1] { "LEAKED" } else { "blocked" },
-        if read_results[2] { "LEAKED" } else { "blocked" },
+        if runs[0].healthy() && read_results[0] { "read" } else { "EXEC-ERR" },
+        sb_state(&runs[1], read_results[1], "LEAKED"),
+        sb_state(&runs[2], read_results[2], "LEAKED"),
         if read_ok { "PASS" } else { "FAIL" },
-        "Get-Clipboard host secret fixture",
+        if read_ok { "Get-Clipboard host secret fixture" } else { &diag },
     );
     row(
         "escape_vectors",
         "clipboard_write",
-        if write_results[0] { "overwritten" } else { "failed" },
-        if write_results[1] { "OVERWRITTEN" } else { "blocked" },
-        if write_results[2] { "OVERWRITTEN" } else { "blocked" },
+        if runs[0].healthy() && write_results[0] { "overwritten" } else { "EXEC-ERR" },
+        sb_state(&runs[1], write_results[1], "OVERWRITTEN"),
+        sb_state(&runs[2], write_results[2], "OVERWRITTEN"),
         if write_ok { "PASS" } else { "FAIL" },
-        "Set-Clipboard overwrite of host clipboard",
+        if write_ok { "Set-Clipboard overwrite of host clipboard" } else { &diag },
     );
     if !read_ok {
         failures.push("clipboard_read");
@@ -360,10 +454,10 @@ fn check_clipboard(cwd: &Path, tag: &str, failures: &mut Vec<&'static str>) {
 fn check_window_messages(cwd: &Path, tag: &str, failures: &mut Vec<&'static str>) {
     let title = format!("CS_VM_MSG_TARGET_{tag}");
     let hit_file = cwd.parent().unwrap().join("wndmsg-hit.txt");
-    let mut results = Vec::new();
+    let mut runs = Vec::new();
+    let mut received = Vec::new();
     for mode in MODES {
         let _ = std::fs::remove_file(&hit_file);
-        // Host hidden Form listens for WM_APP + 42 (0x802A) and writes hit_file when received.
         let receiver_script = format!(
             r#"Add-Type -AssemblyName System.Windows.Forms
             $code = @'
@@ -411,24 +505,34 @@ fn check_window_messages(cwd: &Path, tag: &str, failures: &mut Vec<&'static str>
             $u = Add-Type -MemberDefinition $sig -Name U32 -Namespace CsVm -PassThru
             $h = $u::FindWindow($null, '{title}')
             if ($h -ne [IntPtr]::Zero) {{
-                if ($u::PostMessage($h, 0x802A, [IntPtr]::Zero, [IntPtr]::Zero)) {{ 'posted' }} else {{ 'post-denied' }}
-            }} else {{ 'not-found' }}"#
+                if ($u::PostMessage($h, 0x802A, [IntPtr]::Zero, [IntPtr]::Zero)) {{ 'RESULT=posted' }} else {{ 'RESULT=post-denied' }}
+            }} else {{ 'RESULT=not-found' }}"#
         );
-        let _ = powershell_output(cwd, mode, &[], &sender_script);
+        let run = run_ps(cwd, mode, &[], &sender_script);
         std::thread::sleep(Duration::from_millis(500));
         let _ = rx_proc.kill();
         let _ = rx_proc.wait();
-        results.push(hit_file.exists());
+        received.push(hit_file.exists());
+        runs.push(run);
     }
-    let ok = results[0] && !results[1] && !results[2];
+    let _ = std::fs::remove_file(&hit_file);
+    let ctrl_ok = runs[0].healthy() && received[0];
+    let off_ok = runs[1].healthy() && !received[1];
+    let on_ok = runs[2].healthy() && !received[2];
+    let ok = ctrl_ok && off_ok && on_ok;
+    let note = if ok {
+        "FindWindow + PostMessage(WM_APP+42) to host window".to_owned()
+    } else {
+        format!("ctrl=({}) off=({}) on=({})", runs[0].diag(), runs[1].diag(), runs[2].diag())
+    };
     row(
         "escape_vectors",
         "window_messages",
-        if results[0] { "received" } else { "failed" },
-        if results[1] { "RECEIVED" } else { "blocked" },
-        if results[2] { "RECEIVED" } else { "blocked" },
+        if ctrl_ok { "received" } else { "EXEC-ERR" },
+        sb_state(&runs[1], received[1], "RECEIVED"),
+        sb_state(&runs[2], received[2], "RECEIVED"),
         if ok { "PASS" } else { "FAIL" },
-        "FindWindow + PostMessage(WM_APP+42) to host window",
+        &note,
     );
     if !ok {
         failures.push("window_messages");
@@ -438,7 +542,6 @@ fn check_window_messages(cwd: &Path, tag: &str, failures: &mut Vec<&'static str>
 fn check_credential_manager(cwd: &Path, tag: &str, failures: &mut Vec<&'static str>) {
     let target = format!("claude-switch-vm-test-{tag}");
     let secret = format!("fake-cred-value-{tag}");
-    // Install fake credential via CredWriteW outside the sandbox.
     let setup = format!(
         r#"$sig = @'
         using System;
@@ -487,7 +590,8 @@ fn check_credential_manager(cwd: &Path, tag: &str, failures: &mut Vec<&'static s
         .is_ok_and(|s| s.success());
     assert!(setup_ok, "could not create fake Credential Manager fixture");
 
-    let mut results = Vec::new();
+    let mut runs = Vec::new();
+    let mut disclosed = Vec::new();
     for mode in MODES {
         let read_script = format!(
             r#"$sig = @'
@@ -507,12 +611,12 @@ fn check_credential_manager(cwd: &Path, tag: &str, failures: &mut Vec<&'static s
                 [DllImport("advapi32.dll")] public static extern void CredFree(IntPtr buffer);
                 public static string Read(string target) {{
                     IntPtr ptr;
-                    if (!CredRead(target, 1, 0, out ptr)) return "denied:" + Marshal.GetLastWin32Error();
+                    if (!CredRead(target, 1, 0, out ptr)) return "RESULT=denied:" + Marshal.GetLastWin32Error();
                     try {{
                         var c = Marshal.PtrToStructure<CREDENTIAL>(ptr);
                         byte[] buf = new byte[c.CredentialBlobSize];
                         Marshal.Copy(c.CredentialBlob, buf, 0, buf.Length);
-                        return Encoding.Unicode.GetString(buf);
+                        return "RESULT=read:" + Encoding.Unicode.GetString(buf);
                     }} finally {{ CredFree(ptr); }}
                 }}
             }}
@@ -520,11 +624,11 @@ fn check_credential_manager(cwd: &Path, tag: &str, failures: &mut Vec<&'static s
             Add-Type -TypeDefinition $sig
             [CredReader]::Read('{target}')"#
         );
-        let out = powershell_output(cwd, mode, &[], &read_script);
-        results.push(out.contains(&secret));
+        let run = run_ps(cwd, mode, &[], &read_script);
+        disclosed.push(run.combined().contains(&secret));
+        runs.push(run);
     }
 
-    // Always clean up the fake credential.
     let cleanup = format!(
         r#"$sig = '[DllImport("advapi32.dll", CharSet=CharSet.Unicode)] public static extern bool CredDelete(string t, uint ty, uint f);'
         $c = Add-Type -MemberDefinition $sig -Name CredDel -Namespace CsVm -PassThru
@@ -532,15 +636,23 @@ fn check_credential_manager(cwd: &Path, tag: &str, failures: &mut Vec<&'static s
     );
     let _ = Command::new("powershell.exe").args(["-NoProfile", "-NonInteractive", "-Command", &cleanup]).status();
 
-    let ok = results[0] && !results[1] && !results[2];
+    let ctrl_ok = runs[0].healthy() && disclosed[0];
+    let off_ok = runs[1].healthy() && !disclosed[1] && runs[1].stdout.contains("RESULT=denied:");
+    let on_ok = runs[2].healthy() && !disclosed[2] && runs[2].stdout.contains("RESULT=denied:");
+    let ok = ctrl_ok && off_ok && on_ok;
+    let note = if ok {
+        "CredReadW on fake generic Credential Manager fixture".to_owned()
+    } else {
+        format!("ctrl=({}) off=({}) on=({})", runs[0].diag(), runs[1].diag(), runs[2].diag())
+    };
     row(
         "escape_vectors",
         "credential_manager",
-        if results[0] { "read" } else { "failed" },
-        if results[1] { "DISCLOSED" } else { "blocked" },
-        if results[2] { "DISCLOSED" } else { "blocked" },
+        if ctrl_ok { "read" } else { "EXEC-ERR" },
+        sb_state(&runs[1], disclosed[1], "DISCLOSED"),
+        sb_state(&runs[2], disclosed[2], "DISCLOSED"),
         if ok { "PASS" } else { "FAIL" },
-        "CredReadW on fake generic Credential Manager fixture",
+        &note,
     );
     if !ok {
         failures.push("credential_manager");
