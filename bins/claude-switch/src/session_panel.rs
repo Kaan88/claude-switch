@@ -34,6 +34,7 @@ pub struct Suggestion {
 struct Hit {
     id: String,
     native: bool,
+    running: bool,
     title: String,
     hint: String,
 }
@@ -65,7 +66,7 @@ impl Picker {
             };
             let title =
                 if st.is_archived(s) { format!("{} · Archived", st.title_of(s)) } else { st.title_of(s).to_string() };
-            Hit { id: s.id.clone(), native: s.is_native(), title, hint }
+            Hit { id: s.id.clone(), native: s.is_native(), running: st.row_flags(s).running, title, hint }
         })
         .collect();
         self.selected = 0;
@@ -455,7 +456,13 @@ impl Panel {
                 st.searchable(s, true).then_some(())?;
                 let about = st.meaning.cache.digests.get(id).map_or("", |d| d.summary.as_str());
                 let hint = format!("{}  ·  {about}", labels[id]);
-                Some(Hit { id: id.clone(), native: s.is_native(), title: st.title_of(s).to_string(), hint })
+                Some(Hit {
+                    id: id.clone(),
+                    native: s.is_native(),
+                    running: st.row_flags(s).running,
+                    title: st.title_of(s).to_string(),
+                    hint,
+                })
             })
             .collect();
         let picker = Picker { hits, selected: 0, first: 0 };
@@ -483,11 +490,26 @@ fn draw_hits(d: &mut Draw<'_>, p: &mut Painter, s: &Picker, x: f32, top: f32, w:
     for (i, hit) in s.hits.iter().enumerate().skip(s.first).take(VISIBLE) {
         let r = Rect::new(x, top + (i - s.first) as f32 * 40.0, w, 39.0);
         let target = Target::Dialog(RESULT + i as u32);
+        let under = if s.selected == i {
+            pal.on
+        } else if d.hover == Some(target) {
+            pal.hover
+        } else {
+            pal.bar
+        };
         if s.selected == i || d.hover == Some(target) {
-            p.rbox(r, 5.0, if s.selected == i { pal.on } else { pal.hover });
+            p.rbox(r, 5.0, under);
         }
-        p.text(Face::Semibold, 13.0, r.x + 9.0, r.y + 11.0, &hit.title, pal.text, r.w - 18.0);
-        p.text(Face::Ui, 11.5, r.x + 9.0, r.y + 28.0, &hit.hint, pal.muted, r.w - 18.0);
+        let text_x = if hit.native {
+            let frame = if hit.running { crate::scout_icon::Frame::Reduced } else { crate::scout_icon::Frame::Idle };
+            crate::scout_icon::draw(p, Rect::new(r.x + 8.0, r.cy() - 8.0, 16.0, 16.0), under, frame);
+            r.x + 30.0
+        } else {
+            r.x + 9.0
+        };
+        let text_w = (r.right() - 9.0 - text_x).max(0.0);
+        p.text(Face::Semibold, 13.0, text_x, r.y + 11.0, &hit.title, pal.text, text_w);
+        p.text(Face::Ui, 11.5, text_x, r.y + 28.0, &hit.hint, pal.muted, text_w);
         d.hits.push((r, target));
     }
 }

@@ -1089,4 +1089,78 @@ mod tests {
         assert_eq!(fit_ended_title(title, 12.0, measure), "Çok… (ended)");
         assert_eq!(fit_ended_title(title, 8.0, measure), "(ended)");
     }
+
+    #[test]
+    fn native_tab_uses_scout_icon_reduced_when_motion_off_and_repaints_only_icon_square() {
+        use mdshared_text::Bitmap;
+        use mdshared_ui::gfx::Gfx;
+        use std::time::Instant;
+
+        let pal = mdshared_ui::theme::DARK;
+        let under = pal.bar;
+        let render = |working: bool, motion: bool, elapsed_ms: u64| -> Bitmap {
+            let mut act = activity::Activity::default();
+            act.elapsed = std::time::Duration::from_millis(elapsed_ms);
+            let phase = act.phase(motion);
+            let mark = activity::Mark {
+                icon: activity::Icon::Native,
+                x: 24.0,
+                y: 24.0,
+                top: 0.0,
+                under,
+                ink: pal.accent,
+                working,
+                background: false,
+                waiting: false,
+            };
+            let mut gfx = Gfx::new();
+            let mut bmp = Bitmap::new(48, 48);
+            let mut p = Painter::new(&mut bmp, &mut gfx, 1.0);
+            p.fill(Rect::new(0.0, 0.0, 48.0, 48.0), [10, 20, 30]);
+            mark.paint(&mut p, &pal, phase);
+            act.marks.push((1, mark));
+            // Hidden or paused stops the animation timer completely.
+            assert!(act.deadline(Instant::now(), false).is_none());
+            act.paused = true;
+            assert!(act.deadline(Instant::now(), true).is_none());
+            bmp
+        };
+
+        let idle = render(false, true, 0);
+        let work_a = render(true, true, 400);
+        let work_b = render(true, true, 950);
+        let reduced = render(true, false, 0);
+        let reduced_later = render(true, false, 750);
+
+        assert_ne!(idle.pixels, work_a.pixels, "working Scout differs from idle");
+        assert_ne!(work_a.pixels, work_b.pixels, "8-frame Scout animates across 1.5 s loop");
+        assert_ne!(idle.pixels, reduced.pixels, "reduced working Scout differs from idle");
+        assert_eq!(reduced.pixels, reduced_later.pixels, "reduced Scout is static when Animations are off");
+
+        // Repaint touches ONLY the 16x16 icon square, leaving surrounding sentinel pixels untouched.
+        let mut act = activity::Activity::default();
+        act.elapsed = std::time::Duration::from_millis(375);
+        let mark = activity::Mark {
+            icon: activity::Icon::Native,
+            x: 24.0,
+            y: 24.0,
+            top: 0.0,
+            under,
+            ink: pal.accent,
+            working: true,
+            background: false,
+            waiting: false,
+        };
+        act.marks.push((1, mark));
+        let bounds = act.bounds().unwrap();
+        let mut gfx = Gfx::new();
+        let mut bmp = Bitmap::new(48, 48);
+        let mut p = Painter::new(&mut bmp, &mut gfx, 1.0);
+        let sentinel = [11, 22, 33];
+        p.fill(Rect::new(0.0, 0.0, 48.0, 48.0), sentinel);
+        assert!(act.repaint(&mut p, &pal, bounds, |_| {}));
+        // Corner pixel (2, 2) is outside the 16x16 icon square (16..32, 16..32) and must stay untouched (BGRA).
+        let corner = (2 * 48 + 2) * 4;
+        assert_eq!(&bmp.pixels[corner..corner + 3], &[sentinel[2], sentinel[1], sentinel[0]]);
+    }
 }

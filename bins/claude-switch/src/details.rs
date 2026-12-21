@@ -59,8 +59,11 @@ pub fn draw(st: &mut AppState, p: &mut Painter, area: Rect) {
     let offset = st.details_scroll.offset;
     let mut y = area.y + 22.0 - offset;
     if s.is_native() {
-        p.text(Face::Semibold, 12.0, x, y, "Native agent", pal.accent, w);
-        y += 18.0;
+        let running = st.row_flags(&s).running;
+        let frame = if running { crate::scout_icon::Frame::Reduced } else { crate::scout_icon::Frame::Idle };
+        crate::scout_icon::draw(p, Rect::new(x, y - 8.0, 16.0, 16.0), pal.page, frame);
+        p.text(Face::Semibold, 12.0, x + 22.0, y, "Native agent", pal.accent, (w - 22.0).max(0.0));
+        y += 20.0;
     }
     y += p.paragraph_wrapped(Face::Semibold, 18.0, x, y, w, st.title_of(&s), pal.text, Wrap::Words) + 4.0;
     let folder = if s.cwd.as_os_str().is_empty() { "(no folder)".to_string() } else { s.cwd.display().to_string() };

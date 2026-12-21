@@ -14,6 +14,8 @@ pub(crate) const TIMER: &str = "tab-activity";
 const STEP: Duration = Duration::from_millis(50);
 /// The step while every moving mark is background work's: its 3 s cycle has ten glyphs.
 const SLOW_STEP: Duration = Duration::from_millis(150);
+/// The step while every moving mark is Scout's 8-frame 1.5 s working loop (1500 / 8 = 187.5 ms).
+const NATIVE_STEP: Duration = Duration::from_millis(188);
 const CYCLE: Periodic = Periodic::new(Duration::from_millis(1500));
 /// Background work only: half the pace of a turn.
 const SLOW: Periodic = Periodic::new(Duration::from_millis(3000));
@@ -25,6 +27,7 @@ const DIM: f32 = 0.5;
 pub(super) struct Phase {
     turn: f32,
     background: f32,
+    reduced: bool,
 }
 
 #[derive(Default)]
@@ -39,21 +42,27 @@ impl Phase {
     /// Both cycles at `t`, for drawing a mark at one moment.
     #[cfg(test)]
     pub(super) fn at(t: f32) -> Self {
-        Self { turn: t, background: t }
+        Self { turn: t, background: t, reduced: false }
     }
 }
 
 impl Activity {
     pub(super) fn phase(&self, motion: bool) -> Phase {
         if motion && !self.paused {
-            Phase { turn: CYCLE.at(self.elapsed), background: SLOW.at(self.elapsed) }
+            Phase { turn: CYCLE.at(self.elapsed), background: SLOW.at(self.elapsed), reduced: false }
         } else {
-            Phase { turn: 0.45, background: 0.45 }
+            Phase { turn: 0.45, background: 0.45, reduced: true }
         }
     }
 
     pub(super) fn step(&self) -> Duration {
-        if self.marks.iter().all(|(_, m)| m.background) { SLOW_STEP } else { STEP }
+        if self.marks.iter().all(|(_, m)| m.background) {
+            SLOW_STEP
+        } else if self.marks.iter().all(|(_, m)| matches!(m.icon, Icon::Native)) {
+            NATIVE_STEP
+        } else {
+            STEP
+        }
     }
 
     /// True when the visible moving marks need one final still frame.
@@ -152,6 +161,7 @@ pub(super) enum Icon {
     Sessions,
     Terminal,
     Dot(Rgb),
+    Native,
     OpenCode,
     Claude(Rgb),
 }
@@ -162,6 +172,7 @@ impl Icon {
             None if id == SESSIONS => Self::Sessions,
             None => Self::Terminal,
             Some(t) if t.codex => Self::Terminal,
+            Some(t) if t.native.is_some() => Self::Native,
             Some(t) if t.opencode.is_some() || t.is_opencode_chat() => Self::OpenCode,
             Some(t)
                 if t.signing_in
@@ -200,14 +211,24 @@ impl Mark {
         Rect::new(self.x - 8., self.y - 8., 16., 16.)
     }
 
-    pub(super) fn paint(self, p: &mut Painter, pal: &Palette, phase: Phase) {
-        let (phase, glow) = if self.background { (phase.background, DIM) } else { (phase.turn, 1.) };
+    pub(super) fn paint(self, p: &mut Painter, pal: &Palette, phase_state: Phase) {
+        let (phase, glow) = if self.background { (phase_state.background, DIM) } else { (phase_state.turn, 1.) };
         let r = self.square();
         p.fill(r, self.under);
         match self.icon {
             Icon::Sessions => p.icon(glyph::OUTLINE, 13., self.x, self.y, self.ink),
             Icon::Terminal => p.icon(crate::opencode_tab::GLYPH, 13., self.x, self.y, self.ink),
             Icon::Dot(c) => p.rbox(Rect::new(self.x - 4.5, self.y - 4.5, 9., 9.), 4.5, c),
+            Icon::Native => {
+                let frame = if !self.working {
+                    crate::scout_icon::Frame::Idle
+                } else if phase_state.reduced {
+                    crate::scout_icon::Frame::Reduced
+                } else {
+                    crate::scout_icon::Frame::working(phase)
+                };
+                crate::scout_icon::draw(p, r, self.under, frame);
+            }
             Icon::OpenCode => sphere(p, r, self.working.then_some((phase, glow))),
             Icon::Claude(c) => star(p, r, c, self.under, self.working.then_some((phase, glow))),
         }

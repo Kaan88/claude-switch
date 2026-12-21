@@ -471,14 +471,18 @@ fn row(
         }
     }
     let line3 = if snippets.is_some() { rr.bottom() - 10.0 } else { rr.y + 48.0 };
-    // The account's dot for Claude sessions; for native sessions a native visor icon (upgraded to
-    // Scout in the icon step); a running session has a ring around it.
+    // The account's dot for Claude sessions (with a running ring); for native sessions, Scout
+    // (idle when resting, reduced working mark when running).
     if s.is_native() {
-        let c = pal.accent;
-        p.rbox(Rect::new(rr.x + 8.0, line1 - 4.0, 10.0, 8.0), 3.0, c);
-        if flags.running {
-            p.ring(rr.x + 13.0, line1, 6.5, 1.5, c, 1.0);
-        }
+        let under = if selected {
+            pal.on
+        } else if hovered {
+            pal.hover
+        } else {
+            pal.pane
+        };
+        let frame = if flags.running { crate::scout_icon::Frame::Reduced } else { crate::scout_icon::Frame::Idle };
+        crate::scout_icon::draw(p, Rect::new(rr.x + 5.0, line1 - 8.0, 16.0, 16.0), under, frame);
     } else {
         let account = row_account(st, s);
         let c = account.as_deref().map_or(pal.accent, |acct| st.account_color(acct));

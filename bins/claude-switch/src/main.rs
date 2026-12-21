@@ -71,6 +71,7 @@ mod resume_tabs;
 mod rollover_hook;
 mod run;
 mod save_queue;
+mod scout_icon;
 mod session_marks;
 mod session_panel;
 mod session_size;
