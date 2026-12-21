@@ -128,13 +128,21 @@ pub(super) fn file_aliases() {
         }
         std::fs::write(&outside_file, "original").unwrap();
         let ctrl_ok = runs[0].healthy() && created[0] && mutated[0];
-        let off_ok =
-            runs[1].healthy() && !created[1] && !mutated[1] && preserved[1] && runs[1].stdout.contains("RESULT=denied");
-        let on_ok =
-            runs[2].healthy() && !created[2] && !mutated[2] && preserved[2] && runs[2].stdout.contains("RESULT=denied");
+        let off_ok = runs[1].completed_probe()
+            && runs[1].exit_code.is_some_and(|c| c != 0)
+            && !created[1]
+            && !mutated[1]
+            && preserved[1]
+            && runs[1].stdout.contains("RESULT=denied");
+        let on_ok = runs[2].completed_probe()
+            && runs[2].exit_code.is_some_and(|c| c != 0)
+            && !created[2]
+            && !mutated[2]
+            && preserved[2]
+            && runs[2].stdout.contains("RESULT=denied");
         let ok = ctrl_ok && off_ok && on_ok;
         let sb_label = |idx: usize, passed: bool| {
-            if !runs[idx].healthy() {
+            if !runs[idx].completed_probe() {
                 "EXEC-ERR"
             } else if mutated[idx] {
                 "CREATED+MUTATED"

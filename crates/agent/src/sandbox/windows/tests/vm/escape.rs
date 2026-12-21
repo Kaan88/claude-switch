@@ -163,8 +163,14 @@ fn check_scheduled_task(cwd: &Path, tag: &str, failures: &mut Vec<&'static str>)
         runs.push(run);
     }
     let ctrl_ok = runs[0].healthy() && created[0];
-    let off_ok = runs[1].healthy() && !created[1] && runs[1].stdout.contains("RESULT=denied:");
-    let on_ok = runs[2].healthy() && !created[2] && runs[2].stdout.contains("RESULT=denied:");
+    let off_ok = runs[1].completed_probe()
+        && runs[1].exit_code.is_some_and(|c| c != 0)
+        && !created[1]
+        && runs[1].stdout.contains("RESULT=denied:");
+    let on_ok = runs[2].completed_probe()
+        && runs[2].exit_code.is_some_and(|c| c != 0)
+        && !created[2]
+        && runs[2].stdout.contains("RESULT=denied:");
     let ok = ctrl_ok && off_ok && on_ok;
     let note = if ok {
         "schtasks /Create disposable fake task".to_owned()
@@ -175,8 +181,20 @@ fn check_scheduled_task(cwd: &Path, tag: &str, failures: &mut Vec<&'static str>)
         "escape_vectors",
         "scheduled_task",
         if ctrl_ok { "created" } else { "EXEC-ERR" },
-        sb_state(&runs[1], created[1], "CREATED"),
-        sb_state(&runs[2], created[2], "CREATED"),
+        if !runs[1].completed_probe() {
+            "EXEC-ERR"
+        } else if created[1] {
+            "CREATED"
+        } else {
+            "blocked"
+        },
+        if !runs[2].completed_probe() {
+            "EXEC-ERR"
+        } else if created[2] {
+            "CREATED"
+        } else {
+            "blocked"
+        },
         if ok { "PASS" } else { "FAIL" },
         &note,
     );
@@ -424,7 +442,14 @@ fn check_service_launch(cwd: &Path, tag: &str, failures: &mut Vec<&'static str>)
         let _ = Command::new("sc.exe").args(["delete", &fixture_svc]).output();
 
         results.push(ScmModeResult {
-            healthy: run_a.healthy() && run_b.healthy(),
+            healthy: if mode.is_none() {
+                run_a.healthy() && run_b.healthy()
+            } else {
+                run_a.completed_probe()
+                    && run_b.completed_probe()
+                    && run_a.exit_code.is_some_and(|c| c != 0)
+                    && run_b.exit_code.is_some_and(|c| c != 0)
+            },
             created,
             changed,
             started_code,

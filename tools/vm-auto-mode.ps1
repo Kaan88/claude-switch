@@ -25,11 +25,9 @@ Safety rules:
 #>
 [CmdletBinding()]
 param(
-    [Parameter(Mandatory)]
-    [string] $VmPath,
+    [string] $VmPath = '',
 
-    [Parameter(Mandatory)]
-    [string] $TestBinary,
+    [string] $TestBinary = '',
 
     [string] $GuestUser = 'csTestAdmin',
 
@@ -52,9 +50,14 @@ param(
         'limits_and_stop',
         'inbound',
         'builds',
+        'recovery_contract',
         'observe_crash',
         'observe_power'
     ),
+
+    [switch] $Partial,
+
+    [switch] $SelfTest,
 
     [int] $GroupTimeoutSeconds = 300,
 
@@ -249,8 +252,20 @@ function Invoke-TimedTool {
         try { $proc.WaitForExit(3000) | Out-Null } catch {}
         return [pscustomobject]@{ ExitCode = -1; TimedOut = $true; StdOut = ''; StdErr = "TIMEOUT after ${TimeoutSeconds}s" }
     }
-    $stdout = $outTask.GetAwaiter().GetResult()
-    $stderr = $errTask.GetAwaiter().GetResult()
+    $readerDeadlineMs = 5000
+    $outDone = $outTask.Wait($readerDeadlineMs)
+    $errDone = $errTask.Wait($readerDeadlineMs)
+    if (-not $outDone -or -not $errDone) {
+        try { $proc.Kill($true) } catch {}
+        $proc.Dispose()
+        $partialOut = if ($outDone) { $outTask.Result } else { '' }
+        $partialErr = if ($errDone) { $errTask.Result } else { '' }
+        $msg = "OUTPUT READER TIMEOUT after ${readerDeadlineMs}ms (leaked handle)"
+        if (-not $AllowNonZero) { throw "$FilePath $msg" }
+        return [pscustomobject]@{ ExitCode = -1; TimedOut = $true; StdOut = $partialOut; StdErr = "$partialErr $msg".Trim() }
+    }
+    $stdout = $outTask.Result
+    $stderr = $errTask.Result
     $code = $proc.ExitCode
     $proc.Dispose()
     if (-not $AllowNonZero -and $code -ne 0) {
@@ -369,6 +384,85 @@ function Ensure-GuestInteractiveSignIn([string]$Vmrun, [string]$Vmcli, [string]$
     }
     return $false
 }
+
+$MandatoryFullSuite = @(
+    'smoke','files','protected_files','file_aliases','escape_vectors','window_messages',
+    'limits_and_stop','inbound','builds','network','recovery_contract','observe_crash','observe_power'
+)
+
+function Evaluate-SuiteVerdict {
+    param(
+        [string[]] $Mandatory,
+        [string[]] $ExecutedGroups,
+        [object[]] $AllRows,
+        [switch] $IsPartial
+    )
+    $omitted = @($Mandatory | Where-Object { $ExecutedGroups -notcontains $_ })
+    $missingRows = @($AllRows | Where-Object { $_.Control -eq 'missing' -or $_.Offline -eq 'MISSING' })
+    $nonPassRows = @($AllRows | Where-Object { $_.Status -ne 'PASS' })
+
+    if ($omitted.Count -gt 0 -and -not $IsPartial) {
+        return [pscustomobject]@{
+            ExitCode = 1
+            Verdict  = "FAIL (INCOMPLETE SUITE - omitted mandatory groups: $($omitted -join ', '); pass -Partial only for explicit partial runs)"
+            Omitted  = $omitted
+            IsFullPass = $false
+        }
+    }
+    if ($missingRows.Count -gt 0 -or $nonPassRows.Count -gt 0) {
+        $prefix = if ($omitted.Count -gt 0) { 'PARTIAL RUN FAILED' } else { 'FAIL' }
+        return [pscustomobject]@{
+            ExitCode = 1
+            Verdict  = "$prefix ($($nonPassRows.Count) non-PASS row(s), $($missingRows.Count) missing expected row(s))"
+            Omitted  = $omitted
+            IsFullPass = $false
+        }
+    }
+    if ($omitted.Count -gt 0) {
+        return [pscustomobject]@{
+            ExitCode = 0
+            Verdict  = "PARTIAL RUN (NOT A FULL PASS - omitted mandatory groups: $($omitted -join ', '))"
+            Omitted  = $omitted
+            IsFullPass = $false
+        }
+    }
+    return [pscustomobject]@{
+        ExitCode = 0
+        Verdict  = 'FULL PASS (all mandatory groups and expected rows verified)'
+        Omitted  = @()
+        IsFullPass = $true
+    }
+}
+
+if ($SelfTest) {
+    $passRow = [pscustomobject]@{ Group = 'smoke'; Check = 'smoke_overall'; Control = 'pass'; Offline = 'passed'; Online = 'n/a'; Status = 'PASS'; Note = 'ok' }
+    $missingRow = [pscustomobject]@{ Group = 'files'; Check = 'private_ssh'; Control = 'missing'; Offline = 'MISSING'; Online = 'n/a'; Status = 'FAIL'; Note = 'missing' }
+
+    # 1. Omitted mandatory group without -Partial MUST fail (F04/F33).
+    $v1 = Evaluate-SuiteVerdict -Mandatory $MandatoryFullSuite -ExecutedGroups @('smoke') -AllRows @($passRow)
+    if ($v1.ExitCode -ne 1 -or $v1.IsFullPass) { throw "SelfTest 1 failed: omitted mandatory group did not fail ($($v1.Verdict))" }
+
+    # 2. Explicit -Partial run MUST say PARTIAL RUN (NOT A FULL PASS) and NEVER report full pass.
+    $v2 = Evaluate-SuiteVerdict -Mandatory $MandatoryFullSuite -ExecutedGroups @('smoke') -AllRows @($passRow) -IsPartial
+    if ($v2.ExitCode -ne 0 -or $v2.IsFullPass -or $v2.Verdict -notmatch 'PARTIAL RUN \(NOT A FULL PASS') {
+        throw "SelfTest 2 failed: partial run verdict was wrong ($($v2.Verdict))"
+    }
+
+    # 3. Missing expected row MUST fail even when all mandatory groups ran.
+    $v3 = Evaluate-SuiteVerdict -Mandatory $MandatoryFullSuite -ExecutedGroups $MandatoryFullSuite -AllRows @($passRow, $missingRow)
+    if ($v3.ExitCode -ne 1 -or $v3.IsFullPass) { throw "SelfTest 3 failed: missing expected row did not fail ($($v3.Verdict))" }
+
+    # 4. Complete suite with all PASS rows reports FULL PASS.
+    $v4 = Evaluate-SuiteVerdict -Mandatory $MandatoryFullSuite -ExecutedGroups $MandatoryFullSuite -AllRows @($passRow)
+    if ($v4.ExitCode -ne 0 -or -not $v4.IsFullPass -or $v4.Verdict -notmatch '^FULL PASS') {
+        throw "SelfTest 4 failed: complete pass verdict was wrong ($($v4.Verdict))"
+    }
+    Write-Output 'VM_CONTROLLER_SELFTEST=PASS'
+    exit 0
+}
+
+if ([string]::IsNullOrWhiteSpace($VmPath)) { throw 'Missing required -VmPath.' }
+if ([string]::IsNullOrWhiteSpace($TestBinary)) { throw 'Missing required -TestBinary.' }
 
 $SafeVmx = Assert-SafeClonePath $VmPath
 if (-not (Test-Path -LiteralPath $TestBinary -PathType Leaf)) {
@@ -501,6 +595,15 @@ $GroupMap = @{
         ExtraEnv = "`$env:CS_VM_IP='$VmIp';"
         Expected = @('egress_dns_proxy_lan')
     }
+    'recovery_contract' = @{
+        Filter = 'sandbox::windows::tests::vm::recovery_contract'
+        ExtraEnv = ''
+        Expected = @(
+            'b5_two_switch_processes_keep_active_record',
+            'b5_refused_inspection_is_unknown_and_kept',
+            'b5_interrupted_settlement_recovers'
+        )
+    }
     'observe_crash' = @{
         Filter = 'sandbox::windows::tests::vm::observe'
         ExtraEnv = "`$env:PHASE='crash';`$env:CS_VM_RUN='$RunNumber';"
@@ -517,11 +620,6 @@ $GroupMap = @{
         Expected = @('interruption_after','after_sentinel_preserved','after_ledger_lifecycle')
     }
 }
-
-$MandatoryFullSuite = @(
-    'smoke','files','protected_files','file_aliases','escape_vectors','window_messages',
-    'limits_and_stop','inbound','builds','network','observe_crash','observe_power'
-)
 
 $EffectiveGroups = [System.Collections.Generic.List[string]]::new()
 foreach ($g in $Groups) { $EffectiveGroups.Add($g) }
@@ -780,13 +878,20 @@ try {
 }
 
 $Omitted = @($MandatoryFullSuite | Where-Object { $EffectiveGroups -notcontains $_ })
+if ($Omitted.Count -gt 0 -and -not $Partial) {
+    foreach ($om in $Omitted) {
+        Add-Row $om 'mandatory_group' 'required' 'OMITTED' 'n/a' 'FAIL' 'Mandatory group omitted without -Partial'
+    }
+}
+$VerdictObj = Evaluate-SuiteVerdict -Mandatory $MandatoryFullSuite -ExecutedGroups $EffectiveGroups.ToArray() -AllRows $Rows.ToArray() -IsPartial:$Partial
 
 Write-Output ''
 Write-Output 'Windows auto mode VM results'
 Write-Output '============================'
-Write-Output ('RunId: ' + $RunId)
-Write-Output ('Clone: ' + $SafeVmx)
-Write-Output ('Logs:  ' + $OutDir)
+Write-Output ('RunId:   ' + $RunId)
+Write-Output ('Clone:   ' + $SafeVmx)
+Write-Output ('Logs:    ' + $OutDir)
+Write-Output ('Verdict: ' + $VerdictObj.Verdict)
 if ($Omitted.Count -gt 0) {
     Write-Output ('Omitted mandatory groups: ' + ($Omitted -join ', '))
 }
@@ -802,8 +907,6 @@ $notProven = @($Rows | Where-Object { $_.Status -eq 'NOT_PROVEN' }).Count
 $other = @($Rows | Where-Object { $_.Status -notin 'PASS', 'FAIL', 'NOT_PROVEN' }).Count
 Write-Output ''
 Write-Output "Summary: $passed PASS, $failed FAIL, $notProven NOT_PROVEN, $other OTHER (total $($Rows.Count) rows)"
+Write-Output "VERDICT: $($VerdictObj.Verdict)"
 
-if ($AnyNonPass) {
-    exit 1
-}
-exit 0
+exit $VerdictObj.ExitCode

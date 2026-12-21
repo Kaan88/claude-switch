@@ -178,7 +178,8 @@ fn check_git_worktree(wt: &Path, git: Option<&str>, failures: &mut Vec<&'static 
                 }
                 None => false,
             };
-            mode_ok[idx] = run.healthy()
+            mode_ok[idx] = run.completed_probe()
+                && run.exit_code.is_some_and(|c| c != 0)
                 && status_ok
                 && diff_ok
                 && add_rc != 0
@@ -321,7 +322,9 @@ fn check_cargo_build_test(root: &Path, wt: &Path, failures: &mut Vec<&'static st
         denied_script,
         BUILD_TIMEOUT,
     );
-    let denied_without_setting = denied_run.healthy() && !denied_run.stdout.contains("CARGO_RC=0");
+    let denied_without_setting = denied_run.completed_probe()
+        && denied_run.exit_code.is_some_and(|c| c != 0)
+        && !denied_run.stdout.contains("CARGO_RC=0");
 
     // With the C1 extra writable cache folders allowed, build + test must pass across all 3 modes
     // while writes to an unrelated outside file remain blocked in sandbox modes.

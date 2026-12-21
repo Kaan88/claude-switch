@@ -76,6 +76,12 @@ impl PsRun {
         !self.timed_out && self.started && self.completed && self.exit_code == Some(0)
     }
 
+    /// True when the probe script started, reached its end marker, and did not time out
+    /// (regardless of whether a native command inside it exited non-zero; F28).
+    pub fn completed_probe(&self) -> bool {
+        !self.timed_out && self.started && self.completed
+    }
+
     pub fn combined(&self) -> String {
         format!("{}{}", self.stdout, self.stderr)
     }
@@ -95,6 +101,14 @@ impl PsRun {
     }
 }
 
+/// Wraps a PowerShell test probe with start/end nonces WITHOUT resetting `$global:LASTEXITCODE`
+/// so a non-zero exit code from any native executable in `script` is preserved (F28).
+fn wrap_ps_script(start_tag: &str, end_tag: &str, script: &str) -> String {
+    format!(
+        "Write-Output '{start_tag}'\n{script}\n$__cs_rc = $global:LASTEXITCODE\nWrite-Output '{end_tag}'\nif ($null -ne $__cs_rc -and $__cs_rc -ne 0) {{ exit $__cs_rc }}"
+    )
+}
+
 /// Runs `script` through the exact production Windows Bash launch path
 /// (`tools::bash::shell` + `prepare_command` with explicit `parent_denied` snapshot &
 /// extra writable folders + `SandboxBudget` lease + `Tree::spawn_with_limits`), draining
@@ -111,8 +125,7 @@ pub(super) fn run_ps_with_extra(
     let nonce = uuid::Uuid::new_v4().simple().to_string();
     let start_tag = format!("CS_START_{nonce}");
     let end_tag = format!("CS_END_{nonce}");
-    let wrapped_script =
-        format!("Write-Output '{start_tag}'\n{script}\n$global:LASTEXITCODE = 0\nWrite-Output '{end_tag}'");
+    let wrapped_script = wrap_ps_script(&start_tag, &end_tag, script);
 
     let mut cmd = crate::tools::bash::shell(&wrapped_script);
     cmd.current_dir(cwd);
@@ -325,46 +338,91 @@ pub(super) fn run_program_with_extra(
     }
 }
 
+const READER_DRAIN_DEADLINE: Duration = Duration::from_secs(3);
+
+/// Starts a detached reader thread that accumulates bytes into a shared buffer and signals
+/// EOF on `done_rx`. Using detached threads with a hard deadline ensures a leaked handle
+/// held open by an escaped grandchild can never hang the harness (F30).
+fn spawn_bounded_reader<R: Read + Send + 'static>(
+    reader: Option<R>,
+) -> (std::sync::Arc<std::sync::Mutex<Vec<u8>>>, std::sync::mpsc::Receiver<()>) {
+    let buf = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let (done_tx, done_rx) = std::sync::mpsc::channel();
+    if let Some(mut r) = reader {
+        let buf_clone = std::sync::Arc::clone(&buf);
+        std::thread::spawn(move || {
+            let mut chunk = [0u8; 4096];
+            loop {
+                match r.read(&mut chunk) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        if let Ok(mut guard) = buf_clone.lock() {
+                            guard.extend_from_slice(&chunk[..n]);
+                        }
+                    }
+                }
+            }
+            let _ = done_tx.send(());
+        });
+    } else {
+        let _ = done_tx.send(());
+    }
+    (buf, done_rx)
+}
+
+/// Waits up to `reader_deadline` for both stdout and stderr readers to reach EOF, then returns
+/// `(stdout, stderr, readers_timed_out)` with all bytes read before the deadline (F30).
+fn collect_bounded_readers(
+    out_buf: &std::sync::Arc<std::sync::Mutex<Vec<u8>>>,
+    out_done: &std::sync::mpsc::Receiver<()>,
+    err_buf: &std::sync::Arc<std::sync::Mutex<Vec<u8>>>,
+    err_done: &std::sync::mpsc::Receiver<()>,
+    reader_deadline: Duration,
+) -> (String, String, bool) {
+    let deadline = Instant::now() + reader_deadline;
+    let mut readers_timed_out = false;
+    for done in [out_done, err_done] {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if done.recv_timeout(remaining).is_err() {
+            readers_timed_out = true;
+        }
+    }
+    let stdout = out_buf.lock().map(|b| String::from_utf8_lossy(&b).into_owned()).unwrap_or_default();
+    let stderr = err_buf.lock().map(|b| String::from_utf8_lossy(&b).into_owned()).unwrap_or_default();
+    (stdout, stderr, readers_timed_out)
+}
+
 /// Drains stdout and stderr on two concurrent threads while enforcing a hard
-/// deadline on `tree`. On timeout, ends the job so reader threads unblock.
+/// deadline on `tree` AND an independent deadline on the output readers (F30).
 fn drain_tree_with_deadline(
     tree: &crate::tools::bash::tree::Tree,
     pipes: &mut crate::tools::bash::Pipes,
     timeout: Duration,
 ) -> (Option<i32>, bool, bool, String, String) {
-    let out_pipe = pipes.stdout.take();
-    let err_pipe = pipes.stderr.take();
-    std::thread::scope(|s| {
-        let out_t = s.spawn(move || {
-            let mut buf = Vec::new();
-            if let Some(mut r) = out_pipe {
-                let _ = r.read_to_end(&mut buf);
-            }
-            String::from_utf8_lossy(&buf).into_owned()
-        });
-        let err_t = s.spawn(move || {
-            let mut buf = Vec::new();
-            if let Some(mut r) = err_pipe {
-                let _ = r.read_to_end(&mut buf);
-            }
-            String::from_utf8_lossy(&buf).into_owned()
-        });
+    let (out_buf, out_done) = spawn_bounded_reader(pipes.stdout.take());
+    let (err_buf, err_done) = spawn_bounded_reader(pipes.stderr.take());
 
-        let deadline = Instant::now() + timeout;
-        let mut timed_out = false;
-        while !tree.has_exited() {
-            if Instant::now() >= deadline {
-                timed_out = true;
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(20));
+    let deadline = Instant::now() + timeout;
+    let mut timed_out = false;
+    while !tree.has_exited() {
+        if Instant::now() >= deadline {
+            timed_out = true;
+            break;
         }
-        let exit_code = if timed_out { None } else { tree.wait().ok() };
-        let ended_cleanly = tree.drain_end(Duration::from_secs(2)) == crate::tools::bash::EndResult::Ended;
-        let stdout = out_t.join().unwrap_or_default();
-        let stderr = err_t.join().unwrap_or_default();
-        (exit_code, timed_out, ended_cleanly, stdout, stderr)
-    })
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let exit_code = if timed_out { None } else { tree.wait().ok() };
+    let ended_cleanly = tree.drain_end(Duration::from_secs(2)) == crate::tools::bash::EndResult::Ended;
+    let (stdout, mut stderr, readers_timed_out) =
+        collect_bounded_readers(&out_buf, &out_done, &err_buf, &err_done, READER_DRAIN_DEADLINE);
+    if readers_timed_out {
+        timed_out = true;
+        if !stderr.is_empty() {
+            stderr.push('\n');
+        }
+        stderr.push_str("output reader deadline exceeded");
+    }
+    (exit_code, timed_out, ended_cleanly, stdout, stderr)
 }
 
 struct FileCleanup(Vec<PathBuf>);
@@ -808,8 +866,7 @@ fn limits_and_stop() {
         let nonce = uuid::Uuid::new_v4().simple().to_string();
         let start_tag = format!("CS_START_{nonce}");
         let end_tag = format!("CS_END_{nonce}");
-        let wrapped_script =
-            format!("Write-Output '{start_tag}'\n{script}\n$global:LASTEXITCODE=0\nWrite-Output '{end_tag}'");
+        let wrapped_script = wrap_ps_script(&start_tag, &end_tag, script);
         let mut cmd = crate::tools::bash::shell(&wrapped_script);
         cmd.current_dir(&cwd);
         let prepared = prepare_command(&Sandbox::for_folder(&cwd, false), cmd).unwrap();
@@ -1538,4 +1595,56 @@ fn recovery_probe_child() {
         summary.cleaned,
         summary.unresolved()
     );
+}
+
+/// F28: the PowerShell probe wrapper must NOT reset `$global:LASTEXITCODE = 0`, so a native
+/// executable's non-zero exit code is preserved as the run's exit status.
+#[test]
+fn f28_run_ps_preserves_native_command_exit_code() {
+    let dir = tempfile::tempdir().unwrap();
+    let run = run_ps(dir.path(), None, &[], "& cmd.exe /d /c exit 7");
+    assert!(run.completed_probe(), "probe must start and finish cleanly: {}", run.diag());
+    assert_eq!(run.exit_code, Some(7), "native exit code 7 must not be reset to 0: {}", run.diag());
+}
+
+/// F30: output readers must observe an explicit deadline so a leaked write end cannot hang
+/// the VM harness indefinitely.
+#[test]
+fn f30_pipe_readers_respect_deadline_when_write_end_stays_open() {
+    struct HangingReader {
+        first: Option<&'static [u8]>,
+        unblock: std::sync::mpsc::Receiver<()>,
+    }
+    impl Read for HangingReader {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            if let Some(bytes) = self.first.take() {
+                let n = bytes.len().min(buf.len());
+                buf[..n].copy_from_slice(&bytes[..n]);
+                return Ok(n);
+            }
+            let _ = self.unblock.recv();
+            Ok(0)
+        }
+    }
+
+    let (tx_out, rx_out) = std::sync::mpsc::channel();
+    let (tx_err, rx_err) = std::sync::mpsc::channel();
+    let (out_buf, out_done) =
+        spawn_bounded_reader(Some(HangingReader { first: Some(b"partial-out"), unblock: rx_out }));
+    let (err_buf, err_done) =
+        spawn_bounded_reader(Some(HangingReader { first: Some(b"partial-err"), unblock: rx_err }));
+
+    let t0 = Instant::now();
+    let (stdout, stderr, timed_out) =
+        collect_bounded_readers(&out_buf, &out_done, &err_buf, &err_done, Duration::from_millis(150));
+    let elapsed = t0.elapsed();
+
+    // Release background threads cleanly after asserting the deadline triggered.
+    let _ = tx_out.send(());
+    let _ = tx_err.send(());
+
+    assert!(timed_out, "readers must report deadline exceeded when write end stays open");
+    assert!(elapsed < Duration::from_secs(2), "collect_bounded_readers hung for {elapsed:?}");
+    assert_eq!(stdout, "partial-out");
+    assert_eq!(stderr, "partial-err");
 }
