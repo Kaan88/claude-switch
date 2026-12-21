@@ -1998,13 +1998,6 @@ fn run_sequence_inner(
                     !s.is_running() && !s.is_asking() && s.staged().is_none() && !s.has_active_children()
                 });
                 let snap_before = idle_no_undo.then(|| snapshot_tab(&st, id)).flatten();
-                let running_shells_before: Vec<String> = shells
-                    .iter()
-                    .filter(|s| {
-                        !s.released && !s.killed_by_close_or_undo && dir.join(format!("started_{}", s.tag)).exists()
-                    })
-                    .map(|s| s.tag.clone())
-                    .collect();
 
                 // Any pending handover is cancelled by closing the tab.
                 for h in &mut handovers {
@@ -2033,11 +2026,6 @@ fn run_sequence_inner(
                     st = make_state();
                 }
 
-                for sh in &mut shells {
-                    if !sh.released && running_shells_before.contains(&sh.tag) {
-                        sh.killed_by_close_or_undo = true;
-                    }
-                }
                 for m in &mut mcps {
                     if !m.released {
                         m.killed_by_close = true;
@@ -2086,6 +2074,17 @@ fn run_sequence_inner(
                 // recorded as Lost. If a recently released shell or MCP call had not finished yet
                 // when close ran and was recorded as Lost/Killed, reflect that recorded fate.
                 let reopened_shells = reopened.shells();
+                // A child may write its start marker during close, before the
+                // shell ledger accepts it. The reopened session then records a
+                // stopped tool, with no shell id or completion notice. Include
+                // it in the escape check, just like an already registered shell.
+                let mut interrupted = Vec::new();
+                for sh in &mut shells {
+                    if !sh.released && !sh.killed_by_close_or_undo && dir.join(format!("started_{}", sh.tag)).exists() {
+                        sh.killed_by_close_or_undo = true;
+                        interrupted.push(sh.tag.clone());
+                    }
+                }
                 for sh in &reopened_shells {
                     if sh.ended.is_none() {
                         fail(&format!("Rule 2: {ev:?} shell {} still running after close+reopen", sh.id), &trace);
@@ -2127,12 +2126,12 @@ fn run_sequence_inner(
                         m.killed_by_close = true;
                     }
                 }
-                for tag in &running_shells_before {
+                for tag in &interrupted {
                     let _ = std::fs::write(dir.join(format!("end_{tag}")), "1");
                 }
-                if !running_shells_before.is_empty() {
+                if !interrupted.is_empty() {
                     std::thread::sleep(Duration::from_millis(80));
-                    for tag in &running_shells_before {
+                    for tag in &interrupted {
                         if dir.join(format!("escaped_{tag}")).exists() {
                             fail(&format!("Rule 2: {ev:?} shell {tag} kept running after close!"), &trace);
                         }

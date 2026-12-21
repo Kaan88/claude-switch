@@ -3318,6 +3318,8 @@ fn extra_writable_folders_default_empty_validate_and_sync_to_live_tabs() {
     assert!(st.config.native_agent.auto_writable.is_empty());
 
     // Accept a normal cache folder and propagate to live tab rules.
+    claude_switch_agent::sandbox::validate_extra_writable_folder(&cache)
+        .expect("the extra writable test directory must pass folder validation");
     assert!(st.add_auto_writable_folder(&cache));
     assert_eq!(st.config.native_agent.auto_writable.len(), 1);
     assert_eq!(st.native_lives[&id].rules.read().unwrap().auto_writable.len(), 1);
@@ -3388,6 +3390,7 @@ fn auto_mode_folder_preflight_runs_on_worker_and_discards_stale_folder_result() 
     st.config.native_agent.endpoints = vec![endpoint(&model.url)];
     let dir1 = folder("b7-folder-1");
     let dir2 = folder("b7-folder-2");
+    claude_switch_agent::sandbox::check_folder(&dir2).expect("the second test directory must pass preflight");
     let id = st.open_native_agent_tab(&dir1, None, None).unwrap();
 
     // Toggling auto ON starts a worker job rather than flipping synchronously on the UI thread.
