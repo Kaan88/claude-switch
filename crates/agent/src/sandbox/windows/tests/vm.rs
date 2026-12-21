@@ -1934,12 +1934,12 @@ fn scan_dir_for_needle(dir: &Path, needle: &[u8], hits: &mut Vec<PathBuf>) {
         let Ok(meta) = entry.metadata() else { continue };
         if meta.is_dir() {
             scan_dir_for_needle(&path, needle, hits);
-        } else if meta.is_file() && meta.len() <= 8 * 1024 * 1024 {
-            if let Ok(bytes) = std::fs::read(&path)
-                && bytes.windows(needle.len()).any(|w| w == needle)
-            {
-                hits.push(path);
-            }
+        } else if meta.is_file()
+            && meta.len() <= 8 * 1024 * 1024
+            && let Ok(bytes) = std::fs::read(&path)
+            && bytes.windows(needle.len()).any(|w| w == needle)
+        {
+            hits.push(path);
         }
     }
 }

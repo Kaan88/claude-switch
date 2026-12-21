@@ -15,7 +15,7 @@ const LINES: usize = 2_000;
 const FILTER_BYTES: u64 = 1024 * 1024;
 const RETENTION: Duration = Duration::from_secs(7 * 24 * 3600);
 
-#[cfg(test)]
+#[cfg(all(test, windows))]
 pub(crate) fn save_probe_for_test(dir: &Path, text: &str) -> PathBuf {
     let mut capture = Capture::in_dir(dir, dir, budget::COMMAND).unwrap();
     capture.push(text.as_bytes());
