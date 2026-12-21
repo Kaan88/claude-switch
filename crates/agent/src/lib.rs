@@ -25,6 +25,7 @@ mod machine;
 pub mod mcp;
 mod news;
 pub mod orphans;
+pub mod path_policy;
 pub mod pdf_worker;
 mod pictures;
 pub mod probe;

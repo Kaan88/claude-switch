@@ -58,6 +58,16 @@ impl ToolApproval<Loaded> for Policy {
             .iter()
             .map(|r| match &r.tool_call {
                 Ok(call) if self.quiet.iter().any(|q| *q == call.name) => ApprovalDecision::Allow,
+                Ok(call) if matches!(call.name.as_ref(), "Read" | "Grep" | "Glob") => {
+                    let input = serde_json::Value::Object(call.arguments.clone().unwrap_or_default());
+                    let needs_ask = self
+                        .rules
+                        .read()
+                        .unwrap()
+                        .ask_reason(&self.cwd, crate::command_safety::Shell::here(), &call.name, &input)
+                        .is_some();
+                    if needs_ask { self.ask(&r.id, &call.name, input) } else { ApprovalDecision::Allow }
+                }
                 Ok(call) if ASKING.contains(&call.name.as_ref()) || call.name.starts_with(crate::mcp::PREFIX) => {
                     let input = serde_json::Value::Object(call.arguments.clone().unwrap_or_default());
                     let rules = self.rules.read().unwrap();

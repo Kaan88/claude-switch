@@ -1115,6 +1115,15 @@ impl Session {
         }
         cx.read_files.clone_from(&config.read_files);
         // Read before the context is the tools': through its checks, and before it is moved.
+        if let Some(own) = config.own_folder.as_deref() {
+            let mut rules = config.rules.write().unwrap();
+            if rules.readable.is_empty() {
+                use crate::instructions::{OWN_FILE, OWN_SKILLS};
+                for dir in [Some(own.to_path_buf()), std::fs::canonicalize(own).ok()].into_iter().flatten() {
+                    rules.readable.extend([dir.join(OWN_FILE), dir.join(OWN_SKILLS)]);
+                }
+            }
+        }
         let skills = crate::skills::load(&cx, &config.cwd, config.claude_home.as_deref(), config.own_folder.as_deref());
         // MCP servers: a subagent shares its parent's; a session with none has none.
         let own_mcp = config.shared_mcp.is_none() && !config.mcp_servers.is_empty();
@@ -2200,6 +2209,9 @@ impl Session {
             let message = format!("Could not save the answer: {e}");
             self.inner.finish(End::Failed { kind: event::Failure::Other, message }, None);
             return false;
+        }
+        if matches!(answer, Answer::Once | Answer::ForSession) && !by_rule {
+            self.inner.tools.cx.approved_reads().lock().unwrap().insert(id.to_owned());
         }
         if matches!(answer, Answer::Once | Answer::ForSession)
             && let Some(scope) = scope

@@ -44,13 +44,32 @@ impl Handler for Read {
     }
 
     fn content(&self, cx: &Context, input: &serde_json::Map<String, Value>) -> Result<Vec<ContentBlock>, String> {
-        let path = cx.resolve(string(input, "file_path").ok_or("file_path is required.")?);
+        self.content_approved(cx, input, false)
+    }
+
+    fn content_approved(
+        &self,
+        cx: &Context,
+        input: &serde_json::Map<String, Value>,
+        approved: bool,
+    ) -> Result<Vec<ContentBlock>, String> {
+        let raw = string(input, "file_path").ok_or("file_path is required.")?;
+        let path = cx.resolve(raw);
         if cx.read_files.as_ref().is_some_and(|files| !files.contains(&path)) {
             return Err("Read can only open the fixture files.".into());
         }
-        if cx.is_private(&path) {
+        if cx.is_settings_private(&path) {
             return Err(format!(
                 "{} is in Claude Switch's settings folder, which holds its keys; it is not read.",
+                shown(&path)
+            ));
+        }
+        if !approved
+            && let Some(label) =
+                cx.private_location_label(&path).or_else(|| cx.private_location_label(std::path::Path::new(raw)))
+        {
+            return Err(format!(
+                "{} is in a private location ({label}); it is not read without approval.",
                 shown(&path)
             ));
         }

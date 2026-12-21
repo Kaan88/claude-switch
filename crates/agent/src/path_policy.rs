@@ -1,0 +1,726 @@
+//! Shared path policy for private places, protected files, `.env` files, and path resolution.
+//!
+//! Kept free of OS sandbox code so the shell rules, native file tools, and sandbox policies
+//! can all share one source of truth.
+
+use std::collections::HashMap;
+use std::ffi::OsStr;
+use std::io::Read as _;
+use std::path::{Component, Path, PathBuf};
+
+use crate::command_safety::Shell;
+
+/// Protected project files and folders that should always ask before being written or redirected
+/// into, because programs outside the agent execute or load hooks/tasks/configs from them.
+pub const PROTECTED_NAMES: &[&str] = &[
+    ".git",
+    ".codex",
+    ".agents",
+    ".claude",
+    ".mcp.json",
+    ".opencode",
+    "opencode.json",
+    "opencode.jsonc",
+    ".vscode",
+    ".idea",
+    ".cargo",
+    ".husky",
+    ".githooks",
+    ".envrc",
+];
+
+const MAX_SYMLINK_HOPS: usize = 8;
+const MAX_GIT_POINTER_BYTES: u64 = 4096;
+
+/// Environment view used for path expansion and private-root discovery.
+/// Defaults to the current process environment; tests can supply an isolated map.
+#[derive(Debug, Clone, Default)]
+pub struct EnvView {
+    overrides: Option<HashMap<String, String>>,
+}
+
+impl EnvView {
+    pub fn process() -> Self {
+        Self { overrides: None }
+    }
+
+    pub fn from_pairs<'a>(pairs: impl IntoIterator<Item = (&'a str, &'a str)>) -> Self {
+        let mut map = HashMap::new();
+        for (k, v) in pairs {
+            map.insert(k.to_owned(), v.to_owned());
+        }
+        Self { overrides: Some(map) }
+    }
+
+    pub fn get(&self, key: &str) -> Option<String> {
+        if let Some(map) = &self.overrides {
+            if let Some(v) = map.get(key) {
+                return Some(v.clone());
+            }
+            return map.iter().find(|(k, _)| k.eq_ignore_ascii_case(key)).map(|(_, v)| v.clone());
+        }
+        if let Ok(v) = std::env::var(key) {
+            return Some(v);
+        }
+        if cfg!(windows) {
+            for (k, v) in std::env::vars() {
+                if k.eq_ignore_ascii_case(key) {
+                    return Some(v);
+                }
+            }
+        }
+        None
+    }
+
+    fn homes(&self) -> Vec<PathBuf> {
+        let mut out = Vec::new();
+        for key in ["USERPROFILE", "HOME"] {
+            if let Some(v) = self.get(key)
+                && !v.trim().is_empty()
+            {
+                push_unique_path(&mut out, PathBuf::from(v));
+            }
+        }
+        out
+    }
+
+    fn primary_home(&self) -> Option<PathBuf> {
+        self.homes().into_iter().next()
+    }
+}
+
+/// A private location with its resolved path and short display label.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PrivateRoot {
+    pub path: PathBuf,
+    pub label: &'static str,
+}
+
+/// Collects the default private locations known in round 1:
+/// - `~/.ssh`, `~/.aws`, `~/.gnupg` (and custom `GNUPGHOME`, `AWS_SHARED_CREDENTIALS_FILE`, `AWS_CONFIG_FILE`)
+/// - Browser profiles (Chrome, Edge, Brave, Chromium, Firefox across Windows/Linux/macOS)
+/// - Any extra private folders passed in (such as Switch's settings folder).
+pub fn private_roots(extra_private: &[PathBuf], env: &EnvView) -> Vec<PrivateRoot> {
+    let mut out = Vec::new();
+    let mut add = |p: PathBuf, label: &'static str| {
+        let norm = normalize_lexical(&p);
+        let resolved = resolve_path(Path::new(""), &p);
+        push_private(&mut out, norm, label);
+        push_private(&mut out, resolved, label);
+    };
+
+    for p in extra_private {
+        if !p.as_os_str().is_empty() {
+            add(p.clone(), "Claude Switch settings");
+        }
+    }
+
+    for home in env.homes() {
+        add(home.join(".ssh"), "~/.ssh");
+        add(home.join(".aws"), "~/.aws");
+        add(home.join(".gnupg"), "~/.gnupg");
+
+        // Linux browser profiles
+        for rel in [
+            ".config/google-chrome",
+            ".config/google-chrome-beta",
+            ".config/google-chrome-unstable",
+            ".config/chromium",
+            ".config/microsoft-edge",
+            ".config/BraveSoftware/Brave-Browser",
+            ".mozilla/firefox",
+        ] {
+            add(home.join(rel), "browser profile");
+        }
+
+        // macOS browser profiles
+        for rel in [
+            "Library/Application Support/Google/Chrome",
+            "Library/Application Support/Microsoft Edge",
+            "Library/Application Support/BraveSoftware/Brave-Browser",
+            "Library/Application Support/Firefox",
+        ] {
+            add(home.join(rel), "browser profile");
+        }
+    }
+
+    // Windows Roaming AppData
+    let mut roaming = Vec::new();
+    if let Some(v) = env.get("APPDATA").filter(|s| !s.trim().is_empty()) {
+        push_unique_path(&mut roaming, PathBuf::from(v));
+    } else if cfg!(windows) {
+        for home in env.homes() {
+            push_unique_path(&mut roaming, home.join("AppData").join("Roaming"));
+        }
+    }
+    for dir in roaming {
+        add(dir.join("gnupg"), "~/.gnupg");
+        add(dir.join("Mozilla").join("Firefox"), "browser profile");
+    }
+
+    // Windows Local AppData
+    let mut local = Vec::new();
+    if let Some(v) = env.get("LOCALAPPDATA").filter(|s| !s.trim().is_empty()) {
+        push_unique_path(&mut local, PathBuf::from(v));
+    } else if cfg!(windows) {
+        for home in env.homes() {
+            push_unique_path(&mut local, home.join("AppData").join("Local"));
+        }
+    }
+    for dir in local {
+        for rel in [
+            "Google/Chrome/User Data",
+            "Google/Chrome Beta/User Data",
+            "Google/Chrome SxS/User Data",
+            "Microsoft/Edge/User Data",
+            "Microsoft/Edge Beta/User Data",
+            "Microsoft/Edge Dev/User Data",
+            "Microsoft/Edge SxS/User Data",
+            "BraveSoftware/Brave-Browser/User Data",
+            "BraveSoftware/Brave-Browser-Beta/User Data",
+            "BraveSoftware/Brave-Browser-Nightly/User Data",
+            "Mozilla/Firefox",
+        ] {
+            add(dir.join(rel), "browser profile");
+        }
+    }
+
+    // XDG config browser profiles
+    if let Some(xdg) = env.get("XDG_CONFIG_HOME").filter(|s| !s.trim().is_empty()) {
+        let dir = PathBuf::from(xdg);
+        for rel in [
+            "google-chrome",
+            "google-chrome-beta",
+            "google-chrome-unstable",
+            "chromium",
+            "microsoft-edge",
+            "BraveSoftware/Brave-Browser",
+        ] {
+            add(dir.join(rel), "browser profile");
+        }
+    }
+
+    // Custom single-path credential overrides
+    for (var, label) in
+        [("GNUPGHOME", "~/.gnupg"), ("AWS_SHARED_CREDENTIALS_FILE", "~/.aws"), ("AWS_CONFIG_FILE", "~/.aws")]
+    {
+        if let Some(val) = env.get(var).filter(|s| !s.trim().is_empty()) {
+            add(PathBuf::from(val), label);
+        }
+    }
+
+    out
+}
+
+fn push_private(out: &mut Vec<PrivateRoot>, path: PathBuf, label: &'static str) {
+    if !out.iter().any(|existing| paths_equal(&existing.path, &path)) {
+        out.push(PrivateRoot { path, label });
+    }
+}
+
+fn push_unique_path(out: &mut Vec<PathBuf>, path: PathBuf) {
+    if !out.iter().any(|existing| paths_equal(existing, &path)) {
+        out.push(path);
+    }
+}
+
+/// Checks if `path` (raw or resolved through symlinks and `..`) falls inside any private root,
+/// skipping Switch's explicitly `readable` paths (such as `own/AGENTS.md` and `own/skills`) when
+/// the resolved path stays inside `readable`.
+pub fn match_private(
+    cwd: &Path,
+    path: &Path,
+    extra_private: &[PathBuf],
+    readable: &[PathBuf],
+    env: &EnvView,
+) -> Option<&'static str> {
+    let joined = if path.is_absolute() { path.to_path_buf() } else { cwd.join(path) };
+    let lexical = normalize_lexical(&joined);
+    let resolved = resolve_path(cwd, path);
+
+    let has_parent_dir = path.components().any(|c| c == Component::ParentDir);
+    if !has_parent_dir && is_under_any(&resolved, readable) && is_under_any(&lexical, readable) {
+        return None;
+    }
+
+    let roots = private_roots(extra_private, env);
+    for candidate in [&resolved, &lexical] {
+        for root in &roots {
+            if path_contains(&root.path, candidate) {
+                return Some(root.label);
+            }
+        }
+    }
+    None
+}
+
+/// Like [`match_private`], for a raw path string that may begin with `~` (e.g. from Read/Grep/Glob/Write/Edit).
+pub fn match_private_str(
+    cwd: &Path,
+    raw: &str,
+    extra_private: &[PathBuf],
+    readable: &[PathBuf],
+    env: &EnvView,
+) -> Option<&'static str> {
+    if let Some(label) = match_private(cwd, Path::new(raw), extra_private, readable, env) {
+        return Some(label);
+    }
+    if let Some(expanded) = expand_tilde_str(raw, env)
+        && let Some(label) = match_private(cwd, &expanded, extra_private, readable, env)
+    {
+        return Some(label);
+    }
+    None
+}
+
+/// Whether `path` (or its resolved target) is a `.env` file, excluding `.env.example` / `*.env.example`.
+pub fn is_dotenv_path(cwd: &Path, path: &Path) -> bool {
+    let joined = if path.is_absolute() { path.to_path_buf() } else { cwd.join(path) };
+    let resolved = resolve_path(cwd, path);
+    is_dotenv_name(path) || is_dotenv_name(&joined) || is_dotenv_name(&resolved)
+}
+
+pub fn is_dotenv_name(path: &Path) -> bool {
+    let Some(name) = path.file_name().and_then(|n| n.to_str()) else { return false };
+    let lower = name.to_ascii_lowercase();
+    if lower == ".env.example" || lower.ends_with(".env.example") {
+        return false;
+    }
+    lower == ".env"
+        || lower.starts_with(".env.")
+        || (lower.ends_with(".env") && !lower.contains(' '))
+        || (lower.contains(".env.") && !lower.contains(' '))
+}
+
+/// Checks whether writing to `path` touches a protected project file/folder (e.g. `.git`,
+/// `.mcp.json`, `.claude`, `.agents`, `.vscode`, `.cargo`, etc.), returning the protected name.
+///
+/// `.claude/worktrees/<name>/...` is treated as an ordinary project directory, while nested
+/// protected files inside that worktree remain protected.
+pub fn match_protected_relative(rel: &Path) -> Option<&'static str> {
+    let normals: Vec<&OsStr> = rel
+        .components()
+        .filter_map(|c| match c {
+            Component::Normal(s) => Some(s),
+            _ => None,
+        })
+        .collect();
+    let mut i = 0usize;
+    let mut used_worktree_rule = false;
+    while i < normals.len() {
+        let part = normals[i];
+        if let Some(matched) = protected_name(part) {
+            // Exact worktree rule: `<repo>/.claude/worktrees/<name>/<inside>` stays an ordinary
+            // project; `.claude/worktrees` itself, `.claude/worktrees/<file>`, and nested
+            // `.claude` inside the worktree remain protected.
+            if !used_worktree_rule
+                && part.eq_ignore_ascii_case(".claude")
+                && normals.get(i + 1).is_some_and(|next| next.eq_ignore_ascii_case("worktrees"))
+                && normals.get(i + 2).is_some_and(|name| is_valid_worktree_name(name))
+                && i + 3 < normals.len()
+            {
+                used_worktree_rule = true;
+                i += 3;
+                continue;
+            }
+            return Some(matched);
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Checks if `resolved` falls inside any `.git` pointer target (`gitdir` or `commondir`) of `cwd`.
+pub fn matches_git_pointer_target(cwd: &Path, resolved: &Path) -> bool {
+    let git_entry = cwd.join(".git");
+    for target in resolve_git_pointer_targets(&git_entry) {
+        let norm_target = resolve_path(cwd, &target);
+        if path_contains(&norm_target, resolved) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Checks whether `path` is inside `cwd` or any of `allowed_folders`, returning `(root, rel_path)`
+/// when inside. Links (including dangling links) and `..` are resolved before comparing.
+pub fn inside_allowed(cwd: &Path, allowed_folders: &[PathBuf], path: &str) -> Option<(PathBuf, PathBuf)> {
+    let cwd_real = canonical_dir(cwd)?;
+    let full = if Path::new(path).is_absolute() { PathBuf::from(path) } else { cwd_real.join(path) };
+    let resolved = resolve_strict_for_write(&full)?;
+
+    if let Some(rel) = strip_prefix_platform(&resolved, &cwd_real)
+        && !rel.as_os_str().is_empty()
+    {
+        return Some((cwd_real, rel));
+    }
+
+    for folder in allowed_folders {
+        let Some(root_real) = canonical_dir(folder) else { continue };
+        if let Some(rel) = strip_prefix_platform(&resolved, &root_real)
+            && !rel.as_os_str().is_empty()
+        {
+            return Some((root_real, rel));
+        }
+    }
+    None
+}
+
+/// Resolves a path strictly for write checks (same semantics as `rules::inside`: a dangling
+/// symlink or `..` inside a non-existent suffix fails closed and returns `None`).
+fn resolve_strict_for_write(full: &Path) -> Option<PathBuf> {
+    let parts: Vec<Component> = full.components().collect();
+    let mut split = parts.len();
+    let mut resolved = loop {
+        if split == 0 {
+            return None;
+        }
+        let prefix: PathBuf = parts[..split].iter().collect();
+        match prefix.canonicalize() {
+            Ok(real) => break strip_verbatim(real),
+            Err(_) if std::fs::symlink_metadata(&prefix).is_ok() => return None,
+            Err(_) => split -= 1,
+        }
+    };
+    for part in &parts[split..] {
+        match part {
+            Component::Normal(name) => resolved.push(name),
+            _ => return None,
+        }
+    }
+    Some(resolved)
+}
+
+fn canonical_dir(dir: &Path) -> Option<PathBuf> {
+    dir.canonicalize().ok().map(strip_verbatim)
+}
+
+fn is_valid_worktree_name(name: &OsStr) -> bool {
+    let Some(text) = name.to_str() else { return false };
+    !text.is_empty() && !text.starts_with('.') && !text.contains("..") && protected_name(name).is_none()
+}
+
+pub fn protected_name(name: &OsStr) -> Option<&'static str> {
+    PROTECTED_NAMES.iter().copied().find(|entry| name.eq_ignore_ascii_case(entry))
+}
+
+/// Resolves `path` relative to `cwd`, following symlinks (including dangling links up to a hop
+/// limit) and collapsing `..` and `.`, stripping Windows `\\?\` verbatim prefixes.
+pub fn resolve_path(cwd: &Path, path: &Path) -> PathBuf {
+    let full = if path.is_absolute() || cwd.as_os_str().is_empty() { path.to_path_buf() } else { cwd.join(path) };
+    resolve_with_hops(&full, 0)
+}
+
+fn resolve_with_hops(full: &Path, hops: usize) -> PathBuf {
+    if hops >= MAX_SYMLINK_HOPS {
+        return normalize_lexical(full);
+    }
+    let parts: Vec<Component> = full.components().collect();
+    let mut split = parts.len();
+    let mut resolved = loop {
+        if split == 0 {
+            return normalize_lexical(full);
+        }
+        let prefix: PathBuf = parts[..split].iter().collect();
+        match std::fs::canonicalize(&prefix) {
+            Ok(real) => break strip_verbatim(real),
+            Err(_) => {
+                if let Ok(meta) = std::fs::symlink_metadata(&prefix)
+                    && meta.file_type().is_symlink()
+                    && let Ok(target) = std::fs::read_link(&prefix)
+                {
+                    let base = prefix.parent().unwrap_or_else(|| Path::new(""));
+                    let mut next = if target.is_absolute() { target } else { base.join(target) };
+                    for part in &parts[split..] {
+                        next.push(part.as_os_str());
+                    }
+                    return resolve_with_hops(&next, hops + 1);
+                }
+                split -= 1;
+            }
+        }
+    };
+    for part in &parts[split..] {
+        match part {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                resolved.pop();
+            }
+            Component::Normal(name) => resolved.push(name),
+            Component::RootDir | Component::Prefix(_) => {}
+        }
+    }
+    resolved
+}
+
+/// Lexically normalizes `.` and `..` without touching the filesystem, and strips Windows `\\?\`.
+pub fn normalize_lexical(path: &Path) -> PathBuf {
+    let clean = strip_verbatim(path.to_path_buf());
+    let mut out = PathBuf::new();
+    let mut normal_depth = 0usize;
+    let mut has_root = false;
+    for comp in clean.components() {
+        match comp {
+            Component::Prefix(p) => out.push(p.as_os_str()),
+            Component::RootDir => {
+                has_root = true;
+                out.push(comp.as_os_str());
+            }
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if normal_depth > 0 {
+                    out.pop();
+                    normal_depth -= 1;
+                } else if !has_root {
+                    out.push(comp.as_os_str());
+                }
+            }
+            Component::Normal(name) => {
+                out.push(name);
+                normal_depth += 1;
+            }
+        }
+    }
+    out
+}
+
+/// Strips Windows `\\?\` and `\\?\UNC\` extended-length prefixes so canonicalized and plain paths
+/// compare uniformly.
+pub fn strip_verbatim(path: PathBuf) -> PathBuf {
+    #[cfg(windows)]
+    {
+        if let Some(s) = path.to_str() {
+            if let Some(unc) = s.strip_prefix(r"\\?\UNC\") {
+                return PathBuf::from(format!(r"\\{unc}"));
+            }
+            if let Some(plain) = s.strip_prefix(r"\\?\") {
+                return PathBuf::from(plain);
+            }
+        }
+    }
+    path
+}
+
+fn is_under_any(path: &Path, roots: &[PathBuf]) -> bool {
+    roots.iter().any(|r| {
+        let norm_r = strip_verbatim(r.clone());
+        path_contains(&norm_r, path)
+    })
+}
+
+/// True when `parent` equals `child` or is a directory ancestor of `child`.
+/// Case-insensitive on Windows, exact on Unix.
+pub fn path_contains(parent: &Path, child: &Path) -> bool {
+    strip_prefix_platform(child, parent).is_some()
+}
+
+pub fn paths_equal(a: &Path, b: &Path) -> bool {
+    strip_prefix_platform(a, b).is_some_and(|rel| rel.as_os_str().is_empty())
+}
+
+pub fn strip_prefix_platform(path: &Path, base: &Path) -> Option<PathBuf> {
+    let p_comps: Vec<Component> = path.components().collect();
+    let b_comps: Vec<Component> = base.components().collect();
+    if b_comps.is_empty() || b_comps.len() > p_comps.len() {
+        return None;
+    }
+    for (pc, bc) in p_comps.iter().zip(b_comps.iter()) {
+        if !component_eq(*pc, *bc) {
+            return None;
+        }
+    }
+    let mut rel = PathBuf::new();
+    for c in &p_comps[b_comps.len()..] {
+        rel.push(c.as_os_str());
+    }
+    Some(rel)
+}
+
+fn component_eq(a: Component<'_>, b: Component<'_>) -> bool {
+    if cfg!(windows) { a.as_os_str().eq_ignore_ascii_case(b.as_os_str()) } else { a == b }
+}
+
+/// Expands `~`, `$VAR`, `${VAR}`, `$env:VAR`, `${env:VAR}`, and `%VAR%` inside a shell path token.
+/// Returns `None` if an unknown variable expansion remains in the path.
+pub fn expand_shell_path(raw: &str, shell: Shell, cwd: &Path, env: &EnvView) -> Option<PathBuf> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let mut expanded = expand_env_vars(trimmed, shell, cwd, env)?;
+    if shell == Shell::PowerShell {
+        // PowerShell allows quotes around individual path segments (e.g. `...\Chrome\"User Data"`)
+        // and uses `\` as a path separator even when analyzed on Unix.
+        if expanded.contains('"') {
+            expanded = expanded.replace('"', "");
+        }
+        if !cfg!(windows) && expanded.contains('\\') {
+            expanded = expanded.replace('\\', "/");
+        }
+    }
+    if let Some(tilde) = expand_tilde_str(&expanded, env) {
+        return Some(tilde);
+    }
+    // Unresolved tilde (no home env) or unresolved command substitution.
+    if expanded.starts_with('~') && (expanded.len() == 1 || expanded.starts_with("~/") || expanded.starts_with("~\\")) {
+        return None;
+    }
+    Some(PathBuf::from(expanded))
+}
+
+/// Expands leading `~`, `~/...`, or `~\...` against `env`'s home directory.
+pub fn expand_tilde_str(raw: &str, env: &EnvView) -> Option<PathBuf> {
+    if raw == "~" {
+        return env.primary_home();
+    }
+    if let Some(rest) = raw.strip_prefix("~/").or_else(|| raw.strip_prefix("~\\")) {
+        return env.primary_home().map(|h| h.join(rest));
+    }
+    None
+}
+
+fn expand_env_vars(input: &str, shell: Shell, cwd: &Path, env: &EnvView) -> Option<String> {
+    let mut out = String::with_capacity(input.len());
+    let bytes = input.as_bytes();
+    let mut i = 0;
+
+    let lookup = |name: &str| -> Option<String> {
+        if name.eq_ignore_ascii_case("PWD") {
+            return Some(cwd.to_string_lossy().into_owned());
+        }
+        if name.eq_ignore_ascii_case("HOME") {
+            return env.get("HOME").or_else(|| env.get("USERPROFILE"));
+        }
+        env.get(name)
+    };
+
+    while i < bytes.len() {
+        if bytes[i] == b'$' {
+            if i + 1 >= bytes.len() {
+                out.push('$');
+                i += 1;
+                continue;
+            }
+            if bytes[i + 1] == b'{' {
+                let close = input[i + 2..].find('}')?;
+                let inner = &input[i + 2..i + 2 + close];
+                let var = inner
+                    .strip_prefix("env:")
+                    .or_else(|| inner.strip_prefix("ENV:"))
+                    .or_else(|| inner.strip_prefix("Env:"))
+                    .unwrap_or(inner);
+                if !is_simple_var_name(var) {
+                    return None;
+                }
+                let val = lookup(var)?;
+                out.push_str(&val);
+                i = i + 2 + close + 1;
+                continue;
+            }
+            if bytes[i + 1] == b'(' {
+                return None;
+            }
+            // PowerShell `$env:NAME`
+            if shell == Shell::PowerShell && input[i + 1..].get(..4).is_some_and(|p| p.eq_ignore_ascii_case("env:")) {
+                let start = i + 5;
+                let mut end = start;
+                while end < bytes.len() && is_var_char(bytes[end]) {
+                    end += 1;
+                }
+                if end == start {
+                    return None;
+                }
+                let val = lookup(&input[start..end])?;
+                out.push_str(&val);
+                i = end;
+                continue;
+            }
+            if is_var_start(bytes[i + 1]) {
+                let start = i + 1;
+                let mut end = start + 1;
+                while end < bytes.len() && is_var_char(bytes[end]) {
+                    end += 1;
+                }
+                let val = lookup(&input[start..end])?;
+                out.push_str(&val);
+                i = end;
+                continue;
+            }
+            out.push('$');
+            i += 1;
+            continue;
+        }
+        // Windows `%VAR%` syntax
+        if bytes[i] == b'%'
+            && let Some(rel_end) = input[i + 1..].find('%')
+            && rel_end > 0
+        {
+            let name = &input[i + 1..i + 1 + rel_end];
+            if is_simple_var_name(name)
+                && let Some(val) = lookup(name)
+            {
+                out.push_str(&val);
+                i = i + 1 + rel_end + 1;
+                continue;
+            }
+        }
+        let ch = input[i..].chars().next()?;
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    Some(out)
+}
+
+fn is_var_start(b: u8) -> bool {
+    b.is_ascii_alphabetic() || b == b'_'
+}
+
+fn is_var_char(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_'
+}
+
+fn is_simple_var_name(s: &str) -> bool {
+    let b = s.as_bytes();
+    !b.is_empty() && is_var_start(b[0]) && b[1..].iter().copied().all(is_var_char)
+}
+
+fn resolve_git_pointer_targets(git_entry: &Path) -> Vec<PathBuf> {
+    let Ok(meta) = std::fs::symlink_metadata(git_entry) else {
+        return Vec::new();
+    };
+    if !meta.is_file() {
+        return Vec::new();
+    }
+    let Some(text) = read_bounded_text(git_entry) else {
+        return Vec::new();
+    };
+    let Some(first_line) = text.lines().next().map(str::trim) else {
+        return Vec::new();
+    };
+    let Some(raw_gitdir) = first_line.strip_prefix("gitdir:").map(str::trim) else {
+        return Vec::new();
+    };
+    if raw_gitdir.is_empty() {
+        return Vec::new();
+    }
+    let base = git_entry.parent().unwrap_or_else(|| Path::new("."));
+    let gitdir = resolve_path(base, Path::new(raw_gitdir));
+    let mut out = vec![gitdir.clone()];
+    let commondir_file = gitdir.join("commondir");
+    if let Some(common_text) = read_bounded_text(&commondir_file)
+        && let Some(raw_common) = common_text.lines().next().map(str::trim).filter(|s| !s.is_empty())
+    {
+        let common = resolve_path(&gitdir, Path::new(raw_common));
+        if !out.iter().any(|existing| paths_equal(existing, &common)) {
+            out.push(common);
+        }
+    }
+    out
+}
+
+fn read_bounded_text(path: &Path) -> Option<String> {
+    let file = std::fs::File::open(path).ok()?;
+    let mut buf = String::new();
+    file.take(MAX_GIT_POINTER_BYTES).read_to_string(&mut buf).ok()?;
+    Some(buf)
+}

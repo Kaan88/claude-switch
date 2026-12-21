@@ -35,6 +35,21 @@ impl Handler for Glob {
     }
 
     fn call(&self, cx: &Context, input: &serde_json::Map<String, Value>) -> Output {
+        self.find(cx, input, false)
+    }
+
+    fn content_approved(
+        &self,
+        cx: &Context,
+        input: &serde_json::Map<String, Value>,
+        approved: bool,
+    ) -> Result<Vec<rmcp::model::ContentBlock>, String> {
+        self.find(cx, input, approved).map(|text| vec![rmcp::model::ContentBlock::text(text)])
+    }
+}
+
+impl Glob {
+    fn find(&self, cx: &Context, input: &serde_json::Map<String, Value>, approved: bool) -> Output {
         let pattern = string(input, "pattern").ok_or("pattern is required.")?;
         let root = cx.resolve(string(input, "path").unwrap_or("."));
         if !visible_root(cx, &root) {
@@ -51,7 +66,8 @@ impl Handler for Glob {
             .map_err(|e| format!("Not a valid pattern: {e}"))?
             .compile_matcher();
         let mut found: Vec<(SystemTime, std::path::PathBuf)> = Vec::new();
-        for entry in walker_for(cx, &root).build().flatten() {
+        let walker = if approved { walker_approved(cx, &root) } else { walker_for(cx, &root) };
+        for entry in walker.build().flatten() {
             if !entry.file_type().is_some_and(|t| t.is_file()) {
                 continue;
             }
@@ -90,15 +106,33 @@ pub(super) fn visible_root(cx: &Context, root: &std::path::Path) -> bool {
 
 /// Walk the files visible to this session, including its own command output.
 pub fn walker_for(cx: &Context, root: &std::path::Path) -> ignore::WalkBuilder {
+    walker_with_privacy(cx, root, true)
+}
+
+/// Walk after explicit user approval: still protects Switch's own settings folder, while
+/// allowing the approved private folder (`~/.ssh`, etc.) to be traversed.
+pub(super) fn walker_approved(cx: &Context, root: &std::path::Path) -> ignore::WalkBuilder {
+    walker_with_privacy(cx, root, false)
+}
+
+fn walker_with_privacy(cx: &Context, root: &std::path::Path, block_default_private: bool) -> ignore::WalkBuilder {
     let mut w = walker(root);
     let canon_root = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
-    let (root, private, readable, capture_space) =
-        (root.to_path_buf(), cx.private.clone(), cx.readable.clone(), cx.capture_space.resolved());
+    let mut private = cx.private.clone();
+    if block_default_private {
+        for r in crate::path_policy::private_roots(&[], &crate::path_policy::EnvView::process()) {
+            private.push(r.path);
+        }
+    }
+    let (root, readable, capture_space) = (root.to_path_buf(), cx.readable.clone(), cx.capture_space.resolved());
     w.filter_entry(move |e| {
         let real =
             e.path().strip_prefix(&root).map(|rel| canon_root.join(rel)).unwrap_or_else(|_| e.path().to_path_buf());
+        let stripped_real = crate::path_policy::strip_verbatim(real.clone());
         e.file_name() != ".git"
-            && ![real.as_path(), e.path()].iter().any(|p| super::barred(&private, &readable, p))
+            && ![stripped_real.as_path(), real.as_path(), e.path()]
+                .iter()
+                .any(|p| super::barred(&private, &readable, p))
             && capture_space.allows(&real, true)
     });
     w
