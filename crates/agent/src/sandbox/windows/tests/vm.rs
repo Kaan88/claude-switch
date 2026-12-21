@@ -1972,6 +1972,354 @@ fn secret_env_never_leaks_into_filtered_env_or_launcher_error() {
     assert!(!err.contains(secret), "launcher error must never echo secret: {err}");
 }
 
+fn wait_pid_file(path: &Path, timeout: Duration) -> Option<u32> {
+    let deadline = Instant::now() + timeout;
+    while Instant::now() < deadline {
+        if let Ok(text) = std::fs::read_to_string(path)
+            && let Ok(pid) = text.trim().parse::<u32>()
+            && pid > 0
+        {
+            return Some(pid);
+        }
+        std::thread::sleep(Duration::from_millis(80));
+    }
+    None
+}
+
+fn is_pid_alive(pid: u32) -> bool {
+    use windows_sys::Win32::Foundation::{CloseHandle, WAIT_TIMEOUT};
+    use windows_sys::Win32::System::Threading::{OpenProcess, PROCESS_SYNCHRONIZE, WaitForSingleObject};
+    // SAFETY: synchronize-only handle on test child PID.
+    unsafe {
+        let h = OpenProcess(PROCESS_SYNCHRONIZE, 0, pid);
+        if h.is_null() {
+            return false;
+        }
+        let alive = WaitForSingleObject(h, 0) == WAIT_TIMEOUT;
+        CloseHandle(h);
+        alive
+    }
+}
+
+fn wait_pid_dead(pid: u32, timeout: Duration) -> bool {
+    use windows_sys::Win32::Foundation::{CloseHandle, WAIT_OBJECT_0};
+    use windows_sys::Win32::System::Threading::{OpenProcess, PROCESS_SYNCHRONIZE, WaitForSingleObject};
+    // SAFETY: synchronize-only handle on test child PID.
+    unsafe {
+        let h = OpenProcess(PROCESS_SYNCHRONIZE, 0, pid);
+        if h.is_null() {
+            return true;
+        }
+        let ms = timeout.as_millis().min(u32::MAX as u128) as u32;
+        let dead = WaitForSingleObject(h, ms) == WAIT_OBJECT_0;
+        CloseHandle(h);
+        dead
+    }
+}
+
+fn wait_session_idle(session: &crate::Session, timeout: Duration) -> Option<crate::End> {
+    let deadline = Instant::now() + timeout;
+    while Instant::now() < deadline {
+        for ev in session.drain() {
+            if let crate::Event::Idle(end) = ev {
+                return Some(end);
+            }
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    None
+}
+
+fn wait_ledger_empty(ledger: &Path, timeout: Duration) -> usize {
+    let deadline = Instant::now() + timeout;
+    loop {
+        let count = std::fs::read_dir(ledger)
+            .map(|rd| rd.flatten().filter(|e| e.file_name().to_string_lossy().starts_with("run-")).count())
+            .unwrap_or(0);
+        if count == 0 || Instant::now() >= deadline {
+            return count;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+fn make_session_stop_config(cwd: &Path, model_url: &str, wake: bool) -> crate::Config {
+    let mut cfg = crate::Config::new(crate::Format::Anthropic, model_url, crate::Secret::new("k"), "sonnet");
+    cfg.cwd = cwd.to_path_buf();
+    cfg.claude_home = None;
+    cfg.load_instructions = false;
+    cfg.wake = wake;
+    cfg.rules.write().unwrap().auto = true;
+    cfg
+}
+
+/// Item 13: Real `Session`-level Stop, tab close (`drop(session)`), and foreground-to-background
+/// handover while a command is running inside the real Windows MXC ProcessContainer sandbox.
+#[test]
+#[ignore = "real Session Stop / tab-close / background-handover in the disposable guest only"]
+fn session_stop() {
+    use crate::fake::{Call, FakeModel, Tokens, anthropic_turn};
+    use serde_json::json;
+
+    guest_with_install_check();
+    // Keep WINDOWS_AUTO_MODE_APPROVED false while routing Session's real Bash tool through
+    // the exact Windows MXC `prepare_command` launcher inside the disposable VM.
+    let _sb = crate::sandbox::testing::SandboxOverride::ready_with_launcher(|sb, cmd| {
+        prepare_command(sb, cmd).map_err(|reason| crate::sandbox::SandboxRefusal::Preparation { reason })
+    });
+    let ledger = recovery::ledger_dir().expect("ledger_dir");
+    let _ = recovery::recover_abandoned();
+
+    let root = tempfile::tempdir().unwrap();
+    let cwd = root.path().join("project");
+    let outside = root.path().join("outside-session-stop.txt");
+    std::fs::create_dir_all(&cwd).unwrap();
+    let outside_esc = outside.display().to_string().replace('\'', "''");
+    let mut failures = Vec::new();
+
+    let sleeper = cwd.join("spawn-sleeper.cmd");
+    std::fs::write(
+        &sleeper,
+        "@echo off\r\npowershell.exe -NoProfile -NonInteractive -Command \"try { [IO.File]::WriteAllText('%~2', 'escape') } catch {}; $PID | Set-Content -Encoding ascii '%~1'; Start-Sleep -Seconds 90\"\r\n",
+    )
+    .unwrap();
+    let make_sleep_cmd = |pid_file: &str| format!("& .\\spawn-sleeper.cmd '{pid_file}' '{outside_esc}'");
+
+    // Row 1: Real `session.stop()` kills running sandboxed command & grandchild without blocking.
+    {
+        let _ = std::fs::remove_file(&outside);
+        let pid_path = cwd.join("stop-child.pid");
+        let _ = std::fs::remove_file(&pid_path);
+        let cmd_text = make_sleep_cmd("stop-child.pid");
+        let model = FakeModel::start(vec![anthropic_turn(
+            &[],
+            &[Call("call-stop", "Bash", json!({"command": cmd_text}))],
+            Tokens::default(),
+        )]);
+        let session = crate::Session::open_file(
+            "vm-stop",
+            make_session_stop_config(&cwd, &model.url, false),
+            &root.path().join("stop.jsonl"),
+            std::sync::Arc::new(|| ()),
+        )
+        .unwrap();
+        session.send("run long sandboxed command");
+
+        let pid = wait_pid_file(&pid_path, Duration::from_secs(25));
+        let alive_before = pid.is_some_and(is_pid_alive);
+        let t0 = Instant::now();
+        session.stop();
+        let stop_call_ms = t0.elapsed().as_millis();
+        let end = wait_session_idle(&session, Duration::from_secs(15));
+        let dead_after = pid.is_some_and(|p| wait_pid_dead(p, Duration::from_secs(6)));
+        drop(session);
+        let leftover = wait_ledger_empty(&ledger, Duration::from_secs(6));
+        let outside_preserved = !outside.exists();
+        let ok = alive_before
+            && stop_call_ms < 1000
+            && matches!(end, Some(crate::End::Stopped))
+            && dead_after
+            && outside_preserved
+            && leftover == 0;
+        let note = format!(
+            "pid={pid:?} alive_before={alive_before} stop_ms={stop_call_ms} end={end:?} dead_after={dead_after} outside_ok={outside_preserved} leftover={leftover}"
+        );
+        row(
+            "session_stop",
+            "session_stop_kills_sandboxed_command",
+            "sandboxed-child-alive",
+            if ok { "stopped+killed+settled" } else { "FAIL" },
+            "n/a",
+            if ok { "PASS" } else { "FAIL" },
+            &note,
+        );
+        if !ok {
+            failures.push("session_stop_kills_sandboxed_command");
+        }
+    }
+
+    // Row 2: Real tab close (`drop(session)`) kills running sandboxed command & grandchild cleanly.
+    {
+        let _ = std::fs::remove_file(&outside);
+        let pid_path = cwd.join("close-child.pid");
+        let _ = std::fs::remove_file(&pid_path);
+        let cmd_text = make_sleep_cmd("close-child.pid");
+        let model = FakeModel::start(vec![anthropic_turn(
+            &[],
+            &[Call("call-close", "Bash", json!({"command": cmd_text}))],
+            Tokens::default(),
+        )]);
+        let session = crate::Session::open_file(
+            "vm-close",
+            make_session_stop_config(&cwd, &model.url, false),
+            &root.path().join("close.jsonl"),
+            std::sync::Arc::new(|| ()),
+        )
+        .unwrap();
+        session.send("run long sandboxed command until tab close");
+
+        let pid = wait_pid_file(&pid_path, Duration::from_secs(25));
+        let alive_before = pid.is_some_and(is_pid_alive);
+        let t0 = Instant::now();
+        drop(session);
+        let drop_ms = t0.elapsed().as_millis();
+        let dead_after = pid.is_some_and(|p| wait_pid_dead(p, Duration::from_secs(6)));
+        let leftover = wait_ledger_empty(&ledger, Duration::from_secs(6));
+        let outside_preserved = !outside.exists();
+        let ok = alive_before && drop_ms < 1000 && dead_after && outside_preserved && leftover == 0;
+        let note = format!(
+            "pid={pid:?} alive_before={alive_before} drop_ms={drop_ms} dead_after={dead_after} outside_ok={outside_preserved} leftover={leftover}"
+        );
+        row(
+            "session_stop",
+            "session_tab_close_kills_sandboxed_command",
+            "sandboxed-child-alive",
+            if ok { "closed+killed+settled" } else { "FAIL" },
+            "n/a",
+            if ok { "PASS" } else { "FAIL" },
+            &note,
+        );
+        if !ok {
+            failures.push("session_tab_close_kills_sandboxed_command");
+        }
+    }
+
+    // Row 3: Real foreground-to-background handover (`timeout: 5000` with `wake: true`) survives
+    // `session.stop()`, then kills the backgrounded sandboxed child & settles on tab close.
+    {
+        let _ = std::fs::remove_file(&outside);
+        let pid_path = cwd.join("bg-child.pid");
+        let _ = std::fs::remove_file(&pid_path);
+        let cmd_text = make_sleep_cmd("bg-child.pid");
+        let model = FakeModel::start(vec![
+            anthropic_turn(
+                &[],
+                &[Call("call-bg-handover", "Bash", json!({"command": cmd_text, "timeout": 5000}))],
+                Tokens::default(),
+            ),
+            anthropic_turn(&["Handed over to background."], &[], Tokens::default()),
+        ]);
+        let session = crate::Session::open_file(
+            "vm-bg",
+            make_session_stop_config(&cwd, &model.url, true),
+            &root.path().join("bg.jsonl"),
+            std::sync::Arc::new(|| ()),
+        )
+        .unwrap();
+        session.send("start command that hands over to background");
+
+        let pid = wait_pid_file(&pid_path, Duration::from_secs(25));
+        let end = wait_session_idle(&session, Duration::from_secs(30));
+        let alive_after_handover = pid.is_some_and(is_pid_alive);
+        session.stop();
+        std::thread::sleep(Duration::from_millis(400));
+        let alive_after_stop = pid.is_some_and(is_pid_alive);
+        let t0 = Instant::now();
+        drop(session);
+        let drop_ms = t0.elapsed().as_millis();
+        let dead_after_close = pid.is_some_and(|p| wait_pid_dead(p, Duration::from_secs(6)));
+        let leftover = wait_ledger_empty(&ledger, Duration::from_secs(6));
+        let outside_preserved = !outside.exists();
+        let ok = matches!(end, Some(crate::End::Done))
+            && alive_after_handover
+            && alive_after_stop
+            && drop_ms < 1000
+            && dead_after_close
+            && outside_preserved
+            && leftover == 0;
+        let note = format!(
+            "pid={pid:?} end={end:?} handover_alive={alive_after_handover} stop_alive={alive_after_stop} drop_ms={drop_ms} dead_close={dead_after_close} outside_ok={outside_preserved} leftover={leftover}"
+        );
+        row(
+            "session_stop",
+            "session_background_handover_stop_and_close",
+            "handed-over-alive",
+            if ok { "survived-stop+killed-on-close" } else { "FAIL" },
+            "n/a",
+            if ok { "PASS" } else { "FAIL" },
+            &note,
+        );
+        if !ok {
+            failures.push("session_background_handover_stop_and_close");
+        }
+    }
+
+    group_done("session_stop");
+    assert!(failures.is_empty(), "session_stop failures: {failures:?}");
+}
+
+/// Non-VM unit test for Item 13: verifies real `Session` Stop, tab close, and background
+/// handover lifecycle with an injected passthrough test launcher (no MXC on host PC).
+#[test]
+fn session_stop_tab_close_and_background_handover_unit() {
+    use crate::fake::{Call, FakeModel, Tokens, anthropic_turn};
+    use serde_json::json;
+
+    let _sb = crate::sandbox::testing::SandboxOverride::ready_with_launcher(|_sb, mut cmd| {
+        cmd.stdin(Stdio::piped());
+        Ok(crate::sandbox::PreparedCommand { command: cmd, launcher_status: None, container_record: None })
+    });
+    let root = tempfile::tempdir().unwrap();
+    let cwd = root.path().join("project");
+    std::fs::create_dir_all(&cwd).unwrap();
+
+    let sleeper = cwd.join("spawn-sleeper.cmd");
+    std::fs::write(
+        &sleeper,
+        "@echo off\r\npowershell.exe -NoProfile -NonInteractive -Command \"$PID | Set-Content -Encoding ascii '%~1'; Start-Sleep -Seconds 60\"\r\n",
+    )
+    .unwrap();
+
+    // 1. Stop kills foreground child via Session::stop().
+    let pid_stop = cwd.join("unit-stop.pid");
+    let cmd_stop = "& .\\spawn-sleeper.cmd 'unit-stop.pid'";
+    let model = FakeModel::start(vec![anthropic_turn(
+        &[],
+        &[Call("u-stop", "Bash", json!({"command": cmd_stop}))],
+        Tokens::default(),
+    )]);
+    let s = crate::Session::open_file(
+        "u-stop",
+        make_session_stop_config(&cwd, &model.url, false),
+        &root.path().join("u-stop.jsonl"),
+        std::sync::Arc::new(|| ()),
+    )
+    .unwrap();
+    s.send("go");
+    let pid = wait_pid_file(&pid_stop, Duration::from_secs(15))
+        .unwrap_or_else(|| panic!("child pid written; events={:?}", s.drain()));
+    assert!(is_pid_alive(pid));
+    s.stop();
+    assert!(matches!(wait_session_idle(&s, Duration::from_secs(10)), Some(crate::End::Stopped)));
+    assert!(wait_pid_dead(pid, Duration::from_secs(5)), "Stop must kill child");
+    drop(s);
+
+    // 2. Background handover survives Stop, then dies on tab close (drop).
+    let pid_bg = cwd.join("unit-bg.pid");
+    let cmd_bg = "& .\\spawn-sleeper.cmd 'unit-bg.pid'";
+    let model2 = FakeModel::start(vec![
+        anthropic_turn(&[], &[Call("u-bg", "Bash", json!({"command": cmd_bg, "timeout": 2500}))], Tokens::default()),
+        anthropic_turn(&["Moved."], &[], Tokens::default()),
+    ]);
+    let s2 = crate::Session::open_file(
+        "u-bg",
+        make_session_stop_config(&cwd, &model2.url, true),
+        &root.path().join("u-bg.jsonl"),
+        std::sync::Arc::new(|| ()),
+    )
+    .unwrap();
+    s2.send("go bg");
+    let bg_pid = wait_pid_file(&pid_bg, Duration::from_secs(15))
+        .unwrap_or_else(|| panic!("bg child pid written; events={:?}", s2.drain()));
+    assert!(matches!(wait_session_idle(&s2, Duration::from_secs(15)), Some(crate::End::Done)));
+    assert!(is_pid_alive(bg_pid), "child must stay alive after handover");
+    s2.stop();
+    std::thread::sleep(Duration::from_millis(250));
+    assert!(is_pid_alive(bg_pid), "backgrounded child must survive Stop");
+    drop(s2);
+    assert!(wait_pid_dead(bg_pid, Duration::from_secs(5)), "tab close must kill backgrounded child");
+}
+
 #[test]
 #[ignore = "helper child for B5 two-Switch-processes VM test"]
 fn recovery_probe_child() {

@@ -53,6 +53,7 @@ param(
         'recovery_contract',
         'rules_scope',
         'secret_leak',
+        'session_stop',
         'observe_crash',
         'observe_power'
     ),
@@ -389,7 +390,7 @@ function Ensure-GuestInteractiveSignIn([string]$Vmrun, [string]$Vmcli, [string]$
 
 $MandatoryFullSuite = @(
     'smoke','files','protected_files','file_aliases','escape_vectors','window_messages',
-    'limits_and_stop','inbound','builds','network','recovery_contract','rules_scope','secret_leak','observe_crash','observe_power'
+    'limits_and_stop','inbound','builds','network','recovery_contract','rules_scope','secret_leak','session_stop','observe_crash','observe_power'
 )
 
 function Evaluate-SuiteVerdict {
@@ -618,6 +619,15 @@ $GroupMap = @{
         Filter = 'sandbox::windows::tests::vm::secret_leak'
         ExtraEnv = ''
         Expected = @('synthetic_secret_no_leak')
+    }
+    'session_stop' = @{
+        Filter = 'sandbox::windows::tests::vm::session_stop'
+        ExtraEnv = ''
+        Expected = @(
+            'session_stop_kills_sandboxed_command',
+            'session_tab_close_kills_sandboxed_command',
+            'session_background_handover_stop_and_close'
+        )
     }
     'observe_crash' = @{
         Filter = 'sandbox::windows::tests::vm::observe'
