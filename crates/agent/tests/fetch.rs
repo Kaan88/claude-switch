@@ -87,18 +87,18 @@ fn same_host_redirects_follow_but_cross_host_redirects_stop_and_ask_again() {
         if let Ok((mut s, _)) = other_listener.accept() {
             hit_flag.store(true, std::sync::atomic::Ordering::SeqCst);
             let _ = s.write_all(
-                b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 6\r\nConnection: close\r\n\r\nsecret",
+                b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 19\r\nConnection: close\r\n\r\nSECRET-BODY-PAYLOAD",
             );
         }
     });
     // Redirect from 127.0.0.1 to `localhost` (a different host!).
     let redirector = serve_raw(vec![format!(
-        "HTTP/1.1 302 Found\r\nLocation: http://localhost:{other_port}/secret\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        "HTTP/1.1 302 Found\r\nLocation: http://localhost:{other_port}/target\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
     )]);
     let reply = fetch(&format!("{redirector}/go")).unwrap();
-    assert!(!reply.contains("secret"), "must never fetch the cross-host target: {reply}");
+    assert!(!reply.contains("SECRET-BODY-PAYLOAD"), "must never fetch the cross-host target: {reply}");
     assert!(
-        reply.contains(&format!("http://localhost:{other_port}/secret")) && reply.contains("another host"),
+        reply.contains(&format!("http://localhost:{other_port}/target")) && reply.contains("another host"),
         "must report the redirect target and ask again: {reply}"
     );
     assert!(!target_hit.load(std::sync::atomic::Ordering::SeqCst), "must not contact the redirected host");
