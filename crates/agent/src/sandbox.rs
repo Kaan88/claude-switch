@@ -417,15 +417,21 @@ pub fn cached_availability() -> Availability {
 /// Validates whether `cwd` is eligible for auto mode without launching any container
 /// (F24 folder preflight check when the user switches auto mode on for a tab).
 pub fn check_folder(cwd: &Path) -> Result<(), String> {
+    check_folder_with_extra(cwd, &[])
+}
+
+/// Like [`check_folder`], also checking all configured extra writable folders (B8).
+pub fn check_folder_with_extra(cwd: &Path, extra_writable: &[PathBuf]) -> Result<(), String> {
     if !cwd.is_dir() {
         return Err("The tab's working folder does not exist.".into());
     }
     #[cfg(windows)]
     {
-        windows::check_folder(cwd)
+        windows::check_folder_with_extra(cwd, extra_writable)
     }
     #[cfg(not(windows))]
     {
+        let _ = extra_writable;
         Ok(())
     }
 }

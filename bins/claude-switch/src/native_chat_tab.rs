@@ -750,10 +750,16 @@ impl AppState {
         self.native_page.auto_check_generation = self.native_page.auto_check_generation.wrapping_add(1);
         let generation = self.native_page.auto_check_generation;
         let folder_for_job = folder.clone();
+        let extra_raw = self.config.native_agent.auto_writable.clone();
         match mdshared_app::job::Job::start(self.wake_fn(), move |_, _| {
             claude_switch_agent::sandbox::available().map_err(AutoCheckError::Unavailable)?;
             if let Some(ref dir) = folder_for_job {
-                claude_switch_agent::sandbox::check_folder(dir).map_err(AutoCheckError::Folder)?;
+                let extra_writable: Vec<PathBuf> = extra_raw
+                    .iter()
+                    .filter_map(|raw| claude_switch_agent::sandbox::validate_extra_writable_folder(Path::new(raw)).ok())
+                    .collect();
+                claude_switch_agent::sandbox::check_folder_with_extra(dir, &extra_writable)
+                    .map_err(AutoCheckError::Folder)?;
             }
             Ok(())
         }) {
