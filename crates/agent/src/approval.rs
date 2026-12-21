@@ -23,9 +23,10 @@ pub struct Policy {
     /// No call runs ([`crate::Config::refuse_tools`]): each is refused here, before the tool step
     /// and without asking, so nothing pauses and nothing is read, written or started.
     pub refuse: bool,
-    /// MCP tools that only read and run without asking, by session name.
-    pub quiet: Vec<String>,
-    /// `(server_name, server_fingerprint)` pairs of MCP servers configured for this session (B20).
+    /// Live tool provider, consulted per call to bind execution to the offered server/search
+    /// snapshot and verify that quiet MCP approval still belongs to the unchanged server.
+    pub tools: std::sync::Arc<crate::tools::Tools>,
+    /// Fallback `(server_name, server_fingerprint)` pairs when `tools` has no live MCP handle.
     pub servers: Vec<(String, String)>,
     pub(crate) bash: Arc<Mutex<crate::bash_approval::Approvals>>,
     /// Where a Write or Edit a rule allowed is noted, so its path is checked again before it writes.
@@ -73,7 +74,7 @@ impl ToolApproval<Loaded> for Policy {
         let mut decisions = Vec::with_capacity(requests.len());
         for r in requests {
             let decision = match &r.tool_call {
-                Ok(call) if self.quiet.iter().any(|q| *q == call.name) => ApprovalDecision::Allow,
+                Ok(call) if self.tools.bind_and_check_quiet(&r.id, &call.name) => ApprovalDecision::Allow,
                 Ok(call) if matches!(call.name.as_ref(), "Read" | "Grep" | "Glob") => {
                     let input = serde_json::Value::Object(call.arguments.clone().unwrap_or_default());
                     let reason = self.rules.read().unwrap().ask_reason(&self.cwd, Shell::here(), &call.name, &input);
@@ -100,12 +101,14 @@ impl ToolApproval<Loaded> for Policy {
                     } else {
                         true
                     };
+                    let live_servers = self.tools.active_server_fingerprints();
+                    let servers = live_servers.as_deref().unwrap_or(&self.servers);
                     let (allowed, reason) = rules.decide_call_with_project_ready(
                         &self.cwd,
                         Shell::here(),
                         &call.name,
                         &input,
-                        self.servers.iter().map(|(s, fp)| (s.as_str(), fp.as_str())),
+                        servers.iter().map(|(s, fp)| (s.as_str(), fp.as_str())),
                         project_ready,
                     );
                     if call.name == bash::NAME {
@@ -228,7 +231,9 @@ mod tests {
                 folder_calls: Arc::default(),
                 reasons: Arc::default(),
                 servers: Vec::new(),
-                quiet: Vec::new(),
+                tools: Arc::new(crate::tools::Tools::reading(Arc::new(crate::tools::Context::new(
+                    dir.path().to_path_buf(),
+                )))),
                 refuse: false,
                 unattended: None,
                 declined: Box::new(|_| {}),

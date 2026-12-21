@@ -65,6 +65,7 @@ const PICTURES_UNKNOWN: &str =
 const PICTURES_UNSUPPORTED: &str = "This model can’t take pictures. Your message and pictures were kept unsent.";
 
 pub(crate) type ModelLookupEntry = (String, bool, ModelInfo);
+type PendingMcp = (Vec<claude_switch_agent::mcp::ServerSpec>, Vec<(String, String, String)>);
 
 type ModelLookup = mdshared_app::job::Job<Vec<ModelInfo>>;
 
@@ -80,6 +81,10 @@ pub struct Meter {
     pub(crate) goal: Mutex<Option<goal::Goal>>,
     /// Carry a finished turn's deferred title through a model switch.
     pub(crate) title_waits: std::sync::atomic::AtomicBool,
+    /// Whether next-prompt suggestions are enabled for this native tab (`Settings › Chat`).
+    pub prompt_suggestions: std::sync::atomic::AtomicBool,
+    /// A finished turn waits for an idle next-prompt suggestion request.
+    pub(crate) suggest_waits: std::sync::atomic::AtomicBool,
     pub writer: Mutex<crate::compact_runner::WriterUsage>,
     pub endpoint_changed: std::sync::atomic::AtomicBool,
     pub history_changed: std::sync::atomic::AtomicBool,
@@ -87,6 +92,12 @@ pub struct Meter {
     pub tokens: std::sync::atomic::AtomicU64,
     /// The last turn ended because the conversation no longer fits the model.
     pub full: std::sync::atomic::AtomicBool,
+    /// A lower effective context window learned from a provider refusal: `(window, edit_version)`.
+    pub lowered_window: Mutex<Option<(u64, u64)>>,
+    /// Latest explicit user/Settings context-window edit version applied to this tab.
+    pub window_version: std::sync::atomic::AtomicU64,
+    /// A new window pushed from Settings or another tab on the same model.
+    pub window_override: Mutex<Option<Option<u64>>>,
     /// No turn runs and nothing waits for an answer.
     pub idle: std::sync::atomic::AtomicBool,
     /// The opening job has delivered the port, before its first drain.
@@ -121,12 +132,19 @@ pub struct Meter {
     /// Settings and starts the tab's session again once its turn is over.
     /// Project servers allowed with `/mcp allow`: name and the mark of the entry as shown.
     pub allow_mcp: Mutex<Vec<(String, String)>>,
+    /// Updated list of unapproved project `.mcp.json` servers after Settings or `/mcp allow`
+    /// changed; applied at the next drain.
+    pub mcp_waiting: Mutex<Option<Vec<(String, String, String)>>>,
     /// `/compact` was asked (M5 L1): the window writes the summary once the tab is idle.
     pub compact: std::sync::atomic::AtomicBool,
     /// Access to the session for history reads and close, while the pane owns it.
     session: Mutex<Weak<Session>>,
     // A save may finish between the opening worker's read and publication.
     opening_keys: Mutex<Vec<claude_switch_agent::Secret>>,
+    /// Latest MCP tool configuration pushed while the tab was still opening on a worker.
+    pending_mcp: Mutex<Option<PendingMcp>>,
+    /// Latest WebSearch provider pushed while the tab was still opening on a worker.
+    pending_search: Mutex<Option<Option<claude_switch_agent::tools::SearchProvider>>>,
     /// Since when the tab is idle, for the cold-cache rule; `None` while a turn runs.
     pub idle_since: Mutex<Option<std::time::Instant>>,
     /// A summary the window wrote and the version it was written from, or why none was, with
@@ -147,6 +165,8 @@ pub(crate) enum ReplaceKind {
     FolderMove { folder: std::path::PathBuf },
     /// Handover into a new session on the same tab.
     Handover,
+    /// `/clear` or Clear button: starts a fresh empty session in the same tab.
+    Clear,
 }
 
 impl Meter {
@@ -162,45 +182,62 @@ impl Meter {
     pub(crate) fn transfer_to(&self, next: &Self, kind: ReplaceKind) {
         use std::sync::atomic::Ordering;
         let Self {
-            limit,                 // carried on McpRestart; dropped on ModelSwitch/Handover (account/model specific)
-            goal,                  // carried on ModelSwitch/McpRestart (with switched reviewer); dropped on Handover
-            title_waits,           // carried on ModelSwitch/McpRestart; dropped on Handover (new session titles itself)
-            writer,                // carried on ModelSwitch/McpRestart; dropped on Handover (old session usage)
-            endpoint_changed: _,   // dropped: recomputed for the new Live's bound endpoint
-            history_changed: _,    // dropped: verified fresh by prepare_history_read
-            tokens,                // carried on ModelSwitch/McpRestart; dropped on Handover (fresh context)
-            full: _,               // dropped: re-evaluated on the new model's context window
-            idle: _,               // dropped: recomputed on the new pane's first drain
-            opened_for_switch: _,  // dropped: startup deferral flag for the replaced Preparing port
-            jobs: _,               // waited for: replacements wait while meter.jobs is true
-            writing: _,            // waited for: replacements wait while live.writing() is true
-            handover_waiting: _,   // waited for: replacements wait while live.writing() is true
-            accepted_sends,        // carried on ModelSwitch/McpRestart/FolderMove; dropped on Handover
-            always,                // carried defensively (keep_native_always drains beforehand)
-            always_outside,        // carried defensively (keep_native_always drains beforehand)
-            rules_changed: _,      // dropped: recomputed for the replacement tab's folder & rules
-            switch,                // carried and synced onto next.session()
-            selection_invalid,     // carried and synced onto next.session()
-            opened: _,             // dropped: next holds the destination endpoint
-            destinations,          // carried when pending_switch is Some so Settings replacements invalidate it
-            switch_key,            // carried: any pending credential lookup travels with switch
-            switch_sends,          // carried on ModelSwitch/McpRestart; dropped on Handover
-            allow_mcp,             // carried (any valid switch/handover already applied them before opening)
-            compact,               // carried on ModelSwitch/McpRestart; dropped on Handover
-            session: _,            // dropped: old session is closed by reopen_file/handover_to
-            opening_keys: _,       // dropped: already protected on old session and merged into file redactor
-            idle_since,            // carried on ModelSwitch/McpRestart; dropped on Handover
-            compacted: _,          // waited for: replacements wait while live.writing()
-            compaction_outcome: _, // waited for: replacements wait while live.writing()
-            notices: _,            // carried on ModelSwitch/McpRestart via inherit_notices in native_pane_with_session
+            limit,                 // carried on McpRestart/FolderMove; dropped on ModelSwitch/Handover/Clear
+            goal, // carried on ModelSwitch/McpRestart/FolderMove (with switched reviewer); dropped on Handover/Clear
+            title_waits, // carried on ModelSwitch/McpRestart/FolderMove; dropped on Handover/Clear
+            prompt_suggestions: _, // set from current chat preference on next
+            suggest_waits, // carried on ModelSwitch/McpRestart/FolderMove; dropped on Handover/Clear
+            writer, // carried on ModelSwitch/McpRestart/FolderMove; dropped on Handover/Clear
+            endpoint_changed: _, // dropped: recomputed for the new Live's bound endpoint
+            history_changed: _, // dropped: verified fresh by prepare_history_read
+            tokens, // carried on ModelSwitch/McpRestart/FolderMove; dropped on Handover/Clear
+            full: _, // dropped: re-evaluated on the new model's context window
+            lowered_window: _, // recorded against the original endpoint/model before replacement; recomputed on next
+            window_version: _, // starts fresh for destination endpoint/model
+            window_override: _, // recomputed from destination settings
+            idle: _, // dropped: recomputed on the new pane's first drain
+            opened_for_switch: _, // dropped: startup deferral flag for the replaced Preparing port
+            jobs: _, // carried inside Session::reopen_file for ModelSwitch; waited for on FolderMove/Handover
+            writing: _, // waited for on switches/handovers; dropped on Clear
+            handover_waiting: _, // waited for on switches/handovers; dropped on Clear
+            accepted_sends, // carried on ModelSwitch/McpRestart/FolderMove; dropped on Handover/Clear
+            always, // carried defensively (keep_native_always drains beforehand; dropped on FolderMove)
+            always_outside, // carried defensively (keep_native_always drains beforehand; dropped on FolderMove)
+            rules_changed: _, // dropped: recomputed for the replacement tab's folder & rules
+            switch, // carried on non-Clear replacements and synced onto next.session()
+            selection_invalid, // carried on non-Clear replacements and synced onto next.session()
+            opened: _, // dropped: next holds the destination endpoint
+            destinations, // carried when pending_switch is Some so Settings replacements invalidate it
+            switch_key, // carried on non-Clear replacements with switch
+            switch_sends, // carried on ModelSwitch/McpRestart/FolderMove; dropped on Handover/Clear
+            allow_mcp, // carried on same-folder replacements; dropped on FolderMove
+            mcp_waiting: _, // rebuilt for the destination folder on next
+            compact, // carried on ModelSwitch/McpRestart/FolderMove; dropped on Handover/Clear
+            session: _, // dropped: old session is closed by reopen_file/handover_to/Clear
+            opening_keys: _, // dropped: already protected on old session and merged into file redactor
+            pending_mcp: _, // rebuilt from current settings for destination folder on next
+            pending_search: _, // rebuilt from current settings on next
+            idle_since, // carried on ModelSwitch/McpRestart/FolderMove; dropped on Handover/Clear
+            compacted: _, // waited for on switches/handovers; dropped on Clear
+            compaction_outcome: _, // waited for on switches/handovers; dropped on Clear
+            notices: _, // carried on ModelSwitch/McpRestart via inherit_notices in native_pane_full_mode
         } = self;
 
         // Carry pending selection and invalid-selection gate under the unified switch -> session lock order.
-        let pending_switch = switch.lock().unwrap().take();
-        let pending_key = switch_key.lock().unwrap().take();
-        let old_destinations = pending_switch.as_ref().map(|_| destinations.lock().unwrap().clone());
-        let invalid = self.is_selection_invalid();
-        selection_invalid.store(false, Ordering::Release);
+        let (pending_switch, pending_key, old_destinations, invalid) = if matches!(kind, ReplaceKind::Clear) {
+            switch.lock().unwrap().take();
+            switch_key.lock().unwrap().take();
+            switch_sends.lock().unwrap().clear();
+            selection_invalid.store(false, Ordering::Release);
+            (None, None, None, false)
+        } else {
+            let pending_switch = switch.lock().unwrap().take();
+            let pending_key = switch_key.lock().unwrap().take();
+            let old_destinations = pending_switch.as_ref().map(|_| destinations.lock().unwrap().clone());
+            let invalid = self.is_selection_invalid();
+            selection_invalid.store(false, Ordering::Release);
+            (pending_switch, pending_key, old_destinations, invalid)
+        };
         let next_session = {
             let mut next_switch = next.switch.lock().unwrap();
             let slot = next.session.lock().unwrap();
@@ -212,6 +249,7 @@ impl Meter {
             next.selection_invalid.store(invalid, Ordering::Release);
             slot.upgrade()
         };
+        let next_version = next_session.as_ref().map(|s| s.version());
         if let Some(session) = next_session {
             if invalid {
                 session.selection_invalid(true);
@@ -236,7 +274,7 @@ impl Meter {
         match kind {
             ReplaceKind::ModelSwitch { reviewer } => {
                 if let Some(mut g) = goal.lock().unwrap().take() {
-                    g.switched(reviewer.map(|c| *c));
+                    g.switched(reviewer.map(|c| *c), next_version);
                     *next.goal.lock().unwrap() = Some(g);
                 }
                 *next.switch_sends.lock().unwrap() = std::mem::take(&mut *switch_sends.lock().unwrap())
@@ -245,6 +283,7 @@ impl Meter {
                     .collect();
                 next.accepted_sends.lock().unwrap().append(&mut *accepted_sends.lock().unwrap());
                 next.title_waits.store(title_waits.swap(false, Ordering::AcqRel), Ordering::Release);
+                next.suggest_waits.store(suggest_waits.swap(false, Ordering::AcqRel), Ordering::Release);
                 let usage = std::mem::take(&mut *writer.lock().unwrap());
                 if usage != Default::default() {
                     next.writer.lock().unwrap().add(usage);
@@ -256,7 +295,7 @@ impl Meter {
             ReplaceKind::McpRestart | ReplaceKind::FolderMove { .. } => {
                 *next.limit.lock().unwrap() = std::mem::take(&mut *limit.lock().unwrap());
                 if let Some(mut g) = goal.lock().unwrap().take() {
-                    g.switched(None);
+                    g.switched(None, next_version);
                     *next.goal.lock().unwrap() = Some(g);
                 }
                 *next.switch_sends.lock().unwrap() = std::mem::take(&mut *switch_sends.lock().unwrap())
@@ -265,6 +304,7 @@ impl Meter {
                     .collect();
                 next.accepted_sends.lock().unwrap().append(&mut *accepted_sends.lock().unwrap());
                 next.title_waits.store(title_waits.swap(false, Ordering::AcqRel), Ordering::Release);
+                next.suggest_waits.store(suggest_waits.swap(false, Ordering::AcqRel), Ordering::Release);
                 let usage = std::mem::take(&mut *writer.lock().unwrap());
                 if usage != Default::default() {
                     next.writer.lock().unwrap().add(usage);
@@ -273,7 +313,7 @@ impl Meter {
                 *next.idle_since.lock().unwrap() = *idle_since.lock().unwrap();
                 next.compact.store(compact.load(Ordering::Relaxed), Ordering::Relaxed);
             }
-            ReplaceKind::Handover => {}
+            ReplaceKind::Handover | ReplaceKind::Clear => {}
         }
     }
 
@@ -343,6 +383,36 @@ impl Meter {
         Some(session)
     }
 
+    /// Applies updated MCP servers to an open session, or queues them for a tab still opening so
+    /// its first request picks them up without losing the Settings edit.
+    pub(crate) fn update_mcp(
+        &self,
+        specs: Vec<claude_switch_agent::mcp::ServerSpec>,
+        waiting: Vec<(String, String, String)>,
+    ) -> bool {
+        let mut pending = self.pending_mcp.lock().unwrap();
+        let Some(session) = self.session() else {
+            *pending = Some((specs, waiting));
+            return false;
+        };
+        drop(pending);
+        let changed = session.update_mcp(specs);
+        *self.mcp_waiting.lock().unwrap() = Some(waiting);
+        changed
+    }
+
+    /// Applies an updated WebSearch provider to an open session, or queues it for a tab still
+    /// opening so its first request picks it up.
+    pub(crate) fn update_search(&self, search: Option<claude_switch_agent::tools::SearchProvider>) -> bool {
+        let mut pending = self.pending_search.lock().unwrap();
+        let Some(session) = self.session() else {
+            *pending = Some(search);
+            return false;
+        };
+        drop(pending);
+        session.update_search(search)
+    }
+
     pub(crate) fn session_at_rest(&self) -> bool {
         self.session()
             .is_some_and(|session| !session.is_running() && !session.is_asking() && !session.has_active_children())
@@ -389,16 +459,26 @@ pub const SUBAGENTS: &str = "subagents";
 pub const MCP: &str = "mcp";
 
 /// The built-in slash commands a native tab answers.
-pub const CLIENT_COMMANDS: &[&str] = &["model", "redo", "sessions", "undo"];
+pub const CLIENT_COMMANDS: &[&str] = &[
+    "clear",
+    "compact",
+    "context",
+    "effort",
+    "goal",
+    "model",
+    "new",
+    "permissions",
+    "redo",
+    "sessions",
+    "tasks",
+    "undo",
+];
 pub const BTW: &str = "btw";
 
 /// What a native tab says when asked for something only OpenCode does.
 pub const NOT_HERE: &str = "The native agent does not do that yet.";
 /// Said when `/compact` is taken: the summary is written with the handover writer in Settings.
 pub const COMPACTING: &str = "Writing a summary to compact this conversation, with the handover writer in Settings…";
-/// Said when a model is picked while calls of MCP servers run in the background.
-pub const WAITS_FOR_JOBS: &str =
-    "The model changes once the background calls in the Shells panel have ended: they would end with this session.";
 /// Said when a model is picked while a handover or compaction summary is being written.
 pub const WAITS_FOR_SUMMARY: &str = "The model changes once the summary finishes.";
 /// Said when a model is picked while only background subagents are still running.
@@ -467,6 +547,9 @@ struct Inner {
     selection_warning: bool,
     history_warning: bool,
     was_read_only: bool,
+    /// Lowered context window currently undergoing overflow compaction + retry; promoted to a
+    /// success notice only once the retried turn actually produces output or finishes cleanly.
+    pending_overflow_notice: Option<u64>,
     items: BTreeMap<ItemId, Item>,
     /// The conversation's version the items were built from; `None` before the first build.
     built: Option<u64>,
@@ -610,6 +693,31 @@ impl NativePort {
         self
     }
 
+    /// Carries the accumulated cost snapshot across an in-place model change so cost, writer
+    /// usage, and side-question totals survive even for unpersisted in-memory components.
+    pub fn with_context_cost(self, cost: crate::opencode_chat::panels::ContextUsage) -> Self {
+        {
+            let mut inner = self.inner.lock().unwrap();
+            let ctx = &mut inner.status.panels.context;
+            if cost.total_cost_nanos > ctx.total_cost_nanos {
+                ctx.total_cost_nanos = cost.total_cost_nanos;
+                ctx.root_cost_nanos = cost.root_cost_nanos;
+                ctx.descendant_cost_nanos = cost.descendant_cost_nanos;
+                ctx.descendant_count = cost.descendant_count;
+            }
+            if ctx.estimated.is_none() || cost.estimated == Some(true) {
+                ctx.estimated = cost.estimated;
+            }
+            if cost.writer != Default::default() {
+                ctx.writer = cost.writer;
+            }
+            ctx.side_tokens = cost.side_tokens;
+            ctx.side_cost_nanos = cost.side_cost_nanos;
+            inner.status_changed = true;
+        }
+        self
+    }
+
     pub fn new(
         session: Session,
         model: ModelRef,
@@ -619,9 +727,18 @@ impl NativePort {
     ) -> NativePort {
         let session = Arc::new(session);
         {
-            let mut pending = meter.opening_keys.lock().unwrap();
-            for key in pending.drain(..) {
+            let mut pending_keys = meter.opening_keys.lock().unwrap();
+            let mut pending_mcp = meter.pending_mcp.lock().unwrap();
+            let mut pending_search = meter.pending_search.lock().unwrap();
+            for key in pending_keys.drain(..) {
                 session.protect_key(&key);
+            }
+            if let Some((specs, waiting)) = pending_mcp.take() {
+                session.update_mcp(specs);
+                *meter.mcp_waiting.lock().unwrap() = Some(waiting);
+            }
+            if let Some(search) = pending_search.take() {
+                session.update_search(search);
             }
             let switch = meter.switch.lock().unwrap();
             let mut slot = meter.session.lock().unwrap();
@@ -655,6 +772,12 @@ impl NativePort {
         }
         status.client_commands = Some(CLIENT_COMMANDS);
         status.panels.context.limit = context_window;
+        let (recorded_cost_nanos, recorded_estimated) = session.recorded_cost();
+        if recorded_cost_nanos > 0 || recorded_estimated.is_some() {
+            status.panels.context.total_cost_nanos = recorded_cost_nanos;
+            status.panels.context.root_cost_nanos = recorded_cost_nanos;
+            status.panels.context.estimated = recorded_estimated;
+        }
         let home = session.claude_home().map(Path::to_path_buf);
         let rules_version = session.rules().version();
         let mut inner = Inner {
@@ -669,6 +792,7 @@ impl NativePort {
             selection_warning: false,
             history_warning: false,
             was_read_only,
+            pending_overflow_notice: None,
             items: BTreeMap::new(),
             built: None,
             built_running: false,
@@ -772,8 +896,26 @@ impl Inner {
         }
     }
 
+    fn record_extra_cost(&mut self, nanos: u64) {
+        if self.session.record_cost_nanos(nanos).is_err() {
+            self.status.panels.context.estimated = Some(false);
+            self.notice("Could not save extra session cost to history; reopened totals may be incomplete.");
+        }
+    }
+
     fn notice(&mut self, text: &str) {
         self.status.notice = Some(self.session.mask_text(text));
+        self.status_changed = true;
+    }
+
+    fn apply_window(&mut self, window: Option<u64>) {
+        self.context_window = window;
+        let context = &mut self.status.panels.context;
+        context.limit = window;
+        context.percent = match (context.tokens, window.filter(|w| *w > 0)) {
+            (Some(tokens), Some(w)) => Some(((100 * tokens) as f64 / w as f64).round() as u32),
+            _ => None,
+        };
         self.status_changed = true;
     }
 
@@ -864,16 +1006,20 @@ impl Inner {
         let idle = !self.session.is_running();
         let pictures =
             text.pictures.iter().filter_map(|p| Some((p.media_type.clone(), STANDARD.encode(p.bytes()?)))).collect();
-        let prompt = claude_switch_agent::Prompt { text: self.session.mask_text(&text.full), pictures };
+        let (masked_text, pastes) = match self.session.masked(&text.full) {
+            std::borrow::Cow::Borrowed(_) => (text.full.clone(), text.pastes.clone()),
+            std::borrow::Cow::Owned(clean) => (clean, Vec::new()),
+        };
+        let prompt = claude_switch_agent::Prompt { text: masked_text, pictures };
         let submission = if let Some(expected) = expected {
             self.session.prepare_action().and_then(|_| {
                 let boundary = self.session.undo_boundary();
                 confirmed_undo(boundary.as_ref().map(|b| &b.staged), expected, &self.session)
                     .map_err(ActionError::Undo)?;
-                self.send_as(&id, prompt, boundary.as_ref(), text.handover)
+                self.send_as(&id, prompt, pastes, boundary.as_ref(), text.handover)
             })
         } else {
-            self.send_as(&id, prompt, None, text.handover)
+            self.send_as(&id, prompt, pastes, None, text.handover)
         };
         // A preflight for undo can reload the file before the send is attempted.
         if matches!(submission, Ok(false)) || (submission.is_err() && self.session.has_submission(&id)) {
@@ -1447,7 +1593,10 @@ impl Inner {
                 self.status.session_check = Some(SessionCheck { request, target });
                 self.status_changed = true;
             }
-            Command::Slash { operation, id, name, text, .. } if name.eq_ignore_ascii_case(SUBAGENTS) => {
+            Command::Slash { operation, id, name, text, .. }
+            | Command::NativeSlash { operation, id, name, text, .. }
+                if name.eq_ignore_ascii_case(SUBAGENTS) =>
+            {
                 self.ack(operation);
                 let _ = id;
                 match text.trim().parse::<usize>() {
@@ -1465,21 +1614,17 @@ impl Inner {
                     }
                 }
             }
-            Command::Slash { operation, name, text, .. } if name.eq_ignore_ascii_case(MCP) => {
+            Command::Slash { operation, name, text, .. } | Command::NativeSlash { operation, name, text, .. }
+                if name.eq_ignore_ascii_case(MCP) =>
+            {
                 self.ack(operation);
                 self.mcp_command(text.trim());
             }
             Command::Slash { operation, id, name, text, raw } => {
-                match self.custom.iter().find(|c| c.name.eq_ignore_ascii_case(&name)) {
-                    Some(command) => {
-                        let prompt = claude_switch_agent::commands::expand(command, &text);
-                        self.ack(operation);
-                        if !self.status.outgoing.iter().any(|o| o.id == id) {
-                            self.send_text(id, prompt.into(), None);
-                        }
-                    }
-                    None => self.refuse(operation, &id, raw.into()),
-                }
+                self.dispatch_slash(operation, id, &name, &text, raw.into());
+            }
+            Command::NativeSlash { operation, id, name, text, prompt } => {
+                self.dispatch_slash(operation, id, &name, &text, prompt);
             }
             Command::Compact { operation, .. } => {
                 self.ack(operation);
@@ -1555,8 +1700,6 @@ impl Inner {
                     self.session.selection_invalid(false);
                     if self.session.is_running() || self.session.is_asking() {
                         self.notice(WAIT);
-                    } else if self.meter.has_running_calls() {
-                        self.notice(WAITS_FOR_JOBS);
                     } else if self.meter.writing.load(std::sync::atomic::Ordering::Acquire) {
                         self.notice(WAITS_FOR_SUMMARY);
                     } else if self.session.has_active_children() {
@@ -1570,10 +1713,7 @@ impl Inner {
                     self.meter.selection_invalid.store(false, std::sync::atomic::Ordering::Release);
                     self.session.switching(false);
                     self.session.selection_invalid(false);
-                    if matches!(
-                        self.status.notice.as_deref(),
-                        Some(WAIT | WAITS_FOR_JOBS | WAITS_FOR_SUMMARY | WAITS_FOR_CHILDREN)
-                    ) {
+                    if matches!(self.status.notice.as_deref(), Some(WAIT | WAITS_FOR_SUMMARY | WAITS_FOR_CHILDREN)) {
                         self.status.notice = None;
                         self.status_changed = true;
                     }
@@ -1605,19 +1745,40 @@ impl Inner {
         }
     }
 
+    /// Normalizes both `Command::Slash` and `Command::NativeSlash` onto the single `send_text`
+    /// submission gate so custom commands and skills share admission, checkpoints and attachments.
+    fn dispatch_slash(&mut self, operation: u64, id: String, name: &str, text: &str, mut prompt: PromptText) {
+        if let Some(command) = self.custom.iter().find(|c| c.name.eq_ignore_ascii_case(name)) {
+            prompt.full = claude_switch_agent::commands::expand(command, text);
+            prompt.pastes.clear();
+            self.ack(operation);
+            if !self.status.outgoing.iter().any(|o| o.id == id) {
+                self.send_text(id, prompt, None);
+            }
+        } else if self.session.skills().iter().any(|s| s.name.eq_ignore_ascii_case(name)) {
+            self.ack(operation);
+            if !self.status.outgoing.iter().any(|o| o.id == id) {
+                self.send_text(id, prompt, None);
+            }
+        } else {
+            self.refuse(operation, &id, prompt);
+        }
+    }
+
     /// A handover's first message goes in as one: its words release what a handover may, and it
     /// keeps the pane's id like any message.
     fn send_as(
         &self,
         id: &str,
         prompt: claude_switch_agent::Prompt,
+        pastes: Vec<std::ops::Range<usize>>,
         confirmed: Option<&claude_switch_agent::session::UndoBoundary>,
         handover: bool,
     ) -> Result<bool, claude_switch_agent::session::ActionError> {
         if handover {
-            self.session.try_send_handover_with_id(id.to_owned(), prompt, confirmed)
+            self.session.try_send_handover_with_id_and_pastes(id.to_owned(), prompt, pastes, confirmed)
         } else {
-            self.session.try_send_with_id(id.to_owned(), prompt, confirmed)
+            self.session.try_send_with_id_and_pastes(id.to_owned(), prompt, pastes, confirmed)
         }
     }
 
@@ -1665,12 +1826,23 @@ impl Inner {
     fn stop(&mut self) {
         self.meter.switch_sends.lock().unwrap().clear();
         self.meter.title_waits.store(false, std::sync::atomic::Ordering::Release);
+        self.meter.suggest_waits.store(false, std::sync::atomic::Ordering::Release);
+        if self.status.next_prompt.take().is_some() {
+            self.status_changed = true;
+        }
         self.meter.limit.lock().unwrap().clear();
         if let Some(goal) = self.meter.goal.lock().unwrap().as_mut() {
             goal.pause("Paused");
         }
+        self.meter.suggest_waits.store(false, std::sync::atomic::Ordering::Relaxed);
+        if self.status.next_prompt.take().is_some() {
+            self.status_changed = true;
+        }
         let active = self.session.is_running() || self.session.is_asking();
         self.session.stop();
+        if self.status.retry.take().is_some() {
+            self.status_changed = true;
+        }
         if active {
             self.status.run = RunState::Stopping;
             self.status_changed = true;
@@ -1688,9 +1860,29 @@ impl Inner {
 
     fn turn_event(&mut self, e: Event, loss: Option<claude_switch_agent::session::TurnLoss>) {
         match e {
-            Event::Text { message, text } => self.stream(message, text, false),
-            Event::Reasoning { message, text } => self.stream(message, text, true),
-            Event::ToolCall { .. } => {}
+            Event::Text { message, text } => {
+                if self.status.retry.take().is_some() {
+                    self.status_changed = true;
+                }
+                if let Some(window) = self.pending_overflow_notice.take() {
+                    self.notice(&format!(
+                        "Prompt exceeded the model's context limit: lowered the effective window to {} tokens, compacted, and continued.",
+                        comma_u64(window)
+                    ));
+                }
+                self.stream(message, text, false);
+            }
+            Event::Reasoning { message, text } => {
+                if self.status.retry.take().is_some() {
+                    self.status_changed = true;
+                }
+                self.stream(message, text, true);
+            }
+            Event::ToolCall { .. } => {
+                if self.status.retry.take().is_some() {
+                    self.status_changed = true;
+                }
+            }
             Event::ToolResult { id, .. } => {
                 let parent = self.session.id();
                 let before_asks = self.status.asks.len();
@@ -1708,8 +1900,24 @@ impl Inner {
                 self.status.outgoing.retain(|o| o.id != id);
                 self.status_changed = true;
             }
-            Event::Calling | Event::Retry(_) | Event::Declined { .. } => {}
+            Event::Retry(r) => {
+                let next = Some(crate::opencode_chat::types::RetryStatus { attempt: r.attempt, max: r.max });
+                if self.status.retry != next {
+                    self.status.retry = next;
+                    self.status_changed = true;
+                }
+            }
+            Event::Calling => {
+                self.meter.suggest_waits.store(false, std::sync::atomic::Ordering::Relaxed);
+                if self.status.next_prompt.take().is_some() {
+                    self.status_changed = true;
+                }
+            }
+            Event::Declined { .. } => {}
             Event::Usage(u) | Event::OtherUsage(u) => {
+                if matches!(e, Event::Usage(_)) && self.status.retry.take().is_some() {
+                    self.status_changed = true;
+                }
                 let context = &mut self.status.panels.context;
                 if matches!(e, Event::Usage(_)) {
                     let tokens = u.context(self.meter.tokens.load(std::sync::atomic::Ordering::Relaxed));
@@ -1734,17 +1942,29 @@ impl Inner {
                     });
                     context.step_model = self.status.model.clone();
                 }
-                // An estimate from the catalogue's prices; once one call is priced, the sum is.
+                // An estimate from the catalogue's prices; unpriced calls or failed persistence
+                // mark the displayed total incomplete (`Some(false)`).
                 let model = self.status.model.as_ref().map(|m| m.id.as_str()).unwrap_or_default();
+                let mut extra_cost = None;
                 match claude_switch_agent::probe::estimate_cost(self.session.catalogue(), model, &u) {
                     Some(usd) => {
                         let nanos = (usd * 1e9).round() as u64;
                         context.total_cost_nanos = context.total_cost_nanos.saturating_add(nanos);
                         context.root_cost_nanos = context.total_cost_nanos;
-                        context.estimated = Some(true);
+                        if context.estimated.is_none() {
+                            context.estimated = Some(true);
+                        }
+                        // Ordinary assistant turns already write their cost with the assistant
+                        // record; non-assistant usage (summaries, suggestions, rejected calls)
+                        // records its own.
+                        if matches!(e, Event::OtherUsage(_)) {
+                            extra_cost = Some(nanos);
+                        }
                     }
-                    None if context.estimated != Some(true) => context.estimated = Some(false),
-                    None => {}
+                    None => context.estimated = Some(false),
+                }
+                if let Some(nanos) = extra_cost {
+                    self.record_extra_cost(nanos);
                 }
                 self.status_changed = true;
             }
@@ -1769,7 +1989,39 @@ impl Inner {
                 self.status.title = Some(self.session.mask_text(&title));
                 self.status_changed = true;
             }
+            Event::NextPrompt(text) => {
+                if self.meter.prompt_suggestions.load(std::sync::atomic::Ordering::Relaxed)
+                    && self.status.run == RunState::Idle
+                {
+                    let next = Some(self.session.mask_text(&text));
+                    if self.status.next_prompt != next {
+                        self.status.next_prompt = next;
+                        self.status_changed = true;
+                    }
+                }
+            }
+            Event::ContextWindowLowered { window, version, .. } => {
+                if version >= self.meter.window_version.load(std::sync::atomic::Ordering::Acquire) {
+                    self.apply_window(Some(window));
+                    let mut slot = self.meter.lowered_window.lock().unwrap();
+                    let next = match *slot {
+                        Some((old_w, old_v)) if old_v == version => (old_w.min(window), version),
+                        Some((_, old_v)) if old_v > version => return,
+                        _ => (window, version),
+                    };
+                    *slot = Some(next);
+                    drop(slot);
+                    self.pending_overflow_notice = Some(window);
+                    self.notice(&format!(
+                        "Prompt exceeded the model's context limit: lowered the effective window to {} tokens, compacting and trying again.",
+                        comma_u64(window)
+                    ));
+                }
+            }
             Event::Idle(end) => {
+                if self.status.retry.take().is_some() {
+                    self.status_changed = true;
+                }
                 if let Some(goal) = self.meter.goal.lock().unwrap().as_mut() {
                     if end == End::TurnLimit && goal.active {
                         goal.at_limit(&self.session)
@@ -1817,23 +2069,41 @@ impl Inner {
                 };
                 let reason = match end {
                     End::Done => {
+                        if let Some(window) = self.pending_overflow_notice.take() {
+                            self.notice(&format!(
+                                "Prompt exceeded the model's context limit: lowered the effective window to {} tokens, compacted, and continued.",
+                                comma_u64(window)
+                            ));
+                        }
                         self.meter.title_waits.store(true, std::sync::atomic::Ordering::Release);
+                        if self.meter.prompt_suggestions.load(std::sync::atomic::Ordering::Relaxed) {
+                            self.meter.suggest_waits.store(true, std::sync::atomic::Ordering::Release);
+                        }
                         None
                     }
-                    End::Stopped => None,
+                    End::Stopped => {
+                        self.pending_overflow_notice = None;
+                        None
+                    }
                     End::TurnLimit => {
+                        self.pending_overflow_notice = None;
                         self.notice(&format!("{}. Send a message to go on.", self.session.budget_notice()));
                         None
                     }
-                    End::Failed { kind, message } => Some(match kind {
-                        Failure::Auth => "The gateway refused the key. Check it in Settings › Native agent.".to_owned(),
-                        Failure::ContextFull => CONTEXT_FULL.to_owned(),
-                        Failure::Exhausted => {
-                            self.exhausted(&message);
-                            "This account is out of usage for now.".to_owned()
-                        }
-                        Failure::Other => self.session.masked(&message).chars().take(300).collect(),
-                    }),
+                    End::Failed { kind, message } => {
+                        self.pending_overflow_notice = None;
+                        Some(match kind {
+                            Failure::Auth => {
+                                "The gateway refused the key. Check it in Settings › Native agent.".to_owned()
+                            }
+                            Failure::ContextFull => CONTEXT_FULL.to_owned(),
+                            Failure::Exhausted => {
+                                self.exhausted(&message);
+                                "This account is out of usage for now.".to_owned()
+                            }
+                            Failure::Other => self.session.masked(&message).chars().take(300).collect(),
+                        })
+                    }
                 };
                 if let Some(reason) = &reason {
                     self.notice(reason);
@@ -2118,6 +2388,7 @@ impl Inner {
             ctx.writer.add(writer);
             ctx.total_cost_nanos = ctx.total_cost_nanos.saturating_add(writer.cost_nanos);
             ctx.root_cost_nanos = ctx.root_cost_nanos.saturating_add(writer.cost_nanos);
+            self.record_extra_cost(writer.cost_nanos);
             self.status_changed = true;
         }
         // Another action may have refreshed a reader after taking over the file.
@@ -2142,8 +2413,23 @@ impl Inner {
             let context = &mut self.status.panels.context;
             context.total_cost_nanos = context.total_cost_nanos.saturating_add(extra);
             context.root_cost_nanos = context.root_cost_nanos.saturating_add(extra);
-            context.estimated = Some(true);
+            if context.estimated.is_none() {
+                context.estimated = Some(true);
+            }
+            self.record_extra_cost(extra);
             self.status_changed = true;
+        }
+        let window_override = self.meter.window_override.lock().unwrap().take();
+        if let Some(window) = window_override {
+            self.apply_window(window);
+        }
+        let mcp_waiting = self.meter.mcp_waiting.lock().unwrap().take();
+        if let Some(waiting) = mcp_waiting
+            && self.mcp_waiting != waiting
+        {
+            self.mcp_waiting = waiting;
+            self.mcp_panel();
+            self.load_commands();
         }
         let mut out = std::mem::take(&mut self.early);
         let compacted = self.meter.compacted.lock().unwrap().take();
@@ -2214,11 +2500,26 @@ impl Inner {
         self.advance_goal(
             !suspended && idle && self.status.run == RunState::Idle && self.status.native_limit.is_none(),
         );
+        if !self.meter.prompt_suggestions.load(std::sync::atomic::Ordering::Relaxed) {
+            self.meter.suggest_waits.store(false, std::sync::atomic::Ordering::Relaxed);
+            if self.status.next_prompt.take().is_some() {
+                self.status_changed = true;
+            }
+        }
         if !suspended
             && !self.goal_may_call()
             && self.meter.title_waits.swap(false, std::sync::atomic::Ordering::AcqRel)
         {
             self.session.name_itself();
+        }
+        if !suspended
+            && !invalid
+            && idle
+            && !self.goal_may_call()
+            && self.meter.prompt_suggestions.load(std::sync::atomic::Ordering::Relaxed)
+            && self.meter.suggest_waits.swap(false, std::sync::atomic::Ordering::AcqRel)
+        {
+            self.session.suggest_next_prompt();
         }
         let idle = idle
             && self.status.run == RunState::Idle
@@ -2418,6 +2719,11 @@ impl Inner {
                 .filter(|c| c.name != SUBAGENTS && c.name != MCP && !c.name.eq_ignore_ascii_case(BTW))
                 .map(|c| CommandInfo { name: c.name.clone(), description: c.description.clone() }),
         );
+        for skill in self.session.skills() {
+            if !infos.iter().any(|c| c.name.eq_ignore_ascii_case(&skill.name)) {
+                infos.push(CommandInfo { name: skill.name.clone(), description: skill.description.clone() });
+            }
+        }
         if infos != self.status.commands {
             self.status.commands = infos;
             self.status_changed = true;
@@ -2530,6 +2836,7 @@ impl Inner {
                     state,
                     ended,
                     script: false,
+                    is_call: s.is_call,
                     title: self.session.mask_text(&s.title),
                     started: Some(s.started_ms),
                 }
@@ -2862,7 +3169,7 @@ fn item(s: &Shown, running: bool) -> Item {
             text: text.clone(),
             // Undo goes to a prompt by its message id.
             uuid: s.message_id.clone(),
-            pastes: Vec::new(),
+            pastes: s.pastes.clone(),
             pictures: Vec::new(),
             synthetic: false,
             queued: false,
@@ -2910,6 +3217,18 @@ fn item(s: &Shown, running: bool) -> Item {
         }
     };
     Item { timestamp, kind }
+}
+
+fn comma_u64(n: u64) -> String {
+    let s = n.to_string();
+    let mut out = String::with_capacity(s.len() + s.len() / 3);
+    for (i, ch) in s.chars().enumerate() {
+        if i > 0 && (s.len() - i).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(ch);
+    }
+    out
 }
 
 #[cfg(test)]

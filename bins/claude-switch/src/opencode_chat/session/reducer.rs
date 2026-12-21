@@ -369,6 +369,7 @@ impl Conversation {
                 None if job.state.active() => result.push(Shell {
                     id: format!("job:{}:{}", job.script, job.id),
                     script: job.script,
+                    is_call: false,
                     title: if job.title.is_empty() {
                         if job.script { "Code Mode script" } else { "Shell" }.to_owned()
                     } else {
@@ -438,6 +439,7 @@ impl Conversation {
                             None => format!("part:{}", tool.id),
                         },
                         script,
+                        is_call: false,
                         title: short_chars(title, 140),
                         started,
                         state,

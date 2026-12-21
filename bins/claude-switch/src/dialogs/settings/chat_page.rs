@@ -102,7 +102,7 @@ pub(super) fn rows(st: &AppState) -> Vec<Row> {
     );
     rows.push(
         Row::toggle(SET_SUGGESTIONS, "Suggest the next prompt", prefs.prompt_suggestions)
-            .help("JSON tabs: Tab takes it. Never sent."),
+            .help("JSON and native tabs: Tab takes it. Never sent."),
     );
     rows.push(Row::header("Claude Code's menus"));
     rows.push(
@@ -185,6 +185,7 @@ pub(super) fn apply(st: &mut AppState, id: u32, value: Option<Value>) -> bool {
         // started yet starts as the setting is then (`stream_tab::spawn_now`).
         (SET_SUGGESTIONS, Some(Value::Bool(b))) => {
             prefs.prompt_suggestions = b;
+            st.set_native_prompt_suggestions(b);
             if !b {
                 for tab in &mut st.tabs.list {
                     if let Some(stream) = tab.stream.as_mut() {

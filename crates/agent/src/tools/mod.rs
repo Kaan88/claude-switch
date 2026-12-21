@@ -472,6 +472,28 @@ pub trait Handler: Send + Sync {
     }
 }
 
+#[derive(Clone)]
+struct ActiveSearch {
+    provider: search::SearchProvider,
+    tool: Tool,
+    handler: Arc<dyn Handler>,
+}
+
+/// Versioned snapshot of the live-reconfigurable tools (MCP servers and WebSearch) offered to the
+/// model for a single inference request.
+#[derive(Clone, Default)]
+struct OfferedSnapshot {
+    version: u64,
+    mcp: Vec<crate::mcp::OfferedServer>,
+    search: Option<ActiveSearch>,
+}
+
+#[derive(Clone)]
+enum BoundCall {
+    Mcp(Option<crate::mcp::OfferedServer>),
+    Search(Option<ActiveSearch>),
+}
+
 /// The tools as an oi-kit tool provider.
 pub struct Tools {
     pub(crate) cx: Arc<Context>,
@@ -488,6 +510,16 @@ pub struct Tools {
     handlers: Vec<Arc<dyn Handler>>,
     /// Whether Bash is offered, and the variables its commands run without.
     shell: Option<Vec<String>>,
+    /// Live WebSearch provider, updated from Settings on the next request without disturbing the
+    /// tool list when unchanged.
+    search: Mutex<Option<ActiveSearch>>,
+    /// Versioned tool snapshot captured right before each inference request.
+    offered: Mutex<OfferedSnapshot>,
+    /// Monotonic counter of offered snapshots on this tool provider.
+    snapshot_version: std::sync::atomic::AtomicU64,
+    /// Per-call binding recorded at approval time so execution runs on the exact server or search
+    /// provider the model was offered, even if Settings changes while an approval waits.
+    bound_calls: Mutex<std::collections::HashMap<String, BoundCall>>,
     definitions: Vec<Tool>,
 }
 
@@ -512,6 +544,10 @@ impl Tools {
             cx,
             handlers,
             shell,
+            search: Mutex::default(),
+            offered: Mutex::default(),
+            snapshot_version: std::sync::atomic::AtomicU64::new(0),
+            bound_calls: Mutex::default(),
             definitions,
             subagents: None,
             history_redactor: Default::default(),
@@ -599,18 +635,93 @@ impl Tools {
         self
     }
 
+    pub(crate) fn skills(&self) -> &[crate::skills::SkillFile] {
+        &self.skills
+    }
+
+    fn search_allowed(&self) -> bool {
+        self.only.as_ref().is_none_or(|o| o.iter().any(|n| n == search::NAME))
+            && !self.without.iter().any(|n| n == search::NAME)
+    }
+
     /// Adds WebSearch, after WebFetch, when Settings choose a search provider (M5 L9).
-    pub(crate) fn with_search(mut self, provider: Option<search::SearchProvider>) -> Tools {
-        let Some(provider) = provider else { return self };
-        if self.only.as_ref().is_some_and(|o| !o.iter().any(|n| n == search::NAME)) {
-            return self;
-        }
-        let handler = search::WebSearch(provider);
-        let Value::Object(schema) = handler.schema() else { unreachable!() };
-        let at = self.definitions.iter().position(|t| t.name == fetch::NAME).map_or(self.definitions.len(), |i| i + 1);
-        self.definitions.insert(at, Tool::new(search::NAME, handler.description(), Arc::new(schema)));
-        self.handlers.push(Arc::new(handler));
+    pub(crate) fn with_search(self, provider: Option<search::SearchProvider>) -> Tools {
+        self.set_search(provider);
         self
+    }
+
+    /// Updates WebSearch for the next request. Returns `false` when unchanged so the tool list
+    /// stays identical and the prompt cache holds.
+    pub(crate) fn set_search(&self, provider: Option<search::SearchProvider>) -> bool {
+        let provider = provider.filter(|_| self.search_allowed());
+        let mut slot = self.search.lock().unwrap();
+        if slot.as_ref().map(|s| &s.provider) == provider.as_ref() {
+            return false;
+        }
+        *slot = provider.map(|provider| {
+            let handler: Arc<dyn Handler> = Arc::new(search::WebSearch(provider.clone()));
+            let Value::Object(schema) = handler.schema() else { unreachable!("WebSearch schema is an object") };
+            let tool = Tool::new(search::NAME, handler.description(), Arc::new(schema));
+            ActiveSearch { provider, tool, handler }
+        });
+        true
+    }
+
+    fn base_definitions_with(&self, search: Option<&ActiveSearch>) -> Vec<Tool> {
+        let mut all = self.definitions.clone();
+        if self.search_allowed()
+            && let Some(active) = search
+        {
+            let at = all.iter().position(|t| t.name == fetch::NAME).map_or(all.len(), |i| i + 1);
+            all.insert(at, active.tool.clone());
+        }
+        all
+    }
+
+    fn base_definitions(&self) -> Vec<Tool> {
+        let search = self.search.lock().unwrap().clone();
+        self.base_definitions_with(search.as_ref())
+    }
+
+    /// Binds `call_id` to the exact MCP server or WebSearch provider that was offered to the model
+    /// in the inference that produced it, and returns `true` only when the call is an MCP quiet
+    /// tool whose server spec has NOT changed since it was offered.
+    pub(crate) fn bind_and_check_quiet(&self, call_id: &str, call_name: &str) -> bool {
+        let snap = self.offered.lock().unwrap().clone();
+        if call_name == search::NAME {
+            let search = if snap.version > 0 { snap.search } else { self.search.lock().unwrap().clone() };
+            self.bound_calls.lock().unwrap().insert(call_id.to_owned(), BoundCall::Search(search));
+            return false;
+        }
+        if call_name.starts_with(crate::mcp::PREFIX) {
+            let Some(mcp) = &self.mcp else {
+                return false;
+            };
+            let offered = if snap.version > 0 {
+                snap.mcp.into_iter().find(|s| s.tool_name(call_name).is_some())
+            } else {
+                mcp.snapshot().into_iter().find(|s| s.tool_name(call_name).is_some())
+            };
+            let quiet =
+                offered.as_ref().is_some_and(|s| s.is_quiet(call_name) && mcp.is_current(s.generation, &s.spec));
+            self.bound_calls.lock().unwrap().insert(call_id.to_owned(), BoundCall::Mcp(offered));
+            return quiet;
+        }
+        false
+    }
+
+    /// `(server_name, server_fingerprint)` pairs for the currently offered (or active) MCP
+    /// servers that have not changed since they were offered, used to verify persisted MCP grants.
+    pub(crate) fn active_server_fingerprints(&self) -> Option<Vec<(String, String)>> {
+        let mcp = self.mcp.as_ref()?;
+        let snap = self.offered.lock().unwrap().clone();
+        let list = if snap.version > 0 { snap.mcp } else { mcp.snapshot() };
+        Some(
+            list.into_iter()
+                .filter(|s| mcp.is_current(s.generation, &s.spec))
+                .map(|s| (s.spec.name.clone(), s.spec.fingerprint()))
+                .collect(),
+        )
     }
 
     /// Adds the MCP servers' tools, which come after the session's own.
@@ -623,6 +734,9 @@ impl Tools {
     pub(crate) fn without(mut self, names: &[String]) -> Tools {
         self.definitions.retain(|t| !names.iter().any(|n| *n == t.name));
         self.without = names.to_vec();
+        if !self.search_allowed() {
+            *self.search.lock().unwrap() = None;
+        }
         self
     }
 
@@ -631,23 +745,30 @@ impl Tools {
     }
 
     pub fn names(&self) -> Vec<String> {
-        self.definitions.iter().map(|t| t.name.to_string()).collect()
+        self.base_definitions().into_iter().map(|t| t.name.to_string()).collect()
     }
 }
 
 #[async_trait]
 impl ToolProvider<Loaded> for Tools {
     async fn tools(&self, _session: &Loaded) -> Result<Vec<Tool>> {
-        let mut all = self.definitions.clone();
         if let Some(mcp) = &self.mcp {
-            // The first call starts the servers; the list is the same from then on. A server keeps
-            // its instructions when the first of its tools as listed is held back.
+            // Starts any pending servers; already-started servers and unchanged settings leave
+            // the tool list identical from turn to turn. A server keeps its instructions when the
+            // first of its tools as listed is held back.
             mcp.start().await;
+        }
+        let search = if self.search_allowed() { self.search.lock().unwrap().clone() } else { None };
+        let mcp_snap = self.mcp.as_ref().map(|m| m.snapshot()).unwrap_or_default();
+        let version = self.snapshot_version.fetch_add(1, std::sync::atomic::Ordering::AcqRel) + 1;
+        *self.offered.lock().unwrap() = OfferedSnapshot { version, mcp: mcp_snap.clone(), search: search.clone() };
+        let mut all = self.base_definitions_with(search.as_ref());
+        if self.mcp.is_some() {
             let offered = |name: &str| {
                 self.only.as_ref().is_none_or(|o| o.iter().any(|n| n == name))
                     && !self.without.iter().any(|n| n == name)
             };
-            all.extend(mcp.tools(offered));
+            all.extend(crate::mcp::Mcp::offered_tools(&mcp_snap, offered));
         }
         Ok(all)
     }
@@ -698,7 +819,31 @@ impl ToolProvider<Loaded> for Tools {
             && let Some(mcp) = &self.mcp
         {
             let shells = self.cx.wake.then_some(&self.cx.shells);
-            return Ok(mcp.call(&call.name, call.arguments, request_id, shells, session).await);
+            let bound = self.bound_calls.lock().unwrap().remove(request_id);
+            return Ok(match bound {
+                Some(BoundCall::Mcp(Some(server))) => {
+                    mcp.call_bound(&server, &call.name, call.arguments, request_id, shells, session).await
+                }
+                Some(BoundCall::Mcp(None)) => {
+                    CallToolResult::error(vec![ContentBlock::text(format!("No MCP tool named {}.", call.name))])
+                }
+                _ => {
+                    let snap = self.offered.lock().unwrap().clone();
+                    if snap.version > 0 {
+                        match snap.mcp.into_iter().find(|s| s.tool_name(&call.name).is_some()) {
+                            Some(server) => {
+                                mcp.call_bound(&server, &call.name, call.arguments, request_id, shells, session).await
+                            }
+                            None => CallToolResult::error(vec![ContentBlock::text(format!(
+                                "No MCP tool named {}.",
+                                call.name
+                            ))]),
+                        }
+                    } else {
+                        mcp.call(&call.name, call.arguments, request_id, shells, session).await
+                    }
+                }
+            });
         }
         if call.name == crate::skills::NAME && !self.skills.is_empty() {
             let input = call.arguments.unwrap_or_default();
@@ -724,7 +869,22 @@ impl ToolProvider<Loaded> for Tools {
             use oi_kit_agent::machine::MachineSession as _;
             self.cx.set_anchor(last_prompt(session.conversation()));
         }
-        let Some(handler) = self.handlers.iter().find(|h| h.name() == call.name).cloned() else {
+        let handler = if call.name == search::NAME && self.search_allowed() {
+            match self.bound_calls.lock().unwrap().remove(request_id) {
+                Some(BoundCall::Search(active)) => active.map(|s| s.handler),
+                _ => {
+                    let snap = self.offered.lock().unwrap().clone();
+                    if snap.version > 0 {
+                        snap.search.map(|s| s.handler)
+                    } else {
+                        self.search.lock().unwrap().as_ref().map(|s| s.handler.clone())
+                    }
+                }
+            }
+        } else {
+            self.handlers.iter().find(|h| h.name() == call.name).cloned()
+        };
+        let Some(handler) = handler else {
             return Ok(CallToolResult::error(vec![ContentBlock::text(format!("No tool named {}.", call.name))]));
         };
         let cx = self.cx.clone();

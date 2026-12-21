@@ -44,6 +44,13 @@ pub enum Event {
     Woke,
     /// The session's title, once the model has named it (`Session::name_itself`).
     Title(String),
+    /// One suggested next prompt after a completed turn (`Session::suggest_next_prompt`).
+    NextPrompt(String),
+    /// The endpoint rejected a request as longer than the model's context window, so Switch
+    /// lowered the effective window for this model and is compacting to try again.
+    /// `version` is the window-edit version observed when the refused request started, so the host
+    /// can ignore stale events after a newer user edit in Settings.
+    ContextWindowLowered { window: u64, previous: Option<u64>, version: u64 },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -211,6 +218,7 @@ pub(crate) fn end_of(last: Option<&Message>) -> End {
         MessageErrorKind::CreditsExhausted | MessageErrorKind::ResourceExhausted => Failure::Exhausted,
         // oi-kit gives a 429 that outlasted its retries no kind of its own; its text names it.
         MessageErrorKind::Other if text.contains("Rate limit exceeded") => Failure::Exhausted,
+        MessageErrorKind::Other if crate::compaction::overflow::is_context_too_long_text(&text) => Failure::ContextFull,
         MessageErrorKind::Other => Failure::Other,
     };
     End::Failed { kind, message: text }

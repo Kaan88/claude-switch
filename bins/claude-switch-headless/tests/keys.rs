@@ -1,6 +1,8 @@
 //! The headless binary's key: the saved one at its address, through the one function the window's
 //! tabs use, never another address's and never as the record it is kept as.
 
+#![cfg(not(target_os = "macos"))]
+
 mod common;
 
 use claude_switch_agent::fake::FakeModel;
@@ -14,11 +16,7 @@ const SAVED: &str = "sk-headless-saved-key-000001";
 
 /// The folders the job reads, as the test process names them.
 fn roots_of(place: &Place) -> Roots {
-    #[cfg(target_os = "macos")]
-    let appdata = place.home.join("Library").join("Application Support");
-    #[cfg(not(target_os = "macos"))]
-    let appdata = place.home.clone();
-    Roots { home: place.home.clone(), appdata }
+    Roots { home: place.home.clone(), appdata: place.home.clone() }
 }
 
 /// Settings with one endpoint of the user's own, `name`, at `url`.
@@ -42,7 +40,6 @@ fn job(place: &Place, name: &str, prompt: &str) -> common::Ended {
 
 /// A saved key goes to the address it was saved for, as it was typed: not to another address the
 /// endpoint is moved to, and not as the record a key saved before addresses were bound is.
-#[cfg(not(target_os = "macos"))]
 #[test]
 fn a_saved_key_is_used_at_its_own_address_only() {
     let place = Place::new("saved-key");

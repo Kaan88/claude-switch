@@ -20,6 +20,8 @@ pub struct Shown {
     pub kind: ShownKind,
     /// A prompt's pictures: media type and base64 data, in the order sent.
     pub pictures: Vec<(String, String)>,
+    /// Byte ranges in a prompt's text that came from pasted-text cards.
+    pub pastes: Vec<std::ops::Range<usize>>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -80,6 +82,7 @@ pub fn shown(conversation: &Conversation) -> Vec<Shown> {
                 created: message.created,
                 kind: ShownKind::Compacted(message.as_concat_text()),
                 pictures: Vec::new(),
+                pastes: Vec::new(),
             });
             continue;
         }
@@ -95,6 +98,7 @@ pub fn shown(conversation: &Conversation) -> Vec<Shown> {
                 created: message.created,
                 kind: ShownKind::Background(text),
                 pictures: Vec::new(),
+                pastes: Vec::new(),
                 inherited: crate::history::inherited(message),
             }));
             continue;
@@ -115,7 +119,9 @@ pub fn shown(conversation: &Conversation) -> Vec<Shown> {
                 first.get_or_insert(j);
             }
             if let Some(j) = first {
-                let kind = ShownKind::Prompt(text.join("\n"));
+                let prompt_text = text.join("\n");
+                let pastes = crate::history::pastes(message, &prompt_text);
+                let kind = ShownKind::Prompt(prompt_text);
                 out.push(Shown {
                     message: i,
                     block: j,
@@ -124,6 +130,7 @@ pub fn shown(conversation: &Conversation) -> Vec<Shown> {
                     created: message.created,
                     kind,
                     pictures,
+                    pastes,
                 });
             }
         }
@@ -154,6 +161,7 @@ pub fn shown(conversation: &Conversation) -> Vec<Shown> {
                 created: message.created,
                 kind,
                 pictures: Vec::new(),
+                pastes: Vec::new(),
             });
         }
     }

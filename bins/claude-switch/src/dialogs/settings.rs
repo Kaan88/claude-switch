@@ -726,7 +726,10 @@ fn settings_outcome(st: &mut AppState, o: Outcome) {
         return;
     }
     match o {
-        Outcome::Closed => st.dialog = None,
+        Outcome::Closed => {
+            st.flush_native_window_edits();
+            st.dialog = None;
+        }
         Outcome::Changed { id: SET_BUILD_FOLDERS, value: Value::Text(text) } if !st.config_damaged => {
             // Saved as typed; the page is not rebuilt, so the field keeps its caret.
             st.config.build_folders = build_folders(&text);

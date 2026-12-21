@@ -630,8 +630,14 @@ conversation search, search by meaning, Quick Switcher, and command palette rega
 
 - Each turn goes to the tab's endpoint. The header for claude-workers' gateway goes only to your own
   endpoints, never to a provider of the list.
-- Picture attachments use image parts. A path in message text stays text. Models known to take
-  only text get an image omission marker in replayed history.
+- Picture attachments use image parts. Non-image files and folders attached via drag-and-drop or
+  **Attach…** are inserted as path references in message text. Models known to take only text get
+  an image omission marker in replayed history.
+- Pasted-text cards keep their byte ranges in the message's metadata on disk so they stay cards
+  after sending and after reopening a conversation.
+- When **Suggest the next prompt** is enabled in Settings › Chat, a completed idle turn makes one
+  tool-free request to suggest a follow-up prompt (accepted with **Tab** or click, never sent on
+  its own).
 - Goal reviews use the selected reviewer model on the tab’s endpoint.
 - WebFetch fetches the address the model asks for, after you allow it.
 - WebSearch sends the query to your search provider, after you allow it.

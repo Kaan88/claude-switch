@@ -1,5 +1,6 @@
 //! The normal Handover is always safe for the configured outside writer.
 //! Only the verified native destination may substitute a private transcript.
+use std::collections::VecDeque;
 use std::ops::Deref;
 use std::sync::Arc;
 
@@ -19,6 +20,11 @@ pub(super) const TOO_LARGE: &str =
     "The conversation still exceeds the model's context window after compaction and one retry.";
 pub(super) const PART_FAILED: &str =
     "A summary part returned no usable fields after two attempts. The conversation is saved.";
+/// Maximum total provider requests allowed across one summary recovery (cached-prefix attempt,
+/// part summaries, splits of refused ranges, thin retries and final consolidation).
+const MAX_RECOVERY_REQUESTS: u32 = 24;
+const MAX_SPLIT_DEPTH: u8 = 4;
+const MIN_SPLIT_CHARS: usize = 512;
 
 /// The text may contain material approved only for the session's own destination.
 #[derive(Clone)]
@@ -210,6 +216,8 @@ Focus for this summary: {focus}"
         let window = crate::config::effective_window(self.source.window());
         let (limit, _) = self.checkpoint_limits()?;
         let reserve = (window / 4).clamp(1, 4096) as i32;
+        // Single request budget shared across cached-prefix attempt, splitting, retries and consolidation.
+        let recovery_calls = std::cell::Cell::new(0u32);
         let ask =
             |model: &ModelConfig, system: &str, messages: &[Message], tools: &[Tool], text: &str, retry_thin: bool| {
                 if stopped() {
@@ -225,6 +233,11 @@ Focus for this summary: {focus}"
                     model.clone()
                 };
                 for retry in [false, true] {
+                    let used = recovery_calls.get();
+                    if used >= MAX_RECOVERY_REQUESTS {
+                        return Err(ProviderError::RequestFailed(TOO_LARGE.into()));
+                    }
+                    recovery_calls.set(used + 1);
                     let text = if retry {
                         format!(
                             "{RETRY}
@@ -311,7 +324,7 @@ Focus for this summary: {focus}"
             if size + reserve as u64 <= window {
                 match ask(&request.model, &request.system, &messages, &request.tools, &prompt, true) {
                     Ok(summary) => return finish(summary),
-                    Err(ProviderError::ContextLengthExceeded(_)) => {}
+                    Err(e) if super::overflow::is_provider_context_too_long(&e) => {}
                     Err(e) => return Err(redact.debug_text(&e.to_string())),
                 }
             }
@@ -322,23 +335,57 @@ Focus for this summary: {focus}"
             .checked_sub(prompt.len() + RETRY.len() + system.len() + 128)
             .filter(|n| *n >= 4)
             .ok_or("The model's window is too small for a summary request.")?;
-        let mut summaries = Vec::new();
         let view = projected(&self.source.history, self.point, &redact);
         let visible = view.as_ref().unwrap_or(&self.source.history).agent_visible_messages();
-        for part in parts(&visible, &redact, budget) {
+        let mut queue: VecDeque<(String, u8)> = parts(&visible, &redact, budget).into_iter().map(|p| (p, 0)).collect();
+        let mut summaries = Vec::new();
+        while let Some((part, depth)) = queue.pop_front() {
             let text = format!(
                 "{prompt}
 
 Conversation excerpt:
 {part}"
             );
-            let summary = ask(&capture.client.model, system, &[], &[], &text, true)
-                .map_err(|e| redact.debug_text(&e.to_string()))?
-                .ok_or(PART_FAILED)?;
-            summaries.push(summary);
+            match ask(&capture.client.model, system, &[], &[], &text, true) {
+                Ok(Some(summary)) => summaries.push(summary),
+                Ok(None) => return Err(PART_FAILED.into()),
+                Err(e) if depth < MAX_SPLIT_DEPTH && super::overflow::is_provider_context_too_long(&e) => {
+                    let Some((left, right)) = split_chunk(&part) else {
+                        return Err(TOO_LARGE.into());
+                    };
+                    // Split only the refused range; keep all earlier paid summaries intact and
+                    // preserve chronological order by pushing right then left onto the front.
+                    queue.push_front((right, depth + 1));
+                    queue.push_front((left, depth + 1));
+                }
+                Err(e) => return Err(redact.debug_text(&e.to_string())),
+            }
         }
         finish(combine_parts(summaries))
     }
+}
+
+/// Splits an oversized excerpt into two non-empty UTF-8 chunks near its midpoint (preferring a
+/// line break so evidence lines stay intact). Returns `None` if too small to split further.
+fn split_chunk(text: &str) -> Option<(String, String)> {
+    if text.len() < MIN_SPLIT_CHARS {
+        return None;
+    }
+    let mid = text.floor_char_boundary(text.len() / 2);
+    let quarter = text.len() / 4;
+    let at = text[quarter..=mid]
+        .rfind('\n')
+        .map(|i| quarter + i + 1)
+        .or_else(|| text[mid..text.len() - quarter].find('\n').map(|i| mid + i + 1))
+        .unwrap_or(mid);
+    if at == 0 || at >= text.len() || !text.is_char_boundary(at) {
+        return None;
+    }
+    let (left, right) = (&text[..at], &text[at..]);
+    if left.trim().is_empty() || right.trim().is_empty() {
+        return None;
+    }
+    Some((left.to_owned(), right.to_owned()))
 }
 
 // The body follows the transcript. Findings are newest first because carry evicts from the end.

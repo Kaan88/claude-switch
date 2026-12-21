@@ -130,6 +130,7 @@ pub struct Rules {
     /// (`mcp__server`); the headless binary's `--allowedTools`. Never commands, Write or Edit,
     /// which have rules of their own.
     pub tools: Vec<String>,
+    /// Allow all non-dangerous tools in this folder without asking.
     pub all_tools: bool,
     pub shell: bool,
     /// `(server_name, server_fingerprint)` grants (B20).

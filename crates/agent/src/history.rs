@@ -22,6 +22,46 @@ use serde_json::{Value, json};
 /// Our own record type: hidden messages and changes to earlier messages.
 pub const OWN_TYPE: &str = "native-agent";
 const FORK_PREFIX: &str = "fork-prefix";
+const PASTES: &str = "switch-pastes";
+
+pub(crate) fn set_pastes(message: &mut Message, text_len: usize, pastes: &[std::ops::Range<usize>]) {
+    let mut valid: Vec<[usize; 2]> = Vec::new();
+    let mut prev_end = 0;
+    for r in pastes {
+        if r.start >= prev_end && r.start < r.end && r.end <= text_len {
+            valid.push([r.start, r.end]);
+            prev_end = r.end;
+        }
+    }
+    if !valid.is_empty() {
+        message.metadata.set_operation_note(PASTES, "ranges", json!(valid));
+    }
+}
+
+pub(crate) fn pastes(message: &Message, text: &str) -> Vec<std::ops::Range<usize>> {
+    let Some(list) = message.metadata.operation_note(PASTES, "ranges").and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    let mut out = Vec::with_capacity(list.len());
+    let mut prev_end = 0;
+    for pair in list {
+        let Some(arr) = pair.as_array() else { continue };
+        let (Some(start), Some(end)) = (arr.first().and_then(Value::as_u64), arr.get(1).and_then(Value::as_u64)) else {
+            continue;
+        };
+        let (start, end) = (start as usize, end as usize);
+        if start >= prev_end
+            && start < end
+            && end <= text.len()
+            && text.is_char_boundary(start)
+            && text.is_char_boundary(end)
+        {
+            out.push(start..end);
+            prev_end = end;
+        }
+    }
+    out
+}
 
 pub(crate) fn mark_fork_prefix(conversation: &mut Conversation) {
     for message in conversation.messages_mut() {
@@ -58,6 +98,8 @@ pub struct History {
     session_id: String,
     cwd: String,
     model: String,
+    catalogue: Mutex<String>,
+    cost: Mutex<RecordedCost>,
     endpoint_name: Option<String>,
     endpoint_id: Option<String>,
     state: Mutex<State>,
@@ -71,6 +113,14 @@ pub struct History {
     /// Writing a record that holds this fails, for tests.
     #[cfg(any(test, feature = "fake"))]
     pub(crate) broken: Mutex<Option<String>>,
+}
+
+#[derive(Default, Clone)]
+struct RecordedCost {
+    nanos: u64,
+    estimated: bool,
+    /// Assistant usage records written before `native_cost_tracked` was stored.
+    legacy: Vec<(String, crate::Usage)>,
 }
 
 struct State {
@@ -354,6 +404,7 @@ impl FileEnd {
             let bookkeeping = (matches!(record["op"].as_str(), Some("note" | "told" | "untold"))
                 && parse(&record).is_some())
                 || (record["op"] == "work" && record["item"].is_object())
+                || (record["op"] == "cost" && record["nanos"].is_u64())
                 || (record["op"] == "initial-environment" && record["date"].is_string());
             let harmless = matches!(record["type"].as_str(), Some("ai-title" | "custom-title"))
                 || (record["type"] == OWN_TYPE
@@ -735,7 +786,7 @@ impl History {
                 }
                 // The live ledger is not the conversation's: the fork starts none of the source's
                 // work and is told of none, as it goes on in the source.
-                if record["op"] == "work" {
+                if record["op"] == "work" || record["op"] == "cost" {
                     continue;
                 }
                 // A replacement counts only at the byte it was written for. Read as it was here,
@@ -885,7 +936,7 @@ impl History {
         let mut users = 0;
         let mut calls = [0; 4];
         let mut digest = ring::digest::Context::new(&ring::digest::SHA256);
-        let LoadedHistory { conversation, environment, parent, submissions, title, complete, uncounted, told } =
+        let LoadedHistory { conversation, environment, parent, submissions, title, complete, uncounted, told, cost } =
             read(&mut file, &mut work, &mut users, &mut calls, &mut digest, path, active)?;
         // The time of what was read, only if it did not move while it was read.
         let modified = before.filter(|b| file.metadata().and_then(|m| m.modified()).ok() == Some(*b));
@@ -916,6 +967,8 @@ impl History {
             session_id: session_id.into(),
             cwd: cwd.to_string_lossy().into_owned(),
             model: model.into(),
+            catalogue: Mutex::new(String::new()),
+            cost: Mutex::new(cost),
             endpoint_name: None,
             endpoint_id: None,
             state: Mutex::new(state),
@@ -996,6 +1049,7 @@ impl History {
         *old = history.state.into_inner().unwrap();
         *self.title.lock().unwrap() = history.title.into_inner().unwrap();
         *self.told.lock().unwrap() = history.told.into_inner().unwrap();
+        *self.cost.lock().unwrap() = history.cost.into_inner().unwrap();
         Ok(Some(conversation))
     }
 
@@ -1032,6 +1086,56 @@ impl History {
 
     pub(crate) fn close_writer(&self) {
         self.state.lock().unwrap().writer = Writer::Closed;
+    }
+
+    pub(crate) fn set_catalogue(&self, catalogue: &str) {
+        let mut slot = self.catalogue.lock().unwrap();
+        slot.clear();
+        slot.push_str(catalogue);
+    }
+
+    /// Appends extra estimated cost (summary writer, goal reviewer, subagent, side question) so
+    /// the session's cumulative cost survives model changes and reopens.
+    pub fn record_cost(&self, nanos: u64) -> io::Result<()> {
+        if nanos == 0 {
+            return Ok(());
+        }
+        let record = json!({
+            "type": OWN_TYPE,
+            "op": "cost",
+            "nanos": nanos,
+            "sessionId": self.session_id,
+            "timestamp": now(),
+        });
+        let mut state = self.state.lock().unwrap();
+        self.write(&mut state, record, false)?;
+        let mut cost = self.cost.lock().unwrap();
+        cost.nanos = cost.nanos.saturating_add(nanos);
+        cost.estimated = true;
+        Ok(())
+    }
+
+    /// Cumulative cost persisted in this session's journal. Legacy assistant records written
+    /// before `native_cost_tracked` was stored are priced against `fallback_catalogue`.
+    pub fn recorded_cost(&self, fallback_catalogue: &str) -> (u64, Option<bool>) {
+        let cost = self.cost.lock().unwrap();
+        let mut total = cost.nanos;
+        let mut any_priced = cost.estimated;
+        let any_usage = cost.estimated || !cost.legacy.is_empty();
+        for (model, usage) in &cost.legacy {
+            if let Some(usd) = crate::probe::estimate_cost(fallback_catalogue, model, usage) {
+                total = total.saturating_add((usd * 1e9).round() as u64);
+                any_priced = true;
+            }
+        }
+        let estimated = if any_priced {
+            Some(true)
+        } else if any_usage {
+            Some(false)
+        } else {
+            None
+        };
+        (total, estimated)
     }
 
     pub(crate) fn with_endpoint(mut self, name: Option<String>, id: Option<String>) -> Self {
@@ -1297,10 +1401,16 @@ impl History {
             record
         });
         let record = self.record(message, usage, &uuid, first.as_deref().or(state.parent.as_deref()));
+        let recorded_nanos = record["native_cost_nanos"].as_u64();
         self.write_prefixed(&mut state, prefix, record, message.is_compaction_summary())?;
         state.parent = Some(uuid);
         if let Some(id) = submission_id(message) {
             state.submissions.insert(id.to_owned());
+        }
+        if let Some(nanos) = recorded_nanos {
+            let mut cost = self.cost.lock().unwrap();
+            cost.nanos = cost.nanos.saturating_add(nanos);
+            cost.estimated = true;
         }
         Ok(())
     }
@@ -1334,7 +1444,7 @@ impl History {
     }
 
     fn record(&self, message: &Message, usage: Option<&ProviderUsage>, uuid: &str, parent: Option<&str>) -> Value {
-        format_record(
+        let mut record = format_record(
             &self.session_id,
             &self.cwd,
             &self.model,
@@ -1344,7 +1454,22 @@ impl History {
             usage,
             uuid,
             parent,
-        )
+        );
+        if message.role == Role::Assistant
+            && message.metadata.user_visible
+            && message.metadata.agent_visible
+            && let Some(u) = usage.filter(|u| crate::event::counted(u))
+        {
+            let catalogue = self.catalogue.lock().unwrap().clone();
+            if !catalogue.is_empty() {
+                record["native_cost_tracked"] = json!(true);
+                let u = crate::Usage::from_provider(u, 1);
+                if let Some(usd) = crate::probe::estimate_cost(&catalogue, &self.model, &u) {
+                    record["native_cost_nanos"] = json!((usd * 1e9).round() as u64);
+                }
+            }
+        }
+        record
     }
 }
 
@@ -1617,6 +1742,7 @@ struct LoadedHistory {
     uncounted: u32,
     /// The notices about instruction files shown before, by their keys.
     told: Vec<String>,
+    cost: RecordedCost,
 }
 
 pub(crate) fn submission_id(message: &Message) -> Option<&str> {
@@ -1707,6 +1833,7 @@ fn read<R: Read + Seek>(
     let mut offset = 0;
     let mut understood = true;
     let mut told: Vec<String> = Vec::new();
+    let mut cost = RecordedCost::default();
     loop {
         line.clear();
         let start = offset;
@@ -1763,6 +1890,13 @@ fn read<R: Read + Seek>(
             work.push(item);
             continue;
         }
+        if record["type"] == OWN_TYPE && record["op"] == "cost" {
+            if let Some(nanos) = record["nanos"].as_u64() {
+                cost.nanos = cost.nanos.saturating_add(nanos);
+                cost.estimated = true;
+            }
+            continue;
+        }
         if record["type"] == OWN_TYPE && record["op"] == "told" {
             told.extend(record["keys"].as_array().into_iter().flatten().filter_map(|k| Some(k.as_str()?.to_owned())));
         }
@@ -1799,6 +1933,17 @@ fn read<R: Read + Seek>(
                             .iter()
                             .any(|field| usage[field].as_i64().is_some_and(|n| n > 0)),
                 );
+                if record["type"] == "assistant" {
+                    if let Some(nanos) = record["native_cost_nanos"].as_u64() {
+                        cost.nanos = cost.nanos.saturating_add(nanos);
+                        cost.estimated = true;
+                    } else if record["native_cost_tracked"].as_bool() != Some(true)
+                        && let Some(parsed) = parse_claude_usage(usage)
+                        && let Some(model) = record["message"]["model"].as_str()
+                    {
+                        cost.legacy.push((model.to_owned(), parsed));
+                    }
+                }
             }
             // An undo made final: the message it names and what follows are gone for good.
             Some(Line::Cut(id)) => {
@@ -1869,7 +2014,21 @@ fn read<R: Read + Seek>(
         complete: understood,
         uncounted,
         told,
+        cost,
     })
+}
+
+fn parse_claude_usage(usage: &Value) -> Option<crate::Usage> {
+    if !usage.is_object() {
+        return None;
+    }
+    let u = |k: &str| usage[k].as_i64().map(|v| v.max(0) as u64);
+    let uncached = u("input_tokens").unwrap_or(0);
+    let output = u("output_tokens").unwrap_or(0);
+    let cache_read = u("cache_read_input_tokens");
+    let cache_write = u("cache_creation_input_tokens");
+    let input = uncached.saturating_add(cache_read.unwrap_or(0)).saturating_add(cache_write.unwrap_or(0));
+    (input > 0 || output > 0).then_some(crate::Usage { input, output, cache_read, cache_write, calls: 1 })
 }
 /// Of the current turn's model calls, how many came without a count since the last one that had a
 /// count; `counted` says of each message whether its answer kept one. The gateway gives zeros for

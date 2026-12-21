@@ -381,6 +381,8 @@ pub struct AppState {
     pub(crate) unread_tab: Option<u64>,
     /// The workers bridge's jobs (the Workers tab).
     pub workers: crate::workers_tab::WorkersTab,
+    /// Direct per-job reader (`bridge::Watch`) for verified worker launches of active Claude goals.
+    pub(crate) goal_jobs: crate::view::chat::goal::GoalJobWatch,
     /// A test call to OpenCode or claude-workers before Switch relies on it (`helpers_offer`).
     pub helper_probes: Vec<crate::helpers_offer::Probe>,
     /// Settings › Workers' tests, by worker.
@@ -429,6 +431,12 @@ pub struct AppState {
     pub native_page: crate::dialogs::NativeRead,
     /// The open native agent tabs' meters and handovers (`native_chat_tab`).
     pub(crate) native_lives: crate::native_chat_tab::Lives,
+    /// Cached search provider key `(provider_name, key_env, key)` so editing URLs or unrelated
+    /// settings does not repeatedly read the OS credential store on the UI thread.
+    pub(crate) search_key_cache: Option<(String, Option<String>, Option<String>)>,
+    /// Pane UI state (composer undo history, scroll, find, panel choice) kept across closing and
+    /// reopening a native session in the same Switch run.
+    pub(crate) native_ui_memory: HashMap<String, crate::view::opencode::PaneUiState>,
     #[cfg(test)]
     pub(crate) test_gather_delay: Option<std::time::Duration>,
     pub(crate) native_forks: crate::native_chat_tab::fork::Jobs,
@@ -629,6 +637,7 @@ impl AppState {
             feed_poll: None,
             unread_tab: None,
             workers: Default::default(),
+            goal_jobs: Default::default(),
             helper_probes: Vec::new(),
             worker_tests: Default::default(),
             helper_found: None,
@@ -658,6 +667,8 @@ impl AppState {
             mcp_servers: Default::default(),
             native_page: Default::default(),
             native_lives: Default::default(),
+            search_key_cache: None,
+            native_ui_memory: Default::default(),
             #[cfg(test)]
             test_gather_delay: None,
             native_forks: Default::default(),

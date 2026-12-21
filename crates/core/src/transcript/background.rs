@@ -85,6 +85,10 @@ pub struct McpTask {
     /// `server/tool`.
     pub name: String,
     pub worker_call: Option<Arc<WorkerCall>>,
+    /// True only when this task originated from a verified workers-bridge launch in this session's
+    /// transcript (`mcp__workers__run` / `result` / `cancel`) or was carried from one across a
+    /// handover. Never set by display-only bridge lookups or arbitrary MCP tools.
+    pub worker_launch: bool,
     pub status: McpStatus,
     pub start_ms: Option<i64>,
     pub end_ms: Option<i64>,
@@ -95,6 +99,34 @@ pub struct McpTask {
     /// or a worker job known only from a `result` call on it) is closed as reported at this time
     /// when nothing has said more of it: a phantom must not hold the goal or the panel for ever.
     pub expires_ms: Option<i64>,
+}
+
+impl McpTask {
+    /// Whether `job` read directly from the workers bridge matches this verified worker launch.
+    pub fn matches_bridge_job(&self, job: &crate::bridge::Job) -> bool {
+        if !self.worker_launch || job.id != self.job {
+            return false;
+        }
+        if let Some(call) = &self.worker_call {
+            if let (Some(expected), Some(actual)) = (&call.worker, &job.worker)
+                && !expected.eq_ignore_ascii_case(actual)
+            {
+                return false;
+            }
+            if let (Some(expected), Some(actual)) = (&call.label, &job.label)
+                && expected != actual
+            {
+                return false;
+            }
+        }
+        if let Some(start_ms) = self.start_ms.filter(|&t| t > 0)
+            && job.started_ms > 0
+            && job.started_ms.saturating_add(60_000) < start_ms as u64
+        {
+            return false;
+        }
+        true
+    }
 }
 
 /// How long a task without its own start in the transcript stays running after its last sign of
@@ -812,6 +844,7 @@ impl Background {
             let mut row =
                 unseen(tool, id.clone(), task.job.clone(), task.name.clone(), task.start_ms, alive, end, now_ms);
             row.worker_call.clone_from(&task.worker_call);
+            row.worker_launch = task.worker_launch && crate::bridge::job_id(&format!("{}.json", task.job)).is_some();
             extra.push(row);
         }
         for (job, seen) in &self.jobs_seen {
@@ -819,7 +852,7 @@ impl Background {
                 continue;
             }
             let end = self.job_ends.get(job).filter(|e| e.at > seen.tool).or(seen.end.as_ref());
-            extra.push(unseen(
+            let mut row = unseen(
                 seen.first,
                 job.clone(),
                 job.clone(),
@@ -828,7 +861,9 @@ impl Background {
                 seen.alive_ms,
                 end,
                 now_ms,
-            ));
+            );
+            row.worker_launch = crate::bridge::job_id(&format!("{job}.json")).is_some();
+            extra.push(row);
         }
         tasks.extend(extra);
         tasks.sort_by_key(|t| (t.status != McpStatus::Running, std::cmp::Reverse(t.tool)));
@@ -849,6 +884,8 @@ impl Background {
                 McpTask {
                     tool: start.call.tool,
                     worker_call: start.call.worker_call.clone(),
+                    worker_launch: start.call.worker_call.is_some()
+                        && crate::bridge::job_id(&format!("{}.json", start.job)).is_some(),
                     id: id.clone(),
                     job: start.job.clone(),
                     name: start.name.clone(),
@@ -1147,6 +1184,7 @@ fn unseen(
         job,
         name,
         worker_call: None,
+        worker_launch: false,
         status,
         start_ms,
         end_ms,

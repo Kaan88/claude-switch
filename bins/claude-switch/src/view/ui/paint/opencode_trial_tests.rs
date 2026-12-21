@@ -1271,6 +1271,50 @@ fn review_compact_reopened_turn_footers() {
 }
 
 #[test]
+fn compact_shows_delivered_task_notifications() {
+    let id = ItemId { offset: 1, block: 0 };
+    let item = Item {
+        timestamp: None,
+        kind: ItemKind::Notice {
+            kind: NoticeKind::TaskNotification,
+            text: "Background job job_n3o_1 completed.".into(),
+        },
+    };
+
+    // OpenCode / Claude Code compact (`compact_task_notifications == false`) keeps TaskNotification
+    // grouped under `Class::Notice` just as before this branch.
+    let mut oc_model = Model::in_memory();
+    oc_model.compact = Some(Default::default());
+    oc_model.set_items([(id, item.clone())]);
+    let mut oc_ui = new_chat_ui(&DARK);
+    draw_ui(&mut oc_ui, &mut oc_model, &DARK, 860., 600., 1.);
+    assert!(
+        oc_ui.rows.iter().all(|r| r.title != "Task notification"),
+        "non-native compact must keep TaskNotification collapsed in Notice group: {:?}",
+        oc_ui.rows.iter().map(|r| &r.title).collect::<Vec<_>>()
+    );
+
+    // Native compact (`compact_task_notifications == true`) renders delivered task notifications visibly.
+    let mut model = Model::in_memory();
+    model.compact = Some(Default::default());
+    model.compact_task_notifications = true;
+    model.set_items([(id, item)]);
+    let mut ui = new_chat_ui(&DARK);
+    draw_ui(&mut ui, &mut model, &DARK, 860., 600., 1.);
+    let row = ui
+        .rows
+        .iter()
+        .find(|r| r.title == "Task notification")
+        .expect("delivered task notification must render in native compact transcript");
+    assert!(row.target.contains("job_n3o_1"), "preview should name the job: {:?}", row.target);
+    let hit = ui.hits.iter().find_map(|(r, a)| (*a == Action::Tool(id)).then_some(*r)).unwrap();
+    click(&mut ui, &mut model, hit);
+    draw_ui(&mut ui, &mut model, &DARK, 860., 600., 1.);
+    let row = ui.rows.iter().find(|r| r.id == Id::Tool(id)).unwrap();
+    assert!(row.open && row.body.as_ref().is_some_and(|b| b.text().contains("job_n3o_1")));
+}
+
+#[test]
 fn review_compact_failed_launch_discloses_error() {
     let mut model = opencode_model();
     model.compact = Some(Default::default());

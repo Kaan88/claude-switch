@@ -686,11 +686,20 @@ pub struct RequestList {
     pub outcomes: std::collections::HashMap<String, RequestOutcome>,
 }
 
+/// A failed model request currently being retried.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RetryStatus {
+    pub attempt: u32,
+    pub max: u32,
+}
+
 /// Everything the pane shows beside the conversation. Sent whole when any of it changes.
 #[derive(Clone, Debug, PartialEq, Eq, Default)]
 pub struct Status {
     pub(crate) native_limit: Option<crate::native_chat::limit::Line>,
     pub(crate) native_goal: Option<crate::native_chat::goal::Line>,
+    /// One suggested follow-up prompt after a completed native turn (accepted with Tab).
+    pub next_prompt: Option<String>,
     /// A pending model switch is waiting for an in-flight summary to finish.
     pub(crate) native_switch_waiting: bool,
     /// A requested handover is waiting for running subagents to finish.
@@ -699,6 +708,8 @@ pub struct Status {
     pub streaming: Vec<ItemId>,
     pub link: LinkState,
     pub run: RunState,
+    /// Present while a failed model request is being retried.
+    pub retry: Option<RetryStatus>,
     /// Survives adjacent status updates being coalesced, even a whole fast turn.
     pub turn_number: u64,
     pub deleted: bool,
@@ -891,6 +902,14 @@ pub enum Command {
         name: String,
         text: String,
         raw: String,
+    },
+    /// Runs a native custom command or skill while keeping attachments (pictures / paste cards).
+    NativeSlash {
+        operation: u64,
+        id: String,
+        name: String,
+        text: String,
+        prompt: PromptText,
     },
     /// Triggers session compaction (`POST /api/session/{id}/compact`).
     Compact {

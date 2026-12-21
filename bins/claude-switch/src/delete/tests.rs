@@ -322,11 +322,42 @@ fn a_copy_deletes_its_original_only_once_the_copy_is_written() {
 
 /// Review of the 0.1.15 report (owner, 2026-12-05): Claude Code writes a `cost-state` record to
 /// the old transcript at `/clear`, so every in-place original counted as changed and was kept as
+fn in_place_proof(r: &Real, new_id: &str, prompt: &str) -> crate::delete::HandoverDeleteProof {
+    let succ_file = r.transcript.with_file_name(format!("{new_id}.jsonl"));
+    let user = serde_json::json!({
+        "type": "user",
+        "uuid": "u-handover",
+        "sessionId": new_id,
+        "message": { "role": "user", "content": prompt },
+    });
+    let assistant = serde_json::json!({
+        "type": "assistant",
+        "uuid": "a-handover",
+        "sessionId": new_id,
+        "message": { "role": "assistant", "stop_reason": "end_turn", "content": [{ "type": "text", "text": "Continuing." }] },
+    });
+    put(&succ_file, &format!("{user}\n{assistant}\n"));
+    let basis = std::fs::metadata(&r.transcript).unwrap().len();
+    let coverage = claude_switch_core::handed_over::Coverage::capture(&r.transcript, basis, new_id, false)
+        .unwrap()
+        .for_prompt(prompt);
+    crate::delete::HandoverDeleteProof {
+        expected_prompt_digest: coverage
+            .prompt_digest
+            .clone()
+            .unwrap_or_else(|| claude_switch_core::handed_over::prompt_digest(prompt)),
+        coverage,
+        successor_id: new_id.into(),
+        successor_file: succ_file,
+    }
+}
+
 /// a duplicate. Bookkeeping alone is no change; conversation still is.
 #[test]
 fn an_in_place_original_with_only_bookkeeping_appended_at_clear_is_deleted() {
     let mut r = real("in-place-bookkeeping");
     let stamp = crate::auto_handover::stamp(&r.transcript).unwrap();
+    let proof = in_place_proof(&r, NEW, "## Goal\n\nContinue.");
     let blank = crate::tabs::NewTab { label: "t".into(), color: [0; 3], session: None, account: Some("main".into()) };
     let tab = r.st.tabs.open(blank, crate::term::Term::empty((8, 4)));
     r.st.tabs.get_mut(tab).unwrap().resume_id = Some(NEW.into());
@@ -336,11 +367,12 @@ fn an_in_place_original_with_only_bookkeeping_appended_at_clear_is_deleted() {
 ",
     );
     put(&r.transcript, &text);
-    r.st.delete_after_in_place(tab, (ID, Some(stamp)), "Old", NEW);
+    r.st.delete_after_in_place(tab, (ID, Some(stamp)), "Old", NEW, Some(proof));
     r.deleted();
 
     let mut r = real("in-place-talked");
     let stamp = crate::auto_handover::stamp(&r.transcript).unwrap();
+    let proof = in_place_proof(&r, NEW, "## Goal\n\nContinue.");
     let blank = crate::tabs::NewTab { label: "t".into(), color: [0; 3], session: None, account: Some("main".into()) };
     let tab = r.st.tabs.open(blank, crate::term::Term::empty((8, 4)));
     r.st.tabs.get_mut(tab).unwrap().resume_id = Some(NEW.into());
@@ -350,7 +382,7 @@ fn an_in_place_original_with_only_bookkeeping_appended_at_clear_is_deleted() {
 ",
     );
     put(&r.transcript, &text);
-    r.st.delete_after_in_place(tab, (ID, Some(stamp)), "Old", NEW);
+    r.st.delete_after_in_place(tab, (ID, Some(stamp)), "Old", NEW, Some(proof));
     r.kept();
     assert!(r.info().1.contains("changed after the handover"), "{:?}", r.info());
 }
@@ -503,16 +535,22 @@ fn queued_handover_delete_rechecks_coverage_under_lock() {
 #[test]
 fn a_handover_continued_in_place_deletes_the_session_the_tab_left_not_the_one_it_follows() {
     let mut r = real("in-place");
+    let proof = in_place_proof(&r, NEW, "## Goal\n\nContinue.");
     let blank = crate::tabs::NewTab { label: "t".into(), color: [0; 3], session: None, account: Some("main".into()) };
     let tab = r.st.tabs.open(blank, crate::term::Term::empty((8, 4)));
     // Asked to delete the one it follows: kept.
     r.st.tabs.get_mut(tab).unwrap().resume_id = Some(NEW.into());
-    r.st.delete_after_in_place(tab, (NEW, None), "New", NEW);
+    r.st.delete_after_in_place(tab, (NEW, None), "New", NEW, Some(proof.clone()));
     r.kept();
     assert_eq!(r.info().0, "The original session was kept");
-    // Followed: the old one goes.
+    // Missing proof cannot delete the original.
     r.st.info = None;
-    r.st.delete_after_in_place(tab, (ID, None), "Old", NEW);
+    r.st.delete_after_in_place(tab, (ID, None), "Old", NEW, None);
+    r.kept();
+    assert!(r.info().1.contains("could not be verified"), "{:?}", r.info());
+    // Followed with verified proof: the old one goes.
+    r.st.info = None;
+    r.st.delete_after_in_place(tab, (ID, None), "Old", NEW, Some(proof));
     r.deleted();
     assert!(r.st.info.is_none(), "{:?}", r.info());
 }
@@ -523,10 +561,11 @@ fn a_handover_continued_in_place_deletes_the_session_the_tab_left_not_the_one_it
 #[test]
 fn a_handover_continued_in_place_deletes_the_original_once_the_tab_shows_the_new_session() {
     let mut r = real("in-place-later");
+    let proof = in_place_proof(&r, NEW, "## Goal\n\nContinue.");
     let blank = crate::tabs::NewTab { label: "t".into(), color: [0; 3], session: None, account: Some("main".into()) };
     let tab = r.st.tabs.open(blank, crate::term::Term::empty((8, 4)));
     r.st.tabs.get_mut(tab).unwrap().resume_id = None;
-    r.st.delete_after_in_place(tab, (ID, None), "Old", NEW);
+    r.st.delete_after_in_place(tab, (ID, None), "Old", NEW, Some(proof));
     r.kept();
     assert!(r.st.info.is_none(), "nothing said yet: {:?}", r.info());
     assert!(r.st.tabs.get(tab).unwrap().delete_after.is_some(), "it waits on the tab");
@@ -537,9 +576,10 @@ fn a_handover_continued_in_place_deletes_the_original_once_the_tab_shows_the_new
 
     // A tab that ends (here: never ran) before it shows the new session keeps the original, and says so.
     let mut r = real("in-place-ended");
+    let proof = in_place_proof(&r, NEW, "## Goal\n\nContinue.");
     let blank = crate::tabs::NewTab { label: "t".into(), color: [0; 3], session: None, account: Some("main".into()) };
     let tab = r.st.tabs.open(blank, crate::term::Term::empty((8, 4)));
-    r.st.delete_after_in_place(tab, (ID, None), "Old", NEW);
+    r.st.delete_after_in_place(tab, (ID, None), "Old", NEW, Some(proof.clone()));
     assert!(r.st.delete_after_tick(Instant::now()));
     r.kept();
     let (title, text) = r.info();
@@ -550,7 +590,7 @@ fn a_handover_continued_in_place_deletes_the_original_once_the_tab_shows_the_new
         crate::tabs::NewTab { label: "t".into(), color: [0; 3], session: None, account: None },
         crate::term::Term::empty((8, 4)),
     );
-    r.st.delete_after_in_place(tab, (ID, None), "Old", NEW);
+    r.st.delete_after_in_place(tab, (ID, None), "Old", NEW, Some(proof));
     r.st.close_tab_now(tab);
     r.kept();
     assert!(r.info().1.contains("closed"), "{:?}", r.info());

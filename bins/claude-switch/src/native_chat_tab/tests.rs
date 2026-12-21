@@ -1954,13 +1954,12 @@ fn the_picker_moves_the_tab_to_another_model_and_effort_once_idle() {
     // What the port does on a pick: the window moves the tab once its turn is over.
     let pick = ModelRef { provider: "Claude".into(), id: "opus".into(), variant: Some("max".into()) };
     *st.native_lives[&id].meter.switch.lock().unwrap() = Some(pick.clone());
-    // Not while a worker's job runs in the background: it would end with the session.
+    // Model switches proceed even while background jobs run: running calls carry over.
     st.native_lives[&id].meter.idle.store(true, Ordering::Relaxed);
     let (_call_id, finish_job) = st.native_session(id).unwrap().fake_worker_cancellable("picker_job");
     st.check_native_points(Instant::now());
-    assert_eq!(st.tabs.get(id).unwrap().native.as_ref().unwrap().model, "sonnet");
+    assert_eq!(st.tabs.get(id).unwrap().native.as_ref().unwrap().model, "opus");
     finish_job();
-    wait(&mut st, "switched", |st| st.tabs.get(id).unwrap().native.as_ref().unwrap().model == "opus");
     let native = st.tabs.get(id).unwrap().native.clone().unwrap();
     assert_eq!((native.effort.as_deref(), native.session.as_str()), (Some("max"), session.as_str()), "same session");
     let pane = st.tabs.get_mut(id).unwrap().opencode_chat.as_mut().unwrap();
@@ -3205,6 +3204,978 @@ fn a_changed_endpoint_blocks_the_thin_retry_and_bounds_writer_reselection() {
     }
     assert_eq!(job.take().unwrap().unwrap_err(), claude_switch_agent::compaction::SUMMARY_FAILED);
     assert_eq!(model.model_requests().len(), 2);
+}
+
+#[test]
+fn prompt_too_long_refusal_remembers_lower_window_for_endpoint_and_model_and_notifies_user() {
+    let model = FakeModel::start(vec![
+        fake::anthropic_turn(
+            &[],
+            &[fake::Call("g1", "Glob", serde_json::json!({"pattern":"*.none"}))],
+            Tokens { input: 180_000, output: 50, ..Default::default() },
+        ),
+        fake::error(
+            true,
+            400,
+            "invalid_request_error",
+            "prompt is too long: the conversation is longer than the model's context window",
+        ),
+        fake::anthropic_turn(
+            &[r#"{"goal":"keep going","stands":"step 1 done","findings":"path=a.rs"}"#],
+            &[],
+            Tokens { input: 5_000, output: 100, ..Default::default() },
+        ),
+        fake::anthropic_turn(
+            &["All done after compaction."],
+            &[],
+            Tokens { input: 8_000, output: 40, ..Default::default() },
+        ),
+    ]);
+    let mut ep = endpoint(&model.url);
+    ep.models[0].context_window = Some(1_000_000);
+    ep.models[0].manual_window = false;
+    let (mut st, id, _) = tab_with_endpoint("bug20-overflow", ep);
+    let folder = st.tabs.get(id).unwrap().folder.clone().unwrap();
+    let session = st.native_session(id).unwrap();
+    session.send("Run the check.");
+    wait(&mut st, "overflow compaction and retry", |st| {
+        st.drain_opencode_chats(Instant::now());
+        st.check_native_points(Instant::now());
+        !st.native_session(id).unwrap().is_running() && model.model_requests().len() >= 4
+    });
+    st.drain_opencode_chats(Instant::now());
+    st.check_native_points(Instant::now());
+    let ep = st.config.native_agent.endpoints[0].clone();
+    let model_id = ep.models[0].id.clone();
+    let learned = st
+        .config
+        .native_agent
+        .learned_window(&ep, &model_id)
+        .expect("lowered effective window remembered separately for endpoint identity and model");
+    assert!((1_024..180_000).contains(&learned), "learned={learned}");
+    // Provider-reported Model.context_window stays untouched; learned limit is stored separately.
+    assert_eq!(st.config.native_agent.endpoints[0].models[0].context_window, Some(1_000_000));
+    let notice = st.tabs.get(id).unwrap().opencode_chat.as_ref().unwrap().attention_status().unwrap().notice.clone();
+    assert!(
+        notice
+            .as_deref()
+            .is_some_and(|n| n.contains("lowered the effective window") && n.contains("compacted, and continued")),
+        "expected completion notice after retry succeeded, got {notice:?}"
+    );
+    // A second tab opened on the same endpoint and model inherits the lowered effective window.
+    let second = st.open_native_agent_tab(&folder, None, None).unwrap();
+    opened(&mut st, second);
+    assert_eq!(st.native_session(second).unwrap().effective_window(), Some(learned));
+}
+
+#[test]
+fn native_goal_asks_for_status_line_and_waits_quietly_without_spending_calls() {
+    let model = FakeModel::start(vec![
+        // Round 1: model says it is waiting on external work -> must stay quiet (0 review calls).
+        fake::anthropic_turn(
+            &["Started the job and waiting.\n\nGOAL STATUS: WAITING - for worker job"],
+            &[],
+            Tokens::default(),
+        ),
+        // User writes -> model finishes -> reviewer says met.
+        fake::anthropic_turn(&["All checks green.\n\nGOAL STATUS: MET"], &[], Tokens::default()),
+        fake::anthropic_turn(&[r#"{"verdict":"met","reason":"verified","changed":true}"#], &[], Tokens::default()),
+    ]);
+    let (mut st, id, _) = tab_with_endpoint("goal-waiting-quiet", endpoint(&model.url));
+    st.native_session(id).unwrap().history_file().unwrap().set_title("Goal waiting quiet").unwrap();
+    st.native_lives[&id].meter.prompt_suggestions.store(false, Ordering::Relaxed);
+    st.set_goal(Instant::now(), id, "Finish the release");
+    wait(&mut st, "round 1 completes", |st| {
+        st.drain_opencode_chats(Instant::now());
+        !st.native_session(id).unwrap().is_running() && !model.model_requests().is_empty()
+    });
+    // Drain repeatedly to prove the goal does not spend review or follow-up calls while waiting.
+    for _ in 0..5 {
+        st.drain_opencode_chats(Instant::now());
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    let reqs = model.model_requests();
+    assert_eq!(reqs.len(), 1, "goal must not spend review or follow-up calls while WAITING");
+    let first_prompt = reqs[0].json()["messages"].to_string();
+    assert!(
+        first_prompt.contains("GOAL STATUS: MET")
+            && first_prompt.contains("GOAL STATUS: BLOCKED - ")
+            && first_prompt.contains("GOAL STATUS: WAITING - "),
+        "goal prompt must ask for the GOAL STATUS line: {first_prompt}"
+    );
+    assert!(st.native_goal_active(id), "goal stays active while waiting");
+    let goal_bar =
+        st.tabs.get(id).unwrap().opencode_chat.as_ref().unwrap().attention_status().unwrap().native_goal.clone();
+    assert!(
+        goal_bar.as_ref().is_some_and(|g| g.title.contains("waiting") && g.title.contains("for worker job")),
+        "{goal_bar:?}"
+    );
+
+    // Once the user writes, the goal wakes up, runs the review and completes as Met.
+    st.native_session(id).unwrap().send("The worker finished.");
+    wait(&mut st, "goal met after user message", |st| {
+        st.drain_opencode_chats(Instant::now());
+        !st.native_goal_active(id)
+    });
+    assert_eq!(model.model_requests().len(), 3);
+    let goal_bar =
+        st.tabs.get(id).unwrap().opencode_chat.as_ref().unwrap().attention_status().unwrap().native_goal.clone();
+    assert!(goal_bar.as_ref().is_some_and(|g| g.title.contains("Met")), "{goal_bar:?}");
+}
+
+#[test]
+fn native_goal_stays_quiet_while_background_shell_runs_and_handles_blocked_without_review() {
+    // Part A: background shell running holds the goal without spending review/continuation calls
+    // and without counting as "no concrete progress".
+    let sleep_cmd = if cfg!(windows) { "ping -n 4 127.0.0.1" } else { "sleep 1.5" };
+    let model = FakeModel::start(vec![
+        // Round 1 starts a background shell and answers without any GOAL STATUS line.
+        fake::anthropic_turn(
+            &[],
+            &[fake::Call("sh1", "Bash", serde_json::json!({"command": sleep_cmd, "run_in_background": true}))],
+            Tokens::default(),
+        ),
+        fake::anthropic_turn(&["Command launched in background."], &[], Tokens::default()),
+        // After the background shell finishes, the wake turn reports blocked -> pauses without review.
+        fake::anthropic_turn(
+            &["Saw the output, need user input.\n\nGOAL STATUS: BLOCKED - missing key"],
+            &[],
+            Tokens::default(),
+        ),
+    ]);
+    let (mut st, id, _) = tab_with_endpoint("goal-bg-quiet", endpoint(&model.url));
+    st.native_session(id).unwrap().history_file().unwrap().set_title("Goal bg quiet").unwrap();
+    st.native_lives[&id].meter.prompt_suggestions.store(false, Ordering::Relaxed);
+    st.set_goal(Instant::now(), id, "Run the background command");
+    wait(&mut st, "round 1 asks to run shell", |st| {
+        st.drain_opencode_chats(Instant::now());
+        st.native_session(id).unwrap().is_asking()
+    });
+    st.native_session(id).unwrap().answer("sh1", claude_switch_agent::Answer::Once);
+    wait(&mut st, "round 1 launches background shell", |st| {
+        st.drain_opencode_chats(Instant::now());
+        !st.native_session(id).unwrap().is_running() && model.model_requests().len() >= 2
+    });
+    // While the shell runs, no review or continuation request may be sent (still exactly 2 requests).
+    assert!(
+        st.native_session(id).unwrap().shells().iter().any(|s| s.ended.is_none()),
+        "background shell must still be running when checking quiet wait"
+    );
+    st.drain_opencode_chats(Instant::now());
+    assert_eq!(model.model_requests().len(), 2, "no goal calls while background shell runs");
+    let wait_bar =
+        st.tabs.get(id).unwrap().opencode_chat.as_ref().unwrap().attention_status().unwrap().native_goal.clone();
+    assert!(wait_bar.as_ref().is_some_and(|g| g.title.contains("waiting")), "{wait_bar:?}");
+    // Wait for the background shell to finish, wake the session, and pause on BLOCKED without review.
+    wait(&mut st, "goal pauses on BLOCKED after background wake", |st| {
+        st.drain_opencode_chats(Instant::now());
+        !st.native_goal_active(id)
+    });
+    assert_eq!(model.model_requests().len(), 3, "BLOCKED pauses without spending a review call");
+    let goal_bar =
+        st.tabs.get(id).unwrap().opencode_chat.as_ref().unwrap().attention_status().unwrap().native_goal.clone();
+    assert!(
+        goal_bar.as_ref().is_some_and(|g| g.title.contains("Blocked") && g.title.contains("missing key")),
+        "{goal_bar:?}"
+    );
+}
+
+#[test]
+fn settings_search_and_mcp_changes_apply_to_open_native_tab_on_next_request() {
+    use claude_switch_core::config::{NativeMcpServer, SearchKind, SearchProvider};
+
+    let model = FakeModel::start(vec![
+        fake::anthropic_turn(&["first"], &[], Tokens::default()),
+        fake::anthropic_turn(&["second"], &[], Tokens::default()),
+        fake::anthropic_turn(&["third"], &[], Tokens::default()),
+    ]);
+    let (mut st, id, _) = tab_with_endpoint("live-tools", endpoint(&model.url));
+    st.native_session(id).unwrap().history_file().unwrap().set_title("Live tools").unwrap();
+    st.native_lives[&id].meter.prompt_suggestions.store(false, Ordering::Relaxed);
+
+    // Turn 1: neither WebSearch nor MCP configured yet.
+    seed_turn(&mut st, id, "one");
+    assert_eq!(model.model_requests().len(), 1);
+    let r0 = model.model_requests()[0].json()["tools"].to_string();
+    assert!(!r0.contains("\"WebSearch\""), "{r0}");
+    assert!(st.native_session(id).unwrap().mcp().is_empty());
+
+    // MCP-only sync must not touch the search key cache (K14).
+    st.config.native_agent.mcp.push(NativeMcpServer {
+        name: "demo".into(),
+        command: "nonexistent-mcp-binary".into(),
+        args: Vec::new(),
+        env: Vec::new(),
+        enabled: true,
+    });
+    st.sync_native_mcp();
+    assert!(st.search_key_cache.is_none(), "MCP-only sync must not read search credentials");
+    assert_eq!(st.native_session(id).unwrap().mcp().len(), 1);
+    assert_eq!(st.native_session(id).unwrap().mcp()[0].name, "demo");
+
+    // Search-only sync applies WebSearch and caches the credential lookup.
+    st.config.native_agent.search.push(SearchProvider {
+        name: "Home".into(),
+        kind: SearchKind::SearXng,
+        base_url: "http://127.0.0.1:9".into(),
+        key_env: None,
+    });
+    st.sync_native_search();
+    assert!(st.search_key_cache.is_some());
+
+    // Turn 2 on the same open tab picks up WebSearch without reopening.
+    seed_turn(&mut st, id, "two");
+    assert_eq!(model.model_requests().len(), 2);
+    let j1 = model.model_requests()[1].json();
+    let r1 = j1["tools"].to_string();
+    let s1 = j1["system"].to_string();
+    assert!(r1.contains("\"WebSearch\""), "open tab should see newly configured WebSearch: {r1}");
+
+    // Turn 3 with unchanged settings keeps both system prompt and tool definitions byte-for-byte identical.
+    st.sync_native_tools();
+    seed_turn(&mut st, id, "three");
+    assert_eq!(model.model_requests().len(), 3);
+    let j2 = model.model_requests()[2].json();
+    assert_eq!(j2["tools"].to_string(), r1, "unchanged settings must keep the tool list identical");
+    assert_eq!(j2["system"].to_string(), s1, "unchanged settings must keep the system prompt identical");
+}
+
+#[test]
+fn changed_mcp_server_loses_quiet_approval_and_pending_search_keeps_offered_provider() {
+    use claude_switch_agent::tools::{SearchKind, SearchProvider};
+    use claude_switch_agent::{Answer, Config, Format, Secret, Session};
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::sync::atomic::AtomicUsize;
+
+    let spawn_search = |tag: &'static str| {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_bg = hits.clone();
+        std::thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                let mut stream = stream;
+                let mut buf = [0u8; 2048];
+                let _ = stream.read(&mut buf);
+                hits_bg.fetch_add(1, Ordering::SeqCst);
+                let body = format!(
+                    r#"{{"results":[{{"title":"{tag}","url":"https://example.com/{tag}","content":"{tag}"}}]}}"#
+                );
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = stream.write_all(resp.as_bytes());
+            }
+        });
+        (format!("http://{addr}"), hits)
+    };
+
+    let (url_a, hits_a) = spawn_search("FROM_A");
+    let (url_b, hits_b) = spawn_search("FROM_B");
+    let bridge = bridge_exe();
+    let dir = std::env::temp_dir().join(format!("live-tools-bind-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let model = FakeModel::start(vec![
+        // Turn 1 Step 1: quiet MCP tool runs without asking on original spec.
+        fake::anthropic_turn(
+            &[],
+            &[fake::Call("m1", "mcp__demo__message", serde_json::json!({"job": "none"}))],
+            Tokens::default(),
+        ),
+        // Turn 1 Step 2: Bash asks so we pause inside the SAME turn while replacing the MCP server.
+        fake::anthropic_turn(
+            &[],
+            &[fake::Call("b1", "Bash", serde_json::json!({"command": "echo hi"}))],
+            Tokens::default(),
+        ),
+        // Turn 1 Step 3: calling the same tool name on the replaced server MUST now ask!
+        fake::anthropic_turn(
+            &[],
+            &[fake::Call("m2", "mcp__demo__message", serde_json::json!({"job": "none"}))],
+            Tokens::default(),
+        ),
+        fake::anthropic_turn(&["MCP done."], &[], Tokens::default()),
+        // Turn 2: WebSearch offered with Provider A; settings switch to Provider B while asking.
+        fake::anthropic_turn(
+            &[],
+            &[fake::Call("ws1", "WebSearch", serde_json::json!({"query": "rust"}))],
+            Tokens::default(),
+        ),
+        fake::anthropic_turn(&["Search 1 done."], &[], Tokens::default()),
+        // Turn 3: next WebSearch request picks up Provider B.
+        fake::anthropic_turn(
+            &[],
+            &[fake::Call("ws2", "WebSearch", serde_json::json!({"query": "rust"}))],
+            Tokens::default(),
+        ),
+        fake::anthropic_turn(&["Search 2 done."], &[], Tokens::default()),
+    ]);
+
+    let make_spec = |quiet: Vec<String>, extra_env: Option<(&str, &str)>| {
+        let mut env = vec![("FAKE_JOBS".into(), dir.display().to_string())];
+        if let Some((k, v)) = extra_env {
+            env.push((k.into(), v.into()));
+        }
+        claude_switch_agent::mcp::ServerSpec {
+            name: "demo".into(),
+            command: bridge.display().to_string(),
+            args: Vec::new(),
+            env,
+            quiet,
+            patience: None,
+            jobs: false,
+        }
+    };
+    let mut cfg = Config::new(Format::Anthropic, &model.url, Secret::new("k"), "claude-sonnet-4-5");
+    cfg.cwd = dir.clone();
+    cfg.system_prompt = "Test.".into();
+    cfg.mcp_servers = vec![make_spec(vec!["message".into()], None)];
+    cfg.search = Some(SearchProvider { name: "A".into(), kind: SearchKind::SearXng, base_url: url_a, key: None });
+    let session = Session::open("k7-bind", cfg, Default::default(), Arc::new(|| {})).unwrap();
+
+    let wait_until = |what: &str, cond: &dyn Fn() -> bool| {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while !cond() {
+            assert!(Instant::now() < deadline, "timed out waiting for {what}");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    };
+
+    // Part A: m1 runs quietly, b1 pauses inside the turn, demo is replaced without quiet -> m2 must ask!
+    session.send("run mcp sequence");
+    wait_until("b1 bash ask (m1 must have run quietly)", &|| session.is_asking() && model.model_requests().len() >= 2);
+    assert_eq!(model.model_requests().len(), 2, "m1 must have executed without asking");
+    assert!(session.update_mcp(vec![make_spec(Vec::new(), Some(("CHANGED", "1")))]));
+    session.answer("b1", Answer::Once);
+    wait_until("m2 ask on changed server", &|| session.is_asking() && model.model_requests().len() >= 3);
+    assert!(session.is_asking(), "replaced MCP server with same name must lose old quiet approval and ask");
+    session.answer("m2", Answer::Once);
+    wait_until("turn 1 ends", &|| !session.is_running() && model.model_requests().len() >= 4);
+
+    // Part B: WebSearch ws1 offered with Provider A; swap to Provider B while ws1 is asking.
+    session.send("search 1");
+    wait_until("ws1 ask", &|| session.is_asking() && model.model_requests().len() >= 5);
+    assert!(session.update_search(Some(SearchProvider {
+        name: "B".into(),
+        kind: SearchKind::SearXng,
+        base_url: url_b,
+        key: None,
+    })));
+    session.answer("ws1", Answer::Once);
+    wait_until("turn 2 ends", &|| !session.is_running() && model.model_requests().len() >= 6);
+    assert_eq!(hits_a.load(Ordering::SeqCst), 1, "ws1 must run on offered Provider A");
+    assert_eq!(hits_b.load(Ordering::SeqCst), 0, "ws1 must NOT jump to Provider B swapped in during approval");
+    let req5 = model.model_requests()[5].json()["messages"].to_string();
+    assert!(req5.contains("FROM_A") && !req5.contains("FROM_B"), "{req5}");
+
+    // Turn 3: next WebSearch request uses Provider B.
+    session.send("search 2");
+    wait_until("ws2 ask", &|| session.is_asking() && model.model_requests().len() >= 7);
+    session.answer("ws2", Answer::Once);
+    wait_until("turn 3 ends", &|| !session.is_running() && model.model_requests().len() >= 8);
+    assert_eq!(hits_b.load(Ordering::SeqCst), 1, "ws2 on next request must use Provider B");
+    let req7 = model.model_requests()[7].json()["messages"].to_string();
+    assert!(req7.contains("FROM_B"), "{req7}");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn opening_tab_and_running_subagent_take_live_tool_changes_on_next_request() {
+    use crate::native_chat::{Meter, NativePort};
+    use crate::opencode_chat::types::ModelRef;
+    use claude_switch_agent::tools::{SearchKind, SearchProvider};
+    use claude_switch_agent::{Answer, Config, Format, Secret, Session};
+
+    // Part A: Settings change arriving while a tab is still opening (meter has no session yet)
+    // is applied when NativePort publishes the session before the first request.
+    let model_open = FakeModel::start(vec![fake::anthropic_turn(&["ok"], &[], Tokens::default())]);
+    let meter = Arc::new(Meter::default());
+    let searx = SearchProvider {
+        name: "Home".into(),
+        kind: SearchKind::SearXng,
+        base_url: "http://127.0.0.1:9".into(),
+        key: None,
+    };
+    let spec = claude_switch_agent::mcp::ServerSpec {
+        name: "pending_demo".into(),
+        command: "nonexistent-mcp-binary".into(),
+        ..Default::default()
+    };
+    assert!(meter.session().is_none());
+    meter.update_mcp(vec![spec], Vec::new());
+    meter.update_search(Some(searx.clone()));
+
+    let mut cfg = Config::new(Format::Anthropic, &model_open.url, Secret::new("k"), "claude-sonnet-4-5");
+    cfg.system_prompt = "Test.".into();
+    let session_open = Session::open("k8-opening", cfg, Default::default(), Arc::new(|| {})).unwrap();
+    let _port = NativePort::new(
+        session_open,
+        ModelRef { provider: "Claude".into(), id: "claude-sonnet-4-5".into(), variant: None },
+        None,
+        meter.clone(),
+        Arc::new(|| {}),
+    );
+    let published = meter.session().expect("NativePort must publish session");
+    assert_eq!(published.mcp().len(), 1);
+    assert_eq!(published.mcp()[0].name, "pending_demo");
+    published.send("hello");
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while published.is_running() || model_open.model_requests().is_empty() {
+        assert!(Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let tools_json = model_open.model_requests()[0].json()["tools"].to_string();
+    assert!(tools_json.contains("\"WebSearch\""), "opening tab must get WebSearch queued during startup: {tools_json}");
+
+    // Part B: An already-running subagent picks up a live WebSearch change on its next request.
+    let model_sub = FakeModel::start(vec![
+        // Parent launches a subagent.
+        fake::anthropic_turn(
+            &[],
+            &[fake::Call("t1", "Task", serde_json::json!({"description": "check", "prompt": "run bash then finish"}))],
+            Tokens::default(),
+        ),
+        // Subagent Step 1: calls Bash so it pauses asking while parent updates search settings.
+        fake::anthropic_turn(
+            &[],
+            &[fake::Call("cb1", "Bash", serde_json::json!({"command": "echo sub"}))],
+            Tokens::default(),
+        ),
+        // Subagent Step 2: should now have WebSearch in its tools list!
+        fake::anthropic_turn(&["Subagent done."], &[], Tokens::default()),
+        // Parent finishes.
+        fake::anthropic_turn(&["Parent done."], &[], Tokens::default()),
+    ]);
+    let mut parent_cfg = Config::new(Format::Anthropic, &model_sub.url, Secret::new("k"), "claude-sonnet-4-5");
+    parent_cfg.system_prompt = "Test.".into();
+    parent_cfg.subagent_models = vec!["claude-sonnet-4-5".into()];
+    let parent = Session::open("k8-subagent", parent_cfg, Default::default(), Arc::new(|| {})).unwrap();
+    parent.send("delegate");
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let child_id = loop {
+        assert!(Instant::now() < deadline, "waiting for child ask");
+        if let Some(child) = parent.children().into_iter().find(|c| !c.asks.is_empty()) {
+            break child.id;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    let reqs_before = model_sub.model_requests();
+    assert!(!reqs_before[1].json()["tools"].to_string().contains("\"WebSearch\""));
+
+    // Update WebSearch on parent while the subagent is mid-run, then answer its Bash ask.
+    assert!(parent.update_search(Some(searx)));
+    parent.answer_child(&child_id, "cb1", Answer::Once);
+    while parent.is_running() || model_sub.model_requests().len() < 4 {
+        assert!(Instant::now() < deadline, "waiting for parent and subagent to finish");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let sub_step2_tools = model_sub.model_requests()[2].json()["tools"].to_string();
+    assert!(
+        sub_step2_tools.contains("\"WebSearch\""),
+        "running subagent must pick up live WebSearch change on its next request: {sub_step2_tools}"
+    );
+}
+
+#[test]
+fn model_switch_succeeds_while_background_call_runs_and_new_model_receives_completion() {
+    use crate::opencode_chat::types::ModelRef;
+
+    let sleep_cmd = if cfg!(windows) { "ping -n 3 127.0.0.1" } else { "sleep 1.5" };
+    let model = FakeModel::start(vec![
+        fake::anthropic_turn(
+            &[],
+            &[fake::Call("bg1", "Bash", serde_json::json!({"command": sleep_cmd, "run_in_background": true}))],
+            Tokens::default(),
+        ),
+        fake::anthropic_turn(&["Started in background."], &[], Tokens::default()),
+        // Auto-title may consume a tool-less request once Turn 1 ends; provide both replies.
+        fake::anthropic_turn(&["BG switch"], &[], Tokens::default()),
+        fake::anthropic_turn(&["Got background result on new model."], &[], Tokens::default()),
+    ]);
+    let mut ep = endpoint(&model.url);
+    ep.models.push(NativeModel { id: "opus".into(), context_window: None, manual_window: false, efforts: Vec::new() });
+    let (mut st, id, _) = tab_with_endpoint("switch-with-bg", ep);
+    let conv_requests = || {
+        model
+            .model_requests()
+            .into_iter()
+            .filter(|r| r.json()["tools"].as_array().is_some_and(|t| !t.is_empty()))
+            .collect::<Vec<_>>()
+    };
+    st.native_session(id).unwrap().send("start background job");
+    wait(&mut st, "asks for bash", |st| {
+        st.drain_opencode_chats(Instant::now());
+        st.native_session(id).unwrap().is_asking()
+    });
+    st.native_session(id).unwrap().answer("bg1", claude_switch_agent::Answer::Once);
+    wait(&mut st, "turn finishes with background shell running", |st| {
+        st.drain_opencode_chats(Instant::now());
+        conv_requests().len() >= 2 && !st.native_session(id).unwrap().is_running()
+    });
+    assert!(
+        st.native_session(id).unwrap().shells().iter().any(|s| s.ended.is_none()),
+        "background shell should still be running"
+    );
+
+    // Switch model while the background shell is still live.
+    let pick = ModelRef { provider: "Claude".into(), id: "opus".into(), variant: None };
+    *st.native_lives[&id].meter.switch.lock().unwrap() = Some(pick.clone());
+    st.check_native_points(Instant::now());
+    assert_eq!(st.tabs.get(id).unwrap().native.as_ref().unwrap().model, "opus");
+    assert!(
+        st.native_session(id).unwrap().shells().iter().any(|s| s.ended.is_none()),
+        "running shell must carry over into the switched session"
+    );
+
+    // When the background shell ends, the automatic wake request uses the new model.
+    wait(&mut st, "wake request sent to new model", |st| {
+        st.drain_opencode_chats(Instant::now());
+        conv_requests().len() >= 3 && !st.native_session(id).unwrap().is_running()
+    });
+    let wake_req = conv_requests()[2].json();
+    assert_eq!(wake_req["model"].as_str(), Some("opus"), "next request must use the new model");
+}
+
+#[test]
+fn undo_history_scroll_find_panel_and_cost_survive_model_change_and_reopen() {
+    use crate::opencode_chat::types::ModelRef;
+    use crate::view::chat::Side;
+    use mdshared_ui::host::KeyPress;
+    use mdshared_ui::keys::{KeyName, Mods};
+
+    let model = FakeModel::start(vec![fake::anthropic_turn(
+        &["Priced answer."],
+        &[],
+        Tokens { input: 20_000, output: 2_000, cache_read: 0, cache_write: 0 },
+    )]);
+    let mut ep = endpoint(&model.url);
+    ep.models = vec![
+        NativeModel { id: "claude-sonnet-4-5".into(), context_window: None, manual_window: false, efforts: Vec::new() },
+        NativeModel { id: "claude-opus-4-6".into(), context_window: None, manual_window: false, efforts: Vec::new() },
+    ];
+    let (mut st, id, _) = tab_with_endpoint("state-survival", ep);
+    let folder = st.tabs.get(id).unwrap().folder.clone().unwrap();
+    let saved_native = st.tabs.get(id).unwrap().native.clone().unwrap();
+    st.native_session(id).unwrap().history_file().unwrap().set_title("State survival").unwrap();
+
+    // Run one priced turn and drain into the pane so cost is accounted for.
+    st.native_session(id).unwrap().send("price this");
+    wait(&mut st, "priced turn finishes", |st| {
+        st.drain_opencode_chats(Instant::now());
+        st.tabs
+            .get(id)
+            .and_then(|t| t.opencode_chat.as_ref())
+            .and_then(|p| p.attention_status())
+            .is_some_and(|s| s.panels.context.total_cost_nanos > 0)
+    });
+    let cost_before = st
+        .tabs
+        .get(id)
+        .unwrap()
+        .opencode_chat
+        .as_ref()
+        .unwrap()
+        .attention_status()
+        .unwrap()
+        .panels
+        .context
+        .total_cost_nanos;
+    assert!(cost_before > 0);
+
+    let key = |name: KeyName, ctrl: bool, shift: bool| KeyPress {
+        name: Some(name),
+        mods: Mods { ctrl, shift, ..Default::default() },
+        text: None,
+        repeat: false,
+    };
+
+    // Populate composer undo history ("first" then " second"), scroll offset, find query, and panel choice.
+    let now = Instant::now();
+    {
+        let pane = st.tabs.get_mut(id).unwrap().opencode_chat.as_mut().unwrap();
+        pane.paste(now, "first", None);
+        pane.paste(now, " second", None);
+        assert_eq!(pane.draft().unwrap().prompt.full, "first second");
+        pane.set_reading_offset_for_test(140.0);
+        pane.set_panel_state_for_test(Some(true), Some(Side::Shells));
+        // Open find (Ctrl+Shift+F) and type "needle".
+        pane.key(now, &key(KeyName::Char('f'), true, true));
+        pane.text(now, "needle");
+        assert_eq!(pane.find_query().as_deref(), Some("needle"));
+    }
+    let panel_before = st.tabs.get(id).unwrap().opencode_chat.as_ref().unwrap().panel_state_for_test();
+
+    // 1. Switch model and check every piece of state survived.
+    st.switch_native_model(id, ModelRef { provider: "Claude".into(), id: "claude-opus-4-6".into(), variant: None })
+        .unwrap();
+    st.drain_opencode_chats(Instant::now());
+    {
+        let pane = st.tabs.get_mut(id).unwrap().opencode_chat.as_mut().unwrap();
+        let ctx = &pane.attention_status().unwrap().panels.context;
+        assert_eq!(ctx.total_cost_nanos, cost_before, "cost must survive model change");
+        assert_eq!(ctx.estimated, Some(true));
+        assert_eq!(pane.reading_offset(), Some(140.0), "scroll offset must survive model change");
+        assert_eq!(pane.find_query().as_deref(), Some("needle"), "find query must survive model change");
+        assert_eq!(pane.panel_state_for_test(), panel_before, "panel choice must survive model change");
+        // Close find (Esc) so Ctrl+Z targets the composer, then undo one edit and redo it.
+        pane.key(now, &key(KeyName::Escape, false, false));
+        pane.key(now, &key(KeyName::Char('z'), true, false));
+        assert_eq!(pane.draft().unwrap().prompt.full, "first", "composer undo history must survive model change");
+        pane.key(now, &key(KeyName::Char('y'), true, false));
+        assert_eq!(pane.draft().unwrap().prompt.full, "first second");
+        // Re-open find with "needle" for the reopen test.
+        pane.key(now, &key(KeyName::Char('f'), true, true));
+        pane.text(now, "needle");
+    }
+
+    // 2. Close the tab and reopen the same session: state + cost survive.
+    let switched_native = st.tabs.get(id).unwrap().native.clone().unwrap();
+    st.close_tab_now(id);
+    let id2 = st.open_native_agent_tab(&folder, Some(switched_native.clone()), None).unwrap();
+    wait(&mut st, "reopened tab ready", |st| st.native_lives[&id2].meter.idle.load(Ordering::Relaxed));
+    st.drain_opencode_chats(Instant::now());
+    {
+        let pane = st.tabs.get_mut(id2).unwrap().opencode_chat.as_mut().unwrap();
+        let ctx = &pane.attention_status().unwrap().panels.context;
+        assert_eq!(ctx.total_cost_nanos, cost_before, "cost must survive reopen");
+        assert_eq!(pane.reading_offset(), Some(140.0), "scroll offset must survive reopen");
+        assert_eq!(pane.find_query().as_deref(), Some("needle"), "find query must survive reopen");
+        assert_eq!(pane.panel_state_for_test(), panel_before, "panel choice must survive reopen");
+        pane.key(now, &key(KeyName::Escape, false, false));
+        pane.key(now, &key(KeyName::Char('z'), true, false));
+        assert_eq!(pane.draft().unwrap().prompt.full, "first", "composer undo history must survive reopen");
+    }
+
+    // 3. Reopen after clearing in-memory UI cache (simulating full restart): summed cost still restores from disk.
+    st.close_tab_now(id2);
+    st.native_ui_memory.clear();
+    let id3 = st.open_native_agent_tab(&folder, Some(saved_native), None).unwrap();
+    wait(&mut st, "reopened tab after restart ready", |st| st.native_lives[&id3].meter.idle.load(Ordering::Relaxed));
+    st.drain_opencode_chats(Instant::now());
+    let ctx3 = &st.tabs.get(id3).unwrap().opencode_chat.as_ref().unwrap().attention_status().unwrap().panels.context;
+    assert_eq!(ctx3.total_cost_nanos, cost_before, "cost must survive full restart reopen from JSONL");
+}
+
+#[test]
+fn native_goal_ignores_preexisting_background_server_and_completes() {
+    let long_cmd = if cfg!(windows) { "ping -n 30 127.0.0.1" } else { "sleep 30" };
+    let model = FakeModel::start(vec![
+        // Turn before the goal starts a long-running background server.
+        fake::anthropic_turn(
+            &[],
+            &[fake::Call("srv1", "Bash", serde_json::json!({"command": long_cmd, "run_in_background": true}))],
+            Tokens::default(),
+        ),
+        fake::anthropic_turn(&["Server running."], &[], Tokens::default()),
+        // Goal round 1 completes its task while the unrelated server keeps running.
+        fake::anthropic_turn(&["Fixed the bug and verified."], &[], Tokens::default()),
+        // Reviewer immediately runs without waiting on the unrelated server.
+        fake::anthropic_turn(&[r#"{"verdict":"met","reason":"bug fixed","changed":true}"#], &[], Tokens::default()),
+    ]);
+    let (mut st, id, _) = tab_with_endpoint("goal-baseline-server", endpoint(&model.url));
+    st.native_session(id).unwrap().history_file().unwrap().set_title("Baseline server").unwrap();
+    st.native_lives[&id].meter.prompt_suggestions.store(false, Ordering::Relaxed);
+
+    st.native_session(id).unwrap().send("Start the dev server.");
+    wait(&mut st, "server ask", |st| {
+        st.drain_opencode_chats(Instant::now());
+        st.native_session(id).unwrap().is_asking()
+    });
+    st.native_session(id).unwrap().answer("srv1", claude_switch_agent::Answer::Once);
+    wait(&mut st, "server running", |st| {
+        st.drain_opencode_chats(Instant::now());
+        !st.native_session(id).unwrap().is_running() && model.model_requests().len() >= 2
+    });
+    assert!(
+        st.native_session(id).unwrap().shells().iter().any(|s| s.ended.is_none()),
+        "pre-existing server must still be running"
+    );
+
+    st.set_goal(Instant::now(), id, "Fix the bug");
+    wait(&mut st, "goal reaches Met while baseline server still runs", |st| {
+        st.drain_opencode_chats(Instant::now());
+        !st.native_goal_active(id)
+    });
+    assert!(
+        st.native_session(id).unwrap().shells().iter().any(|s| s.ended.is_none()),
+        "baseline server should still be running after goal completed"
+    );
+    assert_eq!(model.model_requests().len(), 4);
+    let goal_bar =
+        st.tabs.get(id).unwrap().opencode_chat.as_ref().unwrap().attention_status().unwrap().native_goal.clone();
+    assert!(goal_bar.as_ref().is_some_and(|g| g.title.contains("Met")), "{goal_bar:?}");
+    st.close_tab_now(id);
+}
+
+#[test]
+fn native_goal_releases_wait_when_budget_blocks_automatic_wake() {
+    let sleep_cmd = if cfg!(windows) { "ping -n 3 127.0.0.1" } else { "sleep 1" };
+    let model = FakeModel::start(vec![
+        fake::anthropic_turn(
+            &[],
+            &[fake::Call("bg1", "Bash", serde_json::json!({"command": sleep_cmd, "run_in_background": true}))],
+            Tokens { input: 100, output: 20, ..Default::default() },
+        ),
+        fake::anthropic_turn(
+            &["Waiting on shell.\n\nGOAL STATUS: WAITING - waiting for shell"],
+            &[],
+            Tokens { input: 100, output: 20, ..Default::default() },
+        ),
+    ]);
+    let (mut st, id, _) = tab_with_endpoint("goal-budget-blocks-wake", endpoint(&model.url));
+    st.native_session(id).unwrap().history_file().unwrap().set_title("Budget wake").unwrap();
+    st.native_lives[&id].meter.prompt_suggestions.store(false, Ordering::Relaxed);
+
+    st.set_goal(Instant::now(), id, "Wait for shell");
+    wait(&mut st, "asks for shell", |st| {
+        st.drain_opencode_chats(Instant::now());
+        st.native_session(id).unwrap().is_asking()
+    });
+    st.native_session(id).unwrap().answer("bg1", claude_switch_agent::Answer::Once);
+    wait(&mut st, "round 1 finishes while shell runs", |st| {
+        st.drain_opencode_chats(Instant::now());
+        !st.native_session(id).unwrap().is_running() && model.model_requests().len() >= 2
+    });
+    assert!(st.native_session(id).unwrap().shells().iter().any(|s| s.ended.is_none()), "shell must still be running");
+    // Exhaust automatic budget so automatic wake is no longer permitted when the shell ends.
+    let s = st.native_session(id).unwrap();
+    while let Ok(Some(permit)) = s.begin_review() {
+        drop(permit);
+    }
+    assert!(s.budget_exhausted(), "budget must now be exhausted");
+    wait(&mut st, "goal exits wait cleanly once shell ends without permitted wake", |st| {
+        st.drain_opencode_chats(Instant::now());
+        !st.native_goal_active(id)
+    });
+    assert!(st.native_goal_exhausted(id), "goal must pause on exhausted budget instead of hanging");
+    assert_eq!(model.model_requests().len(), 2);
+}
+
+#[test]
+fn model_switch_during_inflight_goal_review_keeps_valid_review_without_duplicate_call() {
+    use crate::opencode_chat::types::ModelRef;
+
+    let (release, gate) = std::sync::mpsc::channel();
+    let model = FakeModel::start(vec![
+        fake::anthropic_turn(&["Completed the refactor."], &[], Tokens::default()),
+        fake::Reply::Gate(
+            gate,
+            Box::new(fake::anthropic_turn(
+                &[r#"{"verdict":"met","reason":"refactor verified","changed":true}"#],
+                &[],
+                Tokens::default(),
+            )),
+        ),
+    ]);
+    let mut ep = endpoint(&model.url);
+    ep.models.push(NativeModel { id: "opus".into(), context_window: None, manual_window: false, efforts: Vec::new() });
+    let (mut st, id, _) = tab_with_endpoint("goal-switch-review", ep);
+    st.config.chat.prompt_suggestions = false;
+    st.native_session(id).unwrap().history_file().unwrap().set_title("Review switch").unwrap();
+    st.native_lives[&id].meter.prompt_suggestions.store(false, Ordering::Relaxed);
+
+    st.set_goal(Instant::now(), id, "Complete the refactor");
+    wait(&mut st, "review request is in flight", |st| {
+        st.drain_opencode_chats(Instant::now());
+        model.model_requests().len() >= 2
+    });
+    assert_eq!(model.model_requests().len(), 2);
+    assert!(st.native_goal_active(id));
+
+    // Switch model while the review request is still in flight.
+    st.switch_native_model(id, ModelRef { provider: "Claude".into(), id: "opus".into(), variant: None }).unwrap();
+    st.drain_opencode_chats(Instant::now());
+    assert_eq!(model.model_requests().len(), 2, "switching model must not start a duplicate review");
+
+    // Release the original in-flight review; the switched tab accepts it and finishes as Met.
+    release.send(()).unwrap();
+    wait(&mut st, "goal finishes with original review", |st| {
+        st.drain_opencode_chats(Instant::now());
+        !st.native_goal_active(id)
+    });
+    assert_eq!(model.model_requests().len(), 2, "must spend exactly 1 review call total, not 2");
+    let goal_bar =
+        st.tabs.get(id).unwrap().opencode_chat.as_ref().unwrap().attention_status().unwrap().native_goal.clone();
+    assert!(goal_bar.as_ref().is_some_and(|g| g.title.contains("Met")), "{goal_bar:?}");
+}
+
+#[test]
+fn native_goal_slash_command_clears_only_after_host_acceptance_and_keeps_attachments() {
+    use mdshared_ui::host::KeyPress;
+    use mdshared_ui::keys::{KeyName, Mods};
+
+    let model = FakeModel::start(vec![fake::anthropic_turn(&["Started."], &[], Tokens::default())]);
+    let (mut st, id, _) = tab_with_endpoint("goal-accept-gate", endpoint(&model.url));
+    st.native_session(id).unwrap().history_file().unwrap().set_title("Goal gate").unwrap();
+    st.native_lives[&id].meter.prompt_suggestions.store(false, Ordering::Relaxed);
+
+    let dir = st.tabs.get(id).unwrap().folder.clone().unwrap();
+    let note = dir.join("spec.txt");
+    std::fs::write(&note, "requirements").unwrap();
+
+    // Configure an invalid goal reviewer so the host refuses `/goal ship it`.
+    st.config.native_agent.goal_reviewer = Some(("WrongEndpoint".into(), "missing-model".into()));
+    let now = Instant::now();
+    {
+        let pane = st.tabs.get_mut(id).unwrap().opencode_chat.as_mut().unwrap();
+        pane.attach_pictures(std::slice::from_ref(&note));
+    }
+    wait(&mut st, "attachment classified off UI thread", |st| {
+        st.drain_opencode_chats(Instant::now());
+        !st.tabs.get(id).unwrap().opencode_chat.as_ref().unwrap().unsaved_pictures()
+    });
+    {
+        let pane = st.tabs.get_mut(id).unwrap().opencode_chat.as_mut().unwrap();
+        pane.text(now, "/goal ship it");
+    }
+    let enter = KeyPress { name: Some(KeyName::Enter), mods: Mods::default(), text: None, repeat: false };
+    let out = st.tabs.get_mut(id).unwrap().opencode_chat.as_mut().unwrap().key(now, &enter);
+    st.apply_opencode_actions(id, now, out.actions);
+    assert!(!st.native_goal_active(id), "invalid reviewer must refuse goal");
+    let after_refusal = st.tabs.get(id).unwrap().opencode_chat.as_ref().unwrap().draft().unwrap();
+    assert!(
+        after_refusal.prompt.full.contains("/goal ship it") && after_refusal.prompt.full.contains("spec.txt"),
+        "refused /goal must keep both command text and attachments: {:?}",
+        after_refusal.prompt.full
+    );
+
+    // Fix reviewer and submit again -> accepted -> clears ONLY `/goal ship it`, keeps attachment!
+    st.config.native_agent.goal_reviewer = None;
+    st.dialog = None;
+    let out = st.tabs.get_mut(id).unwrap().opencode_chat.as_mut().unwrap().key(now, &enter);
+    st.apply_opencode_actions(id, now, out.actions);
+    assert!(st.native_goal_active(id), "valid reviewer must accept goal");
+    let after_accept = st.tabs.get(id).unwrap().opencode_chat.as_ref().unwrap().draft().unwrap();
+    assert!(
+        !after_accept.prompt.full.contains("/goal") && after_accept.prompt.full.contains("spec.txt"),
+        "accepted /goal must consume only its own text and preserve attachments: {:?}",
+        after_accept.prompt.full
+    );
+}
+
+#[test]
+fn extra_cost_write_failure_surfaces_error_instead_of_silently_discarding() {
+    let model = FakeModel::start(vec![fake::anthropic_turn(&["Hi."], &[], Tokens::default())]);
+    let (mut st, id, file) = tab_with_endpoint("cost-write-err", endpoint(&model.url));
+    let folder = st.tabs.get(id).unwrap().folder.clone().unwrap();
+    let saved = st.tabs.get(id).unwrap().native.clone().unwrap();
+    // Close the first tab, hold the file's writer lock from a second History, and reopen the tab
+    // read-only so extra-cost writes fail deterministically on both Windows and Linux.
+    st.close_tab_now(id);
+    let (_holder, _) =
+        claude_switch_agent::history::History::open(&file, &saved.session, &folder, &saved.model, Default::default())
+            .unwrap();
+    let id2 = st.open_native_agent_tab(&folder, Some(saved), None).unwrap();
+    wait(&mut st, "read-only tab ready", |st| st.native_lives[&id2].meter.idle.load(Ordering::Relaxed));
+    let session = st.native_session(id2).unwrap();
+    assert!(
+        session.record_cost_nanos(500_000).is_err(),
+        "extra cost persistence failure must return Err instead of being silently discarded"
+    );
+    // And NativePort must mark accounting incomplete (`estimated == Some(false)`) with a notice.
+    st.native_lives[&id2].meter.writer.lock().unwrap().cost_nanos = 500_000;
+    st.drain_opencode_chats(Instant::now());
+    let status = st.tabs.get(id2).unwrap().opencode_chat.as_ref().unwrap().attention_status().unwrap();
+    assert_eq!(status.panels.context.estimated, Some(false));
+    assert!(
+        status.notice.as_deref().is_some_and(|n| n.contains("extra session cost")),
+        "write failure should surface a notice: {:?}",
+        status.notice
+    );
+}
+
+#[test]
+fn model_switch_via_composer_succeeds_while_background_mcp_call_runs_and_new_model_receives_completion() {
+    use claude_switch_agent::Answer;
+    use mdshared_ui::host::KeyPress;
+    use mdshared_ui::keys::{KeyName, Mods};
+    use std::fs;
+
+    let bridge = bridge_exe();
+    let say = |text: &str| fake::anthropic_turn(&[text], &[], Tokens::default());
+    let call = |id, tool, args| fake::anthropic_turn(&[], &[fake::Call(id, tool, args)], Tokens::default());
+    let model = FakeModel::start(vec![
+        call("run", "mcp__cliworkers__run", serde_json::json!({"label": "build", "prompt": "build"})),
+        say("Worker launched."),
+        say("Received worker completion on opus."),
+    ]);
+    let mut ep = endpoint(&model.url);
+    ep.models.push(NativeModel { id: "opus".into(), context_window: None, manual_window: false, efforts: Vec::new() });
+    let (mut st, id, _) = tab_with_endpoint("switch-mcp-call", ep);
+    let dir = st.tabs.get(id).unwrap().folder.clone().unwrap();
+    st.close_tab_now(id);
+    st.config.chat.prompt_suggestions = false;
+    st.config.native_agent.mcp.push(claude_switch_core::config::NativeMcpServer {
+        name: "cliworkers".into(),
+        enabled: true,
+        command: bridge.display().to_string(),
+        env: vec![("FAKE_JOBS".into(), dir.display().to_string())],
+        ..Default::default()
+    });
+    let id = st.open_native_agent_tab(&dir, None, None).unwrap();
+    opened(&mut st, id);
+    st.native_session(id).unwrap().history_file().unwrap().set_title("MCP switch").unwrap();
+    st.native_lives[&id].meter.prompt_suggestions.store(false, Ordering::Relaxed);
+
+    let old = st.native_session(id).unwrap();
+    old.send("Start worker.");
+    wait(&mut st, "cliworkers run ask", |st| {
+        st.drain_opencode_chats(Instant::now());
+        old.is_asking()
+    });
+    old.answer("run", Answer::Once);
+    wait(&mut st, "turn 1 ends with live MCP background call", |st| {
+        st.drain_opencode_chats(Instant::now());
+        !old.is_running() && model.model_requests().len() >= 2
+    });
+    assert!(
+        old.shells().iter().any(|s| s.ended.is_none() && s.is_call),
+        "must have a live is_call MCP background job running"
+    );
+    assert!(st.native_lives[&id].meter.jobs.load(Ordering::Relaxed), "meter.jobs must reflect live is_call work");
+    drop(old);
+
+    // Trigger model switch through the composer (`/model opus` + Enter), NOT by writing meter.switch.
+    let now = Instant::now();
+    let enter = KeyPress { name: Some(KeyName::Enter), mods: Mods::default(), text: None, repeat: false };
+    {
+        let pane = st.tabs.get_mut(id).unwrap().opencode_chat.as_mut().unwrap();
+        pane.text(now, "/model opus");
+        let _ = pane.key(now, &enter);
+    }
+    st.drain_opencode_chats(now);
+    st.check_native_points(now);
+    assert_eq!(
+        st.tabs.get(id).unwrap().native.as_ref().unwrap().model,
+        "opus",
+        "composer /model switch must succeed while an is_call MCP job runs"
+    );
+    let next = st.native_session(id).unwrap();
+    assert!(
+        next.shells().iter().any(|s| s.ended.is_none() && s.is_call),
+        "live is_call MCP wait must carry over into the switched session"
+    );
+
+    // Finish the bridge job -> the automatic wake turn runs on `opus` with exact delivery count 1.
+    fs::write(dir.join("job_1-build.done"), "UNIQUE_SWITCH_MCP_DONE").unwrap();
+    wait(&mut st, "opus receives worker completion", |st| {
+        st.drain_opencode_chats(Instant::now());
+        model.model_requests().len() >= 3 && !next.is_running()
+    });
+    let reqs = model.model_requests();
+    assert_eq!(reqs.len(), 3, "exact request count: 2 initial + 1 wake on opus");
+    assert_eq!(reqs[2].json()["model"].as_str(), Some("opus"), "wake request must target opus");
+    let deliveries: usize =
+        reqs.iter().map(|r| r.json()["messages"].to_string().matches("UNIQUE_SWITCH_MCP_DONE").count()).sum();
+    assert_eq!(deliveries, 1, "worker completion must be delivered exactly once");
+    drop(next);
+    st.close_tab_now(id);
 }
 
 #[test]

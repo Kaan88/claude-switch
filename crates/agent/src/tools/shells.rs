@@ -1352,6 +1352,18 @@ impl Shells {
             .collect()
     }
 
+    /// Running shell commands and background MCP/worker calls owned by this session (not
+    /// subagents), carried across a same-folder same-session model replacement.
+    pub(crate) fn running_same_session(&self) -> Vec<Arc<Background>> {
+        self.list
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|b| b.ending().is_none() && !matches!(b.work, Work::Agent))
+            .cloned()
+            .collect()
+    }
+
     /// True if any background MCP/worker call is currently running on this ledger.
     pub(crate) fn has_running_calls(&self) -> bool {
         self.list.lock().unwrap().iter().any(|b| b.is_call() && b.ending().is_none())

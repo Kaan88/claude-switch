@@ -103,6 +103,10 @@ const TITLER: &str = "You name chat sessions. Reply with a title for the convers
 user's message below: at most eight words, in the language of the message, no quotes, no full stop, \
 nothing else.";
 
+const NEXT_PROMPT: &str = "You suggest one short follow-up prompt the user might send next after this \
+conversation turn. Reply with a single plain-text prompt under 100 characters, in the user's \
+language, no quotes, no bullet, no prefix, nothing else. Reply with NONE if no clear follow-up fits.";
+
 /// Makes the context of a session's tools. With `resolved` the user's folders are looked up where
 /// they are, each as the system resolves it too; otherwise they are taken as the configuration
 /// names them, and nothing is touched.
@@ -293,6 +297,55 @@ pub(crate) fn clean_title(answer: &str) -> Option<String> {
     Some(out)
 }
 
+/// The last user prompt and the assistant answer that followed it, clipped for a suggestion call.
+fn last_exchange(conversation: &Conversation) -> Option<(String, String)> {
+    let messages = conversation.messages();
+    let user_idx = messages.iter().rposition(|m| {
+        m.role == rmcp::model::Role::User && m.is_user_visible() && !m.is_tool_response() && !crate::news::is_news(m)
+    })?;
+    let user_text = messages[user_idx]
+        .content
+        .iter()
+        .filter_map(|c| match c {
+            MessageContent::Text(t) => Some(crate::steer::unwrap(&t.text)),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    let answer_text = messages[user_idx + 1..]
+        .iter()
+        .filter(|m| m.role == rmcp::model::Role::Assistant && m.is_user_visible())
+        .flat_map(|m| m.content.iter())
+        .filter_map(|c| match c {
+            MessageContent::Text(t) => Some(t.text.as_str()),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    let user_text = user_text.trim();
+    let answer_text = answer_text.trim();
+    (!user_text.is_empty() && !answer_text.is_empty())
+        .then(|| (user_text.chars().take(2000).collect(), answer_text.chars().take(2000).collect()))
+}
+
+/// One short follow-up prompt line: no quotes, bullets, commands (`/` or `!`) or "NONE", at most 120 characters.
+pub(crate) fn clean_suggestion(answer: &str) -> Option<String> {
+    let line = answer.lines().map(str::trim).find(|l| !l.is_empty())?;
+    let line = line
+        .trim_start_matches(['-', '*', '•', '>', ' '])
+        .trim_matches(|c: char| matches!(c, '"' | '\'' | '`' | '“' | '”') || c.is_whitespace());
+    if line.is_empty()
+        || line.eq_ignore_ascii_case("none")
+        || line.eq_ignore_ascii_case("none.")
+        || line.starts_with('/')
+        || line.starts_with('!')
+    {
+        return None;
+    }
+    let out: String = line.chars().take(120).collect();
+    Some(out.trim().to_owned()).filter(|s| !s.is_empty() && !s.starts_with('/') && !s.starts_with('!'))
+}
+
 pub struct Session {
     owner: bool,
     inner: Arc<Inner>,
@@ -310,6 +363,20 @@ struct BoundHandover {
     id: String,
     summary: crate::compaction::Written,
     current: Box<dyn Fn(&Config) -> bool + Send + Sync>,
+}
+
+/// Effective context window for an open session, distinguishing an explicit clear (`None`) from
+/// the initial config value, and versioned so stale overflow events never overwrite a newer user edit.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct WindowState {
+    pub value: Option<u64>,
+    pub version: u64,
+}
+
+impl WindowState {
+    pub(crate) fn new(value: Option<u64>) -> Self {
+        Self { value, version: 0 }
+    }
 }
 
 struct Inner {
@@ -344,6 +411,8 @@ struct Inner {
     temp_undo: bool,
     /// A title request is out or done: asked once per session.
     titling: Arc<AtomicBool>,
+    /// Conversation version for which a next-prompt suggestion was already requested.
+    suggested_version: Mutex<Option<u64>>,
     /// What the tab should say about the instruction files, until it takes them.
     notes: Mutex<Vec<crate::instructions::Note>>,
     /// Whether everything the turn that ended last streamed is in the stored conversation. Said
@@ -356,6 +425,8 @@ struct Inner {
     ask_reasons: Arc<Mutex<HashMap<String, String>>>,
     /// The model calls since the user's last message, shared with the children and the reviewer.
     calls: Arc<Calls>,
+    /// Effective context window for this session (versioned; `None` = unset/catalogue default).
+    effective_window: Arc<Mutex<WindowState>>,
 }
 
 #[derive(Default)]
@@ -363,6 +434,8 @@ struct State {
     running: bool,
     cancel: Option<CancellationToken>,
     idle_summary: CancellationToken,
+    suggestion_cancel: CancellationToken,
+    stop_generation: u64,
     queue: VecDeque<Submission>,
     /// Calls waiting for the user's answer; the turn goes on when every one is answered.
     asking: Vec<String>,
@@ -421,6 +494,7 @@ pub(crate) struct Submission {
     own: bool,
     id: String,
     pub(crate) prompt: Prompt,
+    pub(crate) pastes: Vec<std::ops::Range<usize>>,
 }
 
 impl Submission {
@@ -429,6 +503,17 @@ impl Submission {
         message.id = Some(self.id.clone());
         if self.own {
             message.metadata.set_operation_note("background", "own", serde_json::json!(true));
+        }
+        if !self.pastes.is_empty() {
+            let text_len = message
+                .content
+                .iter()
+                .filter_map(|c| match c {
+                    MessageContent::Text(t) if !t.text.is_empty() => Some(crate::steer::unwrap(&t.text).len()),
+                    _ => None,
+                })
+                .sum();
+            crate::history::set_pastes(&mut message, text_len, &self.pastes);
         }
         message
     }
@@ -658,6 +743,10 @@ impl Budget {
     pub(crate) fn usage(&self, usage: &ProviderUsage) {
         self.events.push([Event::OtherUsage(Usage::from_provider(usage, 1))]);
     }
+
+    pub(crate) fn window_lowered(&self, window: u64, previous: Option<u64>, version: u64) {
+        self.events.push([Event::ContextWindowLowered { window, previous, version }]);
+    }
 }
 
 impl Observer for Events {
@@ -805,6 +894,7 @@ impl Session {
         defer_client: bool,
         key_loader: Option<KeyLoader>,
     ) -> anyhow::Result<Session> {
+        history.set_catalogue(config.catalogue());
         let file = Arc::new(history);
         file.protect(&config.api_key);
         if file.writer_status().is_ok() {
@@ -857,44 +947,48 @@ impl Session {
         anyhow::ensure!(crate::redact::Redactor::can_hide(&config.api_key), crate::redact::RESERVED_KEY);
         // Exhaustively destructure Inner so any new field forces an explicit carry/wait/drop choice.
         let Inner {
-            caller: _,          // dropped: replacement tab session is always a parent session
-            handover: _,        // dropped: bound handover belongs to the old session's destination
-            id,                 // carried: same session id
-            config: old_config, // carried below: capture_scope, command_output, refused_reasoning
-            cwd_id: old_cwd_id, // compared against new folder's identity before carrying bash approvals
-            keys: _,            // dropped: rebuilt for the new endpoint/key
-            key_loader: _,      // dropped: replaced by incoming key_loader
-            used: _,            // carried via file.replace_writer's merged redactor
-            store: _,           // carried via history file reload
-            tools: old_tools,   // carried: running shells handed over + bash_approvals.remembered copied
-            events: _,          // dropped: old pane's event channel ends with old port
-            turn: _,            // dropped: switch_model requires !state.running
-            state: _,           // carried/waited for via switch_model's exhaustive State destructuring
-            close_cancel: _,    // dropped: old session's in-flight title is cancelled on replacement
-            turn_done: _,       // dropped: switch_model requires !state.running
-            file,               // carried via file.replace_writer
-            undo: _,            // carried: staged undo reloaded from history file
-            subagents: _,       // waited for: window waits for active children before switching
-            temp_undo: _,       // dropped: file-backed sessions always have temp_undo == false
-            titling: _,         // dropped: derived from file.title().is_some() in with_store
-            notes: _,           // carried by Meter::inherit_notices -> inherit_instruction_notes
-            streamed_saved: _,  // dropped: switch_model requires !state.running
-            unsaved,            // carried: copied to replacement session below
-            ask_reasons: _,     // dropped: rebuilt from pending asks in with_store
-            calls,              // carried: shared call budget and Stop flag via config.calls
+            caller: _,            // dropped: replacement tab session is always a parent session
+            handover: _,          // dropped: bound handover belongs to the old session's destination
+            id,                   // carried: same session id
+            config: old_config,   // carried below: capture_scope, command_output, refused_reasoning
+            cwd_id: old_cwd_id,   // compared against new folder's identity before carrying bash approvals
+            keys: _,              // dropped: rebuilt for the new endpoint/key
+            key_loader: _,        // dropped: replaced by incoming key_loader
+            used: _,              // carried via file.replace_writer's merged redactor
+            store: _,             // carried via history file reload
+            tools: old_tools,     // carried: running shells handed over + bash_approvals.remembered copied
+            events: _,            // dropped: old pane's event channel ends with old port
+            turn: _,              // dropped: switch_model requires !state.running
+            state: _,             // carried/waited for via switch_model's exhaustive State destructuring
+            close_cancel: _,      // dropped: old session's in-flight title is cancelled on replacement
+            turn_done: _,         // dropped: switch_model requires !state.running
+            file,                 // carried via file.replace_writer
+            undo: _,              // carried: staged undo reloaded from history file
+            subagents: _,         // waited for: window waits for active children before switching
+            temp_undo: _,         // dropped: file-backed sessions always have temp_undo == false
+            titling: _,           // dropped: derived from file.title().is_some() in with_store
+            notes: _,             // carried by Meter::inherit_notices -> inherit_instruction_notes
+            streamed_saved: _,    // dropped: switch_model requires !state.running
+            unsaved,              // carried: copied to replacement session below
+            ask_reasons: _,       // dropped: rebuilt from pending asks in with_store
+            calls,                // carried: shared call budget and Stop flag via config.calls
+            effective_window: _,  // recomputed for destination endpoint/model
+            suggested_version: _, // dropped: replacement recomputes suggestions for the new model
         } = &*self.inner;
         let file = file.as_ref().ok_or_else(|| anyhow::anyhow!("The session has no history file."))?;
         config.calls = Some(calls.clone());
         let cwd = config.cwd.clone();
         let model = config.model.clone();
+        let catalogue = config.catalogue().to_owned();
         config.capture_scope.clone_from(&old_config.capture_scope);
         config.command_output.clone_from(&old_config.command_output);
         config.refused_reasoning.clone_from(&old_config.refused_reasoning);
         // No wake or publication can slip between the final save and opening the file again.
         let incoming = config.api_key.clone();
         let deferred = key_loader.is_some() && incoming.is_empty();
+        let same_folder_path = cwd == old_config.cwd;
         let session = self
-            .switch_model(&incoming, deferred, |skip_live| {
+            .switch_model(&incoming, deferred, same_folder_path, |skip_live| {
                 file.replace_writer(
                     &model,
                     &cwd,
@@ -902,6 +996,7 @@ impl Session {
                     config.endpoint_id.clone(),
                     crate::redact::Redactor::new(&config.api_key),
                     |history, conversation| {
+                        history.set_catalogue(&catalogue);
                         Self::with_store(
                             id.clone(),
                             config,
@@ -1099,8 +1194,10 @@ impl Session {
             crate::news::legacy(&mut history, &mut records);
         }
         let policy = config.compaction.clone();
-        let window = config.context_window;
+        let effective_window = Arc::new(Mutex::new(WindowState::new(config.context_window)));
+        let store_window = effective_window.clone();
         let store = Store::new(id.clone(), history, Arc::new(events.clone()), file.clone(), move || {
+            let window = store_window.lock().unwrap().value;
             crate::compaction::running_point(policy.as_ref().map(|p| p.point()).unwrap_or_default(), window)
         });
         let temp_undo = file.is_none();
@@ -1133,6 +1230,10 @@ impl Session {
         let command_output = config.command_output.get_or_insert_with(Default::default);
         command_output.include(&used.lock().unwrap());
         command_output.remember_key(&config.api_key);
+        if let Some(key) = config.search.as_ref().and_then(|p| p.key.as_ref()).filter(|k| !k.is_empty()) {
+            used.lock().unwrap().add(key);
+            command_output.remember_key(key);
+        }
         cx.command_output = command_output.clone();
         if let Some((parent_undo, anchor)) = &config.parent_undo {
             cx = cx.with_parent_undo(parent_undo.clone(), anchor.clone());
@@ -1154,23 +1255,20 @@ impl Session {
             }
         }
         let skills = crate::skills::load(&cx, &config.cwd, config.claude_home.as_deref(), config.own_folder.as_deref());
-        // MCP servers: a subagent shares its parent's; a session with none has none.
-        let own_mcp = config.shared_mcp.is_none() && !config.mcp_servers.is_empty();
-        let mcp = config.shared_mcp.clone().or_else(|| {
-            own_mcp.then(|| {
-                Arc::new(crate::mcp::Mcp::new(
-                    &id,
-                    config.cwd.clone(),
-                    config.mcp_servers.clone(),
-                    config.shell_env_remove.clone(),
-                ))
-            })
+        // MCP servers: a subagent shares its parent's; a root session always keeps a live
+        // holder so servers added in Settings start from the next request.
+        let own_mcp = config.shared_mcp.is_none();
+        let mcp = config.shared_mcp.clone().unwrap_or_else(|| {
+            Arc::new(crate::mcp::Mcp::new(
+                &id,
+                config.cwd.clone(),
+                config.mcp_servers.clone(),
+                config.shell_env_remove.clone(),
+            ))
         });
-        config.shared_mcp = mcp.clone();
+        config.shared_mcp = Some(mcp.clone());
         let mut tools = Tools::all(Arc::new(cx), config.shell_env_remove.clone()).with_history(used.clone());
-        if let Some(m) = &mcp {
-            tools = tools.with_mcp(m.clone());
-        }
+        tools = tools.with_mcp(mcp.clone());
         if let Some(names) = &config.tools_only {
             tools = tools.only(names);
         }
@@ -1202,9 +1300,9 @@ impl Session {
             s.set_notify(Arc::new(move || events.push([Event::Children])));
             s.set_relay(Arc::new(move |e| relayed.push([e])));
         }
-        if let Some(m) = mcp.as_ref().filter(|_| own_mcp) {
+        if own_mcp {
             let events = events.clone();
-            m.set_notify(Arc::new(move || events.push([Event::Mcp])));
+            mcp.set_notify(Arc::new(move || events.push([Event::Mcp])));
         }
         // Calls that asked before the session was closed ask again: the conversation reopens
         // paused at them.
@@ -1266,6 +1364,7 @@ impl Session {
             undo,
             temp_undo,
             titling,
+            suggested_version: Mutex::new(None),
             streamed_saved: AtomicBool::new(true),
             unsaved: Mutex::default(),
             ask_reasons,
@@ -1273,6 +1372,7 @@ impl Session {
             notes: Mutex::new(notes),
             calls,
             caller,
+            effective_window,
         });
         if !inner.config.child {
             let this = Arc::downgrade(&inner);
@@ -1511,14 +1611,16 @@ impl Session {
         Ok(self.version())
     }
 
-    /// Preflight for an in-place same-file replacement (model switch or MCP restart), which
-    /// preserves any staged undo across the rebuild.
-    pub fn prepare_switch(&self) -> Result<(), String> {
+    /// Preflight for an in-place same-file replacement (model switch, folder move, or MCP restart),
+    /// which preserves any staged undo across the rebuild.
+    /// When `carry_calls` is true (same-folder model switch), running background MCP/worker calls
+    /// are carried across the rebuild instead of blocking it.
+    pub fn prepare_switch(&self, carry_calls: bool) -> Result<(), String> {
         let (state, _) = self.action_state().map_err(|e| e.to_string())?;
         if state.running || !state.asking.is_empty() {
             return Err("Wait for the turn to finish.".into());
         }
-        if self.has_running_calls() {
+        if !carry_calls && self.has_running_calls() {
             return Err("Wait for the background tool call to finish.".into());
         }
         self.flush_results()
@@ -1660,6 +1762,25 @@ impl Session {
             .track(Arc::new(move || inner.summary_client())))
     }
 
+    /// The effective context window currently in use for this session.
+    pub fn effective_window(&self) -> Option<u64> {
+        self.inner.effective_window()
+    }
+
+    /// Updates this open session's effective context window (for example after editing or clearing
+    /// it in Settings) and returns the new monotonic window version.
+    pub fn set_context_window(&self, window: Option<u64>) -> u64 {
+        let mut state = self.inner.effective_window.lock().unwrap();
+        state.value = window;
+        state.version = state.version.saturating_add(1);
+        state.version
+    }
+
+    /// Current monotonic version of explicit window edits on this session.
+    pub fn window_version(&self) -> u64 {
+        self.inner.effective_window.lock().unwrap().version
+    }
+
     /// The history owned by this session, for checking the basis of a summary.
     pub fn history_file(&self) -> Option<Arc<History>> {
         self.inner.file.clone()
@@ -1668,6 +1789,20 @@ impl Session {
     /// The exact path of the history file owned by this session (never rebuilt from folder marks).
     pub fn history_path(&self) -> Option<std::path::PathBuf> {
         self.inner.file.as_ref().map(|h| h.path().to_path_buf())
+    }
+
+    /// True when finished background work still waits to be delivered to the model (for example
+    /// during the brief gather delay before an automatic wake turn starts).
+    pub fn has_pending_news(&self) -> bool {
+        self.inner.has_news()
+    }
+
+    /// True only when finished background work waits AND an automatic wake turn is actually
+    /// permitted to deliver it (waking enabled, not quiet/stopped, not handing over, no staged
+    /// undo, within budget).
+    pub fn will_wake_for_news(&self) -> bool {
+        let state = self.inner.state.lock().unwrap();
+        self.inner.may_wake(&state) && self.inner.undo.staged().is_none()
     }
 
     /// True when this session owns a real OS exclusive writer lock on its history file.
@@ -1704,6 +1839,11 @@ impl Session {
     /// The active fingerprint of configured MCP server `name`, used to bind persisted "Always"
     /// MCP grants to the exact server definition (B20).
     pub fn server_fingerprint(&self, name: &str) -> Option<String> {
+        if let Some(m) = &self.inner.config.shared_mcp
+            && let Some(s) = m.snapshot().into_iter().find(|s| s.spec.name == name)
+        {
+            return Some(s.spec.fingerprint());
+        }
         self.inner.config.mcp_servers.iter().find(|s| s.name == name).map(crate::mcp::ServerSpec::fingerprint)
     }
 
@@ -1734,13 +1874,15 @@ impl Session {
     }
 
     /// No wake or publication can slip between the final save and opening
-    /// the file again. Running background shell commands are handed over to the
-    /// replacement while the source ledger stays sealed. On failure the old
-    /// session retains ownership and its running commands.
+    /// the file again. Running background shell commands (and, for same-folder
+    /// model switches, running MCP/worker calls and live matching MCP connections)
+    /// are handed over to the replacement while the source ledger stays sealed.
+    /// On failure the old session retains ownership and its running work.
     fn switch_model(
         &self,
         incoming: &crate::Secret,
         deferred: bool,
+        carry_calls: bool,
         open: impl FnOnce(&std::collections::HashSet<String>) -> Result<Session, String>,
     ) -> Result<Session, String> {
         let (mut state, _) = self.action_state().map_err(|e| e.to_string())?;
@@ -1749,9 +1891,11 @@ impl Session {
             running,              // waited for: checked below
             cancel: _,            // dropped: no turn is running
             idle_summary: _,      // waited for: window waits while live.writing()
+            suggestion_cancel: _, // dropped: old session's in-flight suggestion is cancelled below
+            stop_generation: _,   // dropped: fresh stop generation on replacement
             queue: _,             // dropped: no turn is running / empty at rest
             asking,               // waited for: checked below
-            quiet,                // carried: copied to replacement after adopt_running
+            quiet,                // carried: copied to replacement after redirect_running
             handing_over: _,      // waited for: window waits while live.writing()
             closed: _,            // dropped: old session is marked closed once open succeeds
             answered: _,          // dropped: no turn is running
@@ -1775,8 +1919,8 @@ impl Session {
         if !deferred {
             self.inner.save_news()?;
         }
-        let running_shells = shells.running_commands();
-        let skip_live: std::collections::HashSet<String> = running_shells.iter().map(|b| b.id().to_owned()).collect();
+        let running_work = if carry_calls { shells.running_same_session() } else { shells.running_commands() };
+        let skip_live: std::collections::HashSet<String> = running_work.iter().map(|b| b.id().to_owned()).collect();
         let _edit = self.inner.undo.edits.lock().unwrap();
         let next = match open(&skip_live) {
             Ok(next) => next,
@@ -1789,12 +1933,16 @@ impl Session {
                 return Err(error);
             }
         };
-        // Redirect running commands on the same history file while next.state.quiet is still true
+        if carry_calls && let (Some(old), Some(new)) = (&self.inner.config.shared_mcp, &next.inner.config.shared_mcp) {
+            new.inherit(old);
+        }
+        // Redirect running work on the same history file while next.state.quiet is still true
         // and source is sealed, keeping launch identity, capture references, and read offsets.
-        shells.redirect_running(next.inner.tools.context(), running_shells);
+        shells.redirect_running(next.inner.tools.context(), running_work);
         next.inner.state.lock().unwrap().quiet = quiet;
         *sealed = true;
         state.closed = true;
+        std::mem::take(&mut state.suggestion_cancel).cancel();
         self.inner.close_cancel.cancel();
         drop(sealed);
         drop(state);
@@ -1856,6 +2004,25 @@ impl Session {
         self.inner.config.shared_mcp.as_ref().map(|m| m.list()).unwrap_or_default()
     }
 
+    /// Updates the session's WebSearch provider from the next request. Returns `false` when the
+    /// setting is unchanged so the tool list stays identical (prompt cache).
+    pub fn update_search(&self, provider: Option<crate::tools::SearchProvider>) -> bool {
+        if let Some(key) = provider.as_ref().and_then(|p| p.key.as_ref()).filter(|k| !k.is_empty()) {
+            self.inner.used.lock().unwrap().add(key);
+            self.inner.tools.context().command_output.remember_key(key);
+        }
+        if let Some(s) = &self.inner.subagents {
+            s.set_search(provider.clone());
+        }
+        self.inner.tools.set_search(provider)
+    }
+
+    /// Updates the session's MCP servers from the next request. Returns `false` when the list is
+    /// unchanged so live connections and the tool list stay identical (prompt cache).
+    pub fn update_mcp(&self, specs: Vec<crate::mcp::ServerSpec>) -> bool {
+        self.inner.config.shared_mcp.as_ref().is_some_and(|m| m.reconfigure(specs))
+    }
+
     /// The session's subagents, oldest first.
     pub fn children(&self) -> Vec<crate::subagents::ChildInfo> {
         self.inner.subagents.as_ref().map(|s| s.list()).unwrap_or_default()
@@ -1912,12 +2079,33 @@ impl Session {
         self.inner.file.as_ref().and_then(|f| f.title()).map(|t| self.mask_text(&t))
     }
 
+    /// Cumulative cost persisted in this session's journal (for restoring on reopen).
+    pub fn recorded_cost(&self) -> (u64, Option<bool>) {
+        self.inner.file.as_ref().map_or((0, None), |f| f.recorded_cost(self.catalogue()))
+    }
+
+    /// Appends extra estimated cost (writer, goal reviewer, subagent, side question, suggestions)
+    /// to the session's journal so it survives model changes and reopens. Returns an error if
+    /// persistence fails so the UI can mark the total incomplete instead of discarding it silently.
+    pub fn record_cost_nanos(&self, nanos: u64) -> Result<(), String> {
+        if nanos > 0
+            && let Some(f) = &self.inner.file
+        {
+            f.record_cost(nanos).map_err(|e| e.to_string())?;
+        }
+        Ok(())
+    }
+
     /// Asks the model, once, for a short title from the first prompt, with no tools, and saves
     /// it in the history (`Event::Title` when it comes). Nothing for a session kept in memory,
     /// one that has a title, or one with no prompt yet. A failed request leaves it untitled.
     pub fn name_itself(&self) {
         let Some(file) = self.inner.file.clone() else { return };
         if file.writer_status().is_err() {
+            return;
+        }
+        if file.title().is_some() {
+            self.inner.titling.store(true, Ordering::SeqCst);
             return;
         }
         let Some(prompt) = first_prompt(&self.inner.store.snapshot()) else { return };
@@ -1992,6 +2180,78 @@ impl Session {
         });
     }
 
+    /// Asks the model, once per idle conversation version, for a short next-prompt suggestion with
+    /// no tools (`Event::NextPrompt` when it comes). Respects Stop, call budget and spare capacity,
+    /// cancels in-flight requests on Stop, and accounts for token/cost usage.
+    pub fn suggest_next_prompt(&self) {
+        let version = self.inner.store.version();
+        let Some((user, answer)) = last_exchange(&self.inner.store.snapshot()) else { return };
+        let state = self.inner.state.lock().unwrap();
+        if state.closed
+            || state.quiet
+            || state.running
+            || !state.asking.is_empty()
+            || self.inner.admission(&state).is_err()
+        {
+            return;
+        }
+        if !self.inner.calls.spare() {
+            return;
+        }
+        {
+            let mut last = self.inner.suggested_version.lock().unwrap();
+            if *last == Some(version) {
+                return;
+            }
+            *last = Some(version);
+        }
+        if self.inner.calls.calling(Caller::Title).is_err() {
+            return;
+        }
+        let cancel = state.suggestion_cancel.clone();
+        let stop_gen = state.stop_generation;
+        drop(state);
+        let inner = self.inner.clone();
+        let weak = Arc::downgrade(&inner);
+        crate::runtime::get().spawn(async move {
+            let Ok(config) = inner.own_config() else { return };
+            let Ok(client) = provider::build(&config) else { return };
+            let redactor = inner.redactor();
+            let ask = Message::user().with_text(format!(
+                "User: {}\n\nAssistant: {}",
+                redactor.text(&user),
+                redactor.text(&answer),
+            ));
+            drop(inner);
+            let asks = [ask];
+            let completed = tokio::select! {
+                biased;
+                _ = cancel.cancelled() => return,
+                res = client.provider.complete(&client.model, NEXT_PROMPT, &asks, &[]) => res,
+            };
+            let Ok((reply, usage)) = completed else {
+                return;
+            };
+            let Some(inner) = weak.upgrade() else { return };
+            inner.events.push([Event::OtherUsage(Usage::from_provider(&usage, 1))]);
+            let Some(suggestion) = clean_suggestion(&inner.redactor().text(&reply.as_concat_text())) else {
+                return;
+            };
+            let state = inner.state.lock().unwrap();
+            if !cancel.is_cancelled()
+                && state.stop_generation == stop_gen
+                && !state.quiet
+                && !state.closed
+                && !state.running
+                && state.asking.is_empty()
+                && inner.store.version() == version
+            {
+                drop(state);
+                inner.events.push([Event::NextPrompt(suggestion)]);
+            }
+        });
+    }
+
     /// Sends a message. While a turn runs it waits and goes when the turn ends. While calls wait
     /// for an answer, they are left unrun and the message starts the next turn. Returns its id.
     pub fn send(&self, prompt: impl Into<Prompt>) -> String {
@@ -2009,12 +2269,17 @@ impl Session {
 
     /// Submit with a caller's id. Returns false if the prompt was already recorded.
     pub fn send_with_id(&self, id: String, prompt: impl Into<Prompt>) -> bool {
-        self.sent(Submission { own: self.inner.caller == Caller::Parent, id, prompt: prompt.into() })
+        self.sent(Submission {
+            own: self.inner.caller == Caller::Parent,
+            id,
+            prompt: prompt.into(),
+            pastes: Vec::new(),
+        })
     }
 
     /// A handover's first message with a caller's id. Returns false if it was already recorded.
     pub fn send_handover_with_id(&self, id: String, prompt: impl Into<Prompt>) -> bool {
-        self.sent(Submission { own: false, id, prompt: prompt.into() })
+        self.sent(Submission { own: false, id, prompt: prompt.into(), pastes: Vec::new() })
     }
 
     /// `send_with_id` and `send_handover_with_id`: what could not be given to the session comes
@@ -2048,7 +2313,21 @@ impl Session {
         prompt: impl Into<Prompt>,
         confirmed: Option<&UndoBoundary>,
     ) -> Result<bool, ActionError> {
-        self.submit(Submission { own: self.inner.caller == Caller::Parent, id, prompt: prompt.into() }, confirmed)
+        self.try_send_with_id_and_pastes(id, prompt, Vec::new(), confirmed)
+    }
+
+    /// Submit with the pane's checkpoint id and pasted-text byte ranges to keep as cards.
+    pub fn try_send_with_id_and_pastes(
+        &self,
+        id: String,
+        prompt: impl Into<Prompt>,
+        pastes: Vec<std::ops::Range<usize>>,
+        confirmed: Option<&UndoBoundary>,
+    ) -> Result<bool, ActionError> {
+        self.submit(
+            Submission { own: self.inner.caller == Caller::Parent, id, prompt: prompt.into(), pastes },
+            confirmed,
+        )
     }
 
     /// A handover's first message with the pane's checkpoint id, as `try_send_with_id`: the user's
@@ -2059,7 +2338,18 @@ impl Session {
         prompt: impl Into<Prompt>,
         confirmed: Option<&UndoBoundary>,
     ) -> Result<bool, ActionError> {
-        self.submit(Submission { own: false, id, prompt: prompt.into() }, confirmed)
+        self.try_send_handover_with_id_and_pastes(id, prompt, Vec::new(), confirmed)
+    }
+
+    /// A handover's first message with the pane's checkpoint id and pasted-text byte ranges.
+    pub fn try_send_handover_with_id_and_pastes(
+        &self,
+        id: String,
+        prompt: impl Into<Prompt>,
+        pastes: Vec<std::ops::Range<usize>>,
+        confirmed: Option<&UndoBoundary>,
+    ) -> Result<bool, ActionError> {
+        self.submit(Submission { own: false, id, prompt: prompt.into(), pastes }, confirmed)
     }
 
     /// Whether this prompt id was recorded, even if its turn failed or was undone.
@@ -2071,7 +2361,7 @@ impl Session {
         let id = format!("msg_{}", uuid::Uuid::new_v4());
         let mut prompt = prompt.into();
         prompt.text = self.mask_text(&prompt.text);
-        self.submit_inner(Submission { id, prompt, own: false }, None, true).unwrap_or(false)
+        self.submit_inner(Submission { id, prompt, own: false, pastes: Vec::new() }, None, true).unwrap_or(false)
     }
 
     pub(crate) fn used_keys(&self) -> crate::redact::Redactor {
@@ -2383,6 +2673,8 @@ impl Session {
         let asking = {
             let mut state = self.inner.state.lock().unwrap();
             std::mem::take(&mut state.idle_summary).cancel();
+            std::mem::take(&mut state.suggestion_cancel).cancel();
+            state.stop_generation = state.stop_generation.wrapping_add(1);
             if let Some(cancel) = &state.cancel {
                 cancel.cancel();
             }
@@ -2443,6 +2735,10 @@ impl Session {
     /// Refreshes slash commands through the same checks as other automatic loads.
     pub fn commands(&self, home: Option<&std::path::Path>) -> Vec<crate::commands::CustomCommand> {
         crate::commands::load(self.inner.tools.context(), home)
+    }
+
+    pub fn skills(&self) -> &[crate::skills::SkillFile] {
+        self.inner.tools.skills()
     }
 
     pub fn cwd(&self) -> &std::path::Path {
@@ -2645,13 +2941,23 @@ impl Session {
         let keys = self.inner.redactor();
         let mut shown = crate::shown::shown(&self.conversation());
         for item in &mut shown {
-            let mask = |t: &mut String| {
+            let mask = |t: &mut String| -> bool {
                 if let std::borrow::Cow::Owned(clean) = keys.text(t) {
                     *t = clean;
+                    true
+                } else {
+                    false
                 }
             };
             match &mut item.kind {
-                Prompt(t) | Answer(t) | Thought(t) | Error(t) | Compacted(t) | Background(t) => mask(t),
+                Prompt(t) => {
+                    if mask(t) {
+                        item.pastes.clear();
+                    }
+                }
+                Answer(t) | Thought(t) | Error(t) | Compacted(t) | Background(t) => {
+                    mask(t);
+                }
                 Tool { input, result, name, .. } => {
                     mask(name);
                     keys.json(input);
@@ -2743,6 +3049,7 @@ impl Session {
             // questions in history for reopen (only explicit Stop writes interrupted results).
             self.inner.close_cancel.cancel();
             std::mem::take(&mut state.idle_summary).cancel();
+            std::mem::take(&mut state.suggestion_cancel).cancel();
             if let Some(cancel) = &state.cancel {
                 cancel.cancel();
             }
@@ -3144,6 +3451,8 @@ impl Inner {
                 // A staged undo waits for the user: a turn would make it final.
                 let Some(mut state) = inner.at_rest() else { return };
                 if !inner.may_wake(&state) || inner.undo.staged().is_some() {
+                    drop(state);
+                    inner.events.wake();
                     return;
                 }
                 inner.events.queue(Event::Woke);
@@ -3380,6 +3689,8 @@ impl Inner {
                 progress: self.events.parts.clone(),
                 cancel: cancel.clone(),
                 retried: AtomicBool::new(false),
+                overflow_recoveries: Default::default(),
+                effective_window: self.effective_window.clone(),
             })),
             _ => Step::Inference(Arc::new(runner)),
         };
@@ -3388,7 +3699,7 @@ impl Inner {
             rules: self.config.rules.clone(),
             cwd: self.config.cwd.clone(),
             refuse: self.config.refuse_tools,
-            quiet: crate::mcp::Mcp::quiet_names(&self.config.mcp_servers),
+            tools: self.tools.clone(),
             servers: self.config.mcp_servers.iter().map(|s| (s.name.clone(), s.fingerprint())).collect(),
             bash: self.bash_approvals().clone(),
             folder_calls: self.tools.cx.folder_calls(),

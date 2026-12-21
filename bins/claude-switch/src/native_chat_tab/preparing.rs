@@ -51,6 +51,7 @@ impl Preparing {
             link,
             model: Some(self.model.clone()),
             models: self.models.clone(),
+            client_commands: Some(crate::native_chat::CLIENT_COMMANDS),
             ..Status::default()
         }))
     }

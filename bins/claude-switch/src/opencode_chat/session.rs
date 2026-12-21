@@ -3048,6 +3048,9 @@ impl Chat {
                     self.maybe_create_session(now, effects);
                 }
             }
+            Command::NativeSlash { operation, .. } => {
+                self.acknowledged_operation = operation;
+            }
             Command::Compact { operation, id, raw } => {
                 self.acknowledged_operation = operation;
                 let reason = self.sending_blocked_reason().or_else(|| {
@@ -3685,6 +3688,7 @@ impl Chat {
             streaming: self.visible().streaming.clone(),
             link: self.link.clone(),
             run: self.run.clone(),
+            retry: None,
             turn_number: self.turn_number,
             deleted: self.deleted,
             session: self.session.clone(),
@@ -3697,6 +3701,7 @@ impl Chat {
             commands: self.actions.commands.clone(),
             native_limit: None,
             native_goal: None,
+            next_prompt: None,
             native_switch_waiting: false,
             native_handover_waiting: false,
             client_commands: None,

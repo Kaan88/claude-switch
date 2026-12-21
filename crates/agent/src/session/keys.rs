@@ -203,9 +203,14 @@ impl Inner {
         }
     }
 
+    pub(super) fn effective_window(&self) -> Option<u64> {
+        self.effective_window.lock().unwrap().value
+    }
+
     fn config_with(&self, key: Secret) -> Config {
         let mut config = self.config.clone();
         config.api_key = key;
+        config.context_window = self.effective_window();
         config
     }
 

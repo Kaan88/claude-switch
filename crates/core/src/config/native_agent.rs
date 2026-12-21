@@ -126,6 +126,25 @@ impl Endpoint {
             && providers
     }
 
+    /// Stable destination identity for scoping learned context limits: wire format, sign-in mode,
+    /// normalized address, and provider parameters (never the display name alone). Changing the
+    /// address, format or provider invalidates any previously learned limit.
+    pub fn window_identity(&self) -> String {
+        let url = self.base_url.trim().trim_end_matches('/').to_ascii_lowercase();
+        let mut out = format!("{}|{}|{url}", self.format.name(), u8::from(self.chatgpt));
+        if let Some(p) = &self.provider {
+            out.push('|');
+            out.push_str(&p.id);
+            for (k, v) in &p.values {
+                out.push('|');
+                out.push_str(k);
+                out.push('=');
+                out.push_str(v.trim());
+            }
+        }
+        out
+    }
+
     /// Stable fingerprint of the service this endpoint points to (format, normalized address,
     /// ChatGPT flag, and provider choice), recorded alongside the endpoint name in native history
     /// so reopening detects if an endpoint name was repointed to a different service (B17, Blocker 12).
@@ -273,6 +292,7 @@ pub enum RuleKind {
     McpTool,
     McpServer,
     Shell,
+    /// Allow all tools inside the folder without asking.
     AllTools,
     /// A Write or Edit of a path that matches this glob, relative to the folder.
     Path,
@@ -428,6 +448,16 @@ pub struct AllowedMcp {
     pub fingerprint: String,
 }
 
+/// A lower context-window limit learned from a provider refusal, kept separately from
+/// provider-discovered and user-manual model windows and scoped to the destination's stable
+/// identity (`Endpoint::window_identity`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LearnedWindow {
+    pub endpoint_identity: String,
+    pub model: String,
+    pub window: u64,
+}
+
 /// A saved rule that allows one command prefix to run outside auto mode's sandbox.
 /// Separate from ordinary allow rules (`Rule`) and created only from a refusal card.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -441,6 +471,8 @@ pub struct NativeAgent {
     /// Endpoint and model for tool-free goal reviews. None follows the tab.
     pub goal_reviewer: Option<(String, String)>,
     pub endpoints: Vec<Endpoint>,
+    /// Context limits learned from provider refusals, stored apart from `Model.context_window`.
+    pub learned_windows: Vec<LearnedWindow>,
     pub rules: Vec<Rule>,
     /// Separate saved rules allowing specific non-shell command prefixes outside auto mode's sandbox.
     pub outside_sandbox_rules: Vec<OutsideRule>,
@@ -732,6 +764,23 @@ impl NativeAgent {
         }
         let search_default =
             v["searchDefault"].as_str().map(str::to_owned).filter(|d| search.iter().any(|p| &p.name == d));
+        let mut learned_windows: Vec<LearnedWindow> = Vec::new();
+        for lw in v["learnedWindows"].as_array().into_iter().flatten().take(MAX_RULES) {
+            let (Some(endpoint_identity), Some(model), Some(window)) = (
+                lw["endpointIdentity"].as_str().map(str::trim).filter(|s| !s.is_empty()),
+                lw["model"].as_str().map(str::trim).filter(|s| !s.is_empty()),
+                lw["window"].as_u64().filter(|w| (1_024..=MAX_WINDOW).contains(w)),
+            ) else {
+                continue;
+            };
+            if !learned_windows.iter().any(|x| x.endpoint_identity == endpoint_identity && x.model == model) {
+                learned_windows.push(LearnedWindow {
+                    endpoint_identity: endpoint_identity.to_owned(),
+                    model: model.to_owned(),
+                    window,
+                });
+            }
+        }
         let mut auto_writable: Vec<String> = Vec::new();
         for f in v["autoWritable"].as_array().into_iter().flatten().take(64) {
             let Some(raw) = f.as_str().map(str::trim).filter(|s| !s.is_empty() && s.len() <= MAX_PATTERN) else {
@@ -764,6 +813,7 @@ impl NativeAgent {
         }
         NativeAgent {
             endpoints,
+            learned_windows,
             rules,
             outside_sandbox_rules,
             auto_writable,
@@ -778,6 +828,47 @@ impl NativeAgent {
                 .zip(v["goalReviewer"][1].as_str())
                 .map(|(e, m)| (e.into(), m.into())),
         }
+    }
+
+    /// Learned lower context limit for `model` on `endpoint` (by stable destination identity).
+    pub fn learned_window(&self, endpoint: &Endpoint, model: &str) -> Option<u64> {
+        let id = endpoint.window_identity();
+        self.learned_windows.iter().find(|l| l.endpoint_identity == id && l.model == model).map(|l| l.window)
+    }
+
+    /// Records a lower learned context limit for `(endpoint, model)`. Returns true when changed.
+    pub fn set_learned_window(&mut self, endpoint: &Endpoint, model: &str, window: u64) -> bool {
+        let window = window.clamp(1_024, MAX_WINDOW);
+        let id = endpoint.window_identity();
+        if let Some(existing) = self.learned_windows.iter_mut().find(|l| l.endpoint_identity == id && l.model == model)
+        {
+            let next = existing.window.min(window);
+            let changed = existing.window != next;
+            existing.window = next;
+            return changed;
+        }
+        if self.learned_windows.len() >= MAX_RULES {
+            self.learned_windows.remove(0);
+        }
+        self.learned_windows.push(LearnedWindow { endpoint_identity: id, model: model.to_owned(), window });
+        true
+    }
+
+    /// Clears any learned context limit for `(endpoint, model)`. Returns true when removed.
+    pub fn clear_learned_window(&mut self, endpoint: &Endpoint, model: &str) -> bool {
+        let id = endpoint.window_identity();
+        let before = self.learned_windows.len();
+        self.learned_windows.retain(|l| !(l.endpoint_identity == id && l.model == model));
+        self.learned_windows.len() != before
+    }
+
+    /// Drops learned context limits whose endpoint destination no longer exists (e.g. after an
+    /// address, wire format, or provider change, or endpoint removal). Returns true when any dropped.
+    pub fn prune_learned_windows(&mut self) -> bool {
+        let live: Vec<String> = self.endpoints.iter().map(Endpoint::window_identity).collect();
+        let before = self.learned_windows.len();
+        self.learned_windows.retain(|l| live.iter().any(|id| id == &l.endpoint_identity));
+        self.learned_windows.len() != before
     }
 
     /// The provider WebSearch uses: the default one, else the first; none when the list is empty.
@@ -926,6 +1017,11 @@ impl NativeAgent {
                 obj
             })
             .collect();
+        let learned: Vec<Value> = self
+            .learned_windows
+            .iter()
+            .map(|l| json!({"endpointIdentity": l.endpoint_identity, "model": l.model, "window": l.window}))
+            .collect();
         let search: Vec<Value> = self
             .search
             .iter()
@@ -934,8 +1030,8 @@ impl NativeAgent {
         let outside_rules: Vec<Value> =
             self.outside_sandbox_rules.iter().map(|r| json!({"folder": r.folder, "pattern": r.pattern})).collect();
         json!({
-            "endpoints": endpoints, "rules": rules, "outsideSandboxRules": outside_rules,
-            "autoWritable": self.auto_writable, "mcp": mcp,
+            "endpoints": endpoints, "learnedWindows": learned, "rules": rules,
+            "outsideSandboxRules": outside_rules, "autoWritable": self.auto_writable, "mcp": mcp,
             "mcpImported": self.mcp_imported, "mcpAllowed": allowed, "chatgptHostId": self.chatgpt_host_id,
             "search": search, "searchDefault": self.search_default, "goalReviewer": self.goal_reviewer,
         })

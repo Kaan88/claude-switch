@@ -153,7 +153,7 @@ mod tests {
     }
 
     fn shell(title: &str, state: ChildState, started: Option<i64>) -> Shell {
-        Shell { id: title.into(), state, ended: None, script: false, title: title.into(), started }
+        Shell { id: title.into(), state, ended: None, script: false, is_call: false, title: title.into(), started }
     }
 
     fn names(list: &[Entry]) -> Vec<&str> {

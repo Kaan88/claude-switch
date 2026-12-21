@@ -93,6 +93,7 @@ enum EventKind {
     Undo,
     Redo,
     Stop,
+    Clear,
     TabCloseImmediateReopen,
     AppExitAndRestart,
 }
@@ -1210,6 +1211,7 @@ fn run_sequence_inner(
         }
     };
 
+    let use_override = script_override.is_some();
     let events: Vec<EventKind> = match script_override {
         Some(list) => list,
         None => {
@@ -1217,7 +1219,6 @@ fn run_sequence_inner(
             (0..n_events).map(|_| EventKind::Send).collect() // placeholder length; chosen dynamically below
         }
     };
-    let use_override = !events.is_empty() && fault.is_some();
 
     for (step, &preset_ev) in events.iter().enumerate() {
         let ev = if use_override {
@@ -1956,6 +1957,98 @@ fn run_sequence_inner(
                         ),
                         &trace,
                     );
+                }
+            }
+            EventKind::Clear => {
+                if !selection_invalid {
+                    let old_session_id =
+                        st.tabs.get(id).and_then(|t| t.native.as_ref()).map(|n| n.session.clone()).unwrap_or_default();
+                    let running_shells_before: Vec<String> = shells
+                        .iter()
+                        .filter(|s| {
+                            !s.released && !s.killed_by_close_or_undo && dir.join(format!("started_{}", s.tag)).exists()
+                        })
+                        .map(|s| s.tag.clone())
+                        .collect();
+                    st.dialog = None;
+                    st.ask_native_clear(id, false);
+                    if let Some(crate::dialogs::Dialog::Confirm {
+                        then: crate::dialogs::Pending::NativeClear { session, from_editor, snapshot, .. },
+                        ..
+                    }) = st.dialog.take()
+                    {
+                        st.confirm_native_clear(id, &session, from_editor, &snapshot);
+                        let new_session_id = st
+                            .tabs
+                            .get(id)
+                            .and_then(|t| t.native.as_ref())
+                            .map(|n| n.session.clone())
+                            .unwrap_or_default();
+                        if new_session_id != old_session_id {
+                            for h in &mut handovers {
+                                if *h == HandoverState::Pending {
+                                    *h = HandoverState::Cancelled;
+                                }
+                            }
+                            for p in &mut prompts {
+                                p.fate = PromptFate::BeforeHandover;
+                            }
+                            for sh in &mut shells {
+                                sh.before_handover = true;
+                                if !sh.released && running_shells_before.contains(&sh.tag) {
+                                    sh.killed_by_close_or_undo = true;
+                                }
+                            }
+                            for m in &mut mcps {
+                                m.before_handover = true;
+                                if !m.released {
+                                    m.killed_by_close = true;
+                                    m.finish = None;
+                                }
+                            }
+                            for sub in &mut subagents {
+                                sub.released = true;
+                                if let Some(tx) = sub.release.take() {
+                                    let _ = tx.send(());
+                                }
+                            }
+                            answered_asks.clear();
+                            let clear_deadline = Instant::now() + Duration::from_secs(15);
+                            while !tab_ready(&st, id) {
+                                if Instant::now() >= clear_deadline {
+                                    fail("Clear: fresh tab never became ready", &trace);
+                                }
+                                std::thread::sleep(Duration::from_millis(10));
+                                tick(&mut st);
+                            }
+                            let fresh = st.native_session(id).unwrap();
+                            if let Err(err) = fresh.writer_status() {
+                                fail(&format!("Clear: fresh session ended read-only: {err}"), &trace);
+                            }
+                            if !fresh.shells().is_empty() {
+                                fail("Rule 2: Clear carried running shells into the fresh session", &trace);
+                            }
+                            for tag in &running_shells_before {
+                                let _ = std::fs::write(dir.join(format!("end_{tag}")), "1");
+                            }
+                            if !running_shells_before.is_empty() {
+                                std::thread::sleep(Duration::from_millis(80));
+                                for tag in &running_shells_before {
+                                    if dir.join(format!("escaped_{tag}")).exists() {
+                                        fail(&format!("Rule 2: Clear shell {tag} kept running after Clear!"), &trace);
+                                    }
+                                }
+                            }
+                            chosen_endpoint =
+                                st.tabs.get(id).and_then(|t| t.native.as_ref()).map(|n| n.endpoint.clone()).unwrap();
+                            chosen_url = url_for_name(&chosen_endpoint, &b_url);
+                            selection_invalid = false;
+                            stopped_quiet = false;
+                            reopened_quiet = true;
+                            handover_held_quiet = false;
+                            last_session_id = new_session_id;
+                        }
+                    }
                 }
             }
             EventKind::TabCloseImmediateReopen | EventKind::AppExitAndRestart => {
@@ -2723,4 +2816,24 @@ fn randomised_native_tab_lifecycle() {
         "randomised_native_tab_lifecycle: {sequences}/{sequences} passed in {:.2}s (seed=0x{base_seed:016x}, threads={threads})",
         started.elapsed().as_secs_f64()
     );
+}
+
+#[test]
+fn randomised_native_tab_clear_lifecycle() {
+    let pool = WorkerPool::new(0);
+    let scripts: &[&[EventKind]] = &[
+        &[
+            EventKind::Send,
+            EventKind::BgShellStart,
+            EventKind::Clear,
+            EventKind::Send,
+            EventKind::TabCloseImmediateReopen,
+        ],
+        &[EventKind::Send, EventKind::McpCallStart, EventKind::ModelSwitch, EventKind::Clear, EventKind::Send],
+        &[EventKind::PermissionAsk, EventKind::Clear, EventKind::Send, EventKind::AppExitAndRestart],
+        &[EventKind::Send, EventKind::HandoverRequest, EventKind::Clear, EventKind::Send],
+    ];
+    for (idx, script) in scripts.iter().enumerate() {
+        run_sequence_inner(&pool, DEFAULT_SEED, 10_000 + idx, Some(script.to_vec()), None);
+    }
 }

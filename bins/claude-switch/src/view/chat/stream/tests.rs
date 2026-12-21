@@ -396,6 +396,7 @@ fn a_goal_set_while_a_turn_runs_says_its_first_message_once_at_the_turns_end_des
         job: "fixture".into(),
         name: "workers/run".into(),
         worker_call: None,
+        worker_launch: false,
         status: claude_switch_core::transcript::McpStatus::Running,
         start_ms: None,
         end_ms: None,
