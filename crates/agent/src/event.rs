@@ -47,8 +47,10 @@ pub enum Event {
     /// One suggested next prompt after a completed turn (`Session::suggest_next_prompt`).
     NextPrompt(String),
     /// The endpoint rejected a request as longer than the model's context window, so Switch
-    /// lowered the effective window for this model and compacted before retrying.
-    ContextWindowLowered { window: u64, previous: Option<u64> },
+    /// lowered the effective window for this model and is compacting to try again.
+    /// `version` is the window-edit version observed when the refused request started, so the host
+    /// can ignore stale events after a newer user edit in Settings.
+    ContextWindowLowered { window: u64, previous: Option<u64>, version: u64 },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

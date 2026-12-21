@@ -1691,7 +1691,7 @@ fn overflow_lowers_claimed_million_window_splits_oversized_summary_and_retries_o
     let events = idle(&s, &rx);
     assert!(matches!(events.last(), Some(Event::Idle(End::Done))), "{events:?}");
     let lowered = events.iter().find_map(|e| match e {
-        Event::ContextWindowLowered { window, previous } => Some((*window, *previous)),
+        Event::ContextWindowLowered { window, previous, .. } => Some((*window, *previous)),
         _ => None,
     });
     let (window, previous) = lowered.expect("must emit ContextWindowLowered");

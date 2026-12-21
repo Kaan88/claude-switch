@@ -195,31 +195,27 @@ pub(crate) struct Running {
     pub cancel: CancellationToken,
     pub retried: AtomicBool,
     pub overflow_recoveries: std::sync::atomic::AtomicU32,
-    pub effective_window: Arc<AtomicU64>,
+    pub effective_window: Arc<std::sync::Mutex<crate::session::WindowState>>,
     pub budget: Arc<crate::session::Budget>,
     pub check_point: AtomicU64,
 }
 
 impl Running {
-    fn current_window(&self) -> Option<u64> {
-        match self.effective_window.load(Ordering::Acquire) {
-            0 => self.config.context_window,
-            w => Some(w),
-        }
+    fn window_snapshot(&self) -> (Option<u64>, u64) {
+        let state = self.effective_window.lock().unwrap();
+        (state.value, state.version)
     }
 
-    fn lower_window(&self, next: u64) {
-        let mut cur = self.effective_window.load(Ordering::Acquire);
-        loop {
-            let target = if cur == 0 { next } else { cur.min(next) };
-            if target == cur {
-                break;
-            }
-            match self.effective_window.compare_exchange_weak(cur, target, Ordering::AcqRel, Ordering::Acquire) {
-                Ok(_) => break,
-                Err(actual) => cur = actual,
-            }
+    /// Lowers the session's effective window only if no newer user edit bumped `version` since
+    /// the refused request started. Returns the applied window when lowered, or `None` if stale.
+    fn lower_window(&self, expected_version: u64, next: u64) -> Option<u64> {
+        let mut state = self.effective_window.lock().unwrap();
+        if state.version != expected_version {
+            return None;
         }
+        let target = state.value.map_or(next, |cur| cur.min(next));
+        state.value = Some(target);
+        Some(target)
     }
 
     fn writer_config(&self) -> Result<(Config, Arc<Capture>), String> {
@@ -412,6 +408,7 @@ impl Inference<Loaded, Effect> for Running {
         } else {
             emit
         };
+        let (start_window, start_version) = self.window_snapshot();
         if let Some(capture) = &self.verified {
             capture.begin(c);
         } else {
@@ -478,12 +475,15 @@ impl Inference<Loaded, Effect> for Running {
                         if let Some(u) = usage {
                             self.budget.usage(&u);
                         }
-                        let prev = self.current_window();
                         let rejected = size.max(estimate());
-                        let next = super::overflow::lowered_window(prev, rejected, &err_text);
-                        self.lower_window(next);
-                        self.budget.window_lowered(next, prev);
-                        let next_point = super::running_point(self.policy.point(), Some(next)).unwrap_or(next / 2);
+                        let next = super::overflow::lowered_window(start_window, rejected, &err_text);
+                        let effective = if let Some(applied) = self.lower_window(start_version, next) {
+                            self.budget.window_lowered(applied, start_window, start_version);
+                            applied
+                        } else {
+                            crate::config::effective_window(self.window_snapshot().0)
+                        };
+                        let next_point = super::running_point(self.policy.point(), Some(effective)).unwrap_or(effective / 2);
                         return self.summarize(c, next_point).await;
                     }
                     *m = Message::assistant().with_error(MessageErrorKind::ContextLengthExceeded, TOO_LARGE);

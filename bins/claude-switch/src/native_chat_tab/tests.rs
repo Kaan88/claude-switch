@@ -2966,18 +2966,19 @@ fn prompt_too_long_refusal_remembers_lower_window_for_endpoint_and_model_and_not
     });
     st.drain_opencode_chats(Instant::now());
     st.check_native_points(Instant::now());
-    let ep_name = st.config.native_agent.endpoints[0].name.clone();
-    let model_id = st.config.native_agent.endpoints[0].models[0].id.clone();
+    let ep = st.config.native_agent.endpoints[0].clone();
+    let model_id = ep.models[0].id.clone();
     let learned = st
-        .native_effective_windows
-        .get(&(ep_name.clone(), model_id.clone()))
-        .copied()
-        .expect("lowered effective window remembered for endpoint and model");
+        .config
+        .native_agent
+        .learned_window(&ep, &model_id)
+        .expect("lowered effective window remembered separately for endpoint identity and model");
     assert!((1_024..180_000).contains(&learned), "learned={learned}");
-    assert_eq!(st.config.native_agent.endpoints[0].models[0].context_window, Some(learned));
+    // Provider-reported Model.context_window stays untouched; learned limit is stored separately.
+    assert_eq!(st.config.native_agent.endpoints[0].models[0].context_window, Some(1_000_000));
     let notice = st.tabs.get(id).unwrap().opencode_chat.as_ref().unwrap().attention_status().unwrap().notice.clone();
     assert!(
-        notice.as_deref().is_some_and(|n| n.contains("lowered the effective window") && n.contains("retried")),
+        notice.as_deref().is_some_and(|n| n.contains("lowered the effective window") && n.contains("trying again")),
         "expected one-line notice, got {notice:?}"
     );
     // A second tab opened on the same endpoint and model inherits the lowered effective window.

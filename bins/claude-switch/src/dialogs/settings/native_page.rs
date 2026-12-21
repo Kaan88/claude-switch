@@ -39,7 +39,7 @@ pub(super) const ADD: u32 = 12003;
 pub(super) const ADD_CHATGPT: u32 = 12004;
 /// Each endpoint's rows: `FIRST + STRIDE * slot + part`, with a slot kept for its name.
 const FIRST: u32 = 0x4000_0000;
-const STRIDE: u32 = 100;
+const STRIDE: u32 = 200;
 const SHOWN_ENDPOINTS: usize = 16;
 const FORMAT: u32 = 1;
 const URL: u32 = 2;
@@ -58,6 +58,8 @@ const USAGE: u32 = 12;
 const COLD: u32 = 13;
 /// A model's context window: `MODEL + its place`, up to 64 models.
 const MODEL: u32 = 20;
+/// Reset a model's learned lower context limit: `RESET_LEARNED + its place`, up to 64 models.
+const RESET_LEARNED: u32 = 100;
 /// A saved rule's Remove: `RULE + its place`, for the first `SHOWN_RULES`.
 const RULE: u32 = 13700;
 const SHOWN_RULES: usize = 300;
@@ -335,12 +337,15 @@ pub(super) fn model_rows(st: &AppState, i: usize, e: &Endpoint) -> Vec<Row> {
     };
     rows.push(Row::action(id(i, READ_MODELS), models, "Read models"));
     for (k, m) in e.models.iter().enumerate().take(64) {
+        let learned = (!m.manual_window).then(|| st.config.native_agent.learned_window(e, &m.id)).flatten();
         let help = if m.manual_window {
-            "Context window in tokens (manual; clear to use provider value)."
+            "Context window in tokens (manual; clear to use provider value).".to_owned()
+        } else if let Some(w) = learned {
+            format!("Context window in tokens (from provider; learned lower limit: {w} tokens).")
         } else if m.context_window.is_some() {
-            "Context window in tokens (from provider; type to override)."
+            "Context window in tokens (from provider; type to override).".to_owned()
         } else {
-            "Context window in tokens."
+            "Context window in tokens.".to_owned()
         };
         rows.push(
             Row::text(
@@ -351,6 +356,13 @@ pub(super) fn model_rows(st: &AppState, i: usize, e: &Endpoint) -> Vec<Row> {
             .placeholder("from the catalogue")
             .help(help),
         );
+        if let Some(w) = learned {
+            rows.push(Row::action(
+                id(i, RESET_LEARNED + k as u32),
+                format!("Learned limit for {}: {w} tokens", m.id),
+                "Reset",
+            ));
+        }
     }
     let test = page.notes.get(&e.name).cloned().unwrap_or_else(|| match e.models.first() {
         Some(m) => format!("Test with {}", m.id),
@@ -1018,6 +1030,7 @@ fn endpoint_change(st: &mut AppState, i: usize, part: u32, value: Option<Value>)
     match (part, value) {
         (FORMAT, Some(Value::Choice(c))) => {
             st.config.native_agent.endpoints[i].format = format_of(c);
+            st.config.native_agent.prune_learned_windows();
             save(st);
         }
         (URL, Some(Value::Text(t))) => {
@@ -1027,6 +1040,7 @@ fn endpoint_change(st: &mut AppState, i: usize, part: u32, value: Option<Value>)
                 let origin = claude_switch_agent::providers::origin;
                 let changed = origin(t) != origin(&st.config.native_agent.endpoints[i].base_url);
                 st.config.native_agent.endpoints[i].base_url = t.to_owned();
+                st.config.native_agent.prune_learned_windows();
                 if changed {
                     forget_key_draft(st, i);
                 }
@@ -1073,11 +1087,24 @@ fn endpoint_change(st: &mut AppState, i: usize, part: u32, value: Option<Value>)
                 return false;
             }
             st.config.native_agent.endpoints.remove(i);
+            st.config.native_agent.prune_learned_windows();
             st.native_page.notes.remove(&name);
             st.native_page.model_notes.remove(&name);
             st.native_page.typed_keys.remove(&secret);
             st.native_page.typed_models.remove(&name);
             save(st);
+        }
+        (p, None) if (RESET_LEARNED..RESET_LEARNED + 64).contains(&p) => {
+            let k = (p - RESET_LEARNED) as usize;
+            let endpoint = st.config.native_agent.endpoints[i].clone();
+            if let Some(m) = endpoint.models.get(k) {
+                let model_id = m.id.clone();
+                let restored = m.context_window;
+                if st.config.native_agent.clear_learned_window(&endpoint, &model_id) {
+                    save(st);
+                }
+                st.sync_native_model_window(&endpoint, &model_id, restored);
+            }
         }
         (p, Some(Value::Text(t))) if (MODEL..MODEL + 64).contains(&p) => {
             let k = (p - MODEL) as usize;
@@ -1146,17 +1173,17 @@ impl AppState {
             else {
                 continue;
             };
-            let endpoint_name = endpoint.name.clone();
             if let Some(m) = endpoint.models.iter_mut().find(|m| m.id == model) {
                 changed |= m.context_window != window || m.manual_window != window.is_some();
                 m.context_window = window;
                 m.manual_window = window.is_some();
-                updated.push((endpoint_name, model, window));
+                let ep = endpoint.clone();
+                updated.push((ep, model, window));
             }
         }
-        for (endpoint_name, model, window) in updated {
-            self.native_effective_windows.remove(&(endpoint_name.clone(), model.clone()));
-            self.sync_native_model_window(&endpoint_name, &model, window);
+        for (endpoint, model, window) in updated {
+            changed |= self.config.native_agent.clear_learned_window(&endpoint, &model);
+            self.sync_native_model_window(&endpoint, &model, window);
         }
         if changed {
             save(self);
@@ -1958,31 +1985,58 @@ mod tests {
     }
 
     #[test]
-    fn provider_read_context_window_is_editable_and_flushes_on_settings_close() {
+    fn provider_read_context_window_is_editable_resettable_and_scoped_to_endpoint_identity() {
         let model = claude_switch_agent::fake::FakeModel::start(Vec::new());
         let (mut st, dir) = real_state("provider-window-edit", &model);
-        // Provider reported 1,000,000 (manual_window: false), and a refusal lowered it in memory.
+        // Provider reported 1,000,000 (manual_window: false), and a refusal stored a separate learned limit.
         st.config.native_agent.endpoints[0].models[0].context_window = Some(1_000_000);
         st.config.native_agent.endpoints[0].models[0].manual_window = false;
-        let endpoint_name = st.config.native_agent.endpoints[0].name.clone();
-        let model_id = st.config.native_agent.endpoints[0].models[0].id.clone();
-        st.native_effective_windows.insert((endpoint_name.clone(), model_id.clone()), 160_000);
+        let ep = st.config.native_agent.endpoints[0].clone();
+        let model_id = ep.models[0].id.clone();
+        assert!(st.config.native_agent.set_learned_window(&ep, &model_id, 160_000));
+        // Provider-discovered Model.context_window stays untouched.
+        assert_eq!(st.config.native_agent.endpoints[0].models[0].context_window, Some(1_000_000));
         let tab = st.open_native_agent_tab(&dir, None, None).unwrap();
         opened(&mut st, &[tab]);
         assert_eq!(st.native_meter(tab).unwrap().session().unwrap().effective_window(), Some(160_000));
 
-        // The row for a provider-read model is editable and says it can be overridden.
-        let model_row = rows(&st).into_iter().find(|r| r.id() == Some(id(0, MODEL))).unwrap();
-        assert!(matches!(model_row, Row::Text { value, help, .. } if value == "1000000" && help.contains("override")));
+        // Settings shows both the provider-reported window and the Reset learned limit action.
+        let built = rows(&st);
+        let model_row = built.iter().find(|r| r.id() == Some(id(0, MODEL))).unwrap();
+        assert!(matches!(model_row, Row::Text { value, help, .. } if value == "1000000" && help.contains("160000")));
+        assert!(built.iter().any(|r| r.id() == Some(id(0, RESET_LEARNED))), "Reset learned limit button shown");
 
-        // Typing a shorthand override and closing Settings immediately flushes the edit,
-        // marks manual_window = true, clears the learned cap and updates the open tab.
+        // Clicking Reset clears the learned limit and immediately restores 1,000,000 in the open tab.
+        apply(&mut st, id(0, RESET_LEARNED), None);
+        assert_eq!(st.config.native_agent.learned_window(&ep, &model_id), None);
+        assert_eq!(st.native_meter(tab).unwrap().session().unwrap().effective_window(), Some(1_000_000));
+
+        // Typing a manual override flushes immediately and bumps window_version so a late stale
+        // overflow event cannot override it.
         apply(&mut st, id(0, MODEL), Some(Value::Text("200k".into())));
         st.flush_native_window_edits();
         let m = &st.config.native_agent.endpoints[0].models[0];
         assert_eq!(m.context_window, Some(200_000));
         assert!(m.manual_window);
-        assert!(!st.native_effective_windows.contains_key(&(endpoint_name, model_id)));
         assert_eq!(st.native_meter(tab).unwrap().session().unwrap().effective_window(), Some(200_000));
+        // Simulate a late ContextWindowLowered from version 0 (before the user edit).
+        *st.native_meter(tab).unwrap().lowered_window.lock().unwrap() = Some((120_000, 0));
+        st.check_native_points(Instant::now());
+        assert_eq!(st.native_meter(tab).unwrap().session().unwrap().effective_window(), Some(200_000));
+        assert_eq!(st.config.native_agent.learned_window(&ep, &model_id), None);
+
+        // Clearing the window in Settings genuinely sets effective_window to None in the open tab
+        // (never resurrecting the initial config window).
+        apply(&mut st, id(0, MODEL), Some(Value::Text(String::new())));
+        st.flush_native_window_edits();
+        assert_eq!(st.config.native_agent.endpoints[0].models[0].context_window, None);
+        assert_eq!(st.native_meter(tab).unwrap().session().unwrap().effective_window(), None);
+
+        // A learned limit is dropped when the endpoint's address changes under the same display name.
+        assert!(st.config.native_agent.set_learned_window(&ep, &model_id, 150_000));
+        assert_eq!(st.config.native_agent.learned_window(&st.config.native_agent.endpoints[0], &model_id), Some(150_000));
+        apply(&mut st, id(0, URL), Some(Value::Text("http://127.0.0.1:9999".into())));
+        assert_eq!(st.config.native_agent.learned_window(&st.config.native_agent.endpoints[0], &model_id), None);
+        assert!(st.config.native_agent.learned_windows.is_empty());
     }
 }

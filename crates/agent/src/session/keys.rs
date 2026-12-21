@@ -155,10 +155,7 @@ impl Inner {
     }
 
     pub(super) fn effective_window(&self) -> Option<u64> {
-        match self.effective_window.load(Ordering::Acquire) {
-            0 => self.config.context_window,
-            w => Some(w),
-        }
+        self.effective_window.lock().unwrap().value
     }
 
     fn config_with(&self, key: Secret) -> Config {

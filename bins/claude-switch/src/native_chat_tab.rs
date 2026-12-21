@@ -1816,15 +1816,23 @@ impl AppState {
     /// the window's next timer.
     pub(crate) fn native_endpoints_changed(&mut self, before: &[Endpoint]) {
         if self.config.native_agent.endpoints != before {
+            if self.config.native_agent.prune_learned_windows() && !self.config_damaged {
+                self.save_config();
+            }
             self.check_native_points(Instant::now());
         }
     }
 
-    /// Effective context window for `model` on `endpoint`: the configured window capped by any
-    /// lower real limit learned from a provider refusal in this session.
+    /// Effective context window for `model` on `endpoint`: an explicit manual window wins;
+    /// otherwise the provider-reported window capped by any lower limit learned for this exact
+    /// endpoint destination (`Endpoint::window_identity`) and model.
     pub(crate) fn effective_window_for(&self, endpoint: &Endpoint, model: &str) -> Option<u64> {
-        let configured = endpoint.models.iter().find(|m| m.id == model).and_then(|m| m.context_window);
-        let learned = self.native_effective_windows.get(&(endpoint.name.clone(), model.to_owned())).copied();
+        let entry = endpoint.models.iter().find(|m| m.id == model);
+        if entry.is_some_and(|m| m.manual_window) {
+            return entry.and_then(|m| m.context_window);
+        }
+        let configured = entry.and_then(|m| m.context_window);
+        let learned = self.config.native_agent.learned_window(endpoint, model);
         match (configured, learned) {
             (Some(c), Some(l)) => Some(c.min(l)),
             (Some(c), None) => Some(c),
@@ -1833,55 +1841,103 @@ impl AppState {
         }
     }
 
-    /// Applies an updated context window for `(endpoint_name, model)` to every open native tab on
-    /// that model.
-    pub(crate) fn sync_native_model_window(&self, endpoint_name: &str, model: &str, window: Option<u64>) {
+    /// Applies an updated context window for `(endpoint, model)` to every open native tab on that
+    /// endpoint destination and model, bumping its window version so stale refusal events cannot
+    /// overwrite this explicit user/Settings update.
+    pub(crate) fn sync_native_model_window(&self, endpoint: &Endpoint, model: &str, window: Option<u64>) {
+        let target_id = endpoint.window_identity();
         for (id, live) in &self.native_lives {
             let Some(native) = self.tabs.get(*id).and_then(|t| t.native.as_ref()) else { continue };
-            if native.endpoint == endpoint_name && native.model == model {
-                if let Some(session) = live.meter.session() {
-                    session.set_context_window(window);
-                }
-                *live.meter.window_override.lock().unwrap() = Some(window);
+            if native.model != model {
+                continue;
             }
+            let same_dest = live.endpoint.as_ref().map_or_else(
+                || native.endpoint == endpoint.name,
+                |opened| opened.window_identity() == target_id,
+            );
+            if !same_dest {
+                continue;
+            }
+            let ver = if let Some(session) = live.meter.session() {
+                session.set_context_window(window)
+            } else {
+                live.meter.window_version.fetch_add(1, Ordering::AcqRel) + 1
+            };
+            live.meter.window_version.fetch_max(ver, Ordering::AcqRel);
+            {
+                let mut pending = live.meter.lowered_window.lock().unwrap();
+                if pending.is_some_and(|(_, v)| v < ver) {
+                    *pending = None;
+                }
+            }
+            *live.meter.window_override.lock().unwrap() = Some(window);
         }
         self.opencode_chat_wake()();
     }
 
     /// Remembers any lower effective context window learned from a provider context-too-long
-    /// refusal for that endpoint and model, updating non-manual saved config and open tabs.
+    /// refusal for that endpoint's stable identity and model, keeping provider-discovered
+    /// `Model.context_window` intact and ignoring stale events from before a newer user edit.
     fn record_lowered_windows(&mut self) {
         let mut lowered = Vec::new();
         for (id, live) in &self.native_lives {
-            let w = live.meter.lowered_window.swap(0, Ordering::AcqRel);
-            if w > 0
-                && let Some(native) = self.tabs.get(*id).and_then(|t| t.native.as_ref())
-            {
-                lowered.push((native.endpoint.clone(), native.model.clone(), w));
+            let pending = live.meter.lowered_window.lock().unwrap().take();
+            let Some((window, version)) = pending else { continue };
+            if version < live.meter.window_version.load(Ordering::Acquire) {
+                continue;
             }
+            let Some(native) = self.tabs.get(*id).and_then(|t| t.native.as_ref()) else { continue };
+            let opened = live.endpoint.clone().or_else(|| {
+                self.config.native_agent.endpoints.iter().find(|e| e.name == native.endpoint).cloned()
+            });
+            let Some(opened) = opened else { continue };
+            lowered.push((opened, native.model.clone(), window));
         }
         if lowered.is_empty() {
             return;
         }
         let mut config_changed = false;
-        for (endpoint_name, model_id, window) in lowered {
-            let key = (endpoint_name.clone(), model_id.clone());
-            let next = self.native_effective_windows.get(&key).map_or(window, |&old| old.min(window));
-            self.native_effective_windows.insert(key, next);
-            if let Some(m) = self
-                .config
-                .native_agent
-                .endpoints
-                .iter_mut()
-                .find(|e| e.name == endpoint_name)
-                .and_then(|e| e.models.iter_mut().find(|m| m.id == model_id))
-                && !m.manual_window
-                && m.context_window.is_none_or(|w| w > next)
-            {
-                m.context_window = Some(next);
+        let mut to_sync = Vec::new();
+        for (opened, model_id, window) in lowered {
+            let dest_id = opened.window_identity();
+            // Ignore late events if the endpoint's address/format has already changed or was removed.
+            let Some(current) =
+                self.config.native_agent.endpoints.iter().find(|e| e.window_identity() == dest_id).cloned()
+            else {
+                continue;
+            };
+            // Never overwrite an explicit manual window set by the user.
+            if current.models.iter().any(|m| m.id == model_id && m.manual_window) {
+                continue;
+            }
+            if self.config.native_agent.set_learned_window(&current, &model_id, window) {
                 config_changed = true;
             }
-            self.sync_native_model_window(&endpoint_name, &model_id, Some(next));
+            let effective = self.effective_window_for(&current, &model_id);
+            to_sync.push((current, model_id, effective));
+        }
+        for (endpoint, model_id, effective) in to_sync {
+            let target_id = endpoint.window_identity();
+            for (id, live) in &self.native_lives {
+                let Some(native) = self.tabs.get(*id).and_then(|t| t.native.as_ref()) else { continue };
+                if native.model != model_id {
+                    continue;
+                }
+                let same_dest = live
+                    .endpoint
+                    .as_ref()
+                    .is_some_and(|e| e.window_identity() == target_id);
+                if same_dest {
+                    if let Some(session) = live.meter.session()
+                        && session.effective_window().is_none_or(|cur| effective.is_some_and(|e| e < cur))
+                    {
+                        // Update without bumping user version so only manual edits invalidate refusals.
+                        let _ = session.set_context_window(effective);
+                    }
+                    *live.meter.window_override.lock().unwrap() = Some(effective);
+                }
+            }
+            self.opencode_chat_wake()();
         }
         if config_changed && !self.config_damaged {
             self.save_config();

@@ -332,6 +332,20 @@ struct BoundHandover {
     current: Box<dyn Fn(&Config) -> bool + Send + Sync>,
 }
 
+/// Effective context window for an open session, distinguishing an explicit clear (`None`) from
+/// the initial config value, and versioned so stale overflow events never overwrite a newer user edit.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct WindowState {
+    pub value: Option<u64>,
+    pub version: u64,
+}
+
+impl WindowState {
+    pub(crate) fn new(value: Option<u64>) -> Self {
+        Self { value, version: 0 }
+    }
+}
+
 struct Inner {
     /// A standalone check can restrict tools like a child without sharing a parent budget.
     caller: Caller,
@@ -367,8 +381,8 @@ struct Inner {
     unsaved: Mutex<crate::unsaved::Kept>,
     /// The model calls since the user's last message, shared with the children and the reviewer.
     calls: Arc<Calls>,
-    /// Effective context window for this session (0 means unset / fall back to `config.context_window`).
-    effective_window: Arc<std::sync::atomic::AtomicU64>,
+    /// Effective context window for this session (versioned; `None` = unset/catalogue default).
+    effective_window: Arc<Mutex<WindowState>>,
 }
 
 #[derive(Default)]
@@ -662,8 +676,8 @@ impl Budget {
         self.events.push([Event::OtherUsage(Usage::from_provider(usage, 1))]);
     }
 
-    pub(crate) fn window_lowered(&self, window: u64, previous: Option<u64>) {
-        self.events.push([Event::ContextWindowLowered { window, previous }]);
+    pub(crate) fn window_lowered(&self, window: u64, previous: Option<u64>, version: u64) {
+        self.events.push([Event::ContextWindowLowered { window, previous, version }]);
     }
 }
 
@@ -1001,14 +1015,10 @@ impl Session {
             crate::news::legacy(&mut history, &mut records);
         }
         let policy = config.compaction.clone();
-        let effective_window = Arc::new(std::sync::atomic::AtomicU64::new(config.context_window.unwrap_or(0)));
+        let effective_window = Arc::new(Mutex::new(WindowState::new(config.context_window)));
         let store_window = effective_window.clone();
-        let fallback_window = config.context_window;
         let store = Store::new(id.clone(), history, Arc::new(events.clone()), file.clone(), move || {
-            let window = match store_window.load(Ordering::Acquire) {
-                0 => fallback_window,
-                w => Some(w),
-            };
+            let window = store_window.lock().unwrap().value;
             crate::compaction::running_point(policy.as_ref().map(|p| p.point()).unwrap_or_default(), window)
         });
         let temp_undo = file.is_none();
@@ -1494,9 +1504,18 @@ impl Session {
         self.inner.effective_window()
     }
 
-    /// Updates this open session's effective context window (for example after editing Settings).
-    pub fn set_context_window(&self, window: Option<u64>) {
-        self.inner.effective_window.store(window.unwrap_or(0), Ordering::Release);
+    /// Updates this open session's effective context window (for example after editing or clearing
+    /// it in Settings) and returns the new monotonic window version.
+    pub fn set_context_window(&self, window: Option<u64>) -> u64 {
+        let mut state = self.inner.effective_window.lock().unwrap();
+        state.value = window;
+        state.version = state.version.saturating_add(1);
+        state.version
+    }
+
+    /// Current monotonic version of explicit window edits on this session.
+    pub fn window_version(&self) -> u64 {
+        self.inner.effective_window.lock().unwrap().version
     }
 
     /// The history owned by this session, for checking the basis of a summary.

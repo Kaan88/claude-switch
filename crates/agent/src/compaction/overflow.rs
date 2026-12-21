@@ -18,21 +18,62 @@ pub(crate) fn message_error_text(m: &Message) -> String {
         .join("\n")
 }
 
-/// True when `text` is a provider refusal saying the prompt/conversation exceeded the model's
-/// context window (covering Anthropic, OpenAI, Gemini, DeepSeek, Groq, Mistral, Ollama,
+/// True when `text` is a provider refusal specifically about context/prompt length exceeding the
+/// model's context window (covering Anthropic, OpenAI, Gemini, DeepSeek, Groq, Mistral, Ollama,
 /// OpenRouter, Bedrock, Vertex, Azure and gateways).
+///
+/// Transport/HTTP body-size limits, image/file size limits, output-token limits, quota, billing
+/// and rate-limit failures are explicitly excluded so they never lower a model's context window.
 pub(crate) fn is_context_too_long_text(text: &str) -> bool {
     let lower = text.to_ascii_lowercase();
     if lower.is_empty() {
         return false;
     }
-    // Never mistake per-minute rate limits or quota errors for a context-window refusal.
-    if lower.contains("rate limit")
-        || lower.contains("tokens per minute")
-        || lower.contains("requests per minute")
-        || lower.contains("per minute")
-        || lower.contains("tpm")
-    {
+    const EXCLUDE: &[&str] = &[
+        // Rate limits, quotas and billing
+        "rate limit",
+        "rate_limit",
+        "tokens per minute",
+        "requests per minute",
+        "per minute",
+        "tpm",
+        "rpm",
+        "quota",
+        "insufficient_quota",
+        "billing",
+        "credit balance",
+        "too many requests",
+        "status 429",
+        "http 429",
+        "error 429",
+        // HTTP / transport body-size and media-size limits (never context window exhaustion)
+        "payload too large",
+        "request entity too large",
+        "content too large",
+        "body too large",
+        "request body",
+        "entity too large",
+        "status 413",
+        "http 413",
+        "error 413",
+        "413 ",
+        "max_image_size",
+        "image exceeds",
+        "image too large",
+        "file too large",
+        "exceeds maximum size",
+        "size limit",
+        "mb limit",
+        "bytes",
+        // Output / completion token limits (not context-window length)
+        "max_tokens",
+        "max_output_tokens",
+        "max_completion_tokens",
+        "output token",
+        "output length",
+        "completion token",
+    ];
+    if EXCLUDE.iter().any(|p| lower.contains(p)) {
         return false;
     }
     const PHRASES: &[&str] = &[
@@ -56,12 +97,6 @@ pub(crate) fn is_context_too_long_text(text: &str) -> bool {
         "exceeds the model\u{2019}s context",
         "exceeds the maximum context",
         "exceeds maximum context",
-        "too many tokens",
-        "token limit exceeded",
-        "maximum token limit",
-        "exceeds the maximum number of tokens",
-        "request too large",
-        "payload too large",
         "reduce the length of the messages",
     ];
     if PHRASES.iter().any(|p| lower.contains(p)) {
@@ -78,7 +113,18 @@ pub(crate) fn is_context_too_long_text(text: &str) -> bool {
     if (lower.contains("prompt exceeds") || lower.contains("input exceeds")) && lower.contains("token") {
         return true;
     }
-    lower.contains("messages resulted in") && lower.contains("tokens")
+    if lower.contains("messages resulted in") && lower.contains("tokens") {
+        return true;
+    }
+    // Generic token-limit phrases count only with explicit context/prompt/input/messages evidence.
+    let has_context_subject = lower.contains("context")
+        || lower.contains("prompt")
+        || lower.contains("input token")
+        || lower.contains("messages");
+    has_context_subject
+        && ["too many tokens", "token limit exceeded", "maximum token limit", "exceeds the maximum number of tokens"]
+            .iter()
+            .any(|p| lower.contains(p))
 }
 
 pub(crate) fn is_context_too_long(kind: Option<MessageErrorKind>, text: &str) -> bool {
@@ -89,10 +135,14 @@ pub(crate) fn is_provider_context_too_long(err: &ProviderError) -> bool {
     matches!(err, ProviderError::ContextLengthExceeded(_)) || is_context_too_long_text(&err.to_string())
 }
 
-/// Extracts an explicit token limit from a provider error when it states one, e.g.
+/// Extracts an explicit context-window token limit from a provider error when it states one, e.g.
 /// `"prompt is too long: 215000 tokens > 200000 maximum"` or
 /// `"maximum context length is 128000 tokens"` or `"tokens allowed (128000)"`.
+/// Generic `"limit is"` / `"limit of"` fields without context wording are never parsed.
 pub(crate) fn reported_context_limit(text: &str) -> Option<u64> {
+    if !is_context_too_long_text(text) {
+        return None;
+    }
     let lower = text.to_ascii_lowercase();
     let parse_first = |after: &str| -> Option<u64> {
         let trimmed = after.trim_start_matches(|c: char| !c.is_ascii_digit());
@@ -110,9 +160,9 @@ pub(crate) fn reported_context_limit(text: &str) -> Option<u64> {
         "max_context_length is ",
         "context window is ",
         "context window of ",
+        "context limit is ",
+        "context limit of ",
         "tokens allowed (",
-        "limit is ",
-        "limit of ",
     ] {
         if let Some((_, tail)) = lower.split_once(marker)
             && let Some(n) = parse_first(tail)
@@ -120,8 +170,9 @@ pub(crate) fn reported_context_limit(text: &str) -> Option<u64> {
             return Some(n);
         }
     }
-    if let Some((_, tail)) = lower.split_once('>')
-        && (tail.contains("maximum") || tail.contains("max") || tail.contains("limit"))
+    if let Some((head, tail)) = lower.split_once('>')
+        && head.contains("token")
+        && (tail.contains("maximum") || tail.contains("max") || tail.contains("context"))
         && let Some(n) = parse_first(tail)
     {
         return Some(n);
@@ -147,26 +198,37 @@ mod tests {
     use super::*;
 
     #[test]
-    fn recognizes_provider_context_refusals_and_ignores_rate_limits() {
+    fn recognizes_provider_context_refusals_and_ignores_unrelated_limits() {
         for msg in [
             "prompt is too long: the conversation is longer than the model's context window",
             "prompt is too long: 215000 tokens > 200000 maximum",
             "This model's maximum context length is 128000 tokens. However, your messages resulted in 135000 tokens.",
             "The input token count (150000) exceeds the maximum number of tokens allowed (128000)",
             "Error 400: context_length_exceeded",
-            "Request too large for model on tokens",
             "Input is too long for requested model.",
+            "Prompt has too many tokens for this model.",
         ] {
             assert!(is_context_too_long_text(msg), "should detect: {msg}");
         }
         for msg in [
             "Rate limit exceeded: too many tokens per minute",
             "Request too large: tokens per minute (TPM): Limit 30000",
+            "Payload too large",
+            "HTTP 413 Request Entity Too Large",
+            "Request too large for gateway",
+            "Request body exceeds 10485760 bytes",
+            "Image exceeds max_image_size of 5 MB",
+            "max_tokens: 16384 exceeds model max_output_tokens limit of 8192",
+            "Output token limit exceeded: limit is 4096",
+            "Quota exceeded: monthly token limit exceeded",
+            "Insufficient_quota: credit balance too low",
             "Authentication failed: invalid api key",
             "Internal server error",
         ] {
             assert!(!is_context_too_long_text(msg), "must not misclassify: {msg}");
+            assert_eq!(reported_context_limit(msg), None, "must not parse limit from: {msg}");
         }
+        assert_eq!(reported_context_limit("prompt is too long; gateway limit is 4096"), None);
     }
 
     #[test]

@@ -416,9 +416,6 @@ pub struct AppState {
     pub native_page: crate::dialogs::NativeRead,
     /// The open native agent tabs' meters and handovers (`native_chat_tab`).
     pub(crate) native_lives: crate::native_chat_tab::Lives,
-    /// Lowered effective context windows learned from provider context-too-long refusals,
-    /// keyed by `(endpoint_name, model_id)`. Cleared when the user manually edits the window.
-    pub(crate) native_effective_windows: HashMap<(String, String), u64>,
     /// Pane UI state (composer undo history, scroll, find, panel choice) kept across closing and
     /// reopening a native session in the same Switch run.
     pub(crate) native_ui_memory: HashMap<String, crate::view::opencode::PaneUiState>,
@@ -646,7 +643,6 @@ impl AppState {
             mcp_servers: Default::default(),
             native_page: Default::default(),
             native_lives: Default::default(),
-            native_effective_windows: Default::default(),
             native_ui_memory: Default::default(),
             native_forks: Default::default(),
             native_worktrees: Default::default(),

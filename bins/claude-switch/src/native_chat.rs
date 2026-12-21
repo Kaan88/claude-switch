@@ -86,8 +86,10 @@ pub struct Meter {
     pub tokens: std::sync::atomic::AtomicU64,
     /// The last turn ended because the conversation no longer fits the model.
     pub full: std::sync::atomic::AtomicBool,
-    /// A lower effective context window learned from a provider refusal (0 = none).
-    pub lowered_window: std::sync::atomic::AtomicU64,
+    /// A lower effective context window learned from a provider refusal: `(window, edit_version)`.
+    pub lowered_window: Mutex<Option<(u64, u64)>>,
+    /// Latest explicit user/Settings context-window edit version applied to this tab.
+    pub window_version: std::sync::atomic::AtomicU64,
     /// A new window pushed from Settings or another tab on the same model.
     pub window_override: Mutex<Option<Option<u64>>>,
     /// No turn runs and nothing waits for an answer.
@@ -1466,13 +1468,22 @@ impl Inner {
                     }
                 }
             }
-            Event::ContextWindowLowered { window, .. } => {
-                self.apply_window(Some(window));
-                self.meter.lowered_window.store(window, std::sync::atomic::Ordering::Release);
-                self.notice(&format!(
-                    "Prompt exceeded the model's context limit: lowered the effective window to {} tokens, compacted, and retried.",
-                    comma_u64(window)
-                ));
+            Event::ContextWindowLowered { window, version, .. } => {
+                if version >= self.meter.window_version.load(std::sync::atomic::Ordering::Acquire) {
+                    self.apply_window(Some(window));
+                    let mut slot = self.meter.lowered_window.lock().unwrap();
+                    let next = match *slot {
+                        Some((old_w, old_v)) if old_v == version => (old_w.min(window), version),
+                        Some((_, old_v)) if old_v > version => return,
+                        _ => (window, version),
+                    };
+                    *slot = Some(next);
+                    drop(slot);
+                    self.notice(&format!(
+                        "Prompt exceeded the model's context limit: lowered the effective window to {} tokens, compacting and trying again.",
+                        comma_u64(window)
+                    ));
+                }
             }
             Event::Idle(end) => {
                 if self.status.retry.take().is_some() {
