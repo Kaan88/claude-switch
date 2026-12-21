@@ -6,17 +6,20 @@ mod vm;
 
 #[test]
 fn unavailable_is_final() {
-    assert!(native(true, true, Some("base-container"), Some(false)).is_ok());
+    assert!(native(true, true, Some("base-container"), Some(false), true).is_ok());
     for facts in [
-        (false, true, Some("base-container"), Some(false)),
-        (true, false, Some("base-container"), Some(false)),
-        (true, true, None, Some(false)),
-        (true, true, Some("app-container"), Some(false)),
-        (true, true, Some("base-container"), Some(true)),
-        (true, true, Some("base-container"), None),
+        (false, true, Some("base-container"), Some(false), true),
+        (true, false, Some("base-container"), Some(false), true),
+        (true, true, None, Some(false), true),
+        (true, true, Some("app-container"), Some(false), true),
+        (true, true, Some("base-container"), Some(true), true),
+        (true, true, Some("base-container"), None, true),
+        (true, true, Some("base-container"), Some(false), false),
     ] {
-        assert!(native(facts.0, facts.1, facts.2, facts.3).is_err());
+        assert!(native(facts.0, facts.1, facts.2, facts.3, facts.4).is_err(), "{facts:?}");
     }
+    let no_deny = native(true, true, Some("base-container"), Some(false), false).unwrap_err();
+    assert!(no_deny.contains("private folders"), "{no_deny}");
 }
 
 #[test]
@@ -29,12 +32,41 @@ fn disabled_rollout_refuses_even_the_launcher_entry_point() {
     assert_eq!(entry(), 125);
 }
 
+fn synthetic_roots() -> private::KnownRoots {
+    private::KnownRoots::from_env_only(&[
+        ("USERPROFILE".into(), r"C:\Users\sample".into()),
+        ("HOME".into(), r"C:\Users\sample-home".into()),
+        ("APPDATA".into(), r"C:\Users\sample\AppData\Roaming".into()),
+        ("LOCALAPPDATA".into(), r"C:\Users\sample\AppData\Local".into()),
+        ("XDG_CONFIG_HOME".into(), r"C:\Users\sample\xdg-cfg".into()),
+        ("XDG_DATA_HOME".into(), r"C:\Users\sample\xdg-data".into()),
+        ("GNUPGHOME".into(), r"C:\custom\gpg".into()),
+        ("AWS_SHARED_CREDENTIALS_FILE".into(), r"C:\custom\aws\creds".into()),
+        ("AZURE_CONFIG_DIR".into(), r"C:\custom\azure".into()),
+        ("KUBECONFIG".into(), r"C:\custom\kube\a;C:\custom\kube\b".into()),
+        ("DOCKER_CONFIG".into(), r"C:\custom\docker".into()),
+        ("GH_CONFIG_DIR".into(), r"C:\custom\gh".into()),
+        ("CLAUDE_CONFIG_DIR".into(), r"C:\custom\claude".into()),
+        ("CODEX_HOME".into(), r"C:\custom\codex".into()),
+        ("OPENCODE_CONFIG_DIR".into(), r"C:\custom\opencode".into()),
+    ])
+}
+
 #[test]
 fn native_policy_is_explicit() {
     let cwd = Path::new(r"C:\work space");
     let args = ["powershell.exe".into(), "-Command".into(), "echo 'a b'".into()];
+    let roots = synthetic_roots();
     for network in [false, true] {
-        let r = policy(cwd, network, &args, vec![("TEMP".into(), r"C:\Users\u\AppData\Local\Temp".into())]).unwrap();
+        let r = policy_with_roots(
+            cwd,
+            network,
+            &args,
+            vec![("TEMP".into(), r"C:\Users\sample\AppData\Local\Temp".into())],
+            &roots,
+            &[],
+        )
+        .unwrap();
         assert!(matches!(r.containment, Containment::ProcessContainer(_)));
         assert_eq!(r.inherit_default_environment, Some(false));
         assert_eq!(r.command, r#"powershell.exe -Command "echo 'a b'""#);
@@ -44,6 +76,7 @@ fn native_policy_is_explicit() {
         for name in [".git", ".claude", ".mcp.json"] {
             assert!(fs.readonly_paths.contains(&format!(r"C:\work space\{name}")));
         }
+        assert!(!fs.denied_paths.is_empty());
         let n = r.network.unwrap();
         let action = Some(if network { NetworkAction::Allow } else { NetworkAction::Deny });
         assert_eq!(n.egress.unwrap().default, action);
@@ -53,7 +86,117 @@ fn native_policy_is_explicit() {
     }
     assert!(protected(Path::new(r"C:\work\.Git\hooks")));
     assert!(protected(Path::new(r"C:\work\.Claude\agents")));
-    assert!(policy(cwd, false, &[], vec![]).is_err());
+    assert!(policy_with_roots(cwd, false, &[], vec![], &roots, &[]).is_err());
+}
+
+#[test]
+fn private_folders_cover_all_required_locations_and_leave_tool_caches_usable() {
+    let cwd = Path::new(r"C:\work\my-app");
+    let roots = synthetic_roots();
+    let denied = private::denied_paths_for(cwd, &roots, &[]).unwrap();
+    let has = |expected: &str| denied.iter().any(|p| p.eq_ignore_ascii_case(expected));
+    for required in [
+        r"C:\Users\sample\AppData\Roaming\claude-switch",
+        r"C:\Users\sample\AppData\Local\claude-switch",
+        r"C:\Users\sample\AppData\Local\claude-switch-output",
+        r"C:\Users\sample\.ssh",
+        r"C:\Users\sample-home\.ssh",
+        r"C:\Users\sample\.gnupg",
+        r"C:\Users\sample\AppData\Roaming\gnupg",
+        r"C:\Users\sample\.aws",
+        r"C:\Users\sample\.azure",
+        r"C:\Users\sample\.kube",
+        r"C:\Users\sample\.docker",
+        r"C:\Users\sample\AppData\Roaming\GitHub CLI",
+        r"C:\Users\sample\.git-credentials",
+        r"C:\Users\sample\.netrc",
+        r"C:\Users\sample\.claude",
+        r"C:\Users\sample\.claude.json",
+        r"C:\Users\sample\.claude-accounts",
+        r"C:\Users\sample\AppData\Roaming\Claude",
+        r"C:\Users\sample\.codex",
+        r"C:\Users\sample\.local\share\opencode",
+        r"C:\Users\sample\AppData\Roaming\opencode",
+        r"C:\Users\sample\AppData\Local\Google\Chrome\User Data",
+        r"C:\Users\sample\AppData\Local\Microsoft\Edge\User Data",
+        r"C:\Users\sample\AppData\Roaming\Mozilla\Firefox",
+        r"C:\Users\sample\AppData\Local\BraveSoftware\Brave-Browser\User Data",
+        r"C:\Users\sample\AppData\Roaming\Microsoft\Credentials",
+        r"C:\Users\sample\AppData\Roaming\Microsoft\Vault",
+        r"C:\Users\sample\AppData\Roaming\Microsoft\Protect",
+        r"C:\custom\gpg",
+        r"C:\custom\aws\creds",
+        r"C:\custom\azure",
+        r"C:\custom\kube\a",
+        r"C:\custom\kube\b",
+        r"C:\custom\docker",
+        r"C:\custom\gh",
+        r"C:\custom\claude",
+        r"C:\custom\codex",
+        r"C:\custom\opencode",
+        r"C:\Users\sample\xdg-cfg\gh",
+        r"C:\Users\sample\xdg-data\opencode",
+    ] {
+        assert!(has(required), "missing denied path {required}");
+    }
+    // Ordinary tool caches and git config must remain readable for real builds.
+    for usable in [
+        r"C:\Users\sample\.cargo",
+        r"C:\Users\sample\.rustup",
+        r"C:\Users\sample\.gitconfig",
+        r"C:\Users\sample\AppData\Local\npm-cache",
+        r"C:\Users\sample\AppData\Local\pip",
+        r"C:\Users\sample\AppData\Local\Programs",
+        r"C:\work\my-app",
+    ] {
+        assert!(!denied.iter().any(|p| private::path_contains(p, usable)), "must not deny {usable}");
+    }
+}
+
+#[test]
+fn private_folder_conflicts_with_project_are_refused() {
+    let roots = synthetic_roots();
+    for bad_cwd in [
+        r"C:\Users\sample",
+        r"C:\Users\sample\AppData",
+        r"C:\Users\sample\AppData\Roaming",
+        r"C:\Users\sample\AppData\Roaming\claude-switch",
+        r"C:\Users\sample\.ssh",
+        r"C:\Users\sample\.ssh\sub",
+        r"C:\custom\codex",
+        r"C:\custom",
+    ] {
+        assert!(private::denied_paths_for(Path::new(bad_cwd), &roots, &[]).is_err(), "{bad_cwd} must be refused");
+    }
+    assert!(private::denied_paths_for(Path::new(r"C:\Users\sample\Desktop\project"), &roots, &[]).is_ok());
+    assert!(private::denied_paths_for(Path::new(r"C:\work"), &private::KnownRoots::default(), &[]).is_err());
+}
+
+#[test]
+fn redirected_private_folder_junction_denies_both_logical_and_real_target() {
+    let root = tempfile::tempdir().unwrap();
+    let real_ssh = root.path().join("real-ssh");
+    let home = root.path().join("home");
+    let project = root.path().join("project");
+    std::fs::create_dir_all(&real_ssh).unwrap();
+    std::fs::create_dir_all(&home).unwrap();
+    std::fs::create_dir_all(&project).unwrap();
+    let link = home.join(".ssh");
+    let status = Command::new("cmd.exe")
+        .args(["/d", "/c", "mklink", "/J", link.to_str().unwrap(), real_ssh.to_str().unwrap()])
+        .status()
+        .unwrap();
+    assert!(status.success(), "mklink /J failed");
+    let roots = private::KnownRoots::from_env_only(&[
+        ("USERPROFILE".into(), home.to_str().unwrap().into()),
+        ("APPDATA".into(), home.join("AppData\\Roaming").to_str().unwrap().into()),
+        ("LOCALAPPDATA".into(), home.join("AppData\\Local").to_str().unwrap().into()),
+    ]);
+    let denied = private::denied_paths_for(&project, &roots, &[]).unwrap();
+    let logical = private::normalize_plain_path(&link).unwrap();
+    let canonical = private::normalize_plain_path(&std::fs::canonicalize(&real_ssh).unwrap()).unwrap();
+    assert!(denied.iter().any(|p| p.eq_ignore_ascii_case(&logical)), "missing logical {logical}");
+    assert!(denied.iter().any(|p| p.eq_ignore_ascii_case(&canonical)), "missing real target {canonical}");
 }
 
 #[test]

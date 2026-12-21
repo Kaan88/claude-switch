@@ -1,0 +1,392 @@
+//! Private user locations denied to Windows ProcessContainer workloads via
+//! `FilesystemPolicy.denied_paths`.
+//!
+//! Resolves real Windows Known Folders (even when environment variables are
+//! modified or folders are redirected), environment variables, custom tool
+//! overrides, and junction/symlink targets. Refuses any project folder that
+//! overlaps or contains a private location rather than weakening a deny rule.
+
+use std::collections::HashSet;
+use std::path::{Component, Path, PathBuf};
+
+use windows_sys::Win32::System::Com::CoTaskMemFree;
+use windows_sys::Win32::UI::Shell::{
+    FOLDERID_LocalAppData, FOLDERID_Profile, FOLDERID_RoamingAppData, SHGetKnownFolderPath,
+};
+use windows_sys::core::GUID;
+
+use super::{Result, drive_root, unicode};
+
+/// Resolved user-profile and custom credential roots used to build `denied_paths`.
+#[derive(Debug, Clone, Default)]
+pub(super) struct KnownRoots {
+    pub homes: Vec<PathBuf>,
+    pub roaming_appdata: Vec<PathBuf>,
+    pub local_appdata: Vec<PathBuf>,
+    pub xdg_config: Vec<PathBuf>,
+    pub xdg_data: Vec<PathBuf>,
+    pub xdg_state: Vec<PathBuf>,
+    pub custom: Vec<PathBuf>,
+}
+
+/// Custom single-path environment variables that point to private credential/config locations.
+const CUSTOM_SINGLE_VARS: &[&str] = &[
+    "GNUPGHOME",
+    "AWS_SHARED_CREDENTIALS_FILE",
+    "AWS_CONFIG_FILE",
+    "AZURE_CONFIG_DIR",
+    "DOCKER_CONFIG",
+    "GH_CONFIG_DIR",
+    "CLAUDE_CONFIG_DIR",
+    "CODEX_HOME",
+    "OPENCODE_CONFIG",
+    "OPENCODE_CONFIG_DIR",
+    "CLAUDE_SWITCH_CONFIG_DIR",
+    "CLAUDE_SWITCH_DATA_DIR",
+];
+
+/// Relative paths under each home directory (`USERPROFILE`, `HOME`, `FOLDERID_Profile`).
+const HOME_PRIVATE: &[&str] = &[
+    ".ssh",
+    ".gnupg",
+    ".aws",
+    ".azure",
+    ".kube",
+    ".docker",
+    ".git-credentials",
+    ".netrc",
+    "_netrc",
+    r".config\gh",
+    r".config\git\credentials",
+    ".claude",
+    ".claude.json",
+    ".claude-accounts",
+    ".codex",
+    r".config\opencode",
+    r".local\share\opencode",
+    r".local\state\opencode",
+];
+
+/// Relative paths under Roaming AppData (`APPDATA`, `FOLDERID_RoamingAppData`).
+const ROAMING_PRIVATE: &[&str] = &[
+    "claude-switch",
+    "Claude",
+    "gnupg",
+    "GitHub CLI",
+    "opencode",
+    r"Mozilla\Firefox",
+    r"Microsoft\Credentials",
+    r"Microsoft\Vault",
+    r"Microsoft\Protect",
+    r"Microsoft\Crypto",
+    r"Microsoft\SystemCertificates",
+];
+
+/// Relative paths under Local AppData (`LOCALAPPDATA`, `FOLDERID_LocalAppData`).
+const LOCAL_PRIVATE: &[&str] = &[
+    "claude-switch",
+    "claude-switch-output",
+    "opencode",
+    r"Google\Chrome\User Data",
+    r"Google\Chrome Beta\User Data",
+    r"Google\Chrome SxS\User Data",
+    r"Microsoft\Edge\User Data",
+    r"Microsoft\Edge Beta\User Data",
+    r"Microsoft\Edge Dev\User Data",
+    r"Microsoft\Edge SxS\User Data",
+    r"Mozilla\Firefox",
+    r"BraveSoftware\Brave-Browser\User Data",
+    r"BraveSoftware\Brave-Browser-Beta\User Data",
+    r"BraveSoftware\Brave-Browser-Nightly\User Data",
+    r"Microsoft\Credentials",
+    r"Microsoft\Vault",
+    r"Microsoft\Protect",
+];
+
+const XDG_CONFIG_PRIVATE: &[&str] = &["gh", r"git\credentials", "opencode", "claude-switch"];
+const XDG_DATA_PRIVATE: &[&str] = &["opencode", "claude-switch"];
+const XDG_STATE_PRIVATE: &[&str] = &["opencode"];
+
+impl KnownRoots {
+    /// Gathers real Windows Known Folders plus environment-configured and custom locations.
+    pub(super) fn discover(env: &[(String, String)]) -> Self {
+        let mut roots = Self::from_env_only(env);
+        for (guid, slot) in [
+            (&FOLDERID_Profile, &mut roots.homes),
+            (&FOLDERID_RoamingAppData, &mut roots.roaming_appdata),
+            (&FOLDERID_LocalAppData, &mut roots.local_appdata),
+        ] {
+            if let Some(path) = known_folder(guid) {
+                push_unique(slot, path);
+            }
+        }
+        roots
+    }
+
+    /// Builds roots strictly from `env` (used by unit tests without touching the host profile).
+    pub(super) fn from_env_only(env: &[(String, String)]) -> Self {
+        let mut roots = Self::default();
+        let get = |name: &str| {
+            env.iter()
+                .rev()
+                .find(|(k, v)| k.eq_ignore_ascii_case(name) && !v.trim().is_empty())
+                .map(|(_, v)| v.trim())
+        };
+        for key in ["USERPROFILE", "HOME"] {
+            if let Some(val) = get(key) {
+                push_abs(&mut roots.homes, val);
+            }
+        }
+        if let Some(val) = get("APPDATA") {
+            push_abs(&mut roots.roaming_appdata, val);
+        }
+        if let Some(val) = get("LOCALAPPDATA") {
+            push_abs(&mut roots.local_appdata, val);
+        }
+        if let Some(val) = get("XDG_CONFIG_HOME") {
+            push_abs(&mut roots.xdg_config, val);
+        }
+        if let Some(val) = get("XDG_DATA_HOME") {
+            push_abs(&mut roots.xdg_data, val);
+        }
+        if let Some(val) = get("XDG_STATE_HOME") {
+            push_abs(&mut roots.xdg_state, val);
+        }
+        for key in CUSTOM_SINGLE_VARS {
+            if let Some(val) = get(key) {
+                push_abs(&mut roots.custom, val);
+            }
+        }
+        if let Some(val) = get("KUBECONFIG") {
+            for entry in val.split(';').map(str::trim).filter(|s| !s.is_empty()) {
+                push_abs(&mut roots.custom, entry);
+            }
+        }
+        roots
+    }
+
+    fn has_profile_root(&self) -> bool {
+        !self.homes.is_empty() || !self.roaming_appdata.is_empty() || !self.local_appdata.is_empty()
+    }
+}
+
+fn known_folder(id: &GUID) -> Option<PathBuf> {
+    let mut ptr = std::ptr::null_mut();
+    // SAFETY: `id` points to a valid Known Folder GUID and `ptr` receives a CoTaskMem-allocated
+    // NUL-terminated UTF-16 string on success, freed with `CoTaskMemFree` below.
+    let hr = unsafe { SHGetKnownFolderPath(id, 0, std::ptr::null_mut(), &mut ptr) };
+    if hr != 0 || ptr.is_null() {
+        return None;
+    }
+    let path = unsafe {
+        let mut len = 0usize;
+        while *ptr.add(len) != 0 {
+            len += 1;
+        }
+        let slice = std::slice::from_raw_parts(ptr, len);
+        let text = String::from_utf16_lossy(slice);
+        CoTaskMemFree(ptr.cast());
+        PathBuf::from(text)
+    };
+    path.is_absolute().then_some(path)
+}
+
+fn push_abs(list: &mut Vec<PathBuf>, raw: &str) {
+    let path = PathBuf::from(raw);
+    if path.is_absolute() {
+        push_unique(list, path);
+    }
+}
+
+fn push_unique(list: &mut Vec<PathBuf>, path: PathBuf) {
+    let key = path.to_string_lossy().to_ascii_lowercase();
+    if !list.iter().any(|existing| existing.to_string_lossy().to_ascii_lowercase() == key) {
+        list.push(path);
+    }
+}
+
+/// Resolves all private paths that must be placed in `FilesystemPolicy.denied_paths`,
+/// checks for conflicts with `cwd`, and returns the deduplicated, pruned deny list.
+pub(super) fn denied_paths_for(cwd: &Path, roots: &KnownRoots, extra_denied: &[PathBuf]) -> Result<Vec<String>> {
+    if !roots.has_profile_root() {
+        return Err("Cannot determine user profile folders to protect private data.".into());
+    }
+    let cwd_norm = normalize_plain_path(cwd)?;
+    let mut candidates = Vec::new();
+    for home in &roots.homes {
+        for rel in HOME_PRIVATE {
+            candidates.push(home.join(rel));
+        }
+    }
+    for roaming in &roots.roaming_appdata {
+        for rel in ROAMING_PRIVATE {
+            candidates.push(roaming.join(rel));
+        }
+    }
+    for local in &roots.local_appdata {
+        for rel in LOCAL_PRIVATE {
+            candidates.push(local.join(rel));
+        }
+    }
+    for dir in &roots.xdg_config {
+        for rel in XDG_CONFIG_PRIVATE {
+            candidates.push(dir.join(rel));
+        }
+    }
+    for dir in &roots.xdg_data {
+        for rel in XDG_DATA_PRIVATE {
+            candidates.push(dir.join(rel));
+        }
+    }
+    for dir in &roots.xdg_state {
+        for rel in XDG_STATE_PRIVATE {
+            candidates.push(dir.join(rel));
+        }
+    }
+    candidates.extend(roots.custom.iter().cloned());
+    candidates.extend(extra_denied.iter().cloned());
+
+    let mut expanded = Vec::new();
+    for candidate in candidates {
+        for variant in resolve_with_real_target(&candidate) {
+            if is_valid_deny_target(&variant) {
+                expanded.push(variant);
+            }
+        }
+    }
+    let denied = deduplicate_and_prune(expanded);
+    if denied.is_empty() {
+        return Err("Cannot build the Windows private-folder deny list.".into());
+    }
+    check_project_conflicts(&cwd_norm, roots, &denied)?;
+    Ok(denied)
+}
+
+/// Refuses any project folder that is inside a private folder, contains a private folder,
+/// or equals/contains a user profile or AppData root.
+fn check_project_conflicts(cwd: &str, roots: &KnownRoots, denied: &[String]) -> Result<()> {
+    for root in roots.homes.iter().chain(&roots.roaming_appdata).chain(&roots.local_appdata) {
+        for variant in resolve_with_real_target(root) {
+            if path_contains(cwd, &variant) {
+                return Err(
+                    "Auto mode cannot run in your user profile or AppData folder because it contains private data."
+                        .into(),
+                );
+            }
+        }
+    }
+    for private in denied {
+        if path_contains(private, cwd) {
+            return Err("Auto mode cannot run inside a private folder.".into());
+        }
+        if path_contains(cwd, private) {
+            return Err("Auto mode cannot run in a folder that contains a private credential or settings path.".into());
+        }
+    }
+    Ok(())
+}
+
+/// Returns the lexical normalized path plus, when an existing target or ancestor resolves
+/// through a symlink or junction to a different location, that resolved path as well.
+pub(super) fn resolve_with_real_target(path: &Path) -> Vec<String> {
+    let mut out = Vec::new();
+    if let Ok(logical) = normalize_plain_path(path) {
+        out.push(logical);
+    }
+    if let Some(real) = canonicalize_existing_or_ancestor(path)
+        && let Ok(resolved) = normalize_plain_path(&real)
+        && !out.iter().any(|existing| existing.eq_ignore_ascii_case(&resolved))
+    {
+        out.push(resolved);
+    }
+    out
+}
+
+fn canonicalize_existing_or_ancestor(path: &Path) -> Option<PathBuf> {
+    if let Ok(real) = std::fs::canonicalize(path) {
+        return Some(real);
+    }
+    let mut suffix = Vec::new();
+    let mut cur = path;
+    while let Some(name) = cur.file_name() {
+        suffix.push(name.to_os_string());
+        let Some(parent) = cur.parent() else { break };
+        if let Ok(mut real) = std::fs::canonicalize(parent) {
+            for part in suffix.into_iter().rev() {
+                real.push(part);
+            }
+            return Some(real);
+        }
+        cur = parent;
+    }
+    None
+}
+
+/// Lexically normalizes an absolute Windows path to plain `X:\...` form without `\\?\` or trailing `\`.
+pub(super) fn normalize_plain_path(path: &Path) -> Result<String> {
+    let raw = unicode(path.as_os_str())?;
+    let stripped = raw.strip_prefix(r"\\?\").unwrap_or(raw);
+    let mut out = PathBuf::new();
+    let mut components = Path::new(stripped).components().peekable();
+    if let Some(c @ Component::Prefix(..)) = components.peek().copied() {
+        components.next();
+        out.push(c.as_os_str());
+    }
+    for component in components {
+        match component {
+            Component::Prefix(..) => {}
+            Component::RootDir => out.push(component.as_os_str()),
+            Component::CurDir => {}
+            Component::ParentDir => match out.components().next_back() {
+                Some(Component::Normal(_)) => {
+                    out.pop();
+                }
+                Some(Component::RootDir | Component::Prefix(..)) => {}
+                _ => out.push(component.as_os_str()),
+            },
+            Component::Normal(part) => out.push(part),
+        }
+    }
+    let text = unicode(out.as_os_str())?;
+    let trimmed = if text.len() > 3 { text.trim_end_matches('\\') } else { text };
+    Ok(trimmed.to_owned())
+}
+
+fn is_valid_deny_target(path: &str) -> bool {
+    let bytes = path.as_bytes();
+    // Must be below a drive root (`X:\something`), never a whole drive root or UNC/relative path.
+    bytes.len() > 3
+        && bytes[0].is_ascii_alphabetic()
+        && &bytes[1..3] == b":\\"
+        && (drive_root(bytes[0]).is_some() || cfg!(test))
+}
+
+fn deduplicate_and_prune(mut paths: Vec<String>) -> Vec<String> {
+    paths.sort_by(|a, b| a.len().cmp(&b.len()).then_with(|| a.to_ascii_lowercase().cmp(&b.to_ascii_lowercase())));
+    let mut seen = HashSet::new();
+    let mut out: Vec<String> = Vec::new();
+    for path in paths {
+        let key = path.to_ascii_lowercase();
+        if !seen.insert(key) {
+            continue;
+        }
+        if out.iter().any(|ancestor| path_contains(ancestor, &path)) {
+            continue;
+        }
+        out.push(path);
+    }
+    out
+}
+
+/// Case-insensitive Windows path-prefix containment (`parent` equals `child` or is an ancestor).
+pub(super) fn path_contains(parent: &str, child: &str) -> bool {
+    let parent = parent.trim_end_matches('\\');
+    let child = child.trim_end_matches('\\');
+    if parent.is_empty() || child.is_empty() {
+        return false;
+    }
+    child.eq_ignore_ascii_case(parent)
+        || (child.len() > parent.len()
+            && child.get(..parent.len()).is_some_and(|prefix| prefix.eq_ignore_ascii_case(parent))
+            && child.as_bytes().get(parent.len()) == Some(&b'\\'))
+}

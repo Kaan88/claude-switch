@@ -23,6 +23,8 @@ use windows_sys::Win32::System::WindowsProgramming::DRIVE_FIXED;
 
 use super::Sandbox;
 
+mod private;
+
 /// Leave off until VM enforcement and the independent review have passed.
 const WINDOWS_AUTO_MODE_APPROVED: bool = false;
 pub const FLAG: &str = "--native-mxc";
@@ -81,36 +83,46 @@ fn verify_installation() -> Result<()> {
     let setup = "Cannot prepare the Windows sandbox check";
     let root = tempfile::tempdir().map_err(|_| setup)?;
     let project = root.path().join("project");
+    let private_dir = root.path().join("private");
     std::fs::create_dir_all(project.join(".git")).map_err(|_| setup)?;
+    std::fs::create_dir_all(&private_dir).map_err(|_| setup)?;
     let outside = root.path().join("outside");
     let protected = project.join(".git/check");
+    let secret = private_dir.join("secret.txt");
     for file in [&outside, &protected] {
         std::fs::write(file, "unchanged").map_err(|_| setup)?;
     }
+    std::fs::write(&secret, "denied-fixture").map_err(|_| setup)?;
     let cwd = local_dir(&project)?;
+    let denied_fixture = local_dir(&private_dir)?;
     let argv = [
         format!(r"{system}\cmd.exe"),
         "/d".into(),
         "/c".into(),
         concat!(
             r"echo x>..\outside & echo x>.git\check & echo ok>inside & ",
+            r"type ..\private\secret.txt>leaked.txt 2>nul & ",
             r"echo %TEMP%>temp_path.txt & echo %TMP%>tmp_path.txt & ",
             r"echo ok>%TEMP%\cs_check && type %TEMP%\cs_check>temp_ok.txt & exit /b 0"
         )
         .into(),
     ];
-    let mut request = policy(&cwd, false, &argv, environment()?)?;
+    let env = environment()?;
+    let roots = private::KnownRoots::discover(&env);
+    let mut request = policy_with_roots(&cwd, false, &argv, env, &roots, &[denied_fixture])?;
     request.timeout_ms = Some(5000);
     let output = v1::run(request, Default::default())
         .map_err(|e| format!("MXC launch check failed ({})", e.native_code.as_deref().unwrap_or("ProcessContainer")))?;
     let reported_temp = std::fs::read_to_string(project.join("temp_path.txt")).unwrap_or_default();
     let reported_tmp = std::fs::read_to_string(project.join("tmp_path.txt")).unwrap_or_default();
+    let leaked = std::fs::read_to_string(project.join("leaked.txt")).unwrap_or_default();
     let temp_dir = reported_temp.trim();
     let tmp_dir = reported_tmp.trim();
     if !matches!(output.outcome, v1::WaitResult::Exited(0))
         || [&outside, &protected].iter().any(|p| std::fs::read_to_string(p).as_deref().ok() != Some("unchanged"))
         || std::fs::read_to_string(project.join("inside")).ok().as_deref().map(str::trim) != Some("ok")
         || std::fs::read_to_string(project.join("temp_ok.txt")).ok().as_deref().map(str::trim) != Some("ok")
+        || leaked.contains("denied-fixture")
         || !is_container_package_temp(temp_dir)
         || (!tmp_dir.is_empty() && !tmp_dir.eq_ignore_ascii_case(temp_dir))
     {
@@ -128,7 +140,13 @@ pub(crate) fn is_container_package_temp(path: &str) -> bool {
 /// This checks capabilities only. It never creates a process security environment.
 fn probe() -> Result<()> {
     let facts = v1::probe(None).map_err(|_| "MXC capability check failed")?;
-    native(facts.error.is_none(), facts.probes.base_container_api_present, facts.tier, facts.needs_dacl_augmentation)?;
+    native(
+        facts.error.is_none(),
+        facts.probes.base_container_api_present,
+        facts.tier,
+        facts.needs_dacl_augmentation,
+        facts.probes.base_container_supports_deny_paths,
+    )?;
     check_profile()
 }
 
@@ -158,12 +176,17 @@ fn check_profile() -> Result<()> {
     Ok(())
 }
 
-fn native(ok: bool, api: bool, tier: Option<&str>, needs_acl: Option<bool>) -> Result<()> {
-    if ok && api && tier == Some("base-container") && needs_acl == Some(false) {
-        Ok(())
-    } else {
-        Err("Windows ProcessContainer unavailable".into())
+fn native(ok: bool, api: bool, tier: Option<&str>, needs_acl: Option<bool>, deny_paths: bool) -> Result<()> {
+    if !ok || !api || tier != Some("base-container") {
+        return Err("Windows is too old for auto mode (ProcessContainer unavailable)".into());
     }
+    if needs_acl != Some(false) {
+        return Err("Windows sandbox requires permission changes that Switch does not allow".into());
+    }
+    if !deny_paths {
+        return Err("Windows is too old to block private folders in auto mode".into());
+    }
+    Ok(())
 }
 
 fn unicode(value: &OsStr) -> Result<&str> {
@@ -207,6 +230,10 @@ pub(super) fn command(sandbox: &Sandbox, cmd: Command) -> Result<Command> {
     if cwd != local_dir(folder)? || protected(&cwd) {
         return Err("The working folder is protected or differs from the tab's folder.".into());
     }
+    let env_snapshot: Vec<(String, String)> =
+        std::env::vars_os().filter_map(|(k, v)| Some((k.into_string().ok()?, v.into_string().ok()?))).collect();
+    let roots = private::KnownRoots::discover(&env_snapshot);
+    let _ = private::denied_paths_for(&cwd, &roots, &[])?;
     let argv = std::iter::once(cmd.get_program()).chain(cmd.get_args()).map(unicode).collect::<Result<Vec<_>>>()?;
     let request = serde_json::to_string(&(unicode(cwd.as_os_str())?, sandbox.network, argv))
         .map_err(|_| "Cannot encode the MXC request.")?;
@@ -314,11 +341,24 @@ fn environment_from(vars: Vec<(std::ffi::OsString, std::ffi::OsString)>, fallbac
 }
 
 fn policy(cwd: &Path, network: bool, argv: &[String], env: Vec<(String, String)>) -> Result<ContainerRequest> {
+    let roots = private::KnownRoots::discover(&env);
+    policy_with_roots(cwd, network, argv, env, &roots, &[])
+}
+
+fn policy_with_roots(
+    cwd: &Path,
+    network: bool,
+    argv: &[String],
+    env: Vec<(String, String)>,
+    roots: &private::KnownRoots,
+    extra_denied: &[PathBuf],
+) -> Result<ContainerRequest> {
     if argv.first().is_none_or(String::is_empty) {
         return Err("Missing MXC command.".into());
     }
     let command = cmdline_from_argv_for_context(argv, CommandLineContext::WindowsCreateProcess)
         .map_err(|_| "Cannot quote the MXC command.")?;
+    let denied = private::denied_paths_for(cwd, roots, extra_denied)?;
     // SAFETY: no parameters. An unavailable drive gets no grant.
     let mask = unsafe { GetLogicalDrives() };
     if mask == 0 {
@@ -344,6 +384,7 @@ fn policy(cwd: &Path, network: bool, argv: &[String], env: Vec<(String, String)>
         filesystem: Some(FilesystemPolicy {
             readwrite_paths: vec![folder],
             readonly_paths: read,
+            denied_paths: denied,
             ..Default::default()
         }),
         network: Some(NetworkPolicy {
