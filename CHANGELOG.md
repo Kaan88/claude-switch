@@ -6,6 +6,9 @@
 - Native tabs treat provider context-window refusals (across provider wordings) as the model's true limit: they remember a lower effective window for that endpoint and model, compact at once (splitting if the summary request itself is too long), retry once and show a one-line notice. Per-model context windows in Settings › Native agent can override provider-read values and apply immediately on save or close.
 - Delivered background task notifications now appear visibly in compact transcripts. When a Claude Code session with a goal waits on an open worker task whose bridge state file is already finished (no notification arrived), Switch notices and nudges the session through the existing goal nudge without waiting 20 minutes.
 - Native goals now ask for the `GOAL STATUS: MET | BLOCKED - ... | WAITING - ...` last line and stay quiet without spending model or review calls while waiting for background work or the user.
+- Changed WebSearch and MCP settings now apply to already-open native tabs from their next request while leaving the tool list and live connections untouched when settings have not changed.
+- Native tabs can now change models while background shells or MCP calls are running: live calls and MCP connections carry over into the reopened session and the next request uses the new model. Composer undo history, scroll position, find state, panel choice and summed cost now survive model changes and tab reopens.
+- Native tabs whose only live work is a subagent, worker job or MCP call now show as working on the tab strip. The working footer displays `"Retrying"` while a failed request is being retried, and timestamps on API error and compaction cards now display in local time.
 
 - On Windows, a successful key save refreshes open native tabs even if Credential Manager cannot immediately read the new key. Search keys follow the same save rule.
 

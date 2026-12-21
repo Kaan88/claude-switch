@@ -44,6 +44,7 @@ impl AppState {
                 None,
                 None,
                 Some(session),
+                None,
             ) {
                 Ok((mut pane, live)) => {
                     pane.draft_notice(NOTICE);

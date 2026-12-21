@@ -158,3 +158,94 @@ fn a_session_with_a_provider_offers_websearch_after_webfetch_and_asks_before_it(
     let fetch = tools.iter().position(|t| t == "WebFetch").unwrap();
     assert_eq!(tools.get(fetch + 1).map(String::as_str), Some("WebSearch"), "{tools:?}");
 }
+
+#[test]
+fn updating_search_applies_on_next_request_and_keeps_tool_list_identical_when_unchanged() {
+    use claude_switch_agent::fake::{self, Call, FakeModel, Tokens};
+    use claude_switch_agent::{Answer, Event};
+
+    let (search_url, seen) = server(
+        200,
+        json!({"results": [
+            {"title": "Rust", "url": "https://www.rust-lang.org/", "content": "Systems language"}
+        ]}),
+    );
+    let model = FakeModel::start(vec![
+        fake::anthropic_turn(&["turn 1"], &[], Tokens::default()),
+        fake::anthropic_turn(&["turn 2"], &[], Tokens::default()),
+        fake::anthropic_turn(&[], &[Call("ws1", "WebSearch", json!({"query": "rust"}))], Tokens::default()),
+        fake::anthropic_turn(&["Found Rust."], &[], Tokens::default()),
+        fake::anthropic_turn(&["turn 4"], &[], Tokens::default()),
+    ]);
+    let mut config = claude_switch_agent::Config::new(
+        claude_switch_agent::Format::Anthropic,
+        &model.url,
+        Secret::new("k"),
+        "sonnet",
+    );
+    config.claude_home = None;
+    let (tx, rx) = std::sync::mpsc::channel();
+    let tx = Mutex::new(tx);
+    let s = claude_switch_agent::Session::open(
+        "s",
+        config,
+        Default::default(),
+        Arc::new(move || {
+            let _ = tx.lock().unwrap().send(());
+        }),
+    )
+    .unwrap();
+
+    let wait_settled = |s: &claude_switch_agent::Session| {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        let mut all = Vec::new();
+        loop {
+            all.extend(s.drain());
+            if all.iter().any(|e| matches!(e, Event::Idle(_))) || (s.is_asking() && !s.is_running()) {
+                all.extend(s.drain());
+                return all;
+            }
+            assert!(std::time::Instant::now() < deadline, "{all:?}");
+            let _ = rx.recv_timeout(std::time::Duration::from_millis(50));
+        }
+    };
+
+    // Request 1: no search provider yet.
+    s.send("one");
+    wait_settled(&s);
+    let r0 = model.model_requests()[0].json()["tools"].to_string();
+    assert!(!r0.contains("\"WebSearch\""), "{r0}");
+
+    // Unchanged update leaves the tool list byte-for-byte identical.
+    assert!(!s.update_search(None));
+    s.send("two");
+    wait_settled(&s);
+    let r1 = model.model_requests()[1].json()["tools"].to_string();
+    assert_eq!(r1, r0, "unchanged search setting keeps tool list identical");
+
+    // Adding a provider applies on the next request without reopening the session.
+    let provider = searxng(&search_url).0;
+    assert!(s.update_search(Some(provider.clone())));
+    assert!(!s.update_search(Some(provider)), "same provider is a no-op");
+    s.send("three");
+    wait_settled(&s);
+    assert!(s.is_asking(), "WebSearch asks before running");
+    s.answer("ws1", Answer::Once);
+    wait_settled(&s);
+    let r2 = model.model_requests()[2].json()["tools"].clone();
+    let r3 = model.model_requests()[3].json()["tools"].clone();
+    assert_eq!(r2.to_string(), r3.to_string(), "tool list stays identical across steps when unchanged");
+    let names: Vec<String> = r2.as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap().to_owned()).collect();
+    let fetch = names.iter().position(|t| t == "WebFetch").unwrap();
+    assert_eq!(names.get(fetch + 1).map(String::as_str), Some("WebSearch"), "{names:?}");
+    assert_eq!(seen.lock().unwrap().len(), 1, "live WebSearch hit the updated provider");
+    assert!(model.model_requests()[3].json()["messages"].to_string().contains("https://www.rust-lang.org/"));
+
+    // Removing the provider drops WebSearch from the next request.
+    assert!(s.update_search(None));
+    s.send("four");
+    wait_settled(&s);
+    let r4 = model.model_requests()[4].json()["tools"].to_string();
+    assert!(!r4.contains("\"WebSearch\""), "{r4}");
+    assert_eq!(r4, r0, "removing search restores the exact original tool list");
+}

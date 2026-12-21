@@ -1696,7 +1696,7 @@ fn overflow_lowers_claimed_million_window_splits_oversized_summary_and_retries_o
     });
     let (window, previous) = lowered.expect("must emit ContextWindowLowered");
     assert_eq!(previous, Some(1_000_000));
-    assert!(window < 180_000 && window >= 1_024, "lowered window={window}");
+    assert!((1_024..180_000).contains(&window), "lowered window={window}");
     assert_eq!(s.effective_window(), Some(window));
     assert!(s.shown().iter().any(|x| matches!(x.kind, ShownKind::Compacted(_))), "compaction summary must be recorded");
 }
@@ -1732,6 +1732,6 @@ fn non_anthropic_context_refusal_wording_triggers_lower_compact_and_retry() {
     let events = idle(&s, &rx);
     assert!(matches!(events.last(), Some(Event::Idle(End::Done))), "{events:?}");
     let lowered = s.effective_window().expect("effective window lowered");
-    assert!(lowered <= 128_000 && lowered >= 1_024, "lowered={lowered}");
+    assert!((1_024..=128_000).contains(&lowered), "lowered={lowered}");
     assert!(events.iter().any(|e| matches!(e, Event::ContextWindowLowered { window, .. } if *window == lowered)));
 }

@@ -417,6 +417,9 @@ pub struct AppState {
     /// Lowered effective context windows learned from provider context-too-long refusals,
     /// keyed by `(endpoint_name, model_id)`. Cleared when the user manually edits the window.
     pub(crate) native_effective_windows: HashMap<(String, String), u64>,
+    /// Pane UI state (composer undo history, scroll, find, panel choice) kept across closing and
+    /// reopening a native session in the same Switch run.
+    pub(crate) native_ui_memory: HashMap<String, crate::view::opencode::PaneUiState>,
     pub(crate) native_forks: crate::native_chat_tab::fork::Jobs,
     pub(crate) native_worktrees: crate::native_chat_tab::worktree::Jobs,
     pub confirm_scroll: f32,
@@ -641,6 +644,7 @@ impl AppState {
             native_page: Default::default(),
             native_lives: Default::default(),
             native_effective_windows: Default::default(),
+            native_ui_memory: Default::default(),
             native_forks: Default::default(),
             native_worktrees: Default::default(),
             confirm_scroll: 0.0,

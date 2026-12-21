@@ -140,6 +140,14 @@ impl RailScroll {
     }
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct PanelState {
+    choice: Option<bool>,
+    side: Option<Side>,
+    folded: BTreeSet<Section>,
+    expanded_todos: BTreeSet<usize>,
+}
+
 #[derive(Default)]
 pub(super) struct SidePanel {
     /// `None` = auto (open on wide screens when panel has content); `Some(bool)` = user choice.
@@ -237,6 +245,28 @@ fn draw_card(p: &mut Painter, pal: &Palette, frame: Rect, card: Card, hot: bool,
 impl SidePanel {
     pub fn enable_diff_comments(&mut self) {
         self.diff_overlay.comments = true;
+    }
+
+    pub(super) fn state(&self) -> PanelState {
+        PanelState {
+            choice: self.choice,
+            side: self.side,
+            folded: self.folded.clone(),
+            expanded_todos: self.expanded_todos.clone(),
+        }
+    }
+
+    pub(super) fn restore_state(&mut self, state: PanelState) {
+        self.choice = state.choice;
+        self.side = state.side;
+        self.folded = state.folded;
+        self.expanded_todos = state.expanded_todos;
+    }
+
+    #[cfg(test)]
+    pub(super) fn set_state_for_test(&mut self, choice: Option<bool>, side: Option<Side>) {
+        self.choice = choice;
+        self.side = side;
     }
     /// Computes the right-hand rail width for `area` (0 when hidden or window too narrow).
     /// Matches Claude Chat's `Layout::panel_width` (`(area.w * 0.24).clamp(252.0, 300.0)`).

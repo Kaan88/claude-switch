@@ -308,6 +308,65 @@ impl AppState {
         }
     }
 
+    /// The MCP servers that may run in `folder` and those still waiting for `/mcp allow`.
+    fn native_mcp_for(
+        &self,
+        folder: &Path,
+    ) -> (Vec<claude_switch_agent::mcp::ServerSpec>, Vec<(String, String, String)>) {
+        let (run, waiting) = self.config.native_agent.mcp_for(folder);
+        let settings_list = &self.config.native_agent.mcp;
+        let specs = run
+            .into_iter()
+            .map(|s| {
+                // Browse's reading tools run without asking; acting ones ask (M4 A6). Only for
+                // Browse from Settings' own list: a project's `.mcp.json` cannot name itself so.
+                let from_settings = settings_list.iter().any(|x| x.enabled && *x == s);
+                let quiet = if from_settings && claude_switch_core::config::is_browse(&s) {
+                    claude_switch_core::config::BROWSE_READING.iter().map(|t| (*t).to_owned()).collect()
+                } else {
+                    Vec::new()
+                };
+                let mut spec = claude_switch_agent::mcp::ServerSpec {
+                    name: s.name,
+                    command: s.command,
+                    args: s.args,
+                    env: s.env,
+                    quiet,
+                    patience: None,
+                    jobs: false,
+                };
+                if crate::cc_update::is_bridge(&spec.name, &spec.command) {
+                    wait_in_background(&mut spec);
+                }
+                spec
+            })
+            .collect();
+        let waiting = waiting.into_iter().map(|s| (s.name.clone(), s.shown(), s.fingerprint())).collect();
+        (specs, waiting)
+    }
+
+    /// Applies changed WebSearch and MCP settings to every open native tab from its next request.
+    /// Unchanged settings leave the session's tool list and live MCP connections untouched so the
+    /// prompt cache holds.
+    pub(crate) fn sync_native_tools(&mut self) {
+        let search = search_provider(&self.source, &self.config.native_agent);
+        let mut woke = false;
+        for (id, live) in &self.native_lives {
+            let Some(session) = live.meter.session() else { continue };
+            let Some(folder) = self.tabs.get(*id).and_then(|t| t.folder.as_ref()) else { continue };
+            let (specs, waiting) = self.native_mcp_for(folder);
+            let mcp_changed = session.update_mcp(specs);
+            let search_changed = session.update_search(search.clone());
+            *live.meter.mcp_waiting.lock().unwrap() = Some(waiting);
+            if mcp_changed || search_changed {
+                woke = true;
+            }
+        }
+        if woke {
+            self.opencode_chat_wake()();
+        }
+    }
+
     /// Keeps in Settings what "Always" saved in the native tabs, for their folders, and gives the
     /// other tabs in the same folder the new rules.
     fn keep_native_always(&mut self) {
@@ -386,9 +445,9 @@ impl AppState {
                 destinations.clone_from(current);
             }
             drop(destinations);
-            // A worker's job would end with the session.
+            // Background calls carry over into the reopened session, so only an active turn,
+            // pending ask, or staged send holds the switch.
             if choice.is_none()
-                || live.meter.jobs.load(Ordering::Relaxed)
                 || !(live.meter.idle.load(Ordering::Relaxed) || live.meter.opened_for_switch.load(Ordering::Relaxed))
                 || !live.meter.session_at_rest()
                 || self.model_switch_blocked(*id, live)
@@ -494,6 +553,8 @@ impl AppState {
         let (old, folder) = (tab.native.clone().ok_or("Not a native tab.")?, tab.folder.clone().ok_or("No folder.")?);
         let (draft, unsent) = tab.opencode_chat.as_ref().map(|p| (p.draft(), p.attach().unsent)).unwrap_or_default();
         let handover = tab.opencode_chat.as_ref().is_some_and(|p| p.handover_armed());
+        let carried_cost =
+            tab.opencode_chat.as_ref().and_then(|old| old.attention_status()).map(|s| s.panels.context.clone());
         let native = NativeTab {
             scheduled: None,
             endpoint: endpoint.name.clone(),
@@ -505,7 +566,17 @@ impl AppState {
         if let Some(key) = prepared {
             session.protect_key(&key);
         }
-        let (mut pane, live) = self.native_pane(&folder, &native, draft, unsent, handover, None, Some(&session))?;
+        let (mut pane, live) = self.native_pane_with_session(
+            &folder,
+            &native,
+            draft,
+            unsent,
+            handover,
+            None,
+            Some(&session),
+            None,
+            carried_cost,
+        )?;
         let meter = &live.meter;
         if let Some(live) = self.native_lives.get(&id)
             && let Some(mut goal) = live.meter.goal.lock().unwrap().take()
@@ -532,9 +603,13 @@ impl AppState {
             live.meter.compact.store(old.meter.compact.load(Ordering::Relaxed), Ordering::Relaxed);
         }
         let tab = self.tabs.get_mut(id).ok_or("The tab was closed.")?;
-        if let Some(side) = tab.opencode_chat.as_mut().and_then(|old| old.take_side_question()) {
-            pane.restore_side_question(side);
+        let mut ui_state = tab.opencode_chat.as_mut().and_then(|old| old.take_ui_state());
+        let anchor = ui_state.as_mut().and_then(|u| u.anchor.take()).or_else(|| tab.chat_anchor.take());
+        if let Some(ui_state) = ui_state {
+            pane.restore_ui_state(ui_state, true);
         }
+        tab.chat_anchor = anchor;
+        pane.restore_anchor(&mut tab.chat_anchor);
         tab.opencode_chat = Some(pane);
         tab.native = Some(native);
         self.native_lives.insert(id, live);
@@ -588,10 +663,8 @@ impl AppState {
         let mut due = Vec::new();
         for (id, live) in &self.native_lives {
             let mut names = live.meter.allow_mcp.lock().unwrap();
-            // A worker's job would end with the session.
             if !names.is_empty()
                 && live.meter.idle.load(Ordering::Relaxed)
-                && !live.meter.jobs.load(Ordering::Relaxed)
                 && live.meter.session_at_rest()
                 && !self.native_switch_blocked(*id)
             {
@@ -600,7 +673,7 @@ impl AppState {
         }
         for (id, names) in due {
             let Some(tab) = self.tabs.get(id) else { continue };
-            let (Some(native), Some(folder)) = (tab.native.clone(), tab.folder.clone()) else { continue };
+            let Some(folder) = tab.folder.clone() else { continue };
             let mut allowed = false;
             for (name, mark) in &names {
                 if self.config.native_agent.allow_mcp(&folder, name, mark) {
@@ -616,15 +689,11 @@ impl AppState {
                 continue;
             }
             self.save_config();
-            let m = ModelRef {
-                provider: native.endpoint.clone(),
-                id: native.model.clone(),
-                variant: native.effort.clone(),
-            };
-            let bound = self.bound_endpoint(&self.native_lives[&id]).map(|_| ());
-            if let Err(why) = bound.and_then(|()| self.switch_native_model(id, m)) {
+            if let Err(why) = self.bound_endpoint(&self.native_lives[&id]) {
                 self.error("The MCP server was not started", why);
+                continue;
             }
+            self.sync_native_tools();
         }
     }
 
@@ -739,8 +808,22 @@ impl AppState {
                 }
             }
         };
-        let (pane, live) = self.native_pane(folder, &native, draft, unsent, false, None, None)?;
+        let keep_composer = draft.is_none();
+        let (mut pane, live) = self.native_pane(folder, &native, draft, unsent, false, None, None)?;
+        let saved_anchor = if let Some(mut ui_state) = self.native_ui_memory.remove(&native.session) {
+            let anchor = ui_state.anchor.take();
+            pane.restore_ui_state(ui_state, keep_composer);
+            anchor
+        } else {
+            None
+        };
         let id = self.show_native_tab(folder.to_path_buf(), pane, native);
+        if let Some(tab) = self.tabs.get_mut(id) {
+            tab.chat_anchor = saved_anchor;
+            if let Some(pane) = tab.opencode_chat.as_mut() {
+                pane.restore_anchor(&mut tab.chat_anchor);
+            }
+        }
         self.native_lives.insert(id, live);
         Ok(id)
     }
@@ -912,7 +995,7 @@ impl AppState {
         summary: Option<(&Written, Arc<AtomicBool>)>,
         previous: Option<&claude_switch_agent::Session>,
     ) -> Result<NativeParts, String> {
-        self.native_pane_with_session(folder, native, draft, unsent, handover, summary, previous, None)
+        self.native_pane_with_session(folder, native, draft, unsent, handover, summary, previous, None, None)
     }
 
     /// `preview` is a session made in memory (a demo's fork); `previous` is the tab's own session
@@ -928,6 +1011,7 @@ impl AppState {
         summary: Option<(&Written, Arc<AtomicBool>)>,
         previous: Option<&claude_switch_agent::Session>,
         preview: Option<claude_switch_agent::Session>,
+        carried_cost: Option<crate::opencode_chat::panels::ContextUsage>,
     ) -> Result<NativeParts, String> {
         let endpoint = self.endpoint(&native.endpoint)?;
         let saved_key = !endpoint.chatgpt && endpoint.key_env.is_none() && !self.source.is_demo();
@@ -960,34 +1044,8 @@ impl AppState {
             previous.reuse_prompt(&mut config);
         }
         self.import_native_mcp();
-        let (run, waiting) = self.config.native_agent.mcp_for(folder);
-        let settings_list = self.config.native_agent.mcp.clone();
-        config.mcp_servers = run
-            .into_iter()
-            .map(|s| {
-                // Browse's reading tools run without asking; acting ones ask (M4 A6). Only for
-                // Browse from Settings' own list: a project's `.mcp.json` cannot name itself so.
-                let from_settings = settings_list.iter().any(|x| x.enabled && *x == s);
-                let quiet = if from_settings && claude_switch_core::config::is_browse(&s) {
-                    claude_switch_core::config::BROWSE_READING.iter().map(|t| (*t).to_owned()).collect()
-                } else {
-                    Vec::new()
-                };
-                let mut spec = claude_switch_agent::mcp::ServerSpec {
-                    name: s.name,
-                    command: s.command,
-                    args: s.args,
-                    env: s.env,
-                    quiet,
-                    patience: None,
-                    jobs: false,
-                };
-                if crate::cc_update::is_bridge(&spec.name, &spec.command) {
-                    wait_in_background(&mut spec);
-                }
-                spec
-            })
-            .collect();
+        let (mcp_servers, waiting) = self.native_mcp_for(folder);
+        config.mcp_servers = mcp_servers;
         config.search = search_provider(&self.source, &self.config.native_agent);
         let wake = self.opencode_chat_wake();
         let meter = Arc::new(crate::native_chat::Meter::for_endpoint(&endpoint, &self.config.native_agent.endpoints));
@@ -1025,7 +1083,6 @@ impl AppState {
             .or_else(|| crate::opencode_chat::types::Unsent::take_draft(&mut unsent));
         let models = self.native_models();
         let sessions = self.native_lister(folder);
-        let waiting: Vec<_> = waiting.into_iter().map(|s| (s.name.clone(), s.shown(), s.fingerprint())).collect();
         let model = opening_model.clone();
         let opening_models: Vec<_> = models.iter().map(|(_, _, m)| m.clone()).collect();
         let opened = native.clone();
@@ -1062,7 +1119,7 @@ impl AppState {
                 limits.defer_identity(&limit_native);
             }
             *port_meter.limit.lock().unwrap() = limits;
-            Ok(crate::native_chat::NativePort::new(
+            let mut port = crate::native_chat::NativePort::new(
                 session,
                 model.clone(),
                 window,
@@ -1072,7 +1129,11 @@ impl AppState {
             .with_unsent(unsent.clone())
             .with_models(models.clone())
             .with_sessions(sessions.clone())
-            .with_mcp_waiting(waiting.clone()))
+            .with_mcp_waiting(waiting.clone());
+            if let Some(cost) = carried_cost.clone() {
+                port = port.with_context_cost(cost);
+            }
+            Ok(port)
         };
         let port: Box<dyn Port> = if background {
             let again = make.clone();

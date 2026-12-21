@@ -451,7 +451,7 @@ fn search_rows(st: &AppState) -> Vec<Row> {
             .placeholder("http://searxng:8888")
             .help("Needed for SearXNG; optional for others."),
         Row::action(ADD_SEARCH, "The search provider above", "Add"),
-        Row::header("WebSearch asks before each search; native tabs use it from their next session"),
+        Row::header("WebSearch asks before each search; native tabs use it from their next request"),
     ]);
     rows
 }
@@ -481,6 +481,7 @@ fn search_change(st: &mut AppState, id: u32, value: Option<Value>) -> bool {
                     if p.kind != SearchKind::SearXng || !t.is_empty() {
                         st.config.native_agent.search[i].base_url = t.to_owned();
                         save(st);
+                        st.sync_native_tools();
                     }
                     return false;
                 }
@@ -498,6 +499,7 @@ fn search_change(st: &mut AppState, id: u32, value: Option<Value>) -> bool {
                     if var.as_deref().is_none_or(claude_switch_core::config::valid_env) {
                         st.config.native_agent.search[i].key_env = var;
                         save(st);
+                        st.sync_native_tools();
                     }
                     return false;
                 }
@@ -510,6 +512,7 @@ fn search_change(st: &mut AppState, id: u32, value: Option<Value>) -> bool {
                         agent.search.iter().find(|x| x.name != p.name).map(|x| x.name.clone())
                     };
                     save(st);
+                    st.sync_native_tools();
                 }
                 (S_REMOVE, None) => {
                     if !remove_key(st, &secret) {
@@ -521,6 +524,7 @@ fn search_change(st: &mut AppState, id: u32, value: Option<Value>) -> bool {
                         agent.search_default = None;
                     }
                     save(st);
+                    st.sync_native_tools();
                 }
                 _ => return false,
             }
@@ -555,6 +559,7 @@ fn add_search(st: &mut AppState) {
     st.native_page.new_search_name.clear();
     st.native_page.new_search_url.clear();
     save(st);
+    st.sync_native_tools();
 }
 
 /// Switch's MCP servers, the form for a new one, and the projects' servers allowed to run.
@@ -587,7 +592,7 @@ fn mcp_rows(st: &AppState) -> Vec<Row> {
     for (i, a) in agent.mcp_allowed.iter().enumerate().take(SHOWN_ALLOWED) {
         rows.push(Row::action(ALLOWED + i as u32, a.name.clone(), "Remove").help(format!("In {}", a.folder)));
     }
-    rows.push(Row::header("Native tabs start these with their next session"));
+    rows.push(Row::header("Native tabs use these from their next request"));
     rows
 }
 
@@ -632,6 +637,7 @@ fn set_browser(st: &mut AppState, on: bool) {
         servers.push(entry);
     }
     save(st);
+    st.sync_native_tools();
 }
 
 fn mcp_id(index: usize, part: u32) -> u32 {
@@ -687,6 +693,7 @@ fn add_mcp(st: &mut AppState) {
         st.native_page.new_mcp_command.clear();
         st.native_page.mcp_note = None;
         save(st);
+        st.sync_native_tools();
         return;
     };
     st.native_page.mcp_note = Some(note.to_owned());
@@ -715,6 +722,7 @@ fn import_mcp(st: &mut AppState) {
         n => format!("Copied {n} servers from OpenCode's"),
     });
     save(st);
+    st.sync_native_tools();
 }
 
 /// A change or a press in the MCP part. False when the page needs no rebuild (typing).
@@ -745,6 +753,7 @@ fn mcp_change(st: &mut AppState, id: u32, value: Option<Value>) -> bool {
             if i < st.config.native_agent.mcp_allowed.len() {
                 st.config.native_agent.mcp_allowed.remove(i);
                 save(st);
+                st.sync_native_tools();
             }
             true
         }
@@ -762,6 +771,7 @@ fn mcp_change(st: &mut AppState, id: u32, value: Option<Value>) -> bool {
                 _ => return false,
             }
             save(st);
+            st.sync_native_tools();
             true
         }
         _ => false,

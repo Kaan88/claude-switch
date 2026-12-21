@@ -1738,13 +1738,11 @@ fn the_picker_moves_the_tab_to_another_model_and_effort_once_idle() {
     // What the port does on a pick: the window moves the tab once its turn is over.
     let pick = ModelRef { provider: "Claude".into(), id: "opus".into(), variant: Some("max".into()) };
     *st.native_lives[&id].meter.switch.lock().unwrap() = Some(pick.clone());
-    // Not while a worker's job runs in the background: it would end with the session.
+    // Model switches proceed even while background jobs run: running calls carry over.
     st.native_lives[&id].meter.idle.store(true, Ordering::Relaxed);
     st.native_lives[&id].meter.jobs.store(true, Ordering::Relaxed);
     st.check_native_points(Instant::now());
-    assert_eq!(st.tabs.get(id).unwrap().native.as_ref().unwrap().model, "sonnet");
-    st.native_lives[&id].meter.jobs.store(false, Ordering::Relaxed);
-    wait(&mut st, "switched", |st| st.tabs.get(id).unwrap().native.as_ref().unwrap().model == "opus");
+    assert_eq!(st.tabs.get(id).unwrap().native.as_ref().unwrap().model, "opus");
     let native = st.tabs.get(id).unwrap().native.clone().unwrap();
     assert_eq!((native.effort.as_deref(), native.session.as_str()), (Some("max"), session.as_str()), "same session");
     let pane = st.tabs.get_mut(id).unwrap().opencode_chat.as_mut().unwrap();
@@ -2975,7 +2973,7 @@ fn prompt_too_long_refusal_remembers_lower_window_for_endpoint_and_model_and_not
         .get(&(ep_name.clone(), model_id.clone()))
         .copied()
         .expect("lowered effective window remembered for endpoint and model");
-    assert!(learned < 180_000 && learned >= 1_024, "learned={learned}");
+    assert!((1_024..180_000).contains(&learned), "learned={learned}");
     assert_eq!(st.config.native_agent.endpoints[0].models[0].context_window, Some(learned));
     let notice = st.tabs.get(id).unwrap().opencode_chat.as_ref().unwrap().attention_status().unwrap().notice.clone();
     assert!(
@@ -3089,4 +3087,235 @@ fn native_goal_stays_quiet_while_background_shell_runs_and_handles_blocked_witho
         goal_bar.as_ref().is_some_and(|g| g.title.contains("Blocked") && g.title.contains("missing key")),
         "{goal_bar:?}"
     );
+}
+
+#[test]
+fn settings_search_and_mcp_changes_apply_to_open_native_tab_on_next_request() {
+    use claude_switch_core::config::{NativeMcpServer, SearchKind, SearchProvider};
+
+    let model = FakeModel::start(vec![
+        fake::anthropic_turn(&["first"], &[], Tokens::default()),
+        fake::anthropic_turn(&["second"], &[], Tokens::default()),
+        fake::anthropic_turn(&["third"], &[], Tokens::default()),
+    ]);
+    let (mut st, id, _) = tab_with_endpoint("live-tools", endpoint(&model.url));
+    st.native_session(id).unwrap().history_file().unwrap().set_title("Live tools").unwrap();
+
+    // Turn 1: neither WebSearch nor MCP configured yet.
+    seed_turn(&mut st, id, "one");
+    assert_eq!(model.model_requests().len(), 1);
+    let r0 = model.model_requests()[0].json()["tools"].to_string();
+    assert!(!r0.contains("\"WebSearch\""), "{r0}");
+    assert!(st.native_session(id).unwrap().mcp().is_empty());
+
+    // Change Settings while the tab stays open: add SearXNG and an MCP server, then sync.
+    st.config.native_agent.search.push(SearchProvider {
+        name: "Home".into(),
+        kind: SearchKind::SearXng,
+        base_url: "http://127.0.0.1:9".into(),
+        key_env: None,
+    });
+    st.config.native_agent.mcp.push(NativeMcpServer {
+        name: "demo".into(),
+        command: "nonexistent-mcp-binary".into(),
+        args: Vec::new(),
+        env: Vec::new(),
+        enabled: true,
+    });
+    st.sync_native_tools();
+    assert_eq!(st.native_session(id).unwrap().mcp().len(), 1);
+    assert_eq!(st.native_session(id).unwrap().mcp()[0].name, "demo");
+
+    // Turn 2 on the same open tab picks up WebSearch without reopening.
+    seed_turn(&mut st, id, "two");
+    assert_eq!(model.model_requests().len(), 2);
+    let r1 = model.model_requests()[1].json()["tools"].to_string();
+    assert!(r1.contains("\"WebSearch\""), "open tab should see newly configured WebSearch: {r1}");
+
+    // Turn 3 with unchanged settings keeps the tool list byte-for-byte identical.
+    st.sync_native_tools();
+    seed_turn(&mut st, id, "three");
+    assert_eq!(model.model_requests().len(), 3);
+    let r2 = model.model_requests()[2].json()["tools"].to_string();
+    assert_eq!(r2, r1, "unchanged settings must keep the tool list identical");
+}
+
+#[test]
+fn model_switch_succeeds_while_background_call_runs_and_new_model_receives_completion() {
+    use crate::opencode_chat::types::ModelRef;
+
+    let sleep_cmd = if cfg!(windows) { "ping -n 3 127.0.0.1" } else { "sleep 1.5" };
+    let model = FakeModel::start(vec![
+        fake::anthropic_turn(
+            &[],
+            &[fake::Call("bg1", "Bash", serde_json::json!({"command": sleep_cmd, "run_in_background": true}))],
+            Tokens::default(),
+        ),
+        fake::anthropic_turn(&["Started in background."], &[], Tokens::default()),
+        // Auto-title may consume a tool-less request once Turn 1 ends; provide both replies.
+        fake::anthropic_turn(&["BG switch"], &[], Tokens::default()),
+        fake::anthropic_turn(&["Got background result on new model."], &[], Tokens::default()),
+    ]);
+    let mut ep = endpoint(&model.url);
+    ep.models.push(NativeModel { id: "opus".into(), context_window: None, manual_window: false, efforts: Vec::new() });
+    let (mut st, id, _) = tab_with_endpoint("switch-with-bg", ep);
+    let conv_requests = || {
+        model
+            .model_requests()
+            .into_iter()
+            .filter(|r| r.json()["tools"].as_array().is_some_and(|t| !t.is_empty()))
+            .collect::<Vec<_>>()
+    };
+    st.native_session(id).unwrap().send("start background job");
+    wait(&mut st, "asks for bash", |st| {
+        st.drain_opencode_chats(Instant::now());
+        st.native_session(id).unwrap().is_asking()
+    });
+    st.native_session(id).unwrap().answer("bg1", claude_switch_agent::Answer::Once);
+    wait(&mut st, "turn finishes with background shell running", |st| {
+        st.drain_opencode_chats(Instant::now());
+        conv_requests().len() >= 2 && !st.native_session(id).unwrap().is_running()
+    });
+    assert!(
+        st.native_session(id).unwrap().shells().iter().any(|s| s.ended.is_none()),
+        "background shell should still be running"
+    );
+
+    // Switch model while the background shell is still live.
+    let pick = ModelRef { provider: "Claude".into(), id: "opus".into(), variant: None };
+    *st.native_lives[&id].meter.switch.lock().unwrap() = Some(pick.clone());
+    st.check_native_points(Instant::now());
+    assert_eq!(st.tabs.get(id).unwrap().native.as_ref().unwrap().model, "opus");
+    assert!(
+        st.native_session(id).unwrap().shells().iter().any(|s| s.ended.is_none()),
+        "running shell must carry over into the switched session"
+    );
+
+    // When the background shell ends, the automatic wake request uses the new model.
+    wait(&mut st, "wake request sent to new model", |st| {
+        st.drain_opencode_chats(Instant::now());
+        conv_requests().len() >= 3 && !st.native_session(id).unwrap().is_running()
+    });
+    let wake_req = conv_requests()[2].json();
+    assert_eq!(wake_req["model"].as_str(), Some("opus"), "next request must use the new model");
+}
+
+#[test]
+fn undo_history_scroll_find_panel_and_cost_survive_model_change_and_reopen() {
+    use crate::opencode_chat::types::ModelRef;
+    use crate::view::chat::Side;
+    use mdshared_ui::host::KeyPress;
+    use mdshared_ui::keys::{KeyName, Mods};
+
+    let model = FakeModel::start(vec![fake::anthropic_turn(
+        &["Priced answer."],
+        &[],
+        Tokens { input: 20_000, output: 2_000, cache_read: 0, cache_write: 0 },
+    )]);
+    let mut ep = endpoint(&model.url);
+    ep.models = vec![
+        NativeModel { id: "claude-sonnet-4-5".into(), context_window: None, manual_window: false, efforts: Vec::new() },
+        NativeModel { id: "claude-opus-4-6".into(), context_window: None, manual_window: false, efforts: Vec::new() },
+    ];
+    let (mut st, id, _) = tab_with_endpoint("state-survival", ep);
+    let folder = st.tabs.get(id).unwrap().folder.clone().unwrap();
+    let saved_native = st.tabs.get(id).unwrap().native.clone().unwrap();
+    st.native_session(id).unwrap().history_file().unwrap().set_title("State survival").unwrap();
+
+    // Run one priced turn and drain into the pane so cost is accounted for.
+    st.native_session(id).unwrap().send("price this");
+    wait(&mut st, "priced turn finishes", |st| {
+        st.drain_opencode_chats(Instant::now());
+        st.tabs
+            .get(id)
+            .and_then(|t| t.opencode_chat.as_ref())
+            .and_then(|p| p.attention_status())
+            .is_some_and(|s| s.panels.context.total_cost_nanos > 0)
+    });
+    let cost_before = st
+        .tabs
+        .get(id)
+        .unwrap()
+        .opencode_chat
+        .as_ref()
+        .unwrap()
+        .attention_status()
+        .unwrap()
+        .panels
+        .context
+        .total_cost_nanos;
+    assert!(cost_before > 0);
+
+    let key = |name: KeyName, ctrl: bool, shift: bool| KeyPress {
+        name: Some(name),
+        mods: Mods { ctrl, shift, ..Default::default() },
+        text: None,
+        repeat: false,
+    };
+
+    // Populate composer undo history ("first" then " second"), scroll offset, find query, and panel choice.
+    let now = Instant::now();
+    {
+        let pane = st.tabs.get_mut(id).unwrap().opencode_chat.as_mut().unwrap();
+        pane.paste(now, "first", None);
+        pane.paste(now, " second", None);
+        assert_eq!(pane.draft().unwrap().prompt.full, "first second");
+        pane.set_reading_offset_for_test(140.0);
+        pane.set_panel_state_for_test(Some(true), Some(Side::Shells));
+        // Open find (Ctrl+Shift+F) and type "needle".
+        pane.key(now, &key(KeyName::Char('f'), true, true));
+        pane.text(now, "needle");
+        assert_eq!(pane.find_query().as_deref(), Some("needle"));
+    }
+    let panel_before = st.tabs.get(id).unwrap().opencode_chat.as_ref().unwrap().panel_state_for_test();
+
+    // 1. Switch model and check every piece of state survived.
+    st.switch_native_model(id, ModelRef { provider: "Claude".into(), id: "claude-opus-4-6".into(), variant: None })
+        .unwrap();
+    st.drain_opencode_chats(Instant::now());
+    {
+        let pane = st.tabs.get_mut(id).unwrap().opencode_chat.as_mut().unwrap();
+        let ctx = &pane.attention_status().unwrap().panels.context;
+        assert_eq!(ctx.total_cost_nanos, cost_before, "cost must survive model change");
+        assert_eq!(ctx.estimated, Some(true));
+        assert_eq!(pane.reading_offset(), Some(140.0), "scroll offset must survive model change");
+        assert_eq!(pane.find_query().as_deref(), Some("needle"), "find query must survive model change");
+        assert_eq!(pane.panel_state_for_test(), panel_before, "panel choice must survive model change");
+        // Close find (Esc) so Ctrl+Z targets the composer, then undo one edit and redo it.
+        pane.key(now, &key(KeyName::Escape, false, false));
+        pane.key(now, &key(KeyName::Char('z'), true, false));
+        assert_eq!(pane.draft().unwrap().prompt.full, "first", "composer undo history must survive model change");
+        pane.key(now, &key(KeyName::Char('y'), true, false));
+        assert_eq!(pane.draft().unwrap().prompt.full, "first second");
+        // Re-open find with "needle" for the reopen test.
+        pane.key(now, &key(KeyName::Char('f'), true, true));
+        pane.text(now, "needle");
+    }
+
+    // 2. Close the tab and reopen the same session: state + cost survive.
+    let switched_native = st.tabs.get(id).unwrap().native.clone().unwrap();
+    st.close_tab_now(id);
+    let id2 = st.open_native_agent_tab(&folder, Some(switched_native.clone()), None).unwrap();
+    wait(&mut st, "reopened tab ready", |st| st.native_lives[&id2].meter.idle.load(Ordering::Relaxed));
+    st.drain_opencode_chats(Instant::now());
+    {
+        let pane = st.tabs.get_mut(id2).unwrap().opencode_chat.as_mut().unwrap();
+        let ctx = &pane.attention_status().unwrap().panels.context;
+        assert_eq!(ctx.total_cost_nanos, cost_before, "cost must survive reopen");
+        assert_eq!(pane.reading_offset(), Some(140.0), "scroll offset must survive reopen");
+        assert_eq!(pane.find_query().as_deref(), Some("needle"), "find query must survive reopen");
+        assert_eq!(pane.panel_state_for_test(), panel_before, "panel choice must survive reopen");
+        pane.key(now, &key(KeyName::Escape, false, false));
+        pane.key(now, &key(KeyName::Char('z'), true, false));
+        assert_eq!(pane.draft().unwrap().prompt.full, "first", "composer undo history must survive reopen");
+    }
+
+    // 3. Reopen after clearing in-memory UI cache (simulating full restart): summed cost still restores from disk.
+    st.close_tab_now(id2);
+    st.native_ui_memory.clear();
+    let id3 = st.open_native_agent_tab(&folder, Some(saved_native), None).unwrap();
+    wait(&mut st, "reopened tab after restart ready", |st| st.native_lives[&id3].meter.idle.load(Ordering::Relaxed));
+    st.drain_opencode_chats(Instant::now());
+    let ctx3 = &st.tabs.get(id3).unwrap().opencode_chat.as_ref().unwrap().attention_status().unwrap().panels.context;
+    assert_eq!(ctx3.total_cost_nanos, cost_before, "cost must survive full restart reopen from JSONL");
 }

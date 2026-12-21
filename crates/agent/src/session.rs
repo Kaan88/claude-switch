@@ -707,6 +707,7 @@ impl Session {
         defer_client: bool,
         key_loader: Option<KeyLoader>,
     ) -> anyhow::Result<Session> {
+        history.set_catalogue(config.catalogue());
         let file = Arc::new(history);
         file.protect(&config.api_key);
         if file.writer_status().is_ok() {
@@ -754,6 +755,7 @@ impl Session {
         config.calls = Some(self.inner.calls.clone());
         let cwd = config.cwd.clone();
         let model = config.model.clone();
+        let catalogue = config.catalogue().to_owned();
         config.capture_scope.clone_from(&self.inner.config.capture_scope);
         config.command_output.clone_from(&self.inner.config.command_output);
         config.refused_reasoning.clone_from(&self.inner.config.refused_reasoning);
@@ -767,6 +769,7 @@ impl Session {
                     &cwd,
                     crate::redact::Redactor::new(&config.api_key),
                     |history, conversation| {
+                        history.set_catalogue(&catalogue);
                         Self::with_store(
                             self.inner.id.clone(),
                             config,
@@ -974,6 +977,10 @@ impl Session {
         let command_output = config.command_output.get_or_insert_with(Default::default);
         command_output.include(&used.lock().unwrap());
         command_output.remember_key(&config.api_key);
+        if let Some(key) = config.search.as_ref().and_then(|p| p.key.as_ref()).filter(|k| !k.is_empty()) {
+            used.lock().unwrap().add(key);
+            command_output.remember_key(key);
+        }
         cx.command_output = command_output.clone();
         if let Some((parent_undo, anchor)) = &config.parent_undo {
             cx = cx.with_parent_undo(parent_undo.clone(), anchor.clone());
@@ -982,23 +989,20 @@ impl Session {
         cx.read_files.clone_from(&config.read_files);
         // Read before the context is the tools': through its checks, and before it is moved.
         let skills = crate::skills::load(&cx, &config.cwd, config.claude_home.as_deref(), config.own_folder.as_deref());
-        // MCP servers: a subagent shares its parent's; a session with none has none.
-        let own_mcp = config.shared_mcp.is_none() && !config.mcp_servers.is_empty();
-        let mcp = config.shared_mcp.clone().or_else(|| {
-            own_mcp.then(|| {
-                Arc::new(crate::mcp::Mcp::new(
-                    &id,
-                    config.cwd.clone(),
-                    config.mcp_servers.clone(),
-                    config.shell_env_remove.clone(),
-                ))
-            })
+        // MCP servers: a subagent shares its parent's; a root session always keeps a live
+        // holder so servers added in Settings start from the next request.
+        let own_mcp = config.shared_mcp.is_none();
+        let mcp = config.shared_mcp.clone().unwrap_or_else(|| {
+            Arc::new(crate::mcp::Mcp::new(
+                &id,
+                config.cwd.clone(),
+                config.mcp_servers.clone(),
+                config.shell_env_remove.clone(),
+            ))
         });
-        config.shared_mcp = mcp.clone();
+        config.shared_mcp = Some(mcp.clone());
         let mut tools = Tools::all(Arc::new(cx), config.shell_env_remove.clone()).with_history(used.clone());
-        if let Some(m) = &mcp {
-            tools = tools.with_mcp(m.clone());
-        }
+        tools = tools.with_mcp(mcp.clone());
         if let Some(names) = &config.tools_only {
             tools = tools.only(names);
         }
@@ -1030,9 +1034,9 @@ impl Session {
             s.set_notify(Arc::new(move || events.push([Event::Children])));
             s.set_relay(Arc::new(move |e| relayed.push([e])));
         }
-        if let Some(m) = mcp.as_ref().filter(|_| own_mcp) {
+        if own_mcp {
             let events = events.clone();
-            m.set_notify(Arc::new(move || events.push([Event::Mcp])));
+            mcp.set_notify(Arc::new(move || events.push([Event::Mcp])));
         }
         // Calls that asked before the session was closed ask again: the conversation reopens
         // paused at them.
@@ -1480,13 +1484,15 @@ impl Session {
     }
 
     /// No wake or publication can slip between the final save and opening
-    /// the file again. On failure the old session retains ownership.
-    fn switch_model<T>(
+    /// the file again. On failure the old session retains ownership. Running
+    /// background shells/calls and live MCP connections carry over into the
+    /// reopened session so model changes work while background calls run.
+    fn switch_model(
         &self,
         incoming: &crate::Secret,
         deferred: bool,
-        open: impl FnOnce() -> Result<T, String>,
-    ) -> Result<T, String> {
+        open: impl FnOnce() -> Result<Session, String>,
+    ) -> Result<Session, String> {
         let (mut state, _) = self.action_state().map_err(|e| e.to_string())?;
         if state.running || !state.asking.is_empty() {
             return Err("Wait for the turn to finish.".into());
@@ -1513,8 +1519,15 @@ impl Session {
                 return Err(error);
             }
         };
+        next.keep_out(&self.inner.redactor());
+        if let (Some(old), Some(new)) = (&self.inner.config.shared_mcp, &next.inner.config.shared_mcp) {
+            new.inherit(old);
+        }
+        shells.adopt_same_session(next.inner.tools.context());
+        next.inner.state.lock().unwrap().quiet = state.quiet;
         *sealed = true;
         state.closed = true;
+        next.inner.wake_soon();
         Ok(next)
     }
 
@@ -1561,6 +1574,25 @@ impl Session {
         self.inner.config.shared_mcp.as_ref().map(|m| m.list()).unwrap_or_default()
     }
 
+    /// Updates the session's WebSearch provider from the next request. Returns `false` when the
+    /// setting is unchanged so the tool list stays identical (prompt cache).
+    pub fn update_search(&self, provider: Option<crate::tools::SearchProvider>) -> bool {
+        if let Some(key) = provider.as_ref().and_then(|p| p.key.as_ref()).filter(|k| !k.is_empty()) {
+            self.inner.used.lock().unwrap().add(key);
+            self.inner.tools.context().command_output.remember_key(key);
+        }
+        if let Some(s) = &self.inner.subagents {
+            s.set_search(provider.clone());
+        }
+        self.inner.tools.set_search(provider)
+    }
+
+    /// Updates the session's MCP servers from the next request. Returns `false` when the list is
+    /// unchanged so live connections and the tool list stay identical (prompt cache).
+    pub fn update_mcp(&self, specs: Vec<crate::mcp::ServerSpec>) -> bool {
+        self.inner.config.shared_mcp.as_ref().is_some_and(|m| m.reconfigure(specs))
+    }
+
     /// The session's subagents, oldest first.
     pub fn children(&self) -> Vec<crate::subagents::ChildInfo> {
         self.inner.subagents.as_ref().map(|s| s.list()).unwrap_or_default()
@@ -1596,6 +1628,21 @@ impl Session {
     /// The saved session's title, if it has one.
     pub fn title(&self) -> Option<String> {
         self.inner.file.as_ref().and_then(|f| f.title()).map(|t| self.mask_text(&t))
+    }
+
+    /// Cumulative cost persisted in this session's journal (for restoring on reopen).
+    pub fn recorded_cost(&self) -> (u64, Option<bool>) {
+        self.inner.file.as_ref().map_or((0, None), |f| f.recorded_cost(self.catalogue()))
+    }
+
+    /// Appends extra estimated cost (writer, goal reviewer, subagent, side question) to the
+    /// session's journal so it survives model changes and reopens.
+    pub fn record_cost_nanos(&self, nanos: u64) {
+        if nanos > 0
+            && let Some(f) = &self.inner.file
+        {
+            let _ = f.record_cost(nanos);
+        }
     }
 
     /// Asks the model, once, for a short title from the first prompt, with no tools, and saves
@@ -2648,7 +2695,11 @@ impl Inner {
             rules: self.config.rules.clone(),
             cwd: self.config.cwd.clone(),
             refuse: self.config.refuse_tools,
-            quiet: crate::mcp::Mcp::quiet_names(&self.config.mcp_servers),
+            quiet: self
+                .config
+                .shared_mcp
+                .as_ref()
+                .map_or_else(|| crate::mcp::Mcp::quiet_names(&self.config.mcp_servers), |m| m.quiet_names_now()),
             bash: self.bash_approvals().clone(),
             folder_calls: self.tools.cx.folder_calls(),
             unattended: self.config.unattended.clone(),

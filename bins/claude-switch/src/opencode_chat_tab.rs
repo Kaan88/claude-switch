@@ -122,11 +122,28 @@ pub trait ChatPane {
     fn pick_native_model(&mut self, _model: crate::opencode_chat::types::ModelRef) {
         unreachable!()
     }
+    #[cfg(test)]
     fn take_side_question(&mut self) -> Option<crate::view::opencode::btw::SideQuestion> {
         None
     }
 
     fn restore_side_question(&mut self, _side: crate::view::opencode::btw::SideQuestion) {}
+    fn take_ui_state(&mut self) -> Option<crate::view::opencode::PaneUiState> {
+        None
+    }
+    fn restore_ui_state(&mut self, _state: crate::view::opencode::PaneUiState, _keep_composer: bool) {}
+    #[cfg(test)]
+    fn find_query(&self) -> Option<String> {
+        None
+    }
+    #[cfg(test)]
+    fn panel_state_for_test(&self) -> crate::view::opencode::PanelState {
+        Default::default()
+    }
+    #[cfg(test)]
+    fn set_panel_state_for_test(&mut self, _open: Option<bool>, _side: Option<crate::view::chat::Side>) {}
+    #[cfg(test)]
+    fn set_reading_offset_for_test(&mut self, _offset: f32) {}
     fn fork_preview(&self, _id: String, _prompt: &str) -> Option<claude_switch_agent::Session> {
         None
     }

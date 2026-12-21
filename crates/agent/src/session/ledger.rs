@@ -253,7 +253,9 @@ fn each_ending_in_the_provider_request_once() {
                         assert_eq!(body.matches("REPORT_END").count(), usize::from(moment != Running), "{case}");
                     }
                     Model | Reopen => {
-                        lost = moment == Running;
+                        // A closed session loses running work on reopen, whereas a model switch
+                        // (`reopen_file`) carries live background shells/calls into the new session.
+                        lost = event == Reopen && moment == Running;
                         if event == Model {
                             let mut config = s.inner.config.clone();
                             config.model = "other".into();
@@ -1153,7 +1155,7 @@ fn a_failed_model_change_still_gets_the_saved_news_to_the_model() {
         store.append(Message::assistant().with_text("started")).unwrap();
         finish(&ledger, &b);
         // The change saves what ended untold first, then fails: the old session goes on.
-        assert!(s.switch_model::<()>(&Secret::default(), false, || Err("open failed".into())).is_err());
+        assert!(s.switch_model(&Secret::default(), false, || Err("open failed".into())).is_err());
         assert!(s.inner.has_news(), "the saved notice is news until a request carries it");
         requested(&model, 2, "the saved notice starts a turn");
         rested(&s, "the turn after the failed change");

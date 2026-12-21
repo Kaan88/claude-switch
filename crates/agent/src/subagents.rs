@@ -187,6 +187,8 @@ pub struct Subagents {
     relay: OnceLock<Relay>,
     /// The agent files of the folder and the user, read when the session opens.
     agents: Vec<AgentFile>,
+    /// Live search provider inherited by newly spawned subagents.
+    search: Mutex<Option<crate::tools::SearchProvider>>,
 }
 
 fn now_ms() -> i64 {
@@ -208,6 +210,7 @@ impl Subagents {
     ) -> Subagents {
         let agents = crate::agents::load(cx, config.claude_home.as_deref());
         let shells = cx.shells.clone();
+        let search = Mutex::new(config.search.clone());
         Subagents {
             shells,
             step: Mutex::default(),
@@ -224,7 +227,12 @@ impl Subagents {
             notify: Mutex::default(),
             relay: OnceLock::new(),
             agents,
+            search,
         }
+    }
+
+    pub(crate) fn set_search(&self, provider: Option<crate::tools::SearchProvider>) {
+        *self.search.lock().unwrap() = provider;
     }
 
     pub(crate) fn agents(&self) -> &[AgentFile] {
@@ -539,6 +547,7 @@ impl Subagents {
         let woke = &child.woke;
         if child.session.get().is_none() {
             let mut config = self.config.clone();
+            config.search = self.search.lock().unwrap().clone();
             if child.model != config.model {
                 config.context_window = config.subagent_windows.get(&child.model).copied();
             }

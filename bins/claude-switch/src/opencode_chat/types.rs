@@ -679,6 +679,13 @@ pub struct RequestList {
     pub outcomes: std::collections::HashMap<String, RequestOutcome>,
 }
 
+/// A failed model request currently being retried.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RetryStatus {
+    pub attempt: u32,
+    pub max: u32,
+}
+
 /// Everything the pane shows beside the conversation. Sent whole when any of it changes.
 #[derive(Clone, Debug, PartialEq, Eq, Default)]
 pub struct Status {
@@ -688,6 +695,8 @@ pub struct Status {
     pub streaming: Vec<ItemId>,
     pub link: LinkState,
     pub run: RunState,
+    /// Present while a failed model request is being retried.
+    pub retry: Option<RetryStatus>,
     /// Survives adjacent status updates being coalesced, even a whole fast turn.
     pub turn_number: u64,
     pub deleted: bool,

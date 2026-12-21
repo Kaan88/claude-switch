@@ -18,7 +18,6 @@ use oi_kit_agent::mcp::client::{
     ConnectContext, GooseMcpClientCapabilities, McpCallContext, McpClient, McpClientTrait,
 };
 use rmcp::model::{CallToolResult, ContentBlock, JsonObject, Tool};
-use tokio::sync::OnceCell;
 use tokio_util::sync::CancellationToken;
 
 use crate::tools::bash::tree::Tree;
@@ -114,18 +113,18 @@ struct Server {
 
 impl std::fmt::Debug for Mcp {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("Mcp").field("servers", &self.specs).finish()
+        let specs: Vec<_> = self.servers.lock().unwrap().iter().map(|s| s.spec.clone()).collect();
+        f.debug_struct("Mcp").field("servers", &specs).finish()
     }
 }
 
 /// The session's MCP servers.
 pub struct Mcp {
-    specs: Vec<ServerSpec>,
     cwd: PathBuf,
     /// Variables the servers start without (keys, Claude Code's own), as Bash's commands.
     env_remove: Vec<String>,
     session: String,
-    started: OnceCell<()>,
+    start_lock: tokio::sync::Mutex<()>,
     servers: Mutex<Vec<Server>>,
     notify: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
 }
@@ -154,11 +153,10 @@ impl Mcp {
             })
             .collect();
         Mcp {
-            specs,
             env_remove,
             cwd,
             session: session.to_owned(),
-            started: OnceCell::new(),
+            start_lock: tokio::sync::Mutex::new(()),
             servers: Mutex::new(servers),
             notify: Mutex::default(),
         }
@@ -169,7 +167,7 @@ impl Mcp {
     }
 
     pub fn is_empty(&self) -> bool {
-        self.specs.is_empty()
+        self.servers.lock().unwrap().is_empty()
     }
 
     pub fn list(&self) -> Vec<ServerInfo> {
@@ -181,14 +179,48 @@ impl Mcp {
             .collect()
     }
 
+    /// Applies a changed server list from the next request. Returns `false` when unchanged so
+    /// connections and the tool list stay untouched (prompt cache). Identical servers keep their
+    /// live connection; added or changed servers start as `Pending`; removed servers drop cleanly
+    /// while any running background call retains its own connection until done.
+    pub(crate) fn reconfigure(&self, specs: Vec<ServerSpec>) -> bool {
+        let mut servers = self.servers.lock().unwrap();
+        if servers.len() == specs.len() && servers.iter().zip(&specs).all(|(s, spec)| s.spec == *spec) {
+            return false;
+        }
+        let old = std::mem::take(&mut *servers);
+        let mut next = Vec::with_capacity(specs.len());
+        for spec in specs {
+            if let Some(existing) = old.iter().find(|s| s.spec == spec) {
+                next.push(existing.clone());
+            } else {
+                next.push(Server {
+                    spec,
+                    client: None,
+                    reconnect: Arc::default(),
+                    tools: Vec::new(),
+                    instructions: None,
+                    state: ServerState::Pending,
+                });
+            }
+        }
+        *servers = next;
+        drop(servers);
+        self.changed();
+        true
+    }
+
     /// Before the first request, inherit only identical, live connections: one whose process
     /// ended or whose transport is over would come back dead at every later handover.
     pub(crate) fn inherit(&self, source: &Self) {
-        if self.cwd != source.cwd || self.env_remove != source.env_remove || self.started.initialized() {
+        if self.cwd != source.cwd || self.env_remove != source.env_remove {
             return;
         }
         let old = source.servers.lock().unwrap().clone();
         for server in self.servers.lock().unwrap().iter_mut() {
+            if !matches!(server.state, ServerState::Pending) || server.client.is_some() {
+                continue;
+            }
             let live = |s: &&Server| s.spec == server.spec && s.client.as_ref().is_some_and(|c| c.alive());
             if let Some(ready) = old.iter().find(live) {
                 *server = ready.clone();
@@ -196,50 +228,63 @@ impl Mcp {
         }
     }
 
-    /// Starts every server once, together; later calls wait for the first.
+    /// Starts every pending server together; concurrent calls wait and already-started (ready or
+    /// failed) servers stay untouched so the tool list stays stable between turns.
     pub(crate) async fn start(&self) {
-        self.started
-            .get_or_init(|| async {
-                let pending: Vec<_> = self
-                    .servers
-                    .lock()
-                    .unwrap()
-                    .iter()
-                    .filter(|s| s.client.is_none())
-                    .map(|s| s.spec.clone())
-                    .collect();
-                let starts = pending.iter().map(|spec| async move {
-                    let result =
-                        tokio::time::timeout(START_LIMIT, connect(spec, &self.cwd, &self.session, &self.env_remove))
-                            .await;
-                    let result = match result {
-                        Ok(r) => r,
-                        Err(_) => Err(format!("did not start in {} seconds", START_LIMIT.as_secs())),
-                    };
-                    (spec.name.clone(), result)
-                });
-                let results = futures::future::join_all(starts).await;
-                {
-                    let mut servers = self.servers.lock().unwrap();
-                    for (name, result) in results {
-                        let Some(s) = servers.iter_mut().find(|s| s.spec.name == name) else { continue };
-                        match result {
-                            Ok((client, tools, instructions)) => {
-                                s.state = ServerState::Ready { tools: tools.len() };
-                                s.instructions = instructions;
-                                s.client = Some(client);
-                                s.tools = tools;
-                            }
-                            Err(why) => s.state = ServerState::Failed(why),
-                        }
+        let has_pending =
+            self.servers.lock().unwrap().iter().any(|s| matches!(s.state, ServerState::Pending) && s.client.is_none());
+        if !has_pending {
+            return;
+        }
+        let _guard = self.start_lock.lock().await;
+        let pending: Vec<_> = self
+            .servers
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|s| matches!(s.state, ServerState::Pending) && s.client.is_none())
+            .map(|s| s.spec.clone())
+            .collect();
+        if pending.is_empty() {
+            return;
+        }
+        let starts = pending.into_iter().map(|spec| async move {
+            let result =
+                tokio::time::timeout(START_LIMIT, connect(&spec, &self.cwd, &self.session, &self.env_remove)).await;
+            let result = match result {
+                Ok(r) => r,
+                Err(_) => Err(format!("did not start in {} seconds", START_LIMIT.as_secs())),
+            };
+            (spec, result)
+        });
+        let results = futures::future::join_all(starts).await;
+        {
+            let mut servers = self.servers.lock().unwrap();
+            for (spec, result) in results {
+                let Some(s) = servers.iter_mut().find(|s| s.spec == spec) else {
+                    if let Ok((client, _, _)) = result {
+                        client._process.end();
                     }
+                    continue;
+                };
+                if s.client.is_some() {
+                    if let Ok((client, _, _)) = result {
+                        client._process.end();
+                    }
+                    continue;
                 }
-                let notify = self.notify.lock().unwrap().clone();
-                if let Some(n) = notify {
-                    n();
+                match result {
+                    Ok((client, tools, instructions)) => {
+                        s.state = ServerState::Ready { tools: tools.len() };
+                        s.instructions = instructions;
+                        s.client = Some(client);
+                        s.tools = tools;
+                    }
+                    Err(why) => s.state = ServerState::Failed(why),
                 }
-            })
-            .await;
+            }
+        }
+        self.changed();
     }
 
     fn changed(&self) {
@@ -251,12 +296,20 @@ impl Mcp {
 
     /// Restart once before sending a new call. Concurrent calls share a successful restart.
     /// The tool definitions and instructions belong to the initial connection.
-    async fn connection(&self, index: usize) -> Result<Arc<Connection>, String> {
-        let reconnect = self.servers.lock().unwrap()[index].reconnect.clone();
+    async fn connection(&self, server_name: &str) -> Result<Arc<Connection>, String> {
+        let reconnect = {
+            let servers = self.servers.lock().unwrap();
+            let Some(s) = servers.iter().find(|s| s.spec.name == server_name) else {
+                return Err(format!("The MCP server {server_name} is no longer configured."));
+            };
+            s.reconnect.clone()
+        };
         let _restart = reconnect.lock().await;
         let (old, spec) = {
-            let mut servers = self.servers.lock().unwrap();
-            let s = &mut servers[index];
+            let servers = self.servers.lock().unwrap();
+            let Some(s) = servers.iter().find(|s| s.spec.name == server_name) else {
+                return Err(format!("The MCP server {server_name} is no longer configured."));
+            };
             if let Some(connection) = s.client.as_ref().filter(|c| c.alive()) {
                 return Ok(connection.clone());
             }
@@ -273,7 +326,12 @@ impl Mcp {
         };
         let result = {
             let mut servers = self.servers.lock().unwrap();
-            let s = &mut servers[index];
+            let Some(s) = servers.iter_mut().find(|s| s.spec == spec) else {
+                if let Ok(connection) = result {
+                    connection._process.end();
+                }
+                return Err(format!("The MCP server {server_name} was changed while reconnecting."));
+            };
             match result {
                 Ok(connection) => {
                     s.client = Some(connection.clone());
@@ -323,6 +381,15 @@ impl Mcp {
         specs.iter().flat_map(|s| s.quiet.iter().map(move |t| format!("{PREFIX}{}__{t}", clean(&s.name)))).collect()
     }
 
+    /// The session names of the currently configured servers' quiet tools.
+    pub(crate) fn quiet_names_now(&self) -> Vec<String> {
+        let servers = self.servers.lock().unwrap();
+        servers
+            .iter()
+            .flat_map(|s| s.spec.quiet.iter().map(move |t| format!("{PREFIX}{}__{t}", clean(&s.spec.name))))
+            .collect()
+    }
+
     /// Calls `name` (a session name) with `arguments`. With `shells`, a call that takes long moves
     /// to the background there, and its answer comes later.
     pub(crate) async fn call(
@@ -335,14 +402,14 @@ impl Mcp {
     ) -> CallToolResult {
         let found = {
             let servers = self.servers.lock().unwrap();
-            servers.iter().enumerate().find_map(|(index, s)| {
+            servers.iter().find_map(|s| {
                 let rest = name.strip_prefix(PREFIX)?.strip_prefix(&clean(&s.spec.name))?.strip_prefix("__")?;
                 let tool = s.tools.iter().find(|t| t.name == rest)?;
                 let jobs = s.spec.jobs && s.tools.iter().any(|t| t.name == RESULT);
-                Some((index, tool.name.to_string(), s.spec.name.clone(), s.spec.patience, jobs))
+                Some((tool.name.to_string(), s.spec.name.clone(), s.spec.patience, jobs))
             })
         };
-        let Some((index, tool, server, patience, jobs)) = found else {
+        let Some((tool, server, patience, jobs)) = found else {
             return CallToolResult::error(vec![ContentBlock::text(format!("No MCP tool named {name}."))]);
         };
 
@@ -354,7 +421,7 @@ impl Mcp {
         {
             return CallToolResult::success(vec![ContentBlock::text(answer)]);
         }
-        let client = match self.connection(index).await {
+        let client = match self.connection(&server).await {
             Ok(c) => c,
             Err(e) => return CallToolResult::error(vec![ContentBlock::text(e)]),
         };

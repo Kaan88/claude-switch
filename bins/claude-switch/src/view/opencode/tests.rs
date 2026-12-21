@@ -569,6 +569,100 @@ fn tab_activity_keeps_the_ball_lit_while_a_shell_or_script_runs_on() {
 }
 
 #[test]
+fn tab_activity_keeps_the_ball_lit_for_subagent_worker_and_mcp_call() {
+    use crate::opencode_chat::panels::{Child, ChildState, Shell, WorkerRun};
+    use crate::opencode_chat_tab::ChatPane;
+    use claude_switch_core::bridge::{Job as BridgeJob, State as BridgeState, WorkerCall};
+
+    let port = FakePort::new();
+    let mut pane = OpenCodePane::new(Box::new(port.clone()), PathBuf::from("/repo"), String::new());
+
+    // 1. Subagent only (turn idle, no shells, no workers).
+    let mut status = Status { run: RunState::Idle, ..ready_status() };
+    status.panels.children =
+        std::sync::Arc::new(vec![Child { id: "child-1".into(), state: ChildState::Running, ..Default::default() }]);
+    port.push_status(status);
+    let drained = ChatPane::drain(&mut pane, Instant::now());
+    assert!(!pane.running());
+    assert!(pane.background_running(), "active subagent must mark tab as working");
+    assert!(drained.strip, "strip must redraw when subagent starts");
+
+    // 2. Worker job only (turn idle, no shells, no children).
+    port.push_status(Status { run: RunState::Idle, ..ready_status() });
+    ChatPane::drain(&mut pane, Instant::now());
+    assert!(!pane.background_running());
+    pane.set_workers_for_test(vec![WorkerRun {
+        job: "job-1".into(),
+        call: "call-1".into(),
+        input: WorkerCall::default(),
+        started: Some(1_000),
+        state: Some(std::sync::Arc::new(BridgeJob {
+            id: "job-1".into(),
+            label: Some("worker task".into()),
+            worker: Some("codex".into()),
+            model: None,
+            effort: None,
+            effort_default: false,
+            directory: PathBuf::new(),
+            dir: PathBuf::from("/tmp"),
+            state: BridgeState::Running,
+            owner_gone: false,
+            started_ms: 1_000,
+            running_ms: Some(1_000),
+            finished_ms: None,
+            last_event_ms: None,
+            last_tool: None,
+            in_flight: None,
+            waiting: None,
+            owner: Some(1),
+            child_pid: None,
+            saved_ms: 1_000,
+            log: PathBuf::new(),
+        })),
+    }]);
+    assert!(pane.background_running(), "live worker job must mark tab as working");
+
+    // 3. Background MCP call only (turn idle, Shell with is_call = true).
+    pane.set_workers_for_test(Vec::new());
+    let mut mcp_status = Status { run: RunState::Idle, ..ready_status() };
+    mcp_status.panels.shells = vec![Shell {
+        id: "call_1".into(),
+        state: ChildState::Running,
+        ended: None,
+        script: false,
+        is_call: true,
+        title: "browse · open".into(),
+        started: Some(1),
+    }];
+    port.push_status(mcp_status);
+    ChatPane::drain(&mut pane, Instant::now());
+    assert!(pane.background_running(), "active MCP call must mark tab as working");
+}
+
+#[test]
+fn working_footer_shows_retrying_while_request_retries() {
+    use crate::opencode_chat::types::RetryStatus;
+    use crate::opencode_chat_tab::ChatPane;
+
+    let port = FakePort::new();
+    let mut pane = OpenCodePane::new(Box::new(port.clone()), PathBuf::from("/repo"), String::new());
+    let now = Instant::now();
+
+    let mut status = Status { run: RunState::Running, ..ready_status() };
+    status.retry = Some(RetryStatus { attempt: 2, max: 3 });
+    port.push_status(status);
+    ChatPane::drain(&mut pane, now);
+    let label = pane.working_label_for_test(now).expect("working footer present");
+    assert!(label.starts_with("Retrying (2/3)…"), "expected Retrying label, got {label:?}");
+
+    // Clearing retry returns to ordinary Working label.
+    port.push_status(Status { run: RunState::Running, retry: None, ..ready_status() });
+    ChatPane::drain(&mut pane, now);
+    let label = pane.working_label_for_test(now).expect("working footer present");
+    assert!(label.starts_with("Working…"), "expected Working label, got {label:?}");
+}
+
+#[test]
 fn tab_activity_requires_a_live_loaded_session() {
     use crate::opencode_chat_tab::ChatPane;
     let port = FakePort::new();

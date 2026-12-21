@@ -1111,6 +1111,42 @@ impl Shells {
         target.notify();
     }
 
+    /// Moves every still-running background execution into `cx.shells` during an in-place model
+    /// change on the same session file. Any `Work::Gone` placeholder that `restore` built for a
+    /// still-running ID is replaced by the live execution.
+    pub(crate) fn adopt_same_session(&self, cx: &Context) {
+        let target = &cx.shells;
+        target.next.fetch_max(self.next.load(Ordering::Relaxed), Ordering::Relaxed);
+        let mut source = self.list.lock().unwrap();
+        let mut dest = target.list.lock().unwrap();
+        let mut adopted = false;
+        let mut i = 0;
+        while i < source.len() {
+            if source[i].ending().is_some() {
+                i += 1;
+                continue;
+            }
+            let b = source.remove(i);
+            if let Some(capture) = &b.capture {
+                capture.lock().unwrap().hand_over(&cx.command_output);
+            }
+            if let Some(preview) = b.saved_preview.lock().unwrap().as_mut() {
+                preview.hide(&cx.command_output);
+            }
+            *b.destination.lock().unwrap() = Some(Arc::downgrade(target));
+            *b.hide.lock().unwrap() = target.keeps_out();
+            let id = b.id();
+            dest.retain(|old| old.id() != id);
+            dest.push(b);
+            adopted = true;
+        }
+        drop(dest);
+        drop(source);
+        if adopted {
+            target.notify();
+        }
+    }
+
     /// Register each execution under its own ID and its launching message,
     /// even when the provider has reused an earlier tool request ID.
     fn register(&self, shell: &Arc<Background>, id: String) {

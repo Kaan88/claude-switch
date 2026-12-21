@@ -197,6 +197,7 @@ fn main() {
             }
         }
     };
+    claude_switch_agent::retry::listen();
     if let Source::Real(roots) = &source {
         worker_calls::init(roots.clone());
     }

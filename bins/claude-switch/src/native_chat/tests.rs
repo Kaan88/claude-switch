@@ -2721,3 +2721,33 @@ fn failed_handover_client_build_holds_the_original_submission_without_taking_it(
     assert!(!inner.session.has_submission(&record.id));
     assert!(inner.session.conversation().messages().is_empty());
 }
+
+#[test]
+fn retry_event_sets_status_retry_and_clears_on_progress_or_idle() {
+    let dir = tempfile_dir("retry-status");
+    let model = FakeModel::start(Vec::new());
+    let mut pane = open(&model, &dir);
+    {
+        let mut inner = pane.port.inner.lock().unwrap();
+        inner.event(Event::Retry(claude_switch_agent::retry::Retry {
+            attempt: 1,
+            max: 3,
+            error: "503 overloaded".into(),
+        }));
+    }
+    pane.drain();
+    assert_eq!(pane.status.retry, Some(crate::opencode_chat::types::RetryStatus { attempt: 1, max: 3 }));
+    {
+        let mut inner = pane.port.inner.lock().unwrap();
+        inner.event(Event::Text { message: "m1".into(), text: "recovered".into() });
+    }
+    pane.drain();
+    assert_eq!(pane.status.retry, None);
+    {
+        let mut inner = pane.port.inner.lock().unwrap();
+        inner.event(Event::Retry(claude_switch_agent::retry::Retry { attempt: 2, max: 3, error: "timeout".into() }));
+        inner.event(Event::Idle(claude_switch_agent::End::Done));
+    }
+    pane.drain();
+    assert_eq!(pane.status.retry, None);
+}

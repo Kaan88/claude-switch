@@ -110,6 +110,9 @@ pub struct Meter {
     /// Settings and starts the tab's session again once its turn is over.
     /// Project servers allowed with `/mcp allow`: name and the mark of the entry as shown.
     pub allow_mcp: Mutex<Vec<(String, String)>>,
+    /// Updated list of unapproved project `.mcp.json` servers after Settings or `/mcp allow`
+    /// changed; applied at the next drain.
+    pub mcp_waiting: Mutex<Option<Vec<(String, String, String)>>>,
     /// `/compact` was asked (M5 L1): the window writes the summary once the tab is idle.
     pub compact: std::sync::atomic::AtomicBool,
     /// Access to the session for history reads and close, while the pane owns it.
@@ -203,9 +206,6 @@ pub const BTW: &str = "btw";
 pub const NOT_HERE: &str = "The native agent does not do that yet.";
 /// Said when `/compact` is taken: the summary is written with the handover writer in Settings.
 pub const COMPACTING: &str = "Writing a summary to compact this conversation, with the handover writer in Settings…";
-/// Said when a model is picked while calls of MCP servers run in the background.
-pub const WAITS_FOR_JOBS: &str =
-    "The model changes once the background calls in the Shells panel have ended: they would end with this session.";
 /// Said once a compaction that was asked for (`/compact` or the menu) has landed. An automatic one
 /// is quiet: the muted line alone.
 pub const COMPACTED: &str =
@@ -390,6 +390,31 @@ impl NativePort {
         self
     }
 
+    /// Carries the accumulated cost snapshot across an in-place model change so cost, writer
+    /// usage, and side-question totals survive even for unpersisted in-memory components.
+    pub fn with_context_cost(self, cost: crate::opencode_chat::panels::ContextUsage) -> Self {
+        {
+            let mut inner = self.inner.lock().unwrap();
+            let ctx = &mut inner.status.panels.context;
+            if cost.total_cost_nanos > ctx.total_cost_nanos {
+                ctx.total_cost_nanos = cost.total_cost_nanos;
+                ctx.root_cost_nanos = cost.root_cost_nanos;
+                ctx.descendant_cost_nanos = cost.descendant_cost_nanos;
+                ctx.descendant_count = cost.descendant_count;
+            }
+            if ctx.estimated.is_none() || cost.estimated == Some(true) {
+                ctx.estimated = cost.estimated;
+            }
+            if cost.writer != Default::default() {
+                ctx.writer = cost.writer;
+            }
+            ctx.side_tokens = cost.side_tokens;
+            ctx.side_cost_nanos = cost.side_cost_nanos;
+            inner.status_changed = true;
+        }
+        self
+    }
+
     pub fn new(
         session: Session,
         model: ModelRef,
@@ -427,6 +452,12 @@ impl NativePort {
         }
         status.client_commands = Some(CLIENT_COMMANDS);
         status.panels.context.limit = context_window;
+        let (recorded_cost_nanos, recorded_estimated) = session.recorded_cost();
+        if recorded_cost_nanos > 0 || recorded_estimated.is_some() {
+            status.panels.context.total_cost_nanos = recorded_cost_nanos;
+            status.panels.context.root_cost_nanos = recorded_cost_nanos;
+            status.panels.context.estimated = recorded_estimated;
+        }
         let home = session.claude_home().map(Path::to_path_buf);
         let mut inner = Inner {
             session,
@@ -469,6 +500,7 @@ impl NativePort {
         };
         inner.turn_diff();
         inner.mcp_panel();
+        inner.shells();
         inner.load_commands();
         NativePort { inner: Mutex::new(inner), wake }
     }
@@ -1149,14 +1181,12 @@ impl Inner {
                     self.session.switching(true);
                     if self.session.is_running() || self.session.is_asking() {
                         self.notice(WAIT);
-                    } else if self.meter.jobs.load(std::sync::atomic::Ordering::Relaxed) {
-                        self.notice(WAITS_FOR_JOBS);
                     }
                 } else {
                     self.meter.switch_key.lock().unwrap().take();
                     self.meter.switch_sends.lock().unwrap().clear();
                     self.session.switching(false);
-                    if matches!(self.status.notice.as_deref(), Some(WAIT | WAITS_FOR_JOBS)) {
+                    if self.status.notice.as_deref() == Some(WAIT) {
                         self.status.notice = None;
                         self.status_changed = true;
                     }
@@ -1254,6 +1284,9 @@ impl Inner {
         }
         let active = self.session.is_running() || self.session.is_asking();
         self.session.stop();
+        if self.status.retry.take().is_some() {
+            self.status_changed = true;
+        }
         if active {
             self.status.run = RunState::Stopping;
             self.status_changed = true;
@@ -1271,15 +1304,40 @@ impl Inner {
 
     fn turn_event(&mut self, e: Event, loss: Option<claude_switch_agent::session::TurnLoss>) {
         match e {
-            Event::Text { message, text } => self.stream(message, text, false),
-            Event::Reasoning { message, text } => self.stream(message, text, true),
-            Event::ToolCall { .. } | Event::ToolResult { .. } => {}
+            Event::Text { message, text } => {
+                if self.status.retry.take().is_some() {
+                    self.status_changed = true;
+                }
+                self.stream(message, text, false);
+            }
+            Event::Reasoning { message, text } => {
+                if self.status.retry.take().is_some() {
+                    self.status_changed = true;
+                }
+                self.stream(message, text, true);
+            }
+            Event::ToolCall { .. } => {
+                if self.status.retry.take().is_some() {
+                    self.status_changed = true;
+                }
+            }
+            Event::ToolResult { .. } => {}
             Event::Taken(id) => {
                 self.status.outgoing.retain(|o| o.id != id);
                 self.status_changed = true;
             }
-            Event::Calling | Event::Retry(_) | Event::Declined { .. } => {}
+            Event::Retry(r) => {
+                let next = Some(crate::opencode_chat::types::RetryStatus { attempt: r.attempt, max: r.max });
+                if self.status.retry != next {
+                    self.status.retry = next;
+                    self.status_changed = true;
+                }
+            }
+            Event::Calling | Event::Declined { .. } => {}
             Event::Usage(u) | Event::OtherUsage(u) => {
+                if matches!(e, Event::Usage(_)) && self.status.retry.take().is_some() {
+                    self.status_changed = true;
+                }
                 let context = &mut self.status.panels.context;
                 if matches!(e, Event::Usage(_)) {
                     let tokens = u.context(self.meter.tokens.load(std::sync::atomic::Ordering::Relaxed));
@@ -1312,6 +1370,11 @@ impl Inner {
                         context.total_cost_nanos = context.total_cost_nanos.saturating_add(nanos);
                         context.root_cost_nanos = context.total_cost_nanos;
                         context.estimated = Some(true);
+                        // Ordinary assistant turns already write their cost with the assistant
+                        // record; non-assistant usage (summaries, rejected calls) records its own.
+                        if matches!(e, Event::OtherUsage(_)) {
+                            self.session.record_cost_nanos(nanos);
+                        }
                     }
                     None if context.estimated != Some(true) => context.estimated = Some(false),
                     None => {}
@@ -1348,6 +1411,9 @@ impl Inner {
                 ));
             }
             Event::Idle(end) => {
+                if self.status.retry.take().is_some() {
+                    self.status_changed = true;
+                }
                 if let Some(goal) = self.meter.goal.lock().unwrap().as_mut() {
                     if end == End::TurnLimit && goal.active {
                         goal.at_limit(&self.session)
@@ -1609,6 +1675,7 @@ impl Inner {
             ctx.writer.add(writer);
             ctx.total_cost_nanos = ctx.total_cost_nanos.saturating_add(writer.cost_nanos);
             ctx.root_cost_nanos = ctx.root_cost_nanos.saturating_add(writer.cost_nanos);
+            self.session.record_cost_nanos(writer.cost_nanos);
             self.status_changed = true;
         }
         // Another action may have refreshed a reader after taking over the file.
@@ -1634,11 +1701,20 @@ impl Inner {
             context.total_cost_nanos = context.total_cost_nanos.saturating_add(extra);
             context.root_cost_nanos = context.root_cost_nanos.saturating_add(extra);
             context.estimated = Some(true);
+            self.session.record_cost_nanos(extra);
             self.status_changed = true;
         }
         let window_override = self.meter.window_override.lock().unwrap().take();
         if let Some(window) = window_override {
             self.apply_window(window);
+        }
+        let mcp_waiting = self.meter.mcp_waiting.lock().unwrap().take();
+        if let Some(waiting) = mcp_waiting
+            && self.mcp_waiting != waiting
+        {
+            self.mcp_waiting = waiting;
+            self.mcp_panel();
+            self.load_commands();
         }
         let mut out = std::mem::take(&mut self.early);
         let compacted = self.meter.compacted.lock().unwrap().take();

@@ -3685,6 +3685,7 @@ impl Chat {
             streaming: self.visible().streaming.clone(),
             link: self.link.clone(),
             run: self.run.clone(),
+            retry: None,
             turn_number: self.turn_number,
             deleted: self.deleted,
             session: self.session.clone(),

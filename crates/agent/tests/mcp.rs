@@ -216,3 +216,57 @@ fn a_tool_picture_reaches_the_model_with_and_without_compaction() {
         let _ = std::fs::remove_dir_all(dir);
     }
 }
+
+#[test]
+fn updating_mcp_servers_applies_on_next_request_and_keeps_unchanged_list_stable() {
+    let model = FakeModel::start(vec![
+        fake::anthropic_turn(&["t1"], &[], Tokens::default()),
+        fake::anthropic_turn(&["t2"], &[], Tokens::default()),
+        fake::anthropic_turn(&[], &[Call("m1", "mcp__fake__echo", json!({"text": "live"}))], Tokens::default()),
+        fake::anthropic_turn(&["t3"], &[], Tokens::default()),
+        fake::anthropic_turn(&["t4"], &[], Tokens::default()),
+        fake::anthropic_turn(&["t5"], &[], Tokens::default()),
+    ]);
+    let (s, wake) = open(&model, vec![]);
+
+    // Turn 1: no MCP servers.
+    s.send("one");
+    settle(&s, &wake);
+    let r0 = model.model_requests()[0].json()["tools"].to_string();
+    assert!(!r0.contains("mcp__"), "{r0}");
+
+    // Unchanged empty list is a no-op; tool list stays identical.
+    assert!(!s.update_mcp(vec![]));
+    s.send("two");
+    settle(&s, &wake);
+    assert_eq!(model.model_requests()[1].json()["tools"].to_string(), r0);
+
+    // Adding a quiet MCP server applies from the next request (starts server, offers tools, runs quietly).
+    let quiet = ServerSpec { quiet: vec!["echo".into()], ..fake_server("fake") };
+    assert!(s.update_mcp(vec![quiet.clone()]));
+    assert_eq!(s.mcp().len(), 1);
+    assert_eq!(s.mcp()[0].state, ServerState::Pending);
+    s.send("three");
+    let events = settle(&s, &wake);
+    assert!(!events.iter().any(|e| matches!(e, Event::Ask { .. })), "quiet tool runs without asking: {events:?}");
+    assert_eq!(s.mcp()[0].state, ServerState::Ready { tools: 2 });
+    let r2 = model.model_requests()[2].json()["tools"].to_string();
+    let r3 = model.model_requests()[3].json()["tools"].to_string();
+    assert!(r2.contains("mcp__fake__echo"), "{r2}");
+    assert_eq!(r3, r2);
+    assert!(model.model_requests()[3].json()["messages"].to_string().contains("echo: live"));
+
+    // Calling update_mcp with the exact same list is a no-op and keeps the server Ready (not restarted).
+    assert!(!s.update_mcp(vec![quiet]));
+    assert_eq!(s.mcp()[0].state, ServerState::Ready { tools: 2 });
+    s.send("four");
+    settle(&s, &wake);
+    assert_eq!(model.model_requests()[4].json()["tools"].to_string(), r2);
+
+    // Removing the server drops its tools on the next request.
+    assert!(s.update_mcp(vec![]));
+    assert!(s.mcp().is_empty());
+    s.send("five");
+    settle(&s, &wake);
+    assert_eq!(model.model_requests()[5].json()["tools"].to_string(), r0);
+}

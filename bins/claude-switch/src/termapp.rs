@@ -470,6 +470,20 @@ impl AppState {
             self.error("The tab was not closed", why);
             return;
         }
+        if let Some(tab) = self.tabs.get_mut(id)
+            && let Some(session) = tab.native.as_ref().map(|n| n.session.clone())
+            && let Some(mut ui_state) = tab.opencode_chat.as_mut().and_then(|p| p.take_ui_state())
+        {
+            if ui_state.anchor.is_none() {
+                ui_state.anchor = tab.chat_anchor.take();
+            }
+            if self.native_ui_memory.len() >= 64
+                && let Some(evict) = self.native_ui_memory.keys().next().cloned()
+            {
+                self.native_ui_memory.remove(&evict);
+            }
+            self.native_ui_memory.insert(session, ui_state);
+        }
         // A handover that ends with its tab was not opened, and the window goes on: its file is no
         // longer one for the next start to offer (the closing question named it).
         self.in_place_failed(id, crate::handover_in_place::TAB_CLOSED);

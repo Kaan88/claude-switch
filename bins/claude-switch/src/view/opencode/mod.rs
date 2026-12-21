@@ -11,6 +11,8 @@ mod asks;
 pub(crate) mod btw;
 mod composer;
 mod panel;
+#[cfg(test)]
+pub(crate) use panel::PanelState;
 mod revert;
 mod slash;
 #[cfg(test)]
@@ -302,6 +304,15 @@ pub struct OpenCodePane {
     earlier_pending: bool,
     ime_surface: ImeSurface,
     ime_cancel_needed: bool,
+}
+
+pub(crate) struct PaneUiState {
+    composer: Composer,
+    pub(crate) anchor: Option<crate::view::ChatAnchor>,
+    reading_offset: Option<f32>,
+    find: Option<crate::view::ui::ConvFind>,
+    panel: panel::PanelState,
+    side_question: btw::SideQuestion,
 }
 
 impl OpenCodePane {
@@ -1402,6 +1413,12 @@ impl OpenCodePane {
                 format!("Stopping… ({elapsed})")
             } else if compacting {
                 format!("Compacting… ({elapsed})")
+            } else if let Some(retry) = &self.status.retry {
+                if retry.max > 0 {
+                    format!("Retrying ({}/{})… ({elapsed})", retry.attempt, retry.max)
+                } else {
+                    format!("Retrying… ({elapsed})")
+                }
             } else {
                 format!("Working… ({elapsed})")
             };
@@ -3495,6 +3512,7 @@ impl ChatPane for OpenCodePane {
     fn pick_native_model(&mut self, model: crate::opencode_chat::types::ModelRef) {
         self.handle_composer_action(ComposerAction::PickModel(model), Instant::now());
     }
+    #[cfg(test)]
     fn take_side_question(&mut self) -> Option<btw::SideQuestion> {
         Some(std::mem::take(&mut self.side_question))
     }
@@ -3503,6 +3521,60 @@ impl ChatPane for OpenCodePane {
         side.cancel();
         side.rect = Rect::default();
         self.side_question = side;
+    }
+
+    fn take_ui_state(&mut self) -> Option<crate::view::opencode::PaneUiState> {
+        self.composer.cancel();
+        let composer = std::mem::replace(&mut self.composer, Composer::new(DraftText::default()));
+        let anchor = self.anchor();
+        let reading_offset = self.ui.reading_offset();
+        let find = self.ui.take_find();
+        let panel = self.panel.state();
+        let side_question = std::mem::take(&mut self.side_question);
+        Some(PaneUiState { composer, anchor, reading_offset, find, panel, side_question })
+    }
+
+    fn restore_ui_state(&mut self, mut state: crate::view::opencode::PaneUiState, keep_composer: bool) {
+        if keep_composer {
+            let wake = self.composer.wake.clone();
+            let native = self.native;
+            state.composer.cancel();
+            state.composer.native = native;
+            if wake.is_some() {
+                state.composer.wake = wake;
+            }
+            self.composer = state.composer;
+        }
+        self.panel.restore_state(state.panel);
+        if let Some(find) = state.find {
+            self.ui.restore_find(find);
+        }
+        self.restore_side_question(state.side_question);
+        if state.anchor.is_none()
+            && let Some(offset) = state.reading_offset
+        {
+            self.ui.restore_reading_offset(offset);
+        }
+    }
+
+    #[cfg(test)]
+    fn find_query(&self) -> Option<String> {
+        self.ui.find().map(|f| f.field.text().to_owned())
+    }
+
+    #[cfg(test)]
+    fn panel_state_for_test(&self) -> crate::view::opencode::panel::PanelState {
+        self.panel.state()
+    }
+
+    #[cfg(test)]
+    fn set_panel_state_for_test(&mut self, open: Option<bool>, side: Option<crate::view::chat::Side>) {
+        self.panel.set_state_for_test(open, side);
+    }
+
+    #[cfg(test)]
+    fn set_reading_offset_for_test(&mut self, offset: f32) {
+        self.ui.restore_reading_offset(offset);
     }
     fn fork_preview(&self, id: String, prompt: &str) -> Option<claude_switch_agent::Session> {
         self.port.fork_preview(id, prompt)
@@ -3884,7 +3956,10 @@ impl ChatPane for OpenCodePane {
     }
 
     fn background_running(&self) -> bool {
-        self.live_session() && self.status.panels.shells.iter().any(|shell| shell.state.active())
+        self.live_session()
+            && (self.status.panels.shells.iter().any(|shell| shell.state.active())
+                || self.status.panels.children.iter().any(|child| child.state.active())
+                || self.status.panels.workers.iter().any(crate::opencode_chat::panels::WorkerRun::live))
     }
 
     fn awaiting_checkpoint(&self) -> bool {
@@ -3908,6 +3983,11 @@ impl ChatPane for OpenCodePane {
 impl OpenCodePane {
     pub(crate) fn set_workers_for_test(&mut self, workers: Vec<crate::opencode_chat::panels::WorkerRun>) {
         self.status.panels.workers = workers;
+    }
+
+    pub(crate) fn working_label_for_test(&mut self, now: Instant) -> Option<String> {
+        self.sync_working(now);
+        self.ui.working_label().map(str::to_owned)
     }
 
     pub fn model_items(&self) -> Vec<&claude_switch_core::transcript::Item> {
