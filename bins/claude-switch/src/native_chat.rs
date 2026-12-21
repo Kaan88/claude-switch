@@ -1909,7 +1909,7 @@ impl Inner {
             && !waiting_for_summary
             && !self.session.is_running()
             && !self.session.is_asking()
-            && !self.meter.jobs.load(std::sync::atomic::Ordering::Relaxed)
+            && !self.meter.has_running_calls()
             && self.session.has_active_children();
         let switch_waiting = waiting_for_summary || waiting_for_children;
         if self.status.native_switch_waiting != switch_waiting {
