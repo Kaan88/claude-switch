@@ -619,6 +619,11 @@ fn in_place_to(r: &mut Real, new: &str, delete: bool, done: bool) {
 /// message) made first when `early`.
 fn in_place_steps(r: &mut Real, new: &str, delete: bool, early: bool, done: bool) {
     use crate::handover_in_place::{InPlace, Seen, Stage};
+    let cwd = PathBuf::from(r"C:\work\delete-test");
+    if done && !new.eq_ignore_ascii_case(ID) {
+        let succ = crate::view::handover_transcript(&r.roots.primary_cli_dir(), &cwd, new);
+        put(&succ, &delivered_turn("## Goal"));
+    }
     let blank = crate::tabs::NewTab { label: "t".into(), color: [0; 3], session: Some(new.into()), account: None };
     let tab = r.st.tabs.open(blank, crate::term::Term::empty((8, 4)));
     r.st.tabs.get_mut(tab).unwrap().in_place = Some(InPlace {
@@ -628,7 +633,7 @@ fn in_place_steps(r: &mut Real, new: &str, delete: bool, early: bool, done: bool
         prompt: "## Goal".into(),
         saved: PathBuf::from("h.md"),
         file_prompt: false,
-        cwd: PathBuf::from("."),
+        cwd,
         basis: std::fs::metadata(&r.transcript).map_or(0, |m| m.len()),
         pending_auto: None,
         auto_basis: None,

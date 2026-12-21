@@ -1063,10 +1063,10 @@ impl AppState {
         // Where the tab found or awaits it: the session's records may name another folder than
         // the one Claude Code runs in, whose project folder it writes to (owner, 2026-12-07).
         let found = self.tabs.get(tab).and_then(|t| t.pane.as_ref()?.transcript_of(new));
-        let file = found.or_else(|| {
-            account
-                .as_deref()
-                .and_then(|a| claude_switch_core::account(&self.config, a).ok())
+        let file = found.or_else(|| self.by_id.get(new).map(|&i| self.sessions[i].file.clone())).or_else(|| {
+            let acct = account.as_deref().unwrap_or(self.config.current.as_str());
+            claude_switch_core::account(&self.config, acct)
+                .ok()
                 .zip(cwd)
                 .map(|(a, cwd)| crate::view::handover_transcript(&a.cli_dir, &cwd, new))
         });
@@ -1987,5 +1987,78 @@ Keep going.",
         assert!(!orig3.is_file(), "verified original should be deleted; info={:?}", st3.info);
         assert!(st3.info.is_none(), "{:?}", st3.info);
         let _ = std::fs::remove_dir_all(&root3);
+
+        // 4. B3: after an API error on the continuation prompt, answering a DIFFERENT prompt must
+        // keep the original; an exact retry of the continuation prompt deletes it.
+        let err_then_wrong_succ = format!(
+            "{}\n{}\n{}\n{}\n",
+            serde_json::json!({
+                "type": "user",
+                "uuid": "u2",
+                "sessionId": NEW_ID,
+                "message": { "role": "user", "content": PROMPT },
+            }),
+            serde_json::json!({
+                "type": "assistant",
+                "uuid": "e2",
+                "isApiErrorMessage": true,
+                "sessionId": NEW_ID,
+                "message": { "role": "assistant", "content": [{ "type": "text", "text": "API error" }] },
+            }),
+            serde_json::json!({
+                "type": "user",
+                "uuid": "u3",
+                "sessionId": NEW_ID,
+                "message": { "role": "user", "content": "Different prompt after error" },
+            }),
+            serde_json::json!({
+                "type": "assistant",
+                "uuid": "a3",
+                "sessionId": NEW_ID,
+                "message": { "role": "assistant", "stop_reason": "end_turn", "content": [{ "type": "text", "text": "Done." }] },
+            })
+        );
+        let (root4, orig4, st4) = setup("b3-wrong-after-err", &orig_line, Some(&err_then_wrong_succ), None);
+        assert!(orig4.is_file(), "different prompt answered after API error must NOT delete original");
+        let (title4, body4) = st4.info.as_ref().map(|i| (i.title(), i.message())).unwrap_or_default();
+        assert_eq!(title4, "The original session was kept", "{title4}: {body4}");
+        let _ = std::fs::remove_dir_all(&root4);
+
+        let err_then_exact_retry = format!(
+            "{}\n{}\n{}\n{}\n",
+            serde_json::json!({
+                "type": "user",
+                "uuid": "u2",
+                "sessionId": NEW_ID,
+                "message": { "role": "user", "content": PROMPT },
+            }),
+            serde_json::json!({
+                "type": "assistant",
+                "uuid": "e2",
+                "isApiErrorMessage": true,
+                "sessionId": NEW_ID,
+                "message": { "role": "assistant", "content": [{ "type": "text", "text": "API error" }] },
+            }),
+            serde_json::json!({
+                "type": "user",
+                "uuid": "u3",
+                "sessionId": NEW_ID,
+                "message": { "role": "user", "content": PROMPT },
+            }),
+            serde_json::json!({
+                "type": "assistant",
+                "uuid": "a3",
+                "sessionId": NEW_ID,
+                "message": { "role": "assistant", "stop_reason": "end_turn", "content": [{ "type": "text", "text": "Continuing." }] },
+            })
+        );
+        let (root5, orig5, st5) = setup("b3-exact-retry", &orig_line, Some(&err_then_exact_retry), None);
+        assert!(
+            !orig5.is_file(),
+            "exact continuation retry after API error should delete original; info={:?}",
+            st5.info
+        );
+        assert!(st5.info.is_none(), "{:?}", st5.info);
+        let _ = std::fs::remove_dir_all(&root5);
     }
 }
