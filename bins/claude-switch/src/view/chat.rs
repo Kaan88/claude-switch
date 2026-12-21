@@ -3,7 +3,7 @@ pub(super) mod clipboard;
 pub(in crate::view) mod commands;
 pub(crate) mod composer;
 mod drawer_panes;
-mod editor;
+pub(in crate::view) mod editor;
 pub(crate) mod effort;
 pub(crate) mod goal;
 mod in_place;

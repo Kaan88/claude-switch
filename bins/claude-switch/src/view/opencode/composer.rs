@@ -1654,6 +1654,31 @@ impl Composer {
                         return if repeat { ComposerAction::Taken } else { self.try_send(status, outgoing_count) };
                     }
                     KeyName::Enter if mods.shift && !mods.ctrl && !mods.alt => {
+                        if self.native {
+                            let (caret, anchor) = self.editor.caret();
+                            if let Some(action) = crate::view::chat::editor::list_continuation(
+                                self.editor.text(),
+                                caret,
+                                caret == anchor,
+                            ) {
+                                return match action {
+                                    crate::view::chat::editor::ListContinuation::End(range) => {
+                                        let start = range.start;
+                                        self.edit_from(start, |editor| {
+                                            if editor.replace_range(range, "") {
+                                                Outcome::Edited
+                                            } else {
+                                                Outcome::Redraw
+                                            }
+                                        });
+                                        self.inserted()
+                                    }
+                                    crate::view::chat::editor::ListContinuation::Continue(text) => {
+                                        self.insert_text(&text, false)
+                                    }
+                                };
+                            }
+                        }
                         return self.insert_text("\n", false);
                     }
                     KeyName::Char('c' | 'C') if mods.ctrl && !mods.alt => {

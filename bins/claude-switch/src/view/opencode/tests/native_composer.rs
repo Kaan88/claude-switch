@@ -620,3 +620,41 @@ fn native_attach_distinguishes_pictures_from_files_folders_and_spaces() {
     assert!(!pane.composer.prompt().full.contains("archive.zip"));
     assert!(pane.composer.prompt().full.contains("my notes file.txt"));
 }
+
+#[test]
+fn native_composer_shift_enter_continues_lists_keeps_indent_ends_empty_and_skips_fences() {
+    let (mut pane, _port) = make_native_pane(native_status());
+    draw_at(&mut pane, 1100, 640, true);
+    let now = Instant::now();
+    let shift = Mods { shift: true, ..Mods::default() };
+
+    // Hyphen list with indent, continue, then end on empty item.
+    pane.text("  - first", now);
+    pane.key(Some(&KeyName::Enter), shift, None, false, now);
+    assert_eq!(pane.composer.text(), "  - first\n  - ");
+    pane.key(Some(&KeyName::Enter), shift, None, false, now);
+    assert_eq!(pane.composer.text(), "  - first\n  ");
+
+    // Star list.
+    pane.composer.clear_draft();
+    pane.text("* alpha", now);
+    pane.key(Some(&KeyName::Enter), shift, None, false, now);
+    assert_eq!(pane.composer.text(), "* alpha\n* ");
+
+    // Numbered list increments and keeps indent.
+    pane.composer.clear_draft();
+    pane.text("\t9. nine", now);
+    pane.key(Some(&KeyName::Enter), shift, None, false, now);
+    assert_eq!(pane.composer.text(), "\t9. nine\n\t10. ");
+
+    // Inside a fenced code block, Shift+Enter inserts a plain newline without continuing the list.
+    pane.composer.clear_draft();
+    pane.text("```md\n- inside fence", now);
+    pane.key(Some(&KeyName::Enter), shift, None, false, now);
+    assert_eq!(pane.composer.text(), "```md\n- inside fence\n");
+
+    // After closing the fence, list continuation works again.
+    pane.text("```\n- outside", now);
+    pane.key(Some(&KeyName::Enter), shift, None, false, now);
+    assert_eq!(pane.composer.text(), "```md\n- inside fence\n```\n- outside\n- ");
+}
