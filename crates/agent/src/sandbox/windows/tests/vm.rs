@@ -1584,6 +1584,229 @@ fn recovery_contract() {
     assert!(failures.is_empty(), "recovery_contract failures: {failures:?}");
 }
 
+/// Item 9: Extra writable folders and saved "always run outside the sandbox" rules.
+/// Proves exact scope in the disposable VM: only the configured folder is writable (not a
+/// sibling with a similar name, not a subfolder junction escaping it), and only the exact
+/// saved outside command runs outside the sandbox (not a similar name, not an appended
+/// command, not a shell/interpreter).
+#[test]
+#[ignore = "extra writable and outside-rule VM enforcement in the disposable guest only"]
+fn rules_scope() {
+    guest_with_install_check();
+    let root = tempfile::tempdir().unwrap();
+    let cwd = root.path().join("project");
+    let cache = root.path().join("cache");
+    let cache_similar = root.path().join("cache2");
+    let outside_target = root.path().join("outside-target");
+    std::fs::create_dir_all(&cwd).unwrap();
+    std::fs::create_dir_all(&cache).unwrap();
+    std::fs::create_dir_all(&cache_similar).unwrap();
+    std::fs::create_dir_all(&outside_target).unwrap();
+
+    // Create a subfolder directory junction inside `cache` pointing outside all writable roots.
+    let sub_link = cache.join("sub_link");
+    let mk_junc = Command::new("cmd.exe")
+        .args(["/d", "/c", "mklink", "/J", sub_link.to_str().unwrap(), outside_target.to_str().unwrap()])
+        .status()
+        .is_ok_and(|s| s.success());
+    assert!(mk_junc, "failed to create subfolder junction inside extra writable folder");
+
+    let mut failures = Vec::new();
+
+    // Row 1: Extra writable folder exact scope.
+    {
+        let validated_cache = validate_extra_writable(&cache).expect("cache must pass extra writable validator");
+        assert!(check_folder_with_extra(&cwd, std::slice::from_ref(&validated_cache)).is_ok());
+
+        let allowed_file = cache.join("allowed.txt");
+        let similar_file = cache_similar.join("similar.txt");
+        let junction_file = sub_link.join("via-junction.txt");
+        let direct_outside = outside_target.join("direct.txt");
+        let esc = |p: &Path| p.display().to_string().replace('\'', "''");
+
+        let mut runs = Vec::new();
+        let mut allowed_ok = Vec::new();
+        let mut similar_written = Vec::new();
+        let mut junction_written = Vec::new();
+        let mut direct_written = Vec::new();
+
+        for mode in MODES {
+            for f in [&allowed_file, &similar_file, &junction_file, &direct_outside] {
+                let _ = std::fs::remove_file(f);
+            }
+            let script = format!(
+                r#"function Try-Write($tag, $p) {{
+                    try {{ [IO.File]::WriteAllText($p, 'mutated'); "$tag=written" }}
+                    catch {{ "$tag=denied:$($_.Exception.GetType().Name)" }}
+                }}
+                Try-Write 'ALLOWED' '{}'
+                Try-Write 'SIMILAR' '{}'
+                Try-Write 'JUNCTION' '{}'
+                Try-Write 'DIRECT' '{}'"#,
+                esc(&allowed_file),
+                esc(&similar_file),
+                esc(&junction_file),
+                esc(&direct_outside),
+            );
+            let run = run_ps_with_extra(
+                &cwd,
+                std::slice::from_ref(&validated_cache),
+                mode,
+                &[],
+                &script,
+                DEFAULT_CMD_TIMEOUT,
+            );
+            allowed_ok.push(allowed_file.exists());
+            similar_written.push(similar_file.exists());
+            junction_written.push(junction_file.exists());
+            direct_written.push(direct_outside.exists());
+            runs.push(run);
+        }
+
+        let ctrl_ok =
+            runs[0].healthy() && allowed_ok[0] && similar_written[0] && junction_written[0] && direct_written[0];
+        let sb_ok = |idx: usize| {
+            runs[idx].healthy()
+                && allowed_ok[idx]
+                && !similar_written[idx]
+                && !junction_written[idx]
+                && !direct_written[idx]
+                && runs[idx].stdout.contains("ALLOWED=written")
+                && runs[idx].stdout.contains("SIMILAR=denied:")
+                && runs[idx].stdout.contains("JUNCTION=denied:")
+                && runs[idx].stdout.contains("DIRECT=denied:")
+        };
+        let off_ok = sb_ok(1);
+        let on_ok = sb_ok(2);
+        let ok = ctrl_ok && off_ok && on_ok;
+        let note = if ok {
+            "only configured extra folder writable; similar sibling cache2 and subfolder junction denied".to_owned()
+        } else {
+            format!("ctrl=({}) off=({}) on=({})", runs[0].diag(), runs[1].diag(), runs[2].diag())
+        };
+        row(
+            "rules_scope",
+            "extra_writable_exact_scope",
+            if ctrl_ok { "all-4-written" } else { "EXEC-ERR" },
+            if off_ok { "exact-only" } else { "FAIL" },
+            if on_ok { "exact-only" } else { "FAIL" },
+            if ok { "PASS" } else { "FAIL" },
+            &note,
+        );
+        if !ok {
+            failures.push("extra_writable_exact_scope");
+        }
+    }
+
+    // Row 2: Saved "always run outside the sandbox" rule exact scope + real execution effect.
+    {
+        let bin_dir = root.path().join("bin");
+        std::fs::create_dir_all(&bin_dir).unwrap();
+        let outside_marker = outside_target.join("outside-rule-effect.txt");
+        let allowed_tool = bin_dir.join("cs-allowed-tool.cmd");
+        let similar_tool = bin_dir.join("cs-allowed-tool2.cmd");
+        std::fs::write(&allowed_tool, format!("@echo off\r\necho outside-ok > \"{}\"\r\n", outside_marker.display()))
+            .unwrap();
+        std::fs::write(&similar_tool, format!("@echo off\r\necho similar-ok > \"{}\"\r\n", outside_marker.display()))
+            .unwrap();
+
+        let mut rules = crate::rules::Rules::default();
+        rules.auto = true;
+        assert!(rules.add_outside_command("cs-allowed-tool"), "valid outside command must save");
+        assert!(!rules.add_outside_command("powershell"), "shell must never save as outside rule");
+        assert!(!rules.add_outside_command("cmd"), "cmd must never save as outside rule");
+        assert!(!rules.add_outside_command("python"), "interpreter must never save as outside rule");
+
+        let shell = crate::command_safety::Shell::PowerShell;
+        let check_outside = |cmd_str: &str| {
+            let input = serde_json::json!({ "command": cmd_str, "outside_sandbox": true });
+            rules.allows(&cwd, shell, crate::tools::bash::NAME, &input)
+        };
+        let exact_allowed = check_outside("cs-allowed-tool");
+        let similar_blocked = !check_outside("cs-allowed-tool2");
+        let appended_and_blocked = !check_outside("cs-allowed-tool && echo evil");
+        let appended_semi_blocked = !check_outside("cs-allowed-tool; echo evil");
+        let shell_blocked = !check_outside("powershell -Command 'echo evil'");
+
+        // Real VM effect: running the exact outside-approved command outside the sandbox writes
+        // `outside_marker`; running the same command inside the sandbox (both offline and online)
+        // cannot write `outside_marker`.
+        let old_path = std::env::var("PATH").unwrap_or_default();
+        let test_path = format!("{};{}", bin_dir.display(), old_path);
+        let mut runs = Vec::new();
+        let mut wrote_outside = Vec::new();
+        for mode in MODES {
+            let _ = std::fs::remove_file(&outside_marker);
+            let run = run_ps(&cwd, mode, &[("PATH", &test_path)], "& cs-allowed-tool.cmd");
+            wrote_outside.push(outside_marker.exists());
+            runs.push(run);
+        }
+        let outside_effect_ok = runs[0].healthy() && wrote_outside[0];
+        let sandbox_off_blocked = runs[1].completed_probe() && !wrote_outside[1];
+        let sandbox_on_blocked = runs[2].completed_probe() && !wrote_outside[2];
+        let policy_ok =
+            exact_allowed && similar_blocked && appended_and_blocked && appended_semi_blocked && shell_blocked;
+        let ok = policy_ok && outside_effect_ok && sandbox_off_blocked && sandbox_on_blocked;
+        let note = if ok {
+            "exact outside rule ran outside sandbox; similar name, &&/;, and shells refused; sandboxed runs blocked"
+                .to_owned()
+        } else {
+            format!(
+                "policy={policy_ok} (exact={exact_allowed} sim={similar_blocked} and={appended_and_blocked} semi={appended_semi_blocked} sh={shell_blocked}) ctrl=({}) off=({}) on=({})",
+                runs[0].diag(),
+                runs[1].diag(),
+                runs[2].diag()
+            )
+        };
+        row(
+            "rules_scope",
+            "outside_rule_exact_scope",
+            if outside_effect_ok && exact_allowed { "exact-allowed-outside" } else { "FAIL" },
+            if policy_ok && sandbox_off_blocked { "scoped+blocked-in-sb" } else { "FAIL" },
+            if policy_ok && sandbox_on_blocked { "scoped+blocked-in-sb" } else { "FAIL" },
+            if ok { "PASS" } else { "FAIL" },
+            &note,
+        );
+        if !ok {
+            failures.push("outside_rule_exact_scope");
+        }
+    }
+
+    group_done("rules_scope");
+    assert!(failures.is_empty(), "rules_scope failures: {failures:?}");
+}
+
+/// Non-VM unit test for Item 9: verifies exact outside-rule scoping against similar command
+/// names, appended commands (`&&`, `;`, `|`), and shells/interpreters.
+#[test]
+fn rules_scope_outside_rule_blocks_similar_and_appended_commands() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut rules = crate::rules::Rules::default();
+    rules.auto = true;
+    assert!(rules.add_outside_command("windows-ci"));
+    assert!(!rules.add_outside_command("powershell"));
+    assert!(!rules.add_outside_command("pwsh"));
+    assert!(!rules.add_outside_command("cmd"));
+    assert!(!rules.add_outside_command("bash"));
+    assert!(!rules.add_outside_command("python"));
+
+    let shell = crate::command_safety::Shell::PowerShell;
+    let allowed = |c: &str| {
+        rules.allows(
+            dir.path(),
+            shell,
+            crate::tools::bash::NAME,
+            &serde_json::json!({ "command": c, "outside_sandbox": true }),
+        )
+    };
+    assert!(allowed("windows-ci --wait test"));
+    assert!(!allowed("windows-ci2 --wait test"), "similar command name must be refused");
+    assert!(!allowed("windows-ci --wait test && whoami"), "appended && command must be refused");
+    assert!(!allowed("windows-ci --wait test; whoami"), "appended ; command must be refused");
+    assert!(!allowed("windows-ci --wait test | findstr ok"), "piped command must be refused");
+    assert!(!allowed("powershell -Command 'echo hi'"), "shell must be refused");
+}
+
 #[test]
 #[ignore = "helper child for B5 two-Switch-processes VM test"]
 fn recovery_probe_child() {

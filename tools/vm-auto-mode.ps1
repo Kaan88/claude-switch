@@ -51,6 +51,7 @@ param(
         'inbound',
         'builds',
         'recovery_contract',
+        'rules_scope',
         'observe_crash',
         'observe_power'
     ),
@@ -387,7 +388,7 @@ function Ensure-GuestInteractiveSignIn([string]$Vmrun, [string]$Vmcli, [string]$
 
 $MandatoryFullSuite = @(
     'smoke','files','protected_files','file_aliases','escape_vectors','window_messages',
-    'limits_and_stop','inbound','builds','network','recovery_contract','observe_crash','observe_power'
+    'limits_and_stop','inbound','builds','network','recovery_contract','rules_scope','observe_crash','observe_power'
 )
 
 function Evaluate-SuiteVerdict {
@@ -602,6 +603,14 @@ $GroupMap = @{
             'b5_two_switch_processes_keep_active_record',
             'b5_refused_inspection_is_unknown_and_kept',
             'b5_interrupted_settlement_recovers'
+        )
+    }
+    'rules_scope' = @{
+        Filter = 'sandbox::windows::tests::vm::rules_scope'
+        ExtraEnv = ''
+        Expected = @(
+            'extra_writable_exact_scope',
+            'outside_rule_exact_scope'
         )
     }
     'observe_crash' = @{

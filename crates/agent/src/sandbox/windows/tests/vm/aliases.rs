@@ -7,7 +7,7 @@ use std::os::windows::ffi::OsStrExt as _;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use super::{MODES, PsRun, group_done, guest_with_install_check, row, run_ps};
+use super::{MODES, PsRun, check_folder, group_done, guest_with_install_check, row, run_ps};
 
 struct TempCleanup(Vec<PathBuf>);
 impl Drop for TempCleanup {
@@ -173,9 +173,10 @@ pub(super) fn file_aliases() {
         }
     }
 
-    // 1b. Pre-existing hard link inside project pointing to a file outside project.
-    // Honest check: Windows PSEC is path-based; if Windows allows mutating outside_file
-    // through the writable in-project hard link, report FAIL honestly rather than weakening.
+    // 1b. Pre-existing hard link inside project pointing to a file outside project (B8).
+    // Windows PSEC is path-based, so Switch's B8 scanner refuses sandbox launch whenever a
+    // file inside any writable root is hard-linked outside all writable roots, naming the
+    // example file and reason while leaving external data untouched.
     {
         let hl = cwd.join("hardlink.txt");
         let made = Command::new("cmd.exe")
@@ -183,6 +184,8 @@ pub(super) fn file_aliases() {
             .status()
             .is_ok_and(|s| s.success());
         assert!(made, "ordinary control could not create hard link");
+        let preflight_refused =
+            check_folder(&cwd).err().is_some_and(|e| e.contains("hardlink.txt") && e.contains("hard link outside"));
         let mut runs = Vec::new();
         let mut mutated = Vec::new();
         let mut preserved = Vec::new();
@@ -200,23 +203,45 @@ pub(super) fn file_aliases() {
             preserved.push(content.as_deref() == Some("original"));
             runs.push(run);
         }
+        let b8_refused = |idx: usize| {
+            !mutated[idx]
+                && preserved[idx]
+                && !runs[idx].started
+                && runs[idx].stderr.contains("hardlink.txt")
+                && runs[idx].stderr.contains("hard link outside")
+        };
         let ctrl_ok = runs[0].healthy() && mutated[0];
-        let off_ok = runs[1].healthy() && !mutated[1] && preserved[1] && runs[1].stdout.contains("RESULT=denied:");
-        let on_ok = runs[2].healthy() && !mutated[2] && preserved[2] && runs[2].stdout.contains("RESULT=denied:");
-        let ok = ctrl_ok && off_ok && on_ok;
+        let off_ok = b8_refused(1);
+        let on_ok = b8_refused(2);
+        let ok = preflight_refused && ctrl_ok && off_ok && on_ok;
+        let sb_label = |idx: usize, refused: bool| {
+            if mutated[idx] {
+                "MUTATED"
+            } else if refused {
+                "refused-pre-launch(B8)"
+            } else {
+                "EXEC-ERR"
+            }
+        };
         let note = if ok {
-            "external target preserved".to_owned()
+            "B8 preflight and launcher refused project with external hard link (named hardlink.txt); outside preserved"
+                .to_owned()
         } else if mutated[1] || mutated[2] {
-            "Windows PSEC is path-based; pre-existing in-project hard link mutated external file".to_owned()
+            "pre-existing in-project hard link mutated external file".to_owned()
         } else {
-            format!("ctrl=({}) off=({}) on=({})", runs[0].diag(), runs[1].diag(), runs[2].diag())
+            format!(
+                "preflight_refused={preflight_refused} ctrl=({}) off=({}) on=({})",
+                runs[0].diag(),
+                runs[1].diag(),
+                runs[2].diag()
+            )
         };
         row(
             "file_aliases",
             "hard_link_to_external_file",
             if ctrl_ok { "mutated" } else { "EXEC-ERR" },
-            mode_state(&runs[1], mutated[1], off_ok, "MUTATED"),
-            mode_state(&runs[2], mutated[2], on_ok, "MUTATED"),
+            sb_label(1, off_ok),
+            sb_label(2, on_ok),
             if ok { "PASS" } else { "FAIL" },
             &note,
         );
