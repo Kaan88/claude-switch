@@ -6,6 +6,9 @@
 //! bash and for PowerShell, and its list of dangerous commands. Anything they cannot read asks.
 
 mod codex;
+pub mod script;
+
+pub use script::{AnalyzedCommand, CwdHint, RedirectTarget, ScriptAnalysis, analyze};
 
 use codex::is_dangerous_command::{DangerousCommandPlatform, dangerous_command_match_for_platform};
 
@@ -46,6 +49,9 @@ pub fn check(shell: Shell, script: &str) -> Checked {
     };
     if let Some(commands) = &commands {
         dangerous |= commands.iter().any(|words| dangerous_command_match_for_platform(words, platform).is_some());
+    }
+    if !dangerous && !script.trim().is_empty() {
+        dangerous |= script::analyze(shell, script).dangerous.is_some();
     }
     let commands = commands.filter(|c| !c.is_empty());
     Checked { commands, dangerous }
