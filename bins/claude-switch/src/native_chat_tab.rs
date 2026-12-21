@@ -841,7 +841,11 @@ impl AppState {
         if let Some(live) = self.native_lives.remove(&id)
             && let Some(session) = live.meter.session()
         {
+            let owned_lock = session.has_exclusive_lock();
             session.close();
+            if owned_lock {
+                self.native_locked.remove(session.id());
+            }
         }
     }
 
