@@ -781,26 +781,72 @@ impl AppState {
         saved: Option<PathBuf>,
         delete: Option<(String, crate::auto_handover::Stamp)>,
     ) -> Result<u64, String> {
-        let preset = target.map(|(endpoint, model)| NativeTab {
+        let (endpoint, model) = match target {
+            Some(pair) => pair,
+            None => default_model(self).ok_or("No endpoint of Settings › Native agent has a model read.")?,
+        };
+        let new_id = crate::opencode_chat::new_session_id();
+        let preset = NativeTab {
             scheduled: None,
-            session: crate::opencode_chat::new_session_id(),
+            session: new_id.clone(),
             endpoint,
             model,
             edits: false,
             effort: None,
             auto: false,
             network: false,
-        });
-        let id = self.open_native_agent_tab(&session.cwd, preset, Some(text.into()))?;
+        };
+        // Carry any goal from the source session (open native tab, open Claude tab, or marks)
+        // onto the new native tab before `native_pane` reads `marks.goal(&new_id)`.
+        let carried_goal = self
+            .native_tab_of(&session.id)
+            .and_then(|t| self.native_goal(t.id))
+            .filter(|g| !g.is_empty())
+            .or_else(|| {
+                self.tabs.list.iter().find_map(|t| {
+                    t.goal.as_ref().filter(|g| g.session.eq_ignore_ascii_case(&session.id)).map(|g| g.text.clone())
+                })
+            })
+            .or_else(|| self.marks.goal(&session.id).map(str::to_owned));
+        let staged_goal = carried_goal.as_deref().is_some_and(|g| self.marks.set_native_goal(&new_id, g));
+        let id = match self.open_native_agent_tab(&session.cwd, Some(preset), Some(text.into())) {
+            Ok(id) => id,
+            Err(e) => {
+                if staged_goal {
+                    self.marks.clear_goal(&new_id);
+                }
+                return Err(e);
+            }
+        };
         if let Some(pane) = self.tabs.get_mut(id).and_then(|t| t.opencode_chat.as_mut()) {
             pane.arm_handover();
+        }
+        if staged_goal {
+            if let Some(t) = self.tabs.get_mut(id) {
+                t.native_goal_ring = Some(false);
+            }
+            let cleared_source = self.marks.clear_goal(&session.id);
+            if let Some(src_native_id) = self.native_tab_of(&session.id).filter(|t| t.id != id).map(|t| t.id) {
+                if let Some(live) = self.native_lives.get(&src_native_id) {
+                    *live.meter.goal.lock().unwrap() = None;
+                }
+                if let Some(t) = self.tabs.get_mut(src_native_id) {
+                    t.native_goal_ring = None;
+                }
+            }
+            for t in &mut self.tabs.list {
+                if t.goal.as_ref().is_some_and(|g| g.session.eq_ignore_ascii_case(&session.id)) {
+                    t.goal = None;
+                }
+            }
+            if (staged_goal || cleared_source) && !self.marks_read_only {
+                self.save_marks();
+            }
         }
         if let Some(source) = self.tabs.by_any_session(&session.id, |t| t.id != id).map(|t| t.id) {
             self.tabs.place_after(id, source);
         }
-        if let Some(new_id) = self.tabs.get(id).and_then(|t| t.native.as_ref()).map(|n| n.session.clone())
-            && let crate::source::Source::Real(roots) = &self.source
-        {
+        if let crate::source::Source::Real(roots) = &self.source {
             let pin_file = claude_switch_core::config::native_history(roots, &session.cwd, &new_id);
             let from = self.title_of(session).to_owned();
             self.track_native_handover(id, new_id, pin_file, session, &from, new_name, text, saved, delete);

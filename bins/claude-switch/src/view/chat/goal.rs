@@ -1833,15 +1833,20 @@ impl AppState {
         self.goal_next = None;
         let same = |goal: &Goal| goal.session.eq_ignore_ascii_case(old);
         let kept = self.tabs.list.iter().find_map(|tab| tab.goal.as_ref().filter(|goal| same(goal)).cloned());
+        let native_source_tab = self.native_tab_of(old).map(|t| t.id);
+        let native_text = native_source_tab.and_then(|id| self.native_goal(id)).filter(|t| !t.is_empty());
         let carried = match kept {
             Some(goal) => goal.carried(new, handover),
-            // No tab had it (the session was handed over from the list or the command line).
-            None => self.marks.goal(old).and_then(|text| Goal::restored(text, new)),
+            // No Claude tab had it (from a native tab, the list, or the command line).
+            None => native_text.as_deref().or_else(|| self.marks.goal(old)).and_then(|text| Goal::restored(text, new)),
         };
         for tab in &mut self.tabs.list {
             if tab.goal.as_ref().is_some_and(same) {
                 tab.goal = None;
             }
+        }
+        if let Some(src_id) = native_source_tab {
+            self.clear_native_tab_goal(src_id);
         }
         // A goal set for the destination while the handover ran wins over the carried one.
         let mut text = carried.as_ref().map(|goal| goal.text.clone());

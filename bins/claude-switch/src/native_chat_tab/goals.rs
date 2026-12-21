@@ -23,6 +23,16 @@ impl AppState {
         self.native_lives.get(&id).is_some_and(|l| l.meter.goal.lock().unwrap().as_ref().is_some_and(Goal::exhausted))
     }
 
+    /// Clears a native tab's in-memory goal and strip ring (e.g. after carrying it to a handover).
+    pub(crate) fn clear_native_tab_goal(&mut self, id: u64) {
+        if let Some(live) = self.native_lives.get(&id) {
+            *live.meter.goal.lock().unwrap() = None;
+        }
+        if let Some(tab) = self.tabs.get_mut(id) {
+            tab.native_goal_ring = None;
+        }
+    }
+
     fn start_native_goal(&mut self, id: u64, text: &str, fresh: bool) {
         let Some(native) = self.tabs.get(id).and_then(|t| t.native.clone()) else { return };
         let Some(live) = self.native_lives.get(&id) else { return };

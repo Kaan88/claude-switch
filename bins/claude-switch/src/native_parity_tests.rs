@@ -587,6 +587,66 @@ fn native_handover_delete_original_waits_for_confirmation_and_respects_lock() {
     st.close_tab_now(new_tab_id);
 }
 
+#[test]
+fn finding78_handover_dialog_carries_goal_across_native_and_claude() {
+    use crate::compact_dialog::NATIVE;
+    use claude_switch_core::config::{Endpoint, NativeFormat, NativeModel};
+
+    let mut st = AppState::new(Source::Demo, Some(false), Default::default());
+    st.apply_scan(crate::demo::scan(&st.config));
+    st.config.native_agent.endpoints.push(Endpoint {
+        name: "Gateway".into(),
+        base_url: "http://127.0.0.1:9".into(),
+        format: NativeFormat::Anthropic,
+        models: vec![
+            NativeModel { id: "claude-sonnet-4-6".into(), ..Default::default() },
+            NativeModel { id: "gpt-5.4".into(), ..Default::default() },
+        ],
+        ..Default::default()
+    });
+    let native = st.sessions.iter().find(|s| s.is_native()).expect("demo native session").clone();
+    assert!(st.marks.set_native_goal(&native.id, "Ship full native tab parity"));
+    st.open_native_session(&native.cwd, native.id.clone(), native.model.clone()).unwrap();
+    let src_tab = st.native_tab_of(&native.id).expect("source native tab").id;
+    if let Some(t) = st.tabs.get_mut(src_tab) {
+        t.native_goal_ring = Some(true);
+    }
+
+    // 1. Hand over via the dialog to another native model: goal carries to the new native tab and clears the source.
+    st.ask_tab_compact(src_tab, None);
+    let Some(crate::dialogs::Dialog::Compact(mut dialog)) = st.dialog.take() else { panic!() };
+    dialog.enter_preview_for_test("## Goal\n\nShip full native tab parity.".into());
+    let now = Instant::now();
+    assert!(dialog.click(&mut st, now, NATIVE, 0.0));
+    assert!(!dialog.click(&mut st, now, 100 + 1, 0.0));
+    let dst_tab = st.tabs.list[1].id;
+    let dst_id = st.tabs.get(dst_tab).unwrap().native.as_ref().unwrap().session.clone();
+    assert_eq!(st.marks.goal(&dst_id), Some("Ship full native tab parity"));
+    assert_eq!(st.marks.goal(&native.id), None, "source native goal cleared after carry-over");
+    assert_eq!(st.tabs.get(src_tab).unwrap().native_goal_ring, None);
+    assert_eq!(st.tabs.get(dst_tab).unwrap().native_goal_ring, Some(false));
+
+    // 2. Carrying a goal from a native tab to a Claude Code tab transfers marks and clears the native tab ring.
+    let claude_id = "11111111-2222-4333-8444-555555555555";
+    let claude_tab = st.tabs.open(
+        crate::tabs::NewTab {
+            label: "Claude".into(),
+            color: [200, 100, 50],
+            session: Some(claude_id.into()),
+            account: Some("main".into()),
+        },
+        crate::term::Term::empty(st.grid),
+    );
+    st.carry_goal(&dst_id, claude_id, claude_tab, None);
+    assert_eq!(st.marks.goal(claude_id), Some("Ship full native tab parity"));
+    assert_eq!(st.marks.goal(&dst_id), None);
+    assert_eq!(st.tabs.get(dst_tab).unwrap().native_goal_ring, None);
+    assert_eq!(
+        st.tabs.get(claude_tab).and_then(|t| t.goal.as_ref()).map(|g| g.text.as_str()),
+        Some("Ship full native tab parity")
+    );
+}
+
 fn write_bmp_png(path: &Path, bmp: &Bitmap) {
     let mut rgba = Vec::with_capacity(bmp.pixels.len());
     for px in bmp.pixels.as_chunks::<4>().0 {
