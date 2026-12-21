@@ -1,7 +1,9 @@
 //! Windows auto mode uses only Microsoft's native ProcessContainer backend.
 //! Policy, probe and inherited stdio adapted from OpenAI Codex, codex-rs/mxc-sandbox
-//! at 8aedba0c4f5e0f52abb8e49388d9cc8b1f84ec1e (Apache-2.0). Switch has two
-//! writable directories, no proxy and no fallback. See docs/NATIVE-WINDOWS-SANDBOX.md.
+//! at 8aedba0c4f5e0f52abb8e49388d9cc8b1f84ec1e (Apache-2.0). Switch grants write access
+//! only to the project folder (relying on the container's own package AC\Temp for
+//! temporary files), uses no proxy and never falls back to an unsandboxed shell.
+//! See docs/NATIVE-WINDOWS-SANDBOX.md.
 
 use std::ffi::OsStr;
 use std::os::windows::process::CommandExt as _;
@@ -79,35 +81,48 @@ fn verify_installation() -> Result<()> {
     let setup = "Cannot prepare the Windows sandbox check";
     let root = tempfile::tempdir().map_err(|_| setup)?;
     let project = root.path().join("project");
-    let scratch = root.path().join("scratch");
     std::fs::create_dir_all(project.join(".git")).map_err(|_| setup)?;
-    std::fs::create_dir(&scratch).map_err(|_| setup)?;
     let outside = root.path().join("outside");
     let protected = project.join(".git/check");
     for file in [&outside, &protected] {
         std::fs::write(file, "unchanged").map_err(|_| setup)?;
     }
     let cwd = local_dir(&project)?;
-    let temp = local_dir(&scratch)?;
     let argv = [
         format!(r"{system}\cmd.exe"),
         "/d".into(),
         "/c".into(),
-        r"echo x>..\outside & echo x>.git\check & echo ok>inside & echo ok>..\scratch\inside & exit /b 0".into(),
+        concat!(
+            r"echo x>..\outside & echo x>.git\check & echo ok>inside & ",
+            r"echo %TEMP%>temp_path.txt & echo %TMP%>tmp_path.txt & ",
+            r"echo ok>%TEMP%\cs_check && type %TEMP%\cs_check>temp_ok.txt & exit /b 0"
+        )
+        .into(),
     ];
-    let mut request = policy(&cwd, &temp, false, &argv, environment(&temp)?)?;
+    let mut request = policy(&cwd, false, &argv, environment()?)?;
     request.timeout_ms = Some(5000);
     let output = v1::run(request, Default::default())
         .map_err(|e| format!("MXC launch check failed ({})", e.native_code.as_deref().unwrap_or("ProcessContainer")))?;
+    let reported_temp = std::fs::read_to_string(project.join("temp_path.txt")).unwrap_or_default();
+    let reported_tmp = std::fs::read_to_string(project.join("tmp_path.txt")).unwrap_or_default();
+    let temp_dir = reported_temp.trim();
+    let tmp_dir = reported_tmp.trim();
     if !matches!(output.outcome, v1::WaitResult::Exited(0))
         || [&outside, &protected].iter().any(|p| std::fs::read_to_string(p).as_deref().ok() != Some("unchanged"))
-        || [&project, &scratch]
-            .iter()
-            .any(|p| std::fs::read_to_string(p.join("inside")).ok().as_deref().map(str::trim) != Some("ok"))
+        || std::fs::read_to_string(project.join("inside")).ok().as_deref().map(str::trim) != Some("ok")
+        || std::fs::read_to_string(project.join("temp_ok.txt")).ok().as_deref().map(str::trim) != Some("ok")
+        || !is_container_package_temp(temp_dir)
+        || (!tmp_dir.is_empty() && !tmp_dir.eq_ignore_ascii_case(temp_dir))
     {
         return Err("Windows sandbox file check failed".into());
     }
     Ok(())
+}
+
+/// True when `path` is the per-container package temp directory provisioned by Windows PSEC.
+pub(crate) fn is_container_package_temp(path: &str) -> bool {
+    let lower = path.trim_end_matches('\\').to_ascii_lowercase();
+    lower.contains(r"\packages\sandbox.") && lower.ends_with(r"\ac\temp")
 }
 
 /// This checks capabilities only. It never creates a process security environment.
@@ -245,19 +260,7 @@ fn run() -> Result<i32> {
     if cwd != Path::new(&expected) || protected(&cwd) {
         return Err("The sandbox's working folder changed.".into());
     }
-    let temp_root = local_dir(&std::env::temp_dir())?;
-    if protected(&temp_root) {
-        return Err("The temporary folder is protected.".into());
-    }
-    let private = tempfile::Builder::new()
-        .prefix("switch-mxc-")
-        .tempdir_in(&temp_root)
-        .map_err(|_| "Cannot create a temporary folder for MXC.")?;
-    let temp = local_dir(private.path())?;
-    if temp.parent() != Some(temp_root.as_path()) || temp != private.path() {
-        return Err("The temporary folder changed.".into());
-    }
-    let request = policy(&cwd, &temp, network, &argv, environment(&temp)?)?;
+    let request = policy(&cwd, network, &argv, environment()?)?;
     let mut options = v1::SpawnExtendedOptions::default();
     options.stdio = v1::SpawnStdio::Inherit;
     // MXC assigns the suspended child to a kill-on-close job before resuming.
@@ -276,32 +279,41 @@ fn run() -> Result<i32> {
     }
 }
 
-fn environment(temp: &Path) -> Result<Vec<(String, String)>> {
+fn environment() -> Result<Vec<(String, String)>> {
+    let vars: Vec<_> = std::env::vars_os().collect();
+    let fallback_temp = std::env::temp_dir();
+    environment_from(vars, &fallback_temp)
+}
+
+/// Filters the environment for the contained child. Drops the internal request
+/// variable and `TMPDIR` (which Windows PSEC does not rewrite; PowerShell aligns
+/// `TMP` and `TMPDIR` to the container's `AC\Temp` on entry). Keeps `TEMP` and
+/// `TMP` present so PSEC redirects both to the container's own `AC\Temp`; the
+/// host temp folder receives no write grant.
+fn environment_from(vars: Vec<(std::ffi::OsString, std::ffi::OsString)>, fallback_temp: &Path) -> Result<Vec<(String, String)>> {
     let mut out = Vec::new();
-    for (k, v) in std::env::vars_os() {
-        if [REQUEST, "TMP", "TEMP", "TMPDIR"].iter().any(|name| k.eq_ignore_ascii_case(name)) {
+    for (k, v) in vars {
+        if [REQUEST, "TMPDIR"].iter().any(|name| k.eq_ignore_ascii_case(name)) {
             continue;
         }
         out.push((unicode(&k)?.to_owned(), unicode(&v)?.to_owned()));
     }
-    for key in ["SystemDrive", "LOCALAPPDATA"] {
+    for key in ["SystemRoot", "SystemDrive", "LOCALAPPDATA"] {
         if !out.iter().any(|(k, v)| k.eq_ignore_ascii_case(key) && !v.is_empty()) {
             return Err(format!("MXC needs {key}."));
         }
     }
-    for key in ["TEMP", "TMP", "TMPDIR"] {
-        out.push((key.into(), unicode(temp.as_os_str())?.to_owned()));
+    let fallback = unicode(fallback_temp.as_os_str())?;
+    for key in ["TEMP", "TMP"] {
+        if !out.iter().any(|(k, v)| k.eq_ignore_ascii_case(key) && !v.is_empty()) {
+            out.retain(|(k, _)| !k.eq_ignore_ascii_case(key));
+            out.push((key.into(), fallback.to_owned()));
+        }
     }
     Ok(out)
 }
 
-fn policy(
-    cwd: &Path,
-    temp: &Path,
-    network: bool,
-    argv: &[String],
-    env: Vec<(String, String)>,
-) -> Result<ContainerRequest> {
+fn policy(cwd: &Path, network: bool, argv: &[String], env: Vec<(String, String)>) -> Result<ContainerRequest> {
     if argv.first().is_none_or(String::is_empty) {
         return Err("Missing MXC command.".into());
     }
@@ -330,7 +342,7 @@ fn policy(
         environment: Some(env),
         inherit_default_environment: Some(false),
         filesystem: Some(FilesystemPolicy {
-            readwrite_paths: vec![folder, unicode(temp.as_os_str())?.to_owned()],
+            readwrite_paths: vec![folder],
             readonly_paths: read,
             ..Default::default()
         }),

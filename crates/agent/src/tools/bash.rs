@@ -190,10 +190,13 @@ pub(crate) fn shell(command: &str) -> Command {
     {
         let program = if which("pwsh.exe") { "pwsh.exe" } else { "powershell.exe" };
         let mut c = Command::new(program);
+        // Windows PSEC redirects TEMP to the container's private AC\Temp folder; align TMP and
+        // TMPDIR to the exact same path so every child tool sees one writable temporary folder.
         let script = format!(
             "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; $OutputEncoding = [System.Text.Encoding]::UTF8\n\
+             if ($env:TEMP -like '*\\Packages\\sandbox.*\\AC\\Temp') {{ $env:TMP = $env:TEMP; $env:TMPDIR = $env:TEMP }}\n\
              {command}\n\
-            $succeeded = $?\n\
+             $succeeded = $?\n\
              if ($null -ne $LASTEXITCODE -and $LASTEXITCODE -ne 0) {{ exit $LASTEXITCODE }}\n\
              if (!$succeeded) {{ exit 1 }}"
         );

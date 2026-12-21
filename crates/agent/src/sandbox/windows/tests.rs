@@ -32,15 +32,15 @@ fn disabled_rollout_refuses_even_the_launcher_entry_point() {
 #[test]
 fn native_policy_is_explicit() {
     let cwd = Path::new(r"C:\work space");
-    let temp = Path::new(r"C:\private");
     let args = ["powershell.exe".into(), "-Command".into(), "echo 'a b'".into()];
     for network in [false, true] {
-        let r = policy(cwd, temp, network, &args, vec![("TEMP".into(), r"C:\private".into())]).unwrap();
+        let r = policy(cwd, network, &args, vec![("TEMP".into(), r"C:\Users\u\AppData\Local\Temp".into())]).unwrap();
         assert!(matches!(r.containment, Containment::ProcessContainer(_)));
         assert_eq!(r.inherit_default_environment, Some(false));
         assert_eq!(r.command, r#"powershell.exe -Command "echo 'a b'""#);
         let fs = r.filesystem.unwrap();
-        assert_eq!(fs.readwrite_paths, [r"C:\work space", r"C:\private"]);
+        // Only the project folder gets an explicit write grant; temporary files use the container's AC\Temp.
+        assert_eq!(fs.readwrite_paths, [r"C:\work space"]);
         for name in [".git", ".claude", ".mcp.json"] {
             assert!(fs.readonly_paths.contains(&format!(r"C:\work space\{name}")));
         }
@@ -53,7 +53,35 @@ fn native_policy_is_explicit() {
     }
     assert!(protected(Path::new(r"C:\work\.Git\hooks")));
     assert!(protected(Path::new(r"C:\work\.Claude\agents")));
-    assert!(policy(cwd, temp, false, &[], vec![]).is_err());
+    assert!(policy(cwd, false, &[], vec![]).is_err());
+}
+
+#[test]
+fn environment_strips_tmpdir_and_request_and_keeps_platform_temp_vars() {
+    use std::ffi::OsString;
+    let base = || {
+        vec![
+            (OsString::from("SystemRoot"), OsString::from(r"C:\Windows")),
+            (OsString::from("SystemDrive"), OsString::from("C:")),
+            (OsString::from("LOCALAPPDATA"), OsString::from(r"C:\Users\u\AppData\Local")),
+            (OsString::from("TMPDIR"), OsString::from(r"C:\host\tmpdir")),
+            (OsString::from(REQUEST), OsString::from("secret")),
+        ]
+    };
+    let env = environment_from(base(), Path::new(r"C:\Users\u\AppData\Local\Temp")).unwrap();
+    assert!(!env.iter().any(|(k, _)| k.eq_ignore_ascii_case("TMPDIR")));
+    assert!(!env.iter().any(|(k, _)| k.eq_ignore_ascii_case(REQUEST)));
+    assert!(env.iter().any(|(k, v)| k == "TEMP" && v == r"C:\Users\u\AppData\Local\Temp"));
+    assert!(env.iter().any(|(k, v)| k == "TMP" && v == r"C:\Users\u\AppData\Local\Temp"));
+
+    for required in ["SystemRoot", "SystemDrive", "LOCALAPPDATA"] {
+        let missing: Vec<_> = base().into_iter().filter(|(k, _)| !k.eq_ignore_ascii_case(required)).collect();
+        assert!(environment_from(missing, Path::new(r"C:\Temp")).is_err(), "missing {required} must fail");
+    }
+
+    assert!(is_container_package_temp(r"C:\Users\u\AppData\Local\Packages\sandbox.abc-123\AC\Temp"));
+    assert!(is_container_package_temp(r"C:\Users\u\AppData\Local\Packages\Sandbox.ABC\AC\Temp\"));
+    assert!(!is_container_package_temp(r"C:\Users\u\AppData\Local\Temp\switch-mxc-123"));
 }
 
 fn test_machine() -> bool {

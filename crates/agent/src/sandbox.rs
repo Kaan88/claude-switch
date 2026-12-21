@@ -30,8 +30,8 @@ impl Sandbox {
     /// The tab's folder and the temporary folders writable.
     pub fn for_folder(cwd: &Path, network: bool) -> Sandbox {
         let mut writable = vec![cwd.to_path_buf()];
-        // MXC creates one private temporary folder in the launcher. Never
-        // substitute the user's temp folder when the project cannot be resolved.
+        // Windows PSEC provides a single per-container AC\Temp directory automatically.
+        // Never grant write access to the user's host temp folder.
         if !cfg!(windows) {
             writable.push(std::env::temp_dir());
         }
