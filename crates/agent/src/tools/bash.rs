@@ -90,7 +90,7 @@ pub async fn run(
     input: &serde_json::Map<String, Value>,
     env_remove: &[String],
 ) -> Output {
-    run_in_step(cx, request_id, input, env_remove, None).await
+    run_in_step(cx, request_id, input, env_remove, None, None).await
 }
 
 pub(crate) async fn run_in_step(
@@ -99,6 +99,7 @@ pub(crate) async fn run_in_step(
     input: &serde_json::Map<String, Value>,
     env_remove: &[String],
     step: Option<&crate::store::Loaded>,
+    cancel: Option<&tokio_util::sync::CancellationToken>,
 ) -> Output {
     let command = string(input, "command").ok_or("command is required.")?.to_string();
     let (cwd, sandbox) = cx.bash_execution(request_id, input)?;
@@ -106,7 +107,7 @@ pub(crate) async fn run_in_step(
     let prepared = prepared(&cwd, &command, env_remove, sandbox.as_ref())?;
     let about = string(input, "description");
     if super::flag(input, "run_in_background") == Some(true) {
-        return cx.shells.start(cx, request_id, &command, about, prepared, sandboxed);
+        return cx.shells.start(cx, request_id, &command, about, prepared, sandboxed, cancel);
     }
     let timeout =
         Duration::from_millis(number(input, "timeout").unwrap_or(DEFAULT_TIMEOUT_MS).clamp(1_000, MAX_TIMEOUT_MS));
@@ -116,7 +117,7 @@ pub(crate) async fn run_in_step(
     let in_time = tokio::time::timeout(timeout, shell.wait()).await.is_ok();
     if !in_time && cx.wake {
         end_on_drop.0 = None;
-        return Ok(cx.shells.take_over(&shell, timeout, super::shells::MOVED_LIMIT, step));
+        return Ok(cx.shells.take_over(&shell, timeout, super::shells::MOVED_LIMIT, step, cancel));
     }
     if !in_time {
         shell.kill();
@@ -259,16 +260,18 @@ pub(crate) mod tree {
     use std::os::unix::process::{CommandExt as _, ExitStatusExt as _};
     use std::process::{Child, Command, ExitStatus};
     use std::sync::Mutex;
+    use std::sync::atomic::{AtomicBool, Ordering};
 
     use crate::orphans::Registration;
 
     /// A process and what it starts: it leads a process group of its own, and ending the group
     /// ends them. The group's number is the process's, which the system gives to nobody else until
     /// the process is reaped; so it is signalled, taken off the helper's list and only then
-    /// reaped, once, under one lock.
+    /// reaped, once, without holding the mutex across the blocking `child.wait()`.
     pub struct Tree {
         pgid: i32,
         owned: Mutex<Option<(Child, Registration)>>,
+        reaped: AtomicBool,
     }
 
     impl Tree {
@@ -282,30 +285,38 @@ pub(crate) mod tree {
             let registration = Registration::new(&mut cmd);
             let mut child = cmd.spawn()?;
             let pipes = super::Pipes::of(&mut child);
-            Ok((Tree { pgid: child.id() as i32, owned: Mutex::new(Some((child, registration))) }, pipes))
+            Ok((
+                Tree {
+                    pgid: child.id() as i32,
+                    owned: Mutex::new(Some((child, registration))),
+                    reaped: AtomicBool::new(false),
+                },
+                pipes,
+            ))
         }
 
         /// Waits for the process, then ends what it left running.
         pub fn wait(&self) -> std::io::Result<i32> {
             loop {
-                {
+                let taken = {
                     let mut owned = self.owned.lock().unwrap();
                     if owned.is_none() {
                         return Err(std::io::Error::other("ended"));
                     }
                     match self.exited() {
-                        Ok(false) => {}
-                        Ok(true) => {
-                            let status =
-                                self.finish(&mut owned).unwrap_or_else(|| Err(std::io::Error::other("ended")))?;
-                            return Ok(status.code().unwrap_or_else(|| 128 + status.signal().unwrap_or(0)));
-                        }
+                        Ok(false) => None,
+                        Ok(true) => self.take_for_finish(&mut owned),
                         Err(e) => {
                             // Reaped behind this program's back: the number may be another's now.
                             *owned = None;
+                            self.reaped.store(true, Ordering::Release);
                             return Err(e);
                         }
                     }
+                };
+                if let Some(taken) = taken {
+                    let status = self.reap(taken)?;
+                    return Ok(status.code().unwrap_or_else(|| 128 + status.signal().unwrap_or(0)));
                 }
                 std::thread::sleep(std::time::Duration::from_millis(20));
             }
@@ -325,22 +336,40 @@ pub(crate) mod tree {
             }
         }
 
+        /// Never blocks on a stuck `end()` reaping the process: once `owned` is taken and not yet
+        /// reaped, returns `false` immediately so close's bounded wait is never defeated.
         pub(crate) fn has_exited(&self) -> bool {
-            self.owned.lock().unwrap().is_none() || self.exited().unwrap_or(true)
+            if self.reaped.load(Ordering::Acquire) {
+                return true;
+            }
+            let owned = self.owned.lock().unwrap();
+            owned.is_some() && self.exited().unwrap_or(true)
         }
 
-        fn finish(&self, owned: &mut Option<(Child, Registration)>) -> Option<std::io::Result<ExitStatus>> {
-            let (mut child, registration) = owned.take()?;
+        fn take_for_finish(&self, owned: &mut Option<(Child, Registration)>) -> Option<(Child, Registration)> {
+            let taken = owned.take()?;
             // SAFETY: the group of a child that is not reaped yet, so the number is still its own.
             unsafe { libc::killpg(self.pgid, libc::SIGKILL) };
+            Some(taken)
+        }
+
+        fn reap(&self, (mut child, registration): (Child, Registration)) -> std::io::Result<ExitStatus> {
             let _ = child.kill();
             drop(registration);
-            Some(child.wait())
+            let res = child.wait();
+            self.reaped.store(true, Ordering::Release);
+            res
         }
 
         /// Ends the process and what it started. Again, or after [`Self::wait`], it does nothing.
         pub fn end(&self) {
-            self.finish(&mut self.owned.lock().unwrap());
+            let taken = {
+                let mut owned = self.owned.lock().unwrap();
+                self.take_for_finish(&mut owned)
+            };
+            if let Some(taken) = taken {
+                let _ = self.reap(taken);
+            }
         }
 
         /// Whether the process still runs, leaving it unreaped.
@@ -394,6 +423,22 @@ pub(crate) mod tree {
             assert!(!tree.owns() && tree.wait().is_err());
             assert_eq!(sh("kill -9 $$").wait().unwrap(), 137);
         }
+
+        #[test]
+        fn taken_unreaped_tree_does_not_block_has_exited() {
+            // Simulate `end()` having taken `owned` and still being stuck inside `child.wait()`:
+            // `has_exited()` and `running()` must return `false` immediately without blocking.
+            let tree = sh("sleep 60");
+            let taken = {
+                let mut owned = tree.owned.lock().unwrap();
+                tree.take_for_finish(&mut owned)
+            };
+            assert!(taken.is_some());
+            assert!(!tree.has_exited(), "unreaped in-flight end must not report draining");
+            assert!(!tree.running());
+            let _ = tree.reap(taken.unwrap());
+            assert!(tree.has_exited(), "once reaped, has_exited reports true");
+        }
     }
 }
 
@@ -404,6 +449,7 @@ pub(crate) mod tree {
     use std::os::windows::process::CommandExt as _;
     use std::process::{Child, Command};
     use std::sync::Mutex;
+    use std::sync::atomic::{AtomicBool, Ordering};
 
     use windows_sys::Win32::Foundation::{HANDLE, INVALID_HANDLE_VALUE};
     use windows_sys::Win32::System::Diagnostics::ToolHelp::{
@@ -422,6 +468,7 @@ pub(crate) mod tree {
     pub struct Tree {
         job: OwnedHandle,
         child: Mutex<Option<Child>>,
+        reaped: AtomicBool,
     }
 
     impl Tree {
@@ -430,7 +477,7 @@ pub(crate) mod tree {
             let mut child = spawn_assigned(cmd, job.as_raw_handle())?;
             start_workload(&mut child, sandboxed)?;
             let pipes = super::Pipes::of(&mut child);
-            Ok((Tree { job, child: Mutex::new(Some(child)) }, pipes))
+            Ok((Tree { job, child: Mutex::new(Some(child)), reaped: AtomicBool::new(false) }, pipes))
         }
 
         /// The VM lifetime fixture records the launcher PID before the tree ends.
@@ -445,6 +492,8 @@ pub(crate) mod tree {
                     let mut slot = self.child.lock().unwrap();
                     let Some(child) = slot.as_mut() else { return Err(std::io::Error::other("ended")) };
                     if let Some(status) = child.try_wait()? {
+                        *slot = None;
+                        self.reaped.store(true, Ordering::Release);
                         return Ok(status.code().unwrap_or(1));
                     }
                 }
@@ -452,16 +501,24 @@ pub(crate) mod tree {
             }
         }
 
+        /// Never blocks on a stuck `end()` reaping the process: `end()` drops the `child` mutex
+        /// before calling `child.wait()`, and while `reaped` is still false this returns `false`.
         pub(crate) fn has_exited(&self) -> bool {
-            self.child.lock().unwrap().as_mut().is_none_or(|child| !matches!(child.try_wait(), Ok(None)))
+            if self.reaped.load(Ordering::Acquire) {
+                return true;
+            }
+            let mut slot = self.child.lock().unwrap();
+            slot.as_mut().is_some_and(|child| !matches!(child.try_wait(), Ok(None)))
         }
 
         pub fn end(&self) {
             // SAFETY: the job handle is valid until drop.
             unsafe { TerminateJobObject(self.job.as_raw_handle(), 1) };
-            if let Some(mut child) = self.child.lock().unwrap().take() {
+            let taken = self.child.lock().unwrap().take();
+            if let Some(mut child) = taken {
                 let _ = child.kill();
                 let _ = child.wait();
+                self.reaped.store(true, Ordering::Release);
             }
         }
 

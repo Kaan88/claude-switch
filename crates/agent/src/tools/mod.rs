@@ -537,10 +537,21 @@ impl ToolProvider<Loaded> for Tools {
             && let Some(env_remove) = &self.shell
         {
             let input = call.arguments.unwrap_or_default();
-            return Ok(match bash::run_in_step(&self.cx, request_id, &input, env_remove, Some(session)).await {
-                Ok(text) => CallToolResult::success(vec![ContentBlock::text(text)]),
-                Err(text) => CallToolResult::error(vec![ContentBlock::text(text)]),
-            });
+            return Ok(
+                match bash::run_in_step(
+                    &self.cx,
+                    request_id,
+                    &input,
+                    env_remove,
+                    Some(session),
+                    Some(emit.cancel_token()),
+                )
+                .await
+                {
+                    Ok(text) => CallToolResult::success(vec![ContentBlock::text(text)]),
+                    Err(text) => CallToolResult::error(vec![ContentBlock::text(text)]),
+                },
+            );
         }
         if call.name.starts_with(crate::mcp::PREFIX)
             && let Some(mcp) = &self.mcp

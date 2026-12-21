@@ -65,6 +65,13 @@ pub struct Shells {
     pub(crate) sealed: Mutex<bool>,
     /// True once a real close has started; late registrations are refused and ended.
     closing: AtomicBool,
+    /// Incremented under `sealed` on each `pause_running()` snapshot: any work spawned before a
+    /// Stop whose `register()` lands after `pause_running()` inherits the pause watermark, while
+    /// new work started by a later automatic round (e.g. a resumed goal) does not.
+    stop_epoch: AtomicU64,
+    /// Launch identities whose prompts were staged-undone; late child registrations for them are
+    /// refused and ended immediately.
+    undone_launches: Mutex<std::collections::HashSet<String>>,
     list: Mutex<Vec<Arc<Background>>>,
     next: AtomicU64,
     /// Told when something starts or ends.
@@ -118,6 +125,8 @@ pub(crate) struct Background {
     transferred_read: AtomicUsize,
     /// Number of saved user submissions required to lift Stop for this run.
     resume_at: AtomicU64,
+    /// `Shells::stop_epoch` when this work was spawned, to detect a Stop racing with `register()`.
+    spawn_epoch: u64,
     started_ms: i64,
     work: Work,
     /// What a call waits for, once that is known: the tool and its input. A bridge `run` that
@@ -352,6 +361,7 @@ impl Background {
             from_child: AtomicBool::new(false),
             transferred_read: AtomicUsize::new(0),
             resume_at: AtomicU64::new(0),
+            spawn_epoch: 0,
             started_ms: now_ms(),
             work,
             waiting: Mutex::new(None),
@@ -748,7 +758,9 @@ pub(crate) fn spawn(
     // Takes the command, and with it the pipe's write ends: only the child holds them now.
     let (tree, _) = tree::Tree::spawn(cmd, sandboxed).map_err(|e| format!("Cannot start the shell: {e}"))?;
     let title = description.map(str::trim).filter(|d| !d.is_empty()).unwrap_or(command).to_owned();
-    let shell = Arc::new(Background::new(title, call, cx.session_id().to_owned(), Work::Command(tree), Some(capture)));
+    let mut bg = Background::new(title, call, cx.session_id().to_owned(), Work::Command(tree), Some(capture));
+    bg.spawn_epoch = cx.shells.stop_epoch.load(Ordering::Acquire);
+    let shell = Arc::new(bg);
     *shell.hide.lock().unwrap() = cx.shells.keeps_out();
     let collect = {
         let shell = shell.clone();
@@ -878,7 +890,9 @@ impl Shells {
         } else {
             Work::Gone { call: false, wait: None }
         };
-        let b = Arc::new(Background::new("work".into(), "launch", String::new(), work, None));
+        let mut bg = Background::new("work".into(), "launch", String::new(), work, None);
+        bg.spawn_epoch = self.stop_epoch.load(Ordering::Acquire);
+        let b = Arc::new(bg);
         *b.hide.lock().unwrap() = self.keeps_out();
         b
     }
@@ -987,6 +1001,7 @@ impl Shells {
             return;
         }
         let resume_at = self.users() + 1;
+        self.stop_epoch.fetch_add(1, Ordering::AcqRel);
         let running: Vec<_> = self.list.lock().unwrap().iter().filter(|b| b.ending().is_none()).cloned().collect();
         for b in running {
             if b.resume_at.swap(resume_at, Ordering::AcqRel) != resume_at || b.capture.is_some() {
@@ -1270,19 +1285,36 @@ impl Shells {
 
     /// Register each execution under its own ID and its launching message,
     /// even when the provider has reused an earlier tool request ID.
-    /// Returns `false` (and ends `shell`) if the ledger is already closing or sealed.
-    fn register(&self, shell: &Arc<Background>, id: String, explicit_launch: Option<String>) -> bool {
+    /// Returns `false` (and ends `shell`) if the ledger is already closing/sealed, the call was
+    /// cancelled (Stop / undo), or a child's launching prompt was already staged-undone.
+    fn register(
+        &self,
+        shell: &Arc<Background>,
+        id: String,
+        explicit_launch: Option<String>,
+        cancel: Option<&CancellationToken>,
+    ) -> bool {
         let gate = self.sealed.lock().unwrap();
-        if *gate || self.is_closing() {
+        if *gate || self.is_closing() || cancel.is_some_and(CancellationToken::is_cancelled) {
+            drop(gate);
+            close_items(vec![shell.clone()], true);
+            return false;
+        }
+        let launch = explicit_launch.or_else(|| self.store.get().and_then(|s| s.launch_message(shell.call())));
+        if shell.from_child.load(Ordering::Acquire)
+            && launch.as_ref().is_some_and(|l| self.undone_launches.lock().unwrap().contains(l))
+        {
             drop(gate);
             close_items(vec![shell.clone()], true);
             return false;
         }
         let _ = shell.id.set(id);
         *shell.hide.lock().unwrap() = self.keeps_out();
-        if let Some(launch) = explicit_launch.or_else(|| self.store.get().and_then(|s| s.launch_message(shell.call())))
-        {
+        if let Some(launch) = launch {
             let _ = shell.launch.set(launch);
+        }
+        if self.stop_epoch.load(Ordering::Acquire) != shell.spawn_epoch {
+            shell.resume_at.fetch_max(self.users() + 1, Ordering::AcqRel);
         }
         self.list.lock().unwrap().push(shell.clone());
         self.save(shell);
@@ -1296,8 +1328,10 @@ impl Shells {
     /// answer that comes before the step's tool responses are saved is kept (`Background::launch`).
     pub(crate) fn agent(self: &Arc<Self>, title: String, call: &str, launch: Option<String>) -> Arc<Background> {
         // Each execution, including a resume, has its own durable work ID.
-        let work = Arc::new(Background::new(title, call, self.session_id(), Work::Agent, None));
-        self.register(&work, format!("agent_{}", uuid::Uuid::new_v4().simple()), launch);
+        let mut bg = Background::new(title, call, self.session_id(), Work::Agent, None);
+        bg.spawn_epoch = self.stop_epoch.load(Ordering::Acquire);
+        let work = Arc::new(bg);
+        self.register(&work, format!("agent_{}", uuid::Uuid::new_v4().simple()), launch, None);
         work
     }
 
@@ -1322,13 +1356,14 @@ impl Shells {
             Work::Gone { call: false, wait: None },
             None,
         ));
-        self.register(&b, id, None);
+        self.register(&b, id, None, None);
         b
     }
 
-    /// Lists the work, giving it its ID. Returns `None` if the session is closing/sealed.
+    /// Lists the work, giving it its ID. Returns `None` if the session is closing/sealed or cancelled.
+    #[cfg(test)]
     fn add(self: &Arc<Self>, shell: &Arc<Background>, limit: Option<Duration>) -> Option<String> {
-        self.add_with_launch(shell, limit, None)
+        self.add_with_launch(shell, limit, None, None)
     }
 
     fn add_with_launch(
@@ -1336,10 +1371,11 @@ impl Shells {
         shell: &Arc<Background>,
         limit: Option<Duration>,
         launch: Option<String>,
+        cancel: Option<&CancellationToken>,
     ) -> Option<String> {
         let kind = if shell.is_call() { "call" } else { "bash" };
         let id = format!("{kind}_{}", self.next.fetch_add(1, Ordering::Relaxed) + 1);
-        if !self.register(shell, id.clone(), launch) {
+        if !self.register(shell, id.clone(), launch, cancel) {
             return None;
         }
         if let Some(limit) = limit {
@@ -1358,6 +1394,7 @@ impl Shells {
     }
 
     /// Starts `command` in the background and answers with its id.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn start(
         self: &Arc<Self>,
         cx: &Context,
@@ -1366,21 +1403,32 @@ impl Shells {
         description: Option<&str>,
         cmd: Command,
         sandboxed: bool,
+        cancel: Option<&CancellationToken>,
     ) -> Output {
         if self.is_closing() || *self.sealed.lock().unwrap() {
             return Err("The session is closed.".into());
+        }
+        if cancel.is_some_and(CancellationToken::is_cancelled) {
+            return Err("The command was stopped.".into());
         }
         let child_info = cx.child_call();
         let (effective_call, explicit_launch, from_child) = match &child_info {
             Some((task_call, launch)) => (task_call.as_str(), launch.clone(), true),
             None => (call, None, false),
         };
+        if from_child && explicit_launch.as_ref().is_some_and(|l| self.undone_launches.lock().unwrap().contains(l)) {
+            return Err("The command was stopped.".into());
+        }
         let shell = spawn(cx, effective_call, command, description, cmd, sandboxed)?;
         if from_child {
             shell.from_child.store(true, Ordering::Release);
         }
-        let Some(id) = self.add_with_launch(&shell, None, explicit_launch) else {
-            return Err("The session is closed.".into());
+        let Some(id) = self.add_with_launch(&shell, None, explicit_launch, cancel) else {
+            return Err(if cancel.is_some_and(CancellationToken::is_cancelled) {
+                "The command was stopped.".into()
+            } else {
+                "The session is closed.".into()
+            });
         };
         let hear = if cx.wake { format!(" {WILL_HEAR}") } else { String::new() };
         Ok(format!("{STARTED}{id}. Read its output with BashOutput and end it with KillShell.{hear}"))
@@ -1393,9 +1441,14 @@ impl Shells {
         waited: Duration,
         limit: Duration,
         step: Option<&crate::store::Loaded>,
+        cancel: Option<&CancellationToken>,
     ) -> String {
-        let Some(id) = self.add(shell, Some(limit)) else {
-            return "The session is closed.".into();
+        let Some(id) = self.add_with_launch(shell, Some(limit), None, cancel) else {
+            return if cancel.is_some_and(CancellationToken::is_cancelled) {
+                "The command was stopped.".into()
+            } else {
+                "The session is closed.".into()
+            };
         };
         let (so_far, range) = if let Some((text, note, to)) = shell.command_preview(0) {
             (output_with_note(text, &note), Some(0..to))
@@ -1434,15 +1487,18 @@ impl Shells {
         Fut: Future<Output = (String, bool)> + Send + 'static,
     {
         let title = crate::news::call_title(&server, &tool, &input);
-        let work = Arc::new(Background::new(
+        let cancel_check = cancel.clone();
+        let mut bg = Background::new(
             title,
             call,
             self.session_id(),
             Work::Call { cancel, server, connection, tool, input },
             None,
-        ));
+        );
+        bg.spawn_epoch = self.stop_epoch.load(Ordering::Acquire);
+        let work = Arc::new(bg);
         *work.hide.lock().unwrap() = self.keeps_out();
-        let Some(id) = self.add(&work, Some(CALL_MOVED_LIMIT)) else {
+        let Some(id) = self.add_with_launch(&work, Some(CALL_MOVED_LIMIT), None, Some(&cancel_check)) else {
             return String::new();
         };
         let shells = Arc::downgrade(self);
@@ -1591,8 +1647,15 @@ impl Shells {
         self.list.lock().unwrap().iter().filter(|b| b.ending().is_none() && !b.draining()).cloned().collect()
     }
 
+    /// Clears remembered undone launch identities when a staged undo is redone.
+    pub(crate) fn clear_undone_launches(&self) {
+        self.undone_launches.lock().unwrap().clear();
+    }
+
     /// Ends running background shells started by subagents whose launching prompt is being undone,
-    /// including commands carried over across a model switch or MCP restart.
+    /// including commands carried over across a model switch or MCP restart. Serializes with
+    /// `register` via `sealed` so a command registering concurrently for an undone launch is
+    /// refused and ended too.
     pub(crate) fn kill_undone_child_shells(&self, undone: &[oi_kit_provider_types::conversation::message::Message]) {
         use oi_kit_provider_types::conversation::message::MessageContent;
         let mut launches = std::collections::HashSet::new();
@@ -1610,6 +1673,10 @@ impl Shells {
         if launches.is_empty() && calls.is_empty() {
             return;
         }
+        let _gate = self.sealed.lock().unwrap();
+        if !launches.is_empty() {
+            self.undone_launches.lock().unwrap().extend(launches.iter().cloned());
+        }
         let doomed: Vec<Arc<Background>> = self
             .list
             .lock()
@@ -1626,6 +1693,7 @@ impl Shells {
             })
             .cloned()
             .collect();
+        drop(_gate);
         if doomed.is_empty() {
             return;
         }
@@ -2239,5 +2307,57 @@ mod tests {
         keys.lock().unwrap().add(&crate::Secret::new("newly-known"));
         let notice = crate::news::message(&[b], false, &Scan::default());
         assert!(notice.as_concat_text().contains("***********..."));
+    }
+
+    #[test]
+    fn register_checks_pause_cancel_and_undone_launch() {
+        use oi_kit_provider_types::conversation::message::Message;
+
+        // 1. Work spawned before Stop (`pause_running`) whose registration lands after Stop
+        //    inherits the pause watermark, while brand-new work spawned after Stop does not.
+        let shells = Arc::new(Shells::default());
+        let racing_with_stop = shells.unlisted_fixture(false);
+        shells.pause_running();
+        assert!(shells.add(&racing_with_stop, None).is_some());
+        assert!(
+            shells.paused(&racing_with_stop),
+            "work spawned before Stop and registered after pause_running must be paused"
+        );
+        let started_after_stop = shells.unlisted_fixture(false);
+        assert!(shells.add(&started_after_stop, None).is_some());
+        assert!(
+            !shells.paused(&started_after_stop),
+            "new work spawned by a later round after Stop must not be falsely paused"
+        );
+
+        // 2. Registering with a cancelled token is refused and ends the item immediately.
+        let cancelled = CancellationToken::new();
+        cancelled.cancel();
+        let doomed = shells.unlisted_fixture(false);
+        assert!(shells.add_with_launch(&doomed, None, None, Some(&cancelled)).is_none());
+        assert!(doomed.killed.load(Ordering::SeqCst), "cancelled registration must kill the item");
+        assert!(shells.find(doomed.id()).is_none() || doomed.id().is_empty());
+
+        // 3. Registering a child command whose launch identity was staged-undone is refused.
+        let mut msg = Message::assistant()
+            .with_generated_id_if_missing()
+            .with_tool_request("t_undone", Ok(rmcp::model::CallToolRequestParams::new("Task")));
+        crate::news::mark_launch(&mut msg);
+        let undone_launch = crate::news::launch(&msg).unwrap();
+        shells.kill_undone_child_shells(&[msg]);
+
+        let late_child = shells.unlisted_fixture(false);
+        late_child.from_child.store(true, Ordering::Release);
+        assert!(
+            shells.add_with_launch(&late_child, None, Some(undone_launch.clone()), None).is_none(),
+            "child shell registering concurrently with undo of its launch must be refused"
+        );
+        assert!(late_child.killed.load(Ordering::SeqCst));
+
+        // Redo clears undone_launches.
+        shells.clear_undone_launches();
+        let after_redo = shells.unlisted_fixture(false);
+        after_redo.from_child.store(true, Ordering::Release);
+        assert!(shells.add_with_launch(&after_redo, None, Some(undone_launch), None).is_some());
     }
 }

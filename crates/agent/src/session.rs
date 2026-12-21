@@ -1297,6 +1297,7 @@ impl Session {
         }
         confirmed(self.staged().as_ref())?;
         let left = self.inner.undo.redo(restore_files);
+        self.inner.tools.context().shells.clear_undone_launches();
         // News waited while the undo was staged.
         self.inner.wake_soon();
         left
