@@ -932,8 +932,318 @@ fn replacing_a_pending_pick_holds_a_goal_until_an_explicit_choice() {
     assert!(f.st.native_lives[&id].endpoint.as_ref().is_some_and(|e| e.base_url == replacement.url));
     assert!(f.a.model_requests().iter().all(|r| !r.json().to_string().contains(goal)));
     assert!(f.b.model_requests().is_empty());
-    assert!(replacement.model_requests().iter().any(|r| r.json().to_string().contains(goal)));
+    let goal_sends = replacement
+        .model_requests()
+        .iter()
+        .filter(|r| r.json()["messages"].to_string().contains("Work toward this goal"))
+        .count();
+    assert_eq!(goal_sends, 1, "goal must be submitted exactly once after reselection");
     assert!(keys(&replacement).iter().all(|k| k == KB2));
+}
+
+#[test]
+fn reselecting_current_endpoint_runs_held_goal_once_and_invalid_controls_do_not_hang() {
+    let (release, gate) = std::sync::mpsc::channel();
+    let replies = vec![
+        fake::Reply::Gate(gate, Box::new(fake::anthropic_turn(&["First done."], &[], Tokens::default()))),
+        fake::anthropic_turn(&["Goal finished on A."], &[], Tokens::default()),
+        fake::anthropic_turn(&[r#"{"verdict":"met","reason":"Done on A.","changed":true}"#], &[], Tokens::default()),
+        fake::anthropic_turn(&["Title on A"], &[], Tokens::default()),
+    ];
+    let mut f = fixture_with("reselect-current-goal", replies, script("B"), &|_, _| {});
+    let id = f.id;
+    let pick = |f: &mut Fixture, provider: String| {
+        f.st.tabs.get_mut(id).unwrap().opencode_chat.as_mut().unwrap().pick_native_model(ModelRef {
+            provider,
+            id: "sonnet".into(),
+            variant: None,
+        });
+    };
+    let (a, b) = (f.a_name.clone(), f.b_name.clone());
+    f.say(id, "Keep A busy");
+    wait(&mut f, "A in flight", |f| f.asked() == 1);
+    pick(&mut f, b);
+    let goal = "Goal run on current endpoint after reselection";
+    f.st.set_native_goal(id, goal);
+
+    let replacement = FakeModel::start(script("replacement"));
+    let origin = claude_switch_agent::providers::origin(&replacement.url).unwrap();
+    f.keys.save_at("Keys fixture B", Some(&origin), KB2).unwrap();
+    f.st.config.native_agent.endpoints[1].base_url = replacement.url.clone();
+    f.st.save_config();
+    f.st.check_native_points(Instant::now());
+
+    release.send(()).unwrap();
+    f.turn_ends(id);
+    assert_eq!(f.a.model_requests().len(), 1, "nothing runs on A while selection is invalid");
+
+    // Reselect A (the endpoint the tab is already on): goal runs exactly once on A.
+    pick(&mut f, a);
+    wait(&mut f, "goal finishes on A after reselection", |f| {
+        f.st.tabs
+            .get(id)
+            .and_then(|t| t.opencode_chat.as_ref())
+            .and_then(|p| p.attention_status())
+            .and_then(|s| s.native_goal.as_ref())
+            .is_some_and(|g| g.title == "Goal · Met")
+    });
+    let goal_sends =
+        f.a.model_requests()
+            .iter()
+            .filter(|r| r.json()["messages"].to_string().contains("Work toward this goal"))
+            .count();
+    assert_eq!(goal_sends, 1, "goal must be submitted exactly once on A after reselection");
+    assert!(f.b.model_requests().is_empty() && replacement.model_requests().is_empty());
+}
+
+#[test]
+fn mcp_restart_waits_for_pending_switch_and_applies_on_destination() {
+    use super::super::SwitchKey;
+    let (release, gate) = std::sync::mpsc::channel();
+    let mut replies = script("A");
+    replies[0] = fake::Reply::Gate(gate, Box::new(fake::anthropic_turn(&["Done."], &[], Tokens::default())));
+    let mut f = fixture_with("mcp-pending-switch", replies, script("B"), &|_, _| {});
+    let id = f.id;
+    std::fs::write(f.dir.join(".mcp.json"), r#"{"mcpServers":{"fixture":{"command":"stand-in"}}}"#).unwrap();
+    let server = claude_switch_core::config::project_mcp(&f.dir).pop().unwrap();
+    let pick = |f: &mut Fixture, provider: String| {
+        f.st.tabs.get_mut(id).unwrap().opencode_chat.as_mut().unwrap().pick_native_model(ModelRef {
+            provider,
+            id: "sonnet".into(),
+            variant: None,
+        });
+    };
+    let original = f.st.native_session(id).unwrap();
+    let meter = f.st.native_meter(id).unwrap();
+    f.say(id, "Keep A busy");
+    wait(&mut f, "A in flight", |f| f.asked() == 1);
+    meter.allow_mcp.lock().unwrap().push((server.name.clone(), server.fingerprint()));
+    let b = f.b_name.clone();
+    pick(&mut f, b.clone());
+    let goal = "Goal meant for B with MCP";
+    f.st.set_native_goal(id, goal);
+    assert!(f.st.native_goal_active(id));
+
+    let replacement = FakeModel::start(vec![
+        fake::anthropic_turn(&["Worked on the goal."], &[], Tokens::default()),
+        fake::anthropic_turn(&[r#"{"verdict":"met","reason":"Done.","changed":true}"#], &[], Tokens::default()),
+        fake::anthropic_turn(&["Title"], &[], Tokens::default()),
+    ]);
+    let origin = claude_switch_agent::providers::origin(&replacement.url).unwrap();
+    f.keys.save_at("Keys fixture B", Some(&origin), KB2).unwrap();
+    f.st.config.native_agent.endpoints[1].base_url = replacement.url.clone();
+    f.st.save_config();
+    f.st.check_native_points(Instant::now());
+    assert!(meter.switch.lock().unwrap().is_none());
+
+    // Pick replacement B again before A finishes, while its credential lookup stays in flight.
+    pick(&mut f, b.clone());
+    let endpoint = f.st.endpoint(&b).unwrap();
+    let load = super::loader(&f.roots, &endpoint);
+    let (key_release, key_gate) = std::sync::mpsc::channel();
+    let key_job = mdshared_app::job::Job::start(
+        || {},
+        move |_, _| {
+            key_gate.recv().unwrap();
+            load()
+        },
+    )
+    .unwrap();
+    *meter.switch_key.lock().unwrap() = Some(SwitchKey { endpoint, job: key_job });
+
+    release.send(()).unwrap();
+    f.turn_ends(id);
+    for _ in 0..5 {
+        f.st.drain_opencode_chats(Instant::now());
+        std::thread::sleep(Duration::from_millis(15));
+    }
+    assert!(
+        std::sync::Arc::ptr_eq(&original, &f.st.native_session(id).unwrap()),
+        "allow_native_mcp must not reopen A while B's switch is pending"
+    );
+    assert_eq!(f.a.model_requests().len(), 1, "A must not run the goal while B's credential is loading");
+    assert!(meter.switch.lock().unwrap().is_some(), "pending switch must not be lost");
+    assert_eq!(meter.allow_mcp.lock().unwrap().len(), 1, "MCP approval must stay queued until B");
+
+    key_release.send(()).unwrap();
+    wait(&mut f, "goal runs and finishes on B", |f| {
+        f.st.tabs
+            .get(id)
+            .and_then(|t| t.opencode_chat.as_ref())
+            .and_then(|p| p.attention_status())
+            .and_then(|s| s.native_goal.as_ref())
+            .is_some_and(|g| g.title == "Goal · Met")
+    });
+    assert!(f.st.native_lives[&id].endpoint.as_ref().is_some_and(|e| e.base_url == replacement.url));
+    assert_eq!(f.a.model_requests().len(), 1);
+    assert!(f.b.model_requests().is_empty());
+    let goal_sends = replacement
+        .model_requests()
+        .iter()
+        .filter(|r| r.json()["messages"].to_string().contains("Work toward this goal"))
+        .count();
+    assert_eq!(goal_sends, 1, "goal must be submitted exactly once on B");
+    assert!(
+        f.st.native_session(id).unwrap().mcp().iter().any(|s| s.name == "fixture"),
+        "queued MCP approval must survive the switch and apply on B"
+    );
+}
+
+#[test]
+fn invalidated_selection_holds_deferred_title_after_goal_clear_and_stop_drops_it() {
+    for mode in ["clear-reselect-b", "clear-reselect-a", "stop-reselect-a"] {
+        let (release, gate) = std::sync::mpsc::channel();
+        let mut replies = script("A");
+        replies[0] = fake::Reply::Gate(gate, Box::new(fake::anthropic_turn(&["Round one."], &[], Tokens::default())));
+        let mut f = fixture_with(&format!("title-invalid-{mode}"), replies, script("B"), &|_, _| {});
+        let id = f.id;
+        let pick = |f: &mut Fixture, provider: String| {
+            f.st.tabs.get_mut(id).unwrap().opencode_chat.as_mut().unwrap().pick_native_model(ModelRef {
+                provider,
+                id: "sonnet".into(),
+                variant: None,
+            });
+        };
+        let (a, b) = (f.a_name.clone(), f.b_name.clone());
+        let goal = "First turn secret goal";
+        f.st.set_native_goal(id, goal);
+        wait(&mut f, "goal round one in flight on A", |f| f.a.model_requests().len() == 1);
+        pick(&mut f, b.clone());
+
+        let replacement = FakeModel::start(vec![fake::anthropic_turn(&["Replacement title"], &[], Tokens::default())]);
+        let origin = claude_switch_agent::providers::origin(&replacement.url).unwrap();
+        f.keys.save_at("Keys fixture B", Some(&origin), KB2).unwrap();
+        f.st.config.native_agent.endpoints[1].base_url = replacement.url.clone();
+        f.st.save_config();
+        f.st.check_native_points(Instant::now());
+
+        release.send(()).unwrap();
+        f.turn_ends(id);
+        assert_eq!(f.a.model_requests().len(), 1, "{mode}: no review or title while invalid");
+
+        if mode.starts_with("clear") {
+            f.st.set_native_goal(id, "");
+        } else {
+            f.st.tabs.get_mut(id).unwrap().opencode_chat.as_mut().unwrap().send_stop();
+        }
+        for _ in 0..8 {
+            f.st.drain_opencode_chats(Instant::now());
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(
+            f.a.model_requests().len(),
+            1,
+            "{mode}: clearing or stopping the goal while invalid must not send the deferred title to A"
+        );
+        assert!(f.st.native_session(id).unwrap().title().is_none());
+
+        let next = if mode == "clear-reselect-b" { b } else { a };
+        pick(&mut f, next);
+        if mode == "stop-reselect-a" {
+            for _ in 0..8 {
+                f.st.drain_opencode_chats(Instant::now());
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            assert_eq!(f.a.model_requests().len(), 1, "Stop must still drop the deferred title");
+            assert!(f.st.native_session(id).unwrap().title().is_none());
+        } else {
+            wait(&mut f, "deferred title sent after valid choice", |f| {
+                f.st.native_session(id).is_some_and(|s| s.title().is_some())
+            });
+            if mode == "clear-reselect-b" {
+                assert_eq!(f.a.model_requests().len(), 1, "A must never get the title");
+                assert_eq!(replacement.model_requests().len(), 1, "replacement B gets the deferred title");
+            } else {
+                assert_eq!(f.a.model_requests().len(), 2, "A gets the deferred title after reselection");
+            }
+        }
+    }
+}
+
+#[test]
+fn usage_limit_while_invalid_requires_model_choice_and_respects_schedule() {
+    use crate::native_chat::limit;
+    let (release, gate) = std::sync::mpsc::channel();
+    let later = limit::now() + 3600;
+    let exhausted = fake::Reply::status(
+        402,
+        serde_json::json!({"error":{"type":"billing_error","message":format!("Usage limit reached |{later}"),"resets_at":later}}),
+    );
+    let replies = vec![
+        fake::Reply::Gate(gate, Box::new(exhausted)),
+        fake::anthropic_turn(&["Continued."], &[], Tokens::default()),
+        fake::anthropic_turn(&["Title"], &[], Tokens::default()),
+    ];
+    let mut f = fixture_with("limit-invalid", replies, script("B"), &|_, _| {});
+    let id = f.id;
+    let pick = |f: &mut Fixture, provider: String| {
+        f.st.tabs.get_mut(id).unwrap().opencode_chat.as_mut().unwrap().pick_native_model(ModelRef {
+            provider,
+            id: "sonnet".into(),
+            variant: None,
+        });
+    };
+    let (a, b) = (f.a_name.clone(), f.b_name.clone());
+    f.say(id, "Hit usage limit");
+    wait(&mut f, "A in flight", |f| f.asked() == 1);
+    pick(&mut f, b);
+
+    let replacement = FakeModel::start(script("replacement"));
+    let origin = claude_switch_agent::providers::origin(&replacement.url).unwrap();
+    f.keys.save_at("Keys fixture B", Some(&origin), KB2).unwrap();
+    f.st.config.native_agent.endpoints[1].base_url = replacement.url.clone();
+    f.st.save_config();
+    f.st.check_native_points(Instant::now());
+
+    release.send(()).unwrap();
+    f.turn_ends(id);
+    wait(&mut f, "limit offer shown", |f| {
+        f.st.tabs
+            .get(id)
+            .and_then(|t| t.opencode_chat.as_ref())
+            .and_then(|p| p.attention_status())
+            .is_some_and(|s| s.native_limit.is_some())
+    });
+
+    let now = Instant::now();
+    f.st.choose_native_limit(id, limit::TRY, now);
+    assert!(
+        f.st.toasts.find(|t| t.to_ascii_lowercase().contains("model")).is_some(),
+        "choosing Try again while invalid must say a model must be chosen first"
+    );
+    f.st.choose_native_limit(id, limit::ARM, now);
+    for _ in 0..5 {
+        f.st.drain_opencode_chats(Instant::now());
+        std::thread::sleep(Duration::from_millis(15));
+    }
+    assert_eq!(f.a.model_requests().len(), 1, "nothing sent while invalid");
+
+    // Reselect A: must NOT run at once because Try again while invalid cannot leave ready set.
+    pick(&mut f, a.clone());
+    for _ in 0..8 {
+        f.st.drain_opencode_chats(Instant::now());
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(f.a.model_requests().len(), 1, "reselecting A must not fire a stale Try again at once");
+
+    // Arm a schedule once valid, invalidate again with a due deadline: authorization and account
+    // check must wait until selection is valid again, and Cancel while invalid still works.
+    f.st.choose_native_limit(id, limit::ARM, Instant::now());
+    let meter = f.st.native_meter(id).unwrap();
+    assert!(meter.limit.lock().unwrap().scheduled.is_some());
+    meter.invalidate_selection();
+    {
+        let mut l = meter.limit.lock().unwrap();
+        l.deadline = Some(Instant::now() - Duration::from_secs(1));
+    }
+    f.st.check_native_points(Instant::now());
+    assert!(!meter.limit.lock().unwrap().ready, "scheduled authorization must wait while selection is invalid");
+    assert_eq!(f.a.model_requests().len(), 1);
+    // Cancel works while invalid without hanging.
+    f.st.choose_native_limit(id, limit::CANCEL, Instant::now());
+    assert!(!meter.limit.lock().unwrap().waiting());
+    assert_eq!(f.a.model_requests().len(), 1);
+    pick(&mut f, a);
 }
 
 #[test]

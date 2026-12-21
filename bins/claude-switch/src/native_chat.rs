@@ -130,8 +130,31 @@ impl Meter {
         Self { opened: Some(opened.clone()), destinations: Mutex::new(choices.to_vec()), ..Self::default() }
     }
 
+    pub(crate) fn is_selection_invalid(&self) -> bool {
+        self.session().map_or_else(
+            || self.selection_invalid.load(std::sync::atomic::Ordering::Acquire),
+            |session| session.is_selection_invalid(),
+        )
+    }
+
+    pub(crate) fn is_suspended(&self) -> bool {
+        self.switch.lock().unwrap().is_some()
+            || self.selection_invalid.load(std::sync::atomic::Ordering::Acquire)
+            || self.session().is_some_and(|session| session.is_suspended())
+    }
+
+    pub(crate) fn invalidate_selection(&self) {
+        self.selection_invalid.store(true, std::sync::atomic::Ordering::Release);
+        self.switch_key.lock().unwrap().take();
+        self.switch_sends.lock().unwrap().clear();
+        if let Some(session) = self.session() {
+            session.selection_invalid(true);
+            session.switching(false);
+        }
+    }
+
     pub(crate) fn submission_endpoint(&self, pending: bool) -> Option<claude_switch_core::config::Endpoint> {
-        if self.selection_invalid.load(std::sync::atomic::Ordering::Acquire) {
+        if self.is_selection_invalid() {
             return None;
         }
         if pending && let Some(choice) = self.switch.lock().unwrap().as_ref() {
@@ -399,6 +422,12 @@ impl NativePort {
             for key in pending.drain(..) {
                 session.protect_key(&key);
             }
+            if meter.selection_invalid.load(std::sync::atomic::Ordering::Acquire) {
+                session.selection_invalid(true);
+            }
+            if meter.switch.lock().unwrap().is_some() {
+                session.switching(true);
+            }
             *meter.session.lock().unwrap() = Arc::downgrade(&session);
         }
         let mut status = Status {
@@ -537,7 +566,7 @@ impl Inner {
     }
 
     fn changing_endpoint(&self) -> bool {
-        if self.meter.selection_invalid.load(std::sync::atomic::Ordering::Acquire) {
+        if self.session.is_selection_invalid() {
             return true;
         }
         self.meter.switch.lock().unwrap().as_ref().is_some_and(|next| {
@@ -554,7 +583,7 @@ impl Inner {
         if self.changing_endpoint() {
             let generated = text.handover;
             self.set_outgoing(&id, text, SendState::Held);
-            if generated || self.meter.selection_invalid.load(std::sync::atomic::Ordering::Acquire) {
+            if generated || self.session.is_selection_invalid() {
                 return true;
             }
             let mut sends = self.meter.switch_sends.lock().unwrap();
@@ -1111,7 +1140,6 @@ impl Inner {
                 }
             }
             Command::Model(m) => {
-                self.meter.selection_invalid.store(false, std::sync::atomic::Ordering::Release);
                 const WAIT: &str = "The model changes once this turn is over.";
                 let shown = self.status.model.as_ref() == Some(&m);
                 let rebinding = self.meter.endpoint_changed.load(std::sync::atomic::Ordering::Relaxed);
@@ -1132,6 +1160,8 @@ impl Inner {
                 if queued {
                     self.meter.limit.lock().unwrap().clear();
                     self.session.switching(true);
+                    self.meter.selection_invalid.store(false, std::sync::atomic::Ordering::Release);
+                    self.session.selection_invalid(false);
                     if self.session.is_running() || self.session.is_asking() {
                         self.notice(WAIT);
                     } else if self.meter.jobs.load(std::sync::atomic::Ordering::Relaxed) {
@@ -1140,7 +1170,9 @@ impl Inner {
                 } else {
                     self.meter.switch_key.lock().unwrap().take();
                     self.meter.switch_sends.lock().unwrap().clear();
+                    self.meter.selection_invalid.store(false, std::sync::atomic::Ordering::Release);
                     self.session.switching(false);
+                    self.session.selection_invalid(false);
                     if matches!(self.status.notice.as_deref(), Some(WAIT | WAITS_FOR_JOBS)) {
                         self.status.notice = None;
                         self.status_changed = true;
@@ -1569,7 +1601,7 @@ impl Inner {
             }
         }
         // Only a successful writer transfer gives a new pane these IDs.
-        if self.meter.switch.lock().unwrap().is_none() {
+        if !self.session.is_suspended() && self.meter.switch.lock().unwrap().is_none() {
             let sends = std::mem::take(&mut *self.meter.switch_sends.lock().unwrap());
             for id in sends {
                 self.send_held(&id);
@@ -1638,7 +1670,7 @@ impl Inner {
                 self.status_changed = true;
             }
         }
-        let invalid = self.meter.selection_invalid.load(std::sync::atomic::Ordering::Acquire);
+        let invalid = self.session.is_selection_invalid();
         if self.selection_warning != invalid {
             const PICK: &str = "The selected endpoint changed. Choose a model again. Messages are held until then.";
             self.selection_warning = invalid;
@@ -1653,11 +1685,12 @@ impl Inner {
             && self.status.asks.is_empty()
             && !self.status.panels.children.iter().any(|c| c.state.active());
         let switching = self.meter.switch.lock().unwrap().is_some();
-        self.advance_limit(idle && !switching && !invalid);
+        let suspended = switching || self.session.is_suspended();
+        self.advance_limit(idle && !suspended);
         self.advance_goal(
-            !switching && !invalid && idle && self.status.run == RunState::Idle && self.status.native_limit.is_none(),
+            !suspended && idle && self.status.run == RunState::Idle && self.status.native_limit.is_none(),
         );
-        if !switching
+        if !suspended
             && !self.goal_may_call()
             && self.meter.title_waits.swap(false, std::sync::atomic::Ordering::AcqRel)
         {

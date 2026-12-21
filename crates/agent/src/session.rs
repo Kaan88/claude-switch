@@ -338,9 +338,17 @@ struct State {
     answered: bool,
     /// The window moves the tab to another model: automatic work waits for it.
     switching: bool,
+    /// A pending model pick was invalidated: the session stays suspended for automatic and new
+    /// requests until the window clears it on a valid choice.
+    selection_invalid: bool,
 }
 
 impl State {
+    /// Automatic work waits while a model switch is pending or an invalidated pick awaits a choice.
+    pub(super) fn suspended(&self) -> bool {
+        self.switching || self.selection_invalid
+    }
+
     /// Starts a turn: its cancel token.
     fn start(&mut self) -> CancellationToken {
         let cancel = CancellationToken::new();
@@ -1749,7 +1757,8 @@ impl Session {
             return Ok(false);
         }
         let (mut state, _) = action?;
-        if state.closed || (idle_only && (state.running || !self.inner.may_continue(&state))) {
+        if state.closed || state.selection_invalid || (idle_only && (state.running || !self.inner.may_continue(&state)))
+        {
             return Ok(false);
         }
         match (self.staged().as_ref(), confirmed) {
@@ -1998,10 +2007,47 @@ impl Session {
 
     /// The window is moving the tab to another model (`pending`): automatic work waits for it.
     pub fn switching(&self, pending: bool) {
-        self.inner.state.lock().unwrap().switching = pending;
-        if !pending {
+        let wake = {
+            let mut state = self.inner.state.lock().unwrap();
+            state.switching = pending;
+            !state.suspended()
+        };
+        if wake {
             self.inner.wake_soon();
         }
+    }
+
+    /// The tab's pending model pick was invalidated (`invalid`): keep the session suspended for
+    /// automatic and new requests until the user chooses a destination again.
+    pub fn selection_invalid(&self, invalid: bool) {
+        let (unsent, wake) = {
+            let mut state = self.inner.state.lock().unwrap();
+            state.selection_invalid = invalid;
+            if invalid {
+                std::mem::take(&mut state.idle_summary).cancel();
+                let unsent: Vec<_> = state.queue.drain(..).map(Submission::unsent).collect();
+                (unsent, false)
+            } else {
+                (Vec::new(), !state.suspended())
+            }
+        };
+        if !unsent.is_empty() {
+            self.inner.events.queue(Event::Unsent(unsent));
+            self.inner.events.wake();
+        }
+        if wake {
+            self.inner.wake_soon();
+        }
+    }
+
+    /// Whether the session is suspended by a pending model switch or an invalidated selection.
+    pub fn is_suspended(&self) -> bool {
+        self.inner.state.lock().unwrap().suspended()
+    }
+
+    /// Whether an invalidated model pick is suspending this session.
+    pub fn is_selection_invalid(&self) -> bool {
+        self.inner.state.lock().unwrap().selection_invalid
     }
 
     pub fn is_running(&self) -> bool {
@@ -2507,7 +2553,11 @@ impl Inner {
                 // Messages the turn took and could not save: they come back, and the ones behind
                 // them too, so that none overtakes another.
                 let mut unsent: Vec<_> = self.events.steering.lock().unwrap().drain(..).collect();
-                if !unsent.is_empty() || cancel.is_cancelled() || self.store.has_unsaved_results() {
+                if !unsent.is_empty()
+                    || cancel.is_cancelled()
+                    || state.selection_invalid
+                    || self.store.has_unsaved_results()
+                {
                     unsent.extend(state.queue.drain(..).map(Submission::unsent));
                 }
                 if !unsent.is_empty() {
@@ -2638,6 +2688,9 @@ impl Inner {
             }
             let keys = session.redactor();
             let state = &mut *state.lock().unwrap();
+            if state.selection_invalid {
+                return Vec::new();
+            }
             // A queued handover must pass through enter's destination check.
             let count = state.queue.iter().take_while(|p| p.own).count();
             let prompts: Vec<_> = state

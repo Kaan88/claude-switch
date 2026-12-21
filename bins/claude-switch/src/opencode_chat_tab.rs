@@ -122,6 +122,10 @@ pub trait ChatPane {
     fn pick_native_model(&mut self, _model: crate::opencode_chat::types::ModelRef) {
         unreachable!()
     }
+    #[cfg(test)]
+    fn send_stop(&mut self) {
+        unreachable!()
+    }
     fn take_side_question(&mut self) -> Option<crate::view::opencode::btw::SideQuestion> {
         None
     }

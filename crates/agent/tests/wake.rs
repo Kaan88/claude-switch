@@ -1145,6 +1145,70 @@ fn a_failed_model_switch_rechecks_waiting_news() {
 }
 
 #[test]
+fn invalid_selection_gate_suspends_all_automatic_sends_until_cleared() {
+    let model =
+        FakeModel::start(vec![turn(&[start("b", &after("a", "ok", 0))]), say("running"), say("woke"), say("title")]);
+    let mut t = open(&model, &folder("invalid-gate"));
+    t.s.send("start");
+    t.turns(1);
+    let summary_cancel = t.s.idle_summary_cancel();
+    assert!(!summary_cancel.is_cancelled());
+
+    // Enter switching, then invalidate and clear switching: the gate stays closed.
+    t.s.switching(true);
+    t.s.selection_invalid(true);
+    t.s.switching(false);
+    assert!(summary_cancel.is_cancelled(), "invalidation cancels in-flight idle summaries");
+    assert!(t.s.is_suspended() && t.s.is_selection_invalid());
+    assert!(t.s.automatic().is_err());
+    assert!(t.s.begin_review().is_err());
+    assert!(!t.s.send_if_idle("goal"));
+    assert!(!t.s.try_send_with_id("staged".into(), "staged", None).unwrap());
+    assert!(!t.s.try_send_handover_with_id("handover".into(), "handover", None).unwrap());
+    t.s.name_itself();
+
+    // Background completion arrives while invalid: must not wake the session.
+    t.go("a");
+    t.ended(1);
+    t.calm();
+    assert_eq!(t.wakes(), 0);
+    assert_eq!(model.model_requests().len(), 2, "no wake, title, or automatic send while invalid");
+
+    // Clearing invalidation reopens the single gate: waiting news wakes and title runs.
+    t.s.selection_invalid(false);
+    assert!(!t.s.is_suspended());
+    t.turns(2);
+    assert_eq!(t.wakes(), 1);
+    t.s.name_itself();
+    t.until("title", |t| t.s.title().is_some());
+    assert_eq!(model.model_requests().len(), 4);
+}
+
+#[test]
+fn invalid_selection_lets_running_turn_finish_holds_queue_and_controls_do_not_hang() {
+    let (release, gate) = std::sync::mpsc::channel();
+    let model = FakeModel::start(vec![fake::Reply::Gate(gate, Box::new(say("running turn done"))), say("side answer")]);
+    let mut t = open(&model, &folder("invalid-running"));
+    t.s.send("first turn");
+    t.until("first in flight", |_| model.model_requests().len() == 1);
+    let queued = t.s.send("queued while running");
+
+    t.s.selection_invalid(true);
+    release.send(()).unwrap();
+    t.turns(1);
+    assert!(
+        t.events.iter().any(|e| matches!(e, Event::Unsent(items) if items.iter().any(|i| i.id == queued))),
+        "queued prompt must be returned unsent when selection becomes invalid"
+    );
+    assert_eq!(model.model_requests().len(), 1, "queued prompt must not run on A");
+
+    // Side question, Stop and closing do not hang while invalid.
+    assert_eq!(t.s.side_question("Quick check".into()).run().unwrap().text, "side answer");
+    t.s.stop();
+    drop(t);
+}
+
+#[test]
 fn title_consumes_a_call_and_cannot_exceed_the_limit() {
     for limit in [1, 2] {
         let model = FakeModel::start(vec![say("ok"), say("title")]);

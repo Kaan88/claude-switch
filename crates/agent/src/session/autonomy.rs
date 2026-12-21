@@ -150,7 +150,7 @@ impl Drop for Review {
 
 impl Inner {
     pub(super) fn admission(&self, state: &State) -> Result<(), &'static str> {
-        if state.closed || state.switching {
+        if state.closed || state.suspended() {
             return Err("Paused");
         }
         if !state.asking.is_empty() || self.subagents.as_ref().is_some_and(|s| s.asking()) {

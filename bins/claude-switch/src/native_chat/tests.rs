@@ -2084,7 +2084,7 @@ fn native_goal_holds_review_and_continuation_while_selection_is_invalid() {
     start_goal(&p, "reviewer", 5);
     p.until("round one in flight", |_| !model.model_requests().is_empty());
     let current = p.status.model.clone().unwrap();
-    p.port.inner.lock().unwrap().meter.selection_invalid.store(true, std::sync::atomic::Ordering::Release);
+    p.port.inner.lock().unwrap().session.selection_invalid(true);
     release.send(()).unwrap();
     p.until("round one ended", |p| p.status.run == RunState::Idle);
     for _ in 0..5 {

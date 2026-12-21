@@ -3495,6 +3495,10 @@ impl ChatPane for OpenCodePane {
     fn pick_native_model(&mut self, model: crate::opencode_chat::types::ModelRef) {
         self.handle_composer_action(ComposerAction::PickModel(model), Instant::now());
     }
+    #[cfg(test)]
+    fn send_stop(&mut self) {
+        let _ = self.port.send(Command::Stop);
+    }
     fn take_side_question(&mut self) -> Option<btw::SideQuestion> {
         Some(std::mem::take(&mut self.side_question))
     }

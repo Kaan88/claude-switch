@@ -374,12 +374,7 @@ impl AppState {
                         .is_some_and(|old| current.iter().any(|e| old.fits(e)))
                 {
                     *choice = None;
-                    live.meter.selection_invalid.store(true, Ordering::Release);
-                    live.meter.switch_key.lock().unwrap().take();
-                    live.meter.switch_sends.lock().unwrap().clear();
-                    if let Some(session) = live.meter.session() {
-                        session.switching(false);
-                    }
+                    live.meter.invalidate_selection();
                     self.opencode_chat_wake()();
                 }
                 destinations.clone_from(current);
@@ -504,6 +499,14 @@ impl AppState {
         if let Some(key) = prepared {
             session.protect_key(&key);
         }
+        let queued_mcp = self.native_lives.get(&id).and_then(|old| {
+            (old.meter.switch.lock().unwrap().is_none() && !old.meter.is_selection_invalid())
+                .then(|| std::mem::take(&mut *old.meter.allow_mcp.lock().unwrap()))
+                .filter(|names| !names.is_empty())
+        });
+        if let Some(names) = queued_mcp {
+            self.apply_mcp_approvals(&folder, &names);
+        }
         let (mut pane, live) = self.native_pane(&folder, &native, draft, unsent, handover, None, Some(&session))?;
         let meter = &live.meter;
         if let Some(live) = self.native_lives.get(&id)
@@ -523,6 +526,7 @@ impl AppState {
         // waited for the cache to go cold keeps waiting, by the new endpoint's window and wait,
         // instead of being forgotten until the next turn.
         if let Some(old) = self.native_lives.get(&id) {
+            Self::carry_selection(&old.meter, &live.meter);
             *live.meter.switch_sends.lock().unwrap() = std::mem::take(&mut *old.meter.switch_sends.lock().unwrap());
             live.meter.title_waits.store(old.meter.title_waits.swap(false, Ordering::AcqRel), Ordering::Release);
             live.meter.tokens.store(old.meter.tokens.load(Ordering::Relaxed), Ordering::Relaxed);
@@ -581,6 +585,43 @@ impl AppState {
         self.save_config();
     }
 
+    /// Carries any pending selection and invalid-selection gate across a tab rebuild.
+    fn carry_selection(old: &crate::native_chat::Meter, next: &crate::native_chat::Meter) {
+        let pending_switch = old.switch.lock().unwrap().take();
+        let pending_key = old.switch_key.lock().unwrap().take();
+        let invalid = old.is_selection_invalid();
+        old.selection_invalid.store(false, Ordering::Release);
+        *next.switch.lock().unwrap() = pending_switch.clone();
+        *next.switch_key.lock().unwrap() = pending_key;
+        next.selection_invalid.store(invalid, Ordering::Release);
+        if let Some(session) = next.session() {
+            if invalid {
+                session.selection_invalid(true);
+            }
+            if pending_switch.is_some() {
+                session.switching(true);
+            }
+        }
+    }
+
+    fn apply_mcp_approvals(&mut self, folder: &Path, names: &[(String, String)]) -> bool {
+        let mut allowed = false;
+        for (name, mark) in names {
+            if self.config.native_agent.allow_mcp(folder, name, mark) {
+                allowed = true;
+            } else {
+                self.note(
+                    &format!("{name} was not started"),
+                    "Its entry in .mcp.json changed after you allowed it. Type /mcp to see it again.".into(),
+                );
+            }
+        }
+        if allowed {
+            self.save_config();
+        }
+        allowed
+    }
+
     /// Keeps what `/mcp allow` allowed in the native tabs, and starts each such tab's session
     /// again once its turn is over, so the server runs.
     fn allow_native_mcp(&mut self) {
@@ -589,6 +630,7 @@ impl AppState {
             let mut names = live.meter.allow_mcp.lock().unwrap();
             // A worker's job would end with the session.
             if !names.is_empty()
+                && !live.meter.is_suspended()
                 && live.meter.idle.load(Ordering::Relaxed)
                 && !live.meter.jobs.load(Ordering::Relaxed)
                 && live.meter.session_at_rest()
@@ -600,21 +642,9 @@ impl AppState {
         for (id, names) in due {
             let Some(tab) = self.tabs.get(id) else { continue };
             let (Some(native), Some(folder)) = (tab.native.clone(), tab.folder.clone()) else { continue };
-            let mut allowed = false;
-            for (name, mark) in &names {
-                if self.config.native_agent.allow_mcp(&folder, name, mark) {
-                    allowed = true;
-                } else {
-                    self.note(
-                        &format!("{name} was not started"),
-                        "Its entry in .mcp.json changed after you allowed it. Type /mcp to see it again.".into(),
-                    );
-                }
-            }
-            if !allowed {
+            if !self.apply_mcp_approvals(&folder, &names) {
                 continue;
             }
-            self.save_config();
             let m = ModelRef {
                 provider: native.endpoint.clone(),
                 id: native.model.clone(),
@@ -1551,7 +1581,8 @@ impl AppState {
     /// Native tab `id` goes on in a new session with the handover `summary` as its first message,
     /// written from the conversation as it was at `basis`.
     fn continue_native_here(&mut self, id: u64, summary: Written, basis: u64) -> Result<(), String> {
-        if self.bound_endpoint(self.native_lives.get(&id).ok_or("The native tab was closed.")?).is_err() {
+        let old_live = self.native_lives.get(&id).ok_or("The native tab was closed.")?;
+        if old_live.meter.is_selection_invalid() || self.bound_endpoint(old_live).is_err() {
             if let Some(pane) = self.tabs.get_mut(id).and_then(|t| t.opencode_chat.as_mut()) {
                 pane.hold_handover(Some(summary.text), HANDOVER_DESTINATION);
                 self.autosave_soon(Instant::now());
@@ -1603,6 +1634,10 @@ impl AppState {
                 return Ok(());
             }
             return Err(why);
+        }
+        if let Some(old) = self.native_lives.get(&id) {
+            Self::carry_selection(&old.meter, &live.meter);
+            *live.meter.allow_mcp.lock().unwrap() = std::mem::take(&mut *old.meter.allow_mcp.lock().unwrap());
         }
         let tab = self.tabs.get_mut(id).ok_or("The tab was closed.")?;
         tab.opencode_chat = Some(pane);
