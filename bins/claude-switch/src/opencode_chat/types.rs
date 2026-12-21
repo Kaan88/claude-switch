@@ -37,6 +37,8 @@ pub struct ModelInfo {
     pub id: String,
     pub name: String,
     pub variants: Vec<String>,
+    /// Resolved effort level used when the user selects "Default" (`ModelRef.variant == None`).
+    pub default_variant: Option<String>,
     pub images: Option<bool>,
 }
 

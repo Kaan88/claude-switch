@@ -222,7 +222,7 @@ pub struct NativeTab {
     pub model: String,
     /// Write and Edit run without asking anywhere inside the tab's folder (decision E3).
     pub edits: bool,
-    /// The effort level picked in the model picker (`low` ... `max`); `None`: high.
+    /// The effort level picked in the model picker (`low` ... `max`); `None`: provider default.
     pub effort: Option<String>,
     /// Auto mode (decision E11): commands run unasked in the sandbox.
     pub auto: bool,
@@ -355,9 +355,7 @@ pub(crate) fn agent_config_at(
     c.subagent_models = e.models.iter().map(|m| m.id.clone()).filter(|m| m != model).collect();
     c.subagent_windows =
         e.models.iter().filter(|m| m.id != model).filter_map(|m| Some((m.id.clone(), m.context_window?))).collect();
-    if let Some(effort) = effort.and_then(claude_switch_agent::Effort::from_wire) {
-        c.effort = effort;
-    }
+    c.effort = effort.and_then(claude_switch_agent::Effort::from_wire);
     c
 }
 
@@ -779,18 +777,30 @@ impl AppState {
     /// Every model of every endpoint, as the model picker lists them: the endpoint is the
     /// provider, effort levels are the variants.
     pub(crate) fn native_models(&self) -> Vec<crate::native_chat::ModelLookupEntry> {
+        let claude_home = match &self.source {
+            crate::source::Source::Real(roots) => Some(roots.home.as_path()),
+            crate::source::Source::Demo => None,
+        };
+        let claude_effort = claude_switch_agent::config::claude_settings_effort(claude_home);
         let mut out = Vec::new();
         for e in &self.config.native_agent.endpoints {
-            let plain = agent_config_at(e, String::new(), "", None);
+            let mut plain = agent_config_at(e, String::new(), "", None);
+            plain.claude_home = claude_home.map(Path::to_path_buf);
+            let catalogue = plain.catalogue().to_owned();
+            let custom = plain.provider.is_none();
             for m in &e.models {
+                plain.model.clone_from(&m.id);
+                let default_variant =
+                    plain.resolved_default_effort_with_claude(claude_effort).map(|effort| effort.wire().to_owned());
                 out.push((
-                    plain.catalogue().to_owned(),
-                    plain.provider.is_none(),
+                    catalogue.clone(),
+                    custom,
                     crate::opencode_chat::types::ModelInfo {
                         provider: e.name.clone(),
                         id: m.id.clone(),
                         name: m.id.clone(),
                         variants: m.efforts.clone(),
+                        default_variant,
                         images: None,
                     },
                 ));

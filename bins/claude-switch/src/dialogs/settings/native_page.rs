@@ -1436,7 +1436,7 @@ pub(super) fn start(st: &mut AppState, i: usize, models: bool) {
             Ok(config) => config,
             Err(why) => return if models { Done::Models(Err(why)) } else { Done::Test(Err(why)) },
         };
-        config.effort = claude_switch_agent::Effort::Low;
+        config.effort = Some(claude_switch_agent::Effort::Low);
         if models {
             let named = e.provider.as_ref().map_or(&[][..], |p| p.typed.as_slice());
             Done::Models(claude_switch_agent::probe::models_named(&config, named))

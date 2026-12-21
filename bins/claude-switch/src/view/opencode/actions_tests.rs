@@ -67,6 +67,7 @@ fn ready_status_with_commands() -> Status {
             id: "stub-alpha".into(),
             name: "Stub Alpha".into(),
             variants: Vec::new(),
+            default_variant: None,
         }],
         commands: vec![
             CommandInfo { name: "review".into(), description: "Review local changes".into() },

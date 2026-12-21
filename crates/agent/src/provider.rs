@@ -206,7 +206,7 @@ fn build_with(config: &Config, session: Option<&str>) -> anyhow::Result<Client> 
     }
     let root = root(&config.base_url);
     let key = config.api_key.expose().to_string();
-    let effort = config.effort.wire();
+    let effort = config.effective_effort();
     let account: Vec<u8> = config.signed.as_ref().map_or_else(Vec::new, |signed| signed.registration.as_ref().to_vec());
     // Without it oi-kit puts a line of text in a picture's place. A model the catalogue does not
     // know gets the picture: the gateway's names often are not there, and its refusal says more
@@ -226,7 +226,10 @@ fn build_with(config: &Config, session: Option<&str>) -> anyhow::Result<Client> 
             }
             // A path of its own, not oi-kit's default: with the default, model names like gpt-6
             // are sent to the Responses API, and the gateway's Chat Completions route is wanted (D10).
-            model = model.with_merged_request_params(HashMap::from([("reasoning_effort".to_string(), json!(effort))]));
+            if let Some(effort) = effort {
+                model = model
+                    .with_merged_request_params(HashMap::from([("reasoning_effort".to_string(), json!(effort.wire()))]));
+            }
             let inner = OpenAiProviderBuilder::new(guarded(config, client)?)
                 .base_path("chat/completions")
                 .name("gateway-openai")
@@ -244,10 +247,11 @@ fn build_with(config: &Config, session: Option<&str>) -> anyhow::Result<Client> 
             };
             let client = ApiClient::with_timeout_and_tls(format!("{root}/v1"), auth, READ_TIMEOUT, None)?
                 .with_same_origin_redirects()?;
-            model = model.with_merged_request_params(HashMap::from([
-                ("reasoning_effort".to_string(), json!(effort)),
-                ("store".to_string(), json!(false)),
-            ]));
+            let mut params = HashMap::from([("store".to_string(), json!(false))]);
+            if let Some(effort) = effort {
+                params.insert("reasoning_effort".to_string(), json!(effort.wire()));
+            }
+            model = model.with_merged_request_params(params);
             let identity = responses_identity("responses", config.endpoint_name.as_deref(), &root, &account);
             let inner =
                 OpenAiProviderBuilder::new(guarded(config, client)?).base_path("responses").name(identity).build();
@@ -276,6 +280,9 @@ fn build_with(config: &Config, session: Option<&str>) -> anyhow::Result<Client> 
             }
             // The effort goes as a declared request parameter: oi-kit sends its own only for models
             // its catalogue knows to reason, and the gateway's ids (`sonnet[1m]`) are often not there.
+            // The gateway runs Claude with thinking off when a request names no effort, so always
+            // send the resolved level.
+            let effort = effort.unwrap_or(crate::config::Effort::High).wire();
             let mut info = ModelInfo::new(&config.model);
             info.context_limit = config.context_window.map(|w| w as usize);
             info.request_params = Some(HashMap::from([("output_config".to_string(), json!({ "effort": effort }))]));

@@ -580,7 +580,7 @@ impl Subagents {
                 config.tools_only = agent.tools.clone();
             }
             if let Some(effort) = child.effort {
-                config.effort = effort;
+                config.effort = Some(effort);
             }
             config.subagent_models = Vec::new();
             config.subagent_windows.clear();

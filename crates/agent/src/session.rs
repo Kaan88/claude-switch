@@ -2440,6 +2440,10 @@ impl Session {
         self.inner.config.claude_home.as_deref()
     }
 
+    pub fn default_effort(&self) -> Option<crate::Effort> {
+        self.inner.config.resolved_default_effort()
+    }
+
     /// Refreshes slash commands through the same checks as other automatic loads.
     pub fn commands(&self, home: Option<&std::path::Path>) -> Vec<crate::commands::CustomCommand> {
         crate::commands::load(self.inner.tools.context(), home)

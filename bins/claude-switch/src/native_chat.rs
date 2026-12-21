@@ -651,6 +651,7 @@ impl NativePort {
                 id: model.id.clone(),
                 name: model.id.clone(),
                 variants: Vec::new(),
+                default_variant: session.default_effort().map(|e| e.wire().to_owned()),
                 images: None,
             }],
             ..Status::default()

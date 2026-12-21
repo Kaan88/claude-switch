@@ -12,7 +12,7 @@ Prompts are JSON lines on stdin, events are JSON lines on stdout (docs/NATIVE-AG
 
 Model:
   --model ID                    the model, as the endpoint names it (required)
-  --effort LEVEL                low, medium, high (default), xhigh or max
+  --effort LEVEL                low, medium, high, xhigh or max (default: provider default)
   --api-format FORMAT           anthropic, openai or responses (with --base-url)
   --base-url URL                the endpoint's address, with or without /v1
   --api-key-env NAME            the environment variable that holds the key
@@ -95,7 +95,7 @@ pub struct Allowed {
 pub struct Args {
     pub target: Target,
     pub model: String,
-    pub effort: Effort,
+    pub effort: Option<Effort>,
     pub context_window: Option<u64>,
     pub resume: Option<String>,
     pub session_dir: Option<PathBuf>,
@@ -275,7 +275,7 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Parsed, String> {
     Ok(Parsed::Run(Box::new(Args {
         target,
         model: model.ok_or("--model is required.")?,
-        effort: effort.unwrap_or(Effort::High),
+        effort,
         context_window,
         resume,
         session_dir,
@@ -413,7 +413,7 @@ mod tests {
     #[test]
     fn the_defaults_are_read_only() {
         let a = with(&["-p", "--verbose", "--input-format", "stream-json", "--output-format=stream-json"]).unwrap();
-        assert_eq!((a.mode, a.allowed, a.effort), (Mode::DontAsk, Allowed::default(), Effort::High));
+        assert_eq!((a.mode, a.allowed, a.effort), (Mode::DontAsk, Allowed::default(), None));
         assert_eq!(
             a.target,
             Target::Given { format: Format::OpenAi, base_url: "http://x".into(), key: KeyFrom::Nothing }
