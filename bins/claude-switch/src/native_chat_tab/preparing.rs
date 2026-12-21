@@ -5,7 +5,7 @@ use std::sync::{Arc, Mutex, atomic::Ordering};
 use mdshared_app::job::Job;
 
 use crate::native_chat::{Meter, NativePort, Wake};
-use crate::opencode_chat::types::{Command, LinkState, ModelInfo, ModelRef, Port, SideJob, Status, Update};
+use crate::opencode_chat::types::{Command, LinkState, ModelInfo, ModelRef, Port, SideJob, Status, Unsent, Update};
 
 /// Opens the session; kept for Try again after the opening failed.
 type Open = Arc<dyn Fn() -> Result<NativePort, String> + Send + Sync>;
@@ -16,6 +16,7 @@ pub(super) struct Preparing {
     meter: Arc<Meter>,
     model: ModelRef,
     models: Vec<ModelInfo>,
+    unsent: Vec<Unsent>,
     state: Mutex<State>,
 }
 
@@ -33,11 +34,12 @@ impl Preparing {
         meter: Arc<Meter>,
         model: ModelRef,
         models: Vec<ModelInfo>,
+        unsent: Vec<Unsent>,
         open: impl Fn() -> Result<NativePort, String> + Send + Sync + 'static,
     ) -> std::io::Result<Preparing> {
         let open: Open = Arc::new(open);
         let job = Self::job(wake.clone(), open.clone())?;
-        Ok(Preparing { wake, open, meter, model, models, state: Mutex::new(State::Opening(job, true)) })
+        Ok(Preparing { wake, open, meter, model, models, unsent, state: Mutex::new(State::Opening(job, true)) })
     }
 
     fn job(wake: Wake, open: Open) -> std::io::Result<Job<Result<NativePort, String>>> {
@@ -64,8 +66,7 @@ impl Port for Preparing {
         match (&*state, command) {
             (State::Ready(port), command) => port.send(command),
             (_, Command::Model(model)) => {
-                self.meter.selection_invalid.store(false, Ordering::Release);
-                *self.meter.switch.lock().unwrap() = Some(model);
+                self.meter.pick_before_ready(model);
                 true
             }
             (State::Failed, Command::RetryHistory) => match Self::job(self.wake.clone(), self.open.clone()) {
@@ -99,44 +100,60 @@ impl Port for Preparing {
     }
 
     fn drain_with_switch_blocked(&self, blocked: &dyn Fn() -> bool) -> Vec<Update> {
-        let mut state = self.state.lock().unwrap();
         let mut out = Vec::new();
-        if let State::Opening(job, again) = &mut *state {
-            if std::mem::take(again) {
-                out.push(self.status(LinkState::Connecting));
-            }
-            // Taken in this drain when the worker has ended already: its wake came before this
-            // drain, and nothing else would ask for another.
-            if let Some(result) = job.finished() {
-                match result.unwrap_or_else(|| Err("The startup job stopped early.".into())) {
-                    Ok(port) => {
-                        self.meter.opened_for_switch.store(true, Ordering::Relaxed);
-                        *state = State::Ready(Box::new(port));
-                    }
-                    // What went wrong, for the pane to say with a Try again of its own.
-                    Err(why) => {
-                        *state = State::Failed;
-                        return vec![self.status(LinkState::Unsupported { version: "native".into(), why })];
+        let can_defer = {
+            let mut state = self.state.lock().unwrap();
+            if let State::Opening(job, again) = &mut *state {
+                if std::mem::take(again) {
+                    out.push(self.status(LinkState::Connecting));
+                }
+                // Taken in this drain when the worker has ended already: its wake came before this
+                // drain, and nothing else would ask for another.
+                if let Some(result) = job.finished() {
+                    match result.unwrap_or_else(|| Err("The startup job stopped early.".into())) {
+                        Ok(port) => {
+                            self.meter.opened_for_switch.store(true, Ordering::Relaxed);
+                            *state = State::Ready(Box::new(port));
+                        }
+                        // What went wrong, for the pane to say with a Try again of its own.
+                        Err(why) => {
+                            *state = State::Failed;
+                            return vec![self.status(LinkState::Unsupported { version: "native".into(), why })];
+                        }
                     }
                 }
             }
-        }
-        if let State::Ready(port) = &*state {
-            // Let the window move the session before its first drain tells notices or stages
-            // the handover. A refusal clears the choice and wakes this pane to finish opening.
-            // The conditions must also let the window take the choice. In particular, a restored
-            // approval has to reach the pane so the user can bring the session back to rest.
-            if self.meter.opened_for_switch.load(Ordering::Relaxed)
-                && self.meter.switch.lock().unwrap().is_some()
-                && self.meter.session_at_rest()
-                && !blocked()
-            {
+            if !matches!(&*state, State::Ready(_)) {
                 return out;
             }
+            self.meter.opened_for_switch.load(Ordering::Relaxed)
+                && self.meter.switch.lock().unwrap().is_some()
+                && self.meter.session_at_rest()
+        };
+        // Call `blocked()` outside `self.state` so callbacks that inspect port state cannot deadlock.
+        if can_defer && !blocked() {
+            return out;
+        }
+        let state = self.state.lock().unwrap();
+        if let State::Ready(port) = &*state {
             self.meter.opened_for_switch.store(false, Ordering::Relaxed);
             out.extend(port.drain());
         }
         out
+    }
+
+    fn native_unsent(&self) -> Vec<Unsent> {
+        match &*self.state.lock().unwrap() {
+            State::Ready(port) => port.native_unsent(),
+            State::Opening(..) | State::Failed => self.unsent.clone(),
+        }
+    }
+
+    fn native_is_held(&self, id: &str) -> bool {
+        match &*self.state.lock().unwrap() {
+            State::Ready(port) => port.native_is_held(id),
+            State::Opening(..) | State::Failed => self.unsent.iter().any(|u| u.id == id && !u.cancelling),
+        }
     }
 }
 
@@ -155,6 +172,7 @@ mod tests {
             }),
             Arc::new(Meter::default()),
             ModelRef { provider: "Claude".into(), id: "sonnet".into(), variant: None },
+            Vec::new(),
             Vec::new(),
             open,
         )

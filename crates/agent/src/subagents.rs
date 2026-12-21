@@ -131,6 +131,7 @@ struct Child {
     position: usize,
     id: String,
     call: String,
+    launch: Option<String>,
     kind: String,
     title: String,
     model: String,
@@ -262,6 +263,12 @@ impl Subagents {
         self.children.lock().unwrap().iter().any(|c| !c.run.lock().unwrap().asks.is_empty())
     }
 
+    pub fn has_active(&self) -> bool {
+        self.children.lock().unwrap().iter().any(|c| {
+            matches!(c.run.lock().unwrap().state, ChildState::Waiting | ChildState::Running | ChildState::Asking)
+        })
+    }
+
     pub fn list(&self) -> Vec<ChildInfo> {
         self.children
             .lock()
@@ -352,6 +359,18 @@ impl Subagents {
         self.place.notify_waiters();
     }
 
+    /// Closes every retained child session (running and finished) using the same unified close
+    /// sequence, ending any background shells or work owned by the children.
+    pub fn close_all(&self, background: bool) {
+        for c in self.children.lock().unwrap().iter() {
+            c.stop.store(true, Ordering::SeqCst);
+            if let Some(s) = c.session.get() {
+                s.close_child(background);
+            }
+        }
+        self.place.notify_waiters();
+    }
+
     /// The Task call `call_id` of the newest step: starts every Task call of that step that has
     /// not started, then waits for this one's child and gives its last message.
     pub(crate) async fn run(
@@ -377,11 +396,13 @@ impl Subagents {
             if step.message.as_ref() != Some(&message) {
                 step.message = Some(message);
                 step.calls.clear();
+                let launch = crate::news::launch(last);
                 for (id, input) in task_calls(last) {
                     let result = self.start(
                         anchor.clone(),
                         cancel,
                         &id,
+                        launch.clone(),
                         &input,
                         conversation.unwrap().messages().len().saturating_sub(1),
                     );
@@ -410,6 +431,7 @@ impl Subagents {
         anchor: Option<String>,
         cancel: &CancellationToken,
         call: &str,
+        launch: Option<String>,
         input: &serde_json::Map<String, Value>,
         position: usize,
     ) -> Started {
@@ -459,8 +481,9 @@ impl Subagents {
                 .map(|c| c.id.clone())
                 .unwrap_or_else(|| format!("{}-agent-{}", self.parent, uuid::Uuid::new_v4().simple())),
             background: (self.config.wake && input.get("run_in_background").and_then(Value::as_bool) == Some(true))
-                .then(|| self.shells.agent(text("description"), call)),
+                .then(|| self.shells.agent(text("description"), call, launch.clone())),
             call: call.to_owned(),
+            launch,
             kind,
             title: text("description"),
             model,
@@ -561,6 +584,7 @@ impl Subagents {
             }
             config.wake = false;
             config.parent_undo = child.anchor.as_ref().map(|anchor| (self.undo.clone(), anchor.clone()));
+            config.child_shells = Some((self.shells.clone(), child.call.clone(), child.launch.clone()));
 
             let wake: crate::session::Wake = {
                 let woke = woke.clone();
@@ -581,7 +605,7 @@ impl Subagents {
             used.clone()
         };
         session.keep_out(&used);
-        session.resume_on(child.anchor.clone());
+        session.resume_on(child.anchor.clone(), Some((child.call.clone(), child.launch.clone())));
         child.run.lock().unwrap().state = ChildState::Running;
         self.changed();
         if child.stop.load(Ordering::SeqCst) {
@@ -637,6 +661,9 @@ impl Subagents {
                     End::Failed { message, .. } => Err(format!("The subagent failed: {message}")),
                 };
             }
+            if session.is_closed() && !session.is_running() {
+                return Err("The subagent was stopped.".into());
+            }
             notified.await;
         }
     }
@@ -644,7 +671,7 @@ impl Subagents {
 
 impl Drop for Subagents {
     fn drop(&mut self) {
-        self.stop_all();
+        self.close_all(true);
     }
 }
 

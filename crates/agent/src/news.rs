@@ -571,6 +571,7 @@ pub(crate) fn legacy(c: &mut Conversation, records: &mut Vec<crate::tools::shell
                     old.push(Record {
                         id: id.into(),
                         call: r.id.clone(),
+                        owner: None,
                         launch: launch.clone(),
                         resume_at: 0,
                         title,

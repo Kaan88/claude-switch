@@ -99,7 +99,7 @@ pub async fn run(
     input: &serde_json::Map<String, Value>,
     env_remove: &[String],
 ) -> Output {
-    run_in_step(cx, request_id, input, env_remove, None).await
+    run_in_step(cx, request_id, input, env_remove, None, None).await
 }
 
 pub(crate) async fn run_in_step(
@@ -108,9 +108,16 @@ pub(crate) async fn run_in_step(
     input: &serde_json::Map<String, Value>,
     env_remove: &[String],
     step: Option<&crate::store::Loaded>,
+    cancel: Option<&tokio_util::sync::CancellationToken>,
 ) -> Output {
     let command = string(input, "command").ok_or("command is required.")?.to_string();
+    let spawn_epoch = cx.shells.stop_epoch();
+    let child_info = cx.child_call();
+    let undone_launch = child_info.as_ref().and_then(|(_, launch)| launch.as_deref());
     let grant = cx.bash_execution(request_id, input)?;
+    let gate = super::shells::LaunchGate::new(cx, spawn_epoch, cancel, Some((&grant, input)), undone_launch);
+    gate.check()?;
+
     let cwd = grant.cwd.clone();
     let sandbox = grant.sandbox.clone();
     let background = super::flag(input, "run_in_background") == Some(true);
@@ -123,26 +130,33 @@ pub(crate) async fn run_in_step(
         if background {
             Some(super::sandbox_budget::global().try_acquire()?)
         } else {
-            let acquired = tokio::time::timeout_at(deadline, super::sandbox_budget::global().acquire())
-                .await
-                .map_err(|_| {
-                    format!(
-                        "Timed out after {} seconds waiting for a free sandbox slot (all {} concurrent slots were busy).",
-                        timeout.as_secs(),
-                        super::sandbox_budget::global().limits().max_concurrent
-                    )
-                })??;
+            let acquire = super::sandbox_budget::global().acquire();
+            let acquired = match cancel {
+                Some(token) => tokio::select! {
+                    biased;
+                    () = token.cancelled() => return Err("The command was stopped.".into()),
+                    res = tokio::time::timeout_at(deadline, acquire) => res,
+                },
+                None => tokio::time::timeout_at(deadline, acquire).await,
+            }
+            .map_err(|_| {
+                format!(
+                    "Timed out after {} seconds waiting for a free sandbox slot (all {} concurrent slots were busy).",
+                    timeout.as_secs(),
+                    super::sandbox_budget::global().limits().max_concurrent
+                )
+            })??;
             Some(acquired)
         }
     } else {
         None
     };
 
-    // B6: re-check effective policy after waiting for a sandbox budget slot.
-    cx.recheck_bash_execution(&grant, input)?;
+    // B6 + Stop/close: re-check effective policy and lifecycle state after waiting for a sandbox slot.
+    gate.check()?;
 
     // F23: run blocking sandbox preparation off the shared Tokio runtime, inside the command's
-    // single time limit, and cancellable when the future is dropped.
+    // single time limit, and cancellable when the future is dropped or Stop arrives.
     let prepared = match prepare_with_deadline(
         cwd.clone(),
         command.clone(),
@@ -150,10 +164,14 @@ pub(crate) async fn run_in_step(
         sandbox.clone(),
         deadline,
         timeout,
+        cancel,
     )
     .await
     {
         Ok(p) => p,
+        Err(PrepareError::Stopped) => {
+            return Err("The command was stopped.".into());
+        }
         Err(PrepareError::TimedOut) => {
             return Err(format!(
                 "Sandbox preparation did not finish within {} seconds and was cancelled.",
@@ -167,14 +185,6 @@ pub(crate) async fn run_in_step(
         }
     };
 
-    // B6: final authorization re-check right at launch commitment time (after slot wait AND prep).
-    if let Err(err) = cx.recheck_bash_execution(&grant, input) {
-        if let Some(status) = prepared.launcher_status {
-            let _ = std::fs::remove_file(status);
-        }
-        return Err(err);
-    }
-
     let sandbox_run = sandbox.as_ref().map(|s| super::shells::SandboxRun {
         platform: crate::sandbox::SandboxPlatform::current(),
         network: s.network,
@@ -186,17 +196,20 @@ pub(crate) async fn run_in_step(
         budget_lease,
     });
     let about = string(input, "description");
+    // Final unified pre-launch gate (closing, sealed, cancel, stop_epoch, undone child launch,
+    // AND B6 policy recheck) runs inside `shells::spawn` right before `Tree::spawn`, after
+    // `Capture::new` and pipe setup, with nothing blocking between the check and process creation.
     if background {
-        return cx.shells.start(cx, request_id, &command, about, prepared.command, sandbox_run);
+        return cx.shells.start(cx, request_id, &command, about, prepared.command, sandbox_run, &gate);
     }
-    let shell = super::shells::spawn(cx, request_id, &command, about, prepared.command, sandbox_run)?;
+    let shell = super::shells::spawn(cx, request_id, &command, about, prepared.command, sandbox_run, &gate)?;
     // Ends the command when this future is dropped (the turn was stopped).
     let mut end_on_drop = EndOnDrop(Some(shell.clone()));
     let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
     let in_time = tokio::time::timeout(remaining, shell.wait()).await.is_ok();
     if !in_time && cx.wake {
         end_on_drop.0 = None;
-        return Ok(cx.shells.take_over(&shell, timeout, super::shells::MOVED_LIMIT, step));
+        return Ok(cx.shells.take_over(&shell, timeout, super::shells::MOVED_LIMIT, step, cancel));
     }
     if !in_time {
         shell.kill();
@@ -405,6 +418,7 @@ impl Drop for EndOnDrop {
 }
 
 enum PrepareError {
+    Stopped,
     TimedOut,
     Refusal(crate::sandbox::SandboxRefusal),
 }
@@ -416,9 +430,18 @@ async fn prepare_with_deadline(
     sandbox: Option<crate::sandbox::Sandbox>,
     deadline: tokio::time::Instant,
     _timeout: Duration,
+    cancel: Option<&tokio_util::sync::CancellationToken>,
 ) -> Result<crate::sandbox::PreparedCommand, PrepareError> {
     let task = tokio::task::spawn_blocking(move || prepared(&cwd, &command, &env_remove, sandbox.as_ref()));
-    match tokio::time::timeout_at(deadline, task).await {
+    let waited = match cancel {
+        Some(token) => tokio::select! {
+            biased;
+            () = token.cancelled() => return Err(PrepareError::Stopped),
+            res = tokio::time::timeout_at(deadline, task) => res,
+        },
+        None => tokio::time::timeout_at(deadline, task).await,
+    };
+    match waited {
         Ok(Ok(Ok(cmd))) => Ok(cmd),
         Ok(Ok(Err(refusal))) => Err(PrepareError::Refusal(refusal)),
         Ok(Err(join_err)) => Err(PrepareError::Refusal(crate::sandbox::SandboxRefusal::Preparation {
@@ -564,9 +587,10 @@ impl EndResult {
 #[cfg(unix)]
 pub(crate) mod tree {
     use std::os::unix::process::{CommandExt as _, ExitStatusExt as _};
-    use std::process::{Child, Command};
+    use std::process::{Child, Command, ExitStatus};
     #[cfg(test)]
-    use std::sync::atomic::{AtomicU32, Ordering};
+    use std::sync::atomic::AtomicU32;
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Mutex, OnceLock};
     use std::time::{Duration, Instant};
 
@@ -581,10 +605,11 @@ pub(crate) mod tree {
     /// A process and what it starts: it leads a process group of its own, and ending the group
     /// ends them. The group's number is the process's, which the system gives to nobody else until
     /// the process is reaped; so it is signalled, taken off the helper's list and only then
-    /// reaped, once, under one lock.
+    /// reaped, once, without holding the mutex across the blocking `child.wait()`.
     pub struct Tree {
         pgid: i32,
         state: Mutex<TreeState>,
+        reaped: AtomicBool,
         drained: OnceLock<EndResult>,
         #[cfg(test)]
         terminate_calls: AtomicU32,
@@ -607,6 +632,7 @@ pub(crate) mod tree {
                 Tree {
                     pgid: child.id() as i32,
                     state: Mutex::new(TreeState { owned: Some((child, registration)), end_requested: None }),
+                    reaped: AtomicBool::new(false),
                     drained: OnceLock::new(),
                     #[cfg(test)]
                     terminate_calls: AtomicU32::new(0),
@@ -631,14 +657,14 @@ pub(crate) mod tree {
                         Err(e) => {
                             // Reaped behind this program's back: the number may be another's now.
                             state.owned = None;
+                            self.reaped.store(true, Ordering::Release);
                             return Err(e);
                         }
                     }
                 };
                 match finished {
-                    Some(Some((mut child, registration))) => {
-                        drop(registration);
-                        let status = child.wait()?;
+                    Some(Some(taken)) => {
+                        let status = self.reap(taken)?;
                         return Ok(status.code().unwrap_or_else(|| 128 + status.signal().unwrap_or(0)));
                     }
                     Some(None) => return Err(std::io::Error::other("ended")),
@@ -662,9 +688,14 @@ pub(crate) mod tree {
             }
         }
 
+        /// Never blocks on a stuck `end()` reaping the process: once `owned` is taken and not yet
+        /// reaped, returns `false` immediately so close's bounded wait is never defeated.
         pub(crate) fn has_exited(&self) -> bool {
+            if self.reaped.load(Ordering::Acquire) {
+                return true;
+            }
             let state = self.state.lock().unwrap();
-            state.owned.is_none() || self.exited().unwrap_or(true)
+            state.owned.is_some() && self.exited().unwrap_or(true)
         }
 
         fn finish_locked(&self, state: &mut TreeState) -> Option<(Child, Registration)> {
@@ -678,6 +709,13 @@ pub(crate) mod tree {
                 state.end_requested = Some(Ok(()));
             }
             Some((child, registration))
+        }
+
+        fn reap(&self, (mut child, registration): (Child, Registration)) -> std::io::Result<ExitStatus> {
+            drop(registration);
+            let res = child.wait();
+            self.reaped.store(true, Ordering::Release);
+            res
         }
 
         /// Asks the process group to end without waiting. Idempotent.
@@ -727,6 +765,7 @@ pub(crate) mod tree {
                     loop {
                         match child.try_wait() {
                             Ok(Some(_)) => {
+                                self.reaped.store(true, Ordering::Release);
                                 return match term_res {
                                     Ok(()) => EndResult::Ended,
                                     Err(e) => EndResult::TerminateFailed(e),
@@ -906,6 +945,22 @@ pub(crate) mod tree {
                 assert_eq!(tree.terminate_calls.load(Ordering::Relaxed), 1);
             }
         }
+
+        #[test]
+        fn taken_unreaped_tree_does_not_block_has_exited() {
+            // Simulate reaping having taken `owned` and still being stuck inside `child.wait()`:
+            // `has_exited()` and `running()` must return `false` immediately without blocking.
+            let tree = sh("sleep 60");
+            let taken = {
+                let mut state = tree.state.lock().unwrap();
+                tree.finish_locked(&mut state)
+            };
+            assert!(taken.is_some());
+            assert!(!tree.has_exited(), "unreaped in-flight end must not report draining");
+            assert!(!tree.running());
+            let _ = tree.reap(taken.unwrap());
+            assert!(tree.has_exited(), "once reaped, has_exited reports true");
+        }
     }
 }
 
@@ -916,7 +971,8 @@ pub(crate) mod tree {
     use std::os::windows::process::CommandExt as _;
     use std::process::{Child, Command};
     #[cfg(test)]
-    use std::sync::atomic::{AtomicU32, Ordering};
+    use std::sync::atomic::AtomicU32;
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Mutex, OnceLock};
     use std::time::{Duration, Instant};
 
@@ -969,6 +1025,7 @@ pub(crate) mod tree {
     pub struct Tree {
         job: OwnedHandle,
         child: Mutex<Option<Child>>,
+        reaped: AtomicBool,
         end_requested: OnceLock<Result<(), String>>,
         drained: OnceLock<EndResult>,
         #[cfg(test)]
@@ -996,6 +1053,7 @@ pub(crate) mod tree {
                 Tree {
                     job,
                     child: Mutex::new(Some(child)),
+                    reaped: AtomicBool::new(false),
                     end_requested: OnceLock::new(),
                     drained: OnceLock::new(),
                     #[cfg(test)]
@@ -1047,6 +1105,7 @@ pub(crate) mod tree {
                     let Some(child) = slot.as_mut() else { return Err(std::io::Error::other("ended")) };
                     if let Some(status) = child.try_wait()? {
                         *slot = None;
+                        self.reaped.store(true, Ordering::Release);
                         return Ok(status.code().unwrap_or(1));
                     }
                 }
@@ -1054,8 +1113,14 @@ pub(crate) mod tree {
             }
         }
 
+        /// Never blocks on a stuck `end()` reaping the process: `end()` drops the `child` mutex
+        /// before calling `child.wait()`, and while `reaped` is still false this returns `false`.
         pub(crate) fn has_exited(&self) -> bool {
-            self.child.lock().unwrap().as_mut().is_none_or(|child| !matches!(child.try_wait(), Ok(None)))
+            if self.reaped.load(Ordering::Acquire) {
+                return true;
+            }
+            let mut slot = self.child.lock().unwrap();
+            slot.as_mut().is_some_and(|child| !matches!(child.try_wait(), Ok(None)))
         }
 
         /// Requests job termination without blocking. Idempotent and safe from Drop or the UI thread.
@@ -1092,15 +1157,25 @@ pub(crate) mod tree {
                         timeout,
                         || self.request_end(),
                         |deadline| {
-                            let mut slot = self.child.lock().unwrap();
-                            let Some(child) = slot.as_mut() else {
+                            // Drop the child mutex before blocking in WaitForSingleObject so
+                            // `has_exited()` never stalls on a stuck drain.
+                            let Some(mut child) = self.child.lock().unwrap().take() else {
                                 return Ok(true);
                             };
-                            let reaped = reap_child_bounded(child, deadline)?;
-                            if reaped {
-                                *slot = None;
+                            match reap_child_bounded(&mut child, deadline) {
+                                Ok(true) => {
+                                    self.reaped.store(true, Ordering::Release);
+                                    Ok(true)
+                                }
+                                Ok(false) => {
+                                    *self.child.lock().unwrap() = Some(child);
+                                    Ok(false)
+                                }
+                                Err(e) => {
+                                    *self.child.lock().unwrap() = Some(child);
+                                    Err(e)
+                                }
                             }
-                            Ok(reaped)
                         },
                         || job_active_processes(job),
                     )
@@ -1622,6 +1697,7 @@ mod failure_note_tests {
                 Some(sb),
                 tokio::time::Instant::now() + short,
                 short,
+                None,
             )
             .await;
             assert!(matches!(res, Err(super::PrepareError::TimedOut)), "slow prep must time out cleanly");

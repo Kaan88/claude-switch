@@ -118,6 +118,73 @@ impl CommandPreview {
     }
 }
 
+/// Bounded, masked in-memory preview maintained independently of the capture file and quota lock.
+/// Used when a close/Stop checkpoint cannot acquire the capture mutex without blocking.
+pub(super) struct LivePreview {
+    observed: Unsaved,
+    eof: bool,
+    log: Option<String>,
+    privacy: crate::redact::CommandOutput,
+}
+
+impl LivePreview {
+    pub(super) fn push(&mut self, bytes: &[u8], eof: bool) {
+        self.observed.push(bytes);
+        if eof {
+            self.eof = true;
+        }
+    }
+
+    pub(super) fn hand_over(&mut self, privacy: &crate::redact::CommandOutput) {
+        privacy.include_keys(&self.privacy);
+        self.privacy = privacy.clone();
+    }
+
+    pub(super) fn preview(&mut self, from: usize, keys: &crate::redact::Redactor, running: bool) -> CommandPreview {
+        self.privacy.include(keys);
+        let running = running && !self.eof;
+        let to = self.observed.total as usize;
+        let pending = if !running || keys.is_empty() {
+            0
+        } else {
+            let end = self.observed.len() as usize;
+            let len = end.min(keys.overlap());
+            let mut tail = Vec::with_capacity(len);
+            self.observed.append_to(&mut tail, end - len, len);
+            len - crate::redact::OutputMask::default().release(keys, &tail, false).len()
+        };
+        let mut bytes = Vec::new();
+        let at = self.observed.retained_offset(from.min(to) as u64);
+        self.observed.append_to(&mut bytes, 0, self.observed.len() as usize);
+        self.privacy.redact_bytes(&mut bytes);
+        bytes.drain(..at as usize);
+        bytes.truncate(bytes.len().saturating_sub(pending));
+        let to = to.saturating_sub(pending);
+        let mut n = bytes.len();
+        let mut text =
+            if bytes.len() <= BYTES && line_count(&bytes) <= LINES && String::from_utf8_lossy(&bytes).len() <= BYTES {
+                String::from_utf8_lossy(&bytes).into_owned()
+            } else {
+                n = shown_prefix(&bytes);
+                let tail = tail_bytes(bytes.len() as u64);
+                retain_ends(&bytes, &bytes[bytes.len() - tail..], bytes.len() as u64, Path::new(""), false)
+            };
+        self.privacy.redact(&mut text);
+        keys.output(&mut text);
+        if self.observed.total > self.observed.len() && from < self.observed.head.len() {
+            n = n.min(self.observed.head.len() - from);
+        }
+        CommandPreview {
+            from,
+            to,
+            through: Some(from.saturating_add(n).min(to)),
+            text,
+            incomplete: true,
+            log: self.log.clone(),
+        }
+    }
+}
+
 /// A bounded preview for bytes written after saving stopped.
 #[derive(Default)]
 struct Unsaved {
@@ -155,6 +222,10 @@ impl Unsaved {
 
 impl Capture {
     pub fn new(cx: &super::Context) -> Self {
+        #[cfg(test)]
+        if let Some(dir) = &cx.capture_root {
+            return Self::with_locations(cx, dir, || Ok(dir.clone()));
+        }
         Self::with_locations(cx, &root(), fallback_root)
     }
 
@@ -222,6 +293,11 @@ impl Capture {
             failure: None,
             privacy,
         })
+    }
+
+    #[cfg(test)]
+    pub(super) fn prepare_test_root(root: &Path) -> PathBuf {
+        make_private_dir(root).expect("private test capture root")
     }
 
     #[cfg(test)]
@@ -333,6 +409,23 @@ impl Capture {
             let _ = fs::remove_file(self.path.with_extension("active"));
         } else {
             unlock(self.lease.take());
+        }
+    }
+
+    pub(super) fn live_preview(&self) -> LivePreview {
+        LivePreview {
+            observed: Unsaved::default(),
+            eof: false,
+            log: (!self.path.as_os_str().is_empty()).then(|| super::shown(&self.path)),
+            privacy: self.privacy.clone(),
+        }
+    }
+
+    pub(super) fn discard(mut self) {
+        self.finish();
+        self.released_summary();
+        if !self.path.as_os_str().is_empty() && self.size == 0 {
+            let _ = fs::remove_file(&self.path);
         }
     }
 
@@ -831,15 +924,21 @@ fn prepare(output: &Path) -> io::Result<PathBuf> {
     let dir = make_private_dir(output)?;
     drop(budget::lock(&dir)?);
     static ROOTS: std::sync::Mutex<Vec<PathBuf>> = std::sync::Mutex::new(Vec::new());
-    let mut roots = ROOTS.lock().unwrap();
-    if !roots.contains(&dir) {
-        roots.push(dir.clone());
-        sweep(&dir);
+    let start_sweeper = {
+        let mut roots = ROOTS.lock().unwrap();
+        if !roots.contains(&dir) {
+            roots.push(dir.clone());
+            true
+        } else {
+            false
+        }
+    };
+    if start_sweeper {
         let dir = dir.clone();
         std::thread::spawn(move || {
             loop {
-                std::thread::sleep(Duration::from_secs(3600));
                 sweep(&dir);
+                std::thread::sleep(Duration::from_secs(3600));
             }
         });
     }
@@ -908,10 +1007,22 @@ fn check_private_dir(dir: &Path) -> io::Result<&Path> {
 #[path = "capture_directory_windows.rs"]
 mod windows_directory;
 fn sweep(dir: &Path) {
-    let Ok(_quota) = budget::lock(dir) else { return };
     let Ok(entries) = budget::logs(dir) else { return };
     let now = SystemTime::now();
-    for path in entries {
+    let expired: Vec<PathBuf> = entries
+        .into_iter()
+        .filter(|path| {
+            fs::metadata(path).is_ok_and(|m| {
+                m.is_file()
+                    && m.modified().ok().and_then(|t| now.duration_since(t).ok()).is_some_and(|age| age >= RETENTION)
+            })
+        })
+        .collect();
+    if expired.is_empty() {
+        return;
+    }
+    let Ok(_quota) = budget::lock(dir) else { return };
+    for path in expired {
         if fs::metadata(&path).is_ok_and(|m| {
             m.is_file()
                 && m.modified().ok().and_then(|t| now.duration_since(t).ok()).is_some_and(|age| age >= RETENTION)

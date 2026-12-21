@@ -5,6 +5,14 @@ use crate::native_chat::limit;
 impl AppState {
     pub(crate) fn choose_native_limit(&mut self, id: u64, item: u32, now: Instant) {
         let Some(live) = self.native_lives.get(&id) else { return };
+        if item != limit::CANCEL && live.meter.is_suspended() {
+            live.meter.limit.lock().unwrap().ready = false;
+            if live.meter.is_selection_invalid() {
+                self.toast("Choose a model first.".into(), now);
+            }
+            self.opencode_chat_wake()();
+            return;
+        }
         live.meter.limit.lock().unwrap().choose(item);
         self.check_native_limits(now);
         self.opencode_chat_wake()();
@@ -23,6 +31,7 @@ impl AppState {
             let Some(native) = &tab.native else { continue };
             wake |= limit.expire(limit::now());
             if limit.deadline.is_some_and(|at| now >= at)
+                && !live.meter.is_suspended()
                 && limit.due(now, limit::now())
                 && !live.writing()
                 && live.meter.idle.load(super::Ordering::Relaxed)

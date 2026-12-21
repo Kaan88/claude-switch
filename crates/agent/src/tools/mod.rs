@@ -62,6 +62,13 @@ pub struct Context {
     /// The prompt whose turn the tools run in (its message id).
     anchor: Mutex<Option<String>>,
     parent_anchor: Mutex<Option<String>>,
+    /// When this context belongs to a subagent sharing its parent's `shells` ledger, holds the
+    /// parent Task call id and launch identity that started (or resumed) this subagent.
+    child_call: Mutex<Option<(String, Option<String>)>>,
+    /// Stable session id of the session that owns this tool context (parent or child).
+    session_id: String,
+    /// True when this tool context belongs to a subagent; restricts shell access to own entries.
+    child: bool,
     pub(crate) bash_approvals: Option<Arc<Mutex<crate::bash_approval::Approvals>>>,
     pub(crate) bash_rules: Option<crate::rules::SharedRules>,
     /// Write and Edit calls a rule let run unasked, by call id: checked again just before they
@@ -85,6 +92,8 @@ pub struct Context {
     read_images: bool,
     #[cfg(feature = "fake")]
     pdf_test_worker: Option<&'static str>,
+    #[cfg(test)]
+    pub(crate) capture_root: Option<PathBuf>,
 }
 
 /// A file as it was when read: its size and modification time.
@@ -125,6 +134,9 @@ impl Context {
             undo: None,
             anchor: Mutex::default(),
             parent_anchor: Mutex::default(),
+            child_call: Mutex::default(),
+            session_id: String::new(),
+            child: false,
             bash_approvals: None,
             bash_rules: None,
             folder_calls: Arc::default(),
@@ -139,6 +151,8 @@ impl Context {
             read_images: false,
             #[cfg(feature = "fake")]
             pdf_test_worker: None,
+            #[cfg(test)]
+            capture_root: None,
         }
     }
 
@@ -156,6 +170,41 @@ impl Context {
     /// an equivalent refusal was already recorded.
     pub(crate) fn record_sandbox_refusal(&self, cwd: &Path, command: &str) -> bool {
         self.bash_approvals.as_ref().is_some_and(|a| a.lock().unwrap().record_refusal(cwd, command))
+    }
+
+    pub(crate) fn with_child_shells(
+        mut self,
+        shells: Arc<shells::Shells>,
+        call: String,
+        launch: Option<String>,
+    ) -> Context {
+        self.shells = shells;
+        *self.child_call.lock().unwrap() = Some((call, launch));
+        self
+    }
+
+    pub(crate) fn set_child_call(&self, call: String, launch: Option<String>) {
+        *self.child_call.lock().unwrap() = Some((call, launch));
+    }
+
+    pub(crate) fn child_call(&self) -> Option<(String, Option<String>)> {
+        self.child_call.lock().unwrap().clone()
+    }
+
+    pub(crate) fn with_session_id(mut self, session_id: String, child: bool) -> Context {
+        self.session_id = session_id;
+        self.child = child;
+        self
+    }
+
+    pub(crate) fn session_id(&self) -> &str {
+        &self.session_id
+    }
+
+    /// Filter for shell ledger queries: `None` on a parent (sees all entries including children),
+    /// `Some(child_session_id)` on a subagent (sees and ends only entries it started itself).
+    pub(crate) fn shell_owner_filter(&self) -> Option<&str> {
+        self.child.then_some(self.session_id.as_str())
     }
 
     pub(crate) fn with_capture_scope(mut self, scope: &[uuid::Uuid]) -> Context {
@@ -547,10 +596,21 @@ impl ToolProvider<Loaded> for Tools {
             && let Some(env_remove) = &self.shell
         {
             let input = call.arguments.unwrap_or_default();
-            return Ok(match bash::run_in_step(&self.cx, request_id, &input, env_remove, Some(session)).await {
-                Ok(text) => CallToolResult::success(vec![ContentBlock::text(text)]),
-                Err(text) => CallToolResult::error(vec![ContentBlock::text(text)]),
-            });
+            return Ok(
+                match bash::run_in_step(
+                    &self.cx,
+                    request_id,
+                    &input,
+                    env_remove,
+                    Some(session),
+                    Some(emit.cancel_token()),
+                )
+                .await
+                {
+                    Ok(text) => CallToolResult::success(vec![ContentBlock::text(text)]),
+                    Err(text) => CallToolResult::error(vec![ContentBlock::text(text)]),
+                },
+            );
         }
         if call.name.starts_with(crate::mcp::PREFIX)
             && let Some(mcp) = &self.mcp
