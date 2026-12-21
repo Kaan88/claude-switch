@@ -433,7 +433,9 @@ impl Background {
 
     fn stop(&self) {
         match &self.work {
-            Work::Command(tree) => tree.end(),
+            Work::Command(tree) => {
+                let _ = tree.request_end();
+            }
             Work::Call { cancel, .. } => cancel.cancel(),
             Work::Agent | Work::Gone { .. } => {}
         }
@@ -512,6 +514,14 @@ impl Background {
     }
 
     pub(crate) fn finish(&self, ending: Ending, shells: &Weak<Shells>) {
+        self.finish_inner(ending, false, shells);
+    }
+
+    pub(crate) fn finish_failed(&self, error: String, shells: &Weak<Shells>) {
+        self.finish_inner(Ending::Failed(error), true, shells);
+    }
+
+    fn finish_inner(&self, ending: Ending, preserve_failure: bool, shells: &Weak<Shells>) {
         let owner = shells.upgrade();
         let gate = owner.as_ref().map(|s| s.sealed.lock().unwrap());
         let next = self.destination.lock().unwrap().clone();
@@ -519,13 +529,14 @@ impl Background {
             && !next.ptr_eq(shells)
         {
             drop(gate);
-            return self.finish(ending, &next);
+            return self.finish_inner(ending, preserve_failure, &next);
         }
         let mut end = self.end.lock().unwrap();
         if end.is_some() {
             return;
         }
         let ending = match ending {
+            Ending::Failed(e) if preserve_failure => Ending::Failed(e),
             _ if self.killed.load(Ordering::SeqCst) => Ending::Killed,
             _ if self.expired.load(Ordering::SeqCst) => Ending::Expired,
             e => e,
@@ -686,6 +697,11 @@ impl Background {
     }
 }
 
+/// Maximum time the waiter thread waits for a terminated process tree to drain.
+const END_DRAIN_LIMIT: Duration = Duration::from_secs(2);
+/// Maximum time the waiter thread waits for the output collector pipe to close after tree drain.
+const PIPE_DRAIN_LIMIT: Duration = Duration::from_secs(2);
+
 /// Starts `command`, not listed yet. `call` is the tool call's id.
 pub(crate) fn spawn(
     cx: &Context,
@@ -704,6 +720,7 @@ pub(crate) fn spawn(
     let title = description.map(str::trim).filter(|d| !d.is_empty()).unwrap_or(command).to_owned();
     let shell = Arc::new(Background::new(title, call, Work::Command(tree), Some(capture)));
     *shell.hide.lock().unwrap() = cx.shells.keeps_out();
+    let (pipe_done_tx, pipe_done_rx) = std::sync::mpsc::channel();
     let collect = {
         let shell = shell.clone();
         std::thread::spawn(move || {
@@ -719,15 +736,32 @@ pub(crate) fn spawn(
                     }
                 }
             }
+            let _ = pipe_done_tx.send(());
         })
     };
     let (waiting, shells) = (shell.clone(), Arc::downgrade(&cx.shells));
     std::thread::spawn(move || {
         let Work::Command(tree) = &waiting.work else { return };
         let waited = tree.wait();
-        // What it left running ends with it, so the output pipe closes.
-        tree.end();
-        let _ = collect.join();
+        // What it left running ends with it, so the output pipe closes. Drained once here.
+        let end_result = tree.drain_end(END_DRAIN_LIMIT);
+        let pipe_drained = pipe_done_rx.recv_timeout(PIPE_DRAIN_LIMIT).is_ok();
+        if pipe_drained {
+            let _ = collect.join();
+        } else if let Some(capture) = &waiting.capture {
+            capture.lock().unwrap().mark_incomplete();
+        }
+        if let Some(err) = end_result.error_message() {
+            waiting.finish_failed(err, &shells);
+            return;
+        }
+        if !pipe_drained {
+            waiting.finish_failed(
+                format!("output pipe did not close within {} seconds", PIPE_DRAIN_LIMIT.as_secs()),
+                &shells,
+            );
+            return;
+        }
         waiting.finish(waited.map_or_else(|e| Ending::Failed(e.to_string()), Ending::Exit), &shells);
     });
     Ok(shell)
@@ -1898,5 +1932,40 @@ mod tests {
         keys.lock().unwrap().add(&crate::Secret::new("newly-known"));
         let notice = crate::news::message(&[b], false, &Scan::default());
         assert!(notice.as_concat_text().contains("***********..."));
+    }
+
+    #[test]
+    fn finish_failed_is_preserved_even_when_killed_or_expired() {
+        let (shells, b, _) = running();
+        b.killed.store(true, Ordering::SeqCst);
+        b.finish_failed("timed out waiting for process tree to end".into(), &Arc::downgrade(&shells));
+        assert_eq!(b.ending(), Some(Ending::Failed("timed out waiting for process tree to end".into())));
+
+        let (shells2, b2, _) = running();
+        b2.expired.store(true, Ordering::SeqCst);
+        b2.finish_failed("output pipe did not close within 2 seconds".into(), &Arc::downgrade(&shells2));
+        assert_eq!(b2.ending(), Some(Ending::Failed("output pipe did not close within 2 seconds".into())));
+    }
+
+    #[test]
+    fn end_all_requests_termination_without_blocking_the_caller() {
+        let dir = tempfile::tempdir().unwrap();
+        let cx = Context::new(dir.path().to_path_buf());
+        let sleep_cmd = if cfg!(windows) { "Start-Sleep -Seconds 60" } else { "sleep 60" };
+        let mut started = Vec::new();
+        for i in 0..3 {
+            let mut cmd = bash::shell(sleep_cmd);
+            cmd.current_dir(dir.path());
+            let sh = spawn(&cx, &format!("c{i}"), sleep_cmd, None, cmd, false).unwrap();
+            let id = cx.shells.add(&sh, None);
+            started.push((id, sh));
+        }
+        let t0 = Instant::now();
+        cx.shells.end_all();
+        assert!(t0.elapsed() < Duration::from_secs(1), "end_all blocked caller for {:?}", t0.elapsed());
+        for (_, sh) in &started {
+            assert!(sh.wait_ended_within(Duration::from_secs(5)), "waiter thread did not publish end");
+            assert_eq!(sh.ending(), Some(Ending::Killed));
+        }
     }
 }

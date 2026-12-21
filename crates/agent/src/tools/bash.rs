@@ -133,6 +133,10 @@ pub(crate) async fn run_in_step(
     }
     let text = shell.output();
     match shell.ending() {
+        Some(Ending::Failed(e)) if !in_time => Err(format!(
+            "{text}\n\nThe command did not finish in {} seconds and could not be cleanly ended: {e}",
+            timeout.as_secs()
+        )),
         _ if !in_time => {
             Err(format!("{text}\n\nThe command did not finish in {} seconds and was ended.", timeout.as_secs()))
         }
@@ -371,12 +375,41 @@ impl Pipes {
     }
 }
 
+/// Outcome of terminating and draining a [`tree::Tree`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum EndResult {
+    Ended,
+    TerminateFailed(String),
+    CheckFailed(String),
+    TimedOut { active_processes: Option<u32>, child_reaped: bool },
+}
+
+impl EndResult {
+    pub(crate) fn error_message(&self) -> Option<String> {
+        match self {
+            Self::Ended => None,
+            Self::TerminateFailed(e) => Some(format!("termination failed: {e}")),
+            Self::CheckFailed(e) => Some(format!("could not confirm process tree exited: {e}")),
+            Self::TimedOut { active_processes: Some(n), child_reaped } if *n > 0 => Some(format!(
+                "timed out waiting for process tree to end ({n} active process(es) remaining{})",
+                if *child_reaped { "" } else { "; main process did not exit" }
+            )),
+            Self::TimedOut { .. } => Some("timed out waiting for main process to exit".into()),
+        }
+    }
+}
+
 #[cfg(unix)]
 pub(crate) mod tree {
     use std::os::unix::process::{CommandExt as _, ExitStatusExt as _};
     use std::process::{Child, Command, ExitStatus};
-    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    #[cfg(test)]
+    use std::sync::atomic::AtomicU32;
+    use std::sync::{Mutex, OnceLock};
+    use std::time::{Duration, Instant};
 
+    use super::EndResult;
     use crate::orphans::Registration;
 
     /// A process and what it starts: it leads a process group of its own, and ending the group
@@ -386,6 +419,12 @@ pub(crate) mod tree {
     pub struct Tree {
         pgid: i32,
         owned: Mutex<Option<(Child, Registration)>>,
+        end_requested: AtomicBool,
+        drained: OnceLock<EndResult>,
+        #[cfg(test)]
+        terminate_calls: AtomicU32,
+        #[cfg(test)]
+        drain_calls: AtomicU32,
     }
 
     impl Tree {
@@ -399,12 +438,27 @@ pub(crate) mod tree {
             let registration = Registration::new(&mut cmd);
             let mut child = cmd.spawn()?;
             let pipes = super::Pipes::of(&mut child);
-            Ok((Tree { pgid: child.id() as i32, owned: Mutex::new(Some((child, registration))) }, pipes))
+            Ok((
+                Tree {
+                    pgid: child.id() as i32,
+                    owned: Mutex::new(Some((child, registration))),
+                    end_requested: AtomicBool::new(false),
+                    drained: OnceLock::new(),
+                    #[cfg(test)]
+                    terminate_calls: AtomicU32::new(0),
+                    #[cfg(test)]
+                    drain_calls: AtomicU32::new(0),
+                },
+                pipes,
+            ))
         }
 
         /// Waits for the process, then ends what it left running.
         pub fn wait(&self) -> std::io::Result<i32> {
             loop {
+                if self.end_requested.load(Ordering::Acquire) {
+                    return Err(std::io::Error::other("ended"));
+                }
                 {
                     let mut owned = self.owned.lock().unwrap();
                     if owned.is_none() {
@@ -448,21 +502,72 @@ pub(crate) mod tree {
 
         fn finish(&self, owned: &mut Option<(Child, Registration)>) -> Option<std::io::Result<ExitStatus>> {
             let (mut child, registration) = owned.take()?;
-            // SAFETY: the group of a child that is not reaped yet, so the number is still its own.
-            unsafe { libc::killpg(self.pgid, libc::SIGKILL) };
-            let _ = child.kill();
+            if !self.end_requested.swap(true, Ordering::AcqRel) {
+                #[cfg(test)]
+                self.terminate_calls.fetch_add(1, Ordering::Relaxed);
+                // SAFETY: the group of a child that is not reaped yet, so the number is still its own.
+                unsafe { libc::killpg(self.pgid, libc::SIGKILL) };
+                let _ = child.kill();
+            }
             drop(registration);
             Some(child.wait())
         }
 
-        /// Ends the process and what it started. Again, or after [`Self::wait`], it does nothing.
+        /// Asks the process group to end without waiting. Idempotent.
+        pub fn request_end(&self) -> Result<(), String> {
+            if self.end_requested.swap(true, Ordering::AcqRel) {
+                return Ok(());
+            }
+            #[cfg(test)]
+            self.terminate_calls.fetch_add(1, Ordering::Relaxed);
+            let mut owned = self.owned.lock().unwrap();
+            if let Some((child, _)) = owned.as_mut() {
+                // SAFETY: the group of a child that is not reaped yet, so the number is still its own.
+                unsafe { libc::killpg(self.pgid, libc::SIGKILL) };
+                let _ = child.kill();
+            }
+            Ok(())
+        }
+
+        /// Ends the process group and reaps the leader once within `timeout`. Idempotent.
+        pub fn drain_end(&self, timeout: Duration) -> EndResult {
+            self.drained
+                .get_or_init(|| {
+                    #[cfg(test)]
+                    self.drain_calls.fetch_add(1, Ordering::Relaxed);
+                    let _ = self.request_end();
+                    let Some((mut child, registration)) = self.owned.lock().unwrap().take() else {
+                        return EndResult::Ended;
+                    };
+                    drop(registration);
+                    let deadline = Instant::now() + timeout;
+                    loop {
+                        match child.try_wait() {
+                            Ok(Some(_)) => return EndResult::Ended,
+                            Ok(None) => {
+                                if Instant::now() >= deadline {
+                                    return EndResult::TimedOut { active_processes: Some(1), child_reaped: false };
+                                }
+                                std::thread::sleep(Duration::from_millis(10));
+                            }
+                            Err(e) => return EndResult::CheckFailed(e.to_string()),
+                        }
+                    }
+                })
+                .clone()
+        }
+
+        /// Ends the process and waits for it in tests.
+        #[cfg(test)]
         pub fn end(&self) {
-            self.finish(&mut self.owned.lock().unwrap());
+            let _ = self.drain_end(Duration::from_secs(2));
         }
 
         /// Whether the process still runs, leaving it unreaped.
         pub fn running(&self) -> bool {
-            self.owned.lock().unwrap().is_some() && self.exited().ok() == Some(false)
+            !self.end_requested.load(Ordering::Acquire)
+                && self.owned.lock().unwrap().is_some()
+                && self.exited().ok() == Some(false)
         }
 
         #[cfg(test)]
@@ -473,7 +578,7 @@ pub(crate) mod tree {
 
     impl Drop for Tree {
         fn drop(&mut self) {
-            self.end();
+            let _ = self.request_end();
         }
     }
 
@@ -511,6 +616,19 @@ pub(crate) mod tree {
             assert!(!tree.owns() && tree.wait().is_err());
             assert_eq!(sh("kill -9 $$").wait().unwrap(), 137);
         }
+
+        #[test]
+        fn request_end_and_drain_end_are_idempotent_and_drop_never_drains() {
+            let tree = sh("sleep 60");
+            assert!(tree.request_end().is_ok());
+            assert!(tree.request_end().is_ok());
+            assert_eq!(tree.terminate_calls.load(Ordering::Relaxed), 1);
+            assert_eq!(tree.drain_calls.load(Ordering::Relaxed), 0);
+
+            assert_eq!(tree.drain_end(Duration::from_secs(2)), EndResult::Ended);
+            assert_eq!(tree.drain_end(Duration::from_secs(2)), EndResult::Ended);
+            assert_eq!(tree.drain_calls.load(Ordering::Relaxed), 1);
+        }
     }
 }
 
@@ -520,9 +638,13 @@ pub(crate) mod tree {
     use std::os::windows::io::{AsRawHandle as _, FromRawHandle as _, OwnedHandle};
     use std::os::windows::process::CommandExt as _;
     use std::process::{Child, Command};
-    use std::sync::Mutex;
+    #[cfg(test)]
+    use std::sync::atomic::{AtomicU32, Ordering};
+    use std::sync::{Mutex, OnceLock};
+    use std::time::{Duration, Instant};
 
-    use windows_sys::Win32::Foundation::{HANDLE, INVALID_HANDLE_VALUE};
+    use super::EndResult;
+    use windows_sys::Win32::Foundation::{HANDLE, INVALID_HANDLE_VALUE, WAIT_OBJECT_0, WAIT_TIMEOUT};
     use windows_sys::Win32::System::Diagnostics::ToolHelp::{
         CreateToolhelp32Snapshot, TH32CS_SNAPTHREAD, THREADENTRY32, Thread32First, Thread32Next,
     };
@@ -534,7 +656,7 @@ pub(crate) mod tree {
     };
     use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
     use windows_sys::Win32::System::Threading::{
-        CREATE_NO_WINDOW, CREATE_SUSPENDED, OpenThread, ResumeThread, THREAD_SUSPEND_RESUME,
+        CREATE_NO_WINDOW, CREATE_SUSPENDED, OpenThread, ResumeThread, THREAD_SUSPEND_RESUME, WaitForSingleObject,
     };
 
     /// Maximum concurrent processes allowed in one sandboxed Windows command job
@@ -588,6 +710,12 @@ pub(crate) mod tree {
     pub struct Tree {
         job: OwnedHandle,
         child: Mutex<Option<Child>>,
+        end_requested: OnceLock<Result<(), String>>,
+        drained: OnceLock<EndResult>,
+        #[cfg(test)]
+        terminate_calls: AtomicU32,
+        #[cfg(test)]
+        drain_calls: AtomicU32,
     }
 
     impl Tree {
@@ -605,7 +733,19 @@ pub(crate) mod tree {
             let mut child = spawn_assigned(cmd, job.as_raw_handle())?;
             start_workload(&mut child, sandboxed)?;
             let pipes = super::Pipes::of(&mut child);
-            Ok((Tree { job, child: Mutex::new(Some(child)) }, pipes))
+            Ok((
+                Tree {
+                    job,
+                    child: Mutex::new(Some(child)),
+                    end_requested: OnceLock::new(),
+                    drained: OnceLock::new(),
+                    #[cfg(test)]
+                    terminate_calls: AtomicU32::new(0),
+                    #[cfg(test)]
+                    drain_calls: AtomicU32::new(0),
+                },
+                pipes,
+            ))
         }
 
         /// The VM lifetime fixture records the launcher PID before the tree ends.
@@ -640,10 +780,14 @@ pub(crate) mod tree {
 
         pub fn wait(&self) -> std::io::Result<i32> {
             loop {
+                if self.end_requested.get().is_some() {
+                    return Err(std::io::Error::other("ended"));
+                }
                 {
                     let mut slot = self.child.lock().unwrap();
                     let Some(child) = slot.as_mut() else { return Err(std::io::Error::other("ended")) };
                     if let Some(status) = child.try_wait()? {
+                        *slot = None;
                         return Ok(status.code().unwrap_or(1));
                     }
                 }
@@ -655,20 +799,123 @@ pub(crate) mod tree {
             self.child.lock().unwrap().as_mut().is_none_or(|child| !matches!(child.try_wait(), Ok(None)))
         }
 
+        /// Requests job termination without blocking. Idempotent and safe from Drop or the UI thread.
+        pub fn request_end(&self) -> Result<(), String> {
+            self.end_requested
+                .get_or_init(|| {
+                    #[cfg(test)]
+                    self.terminate_calls.fetch_add(1, Ordering::Relaxed);
+                    // SAFETY: the job handle is valid until drop.
+                    let ok = unsafe { TerminateJobObject(self.job.as_raw_handle(), 1) };
+                    if ok == 0 {
+                        let err = io::Error::last_os_error().to_string();
+                        if let Ok(mut slot) = self.child.try_lock()
+                            && let Some(child) = slot.as_mut()
+                        {
+                            let _ = child.kill();
+                        }
+                        return Err(err);
+                    }
+                    Ok(())
+                })
+                .clone()
+        }
+
+        /// Terminates the job if not already requested and waits once up to `timeout` for the
+        /// child and every descendant in the job to exit. Must run only on the waiter thread.
+        pub fn drain_end(&self, timeout: Duration) -> EndResult {
+            self.drained
+                .get_or_init(|| {
+                    #[cfg(test)]
+                    self.drain_calls.fetch_add(1, Ordering::Relaxed);
+                    let job = self.job.as_raw_handle();
+                    drain_with_ops(
+                        timeout,
+                        || self.request_end(),
+                        |deadline| {
+                            let mut slot = self.child.lock().unwrap();
+                            let Some(child) = slot.as_mut() else {
+                                return Ok(true);
+                            };
+                            let reaped = reap_child_bounded(child, deadline)?;
+                            if reaped {
+                                *slot = None;
+                            }
+                            Ok(reaped)
+                        },
+                        || job_active_processes(job),
+                    )
+                })
+                .clone()
+        }
+
+        /// Terminates and drains the tree in tests that drive `Tree` directly without a waiter thread.
+        #[cfg(test)]
         pub fn end(&self) {
-            // SAFETY: the job handle is valid until drop.
-            unsafe { TerminateJobObject(self.job.as_raw_handle(), 1) };
-            if let Some(mut child) = self.child.lock().unwrap().take() {
-                let _ = child.kill();
-                let _ = child.wait();
-            }
-            // TerminateJobObject is asynchronous; wait briefly until every descendant exits.
-            wait_for_job_empty(self.job.as_raw_handle(), std::time::Duration::from_secs(2));
+            let _ = self.drain_end(Duration::from_secs(2));
         }
 
         /// Whether the process still runs.
         pub fn running(&self) -> bool {
-            self.child.lock().unwrap().as_mut().is_some_and(|c| c.try_wait().is_ok_and(|s| s.is_none()))
+            self.end_requested.get().is_none()
+                && self.child.lock().unwrap().as_mut().is_some_and(|c| c.try_wait().is_ok_and(|s| s.is_none()))
+        }
+    }
+
+    fn reap_child_bounded(child: &mut Child, deadline: Instant) -> Result<bool, String> {
+        if child.try_wait().map_err(|e| e.to_string())?.is_some() {
+            return Ok(true);
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        let ms = u32::try_from(remaining.as_millis()).unwrap_or(u32::MAX - 1);
+        // SAFETY: `child` owns a live Windows process handle for the duration of this wait.
+        match unsafe { WaitForSingleObject(child.as_raw_handle(), ms) } {
+            WAIT_OBJECT_0 => {
+                let _ = child.try_wait().map_err(|e| e.to_string())?;
+                Ok(true)
+            }
+            WAIT_TIMEOUT => Ok(false),
+            _ => Err(io::Error::last_os_error().to_string()),
+        }
+    }
+
+    fn drain_with_ops(
+        timeout: Duration,
+        terminate: impl FnOnce() -> Result<(), String>,
+        mut reap_child: impl FnMut(Instant) -> Result<bool, String>,
+        mut active_processes: impl FnMut() -> io::Result<u32>,
+    ) -> EndResult {
+        let deadline = Instant::now() + timeout;
+        let term_result = terminate();
+        let child_reaped = match reap_child(deadline) {
+            Ok(reaped) => reaped,
+            Err(e) => {
+                return match term_result {
+                    Err(te) => EndResult::TerminateFailed(te),
+                    Ok(()) => EndResult::CheckFailed(e),
+                };
+            }
+        };
+        if let Err(te) = term_result {
+            return EndResult::TerminateFailed(te);
+        }
+        loop {
+            match active_processes() {
+                Ok(0) => {
+                    return if child_reaped {
+                        EndResult::Ended
+                    } else {
+                        EndResult::TimedOut { active_processes: Some(0), child_reaped: false }
+                    };
+                }
+                Ok(n) => {
+                    if Instant::now() >= deadline {
+                        return EndResult::TimedOut { active_processes: Some(n), child_reaped };
+                    }
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err(e) => return EndResult::CheckFailed(e.to_string()),
+            }
         }
     }
 
@@ -688,13 +935,6 @@ pub(crate) mod tree {
             return Err(io::Error::last_os_error());
         }
         Ok(accounting.ActiveProcesses)
-    }
-
-    fn wait_for_job_empty(job: HANDLE, timeout: std::time::Duration) {
-        let deadline = std::time::Instant::now() + timeout;
-        while matches!(job_active_processes(job), Ok(n) if n > 0) && std::time::Instant::now() < deadline {
-            std::thread::sleep(std::time::Duration::from_millis(10));
-        }
     }
 
     // MXC waits for the parent to secure the outer job before starting its workload.
@@ -782,7 +1022,7 @@ pub(crate) mod tree {
 
     impl Drop for Tree {
         fn drop(&mut self) {
-            self.end();
+            let _ = self.request_end();
         }
     }
 
@@ -799,6 +1039,81 @@ pub(crate) mod tree {
             cmd.args(["/D", "/C", "exit 0"]);
             let error = spawn_assigned(cmd, std::ptr::null_mut()).unwrap_err();
             assert_eq!(error.raw_os_error(), Some(windows_sys::Win32::Foundation::ERROR_INVALID_HANDLE as i32));
+        }
+
+        #[test]
+        fn request_end_and_drain_end_are_idempotent_and_drop_never_drains() {
+            let cmd = super::super::shell("Start-Sleep -Seconds 60");
+            let (tree, _) = Tree::spawn(cmd, false).unwrap();
+            let started = Instant::now();
+            assert!(tree.request_end().is_ok());
+            assert!(tree.request_end().is_ok());
+            assert!(
+                started.elapsed() < Duration::from_secs(1),
+                "request_end must not block: {:?}",
+                started.elapsed()
+            );
+            assert_eq!(tree.terminate_calls.load(Ordering::Relaxed), 1);
+            assert_eq!(tree.drain_calls.load(Ordering::Relaxed), 0);
+
+            assert_eq!(tree.drain_end(Duration::from_secs(2)), EndResult::Ended);
+            assert_eq!(tree.drain_end(Duration::from_secs(2)), EndResult::Ended);
+            assert_eq!(tree.drain_calls.load(Ordering::Relaxed), 1);
+            assert_eq!(tree.terminate_calls.load(Ordering::Relaxed), 1);
+
+            // Dropping an un-drained tree only calls request_end and never waits.
+            let cmd2 = super::super::shell("Start-Sleep -Seconds 60");
+            let (tree2, _) = Tree::spawn(cmd2, false).unwrap();
+            let drop_started = Instant::now();
+            drop(tree2);
+            assert!(
+                drop_started.elapsed() < Duration::from_secs(1),
+                "Drop must not block waiting on job drain: {:?}",
+                drop_started.elapsed()
+            );
+        }
+
+        #[test]
+        fn drain_reports_terminate_failure_accounting_failure_and_timeout() {
+            let term_err = drain_with_ops(
+                Duration::from_millis(20),
+                || Err("access denied".into()),
+                |_| Ok(true),
+                || Ok(0),
+            );
+            assert_eq!(term_err, EndResult::TerminateFailed("access denied".into()));
+            assert!(term_err.error_message().unwrap().contains("access denied"));
+
+            let acct_err = drain_with_ops(
+                Duration::from_millis(20),
+                || Ok(()),
+                |_| Ok(true),
+                || Err(io::Error::other("query failed")),
+            );
+            assert_eq!(acct_err, EndResult::CheckFailed("query failed".into()));
+            assert!(acct_err.error_message().unwrap().contains("query failed"));
+
+            let active_timeout = drain_with_ops(
+                Duration::from_millis(25),
+                || Ok(()),
+                |_| Ok(true),
+                || Ok(2),
+            );
+            assert_eq!(active_timeout, EndResult::TimedOut { active_processes: Some(2), child_reaped: true });
+            assert!(active_timeout.error_message().unwrap().contains("2 active"));
+
+            let child_timeout = drain_with_ops(
+                Duration::from_millis(25),
+                || Ok(()),
+                |_| Ok(false),
+                || Ok(0),
+            );
+            assert_eq!(child_timeout, EndResult::TimedOut { active_processes: Some(0), child_reaped: false });
+            assert!(child_timeout.error_message().unwrap().contains("timed out"));
+
+            let ok = drain_with_ops(Duration::from_millis(25), || Ok(()), |_| Ok(true), || Ok(0));
+            assert_eq!(ok, EndResult::Ended);
+            assert!(ok.error_message().is_none());
         }
 
         #[test]
@@ -894,7 +1209,7 @@ pub(crate) mod tree {
                 assert!(!child_h.is_null() && !grand_h.is_null());
                 assert_eq!(WaitForSingleObject(child_h, 0), WAIT_TIMEOUT);
                 assert_eq!(WaitForSingleObject(grand_h, 0), WAIT_TIMEOUT);
-                tree.end();
+                assert_eq!(tree.drain_end(Duration::from_secs(2)), EndResult::Ended);
                 assert_eq!(tree.active_processes().unwrap(), 0);
                 assert_eq!(WaitForSingleObject(child_h, 2000), WAIT_OBJECT_0);
                 assert_eq!(WaitForSingleObject(grand_h, 2000), WAIT_OBJECT_0);

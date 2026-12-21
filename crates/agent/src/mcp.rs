@@ -263,7 +263,7 @@ impl Mcp {
             (s.client.clone(), s.spec.clone())
         };
         if let Some(old) = old {
-            old._process.end();
+            let _ = old._process.request_end();
         }
         let attempt =
             tokio::time::timeout(START_LIMIT, transport(&spec, &self.cwd, &self.session, &self.env_remove)).await;
@@ -562,7 +562,7 @@ async fn transport(
     let client = match McpClient::connect(pipes, ctx).await {
         Ok(client) => client,
         Err(e) => {
-            process.end();
+            let _ = process.request_end();
             let said = tokio::task::spawn_blocking(move || said.join().unwrap_or_default()).await.unwrap_or_default();
             return Err(if said.trim().is_empty() { e.to_string() } else { format!("{e}: {}", said.trim()) });
         }
