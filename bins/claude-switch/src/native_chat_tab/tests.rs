@@ -2274,7 +2274,7 @@ fn native_goal_menu_edit_pause_restore_clear() {
     st.config.native_agent.endpoints = vec![endpoint(&model.url)];
     let dir = folder("goal");
     let id = st.open_native_agent_tab(&dir, None, None).unwrap();
-    assert_eq!(st.native_tab_menu_items(id)[0].label, "Set goal…");
+    assert!(st.native_tab_menu_items(id).iter().any(|i| i.label == "Set goal…"));
     st.set_goal(Instant::now(), id, "first goal");
     assert!(st.native_goal_active(id));
     st.toggle_goal(id);
@@ -2339,13 +2339,23 @@ fn native_goal_stale_controls_do_not_toggle_or_clear_a_changed_state() {
     st.config.native_agent.endpoints = vec![endpoint(&model.url)];
     let id = st.open_native_agent_tab(&folder("stale"), None, None).unwrap();
     st.set_goal(Instant::now(), id, "first");
-    let action = st.native_tab_menu_items(id)[1].id - crate::tabcontrols::GOAL;
+    let pause_item = st
+        .native_tab_menu_items(id)
+        .into_iter()
+        .find(|i| i.label.starts_with("Pause goal"))
+        .expect("Pause goal menu item");
+    let action = pause_item.id - crate::tabcontrols::GOAL;
     st.native_lives[&id].meter.goal.lock().unwrap().as_mut().unwrap().pause("Met");
     st.goal_chosen(id, action);
     assert!(!st.native_goal_active(id));
     st.goal_chosen(id, 2);
     assert!(!st.native_goal(id).unwrap().is_empty());
-    let resume = st.native_tab_menu_items(id)[1].id - crate::tabcontrols::GOAL;
+    let resume_item = st
+        .native_tab_menu_items(id)
+        .into_iter()
+        .find(|i| i.label.starts_with("Resume goal"))
+        .expect("Resume goal menu item");
+    let resume = resume_item.id - crate::tabcontrols::GOAL;
     st.goal_chosen(id, resume);
     st.goal_chosen(id, resume);
     assert!(st.native_goal_active(id));

@@ -1749,6 +1749,28 @@ impl Compact {
 
     /// Shown again: rechecks where it continues, keeps the delete box as the user left it, and when it opened by itself (`settle_from`) lets keys settle first.
     pub(crate) fn reopened(&mut self, st: &AppState, settle_from: Option<Instant>) {
+        // Refresh the source session's current effective folder if it moved while parked (B10).
+        let current_cwd = st
+            .marks
+            .folder(&self.session.id)
+            .map(PathBuf::from)
+            .or_else(|| st.by_id.get(&self.session.id).map(|&i| st.sessions[i].cwd.clone()));
+        if let Some(cwd) = current_cwd
+            && !cwd.as_os_str().is_empty()
+            && cwd != self.session.cwd
+        {
+            self.session.cwd = cwd;
+            self.acted = false;
+            if self.message.is_none() {
+                self.message = Some((
+                    format!(
+                        "This session moved to {} while the review was parked. Review the folder before opening.",
+                        self.session.cwd.display()
+                    ),
+                    false,
+                ));
+            }
+        }
         self.check_in_place(st);
         if !st.source.is_demo() {
             if let Some(offers) = st.compact.offers {

@@ -1542,3 +1542,248 @@ fn b16_native_target_picker_keyboard_down_enter_picks_highlighted_second_target(
     assert_eq!(opened.endpoint, "SecondEP", "Enter must dispatch the visibly selected second endpoint");
     assert_eq!(opened.model, "model-second", "Enter must dispatch the visibly selected second model");
 }
+
+#[test]
+fn b7_failed_open_tab_and_closed_session_move_preserve_pane_draft_and_marks() {
+    use std::sync::atomic::Ordering;
+    let (scratch, roots, mut st) = real_app("cs-b7-move-rollback");
+    let dir_a = scratch.join("dir-a");
+    let dir_b = scratch.join("dir-b");
+    std::fs::create_dir_all(&dir_a).unwrap();
+    std::fs::create_dir_all(&dir_b).unwrap();
+    st.config.native_agent.endpoints.push(config::Endpoint {
+        name: "GW".into(),
+        base_url: "http://127.0.0.1:9".into(),
+        format: config::NativeFormat::Anthropic,
+        models: vec![config::NativeModel { id: "claude-sonnet-4-6".into(), ..Default::default() }],
+        ..Default::default()
+    });
+    let id = "ses_b7_open";
+    write_production_native_transcript(&roots, &dir_a, id, &[("Hello", "World")], "claude-sonnet-4-6");
+    rescan(&mut st);
+
+    let tab_id = st.open_native_session_sync(&dir_a, id.into(), Some("claude-sonnet-4-6".into())).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !st.native_meter(tab_id).is_some_and(|m| m.idle.load(Ordering::Relaxed)) && Instant::now() < deadline {
+        st.drain_opencode_chats(Instant::now());
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    // Leave an unsent draft in the composer, then break endpoint configuration (missing API key env).
+    st.tabs.get_mut(tab_id).unwrap().opencode_chat.as_mut().unwrap().text(Instant::now(), "Keep my draft");
+    st.config.native_agent.endpoints[0].key_env = Some("CS_TEST_DEFINITELY_MISSING_KEY_B7".into());
+
+    st.move_open_native_tab(Instant::now(), tab_id, &dir_b);
+    let tab = st.tabs.get(tab_id).expect("original tab must remain intact");
+    assert_eq!(tab.folder.as_deref(), Some(dir_a.as_path()), "failed move must stay in dir_a");
+    assert!(tab.opencode_chat.is_some(), "failed move must preserve original pane");
+    assert_eq!(
+        tab.opencode_chat.as_ref().and_then(|p| p.draft()).map(|d| d.prompt.full),
+        Some("Keep my draft".to_owned()),
+        "failed move must preserve composer draft"
+    );
+    assert!(st.native_lives.contains_key(&tab_id), "failed move must preserve live session");
+    assert_eq!(st.marks.folder(id), None, "failed move must not mutate marks");
+
+    // Also verify rollback when marks are read-only (after endpoint is restored).
+    st.config.native_agent.endpoints[0].key_env = None;
+    st.marks_read_only = true;
+    st.move_open_native_tab(Instant::now(), tab_id, &dir_b);
+    let tab = st.tabs.get(tab_id).expect("original tab restored after marks failure");
+    assert_eq!(tab.folder.as_deref(), Some(dir_a.as_path()), "marks failure must roll back to dir_a");
+    assert_eq!(
+        tab.opencode_chat.as_ref().and_then(|p| p.draft()).map(|d| d.prompt.full),
+        Some("Keep my draft".to_owned()),
+        "marks failure rollback must preserve composer draft"
+    );
+    assert!(st.native_lives.contains_key(&tab_id), "marks failure rollback must restore live session");
+    st.marks_read_only = false;
+    st.close_tab_now(tab_id);
+
+    // Closed-session move with broken endpoint must also refuse without mutating marks or session cwd.
+    st.config.native_agent.endpoints[0].key_env = Some("CS_TEST_DEFINITELY_MISSING_KEY_B7".into());
+    let closed_id = "ses_b7_closed";
+    write_production_native_transcript(&roots, &dir_a, closed_id, &[("Closed", "Done")], "claude-sonnet-4-6");
+    rescan(&mut st);
+    st.continue_in_folder(Instant::now(), closed_id, &dir_b);
+    assert_eq!(st.marks.folder(closed_id), None, "failed closed move must not persist folder change");
+    assert_eq!(st.sessions[st.by_id[closed_id]].cwd, dir_a, "failed closed move keeps original cwd");
+}
+
+#[test]
+fn b8_move_open_native_tab_refuses_while_ordinary_background_shell_runs() {
+    use claude_switch_agent::fake::{self, Call, FakeModel, Tokens};
+    use std::sync::atomic::Ordering;
+
+    let (scratch, roots, mut st) = real_app("cs-b8-bg-shell");
+    let dir_a = scratch.join("dir-a");
+    let dir_b = scratch.join("dir-b");
+    std::fs::create_dir_all(&dir_a).unwrap();
+    std::fs::create_dir_all(&dir_b).unwrap();
+    let cmd = if cfg!(windows) { "Start-Sleep -Seconds 60" } else { "sleep 60" };
+    let fake = FakeModel::start(vec![
+        fake::anthropic_turn(
+            &[],
+            &[Call(
+                "sh1",
+                "Bash",
+                serde_json::json!({"command": cmd, "run_in_background": true, "description": "Wait a minute"}),
+            )],
+            Tokens::default(),
+        ),
+        fake::anthropic_turn(&["Background shell started."], &[], Tokens::default()),
+        fake::anthropic_turn(&["Shell finished."], &[], Tokens::default()),
+    ]);
+    st.config.native_agent.endpoints.push(config::Endpoint {
+        name: "LocalGW".into(),
+        base_url: format!("{}/v1", fake.url),
+        format: config::NativeFormat::Anthropic,
+        models: vec![config::NativeModel { id: "claude-sonnet-4-6".into(), ..Default::default() }],
+        ..Default::default()
+    });
+    // Allow Bash in dir_a so the background shell launches without waiting on a permission card.
+    st.config.native_agent.rules.push(config::NativeRule {
+        kind: config::NativeRuleKind::AllTools,
+        pattern: "*".into(),
+        folder: Some(dir_a.display().to_string()),
+    });
+    let id = "ses_b8_shell";
+    write_production_native_transcript(&roots, &dir_a, id, &[("Init", "Ready")], "claude-sonnet-4-6");
+    rescan(&mut st);
+
+    let tab_id = st.open_native_session_sync(&dir_a, id.into(), Some("claude-sonnet-4-6".into())).unwrap();
+    let session = st.native_session(tab_id).expect("session loaded");
+    let _ = session.send("Run background shell");
+    // Wait until the foreground turn ends AND the background shell is still running.
+    let deadline = Instant::now() + Duration::from_secs(15);
+    loop {
+        st.drain_opencode_chats(Instant::now());
+        let idle = st.native_meter(tab_id).is_some_and(|m| m.idle.load(Ordering::Relaxed));
+        let shell_running = session.shells().iter().any(|s| !s.is_call && s.ended.is_none());
+        if idle && shell_running && !session.is_running() {
+            break;
+        }
+        assert!(Instant::now() < deadline, "timed out waiting for idle turn with running background shell");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+
+    // Move MUST refuse while the ordinary background shell runs, even though the turn is idle!
+    st.move_open_native_tab(Instant::now(), tab_id, &dir_b);
+    assert_eq!(st.tabs.get(tab_id).unwrap().folder.as_deref(), Some(dir_a.as_path()), "must refuse while shell runs");
+    assert!(session.shells().iter().any(|s| s.ended.is_none()), "background shell must NOT be killed");
+
+    // Stop the background shell and wait until any wake turn finishes and the pane is fully idle.
+    session.end_shells();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        st.drain_opencode_chats(Instant::now());
+        let no_shells = !session.shells().iter().any(|s| s.ended.is_none());
+        let idle = st.native_meter(tab_id).is_some_and(|m| m.idle.load(Ordering::Relaxed));
+        let pane_idle = st
+            .tabs
+            .get(tab_id)
+            .and_then(|t| t.opencode_chat.as_ref())
+            .is_some_and(|p| !p.running() && !p.background_running());
+        if no_shells && idle && pane_idle && !session.is_running() {
+            break;
+        }
+        assert!(Instant::now() < deadline, "timed out waiting for tab to become idle after shell ended");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    st.move_open_native_tab(Instant::now(), tab_id, &dir_b);
+    assert_eq!(st.tabs.get(tab_id).unwrap().folder.as_deref(), Some(dir_b.as_path()), "move succeeds once shell ends");
+    st.close_tab_now(tab_id);
+}
+
+#[test]
+fn b9_moving_native_tab_clears_folder_edits_auto_and_network_grants() {
+    use std::sync::atomic::Ordering;
+    let (scratch, roots, mut st) = real_app("cs-b9-clear-grants");
+    let dir_a = scratch.join("dir-a");
+    let dir_b = scratch.join("dir-b");
+    std::fs::create_dir_all(&dir_a).unwrap();
+    std::fs::create_dir_all(&dir_b).unwrap();
+    st.config.native_agent.endpoints.push(config::Endpoint {
+        name: "GW".into(),
+        base_url: "http://127.0.0.1:9".into(),
+        format: config::NativeFormat::Anthropic,
+        models: vec![config::NativeModel { id: "claude-sonnet-4-6".into(), ..Default::default() }],
+        ..Default::default()
+    });
+    let id = "ses_b9_grants";
+    write_production_native_transcript(&roots, &dir_a, id, &[("Edit A", "Done A")], "claude-sonnet-4-6");
+    rescan(&mut st);
+
+    let tab_id = st.open_native_session_sync(&dir_a, id.into(), Some("claude-sonnet-4-6".into())).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !st.native_meter(tab_id).is_some_and(|m| m.idle.load(Ordering::Relaxed)) && Instant::now() < deadline {
+        st.drain_opencode_chats(Instant::now());
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    // Enable folder-specific grants on the tab while in dir_a.
+    {
+        let native = st.tabs.get_mut(tab_id).unwrap().native.as_mut().unwrap();
+        native.edits = true;
+        native.auto = true;
+        native.network = true;
+    }
+
+    st.move_open_native_tab(Instant::now(), tab_id, &dir_b);
+    let tab = st.tabs.get(tab_id).unwrap();
+    assert_eq!(tab.folder.as_deref(), Some(dir_b.as_path()));
+    let moved_native = tab.native.as_ref().unwrap();
+    assert!(!moved_native.edits, "folder edits grant must NOT travel to dir_b");
+    assert!(!moved_native.auto, "auto sandbox grant must NOT travel to dir_b");
+    assert!(!moved_native.network, "network grant must NOT travel to dir_b");
+    st.close_tab_now(tab_id);
+}
+
+#[test]
+fn b10_moved_native_session_reopens_under_current_folder_in_picker_and_parked_handover() {
+    let (scratch, roots, mut st) = real_app("cs-b10-effective-folder");
+    let dir_a = scratch.join("dir-a");
+    let dir_b = scratch.join("dir-b");
+    std::fs::create_dir_all(&dir_a).unwrap();
+    std::fs::create_dir_all(&dir_b).unwrap();
+    st.config.native_agent.endpoints.push(config::Endpoint {
+        name: "GW".into(),
+        base_url: "http://127.0.0.1:9".into(),
+        format: config::NativeFormat::Anthropic,
+        models: vec![config::NativeModel { id: "claude-sonnet-4-6".into(), ..Default::default() }],
+        ..Default::default()
+    });
+    let s1 = "ses_b10_one";
+    let s2 = "ses_b10_two";
+    write_production_native_transcript(&roots, &dir_a, s1, &[("S1", "R1")], "claude-sonnet-4-6");
+    let f2 = write_production_native_transcript(&roots, &dir_a, s2, &[("S2", "R2")], "claude-sonnet-4-6");
+    rescan(&mut st);
+
+    // Open tab 1 in dir_a BEFORE s2 moves to dir_b.
+    let tab1 = st.open_native_session_sync(&dir_a, s1.into(), Some("claude-sonnet-4-6".into())).unwrap();
+
+    // Park a handover review for s2 while it is still in dir_a.
+    let s2_session = st.sessions[st.by_id[s2]].clone();
+    st.ask_compact_session(s2_session, false);
+    let Some(crate::dialogs::Dialog::Compact(mut parked)) = st.dialog.take() else { panic!() };
+    parked.enter_preview_for_test("## Goal\n\nContinue s2.".into());
+
+    // Move s2 from dir_a to dir_b in marks.
+    assert!(st.marks.move_native(s2, &f2, &dir_a, &dir_b));
+    st.marks.save(&roots).unwrap();
+    rescan(&mut st);
+
+    // 1. Selecting s2 from tab1's `/sessions` picker (opened in dir_a) must open s2 in dir_b!
+    st.open_from_native_picker(
+        tab1,
+        Some(crate::opencode_chat::types::SessionTarget { id: s2.into(), project: None }),
+    );
+    let tab2 = st.native_tab_of(s2).expect("s2 opened from picker");
+    assert_eq!(tab2.folder.as_deref(), Some(dir_b.as_path()), "picker must reopen moved session in dir_b");
+
+    // 2. Reopening the parked handover refreshes its source folder to dir_b.
+    parked.reopened(&st, None);
+    assert_eq!(parked.session.cwd, dir_b, "parked handover must update to current effective folder dir_b");
+
+    let tab2_id = tab2.id;
+    st.close_tab_now(tab2_id);
+    st.close_tab_now(tab1);
+}

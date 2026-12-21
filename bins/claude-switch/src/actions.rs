@@ -2392,7 +2392,14 @@ impl AppState {
             };
             let current = self.sessions[i].cwd.clone();
             let model = self.sessions[i].model.clone();
-            if current != folder {
+            // Validate endpoint/config BEFORE mutating marks or releasing the lock (B7).
+            if let Err(why) = self.validate_native_session_open(model.as_deref()) {
+                drop(lock);
+                return self.error("The session was not moved", why);
+            }
+            let old_marks = self.marks.clone();
+            let moved = current != folder;
+            if moved {
                 let origin = self.marks.native_origin(id).unwrap_or(&current).to_owned();
                 if !self.edit_marks(|st| st.marks.move_native(id, &file, &origin, folder)) {
                     return;
@@ -2402,7 +2409,18 @@ impl AppState {
                 self.rebuild_view();
             }
             drop(lock);
-            if let Err(why) = self.open_native_session(folder, id.into(), model) {
+            if let Err(why) = self.open_native_session_sync(folder, id.into(), model) {
+                if moved {
+                    self.marks = old_marks;
+                    if !self.marks_read_only {
+                        self.save_marks();
+                    }
+                    if let Some(&idx) = self.by_id.get(id) {
+                        self.sessions[idx].cwd = current;
+                        self.all_groups = claude_switch_core::sessions::group_by_folder(&self.sessions);
+                        self.rebuild_view();
+                    }
+                }
                 self.error("The session was not opened", why);
             }
             return;

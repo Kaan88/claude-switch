@@ -981,6 +981,29 @@ impl AppState {
         Ok(())
     }
 
+    /// Validates that `session` can be opened in `folder` on a configured endpoint BEFORE any
+    /// destructive/mark mutation happens (B7).
+    pub(crate) fn validate_native_session_open(&self, model: Option<&str>) -> Result<(String, String), String> {
+        let endpoints = &self.config.native_agent.endpoints;
+        let found = model
+            .and_then(|m| {
+                endpoints.iter().find(|e| e.models.iter().any(|x| x.id == *m)).map(|e| (e.name.clone(), m.to_owned()))
+            })
+            .or_else(|| endpoints.iter().find_map(|e| Some((e.name.clone(), e.models.first()?.id.clone()))));
+        let (endpoint_name, model_id) = match found {
+            Some(pair) => pair,
+            None if self.source.is_demo() => {
+                ("Gateway".to_owned(), model.unwrap_or("claude-sonnet-4-6").to_owned())
+            }
+            None => return Err("No endpoint of Settings › Native agent has a model read.".into()),
+        };
+        if !self.source.is_demo() {
+            let endpoint = self.endpoint(&endpoint_name)?;
+            let _ = config_for(&self.source, &endpoint, &model_id, None)?;
+        }
+        Ok((endpoint_name, model_id))
+    }
+
     /// A saved native session, in its tab: reopened on the endpoint that has `model` (else the
     /// first with a model), with its conversation from the file.
     pub(crate) fn open_native_session(
@@ -988,6 +1011,27 @@ impl AppState {
         folder: &Path,
         session: String,
         model: Option<String>,
+    ) -> Result<u64, String> {
+        self.open_native_session_mode(folder, session, model, false)
+    }
+
+    /// Like [`Self::open_native_session`], but opens the transcript and acquires the writer lock
+    /// synchronously so callers like closed-session folder moves know immediately if open failed (B7).
+    pub(crate) fn open_native_session_sync(
+        &mut self,
+        folder: &Path,
+        session: String,
+        model: Option<String>,
+    ) -> Result<u64, String> {
+        self.open_native_session_mode(folder, session, model, true)
+    }
+
+    fn open_native_session_mode(
+        &mut self,
+        folder: &Path,
+        session: String,
+        model: Option<String>,
+        sync_open: bool,
     ) -> Result<u64, String> {
         if self.ambiguous_ids.contains(&session.to_ascii_lowercase()) {
             return Err("Multiple native transcripts share this session id. Resolve the duplicate before opening.".into());
@@ -1001,20 +1045,7 @@ impl AppState {
                 );
             }
         }
-        let endpoints = &self.config.native_agent.endpoints;
-        let found = model
-            .as_ref()
-            .and_then(|m| {
-                endpoints.iter().find(|e| e.models.iter().any(|x| x.id == *m)).map(|e| (e.name.clone(), m.clone()))
-            })
-            .or_else(|| endpoints.iter().find_map(|e| Some((e.name.clone(), e.models.first()?.id.clone()))));
-        let (endpoint, model) = match found {
-            Some(pair) => pair,
-            None if self.source.is_demo() => {
-                ("Gateway".to_owned(), model.unwrap_or_else(|| "claude-sonnet-4-6".to_owned()))
-            }
-            None => return Err("No endpoint of Settings › Native agent has a model read.".into()),
-        };
+        let (endpoint, model) = self.validate_native_session_open(model.as_deref())?;
         let native = NativeTab {
             scheduled: None,
             session,
@@ -1025,11 +1056,19 @@ impl AppState {
             auto: false,
             network: false,
         };
-        self.open_native_agent_tab(folder, Some(native), None)
+        if sync_open {
+            let (pane, live) = self.native_pane_full(folder, None, &native, None, Vec::new(), false, None, None, None, true)?;
+            let id = self.show_native_tab(folder.to_path_buf(), pane, native);
+            self.native_lives.insert(id, live);
+            Ok(id)
+        } else {
+            self.open_native_agent_tab(folder, Some(native), None)
+        }
     }
 
     /// The `/sessions` picker of native tab `tab_id` chose `target`, or a new session (`None`): a
-    /// new one starts on the tab's endpoint, model and switch; a saved one opens in its own tab.
+    /// new one starts on the tab's endpoint, model and switch; a saved one opens in its own tab
+    /// under its current effective folder (B10).
     pub(crate) fn open_from_native_picker(
         &mut self,
         tab_id: u64,
@@ -1043,17 +1082,24 @@ impl AppState {
                 self.open_native_agent_tab(&folder, Some(fresh), None)
             }
             Some(target) => {
+                let _ = self.refresh_marks();
+                let effective_folder = self
+                    .marks
+                    .folder(&target.id)
+                    .map(PathBuf::from)
+                    .or_else(|| self.by_id.get(&target.id).map(|&i| self.sessions[i].cwd.clone()))
+                    .unwrap_or_else(|| folder.clone());
                 let model = match &self.source {
                     crate::source::Source::Real(roots) => {
                         crate::list::native::last_model(&claude_switch_core::config::native_history(
                             roots,
-                            self.marks.native_origin(&target.id).unwrap_or(&folder),
+                            self.marks.native_origin(&target.id).unwrap_or(&effective_folder),
                             &target.id,
                         ))
                     }
                     crate::source::Source::Demo => None,
                 };
-                self.open_native_session(&folder, target.id, model)
+                self.open_native_session(&effective_folder, target.id, model)
             }
         };
         match opened {
@@ -1085,8 +1131,11 @@ impl AppState {
     fn native_lister(&self, folder: &Path) -> Option<crate::native_chat::Lister> {
         let crate::source::Source::Real(roots) = &self.source else { return None };
         let (roots, folder) = (roots.clone(), folder.to_path_buf());
-        let marks = self.marks.clone();
+        let fallback_marks = self.marks.clone();
         Some(Arc::new(move || {
+            // Read current marks from disk on each invocation so sessions moved in or out of
+            // `folder` after this tab opened are never listed under their stale folder (B10).
+            let marks = claude_switch_core::marks::Marks::load(&roots).unwrap_or_else(|_| fallback_marks.clone());
             crate::list::native::index(&roots)
                 .into_iter()
                 .filter(|r| marks.folder(&r.summary.id).map(Path::new).unwrap_or(&r.folder) == folder)
@@ -1210,11 +1259,31 @@ impl AppState {
         folder: &Path,
         native: &NativeTab,
         draft: Option<DraftText>,
+        unsent: Vec<crate::opencode_chat::types::Unsent>,
+        handover: bool,
+        summary: Option<(&Written, Arc<AtomicBool>)>,
+        previous: Option<&claude_switch_agent::Session>,
+        preview: Option<claude_switch_agent::Session>,
+    ) -> Result<NativeParts, String> {
+        self.native_pane_full(folder, None, native, draft, unsent, handover, summary, previous, preview, false)
+    }
+
+    /// Full pane constructor supporting explicit `origin_override` (for transactional folder moves
+    /// before marks are mutated) and `sync_open` (to verify history load and writer lock before
+    /// announcing move completion) (B7).
+    #[allow(clippy::too_many_arguments)]
+    fn native_pane_full(
+        &mut self,
+        folder: &Path,
+        origin_override: Option<&Path>,
+        native: &NativeTab,
+        draft: Option<DraftText>,
         mut unsent: Vec<crate::opencode_chat::types::Unsent>,
         handover: bool,
         summary: Option<(&Written, Arc<AtomicBool>)>,
         previous: Option<&claude_switch_agent::Session>,
         preview: Option<claude_switch_agent::Session>,
+        sync_open: bool,
     ) -> Result<NativeParts, String> {
         let endpoint = self.endpoint(&native.endpoint)?;
         let saved_key = !endpoint.chatgpt && endpoint.key_env.is_none() && !self.source.is_demo();
@@ -1294,12 +1363,13 @@ impl AppState {
         let file = match &self.source {
             crate::source::Source::Real(roots) => Some(claude_switch_core::config::native_history(
                 roots,
-                self.marks.native_origin(&native.session).unwrap_or(folder),
+                origin_override.or_else(|| self.marks.native_origin(&native.session)).unwrap_or(folder),
                 &native.session,
             )),
             crate::source::Source::Demo => None,
         };
-        let background = file.is_some() && previous.is_none() && preview.is_none() && !handover && summary.is_none();
+        let background =
+            !sync_open && file.is_some() && previous.is_none() && preview.is_none() && !handover && summary.is_none();
         let opening_model =
             ModelRef { provider: endpoint.name.clone(), id: native.model.clone(), variant: native.effort.clone() };
         let limit_native = native.clone();
@@ -1485,8 +1555,48 @@ impl AppState {
         items
     }
 
+    /// Returns true if any background shell (including ordinary non-MCP shells) or subagent is
+    /// still running in native tab `tab_id` (B8).
+    fn native_tab_has_background_work(&self, tab_id: u64) -> bool {
+        if self.tabs.get(tab_id).and_then(|t| t.opencode_chat.as_ref()).is_some_and(|p| p.running() || p.background_running()) {
+            return true;
+        }
+        if let Some(session) = self.native_session(tab_id) {
+            if session.shells().iter().any(|s| s.ended.is_none()) {
+                return true;
+            }
+            if session.children().iter().any(|c| c.ended_ms.is_none()) {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Exhaustively consumes `old_live` when replacing a native tab's folder, shaped identically to
+    /// `native/join-2`'s `replace_native_tab` (`b3b0372c`) so every field is accounted for.
+    fn release_live_for_folder_swap(old_live: Live) {
+        let Live {
+            meter: _,
+            endpoint: _,
+            key_changed: _,
+            handover_changed: _,
+            goal_revision: _,
+            rules: _,
+            offered: _,
+            handover,
+            compaction,
+            compaction_point: _,
+            retry: _,
+            cold_at: _,
+        } = old_live;
+        debug_assert!(handover.is_none() && compaction.is_none());
+    }
+
     /// Moves an open native tab to `folder`, keeping its conversation history and always staying
-    /// a native tab (bug 5). Refuses while a turn, background work or summary is running.
+    /// a native tab (bug 5, B7–B9). Validates everything before touching marks or dropping the old
+    /// pane, refuses while ANY foreground or background work (including ordinary shells) runs,
+    /// clears folder-specific tab permissions (`edits`, `auto`, `network`) so old folder grants
+    /// never travel into the destination, and rolls back completely if replacement fails.
     pub(crate) fn move_open_native_tab(&mut self, now: Instant, tab_id: u64, folder: &Path) {
         if !self.source.is_demo() && !folder.is_dir() {
             return self.warn("Folder not found", folder.display().to_string());
@@ -1496,10 +1606,12 @@ impl AppState {
             || !live.meter.idle.load(Ordering::Relaxed)
             || live.meter.jobs.load(Ordering::Relaxed)
             || self.native_switch_blocked(tab_id)
+            || self.native_tab_has_background_work(tab_id)
         {
             return self.warn(
                 "Wait for the tab to be idle",
-                "Finish the current turn and background work before changing the working folder.".into(),
+                "Finish the current turn and background work (including running shells) before changing the working folder."
+                    .into(),
             );
         }
         let Some(tab) = self.tabs.get(tab_id) else { return };
@@ -1507,44 +1619,101 @@ impl AppState {
         if old_folder == folder {
             return;
         }
-        if let Err(why) = self.endpoint(&native.endpoint) {
-            return self.error("Could not change folder", why);
+        if self.ambiguous_ids.contains(&native.session.to_ascii_lowercase()) {
+            return self.warn(
+                "Duplicate session id",
+                "Multiple native transcripts share this session id. Nothing was moved.".into(),
+            );
+        }
+        if let crate::source::Source::Real(roots) = &self.source {
+            let (ambiguous, partial) = claude_switch_core::sessions::ambiguous_native_ids(roots);
+            if partial || ambiguous.contains(&native.session.to_ascii_lowercase()) {
+                return self.warn(
+                    "Duplicate session id",
+                    "Multiple native transcripts share this session id (or native folders could not be read). Nothing was moved."
+                        .into(),
+                );
+            }
+        }
+        // Validate endpoint and full client config BEFORE touching marks or dropping the old pane (B7).
+        if !self.source.is_demo() {
+            let endpoint = match self.endpoint(&native.endpoint) {
+                Ok(e) => e,
+                Err(why) => return self.error("Could not change folder", why),
+            };
+            if let Err(why) = config_for(&self.source, &endpoint, &native.model, native.effort.as_deref()) {
+                return self.error("Could not change folder", why);
+            }
         }
         if let Some(session) = self.native_session(tab_id)
             && let Err(why) = session.prepare_history_read()
         {
             return self.error("Could not change folder", why);
         }
-        if let crate::source::Source::Real(roots) = &self.source {
-            let origin = self.marks.native_origin(&native.session).unwrap_or(&old_folder).to_owned();
-            let file = claude_switch_core::config::native_history(roots, &origin, &native.session);
-            if !self.edit_marks(|st| st.marks.move_native(&native.session, &file, &origin, folder)) {
-                return;
-            }
-        }
+
+        // Clear folder-specific tab permissions so folder A's grants NEVER travel to folder B (B9).
+        let next_native = NativeTab { edits: false, auto: false, network: false, ..native.clone() };
+        let origin = self.marks.native_origin(&native.session).unwrap_or(&old_folder).to_owned();
         let (draft, unsent, handover, side) = {
             let tab = self.tabs.get_mut(tab_id).unwrap();
             let draft = tab.opencode_chat.as_ref().and_then(|p| p.draft());
             let unsent = tab.opencode_chat.as_ref().map(|p| p.attach().unsent).unwrap_or_default();
             let handover = tab.opencode_chat.as_ref().is_some_and(|p| p.handover_armed());
             let side = tab.opencode_chat.as_mut().and_then(|p| p.take_side_question());
-            // Drop the old pane & session first so this tab releases its own .lock before reopening.
+            // Release old pane & live session so our own writer .lock is released before reopening.
             tab.opencode_chat = None;
             (draft, unsent, handover, side)
         };
-        self.native_lives.remove(&tab_id);
-        match self.native_pane(folder, &native, draft, unsent, handover, None, None) {
-            Ok((mut pane, live)) => {
+        if let Some(old_live) = self.native_lives.remove(&tab_id) {
+            Self::release_live_for_folder_swap(old_live);
+        }
+
+        // Build replacement synchronously with explicit `origin` so history loads & writer lock is
+        // acquired BEFORE mutating marks or announcing success (B7).
+        let built = self.native_pane_full(
+            folder,
+            Some(&origin),
+            &next_native,
+            draft.clone(),
+            unsent.clone(),
+            handover,
+            None,
+            None,
+            None,
+            true,
+        );
+        match built {
+            Ok((mut pane, new_live)) => {
+                // Persist the folder move in marks ONLY now that replacement succeeded.
+                if let crate::source::Source::Real(roots) = &self.source {
+                    let file = claude_switch_core::config::native_history(roots, &origin, &next_native.session);
+                    if !self.edit_marks(|st| st.marks.move_native(&next_native.session, &file, &origin, folder)) {
+                        drop((pane, new_live));
+                        // Roll back: restore the original tab in `old_folder` with draft & side question.
+                        self.restore_native_tab_after_move_failure(
+                            tab_id,
+                            &old_folder,
+                            &origin,
+                            &native,
+                            draft,
+                            unsent,
+                            handover,
+                            side,
+                        );
+                        return;
+                    }
+                }
                 if let Some(side) = side {
                     pane.restore_side_question(side);
                 }
                 if let Some(tab) = self.tabs.get_mut(tab_id) {
                     tab.folder = Some(folder.to_path_buf());
                     tab.label = crate::opencode_tab::label(folder);
+                    tab.native = Some(next_native.clone());
                     tab.opencode_chat = Some(pane);
                 }
-                self.native_lives.insert(tab_id, live);
-                if let Some(&i) = self.by_id.get(&native.session) {
+                self.native_lives.insert(tab_id, new_live);
+                if let Some(&i) = self.by_id.get(&next_native.session) {
                     self.sessions[i].cwd = folder.to_path_buf();
                     self.all_groups = claude_switch_core::sessions::group_by_folder(&self.sessions);
                     self.rebuild_view();
@@ -1554,8 +1723,55 @@ impl AppState {
                 self.toast(format!("Continued in {}", claude_switch_core::sessions::folder_name(folder)), now);
             }
             Err(why) => {
+                // Roll back completely: marks were untouched; restore the original pane & work (B7).
+                self.restore_native_tab_after_move_failure(
+                    tab_id,
+                    &old_folder,
+                    &origin,
+                    &native,
+                    draft,
+                    unsent,
+                    handover,
+                    side,
+                );
                 self.error("Could not reopen in the new folder", why);
             }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn restore_native_tab_after_move_failure(
+        &mut self,
+        tab_id: u64,
+        old_folder: &Path,
+        origin: &Path,
+        old_native: &NativeTab,
+        draft: Option<DraftText>,
+        unsent: Vec<crate::opencode_chat::types::Unsent>,
+        handover: bool,
+        side: Option<crate::view::opencode::btw::SideQuestion>,
+    ) {
+        if let Ok((mut restored, live)) = self.native_pane_full(
+            old_folder,
+            Some(origin),
+            old_native,
+            draft,
+            unsent,
+            handover,
+            None,
+            None,
+            None,
+            true,
+        ) {
+            if let Some(side) = side {
+                restored.restore_side_question(side);
+            }
+            if let Some(tab) = self.tabs.get_mut(tab_id) {
+                tab.folder = Some(old_folder.to_path_buf());
+                tab.native = Some(old_native.clone());
+                tab.opencode_chat = Some(restored);
+            }
+            self.native_lives.insert(tab_id, live);
         }
     }
 
