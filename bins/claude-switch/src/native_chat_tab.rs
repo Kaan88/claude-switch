@@ -656,6 +656,7 @@ impl AppState {
         if already_on {
             if let Some(native) = self.tabs.get_mut(id).and_then(|t| t.native.as_mut()) {
                 native.auto = false;
+                native.network = false;
             }
             self.sync_native_rules();
             self.opencode_chat_wake()();
@@ -700,6 +701,10 @@ impl AppState {
     /// Whether auto mode's sandbox lets commands use the network.
     pub(crate) fn toggle_native_network(&mut self, id: u64) {
         let Some(native) = self.tabs.get_mut(id).and_then(|t| t.native.as_mut()) else { return };
+        if !native.auto {
+            native.network = false;
+            return;
+        }
         native.network = !native.network;
         self.sync_native_rules();
         self.opencode_chat_wake()();
@@ -1054,7 +1059,7 @@ impl AppState {
         let limit_native = native.clone();
         let demo = self.source.is_demo();
         *meter.goal.lock().unwrap() = self.marks.goal(&native.session).map(crate::native_chat::goal::Goal::restored);
-        let rules = config.rules.clone();
+        let rules = preview.as_ref().map(|s| s.rules().clone()).unwrap_or_else(|| config.rules.clone());
         let private_folders = config.private_folders.clone();
         let window = config.context_window;
         let draft = draft

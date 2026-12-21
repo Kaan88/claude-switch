@@ -2954,3 +2954,58 @@ fn a_changed_endpoint_blocks_the_thin_retry_and_bounds_writer_reselection() {
     assert_eq!(job.take().unwrap().unwrap_err(), claude_switch_agent::compaction::SUMMARY_FAILED);
     assert_eq!(model.model_requests().len(), 2);
 }
+
+#[test]
+fn disabling_auto_mode_resets_network_permission_and_demo_fork_shares_rules() {
+    let _sb = claude_switch_agent::sandbox::testing::SandboxOverride::availability(
+        claude_switch_agent::sandbox::Availability::Ready,
+    );
+    let model = FakeModel::start(vec![fake::anthropic_turn(&["Hello from demo."], &[], Tokens::default())]);
+    let mut st = AppState::new(Source::Demo, None, Default::default());
+    st.config.native_agent.endpoints = vec![endpoint(&model.url)];
+    let dir = folder("auto-network-and-fork");
+    let id = st.open_native_agent_tab(&dir, None, None).unwrap();
+
+    // F08: turning auto off must also turn network off, and re-enabling auto starts with network off.
+    st.toggle_native_auto(id);
+    st.toggle_native_network(id);
+    assert!(st.tabs.get(id).unwrap().native.as_ref().unwrap().auto);
+    assert!(st.tabs.get(id).unwrap().native.as_ref().unwrap().network);
+    assert!(st.native_lives[&id].rules.read().unwrap().auto_network);
+
+    st.toggle_native_auto(id);
+    let native = st.tabs.get(id).unwrap().native.as_ref().unwrap();
+    assert!(!native.auto && !native.network, "disabling auto must reset network");
+    assert!(!st.native_lives[&id].rules.read().unwrap().auto_network);
+
+    // Network cannot be toggled on while auto mode is off.
+    st.toggle_native_network(id);
+    assert!(!st.tabs.get(id).unwrap().native.as_ref().unwrap().network);
+
+    // Re-enabling auto starts with network off.
+    st.toggle_native_auto(id);
+    assert!(st.tabs.get(id).unwrap().native.as_ref().unwrap().auto);
+    assert!(!st.tabs.get(id).unwrap().native.as_ref().unwrap().network);
+
+    // F09: demo fork shares the exact same LiveRules Arc with its installed session.
+    let session = st.native_session(id).unwrap();
+    session.send("First prompt");
+    wait(&mut st, "demo answer", |_| !session.is_running());
+    let prompt_id = session
+        .conversation()
+        .messages()
+        .iter()
+        .find_map(|m| m.id.clone())
+        .expect("saved user prompt id");
+    let before_count = st.tabs.list.len();
+    st.start_native_fork(id, &prompt_id, crate::opencode_chat::types::DraftText::default());
+    assert_eq!(st.tabs.list.len(), before_count + 1);
+    let forked_id = st.tabs.active.unwrap();
+    let forked_session = st.native_session(forked_id).unwrap();
+    assert!(
+        Arc::ptr_eq(&st.native_lives[&forked_id].rules, forked_session.rules()),
+        "demo fork Live.rules must point to the installed session's rules"
+    );
+    st.toggle_native_edits(forked_id);
+    assert!(forked_session.rules().read().unwrap().folder_edits);
+}
