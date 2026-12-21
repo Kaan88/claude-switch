@@ -337,30 +337,15 @@ const POWERSHELL_CMDLETS: &[&str] = &[
     "invoke-webrequest",
 ];
 
-fn is_runner_flag(word: &str) -> bool {
-    word.starts_with('-') || word.eq_ignore_ascii_case("/c") || word.eq_ignore_ascii_case("/k")
-}
-
-/// Whether a command prefix would let anything run: a runner program (`python`, `bash -c`,
-/// `python -v`, `python script.py -c`, `cmd /c`, `powershell -NoProfile -Command`) or runner
-/// subcommand (`uv run`, `pnpm dlx`, `docker exec`) with nothing pinned after it, or ending in a
-/// flag. Safe info flags (`python --version`, `python -v`) are not exempted here because as a
-/// prefix rule they would allow trailing script arguments (e.g. `python -v evil.py`).
+/// Whether a command prefix would let anything run: a program that runs whatever it is given,
+/// with nothing after it that says what (`python`, `bash -c`). Matches `origin/main` for
+/// explicit `--allowedTools` rules; saved rules use [`runs_anything_saved`] /
+/// [`is_uncertain_rule_with_kind`].
 pub fn runs_anything(prefix: &str) -> bool {
-    let Some(words) = split_strict(prefix) else { return true };
+    let words = split_explicit(prefix);
     let Some(program) = words.first() else { return true };
-    let prog = program_name(program);
-    if RUNNERS.contains(&prog.as_str()) {
-        return words.len() == 1
-            || words[1..].iter().all(|w| is_runner_flag(w))
-            || words.last().is_some_and(|w| is_runner_flag(w));
-    }
-    if let Some(sub) = words.get(1)
-        && RUNNER_SUBCOMMANDS.iter().any(|(p, s)| *p == prog && *s == sub.to_ascii_lowercase())
-    {
-        return words[2..].iter().all(|w| is_runner_flag(w)) || words.last().is_some_and(|w| is_runner_flag(w));
-    }
-    false
+    RUNNERS.contains(&program_name(program).as_str())
+        && (words.len() == 1 || words.last().is_some_and(|w| w.starts_with('-')))
 }
 
 /// Legacy saved-rule runner check for `CommandMatch::Prefix`: saved runner rules never match as
@@ -579,15 +564,14 @@ impl Rules {
         Arc::new(LiveRules { rules: RwLock::new(self), ..Default::default() })
     }
 
-    /// Adds a caller-granted command prefix rule (e.g. from `--allowedTools`). Returns `false` if
-    /// empty, unparseable, or an unconstrained runner ([`runs_anything`]).
+    /// Adds a caller-granted command prefix rule (e.g. from `--allowedTools`), matching
+    /// `origin/main`'s parsing and runner check. Returns `false` if empty or an unconstrained
+    /// runner ([`runs_anything`]).
     pub fn add_explicit_command(&mut self, prefix: &str) -> bool {
         if runs_anything(prefix) {
             return false;
         }
-        let Some(words) = split_strict(prefix) else {
-            return false;
-        };
+        let words = split_explicit(prefix);
         if words.is_empty() {
             return false;
         }
@@ -902,13 +886,36 @@ fn same_program(shell: Shell, w: &str, p: &str) -> bool {
 
 fn matches_command(shell: Shell, words: &[String], (rule, kind): &(Vec<String>, CommandRuleKind)) -> bool {
     match kind {
-        CommandRuleKind::ExplicitPrefix => starts_with(shell, words, rule),
+        CommandRuleKind::ExplicitPrefix => starts_with_explicit(shell, words, rule),
         CommandRuleKind::Saved(CommandMatch::Exact) => words.len() == rule.len() && starts_with(shell, words, rule),
         CommandRuleKind::Saved(CommandMatch::Prefix) if allows_prefix_match(rule) => starts_with(shell, words, rule),
         // Legacy saved rules without an explicit `"match"` field that are multi-word exact forms
         // (e.g. `python --version`, `git-lfs -X fetch`) only ever match verbatim.
         CommandRuleKind::Saved(CommandMatch::Prefix) => words.len() == rule.len() && starts_with(shell, words, rule),
     }
+}
+
+/// Whole-word prefix comparison for explicit caller-granted rules (`--allowedTools`), matching
+/// `origin/main`'s `starts_with` exactly. Saved rules use the stricter [`starts_with`].
+fn starts_with_explicit(shell: Shell, words: &[String], prefix: &[String]) -> bool {
+    if prefix.len() > words.len() {
+        return false;
+    }
+    words.iter().zip(prefix).enumerate().all(|(i, (w, p))| match (i, shell) {
+        // A bare name matches a bare name only: `./git` or `C:\tools\git.cmd` runs another
+        // program than the `git` a rule names, and needs a rule that names that path.
+        (0, _) if has_folder(w) || has_folder(p) => {
+            if cfg!(windows) {
+                w.eq_ignore_ascii_case(p)
+            } else {
+                w == p
+            }
+        }
+        (0, _) => program_name(w) == program_name(p),
+        // PowerShell's own names are case-insensitive; arguments are compared as written.
+        (_, Shell::PowerShell) if p.starts_with('-') => w.eq_ignore_ascii_case(p),
+        _ => w == p,
+    })
 }
 
 fn starts_with(shell: Shell, words: &[String], prefix: &[String]) -> bool {
@@ -927,6 +934,10 @@ fn starts_with(shell: Shell, words: &[String], prefix: &[String]) -> bool {
 
 fn has_folder(word: &str) -> bool {
     word.contains(['/', '\\'])
+}
+
+fn split_explicit(text: &str) -> Vec<String> {
+    shlex::split(text).unwrap_or_else(|| text.split_whitespace().map(str::to_owned).collect())
 }
 
 fn split_strict(text: &str) -> Option<Vec<String>> {
@@ -1336,28 +1347,20 @@ mod tests {
             &[
                 "Start-Sleep".into(),
                 "cargo".into(),
+                "cargo run".into(),
+                "uv run".into(),
                 "git".into(),
+                "git -C sub".into(),
                 "my-tool check".into(),
                 "python script.py".into(),
-                "cmd /c set".into(),
+                "cmd /c".into(),
                 "rm".into(),
             ],
             &[],
             false,
         );
-        // Unconstrained runners (including info flags that take trailing script args) are refused.
-        for bad in [
-            "python",
-            "bash",
-            "bash -c",
-            "python -v",
-            "python --version",
-            "python script.py -c",
-            "cmd /c",
-            "uv run",
-            "cargo 'unterminated",
-            "",
-        ] {
+        // Unconstrained runners (matching origin/main) are refused.
+        for bad in ["python", "bash", "bash -c", "python -v", "python --version", "python script.py -c", ""] {
             assert!(!rules.add_explicit_command(bad), "explicit rule must refuse {bad:?}");
         }
 
@@ -1365,7 +1368,12 @@ mod tests {
         let sh = |c: &str| rules.allows(&cwd, Shell::Bash, "Bash", &bash_call(c));
         assert!(ps("Start-Sleep -Seconds 2"));
         assert!(sh("cargo test --lib"));
+        assert!(sh("cargo run --bin app"));
+        assert!(sh("cargo.cmd run --bin app"));
+        assert!(sh("Cargo test --lib"));
+        assert!(sh("uv run pytest"));
         assert!(sh("git status -s"));
+        assert!(ps("git -c sub status"));
         assert!(sh("my-tool check src/main.rs"));
         assert!(sh("python script.py --fast"));
         assert!(ps("cmd /c set"));

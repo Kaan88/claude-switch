@@ -497,6 +497,9 @@ mod tests {
                 "http://127.0.0.1:9",
                 "--allowedTools",
                 "Bash(cargo:*)",
+                "Bash(cargo run:*)",
+                "Bash(uv run:*)",
+                "Bash(cmd /c:*)",
                 "Bash(git:*)",
                 "Bash(my-tool check:*)",
                 "Bash(rustup show:*)",
@@ -518,6 +521,9 @@ mod tests {
         // Explicit one-word rules (cargo, git) match any subcommand and arguments.
         assert!(ok("cargo test --lib"), "Bash(cargo:*) must allow cargo test");
         assert!(ok("cargo build --release"), "Bash(cargo:*) must allow cargo build");
+        assert!(ok("cargo run --bin app"), "Bash(cargo run:*) must allow cargo run");
+        assert!(ok("uv run pytest"), "Bash(uv run:*) must allow uv run");
+        assert!(ok("cmd /c set"), "Bash(cmd /c:*) must allow cmd /c");
         assert!(ok("git status"), "Bash(git:*) must allow git status");
         assert!(ok("git diff --stat"), "Bash(git:*) must allow git diff");
 
@@ -534,5 +540,30 @@ mod tests {
         assert!(!ok("git status > out.txt"), "redirection must be refused");
         assert!(!ok("git status $(echo x)"), "substitution must be refused");
         assert!(!ok("rm -rf build"), "dangerous command must be refused");
+
+        // `Bash(cargo run:*)` alone (without `Bash(cargo:*)`) is accepted just as on origin/main
+        // and covers only `cargo run`, not other cargo subcommands.
+        let cargo_run_only = crate::args::parse(
+            [
+                "--model",
+                "m",
+                "--api-format",
+                "openai",
+                "--base-url",
+                "http://127.0.0.1:9",
+                "--allowedTools",
+                "Bash(cargo run:*)",
+            ]
+            .into_iter()
+            .map(str::to_owned),
+        )
+        .unwrap();
+        let crate::args::Parsed::Run(cr_args) = cargo_run_only else {
+            panic!("expected Parsed::Run");
+        };
+        let cr_cfg = config(&cr_args, &ep, Secret::new("sk-headless-setup-test-key"), &cwd, None).unwrap();
+        let cr_rules = cr_cfg.rules.read().unwrap();
+        assert!(cr_rules.allows(&cwd, Shell::here(), "Bash", &json!({"command": "cargo run --bin app"})));
+        assert!(!cr_rules.allows(&cwd, Shell::here(), "Bash", &json!({"command": "cargo build"})));
     }
 }

@@ -478,8 +478,6 @@ mod tests {
             "Bash(python -v:*)",
             "Bash(python --version:*)",
             "Bash(python script.py -c:*)",
-            "Bash(cmd /c:*)",
-            "Bash(uv run:*)",
             "Bash(cargo test)",
             "Bash(git diff*--output*)",
             "Bash(a && b:*)",
