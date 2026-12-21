@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Native tabs apply new folder permissions to matching calls already waiting for approval. On Windows, a literal Git merge revision starting with a digit can now match a saved rule.
+
 - On Windows, a successful key save refreshes open native tabs even if Credential Manager cannot immediately read the new key. Search keys follow the same save rule.
 
 - Automatic native handovers build and keep the verified client for the first turn and wait for review if the destination changed or the key remains unavailable. After a refusal, the next prompt or retry reads the saved key again.

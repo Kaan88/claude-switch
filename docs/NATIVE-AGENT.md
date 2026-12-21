@@ -130,10 +130,13 @@ skills, and the tools of the tab's MCP servers.
 
 - **Asking:** Write, Edit, Bash, WebFetch, WebSearch and every MCP tool ask before they run.
   **No** can carry a reason, which the model reads.
-- **Always:** remembers a command's start, or a path pattern, for the folder or for every folder.
-  A command that the safety checks call dangerous, or can't read, always asks. Settings ›
-  Native agent lists the saved rules, each with Remove. The tab's menu also has
-  **Allow edits in this folder without asking**, for Write and Edit only.
+- **Always allow** saves a command prefix, all shell commands, a path pattern, one MCP tool
+  or a whole MCP server for the tab's working folder. A `cd` in a command does not change
+  which folder's rules apply. Remove saved rules in Settings › Native agent.
+- **Allow edits in this folder without asking** covers Write and Edit in this tab.
+  **Allow all tools in this folder without asking** also lets commands run outside a sandbox.
+  Changing a switch or saving a rule immediately releases matching calls already waiting for
+  approval. Dangerous commands and scripts the safety checks cannot read still ask.
 - **Auto mode approval.** When a Bash command needs approval, you can allow it once, allow the
   exact command in the open session, save a rule if the existing safety checks allow it, or reject
   it. Approval keeps the command, folder, sandbox and network access shown when it asked. The

@@ -1559,6 +1559,13 @@ impl Session {
         self.inner.subagents.as_ref().is_some_and(|s| s.answer_card(child, call, policy, answer))
     }
 
+    pub fn allow_child_by_rule(&self, child: &str, call: &str) -> bool {
+        self.inner
+            .subagents
+            .as_ref()
+            .is_some_and(|s| s.finish_card(child, call, |session| session.allow_pending_by_rule(call)))
+    }
+
     /// How many subagents may run at once.
     pub fn subagent_limit(&self) -> usize {
         self.inner.subagents.as_ref().map_or(0, |s| s.limit())
@@ -1801,10 +1808,52 @@ impl Session {
 
     /// Answers the card only if its displayed policy still matches the pending decision.
     pub fn answer_card(&self, id: &str, policy: Option<&str>, answer: Answer, on_answer: impl FnOnce()) -> bool {
+        self.finish_card(id, policy, answer, false, on_answer)
+    }
+
+    /// A rule changed while the approval step was paused. Recheck the original
+    /// request under the same state lock as a click, never the displayed text.
+    pub fn allow_pending_by_rule(&self, id: &str) -> bool {
+        self.finish_card(id, self.bash_approval_label(id), Answer::Once, true, || {})
+    }
+
+    fn finish_card(
+        &self,
+        id: &str,
+        policy: Option<&str>,
+        answer: Answer,
+        by_rule: bool,
+        on_answer: impl FnOnce(),
+    ) -> bool {
         let mut state = self.inner.state.lock().unwrap();
         let Some(at) = state.asking.iter().position(|a| a == id) else { return false };
         let scope = {
-            let _rules = self.inner.config.rules.read().unwrap();
+            let config = &self.inner.config;
+            let rules = config.rules.read().unwrap();
+            if by_rule {
+                if config.refuse_tools || config.unattended.is_some() {
+                    return false;
+                }
+                let Some(call) =
+                    crate::approval::pending(&self.inner.store.snapshot()).into_iter().find(|a| a.id == id)
+                else {
+                    return false;
+                };
+                if !rules.allows_call(
+                    &config.cwd,
+                    &call.name,
+                    &call.input,
+                    config.mcp_servers.iter().map(|s| s.name.as_str()),
+                ) {
+                    return false;
+                }
+                if call.name == crate::tools::bash::NAME && policy.is_none() {
+                    return false;
+                }
+                if matches!(call.name.as_str(), "Write" | "Edit") {
+                    self.inner.tools.cx.folder_calls().lock().unwrap().insert(id.into());
+                }
+            }
             let mut approvals = self.inner.bash_approvals().lock().unwrap();
             let scope = approvals.waiting.get(id);
             if scope.map(crate::bash_approval::Scope::label) != policy
@@ -1858,7 +1907,8 @@ impl Session {
             if answer == Answer::ForSession && !approvals.remembered.contains(&scope) {
                 approvals.remembered.push(scope.clone());
             }
-            approvals.ready.insert(id.to_owned(), crate::bash_approval::Ready::ByAnswer(scope));
+            use crate::bash_approval::Ready;
+            approvals.ready.insert(id.to_owned(), if by_rule { Ready::ByRule(scope) } else { Ready::ByAnswer(scope) });
         }
         on_answer();
         if !state.asking.is_empty() {

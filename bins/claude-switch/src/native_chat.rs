@@ -91,6 +91,8 @@ pub struct Meter {
     pub jobs: std::sync::atomic::AtomicBool,
     /// Rules added to this session awaiting persistence by the window.
     pub always: Mutex<Vec<(NativeRuleKind, Vec<String>)>>,
+    /// Revisit the next batch even if a switch changed between approval and event delivery.
+    pub rules_changed: std::sync::atomic::AtomicBool,
     /// The model and effort the picker chose; the window moves the tab to it once its turn is
     /// over.
     pub switch: Mutex<Option<ModelRef>>,
@@ -681,6 +683,7 @@ impl Inner {
         };
         drop(rules);
         self.meter.always.lock().unwrap().push((kind, patterns));
+        self.meter.rules_changed.store(true, std::sync::atomic::Ordering::Release);
     }
 
     /// A call that waits for the user, the session's own (`subagent` none) or a subagent's: a
@@ -852,6 +855,10 @@ impl Inner {
         while self.status.answers.succeeded.len() > 64 {
             self.status.answers.succeeded.pop_front();
         }
+        self.drop_card(session, id);
+    }
+
+    fn drop_card(&mut self, session: &str, id: &str) {
         self.status.asks.retain(|a| match a {
             Ask::Permission(p) => p.key.id != id || p.key.session != session,
             Ask::Form(f) => f.key.id != id || f.key.session != session,
@@ -1536,6 +1543,27 @@ impl Inner {
         self.finish_picture_wait();
         for (e, loss) in self.session.drain_turns() {
             self.turn_event(e, loss);
+        }
+        if !self.status.asks.is_empty() && self.meter.rules_changed.swap(false, std::sync::atomic::Ordering::AcqRel) {
+            let keys: Vec<_> = self
+                .status
+                .asks
+                .iter()
+                .filter_map(|a| match a {
+                    Ask::Permission(p) => Some(p.key.clone()),
+                    _ => None,
+                })
+                .collect();
+            for key in keys {
+                let accepted = if key.session == self.session.id() {
+                    self.session.allow_pending_by_rule(&key.id)
+                } else {
+                    self.session.allow_child_by_rule(&key.session, &key.id)
+                };
+                if accepted {
+                    self.drop_card(&key.session, &key.id);
+                }
+            }
         }
         self.refresh_bash_asks();
         let writer = std::mem::take(&mut *self.meter.writer.lock().unwrap());

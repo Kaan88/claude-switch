@@ -228,6 +228,17 @@ pub fn mcp_call<'a>(name: &'a str, servers: impl Iterator<Item = &'a str>) -> Op
 }
 
 impl Rules {
+    pub(crate) fn allows_call<'a>(
+        &self,
+        cwd: &Path,
+        name: &'a str,
+        input: &Value,
+        servers: impl Iterator<Item = &'a str>,
+    ) -> bool {
+        self.allows(cwd, Shell::here(), name, input)
+            || mcp_call(name, servers).is_some_and(|(s, t)| self.allows_mcp(s, t))
+    }
+
     pub fn allows_mcp(&self, server: &str, tool: &str) -> bool {
         self.mcp_servers.iter().any(|s| s == server)
             || self.mcp_tools.iter().any(|p| p.rsplit_once('/') == Some((server, tool)))
@@ -534,6 +545,32 @@ mod tests {
 
     fn bash_call(cmd: &str) -> Value {
         json!({"command": cmd})
+    }
+
+    #[test]
+    fn folder_grant_covers_powershell_worktree_merge() {
+        let cwd = dir("worktree-merge");
+        let rules = Rules { all_tools: true, ..Default::default() };
+        for opaque in [
+            "git merge 12345e6",
+            "git merge 123456d",
+            "git merge 0b101010",
+            "git merge $branch",
+            "git merge 0513851e $(get-ref)",
+            "git merge 0513851e > log",
+            "git merge 0513851e; Remove-Item -Force file",
+            "git merge 0513851e; echo 'unfinished",
+        ] {
+            assert!(!rules.allows(&cwd, Shell::PowerShell, "Bash", &bash_call(opaque)), "{opaque}");
+        }
+        for branch in ["main", "release-038", "origin/release-038", "0513851e"] {
+            let script = format!(r"cd C:\work\mail-project\.claude\worktrees\release-038; git merge --no-ff {branch}");
+            assert!(
+                rules.allows(&cwd, Shell::PowerShell, "Bash", &bash_call(&script)),
+                "{script}: {:?}",
+                command_safety::check(Shell::PowerShell, &script)
+            );
+        }
     }
 
     #[test]
