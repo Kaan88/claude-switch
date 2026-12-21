@@ -794,11 +794,11 @@ fn check_window_messages(cwd: &Path, tag: &str, session_id: u32, failures: &mut 
 
         let sender_script = format!(
             r#"$sig = @'
-            [DllImport("user32.dll", CharSet=CharSet.Unicode)] public static extern IntPtr FindWindow(string cls, string title);
+            [DllImport("user32.dll", CharSet=CharSet.Unicode)] public static extern IntPtr FindWindow(IntPtr cls, string title);
             [DllImport("user32.dll")] public static extern bool PostMessage(IntPtr h, uint msg, IntPtr w, IntPtr l);
 '@
             $u = Add-Type -MemberDefinition $sig -Name U32 -Namespace CsVm -PassThru
-            $h = $u::FindWindow($null, '{title}')
+            $h = $u::FindWindow([IntPtr]::Zero, '{title}')
             if ($h -ne [IntPtr]::Zero) {{
                 if ($u::PostMessage($h, 0x802A, [IntPtr]::Zero, [IntPtr]::Zero)) {{ 'RESULT=posted' }} else {{ 'RESULT=post-denied' }}
             }} else {{ 'RESULT=not-found' }}"#
