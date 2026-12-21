@@ -134,6 +134,7 @@ pub(crate) struct Background {
     waiting: Mutex<Option<(String, Value)>>,
     out: Mutex<Buffer>,
     capture: Option<Mutex<Capture>>,
+    saved_capture: Mutex<Option<SavedCapture>>,
     saved_preview: Mutex<Option<CommandPreview>>,
     restored_log: Option<SavedCapture>,
     /// Bound before the first write, including for foreground commands.
@@ -141,6 +142,7 @@ pub(crate) struct Background {
     killed: AtomicBool,
     interrupted: AtomicBool,
     expired: AtomicBool,
+    finishing: AtomicBool,
     end: Mutex<Option<(Ending, i64)>>,
     ended: tokio::sync::Notify,
     published_end: Mutex<bool>,
@@ -366,6 +368,7 @@ impl Background {
             work,
             waiting: Mutex::new(None),
             out: Mutex::default(),
+            saved_capture: Mutex::new(capture.as_ref().and_then(Capture::saved)),
             capture: capture.map(Mutex::new),
             saved_preview: Mutex::default(),
             restored_log: None,
@@ -373,6 +376,7 @@ impl Background {
             killed: AtomicBool::new(false),
             interrupted: AtomicBool::new(false),
             expired: AtomicBool::new(false),
+            finishing: AtomicBool::new(false),
             end: Mutex::default(),
             ended: tokio::sync::Notify::new(),
             published_end: Mutex::default(),
@@ -493,6 +497,18 @@ impl Background {
 
     fn release(&self, bytes: &[u8], eof: bool) {
         let hide = self.hide.lock().unwrap().clone();
+        if let Some(capture) = &self.capture {
+            // Compute masked output under `out`, then drop `out` before acquiring `capture`
+            // (which may touch disk and the shared capture quota lock).
+            let ready = {
+                let mut out = self.out.lock().unwrap();
+                if let Some(hide) = hide { out.mask.release(&hide.lock().unwrap(), bytes, eof) } else { bytes.to_vec() }
+            };
+            let mut capture = capture.lock().unwrap();
+            capture.push(&ready);
+            *self.saved_capture.lock().unwrap() = capture.saved();
+            return;
+        }
         let mut out = self.out.lock().unwrap();
         let ready;
         let bytes = if let Some(hide) = hide {
@@ -501,11 +517,7 @@ impl Background {
         } else {
             bytes
         };
-        if let Some(capture) = &self.capture {
-            capture.lock().unwrap().push(bytes);
-        } else {
-            out.push(bytes);
-        }
+        out.push(bytes);
     }
 
     fn record(&self, from: usize, checkpoint: bool) -> Record {
@@ -515,11 +527,18 @@ impl Background {
             .capture
             .as_ref()
             .and_then(|capture| {
-                let mut capture = capture.lock().unwrap();
-                if end.is_none() && checkpoint {
-                    self.update_preview(&mut capture, from, true);
+                // Never block a checkpoint (Stop/close) on a capture mutex currently doing disk
+                // or quota-lock work; fall back to the already-known saved capture + preview.
+                if let Ok(mut capture) = capture.try_lock() {
+                    if end.is_none() && checkpoint {
+                        self.update_preview(&mut capture, from, true);
+                    }
+                    let saved = capture.saved();
+                    *self.saved_capture.lock().unwrap() = saved.clone();
+                    (end.is_some() || checkpoint).then_some(saved).flatten()
+                } else {
+                    (end.is_some() || checkpoint).then(|| self.saved_capture.lock().unwrap().clone()).flatten()
                 }
-                (end.is_some() || checkpoint).then(|| capture.saved()).flatten()
             })
             .or_else(|| self.restored_log.clone());
         let mut command_preview = self.saved_preview.lock().unwrap().clone();
@@ -561,48 +580,84 @@ impl Background {
     }
 
     pub(crate) fn finish(&self, ending: Ending, shells: &Weak<Shells>) {
-        let owner = shells.upgrade();
-        let gate = owner.as_ref().map(|s| s.sealed.lock().unwrap());
-        let next = self.destination.lock().unwrap().clone();
-        if let Some(next) = next
-            && !next.ptr_eq(shells)
-        {
-            drop(gate);
-            return self.finish(ending, &next);
-        }
-        let mut end = self.end.lock().unwrap();
-        if end.is_some() {
+        if self.end.lock().unwrap().is_some() || self.finishing.swap(true, Ordering::AcqRel) {
             return;
         }
-        let ending = match ending {
-            _ if self.killed.load(Ordering::SeqCst) => Ending::Killed,
-            _ if self.expired.load(Ordering::SeqCst) => Ending::Expired,
-            _ if self.interrupted.load(Ordering::SeqCst) => Ending::Lost,
-            e => e,
-        };
+        // Step 1: perform all capture/disk/archive work OUTSIDE `Shells::sealed` so blocked file
+        // work (such as the capture quota lock) never stalls starts, Stop, or close.
+        let mut target = shells.clone();
+        loop {
+            let next = self.destination.lock().unwrap().clone();
+            if let Some(next) = next
+                && !next.ptr_eq(&target)
+            {
+                target = next;
+                continue;
+            }
+            break;
+        }
+        let pre_owner = target.upgrade();
         self.release(&[], true);
-        let killed = ending == Ending::Killed;
         if let Some(capture) = &self.capture {
             let mut capture = capture.lock().unwrap();
-            let from = owner
+            let from = pre_owner
                 .as_ref()
                 .and_then(|s| s.store.get())
                 .map_or(0, |store| store.answered().offset(self.id()))
                 .max(self.transferred_read.load(Ordering::Acquire));
             self.update_preview(&mut capture, from, false);
             capture.finish();
+            *self.saved_capture.lock().unwrap() = capture.saved();
+        } else {
+            let tail_for_archive = {
+                let out = self.out.lock().unwrap();
+                (out.total > PREVIEW && out.at == 0 && out.archive.is_none()).then(|| out.tail.clone())
+            };
+            if let Some(tail) = tail_for_archive
+                && let Ok(archive) = Archive::new(&tail)
+            {
+                let mut out = self.out.lock().unwrap();
+                if out.archive.is_none() {
+                    out.archive = Some(archive);
+                }
+            }
         }
-        *end = Some((ending, now_ms()));
-        drop(end);
-        let listed = self.id.get().is_some() && gate.as_deref() == Some(&false);
-        if listed && let Some(s) = &owner {
-            s.save(self);
-        }
+        drop(pre_owner);
+
+        // Step 2: under `Shells::sealed`, decide and publish state only (one end, saved before it
+        // is shown, nothing written after close), with zero capture/quota file locks.
+        let (owner, listed, killed) = loop {
+            let owner = target.upgrade();
+            let gate = owner.as_ref().map(|s| s.sealed.lock().unwrap());
+            let next = self.destination.lock().unwrap().clone();
+            if let Some(next) = next
+                && !next.ptr_eq(&target)
+            {
+                drop(gate);
+                target = next;
+                continue;
+            }
+            let final_ending = match ending {
+                _ if self.killed.load(Ordering::SeqCst) => Ending::Killed,
+                _ if self.expired.load(Ordering::SeqCst) => Ending::Expired,
+                _ if self.interrupted.load(Ordering::SeqCst) => Ending::Lost,
+                e => e,
+            };
+            let killed = final_ending == Ending::Killed;
+            *self.end.lock().unwrap() = Some((final_ending, now_ms()));
+            let listed = self.id.get().is_some() && gate.as_deref() == Some(&false);
+            if listed && let Some(s) = &owner {
+                s.save(self);
+            }
+            *self.published_end.lock().unwrap() = true;
+            drop(gate);
+            break (owner, listed, killed);
+        };
+
+        // Step 3: release killed capture lease and wake waiters/UI outside `Shells::sealed`.
         if killed {
             self.release_capture();
         }
-        *self.published_end.lock().unwrap() = true;
-        drop(gate);
         self.ended.notify_waiters();
         self.published.notify_all();
         if listed && let Some(s) = owner {
@@ -1093,6 +1148,11 @@ impl Shells {
             .collect()
     }
 
+    /// True if any background MCP/worker call is currently running on this ledger.
+    pub(crate) fn has_running_calls(&self) -> bool {
+        self.list.lock().unwrap().iter().any(|b| b.is_call() && b.ending().is_none())
+    }
+
     pub(crate) fn restore(
         &self,
         cx: &Context,
@@ -1219,9 +1279,7 @@ impl Shells {
         if running.is_empty() {
             return;
         }
-        let mut source = self.list.lock().unwrap();
-        let mut dest = target.list.lock().unwrap();
-        for b in running {
+        for b in &running {
             if let Some(capture) = &b.capture {
                 capture.lock().unwrap().hand_over(&cx.command_output);
             }
@@ -1230,6 +1288,10 @@ impl Shells {
             }
             *b.destination.lock().unwrap() = Some(Arc::downgrade(target));
             *b.hide.lock().unwrap() = target.keeps_out();
+        }
+        let mut source = self.list.lock().unwrap();
+        let mut dest = target.list.lock().unwrap();
+        for b in running {
             source.retain(|old| !Arc::ptr_eq(old, &b));
             dest.push(b);
         }
@@ -1247,9 +1309,7 @@ impl Shells {
         if running.is_empty() {
             return;
         }
-        let mut source = self.list.lock().unwrap();
-        let mut dest = target.list.lock().unwrap();
-        for b in running {
+        for b in &running {
             if let Some(capture) = &b.capture {
                 capture.lock().unwrap().hand_over(&cx.command_output);
             }
@@ -1261,11 +1321,15 @@ impl Shells {
             if let Some(scan) = &answered {
                 b.transferred_read.fetch_max(scan.offset(b.id()), Ordering::AcqRel);
             }
-            let resume = if self.paused(&b) { target.users() + 1 } else { 0 };
+            let resume = if self.paused(b) { target.users() + 1 } else { 0 };
             b.resume_at.store(resume, Ordering::Release);
             b.imported.store(true, Ordering::Release);
             *b.destination.lock().unwrap() = Some(Arc::downgrade(target));
             *b.hide.lock().unwrap() = target.keeps_out();
+        }
+        let mut source = self.list.lock().unwrap();
+        let mut dest = target.list.lock().unwrap();
+        for b in running {
             source.retain(|old| !Arc::ptr_eq(old, &b));
             dest.push(b);
         }
@@ -1601,6 +1665,7 @@ impl Shells {
     pub(crate) fn terminate(&self, b: &Background) -> bool {
         let sealed = self.sealed.lock().unwrap();
         if b.ending().is_some() {
+            drop(sealed);
             b.release_capture();
             return false;
         }
@@ -2359,5 +2424,71 @@ mod tests {
         let after_redo = shells.unlisted_fixture(false);
         after_redo.from_child.store(true, Ordering::Release);
         assert!(shells.add_with_launch(&after_redo, None, Some(undone_launch), None).is_some());
+    }
+
+    #[test]
+    fn blocked_finish_file_work_does_not_block_start_stop_or_close() {
+        let dir = tempfile::tempdir().unwrap();
+        let cap_root = dir.path().join("cap");
+        std::fs::create_dir_all(&cap_root).unwrap();
+        let cx = Context::new(dir.path().to_path_buf());
+        let (capture, _log_path) = Capture::fixture(&cx, &cap_root);
+        let finishing = Arc::new(Background::new(
+            "slow finish".into(),
+            "call_slow",
+            String::new(),
+            Work::Gone { call: false, wait: None },
+            Some(capture),
+        ));
+        let slow_id = cx.shells.add(&finishing, None).expect("register slow command");
+        // Put bytes into the capture so `release(&[], true)` / `capture.push()` hits `budget::lock`.
+        finishing.collect(b"partial output");
+
+        // Hold the capture folder's quota lock on this thread so `finishing.finish()` blocks
+        // inside its capture file work.
+        let quota_guard = crate::tools::capture_budget::lock(&cap_root).unwrap();
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let f_clone = finishing.clone();
+        let s_weak = Arc::downgrade(&cx.shells);
+        let finish_thread = std::thread::spawn(move || {
+            let _ = entered_tx.send(());
+            f_clone.finish(Ending::Exit(0), &s_weak);
+        });
+        entered_rx.recv().unwrap();
+        // Wait until `finish()` has started and blocked on the quota lock.
+        let wait_started = Instant::now() + Duration::from_secs(2);
+        while !finishing.finishing.load(Ordering::Acquire) {
+            assert!(Instant::now() < wait_started, "finish() did not start");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        std::thread::sleep(Duration::from_millis(30));
+        assert!(finishing.ending().is_none(), "finish() must still be blocked on file work");
+
+        // 1. Start (registering a new command) completes immediately without waiting on `finishing`.
+        let t0 = Instant::now();
+        let fresh = cx.shells.unlisted_fixture(false);
+        assert!(cx.shells.add(&fresh, None).is_some(), "start must not block on finishing file work");
+        assert!(t0.elapsed() < Duration::from_millis(300), "start took {:?}", t0.elapsed());
+
+        // 2. Stop (`pause_running`) completes immediately without waiting on `finishing`.
+        let t1 = Instant::now();
+        cx.shells.pause_running();
+        assert!(t1.elapsed() < Duration::from_millis(300), "Stop (pause_running) took {:?}", t1.elapsed());
+
+        // 3. Close (`begin_close` + `checkpoint_commands` + sealing) completes immediately without
+        //    blocking on `finishing`'s capture lock or file lock, and prevents late writes after close.
+        let t2 = Instant::now();
+        cx.shells.begin_close();
+        {
+            let mut sealed = cx.shells.sealed.lock().unwrap();
+            cx.shells.checkpoint_commands();
+            *sealed = true;
+        }
+        assert!(t2.elapsed() < Duration::from_millis(300), "close took {:?}", t2.elapsed());
+
+        // Release the quota lock: `finish()` completes cleanly without panicking or writing after close.
+        drop(quota_guard);
+        finish_thread.join().unwrap();
+        assert!(finishing.ending().is_some(), "{slow_id} should settle once file work unblocks");
     }
 }

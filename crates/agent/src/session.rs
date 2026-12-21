@@ -1405,7 +1405,15 @@ impl Session {
         if state.running || !state.asking.is_empty() {
             return Err("Wait for the turn to finish.".into());
         }
+        if self.has_running_calls() {
+            return Err("Wait for the background tool call to finish.".into());
+        }
         self.flush_results()
+    }
+
+    /// Whether any background MCP/worker call is currently running on this session.
+    pub fn has_running_calls(&self) -> bool {
+        self.inner.tools.context().shells.has_running_calls()
     }
 
     /// A deterministic worker wait for the offscreen handover tests.
@@ -2115,30 +2123,34 @@ impl Session {
     /// behind the turn come back as [`Event::Unsent`]. Work that runs then waits for the user's
     /// next saved message (`Shells::pause_running`); so does all automatic work (`Calls::stopped`).
     pub fn stop(&self) {
-        std::mem::take(&mut self.inner.state.lock().unwrap().idle_summary).cancel();
         if self.inner.config.wake {
             self.inner.tools.context().shells.pause_running();
         }
+        let asking = {
+            let mut state = self.inner.state.lock().unwrap();
+            std::mem::take(&mut state.idle_summary).cancel();
+            if let Some(cancel) = &state.cancel {
+                cancel.cancel();
+            }
+            if self.inner.caller == Caller::Parent {
+                self.inner.calls.stopped.store(true, Ordering::Release);
+            }
+            state.quiet = true;
+            let unsent: Vec<_> = state.queue.drain(..).map(Submission::unsent).collect();
+            let asking = !std::mem::take(&mut state.asking).is_empty() && !state.running;
+            if asking {
+                state.running = true;
+            }
+            if !unsent.is_empty() {
+                self.inner.events.queue(Event::Unsent(unsent));
+            }
+            asking
+        };
+        // Stop children AFTER cancelling `state.cancel` and setting `calls.stopped` so a
+        // racing `Subagents::start` cannot slip in between `stop_all()` and `cancel.cancel()`.
         if let Some(s) = &self.inner.subagents {
             s.stop_all();
         }
-        let mut state = self.inner.state.lock().unwrap();
-        if let Some(cancel) = &state.cancel {
-            cancel.cancel();
-        }
-        if self.inner.caller == Caller::Parent {
-            self.inner.calls.stopped.store(true, Ordering::Release);
-        }
-        state.quiet = true;
-        let unsent: Vec<_> = state.queue.drain(..).map(Submission::unsent).collect();
-        let asking = !std::mem::take(&mut state.asking).is_empty() && !state.running;
-        if asking {
-            state.running = true;
-        }
-        if !unsent.is_empty() {
-            self.inner.events.queue(Event::Unsent(unsent));
-        }
-        drop(state);
         self.inner.events.wake();
         if asking {
             let inner = self.inner.clone();
@@ -2692,6 +2704,17 @@ impl Inner {
     }
 
     /// Saves a message that starts a turn and tells of it; ends the turn when it cannot be saved.
+    fn gather_delay(&self) -> std::time::Duration {
+        #[cfg(any(test, feature = "fake"))]
+        {
+            self.config.gather_delay.unwrap_or(GATHER)
+        }
+        #[cfg(not(any(test, feature = "fake")))]
+        {
+            GATHER
+        }
+    }
+
     /// `None`: a turn that only tells of background work that ended, saved alone.
     async fn enter(&self, submission: Option<Submission>) -> bool {
         // Both a submission and a wake enter on a worker. Register the
@@ -2701,7 +2724,7 @@ impl Inner {
         if binding.is_some() {
             destination = self.own_config().ok();
             if destination.is_none() {
-                tokio::time::sleep(GATHER).await;
+                tokio::time::sleep(self.gather_delay()).await;
                 destination = self.own_config().ok();
             }
         }
@@ -2718,7 +2741,7 @@ impl Inner {
         if load_failed {
             // One more gather interval for a transient credential-store failure.
             // Stop, undo and handover still take precedence over an automatic wake.
-            tokio::time::sleep(GATHER).await;
+            tokio::time::sleep(self.gather_delay()).await;
             if !self.may_wake(&self.state.lock().unwrap()) || self.undo.staged().is_some() {
                 self.finish(End::Stopped, None);
                 return false;
@@ -2731,7 +2754,9 @@ impl Inner {
         let Some(submission) = submission else {
             self.turn.lock().unwrap().verified = None;
             // A turn that only tells of background work that ended: saved alone, as it is.
-            return match self.save_news() {
+            // On the worker thread we may wait on `keys` so a concurrent side-question/title
+            // credential lookup cannot falsely look like a key change and silence the session.
+            return match self.save_news_waiting() {
                 Ok(()) if self.store.delivery().get().unwrap().last_notice => true,
                 Ok(()) => {
                     // The key changed again before collection. Never infer without the notice.
@@ -2747,7 +2772,7 @@ impl Inner {
         // A handover's first message releases what a handover may. Background work that ended is
         // told of before the words of the user, in one write.
         let delivery = if submission.own { Delivery::User } else { Delivery::Automatic };
-        let notice = self.take_news(false, delivery);
+        let notice = self.take_news_waiting(false, delivery);
         // Check after any wait and immediately before the checkpoint becomes
         // a submission. A refusal returns the same id for explicit review.
         let mut verified = None;
@@ -2855,9 +2880,10 @@ impl Inner {
         if !self.config.wake || !self.has_news() {
             return;
         }
+        let delay = self.gather_delay();
         let this = Arc::downgrade(self);
         crate::runtime::get().spawn(async move {
-            tokio::time::sleep(GATHER).await;
+            tokio::time::sleep(delay).await;
             let Some(inner) = this.upgrade() else { return };
             let cancel = {
                 // Not at rest: the running turn takes the news, or the one after the answer does.
@@ -2883,9 +2909,31 @@ impl Inner {
             || self.keys.try_lock().is_ok_and(|keys| keys.now.is_some() && self.calls.credentials.current(&keys))
     }
 
+    /// Worker-thread notice collection waits briefly if another background request (e.g. side
+    /// question or title) holds `keys`, rather than mistaking mutex contention for a key change.
+    fn notice_key_ready_waiting(&self) -> bool {
+        if self.key_loader.is_none() {
+            return true;
+        }
+        let keys = self.keys.lock().unwrap();
+        keys.now.is_some() && self.calls.credentials.current(&keys)
+    }
+
     /// The message about what ended in the background and the conversation does not tell of yet.
     fn take_news(&self, steered: bool, delivery: Delivery) -> Option<Message> {
         if !self.config.wake || !self.notice_key_ready() {
+            return None;
+        }
+        self.tools.context().shells.news_for(
+            self.store.delivery().get().unwrap(),
+            steered,
+            delivery,
+            self.shell_owner_filter(),
+        )
+    }
+
+    fn take_news_waiting(&self, steered: bool, delivery: Delivery) -> Option<Message> {
+        if !self.config.wake || !self.notice_key_ready_waiting() {
             return None;
         }
         self.tools.context().shells.news_for(
@@ -2900,6 +2948,11 @@ impl Inner {
     /// reads it with the next message.
     fn save_news(&self) -> Result<(), String> {
         self.take_news(false, Delivery::Automatic)
+            .map_or(Ok(()), |m| self.store.append(m).map_err(|e| format!("Could not save the message: {e}")))
+    }
+
+    fn save_news_waiting(&self) -> Result<(), String> {
+        self.take_news_waiting(false, Delivery::Automatic)
             .map_or(Ok(()), |m| self.store.append(m).map_err(|e| format!("Could not save the message: {e}")))
     }
 
@@ -3123,16 +3176,18 @@ impl Inner {
         });
         let this = self.clone();
         let news: crate::steer::News = Arc::new(move || {
-            if verified.is_none() && this.key_loader.is_some() && !this.notice_key_ready() {
+            if verified.is_none() && this.key_loader.is_some() && !this.notice_key_ready_waiting() {
                 let _ = this.client();
             }
-            let mut state = this.state.lock().unwrap();
-            if std::mem::take(&mut state.answered) {
-                return None;
+            {
+                let mut state = this.state.lock().unwrap();
+                if std::mem::take(&mut state.answered) {
+                    return None;
+                }
             }
             // What it tells of is told once the message is in the conversation (`Shells::pending`);
             // stopped before that, it is told again.
-            this.take_news(true, Delivery::Automatic)
+            this.take_news_waiting(true, Delivery::Automatic)
         });
         // The date and the branch may have changed while the turn ran, as long as it ran: told
         // again after the message, where a message that starts a turn has its note.
@@ -4056,6 +4111,56 @@ mod instruction_startup_tests {
         let s = open();
         assert_eq!(notes(&s), [said(NoteKind::Unreadable)], "unreadable again");
         drop(s);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// Worker-thread notice saving must wait for brief `keys` mutex contention (such as a
+    /// concurrent side question or title lookup) instead of treating `WouldBlock` as a key change.
+    #[test]
+    fn background_wake_waits_for_keys_mutex_instead_of_silencing_session() {
+        use std::time::Duration;
+
+        let dir = std::env::temp_dir().join(format!("cs-keys-contend-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let history = dir.join("s.jsonl");
+        let mut config = Config::new(crate::Format::Anthropic, "http://127.0.0.1:1", crate::Secret::new(""), "sonnet");
+        config.cwd = dir.clone();
+        config.system_prompt = "Test".into();
+        config.claude_home = None;
+        config.wake = true;
+        let loader: crate::KeyLoader = Arc::new(|| Ok(crate::Secret::new("sk-ant-test-key-1234567890")));
+        let session = Session::open_tab("s".into(), config, Some(&history), Arc::new(|| {}), Some(loader))
+            .expect("open deferred session");
+        // Resolve the key once so `keys.now` is populated and current.
+        let _ = session.inner.own_config().expect("load key");
+        // Seed a completed background job whose notice is pending delivery.
+        let cancel = CancellationToken::new();
+        let _id = session.inner.tools.context().shells.add_call(
+            "",
+            ("w".into(), "result".into(), serde_json::json!({"job": "contended"})),
+            0,
+            cancel,
+            |_| async { ("REPORT_contended".into(), false) },
+        );
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while session.shells().iter().all(|s| s.ended.is_none()) {
+            assert!(std::time::Instant::now() < deadline, "test call did not finish");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        // Hold `keys` from another thread briefly while `save_news_waiting()` runs.
+        let guard = session.inner.keys.lock().unwrap();
+        let inner = session.inner.clone();
+        let handle = std::thread::spawn(move || inner.save_news_waiting());
+        std::thread::sleep(Duration::from_millis(30));
+        drop(guard);
+
+        handle.join().unwrap().expect("save_news_waiting must succeed");
+        assert!(
+            session.inner.store.delivery().get().unwrap().last_notice,
+            "worker-thread save_news_waiting must wait for keys mutex and save the pending notice"
+        );
+        drop(session);
         std::fs::remove_dir_all(dir).unwrap();
     }
 }

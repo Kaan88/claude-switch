@@ -1291,3 +1291,68 @@ fn undo_with_reused_task_call_id_keeps_surviving_child_shell() {
     drop(s);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn stop_does_not_leave_child_running_when_racing_task_start() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let dir = std::env::temp_dir().join(format!("cs-stop-race-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let child_called_after_stop = Arc::new(AtomicBool::new(false));
+    let stopped_flag = Arc::new(AtomicBool::new(false));
+    let child_flag = child_called_after_stop.clone();
+    let stop_check = stopped_flag.clone();
+    let model = FakeModel::start_dynamic(move |req| {
+        let json = req.json();
+        let sys = json["system"].to_string();
+        if sys.contains("You are a subagent:") {
+            if stop_check.load(Ordering::Acquire) {
+                // Allow a child that already sent its HTTP request before Stop finished,
+                // but never a second round after Stop has settled.
+                if json["messages"].as_array().is_some_and(|a| a.len() > 1) {
+                    child_flag.store(true, Ordering::Release);
+                }
+            }
+            return fake::anthropic_turn(&[], &[Call("g1", "Glob", json!({"pattern": "*.rs"}))], Tokens::default());
+        }
+        fake::anthropic_turn(
+            &[],
+            &[Call("t1", "Task", json!({"description": "race child", "prompt": "List files"}))],
+            Tokens::default(),
+        )
+    });
+
+    for round in 0..10 {
+        stopped_flag.store(false, Ordering::Release);
+        let history = dir.join(format!("race_{round}.jsonl"));
+        let mut cfg = Config::new(Format::Anthropic, &model.url, Secret::new("test-key"), "sonnet");
+        cfg.cwd = dir.clone();
+        cfg.system_prompt = "Parent.".into();
+        cfg.claude_home = None;
+        cfg.wake = true;
+        let (tx, rx) = std::sync::mpsc::channel();
+        let s = Session::open_file(
+            format!("race_{round}"),
+            cfg,
+            &history,
+            Arc::new(move || {
+                let _ = tx.send(());
+            }),
+        )
+        .unwrap();
+        s.send("Start a subagent");
+        std::thread::sleep(Duration::from_millis((round as u64) * 3));
+        s.stop();
+        stopped_flag.store(true, Ordering::Release);
+        until(&s, &rx, "parent and children settled after Stop", |_, sess| {
+            !sess.is_running() && !sess.is_asking() && !sess.has_active_children()
+        });
+        assert!(!s.has_active_children(), "round {round}: Stop must leave no active child running: {:?}", s.children());
+        s.close();
+        drop(s);
+    }
+    assert!(
+        !child_called_after_stop.load(Ordering::Acquire),
+        "a child whose parent was Stopped must not continue running additional tool rounds"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}

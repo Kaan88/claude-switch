@@ -806,15 +806,21 @@ fn prepare(output: &Path) -> io::Result<PathBuf> {
     let dir = make_private_dir(output)?;
     drop(budget::lock(&dir)?);
     static ROOTS: std::sync::Mutex<Vec<PathBuf>> = std::sync::Mutex::new(Vec::new());
-    let mut roots = ROOTS.lock().unwrap();
-    if !roots.contains(&dir) {
-        roots.push(dir.clone());
-        sweep(&dir);
+    let start_sweeper = {
+        let mut roots = ROOTS.lock().unwrap();
+        if !roots.contains(&dir) {
+            roots.push(dir.clone());
+            true
+        } else {
+            false
+        }
+    };
+    if start_sweeper {
         let dir = dir.clone();
         std::thread::spawn(move || {
             loop {
-                std::thread::sleep(Duration::from_secs(3600));
                 sweep(&dir);
+                std::thread::sleep(Duration::from_secs(3600));
             }
         });
     }
@@ -883,10 +889,22 @@ fn check_private_dir(dir: &Path) -> io::Result<&Path> {
 #[path = "capture_directory_windows.rs"]
 mod windows_directory;
 fn sweep(dir: &Path) {
-    let Ok(_quota) = budget::lock(dir) else { return };
     let Ok(entries) = budget::logs(dir) else { return };
     let now = SystemTime::now();
-    for path in entries {
+    let expired: Vec<PathBuf> = entries
+        .into_iter()
+        .filter(|path| {
+            fs::metadata(path).is_ok_and(|m| {
+                m.is_file()
+                    && m.modified().ok().and_then(|t| now.duration_since(t).ok()).is_some_and(|age| age >= RETENTION)
+            })
+        })
+        .collect();
+    if expired.is_empty() {
+        return;
+    }
+    let Ok(_quota) = budget::lock(dir) else { return };
+    for path in expired {
         if fs::metadata(&path).is_ok_and(|m| {
             m.is_file()
                 && m.modified().ok().and_then(|t| now.duration_since(t).ok()).is_some_and(|age| age >= RETENTION)

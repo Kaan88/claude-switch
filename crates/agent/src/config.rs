@@ -215,6 +215,9 @@ pub struct Config {
     /// Tests: a provider's requests go to this address instead of its own.
     #[cfg(any(test, feature = "fake"))]
     pub reroute: Option<String>,
+    /// Tests: override the 500 ms background-wake gather delay so silence windows cover wakes fast.
+    #[cfg(any(test, feature = "fake"))]
+    pub gather_delay: Option<std::time::Duration>,
 }
 
 impl Config {
@@ -277,6 +280,8 @@ impl Config {
             search: None,
             #[cfg(any(test, feature = "fake"))]
             reroute: None,
+            #[cfg(any(test, feature = "fake"))]
+            gather_delay: None,
         }
     }
 
