@@ -208,11 +208,16 @@ pub(super) fn assess_container(
     }
 }
 
+#[cfg(test)]
+pub(super) fn cleanup_disabled_for_test() -> bool {
+    std::env::var("CS_VM_DISABLE_RECOVERY").ok().as_deref() == Some("1")
+}
+
 /// Holds the active ledger file for one running container and deletes it on
 /// normal exit ONLY when the unified B5 contract confirms ownership, child/SID
 /// inactivity, and absence of both the AppContainer mapping and package folder.
 pub(super) struct ContainerGuard {
-    record_path: PathBuf,
+    record_path: Option<PathBuf>,
     record: ContainerRecord,
 }
 
@@ -228,6 +233,20 @@ impl ContainerGuard {
     /// `mxc-active` when valid so the parent can settle the record after a confirmed
     /// job end (cancellation or timeout).
     pub(super) fn track_child_at(child_pid: u32, preferred_path: Option<&Path>) -> std::result::Result<Self, String> {
+        #[cfg(test)]
+        if cleanup_disabled_for_test() {
+            return Ok(Self {
+                record_path: None,
+                record: ContainerRecord {
+                    moniker: String::new(),
+                    sid: String::new(),
+                    launcher_pid: 0,
+                    launcher_start_ft: 0,
+                    child_pid,
+                    child_start_ft: 0,
+                },
+            });
+        }
         let dir = ledger_dir().ok_or_else(|| "Cannot locate LOCALAPPDATA for container tracking.".to_owned())?;
         let (sid, moniker, child_start_ft) = inspect_container_child(child_pid)
             .ok_or_else(|| "Cannot inspect sandbox container identity for tracking.".to_owned())?;
@@ -243,12 +262,12 @@ impl ContainerGuard {
             None => write_record(&dir, &record),
         }
         .map_err(|e| format!("Cannot persist sandbox container tracking record: {e}"))?;
-        Ok(Self { record_path: path, record })
+        Ok(Self { record_path: Some(path), record })
     }
 
     #[cfg(test)]
     pub(super) fn for_test(record_path: PathBuf, record: ContainerRecord) -> Self {
-        Self { record_path, record }
+        Self { record_path: Some(record_path), record }
     }
 
     /// Removes the ledger record ONLY when the unified B5 contract returns `OwnedAndAbsent`
@@ -258,8 +277,9 @@ impl ContainerGuard {
     }
 
     pub(super) fn finish_with(self, ops: &dyn RecoveryOps) {
+        let Some(ref path) = self.record_path else { return };
         if assess_container(&self.record, ops, true) == ContainerAssessment::OwnedAndAbsent {
-            let _ = fs::remove_file(&self.record_path);
+            let _ = fs::remove_file(path);
         }
     }
 }
@@ -283,57 +303,44 @@ static STARTUP_RECOVERY: OnceLock<std::result::Result<RecoverySummary, String>> 
 static RETAINED_SETTLEMENTS: AtomicUsize = AtomicUsize::new(0);
 
 /// Runs crash/power-loss recovery ONCE per Switch process when auto mode starts.
-/// Returns `Err` (switching auto mode off with a clear message) if too many
-/// unresolved records exist or the ledger cannot be inspected.
+/// A leftover of an ended sandbox NEVER switches auto mode off by itself: at most one
+/// warning line is logged so normal launches continue cleanly.
 pub(crate) fn ensure_startup_recovery() -> std::result::Result<RecoverySummary, String> {
     STARTUP_RECOVERY
         .get_or_init(|| {
             let summary = recover_abandoned();
-            if let Some(err) = summary.health_error() {
-                return Err(err);
+            if let Some(notice) = summary.health_error() {
+                tracing::warn!(%notice, "windows sandbox recovery leftover notice");
             }
             Ok(summary)
         })
         .clone()
 }
 
-/// Cheap health check for the command launch path: never runs `DeleteAppContainerProfile`,
-/// only verifies that startup recovery did not disable auto mode, retained settlements have
-/// not reached the lockout threshold, and incomplete `.tmp` tracking files have not piled up.
+/// Non-blocking launch health notice check: never runs `DeleteAppContainerProfile` and
+/// never switches auto mode off due to leftover records from ended sandboxes (logs at most
+/// a warning line).
 pub(crate) fn check_health_for_launch() -> std::result::Result<(), String> {
-    if let Some(Err(err)) = STARTUP_RECOVERY.get() {
-        return Err(err.clone());
+    if let Some(dir) = ledger_dir() {
+        let _ = check_health_for_launch_in(&dir, RETAINED_SETTLEMENTS.load(Ordering::Acquire));
     }
-    let Some(dir) = ledger_dir() else {
-        return Err("Cannot locate LOCALAPPDATA for container tracking.".into());
-    };
-    check_health_for_launch_in(&dir, RETAINED_SETTLEMENTS.load(Ordering::Acquire))
+    Ok(())
 }
 
 pub(super) fn check_health_for_launch_in(dir: &Path, retained_settlements: usize) -> std::result::Result<(), String> {
     if retained_settlements >= MAX_UNRESOLVED_RECORDS {
-        return Err(format!(
-            "Windows auto mode was switched off because {retained_settlements} ended sandbox container(s) \
-             could not be confirmed cleaned up; inspect %LOCALAPPDATA%\\claude-switch\\mxc-active before re-enabling."
-        ));
+        tracing::warn!(
+            retained_settlements,
+            "windows sandbox launch continuing despite retained ended-container records"
+        );
     }
-    if !dir.exists() {
-        return Ok(());
-    }
-    let entries = fs::read_dir(dir)
-        .map_err(|_| "Windows auto mode was switched off because Switch could not read its recovery ledger.")?;
-    let mut tmp_count = 0usize;
-    for entry in entries {
-        let Ok(entry) = entry else { continue };
-        let name = entry.file_name();
-        if name.to_string_lossy().ends_with(".tmp") {
-            tmp_count += 1;
+    if dir.exists()
+        && let Ok(entries) = fs::read_dir(dir)
+    {
+        let tmp_count = entries.flatten().filter(|e| e.file_name().to_string_lossy().ends_with(".tmp")).count();
+        if tmp_count >= MAX_UNRESOLVED_RECORDS {
+            tracing::warn!(tmp_count, "windows sandbox launch continuing despite leftover temporary tracking files");
         }
-    }
-    if tmp_count >= MAX_UNRESOLVED_RECORDS {
-        return Err(format!(
-            "Windows auto mode was switched off because {tmp_count} incomplete container tracking file(s) remain."
-        ));
     }
     Ok(())
 }
@@ -350,6 +357,10 @@ pub(crate) enum SettleOutcome {
 /// for one parent-prepared command so the parent can settle it if the job is
 /// cancelled or timed out before the launcher runs `guard.finish()`.
 pub(super) fn allocate_record_path() -> Option<PathBuf> {
+    #[cfg(test)]
+    if cleanup_disabled_for_test() {
+        return None;
+    }
     let dir = ledger_dir()?;
     fs::create_dir_all(&dir).ok()?;
     Some(dir.join(format!("{}-{}.json", std::process::id(), uuid::Uuid::new_v4())))
@@ -359,8 +370,12 @@ pub(super) fn allocate_record_path() -> Option<PathBuf> {
 /// confirmed ended (`EndResult::Ended`). Removes the record ONLY if launcher, child,
 /// and container SID processes are confirmed `Dead` AND both the AppContainer mapping
 /// and package directory are confirmed `Absent`; otherwise leaves the record on disk
-/// for startup recovery and records the retained settlement in launch health accounting.
+/// for startup recovery.
 pub(crate) fn settle_record_after_job_end(record_path: &Path) -> SettleOutcome {
+    #[cfg(test)]
+    if cleanup_disabled_for_test() {
+        return SettleOutcome::AlreadyGone;
+    }
     let outcome = settle_record_with_retries(record_path, &SystemOps, 16, std::time::Duration::from_millis(25));
     if outcome == SettleOutcome::Retained {
         RETAINED_SETTLEMENTS.fetch_add(1, Ordering::AcqRel);
@@ -426,6 +441,10 @@ pub(super) fn settle_record_with_retries(
 /// Runs bounded, per-user-locked recovery steps for inactive containers recorded by Switch.
 /// Never deletes package directories recursively and never touches unrelated containers or scratch.
 pub(crate) fn recover_abandoned() -> RecoverySummary {
+    #[cfg(test)]
+    if cleanup_disabled_for_test() {
+        return RecoverySummary::default();
+    }
     let Some(ledger) = ledger_dir() else {
         return RecoverySummary { ledger_unreadable: true, ..Default::default() };
     };

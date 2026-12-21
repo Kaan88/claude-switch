@@ -42,8 +42,8 @@ environment (PSEC) is enabled. Switch requires:
 - native denied-path support (`base_container_supports_deny_paths`),
 - a [loaded Windows user profile](https://learn.microsoft.com/en-us/windows/win32/api/winreg/nf-winreg-regopenuserclassesroot)
   (sign in to Windows as the account running Switch and restart Switch if absent),
-- healthy startup recovery (run once per Switch process when auto mode starts; too many unresolved
-  container records switch auto mode off with a message), and
+- startup recovery (run once per Switch process when auto mode starts; leftovers of an ended
+  sandbox are logged at most as a warning and never switch auto mode off by themselves), and
 - after rollout approval, a once-per-Switch-process local offline launch check in a disposable
   tree with spaces and non-ASCII names using system Windows PowerShell (`-EncodedCommand`,
   15-second timeout) that explicitly verifies every required observation: writes inside the project
@@ -116,10 +116,9 @@ bounded to at most 16 records per pass, and restartable via atomic `.claiming.<p
    Switch **never** recursively deletes package directories and performs no legacy scratch cleanup.
 4. Deletes the ledger record only once **both** the AppContainer registry mapping and the
    `%LOCALAPPDATA%\Packages\sandbox.{GUID}` directory are confirmed `Absent`. If
-   `DeleteAppContainerProfile` leaves the package folder behind, Switch keeps the record and
-   reports it as unresolved rather than deleting the folder itself. Distinct unresolved records
-   (including retained post-cancellation settlements) are counted accurately; if 8 or more remain
-   (or the ledger cannot be inspected), Switch switches Windows auto mode off with a message.
+   `DeleteAppContainerProfile` leaves the package folder behind, Switch keeps the record rather
+   than deleting the folder itself. Leftover records from ended sandboxes log at most a warning
+   line and never switch auto mode off by themselves.
    **Power-loss residue note:** Windows flushes the user `Classes` registry hive lazily, so after
    an abrupt power cut a mapping key or package directory from an interrupted container may persist
    across reboot until Switch's startup recovery deletes the verified-dead container; unverified

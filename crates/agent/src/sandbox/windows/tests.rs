@@ -1054,11 +1054,20 @@ fn recovery_cleans_only_verified_dead_owned_containers_and_handles_unknown_claim
     assert!(!tmp_complete.exists() && !tmp_trunc_dead.exists());
     assert!(tmp_trunc_live.exists(), "live writer's .tmp must stay untouched");
 
-    // Retained settlement accounting in launch health check (B4).
+    // Leftover ended-sandbox records or retained settlements must NEVER switch auto mode off
+    // (at most a warning log line).
     assert!(recovery::check_health_for_launch_in(&b4_dir, recovery::MAX_UNRESOLVED_RECORDS - 1).is_ok());
-    let settle_err = recovery::check_health_for_launch_in(&b4_dir, recovery::MAX_UNRESOLVED_RECORDS)
-        .expect_err("reaching MAX_UNRESOLVED_RECORDS retained settlements must switch auto mode off");
-    assert!(settle_err.contains("switched off"), "{settle_err}");
+    assert!(
+        recovery::check_health_for_launch_in(&b4_dir, recovery::MAX_UNRESOLVED_RECORDS + 5).is_ok(),
+        "leftover retained settlements must never switch auto mode off"
+    );
+    for i in 0..=recovery::MAX_UNRESOLVED_RECORDS {
+        std::fs::write(b4_dir.join(format!("leftover-{i}.tmp")), b"{").unwrap();
+    }
+    assert!(
+        recovery::check_health_for_launch_in(&b4_dir, recovery::MAX_UNRESOLVED_RECORDS).is_ok(),
+        "leftover .tmp files must never switch auto mode off"
+    );
 
     // Per-user exclusive lock prevents overlapping recovery passes (F18) and interrupts settlement (B5).
     let lock = recovery::UserRecoveryLock::try_acquire(&capped_ledger).unwrap().expect("acquire first lock");
