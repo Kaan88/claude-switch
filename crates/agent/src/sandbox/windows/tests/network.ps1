@@ -6,6 +6,7 @@ function Test-Request($label, [scriptblock]$request) {
         & $request
         "$label=yes"
     } catch {
+        $global:LASTEXITCODE = 0
         $reason = $_.Exception.GetBaseException()
         "$label=no $($reason.GetType().Name) $($reason.Message)"
     }
