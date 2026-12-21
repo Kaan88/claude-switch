@@ -2066,7 +2066,7 @@ boom",
             }
         }
         let carry = watch.carry();
-        let carried_entry = carry.monitors().mcp.get("k_cw1").expect("carried cliworkers task");
+        let carried_entry = carry.monitors().mcp().get("k_cw1").expect("carried cliworkers task");
         assert!(carried_entry.worker_launch, "carried mcp__cliworkers__run must retain worker_launch");
         assert_eq!(carried_entry.start_ms, Some(expected_start_ms), "carried task must preserve launch timestamp");
 
@@ -2105,7 +2105,7 @@ boom",
             model: None,
             effort: None,
             effort_default: false,
-            directory: PathBuf::new(),
+            directory: std::path::PathBuf::new(),
             dir: dir.0.clone(),
             state: crate::bridge::State::Done,
             owner_gone: false,
@@ -2119,7 +2119,7 @@ boom",
             owner: Some(1),
             child_pid: None,
             saved_ms: now_ms as u64,
-            log: PathBuf::new(),
+            log: std::path::PathBuf::new(),
         };
 
         let carried_task = tasks.iter().find(|t| t.job == "job_cw1_1-lint").expect("carried task");
