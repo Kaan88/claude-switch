@@ -73,6 +73,9 @@ fn row(id: &str) -> Entry {
         handover_continue_in: None,
         native: None,
         native_requests: Default::default(),
+        native_has_history: None,
+        native_history_file: None,
+        native_folder_id: None,
     }
 }
 

@@ -1938,6 +1938,9 @@ impl AppState {
                     handover_continue_in: None,
                     native: None,
                     native_requests: Default::default(),
+                    native_has_history: None,
+                    native_history_file: None,
+                    native_folder_id: None,
                 })
                 .collect();
         } else if !self.autosave.unread
@@ -3279,24 +3282,6 @@ impl AppState {
 }
 
 impl Restore {
-    #[cfg(test)]
-    pub(crate) fn kept_native_drafts(&self) -> Vec<(String, Option<String>)> {
-        self.kept
-            .iter()
-            .chain(&self.deferred)
-            .filter_map(|e| {
-                let sid = e.native.as_ref()?.session.clone();
-                let draft = e.opencode_chat.as_ref().and_then(|c| c.draft.as_ref()).map(|d| d.prompt.full.clone());
-                Some((sid, draft))
-            })
-            .collect()
-    }
-
-    #[cfg(test)]
-    pub(crate) fn clear_kept_and_deferred(&mut self) {
-        self.kept.clear();
-        self.deferred.clear();
-    }
     /// Saved tabs wait to be reopened.
     pub(crate) fn has_pending(&self) -> bool {
         !self.pending.is_empty()
@@ -3596,6 +3581,9 @@ mod tests {
             handover_continue_in: None,
             native: None,
             native_requests: Default::default(),
+            native_has_history: None,
+            native_history_file: None,
+            native_folder_id: None,
         };
         // Through the file and back, as an older build's row without panes too.
         let text = encode([entry.clone()]);
@@ -3651,6 +3639,9 @@ mod tests {
             handover_continue_in: None,
             native: None,
             native_requests: Default::default(),
+            native_has_history: None,
+            native_history_file: None,
+            native_folder_id: None,
         };
         app.restore.pending = [entry.clone()].into();
         assert!(!app.restore_tabs_if_always(Instant::now()), "Never reopens nothing by itself");
@@ -3718,6 +3709,9 @@ mod tests {
             handover_continue_in: None,
             native: None,
             native_requests: Default::default(),
+            native_has_history: None,
+            native_history_file: None,
+            native_folder_id: None,
         };
         std::fs::write(&file, encode([original.clone()])).unwrap();
         app.restore.load_snapshot(&file).unwrap();
@@ -3763,6 +3757,9 @@ mod tests {
             handover_continue_in: None,
             native: None,
             native_requests: Default::default(),
+            native_has_history: None,
+            native_history_file: None,
+            native_folder_id: None,
         };
         let invalid = Entry { id: "--bogus".into(), ..entry.clone() };
         let text = encode([entry.clone(), invalid, entry.clone()]);
@@ -3806,6 +3803,9 @@ mod tests {
             handover_continue_in: None,
             native: None,
             native_requests: Default::default(),
+            native_has_history: None,
+            native_history_file: None,
+            native_folder_id: None,
         };
         let text = encode(rows.iter().cloned().chain([claude.clone()]));
         assert!(!text.contains("--prompt") && !text.contains("Goal"), "the prompt is not saved: {text}");
@@ -3985,6 +3985,9 @@ mod tests {
             handover_continue_in: None,
             native: None,
             native_requests: Default::default(),
+            native_has_history: None,
+            native_history_file: None,
+            native_folder_id: None,
         };
         std::fs::write(&file, encode([saved.clone()])).unwrap();
         let open = |second: bool| {
@@ -4048,6 +4051,9 @@ mod tests {
             handover_continue_in: None,
             native: None,
             native_requests: Default::default(),
+            native_has_history: None,
+            native_history_file: None,
+            native_folder_id: None,
         };
         std::fs::write(&file, encode([first.clone()])).unwrap();
         let open = |tab: bool| {

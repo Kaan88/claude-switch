@@ -316,23 +316,20 @@ fn default_model(st: &AppState) -> Option<(String, String)> {
 }
 
 impl AppState {
-    /// The rules a native tab in `folder` runs by: Settings' active (non-disabled) rules for that
-    /// folder and for every folder, and the tab's own switch. Switches off any overly wide/uncertain
-    /// saved command rules non-destructively (Blocker 13) and ignores MCP grants that lack a server
-    /// fingerprint (B20). Returns `(rules, uncertain_commands)`.
-    pub(crate) fn native_rules_checked(
-        &self,
+    /// Helper to construct `(Rules, uncertain_commands)` off-thread from a `NativeAgent` config
+    /// snapshot without touching `AppState`.
+    fn build_native_rules_from(
+        native_agent: &claude_switch_core::config::NativeAgent,
         folder: &Path,
         native: &NativeTab,
+        private_folders: &[PathBuf],
     ) -> (claude_switch_agent::rules::Rules, Vec<String>) {
-        let (commands, paths) = self.config.native_agent.rules_for(folder);
+        let (commands, paths) = native_agent.rules_for(folder);
         let (mut rules, mut uncertain) =
             claude_switch_agent::rules::Rules::new_checked_with_kind(&commands, &paths, native.edits);
         // Also scan legacy folder-scoped command rules (no `folder_id` yet) matching `folder`
         // solely to switch off overly broad/uncertain ones for review (never activating them!).
-        for r in self
-            .config
-            .native_agent
+        for r in native_agent
             .rules
             .iter()
             .filter(|r| !r.disabled && r.kind == NativeRuleKind::Command && r.matches_legacy_folder_path(folder))
@@ -343,9 +340,7 @@ impl AppState {
                 uncertain.push(r.pattern.clone());
             }
         }
-        for r in
-            self.config.native_agent.rules.iter().filter(|r| !r.disabled && r.folder.is_some() && r.holds_in(folder))
-        {
+        for r in native_agent.rules.iter().filter(|r| !r.disabled && r.folder.is_some() && r.holds_in(folder)) {
             match r.kind {
                 // Only load MCP grants bound to a server fingerprint; unbound legacy grants
                 // require reconfirmation so replacing a server never inherits old grants (B20).
@@ -366,13 +361,31 @@ impl AppState {
         }
         rules.auto = native.auto && claude_switch_agent::sandbox::available().is_ok();
         rules.auto_network = native.network;
-        rules.private = self.native_private_folders().iter().map(|p| p.to_string_lossy().into_owned()).collect();
+        rules.private = private_folders.iter().map(|p| p.to_string_lossy().into_owned()).collect();
         (rules, uncertain)
+    }
+
+    /// The rules a native tab in `folder` runs by: Settings' active (non-disabled) rules for that
+    /// folder and for every folder, and the tab's own switch. Switches off any overly wide/uncertain
+    /// saved command rules non-destructively (Blocker 13) and ignores MCP grants that lack a server
+    /// fingerprint (B20). Returns `(rules, uncertain_commands)`.
+    pub(crate) fn native_rules_checked(
+        &self,
+        folder: &Path,
+        native: &NativeTab,
+    ) -> (claude_switch_agent::rules::Rules, Vec<String>) {
+        let private = self.native_private_folders();
+        Self::build_native_rules_from(&self.config.native_agent, folder, native, &private)
     }
 
     #[cfg(test)]
     pub(crate) fn native_rules(&self, folder: &Path, native: &NativeTab) -> claude_switch_agent::rules::Rules {
         self.native_rules_checked(folder, native).0
+    }
+
+    #[cfg(test)]
+    pub(crate) fn native_live_rules(&self, tab_id: u64) -> Option<claude_switch_agent::rules::SharedRules> {
+        self.native_lives.get(&tab_id).map(|l| l.rules.clone())
     }
 
     /// Switches off uncertain saved command rules for `folder` WITHOUT deleting them and WITHOUT
@@ -2377,15 +2390,8 @@ impl AppState {
                 }
             };
             config.cwd = resolved.folder.clone();
-            let mut built_rules =
-                claude_switch_agent::rules::Rules::from_saved_for_folder(&native_agent_cfg.rules, &resolved.folder);
-            let uncertain_rules = built_rules.take_disabled_patterns();
-            if nat.edits {
-                built_rules.allow_edits_in_folder();
-            }
-            if nat.auto && claude_switch_agent::sandbox::available().is_ok() {
-                built_rules.allow_auto_sandbox(nat.network);
-            }
+            let (built_rules, uncertain_rules) =
+                Self::build_native_rules_from(&native_agent_cfg, &resolved.folder, &nat, &private_folders);
             config.rules = built_rules.shared();
             config.shell_env_remove = env_remove;
             config.private_folders = private_folders.clone();
@@ -3046,15 +3052,13 @@ impl AppState {
         } else {
             None
         };
-        let marks_fallback = self.marks.clone();
         // Run exact-file/folder resolution, closed-session lock acquisition, and effective-history
         // copy off the window thread (Blockers 2–4, L11).
         if let Ok(job) = Job::start(self.wake_fn(), move |_, _| {
             let (source_file, cwd, open_in_window) = if let Some((file, folder)) = open_live {
                 (file, folder, true)
             } else {
-                let (file, folder) =
-                    resolve_native_file_and_folder(&roots, &source.id, &source.cwd, Some(&marks_fallback))?;
+                let (file, folder) = resolve_native_file_and_folder(&roots, &source.id, &source.cwd)?;
                 (file, folder, false)
             };
             let target = claude_switch_core::config::native_history(&roots, &cwd, &new_id);

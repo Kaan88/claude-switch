@@ -578,7 +578,7 @@ fn native_handover_archives_reversibly_only_on_delivery_and_never_deletes() {
         let mut p = Painter::new(&mut bmp, &mut gfx, 1.0);
         let pal = *st.pal();
         let mut hits = Vec::new();
-        let mut d = crate::dialogs::Draw { pal, hover: None, pressed: None, hits: &mut hits };
+        let mut d = crate::dialogs::Draw::for_test(&mut hits, pal);
         preview_dlg.draw(&mut d, &mut p, 960.0, 640.0);
         assert!(
             !hits.iter().any(|(_, t)| *t == crate::state::Target::Dialog(crate::compact_dialog::DELETE_ORIGINAL)),
@@ -669,7 +669,12 @@ fn native_handover_archives_reversibly_only_on_delivery_and_never_deletes() {
             "Details must offer plain Archive button once destination answered"
         );
         st.hits.clear();
-        crate::list::draw(&mut st, &mut p, Rect::new(0.0, 40.0, 320.0, 560.0));
+        crate::list::draw_in(
+            &mut st,
+            &mut mdshared_ui::anim::Animator::new(),
+            &mut p,
+            Rect::new(0.0, 40.0, 320.0, 560.0),
+        );
         assert!(
             st.hits.iter().any(|(_, t)| matches!(t, crate::state::Target::ArchiveHandover(_))),
             "Original row must offer plain Archive action once destination answered"
@@ -3138,7 +3143,7 @@ fn step2_blocker3_deleted_saved_tab_never_recreates_blank_history_and_keeps_draf
     // Genuinely unwritten new native tab (`hasHistory: false` written by production `saved_text`)
     // restores cleanly with its draft!
     st.restore.clear_kept_and_deferred();
-    let fresh_tab = st.open_native_agent_tab(&project).unwrap();
+    let fresh_tab = st.open_native_agent_tab(&project, None, None).unwrap();
     let fresh_id = st.tabs.get(fresh_tab).unwrap().native.as_ref().unwrap().session.clone();
     st.tabs.get_mut(fresh_tab).unwrap().opencode_chat.as_mut().unwrap().text(Instant::now(), "Brand new unsent draft");
     let unwritten_saved = crate::resume_tabs::saved_text(&st.tabs);
@@ -3258,7 +3263,7 @@ fn step2_l11_opening_40mb_native_history_does_not_hold_window_thread() {
     );
     assert_eq!(st.native_open_jobs.len(), 1, "open work must run in native_open_jobs worker");
     let pane = st.tabs.get(tab_id).and_then(|t| t.opencode_chat.as_ref()).expect("Opening tab present");
-    assert_eq!(pane.status().link, crate::opencode_chat::types::LinkState::Connecting);
+    assert_eq!(pane.attention_status().map(|s| &s.link), Some(&crate::opencode_chat::types::LinkState::Connecting));
 
     // Worker completes and installs the live session cleanly.
     st.drain_native_open_jobs();
@@ -3444,7 +3449,7 @@ fn step4_blocker7_replaced_directory_at_same_path_invalidates_rules_tab_grants_a
 
     // Grant: (1) AllTools, (2) Command `cargo test`, (3) project MCP `srv`, (4) tab `edits = true`.
     st.toggle_native_all_tools(tab_id);
-    st.native_lives[&tab_id].meter.always.lock().unwrap().push((
+    st.native_meter(tab_id).unwrap().always.lock().unwrap().push((
         config::NativeRuleKind::Command,
         vec![("cargo test".into(), config::NativeCommandMatch::Prefix)],
         None,
@@ -3532,7 +3537,7 @@ fn step4_blocker7_legacy_rule_without_folder_id_asks_once_and_stores_identity_on
     );
 
     // User approves "Always" once -> upgrades legacy rule in place with `folder_id`!
-    st.native_lives[&tab_id].meter.always.lock().unwrap().push((
+    st.native_meter(tab_id).unwrap().always.lock().unwrap().push((
         config::NativeRuleKind::Command,
         vec![("cargo test".into(), config::NativeCommandMatch::Prefix)],
         None,
@@ -3574,7 +3579,10 @@ fn step4_blocker7_unavailable_folder_identity_allows_session_only_with_explanati
     st.info = None;
     st.toggle_native_all_tools(tab_id);
     assert!(st.config.native_agent.rules.is_empty(), "must NOT append a zombie persistent rule without folder_id");
-    assert!(st.native_lives[&tab_id].rules.read().unwrap().all_tools, "session-only grant must work for this tab");
+    assert!(
+        st.native_live_rules(tab_id).unwrap().read().unwrap().all_tools,
+        "session-only grant must work for this tab"
+    );
     assert!(
         st.info.as_ref().is_some_and(|i| i.title().contains("this session only") && i.message().contains("identity")),
         "must explain why only a session grant was allowed: {:?}",
@@ -3582,11 +3590,11 @@ fn step4_blocker7_unavailable_folder_identity_allows_session_only_with_explanati
     );
     // Toggling again turns the session-only grant back off cleanly.
     st.toggle_native_all_tools(tab_id);
-    assert!(!st.native_lives[&tab_id].rules.read().unwrap().all_tools);
+    assert!(!st.native_live_rules(tab_id).unwrap().read().unwrap().all_tools);
 
     // 2. "Always" from the agent thread also stays session-only without persisting to Settings!
     st.info = None;
-    st.native_lives[&tab_id].meter.always.lock().unwrap().push((
+    st.native_meter(tab_id).unwrap().always.lock().unwrap().push((
         config::NativeRuleKind::Command,
         vec![("cargo test".into(), config::NativeCommandMatch::Prefix)],
         None,
@@ -3634,10 +3642,13 @@ fn step4_exact_command_match_kind_stored_and_honored_without_guessing() {
         vec![("cargo test".into(), NativeCommandMatch::Prefix)]
     );
 
-    // 2. Round-trip `"match": "exact"` through `NativeAgent::json()` -> `NativeAgent::read()`,
+    // 2. Round-trip `"match": "exact"` through real `config::save` -> `config::load`,
     //    including a command (`cargo test`) whose spelling WOULD look like a prefix if guessed!
+    let roots = Roots { home: scratch.join("home"), appdata: scratch.join("appdata") };
+    std::fs::create_dir_all(roots.config_file().parent().unwrap()).unwrap();
     let fid = config::permission_folder_key(&proj);
-    let na = NativeAgent {
+    let mut cfg = config::Config::default();
+    cfg.native_agent = NativeAgent {
         rules: vec![
             NativeRule {
                 folder: Some(proj.display().to_string()),
@@ -3660,11 +3671,13 @@ fn step4_exact_command_match_kind_stored_and_honored_without_guessing() {
         ],
         ..Default::default()
     };
-    let json = na.json();
-    assert_eq!(json["rules"][0]["match"], "exact");
-    assert_eq!(json["rules"][1]["match"], "exact");
-    let reloaded = NativeAgent::read(&json);
-    assert_eq!(reloaded.rules, na.rules);
+    config::save(&roots, &cfg).unwrap();
+    let raw_json: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(roots.config_file()).unwrap()).unwrap();
+    assert_eq!(raw_json["nativeAgent"]["rules"][0]["match"], "exact");
+    assert_eq!(raw_json["nativeAgent"]["rules"][1]["match"], "exact");
+    let reloaded = config::load(&roots).native_agent;
+    assert_eq!(reloaded.rules, cfg.native_agent.rules);
 
     let (cmds, paths) = reloaded.rules_for(&proj);
     let (rules, uncertain) = Rules::new_checked_with_kind(&cmds, &paths, false);
