@@ -1,54 +1,82 @@
-//! Per-container crash and power-loss recovery for Windows ProcessContainer.
+//! Small, provable per-container crash and power-loss recovery for Windows ProcessContainer.
 //!
 //! Switch records each live MXC container it launches in a flushed per-run JSON
-//! file under `%LOCALAPPDATA%\claude-switch\mxc-active\` (which is itself in
+//! file under `%LOCALAPPDATA%\claude-switch\mxc-active\` (which is itself inside
 //! `denied_paths`, so contained workloads cannot read or forge records).
+//! Tracking is mandatory: if ownership cannot be persisted, the child is stopped
+//! immediately and the command does not run.
 //!
-//! On recovery, Switch inspects ONLY its own recorded entries:
-//! 1. Validates that the moniker is a `sandbox.<...>` name whose derived
-//!    AppContainer SID matches the recorded SID.
-//! 2. Verifies inactivity: neither the launcher PID+creation time, nor the
-//!    workload PID+creation time, nor any running user process carrying that
-//!    AppContainer SID is still alive.
-//! 3. Removes the registration and package directory with Windows' supported
-//!    per-container `DeleteAppContainerProfile`, and removes the exact
-//!    `%LOCALAPPDATA%\Packages\<moniker>` directory if the mapping had already
-//!    disappeared before power loss. Never sweeps unrelated packages, mappings
-//!    or scratch directories.
+//! Recovery runs once per application start of auto mode (never on the per-command
+//! path), serialized per user with an OS-level exclusive lock, bounded per pass,
+//! and restartable via atomic record claims:
+//! 1. Validates that the record was written with a `sandbox.<...>` moniker whose
+//!    derived AppContainer SID matches the recorded SID.
+//! 2. Checks liveness with three states (`Alive`, `Dead`, `Unknown`). Only when
+//!    launcher, child, and all user processes are confirmed `Dead` does recovery
+//!    call Windows' supported per-container `DeleteAppContainerProfile(moniker)`.
+//!    Any `Unknown` state leaves the record and container untouched.
+//! 3. Never recursively deletes package folders and never sweeps legacy scratch.
+//! 4. Deletes the ledger record only once the AppContainer mapping is confirmed
+//!    `Absent`. Too many unresolved records switch auto mode off with a message.
 
-use std::fs::{self, File};
+use std::fs::{self, File, OpenOptions};
 use std::io::Write as _;
 use std::os::windows::ffi::OsStrExt as _;
-use std::os::windows::fs::MetadataExt as _;
+use std::os::windows::io::AsRawHandle as _;
 use std::path::{Path, PathBuf};
 use std::ptr::null_mut;
+use std::sync::OnceLock;
 
 use serde::{Deserialize, Serialize};
 use windows_sys::Win32::Foundation::{
-    CloseHandle, ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND, ERROR_SUCCESS, FILETIME, HANDLE, INVALID_HANDLE_VALUE,
-    LocalFree, STILL_ACTIVE,
+    CloseHandle, ERROR_ACCESS_DENIED, ERROR_FILE_NOT_FOUND, ERROR_INVALID_PARAMETER, ERROR_NO_MORE_FILES,
+    ERROR_PATH_NOT_FOUND, ERROR_SUCCESS, FILETIME, GetLastError, HANDLE, INVALID_HANDLE_VALUE, LocalFree,
+    STILL_ACTIVE,
 };
 use windows_sys::Win32::Security::Authorization::ConvertSidToStringSidW;
 use windows_sys::Win32::Security::Isolation::{DeleteAppContainerProfile, DeriveAppContainerSidFromAppContainerName};
 use windows_sys::Win32::Security::{
     FreeSid, GetTokenInformation, PSID, TOKEN_APPCONTAINER_INFORMATION, TOKEN_QUERY, TokenAppContainerSid,
+    TokenIsAppContainer,
 };
-use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
+use windows_sys::Win32::Storage::FileSystem::{
+    LOCKFILE_EXCLUSIVE_LOCK, LOCKFILE_FAIL_IMMEDIATELY, LockFileEx, UnlockFileEx,
+};
 use windows_sys::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS,
 };
+use windows_sys::Win32::System::IO::OVERLAPPED;
 use windows_sys::Win32::System::Registry::{
     KEY_READ, REG_SZ, RegCloseKey, RegOpenKeyExW, RegOpenUserClassesRoot, RegQueryValueExW,
 };
 use windows_sys::Win32::System::Threading::{
     GetCurrentProcess, GetExitCodeProcess, GetProcessTimes, OpenProcess, OpenProcessToken,
-    PROCESS_QUERY_LIMITED_INFORMATION,
+    PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_TERMINATE, TerminateProcess,
 };
 
 const LEDGER_SUBDIR: &str = r"claude-switch\mxc-active";
+const LOCK_FILE_NAME: &str = ".recovery.lock";
+pub(super) const MAX_RECORDS_PER_PASS: usize = 16;
+pub(super) const MAX_UNRESOLVED_RECORDS: usize = 8;
 
-/// One container launched by Switch, persisted to disk before waiting so a
-/// crash or power loss leaves an exact ownership record for recovery.
+/// Three-state process/SID liveness check. Only `Dead` permits cleanup; `Unknown` leaves it alone.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum ProcessState {
+    Alive,
+    Dead,
+    Unknown,
+}
+
+/// Three-state AppContainer mapping check. Only `Absent` permits deleting the ledger record.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum MappingState {
+    Present,
+    Absent,
+    Unknown,
+}
+
+/// One container launched by Switch, persisted and flushed to disk so a crash or
+/// power loss leaves an exact ownership record for recovery.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub(super) struct ContainerRecord {
     pub moniker: String,
@@ -57,67 +85,169 @@ pub(super) struct ContainerRecord {
     pub launcher_start_ft: u64,
     pub child_pid: u32,
     pub child_start_ft: u64,
-    #[serde(default)]
-    pub scratch: Option<String>,
 }
 
-/// Summary of one recovery pass (also used by VM observation tests).
+/// Summary of one bounded recovery pass (also used by VM observation tests).
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub(crate) struct RecoverySummary {
     pub inspected: usize,
     pub cleaned: usize,
     pub active_skipped: usize,
+    pub unknown_skipped: usize,
     pub rejected_invalid: usize,
     pub failed: usize,
+    pub deferred_cap: usize,
+    pub stale_tmp: usize,
+    pub locked_out: bool,
+    pub ledger_unreadable: bool,
+}
+
+impl RecoverySummary {
+    /// Total unresolved records that could not be safely cleaned or proven active.
+    pub(crate) fn unresolved(&self) -> usize {
+        self.unknown_skipped + self.rejected_invalid + self.failed + self.deferred_cap + self.stale_tmp
+    }
+
+    pub(crate) fn health_error(&self) -> Option<String> {
+        if self.ledger_unreadable {
+            return Some(
+                "Windows auto mode was switched off because Switch could not inspect its sandbox recovery ledger."
+                    .into(),
+            );
+        }
+        let unresolved = self.unresolved();
+        if unresolved >= MAX_UNRESOLVED_RECORDS {
+            return Some(format!(
+                "Windows auto mode was switched off because {unresolved} unresolved sandbox container record(s) \
+                 remain; inspect %LOCALAPPDATA%\\claude-switch\\mxc-active before re-enabling."
+            ));
+        }
+        None
+    }
 }
 
 /// Holds the active ledger file for one running container and deletes it on
-/// normal exit after the container process handle has been closed.
+/// normal exit ONLY after the container process handle has been closed and the
+/// AppContainer mapping is confirmed absent.
 pub(super) struct ContainerGuard {
     record_path: PathBuf,
+    sid: String,
 }
 
 impl ContainerGuard {
-    /// Inspects the just-spawned contained process, persists its ownership
-    /// record and flushes it to disk before returning.
-    pub(super) fn track_child(child_pid: u32) -> Option<Self> {
-        let dir = ledger_dir()?;
-        let (sid, moniker, child_start_ft) = inspect_container_child(child_pid)?;
+    /// Inspects the just-spawned contained process, persists its ownership record
+    /// and flushes it to disk. Tracking is mandatory: an `Err` means the caller
+    /// must immediately terminate the child and refuse execution.
+    pub(super) fn track_child(child_pid: u32) -> std::result::Result<Self, String> {
+        let dir = ledger_dir().ok_or_else(|| "Cannot locate LOCALAPPDATA for container tracking.".to_owned())?;
+        let (sid, moniker, child_start_ft) = inspect_container_child(child_pid)
+            .ok_or_else(|| "Cannot inspect sandbox container identity for tracking.".to_owned())?;
         let launcher_pid = std::process::id();
-        let launcher_start_ft = process_creation_time(launcher_pid)?;
-        let record =
-            ContainerRecord { moniker, sid, launcher_pid, launcher_start_ft, child_pid, child_start_ft, scratch: None };
+        let launcher_start_ft = process_creation_time(launcher_pid)
+            .ok_or_else(|| "Cannot read launcher creation time for container tracking.".to_owned())?;
+        let record = ContainerRecord { moniker, sid: sid.clone(), launcher_pid, launcher_start_ft, child_pid, child_start_ft };
         if !validate_record_shape(&record) {
-            return None;
+            return Err("Invalid sandbox container ownership metadata.".into());
         }
-        let path = write_record(&dir, &record).ok()?;
-        Some(Self { record_path: path })
+        let path = write_record(&dir, &record)
+            .map_err(|e| format!("Cannot persist sandbox container tracking record: {e}"))?;
+        Ok(Self { record_path: path, sid })
     }
 
+    #[cfg(test)]
+    pub(super) fn for_test(record_path: PathBuf, sid: String) -> Self {
+        Self { record_path, sid }
+    }
+
+    /// Removes the ledger record only when Windows teardown has confirmed the
+    /// AppContainer mapping is absent; otherwise retains it for recovery.
     pub(super) fn finish(self) {
-        let _ = fs::remove_file(&self.record_path);
+        self.finish_with(&SystemOps);
+    }
+
+    pub(super) fn finish_with(self, ops: &dyn RecoveryOps) {
+        if ops.mapping_state(&self.sid) == MappingState::Absent {
+            let _ = fs::remove_file(&self.record_path);
+        }
     }
 }
 
-/// Runs per-container recovery for any inactive containers recorded by Switch.
-/// Never touches unrelated packages, registrations or scratch folders.
+/// Best-effort immediate termination of a child process when mandatory tracking fails.
+pub(super) fn abort_untracked_child(pid: u32) {
+    if pid == 0 {
+        return;
+    }
+    // SAFETY: terminates only the just-spawned untracked container child PID.
+    unsafe {
+        let handle = OpenProcess(PROCESS_TERMINATE, 0, pid);
+        if !handle.is_null() {
+            let _ = TerminateProcess(handle, 1);
+            CloseHandle(handle);
+        }
+    }
+}
+
+static STARTUP_RECOVERY: OnceLock<std::result::Result<RecoverySummary, String>> = OnceLock::new();
+
+/// Runs crash/power-loss recovery ONCE per Switch process when auto mode starts.
+/// Returns `Err` (switching auto mode off with a clear message) if too many
+/// unresolved records exist or the ledger cannot be inspected.
+pub(crate) fn ensure_startup_recovery() -> std::result::Result<RecoverySummary, String> {
+    STARTUP_RECOVERY
+        .get_or_init(|| {
+            let summary = recover_abandoned();
+            if let Some(err) = summary.health_error() {
+                return Err(err);
+            }
+            Ok(summary)
+        })
+        .clone()
+}
+
+/// Cheap health check for the command launch path: never runs `DeleteAppContainerProfile`,
+/// only verifies that startup recovery did not disable auto mode and the ledger has not
+/// accumulated too many unresolved files.
+pub(crate) fn check_health_for_launch() -> std::result::Result<(), String> {
+    if let Some(Err(err)) = STARTUP_RECOVERY.get() {
+        return Err(err.clone());
+    }
+    let Some(dir) = ledger_dir() else {
+        return Err("Cannot locate LOCALAPPDATA for container tracking.".into());
+    };
+    if !dir.exists() {
+        return Ok(());
+    }
+    let entries = fs::read_dir(&dir)
+        .map_err(|_| "Windows auto mode was switched off because Switch could not read its recovery ledger.")?;
+    let mut tmp_count = 0usize;
+    for entry in entries {
+        let Ok(entry) = entry else { continue };
+        let name = entry.file_name();
+        if name.to_string_lossy().ends_with(".tmp") {
+            tmp_count += 1;
+        }
+    }
+    if tmp_count >= MAX_UNRESOLVED_RECORDS {
+        return Err(format!(
+            "Windows auto mode was switched off because {tmp_count} incomplete container tracking file(s) remain."
+        ));
+    }
+    Ok(())
+}
+
+/// Runs one bounded, per-user-locked recovery pass for inactive containers recorded by Switch.
+/// Never deletes package directories recursively and never touches unrelated containers or scratch.
 pub(crate) fn recover_abandoned() -> RecoverySummary {
-    let Some(ledger) = ledger_dir() else { return RecoverySummary::default() };
-    let Some(packages) = packages_dir() else { return RecoverySummary::default() };
-    let host_temp = std::env::temp_dir();
-    recover_in(&ledger, &packages, &host_temp, &SystemOps)
+    let Some(ledger) = ledger_dir() else {
+        return RecoverySummary { ledger_unreadable: true, ..Default::default() };
+    };
+    recover_in_with_limit(&ledger, &SystemOps, MAX_RECORDS_PER_PASS)
 }
 
 pub(super) fn ledger_dir() -> Option<PathBuf> {
     let local = std::env::var_os("LOCALAPPDATA")?;
     let base = PathBuf::from(local);
     base.is_absolute().then(|| base.join(LEDGER_SUBDIR))
-}
-
-fn packages_dir() -> Option<PathBuf> {
-    let local = std::env::var_os("LOCALAPPDATA")?;
-    let base = PathBuf::from(local);
-    base.is_absolute().then(|| base.join("Packages"))
 }
 
 pub(super) fn is_valid_sandbox_moniker(moniker: &str) -> bool {
@@ -158,13 +288,53 @@ pub(super) fn write_record(dir: &Path, record: &ContainerRecord) -> std::io::Res
     Ok(final_path)
 }
 
+/// Exclusive per-user file lock backed by Windows `LockFileEx`, automatically released
+/// by the OS kernel if this process crashes or loses power.
+pub(super) struct UserRecoveryLock {
+    file: File,
+}
+
+impl UserRecoveryLock {
+    pub(super) fn try_acquire(ledger_dir: &Path) -> std::io::Result<Option<Self>> {
+        fs::create_dir_all(ledger_dir)?;
+        let lock_path = ledger_dir.join(LOCK_FILE_NAME);
+        let file = OpenOptions::new().create(true).read(true).write(true).open(&lock_path)?;
+        let mut overlapped = OVERLAPPED::default();
+        // SAFETY: `file` owns a live handle and `overlapped` is zero-initialized for byte offset 0.
+        let ok = unsafe {
+            LockFileEx(
+                file.as_raw_handle(),
+                LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY,
+                0,
+                1,
+                0,
+                &mut overlapped,
+            )
+        };
+        if ok == 0 {
+            return Ok(None);
+        }
+        Ok(Some(Self { file }))
+    }
+}
+
+impl Drop for UserRecoveryLock {
+    fn drop(&mut self) {
+        let mut overlapped = OVERLAPPED::default();
+        // SAFETY: unlocks the exact 1-byte range acquired in `try_acquire`.
+        unsafe {
+            let _ = UnlockFileEx(self.file.as_raw_handle(), 0, 1, 0, &mut overlapped);
+        }
+    }
+}
+
 /// Platform operations abstracted for unit testing without touching real AppContainers.
 pub(super) trait RecoveryOps {
     fn derive_sid(&self, moniker: &str) -> Option<String>;
-    fn is_process_alive(&self, pid: u32, start_ft: u64) -> bool;
-    fn any_process_with_sid(&self, sid: &str) -> bool;
+    fn process_state(&self, pid: u32, start_ft: u64) -> ProcessState;
+    fn any_process_with_sid(&self, sid: &str) -> ProcessState;
     fn delete_appcontainer_profile(&self, moniker: &str) -> std::result::Result<(), i32>;
-    fn mapping_exists(&self, sid: &str) -> bool;
+    fn mapping_state(&self, sid: &str) -> MappingState;
 }
 
 struct SystemOps;
@@ -174,48 +344,76 @@ impl RecoveryOps for SystemOps {
         derive_appcontainer_sid(moniker)
     }
 
-    fn is_process_alive(&self, pid: u32, start_ft: u64) -> bool {
+    fn process_state(&self, pid: u32, start_ft: u64) -> ProcessState {
         if pid == 0 {
-            return false;
+            return ProcessState::Unknown;
         }
         // SAFETY: queries only process exit status and creation time.
         unsafe {
             let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
             if handle.is_null() {
-                return false;
+                return if GetLastError() == ERROR_INVALID_PARAMETER {
+                    ProcessState::Dead
+                } else {
+                    ProcessState::Unknown
+                };
             }
             let mut exit_code = 0u32;
-            let running = GetExitCodeProcess(handle, &mut exit_code) != 0 && exit_code == STILL_ACTIVE as u32;
+            let got_exit = GetExitCodeProcess(handle, &mut exit_code) != 0;
             let created = creation_time_of_handle(handle);
             CloseHandle(handle);
-            running && created == Some(start_ft)
+            let Some(created) = created else {
+                return ProcessState::Unknown;
+            };
+            if created != start_ft {
+                // PID was reused by another process; our original process is confirmed dead.
+                return ProcessState::Dead;
+            }
+            if !got_exit {
+                return ProcessState::Unknown;
+            }
+            if exit_code == STILL_ACTIVE as u32 { ProcessState::Alive } else { ProcessState::Dead }
         }
     }
 
-    fn any_process_with_sid(&self, sid: &str) -> bool {
+    fn any_process_with_sid(&self, sid: &str) -> ProcessState {
         // SAFETY: ToolHelp snapshot enumerates PIDs; per-process inspection is read-only.
         unsafe {
             let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
             if snap == INVALID_HANDLE_VALUE {
-                // Fail closed: if we cannot verify inactivity, treat as active so we never delete a live container.
-                return true;
+                return ProcessState::Unknown;
             }
             let mut entry =
                 PROCESSENTRY32W { dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32, ..Default::default() };
             let mut ok = Process32FirstW(snap, &mut entry);
-            let mut found = false;
-            while ok != 0 {
-                if let Some(proc_sid) = process_appcontainer_sid(entry.th32ProcessID)
-                    && proc_sid.eq_ignore_ascii_case(sid)
-                {
-                    found = true;
-                    break;
+            if ok == 0 {
+                let err = GetLastError();
+                CloseHandle(snap);
+                return if err == ERROR_NO_MORE_FILES { ProcessState::Dead } else { ProcessState::Unknown };
+            }
+            let mut saw_unknown = false;
+            loop {
+                match inspect_process_sid(entry.th32ProcessID) {
+                    SidInspect::AppContainer(proc_sid) if proc_sid.eq_ignore_ascii_case(sid) => {
+                        CloseHandle(snap);
+                        return ProcessState::Alive;
+                    }
+                    SidInspect::AppContainer(_) | SidInspect::NotAppContainer | SidInspect::GoneOrSystem => {}
+                    SidInspect::Unknown => {
+                        saw_unknown = true;
+                    }
                 }
                 entry.dwSize = std::mem::size_of::<PROCESSENTRY32W>() as u32;
                 ok = Process32NextW(snap, &mut entry);
+                if ok == 0 {
+                    let err = GetLastError();
+                    CloseHandle(snap);
+                    if err != ERROR_NO_MORE_FILES {
+                        return ProcessState::Unknown;
+                    }
+                    return if saw_unknown { ProcessState::Unknown } else { ProcessState::Dead };
+                }
             }
-            CloseHandle(snap);
-            found
         }
     }
 
@@ -228,107 +426,149 @@ impl RecoveryOps for SystemOps {
         if hr == 0 || hr == HR_FILE_NOT_FOUND || hr == HR_PATH_NOT_FOUND { Ok(()) } else { Err(hr) }
     }
 
-    fn mapping_exists(&self, sid: &str) -> bool {
-        lookup_mapping_moniker(sid).is_some()
+    fn mapping_state(&self, sid: &str) -> MappingState {
+        query_mapping_state(sid)
     }
 }
 
-pub(super) fn recover_in(
+pub(super) fn recover_in_with_limit(
     ledger_dir: &Path,
-    packages_dir: &Path,
-    host_temp: &Path,
     ops: &dyn RecoveryOps,
+    max_records: usize,
 ) -> RecoverySummary {
     let mut summary = RecoverySummary::default();
-    let Ok(entries) = fs::read_dir(ledger_dir) else {
+    if !ledger_dir.exists() {
         return summary;
+    }
+    let _lock = match UserRecoveryLock::try_acquire(ledger_dir) {
+        Ok(Some(lock)) => lock,
+        Ok(None) => {
+            summary.locked_out = true;
+            return summary;
+        }
+        Err(_) => {
+            summary.ledger_unreadable = true;
+            return summary;
+        }
     };
-    for entry in entries.flatten() {
+    let entries = match fs::read_dir(ledger_dir) {
+        Ok(entries) => entries,
+        Err(_) => {
+            summary.ledger_unreadable = true;
+            return summary;
+        }
+    };
+    // Because we hold the exclusive per-user lock, any leftover `.claiming` file belongs to an
+    // earlier crashed recovery pass; restore it to `.json` so recovery is cleanly restartable.
+    let mut record_paths = Vec::new();
+    for entry in entries {
+        let Ok(entry) = entry else {
+            summary.failed += 1;
+            continue;
+        };
         let path = entry.path();
-        if path.extension().and_then(|e| e.to_str()) != Some("json") {
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else { continue };
+        if name == LOCK_FILE_NAME {
+            continue;
+        }
+        if name.ends_with(".tmp") {
+            summary.stale_tmp += 1;
+            continue;
+        }
+        if let Some(base) = strip_claim_suffix(name) {
+            let restored = ledger_dir.join(base);
+            if fs::rename(&path, &restored).is_ok() {
+                record_paths.push(restored);
+            } else {
+                summary.failed += 1;
+            }
+            continue;
+        }
+        if path.extension().and_then(|e| e.to_str()) == Some("json") {
+            record_paths.push(path);
+        }
+    }
+    record_paths.sort();
+
+    if record_paths.len() > max_records {
+        summary.deferred_cap = record_paths.len() - max_records;
+        record_paths.truncate(max_records);
+    }
+
+    let pid = std::process::id();
+    for path in record_paths {
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else { continue };
+        let claimed = ledger_dir.join(format!("{name}.claiming.{pid}"));
+        if fs::rename(&path, &claimed).is_err() {
             continue;
         }
         summary.inspected += 1;
-        let Ok(bytes) = fs::read(&path) else {
+        let restore = |claimed: &Path, orig: &Path| {
+            let _ = fs::rename(claimed, orig);
+        };
+        let Ok(bytes) = fs::read(&claimed) else {
+            restore(&claimed, &path);
             summary.failed += 1;
             continue;
         };
         let Ok(record) = serde_json::from_slice::<ContainerRecord>(&bytes) else {
+            restore(&claimed, &path);
             summary.rejected_invalid += 1;
             continue;
         };
         if !validate_record_shape(&record)
             || ops.derive_sid(&record.moniker).is_none_or(|derived| !derived.eq_ignore_ascii_case(&record.sid))
         {
+            restore(&claimed, &path);
             summary.rejected_invalid += 1;
             continue;
         }
-        if ops.is_process_alive(record.launcher_pid, record.launcher_start_ft)
-            || ops.is_process_alive(record.child_pid, record.child_start_ft)
-            || ops.any_process_with_sid(&record.sid)
-        {
+        let states = [
+            ops.process_state(record.launcher_pid, record.launcher_start_ft),
+            ops.process_state(record.child_pid, record.child_start_ft),
+            ops.any_process_with_sid(&record.sid),
+        ];
+        if states.contains(&ProcessState::Alive) {
+            restore(&claimed, &path);
             summary.active_skipped += 1;
             continue;
         }
+        if states.contains(&ProcessState::Unknown) {
+            // Unknown liveness: leave the container and record completely untouched.
+            restore(&claimed, &path);
+            summary.unknown_skipped += 1;
+            continue;
+        }
+        // All three checks confirmed Dead: invoke ONLY Windows' supported DeleteAppContainerProfile.
         if ops.delete_appcontainer_profile(&record.moniker).is_err() {
+            restore(&claimed, &path);
             summary.failed += 1;
             continue;
         }
-        // If the mapping had already vanished before power loss, DeleteAppContainerProfile
-        // returns ERROR_FILE_NOT_FOUND without removing the orphaned package directory.
-        // Remove ONLY the exact validated package directory if it is a real non-reparse folder.
-        let pkg = packages_dir.join(&record.moniker);
-        if pkg.exists() && remove_owned_real_dir(packages_dir, &pkg).is_err() {
+        if ops.mapping_state(&record.sid) != MappingState::Absent {
+            restore(&claimed, &path);
             summary.failed += 1;
             continue;
         }
-        if let Some(scratch) = &record.scratch
-            && let Err(()) = remove_owned_scratch(host_temp, Path::new(scratch))
-        {
-            summary.failed += 1;
-            continue;
-        }
-        if ops.mapping_exists(&record.sid) || pkg.exists() {
-            summary.failed += 1;
-            continue;
-        }
-        if fs::remove_file(&path).is_ok() {
+        if fs::remove_file(&claimed).is_ok() {
             summary.cleaned += 1;
         } else {
+            restore(&claimed, &path);
             summary.failed += 1;
         }
     }
     summary
 }
 
-fn remove_owned_real_dir(expected_parent: &Path, target: &Path) -> std::result::Result<(), ()> {
-    let parent_canon = fs::canonicalize(expected_parent).map_err(|_| ())?;
-    let meta = fs::symlink_metadata(target).map_err(|_| ())?;
-    if !meta.is_dir() || (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
-        return Err(());
-    }
-    let target_canon = fs::canonicalize(target).map_err(|_| ())?;
-    if target_canon.parent() != Some(parent_canon.as_path()) {
-        return Err(());
-    }
-    fs::remove_dir_all(&target_canon).map_err(|_| ())
-}
-
-fn remove_owned_scratch(host_temp: &Path, target: &Path) -> std::result::Result<(), ()> {
-    if !target.exists() {
-        return Ok(());
-    }
-    let Some(name) = target.file_name().and_then(|n| n.to_str()) else {
-        return Err(());
-    };
-    if !name.starts_with("switch-mxc-") || name.contains("..") {
-        return Err(());
-    }
-    remove_owned_real_dir(host_temp, target)
+fn strip_claim_suffix(name: &str) -> Option<&str> {
+    let (base, _pid) = name.rsplit_once(".claiming.")?;
+    base.ends_with(".json").then_some(base)
 }
 
 fn inspect_container_child(child_pid: u32) -> Option<(String, String, u64)> {
-    let sid = process_appcontainer_sid(child_pid)?;
+    let SidInspect::AppContainer(sid) = inspect_process_sid(child_pid) else {
+        return None;
+    };
     if !is_valid_appcontainer_sid(&sid) {
         return None;
     }
@@ -366,36 +606,69 @@ unsafe fn creation_time_of_handle(handle: HANDLE) -> Option<u64> {
     Some((u64::from(created.dwHighDateTime) << 32) | u64::from(created.dwLowDateTime))
 }
 
-fn process_appcontainer_sid(pid: u32) -> Option<String> {
+enum SidInspect {
+    AppContainer(String),
+    NotAppContainer,
+    GoneOrSystem,
+    Unknown,
+}
+
+fn inspect_process_sid(pid: u32) -> SidInspect {
     // SAFETY: read-only token query on a single process handle; every acquired handle/buffer is closed/freed.
     unsafe {
         let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
         if process.is_null() {
-            return None;
+            let err = GetLastError();
+            return if err == ERROR_INVALID_PARAMETER || err == ERROR_ACCESS_DENIED {
+                SidInspect::GoneOrSystem
+            } else {
+                SidInspect::Unknown
+            };
         }
         let mut token = null_mut();
         let opened = OpenProcessToken(process, TOKEN_QUERY, &mut token) != 0;
+        let token_err = if opened { 0 } else { GetLastError() };
         CloseHandle(process);
         if !opened || token.is_null() {
-            return None;
+            return if token_err == ERROR_ACCESS_DENIED { SidInspect::GoneOrSystem } else { SidInspect::Unknown };
+        }
+        let mut is_ac = 0u32;
+        let mut out_len = 0u32;
+        let ok_flag = GetTokenInformation(
+            token,
+            TokenIsAppContainer,
+            std::ptr::from_mut(&mut is_ac).cast(),
+            std::mem::size_of::<u32>() as u32,
+            &mut out_len,
+        ) != 0;
+        if !ok_flag {
+            CloseHandle(token);
+            return SidInspect::Unknown;
+        }
+        if is_ac == 0 {
+            CloseHandle(token);
+            return SidInspect::NotAppContainer;
         }
         let mut needed = 0u32;
         let _ = GetTokenInformation(token, TokenAppContainerSid, null_mut(), 0, &mut needed);
         if needed == 0 {
             CloseHandle(token);
-            return None;
+            return SidInspect::Unknown;
         }
         let mut buf = vec![0u8; needed as usize];
         let ok = GetTokenInformation(token, TokenAppContainerSid, buf.as_mut_ptr().cast(), needed, &mut needed) != 0;
         CloseHandle(token);
         if !ok || (needed as usize) < std::mem::size_of::<TOKEN_APPCONTAINER_INFORMATION>() {
-            return None;
+            return SidInspect::Unknown;
         }
         let info = &*(buf.as_ptr().cast::<TOKEN_APPCONTAINER_INFORMATION>());
         if info.TokenAppContainer.is_null() {
-            return None;
+            return SidInspect::Unknown;
         }
-        sid_to_string(info.TokenAppContainer)
+        match sid_to_string(info.TokenAppContainer) {
+            Some(sid) => SidInspect::AppContainer(sid),
+            None => SidInspect::Unknown,
+        }
     }
 }
 
@@ -426,6 +699,36 @@ unsafe fn sid_to_string(psid: PSID) -> Option<String> {
     let text = String::from_utf16_lossy(slice);
     unsafe { LocalFree(raw.cast()) };
     Some(text)
+}
+
+fn query_mapping_state(sid: &str) -> MappingState {
+    // SAFETY: read-only registry open under the current user's Classes hive.
+    unsafe {
+        let mut token = null_mut();
+        if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) == 0 {
+            return MappingState::Unknown;
+        }
+        let mut classes = null_mut();
+        let status = RegOpenUserClassesRoot(token, 0, KEY_READ, &mut classes);
+        CloseHandle(token);
+        if status != ERROR_SUCCESS {
+            return MappingState::Unknown;
+        }
+        let subkey = to_wide_z(&format!(
+            r"Local Settings\Software\Microsoft\Windows\CurrentVersion\AppContainer\Mappings\{sid}"
+        ));
+        let mut key = null_mut();
+        let opened = RegOpenKeyExW(classes, subkey.as_ptr(), 0, KEY_READ, &mut key);
+        RegCloseKey(classes);
+        match opened {
+            ERROR_SUCCESS => {
+                RegCloseKey(key);
+                MappingState::Present
+            }
+            ERROR_FILE_NOT_FOUND | ERROR_PATH_NOT_FOUND => MappingState::Absent,
+            _ => MappingState::Unknown,
+        }
+    }
 }
 
 fn lookup_mapping_moniker(sid: &str) -> Option<String> {

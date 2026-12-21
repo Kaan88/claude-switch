@@ -89,6 +89,7 @@ pub fn available() -> Result<()> {
         return Err("Windows MXC live check is disabled in ordinary tests outside the disposable VM".into());
     }
     probe()?;
+    recovery::ensure_startup_recovery()?;
     verify_installation()
 }
 
@@ -136,14 +137,19 @@ fn verify_installation() -> Result<()> {
     let roots = private::KnownRoots::discover(&env)?;
     let mut request = policy_with_roots(&cwd, false, &argv, env, &roots, &[denied_fixture])?;
     request.timeout_ms = Some(5000);
-    let _ = recovery::recover_abandoned();
     let child = v1::spawn(request, Default::default())
         .map_err(|e| format!("MXC launch check failed ({})", e.native_code.as_deref().unwrap_or("ProcessContainer")))?;
-    let guard = recovery::ContainerGuard::track_child(child.id());
+    let child_pid = child.id();
+    let guard = match recovery::ContainerGuard::track_child(child_pid) {
+        Ok(guard) => guard,
+        Err(why) => {
+            recovery::abort_untracked_child(child_pid);
+            drop(child);
+            return Err(format!("MXC launch check aborted: {why}"));
+        }
+    };
     let output = child.wait_with_output().map_err(|_| "Windows sandbox launch check wait failed".to_owned())?;
-    if let Some(guard) = guard {
-        guard.finish();
-    }
+    guard.finish();
     let reported_temp = std::fs::read_to_string(project.join("temp_path.txt")).unwrap_or_default();
     let reported_tmp = std::fs::read_to_string(project.join("tmp_path.txt")).unwrap_or_default();
     let leaked = std::fs::read_to_string(project.join("leaked.txt")).unwrap_or_default();
@@ -305,6 +311,7 @@ fn allocate_status_path() -> Option<PathBuf> {
 }
 
 fn prepare_command_inner(sandbox: &Sandbox, cmd: Command, status_path: Option<&Path>) -> Result<Command> {
+    recovery::check_health_for_launch()?;
     let [folder] = sandbox.writable.as_slice() else { return Err("MXC needs one project folder.".into()) };
     let cwd = local_dir(cmd.get_current_dir().ok_or("The sandbox has no working folder.")?)?;
     if cwd != local_dir(folder)? || is_protected_dir(&cwd) {
@@ -399,7 +406,7 @@ fn run() -> Result<i32> {
     if cwd != Path::new(&req.cwd) || is_protected_dir(&cwd) {
         return Err("The sandbox's working folder changed.".into());
     }
-    let _ = recovery::recover_abandoned();
+    recovery::check_health_for_launch()?;
     let request = policy_with_parent_snapshot(&cwd, req.network, &req.argv, environment()?, &req.parent_denied)?;
     let mut options = v1::SpawnExtendedOptions::default();
     options.stdio = v1::SpawnStdio::Inherit;
@@ -413,13 +420,19 @@ fn run() -> Result<i32> {
         let status = e.native_code.as_deref().unwrap_or("no platform status");
         format!("ProcessContainer could not start ({:?}, {operation}, {status}).", e.code)
     })?;
-    let guard = recovery::ContainerGuard::track_child(child.id());
+    let child_pid = child.id();
+    let guard = match recovery::ContainerGuard::track_child(child_pid) {
+        Ok(guard) => guard,
+        Err(why) => {
+            recovery::abort_untracked_child(child_pid);
+            drop(child);
+            return Err(format!("Cannot track sandbox container ({why}); command was stopped."));
+        }
+    };
     let waited = child.wait().map_err(|_| "Cannot wait for ProcessContainer.".to_owned());
-    // Close the PSEC handle before removing the ownership record.
+    // Close the PSEC handle before verifying teardown and removing the ownership record.
     drop(child);
-    if let Some(guard) = guard {
-        guard.finish();
-    }
+    guard.finish();
     match waited? {
         v1::WaitResult::Exited(code) => Ok(code),
         v1::WaitResult::TimedOut => Err("ProcessContainer timed out.".into()),
