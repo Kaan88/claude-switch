@@ -90,7 +90,7 @@ pub struct Context {
     #[cfg(feature = "fake")]
     pdf_test_worker: Option<&'static str>,
     #[cfg(test)]
-    pub(crate) capture_root: Option<PathBuf>,
+    pub(crate) capture_root: std::sync::OnceLock<PathBuf>,
 }
 
 /// A file as it was when read: its size and modification time.
@@ -139,7 +139,7 @@ impl Context {
             #[cfg(feature = "fake")]
             pdf_test_worker: None,
             #[cfg(test)]
-            capture_root: None,
+            capture_root: std::sync::OnceLock::new(),
         }
     }
 

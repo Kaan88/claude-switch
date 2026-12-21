@@ -146,36 +146,144 @@ impl LivePreview {
             self.observed.append_to(&mut tail, end - len, len);
             len - crate::redact::OutputMask::default().release(keys, &tail, false).len()
         };
-        let mut bytes = Vec::new();
-        let at = self.observed.retained_offset(from.min(to) as u64);
-        self.observed.append_to(&mut bytes, 0, self.observed.len() as usize);
-        self.privacy.redact_bytes(&mut bytes);
-        bytes.drain(..at as usize);
-        bytes.truncate(bytes.len().saturating_sub(pending));
-        let to = to.saturating_sub(pending);
-        let mut n = bytes.len();
-        let mut text =
-            if bytes.len() <= BYTES && line_count(&bytes) <= LINES && String::from_utf8_lossy(&bytes).len() <= BYTES {
-                String::from_utf8_lossy(&bytes).into_owned()
+        format_memory_preview(&self.observed, to, from, pending, &self.privacy, Some(keys), self.log.clone())
+    }
+}
+
+fn format_memory_preview(
+    memory: &Unsaved,
+    total: usize,
+    from: usize,
+    pending: usize,
+    privacy: &crate::redact::CommandOutput,
+    keys: Option<&crate::redact::Redactor>,
+    log: Option<String>,
+) -> CommandPreview {
+    let mut bytes = Vec::new();
+    let complete_memory = memory.total as usize == total;
+    let at = if complete_memory { memory.retained_offset(from.min(total) as u64) as usize } else { 0 };
+    if complete_memory {
+        memory.append_to(&mut bytes, 0, memory.len() as usize);
+        privacy.redact_bytes(&mut bytes);
+        bytes.drain(..at);
+    }
+    bytes.truncate(bytes.len().saturating_sub(pending));
+    let to = total.saturating_sub(pending);
+    let missing = memory.total.saturating_sub(memory.len());
+    let tail_start = memory.total.saturating_sub(memory.tail.len() as u64);
+    let spans_gap = complete_memory && missing > 0 && (from as u64) < tail_start;
+    let (mut text, n) = if spans_gap {
+        if from < memory.head.len() {
+            let split = memory.head.len().saturating_sub(at).min(bytes.len());
+            let head_raw = &bytes[..split];
+            let tail_raw = &bytes[split..];
+            let h = trim_head_slice(head_raw, BYTES / 2, LINES / 2);
+            let t = trim_tail_slice(tail_raw, BYTES / 2, LINES / 2);
+            let shown_tail = &tail_raw[t..];
+            let span = to.saturating_sub(from) as u64;
+            let cut = span.saturating_sub(h as u64 + shown_tail.len() as u64).max(missing);
+            let start = String::from_utf8_lossy(&head_raw[..h]);
+            let end = String::from_utf8_lossy(shown_tail);
+            let text = if end.is_empty() {
+                format!("{start}\n\n[{cut} bytes cut]")
             } else {
-                n = shown_prefix(&bytes);
-                let tail = tail_bytes(bytes.len() as u64);
-                retain_ends(&bytes, &bytes[bytes.len() - tail..], bytes.len() as u64, Path::new(""), false)
+                format!("{start}\n\n[{cut} bytes cut]\n\n{end}")
             };
-        self.privacy.redact(&mut text);
-        keys.output(&mut text);
-        if self.observed.total > self.observed.len() && from < self.observed.head.len() {
-            n = n.min(self.observed.head.len() - from);
+            (text, h)
+        } else {
+            let t = trim_tail_slice(&bytes, BYTES / 2, LINES / 2);
+            let shown_tail = &bytes[t..];
+            let span = to.saturating_sub(from) as u64;
+            let cut = span.saturating_sub(shown_tail.len() as u64).max(tail_start.saturating_sub(from as u64));
+            let end = String::from_utf8_lossy(shown_tail);
+            let text =
+                if end.is_empty() { format!("[{cut} bytes cut]") } else { format!("[{cut} bytes cut]\n\n{end}") };
+            (text, 0)
         }
-        CommandPreview {
-            from,
-            to,
-            through: Some(from.saturating_add(n).min(to)),
-            text,
-            incomplete: true,
-            log: self.log.clone(),
+    } else if bytes.len() <= BYTES && line_count(&bytes) <= LINES && String::from_utf8_lossy(&bytes).len() <= BYTES {
+        (String::from_utf8_lossy(&bytes).into_owned(), bytes.len())
+    } else {
+        let n = shown_prefix(&bytes);
+        let tail = tail_bytes(bytes.len() as u64);
+        let text = retain_ends(&bytes, &bytes[bytes.len() - tail..], bytes.len() as u64, Path::new(""), false);
+        (text, n)
+    };
+    privacy.redact(&mut text);
+    if let Some(keys) = keys {
+        keys.output(&mut text);
+    }
+    CommandPreview { from, to, through: Some(from.saturating_add(n).min(to)), text, incomplete: true, log }
+}
+
+fn trim_head_slice(bytes: &[u8], max_bytes: usize, max_lines: usize) -> usize {
+    if bytes.len() <= max_bytes && line_count(bytes) <= max_lines && String::from_utf8_lossy(bytes).len() <= max_bytes {
+        return bytes.len();
+    }
+    let bound = max_bytes.min(bytes.len());
+    let mut breaks = bytes[..bound].iter().enumerate().filter(|&(_, &b)| b == b'\n');
+    let mut last = 0;
+    let mut prefix = bound;
+    for _ in 0..max_lines {
+        let Some((i, _)) = breaks.next() else {
+            prefix = if last > bound / 2 {
+                last
+            } else {
+                (0..=bound).rev().find(|&i| i == bytes.len() || !continuation(bytes[i])).unwrap_or(0)
+            };
+            break;
+        };
+        last = i + 1;
+        prefix = last;
+    }
+    if String::from_utf8_lossy(&bytes[..prefix]).len() <= max_bytes {
+        return prefix;
+    }
+    let mut used = 0;
+    let mut room = max_bytes;
+    for chunk in bytes[..prefix].utf8_chunks() {
+        let valid = chunk.valid();
+        let n = valid.floor_char_boundary(valid.len().min(room));
+        used += n;
+        room -= n;
+        if n < valid.len() || room < 3 {
+            break;
+        }
+        if !chunk.invalid().is_empty() {
+            used += chunk.invalid().len();
+            room -= 3;
         }
     }
+    used
+}
+
+fn trim_tail_slice(bytes: &[u8], max_bytes: usize, max_lines: usize) -> usize {
+    if bytes.len() <= max_bytes && line_count(bytes) <= max_lines && String::from_utf8_lossy(bytes).len() <= max_bytes {
+        return 0;
+    }
+    let from = bytes.len().saturating_sub(max_bytes);
+    let end = bytes.len().saturating_sub(usize::from(bytes.ends_with(b"\n")));
+    let mut breaks = (from..end).rev().filter(|&i| bytes[i] == b'\n');
+    let mut last = bytes.len();
+    let mut start = from;
+    for _ in 0..max_lines {
+        let Some(i) = breaks.next() else {
+            start = if last.saturating_sub(from) < (bytes.len() - from) / 2 {
+                last
+            } else {
+                (from..bytes.len()).find(|&i| !continuation(bytes[i])).unwrap_or(bytes.len())
+            };
+            break;
+        };
+        last = i + 1;
+        start = last;
+    }
+    while start < bytes.len() && String::from_utf8_lossy(&bytes[start..]).len() > max_bytes {
+        start += 1;
+        while start < bytes.len() && continuation(bytes[start]) {
+            start += 1;
+        }
+    }
+    start
 }
 
 /// A bounded preview for bytes written after saving stopped.
@@ -216,7 +324,7 @@ impl Unsaved {
 impl Capture {
     pub fn new(cx: &super::Context) -> Self {
         #[cfg(test)]
-        if let Some(dir) = &cx.capture_root {
+        if let Some(dir) = cx.capture_root.get() {
             return Self::with_locations(cx, dir, || Ok(dir.clone()));
         }
         Self::with_locations(cx, &root(), fallback_root)
@@ -585,32 +693,9 @@ impl Capture {
     }
 
     fn memory_preview(&self, from: usize, pending: usize) -> CommandPreview {
-        let to = self.total();
-        let mut bytes = Vec::new();
         let memory = if self.path.as_os_str().is_empty() { &self.unsaved } else { &self.observed };
-        if memory.total as usize == to {
-            let at = memory.retained_offset(from.min(to) as u64);
-            memory.append_to(&mut bytes, 0, memory.len() as usize);
-            self.privacy.redact_bytes(&mut bytes);
-            bytes.drain(..at as usize);
-        }
-        bytes.truncate(bytes.len().saturating_sub(pending));
-        let to = to.saturating_sub(pending);
-        let mut n = bytes.len();
-        let mut text =
-            if bytes.len() <= BYTES && line_count(&bytes) <= LINES && String::from_utf8_lossy(&bytes).len() <= BYTES {
-                String::from_utf8_lossy(&bytes).into_owned()
-            } else {
-                n = shown_prefix(&bytes);
-                let tail = tail_bytes(bytes.len() as u64);
-                retain_ends(&bytes, &bytes[bytes.len() - tail..], bytes.len() as u64, Path::new(""), false)
-            };
-        self.privacy.redact(&mut text);
         let log = (!self.path.as_os_str().is_empty()).then(|| super::shown(&self.path));
-        if memory.total > memory.len() && from < memory.head.len() {
-            n = n.min(memory.head.len() - from);
-        }
-        CommandPreview { from, to, through: Some(from.saturating_add(n).min(to)), text, incomplete: true, log }
+        format_memory_preview(memory, self.total(), from, pending, &self.privacy, None, log)
     }
 
     fn retained_start(&self, logical_start: usize) -> (u64, u64) {

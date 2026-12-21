@@ -9,6 +9,7 @@
 
 pub(crate) mod archive;
 use archive::{Archive, PREVIEW};
+use std::collections::VecDeque;
 use std::io::Read as _;
 use std::ops::Range;
 use std::process::Command;
@@ -108,6 +109,154 @@ enum Work {
     },
 }
 
+/// Maximum masked bytes buffered between the pipe reader and the capture writer.
+/// Keeps loud commands bounded in memory while letting short output drain without stalling
+/// on the shared capture quota lock.
+const CAPTURE_QUEUE_BYTES: usize = 256 * 1024;
+
+enum CaptureMsg {
+    Bytes(Vec<u8>),
+    Incomplete,
+    Finish(std::sync::mpsc::SyncSender<()>),
+}
+
+#[derive(Default)]
+struct CaptureQueueState {
+    items: VecDeque<CaptureMsg>,
+    bytes: usize,
+    writing: bool,
+    aborted: bool,
+    shutdown: bool,
+}
+
+struct CaptureQueue {
+    state: Mutex<CaptureQueueState>,
+    not_empty: Condvar,
+    not_full: Condvar,
+}
+
+impl CaptureQueue {
+    fn new() -> Arc<Self> {
+        Arc::new(Self { state: Mutex::default(), not_empty: Condvar::new(), not_full: Condvar::new() })
+    }
+
+    fn start_writer(self: Arc<Self>, shell: Weak<Background>) {
+        std::thread::spawn(move || {
+            loop {
+                let msg = {
+                    let mut s = self.state.lock().unwrap();
+                    loop {
+                        if s.aborted {
+                            return;
+                        }
+                        if let Some(msg) = s.items.pop_front() {
+                            if matches!(msg, CaptureMsg::Bytes(_) | CaptureMsg::Incomplete) {
+                                s.writing = true;
+                            }
+                            break msg;
+                        }
+                        if s.shutdown {
+                            return;
+                        }
+                        s = self.not_empty.wait(s).unwrap_or_else(|e| e.into_inner());
+                    }
+                };
+                match msg {
+                    CaptureMsg::Bytes(bytes) => {
+                        let len = bytes.len();
+                        if let Some(shell) = shell.upgrade()
+                            && let Some(capture) = &shell.capture
+                        {
+                            let mut capture = capture.lock().unwrap();
+                            capture.push(&bytes);
+                            *shell.saved_capture.lock().unwrap() = capture.saved();
+                        }
+                        let mut s = self.state.lock().unwrap();
+                        s.bytes = s.bytes.saturating_sub(len);
+                        s.writing = false;
+                        self.not_full.notify_all();
+                    }
+                    CaptureMsg::Incomplete => {
+                        if let Some(shell) = shell.upgrade()
+                            && let Some(capture) = &shell.capture
+                        {
+                            capture.lock().unwrap().mark_incomplete();
+                        }
+                        let mut s = self.state.lock().unwrap();
+                        s.writing = false;
+                    }
+                    CaptureMsg::Finish(tx) => {
+                        let _ = tx.send(());
+                        return;
+                    }
+                }
+            }
+        });
+    }
+
+    fn push_bytes(&self, bytes: Vec<u8>) {
+        if bytes.is_empty() {
+            return;
+        }
+        let mut s = self.state.lock().unwrap();
+        while !s.aborted && !s.shutdown && s.bytes > 0 && s.bytes + bytes.len() > CAPTURE_QUEUE_BYTES {
+            s = self.not_full.wait(s).unwrap_or_else(|e| e.into_inner());
+        }
+        if s.aborted || s.shutdown {
+            return;
+        }
+        s.bytes += bytes.len();
+        s.items.push_back(CaptureMsg::Bytes(bytes));
+        self.not_empty.notify_one();
+    }
+
+    fn mark_incomplete(&self) {
+        let mut s = self.state.lock().unwrap();
+        if !s.aborted && !s.shutdown {
+            s.items.push_back(CaptureMsg::Incomplete);
+            self.not_empty.notify_one();
+        }
+    }
+
+    fn finish(&self) -> bool {
+        let (tx, rx) = std::sync::mpsc::sync_channel(0);
+        {
+            let mut s = self.state.lock().unwrap();
+            if s.aborted || s.shutdown {
+                return false;
+            }
+            s.items.push_back(CaptureMsg::Finish(tx));
+            self.not_empty.notify_one();
+        }
+        rx.recv().is_ok()
+    }
+
+    fn abort(&self) {
+        let mut s = self.state.lock().unwrap();
+        s.aborted = true;
+        s.items.clear();
+        s.bytes = 0;
+        self.not_empty.notify_all();
+        self.not_full.notify_all();
+    }
+
+    fn shutdown(&self) {
+        let mut s = self.state.lock().unwrap();
+        s.shutdown = true;
+        self.not_empty.notify_all();
+        self.not_full.notify_all();
+    }
+
+    fn has_pending(&self) -> bool {
+        let s = self.state.lock().unwrap();
+        !s.items.is_empty() || s.writing
+    }
+
+    fn is_aborted(&self) -> bool {
+        self.state.lock().unwrap().aborted
+    }
+}
+
 pub(crate) struct Background {
     /// Given when it is listed; a command that still runs in the foreground has none.
     id: OnceLock<String>,
@@ -134,6 +283,7 @@ pub(crate) struct Background {
     waiting: Mutex<Option<(String, Value)>>,
     out: Mutex<Buffer>,
     capture: Option<Mutex<Capture>>,
+    writer: Option<Arc<CaptureQueue>>,
     live_preview: Option<Mutex<LivePreview>>,
     saved_capture: Mutex<Option<SavedCapture>>,
     saved_preview: Mutex<Option<CommandPreview>>,
@@ -371,6 +521,7 @@ impl Background {
             out: Mutex::default(),
             saved_capture: Mutex::new(capture.as_ref().and_then(Capture::saved)),
             live_preview: capture.as_ref().map(|c| Mutex::new(c.live_preview())),
+            writer: None,
             capture: capture.map(Mutex::new),
             saved_preview: Mutex::default(),
             restored_log: None,
@@ -486,10 +637,21 @@ impl Background {
     }
 
     fn stop(&self) {
+        if let Some(writer) = &self.writer {
+            writer.abort();
+        }
         match &self.work {
             Work::Command(tree) => tree.end(),
             Work::Call { cancel, .. } => cancel.cancel(),
             Work::Agent | Work::Gone { .. } => {}
+        }
+    }
+
+    fn mark_capture_incomplete(&self) {
+        if let Some(writer) = &self.writer {
+            writer.mark_incomplete();
+        } else if let Some(capture) = &self.capture {
+            capture.lock().unwrap().mark_incomplete();
         }
     }
 
@@ -509,9 +671,13 @@ impl Background {
             if let Some(live) = &self.live_preview {
                 live.lock().unwrap().push(&ready, eof);
             }
-            let mut capture = capture.lock().unwrap();
-            capture.push(&ready);
-            *self.saved_capture.lock().unwrap() = capture.saved();
+            if let Some(writer) = &self.writer {
+                writer.push_bytes(ready);
+            } else {
+                let mut capture = capture.lock().unwrap();
+                capture.push(&ready);
+                *self.saved_capture.lock().unwrap() = capture.saved();
+            }
             return;
         }
         let mut out = self.out.lock().unwrap();
@@ -528,13 +694,15 @@ impl Background {
     fn record(&self, from: usize, checkpoint: bool) -> Record {
         let from = from.max(self.transferred_read.load(Ordering::Acquire));
         let end = self.end.lock().unwrap().clone();
+        let writer_busy = self.writer.as_ref().is_some_and(|w| w.has_pending() || w.is_aborted());
         let capture = self
             .capture
             .as_ref()
             .and_then(|capture| {
                 // Never block a checkpoint (Stop/close) on a capture mutex currently doing disk
-                // or quota-lock work; fall back to the already-known saved capture + preview.
-                if let Ok(mut capture) = capture.try_lock() {
+                // or quota-lock work, and never read capture while newer masked bytes are still
+                // queued ahead of it; fall back to the independent bounded `live_preview`.
+                if !writer_busy && let Ok(mut capture) = capture.try_lock() {
                     if end.is_none() && checkpoint {
                         self.update_preview(&mut capture, from, true);
                     }
@@ -611,15 +779,22 @@ impl Background {
         let pre_owner = target.upgrade();
         self.release(&[], true);
         if let Some(capture) = &self.capture {
-            let mut capture = capture.lock().unwrap();
             let from = pre_owner
                 .as_ref()
                 .and_then(|s| s.store.get())
                 .map_or(0, |store| store.answered().offset(self.id()))
                 .max(self.transferred_read.load(Ordering::Acquire));
-            self.update_preview(&mut capture, from, false);
-            capture.finish();
-            *self.saved_capture.lock().unwrap() = capture.saved();
+            let flushed = self.writer.as_ref().is_none_or(|w| w.finish());
+            if flushed {
+                let mut capture = capture.lock().unwrap();
+                self.update_preview(&mut capture, from, false);
+                capture.finish();
+                *self.saved_capture.lock().unwrap() = capture.saved();
+            } else if let Some(live) = &self.live_preview {
+                let preview = live.lock().unwrap().preview(from, &self.keys(), false);
+                let mut saved = self.saved_preview.lock().unwrap();
+                *saved = Some(CommandPreview::retain(preview, saved.as_ref()));
+            }
         } else {
             let tail_for_archive = {
                 let out = self.out.lock().unwrap();
@@ -666,14 +841,29 @@ impl Background {
             break (owner, listed, killed);
         };
 
-        // Step 3: release killed capture lease and wake waiters/UI outside `Shells::sealed`.
-        if killed {
-            self.release_capture();
+        // Step 3: release killed capture lease (non-blocking before wake so a blocked writer
+        // never stalls KillShell/Stop/close) and wake waiters/UI outside `Shells::sealed`.
+        let mut released = false;
+        if killed
+            && let Some(capture) = &self.capture
+            && let Ok(mut capture) = capture.try_lock()
+        {
+            capture.finish();
+            capture.released_summary();
+            released = true;
         }
         self.ended.notify_waiters();
         self.published.notify_all();
         if listed && let Some(s) = owner {
             s.notify();
+        }
+        if killed
+            && !released
+            && let Some(capture) = &self.capture
+        {
+            let mut capture = capture.lock().unwrap();
+            capture.finish();
+            capture.released_summary();
         }
     }
 
@@ -757,24 +947,31 @@ impl Background {
             keys.output(&mut preview.text);
         }
         if let Some(capture) = &self.capture {
-            let mut capture = capture.lock().unwrap();
-            let pending = capture.pending(&keys, running);
-            let complete_log = saved.as_ref().is_none_or(|p| p.end() <= capture.total());
-            let here = !self.imported.load(Ordering::Acquire);
-            if complete_log
-                && here
-                && let Some((text, to)) = capture.try_preview_at(read, filter, pending)
-            {
+            let writer_busy = self.writer.as_ref().is_some_and(|w| w.has_pending() || w.is_aborted());
+            if !writer_busy && let Ok(mut capture) = capture.try_lock() {
+                let pending = capture.pending(&keys, running);
+                let complete_log = saved.as_ref().is_none_or(|p| p.end() <= capture.total());
+                let here = !self.imported.load(Ordering::Acquire);
+                if complete_log
+                    && here
+                    && let Some((text, to)) = capture.try_preview_at(read, filter, pending)
+                {
+                    capture.released_summary();
+                    return Some((text, String::new(), to));
+                }
+                let preview = if running {
+                    CommandPreview::retain(capture.ledger_preview(read, pending), saved.as_ref())
+                } else {
+                    saved.unwrap_or_else(|| CommandPreview::unavailable(read))
+                };
                 capture.released_summary();
-                return Some((text, String::new(), to));
+                return Some(preview.parts(read, filter, NOTE));
             }
-            let preview = if running {
-                CommandPreview::retain(capture.ledger_preview(read, pending), saved.as_ref())
-            } else {
-                saved.unwrap_or_else(|| CommandPreview::unavailable(read))
-            };
-            capture.released_summary();
-            return Some(preview.parts(read, filter, NOTE));
+            if let Some(live) = &self.live_preview {
+                let preview =
+                    CommandPreview::retain(live.lock().unwrap().preview(read, &keys, running), saved.as_ref());
+                return Some(preview.parts(read, filter, NOTE));
+            }
         }
         saved.map(|preview| preview.parts(read, filter, NOTE))
     }
@@ -806,6 +1003,14 @@ impl Background {
         let _ = b.id.set(id.to_owned());
         *b.end.lock().unwrap() = Some((ending, b.started_ms));
         b
+    }
+}
+
+impl Drop for Background {
+    fn drop(&mut self) {
+        if let Some(writer) = &self.writer {
+            writer.shutdown();
+        }
     }
 }
 
@@ -847,8 +1052,11 @@ pub(crate) fn spawn(
     let title = description.map(str::trim).filter(|d| !d.is_empty()).unwrap_or(command).to_owned();
     let mut bg = Background::new(title, call, cx.session_id().to_owned(), Work::Command(tree), Some(capture));
     bg.spawn_epoch = spawn_epoch;
+    let queue = CaptureQueue::new();
+    bg.writer = Some(queue.clone());
     let shell = Arc::new(bg);
     *shell.hide.lock().unwrap() = cx.shells.keeps_out();
+    queue.start_writer(Arc::downgrade(&shell));
     let collect = {
         let shell = shell.clone();
         std::thread::spawn(move || {
@@ -859,7 +1067,7 @@ pub(crate) fn spawn(
                     Ok(n) => shell.collect(&buf[..n]),
                     Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
                     Err(_) => {
-                        shell.capture.as_ref().unwrap().lock().unwrap().mark_incomplete();
+                        shell.mark_capture_incomplete();
                         break;
                     }
                 }
@@ -2629,8 +2837,8 @@ mod tests {
         // 1. Background command blocked on capture quota lock when Stop arrives.
         {
             let marker = dir.path().join("bg_ran");
-            let mut cx = Context::new(dir.path().to_path_buf()).with_wake(true);
-            cx.capture_root = Some(cap_root.clone());
+            let cx = Context::new(dir.path().to_path_buf()).with_wake(true);
+            let _ = cx.capture_root.set(cap_root.clone());
             let cx = Arc::new(cx);
             let cancel = CancellationToken::new();
 
@@ -2670,8 +2878,8 @@ mod tests {
         // 2. Foreground command blocked on capture quota lock when Stop arrives.
         {
             let marker = dir.path().join("fg_ran");
-            let mut cx = Context::new(dir.path().to_path_buf()).with_wake(true);
-            cx.capture_root = Some(cap_root.clone());
+            let cx = Context::new(dir.path().to_path_buf()).with_wake(true);
+            let _ = cx.capture_root.set(cap_root.clone());
             let cx = Arc::new(cx);
             let cancel = CancellationToken::new();
 
@@ -2706,5 +2914,337 @@ mod tests {
             assert!(res.is_err(), "foreground command must fail when stopped before spawn: {res:?}");
             assert!(!marker.exists(), "foreground command marker must NEVER appear after Stop");
         }
+    }
+
+    #[test]
+    fn real_command_second_marker_survives_close_while_capture_quota_is_busy() {
+        let dir = tempfile::tempdir().unwrap();
+        let cap_root = Capture::prepare_test_root(&dir.path().join("cap"));
+        let history_path = dir.path().join("session.jsonl");
+        let ready = dir.path().join("ready");
+        let go1 = dir.path().join("go1");
+        let go2 = dir.path().join("go2");
+        let exiting = dir.path().join("exiting");
+
+        let mut cfg = crate::Config::new(
+            crate::Format::Anthropic,
+            "http://127.0.0.1:1",
+            crate::Secret::new("sk-ant-test-key"),
+            "sonnet",
+        );
+        cfg.cwd = dir.path().to_path_buf();
+        cfg.system_prompt = "Test".into();
+        cfg.claude_home = None;
+        cfg.wake = true;
+
+        let session = crate::Session::open_file("s1", cfg.clone(), &history_path, Arc::new(|| {})).unwrap();
+        let cx = session.tools_context_for_test();
+        let _ = cx.capture_root.set(cap_root.clone());
+
+        let cmd_text = if cfg!(windows) {
+            let q = |p: &std::path::Path| p.to_string_lossy().replace('\'', "''");
+            format!(
+                "Set-Content -Path '{}' -Value '1'; \
+                 while (-not (Test-Path '{}')) {{ Start-Sleep -Milliseconds 10 }}; \
+                 [Console]::Out.WriteLine('FIRST_MARKER_LINE_PADDING_1234567890'); [Console]::Out.Flush(); \
+                 while (-not (Test-Path '{}')) {{ Start-Sleep -Milliseconds 10 }}; \
+                 [Console]::Out.WriteLine('SECOND_MARKER_LINE_FINAL_RESULT'); [Console]::Out.Flush(); \
+                 Set-Content -Path '{}' -Value '1'",
+                q(&ready),
+                q(&go1),
+                q(&go2),
+                q(&exiting),
+            )
+        } else {
+            let q = |p: &std::path::Path| p.to_string_lossy().replace('\'', "'\\''");
+            format!(
+                "touch '{}'; \
+                 while [ ! -f '{}' ]; do sleep 0.01; done; \
+                 printf 'FIRST_MARKER_LINE_PADDING_1234567890\\n'; \
+                 while [ ! -f '{}' ]; do sleep 0.01; done; \
+                 printf 'SECOND_MARKER_LINE_FINAL_RESULT\\n'; \
+                 touch '{}'",
+                q(&ready),
+                q(&go1),
+                q(&go2),
+                q(&exiting),
+            )
+        };
+
+        let mut cmd = bash::shell(&cmd_text);
+        cmd.current_dir(dir.path()).stdin(std::process::Stdio::null());
+        let started = cx
+            .shells
+            .start(&cx, "bg_two_markers", &cmd_text, None, cmd, false, None)
+            .expect("start real background command");
+        let id =
+            started.split("ID: ").nth(1).and_then(|s| s.split('.').next()).expect("bash id in start output").to_owned();
+        let shell = cx.shells.find(&id).expect("registered shell");
+
+        // Wait until the real process is running (past Capture::new).
+        let dl = Instant::now() + Duration::from_secs(10);
+        while !ready.exists() {
+            assert!(Instant::now() < dl, "process did not reach ready marker");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        // Hold the shared capture quota lock, then let the process print the first marker.
+        let quota_guard = crate::tools::capture_budget::lock(&cap_root).unwrap();
+        std::fs::write(&go1, "1").unwrap();
+        // Wait until the first capture write has acquired `shell.capture` and blocked on `quota_guard`.
+        let dl = Instant::now() + Duration::from_secs(10);
+        while shell.capture.as_ref().unwrap().try_lock().is_ok() {
+            assert!(Instant::now() < dl, "first capture write did not block on capture quota lock");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        // Now let the process print the second marker and exit while the quota lock stays held.
+        std::fs::write(&go2, "1").unwrap();
+        let dl = Instant::now() + Duration::from_secs(10);
+        while !exiting.exists() || !shell.draining() {
+            assert!(Instant::now() < dl, "process did not print second marker and exit");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        // Give the pipe reader a brief moment to read the second marker and EOF.
+        std::thread::sleep(Duration::from_millis(80));
+
+        // Close the session while the quota lock is STILL held.
+        session.close();
+        wait_closing(Duration::from_secs(5));
+        drop(session);
+
+        // Release the quota lock so background threads can clean up.
+        drop(quota_guard);
+
+        // Reopen the history file and assert BOTH markers are present.
+        let reopened = crate::Session::open_file("s1", cfg, &history_path, Arc::new(|| {})).unwrap();
+        let reopened_cx = reopened.tools_context_for_test();
+        let mut read_input = serde_json::Map::new();
+        read_input.insert("bash_id".into(), serde_json::Value::String(id));
+        let text = BashOutput::read(&reopened_cx, &read_input, "read1", &mut Scan::default())
+            .expect("BashOutput on reopened session");
+        assert!(text.contains("FIRST_MARKER_LINE_PADDING_1234567890"), "first marker missing after reopen: {text}");
+        assert!(
+            text.contains("SECOND_MARKER_LINE_FINAL_RESULT"),
+            "second marker missing after reopen while capture quota was busy: {text}"
+        );
+        reopened.close();
+        wait_closing(Duration::from_secs(5));
+    }
+
+    #[test]
+    fn live_preview_with_missing_middle_shows_omission_mark_even_under_50kib() {
+        let dir = tempfile::tempdir().unwrap();
+        let cx = Context::new(dir.path().to_path_buf());
+        let (capture, _) = Capture::fixture(&cx, dir.path());
+        let mut live = capture.live_preview();
+        let head = vec![b'A'; 30 * 1024];
+        let middle = vec![b'M'; 30 * 1024];
+        let tail = vec![b'Z'; 30 * 1024];
+        live.push(&head, false);
+        live.push(&middle, false);
+        live.push(&tail, true);
+
+        let keys = Redactor::default();
+        // Whole preview (50 KiB retained == BYTES) must still mark the 40 KiB missing middle.
+        let p0 = live.preview(0, &keys, false);
+        assert!(
+            p0.text.contains("bytes cut]"),
+            "preview spanning a missing middle must show omission mark even at <= 50 KiB"
+        );
+        assert!(p0.text.contains("AAAA") && p0.text.contains("ZZZZ"));
+        // Starting inside head (40 KiB retained < BYTES) must also show omission mark.
+        let p1 = live.preview(10 * 1024, &keys, false);
+        assert!(
+            p1.text.contains("bytes cut]"),
+            "preview from offset inside head spanning a missing middle must show omission mark"
+        );
+        // Starting inside the dropped middle must also mark omitted bytes before tail.
+        let p2 = live.preview(35 * 1024, &keys, false);
+        assert!(p2.text.contains("bytes cut]"), "preview starting inside dropped middle must show omission mark");
+    }
+
+    #[test]
+    fn secret_split_across_two_chunks_is_masked_in_preview_and_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let cap_root = Capture::prepare_test_root(&dir.path().join("cap"));
+        let history_path = dir.path().join("session.jsonl");
+        let sent1 = dir.path().join("sent1");
+        let go2 = dir.path().join("go2");
+        let secret = "sk-ant-split-secret-abcdef123456";
+        let (part1, part2) = secret.split_at(13);
+
+        let mut cfg =
+            crate::Config::new(crate::Format::Anthropic, "http://127.0.0.1:1", crate::Secret::new(secret), "sonnet");
+        cfg.cwd = dir.path().to_path_buf();
+        cfg.system_prompt = "Test".into();
+        cfg.claude_home = None;
+        cfg.wake = true;
+
+        let session = crate::Session::open_file("s1", cfg, &history_path, Arc::new(|| {})).unwrap();
+        let cx = session.tools_context_for_test();
+        let _ = cx.capture_root.set(cap_root);
+
+        let cmd_text = if cfg!(windows) {
+            let q = |p: &std::path::Path| p.to_string_lossy().replace('\'', "''");
+            format!(
+                "[Console]::Out.Write('PREFIX {part1}'); [Console]::Out.Flush(); \
+                 Set-Content -Path '{}' -Value '1'; \
+                 while (-not (Test-Path '{}')) {{ Start-Sleep -Milliseconds 10 }}; \
+                 [Console]::Out.WriteLine('{part2} SUFFIX'); [Console]::Out.Flush()",
+                q(&sent1),
+                q(&go2),
+            )
+        } else {
+            let q = |p: &std::path::Path| p.to_string_lossy().replace('\'', "'\\''");
+            format!(
+                "printf 'PREFIX %s' '{part1}'; touch '{}'; \
+                 while [ ! -f '{}' ]; do sleep 0.01; done; \
+                 printf '%s SUFFIX\\n' '{part2}'",
+                q(&sent1),
+                q(&go2),
+            )
+        };
+
+        let mut cmd = bash::shell(&cmd_text);
+        cmd.current_dir(dir.path()).stdin(std::process::Stdio::null());
+        let started = cx
+            .shells
+            .start(&cx, "bg_split_secret", &cmd_text, None, cmd, false, None)
+            .expect("start split-secret command");
+        let id = started.split("ID: ").nth(1).and_then(|s| s.split('.').next()).expect("bash id").to_owned();
+        let shell = cx.shells.find(&id).expect("registered shell");
+
+        let dl = Instant::now() + Duration::from_secs(10);
+        while !sent1.exists() {
+            assert!(Instant::now() < dl, "process did not emit first secret half");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        // Let the pipe reader read chunk 1 before chunk 2 is emitted.
+        std::thread::sleep(Duration::from_millis(80));
+        std::fs::write(&go2, "1").unwrap();
+        assert!(shell.wait_ended(), "split-secret command did not finish");
+
+        let expected_masked = format!("PREFIX {} SUFFIX", "*".repeat(secret.len()));
+        let log_path = shell.capture.as_ref().unwrap().lock().unwrap().path_for_test();
+        let file_text = std::fs::read_to_string(&log_path).expect("read capture file");
+        assert_eq!(file_text.trim_end_matches(['\r', '\n']), expected_masked);
+        assert!(!file_text.contains(secret) && !file_text.contains(part1) && !file_text.contains(part2));
+
+        let saved_preview = shell.record(0, false).preview.expect("saved preview");
+        assert!(
+            saved_preview.text.contains(&expected_masked),
+            "preview missing expected masked output: {:?}",
+            saved_preview.text
+        );
+        assert!(
+            !saved_preview.text.contains(secret)
+                && !saved_preview.text.contains(part1)
+                && !saved_preview.text.contains(part2),
+            "preview leaked secret fragment: {:?}",
+            saved_preview.text
+        );
+        let live_text = shell.live_preview.as_ref().unwrap().lock().unwrap().preview(0, &shell.keys(), false).text;
+        assert!(live_text.contains(&expected_masked), "live preview missing expected masked output: {live_text:?}");
+        assert!(
+            !live_text.contains(secret) && !live_text.contains(part1) && !live_text.contains(part2),
+            "live preview leaked secret fragment: {live_text:?}"
+        );
+
+        session.close();
+        wait_closing(Duration::from_secs(5));
+    }
+
+    #[test]
+    fn loud_command_full_queue_does_not_hang_stop_kill_or_close() {
+        let dir = tempfile::tempdir().unwrap();
+        let cap_root = Capture::prepare_test_root(&dir.path().join("cap"));
+        let history_path = dir.path().join("session.jsonl");
+        let ready = dir.path().join("ready");
+        let go = dir.path().join("go");
+
+        let mut cfg = crate::Config::new(
+            crate::Format::Anthropic,
+            "http://127.0.0.1:1",
+            crate::Secret::new("sk-ant-test-key"),
+            "sonnet",
+        );
+        cfg.cwd = dir.path().to_path_buf();
+        cfg.system_prompt = "Test".into();
+        cfg.claude_home = None;
+        cfg.wake = true;
+
+        let session = crate::Session::open_file("s1", cfg, &history_path, Arc::new(|| {})).unwrap();
+        let cx = session.tools_context_for_test();
+        let _ = cx.capture_root.set(cap_root.clone());
+
+        let cmd_text = if cfg!(windows) {
+            let q = |p: &std::path::Path| p.to_string_lossy().replace('\'', "''");
+            format!(
+                "Set-Content -Path '{}' -Value '1'; \
+                 while (-not (Test-Path '{}')) {{ Start-Sleep -Milliseconds 10 }}; \
+                 $chunk = 'X' * 4096; \
+                 while ($true) {{ [Console]::Out.WriteLine($chunk); [Console]::Out.Flush() }}",
+                q(&ready),
+                q(&go),
+            )
+        } else {
+            let q = |p: &std::path::Path| p.to_string_lossy().replace('\'', "'\\''");
+            format!(
+                "touch '{}'; \
+                 while [ ! -f '{}' ]; do sleep 0.01; done; \
+                 yes 'XXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXX' | head -c 2097152; \
+                 sleep 30",
+                q(&ready),
+                q(&go),
+            )
+        };
+
+        let mut cmd = bash::shell(&cmd_text);
+        cmd.current_dir(dir.path()).stdin(std::process::Stdio::null());
+        let started =
+            cx.shells.start(&cx, "bg_loud", &cmd_text, None, cmd, false, None).expect("start loud background command");
+        let id = started.split("ID: ").nth(1).and_then(|s| s.split('.').next()).expect("bash id").to_owned();
+        let shell = cx.shells.find(&id).expect("registered shell");
+
+        let dl = Instant::now() + Duration::from_secs(10);
+        while !ready.exists() {
+            assert!(Instant::now() < dl, "loud command did not reach ready marker");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        // Hold the capture quota lock and let the loud command fill the bounded writer queue.
+        let quota_guard = crate::tools::capture_budget::lock(&cap_root).unwrap();
+        std::fs::write(&go, "1").unwrap();
+        let writer = shell.writer.as_ref().expect("capture writer queue");
+        let dl = Instant::now() + Duration::from_secs(10);
+        loop {
+            let queued = writer.state.lock().unwrap().bytes;
+            assert!(
+                queued <= CAPTURE_QUEUE_BYTES + 8192,
+                "writer queue exceeded bound: {queued} > {}",
+                CAPTURE_QUEUE_BYTES + 8192
+            );
+            if queued >= CAPTURE_QUEUE_BYTES.saturating_sub(8192) && shell.capture.as_ref().unwrap().try_lock().is_err()
+            {
+                break;
+            }
+            assert!(Instant::now() < dl, "loud command did not fill queue (queued={queued})");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        // Stop (`pause_running`) must not hang on a full queue or blocked writer.
+        let t_stop = Instant::now();
+        cx.shells.pause_running();
+        assert!(t_stop.elapsed() < Duration::from_millis(500), "Stop hung: {:?}", t_stop.elapsed());
+
+        // Closing the session must not hang on a full queue or blocked writer.
+        let t_close = Instant::now();
+        session.close();
+        wait_closing(Duration::from_secs(5));
+        assert!(t_close.elapsed() < Duration::from_secs(3), "close hung: {:?}", t_close.elapsed());
+        assert!(shell.wait_ended_within(Duration::from_secs(2)), "command did not publish end after close");
+
+        drop(quota_guard);
     }
 }
