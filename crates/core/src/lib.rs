@@ -223,6 +223,8 @@ pub struct Session {
     pub grouping: grouping::Transcript,
     /// The last meaningful transcript record appears to end an assistant turn.
     pub turn_ended: bool,
+    /// True when the transcript contains at least one effective non-error assistant answer.
+    pub answered: bool,
     /// Transcript modification time, independent of Desktop activity.
     pub transcript_ms: u64,
     /// The working folder the session ran in. Empty when no line of the transcript named one.

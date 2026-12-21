@@ -1244,29 +1244,7 @@ fn an_adopted_account_copy_deletes_the_original_only_as_it_was_checked() {
 fn a_new_tab_handovers_original_waits_until_no_tab_runs_it() {
     let mut r = real("left-delete");
     let stamp = crate::auto_handover::stamp(&r.transcript).unwrap();
-    let prompt = "Continue work from handover.";
-    let successor = r.transcript.with_file_name(format!("{NEW}.jsonl"));
-    put(
-        &successor,
-        &format!(
-            "{}\n{}\n",
-            serde_json::json!({"type": "user", "message": {"role": "user", "content": prompt}}),
-            serde_json::json!({"type": "assistant", "message": {"role": "assistant", "stop_reason": "end_turn", "content": [{"type": "text", "text": "Ready."}]}}),
-        ),
-    );
-    let coverage = claude_switch_core::handed_over::Coverage::capture(&r.transcript, stamp.covered_bytes(), NEW, false)
-        .unwrap()
-        .for_prompt(prompt);
-    r.st.compact.left_deletes.push(crate::compact_open::LeftDelete {
-        id: ID.into(),
-        name: "Old".into(),
-        stamp,
-        original_canonical: std::fs::canonicalize(&r.transcript).ok(),
-        coverage: Some(coverage),
-        successor_id: NEW.into(),
-        successor_file: successor,
-        expected_prompt_digest: Some(claude_switch_core::handed_over::prompt_digest(prompt)),
-    });
+    r.st.compact.left_deletes.push((ID.into(), "Old".into(), stamp));
     r.st.running_ids.insert(ID.into());
     assert!(!r.st.delete_left_originals());
     r.kept();
@@ -1277,27 +1255,7 @@ fn a_new_tab_handovers_original_waits_until_no_tab_runs_it() {
     assert!(r.st.compact.left_deletes.is_empty());
     // One with a turn past what the summary covered is kept.
     let mut r = real("left-delete-changed");
-    let successor2 = r.transcript.with_file_name(format!("{NEW}.jsonl"));
-    put(
-        &successor2,
-        &format!(
-            "{}\n{}\n",
-            serde_json::json!({"type": "user", "message": {"role": "user", "content": prompt}}),
-            serde_json::json!({"type": "assistant", "message": {"role": "assistant", "stop_reason": "end_turn", "content": [{"type": "text", "text": "Ready."}]}}),
-        ),
-    );
-    let coverage2 =
-        claude_switch_core::handed_over::Coverage::capture(&r.transcript, 1, NEW, false).unwrap().for_prompt(prompt);
-    r.st.compact.left_deletes.push(crate::compact_open::LeftDelete {
-        id: ID.into(),
-        name: "Old".into(),
-        stamp: crate::auto_handover::Stamp::covered_to(1),
-        original_canonical: std::fs::canonicalize(&r.transcript).ok(),
-        coverage: Some(coverage2),
-        successor_id: NEW.into(),
-        successor_file: successor2,
-        expected_prompt_digest: Some(claude_switch_core::handed_over::prompt_digest(prompt)),
-    });
+    r.st.compact.left_deletes.push((ID.into(), "Old".into(), crate::auto_handover::Stamp::covered_to(1)));
     assert!(r.st.delete_left_originals());
     r.kept();
 }

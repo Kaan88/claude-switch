@@ -23,14 +23,61 @@ impl AppState {
         self.native_lives.get(&id).is_some_and(|l| l.meter.goal.lock().unwrap().as_ref().is_some_and(Goal::exhausted))
     }
 
-    /// Clears a native tab's in-memory goal and strip ring (e.g. after carrying it to a handover).
-    pub(crate) fn clear_native_tab_goal(&mut self, id: u64) {
-        if let Some(live) = self.native_lives.get(&id) {
-            *live.meter.goal.lock().unwrap() = None;
+    /// Pauses an active native tab's goal with `note`, without clearing it from the tab or marks.
+    pub(crate) fn pause_native_tab_goal(&mut self, id: u64, note: &str) -> bool {
+        let Some(live) = self.native_lives.get(&id) else { return false };
+        let mut guard = live.meter.goal.lock().unwrap();
+        let Some(goal) = guard.as_mut() else { return false };
+        if !goal.active {
+            return false;
         }
+        goal.pause(note);
+        drop(guard);
         if let Some(tab) = self.tabs.get_mut(id) {
-            tab.native_goal_ring = None;
+            tab.native_goal_ring = Some(false);
         }
+        self.opencode_chat_wake()();
+        true
+    }
+
+    /// Copies an active goal onto native tab `id` (after its handover first prompt was accepted by
+    /// the send gate). Returns `true` when the copy was installed on the destination tab.
+    pub(crate) fn copy_active_goal_to_native_tab(&mut self, id: u64, text: &str) -> bool {
+        let Some(native) = self.tabs.get(id).and_then(|t| t.native.clone()) else { return false };
+        let Some(live) = self.native_lives.get(&id) else { return false };
+        let Some(session) = live.meter.session() else { return false };
+        let Some(text) = claude_switch_core::goal::clean(&session.mask_text(text)) else { return false };
+        let text = session.mask_text(&text);
+        let reviewer = if let Some((name, model)) = &self.config.native_agent.goal_reviewer {
+            self.bound_endpoint(live).ok().and_then(|e| {
+                (&e.name == name && e.models.iter().any(|m| m.id == *model))
+                    .then(|| super::agent_config_at(e, String::new(), model, None))
+            })
+        } else {
+            Some(session.reviewer())
+        };
+        let active_goal = reviewer
+            .filter(|_| session.writer_status().is_ok() && session.request_goal(false))
+            .map(|r| Goal::carried(&text, self.config.chat.goal_nudges, r));
+        let (goal, ring) = match active_goal {
+            Some(g) => (g, true),
+            None => (Goal::restored(&text), false),
+        };
+        *live.meter.goal.lock().unwrap() = Some(goal);
+        if let Some(tab) = self.tabs.get_mut(id) {
+            tab.native_goal_ring = Some(ring);
+        }
+        if self.marks.set_native_goal(&native.session, &text) && !self.marks_read_only {
+            self.save_marks();
+        }
+        self.opencode_chat_wake()();
+        true
+    }
+
+    #[cfg(test)]
+    pub(crate) fn native_goal_note(&self, id: u64) -> Option<String> {
+        let live = self.native_lives.get(&id)?;
+        live.meter.goal.lock().unwrap().as_ref().map(|g| g.note().to_owned())
     }
 
     fn start_native_goal(&mut self, id: u64, text: &str, fresh: bool) {

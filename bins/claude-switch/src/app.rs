@@ -206,6 +206,14 @@ impl AppState {
                     self.toggle_archive_pick(i);
                 }
             }
+            Target::ArchiveSelected => self.archive_action(now, crate::archive::ARCHIVE_ROW),
+            Target::ArchiveHandover(entry) => {
+                if let Some(i) = self.session_at(entry) {
+                    let id = self.sessions[i].id.clone();
+                    self.select(&id);
+                    self.archive_action(now, crate::archive::ARCHIVE_ROW);
+                }
+            }
             Target::OpenAs => self.command(now, actions::OPEN_AS, self.rect_of(t)),
             Target::OpenCopy => self.command(now, actions::OPEN_COPY, None),
             Target::HandoverSession => self.command(now, crate::compact_dialog::COMMAND, None),

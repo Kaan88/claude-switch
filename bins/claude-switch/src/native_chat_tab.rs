@@ -669,15 +669,6 @@ impl AppState {
         self.native_lives.get(&id)?.meter.session()
     }
 
-    pub(crate) fn set_native_tab_goal(&mut self, id: u64, goal: String) {
-        if let Some(live) = self.native_lives.get(&id) {
-            *live.meter.goal.lock().unwrap() = Some(crate::native_chat::goal::Goal::restored(&goal));
-        }
-        if let Some(tab) = self.tabs.get_mut(id) {
-            tab.native_goal_ring = Some(false);
-        }
-    }
-
     /// The tab whose open session is `session`.
     fn live_of(&self, session: &claude_switch_agent::Session) -> Option<&Live> {
         self.native_lives
@@ -996,14 +987,11 @@ impl AppState {
         Ok(id)
     }
 
-    /// "In native agent" in the handover preview (roadmap M5 L2): a new native tab in the session's
-    /// folder that sends the handover as its first message once ready, beside the source's tab.
-    /// Optionally targets a specific `(endpoint, model)`, sets a custom name, and tracks disk
-    /// confirmation for provenance and safe "Delete the original session afterwards".
-    /// Continues a session in a new native agent tab with `text` as its first prompt.
-    /// Native handovers NEVER delete the original; when `archive_original` is true, the persisted
-    /// handover receipt archives the original reversibly once delivery is verified (`Cause B`).
-    #[allow(clippy::too_many_arguments)]
+    /// "In native agent" in the handover preview (roadmap M5 L2): opens a new native tab in the
+    /// session's folder that sends the handover as its first message once ready, beside the
+    /// source's tab. Switch changes nothing about the original automatically (no archive, no
+    /// deletion, no moved pin); both sessions are linked, and an active goal is copied (and the
+    /// original's paused) once the destination's send gate accepts its first prompt.
     pub(crate) fn continue_in_native_target(
         &mut self,
         session: &claude_switch_core::Session,
@@ -1011,8 +999,6 @@ impl AppState {
         target: Option<(String, String)>,
         new_name: Option<&str>,
         saved: Option<PathBuf>,
-        archive_original: bool,
-        source_digest: Option<claude_switch_core::handed_over::SourceDigest>,
     ) -> Result<u64, String> {
         let (endpoint, model) = match target {
             Some(pair) => pair,
@@ -1030,42 +1016,50 @@ impl AppState {
             network: false,
         };
         let effective_cwd = self.effective_native_folder(&session.id, &session.cwd);
-        let goal_snapshot = self.capture_goal_snapshot(&session.id);
-        let has_goal = matches!(goal_snapshot, claude_switch_core::handed_over::GoalSnapshot::Present { .. });
         let id = self.open_native_agent_tab(&effective_cwd, Some(preset), Some(text.into()))?;
-        // Compute expected digest from the prompt as actually stored AFTER redaction (Blocker 4).
-        let persisted_prompt = self.native_session(id).map(|s| s.mask_text(text)).unwrap_or_else(|| text.to_owned());
         if let crate::source::Source::Real(roots) = &self.source {
-            let pin_file = claude_switch_core::config::native_history(roots, &effective_cwd, &new_id);
-            let from = self.title_of(session).to_owned();
-            if let Err(e) = self.track_native_handover(
-                id,
-                new_id,
-                pin_file,
-                session,
-                &from,
-                new_name,
-                &persisted_prompt,
-                saved,
-                archive_original,
-                source_digest,
-                goal_snapshot,
-            ) {
+            let roots = roots.clone();
+            if self.marks_read_only {
+                self.close_tab_now(id);
+                return Err("Session marks are read-only; could not record handover provenance.".into());
+            }
+            if let Err(e) = self.refresh_marks() {
                 self.close_tab_now(id);
                 return Err(e);
             }
-            if has_goal && let Some(t) = self.tabs.get_mut(id) {
-                t.native_goal_ring = Some(false);
+            let old = self.marks.clone();
+            let file = claude_switch_core::config::native_history(&roots, &effective_cwd, &new_id);
+            let from = self.title_of(session).to_owned();
+            let linked = self.marks.set_handover_from(&new_id, &from)
+                && self.marks.set_parent(&new_id, &session.id)
+                && self.marks.set_handed_over_to(&session.id, &new_id);
+            if !linked {
+                self.marks = old;
+                self.close_tab_now(id);
+                return Err("Could not record the new session's handover provenance.".into());
             }
-        } else if has_goal {
-            self.transfer_handover_goal(
-                &session.id,
-                &new_id,
-                Some(id),
-                Some(&claude_switch_core::goal::Handover::new(text, text.to_owned())),
-                Some(&goal_snapshot),
-            );
+            if let Some(name) = new_name.filter(|n| !n.trim().is_empty()) {
+                self.marks.rename(&new_id, &file, name);
+            }
+            if let Err(e) = self.marks.save(&roots) {
+                self.marks = old;
+                self.close_tab_now(id);
+                return Err(format!("Could not save handover provenance: {e}"));
+            }
+        } else {
+            let from = self.title_of(session).to_owned();
+            let _ = self.marks.set_handover_from(&new_id, &from);
+            let _ = self.marks.set_parent(&new_id, &session.id);
+            let _ = self.marks.set_handed_over_to(&session.id, &new_id);
         }
+        self.compact.pending_native_handovers.insert(
+            new_id,
+            crate::compact_dialog::PendingNativeHandover {
+                source_id: session.id.clone(),
+                saved_doc: saved,
+                same_tab_active_goal: None,
+            },
+        );
         if let Some(pane) = self.tabs.get_mut(id).and_then(|t| t.opencode_chat.as_mut()) {
             pane.arm_handover();
         }
@@ -1143,6 +1137,7 @@ impl AppState {
                         last_prompt: String::new(),
                         grouping: Default::default(),
                         turn_ended: true,
+                        answered: true,
                         transcript_ms: crate::list::now_ms(),
                         branch: None,
                         last_active_ms: crate::list::now_ms(),
@@ -3247,6 +3242,16 @@ impl AppState {
         }
         let tab = self.tabs.get(id).ok_or("The tab was closed.")?;
         let (old, folder) = (tab.native.clone().ok_or("Not a native tab.")?, tab.folder.clone().ok_or("No folder.")?);
+        let old_session_id = old.session.clone();
+        let old_title = self
+            .by_id
+            .get(&old_session_id)
+            .and_then(|&i| self.sessions.get(i))
+            .map(|s| self.title_of(s).to_owned())
+            .or_else(|| tab.rename.clone())
+            .unwrap_or_else(|| tab.label.clone());
+        let same_tab_active_goal =
+            self.native_goal_active(id).then(|| self.native_goal(id)).flatten().filter(|g| !g.is_empty());
         let native = NativeTab { scheduled: None, session: crate::opencode_chat::new_session_id(), ..old };
         let switching_endpoint = self
             .native_lives
@@ -3303,9 +3308,6 @@ impl AppState {
             .ok_or_else(|| "The tab was closed.".to_owned())
             .and_then(|source| source.handover_to(basis, &next));
         if let Err(why) = moved {
-            if let Some(job) = self.compact.launched.remove(&native.session) {
-                self.drop_unwritten_launch(&native.session, job);
-            }
             drop((live, next));
             if let Some(pane) = self.tabs.get_mut(id).and_then(|tab| tab.opencode_chat.as_mut()) {
                 pane.hold_handover(Some(summary.text), &format!("Handover held. {why}"));
@@ -3314,7 +3316,22 @@ impl AppState {
             }
             return Err(why);
         }
+        let dest_id = native.session.clone();
         self.replace_native_tab(id, native, pane, live, crate::native_chat::ReplaceKind::Handover)?;
+        if !self.marks_read_only {
+            let _ = self.marks.set_handover_from(&dest_id, &old_title);
+            let _ = self.marks.set_parent(&dest_id, &old_session_id);
+            let _ = self.marks.set_handed_over_to(&old_session_id, &dest_id);
+            self.save_marks();
+        }
+        self.compact.pending_native_handovers.insert(
+            dest_id,
+            crate::compact_dialog::PendingNativeHandover {
+                source_id: old_session_id,
+                saved_doc: None,
+                same_tab_active_goal,
+            },
+        );
         let now = Instant::now();
         self.toast(
             if sends {
@@ -3328,12 +3345,62 @@ impl AppState {
         Ok(())
     }
 
+    /// Observes native handover destination tabs whose first prompt was just accepted by the
+    /// send gate: copies an active source goal (pausing the original's goal with a note, unless
+    /// the destination already has a goal) and settles any saved handover note.
+    fn settle_native_handover_sends(&mut self) {
+        let accepted: Vec<(u64, String)> = self
+            .native_lives
+            .iter()
+            .filter_map(|(&tab_id, live)| {
+                if !live.meter.first_send_accepted.swap(false, Ordering::AcqRel) {
+                    return None;
+                }
+                let session_id = self.tabs.get(tab_id)?.native.as_ref()?.session.clone();
+                Some((tab_id, session_id))
+            })
+            .collect();
+        for (tab_id, dest_id) in accepted {
+            let Some(pending) = self.compact.pending_native_handovers.remove(&dest_id) else {
+                continue;
+            };
+            if let (crate::source::Source::Real(roots), Some(saved)) = (&self.source, pending.saved_doc.as_deref()) {
+                claude_switch_core::compact::mark_opened(roots, saved);
+            }
+            self.copy_active_goal_on_handover(
+                &pending.source_id,
+                &dest_id,
+                Some(tab_id),
+                None,
+                pending.same_tab_active_goal.as_deref(),
+            );
+        }
+        // Drop entries for destination tabs that were closed before accepting a prompt.
+        let open_ids: std::collections::HashSet<&str> =
+            self.tabs.list.iter().filter_map(|t| t.native.as_ref().map(|n| n.session.as_str())).collect();
+        let closed: Vec<String> = self
+            .compact
+            .pending_native_handovers
+            .keys()
+            .filter(|id| !open_ids.contains(id.as_str()))
+            .cloned()
+            .collect();
+        for id in closed {
+            if let Some(pending) = self.compact.pending_native_handovers.remove(&id)
+                && let (crate::source::Source::Real(roots), Some(saved)) = (&self.source, pending.saved_doc.as_deref())
+            {
+                let _ = claude_switch_core::compact::mark_unopened(roots, saved);
+            }
+        }
+    }
+
     /// The handover point (Settings › Handovers: when and whether) for each native tab: offered
     /// once, or compacted in place, when the context passes it or the model says the conversation
     /// is full.
     pub(crate) fn check_native_points(&mut self, now: Instant) {
         self.apply_native_window_edits(now);
         self.native_lives.retain(|id, _| self.tabs.get(*id).is_some_and(|t| t.native.is_some()));
+        self.settle_native_handover_sends();
         let mut ready_handovers = Vec::new();
         for (id, live) in &self.native_lives {
             live.meter.writing.store(live.writing_summary(), Ordering::Release);

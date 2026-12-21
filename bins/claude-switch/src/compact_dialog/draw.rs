@@ -290,8 +290,9 @@ impl Compact {
         self.draw_editor(d, p, Rect::new(body.x, body.y + editor_y, body.w, (body.h - 60.0 - editor_y).max(0.0)), true);
         let row = Rect::new(body.x, footer.y - 50.0, body.w, 20.0);
         let json_w = if self.json_offered { self.draw_json_box(d, p, row) } else { 0.0 };
-        // An imported session's original is a copied file: it is never deleted.
-        if self.import.is_none() {
+        // An imported session's original is a copied file, and handovers from a native session
+        // never delete or archive the original automatically: hide the checkbox for both.
+        if self.import.is_none() && !self.session.is_native() {
             self.draw_delete_box(d, p, Rect::new(row.x, row.y, (row.w - json_w).max(0.0), row.h));
         }
         // Copy and Save as… keep the text without acting on it, and Open in… hands it to another
@@ -332,23 +333,15 @@ impl Compact {
         w + 24.0
     }
 
-    /// For native sources: "Archive the original session afterwards" (reversible archive mark,
-    /// unticked by default, applied only once delivery is verified).
-    /// For Claude sources: "Delete the original session afterwards" (Claude CLI only; native agent
-    /// handovers never delete the original).
+    /// Claude sources only: "Delete the original session afterwards" (Claude CLI only; native
+    /// agent, Desktop, OpenCode, Codex, and ChatGPT handovers keep the original).
     fn draw_delete_box(&self, d: &mut Draw<'_>, p: &mut Painter, row: Rect) {
-        let label = if self.session.is_native() {
-            let full = "Archive the original session afterwards (reversible; once delivered)  ·  Alt+D";
-            let short = "Archive the original session afterwards  ·  Alt+D";
-            if p.measure(Face::Ui, FONT, full) <= row.w - 24.0 { full.to_owned() } else { short.to_owned() }
-        } else {
-            let full = format!(
-                "{} (Recycle Bin: Claude CLI only; native agent, Desktop, OpenCode, Codex, ChatGPT keep the original)  ·  Alt+D",
-                crate::delete::CHECKBOX
-            );
-            let short = format!("{} (Claude CLI only)  ·  Alt+D", crate::delete::CHECKBOX);
-            if p.measure(Face::Ui, FONT, &full) <= row.w - 24.0 { full } else { short }
-        };
+        let full = format!(
+            "{} (Recycle Bin: Claude CLI only; native agent, Desktop, OpenCode, Codex, ChatGPT keep the original)  ·  Alt+D",
+            crate::delete::CHECKBOX
+        );
+        let short = format!("{} (Claude CLI only)  ·  Alt+D", crate::delete::CHECKBOX);
+        let label = if p.measure(Face::Ui, FONT, &full) <= row.w - 24.0 { full } else { short };
         let box_ = Rect::new(row.x, row.cy() - 8.0, 16.0, 16.0);
         let hot = d.hover == Some(Target::Dialog(DELETE_ORIGINAL));
         p.frame(

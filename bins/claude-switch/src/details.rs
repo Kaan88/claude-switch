@@ -117,6 +117,19 @@ pub fn draw(st: &mut AppState, p: &mut Painter, area: Rect) {
     if !s.is_native() && s.archived {
         facts.push(("Desktop archive", "yes".into()));
     }
+    if let Some(from) = st.marks.handover_from(&s.id) {
+        facts.push(("Handed over from", from.to_owned()));
+    }
+    if let Some(to_id) = st.marks.handed_over_to(&s.id) {
+        let to_title = st
+            .by_id
+            .get(to_id)
+            .and_then(|&i| st.sessions.get(i))
+            .map(|dest| st.title_of(dest).to_owned())
+            .or_else(|| st.marks.name(to_id).map(str::to_owned))
+            .unwrap_or_else(|| to_id.to_owned());
+        facts.push(("Handed over to", to_title));
+    }
     if let Some(topic) = st.marks.topic(&s.id) {
         facts.push(("Topic", topic.to_owned()));
     }
@@ -188,7 +201,10 @@ pub fn draw(st: &mut AppState, p: &mut Painter, area: Rect) {
         } else {
             "Open in native tab"
         };
-        let buttons = [(open_label, true, Target::OpenDefault), ("Hand over…", false, Target::HandoverSession)];
+        let mut buttons = vec![(open_label, true, Target::OpenDefault), ("Hand over…", false, Target::HandoverSession)];
+        if st.handover_archive_ready(&s) {
+            buttons.push(("Archive", false, Target::ArchiveSelected));
+        }
         let mut bx = x;
         for (label, primary, t) in buttons {
             let bw = (p.measure(Face::Semibold, 13.0, label) + 32.0).round().min(w);
@@ -227,10 +243,13 @@ pub fn draw(st: &mut AppState, p: &mut Painter, area: Rect) {
         });
         let name = st.account_name(&slug);
         let app = if app == App::Cli { "CLI" } else { "Desktop" };
-        let buttons = [
+        let mut buttons = vec![
             (format!("Open in {app} as {name}"), true, Target::OpenDefault),
             ("Open as\u{2026}".to_string(), false, Target::OpenAs),
         ];
+        if st.handover_archive_ready(&s) {
+            buttons.push(("Archive".to_string(), false, Target::ArchiveSelected));
+        }
         let mut bx = x;
         for (label, primary, t) in buttons {
             let bw = (p.measure(Face::Semibold, 13.0, &label) + 32.0).round().min(w);

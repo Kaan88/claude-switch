@@ -11,6 +11,7 @@ fn session(cwd: &Path) -> Session {
         last_prompt: String::new(),
         grouping: Default::default(),
         turn_ended: false,
+        answered: false,
         transcript_ms: 0,
         cwd: cwd.to_path_buf(),
         branch: None,

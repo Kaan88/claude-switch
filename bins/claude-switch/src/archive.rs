@@ -75,6 +75,40 @@ impl AppState {
         eligible(flags.pinned, flags.running, self.is_archived(s))
     }
 
+    /// True when `original` was handed over with a native session on either side, the destination
+    /// has really answered, and `original` is eligible for ordinary archive.
+    pub fn handover_archive_ready(&self, original: &Session) -> bool {
+        if !self.can_archive(original) {
+            return false;
+        }
+        let Some(dest_id) = self.marks.handed_over_to(&original.id) else {
+            return false;
+        };
+        if !original.is_native() && !claude_switch_core::native_lock::valid_native_id(dest_id) {
+            return false;
+        }
+        self.handover_destination_answered(dest_id)
+    }
+
+    /// True when destination `dest_id` has produced a real non-error assistant answer (checked
+    /// from the scanned session or a live native tab in this window, with zero disk I/O).
+    pub fn handover_destination_answered(&self, dest_id: &str) -> bool {
+        if let Some(&i) = self.by_id.get(dest_id)
+            && self.sessions[i].answered
+        {
+            return true;
+        }
+        if let Some(tab) = self.native_tab_of(dest_id)
+            && let Some(session) = self.native_session(tab.id)
+        {
+            return session
+                .shown()
+                .iter()
+                .any(|s| matches!(&s.kind, claude_switch_agent::shown::ShownKind::Answer(t) if !t.trim().is_empty()));
+        }
+        false
+    }
+
     pub fn toggle_archive_pick(&mut self, i: usize) -> bool {
         let Some(s) = self.sessions.get(i).filter(|s| self.filter == Filter::Archived && self.is_archived(s)) else {
             return false;

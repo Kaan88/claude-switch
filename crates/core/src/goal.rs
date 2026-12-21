@@ -255,6 +255,8 @@ pub enum Paused {
     HookStopped(String),
     /// The limit of reminders in all, across handovers, was reached.
     Total,
+    /// Copied to a handover session while leaving this session's goal intact and paused.
+    HandedOver,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -596,6 +598,21 @@ impl Goal {
         active
     }
 
+    /// Pauses an active goal because a copy was handed over to a continuation session.
+    pub fn pause_handed_over(&mut self) -> bool {
+        let active = self.active();
+        if active {
+            self.waiting = None;
+            self.status = Status::Paused(Paused::HandedOver);
+            self.hold = None;
+            self.lost = None;
+            self.unsettled = None;
+            self.backoff = None;
+            self.retry_at = None;
+        }
+        active
+    }
+
     /// The user's Resume: reminders start again from where the transcript ends now, with the
     /// counter at nought. Resume never declares an open task finished.
     pub fn resume(&mut self, end: u64, attached: Option<u64>) {
@@ -839,6 +856,7 @@ impl Goal {
             Status::Paused(Paused::Failed) => Some("the reminder could not be sent".into()),
             Status::Paused(Paused::Total) => Some("the limit of reminders across handovers was reached".into()),
             Status::Paused(Paused::HookStopped(why)) => Some(format!("a Stop hook stopped Claude: {why}")),
+            Status::Paused(Paused::HandedOver) => Some("copied to the handover session".into()),
         }
     }
 

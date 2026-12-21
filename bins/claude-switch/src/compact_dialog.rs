@@ -96,9 +96,9 @@ pub type PipeReply = std::sync::mpsc::Sender<Result<crate::handover_pipe::Outcom
 #[derive(Default)]
 pub struct Cache {
     pub(crate) launched: std::collections::HashMap<String, crate::compact_open::LaunchFollow>,
-    /// Originals of handovers into a new tab, to go to the Recycle Bin once no tab runs them any
-    /// more and the exact handover delivery and coverage are re-verified under lock.
-    pub(crate) left_deletes: Vec<crate::compact_open::LeftDelete>,
+    /// Originals of Claude-to-Claude handovers into a new tab, to go to the Recycle Bin once no
+    /// tab runs them any more.
+    pub(crate) left_deletes: Vec<(String, String, crate::auto_handover::Stamp)>,
     /// Checks of a tab's new session for being a copy to another account (`account_copy`).
     pub(crate) copy_checks: Vec<crate::account_copy::CopyCheck>,
     /// Paid summaries that could not be written. Retry the file save on exit, never the send.
@@ -130,13 +130,18 @@ pub struct Cache {
     /// Codex CLI and the ChatGPT app, probed off the window thread (`codex_open::Offers`).
     pub(crate) offers: Option<crate::codex_open::Offers>,
     pub(crate) offers_job: Option<Job<crate::codex_open::Offers>>,
-    /// Persisted `Unknown` handover receipts already surfaced to the user in this window.
-    pub(crate) warned_unknown: std::collections::HashSet<String>,
-    /// Handover receipt delivery verification running off the window thread (L11).
-    pub(crate) receipt_check_job:
-        Option<Job<std::collections::HashMap<String, claude_switch_core::handed_over::DeliveryCheck>>>,
+    /// Native destination tabs waiting for their first prompt to be accepted by the send gate so
+    /// an active goal is copied (and the original's paused) and any saved handover note settled.
+    pub(crate) pending_native_handovers: std::collections::HashMap<String, PendingNativeHandover>,
     /// Native "Open a copy" transcript duplication running off the window thread (L11).
     pub(crate) copy_job: Option<Job<Result<NativeCopyDone, String>>>,
+}
+
+pub(crate) struct PendingNativeHandover {
+    pub(crate) source_id: String,
+    pub(crate) saved_doc: Option<PathBuf>,
+    /// Active goal captured right before `continue_native_here` replaced the source tab in place.
+    pub(crate) same_tab_active_goal: Option<String>,
 }
 
 pub(crate) struct NativeCopyDone {
@@ -551,7 +556,6 @@ impl AppState {
                 PollJob::Pending => {}
             }
         }
-        changed |= self.take_handover_receipt_checks();
         changed |= self.take_native_copy_job(Instant::now());
         self.compact.retiring.retain(Job::running);
         let Some(Dialog::Compact(mut dialog)) = self.dialog.take_if(|d| matches!(d, Dialog::Compact(_))) else {
@@ -671,7 +675,7 @@ impl Compact {
             job: None,
             saving: None,
             message: None,
-            // Starts unticked for native sources (Archive); ticked for Claude CLI (Delete).
+            // Claude CLI handovers keep main's default (ticked); native sources show no delete box.
             delete_original: !is_native_source,
             more_at: None,
             open_in_at: None,
@@ -1132,15 +1136,14 @@ impl Compact {
             }
             return Ok(());
         }
-        // Native sources NEVER delete the original after handover; their checkbox archives
-        // reversibly once delivery is verified (`Cause B`). Claude-to-Claude keeps exact `main`
-        // deletion using the pre-captured source digest from the exact read (Blocker 2).
+        // Native sources never delete or archive the original automatically; Claude-to-Claude keeps
+        // main's behaviour using the pre-captured source digest from the exact read.
         let source_digest = self.data.as_ref().and_then(|d| d.source_digest().cloned());
-        let (delete_original, archive_original) = if self.session.is_native() {
-            (None, self.delete_original)
+        let delete_original = if self.session.is_native() {
+            None
         } else {
             let original = basis.filter(|_| self.delete_original).map(crate::auto_handover::Stamp::covered_to);
-            (self.delete_original.then(|| (self.name.clone(), original)), false)
+            self.delete_original.then(|| (self.name.clone(), original))
         };
         st.open_handover_when_ready(
             now,
@@ -1154,9 +1157,8 @@ impl Compact {
                 percent: None,
                 json_once: self.json_wanted(),
                 delete_original,
-                archive_original,
                 expected_marks: None,
-                coverage_basis: basis.map(|b| (b, false)),
+                coverage_basis: (!self.session.is_native()).then(|| basis.map(|b| (b, false))).flatten(),
                 source_digest,
             },
         )
@@ -1191,9 +1193,9 @@ impl Compact {
     }
 
     /// "In native agent": a new native tab in the session's folder, the handover its first message.
-    /// Handovers to or from a native session NEVER delete the original; when the source is native
-    /// and the user ticked "Archive the original session afterwards", the persisted handover
-    /// receipt archives the original reversibly once delivery is verified (`Cause B`).
+    /// Switch changes nothing about the original automatically (no archive, no deletion, no moved
+    /// pin): both sessions are linked, and the original offers a plain "Archive" action once the
+    /// destination has answered.
     fn open_in_native(&mut self, st: &mut AppState, target: Option<(String, String)>) -> Result<(), String> {
         st.verify_handover_source(self.source_tab, &self.session.id, self.source_version, self.session.is_native())?;
         if let Some(why) = st.handover_continuing(&self.session.id) {
@@ -1216,17 +1218,7 @@ impl Compact {
             self.saved = Some(saved.clone());
             self.arrived = Some(saved);
         }
-        let archive_original = self.session.is_native() && self.delete_original;
-        let source_digest = self.data.as_ref().and_then(|d| d.source_digest().cloned());
-        st.continue_in_native_target(
-            &self.session,
-            &self.preview.text,
-            target,
-            Some(&new_name),
-            self.saved.clone(),
-            archive_original,
-            source_digest,
-        )?;
+        st.continue_in_native_target(&self.session, &self.preview.text, target, Some(&new_name), self.saved.clone())?;
         if !self.session.is_native() && self.delete_original {
             st.toast(NATIVE_KEEPS.into(), Instant::now());
         }
@@ -1511,7 +1503,12 @@ impl Compact {
                     st.menu = Some((crate::state::MenuKind::HandoverMore, menu));
                 }
             }
-            DELETE_ORIGINAL if self.phase == Phase::Preview && self.choice.is_none() && self.import.is_none() => {
+            DELETE_ORIGINAL
+                if self.phase == Phase::Preview
+                    && self.choice.is_none()
+                    && self.import.is_none()
+                    && !self.session.is_native() =>
+            {
                 self.delete_original = !self.delete_original;
             }
             JSON_BOX if self.phase == Phase::Preview && self.choice.is_none() && self.json_enabled() => {
@@ -1588,7 +1585,12 @@ impl Compact {
             }
         } else if self.phase == Phase::Preview && matches!(k, KeyName::Char('a' | 'A')) && mods.alt && !mods.ctrl {
             return Some(AGENT);
-        } else if self.phase == Phase::Preview && matches!(k, KeyName::Char('d' | 'D')) && mods.alt && !mods.ctrl {
+        } else if self.phase == Phase::Preview
+            && !self.session.is_native()
+            && matches!(k, KeyName::Char('d' | 'D'))
+            && mods.alt
+            && !mods.ctrl
+        {
             return Some(DELETE_ORIGINAL);
         } else if self.phase == Phase::Preview && matches!(k, KeyName::Char('j' | 'J')) && mods.alt && !mods.ctrl {
             return self.json_enabled().then_some(JSON_BOX);
@@ -1745,6 +1747,7 @@ impl Compact {
         let pending_delivery = |saved: &PathBuf| {
             st.tabs.list.iter().any(|t| t.in_place.as_ref().is_some_and(|j| &j.saved == saved))
                 || st.compact.launched.values().any(|j| j.saved.as_ref() == Some(saved))
+                || st.compact.pending_native_handovers.values().any(|p| p.saved_doc.as_ref() == Some(saved))
         };
         if let Some(saved) = self.saved.as_ref().filter(|saved| !pending_delivery(saved)) {
             compact::mark_opened(roots, saved);

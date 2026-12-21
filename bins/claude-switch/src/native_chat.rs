@@ -96,6 +96,8 @@ pub struct Meter {
     pub(crate) writing: std::sync::atomic::AtomicBool,
     /// A requested handover is waiting for active subagents to finish.
     pub(crate) handover_waiting: std::sync::atomic::AtomicBool,
+    /// Set once the send gate accepts a prompt submission (used to copy an active goal on handover).
+    pub(crate) first_send_accepted: std::sync::atomic::AtomicBool,
     /// Rules saved by "Always" in this tab: `(kind, patterns, optional_mcp_fingerprint)` (B20).
     pub always: Mutex<Vec<PendingRule>>,
     /// Revisit the next batch even if a switch changed between approval and event delivery.
@@ -154,35 +156,36 @@ impl Meter {
     pub(crate) fn transfer_to(&self, next: &Self, kind: ReplaceKind) {
         use std::sync::atomic::Ordering;
         let Self {
-            limit,                 // carried on McpRestart; dropped on ModelSwitch/Handover (account/model specific)
-            goal,                  // carried on ModelSwitch/McpRestart (with switched reviewer); dropped on Handover
-            title_waits,           // carried on ModelSwitch/McpRestart; dropped on Handover (new session titles itself)
-            writer,                // carried on ModelSwitch/McpRestart; dropped on Handover (old session usage)
-            endpoint_changed: _,   // dropped: recomputed for the new Live's bound endpoint
-            history_changed: _,    // dropped: verified fresh by prepare_history_read
-            tokens,                // carried on ModelSwitch/McpRestart; dropped on Handover (fresh context)
-            full: _,               // dropped: re-evaluated on the new model's context window
-            idle: _,               // dropped: recomputed on the new pane's first drain
-            opened_for_switch: _,  // dropped: startup deferral flag for the replaced Preparing port
-            jobs: _,               // waited for: replacements wait while meter.jobs is true
-            writing: _,            // waited for: replacements wait while live.writing() is true
-            handover_waiting: _,   // waited for: replacements wait while live.writing() is true
-            always,                // carried defensively (keep_native_always drains beforehand)
-            rules_changed: _,      // dropped: recomputed for the replacement tab's folder & rules
-            switch,                // carried and synced onto next.session()
-            selection_invalid,     // carried and synced onto next.session()
-            opened: _,             // dropped: next holds the destination endpoint
-            destinations,          // carried when pending_switch is Some so Settings replacements invalidate it
-            switch_key,            // carried: any pending credential lookup travels with switch
-            switch_sends,          // carried on ModelSwitch/McpRestart; dropped on Handover
-            allow_mcp,             // carried (any valid switch/handover already applied them before opening)
-            compact,               // carried on ModelSwitch/McpRestart; dropped on Handover
-            session: _,            // dropped: old session is closed by reopen_file/handover_to
-            opening_keys: _,       // dropped: already protected on old session and merged into file redactor
-            idle_since,            // carried on ModelSwitch/McpRestart; dropped on Handover
-            compacted: _,          // waited for: replacements wait while live.writing()
+            limit,                  // carried on McpRestart; dropped on ModelSwitch/Handover (account/model specific)
+            goal,                   // carried on ModelSwitch/McpRestart (with switched reviewer); dropped on Handover
+            title_waits, // carried on ModelSwitch/McpRestart; dropped on Handover (new session titles itself)
+            writer,      // carried on ModelSwitch/McpRestart; dropped on Handover (old session usage)
+            endpoint_changed: _, // dropped: recomputed for the new Live's bound endpoint
+            history_changed: _, // dropped: verified fresh by prepare_history_read
+            tokens,      // carried on ModelSwitch/McpRestart; dropped on Handover (fresh context)
+            full: _,     // dropped: re-evaluated on the new model's context window
+            idle: _,     // dropped: recomputed on the new pane's first drain
+            opened_for_switch: _, // dropped: startup deferral flag for the replaced Preparing port
+            jobs: _,     // waited for: replacements wait while meter.jobs is true
+            writing: _,  // waited for: replacements wait while live.writing() is true
+            handover_waiting: _, // waited for: replacements wait while live.writing() is true
+            first_send_accepted: _, // per-session send gate signal; never carried across replacement
+            always,      // carried defensively (keep_native_always drains beforehand)
+            rules_changed: _, // dropped: recomputed for the replacement tab's folder & rules
+            switch,      // carried and synced onto next.session()
+            selection_invalid, // carried and synced onto next.session()
+            opened: _,   // dropped: next holds the destination endpoint
+            destinations, // carried when pending_switch is Some so Settings replacements invalidate it
+            switch_key,  // carried: any pending credential lookup travels with switch
+            switch_sends, // carried on ModelSwitch/McpRestart; dropped on Handover
+            allow_mcp,   // carried (any valid switch/handover already applied them before opening)
+            compact,     // carried on ModelSwitch/McpRestart; dropped on Handover
+            session: _,  // dropped: old session is closed by reopen_file/handover_to
+            opening_keys: _, // dropped: already protected on old session and merged into file redactor
+            idle_since,  // carried on ModelSwitch/McpRestart; dropped on Handover
+            compacted: _, // waited for: replacements wait while live.writing()
             compaction_outcome: _, // waited for: replacements wait while live.writing()
-            notices: _,            // carried on ModelSwitch/McpRestart via inherit_notices in native_pane_with_session
+            notices: _,  // carried on ModelSwitch/McpRestart via inherit_notices in native_pane_with_session
         } = self;
 
         // Carry pending selection and invalid-selection gate under the unified switch -> session lock order.
@@ -871,6 +874,7 @@ impl Inner {
             self.forms.clear();
             self.status_changed = true;
         }
+        self.meter.first_send_accepted.store(true, std::sync::atomic::Ordering::Release);
         self.start_turn();
         true
     }

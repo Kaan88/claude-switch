@@ -1012,6 +1012,7 @@ mod tests {
             last_prompt: String::new(),
             grouping: Default::default(),
             turn_ended: false,
+            answered: false,
             branch: None,
             bytes: 0,
             last_app: claude_switch_core::App::Cli,

@@ -565,12 +565,37 @@ fn row(
     let label = st.marks.handover_from(&s.id).map_or(location.clone(), |from| {
         if location.is_empty() { format!("From {from}") } else { format!("From {from} · {location}") }
     });
-    let label = if st.marks.handed_over_to(&s.id).is_some() {
-        if label.is_empty() { "Handed over".to_owned() } else { format!("Handed over · {label}") }
+    let label = if let Some(to_id) = st.marks.handed_over_to(&s.id) {
+        let to_name = st
+            .by_id
+            .get(to_id)
+            .and_then(|&j| st.sessions.get(j))
+            .map(|dest| st.title_of(dest).to_owned())
+            .or_else(|| st.marks.name(to_id).map(str::to_owned));
+        let prefix = match to_name {
+            Some(name) if !name.is_empty() => format!("Handed over to {name}"),
+            _ => "Handed over".to_owned(),
+        };
+        if label.is_empty() { prefix } else { format!("{prefix} · {label}") }
     } else {
         label
     };
-    p.text(Face::Ui, 11.0, x, line3, &label, pal.muted, (right - status_w - x).max(0.0));
+    let archive_w = if st.handover_archive_ready(s) {
+        let target = Target::ArchiveHandover(i);
+        let tw = p.measure(Face::Semibold, 11.0, "Archive");
+        let bw = tw + 14.0;
+        let bx = (right - status_w - bw).max(x);
+        let br = Rect::new(bx, line3 - 9.0, bw, 18.0);
+        if st.hover == Some(target) {
+            p.rbox(br, 4.0, pal.hover);
+        }
+        p.text_center(Face::Semibold, 11.0, br, "Archive", fg);
+        st.hits.push((br, target));
+        bw + 10.0
+    } else {
+        0.0
+    };
+    p.text(Face::Ui, 11.0, x, line3, &label, pal.muted, (right - status_w - archive_w - x).max(0.0));
     if archived && st.filter == Filter::Archived {
         let target = Target::ArchivePick(i);
         let checked = st.archive_picks.contains(&s.id);

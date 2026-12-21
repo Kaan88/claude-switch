@@ -652,7 +652,7 @@ fn cause_b_cleanup_never_deletes_native_and_blocker3_claude_guard_rechecks_succe
     assert!(rep.removed.is_empty(), "automatic cleanup must NEVER delete native sessions");
     assert!(orig_file.exists());
 
-    // 2. Blocker 4: Claude `stop_sequence` confirms delivery in `verify_receipt_delivery`.
+    // 2. Claude `stop_sequence` confirms delivery in `prompt_delivered`.
     let f2 = Fixture::new("ho-stop-sequence");
     let claude_succ = f2.write_session(
         B,
@@ -661,9 +661,8 @@ fn cause_b_cleanup_never_deletes_native_and_blocker3_claude_guard_rechecks_succe
             json!({"type":"assistant","uuid":"a1","timestamp":"2026-12-14T10:02:05Z","message":{"role":"assistant","stop_reason":"stop_sequence","content":[{"type":"text","text":"Done."}]}}).to_string(),
         ],
     );
-    assert_eq!(
-        verify_receipt_delivery(&claude_succ.file, &prompt_digest(handover_prompt)),
-        DeliveryCheck::Delivered,
+    assert!(
+        prompt_delivered(&claude_succ.file, &prompt_digest(handover_prompt)),
         "Claude stop_sequence must confirm handover delivery"
     );
 

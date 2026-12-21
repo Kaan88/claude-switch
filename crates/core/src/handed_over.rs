@@ -106,116 +106,6 @@ impl SourceDigest {
     }
 }
 
-/// Lifecycle state of a persisted handover receipt (`Cause B`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ReceiptState {
-    Prepared,
-    Sent,
-    Delivered,
-    Failed,
-    Unknown,
-}
-
-impl ReceiptState {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Prepared => "prepared",
-            Self::Sent => "sent",
-            Self::Delivered => "delivered",
-            Self::Failed => "failed",
-            Self::Unknown => "unknown",
-        }
-    }
-
-    pub fn parse(s: &str) -> Option<Self> {
-        match s {
-            "prepared" => Some(Self::Prepared),
-            "sent" => Some(Self::Sent),
-            "delivered" => Some(Self::Delivered),
-            "failed" => Some(Self::Failed),
-            "unknown" => Some(Self::Unknown),
-            _ => None,
-        }
-    }
-}
-
-/// Explicit source-goal snapshot captured at handover start so "had no goal" is distinguished
-/// from "had this goal" and a goal created or edited afterwards is never stolen (Blocker 6).
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum GoalSnapshot {
-    Absent,
-    Present { text: String, active: bool },
-}
-
-/// Persisted handover receipt written before launch independently of any archive/delete option,
-/// settled by one shared completion routine across live windows, second windows and restarts (`Cause B`).
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct HandoverReceipt {
-    pub state: ReceiptState,
-    pub source_id: String,
-    pub source_file: PathBuf,
-    pub source_digest: Option<SourceDigest>,
-    pub destination_id: String,
-    pub destination_file: PathBuf,
-    pub destination_is_native: bool,
-    /// SHA-256 of the handover prompt as actually persisted (after native redaction).
-    pub expected_prompt_digest: String,
-    pub goal_snapshot: GoalSnapshot,
-    pub had_pin: bool,
-    pub saved_doc: Option<PathBuf>,
-    /// Native handovers only: reversible archive mark applied ONLY once `state == Delivered`.
-    pub archive_original: bool,
-    pub earlier_handed_over_to: Option<String>,
-    pub provisional_name: Option<String>,
-}
-
-/// Result of checking a destination transcript against a receipt's expected prompt digest.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum DeliveryCheck {
-    Delivered,
-    Pending,
-    Mismatch,
-    Unreadable,
-}
-
-/// Evaluates whether `file` proves delivery of `expected_digest`.
-/// Returns `Pending` if the file does not exist yet or holds no answered exchange yet,
-/// `Delivered` if the exact expected first prompt was answered, `Mismatch` if a different prompt
-/// was answered, and `Unreadable` if `expected_digest` is empty or the file cannot be read safely.
-pub fn verify_receipt_delivery(file: &Path, expected_digest: &str) -> DeliveryCheck {
-    if expected_digest.is_empty() {
-        return DeliveryCheck::Unreadable;
-    }
-    let meta = match std::fs::symlink_metadata(file) {
-        Ok(m) => m,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return DeliveryCheck::Pending,
-        Err(_) => return DeliveryCheck::Unreadable,
-    };
-    if !meta.is_file() || is_link(&meta) || meta.len() > MAX_TRANSCRIPT {
-        return DeliveryCheck::Unreadable;
-    }
-    if meta.len() == 0 {
-        return DeliveryCheck::Pending;
-    }
-    match answered_prompt_status(file) {
-        AnsweredStatus::Answered(digest) => {
-            if digest.eq_ignore_ascii_case(expected_digest) {
-                DeliveryCheck::Delivered
-            } else {
-                DeliveryCheck::Mismatch
-            }
-        }
-        AnsweredStatus::Pending => DeliveryCheck::Pending,
-        AnsweredStatus::Unreadable => DeliveryCheck::Unreadable,
-    }
-}
-
-enum AnsweredStatus {
-    Answered(String),
-    Pending,
-    Unreadable,
-}
-
 /// The exact source transcript boundary a handover summary covered, persisted with the
 /// `handedOverTo` link so periodic cleanup only removes originals whose coverage can be shown.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -510,25 +400,14 @@ fn message_text(content: &Value) -> Option<String> {
 }
 
 fn answered_prompt(file: &Path) -> Option<String> {
-    match answered_prompt_status(file) {
-        AnsweredStatus::Answered(d) => Some(d),
-        AnsweredStatus::Pending | AnsweredStatus::Unreadable => None,
-    }
-}
-
-fn answered_prompt_status(file: &Path) -> AnsweredStatus {
-    let meta = match std::fs::symlink_metadata(file) {
-        Ok(m) => m,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return AnsweredStatus::Pending,
-        Err(_) => return AnsweredStatus::Unreadable,
-    };
+    let meta = std::fs::symlink_metadata(file).ok()?;
     if !meta.is_file() || is_link(&meta) {
-        return AnsweredStatus::Unreadable;
+        return None;
     }
-    let Ok(f) = File::open(file) else { return AnsweredStatus::Unreadable };
-    let Some(before) = Stamp::of_file(&f) else { return AnsweredStatus::Unreadable };
+    let f = File::open(file).ok()?;
+    let before = Stamp::of_file(&f)?;
     if before.size() > MAX_TRANSCRIPT {
-        return AnsweredStatus::Unreadable;
+        return None;
     }
     let mut reader = BufReader::new((&f).take(MAX_TRANSCRIPT.saturating_add(1)));
     let mut line = Vec::new();
@@ -537,14 +416,14 @@ fn answered_prompt_status(file: &Path) -> AnsweredStatus {
     let mut native_acc: Option<crate::native_history::Accumulator> = None;
     loop {
         line.clear();
-        let Ok(n) = reader.read_until(b'\n', &mut line) else { return AnsweredStatus::Unreadable };
+        let n = reader.read_until(b'\n', &mut line).ok()?;
         if n == 0 {
             break;
         }
         let line_start = total;
         total = total.saturating_add(n as u64);
         if total > MAX_TRANSCRIPT {
-            return AnsweredStatus::Unreadable;
+            return None;
         }
         if line.last() != Some(&b'\n') {
             break;
@@ -552,9 +431,9 @@ fn answered_prompt_status(file: &Path) -> AnsweredStatus {
         if line.iter().all(u8::is_ascii_whitespace) {
             continue;
         }
-        let Ok(v) = serde_json::from_slice::<Value>(&line) else { return AnsweredStatus::Unreadable };
+        let v = serde_json::from_slice::<Value>(&line).ok()?;
         if !v.is_object() {
-            return AnsweredStatus::Unreadable;
+            return None;
         }
         if native_acc.is_none() && crate::native_history::is_native_value(&v) {
             let mut acc = crate::native_history::Accumulator::new();
@@ -570,21 +449,18 @@ fn answered_prompt_status(file: &Path) -> AnsweredStatus {
         }
     }
     let same_handle = Stamp::of_file(&f) == Some(before);
-    let Ok(path_meta) = std::fs::symlink_metadata(file) else { return AnsweredStatus::Unreadable };
+    let path_meta = std::fs::symlink_metadata(file).ok()?;
     if !path_meta.is_file() || is_link(&path_meta) {
-        return AnsweredStatus::Unreadable;
+        return None;
     }
-    let Ok(reopened) = File::open(file) else { return AnsweredStatus::Unreadable };
+    let reopened = File::open(file).ok()?;
     let same_path = Stamp::of_file(&reopened) == Some(before);
     if !same_handle || !same_path || total != before.size() {
-        return AnsweredStatus::Pending;
+        return None;
     }
 
     if let Some(acc) = native_acc {
-        return match acc.finish().first_delivered_prompt() {
-            Some(d) => AnsweredStatus::Answered(d),
-            None => AnsweredStatus::Pending,
-        };
+        return acc.finish().first_delivered_prompt();
     }
 
     let mut prompt = None;
@@ -596,32 +472,30 @@ fn answered_prompt_status(file: &Path) -> AnsweredStatus {
             continue;
         }
         let content = &v["message"]["content"];
-        let Some(kind) = v["type"].as_str() else { return AnsweredStatus::Unreadable };
+        let kind = v["type"].as_str()?;
         match kind {
-            "last-prompt" if crate::records::kind(v) == crate::records::Kind::Conversation => {
-                return AnsweredStatus::Pending;
-            }
+            "last-prompt" if crate::records::kind(v) == crate::records::Kind::Conversation => return None,
             "user" if !answered => {
                 if content.as_array().is_some_and(|blocks| {
                     !blocks.is_empty() && blocks.iter().all(|block| block["type"] == "tool_result")
                 }) {
                     continue;
                 }
-                let Some(text) = message_text(content) else { return AnsweredStatus::Pending };
+                let text = message_text(content)?;
                 let leading = text.trim_start();
                 if leading.starts_with("<command-name>") {
                     if prompt.is_none() && !skipped_clear && crate::transcript::local_clear(&text) {
                         skipped_clear = true;
                         continue;
                     }
-                    return AnsweredStatus::Pending;
+                    return None;
                 }
                 if leading.is_empty() || crate::prompt_clean::internal_prefix(leading) {
                     continue;
                 }
                 if prompt.is_none() {
                     if leading.starts_with("[Request interrupted by user") {
-                        return AnsweredStatus::Pending;
+                        return None;
                     }
                     prompt = Some(prompt_digest(&crate::transcript::unwrap_pastes(
                         &text,
@@ -630,7 +504,7 @@ fn answered_prompt_status(file: &Path) -> AnsweredStatus {
                 } else if saw_error_since_prompt {
                     continue;
                 } else {
-                    return AnsweredStatus::Pending;
+                    return None;
                 }
             }
             "assistant" if prompt.is_some() && v["isCompactSummary"] != true => {
@@ -652,10 +526,7 @@ fn answered_prompt_status(file: &Path) -> AnsweredStatus {
             _ => {}
         }
     }
-    match prompt.filter(|_| answered) {
-        Some(d) => AnsweredStatus::Answered(d),
-        None => AnsweredStatus::Pending,
-    }
+    prompt.filter(|_| answered)
 }
 
 fn file_in_account_projects(file: &Path, projects_roots: &[PathBuf]) -> bool {

@@ -242,11 +242,13 @@ fn read_inner(file: &Path, stamp: Stamp, lines: &Lines) -> Option<(Session, Titl
     }
     let (mut cwd, mut branch, mut entrypoint, mut model) =
         (None::<String>, None::<String>, None::<String>, None::<String>);
+    let mut answered = false;
     for line in lines.iter().rev() {
         let needed = (!is_session || cwd.is_none()) && contains(line, b"\"cwd\"")
             || (!is_session || entrypoint.is_none()) && contains(line, b"\"entrypoint\"")
             || (!is_session || branch.is_none()) && contains(line, b"\"gitBranch\"")
-            || model.is_none() && contains(line, b"\"model\"");
+            || model.is_none() && contains(line, b"\"model\"")
+            || !answered && contains(line, b"\"assistant\"");
         if !needed {
             continue;
         }
@@ -266,13 +268,22 @@ fn read_inner(file: &Path, stamp: Stamp, lines: &Lines) -> Option<(Session, Titl
         take(&mut cwd, "cwd");
         take(&mut branch, "gitBranch");
         take(&mut entrypoint, "entrypoint");
-        if model.is_none()
-            && kind == Some("assistant")
-            && let Some(m) = v["message"]["model"].as_str().filter(|s| !s.is_empty())
-        {
-            model = Some(m.to_owned());
+        if kind == Some("assistant") {
+            if model.is_none()
+                && let Some(m) = v["message"]["model"].as_str().filter(|s| !s.is_empty())
+            {
+                model = Some(m.to_owned());
+            }
+            if !answered
+                && !flag(&v, "isApiErrorMessage")
+                && !flag(&v, "isMeta")
+                && !flag(&v, "isCompactSummary")
+                && texts(&v).iter().any(|t| !t.trim().is_empty())
+            {
+                answered = true;
+            }
         }
-        if is_session && cwd.is_some() && entrypoint.is_some() && branch.is_some() && model.is_some() {
+        if is_session && cwd.is_some() && entrypoint.is_some() && branch.is_some() && model.is_some() && answered {
             break;
         }
     }
@@ -291,6 +302,7 @@ fn read_inner(file: &Path, stamp: Stamp, lines: &Lines) -> Option<(Session, Titl
         last_prompt,
         grouping,
         turn_ended,
+        answered,
         transcript_ms,
         cwd: cwd.map(PathBuf::from).unwrap_or_default(),
         branch,
@@ -323,6 +335,7 @@ fn read_native_inner(file: &Path, f: &mut File, stamp: Stamp) -> Option<(Session
         return None;
     }
     let (last_prompt, turn_ended) = eff.last_prompt_and_turn_ended();
+    let answered = eff.first_delivered_prompt().is_some();
     let first_prompt = eff.first_prompt().map(|p| squeeze(&p, 80));
     let (title, from) = match (eff.custom_title, eff.ai_title, first_prompt) {
         (Some(t), _, _) => (squeeze(&t, 200), TitleFrom::Custom),
@@ -336,6 +349,7 @@ fn read_native_inner(file: &Path, f: &mut File, stamp: Stamp) -> Option<(Session
         last_prompt,
         grouping: Default::default(),
         turn_ended,
+        answered,
         transcript_ms,
         cwd: eff.cwd.unwrap_or_default(),
         branch: eff.branch,
