@@ -241,50 +241,46 @@ Focus for this summary: {focus}"
         let reserve = (window / 4).clamp(1, 4096) as i32;
         // Single request budget shared across cached-prefix attempt, splitting, retries and consolidation.
         let recovery_calls = std::cell::Cell::new(0u32);
-        let ask = |model: &ModelConfig,
-                   system: &str,
-                   messages: &[Message],
-                   tools: &[Tool],
-                   text: &str,
-                   retry_thin: bool| {
-            if stopped() {
-                return Err(ProviderError::RequestFailed("Stopped.".into()));
-            }
+        let ask =
+            |model: &ModelConfig, system: &str, messages: &[Message], tools: &[Tool], text: &str, retry_thin: bool| {
+                if stopped() {
+                    return Err(ProviderError::RequestFailed("Stopped.".into()));
+                }
 
-            let mut messages = clean(&redact, messages)?;
-            let system = redact.text(system);
-            let tools = clean(&redact, tools)?;
-            let model = if writer.format == crate::Format::Anthropic {
-                model.clone().with_max_tokens(Some(reserve))
-            } else {
-                model.clone()
-            };
-            for retry in [false, true] {
-                let text = if retry {
-                    format!(
-                        "{RETRY}
-{text}"
-                    )
+                let mut messages = clean(&redact, messages)?;
+                let system = redact.text(system);
+                let tools = clean(&redact, tools)?;
+                let model = if writer.format == crate::Format::Anthropic {
+                    model.clone().with_max_tokens(Some(reserve))
                 } else {
-                    text.to_owned()
+                    model.clone()
                 };
-                messages.push(Message::user().with_text(text));
-                let max_transient = if self.source.retry_transient { 1u8 } else { 0u8 };
-                let mut transient = 0u8;
-                let answer = loop {
-                    let used = recovery_calls.get();
-                    if used >= MAX_RECOVERY_REQUESTS {
-                        return Err(ProviderError::RequestFailed(TOO_LARGE.into()));
-                    }
-                    recovery_calls.set(used + 1);
-                    if let Some(flag) = &self.source.parts_started {
-                        flag.store(true, std::sync::atomic::Ordering::Release);
-                    }
-                    if stopped() || writer.summary_cancel.as_ref().is_some_and(|c| c.is_cancelled()) {
-                        return Err(ProviderError::RequestFailed("Stopped.".into()));
-                    }
-                    self.public.check_request().map_err(ProviderError::RequestFailed)?;
-                    let attempt = crate::runtime::get().block_on(async {
+                for retry in [false, true] {
+                    let text = if retry {
+                        format!(
+                            "{RETRY}
+{text}"
+                        )
+                    } else {
+                        text.to_owned()
+                    };
+                    messages.push(Message::user().with_text(text));
+                    let max_transient = if self.source.retry_transient { 1u8 } else { 0u8 };
+                    let mut transient = 0u8;
+                    let answer = loop {
+                        let used = recovery_calls.get();
+                        if used >= MAX_RECOVERY_REQUESTS {
+                            return Err(ProviderError::RequestFailed(TOO_LARGE.into()));
+                        }
+                        recovery_calls.set(used + 1);
+                        if let Some(flag) = &self.source.parts_started {
+                            flag.store(true, std::sync::atomic::Ordering::Release);
+                        }
+                        if stopped() || writer.summary_cancel.as_ref().is_some_and(|c| c.is_cancelled()) {
+                            return Err(ProviderError::RequestFailed("Stopped.".into()));
+                        }
+                        self.public.check_request().map_err(ProviderError::RequestFailed)?;
+                        let attempt = crate::runtime::get().block_on(async {
                         let complete = capture.client.provider.complete(&model, &system, &messages, &tools);
                         let (reply, usage) = if let Some(cancel) = &writer.summary_cancel {
                             tokio::select! {
@@ -300,51 +296,51 @@ Focus for this summary: {focus}"
                         }
                         Ok(reply)
                     });
-                    match attempt {
-                        Ok(reply) => break reply,
-                        Err(e)
-                            if transient < max_transient
-                                && !stopped()
-                                && !writer.summary_cancel.as_ref().is_some_and(|c| c.is_cancelled())
-                                && !super::overflow::is_provider_context_too_long(&e) =>
-                        {
-                            transient += 1;
-                            // Retry only this single outstanding request under the shared budget (B7).
-                            let cancelled = crate::runtime::get().block_on(async {
-                                let wait = tokio::time::sleep(std::time::Duration::from_millis(500));
-                                if let Some(cancel) = &writer.summary_cancel {
-                                    tokio::select! {
-                                        biased;
-                                        _ = cancel.cancelled() => true,
-                                        () = wait => false,
+                        match attempt {
+                            Ok(reply) => break reply,
+                            Err(e)
+                                if transient < max_transient
+                                    && !stopped()
+                                    && !writer.summary_cancel.as_ref().is_some_and(|c| c.is_cancelled())
+                                    && !super::overflow::is_provider_context_too_long(&e) =>
+                            {
+                                transient += 1;
+                                // Retry only this single outstanding request under the shared budget (B7).
+                                let cancelled = crate::runtime::get().block_on(async {
+                                    let wait = tokio::time::sleep(std::time::Duration::from_millis(500));
+                                    if let Some(cancel) = &writer.summary_cancel {
+                                        tokio::select! {
+                                            biased;
+                                            _ = cancel.cancelled() => true,
+                                            () = wait => false,
+                                        }
+                                    } else {
+                                        wait.await;
+                                        false
                                     }
-                                } else {
-                                    wait.await;
-                                    false
+                                });
+                                if cancelled || stopped() {
+                                    return Err(ProviderError::RequestFailed("Stopped.".into()));
                                 }
-                            });
-                            if cancelled || stopped() {
-                                return Err(ProviderError::RequestFailed("Stopped.".into()));
                             }
+                            Err(e) => return Err(e),
                         }
-                        Err(e) => return Err(e),
+                    };
+                    if answer.get_tool_request_ids().is_empty()
+                        && let Some(summary) = own_summary(&redact.debug_text(&answer.as_concat_text()))
+                    {
+                        return Ok(Some(summary));
                     }
-                };
-                if answer.get_tool_request_ids().is_empty()
-                    && let Some(summary) = own_summary(&redact.debug_text(&answer.as_concat_text()))
-                {
-                    return Ok(Some(summary));
+                    messages.pop();
+                    if retry || !retry_thin {
+                        break;
+                    }
+                    if stopped() {
+                        return Err(ProviderError::RequestFailed("Stopped.".into()));
+                    }
                 }
-                messages.pop();
-                if retry || !retry_thin {
-                    break;
-                }
-                if stopped() {
-                    return Err(ProviderError::RequestFailed("Stopped.".into()));
-                }
-            }
-            Ok(None)
-        };
+                Ok(None)
+            };
         let fits = |body: &str| message_tokens(&Message::user().with_text(body)) <= limit;
         let finish = |mut summary: Option<String>| {
             if let Some(text) = &summary {

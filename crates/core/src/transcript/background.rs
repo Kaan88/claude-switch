@@ -2023,7 +2023,7 @@ boom",
 
     #[test]
     fn b5_cliworkers_carried_launch_time_and_lookup_non_ownership() {
-        let dir = Temp::new();
+        let dir = TempDir::new("b5-cliworkers");
         let orig = dir.0.join("orig.jsonl");
         let launch_ts = "2026-12-21T10:00:00Z";
         let result_ts = "2026-12-21T10:00:05Z";
@@ -2055,15 +2055,18 @@ boom",
 
         // 2. BackgroundWatch carries the verified cliworkers launch with its original launch time.
         let mut watch = BackgroundWatch::new(&orig, 0).unwrap();
-        let work = loop {
-            match watch.step(64).unwrap() {
-                BackgroundProgress::Ready(w) => break w.expect("running carried cliworkers job"),
+        loop {
+            match watch.poll(|| false).unwrap() {
+                BackgroundProgress::Ready(w) => {
+                    assert!(w.is_some(), "expected running carried cliworkers job");
+                    break;
+                }
                 BackgroundProgress::Scanning => continue,
                 BackgroundProgress::Partial => panic!("unexpected partial"),
             }
-        };
-        let carry = work.carry();
-        let carried_entry = carry.mcp.get("k_cw1").expect("carried cliworkers task");
+        }
+        let carry = watch.carry();
+        let carried_entry = carry.monitors().mcp.get("k_cw1").expect("carried cliworkers task");
         assert!(carried_entry.worker_launch, "carried mcp__cliworkers__run must retain worker_launch");
         assert_eq!(carried_entry.start_ms, Some(expected_start_ms), "carried task must preserve launch timestamp");
 
@@ -2093,7 +2096,31 @@ boom",
         put(&succ, &format!("{}\n", succ_lines.map(|v| v.to_string()).join("\n")));
         let r_succ = Reader::open(&succ, 1 << 20).unwrap();
         let now_ms = chat::clock_ms(later_ts).unwrap();
-        let tasks = r_succ.mcp_tasks_carrying(&carry.mcp, now_ms);
+        let tasks = r_succ.mcp_tasks_with(carry.monitors(), now_ms);
+
+        let make_done_job = |id: &str, worker: Option<&str>, label: Option<&str>| crate::bridge::Job {
+            id: id.into(),
+            label: label.map(str::to_owned),
+            worker: worker.map(str::to_owned),
+            model: None,
+            effort: None,
+            effort_default: false,
+            directory: PathBuf::new(),
+            dir: dir.0.clone(),
+            state: crate::bridge::State::Done,
+            owner_gone: false,
+            started_ms: expected_start_ms as u64,
+            running_ms: Some(expected_start_ms as u64),
+            finished_ms: Some((expected_start_ms + 1_200_000) as u64),
+            last_event_ms: None,
+            last_tool: None,
+            in_flight: None,
+            waiting: None,
+            owner: Some(1),
+            child_pid: None,
+            saved_ms: now_ms as u64,
+            log: PathBuf::new(),
+        };
 
         let carried_task = tasks.iter().find(|t| t.job == "job_cw1_1-lint").expect("carried task");
         assert!(carried_task.worker_launch, "carried handover descendant keeps worker_launch");
@@ -2102,15 +2129,7 @@ boom",
             Some(expected_start_ms),
             "carried task compares against original launch time"
         );
-        let bridge_job = crate::bridge::Job {
-            id: "job_cw1_1-lint".into(),
-            status: "done".into(),
-            worker: Some("codex".into()),
-            label: Some("lint".into()),
-            started_ms: expected_start_ms as u64,
-            finished_ms: Some((expected_start_ms + 1_200_000) as u64),
-            ..Default::default()
-        };
+        let bridge_job = make_done_job("job_cw1_1-lint", Some("codex"), Some("lint"));
         assert!(
             carried_task.matches_bridge_job(&bridge_job),
             "long-running carried job must match bridge job using original launch time even after a 20m lookup"
@@ -2118,12 +2137,7 @@ boom",
 
         let foreign_task = tasks.iter().find(|t| t.job == "job_foreign_9-other").expect("observed foreign job");
         assert!(!foreign_task.worker_launch, "mere result lookup must NEVER set worker_launch");
-        let foreign_bridge_job = crate::bridge::Job {
-            id: "job_foreign_9-other".into(),
-            status: "done".into(),
-            started_ms: expected_start_ms as u64,
-            ..Default::default()
-        };
+        let foreign_bridge_job = make_done_job("job_foreign_9-other", None, None);
         assert!(
             !foreign_task.matches_bridge_job(&foreign_bridge_job),
             "unproved foreign job observed via result must NOT match for goal attribution"

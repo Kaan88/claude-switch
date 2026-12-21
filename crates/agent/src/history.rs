@@ -1125,7 +1125,8 @@ impl History {
             return;
         }
         cost.had_legacy = true;
-        for (model, usage) in cost.legacy.drain(..) {
+        let legacy = std::mem::take(&mut cost.legacy);
+        for (model, usage) in legacy {
             if let Some(usd) = crate::probe::estimate_cost(fallback_catalogue, &model, &usage) {
                 cost.nanos = cost.nanos.saturating_add((usd * 1e9).round() as u64);
                 cost.estimated = true;
