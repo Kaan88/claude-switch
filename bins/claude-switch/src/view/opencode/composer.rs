@@ -83,6 +83,7 @@ pub(super) enum ToolbarHit {
     RemovePaste(usize),
     MorePastes,
     RemovePicture(usize),
+    RemoveFile(usize),
     Attach,
     Details,
     Model,
@@ -215,6 +216,7 @@ pub(super) struct Composer {
     deferred_returns: Vec<PromptText>,
     cards: Cards,
     pictures: Vec<pictures::Chip>,
+    attached_files: Vec<std::path::PathBuf>,
     pub(super) wake: Option<crate::view::Wake>,
     pub layout: BoxLayout,
     hits: Vec<(Rect, ToolbarHit)>,
@@ -271,6 +273,7 @@ impl Composer {
             deferred_returns: Vec::new(),
             cards,
             pictures,
+            attached_files: Vec::new(),
             wake: None,
             layout: BoxLayout::default(),
             hits: Vec::new(),
@@ -307,6 +310,7 @@ impl Composer {
     pub fn clear_draft(&mut self) {
         self.deferred_returns.clear();
         self.pictures.clear();
+        self.attached_files.clear();
         self.limit_notice = None;
         self.slash.close();
         self.files.close();
@@ -1488,6 +1492,7 @@ impl Composer {
                     }
                     ToolbarHit::MorePastes => self.next_card_page(),
                     ToolbarHit::RemovePicture(i) => self.remove_picture(i),
+                    ToolbarHit::RemoveFile(i) => self.remove_file(i),
                     ToolbarHit::Attach => {
                         self.open_picker(PickerKind::Attach, status);
                         ComposerAction::Redraw
@@ -2166,27 +2171,42 @@ impl Composer {
         }
         let text = self.prompt();
         if self.native {
-            match super::slash::resolve_line_for(&text, status, true) {
-                SlashResolution::Dispatch(dispatch) => {
-                    let is_local = !matches!(dispatch, SlashDispatch::ServerCommand { .. } | SlashDispatch::Compact);
-                    if is_local || matches!(status.link, LinkState::Ready { .. }) {
-                        if matches!(dispatch, SlashDispatch::ServerCommand { .. })
-                            && let Some(error) =
-                                self.picture_issue().or_else(|| text.picture_error(status.model.as_ref(), &status.models))
-                        {
-                            self.set_notice(error);
-                            return ComposerAction::Redraw;
+            // Check local built-in commands against editor text first so they work even with
+            // attached files or pictures without treating attached paths as command arguments.
+            let editor_line = self.editor.text();
+            if editor_line.trim_start().starts_with('/') {
+                match super::slash::resolve_line_for(editor_line, status, true) {
+                    SlashResolution::Dispatch(SlashDispatch::ServerCommand { .. }) => {
+                        if matches!(status.link, LinkState::Ready { .. }) {
+                            if let Some(error) = self
+                                .picture_issue()
+                                .or_else(|| text.picture_error(status.model.as_ref(), &status.models))
+                            {
+                                self.set_notice(error);
+                                return ComposerAction::Redraw;
+                            }
+                            if let SlashResolution::Dispatch(dispatch) =
+                                super::slash::resolve_line_for(&text, status, true)
+                            {
+                                return self.apply_slash_dispatch(dispatch, status);
+                            }
                         }
-                        return self.apply_slash_dispatch(dispatch, status);
+                        return ComposerAction::Taken;
                     }
-                    return ComposerAction::Taken;
+                    SlashResolution::Dispatch(dispatch) => {
+                        let is_local = !matches!(dispatch, SlashDispatch::Compact);
+                        if is_local || matches!(status.link, LinkState::Ready { .. }) {
+                            return self.apply_slash_dispatch(dispatch, status);
+                        }
+                        return ComposerAction::Taken;
+                    }
+                    SlashResolution::Invalid(msg) => {
+                        self.slash.close();
+                        self.set_notice(msg);
+                        return ComposerAction::Redraw;
+                    }
+                    SlashResolution::NotCommand => {}
                 }
-                SlashResolution::Invalid(msg) => {
-                    self.slash.close();
-                    self.set_notice(msg);
-                    return ComposerAction::Redraw;
-                }
-                SlashResolution::NotCommand => {}
             }
         }
         if let Some(error) = self.picture_issue().or_else(|| text.picture_error(status.model.as_ref(), &status.models))

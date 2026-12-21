@@ -534,11 +534,9 @@ impl Draw<'_> {
             }
             let Chip::Path(path) = chip else { continue };
             let chip = Rect::new(x, r.y + 8.0, slot, 26.0);
-            p.rbox(chip, 6.0, self.pal.bar);
-            let name = path.file_name().and_then(|s| s.to_str()).unwrap_or("File");
-            p.text(Face::Ui, 11.5, chip.x + 7.0, chip.cy(), name, self.pal.text, (chip.w - 26.0).max(0.0));
+            let remove = draw_file_chip(p, self.pal, chip, path);
             if !chat.editor_locked() {
-                self.hit(p, Rect::new(chip.right() - 19.0, chip.y, 19.0, chip.h), "×", Control::Remove(i), false);
+                self.hit(p, remove, "×", Control::Remove(i), false);
             }
             x += slot + 6.0;
         }
@@ -1059,6 +1057,16 @@ pub(in crate::view) fn draw_effort_pill(
     } else {
         p.text(Face::Semibold, PILL_FONT, text_rect.x + 2.0, text_rect.cy(), label, ink, text_rect.w);
     }
+}
+
+/// Draws an attached file/folder path chip and returns its remove-button rectangle.
+pub(in crate::view) fn draw_file_chip(p: &mut Painter, pal: &Palette, chip: Rect, path: &std::path::Path) -> Rect {
+    p.rbox(chip, 6.0, pal.bar);
+    let name = path.file_name().and_then(|s| s.to_str()).filter(|s| !s.is_empty()).unwrap_or_else(|| {
+        path.to_str().filter(|s| !s.is_empty()).unwrap_or("File")
+    });
+    p.text(Face::Ui, 11.5, chip.x + 7.0, chip.cy(), name, pal.text, (chip.w - 26.0).max(0.0));
+    Rect::new(chip.right() - 19.0, chip.y, 19.0, chip.h)
 }
 
 /// Measures an own-command chip label and width (trying the full line, then the command name).

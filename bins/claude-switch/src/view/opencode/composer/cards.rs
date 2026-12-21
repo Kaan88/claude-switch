@@ -99,6 +99,34 @@ pub(super) struct Cards {
 }
 
 impl Cards {
+    pub(super) fn current_draft_without_files(
+        &self,
+        editor: &TextArea,
+        pictures: &[super::pictures::Chip],
+        deferred_returns: &[PromptText],
+    ) -> DraftText {
+        let text = editor.text();
+        let mut draft = self.current.expand(text, 0..text.len());
+        draft.prompt.unavailable = pictures.iter().any(super::pictures::Chip::is_unavailable);
+        draft.prompt.pictures = pictures
+            .iter()
+            .filter_map(|p| p.picture())
+            .chain(deferred_returns.iter().flat_map(|p| p.pictures.iter()))
+            .cloned()
+            .collect::<Vec<_>>()
+            .into();
+        for returned in deferred_returns {
+            draft.prompt.unavailable |= returned.unavailable;
+            if !draft.prompt.full.is_empty() {
+                draft.prompt.full.push_str("\n\n");
+            }
+            let offset = draft.len();
+            draft.prompt.full.push_str(returned);
+            draft.prompt.pastes.extend(returned.pastes.iter().map(|r| offset + r.start..offset + r.end));
+        }
+        draft
+    }
+
     pub(super) fn invalidate(&mut self) {
         self.expanded.take();
     }
@@ -204,6 +232,26 @@ impl Composer {
     fn expand_draft(&self) -> DraftText {
         let text = self.editor.text();
         let mut draft = self.cards.current.expand(text, 0..text.len());
+        let paths = crate::view::attach::paths(&self.attached_files);
+        if !paths.is_empty() {
+            if draft.prompt.full.is_empty() {
+                draft.prompt.full = paths;
+            } else if draft.prompt.full.trim_start().starts_with('/') {
+                if !draft.prompt.full.ends_with(char::is_whitespace) {
+                    draft.prompt.full.push(' ');
+                }
+                draft.prompt.full.push_str(&paths);
+            } else {
+                let shift = paths.len() + 1;
+                draft.prompt.full = format!("{paths} {}", draft.prompt.full);
+                for r in &mut draft.prompt.pastes {
+                    *r = r.start + shift..r.end + shift;
+                }
+                for r in &mut draft.shown {
+                    *r = r.start + shift..r.end + shift;
+                }
+            }
+        }
         draft.prompt.unavailable = self.pictures.iter().any(super::pictures::Chip::is_unavailable);
         draft.prompt.pictures = self
             .pictures
@@ -232,7 +280,10 @@ impl Composer {
     }
 
     pub fn text(&self) -> &str {
-        if self.deferred_returns.is_empty() && self.cards.current.bodies().next().is_none() {
+        if self.deferred_returns.is_empty()
+            && self.attached_files.is_empty()
+            && self.cards.current.bodies().next().is_none()
+        {
             return self.editor.text();
         }
         self.saved_draft()
@@ -481,26 +532,32 @@ impl Composer {
     }
 
     pub(super) fn last_page(&mut self) {
-        self.cards.page =
-            (self.cards.current.marks.len() + self.pictures.len()).saturating_sub(1) / self.cards_per_page();
+        let total = self.cards.current.marks.len() + self.pictures.len() + self.attached_files.len();
+        self.cards.page = total.saturating_sub(1) / self.cards_per_page();
     }
 
     fn cards_per_page(&self) -> usize {
-        if !self.pictures.is_empty() {
+        if !self.pictures.is_empty() || !self.attached_files.is_empty() {
             return draft_pictures::CHIPS_PER_PAGE;
         }
         ((self.layout.editor.w - 58.0) / (pasted::PASTE_CARD_W + 6.0)).floor().max(1.0) as usize
     }
 
     pub(super) fn card_height(&self) -> f32 {
-        if self.cards.current.marks.is_empty() && self.pictures.is_empty() { 0.0 } else { 46.0 }
+        if self.cards.current.marks.is_empty() && self.pictures.is_empty() && self.attached_files.is_empty() {
+            0.0
+        } else {
+            46.0
+        }
     }
 
     pub(super) fn draw_cards(&mut self, p: &mut mdshared_ui::gfx::Painter, pal: &mdshared_ui::theme::Palette) {
         use mdshared_ui::gfx::{Face, Rect};
         let per_page = self.cards_per_page();
         let count = self.cards.current.marks.len();
-        let pages = (count + self.pictures.len()).div_ceil(per_page);
+        let pic_count = self.pictures.len();
+        let total = count + pic_count + self.attached_files.len();
+        let pages = total.div_ceil(per_page);
         if pages == 0 {
             return;
         }
@@ -516,10 +573,10 @@ impl Composer {
             area.right()
         };
         let start = self.cards.page * per_page;
-        let end = (start + per_page).min(count + self.pictures.len());
+        let end = (start + per_page).min(total);
         let slot = draft_pictures::slot(right - x);
         for (i, (&at, paste)) in self.cards.current.marks.iter().enumerate().skip(start).take(per_page) {
-            let width = if self.pictures.is_empty() {
+            let width = if self.pictures.is_empty() && self.attached_files.is_empty() {
                 (right - x - 6.0).clamp(0.0, pasted::PASTE_CARD_W)
             } else {
                 draft_pictures::paste_width(right - x, slot, end - i - 1)
@@ -529,7 +586,9 @@ impl Composer {
             pasted::draw(p, pal, card, paste, true, self.hover, targets, &mut self.hits);
             x = card.right() + 6.0;
         }
-        for i in start.saturating_sub(count)..end.saturating_sub(count) {
+        let pic_start = start.saturating_sub(count).min(pic_count);
+        let pic_end = end.saturating_sub(count).min(pic_count);
+        for i in pic_start..pic_end {
             let card = Rect::new(x, area.y - 45., slot.min(65.), 42.);
             let remove = self.pictures[i].draw(self.wake.clone(), p, pal, card);
             let hit = ToolbarHit::RemovePicture(i);
@@ -537,11 +596,22 @@ impl Composer {
             self.hits.push((remove, hit));
             x = card.right() + 6.;
         }
+        let file_base = count + pic_count;
+        let file_start = start.saturating_sub(file_base).min(self.attached_files.len());
+        let file_end = end.saturating_sub(file_base).min(self.attached_files.len());
+        for i in file_start..file_end {
+            let chip = Rect::new(x, area.y - 37.0, slot, 26.0);
+            let remove = crate::view::chat::composer::draw_file_chip(p, pal, chip, &self.attached_files[i]);
+            let hit = ToolbarHit::RemoveFile(i);
+            crate::view::chat::paint::button(p, pal, remove, "×", self.hover == Some(hit), false);
+            self.hits.push((remove, hit));
+            x = chip.right() + 6.0;
+        }
     }
 
     pub(super) fn next_card_page(&mut self) -> ComposerAction {
-        self.cards.page = (self.cards.page + 1)
-            % (self.cards.current.marks.len() + self.pictures.len()).div_ceil(self.cards_per_page()).max(1);
+        let total = self.cards.current.marks.len() + self.pictures.len() + self.attached_files.len();
+        self.cards.page = (self.cards.page + 1) % total.div_ceil(self.cards_per_page()).max(1);
         ComposerAction::Redraw
     }
 }

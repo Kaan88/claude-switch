@@ -17,6 +17,7 @@ struct Browsing {
     generation: u64,
     shown: ItemId,
     draft: DraftText,
+    attached_files: Vec<std::path::PathBuf>,
 }
 
 #[derive(Default)]
@@ -43,7 +44,7 @@ impl PromptRecall {
         self.loading = None;
     }
 
-    fn reset_if_changed(&mut self, model: &Model) -> Option<DraftText> {
+    fn reset_if_changed(&mut self, model: &Model) -> Option<(DraftText, Vec<std::path::PathBuf>)> {
         if self.loading.is_some_and(|(gen_id, _)| gen_id != model.generation)
             || model.agent.is_some()
             || model.error.is_some()
@@ -51,7 +52,7 @@ impl PromptRecall {
             self.cancel_load();
         }
         if self.browsing.as_ref().is_some_and(|b| b.generation != model.generation || model.agent.is_some()) {
-            return self.browsing.take().map(|b| b.draft);
+            return self.browsing.take().map(|b| (b.draft, b.attached_files));
         }
         None
     }
@@ -150,6 +151,7 @@ impl Composer {
     fn fill_recalled_text(&mut self, text: &str, caret_at_start: bool) {
         self.deferred_returns.clear();
         self.pictures.clear();
+        self.attached_files.clear();
         self.limit_notice = None;
         self.slash.close();
         self.files.close();
@@ -158,12 +160,13 @@ impl Composer {
         self.editor.set_caret(if caret_at_start { 0 } else { self.editor.text().len() });
     }
 
-    /// Restores a previously saved draft (text, paste cards, pictures) when leaving recall.
-    fn restore_recalled_draft(&mut self, draft: DraftText) {
+    /// Restores a previously saved draft (text, paste cards, pictures, attached files) when leaving recall.
+    fn restore_recalled_draft(&mut self, draft: DraftText, attached_files: Vec<std::path::PathBuf>) {
         self.deferred_returns.clear();
         self.limit_notice = None;
         self.slash.close();
         self.files.close();
+        self.attached_files = attached_files;
         self.cards = super::cards::Cards::restore(&mut self.editor, &draft);
         self.pictures = draft.prompt.pictures.iter().map(super::pictures::Chip::restored).collect();
         if draft.prompt.unavailable {
@@ -175,15 +178,16 @@ impl Composer {
         let current = self.recall.browsing.as_ref().map(|b| b.shown);
         let Some((id, prompt)) = step(&model.items, current, up) else {
             if !up && let Some(saved) = self.recall.browsing.take() {
-                self.restore_recalled_draft(saved.draft);
+                self.restore_recalled_draft(saved.draft, saved.attached_files);
                 return true;
             }
             return false;
         };
         let prompt = prompt.to_owned();
         if self.recall.browsing.is_none() {
-            let draft = self.saved_draft().as_ref().clone();
-            self.recall.browsing = Some(Browsing { generation: model.generation, shown: id, draft });
+            let attached_files = self.attached_files.clone();
+            let draft = self.cards.current_draft_without_files(&self.editor, &self.pictures, &self.deferred_returns);
+            self.recall.browsing = Some(Browsing { generation: model.generation, shown: id, draft, attached_files });
         } else if let Some(b) = &mut self.recall.browsing {
             b.shown = id;
         }
@@ -196,8 +200,8 @@ impl Composer {
             return false;
         }
         let mut changed = false;
-        if let Some(saved) = self.recall.reset_if_changed(model) {
-            self.restore_recalled_draft(saved);
+        if let Some((saved, files)) = self.recall.reset_if_changed(model) {
+            self.restore_recalled_draft(saved, files);
             changed = true;
         }
         if focused && self.recall.loading.is_some_and(|(_, version)| version != model.earlier_version) {
@@ -214,8 +218,8 @@ impl Composer {
         if !self.native || !mods.none() || model.agent.is_some() {
             return false;
         }
-        if let Some(saved) = self.recall.reset_if_changed(model) {
-            self.restore_recalled_draft(saved);
+        if let Some((saved, files)) = self.recall.reset_if_changed(model) {
+            self.restore_recalled_draft(saved, files);
         }
         let (caret, anchor) = self.editor.caret();
         let text = self.editor.text();
@@ -225,7 +229,7 @@ impl Composer {
             KeyName::Escape => {
                 let was_loading = self.recall.loading.take().is_some();
                 if let Some(saved) = self.recall.browsing.take() {
-                    self.restore_recalled_draft(saved.draft);
+                    self.restore_recalled_draft(saved.draft, saved.attached_files);
                     return true;
                 }
                 was_loading

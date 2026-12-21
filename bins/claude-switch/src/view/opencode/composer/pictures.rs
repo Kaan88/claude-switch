@@ -217,6 +217,23 @@ impl Chip {
     }
 }
 
+fn is_picture_file(path: &Path) -> bool {
+    let Ok(meta) = path.metadata() else {
+        return false;
+    };
+    if !meta.is_file() {
+        return false;
+    }
+    let Ok(mut file) = std::fs::File::open(path) else {
+        return false;
+    };
+    let mut header = [0u8; 32];
+    let Ok(n) = file.read(&mut header) else {
+        return false;
+    };
+    matches!(image::sniff(&header[..n]), Format::Png | Format::Jpeg | Format::Gif | Format::WebP)
+}
+
 impl Composer {
     fn append_chip(&mut self, chip: Chip) {
         self.pictures.push(chip);
@@ -234,8 +251,31 @@ impl Composer {
         ComposerAction::Redraw
     }
 
+    pub(super) fn remove_file(&mut self, i: usize) -> ComposerAction {
+        if i < self.attached_files.len() {
+            self.attached_files.remove(i);
+            self.cards.invalidate();
+            self.limit_notice = None;
+        }
+        ComposerAction::Redraw
+    }
+
     pub(in crate::view::opencode) fn attach_files(&mut self, files: &[PathBuf]) {
         for path in files {
+            if self.native && !is_picture_file(path) {
+                if crate::view::attach::paths(std::slice::from_ref(path)).is_empty() {
+                    self.set_notice("A file path could not be attached.");
+                    continue;
+                }
+                if !self.attached_files.contains(path) {
+                    self.end_recall();
+                    self.attached_files.push(path.clone());
+                    self.cards.invalidate();
+                    self.last_page();
+                    self.limit_notice = None;
+                }
+                continue;
+            }
             let add = || {
                 let room = clipboard::draft_room(self.pictures.iter().map(|p| p.bytes))?;
                 let meta = path.metadata().map_err(|_| BAD_FILE)?;
@@ -258,7 +298,9 @@ impl Composer {
                 Ok(chip) => self.append_chip(chip),
                 Err(error) => {
                     self.set_notice(error);
-                    break;
+                    if !self.native {
+                        break;
+                    }
                 }
             }
         }

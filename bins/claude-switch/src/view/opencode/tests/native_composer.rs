@@ -558,3 +558,65 @@ fn native_slash_commands_with_args_choices_validation_and_attachments() {
         "custom command/skill carries attached picture"
     );
 }
+
+#[test]
+fn native_attach_distinguishes_pictures_from_files_folders_and_spaces() {
+    let scratch = crate::testing::Scratch::created("cs-native-attach");
+    let zip = scratch.join("archive.zip");
+    let spaced = scratch.join("my notes file.txt");
+    let folder = scratch.join("sub folder");
+    let png = scratch.join("photo.png");
+    std::fs::write(&zip, b"PK\x03\x04dummy zip bytes").unwrap();
+    std::fs::write(&spaced, b"hello notes").unwrap();
+    std::fs::create_dir(&folder).unwrap();
+    std::fs::write(&png, crate::view::chat::clipboard::Picture::sample_png(64).to_png().unwrap()).unwrap();
+
+    let (mut pane, port) = make_native_pane(native_status());
+    draw_at(&mut pane, 1100, 640, true);
+
+    // Attach several items at once: a picture, a .zip, a spaced filename, and a folder.
+    crate::opencode_chat_tab::ChatPane::attach_pictures(
+        &mut pane,
+        &[png.clone(), zip.clone(), spaced.clone(), folder.clone()],
+    );
+    let deadline = Instant::now() + std::time::Duration::from_secs(5);
+    while pane.composer.picture_issue().is_some() {
+        pane.drain();
+        assert!(Instant::now() < deadline, "picture should finish loading: {:?}", pane.composer.limit_notice());
+        std::thread::yield_now();
+    }
+    assert!(pane.composer.limit_notice().is_none(), "no error notice for non-image files or folders");
+
+    draw_at(&mut pane, 1100, 640, true);
+    // Picture stayed a picture; the 3 non-picture items became removable file path chips across 2 pages.
+    assert_eq!(pane.composer.prompt().pictures.len(), 1);
+    assert!(pane.composer.hit_rect(ToolbarHit::RemoveFile(2)).is_some());
+    let more = pane.composer.hit_rect(ToolbarHit::MorePastes).expect("page switcher for 4 chips");
+    let _ = click(&mut pane, more);
+    draw_at(&mut pane, 1100, 640, true);
+    assert!(pane.composer.hit_rect(ToolbarHit::RemovePicture(0)).is_some());
+    assert!(pane.composer.hit_rect(ToolbarHit::RemoveFile(0)).is_some());
+    assert!(pane.composer.hit_rect(ToolbarHit::RemoveFile(1)).is_some());
+
+    // Sending combines quoted paths (for names with spaces / folders) with draft text and picture.
+    let now = Instant::now();
+    pane.text("please check these", now);
+    pane.key(Some(&KeyName::Enter), Mods::default(), None, false, now);
+    let cmds = port.take_commands();
+    let Some(Command::Send { text, .. }) = cmds.iter().find(|c| matches!(c, Command::Send { .. })) else {
+        panic!("expected Command::Send, got {cmds:?}");
+    };
+    assert_eq!(text.pictures.len(), 1);
+    assert!(text.full.contains(&zip.display().to_string()), "zip path included: {}", text.full);
+    assert!(text.full.contains(&format!("\"{}\"", spaced.display())), "spaced path quoted: {}", text.full);
+    assert!(text.full.contains(&format!("\"{}\"", folder.display())), "spaced folder quoted: {}", text.full);
+    assert!(text.full.ends_with("please check these"), "draft text preserved: {}", text.full);
+
+    // Removing a file chip drops only that path.
+    crate::opencode_chat_tab::ChatPane::attach_pictures(&mut pane, &[zip.clone(), spaced.clone()]);
+    draw_at(&mut pane, 1100, 640, true);
+    let rm0 = pane.composer.hit_rect(ToolbarHit::RemoveFile(0)).unwrap();
+    let _ = click(&mut pane, rm0);
+    assert!(!pane.composer.prompt().full.contains("archive.zip"));
+    assert!(pane.composer.prompt().full.contains("my notes file.txt"));
+}
