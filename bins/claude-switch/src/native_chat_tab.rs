@@ -540,7 +540,11 @@ impl AppState {
         }
         tab.opencode_chat = Some(pane);
         tab.native = Some(native);
+        let next_session = live.meter.session();
         self.native_lives.insert(id, live);
+        if let Some(session) = next_session {
+            session.recheck_wake();
+        }
         self.autosave_soon(Instant::now());
         self.opencode_chat_wake()();
         Ok(())

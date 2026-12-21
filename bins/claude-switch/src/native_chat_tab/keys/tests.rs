@@ -1247,6 +1247,152 @@ fn usage_limit_while_invalid_requires_model_choice_and_respects_schedule() {
 }
 
 #[test]
+fn background_completion_wakes_once_after_model_switch_and_mcp_restart() {
+    for mode in ["switch", "mcp", "switch-after-stop", "switch-after-failure", "reopened-tab"] {
+        let say = |text: &str| fake::anthropic_turn(&[text], &[], Tokens::default());
+        let a_replies = if mode == "switch-after-failure" {
+            vec![
+                say("First."),
+                say("Title"),
+                fake::error(true, 401, "authentication_error", "Failed turn"),
+                say("Unexpected on A."),
+            ]
+        } else {
+            vec![say("Started."), say("Title"), say("Handled on A."), say("Extra A.")]
+        };
+        let b_replies = vec![say("Handled on B."), say("Extra B.")];
+        let mut f = fixture_with(&format!("bg-wake-{mode}"), a_replies, b_replies, &|_, _| {});
+        let id = f.id;
+        let pick = |f: &mut Fixture, provider: String| {
+            f.st.tabs.get_mut(id).unwrap().opencode_chat.as_mut().unwrap().pick_native_model(ModelRef {
+                provider,
+                id: "sonnet".into(),
+                variant: None,
+            });
+        };
+        let b = f.b_name.clone();
+        f.say(id, "Start work");
+        f.turn_ends(id);
+        wait(&mut f, "title settled", |f| f.st.native_session(id).is_some_and(|s| s.title().is_some()));
+        let baseline_a = f.a.model_requests().len();
+
+        let old = f.st.native_session(id).unwrap();
+        let finish = old.fake_worker("mcp-job");
+        wait(&mut f, "background job tracked", |f| {
+            f.st.native_meter(id).is_some_and(|m| m.jobs.load(std::sync::atomic::Ordering::Relaxed))
+        });
+
+        match mode {
+            "switch" => {
+                pick(&mut f, b.clone());
+                f.st.drain_opencode_chats(Instant::now());
+                assert!(
+                    std::sync::Arc::ptr_eq(&old, &f.st.native_session(id).unwrap()),
+                    "switch must wait for the background MCP job"
+                );
+                finish();
+                wait(&mut f, "switched to B after job ended", |f| {
+                    f.st.native_lives[&id].endpoint.as_ref().is_some_and(|e| e.base_url == f.b.url)
+                });
+                let deadline = Instant::now() + Duration::from_secs(4);
+                while !f.b.model_requests().iter().any(|r| r.json()["messages"].to_string().contains("REPORT_mcp-job"))
+                {
+                    assert!(Instant::now() < deadline, "B wakes automatically for the completed job");
+                    std::thread::sleep(Duration::from_millis(20));
+                    f.st.take_native_handovers();
+                    f.st.drain_opencode_chats(Instant::now());
+                }
+                f.turn_ends(id);
+                let since = Instant::now();
+                wait(&mut f, "no second wake on B", |_| since.elapsed() >= Duration::from_millis(800));
+                let b_wakes =
+                    f.b.model_requests()
+                        .iter()
+                        .filter(|r| r.json()["messages"].to_string().contains("REPORT_mcp-job"))
+                        .count();
+                assert_eq!(b_wakes, 1, "B must wake exactly once for the completed job");
+                assert_eq!(f.a.model_requests().len(), baseline_a, "A must not wake while switching to B");
+            }
+            "mcp" => {
+                std::fs::write(f.dir.join(".mcp.json"), r#"{"mcpServers":{"fixture":{"command":"stand-in"}}}"#)
+                    .unwrap();
+                let server = claude_switch_core::config::project_mcp(&f.dir).pop().unwrap();
+                let mark = server.fingerprint();
+                f.st.native_meter(id).unwrap().allow_mcp.lock().unwrap().push((server.name, mark));
+                f.st.check_native_points(Instant::now());
+                assert!(
+                    std::sync::Arc::ptr_eq(&old, &f.st.native_session(id).unwrap()),
+                    "MCP restart must wait for the background job"
+                );
+                finish();
+                wait(&mut f, "MCP restart replaced the session", |f| {
+                    f.st.native_session(id).is_some_and(|s| {
+                        !std::sync::Arc::ptr_eq(&old, &s) && s.mcp().iter().any(|m| m.name == "fixture")
+                    })
+                });
+                assert_eq!(f.a.model_requests().len(), baseline_a, "old session must not wake before MCP restart");
+                let deadline = Instant::now() + Duration::from_secs(4);
+                while !f.a.model_requests()[baseline_a..]
+                    .iter()
+                    .any(|r| r.json()["messages"].to_string().contains("REPORT_mcp-job"))
+                {
+                    assert!(Instant::now() < deadline, "restarted session wakes for the completed job");
+                    std::thread::sleep(Duration::from_millis(20));
+                    f.st.take_native_handovers();
+                    f.st.drain_opencode_chats(Instant::now());
+                }
+                f.turn_ends(id);
+                let since = Instant::now();
+                wait(&mut f, "no second wake after MCP restart", |_| since.elapsed() >= Duration::from_millis(800));
+                let wakes = f.a.model_requests()[baseline_a..]
+                    .iter()
+                    .filter(|r| r.json()["messages"].to_string().contains("REPORT_mcp-job"))
+                    .count();
+                assert_eq!(wakes, 1, "restarted session must wake exactly once");
+            }
+            "switch-after-stop" | "switch-after-failure" => {
+                if mode == "switch-after-stop" {
+                    f.st.tabs.get_mut(id).unwrap().opencode_chat.as_mut().unwrap().send_stop();
+                    f.st.drain_opencode_chats(Instant::now());
+                } else {
+                    f.say(id, "Fail turn");
+                    f.turn_ends(id);
+                    assert_eq!(f.a.model_requests().len(), baseline_a + 1, "turn must have failed without retry");
+                }
+                pick(&mut f, b.clone());
+                finish();
+                wait(&mut f, "switched to B", |f| {
+                    f.st.native_lives[&id].endpoint.as_ref().is_some_and(|e| e.base_url == f.b.url)
+                });
+                let since = Instant::now();
+                wait(&mut f, "wake delay after hold", |_| since.elapsed() >= Duration::from_millis(900));
+                assert!(
+                    f.b.model_requests().is_empty(),
+                    "{mode}: B must keep the quiet/stop hold and not wake (a_reqs={}, b_reqs={:?})",
+                    f.a.model_requests().len(),
+                    f.b.model_requests().iter().map(|r| r.json().to_string()).collect::<Vec<_>>()
+                );
+            }
+            "reopened-tab" => {
+                let native = f.st.tabs.get(id).unwrap().native.clone().unwrap();
+                let dir = f.dir.clone();
+                finish();
+                wait(&mut f, "job finished", |_| old.shells().iter().any(|s| s.ended.is_some()));
+                old.stop();
+                drop(old);
+                f.st.close_tab_now(id);
+                let reopened = f.st.open_native_agent_tab(&dir, Some(native), None).unwrap();
+                wait(&mut f, "reopened tab ready", |f| f.ready(reopened));
+                let since = Instant::now();
+                wait(&mut f, "reopened tab stays quiet", |_| since.elapsed() >= Duration::from_millis(900));
+                assert_eq!(f.a.model_requests().len(), baseline_a, "a tab truly reopened from disk must stay quiet");
+            }
+            _ => unreachable!(),
+        }
+    }
+}
+
+#[test]
 fn same_name_replacement_holds_checkpointed_prompts_and_generated_handovers() {
     use super::super::tests::{dispatch_send, stage_send};
     use crate::opencode_chat::types::{SendState, Unsent};

@@ -762,7 +762,7 @@ impl Session {
         // No wake or publication can slip between the final save and opening the file again.
         let incoming = config.api_key.clone();
         let deferred = key_loader.is_some() && incoming.is_empty();
-        let session = self
+        let (session, quiet) = self
             .switch_model(&incoming, deferred, || {
                 file.replace_writer(
                     &model,
@@ -783,6 +783,7 @@ impl Session {
                 .map_err(|e| e.to_string())
             })
             .map_err(anyhow::Error::msg)?;
+        session.inner.state.lock().unwrap().quiet = quiet;
         session.inner.bash_approvals().lock().unwrap().remembered =
             self.inner.bash_approvals().lock().unwrap().remembered.clone();
         *session.inner.unsaved.lock().unwrap() = self.inner.unsaved.lock().unwrap().clone();
@@ -1465,11 +1466,12 @@ impl Session {
         incoming: &crate::Secret,
         deferred: bool,
         open: impl FnOnce() -> Result<T, String>,
-    ) -> Result<T, String> {
+    ) -> Result<(T, bool), String> {
         let (mut state, _) = self.action_state().map_err(|e| e.to_string())?;
         if state.running || !state.asking.is_empty() {
             return Err("Wait for the turn to finish.".into());
         }
+        let quiet = state.quiet;
         let shells = &self.inner.tools.context().shells;
         let mut sealed = shells.sealed.lock().unwrap();
         self.protect_key(incoming);
@@ -1494,7 +1496,7 @@ impl Session {
         };
         *sealed = true;
         state.closed = true;
-        Ok(next)
+        Ok((next, quiet))
     }
 
     /// Keep completions for the destination while the pane writes the summary.
@@ -2048,6 +2050,13 @@ impl Session {
     /// Whether an invalidated model pick is suspending this session.
     pub fn is_selection_invalid(&self) -> bool {
         self.inner.state.lock().unwrap().selection_invalid
+    }
+
+    /// Rechecks pending background completions once a replacement session's gate is settled.
+    pub fn recheck_wake(&self) {
+        if !self.is_suspended() {
+            self.inner.wake_soon();
+        }
     }
 
     pub fn is_running(&self) -> bool {
