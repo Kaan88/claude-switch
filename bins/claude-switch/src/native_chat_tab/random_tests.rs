@@ -1042,7 +1042,7 @@ fn run_sequence_inner(
                 st.native_session(id).is_some_and(|s| !s.is_running() && s.conversation().messages().is_empty());
             *handover_held_quiet = !armed && new_empty;
             *last_session_id = cur_sid;
-        } else if handovers.iter().any(|h| *h == HandoverState::Pending)
+        } else if handovers.contains(&HandoverState::Pending)
             && st.native_lives.get(&id).is_some_and(|l| !l.writing_summary() && !l.handover_waiting)
         {
             // A pending handover stopped without opening a new session: this is only valid when
@@ -1137,15 +1137,13 @@ fn run_sequence_inner(
         {
             let probes = pool.shared.lock().unwrap().child_probe_results.clone();
             for (tag, cid, content) in probes {
-                if cid.starts_with("pr_read_") || cid.starts_with("pr_kill_") {
-                    if !content.contains("No background shell has the ID") || content.contains("BG_OUT_") {
-                        fail(
-                            &format!(
-                                "Rule 2 (isolation): child probe {tag} call {cid} accessed foreign shell: {content}"
-                            ),
-                            trace,
-                        );
-                    }
+                if (cid.starts_with("pr_read_") || cid.starts_with("pr_kill_"))
+                    && (!content.contains("No background shell has the ID") || content.contains("BG_OUT_"))
+                {
+                    fail(
+                        &format!("Rule 2 (isolation): child probe {tag} call {cid} accessed foreign shell: {content}"),
+                        trace,
+                    );
                 }
             }
         }
@@ -1199,11 +1197,11 @@ fn run_sequence_inner(
             (0..n_events).map(|_| EventKind::Send).collect() // placeholder length; chosen dynamically below
         }
     };
-    let use_override = matches!(events.first(), Some(_)) && fault.is_some();
+    let use_override = !events.is_empty() && fault.is_some();
 
-    for step in 0..events.len() {
+    for (step, &preset_ev) in events.iter().enumerate() {
         let ev = if use_override {
-            events[step]
+            preset_ev
         } else {
             let mut choices = vec![
                 EventKind::Send,
@@ -1244,7 +1242,7 @@ fn run_sequence_inner(
                 choices.push(EventKind::PermissionOrFormAnswer);
                 choices.push(EventKind::PermissionOrFormAnswer);
             }
-            if handovers.iter().any(|h| *h == HandoverState::Pending) {
+            if handovers.contains(&HandoverState::Pending) {
                 choices.push(EventKind::HandoverCancel);
             }
             if st.native_session(id).is_some_and(|s| s.staged().is_some()) {
@@ -1887,7 +1885,7 @@ fn run_sequence_inner(
                         session.send("ILLEGAL_POST_STOP_WAKE");
                     }
                 }
-                let pending_manual_handover = handovers.iter().any(|h| *h == HandoverState::Pending);
+                let pending_manual_handover = handovers.contains(&HandoverState::Pending);
                 let sid_before_obs = last_session_id.clone();
                 let obs_until = Instant::now() + SILENCE_OBSERVE;
                 while Instant::now() < obs_until {
@@ -1975,11 +1973,7 @@ fn run_sequence_inner(
                 }
                 // Prompts still unsent in `outgoing` on a plain tab close without reopen-unsent carry
                 // stay tracked accurately: pass `saved_draft`/`saved_unsent` on AppExitAndRestart.
-                let (reopen_draft, reopen_unsent) = if ev == EventKind::AppExitAndRestart {
-                    (saved_draft.clone(), saved_unsent.clone())
-                } else {
-                    (saved_draft.clone(), saved_unsent.clone())
-                };
+                let (reopen_draft, reopen_unsent) = (saved_draft.clone(), saved_unsent.clone());
                 if let Some(session) = st.native_session(id) {
                     // Only prompts that were NEVER written to history AND not in held_unsent (e.g.
                     // mid-stream cancelled by close) may become StoppedByUser. Already-saved prompts stay Active!
@@ -2289,7 +2283,7 @@ fn run_sequence_inner(
 
     // Rule 5 final check: every requested handover must have ended as Started, Cancelled, or Refused
     // — ZERO Pending (silently dropped) handovers allowed.
-    if handovers.iter().any(|h| *h == HandoverState::Pending) {
+    if handovers.contains(&HandoverState::Pending) {
         fail(
             &format!("Rule 5: requested handover was silently dropped (still Pending at rest): {handovers:?}"),
             &trace,

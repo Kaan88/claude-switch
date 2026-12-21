@@ -906,6 +906,11 @@ impl Shells {
             .unwrap_or_else(|| format!("[{note} Full command log location: {path}]"))
     }
 
+    /// Ends everything that still runs.
+    pub fn end_all(&self) {
+        self.end_all_for(None);
+    }
+
     /// Ends everything that still runs (or only entries owned by `owner` when scoped to a child).
     pub fn end_all_for(&self, owner: Option<&str>) {
         let running: Vec<_> = self
