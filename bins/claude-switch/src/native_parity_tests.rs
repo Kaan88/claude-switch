@@ -3255,3 +3255,149 @@ fn step2_l11_opening_40mb_native_history_does_not_hold_window_thread() {
     assert!(st.native_session(tab_id).is_some(), "40 MB history loaded into live session");
     st.close_tab_now(tab_id);
 }
+
+/// Helper subprocess entry point for `step3_two_process_lock_blocks_closed_native_move`:
+/// acquires a real OS exclusive lock on `CS_TEST_LOCK_FILE`, signals `CS_TEST_LOCK_READY`, and
+/// holds the lock until stdin closes.
+#[test]
+#[ignore]
+fn step3_child_hold_native_lock() {
+    use std::io::Read as _;
+    let Ok(target) = std::env::var("CS_TEST_LOCK_FILE") else { return };
+    let Ok(ready) = std::env::var("CS_TEST_LOCK_READY") else { return };
+    let _lock = claude_switch_agent::history::LockedWriter::acquire_strict(Path::new(&target))
+        .expect("child process acquires exclusive OS lock");
+    std::fs::write(&ready, "LOCKED").unwrap();
+    let mut buf = [0u8; 16];
+    let _ = std::io::stdin().read(&mut buf);
+}
+
+/// Step 3 (Blocker 6): Two real OS processes competing for the native writer lock — while a child
+/// process holds the exclusive OS lock, closed-session Move refuses without changing marks or
+/// opening a tab; once the child process releases the lock, Move succeeds.
+#[test]
+fn step3_two_process_lock_blocks_closed_native_move() {
+    use std::process::{Command, Stdio};
+
+    let (scratch, roots, mut st) = real_app("cs-step3-two-proc-lock");
+    let dir_a = scratch.join("folder-a");
+    let dir_b = scratch.join("folder-b");
+    std::fs::create_dir_all(&dir_a).unwrap();
+    std::fs::create_dir_all(&dir_b).unwrap();
+    let ep = config::Endpoint {
+        name: "LockGW".into(),
+        base_url: "http://127.0.0.1:19601".into(),
+        format: config::NativeFormat::Anthropic,
+        models: vec![config::NativeModel { id: "test-model".into(), ..Default::default() }],
+        ..Default::default()
+    };
+    st.config.native_agent.endpoints.push(ep.clone());
+    let id = "ses_s3_two_proc";
+    let file =
+        write_production_native_transcript_for(&roots, &dir_a, id, &[("In A", "Reply A")], "test-model", Some(&ep));
+    rescan(&mut st);
+
+    let ready = scratch.join("child-locked.flag");
+    let exe = std::env::current_exe().expect("test binary path");
+    let mut child = Command::new(&exe)
+        .args(["--ignored", "--exact", "native_parity_tests::step3_child_hold_native_lock", "--nocapture"])
+        .env("CS_TEST_LOCK_FILE", &file)
+        .env("CS_TEST_LOCK_READY", &ready)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn lock-holding child process");
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !ready.exists() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(15));
+    }
+    assert!(ready.exists(), "child process did not signal lock acquisition in time");
+
+    // While the second OS process holds the lock, Move MUST refuse!
+    st.continue_in_folder(Instant::now(), id, &dir_b);
+    st.drain_native_open_jobs();
+    assert!(st.tabs.list.is_empty(), "two-process lock must refuse closed move without opening a tab");
+    assert_eq!(st.marks.folder(id), None, "refused move must not write folder mark");
+    assert_eq!(st.sessions[st.by_id[id]].cwd, dir_a);
+
+    // Release lock by closing child stdin and waiting for child exit.
+    drop(child.stdin.take());
+    let status = child.wait().expect("wait for lock child");
+    assert!(status.success(), "lock child exited abnormally: {status:?}");
+
+    // Now Move succeeds with exclusive ownership!
+    st.continue_in_folder(Instant::now(), id, &dir_b);
+    st.drain_native_open_jobs();
+    let moved_tab = st.native_tab_of(id).expect("move succeeds once second process exits");
+    assert_eq!(moved_tab.folder.as_deref(), Some(dir_b.as_path()));
+    assert_eq!(st.marks.folder(id), Some(dir_b.to_string_lossy().as_ref()));
+    let moved_id = moved_tab.id;
+    st.close_tab_now(moved_id);
+}
+
+/// Step 3 (Blockers 5 & 6): Moving an open native tab refuses when no real OS exclusive lock is
+/// held (`drop_lock_for_test`), saves marks FIRST and restores marks + leaves the original tab
+/// and live writer 100% intact if `reopen_file` fails, and succeeds via `replace_native_tab`.
+#[test]
+fn step3_blocker5_blocker6_open_move_requires_real_lock_and_restores_marks_on_reopen_failure() {
+    use std::sync::atomic::Ordering;
+
+    let (scratch, roots, mut st) = real_app("cs-step3-b5-b6");
+    let dir_a = scratch.join("folder-a");
+    let dir_b = scratch.join("folder-b");
+    std::fs::create_dir_all(&dir_a).unwrap();
+    std::fs::create_dir_all(&dir_b).unwrap();
+    let ep = config::Endpoint {
+        name: "MoveGW".into(),
+        base_url: "http://127.0.0.1:19602".into(),
+        format: config::NativeFormat::Anthropic,
+        models: vec![config::NativeModel { id: "test-model".into(), ..Default::default() }],
+        ..Default::default()
+    };
+    st.config.native_agent.endpoints.push(ep.clone());
+    let id = "ses_s3_open_move";
+    write_production_native_transcript_for(&roots, &dir_a, id, &[("Hello A", "Reply A")], "test-model", Some(&ep));
+    rescan(&mut st);
+
+    let tab_id = st.open_native_session_sync(&dir_a, id.into(), Some("test-model".into())).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !st.native_meter(tab_id).is_some_and(|m| m.idle.load(Ordering::Relaxed)) && Instant::now() < deadline {
+        st.drain_opencode_chats(Instant::now());
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    st.tabs.get_mut(tab_id).unwrap().opencode_chat.as_mut().unwrap().text(Instant::now(), "Keep draft on rollback");
+    let old_session = st.native_session(tab_id).expect("live session");
+    assert!(old_session.has_exclusive_lock());
+
+    // 1. Blocker 5: Simulate `reopen_file` failure AFTER mark save -> mark is restored on disk
+    //    AND the old tab + draft + live exclusive writer stay 100% untouched!
+    old_session.fail_reopen_for_test(true);
+    st.move_open_native_tab(Instant::now(), tab_id, &dir_b);
+    old_session.fail_reopen_for_test(false);
+    assert_eq!(st.tabs.get(tab_id).unwrap().folder.as_deref(), Some(dir_a.as_path()));
+    assert_eq!(st.marks.folder(id), None, "in-memory mark must be restored after reopen failure");
+    assert_eq!(
+        claude_switch_core::marks::Marks::load(&roots).unwrap().folder(id),
+        None,
+        "on-disk mark must be restored after reopen failure"
+    );
+    assert!(old_session.writer_status().is_ok(), "old session writer must NEVER be closed on failed move");
+    assert!(old_session.has_exclusive_lock(), "old session must still hold its exclusive lock");
+    assert_eq!(
+        st.tabs.get(tab_id).unwrap().opencode_chat.as_ref().and_then(|p| p.draft()).map(|d| d.prompt.full),
+        Some("Keep draft on rollback".to_owned())
+    );
+
+    // 2. Blocker 6: Simulate unsupported-lock filesystem (`_lock: None` inside Writer::Active) ->
+    //    `move_open_native_tab` MUST refuse BEFORE changing marks or touching the pane!
+    old_session.drop_lock_for_test();
+    assert!(!old_session.has_exclusive_lock());
+    assert!(old_session.writer_status().is_ok(), "writer_status alone still looks Active without OS lock");
+    st.move_open_native_tab(Instant::now(), tab_id, &dir_b);
+    assert_eq!(st.tabs.get(tab_id).unwrap().folder.as_deref(), Some(dir_a.as_path()));
+    assert_eq!(st.marks.folder(id), None, "unsupported-lock move must refuse before mutating marks");
+
+    st.close_tab_now(tab_id);
+}

@@ -767,6 +767,19 @@ impl History {
         matches!(&self.state.lock().unwrap().writer, Writer::Active(w) if w.has_lock())
     }
 
+    /// Simulates an unsupported-lock filesystem (`Writer::Active` with `_lock: None`) for tests.
+    #[cfg(any(test, feature = "fake"))]
+    pub fn drop_lock_for_test(&self) {
+        if let Writer::Active(w) = &mut self.state.lock().unwrap().writer {
+            w._lock = None;
+        }
+    }
+
+    #[cfg(any(test, feature = "fake"))]
+    pub fn fail_reopen_for_test(&self, fail: bool) {
+        *self.broken.lock().unwrap() = fail.then(|| "reopen".into());
+    }
+
     /// Reads the conversation, opening read-only if another writer owns the file. Only the
     /// writer may create the file or separate a line cut short by a crash from the next record.
     pub fn open(
@@ -995,6 +1008,10 @@ impl History {
     ) -> anyhow::Result<T> {
         let mut old = self.state.lock().unwrap();
         old.writer.check()?;
+        #[cfg(any(test, feature = "fake"))]
+        if self.broken.lock().unwrap().as_deref() == Some("reopen") {
+            return Err(anyhow::anyhow!("simulated reopen failure"));
+        }
         let Writer::Active(writer) = &old.writer else { unreachable!() };
         let expected =
             old.end.as_ref().ok_or_else(moved)?.with_metadata(&mut File::open(&self.path)?)?.ok_or_else(moved)?;

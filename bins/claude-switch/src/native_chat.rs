@@ -139,6 +139,8 @@ pub(crate) enum ReplaceKind {
     ModelSwitch { reviewer: Option<Box<claude_switch_agent::Config>> },
     /// Same-endpoint, same-model restart after `/mcp allow`.
     McpRestart,
+    /// Moving an open native tab to another working folder (drops folder-scoped pending grants).
+    FolderMove { folder: std::path::PathBuf },
     /// Handover into a new session on the same tab.
     Handover,
 }
@@ -214,8 +216,14 @@ impl Meter {
             }
         }
 
-        next.always.lock().unwrap().append(&mut *always.lock().unwrap());
-        *next.allow_mcp.lock().unwrap() = std::mem::take(&mut *allow_mcp.lock().unwrap());
+        if !matches!(kind, ReplaceKind::FolderMove { .. }) {
+            next.always.lock().unwrap().append(&mut *always.lock().unwrap());
+            *next.allow_mcp.lock().unwrap() = std::mem::take(&mut *allow_mcp.lock().unwrap());
+        } else {
+            // Folder-scoped pending approvals never travel into a different working folder.
+            always.lock().unwrap().clear();
+            allow_mcp.lock().unwrap().clear();
+        }
 
         match kind {
             ReplaceKind::ModelSwitch { reviewer } => {
@@ -233,7 +241,7 @@ impl Meter {
                 *next.idle_since.lock().unwrap() = *idle_since.lock().unwrap();
                 next.compact.store(compact.load(Ordering::Relaxed), Ordering::Relaxed);
             }
-            ReplaceKind::McpRestart => {
+            ReplaceKind::McpRestart | ReplaceKind::FolderMove { .. } => {
                 *next.limit.lock().unwrap() = std::mem::take(&mut *limit.lock().unwrap());
                 if let Some(mut g) = goal.lock().unwrap().take() {
                     g.switched(None);

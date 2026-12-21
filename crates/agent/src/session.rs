@@ -1596,6 +1596,21 @@ impl Session {
         self.inner.file.as_ref().is_some_and(|h| h.has_exclusive_lock())
     }
 
+    /// Simulates an unsupported-lock filesystem (`Writer::Active` without an OS lock) for tests.
+    #[cfg(any(test, feature = "fake"))]
+    pub fn drop_lock_for_test(&self) {
+        if let Some(h) = &self.inner.file {
+            h.drop_lock_for_test();
+        }
+    }
+
+    #[cfg(any(test, feature = "fake"))]
+    pub fn fail_reopen_for_test(&self, fail: bool) {
+        if let Some(h) = &self.inner.file {
+            h.fail_reopen_for_test(fail);
+        }
+    }
+
     /// The session's background shells, oldest first.
     pub fn shells(&self) -> Vec<crate::tools::shells::ShellInfo> {
         self.inner.tools.context().shells.list()

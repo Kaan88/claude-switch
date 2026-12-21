@@ -56,7 +56,12 @@ fn session_for_tab(
         return Ok(preview);
     }
     match previous {
-        Some(previous) => previous.reopen_file(config, wake, key_loader).map_err(|e| e.to_string()),
+        Some(previous) => {
+            if strict_lock && !previous.has_exclusive_lock() {
+                return Err("Exclusive file locking is required for this operation and could not be acquired.".into());
+            }
+            previous.reopen_file(config, wake, key_loader).map_err(|e| e.to_string())
+        }
         None => match file {
             Some(path) if !create || strict_lock => claude_switch_agent::Session::open_tab_existing(
                 native.session.clone(),
@@ -643,6 +648,10 @@ impl AppState {
         kind: crate::native_chat::ReplaceKind,
     ) -> Result<(), String> {
         let recheck_wake = !matches!(kind, crate::native_chat::ReplaceKind::Handover);
+        let moved_folder = match &kind {
+            crate::native_chat::ReplaceKind::FolderMove { folder } => Some(folder.clone()),
+            _ => None,
+        };
         if let Some(old_live) = self.native_lives.remove(&id) {
             let Live {
                 meter: old_meter,    // transferred exhaustively via Meter::transfer_to
@@ -665,6 +674,11 @@ impl AppState {
         let tab = self.tabs.get_mut(id).ok_or("The tab was closed.")?;
         if let Some(side) = tab.opencode_chat.as_mut().and_then(|old| old.take_side_question()) {
             pane.restore_side_question(side);
+        }
+        if let Some(folder) = moved_folder {
+            tab.label = crate::opencode_tab::label(&folder);
+            tab.native_folder_id = claude_switch_core::config::permission_folder_key(&folder);
+            tab.folder = Some(folder);
         }
         tab.opencode_chat = Some(pane);
         tab.native = Some(native);
@@ -2764,9 +2778,25 @@ impl AppState {
                 "Session marks are read-only right now; cannot persist the folder change.".into(),
             );
         }
+        // Save the mark FIRST (Step 3); if strict exclusive open fails, restore the old mark so
+        // nothing is left moved without an exclusive writer.
+        let old_marks = self.marks.clone();
+        let moved_marks = if old_folder != target_folder {
+            let file_for_marks = exact_file
+                .clone()
+                .or_else(|| self.by_id.get(id).map(|&i| self.sessions[i].file.clone()))
+                .unwrap_or_default();
+            let origin = self.marks.native_origin(id).unwrap_or(old_folder).to_owned();
+            if !self.edit_marks(|st| st.marks.move_native(id, &file_for_marks, &origin, target_folder)) {
+                return;
+            }
+            true
+        } else {
+            false
+        };
         let tab_id = match self.open_native_session_on_mode(
             target_folder,
-            exact_file.clone(),
+            exact_file,
             id.to_owned(),
             endpoint,
             model,
@@ -2775,18 +2805,15 @@ impl AppState {
             false,
         ) {
             Ok(tab_id) => tab_id,
-            Err(why) => return self.error("The session was not moved", why),
-        };
-        if old_folder != target_folder {
-            let file_for_marks = exact_file
-                .or_else(|| self.native_session(tab_id).and_then(|s| s.history_path()))
-                .or_else(|| self.by_id.get(id).map(|&i| self.sessions[i].file.clone()))
-                .unwrap_or_default();
-            let origin = self.marks.native_origin(id).unwrap_or(old_folder).to_owned();
-            if !self.edit_marks(|st| st.marks.move_native(id, &file_for_marks, &origin, target_folder)) {
-                self.close_tab_now(tab_id);
-                return;
+            Err(why) => {
+                if moved_marks {
+                    self.marks = old_marks;
+                    self.save_marks();
+                }
+                return self.error("The session was not moved", why);
             }
+        };
+        if moved_marks {
             if let Some(&idx) = self.by_id.get(id) {
                 self.sessions[idx].cwd = target_folder.to_path_buf();
                 self.all_groups = claude_switch_core::sessions::group_by_folder(&self.sessions);
@@ -2794,6 +2821,7 @@ impl AppState {
             }
             self.autosave_soon(now);
         }
+        let _ = tab_id;
     }
 
     /// The `/sessions` picker of native tab `tab_id` chose `target`, or a new session (`None`): a
@@ -3477,11 +3505,11 @@ impl AppState {
         false
     }
 
-    /// Moves an open native tab to `folder`, keeping its conversation history and always staying
-    /// a native tab (`Cause C`, Blockers 7–10, B8, B9). The old pane and its exclusive writer stay
-    /// 100% live until the replacement has atomically taken the exclusive writer via `reopen_file`
-    /// and loaded the history; folder-specific tab permissions (`edits`, `auto`, `network`) and
-    /// in-memory folder approvals NEVER travel into the destination.
+    /// Moves an open native tab to `folder` (Blockers 5, 6, 7): only while completely idle and
+    /// holding a real OS exclusive lock; saves the mark FIRST, then swaps through
+    /// [`Self::replace_native_tab`] (`ReplaceKind::FolderMove`). If replacement fails, `reopen_file`
+    /// never closes the old writer, so restoring the saved mark leaves the old tab, pane, draft,
+    /// side question, and live writer 100% untouched.
     pub(crate) fn move_open_native_tab(&mut self, now: Instant, tab_id: u64, folder: &Path) {
         if !self.source.is_demo() && !folder.is_dir() {
             return self.warn("Folder not found", folder.display().to_string());
@@ -3490,6 +3518,7 @@ impl AppState {
         if live.writing()
             || !live.meter.idle.load(Ordering::Relaxed)
             || live.meter.jobs.load(Ordering::Relaxed)
+            || !live.meter.session_at_rest()
             || self.model_switch_blocked(tab_id, live)
             || self.native_tab_has_background_work(tab_id)
         {
@@ -3516,7 +3545,22 @@ impl AppState {
                 "Multiple native transcripts share this session id. Nothing was moved.".into(),
             );
         }
+        let old_session = self.native_session(tab_id);
         let exact_file = if let crate::source::Source::Real(roots) = &self.source {
+            let Some(session) = &old_session else {
+                return self.warn(
+                    "Wait for the tab to finish opening",
+                    "Finish opening this session before changing the working folder.".into(),
+                );
+            };
+            // Blocker 6: require a REAL OS exclusive lock (never the unsupported-FS fallback).
+            if !session.has_exclusive_lock() {
+                return self.error(
+                    "Could not change folder",
+                    "Exclusive file locking is not active on this session; cannot move without exclusive ownership."
+                        .into(),
+                );
+            }
             let (ambiguous, partial) = claude_switch_core::sessions::ambiguous_native_ids(roots);
             if partial || ambiguous.contains(&native.session.to_ascii_lowercase()) {
                 return self.warn(
@@ -3525,14 +3569,18 @@ impl AppState {
                         .into(),
                 );
             }
-            match locate_exact_native_file(roots, &native.session) {
-                Ok(found) => found,
-                Err(why) => return self.warn("Could not change folder", why),
+            if let Err(why) = session.prepare_history_read() {
+                return self.error("Could not change folder", why);
+            }
+            // Blocker 4: always use the live session's exact `History::path()`, never rebuild.
+            match session.history_path() {
+                Some(path) => Some(path),
+                None => return self.error("Could not change folder", "This session has no history file.".into()),
             }
         } else {
             None
         };
-        // Validate endpoint identity and full client config BEFORE touching anything (Blocker 8, 12).
+        // Validate endpoint identity and full client config BEFORE touching marks or writer.
         if !self.source.is_demo() {
             let endpoint = match self.bound_endpoint(&self.native_lives[&tab_id]).cloned() {
                 Ok(e) => e,
@@ -3542,18 +3590,11 @@ impl AppState {
                 return self.error("Could not change folder", why);
             }
         }
-        let old_session = self.native_session(tab_id);
-        if let Some(session) = &old_session
-            && let Err(why) = session.prepare_history_read()
-        {
-            return self.error("Could not change folder", why);
-        }
 
         // Clear folder-specific tab permissions so folder A's grants NEVER travel to folder B (B9).
         let next_native = NativeTab { edits: false, auto: false, network: false, ..native.clone() };
         let origin = self.marks.native_origin(&native.session).unwrap_or(&old_folder).to_owned();
-        // Read draft/unsent/handover NON-DESTRUCTIVELY: old pane and live stay 100% alive until
-        // replacement succeeds with exclusive writer and loaded history (Blocker 8).
+        // Read draft/unsent/handover NON-DESTRUCTIVELY while the old pane stays live.
         let (draft, unsent, handover) = {
             let tab = self.tabs.get(tab_id).unwrap();
             let draft = tab.opencode_chat.as_ref().and_then(|p| p.draft());
@@ -3562,14 +3603,27 @@ impl AppState {
             (draft, unsent, handover)
         };
 
-        // Transfer exclusive writer atomically via `previous = old_session.as_deref()` (zero lock
-        // gap; old pane, draft, side question, and writer remain untouched if replacement fails!).
-        let built = self.native_pane_full(
+        // Blocker 5: save the mark FIRST before touching the writer or tab. If mark persistence
+        // fails, neither the tab nor its writer was touched at all!
+        let old_marks = self.marks.clone();
+        let saved_mark = if let Some(file) = &exact_file {
+            if !self.edit_marks(|st| st.marks.move_native(&next_native.session, file, &origin, folder)) {
+                return;
+            }
+            true
+        } else {
+            false
+        };
+
+        // Transfer exclusive writer atomically via `previous = old_session.as_deref()`.
+        // `History::replace_writer` closes `old.writer` ONLY AFTER the replacement succeeds; on
+        // failure, restore the mark and leave the old tab + writer 100% untouched.
+        let built = self.native_pane_full_mode(
             folder,
-            exact_file.clone(),
+            exact_file,
             &next_native,
-            draft.clone(),
-            unsent.clone(),
+            draft,
+            unsent,
             handover,
             None,
             old_session.as_deref(),
@@ -3577,77 +3631,35 @@ impl AppState {
             true,
             true,
             false,
+            false,
         );
         match built {
-            Ok((mut pane, new_live)) => {
-                // Persist the folder move in marks ONLY now that replacement holds the exclusive
-                // writer and has loaded the history.
-                if let crate::source::Source::Real(roots) = &self.source {
-                    let file = exact_file.clone().unwrap_or_else(|| {
-                        claude_switch_core::config::native_history(roots, &origin, &next_native.session)
-                    });
-                    if !self.edit_marks(|st| st.marks.move_native(&next_native.session, &file, &origin, folder)) {
-                        // Marks save failed after writer transfer: transfer writer right back to
-                        // `old_folder` atomically with zero lock gap so the tab remains writable.
-                        let new_session = new_live.meter.session();
-                        if let Ok((mut back_pane, back_live)) = self.native_pane_full(
-                            &old_folder,
-                            exact_file,
-                            &native,
-                            draft,
-                            unsent,
-                            handover,
-                            None,
-                            new_session.as_deref(),
-                            None,
-                            true,
-                            true,
-                            false,
-                        ) {
-                            let side = self
-                                .tabs
-                                .get_mut(tab_id)
-                                .and_then(|t| t.opencode_chat.as_mut())
-                                .and_then(|p| p.take_side_question());
-                            if let Some(side) = side {
-                                back_pane.restore_side_question(side);
-                            }
-                            if let Some(tab) = self.tabs.get_mut(tab_id) {
-                                tab.opencode_chat = Some(back_pane);
-                            }
-                            self.native_lives.insert(tab_id, back_live);
-                        }
-                        drop((pane, new_live));
-                        return;
+            Ok((pane, new_live)) => {
+                if let Err(why) = self.replace_native_tab(
+                    tab_id,
+                    next_native.clone(),
+                    pane,
+                    new_live,
+                    crate::native_chat::ReplaceKind::FolderMove { folder: folder.to_path_buf() },
+                ) {
+                    if saved_mark {
+                        self.marks = old_marks;
+                        self.save_marks();
                     }
+                    return self.error("Could not reopen in the new folder", why);
                 }
-                let side = self
-                    .tabs
-                    .get_mut(tab_id)
-                    .and_then(|t| t.opencode_chat.as_mut())
-                    .and_then(|p| p.take_side_question());
-                if let Some(side) = side {
-                    pane.restore_side_question(side);
-                }
-                if let Some(tab) = self.tabs.get_mut(tab_id) {
-                    tab.folder = Some(folder.to_path_buf());
-                    tab.label = crate::opencode_tab::label(folder);
-                    tab.native = Some(next_native.clone());
-                    tab.opencode_chat = Some(pane);
-                }
-                self.native_lives.insert(tab_id, new_live);
                 if let Some(&i) = self.by_id.get(&next_native.session) {
                     self.sessions[i].cwd = folder.to_path_buf();
                     self.all_groups = claude_switch_core::sessions::group_by_folder(&self.sessions);
                     self.rebuild_view();
                 }
-                self.autosave_soon(now);
-                self.opencode_chat_wake()();
                 self.toast(format!("Continued in {}", claude_switch_core::sessions::folder_name(folder)), now);
             }
             Err(why) => {
-                // Replacement failed before any swap or mark edit: old pane, draft, side question,
-                // and writer are still live and untouched (Blocker 8)!
+                if saved_mark {
+                    self.marks = old_marks;
+                    self.save_marks();
+                }
                 self.error("Could not reopen in the new folder", why);
             }
         }
