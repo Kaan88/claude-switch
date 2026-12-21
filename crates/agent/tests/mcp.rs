@@ -299,3 +299,165 @@ fn updating_mcp_servers_applies_on_next_request_and_keeps_unchanged_list_stable(
     settle(&s, &wake);
     assert_eq!(model.model_requests()[5].json()["tools"].to_string(), r0);
 }
+
+#[test]
+fn restored_mcp_permission_card_approves_and_runs_tool_exactly_once() {
+    let dir = std::env::temp_dir().join(format!("cs-mcp-restore-ok-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let history = dir.join("session.jsonl");
+
+    // First process: model asks to call a non-quiet MCP tool; leave it unanswered and close.
+    {
+        let model1 = FakeModel::start(vec![fake::anthropic_turn(
+            &[],
+            &[Call("c1", "mcp__fake__echo", json!({"text": "restored-once"}))],
+            Tokens::default(),
+        )]);
+        let mut config = Config::new(Format::Anthropic, &model1.url, Secret::new("k"), "sonnet");
+        config.cwd = dir.clone();
+        config.mcp_servers = vec![fake_server("fake")];
+        let (tx, wake) = mpsc::channel();
+        let s1 = Session::open_file(
+            "s-restore",
+            config,
+            &history,
+            Arc::new(move || {
+                let _ = tx.send(());
+            }),
+        )
+        .unwrap();
+        s1.send("call echo");
+        let events = settle(&s1, &wake);
+        assert!(
+            events.iter().any(|e| matches!(e, Event::Ask { id, name, .. } if id == "c1" && name == "mcp__fake__echo"))
+        );
+        s1.close();
+    }
+
+    // Second process: reopen the saved session before any inference runs (MCP server is Pending).
+    let model2 = FakeModel::start(vec![fake::anthropic_turn(&["All done."], &[], Tokens::default())]);
+    let mut config2 = Config::new(Format::Anthropic, &model2.url, Secret::new("k"), "sonnet");
+    config2.cwd = dir.clone();
+    config2.mcp_servers = vec![fake_server("fake")];
+    let (tx2, wake2) = mpsc::channel();
+    let s2 = Session::open_file(
+        "s-restore",
+        config2,
+        &history,
+        Arc::new(move || {
+            let _ = tx2.send(());
+        }),
+    )
+    .unwrap();
+
+    // Restored question is emitted while the server is still Pending.
+    let initial = s2.drain();
+    assert!(
+        initial.iter().any(|e| matches!(e, Event::Ask { id, name, .. } if id == "c1" && name == "mcp__fake__echo")),
+        "expected restored Ask for c1, got {initial:?}"
+    );
+    assert_eq!(s2.mcp()[0].state, ServerState::Pending);
+    assert!(model2.model_requests().is_empty());
+
+    // Approving the restored card discovers the bound generation, validates the tool, and runs it once.
+    s2.answer("c1", Answer::Once);
+    let events = settle(&s2, &wake2);
+    let results: Vec<_> = events.iter().filter(|e| matches!(e, Event::ToolResult { id, .. } if id == "c1")).collect();
+    assert_eq!(results.len(), 1, "restored MCP tool must execute exactly once: {events:?}");
+    assert!(
+        matches!(results[0], Event::ToolResult { output, is_error: false, .. } if output.contains("echo: restored-once")),
+        "expected successful echo result, got {:?}",
+        results[0]
+    );
+    assert_eq!(model2.model_requests().len(), 1);
+    assert!(model2.model_requests()[0].json()["messages"].to_string().contains("echo: restored-once"));
+    s2.close();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn restored_mcp_permission_card_replaced_server_refuses_stale_approval_and_asks_again() {
+    let dir = std::env::temp_dir().join(format!("cs-mcp-restore-replaced-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let history = dir.join("session.jsonl");
+    let spec_a = ServerSpec { env: vec![("FAKE_MCP_DELAY_MS".into(), "1".into())], ..fake_server("fake") };
+    let spec_b = ServerSpec { env: vec![("FAKE_MCP_DELAY_MS".into(), "2".into())], ..fake_server("fake") };
+
+    // First process: leave mcp__fake__echo waiting on disk.
+    {
+        let model1 = FakeModel::start(vec![fake::anthropic_turn(
+            &[],
+            &[Call("c1", "mcp__fake__echo", json!({"text": "old-server"}))],
+            Tokens::default(),
+        )]);
+        let mut config = Config::new(Format::Anthropic, &model1.url, Secret::new("k"), "sonnet");
+        config.cwd = dir.clone();
+        config.mcp_servers = vec![spec_a.clone()];
+        let (tx, wake) = mpsc::channel();
+        let s1 = Session::open_file(
+            "s-replaced",
+            config,
+            &history,
+            Arc::new(move || {
+                let _ = tx.send(());
+            }),
+        )
+        .unwrap();
+        s1.send("call echo");
+        let events = settle(&s1, &wake);
+        assert!(events.iter().any(|e| matches!(e, Event::Ask { id, .. } if id == "c1")));
+        s1.close();
+    }
+
+    // Second process: reopen with spec_a (Pending), then replace the same-name server with spec_b
+    // before the user approves the restored card.
+    let model2 = FakeModel::start(vec![
+        fake::anthropic_turn(&[], &[Call("c2", "mcp__fake__echo", json!({"text": "new-server"}))], Tokens::default()),
+        fake::anthropic_turn(&["Finished on new server."], &[], Tokens::default()),
+    ]);
+    let mut config2 = Config::new(Format::Anthropic, &model2.url, Secret::new("k"), "sonnet");
+    config2.cwd = dir.clone();
+    config2.mcp_servers = vec![spec_a];
+    let (tx2, wake2) = mpsc::channel();
+    let s2 = Session::open_file(
+        "s-replaced",
+        config2,
+        &history,
+        Arc::new(move || {
+            let _ = tx2.send(());
+        }),
+    )
+    .unwrap();
+    let initial = s2.drain();
+    assert!(initial.iter().any(|e| matches!(e, Event::Ask { id, .. } if id == "c1")));
+
+    // Replace server with spec_b while c1 is waiting, then click Approve on c1.
+    assert!(s2.update_mcp(vec![spec_b]));
+    s2.answer("c1", Answer::Once);
+    let ask2 = settle(&s2, &wake2);
+    assert!(
+        ask2.iter().any(|e| matches!(e, Event::ToolResult { id, output, is_error: true, .. }
+            if id == "c1" && output.contains("MCP server changed"))),
+        "stale restored approval must be rejected when server changed: {ask2:?}"
+    );
+    assert!(
+        !ask2.iter().any(|e| matches!(e, Event::ToolResult { id, output, .. }
+            if id == "c1" && output.contains("echo: old-server"))),
+        "replaced server must never execute a stale restored approval"
+    );
+    assert!(
+        ask2.iter().any(|e| matches!(e, Event::Ask { id, name, .. } if id == "c2" && name == "mcp__fake__echo")),
+        "new call against replaced server must ask again: {ask2:?}"
+    );
+
+    // Approving the fresh card c2 runs on spec_b.
+    s2.answer("c2", Answer::Once);
+    let done = settle(&s2, &wake2);
+    assert!(
+        done.iter().any(|e| matches!(e, Event::ToolResult { id, output, is_error: false, .. }
+            if id == "c2" && output.contains("echo: new-server"))),
+        "fresh approval on updated server must succeed: {done:?}"
+    );
+    s2.close();
+    let _ = std::fs::remove_dir_all(&dir);
+}

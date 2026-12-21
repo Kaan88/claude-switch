@@ -1316,6 +1316,9 @@ impl Session {
             let mut approvals = tools.cx.bash_approvals.as_ref().unwrap().lock().unwrap();
             let mut reasons = ask_reasons.lock().unwrap();
             for ask in &asks {
+                if ask.name.starts_with(crate::mcp::PREFIX) {
+                    let _ = tools.bind_pending_mcp_if_missing(&ask.id, &ask.name);
+                }
                 if ask.name == crate::tools::bash::NAME
                     && let Ok(scope) = crate::bash_approval::Scope::new_at(&config.cwd, &rules, rev, &ask.input)
                 {

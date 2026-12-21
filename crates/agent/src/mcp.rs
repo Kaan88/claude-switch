@@ -169,14 +169,37 @@ struct Server {
 pub(crate) struct OfferedServer {
     pub(crate) generation: u64,
     pub(crate) spec: ServerSpec,
+    pub(crate) state: ServerState,
     client: Option<Arc<Connection>>,
     tools: Vec<Tool>,
     instructions: Option<String>,
 }
 
 impl OfferedServer {
-    pub(crate) fn tool_name<'a>(&self, session_name: &'a str) -> Option<&'a str> {
+    fn from_server(s: &Server) -> Self {
+        Self {
+            generation: s.generation,
+            spec: s.spec.clone(),
+            state: s.state.clone(),
+            client: s.client.clone(),
+            tools: s.tools.clone(),
+            instructions: s.instructions.clone(),
+        }
+    }
+
+    pub(crate) fn is_pending(&self) -> bool {
+        matches!(self.state, ServerState::Pending)
+    }
+
+    /// Parses the tool portion when `session_name` carries this server's `mcp__<clean>__` prefix,
+    /// without requiring tool discovery to have run yet.
+    pub(crate) fn prefix_tool_name<'a>(&self, session_name: &'a str) -> Option<&'a str> {
         let rest = session_name.strip_prefix(PREFIX)?.strip_prefix(&clean(&self.spec.name))?.strip_prefix("__")?;
+        (!rest.is_empty()).then_some(rest)
+    }
+
+    pub(crate) fn tool_name<'a>(&self, session_name: &'a str) -> Option<&'a str> {
+        let rest = self.prefix_tool_name(session_name)?;
         self.tools.iter().any(|t| t.name == rest).then_some(rest)
     }
 
@@ -429,16 +452,71 @@ impl Mcp {
         let servers = self.servers.lock().unwrap();
         let mut by_name: Vec<&Server> = servers.iter().collect();
         by_name.sort_by(|a, b| a.spec.name.cmp(&b.spec.name));
-        by_name
-            .into_iter()
-            .map(|s| OfferedServer {
-                generation: s.generation,
-                spec: s.spec.clone(),
-                client: s.client.clone(),
-                tools: s.tools.clone(),
-                instructions: s.instructions.clone(),
-            })
-            .collect()
+        by_name.into_iter().map(OfferedServer::from_server).collect()
+    }
+
+    /// Matches `session_name` to an already-discovered server tool first, or else to a configured
+    /// `Pending` (not yet discovered) server whose prefix matches `session_name`. Distinguishes an
+    /// undiscovered server from one that was removed, replaced, or discovered without that tool.
+    pub(crate) fn match_configured(&self, session_name: &str) -> Option<OfferedServer> {
+        let snap = self.snapshot();
+        if let Some(discovered) = snap.iter().find(|s| s.tool_name(session_name).is_some()) {
+            return Some(discovered.clone());
+        }
+        snap.into_iter()
+            .filter(|s| s.is_pending() && s.prefix_tool_name(session_name).is_some())
+            .max_by_key(|s| clean(&s.spec.name).len())
+    }
+
+    /// Discovers tools for one exact `(generation, spec)` bound before the first inference (e.g.
+    /// a restored permission card). Never starts or falls back to a newly configured replacement.
+    async fn discover_generation(&self, generation: u64, spec: &ServerSpec) -> Result<OfferedServer, String> {
+        let _guard = self.start_lock.lock().await;
+        {
+            let servers = self.servers.lock().unwrap();
+            let Some(s) = servers.iter().find(|s| s.generation == generation && s.spec == *spec) else {
+                return Err(format!("The MCP server {} was changed since this call was requested.", spec.name));
+            };
+            match &s.state {
+                ServerState::Ready { .. } => return Ok(OfferedServer::from_server(s)),
+                ServerState::Failed(why) => {
+                    return Err(format!("The MCP server {} failed to start: {why}", spec.name));
+                }
+                ServerState::Pending => {}
+            }
+        }
+        let result = tokio::time::timeout(START_LIMIT, connect(spec, &self.cwd, &self.session, &self.env_remove)).await;
+        let result = match result {
+            Ok(r) => r,
+            Err(_) => Err(format!("did not start in {} seconds", START_LIMIT.as_secs())),
+        };
+        let out = {
+            let mut servers = self.servers.lock().unwrap();
+            let Some(s) = servers.iter_mut().find(|s| s.generation == generation && s.spec == *spec) else {
+                drop(result);
+                return Err(format!("The MCP server {} was changed while starting.", spec.name));
+            };
+            if s.client.is_some() {
+                drop(result);
+                Ok(OfferedServer::from_server(s))
+            } else {
+                match result {
+                    Ok((client, tools, instructions)) => {
+                        s.state = ServerState::Ready { tools: tools.len() };
+                        s.instructions = instructions;
+                        s.client = Some(client);
+                        s.tools = tools;
+                        Ok(OfferedServer::from_server(s))
+                    }
+                    Err(why) => {
+                        s.state = ServerState::Failed(why.clone());
+                        Err(format!("The MCP server {} failed to start: {why}", spec.name))
+                    }
+                }
+            }
+        };
+        self.changed();
+        out
     }
 
     /// True when the exact offered server generation and spec are still active in this session.
@@ -484,7 +562,8 @@ impl Mcp {
     }
 
     /// Calls `name` (a session name) bound to a specific [`OfferedServer`] from the inference that
-    /// requested it, using its offered connection and never routing to a replaced server.
+    /// requested it (or from a restored permission card bound before discovery), using its exact
+    /// generation and never routing to a replaced server.
     pub(crate) async fn call_bound(
         &self,
         bound: &OfferedServer,
@@ -494,12 +573,24 @@ impl Mcp {
         shells: Option<&Arc<Shells>>,
         session: &crate::store::Loaded,
     ) -> CallToolResult {
-        let Some(tool) = bound.tool_name(name).map(str::to_owned) else {
+        let resolved;
+        let active = if bound.is_pending() {
+            match self.discover_generation(bound.generation, &bound.spec).await {
+                Ok(server) => {
+                    resolved = server;
+                    &resolved
+                }
+                Err(e) => return CallToolResult::error(vec![ContentBlock::text(e)]),
+            }
+        } else {
+            bound
+        };
+        let Some(tool) = active.tool_name(name).map(str::to_owned) else {
             return CallToolResult::error(vec![ContentBlock::text(format!("No MCP tool named {name}."))]);
         };
-        let server = bound.spec.name.clone();
-        let patience = bound.spec.patience;
-        let jobs = bound.spec.jobs && bound.tools.iter().any(|t| t.name == RESULT);
+        let server = active.spec.name.clone();
+        let patience = active.spec.patience;
+        let jobs = active.spec.jobs && active.tools.iter().any(|t| t.name == RESULT);
         let input = serde_json::Value::Object(arguments.clone().unwrap_or_default());
         if jobs
             && tool == RESULT
@@ -508,10 +599,10 @@ impl Mcp {
         {
             return CallToolResult::success(vec![ContentBlock::text(answer)]);
         }
-        let client = if let Some(c) = bound.client.as_ref().filter(|c| c.alive()) {
+        let client = if let Some(c) = active.client.as_ref().filter(|c| c.alive()) {
             c.clone()
         } else {
-            match self.connection_for(bound.generation, &bound.spec).await {
+            match self.connection_for(active.generation, &active.spec).await {
                 Ok(c) => c,
                 Err(e) => return CallToolResult::error(vec![ContentBlock::text(e)]),
             }
@@ -519,8 +610,8 @@ impl Mcp {
         self.call_on_connection(client, server, tool, patience, jobs, arguments, input, call_id, shells).await
     }
 
-    /// Calls `name` (a session name) with `arguments` against the current snapshot (used only when
-    /// resuming a restored approval from disk before any inference has run in this process).
+    /// Calls `name` (a session name) with `arguments` against the current configured server (used
+    /// only when resuming a restored approval from disk before any inference has run in this process).
     pub(crate) async fn call(
         &self,
         name: &str,
@@ -529,8 +620,7 @@ impl Mcp {
         shells: Option<&Arc<Shells>>,
         session: &crate::store::Loaded,
     ) -> CallToolResult {
-        let bound = self.snapshot().into_iter().find(|s| s.tool_name(name).is_some());
-        let Some(bound) = bound else {
+        let Some(bound) = self.match_configured(name) else {
             return CallToolResult::error(vec![ContentBlock::text(format!("No MCP tool named {name}."))]);
         };
         self.call_bound(&bound, name, arguments, call_id, shells, session).await

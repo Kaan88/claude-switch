@@ -710,7 +710,7 @@ impl Tools {
             let offered = if snap.version > 0 {
                 snap.mcp.into_iter().find(|s| s.tool_name(call_name).is_some())
             } else {
-                mcp.snapshot().into_iter().find(|s| s.tool_name(call_name).is_some())
+                mcp.match_configured(call_name)
             };
             let quiet =
                 offered.as_ref().is_some_and(|s| s.is_quiet(call_name) && mcp.is_current(s.generation, &s.spec));
@@ -736,7 +736,7 @@ impl Tools {
             });
         }
         let mcp = self.mcp.as_ref()?;
-        let offered = mcp.snapshot().into_iter().find(|s| s.tool_name(call_name).is_some());
+        let offered = mcp.match_configured(call_name);
         let identity = offered.as_ref().map(|s| McpOffer {
             server: s.spec.name.clone(),
             fingerprint: s.spec.fingerprint(),
