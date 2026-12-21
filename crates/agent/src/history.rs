@@ -594,16 +594,22 @@ impl History {
         if target.exists() {
             return Err(io::Error::new(io::ErrorKind::AlreadyExists, "The copy destination already exists."));
         }
-        let mut src = File::open(source)?;
+        // Read source ONCE into a single stable snapshot so conversation replay and endpoint/usage
+        // metadata come from the exact same bytes (Section 5: copy consistency).
+        let meta = std::fs::symlink_metadata(source)?;
+        if !meta.is_file() || meta.file_type().is_symlink() {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "The source transcript is not a regular file."));
+        }
+        let snapshot = std::fs::read(source)?;
         let mut work = Vec::new();
         let mut users = 0;
         let mut calls = [0; 4];
         let mut digest = ring::digest::Context::new(&ring::digest::SHA256);
-        let loaded = read(&mut src, &mut work, &mut users, &mut calls, &mut digest, source, false)?;
+        let mut cursor = std::io::Cursor::new(snapshot.as_slice());
+        let loaded = read(&mut cursor, &mut work, &mut users, &mut calls, &mut digest, source, false)?;
 
-        // Read coherent `(model, endpoint, endpoint_id)` and per-message usage from the single
-        // typed `native_history` reader (Cause A, Blocker 11, L4).
-        let eff = claude_switch_core::native_history::read_file(source)?;
+        // Read coherent `(model, endpoint, endpoint_id)` and per-message usage from the SAME snapshot.
+        let eff = claude_switch_core::native_history::read(std::io::Cursor::new(snapshot.as_slice()), || false)?;
         let model = eff.latest_endpoint.model.clone().unwrap_or_else(|| fallback_model.unwrap_or_default().to_owned());
         let endpoint_name = eff.latest_endpoint.endpoint.clone();
         let endpoint_id = eff.latest_endpoint.endpoint_id.clone();
@@ -695,7 +701,7 @@ impl History {
             output.sync_all()
         })();
         drop(output);
-        let result = result.and_then(|()| std::fs::hard_link(&temporary, target));
+        let result = result.and_then(|()| publish_new_file(&temporary, target, std::fs::hard_link));
         let _ = std::fs::remove_file(temporary);
         result
     }
@@ -1036,6 +1042,27 @@ impl History {
         self.endpoint_name = name;
         self.endpoint_id = id;
         self
+    }
+
+    /// Persists an explicit service/model selection independently of whether the next turn
+    /// succeeds, fails with an API error, or is undone (Section 5).
+    pub(crate) fn record_endpoint_selection(&self) -> io::Result<()> {
+        if self.writer_status().is_err() {
+            return Ok(());
+        }
+        let mut record = json!({
+            "type": OWN_TYPE,
+            "op": "endpoint-selected",
+            "sessionId": self.session_id,
+            "model": self.model,
+        });
+        if let Some(name) = &self.endpoint_name {
+            record["nativeEndpoint"] = json!(name);
+        }
+        if let Some(id) = &self.endpoint_id {
+            record["nativeEndpointId"] = json!(id);
+        }
+        self.write(&mut self.state.lock().unwrap(), record, false)
     }
 
     /// Whether the notice `key` was shown in this session before.
@@ -1611,10 +1638,55 @@ fn torn(line: &[u8]) -> bool {
     !std::str::from_utf8(line).is_ok_and(|text| serde_json::from_str::<serde::de::IgnoredAny>(text).is_ok())
 }
 
+fn hard_link_unsupported(err: &io::Error) -> bool {
+    if matches!(err.kind(), io::ErrorKind::Unsupported | io::ErrorKind::PermissionDenied) {
+        return true;
+    }
+    #[cfg(unix)]
+    if matches!(err.raw_os_error(), Some(libc::EXDEV | libc::EOPNOTSUPP | libc::ENOSYS | libc::EPERM | libc::EMLINK)) {
+        return true;
+    }
+    #[cfg(windows)]
+    if matches!(err.raw_os_error(), Some(1 | 17 | 50)) {
+        // ERROR_INVALID_FUNCTION (1), ERROR_NOT_SAME_DEVICE (17), ERROR_NOT_SUPPORTED (50)
+        return true;
+    }
+    false
+}
+
+/// Publishes `temporary` to `target` without ever overwriting an existing file: prefers
+/// `hard_link`, falling back to exclusive creation (`create_new(true)`) + copy + `sync_all` when
+/// the filesystem lacks hard-link support (Section 5: copy publication).
+fn publish_new_file(
+    temporary: &Path,
+    target: &Path,
+    link: impl FnOnce(&Path, &Path) -> io::Result<()>,
+) -> io::Result<()> {
+    match link(temporary, target) {
+        Ok(()) => Ok(()),
+        Err(err) if err.kind() == io::ErrorKind::AlreadyExists => Err(err),
+        Err(err) if hard_link_unsupported(&err) => {
+            let mut dst = OpenOptions::new().write(true).create_new(true).open(target)?;
+            let copied = (|| -> io::Result<()> {
+                let mut src = File::open(temporary)?;
+                io::copy(&mut src, &mut dst)?;
+                dst.sync_all()
+            })();
+            if let Err(copy_err) = copied {
+                drop(dst);
+                let _ = std::fs::remove_file(target);
+                return Err(copy_err);
+            }
+            Ok(())
+        }
+        Err(err) => Err(err),
+    }
+}
+
 /// Reads the visible conversation and records whether replay omitted any unreadable work. Sums
 /// all it read into `digest` and takes the call budget from the file's newest record of it.
-fn read(
-    file: &mut File,
+fn read<R: Read + Seek>(
+    file: &mut R,
     work: &mut Vec<Record>,
     users: &mut u64,
     calls: &mut [u32; 4],
@@ -1676,6 +1748,9 @@ fn read(
         if record["type"] == OWN_TYPE && record["op"] == "initial-environment" {
             environment =
                 record["date"].as_str().map(|date| (date.to_owned(), record["branch"].as_str().map(str::to_owned)));
+            continue;
+        }
+        if record["type"] == OWN_TYPE && record["op"] == "endpoint-selected" {
             continue;
         }
         if record["type"] == "native-budget"
@@ -2428,6 +2503,112 @@ mod admission_tests {
         // L4: strict lock acquisition refuses unsupported locking instead of falling back.
         let err = LockedWriter::acquire_mode(&dst, |_| Err(io::ErrorKind::Unsupported.into()), false);
         assert!(err.is_err(), "strict lock acquisition must refuse unsupported locking");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn step5_publish_new_file_falls_back_safely_when_hard_links_unsupported() {
+        let dir = std::env::temp_dir().join(format!("cs-publish-fallback-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let tmp = dir.join(".copy.tmp");
+        let target = dir.join("copy.jsonl");
+        std::fs::write(&tmp, "{\"ok\":true}\n").unwrap();
+
+        // Simulate filesystem where `hard_link` returns `Unsupported`: exclusive-create fallback succeeds!
+        publish_new_file(&tmp, &target, |_, _| Err(io::Error::new(io::ErrorKind::Unsupported, "no hard links")))
+            .expect("exclusive-create fallback should succeed when hard links are missing");
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "{\"ok\":true}\n");
+
+        // Refuses to overwrite an existing destination even on the fallback path!
+        let err =
+            publish_new_file(&tmp, &target, |_, _| Err(io::Error::new(io::ErrorKind::Unsupported, "no hard links")))
+                .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::AlreadyExists);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn step5_endpoint_survives_api_error_and_recomputes_or_persists_across_undo() {
+        let dir = std::env::temp_dir().join(format!("cs-ep-undo-err-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("ses_ep.jsonl");
+
+        // 1. Turn 1 on EP1 (`model-1`), then explicit switch to EP2 (`model-2`) + API error ->
+        //    reopening MUST select EP2, NOT old EP1!
+        let (h1, _) = History::open(&path, "ses_ep", &dir, "model-1", Default::default()).unwrap();
+        let h1 = h1.with_endpoint(Some("EP1".into()), Some("fp-1".into()));
+        h1.message(&Message::user().with_id("u1").with_text("First"), None).unwrap();
+        h1.message(&Message::assistant().with_id("a1").with_text("Reply 1"), None).unwrap();
+        let h2 = h1
+            .replace_writer("model-2", &dir, Some("EP2".into()), Some("fp-2".into()), Default::default(), |h, _| Ok(h))
+            .unwrap();
+        h2.record_endpoint_selection().unwrap();
+        h2.message(&Message::user().with_id("u2").with_text("Second"), None).unwrap();
+        // Simulate an API error record on EP2:
+        let err_msg = Message::assistant().with_id("a2").with_text("Service unavailable");
+        h2.message(&err_msg, None).unwrap();
+        // Also verify undo of u2 keeps explicit selected EP2!
+        h2.cut("u2").unwrap();
+        drop(h2);
+
+        let eff = claude_switch_core::native_history::read_file(&path).unwrap();
+        assert_eq!(eff.latest_endpoint.endpoint.as_deref(), Some("EP2"));
+        assert_eq!(eff.latest_endpoint.endpoint_id.as_deref(), Some("fp-2"));
+        assert_eq!(eff.latest_endpoint.model.as_deref(), Some("model-2"));
+
+        // 2. Without an explicit `endpoint-selected` op (e.g. older file with EP1 then EP2, then
+        //    EP2 undone via `cut`), `latest_endpoint` recomputes back to surviving EP1!
+        let path2 = dir.join("ses_ep_legacy_cut.jsonl");
+        let (hl1, _) = History::open(&path2, "ses_ep2", &dir, "model-1", Default::default()).unwrap();
+        let hl1 = hl1.with_endpoint(Some("EP1".into()), Some("fp-1".into()));
+        hl1.message(&Message::user().with_id("u1").with_text("First"), None).unwrap();
+        hl1.message(&Message::assistant().with_id("a1").with_text("Reply 1"), None).unwrap();
+        let hl2 = hl1
+            .replace_writer("model-2", &dir, Some("EP2".into()), Some("fp-2".into()), Default::default(), |h, _| Ok(h))
+            .unwrap();
+        // Deliberately do NOT call record_endpoint_selection: simulate pre-Step-5 file where EP2 turn is undone.
+        hl2.message(&Message::user().with_id("u2").with_text("Second"), None).unwrap();
+        hl2.message(&Message::assistant().with_id("a2").with_text("Reply 2"), None).unwrap();
+        hl2.cut("u2").unwrap();
+        drop(hl2);
+
+        let eff2 = claude_switch_core::native_history::read_file(&path2).unwrap();
+        assert_eq!(
+            eff2.latest_endpoint.endpoint.as_deref(),
+            Some("EP1"),
+            "cut without explicit switch rolls back to surviving EP1"
+        );
+        assert_eq!(eff2.latest_endpoint.endpoint_id.as_deref(), Some("fp-1"));
+        assert_eq!(eff2.latest_endpoint.model.as_deref(), Some("model-1"));
+
+        // 3. Even an `isApiErrorMessage: true` assistant record updates `latest_endpoint` on read!
+        let path3 = dir.join("ses_ep_err_only.jsonl");
+        let (he1, _) = History::open(&path3, "ses_ep3", &dir, "model-1", Default::default()).unwrap();
+        let he1 = he1.with_endpoint(Some("EP1".into()), Some("fp-1".into()));
+        he1.message(&Message::user().with_id("u1").with_text("First"), None).unwrap();
+        he1.message(&Message::assistant().with_id("a1").with_text("Reply 1"), None).unwrap();
+        drop(he1);
+        // Append an API error assistant record for EP2 (matching production error record shape):
+        let mut f = OpenOptions::new().append(true).open(&path3).unwrap();
+        writeln!(
+            f,
+            "{}",
+            json!({
+                "type": "assistant",
+                "sessionId": "ses_ep3",
+                "isApiErrorMessage": true,
+                "nativeEndpoint": "EP2",
+                "nativeEndpointId": "fp-2",
+                "message": {"role": "assistant", "model": "model-2", "content": [{"type": "text", "text": "429"}]}
+            })
+        )
+        .unwrap();
+        drop(f);
+        let eff3 = claude_switch_core::native_history::read_file(&path3).unwrap();
+        assert_eq!(eff3.latest_endpoint.endpoint.as_deref(), Some("EP2"));
+        assert_eq!(eff3.latest_endpoint.endpoint_id.as_deref(), Some("fp-2"));
+        assert_eq!(eff3.latest_endpoint.model.as_deref(), Some("model-2"));
+
         std::fs::remove_dir_all(dir).unwrap();
     }
 }

@@ -904,6 +904,14 @@ impl Session {
                 old_tools.cx.bash_approvals.as_ref().unwrap().lock().unwrap().remembered.clone();
         }
         *session.inner.unsaved.lock().unwrap() = unsaved.lock().unwrap().clone();
+        // Section 5: persist explicit endpoint/model selection on switch so reopening after an
+        // API error or undo stays on the selected service.
+        let endpoint_changed = session.inner.config.model != old_config.model
+            || session.inner.config.endpoint_name != old_config.endpoint_name
+            || session.inner.config.endpoint_id != old_config.endpoint_id;
+        if endpoint_changed && let Some(file) = &session.inner.file {
+            let _ = file.record_endpoint_selection();
+        }
         Ok(session)
     }
 

@@ -162,11 +162,28 @@ pub fn is_native_value(v: &Value) -> bool {
 #[derive(Default)]
 pub struct Accumulator {
     state: EffectiveHistory,
+    /// Endpoint metadata from `initial-environment`, used as fallback when all turns are cut.
+    initial_endpoint: EndpointRecord,
+    /// Most recent explicit `endpoint-selected` op (or assistant record after one), which persists
+    /// the user's selected service across both API errors and undo cuts (Section 5).
+    selected_endpoint: Option<EndpointRecord>,
 }
 
 impl Accumulator {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    fn recompute_latest_endpoint(&mut self) {
+        if let Some(selected) = &self.selected_endpoint {
+            self.state.latest_endpoint = selected.clone();
+            return;
+        }
+        if let Some(surviving) = self.state.messages.iter().rev().find(|m| m.endpoint.model.is_some()) {
+            self.state.latest_endpoint = surviving.endpoint.clone();
+            return;
+        }
+        self.state.latest_endpoint = self.initial_endpoint.clone();
     }
 
     /// Parses and feeds a single complete JSONL line starting at `line_offset` bytes from BOF.
@@ -231,18 +248,29 @@ impl Accumulator {
                     if let Some(b) = v.get("branch").and_then(Value::as_str).filter(|s| !s.is_empty()) {
                         self.state.branch = Some(b.to_owned());
                     }
-                    // Record endpoint from `initial-environment` only before an assistant reply
-                    // supersedes it with a coherent `(model, endpoint, endpoint_id)` triple.
-                    if self.state.latest_endpoint.model.is_none() {
-                        let ep = v.get("nativeEndpoint").and_then(Value::as_str).filter(|s| !s.is_empty());
-                        let eid = v.get("nativeEndpointId").and_then(Value::as_str).filter(|s| !s.is_empty());
-                        if ep.is_some() || eid.is_some() {
-                            self.state.latest_endpoint = EndpointRecord {
-                                model: None,
-                                endpoint: ep.map(str::to_owned),
-                                endpoint_id: eid.map(str::to_owned),
-                            };
+                    let ep = v.get("nativeEndpoint").and_then(Value::as_str).filter(|s| !s.is_empty());
+                    let eid = v.get("nativeEndpointId").and_then(Value::as_str).filter(|s| !s.is_empty());
+                    if ep.is_some() || eid.is_some() {
+                        self.initial_endpoint = EndpointRecord {
+                            model: None,
+                            endpoint: ep.map(str::to_owned),
+                            endpoint_id: eid.map(str::to_owned),
+                        };
+                        if self.selected_endpoint.is_none() && self.state.latest_endpoint.model.is_none() {
+                            self.state.latest_endpoint = self.initial_endpoint.clone();
                         }
+                    }
+                }
+                "endpoint-selected" => {
+                    let model = v.get("model").and_then(Value::as_str).filter(|s| !s.is_empty()).map(str::to_owned);
+                    let ep =
+                        v.get("nativeEndpoint").and_then(Value::as_str).filter(|s| !s.is_empty()).map(str::to_owned);
+                    let eid =
+                        v.get("nativeEndpointId").and_then(Value::as_str).filter(|s| !s.is_empty()).map(str::to_owned);
+                    if model.is_some() || ep.is_some() || eid.is_some() {
+                        let rec = EndpointRecord { model, endpoint: ep, endpoint_id: eid };
+                        self.selected_endpoint = Some(rec.clone());
+                        self.state.latest_endpoint = rec;
                     }
                 }
                 "start" => {
@@ -258,6 +286,7 @@ impl Accumulator {
                         && let Some(pos) = self.state.messages.iter().position(|m| m.id.as_deref() == Some(before))
                     {
                         self.state.messages.truncate(pos);
+                        self.recompute_latest_endpoint();
                     }
                 }
                 "replace" => {
@@ -275,6 +304,7 @@ impl Accumulator {
                         }
                     }
                     self.state.compacted = saw_compaction;
+                    self.recompute_latest_endpoint();
                 }
                 "visibility" => {
                     if let Some(target_id) = v.get("message_id").and_then(Value::as_str)
@@ -373,7 +403,10 @@ impl Accumulator {
             msg_val["id"] = json!(id_str);
         }
 
-        let endpoint = if role == Role::Assistant && !is_api_error {
+        // Record coherent `(model, nativeEndpoint, nativeEndpointId)` on ALL assistant records,
+        // including API errors (`is_api_error`), so switching services and receiving an error
+        // still preserves the selected service on reopen (Section 5).
+        let endpoint = if role == Role::Assistant {
             let model = msg_val.get("model").and_then(Value::as_str).filter(|s| !s.is_empty()).map(str::to_owned);
             let ep = v.get("nativeEndpoint").and_then(Value::as_str).filter(|s| !s.is_empty()).map(str::to_owned);
             let eid = v.get("nativeEndpointId").and_then(Value::as_str).filter(|s| !s.is_empty()).map(str::to_owned);
@@ -381,6 +414,9 @@ impl Accumulator {
             if rec.model.is_some() {
                 // Coherent atomic update: never marry a newer model to an earlier endpoint.
                 self.state.latest_endpoint = rec.clone();
+                if self.selected_endpoint.is_some() {
+                    self.selected_endpoint = Some(rec.clone());
+                }
             }
             rec
         } else {

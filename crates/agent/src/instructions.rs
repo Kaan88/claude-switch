@@ -325,16 +325,24 @@ fn project_dir_matches_folder(project_dir: &Path, folder: &Path) -> bool {
             let Ok(v) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
                 return false;
             };
-            if let Some(p) = v["originalPath"].as_str()
-                && !check_candidate(p, &mut matched)
+            if let Some(orig) = v.get("originalPath")
+                && !orig.is_null()
             {
-                return false;
+                let Some(p) = orig.as_str().filter(|s| !s.is_empty()) else {
+                    return false;
+                };
+                if !check_candidate(p, &mut matched) {
+                    return false;
+                }
             }
             if let Some(entries) = v["entries"].as_array() {
                 for e in entries {
-                    if let Some(p) = e["projectPath"].as_str()
-                        && !check_candidate(p, &mut matched)
-                    {
+                    // Section 5: an index entry without a usable projectPath is incomplete
+                    // evidence -> fail closed rather than assuming it belongs to `folder`.
+                    let Some(p) = e["projectPath"].as_str().filter(|s| !s.is_empty()) else {
+                        return false;
+                    };
+                    if !check_candidate(p, &mut matched) {
                         return false;
                     }
                 }
@@ -368,6 +376,7 @@ fn project_dir_matches_folder(project_dir: &Path, folder: &Path) -> bool {
         };
         let reader = std::io::BufReader::new(file);
         use std::io::BufRead as _;
+        let mut file_has_cwd = false;
         for line_res in reader.lines() {
             let Ok(line) = line_res else {
                 return false;
@@ -379,11 +388,17 @@ fn project_dir_matches_folder(project_dir: &Path, folder: &Path) -> bool {
             let Ok(v) = serde_json::from_str::<serde_json::Value>(trimmed) else {
                 return false;
             };
-            if let Some(cwd) = v.get("cwd").and_then(serde_json::Value::as_str)
-                && !check_candidate(cwd, &mut matched)
-            {
-                return false;
+            if let Some(cwd) = v.get("cwd").and_then(serde_json::Value::as_str).filter(|s| !s.is_empty()) {
+                if !check_candidate(cwd, &mut matched) {
+                    return false;
+                }
+                file_has_cwd = true;
             }
+        }
+        // Section 5: a valid `.jsonl` transcript with no usable `cwd` record leaves ownership
+        // incomplete -> fail closed.
+        if !file_has_cwd {
+            return false;
         }
     }
     matched
@@ -813,5 +828,33 @@ mod tests {
         let mut loaded_ok = Loaded::default();
         loaded_ok.load_memory(&t.cx(), &proj_a, &home);
         assert!(loaded_ok.project.contains("SECRET_MEMORY_B15"));
+
+        // 5. Section 5: Incomplete evidence — a valid `.jsonl` with NO `cwd` fails closed!
+        let no_cwd = proj_dir.join("33333333-0000-4000-8000-000000000015.jsonl");
+        std::fs::write(&no_cwd, format!("{}\n", serde_json::json!({"type": "assistant", "text": "orphan"}))).unwrap();
+        let mut loaded_incomplete_jsonl = Loaded::default();
+        loaded_incomplete_jsonl.load_memory(&t.cx(), &proj_a, &home);
+        assert!(
+            !loaded_incomplete_jsonl.project.contains("SECRET_MEMORY_B15"),
+            "valid transcript with no usable cwd must fail closed"
+        );
+        std::fs::remove_file(&no_cwd).unwrap();
+
+        // 6. Section 5: Incomplete evidence — a `sessions-index.json` entry with no `projectPath` fails closed!
+        std::fs::write(
+            &idx,
+            serde_json::json!({
+                "originalPath": proj_a,
+                "entries": [{"sessionId": "11111111-0000-4000-8000-000000000015"}]
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let mut loaded_incomplete_idx = Loaded::default();
+        loaded_incomplete_idx.load_memory(&t.cx(), &proj_a, &home);
+        assert!(
+            !loaded_incomplete_idx.project.contains("SECRET_MEMORY_B15"),
+            "sessions-index entry missing projectPath must fail closed"
+        );
     }
 }
