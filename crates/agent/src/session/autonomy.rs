@@ -100,6 +100,10 @@ impl Calls {
     pub(crate) fn calling(&self, who: Caller) -> Result<(), &'static str> {
         // A turn that was admitted before Stop goes on with what is left: Stop holds automatic
         // work (`allowed`), not the calls of a turn that runs or of one the user's message started.
+        // Children are stopped with the parent (`stop_all`), so no child call is admitted after Stop.
+        if who == Caller::Child && self.stopped.load(Ordering::Acquire) {
+            return Err("Paused");
+        }
         self.fit()?;
         let mut used = self.used.lock().unwrap();
         if self.limit != 0 && total(*used) >= self.limit {
