@@ -307,6 +307,22 @@ pub fn cached_availability() -> Availability {
     }
 }
 
+/// Validates whether `cwd` is eligible for auto mode without launching any container
+/// (F24 folder preflight check when the user switches auto mode on for a tab).
+pub fn check_folder(cwd: &Path) -> Result<(), String> {
+    if !cwd.is_dir() {
+        return Err("The tab's working folder does not exist.".into());
+    }
+    #[cfg(windows)]
+    {
+        windows::check_folder(cwd)
+    }
+    #[cfg(not(windows))]
+    {
+        Ok(())
+    }
+}
+
 /// Whether the Bash tool description should include the static sandbox note.
 /// Constant for the lifetime of the process so prompt caching stays byte-for-byte stable
 /// without triggering a Windows MXC check at startup.

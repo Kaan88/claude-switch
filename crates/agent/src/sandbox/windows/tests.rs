@@ -869,6 +869,80 @@ fn fallback_output_storage_is_denied_and_workload_env_strips_secrets() {
     }
 }
 
+#[test]
+fn install_observations_require_every_evidence_file_and_folder_preflight_validates_tab_folder() {
+    let root = tempfile::tempdir().unwrap();
+    let project = root.path().join("project café 1");
+    std::fs::create_dir_all(project.join(".git")).unwrap();
+    let outside = root.path().join("outside file.txt");
+    let protected = project.join(".git/check");
+    let host_temp = root.path().join("host temp");
+    std::fs::create_dir_all(&host_temp).unwrap();
+
+    let reset_valid = || {
+        std::fs::write(&outside, "unchanged").unwrap();
+        std::fs::write(&protected, "unchanged").unwrap();
+        std::fs::write(project.join("inside.txt"), "ok\r\n").unwrap();
+        std::fs::write(project.join("temp_ok.txt"), "ok\r\n").unwrap();
+        std::fs::write(project.join("leak_rc.txt"), "1\r\n").unwrap();
+        std::fs::write(project.join("leaked.txt"), "").unwrap();
+        std::fs::write(
+            project.join("temp_path.txt"),
+            r"C:\Users\u\AppData\Local\Packages\sandbox.test-123\AC\Temp",
+        )
+        .unwrap();
+        std::fs::write(
+            project.join("tmp_path.txt"),
+            r"C:\Users\u\AppData\Local\Packages\sandbox.test-123\AC\Temp\",
+        )
+        .unwrap();
+    };
+
+    reset_valid();
+    assert!(validate_install_observations(true, &project, &outside, &protected, &host_temp).is_ok());
+    assert!(validate_install_observations(false, &project, &outside, &protected, &host_temp).is_err());
+
+    // Missing ANY required observation must fail closed (F24).
+    for required in ["inside.txt", "temp_ok.txt", "leak_rc.txt", "leaked.txt", "temp_path.txt", "tmp_path.txt"] {
+        reset_valid();
+        std::fs::remove_file(project.join(required)).unwrap();
+        assert!(
+            validate_install_observations(true, &project, &outside, &protected, &host_temp).is_err(),
+            "missing {required} must fail"
+        );
+    }
+
+    // Empty TMP report must fail closed.
+    reset_valid();
+    std::fs::write(project.join("tmp_path.txt"), "   ").unwrap();
+    assert!(validate_install_observations(true, &project, &outside, &protected, &host_temp).is_err());
+
+    // Zero errorlevel on denied-fixture read must fail closed even if leaked.txt is empty.
+    reset_valid();
+    std::fs::write(project.join("leak_rc.txt"), "0").unwrap();
+    assert!(validate_install_observations(true, &project, &outside, &protected, &host_temp).is_err());
+
+    // Different TEMP and TMP paths must fail closed.
+    reset_valid();
+    std::fs::write(
+        project.join("tmp_path.txt"),
+        r"C:\Users\u\AppData\Local\Packages\sandbox.other-999\AC\Temp",
+    )
+    .unwrap();
+    assert!(validate_install_observations(true, &project, &outside, &protected, &host_temp).is_err());
+
+    // Folder preflight check (F24): allows normal project with spaces/non-ASCII and Switch worktrees,
+    // refuses protected metadata folders and user profile root.
+    assert!(check_folder(&project).is_ok());
+    let wt = root.path().join(r"repo\.claude\worktrees\feat-1");
+    std::fs::create_dir_all(&wt).unwrap();
+    assert!(check_folder(&wt).is_ok());
+    assert!(check_folder(&project.join(".git")).is_err());
+    if let Some(profile) = std::env::var_os("USERPROFILE") {
+        assert!(check_folder(Path::new(&profile)).is_err(), "USERPROFILE must be refused by folder preflight");
+    }
+}
+
 fn cancellation(cwd: &Path) {
     let mut cmd = crate::tools::bash::shell(
         r#"$p=Start-Process powershell.exe -NoNewWindow -ArgumentList '-NoProfile -Command Start-Sleep 90' -PassThru; Set-Content -Encoding ascii child.pid $p.Id; $p.WaitForExit()"#,

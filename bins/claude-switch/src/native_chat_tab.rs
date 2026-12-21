@@ -665,6 +665,12 @@ impl AppState {
         }
         match claude_switch_agent::sandbox::cached_availability() {
             claude_switch_agent::sandbox::Availability::Ready => {
+                if let Some(folder) = self.tabs.get(id).and_then(|t| t.folder.as_ref())
+                    && let Err(why) = claude_switch_agent::sandbox::check_folder(folder)
+                {
+                    self.note("Auto mode cannot run in this folder", why);
+                    return;
+                }
                 let Some(native) = self.tabs.get_mut(id).and_then(|t| t.native.as_mut()) else { return };
                 native.auto = true;
                 self.sync_native_rules();

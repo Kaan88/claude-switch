@@ -31,6 +31,7 @@ pub mod question;
 mod read;
 pub(crate) mod read_media;
 pub(crate) mod recall;
+pub(crate) mod sandbox_budget;
 pub mod search;
 pub mod shells;
 mod todo;

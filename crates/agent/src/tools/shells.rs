@@ -109,6 +109,7 @@ pub(crate) struct SandboxRun {
     pub unattended: bool,
     pub cwd: std::path::PathBuf,
     pub command: String,
+    pub budget_lease: Option<super::sandbox_budget::BudgetLease>,
 }
 
 impl SandboxRun {
@@ -609,6 +610,10 @@ impl Background {
         }
         *end = Some((ending, now_ms()));
         drop(end);
+        // Release the sandbox concurrency/resource lease as soon as the command ends.
+        if let Some(run) = self.sandbox_run.lock().unwrap().as_mut() {
+            run.budget_lease = None;
+        }
         let listed = self.id.get().is_some() && gate.as_deref() == Some(&false);
         if listed && let Some(s) = &owner {
             s.save(self);
@@ -2045,6 +2050,7 @@ mod tests {
             unattended: false,
             cwd: dir.path().to_path_buf(),
             command: "git commit -m test".into(),
+            budget_lease: None,
         });
         b.record_sandbox_outcome(125, None);
         b.finish(Ending::Exit(125), &Arc::downgrade(&shells));

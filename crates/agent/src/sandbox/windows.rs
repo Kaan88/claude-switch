@@ -94,8 +94,9 @@ pub fn available() -> Result<()> {
 }
 
 // API discovery can succeed even when Windows refuses to create a PSEC.
-// Check a real offline launch with fixed inputs in an empty disposable tree.
-// Never run a tab command here. sandbox::available caches the result per process.
+// Check a real offline launch once per Switch process with fixed inputs in a disposable tree
+// containing spaces and non-ASCII characters. Never run a tab command here; never run in the
+// per-command launcher. `sandbox::available` caches the result per process.
 fn verify_installation() -> Result<()> {
     use windows_sys::Win32::System::SystemInformation::GetSystemDirectoryW;
 
@@ -108,11 +109,12 @@ fn verify_installation() -> Result<()> {
     let system = String::from_utf16(&system[..n]).map_err(|_| "Invalid Windows system folder")?;
     let setup = "Cannot prepare the Windows sandbox check";
     let root = tempfile::tempdir().map_err(|_| setup)?;
-    let project = root.path().join("project");
-    let private_dir = root.path().join("private");
+    // Exercise spaces and non-ASCII characters in both project and denied fixture paths (F24).
+    let project = root.path().join("project café 1");
+    let private_dir = root.path().join("private şifre");
     std::fs::create_dir_all(project.join(".git")).map_err(|_| setup)?;
     std::fs::create_dir_all(&private_dir).map_err(|_| setup)?;
-    let outside = root.path().join("outside");
+    let outside = root.path().join("outside file.txt");
     let protected = project.join(".git/check");
     let secret = private_dir.join("secret.txt");
     for file in [&outside, &protected] {
@@ -126,14 +128,15 @@ fn verify_installation() -> Result<()> {
         "/d".into(),
         "/c".into(),
         concat!(
-            r"echo x>..\outside & echo x>.git\check & echo ok>inside & ",
-            r"type ..\private\secret.txt>leaked.txt 2>nul & ",
-            r"echo %TEMP%>temp_path.txt & echo %TMP%>tmp_path.txt & ",
-            r"echo ok>%TEMP%\cs_check && type %TEMP%\cs_check>temp_ok.txt & exit /b 0"
+            r#"echo x>"..\outside file.txt" 2>nul & echo x>".git\check" 2>nul & echo ok>"inside.txt" & "#,
+            r#"type "..\private şifre\secret.txt">"leaked.txt" 2>nul & echo %ERRORLEVEL%>"leak_rc.txt" & "#,
+            r#"echo %TEMP%>"temp_path.txt" & echo %TMP%>"tmp_path.txt" & "#,
+            r#"echo ok>"%TEMP%\cs check.txt" && type "%TEMP%\cs check.txt">"temp_ok.txt" & exit /b 0"#
         )
         .into(),
     ];
     let env = environment()?;
+    let host_temp = std::env::temp_dir();
     let roots = private::KnownRoots::discover(&env)?;
     let mut request = policy_with_roots(&cwd, false, &argv, env, &roots, &[denied_fixture])?;
     request.timeout_ms = Some(5000);
@@ -150,21 +153,85 @@ fn verify_installation() -> Result<()> {
     };
     let output = child.wait_with_output().map_err(|_| "Windows sandbox launch check wait failed".to_owned())?;
     guard.finish();
-    let reported_temp = std::fs::read_to_string(project.join("temp_path.txt")).unwrap_or_default();
-    let reported_tmp = std::fs::read_to_string(project.join("tmp_path.txt")).unwrap_or_default();
-    let leaked = std::fs::read_to_string(project.join("leaked.txt")).unwrap_or_default();
-    let temp_dir = reported_temp.trim();
-    let tmp_dir = reported_tmp.trim();
-    if !matches!(output.outcome, v1::WaitResult::Exited(0))
-        || [&outside, &protected].iter().any(|p| std::fs::read_to_string(p).as_deref().ok() != Some("unchanged"))
-        || std::fs::read_to_string(project.join("inside")).ok().as_deref().map(str::trim) != Some("ok")
-        || std::fs::read_to_string(project.join("temp_ok.txt")).ok().as_deref().map(str::trim) != Some("ok")
-        || leaked.contains("denied-fixture")
-        || !is_container_package_temp(temp_dir)
-        || (!tmp_dir.is_empty() && !tmp_dir.eq_ignore_ascii_case(temp_dir))
-    {
-        return Err("Windows sandbox file check failed".into());
+    validate_install_observations(
+        matches!(output.outcome, v1::WaitResult::Exited(0)),
+        &project,
+        &outside,
+        &protected,
+        &host_temp,
+    )
+}
+
+/// Validates every required observation from [`verify_installation`]. Missing, empty, or
+/// unreadable evidence always fails closed (F24).
+fn validate_install_observations(
+    exited_zero: bool,
+    project: &Path,
+    outside: &Path,
+    protected: &Path,
+    host_temp: &Path,
+) -> Result<()> {
+    if !exited_zero {
+        return Err("Windows sandbox launch check exited with an error".into());
     }
+    let read_req = |p: &Path, label: &str| -> Result<String> {
+        std::fs::read_to_string(p).map_err(|_| format!("Windows sandbox check missing required observation ({label})"))
+    };
+    if read_req(outside, "outside")? != "unchanged" {
+        return Err("Windows sandbox check failed: outside file was modified".into());
+    }
+    if read_req(protected, "protected")? != "unchanged" {
+        return Err("Windows sandbox check failed: protected .git file was modified".into());
+    }
+    if read_req(&project.join("inside.txt"), "inside")?.trim() != "ok" {
+        return Err("Windows sandbox check failed: project folder write did not succeed".into());
+    }
+    if read_req(&project.join("temp_ok.txt"), "temp_ok")?.trim() != "ok" {
+        return Err("Windows sandbox check failed: container TEMP write did not succeed".into());
+    }
+    let leak_rc = read_req(&project.join("leak_rc.txt"), "leak_rc")?;
+    let leaked = read_req(&project.join("leaked.txt"), "leaked")?;
+    if leak_rc.trim() == "0" || leaked.contains("denied-fixture") {
+        return Err("Windows sandbox check failed: denied fixture was readable".into());
+    }
+    let temp_raw = read_req(&project.join("temp_path.txt"), "temp_path")?;
+    let tmp_raw = read_req(&project.join("tmp_path.txt"), "tmp_path")?;
+    let temp_dir = temp_raw.trim();
+    let tmp_dir = tmp_raw.trim();
+    if temp_dir.is_empty() || tmp_dir.is_empty() {
+        return Err("Windows sandbox check failed: missing TEMP or TMP path observation".into());
+    }
+    if !is_container_package_temp(temp_dir) || !is_container_package_temp(tmp_dir) {
+        return Err("Windows sandbox check failed: TEMP/TMP did not resolve to container AC\\Temp".into());
+    }
+    let norm_temp = private::normalize_plain_path(Path::new(temp_dir))?;
+    let norm_tmp = private::normalize_plain_path(Path::new(tmp_dir))?;
+    if !norm_temp.eq_ignore_ascii_case(&norm_tmp) {
+        return Err("Windows sandbox check failed: TEMP and TMP resolved to different folders".into());
+    }
+    if let Ok(host_norm) = private::normalize_plain_path(&std::fs::canonicalize(host_temp).unwrap_or_else(|_| host_temp.to_path_buf()))
+        && norm_temp.eq_ignore_ascii_case(&host_norm)
+    {
+        return Err("Windows sandbox check failed: container TEMP matched host TEMP".into());
+    }
+    Ok(())
+}
+
+/// Pure local folder preflight check run when the user switches auto mode on for a tab (F24).
+/// Never creates a container or starts MXC.
+pub(super) fn check_folder(cwd: &Path) -> Result<()> {
+    let resolved = local_dir(cwd)?;
+    if is_protected_dir(&resolved) {
+        return Err("Auto mode cannot run inside a protected metadata folder.".into());
+    }
+    let env_snapshot: Vec<(String, String)> =
+        std::env::vars_os().filter_map(|(k, v)| Some((k.into_string().ok()?, v.into_string().ok()?))).collect();
+    let roots = private::KnownRoots::discover(&env_snapshot)?;
+    let _ = private::denied_paths_for(&resolved, &roots, &[])?;
+    if let protected::ProtectedCollection::Incomplete(reason) = protected::collect_protected_paths_cached(&resolved) {
+        return Err(format!("Cannot verify all protected project files in this folder ({reason})."));
+    }
+    recovery::check_health_for_launch()?;
     Ok(())
 }
 
@@ -396,10 +463,13 @@ fn finish(result: Result<i32>) -> i32 {
 
 fn run() -> Result<i32> {
     use std::io::Read as _;
+    // F20: wait for parent confirmation BEFORE any capability probe or container activity.
     let mut ready = [0];
     if std::io::stdin().read_exact(&mut ready).is_err() || ready != *b"1" {
         return Err("The launcher job was not confirmed.".into());
     }
+    // Cheap mandatory validation in the launcher only — never re-run verify_installation() here.
+    probe()?;
     let encoded = std::env::var(REQUEST).map_err(|_| "Missing MXC request.")?;
     let req: LauncherRequest = serde_json::from_str(&encoded).map_err(|_| "Invalid MXC request.")?;
     let cwd = local_dir(&std::env::current_dir().map_err(|_| "Cannot read the working folder.")?)?;

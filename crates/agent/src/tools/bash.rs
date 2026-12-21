@@ -111,14 +111,57 @@ pub(crate) async fn run_in_step(
 ) -> Output {
     let command = string(input, "command").ok_or("command is required.")?.to_string();
     let (cwd, sandbox) = cx.bash_execution(request_id, input)?;
-    let prepared = match prepared(&cwd, &command, env_remove, sandbox.as_ref()) {
+    let background = super::flag(input, "run_in_background") == Some(true);
+    let timeout =
+        Duration::from_millis(number(input, "timeout").unwrap_or(DEFAULT_TIMEOUT_MS).clamp(1_000, MAX_TIMEOUT_MS));
+    let deadline = tokio::time::Instant::now() + timeout;
+
+    // F21: acquire a slot from the application-wide sandbox budget (memory, processes, concurrency).
+    let budget_lease = if sandbox.is_some() {
+        if background {
+            Some(super::sandbox_budget::global().try_acquire()?)
+        } else {
+            let acquired = tokio::time::timeout_at(deadline, super::sandbox_budget::global().acquire())
+                .await
+                .map_err(|_| {
+                    format!(
+                        "Timed out after {} seconds waiting for a free sandbox slot (all {} concurrent slots were busy).",
+                        timeout.as_secs(),
+                        super::sandbox_budget::global().limits().max_concurrent
+                    )
+                })??;
+            Some(acquired)
+        }
+    } else {
+        None
+    };
+
+    // F23: run blocking sandbox preparation off the shared Tokio runtime, inside the command's
+    // single time limit, and cancellable when the future is dropped.
+    let prepared = match prepare_with_deadline(
+        cwd.clone(),
+        command.clone(),
+        env_remove.to_vec(),
+        sandbox.clone(),
+        deadline,
+        timeout,
+    )
+    .await
+    {
         Ok(p) => p,
-        Err(refusal) => {
+        Err(PrepareError::TimedOut) => {
+            return Err(format!(
+                "Sandbox preparation did not finish within {} seconds and was cancelled.",
+                timeout.as_secs()
+            ));
+        }
+        Err(PrepareError::Refusal(refusal)) => {
             let repeated = cx.record_sandbox_refusal(&cwd, &command);
             let network = sandbox.as_ref().is_some_and(|s| s.network);
             return Err(refusal.render(crate::sandbox::SandboxPlatform::current(), network, cx.unattended, repeated));
         }
     };
+
     let sandbox_run = sandbox.as_ref().map(|s| super::shells::SandboxRun {
         platform: crate::sandbox::SandboxPlatform::current(),
         network: s.network,
@@ -126,17 +169,17 @@ pub(crate) async fn run_in_step(
         unattended: cx.unattended,
         cwd: cwd.clone(),
         command: command.clone(),
+        budget_lease,
     });
     let about = string(input, "description");
-    if super::flag(input, "run_in_background") == Some(true) {
+    if background {
         return cx.shells.start(cx, request_id, &command, about, prepared.command, sandbox_run);
     }
-    let timeout =
-        Duration::from_millis(number(input, "timeout").unwrap_or(DEFAULT_TIMEOUT_MS).clamp(1_000, MAX_TIMEOUT_MS));
     let shell = super::shells::spawn(cx, request_id, &command, about, prepared.command, sandbox_run)?;
     // Ends the command when this future is dropped (the turn was stopped).
     let mut end_on_drop = EndOnDrop(Some(shell.clone()));
-    let in_time = tokio::time::timeout(timeout, shell.wait()).await.is_ok();
+    let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+    let in_time = tokio::time::timeout(remaining, shell.wait()).await.is_ok();
     if !in_time && cx.wake {
         end_on_drop.0 = None;
         return Ok(cx.shells.take_over(&shell, timeout, super::shells::MOVED_LIMIT, step));
@@ -269,6 +312,30 @@ impl Drop for EndOnDrop {
         if let Some(shell) = &self.0 {
             shell.kill();
         }
+    }
+}
+
+enum PrepareError {
+    TimedOut,
+    Refusal(crate::sandbox::SandboxRefusal),
+}
+
+async fn prepare_with_deadline(
+    cwd: std::path::PathBuf,
+    command: String,
+    env_remove: Vec<String>,
+    sandbox: Option<crate::sandbox::Sandbox>,
+    deadline: tokio::time::Instant,
+    _timeout: Duration,
+) -> Result<crate::sandbox::PreparedCommand, PrepareError> {
+    let task = tokio::task::spawn_blocking(move || prepared(&cwd, &command, &env_remove, sandbox.as_ref()));
+    match tokio::time::timeout_at(deadline, task).await {
+        Ok(Ok(Ok(cmd))) => Ok(cmd),
+        Ok(Ok(Err(refusal))) => Err(PrepareError::Refusal(refusal)),
+        Ok(Err(join_err)) => Err(PrepareError::Refusal(crate::sandbox::SandboxRefusal::Preparation {
+            reason: format!("Sandbox preparation worker failed: {join_err}"),
+        })),
+        Err(_) => Err(PrepareError::TimedOut),
     }
 }
 
@@ -660,17 +727,18 @@ pub(crate) mod tree {
         JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectBasicAccountingInformation, JobObjectExtendedLimitInformation,
         QueryInformationJobObject, SetInformationJobObject, TerminateJobObject,
     };
-    use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
     use windows_sys::Win32::System::Threading::{
         CREATE_NO_WINDOW, CREATE_SUSPENDED, OpenThread, ResumeThread, THREAD_SUSPEND_RESUME, WaitForSingleObject,
     };
 
-    /// Maximum concurrent processes allowed in one sandboxed Windows command job
-    /// (launcher + container shell + parallel compiler/linker/test workers).
-    pub(crate) const SANDBOX_ACTIVE_PROCESS_LIMIT: u32 = 256;
+    /// Maximum concurrent processes allowed in one sandboxed Windows command job, sized from the
+    /// application-wide aggregate budget so concurrent commands never exhaust the host.
+    #[cfg(test)]
+    pub(crate) const SANDBOX_ACTIVE_PROCESS_LIMIT: u32 = super::super::sandbox_budget::SANDBOX_SLOT_PROCESS_LIMIT;
+    #[cfg(test)]
     const GIB: u64 = 1024 * 1024 * 1024;
-    const SANDBOX_MEMORY_CAP_BYTES: u64 = 16 * GIB;
-    const SANDBOX_MEMORY_FLOOR_BYTES: u64 = 2 * GIB;
+    #[cfg(test)]
+    const MIB: u64 = 1024 * 1024;
 
     /// Whole-job resource limits enforced across the outer job and MXC's nested inner job.
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -680,36 +748,17 @@ pub(crate) mod tree {
     }
 
     impl JobLimits {
-        /// Generous defaults for real Cargo/npm/Python/Git builds while stopping fork bombs
-        /// and runaway memory allocations before they exhaust the host.
+        /// Per-slot limits derived from the app-wide sandbox budget (preserving host headroom).
         pub(crate) fn for_sandbox() -> Self {
-            Self {
-                max_processes: SANDBOX_ACTIVE_PROCESS_LIMIT,
-                max_memory_bytes: sandbox_memory_limit_bytes(total_physical_memory_bytes()),
-            }
+            let budget = super::super::sandbox_budget::global().limits();
+            Self { max_processes: budget.per_slot_processes, max_memory_bytes: budget.per_slot_memory_bytes }
         }
     }
 
-    fn total_physical_memory_bytes() -> u64 {
-        let mut status =
-            MEMORYSTATUSEX { dwLength: std::mem::size_of::<MEMORYSTATUSEX>() as u32, ..Default::default() };
-        // SAFETY: `status.dwLength` is initialized to the exact struct size.
-        if unsafe { GlobalMemoryStatusEx(&mut status) } != 0 && status.ullTotalPhys > 0 {
-            status.ullTotalPhys
-        } else {
-            8 * GIB
-        }
-    }
-
-    /// 75% of physical RAM, floored at 2 GiB (when RAM allows) and capped at 16 GiB.
+    /// Per-slot memory limit derived from the aggregate sandbox budget for `total_phys`.
+    #[cfg(test)]
     pub(crate) fn sandbox_memory_limit_bytes(total_phys: u64) -> usize {
-        let three_quarters = total_phys.saturating_mul(3) / 4;
-        let target = if total_phys >= SANDBOX_MEMORY_FLOOR_BYTES {
-            three_quarters.clamp(SANDBOX_MEMORY_FLOOR_BYTES, SANDBOX_MEMORY_CAP_BYTES)
-        } else {
-            three_quarters.max(512 * 1024 * 1024)
-        };
-        usize::try_from(target).unwrap_or(usize::MAX)
+        super::super::sandbox_budget::BudgetLimits::for_physical_memory(total_phys).per_slot_memory_bytes
     }
 
     /// The shell and everything it starts run in one Job Object, ended together.
@@ -1124,12 +1173,13 @@ pub(crate) mod tree {
 
         #[test]
         fn sandbox_memory_limit_scales_with_physical_ram_and_caps_at_16_gib() {
-            assert_eq!(sandbox_memory_limit_bytes(4 * GIB), 3 * GIB as usize);
-            assert_eq!(sandbox_memory_limit_bytes(8 * GIB), 6 * GIB as usize);
-            assert_eq!(sandbox_memory_limit_bytes(16 * GIB), 12 * GIB as usize);
-            assert_eq!(sandbox_memory_limit_bytes(32 * GIB), 16 * GIB as usize);
-            assert_eq!(sandbox_memory_limit_bytes(64 * GIB), 16 * GIB as usize);
-            assert_eq!(sandbox_memory_limit_bytes(2 * GIB), 2 * GIB as usize);
+            // 3 concurrent slots share the aggregate memory budget (with >=4 GiB / 25% host headroom),
+            // aligned down to 1 MiB boundaries.
+            assert_eq!(sandbox_memory_limit_bytes(4 * GIB), GIB as usize);
+            assert_eq!(sandbox_memory_limit_bytes(8 * GIB), (((4 * GIB / 3) / MIB) * MIB) as usize);
+            assert_eq!(sandbox_memory_limit_bytes(16 * GIB), 4 * GIB as usize);
+            assert_eq!(sandbox_memory_limit_bytes(32 * GIB), (((16 * GIB / 3) / MIB) * MIB) as usize);
+            assert_eq!(sandbox_memory_limit_bytes(64 * GIB), (((16 * GIB / 3) / MIB) * MIB) as usize);
         }
 
         #[test]
@@ -1316,5 +1366,42 @@ mod failure_note_tests {
         let joined = args.join(" ");
         assert!(!joined.contains("Packages\\sandbox."), "ordinary shell must not include MXC temp setup: {joined}");
         assert!(!joined.contains("$env:TMPDIR"), "ordinary shell must not touch TMPDIR: {joined}");
+    }
+
+    #[test]
+    fn preparation_runs_off_runtime_within_deadline_and_cancels_cleanly() {
+        let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(1).enable_time().build().unwrap();
+        rt.block_on(async {
+            let dir = tempfile::tempdir().unwrap();
+            let main_thread = std::thread::current().id();
+            let ran_on_blocking = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let flag = ran_on_blocking.clone();
+
+            // Inject a slow sandbox launcher to prove preparation runs off the runtime thread and obeys deadline.
+            let _sb = crate::sandbox::testing::SandboxOverride::ready_with_launcher(move |_sb, cmd| {
+                if std::thread::current().id() != main_thread {
+                    flag.store(true, std::sync::atomic::Ordering::SeqCst);
+                }
+                std::thread::sleep(std::time::Duration::from_millis(150));
+                Ok(crate::sandbox::PreparedCommand { command: cmd, launcher_status: None })
+            });
+
+            let sb = crate::sandbox::Sandbox::for_folder(dir.path(), false);
+            let short = std::time::Duration::from_millis(30);
+            let res = super::prepare_with_deadline(
+                dir.path().to_path_buf(),
+                "echo hi".into(),
+                Vec::new(),
+                Some(sb),
+                tokio::time::Instant::now() + short,
+                short,
+            )
+            .await;
+            assert!(matches!(res, Err(super::PrepareError::TimedOut)), "slow prep must time out cleanly");
+            assert!(
+                ran_on_blocking.load(std::sync::atomic::Ordering::SeqCst),
+                "preparation must execute on a blocking worker thread, not the shared runtime thread"
+            );
+        });
     }
 }

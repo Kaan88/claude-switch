@@ -1326,13 +1326,17 @@ fn take_auto_check_job(st: &mut AppState) -> bool {
     let (tab_id, _) = st.native_page.auto_check.take().unwrap();
     match result {
         Some(Ok(())) => {
-            if let Some(id) = tab_id
-                && let Some(native) = st.tabs.get_mut(id).and_then(|t| t.native.as_mut())
-            {
-                native.auto = true;
-                st.sync_native_rules();
-                st.opencode_chat_wake()();
-                st.autosave_soon(Instant::now());
+            if let Some(id) = tab_id {
+                if let Some(folder) = st.tabs.get(id).and_then(|t| t.folder.as_ref())
+                    && let Err(why) = claude_switch_agent::sandbox::check_folder(folder)
+                {
+                    st.note("Auto mode cannot run in this folder", why);
+                } else if let Some(native) = st.tabs.get_mut(id).and_then(|t| t.native.as_mut()) {
+                    native.auto = true;
+                    st.sync_native_rules();
+                    st.opencode_chat_wake()();
+                    st.autosave_soon(Instant::now());
+                }
             }
         }
         Some(Err(why)) => {
